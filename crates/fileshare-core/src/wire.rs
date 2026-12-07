@@ -1,0 +1,147 @@
+//! Transfer-protocol messages exchanged over a [`crate::crypto::SecureChannel`].
+//!
+//! Encoding is postcard (compact, schema-driven). Every message is decoded
+//! with a hard size cap and any decode failure is a protocol error that tears
+//! down the *session*, never the *transfer*: the transfer resumes on the
+//! next session.
+
+use crate::{
+    manifest::{Hash, SignedManifest, TransferId},
+    Error, Result,
+};
+use serde::{Deserialize, Serialize};
+
+/// Largest encoded message accepted (a chunk of [`crate::manifest::MAX_CHUNK_SIZE`] plus headroom).
+pub const MAX_MESSAGE: usize = 2 * 1024 * 1024;
+/// Most hashes per `Hashes` message.
+pub const MAX_HASHES_PER_MSG: u32 = 16 * 1024;
+/// Most chunk ranges per `Request`.
+pub const MAX_RANGES: usize = 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkRange {
+    pub start: u64,
+    pub count: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OfferReply {
+    /// Accept the listed file indices (all others are skipped).
+    Accept { files: Vec<u32> },
+    Reject { reason: String },
+    /// The offer reached the receiver and awaits a human decision.
+    Pending,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Control {
+    Pause,
+    Resume,
+    Cancel { reason: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Role {
+    Sender,
+    Receiver,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ErrorCode {
+    UnknownTransfer,
+    NotAuthorized,
+    SourceChanged,
+    SourceUnavailable,
+    Internal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Msg {
+    Hello { version: u16, agent: String, features: Vec<String> },
+    Offer { manifest: SignedManifest },
+    OfferReply { id: TransferId, reply: OfferReply },
+    GetHashes { id: TransferId, file: u32, start: u64, count: u32 },
+    Hashes { id: TransferId, file: u32, start: u64, hashes: Vec<Hash> },
+    Request { id: TransferId, file: u32, ranges: Vec<ChunkRange> },
+    Chunk {
+        id: TransferId,
+        file: u32,
+        index: u64,
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
+    Control { id: TransferId, control: Control },
+    /// "I still consider this transfer live." Sent for every unfinished
+    /// transfer whenever a session to the peer comes up.
+    Resume { id: TransferId, role: Role, manifest_digest: Hash, paused: bool },
+    /// Receiver has verified and finalised every accepted file.
+    Done { id: TransferId },
+    Error { id: Option<TransferId>, code: ErrorCode, message: String },
+    Ping { n: u64 },
+    Pong { n: u64 },
+}
+
+impl Msg {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let v = postcard::to_stdvec(self)?;
+        if v.len() > MAX_MESSAGE {
+            return Err(Error::protocol("message too large to send"));
+        }
+        Ok(v)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_MESSAGE {
+            return Err(Error::malformed("message too large"));
+        }
+        let m: Msg = postcard::from_bytes(bytes)?;
+        m.check_bounds()?;
+        Ok(m)
+    }
+
+    fn check_bounds(&self) -> Result<()> {
+        match self {
+            Msg::Hello { agent, features, .. } if agent.len() > 256 || features.len() > 64 => {
+                Err(Error::malformed("hello too large"))
+            }
+            Msg::Hashes { hashes, .. } if hashes.len() > MAX_HASHES_PER_MSG as usize => {
+                Err(Error::malformed("too many hashes"))
+            }
+            Msg::GetHashes { count, .. } if *count > MAX_HASHES_PER_MSG => {
+                Err(Error::malformed("too many hashes requested"))
+            }
+            Msg::Request { ranges, .. } if ranges.len() > MAX_RANGES => {
+                Err(Error::malformed("too many ranges"))
+            }
+            Msg::Chunk { data, .. } if data.len() > crate::manifest::MAX_CHUNK_SIZE as usize => {
+                Err(Error::malformed("chunk too large"))
+            }
+            Msg::Error { message, .. } | Msg::Control { control: Control::Cancel { reason: message }, .. }
+                if message.len() > 4096 =>
+            {
+                Err(Error::malformed("text too long"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn roundtrip() {
+        let m = Msg::Chunk { id: TransferId([7; 16]), file: 3, index: 99, data: vec![1, 2, 3] };
+        assert_eq!(Msg::decode(&m.encode().unwrap()).unwrap(), m);
+    }
+
+    proptest! {
+        // Arbitrary bytes never panic the decoder.
+        #[test]
+        fn decode_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..4096)) {
+            let _ = Msg::decode(&bytes);
+        }
+    }
+}
