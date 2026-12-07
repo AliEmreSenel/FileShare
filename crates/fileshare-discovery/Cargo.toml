@@ -1,0 +1,9 @@
+[package]
+name = "fileshare-discovery"
+description = "Decentralised discovery backends: LAN, mainline DHT, IPFS Kademlia, Nostr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fileshare-core.workspace = true

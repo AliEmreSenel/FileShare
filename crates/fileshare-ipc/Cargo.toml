@@ -1,0 +1,9 @@
+[package]
+name = "fileshare-ipc"
+description = "Local IPC protocol between the FileShare daemon and its user interfaces"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fileshare-core.workspace = true

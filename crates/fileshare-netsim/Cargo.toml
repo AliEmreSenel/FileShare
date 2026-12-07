@@ -1,0 +1,9 @@
+[package]
+name = "fileshare-netsim"
+description = "Deterministic simulated network and chaos test suite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fileshare-core.workspace = true

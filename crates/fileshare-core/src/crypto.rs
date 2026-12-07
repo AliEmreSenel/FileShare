@@ -211,8 +211,6 @@ pub mod noise {
     use super::*;
     use snow::{Builder, HandshakeState, StatelessTransportState};
 
-    const PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
-    const PATTERN_PSK: &str = "Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s";
     const MAX_NOISE: usize = 65535;
     const TAG: usize = 16;
     const MAX_RECORD_PLAIN: usize = MAX_NOISE - TAG - 1;
@@ -224,16 +222,59 @@ pub mod noise {
     /// sends it inside the encrypted handshake payload.
     pub struct NoiseXx;
 
+    /// Same construction with AES-256-GCM/SHA-256, implementable purely
+    /// with WebCrypto, so browsers can be first-class peers.
+    pub struct NoiseXxAesGcm;
+
+    pub const SUITE_CHACHA: &str = "noise-xx-25519-chachapoly-blake2s";
+    pub const SUITE_AESGCM: &str = "noise-xx-25519-aesgcm-sha256";
+
     #[async_trait]
     impl SecureSuite for NoiseXx {
         fn id(&self) -> &'static str {
-            "noise-xx-25519-chachapoly-blake2s"
+            SUITE_CHACHA
         }
         async fn initiate(&self, link: Link, me: &Identity, p: &HandshakeParams) -> Result<SecureChannel> {
-            run(link, me, p, true).await
+            run(link, me, p, true, Flavor::ChaCha).await
         }
         async fn respond(&self, link: Link, me: &Identity, p: &HandshakeParams) -> Result<SecureChannel> {
-            run(link, me, p, false).await
+            run(link, me, p, false, Flavor::ChaCha).await
+        }
+    }
+
+    #[async_trait]
+    impl SecureSuite for NoiseXxAesGcm {
+        fn id(&self) -> &'static str {
+            SUITE_AESGCM
+        }
+        async fn initiate(&self, link: Link, me: &Identity, p: &HandshakeParams) -> Result<SecureChannel> {
+            run(link, me, p, true, Flavor::AesGcm).await
+        }
+        async fn respond(&self, link: Link, me: &Identity, p: &HandshakeParams) -> Result<SecureChannel> {
+            run(link, me, p, false, Flavor::AesGcm).await
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Flavor {
+        ChaCha,
+        AesGcm,
+    }
+
+    impl Flavor {
+        fn pattern(self, psk: bool) -> &'static str {
+            match (self, psk) {
+                (Flavor::ChaCha, false) => "Noise_XX_25519_ChaChaPoly_BLAKE2s",
+                (Flavor::ChaCha, true) => "Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s",
+                (Flavor::AesGcm, false) => "Noise_XX_25519_AESGCM_SHA256",
+                (Flavor::AesGcm, true) => "Noise_XXpsk3_25519_AESGCM_SHA256",
+            }
+        }
+        fn id(self) -> &'static str {
+            match self {
+                Flavor::ChaCha => SUITE_CHACHA,
+                Flavor::AesGcm => SUITE_AESGCM,
+            }
         }
     }
 
@@ -300,12 +341,12 @@ pub mod noise {
         Ok(peer)
     }
 
-    async fn run(mut link: Link, me: &Identity, p: &HandshakeParams, initiator: bool) -> Result<SecureChannel> {
+    async fn run(mut link: Link, me: &Identity, p: &HandshakeParams, initiator: bool, flavor: Flavor) -> Result<SecureChannel> {
         let psk = match &p.pake {
             Some(code) => Some(pake(&mut link.io, code, initiator).await?),
             None => None,
         };
-        let pattern = if psk.is_some() { PATTERN_PSK } else { PATTERN };
+        let pattern = flavor.pattern(psk.is_some());
         let params: snow::params::NoiseParams = pattern.parse().map_err(hs_err)?;
         let builder = Builder::new(params.clone());
         let kp = builder.generate_keypair().map_err(hs_err)?;
@@ -374,7 +415,7 @@ pub mod noise {
         let (r, w) = tokio::io::split(link.io);
         Ok(SecureChannel {
             remote,
-            suite: "noise-xx-25519-chachapoly-blake2s",
+            suite: flavor.id(),
             info: link.info,
             handshake_hash,
             tx: Box::new(NoiseTx { io: w, ts: ts.clone(), nonce: tx_nonce, buf: vec![0u8; MAX_NOISE] }),
@@ -466,7 +507,21 @@ mod tests {
     }
 
     fn suites() -> Vec<Arc<dyn SecureSuite>> {
-        vec![Arc::new(noise::NoiseXx)]
+        vec![Arc::new(noise::NoiseXx), Arc::new(noise::NoiseXxAesGcm)]
+    }
+
+    #[tokio::test]
+    async fn aesgcm_suite_negotiates_when_preferred() {
+        let (a, b) = pair();
+        let (ia, ib) = (Identity::generate(), Identity::generate());
+        let s2 = suites();
+        let t = tokio::spawn(async move { accept(&s2, b, &ib, |_| Ok(HandshakeParams::default())).await.unwrap() });
+        let only_aes: Vec<Arc<dyn SecureSuite>> = vec![Arc::new(noise::NoiseXxAesGcm)];
+        let mut ca = connect(&only_aes, a, &ia, &HandshakeParams::default()).await.unwrap();
+        let mut cb = t.await.unwrap();
+        assert_eq!(ca.suite, noise::SUITE_AESGCM);
+        ca.tx.send(b"x").await.unwrap();
+        assert_eq!(cb.rx.recv().await.unwrap(), b"x");
     }
 
     #[tokio::test]
