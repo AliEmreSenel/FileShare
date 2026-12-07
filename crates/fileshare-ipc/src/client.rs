@@ -5,10 +5,13 @@ use crate::{
     endpoint::Endpoint,
     error::{IpcError, Result},
     protocol::{
-        methods, decode_server_message, AcceptParams, CancelParams, CodeCreateParams,
-        CodeCreateResult, CodePairParams, ConfigGetParams, ConfigSetParams, PeerResult,
-        PeersAddParams, PeersUpdateParams, QrImportParams, QrMineResult, RejectParams, RpcError,
-        RpcId, RpcRequest, SendParams, SendResult, ServerMessage, StatusResult, TransferIdParams,
+        decode_server_message, methods, AcceptParams, BlipAcceptParams, BlipDeviceInfo,
+        BlipInteropLevel, BlipLoginCompleteParams, BlipLoginRequestCodeParams, BlipLoginResult,
+        BlipRequestCodeResult, BlipSearchParams, BlipSendParams, BlipSetLevelParams, BlipStatus,
+        BlipTransferSummary, CancelParams, CodeCreateParams, CodeCreateResult, CodePairParams,
+        ConfigGetParams, ConfigSetParams, PeerResult, PeersAddParams, PeersUpdateParams,
+        QrImportParams, QrMineResult, RejectParams, RpcError, RpcId, RpcRequest, SendParams,
+        SendResult, ServerMessage, StatusResult, TransferIdParams,
     },
     server::{read_line_limited, MAX_IPC_LINE_BYTES},
 };
@@ -408,5 +411,98 @@ impl Backend for IpcBackend {
     async fn shutdown(&self) -> Result<()> {
         let _: bool = self.call(methods::SHUTDOWN, serde_json::json!({})).await?;
         Ok(())
+    }
+
+    async fn blip_status(&self) -> Result<BlipStatus> {
+        self.call(methods::BLIP_STATUS, serde_json::json!({})).await
+    }
+
+    async fn blip_login_request_code(
+        &self,
+        email: String,
+        device_name: Option<String>,
+    ) -> Result<BlipRequestCodeResult> {
+        self.call(
+            methods::BLIP_LOGIN_REQUEST_CODE,
+            BlipLoginRequestCodeParams { email, device_name },
+        )
+        .await
+    }
+
+    async fn blip_login_complete(&self, code: String) -> Result<BlipLoginResult> {
+        self.call(
+            methods::BLIP_LOGIN_COMPLETE,
+            BlipLoginCompleteParams { code },
+        )
+        .await
+    }
+
+    async fn blip_logout(&self) -> Result<()> {
+        let _: bool = self
+            .call(methods::BLIP_LOGOUT, serde_json::json!({}))
+            .await?;
+        Ok(())
+    }
+
+    async fn blip_contacts(&self) -> Result<Vec<BlipDeviceInfo>> {
+        self.call(methods::BLIP_CONTACTS, serde_json::json!({}))
+            .await
+    }
+
+    async fn blip_search(&self, query: String, limit: Option<u32>) -> Result<Vec<BlipDeviceInfo>> {
+        self.call(methods::BLIP_SEARCH, BlipSearchParams { query, limit })
+            .await
+    }
+
+    async fn blip_send(&self, to: String, paths: Vec<PathBuf>) -> Result<TransferId> {
+        let res: SendResult = self
+            .call(methods::BLIP_SEND, BlipSendParams { to, paths })
+            .await?;
+        Ok(res.id)
+    }
+
+    async fn blip_accept(&self, id: TransferId, dest: Option<PathBuf>) -> Result<()> {
+        let _: bool = self
+            .call(methods::BLIP_ACCEPT, BlipAcceptParams { id, dest })
+            .await?;
+        Ok(())
+    }
+
+    async fn blip_reject(&self, id: TransferId) -> Result<()> {
+        let _: bool = self
+            .call(methods::BLIP_REJECT, TransferIdParams { id })
+            .await?;
+        Ok(())
+    }
+
+    async fn blip_pause(&self, id: TransferId) -> Result<()> {
+        let _: bool = self
+            .call(methods::BLIP_PAUSE, TransferIdParams { id })
+            .await?;
+        Ok(())
+    }
+
+    async fn blip_resume(&self, id: TransferId) -> Result<()> {
+        let _: bool = self
+            .call(methods::BLIP_RESUME, TransferIdParams { id })
+            .await?;
+        Ok(())
+    }
+
+    async fn blip_cancel(&self, id: TransferId) -> Result<()> {
+        let _: bool = self
+            .call(methods::BLIP_CANCEL, TransferIdParams { id })
+            .await?;
+        Ok(())
+    }
+
+    async fn blip_transfers(&self) -> Result<Vec<BlipTransferSummary>> {
+        self.call(methods::BLIP_TRANSFERS, serde_json::json!({}))
+            .await
+    }
+
+    async fn blip_set_level(&self, level: BlipInteropLevel) -> Result<BlipStatus> {
+        self.call(methods::BLIP_SET_LEVEL, BlipSetLevelParams { level })
+            .await
     }
 }

@@ -1,5 +1,7 @@
 //! `fileshared` daemon library & runtime orchestration.
 
+#[cfg(feature = "blip")]
+pub mod blip;
 pub mod config;
 pub mod lock;
 pub mod plugins;
@@ -7,7 +9,7 @@ pub mod plugins;
 use crate::{
     config::{DaemonConfig, DaemonConfigHandler},
     lock::InstanceLock,
-    plugins::register_plugins,
+    plugins::register_plugins_with_config,
 };
 use fileshare_core::{engine::NodeBuilder, Identity};
 use fileshare_ipc::{endpoint::default_endpoint_with_state, EmbeddedBackend, Endpoint, IpcServer};
@@ -55,8 +57,14 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<(), Box<dyn std::error::E
 
     let identity = Identity::load_or_create(&state_dir.join("identity.key"))?;
     let node_cfg = cfg.to_node_config();
+    let cfg_shared = Arc::new(RwLock::new(cfg));
     let builder = NodeBuilder::new(identity.clone(), node_cfg);
-    let (builder, bundle) = register_plugins(builder, &cfg, &identity)?;
+    let (builder, bundle) = register_plugins_with_config(
+        builder,
+        cfg_shared.clone(),
+        Some(opts.config_path.clone()),
+        &identity,
+    )?;
 
     let node = builder.start().await?;
     tracing::info!(
@@ -67,32 +75,46 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<(), Box<dyn std::error::E
         "fileshared node started"
     );
 
-    let endpoint = if let Some(ref sock) = opts.socket {
-        Endpoint::from_user_arg(sock)
-    } else if let Some(ref sock_path) = cfg.ipc.socket_path {
-        Endpoint::unix(sock_path.clone())
-    } else {
-        default_endpoint_with_state(&state_dir)
+    let endpoint = {
+        let cfg_guard = cfg_shared.read().unwrap();
+        if let Some(ref sock) = opts.socket {
+            Endpoint::from_user_arg(sock)
+        } else if let Some(ref sock_path) = cfg_guard.ipc.socket_path {
+            Endpoint::unix(sock_path.clone())
+        } else {
+            default_endpoint_with_state(&state_dir)
+        }
     };
 
     let (shut_tx, shut_rx) = watch::channel(false);
     let shut_tx_ipc = shut_tx.clone();
 
-    let cfg_shared = Arc::new(RwLock::new(cfg));
     let cfg_handler = Arc::new(DaemonConfigHandler::new(
         cfg_shared,
         Some(opts.config_path.clone()),
     ));
 
-    let backend = Arc::new(
-        EmbeddedBackend::new(node.clone())
-            .with_discovery(bundle.discovery)
-            .with_config_handler(cfg_handler)
-            .with_version(env!("CARGO_PKG_VERSION"))
-            .with_shutdown_hook(move || {
-                let _ = shut_tx_ipc.send(true);
-            }),
-    );
+    #[allow(unused_mut)]
+    let mut embedded = EmbeddedBackend::new(node.clone())
+        .with_discovery(bundle.discovery)
+        .with_config_handler(cfg_handler)
+        .with_version(env!("CARGO_PKG_VERSION"))
+        .with_shutdown_hook(move || {
+            let _ = shut_tx_ipc.send(true);
+        });
+
+    #[cfg(feature = "blip")]
+    let blip_task = if let Some(driver) = bundle.blip {
+        embedded = embedded.with_blip_handler(driver.clone());
+        let blip_shut = shut_rx.clone();
+        Some(tokio::spawn(async move {
+            driver.run(blip_shut).await;
+        }))
+    } else {
+        None
+    };
+
+    let backend = Arc::new(embedded);
 
     let server = IpcServer::bind(endpoint.clone(), backend).await?;
     tracing::info!(%endpoint, "IPC server listening");
@@ -106,6 +128,10 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<(), Box<dyn std::error::E
     });
 
     server.serve(shut_rx).await?;
+    #[cfg(feature = "blip")]
+    if let Some(t) = blip_task {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), t).await;
+    }
     tracing::info!("shutting down node and flushing transfer progress");
     node.shutdown();
     Ok(())

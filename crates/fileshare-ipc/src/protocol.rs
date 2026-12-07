@@ -159,6 +159,21 @@ pub mod methods {
     pub const CONFIG_GET: &str = "config.get";
     pub const CONFIG_SET: &str = "config.set";
     pub const SHUTDOWN: &str = "shutdown";
+
+    pub const BLIP_STATUS: &str = "blip.status";
+    pub const BLIP_LOGIN_REQUEST_CODE: &str = "blip.login.request_code";
+    pub const BLIP_LOGIN_COMPLETE: &str = "blip.login.complete";
+    pub const BLIP_LOGOUT: &str = "blip.logout";
+    pub const BLIP_CONTACTS: &str = "blip.contacts";
+    pub const BLIP_SEARCH: &str = "blip.search";
+    pub const BLIP_SEND: &str = "blip.send";
+    pub const BLIP_ACCEPT: &str = "blip.accept";
+    pub const BLIP_REJECT: &str = "blip.reject";
+    pub const BLIP_PAUSE: &str = "blip.pause";
+    pub const BLIP_RESUME: &str = "blip.resume";
+    pub const BLIP_CANCEL: &str = "blip.cancel";
+    pub const BLIP_TRANSFERS: &str = "blip.transfers";
+    pub const BLIP_SET_LEVEL: &str = "blip.set_level";
 }
 
 // ---------------------------------------------------------------------------
@@ -226,7 +241,15 @@ where
 {
     let val = serde_json::Value::deserialize(de)?;
     match val {
-        serde_json::Value::String(s) => s.parse().map_err(serde::de::Error::custom),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.len() == 36 && trimmed.chars().filter(|&c| c == '-').count() == 4 {
+                let compact: String = trimmed.chars().filter(|&c| c != '-').collect();
+                compact.parse().map_err(serde::de::Error::custom)
+            } else {
+                trimmed.parse().map_err(serde::de::Error::custom)
+            }
+        }
         other => serde_json::from_value(other).map_err(serde::de::Error::custom),
     }
 }
@@ -324,3 +347,135 @@ pub struct ConfigSetParams {
 pub type TransfersListResult = Vec<TransferSummary>;
 pub type PeersListResult = Vec<PeerEntry>;
 pub type PeersNearbyResult = Vec<PeerRecord>;
+
+// ---------------------------------------------------------------------------
+// Blip interoperability types (docs/IPC.md)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BlipInteropLevel {
+    #[default]
+    Off,
+    #[serde(alias = "signaling_only")]
+    Signaling,
+    Full,
+}
+
+impl std::fmt::Display for BlipInteropLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Off => f.write_str("off"),
+            Self::Signaling => f.write_str("signaling"),
+            Self::Full => f.write_str("full"),
+        }
+    }
+}
+
+impl std::str::FromStr for BlipInteropLevel {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(Self::Off),
+            "signaling" | "signaling_only" => Ok(Self::Signaling),
+            "full" => Ok(Self::Full),
+            other => Err(format!(
+                "invalid Blip level {other:?} (expected off, signaling, or full)"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlipStatus {
+    pub available: bool,
+    pub enabled: bool,
+    pub level: BlipInteropLevel,
+    pub logged_in: bool,
+    pub connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlipLoginRequestCodeParams {
+    pub email: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlipRequestCodeResult {
+    pub sent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlipLoginCompleteParams {
+    pub code: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlipLoginResult {
+    pub user_id: String,
+    pub email: String,
+    pub device_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlipDeviceInfo {
+    pub user_id: String,
+    pub device_id: String,
+    pub handle: String,
+    pub address: String,
+    pub contact_name: String,
+    pub device_name: String,
+    pub online: bool,
+    pub pushable: bool,
+    pub is_contact: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlipSearchParams {
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlipSendParams {
+    pub to: String,
+    pub paths: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlipAcceptParams {
+    #[serde(deserialize_with = "de_transfer_id")]
+    pub id: TransferId,
+    #[serde(default, alias = "dest_dir", skip_serializing_if = "Option::is_none")]
+    pub dest: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BlipTransferSummary {
+    pub protocol: String,
+    pub blip_user_id: String,
+    pub blip_device_id: String,
+    #[serde(flatten)]
+    pub summary: TransferSummary,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlipSetLevelParams {
+    pub level: BlipInteropLevel,
+}
