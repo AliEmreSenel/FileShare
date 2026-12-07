@@ -110,32 +110,37 @@ fn register_nat_quic(builder: NodeBuilder, cfg: &DaemonConfig, _identity: &Ident
     builder
 }
 
+#[allow(unused_variables, unreachable_code)]
 fn register_rendezvous(
     builder: NodeBuilder,
     cfg: &DaemonConfig,
-    _identity: &Identity,
+    identity: &Identity,
 ) -> (NodeBuilder, Vec<Arc<dyn Discovery>>) {
-    let discoveries = Vec::new();
+    let discoveries: Vec<Arc<dyn Discovery>> = Vec::new();
     if !cfg.discovery.rendezvous && !cfg.transports.relay {
         return (builder, discoveries);
     }
     #[cfg(feature = "rendezvous")]
     {
-        // TODO(fileshare-rendezvous):
-        // Expected constructor signature:
-        //   for url in &cfg.discovery.rendezvous_servers {
-        //       let client = fileshare_rendezvous::Client::connect(url, identity.clone()).await?;
-        //       if cfg.discovery.rendezvous {
-        //           discoveries.push(client.discovery() as Arc<dyn Discovery>);
-        //       }
-        //       if cfg.transports.relay {
-        //           builder = builder.transport(client.relay_transport() as Arc<dyn Transport>);
-        //       }
-        //   }
-        tracing::warn!(
-            servers = ?cfg.discovery.rendezvous_servers,
-            "feature `rendezvous` enabled, awaiting fileshare-rendezvous implementation"
-        );
+        let mut builder = builder;
+        let mut discoveries = discoveries;
+        for url in &cfg.discovery.rendezvous_servers {
+            let ccfg = fileshare_rendezvous::client::ClientConfig::new(url.as_str());
+            match fileshare_rendezvous::client::RendezvousClient::start(ccfg, identity.clone()) {
+                Ok(client) => {
+                    if cfg.discovery.rendezvous {
+                        discoveries.push(Arc::new(client.clone()) as Arc<dyn Discovery>);
+                    }
+                    if cfg.transports.relay {
+                        builder = builder.advertise(client.relay_address());
+                        builder = builder.transport(Arc::new(client) as Arc<dyn Transport>);
+                    }
+                    tracing::info!(%url, "registered rendezvous server");
+                }
+                Err(e) => tracing::warn!(%url, "invalid rendezvous server: {e}"),
+            }
+        }
+        return (builder, discoveries);
     }
     #[cfg(not(feature = "rendezvous"))]
     {

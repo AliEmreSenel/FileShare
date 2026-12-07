@@ -447,18 +447,39 @@ impl Node {
     /// the sender. The nameplate is published via discovery; the secret part
     /// never leaves this device.
     pub async fn create_code(&self, ttl: Duration) -> Result<PakeCode> {
-        let mut b = [0u8; 4];
-        getrandom::fill(&mut b).map_err(|e| Error::Other(e.to_string()))?;
-        let nameplate = format!("{}", u32::from_le_bytes(b) % 1_000_000);
+        let rec = self.signed_record()?;
+        let set = self.inner.discovery.read().unwrap().clone();
+        // Prefer a server-allocated nameplate (collision-free); otherwise
+        // pick a random local one.
+        let mut nameplate = None;
+        let mut claimed_by = None;
+        for b in set.backends() {
+            if let Ok(np) = b.claim_nameplate(&rec).await {
+                if crate::crypto::PakeCode::parse(&format!("{np}-xxx")).is_ok() && !np.contains('-') {
+                    nameplate = Some(np);
+                    claimed_by = Some(b.name());
+                    break;
+                }
+            }
+        }
+        let nameplate = match nameplate {
+            Some(n) => n,
+            None => {
+                let mut b = [0u8; 4];
+                getrandom::fill(&mut b).map_err(|e| Error::Other(e.to_string()))?;
+                format!("{}", u32::from_le_bytes(b) % 1_000_000)
+            }
+        };
         let code = PakeCode::generate(&nameplate, 3);
         self.inner.codes.lock().unwrap().insert(
             nameplate.clone(),
             CodeSlot { code: code.clone(), failures: 0, expires: Instant::now() + ttl },
         );
-        let rec = self.signed_record()?;
-        let set = self.inner.discovery.read().unwrap().clone();
-        let mut any = set.backends().is_empty();
+        let mut any = claimed_by.is_some() || set.backends().is_empty();
         for b in set.backends() {
+            if Some(b.name()) == claimed_by {
+                continue;
+            }
             if b.publish_nameplate(&nameplate, &rec).await.is_ok() {
                 any = true;
             }

@@ -1126,6 +1126,7 @@ dependencies = [
  "clap",
  "fileshare-core",
  "fileshare-ipc",
+ "fileshare-rendezvous",
  "fs2",
  "serde",
  "serde_json",

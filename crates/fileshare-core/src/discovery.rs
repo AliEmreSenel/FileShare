@@ -84,6 +84,12 @@ pub trait Discovery: Send + Sync + 'static {
         Err(Error::Unsupported(format!("{} cannot resolve handles", self.name())))
     }
 
+    /// Ask the backend to allocate a fresh nameplate pointing at `record`
+    /// (server-allocated nameplates avoid collisions between users).
+    async fn claim_nameplate(&self, _record: &SignedPeerRecord) -> Result<String> {
+        Err(Error::Unsupported(format!("{} cannot allocate nameplates", self.name())))
+    }
+
     /// Register a short-lived nameplate (public half of a transfer code)
     /// pointing at our record, for code-based pairing.
     async fn publish_nameplate(&self, _nameplate: &str, _record: &SignedPeerRecord) -> Result<()> {

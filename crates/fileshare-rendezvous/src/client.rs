@@ -242,6 +242,38 @@ impl RendezvousClient {
         Ok(client)
     }
 
+    /// Like [`connect`](Self::connect) but never fails on an unreachable
+    /// server: the client starts disconnected and keeps retrying in the
+    /// background (daemons must start while offline).
+    pub fn start(cfg: ClientConfig, identity: Identity) -> Result<Self> {
+        ensure_crypto_provider();
+        let (ws_url, relay_scheme, authority) = normalize_ws_url(&cfg.url)?;
+        let (conn_tx, _) = watch::channel(ConnState::Disconnected);
+        let (signals_tx, _) = broadcast::channel(SIGNAL_BROADCAST_CAP);
+        let (shutdown, _) = watch::channel(false);
+        let inner = Arc::new(Inner {
+            ws_url,
+            relay_scheme,
+            authority,
+            identity,
+            cfg,
+            state: Mutex::new(ClientState::default()),
+            next_id: AtomicU64::new(1),
+            next_odd_chan: AtomicU32::new(1),
+            conn_tx,
+            signals_tx,
+            shutdown,
+        });
+        let client = Self { inner };
+        let mgr = client.clone();
+        tokio::spawn(async move {
+            // An already-finished "session" sends the loop straight into its
+            // reconnect path.
+            mgr.connection_loop(tokio::spawn(async {}), 0).await;
+        });
+        Ok(client)
+    }
+
     /// Relay address at which peers can dial this node through this server.
     pub fn relay_address(&self) -> Address {
         Address::new(format!(
@@ -1056,6 +1088,11 @@ impl Discovery for RendezvousClient {
             ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
             _ => Err(Error::Protocol("unexpected response to lookup".into())),
         }
+    }
+
+    async fn claim_nameplate(&self, record: &SignedPeerRecord) -> Result<String> {
+        self.publish(record).await?;
+        RendezvousClient::claim_nameplate(self).await
     }
 
     async fn publish_nameplate(&self, nameplate: &str, record: &SignedPeerRecord) -> Result<()> {

@@ -10,8 +10,8 @@ name = "fileshared"
 path = "src/main.rs"
 
 [features]
-default = []
-rendezvous = []
+default = ["rendezvous"]
+rendezvous = ["dep:fileshare-rendezvous"]
 nat = []
 discovery-lan = []
 discovery-mainline = []
@@ -21,6 +21,7 @@ blip = []
 webrtc = []
 
 [dependencies]
+fileshare-rendezvous = { path = "../fileshare-rendezvous", optional = true }
 fileshare-core.workspace = true
 fileshare-ipc.workspace = true
 tokio.workspace = true
