@@ -128,15 +128,27 @@ impl Default for StunConfig {
     }
 }
 
-/// Configuration hook for a TURN server (implemented separately).
+/// Built-in UDP TURN relay (`fileshare-nat`). The control socket also
+/// answers STUN Binding requests.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TurnConfig {
     pub enabled: bool,
+    /// Control socket, default `0.0.0.0:3479`.
     pub bind: Option<SocketAddr>,
+    /// URLs advertised to clients in rendezvous limits.
     pub urls: Vec<String>,
     pub realm: Option<String>,
+    /// TURN REST shared secret (at least 16 bytes).
     pub shared_secret: Option<String>,
+    /// Static long-term `username -> password` credentials.
+    pub users: std::collections::BTreeMap<String, String>,
+    /// Local IP for relayed sockets (required when enabled).
+    pub relay_ip: Option<std::net::IpAddr>,
+    /// Public IP of `relay_ip` behind 1:1 NAT (defaults to `relay_ip`).
+    pub advertise_ip: Option<std::net::IpAddr>,
+    /// Allow relaying to loopback/private peers (trusted deployments only).
+    pub allow_private_peers: bool,
 }
 
 impl Default for TurnConfig {
@@ -147,6 +159,10 @@ impl Default for TurnConfig {
             urls: Vec::new(),
             realm: None,
             shared_secret: None,
+            users: Default::default(),
+            relay_ip: None,
+            advertise_ip: None,
+            allow_private_peers: false,
         }
     }
 }

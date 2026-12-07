@@ -164,13 +164,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    if cfg.turn.enabled {
-        tracing::info!(
-            bind = ?cfg.turn.bind,
-            urls = ?cfg.turn.urls,
-            "TURN config hook enabled (TURN listener is provided externally)"
-        );
-    }
+    let turn_handle = if cfg.turn.enabled { start_turn(&cfg.turn) } else { None };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -242,6 +236,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     })
     .await?;
 
+    if let Some(h) = turn_handle {
+        h.abort();
+    }
     if let Some(h) = stun_handle {
         let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
     }
@@ -1452,4 +1449,37 @@ bind = "0.0.0.0:3478"
         assert_eq!(cfg.rendezvous.limits.relay_max_channels, 12);
         assert!(!cfg.stun.enabled);
     }
+}
+
+/// Start the built-in TURN relay. Misconfiguration is logged, not fatal, so
+/// the HTTP and rendezvous services stay up.
+fn start_turn(t: &config::TurnConfig) -> Option<tokio::task::JoinHandle<()>> {
+    use fileshare_nat::{datagram::NativeSocket, turn};
+    let Some(relay_ip) = t.relay_ip else {
+        tracing::error!("turn.enabled=true but turn.relay_ip is not set; TURN disabled");
+        return None;
+    };
+    let bind = t.bind.unwrap_or_else(|| "0.0.0.0:3479".parse().unwrap());
+    let creds = turn::Credentials {
+        users: t.users.clone().into_iter().collect(),
+        rest_secret: t.shared_secret.as_ref().map(|s| s.as_bytes().to_vec()),
+    };
+    let mut tc = turn::TurnConfig::new(t.realm.clone().unwrap_or_else(|| "fileshare".into()), creds, relay_ip);
+    if let Some(ip) = t.advertise_ip {
+        tc.relay_advertise_ip = ip;
+    }
+    tc.allow_private_peers = t.allow_private_peers;
+    let socket = match NativeSocket::bind(bind) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!(%bind, "failed to bind TURN socket: {e}");
+            return None;
+        }
+    };
+    tracing::info!(%bind, %relay_ip, "TURN relay listening");
+    Some(tokio::spawn(async move {
+        if let Err(e) = turn::serve(std::sync::Arc::new(socket), tc).await {
+            tracing::error!("TURN relay stopped: {e}");
+        }
+    }))
 }
