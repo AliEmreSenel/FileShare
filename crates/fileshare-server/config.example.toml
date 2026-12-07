@@ -54,9 +54,19 @@ enabled = true
 bind = "0.0.0.0:3478"
 
 [turn]
-# Configuration hook for an external/future TURN relay server.
+# Built-in UDP TURN relay (last-resort path for clients behind hostile NATs).
+# The control socket also answers STUN Binding requests.
 enabled = false
 # bind = "0.0.0.0:3479"
 urls = []
 # realm = "files.example.com"
-# shared_secret = "change-me"
+# Local IP that relayed sockets bind to (required when enabled).
+# relay_ip = "203.0.113.10"
+# Public IP for relay_ip when the host sits behind 1:1 NAT.
+# advertise_ip = "203.0.113.10"
+# TURN REST shared secret (>= 16 bytes) and/or static users.
+# shared_secret = "change-me-to-a-long-random-secret"
+# [turn.users]
+# alice = "long-random-password"
+# Allow relaying to loopback/private addresses (trusted LAN deployments only).
+allow_private_peers = false

@@ -73,8 +73,25 @@ pub struct TransportsSection {
     pub quic: bool,
     pub quic_bind: String,
     pub relay: bool,
+    /// NAT traversal (STUN + hole punching + optional TURN) over QUIC,
+    /// signalled through the configured rendezvous servers. Needs `quic`.
+    pub ice: bool,
+    /// `host:port` STUN servers used by ICE (UDP).
+    pub stun_servers: Vec<String>,
+    /// Static TURN credentials used by ICE as a last resort.
+    pub turn_servers: Vec<TurnServerEntry>,
+    /// Opt-in high-port spraying against symmetric NATs.
+    pub allow_port_spray: bool,
     pub webrtc: bool,
     pub blip: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TurnServerEntry {
+    /// `host:port` of a UDP TURN server.
+    pub server: String,
+    pub username: String,
+    pub password: String,
 }
 
 impl Default for TransportsSection {
@@ -85,6 +102,10 @@ impl Default for TransportsSection {
             quic: false,
             quic_bind: "0.0.0.0:0".to_string(),
             relay: false,
+            ice: false,
+            stun_servers: vec!["stun.l.google.com:19302".to_string(), "stun.cloudflare.com:3478".to_string()],
+            turn_servers: Vec::new(),
+            allow_port_spray: false,
             webrtc: false,
             blip: false,
         }

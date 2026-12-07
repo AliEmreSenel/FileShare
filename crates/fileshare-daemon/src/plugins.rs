@@ -49,8 +49,9 @@ pub fn register_plugins(
     }
 
     // ---- Feature-gated plugin hooks ----------------------------------------
-    builder = register_nat_quic(builder, cfg, identity);
-    let (b, d) = register_rendezvous(builder, cfg, identity);
+    let (b, quic) = register_nat_quic(builder, cfg, identity);
+    builder = b;
+    let (b, d) = register_rendezvous(builder, cfg, identity, quic.as_ref());
     builder = b;
     for item in d {
         builder = builder.discovery(item.clone());
@@ -85,29 +86,91 @@ pub fn register_plugins(
     Ok((builder, PluginBundle { discovery }))
 }
 
-fn register_nat_quic(builder: NodeBuilder, cfg: &DaemonConfig, _identity: &Identity) -> NodeBuilder {
+/// Bind the QUIC transport (also the shared UDP socket used by ICE).
+fn register_nat_quic(builder: NodeBuilder, cfg: &DaemonConfig, _identity: &Identity) -> (NodeBuilder, Option<QuicHandle>) {
     if !cfg.transports.quic {
-        return builder;
+        return (builder, None);
     }
     #[cfg(feature = "nat")]
     {
-        // TODO(fileshare-nat):
-        // Expected constructor signature:
-        //   let bind: SocketAddr = cfg.transports.quic_bind.parse()?;
-        //   let quic = fileshare_nat::QuicTransport::bind(bind, identity.clone(), stun_servers)?;
-        //   builder = builder.transport(Arc::new(quic));
-        tracing::warn!(
-            bind = %cfg.transports.quic_bind,
-            "feature `nat` enabled, awaiting fileshare-nat implementation"
-        );
+        let bind: std::net::SocketAddr = match cfg.transports.quic_bind.parse() {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(bind = %cfg.transports.quic_bind, "invalid transports.quic_bind: {e}");
+                return (builder, None);
+            }
+        };
+        match fileshare_nat::QuicTransport::bind(bind) {
+            Ok(quic) => {
+                tracing::info!(%bind, "registered transport: quic");
+                let builder = builder.transport(Arc::new(quic.clone()) as Arc<dyn Transport>);
+                return (builder, Some(quic));
+            }
+            Err(e) => {
+                tracing::warn!(%bind, "failed to bind QUIC transport: {e}");
+                return (builder, None);
+            }
+        }
     }
     #[cfg(not(feature = "nat"))]
     {
-        tracing::warn!(
-            "transports.quic=true in config, but daemon was built without cargo feature `nat`"
-        );
+        tracing::warn!("transports.quic=true in config, but daemon was built without cargo feature `nat`");
+        (builder, None)
     }
-    builder
+}
+
+#[cfg(feature = "nat")]
+type QuicHandle = fileshare_nat::QuicTransport;
+#[cfg(not(feature = "nat"))]
+type QuicHandle = ();
+
+/// Bridges rendezvous signalling to the ICE transport.
+#[cfg(all(feature = "nat", feature = "rendezvous"))]
+struct RendezvousSignaling(fileshare_rendezvous::client::RendezvousClient);
+
+#[cfg(all(feature = "nat", feature = "rendezvous"))]
+#[async_trait::async_trait]
+impl fileshare_nat::Signaling for RendezvousSignaling {
+    async fn send(&self, to: fileshare_core::PeerId, msg: serde_json::Value) -> fileshare_core::Result<()> {
+        self.0.send_signal(to, msg).await
+    }
+    fn incoming(&self) -> fileshare_nat::ice::Signals {
+        let stream = self.0.signals();
+        Box::pin(futures::stream::unfold(stream, |mut s| async move { s.recv().await.map(|item| (item, s)) }))
+    }
+}
+
+#[cfg(all(feature = "nat", feature = "rendezvous"))]
+fn ice_config(cfg: &DaemonConfig) -> fileshare_nat::IceConfig {
+    use std::net::ToSocketAddrs;
+    let resolve = |s: &str| -> Option<std::net::SocketAddr> {
+        match s.to_socket_addrs() {
+            Ok(mut it) => it.next(),
+            Err(e) => {
+                tracing::warn!(server = %s, "cannot resolve NAT server: {e}");
+                None
+            }
+        }
+    };
+    let mut ice = fileshare_nat::IceConfig::default();
+    ice.stun_servers = cfg.transports.stun_servers.iter().filter_map(|s| resolve(s)).collect();
+    ice.turn_servers = cfg
+        .transports
+        .turn_servers
+        .iter()
+        .filter_map(|t| {
+            resolve(&t.server).map(|a| fileshare_nat::turn::TurnEndpoint::new(a, t.username.clone(), t.password.clone()))
+        })
+        .collect();
+    ice.allow_port_spray = cfg.transports.allow_port_spray;
+    ice
+}
+
+/// `ws://host:port/v2/ws` -> `host:port`.
+#[cfg(all(feature = "nat", feature = "rendezvous"))]
+fn url_authority(url: &str) -> &str {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    rest.split(['/', '?', '#']).next().unwrap_or(rest)
 }
 
 #[allow(unused_variables, unreachable_code)]
@@ -115,7 +178,9 @@ fn register_rendezvous(
     builder: NodeBuilder,
     cfg: &DaemonConfig,
     identity: &Identity,
+    quic: Option<&QuicHandle>,
 ) -> (NodeBuilder, Vec<Arc<dyn Discovery>>) {
+    let _ = quic;
     let discoveries: Vec<Arc<dyn Discovery>> = Vec::new();
     if !cfg.discovery.rendezvous && !cfg.transports.relay {
         return (builder, discoveries);
@@ -130,6 +195,27 @@ fn register_rendezvous(
                 Ok(client) => {
                     if cfg.discovery.rendezvous {
                         discoveries.push(Arc::new(client.clone()) as Arc<dyn Discovery>);
+                    }
+                    #[cfg(feature = "nat")]
+                    if cfg.transports.ice {
+                        if let Some(quic) = quic {
+                            let sig = Arc::new(RendezvousSignaling(client.clone()));
+                            match fileshare_nat::IceTransport::new(
+                                quic.clone(),
+                                identity.peer_id(),
+                                url_authority(url),
+                                sig,
+                                ice_config(cfg),
+                            ) {
+                                Ok(ice) => {
+                                    builder = builder.transport(Arc::new(ice) as Arc<dyn Transport>);
+                                    tracing::info!(%url, "registered transport: ice");
+                                }
+                                Err(e) => tracing::warn!(%url, "failed to start ICE transport: {e}"),
+                            }
+                        } else {
+                            tracing::warn!("transports.ice=true needs transports.quic=true");
+                        }
                     }
                     if cfg.transports.relay {
                         builder = builder.advertise(client.relay_address());
