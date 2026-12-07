@@ -18,9 +18,10 @@ discovery-mainline = ["dep:fileshare-discovery", "fileshare-discovery/mainline"]
 discovery-kad = ["dep:fileshare-discovery", "fileshare-discovery/kad"]
 discovery-nostr = ["dep:fileshare-discovery", "fileshare-discovery/nostr"]
 blip = []
-webrtc = []
+webrtc = ["dep:fileshare-webrtc"]
 
 [dependencies]
+fileshare-webrtc = { path = "../fileshare-webrtc", optional = true }
 fileshare-rendezvous = { path = "../fileshare-rendezvous", optional = true }
 fileshare-nat = { path = "../fileshare-nat", optional = true }
 futures = { workspace = true, optional = true }

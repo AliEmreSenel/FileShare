@@ -332,11 +332,22 @@ fn register_webrtc(builder: NodeBuilder, cfg: &DaemonConfig, _identity: &Identit
     }
     #[cfg(feature = "webrtc")]
     {
-        // TODO(fileshare-webrtc):
-        // Expected constructor signature:
-        //   let rtc = fileshare_webrtc::WebRtcTransport::new(identity.clone(), signal_channel)?;
-        //   builder = builder.transport(Arc::new(rtc));
-        tracing::warn!("feature `webrtc` enabled, awaiting fileshare-webrtc implementation");
+        let config = fileshare_webrtc::Config {
+            stun_servers: cfg.transports.stun_servers.clone(),
+            turn_servers: cfg.transports.turn_servers.iter().map(|server| fileshare_webrtc::TurnServer {
+                server: server.server.clone(),
+                username: server.username.clone(),
+                password: server.password.clone(),
+            }).collect(),
+            ..Default::default()
+        };
+        match fileshare_webrtc::WebRtcTransport::start(&cfg.discovery.rendezvous_servers, _identity, config) {
+            Ok(transport) => {
+                tracing::info!("registered transport: webrtc");
+                return builder.transport(Arc::new(transport));
+            }
+            Err(err) => tracing::warn!(%err, "failed to register WebRTC transport"),
+        }
     }
     #[cfg(not(feature = "webrtc"))]
     {

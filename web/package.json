@@ -1,0 +1,9 @@
+{
+  "name": "fileshare-v2-web",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

@@ -276,6 +276,7 @@ fn build_app(state: Arc<AppState>) -> Router {
     let max_upload = state.max_upload_size;
     let mut router = Router::new()
         .route("/p2p", get(show_p2p))
+        .route("/static/v2/{file}", get(serve_v2_static))
         .route("/ws", get(ws_gone));
 
     if state.legacy_enabled {
@@ -477,6 +478,34 @@ async fn show_upload() -> Html<String> {
 async fn show_p2p() -> Html<String> {
     let nonce = gen_nonce();
     Html(HTML_P2P.replace("{{nonce}}", &nonce))
+}
+
+async fn serve_v2_static(Path(file): Path<String>) -> Response {
+    let body = match file.as_str() {
+        "app.js" => Some(include_str!("../static/v2/app.js")),
+        "bytes.js" => Some(include_str!("../static/v2/bytes.js")),
+        "client.js" => Some(include_str!("../static/v2/client.js")),
+        "identity.js" => Some(include_str!("../static/v2/identity.js")),
+        "noise.js" => Some(include_str!("../static/v2/noise.js")),
+        "rendezvous.js" => Some(include_str!("../static/v2/rendezvous.js")),
+        "vendor.js" => Some(include_str!("../static/v2/vendor.js")),
+        "wire.js" => Some(include_str!("../static/v2/wire.js")),
+        "words.js" => Some(include_str!("../static/v2/words.js")),
+        _ => None,
+    };
+    match body {
+        Some(js) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            js,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn ws_gone() -> impl IntoResponse {
@@ -1448,6 +1477,51 @@ bind = "0.0.0.0:3478"
         assert!(cfg.legacy.enabled);
         assert_eq!(cfg.rendezvous.limits.relay_max_channels, 12);
         assert!(!cfg.stun.enabled);
+    }
+
+    #[tokio::test]
+    async fn p2p_serves_v2_modules_and_rejects_unknown_static_paths() {
+        let app = TestApp::new().await;
+
+        for name in [
+            "app.js",
+            "bytes.js",
+            "client.js",
+            "identity.js",
+            "noise.js",
+            "rendezvous.js",
+            "vendor.js",
+            "wire.js",
+            "words.js",
+        ] {
+            let resp = app
+                .router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/static/v2/{name}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{name}");
+            let ct = resp.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap();
+            assert!(ct.contains("javascript"), "{name}: {ct}");
+        }
+
+        let missing = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/static/v2/nonexistent.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
 }
 
