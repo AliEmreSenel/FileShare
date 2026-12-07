@@ -59,6 +59,10 @@ base64 = "0.22"
 rand = "0.9"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rcgen = "0.14"
+rand_chacha = "0.9"
+proptest = "1"
 
 [profile.release]
 lto = "thin"
