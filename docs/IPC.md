@@ -37,3 +37,36 @@ Errors use JSON-RPC error objects `{code, message}`.
 
 Mobile platforms embed `Node` directly through the same `Backend` trait the
 GUI uses, so no daemon is needed there.
+
+## Blip interoperability (`blip.*`)
+
+When `fileshared` is built with the `blip` feature, Blip transfers are bridged
+into `subscribe` events, `transfers.list`, and `transfers.get` alongside native
+FileShare transfers. On the JSON wire, Blip transfer objects and transfer-scoped
+event notifications include `"protocol": "blip"` plus `"blip_user_id"` and
+`"blip_device_id"`. Because Blip transfers have no native FileShare device key
+or SAS, `peer_fingerprint` carries `blip://<user_id>/<device_id>` and `sas` is
+empty. The standard `send` (`to: "blip:<email-or-handle>"`), `accept`,
+`reject`, `pause`, `resume`, `cancel`, and `remove` methods also dispatch to
+Blip when given a Blip target or transfer ID.
+
+`level` values are `"off"`, `"signaling"` (account + LAN direct only, no Blip
+relays), and `"full"` (relays allowed). Level `"off"` permits zero Blip
+network connections.
+
+| method | params | result |
+| --- | --- | --- |
+| `blip.status` | – | `{available, enabled, level, logged_in, connected, user_id?, email?, device_id?, origin?, last_error?}` |
+| `blip.login.request_code` | `{email, device_name?}` | `{sent, expires_at?}` |
+| `blip.login.complete` | `{code}` | `{user_id, email, device_id}` |
+| `blip.logout` | – | `true` |
+| `blip.contacts` | – | `[{user_id, device_id, handle, address, contact_name, device_name, online, pushable, is_contact}]` |
+| `blip.search` | `{query, limit?}` | `[BlipDeviceInfo]` |
+| `blip.send` | `{to, paths: [abs path]}` | `{id}` |
+| `blip.accept` | `{id, dest?}` | `true` |
+| `blip.reject` | `{id}` | `true` |
+| `blip.pause` | `{id}` | `true` |
+| `blip.resume` | `{id}` | `true` |
+| `blip.cancel` | `{id}` | `true` |
+| `blip.transfers` | – | `[BlipTransferSummary]` (`TransferSummary` + `protocol: "blip"`, `blip_user_id`, `blip_device_id`) |
+| `blip.set_level` | `{level}` | `BlipStatus` |

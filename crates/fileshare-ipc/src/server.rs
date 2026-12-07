@@ -1,11 +1,12 @@
 //! Local IPC JSON-RPC 2.0 server (Unix domain socket + Windows named pipe).
 
 use crate::{
-    backend::{dispatch_rpc, Backend},
+    backend::{annotate_transfer_json, dispatch_rpc, Backend},
     endpoint::Endpoint,
     error::{codes, IpcError, Result},
     protocol::{methods, RpcId, RpcNotification, RpcRequest, RpcResponse},
 };
+use fileshare_core::engine::Event;
 use std::sync::Arc;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
@@ -337,6 +338,7 @@ where
                     Ok(mut rx) => {
                         let tx = out_tx.clone();
                         let mut ev_shut = shutdown.clone();
+                        let ev_backend = backend.clone();
                         event_task = Some(tokio::spawn(async move {
                             loop {
                                 let ev = tokio::select! {
@@ -350,8 +352,7 @@ where
                                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                                     }
                                 };
-                                let notif = RpcNotification::event(ev);
-                                if let Ok(json) = serde_json::to_string(&notif) {
+                                if let Some(json) = encode_event_notification(ev, ev_backend.as_ref()) {
                                     if tx.try_send(json).is_err() {
                                         tracing::debug!("IPC subscriber outbound queue full; dropping event");
                                     }
@@ -409,6 +410,36 @@ where
     drop(out_tx);
     let _ = writer.await;
     Ok(())
+}
+
+fn encode_event_notification(ev: Event, backend: &dyn Backend) -> Option<String> {
+    let tid = match &ev {
+        Event::OfferReceived { transfer } | Event::TransferUpdated { transfer } => Some(transfer.id),
+        Event::Progress { id, .. } | Event::FileCompleted { id, .. } => Some(*id),
+        Event::Warning { id, .. } => *id,
+        Event::SessionUp { .. } | Event::SessionDown { .. } => None,
+    };
+    let blip_meta = tid.and_then(|id| backend.blip_transfer_meta(id));
+    let notif = RpcNotification::event(ev);
+    let Some((user_id, device_id)) = blip_meta else {
+        return serde_json::to_string(&notif).ok();
+    };
+    let mut val = serde_json::to_value(&notif).ok()?;
+    if let Some(params) = val.get_mut("params").and_then(|v| v.as_object_mut()) {
+        params.insert("protocol".into(), serde_json::Value::String("blip".into()));
+        params.insert(
+            "blip_user_id".into(),
+            serde_json::Value::String(user_id),
+        );
+        params.insert(
+            "blip_device_id".into(),
+            serde_json::Value::String(device_id),
+        );
+        if let (Some(id), Some(transfer)) = (tid, params.get_mut("transfer")) {
+            annotate_transfer_json(transfer, id, backend);
+        }
+    }
+    serde_json::to_string(&val).ok()
 }
 
 fn extract_partial_id(line: &str) -> Option<RpcId> {
