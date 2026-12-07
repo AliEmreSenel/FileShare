@@ -1,7 +1,7 @@
 //! Daemon TOML configuration and `config.get` / `config.set` IPC handler.
 
 use fileshare_core::{engine::NodeConfig, store::write_atomic};
-use fileshare_ipc::{ConfigHandler, IpcError, Result};
+use fileshare_ipc::{BlipInteropLevel, ConfigHandler, IpcError, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -124,6 +124,12 @@ pub struct DiscoverySection {
     pub nostr_relays: Vec<String>,
     pub blip: bool,
     pub blip_level: BlipLevel,
+    /// Optional custom Blip API origin (defaults to production Blip origin).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blip_origin: Option<String>,
+    /// Optional PEM root certificate path for custom Blip API origins (tests).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blip_ca_cert: Option<PathBuf>,
     /// Per-backend tuning (`[discovery.backends.lan]`, `.mainline`, `.kad`,
     /// `.nostr`), passed through to the discovery crate. The booleans above
     /// decide which backends run.
@@ -143,6 +149,8 @@ impl Default for DiscoverySection {
             nostr_relays: Vec::new(),
             blip: false,
             blip_level: BlipLevel::Off,
+            blip_origin: None,
+            blip_ca_cert: None,
             backends: toml::Table::new(),
         }
     }
@@ -154,6 +162,26 @@ pub enum BlipLevel {
     Off,
     Signaling,
     Full,
+}
+
+impl From<BlipLevel> for BlipInteropLevel {
+    fn from(v: BlipLevel) -> Self {
+        match v {
+            BlipLevel::Off => Self::Off,
+            BlipLevel::Signaling => Self::Signaling,
+            BlipLevel::Full => Self::Full,
+        }
+    }
+}
+
+impl From<BlipInteropLevel> for BlipLevel {
+    fn from(v: BlipInteropLevel) -> Self {
+        match v {
+            BlipInteropLevel::Off => Self::Off,
+            BlipInteropLevel::Signaling => Self::Signaling,
+            BlipInteropLevel::Full => Self::Full,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
