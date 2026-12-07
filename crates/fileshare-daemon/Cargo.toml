@@ -5,5 +5,34 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "fileshared"
+path = "src/main.rs"
+
+[features]
+default = []
+rendezvous = []
+nat = []
+discovery-lan = []
+discovery-mainline = []
+discovery-kad = []
+discovery-nostr = []
+blip = []
+webrtc = []
+
 [dependencies]
 fileshare-core.workspace = true
+fileshare-ipc.workspace = true
+tokio.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+fs2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

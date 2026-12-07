@@ -1,0 +1,21 @@
+[Unit]
+Description=FileShare peer-to-peer file transfer daemon
+Documentation=https://github.com/fileshare/fileshare
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/fileshared
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Environment=RUST_LOG=info
+
+# Hardening (compatible with user-mode home/Downloads access)
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

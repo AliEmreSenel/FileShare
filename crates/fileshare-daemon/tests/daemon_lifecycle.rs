@@ -1,0 +1,107 @@
+use fileshare_daemon::lock::InstanceLock;
+use fileshare_ipc::{Backend, Endpoint, IpcBackend};
+use std::{
+    process::{Command, Stdio},
+    time::Duration,
+};
+
+#[tokio::test]
+async fn daemon_binary_serves_ipc_persists_config_and_shuts_down_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let dl = dir.path().join("downloads");
+    let cfg = dir.path().join("daemon.toml");
+    let sock = dir.path().join("daemon.sock");
+
+    let bin = env!("CARGO_BIN_EXE_fileshared");
+    let mut child = Command::new(bin)
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--download-dir",
+            dl.to_str().unwrap(),
+            "--socket",
+            sock.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--name",
+            "TestDaemon",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn fileshared");
+
+    #[cfg(unix)]
+    let endpoint = Endpoint::unix(sock.clone());
+    #[cfg(windows)]
+    let endpoint = Endpoint::pipe(format!(r"\\.\pipe\fileshare-daemon-test-{}", std::process::id()));
+
+    // Wait up to 5s for IPC socket to come up.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let client = loop {
+        match IpcBackend::connect(endpoint.clone()).await {
+            Ok(c) => break c,
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => {
+                let _ = child.kill();
+                panic!("daemon did not start IPC in time: {e}");
+            }
+        }
+    };
+
+    let st = client.status().await.unwrap();
+    assert_eq!(st.name.as_deref(), Some("TestDaemon"));
+    assert!(st
+        .listen
+        .iter()
+        .any(|a| a.as_str().starts_with("tcp://127.0.0.1:")));
+
+    // Identity file created with 0600 on Unix.
+    let id_path = state.join("identity.key");
+    assert!(id_path.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&id_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Single-instance lock is held while daemon is running.
+    assert!(InstanceLock::acquire(&state).is_err());
+
+    // Config get & set persists to TOML.
+    let cfg_val = client.config_get(None).await.unwrap();
+    assert_eq!(cfg_val["transports"]["tcp"], true);
+    let updated = client
+        .config_set(
+            "node.display_name".into(),
+            serde_json::json!("RenamedDaemon"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["node"]["display_name"], "RenamedDaemon");
+    assert!(cfg.exists());
+
+    // Shutdown cleanly via IPC.
+    client.shutdown().await.unwrap();
+    drop(client);
+
+    let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if tokio::time::Instant::now() >= exit_deadline {
+            let _ = child.kill();
+            panic!("daemon did not exit after IPC shutdown");
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+    assert!(status.success(), "fileshared exit status: {status}");
+}
