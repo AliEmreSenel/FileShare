@@ -311,14 +311,15 @@ export class Rendezvous {
     }
   }
 
-  async publish() {
+  async publish(name = "FileShare Web") {
     const ttl = this.limits.record_ttl_secs;
     const seconds = Number.isSafeInteger(ttl) ? Math.min(900, Math.max(1, ttl)) : 900;
     const bytes = await signPeerRecord({
       peer: this.identity.publicKey,
       seq: Date.now(),
       expiresAt: Math.floor(Date.now() / 1000) + seconds,
-      name: "FileShare Web",
+      name: name ? String(name).slice(0, 64) : null,
+      handle: null,
       addresses: this.addresses,
     }, this.identity);
     this.send({ t: "publish", record: base64(bytes) });
@@ -330,8 +331,13 @@ export class Rendezvous {
     return response.nameplate;
   }
 
-  async lookupNameplate(nameplate) {
-    const response = await this.request({ t: "lookup_nameplate", nameplate });
+  release(nameplate) {
+    if (nameplate && NAMEPLATE.test(nameplate) && this.online) {
+      this.send({ t: "release_nameplate", nameplate });
+    }
+  }
+
+  async #parseRecords(response) {
     if (response.t !== "records" || !Array.isArray(response.records) || response.records.length > 64) {
       throw new Error("Invalid rendezvous records");
     }
@@ -342,6 +348,16 @@ export class Rendezvous {
       } catch { /* Untrusted or expired discovery hint. */ }
     }
     return records.sort((a, b) => a.seq === b.seq ? 0 : a.seq > b.seq ? -1 : 1);
+  }
+
+  async lookup(peer) {
+    const response = await this.request({ t: "lookup", peer });
+    return this.#parseRecords(response);
+  }
+
+  async lookupNameplate(nameplate) {
+    const response = await this.request({ t: "lookup_nameplate", nameplate });
+    return this.#parseRecords(response);
   }
 
   handle(message) {
@@ -359,7 +375,7 @@ export class Rendezvous {
     if (message.from === this.peer) return;
     if (message.t === "relay_incoming") {
       if (!validChannel(chan, 0) || this.relay.has(chan)) return;
-      if (this.relay.size >= MAX_LINKS || !this.allow(message.from)) {
+      if (!(this.limits.relay_bytes_per_sec > 0) || this.relay.size >= MAX_LINKS || !this.allow(message.from)) {
         this.send({ t: "relay_close", chan });
         return;
       }
@@ -396,10 +412,12 @@ export class Rendezvous {
   }
 
   relayLink(chan) {
+    const bps = this.limits.relay_bytes_per_sec;
+    if (!(bps > 0)) throw new Error("Rendezvous relay is unavailable");
     const socket = this.socket;
     const ready = deferred();
     ready.promise.catch(() => {});
-    const payloadLimit = Math.min(PACKET, Math.max(1, this.limits.relay_bytes_per_sec));
+    const payloadLimit = Math.min(PACKET, Math.max(1, Math.floor(bps)));
     const stream = new ByteStream(async (bytes) => {
       for (let offset = 0; offset < bytes.length; offset += payloadLimit) {
         const payload = bytes.subarray(offset, offset + payloadLimit);
@@ -407,7 +425,7 @@ export class Rendezvous {
         // Keep a small burst and stay within the advertised shared quota.
         const now = performance.now();
         const scheduled = Math.max(now - 15, this.relaySchedule ?? now);
-        this.relaySchedule = scheduled + payload.length * 1000 / this.limits.relay_bytes_per_sec;
+        this.relaySchedule = scheduled + payload.length * 1000 / bps;
         if (scheduled > now) await delay(scheduled - now);
         const frame = new Uint8Array(4 + payload.length);
         new DataView(frame.buffer).setUint32(0, chan);

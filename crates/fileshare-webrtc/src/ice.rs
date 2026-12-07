@@ -83,3 +83,44 @@ fn advertised_turn(entry: &str) -> Option<RTCIceServer> {
         credential: decode(parsed.password()?)?,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collects_config_and_limits_stun_and_turn() {
+        let cfg = Config {
+            stun_servers: vec!["stun.example.com:3478".into(), "stuns:stun2.example.com:5349".into()],
+            turn_servers: vec![TurnServer {
+                server: "turn.example.com:3478".into(),
+                username: "alice".into(),
+                password: "secret".into(),
+            }],
+            ..Config::default()
+        };
+        let limits = Limits {
+            stun: vec!["stun:stun.example.com:3478".into(), "stun:lim.example.com:3478".into()],
+            turn: vec![
+                "turn:u%2B1:p%3A2@turn2.example.com:3478".into(),
+                "turns://bob:pw@turn3.example.com:5349".into(),
+                "turn:missing-creds.example.com:3478".into(),
+                "http://bad.example.com".into(),
+            ],
+            ..Limits::default()
+        };
+        let out = servers(&cfg, Some(limits));
+        assert_eq!(out.len(), 6);
+        assert_eq!(out[0].urls, vec!["stun:stun.example.com:3478"]);
+        assert_eq!(out[1].urls, vec!["stuns:stun2.example.com:5349"]);
+        assert_eq!(out[2].urls, vec!["stun:lim.example.com:3478"]);
+        assert_eq!(out[3].urls, vec!["turn:turn.example.com:3478"]);
+        assert_eq!(out[3].username, "alice");
+        assert_eq!(out[4].urls, vec!["turn:turn2.example.com:3478"]);
+        assert_eq!(out[4].username, "u+1");
+        assert_eq!(out[4].credential, "p:2");
+        assert_eq!(out[5].urls, vec!["turns:turn3.example.com:5349"]);
+        assert_eq!(out[5].username, "bob");
+        assert_eq!(out[5].credential, "pw");
+    }
+}

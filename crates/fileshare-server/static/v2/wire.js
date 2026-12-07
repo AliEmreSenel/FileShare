@@ -209,7 +209,8 @@ export const decodeManifest = (data) => decode(manifest, data);
 export function checkedPath(path) {
   if (!path || utf8(path).length > 4096) throw new Error("Invalid file path length");
   for (const part of path.split("/")) {
-    if (!part || utf8(part).length > 255 || /[\u0000-\u001f\u007f-\u009f\\:<>"|?*]/u.test(part)
+    if (!part || part === "." || part === ".." || utf8(part).length > 255
+        || /[\u0000-\u001f\u007f-\u009f\\:<>"|?*]/u.test(part)
         || /[ .]$/.test(part) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)) {
       throw new Error(`Unsafe file path: ${path}`);
     }
@@ -278,7 +279,7 @@ export function fileRoot(chunkSize, size, hashes) {
   const header = new Uint8Array(12);
   const view = new DataView(header.buffer);
   view.setUint32(0, chunkSize, true);
-  view.setBigUint64(4, size, true);
+  view.setBigUint64(4, BigInt(size), true);
   const state = blake3.create({ context: utf8("fileshare v2 root") });
   state.update(header);
   for (const hash of hashes) state.update(hash);
