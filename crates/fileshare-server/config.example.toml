@@ -1,0 +1,62 @@
+# Example configuration for fileshare-server.
+# Pass via `--config /path/to/config.toml` or `FILESHARE_CONFIG=/path/to/config.toml`.
+# Every option can also be overridden with `FILESHARE_*` environment variables.
+
+# HTTP / WebSocket listener address.
+http_bind = "0.0.0.0:8080"
+
+# Optional public hostname advertised in rendezvous limits (e.g. "stun:<public_host>:3478").
+# public_host = "files.example.com"
+
+# Base directory for SQLite DB, uploaded files, and the server's Ed25519 identity.
+data_dir = "data"
+
+[legacy]
+# Enable the legacy encrypted upload/download web routes (/, /u, /f/{token}, /d/{token}).
+enabled = true
+# Override default "<data_dir>/files" upload storage path.
+# upload_dir = "data/files"
+# Override default "sqlite://<data_dir>/db.sqlite?mode=rwc".
+# db_url = "sqlite://data/db.sqlite?mode=rwc"
+# Maximum legacy upload size in bytes (default: 100 MiB).
+max_upload_size = 104857600
+# Interval in seconds for physically deleting expired or consumed uploads.
+cleanup_interval_secs = 300
+
+[rendezvous]
+# Enable the v2 rendezvous/signalling/relay/mailbox WebSocket endpoint at /v2/ws.
+enabled = true
+# Enable relay channels over /v2/ws.
+relay_enabled = true
+# Enable opt-in sealed mailbox storage over /v2/ws.
+mailbox_enabled = true
+# Override default "<data_dir>/server_identity.key".
+# identity_path = "data/server_identity.key"
+max_connections_per_peer = 16
+max_total_records = 100000
+max_total_mailbox_bytes = 268435456
+
+[rendezvous.limits]
+max_signal_bytes = 16384
+relay_bytes_per_sec = 5242880
+relay_max_channels = 8
+mailbox_max_bytes = 1048576
+mailbox_max_items = 32
+nameplate_ttl_secs = 600
+record_ttl_secs = 3600
+# Optional explicit STUN/TURN URIs advertised in the rendezvous challenge.
+stun = []
+turn = []
+
+[stun]
+# Minimal RFC 5389 STUN Binding server over UDP.
+enabled = true
+bind = "0.0.0.0:3478"
+
+[turn]
+# Configuration hook for an external/future TURN relay server.
+enabled = false
+# bind = "0.0.0.0:3479"
+urls = []
+# realm = "files.example.com"
+# shared_secret = "change-me"
