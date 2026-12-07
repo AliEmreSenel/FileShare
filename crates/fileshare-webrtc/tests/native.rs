@@ -1,0 +1,190 @@
+mod common;
+
+use async_trait::async_trait;
+use fileshare_core::{
+    crypto::noise::{NoiseXxAesGcm, SUITE_AESGCM},
+    engine::{events::Event, AcceptOptions, NodeBuilder, NodeConfig, SendOptions},
+    store::Status,
+    transport::{Address, AsyncLink, Link, Listener, Transport},
+    Identity, Result,
+};
+use fileshare_rendezvous::client::RendezvousClient;
+use fileshare_webrtc::{Config, WebRtcTransport};
+use std::{
+    io,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    time::{sleep, timeout},
+};
+
+#[tokio::test]
+async fn nodes_transfer_over_loopback_data_channels() {
+    transfer(false).await;
+}
+
+#[tokio::test]
+async fn disconnected_data_channel_reconnects_and_resumes() {
+    transfer(true).await;
+}
+
+async fn transfer(drop_first: bool) {
+    timeout(Duration::from_secs(40), async {
+        let (url, hub) = common::hub().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let acl = RendezvousClient::connect(&url, alice.clone()).await.unwrap();
+        let bcl = RendezvousClient::connect(&url, bob.clone()).await.unwrap();
+        let rtc = |identity: &Identity, client: RendezvousClient| {
+            WebRtcTransport::new(
+                identity.peer_id(),
+                vec![client],
+                Config { bind: vec!["127.0.0.1:0".parse().unwrap()], ..Config::default() },
+            ).unwrap()
+        };
+        let at = rtc(&alice, acl.clone());
+        let bt = rtc(&bob, bcl.clone());
+        let bt_addresses = bt.addresses();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let transport: Arc<dyn Transport> = if drop_first {
+            Arc::new(DropFirst { rtc: at, dropped: dropped.clone() })
+        } else {
+            Arc::new(at)
+        };
+        let cfg = |name| {
+            let mut cfg = NodeConfig::new(tmp.path().join(name), tmp.path().join(format!("{name}-received")));
+            cfg.tick = Duration::from_millis(50);
+            cfg.reconnect_base = Duration::from_millis(50);
+            cfg.max_inflight = 2;
+            cfg
+        };
+        let a = NodeBuilder::new(alice, cfg("alice"))
+            .transport(transport)
+            .discovery(Arc::new(acl.clone()))
+            .suite(Arc::new(NoiseXxAesGcm))
+            .build().await.unwrap();
+        let b = NodeBuilder::new(bob, cfg("bob"))
+            .transport(Arc::new(bt))
+            .discovery(Arc::new(bcl.clone()))
+            .suite(Arc::new(NoiseXxAesGcm))
+            .build().await.unwrap();
+        let mut events = a.subscribe();
+        let code = b.create_code(Duration::from_secs(60)).await.unwrap();
+        assert_eq!(a.pair_with_code(&code, &bt_addresses).await.unwrap(), b.peer_id());
+        let payload: Vec<u8> = (0..2_500_000u32).map(|i| (i.wrapping_mul(13) >> 8) as u8).collect();
+        let source = tmp.path().join("payload.bin");
+        std::fs::write(&source, &payload).unwrap();
+        let id = a.send(b.peer_id(), vec![source], SendOptions { chunk_size: Some(64 * 1024), ..Default::default() })
+            .await.unwrap();
+        while b.transfer(&id).is_none() {
+            sleep(Duration::from_millis(20)).await;
+        }
+        b.accept(id, AcceptOptions::default()).unwrap();
+        loop {
+            let receiver = b.transfer(&id).unwrap();
+            let sender = a.transfer(&id).unwrap();
+            assert!(!matches!(receiver.status, Status::Failed { .. }));
+            assert!(!matches!(sender.status, Status::Failed { .. }));
+            if receiver.status == Status::Completed && sender.status == Status::Completed {
+                assert_eq!(std::fs::read(receiver.files[0].destination.as_ref().unwrap()).unwrap(), payload);
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        let mut sessions = 0;
+        let mut disconnected = false;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                Event::SessionUp { info, suite, .. } => {
+                    assert_eq!(info.transport, "webrtc");
+                    assert!(!info.relayed);
+                    assert_eq!(suite, SUITE_AESGCM);
+                    sessions += 1;
+                }
+                Event::SessionDown { .. } => disconnected = true,
+                _ => {}
+            }
+        }
+        if drop_first {
+            assert!(dropped.load(Ordering::SeqCst));
+            assert!(disconnected && sessions >= 2, "transfer must establish a new session");
+        } else {
+            assert!(sessions >= 1);
+        }
+        a.shutdown();
+        b.shutdown();
+        acl.shutdown();
+        bcl.shutdown();
+        hub.abort();
+    }).await.expect("loopback transfer timed out");
+}
+
+struct DropFirst {
+    rtc: WebRtcTransport,
+    dropped: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Transport for DropFirst {
+    fn name(&self) -> &'static str { self.rtc.name() }
+    fn schemes(&self) -> Vec<&'static str> { self.rtc.schemes() }
+    async fn listen(&self) -> Result<Box<dyn Listener>> { self.rtc.listen().await }
+    async fn dial(&self, addr: &Address) -> Result<Link> {
+        let mut link = self.rtc.dial(addr).await?;
+        if !self.dropped.load(Ordering::SeqCst) {
+            link.io = Box::new(DropAfter {
+                io: Some(link.io), remaining: 330_000, dropped: self.dropped.clone(),
+            });
+        }
+        Ok(link)
+    }
+}
+
+struct DropAfter {
+    io: Option<Box<dyn AsyncLink>>,
+    remaining: usize,
+    dropped: Arc<AtomicBool>,
+}
+
+impl AsyncRead for DropAfter {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        match self.io.as_mut() {
+            Some(io) => Pin::new(io).poll_read(cx, buf),
+            None => Poll::Ready(Ok(())),
+        }
+    }
+}
+
+impl AsyncWrite for DropAfter {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        let max = self.remaining.min(bytes.len());
+        let Some(io) = self.io.as_mut() else { return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())) };
+        let n = std::task::ready!(Pin::new(io).poll_write(cx, &bytes[..max]))?;
+        self.remaining -= n;
+        if self.remaining == 0 {
+            self.io.take();
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+        Poll::Ready(Ok(n))
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.io.as_mut() {
+            Some(io) => Pin::new(io).poll_flush(cx),
+            None => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+        }
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.io.as_mut() {
+            Some(io) => Pin::new(io).poll_shutdown(cx),
+            None => Poll::Ready(Ok(())),
+        }
+    }
+}
