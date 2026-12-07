@@ -1,9 +1,9 @@
+mod config;
+mod stun;
+
 use axum::{
     body::Body,
-    extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
-        ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, State,
-    },
+    extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -13,55 +13,41 @@ use chacha20::{
     cipher::{KeyIvInit, StreamCipher},
     XChaCha20, XNonce,
 };
-use futures::{SinkExt, StreamExt};
+use config::ServerConfig;
+use fileshare_core::Identity;
+use fileshare_rendezvous::server::{axum_handler, Hub, HubConfig};
 use rand::{distr::Alphanumeric, Rng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{sqlite::SqlitePoolOptions, FromRow, Pool, Sqlite};
 use std::{
-    collections::HashMap,
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path as StdPath, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     fs::{self, File, OpenOptions},
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{mpsc, RwLock},
+    net::UdpSocket,
+    sync::watch,
 };
 
-// --- CONFIG ---
-const UPLOAD_DIR: &str = "data/files";
-const DB_URL: &str = "sqlite://data/db.sqlite?mode=rwc";
-const MAX_SIZE: usize = 100 * 1024 * 1024; // 100 MB
+#[cfg(test)]
+const MAX_SIZE: usize = 100 * 1024 * 1024; // 100 MB default
 
 // Import the separate HTML files at compile time
 const HTML_UPLOAD: &str = include_str!("../templates/upload.html");
 const HTML_FILE: &str = include_str!("../templates/file.html");
 const HTML_P2P: &str = include_str!("../templates/p2p.html");
 
-// --- P2P Signaling ---
-type PeerTx = mpsc::UnboundedSender<String>;
-type PeerMap = Arc<RwLock<HashMap<String, PeerTx>>>;
-
-#[derive(Serialize, Deserialize)]
-struct SignalMsg {
-    #[serde(rename = "type")]
-    msg_type: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    target: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    from: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    data: Option<serde_json::Value>,
-}
-
 #[derive(Clone)]
 struct AppState {
-    pool: Pool<Sqlite>,
-    peers: PeerMap,
+    pool: Option<Pool<Sqlite>>,
     upload_dir: PathBuf,
+    max_upload_size: usize,
+    legacy_enabled: bool,
+    hub: Option<Arc<Hub>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -92,62 +78,226 @@ struct StoredUpload {
     path: PathBuf,
 }
 
+fn parse_config_arg() -> Option<PathBuf> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--config" || arg == "-c" {
+            return args.next().map(PathBuf::from);
+        }
+        if let Some(rest) = arg.strip_prefix("--config=") {
+            return Some(PathBuf::from(rest));
+        }
+    }
+    None
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    fs::create_dir_all(UPLOAD_DIR).await.map_err(|e| {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "fileshare_server=info,fileshare_rendezvous=info".into()),
+        )
+        .init();
+
+    let cfg = ServerConfig::load(parse_config_arg().as_deref())
+        .map_err(|e| format!("configuration error: {e}"))?;
+
+    fs::create_dir_all(&cfg.data_dir).await.map_err(|e| {
         eprintln!(
-            "CRITICAL: Failed to create upload dir '{}': {}",
-            UPLOAD_DIR, e
+            "CRITICAL: Failed to create data dir '{}': {}",
+            cfg.data_dir.display(),
+            e
         );
         e
     })?;
 
-    // Connect to DB (creates file if missing due to mode=rwc)
-    let pool = SqlitePoolOptions::new()
-        .connect(DB_URL)
-        .await
-        .map_err(|e| {
+    let upload_dir = cfg.upload_dir();
+    let pool = if cfg.legacy.enabled {
+        fs::create_dir_all(&upload_dir).await.map_err(|e| {
             eprintln!(
-                "CRITICAL: Failed to connect/create DB at '{}': {}",
-                DB_URL, e
+                "CRITICAL: Failed to create upload dir '{}': {}",
+                upload_dir.display(),
+                e
             );
             e
         })?;
+        let db_url = cfg.db_url();
+        let pool = SqlitePoolOptions::new()
+            .connect(&db_url)
+            .await
+            .map_err(|e| {
+                eprintln!(
+                    "CRITICAL: Failed to connect/create DB at '{}': {}",
+                    db_url, e
+                );
+                e
+            })?;
+        initialize_schema(&pool).await?;
+        Some(pool)
+    } else {
+        None
+    };
 
-    initialize_schema(&pool).await?;
+    let hub = if cfg.rendezvous.enabled {
+        let id_path = cfg.identity_path();
+        let identity = Identity::load_or_create(&id_path).map_err(|e| {
+            eprintln!(
+                "CRITICAL: Failed to load/create server identity '{}': {}",
+                id_path.display(),
+                e
+            );
+            e
+        })?;
+        tracing::info!(peer_id = %identity.peer_id(), "rendezvous hub identity ready");
+        let hub_cfg = HubConfig {
+            limits: cfg.effective_limits(),
+            relay_enabled: cfg.rendezvous.relay_enabled,
+            mailbox_enabled: cfg.rendezvous.mailbox_enabled,
+            max_connections_per_peer: cfg.rendezvous.max_connections_per_peer,
+            max_total_records: cfg.rendezvous.max_total_records,
+            max_total_mailbox_bytes: cfg.rendezvous.max_total_mailbox_bytes,
+            ..HubConfig::default()
+        };
+        Some(Hub::new(identity, hub_cfg))
+    } else {
+        None
+    };
 
-    // Note: We still need ConnectInfo for the fallback IP
-    let peers: PeerMap = Arc::new(RwLock::new(HashMap::new()));
+    if cfg.turn.enabled {
+        tracing::info!(
+            bind = ?cfg.turn.bind,
+            urls = ?cfg.turn.urls,
+            "TURN config hook enabled (TURN listener is provided externally)"
+        );
+    }
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let stun_handle = if cfg.stun.enabled {
+        let udp = UdpSocket::bind(cfg.stun.bind).await.map_err(|e| {
+            eprintln!("CRITICAL: Failed to bind STUN UDP socket {}: {e}", cfg.stun.bind);
+            e
+        })?;
+        tracing::info!(bind = %cfg.stun.bind, "STUN Binding UDP server listening");
+        Some(tokio::spawn(stun::run_stun_server(udp, shutdown_rx.clone())))
+    } else {
+        None
+    };
+
+    let sweeper_handle = if let Some(ref pool) = pool {
+        let p = pool.clone();
+        let dir = upload_dir.clone();
+        let interval = Duration::from_secs(cfg.legacy.cleanup_interval_secs.max(1));
+        let mut shut = shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            // Initial sweep on startup
+            if let Err(e) = sweep_expired_uploads(&p, &dir, unix_timestamp()).await {
+                tracing::warn!("initial upload cleanup sweep failed: {e}");
+            }
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = shut.changed() => break,
+                    _ = ticker.tick() => {
+                        match sweep_expired_uploads(&p, &dir, unix_timestamp()).await {
+                            Ok(n) if n > 0 => tracing::info!(removed = n, "swept expired/consumed uploads"),
+                            Ok(_) => {}
+                            Err(e) => tracing::warn!("upload cleanup sweep failed: {e}"),
+                        }
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
 
     let state = Arc::new(AppState {
         pool,
-        peers,
-        upload_dir: PathBuf::from(UPLOAD_DIR),
+        upload_dir,
+        max_upload_size: cfg.legacy.max_upload_size,
+        legacy_enabled: cfg.legacy.enabled,
+        hub: hub.clone(),
     });
     let app = build_app(state);
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
-    println!("Listening on http://0.0.0.0:8080");
+    let listener = tokio::net::TcpListener::bind(cfg.http_bind).await?;
+    tracing::info!(bind = %cfg.http_bind, "HTTP/WebSocket server listening");
+
+    let hub_shut = hub.clone();
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        tracing::info!("shutdown signal received, draining server");
+        shutdown_tx.send_replace(true);
+        if let Some(h) = hub_shut {
+            h.shutdown();
+        }
+    })
     .await?;
+
+    if let Some(h) = stun_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+    }
+    if let Some(h) = sweeper_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+    }
+
     Ok(())
 }
 
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
 fn build_app(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/", get(show_upload))
-        .route("/u", post(handle_upload))
-        .route("/f/{token}", get(show_file))
-        .route(
-            "/d/{token}",
-            get(download_file).head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
-        )
+    let max_upload = state.max_upload_size;
+    let mut router = Router::new()
         .route("/p2p", get(show_p2p))
-        .route("/ws", get(ws_handler))
-        .layer(DefaultBodyLimit::max(MAX_SIZE))
+        .route("/ws", get(ws_gone));
+
+    if state.legacy_enabled {
+        router = router
+            .route("/", get(show_upload))
+            .route("/u", post(handle_upload))
+            .route("/f/{token}", get(show_file))
+            .route(
+                "/d/{token}",
+                get(download_file).head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+            );
+    }
+
+    if let Some(ref hub) = state.hub {
+        router = router.route("/v2/ws", axum_handler(hub.clone()));
+    }
+
+    router
+        .layer(DefaultBodyLimit::max(max_upload))
         .with_state(state)
 }
 
@@ -183,6 +333,44 @@ async fn initialize_schema(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
     }
 
     Ok(())
+}
+
+async fn sweep_expired_uploads(
+    pool: &Pool<Sqlite>,
+    upload_dir: &StdPath,
+    now: i64,
+) -> Result<usize, sqlx::Error> {
+    let tokens: Vec<String> = sqlx::query_scalar(
+        "SELECT token FROM shares
+         WHERE expires_at < ? OR (one_time = 1 AND downloaded_at IS NOT NULL)",
+    )
+    .bind(now)
+    .fetch_all(pool)
+    .await?;
+
+    let mut cleaned = 0usize;
+    for token in tokens {
+        if token.is_empty() || !token.chars().all(|c| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let path = upload_dir.join(&token);
+        match fs::remove_file(&path).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!("failed to delete upload file '{}': {e}", path.display());
+                continue;
+            }
+        }
+        let res = sqlx::query("DELETE FROM shares WHERE token = ?")
+            .bind(&token)
+            .execute(pool)
+            .await?;
+        if res.rows_affected() > 0 {
+            cleaned += 1;
+        }
+    }
+    Ok(cleaned)
 }
 
 fn gen_nonce() -> String {
@@ -294,63 +482,11 @@ async fn show_p2p() -> Html<String> {
     Html(HTML_P2P.replace("{{nonce}}", &nonce))
 }
 
-// --- WebSocket Signaling for P2P ---
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws(socket, state.peers.clone()))
-}
-
-async fn handle_ws(socket: WebSocket, peers: PeerMap) {
-    let (mut sender, mut receiver) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-
-    // Generate 6-digit code
-    let code: String = (0..6)
-        .map(|_| rand::rng().random_range(0..=9).to_string())
-        .collect();
-
-    // Register peer
-    peers.write().await.insert(code.clone(), tx);
-
-    // Send code to client
-    let welcome = serde_json::json!({ "type": "code", "code": code });
-    let _ = sender.send(Message::Text(welcome.to_string().into())).await;
-
-    // Task to forward messages from channel to websocket
-    let code_clone = code.clone();
-    let send_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if sender.send(Message::Text(msg.into())).await.is_err() {
-                break;
-            }
-        }
-        code_clone
-    });
-
-    // Handle incoming messages
-    let peers_clone = peers.clone();
-    let code_clone = code.clone();
-    while let Some(Ok(msg)) = receiver.next().await {
-        if let Message::Text(text) = msg {
-            if let Ok(signal) = serde_json::from_str::<SignalMsg>(&text) {
-                if let Some(target) = &signal.target {
-                    let peers_read = peers_clone.read().await;
-                    if let Some(target_tx) = peers_read.get(target) {
-                        // Forward with sender's code
-                        let forward = serde_json::json!({
-                            "type": signal.msg_type,
-                            "from": code_clone,
-                            "data": signal.data
-                        });
-                        let _ = target_tx.send(forward.to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    // Cleanup
-    peers.write().await.remove(&code);
-    send_task.abort();
+async fn ws_gone() -> impl IntoResponse {
+    (
+        StatusCode::GONE,
+        "Legacy /ws signalling has been removed; use /v2/ws",
+    )
 }
 
 async fn handle_upload(
@@ -360,6 +496,7 @@ async fn handle_upload(
     headers: HeaderMap, // Extract headers to look for X-Forwarded-For
     mut multipart: Multipart,
 ) -> Result<Response, AppError> {
+    let pool = state.pool.as_ref().ok_or(AppError::NotFound)?;
     let one_time = options.one_time()?;
     let return_json = accepts_json(&headers);
     let mut ttl_days = 1;
@@ -408,6 +545,7 @@ async fn handle_upload(
                     }
                 };
 
+                let max_size = state.max_upload_size;
                 let write_result: Result<usize, AppError> = async {
                     let key = Sha256::digest(token.as_bytes());
                     let mut nonce = [0u8; 24];
@@ -418,7 +556,7 @@ async fn handle_upload(
 
                     let mut size = 0;
                     while let Some(chunk) = field.chunk().await.map_err(|_| AppError::BadRequest)? {
-                        if size + chunk.len() > MAX_SIZE {
+                        if size + chunk.len() > max_size {
                             return Err(AppError::BadRequest);
                         }
                         let mut buf = chunk.to_vec();
@@ -478,7 +616,7 @@ async fn handle_upload(
     .bind(expires_at)
     .bind(&user_ip)
     .bind(one_time)
-    .execute(&state.pool)
+    .execute(pool)
     .await;
 
     if let Err(error) = insert_result {
@@ -514,12 +652,13 @@ async fn show_file(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
 ) -> Result<Html<String>, AppError> {
+    let pool = state.pool.as_ref().ok_or(AppError::NotFound)?;
     let row: ShareRow = sqlx::query_as(
         "SELECT token, filename, size, created_at, expires_at, one_time, downloaded_at
          FROM shares WHERE token = ?",
     )
     .bind(&token)
-    .fetch_optional(&state.pool)
+    .fetch_optional(pool)
     .await
     .map_err(AppError::Db)?
     .ok_or(AppError::NotFound)?;
@@ -549,12 +688,13 @@ async fn download_file(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
 ) -> Result<Response, AppError> {
+    let pool = state.pool.as_ref().ok_or(AppError::NotFound)?;
     let row: ShareRow = sqlx::query_as(
         "SELECT token, filename, size, created_at, expires_at, one_time, downloaded_at
          FROM shares WHERE token = ?",
     )
     .bind(&token)
-    .fetch_optional(&state.pool)
+    .fetch_optional(pool)
     .await
     .map_err(AppError::Db)?
     .ok_or(AppError::NotFound)?;
@@ -590,7 +730,7 @@ async fn download_file(
         .bind(now + 600)
         .bind(&token)
         .bind(now)
-        .execute(&state.pool)
+        .execute(pool)
         .await
         .map_err(AppError::Db)?;
 
@@ -666,7 +806,10 @@ impl IntoResponse for AppError {
 mod tests {
     use super::*;
     use axum::http::{Request, Uri};
+    use fileshare_core::discovery::{Discovery, PeerRecord};
+    use fileshare_rendezvous::client::RendezvousClient;
     use http_body_util::BodyExt;
+    use std::collections::HashMap;
     use tower::ServiceExt;
 
     struct TestApp {
@@ -698,10 +841,13 @@ mod tests {
                 .unwrap();
             initialize_schema(&pool).await.unwrap();
 
+            let hub = Hub::new(Identity::generate(), HubConfig::default());
             let state = Arc::new(AppState {
-                pool,
-                peers: Arc::new(RwLock::new(HashMap::new())),
+                pool: Some(pool),
                 upload_dir: upload_dir.clone(),
+                max_upload_size: MAX_SIZE,
+                legacy_enabled: true,
+                hub: Some(hub),
             });
             let router = build_app(state.clone());
 
@@ -710,6 +856,10 @@ mod tests {
                 state,
                 upload_dir,
             }
+        }
+
+        fn pool(&self) -> &Pool<Sqlite> {
+            self.state.pool.as_ref().unwrap()
         }
 
         async fn upload(
@@ -928,7 +1078,7 @@ mod tests {
         let (downloaded_at, expires_at): (Option<i64>, i64) =
             sqlx::query_as("SELECT downloaded_at, expires_at FROM shares WHERE token = ?")
                 .bind(token)
-                .fetch_one(&app.state.pool)
+                .fetch_one(app.pool())
                 .await
                 .unwrap();
         let downloaded_at = downloaded_at.unwrap();
@@ -945,7 +1095,7 @@ mod tests {
         sqlx::query("UPDATE shares SET expires_at = ? WHERE token = ?")
             .bind(near_deadline)
             .bind(token)
-            .execute(&app.state.pool)
+            .execute(app.pool())
             .await
             .unwrap();
 
@@ -964,7 +1114,7 @@ mod tests {
 
         let expires_at: i64 = sqlx::query_scalar("SELECT expires_at FROM shares WHERE token = ?")
             .bind(token)
-            .fetch_one(&app.state.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
         assert_eq!(expires_at, near_deadline);
@@ -1018,7 +1168,7 @@ mod tests {
     #[tokio::test]
     async fn database_failure_removes_the_new_file() {
         let app = TestApp::new().await;
-        app.state.pool.close().await;
+        app.pool().close().await;
 
         let response = app.upload(true, true, "orphan.txt", b"data").await;
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -1040,5 +1190,266 @@ mod tests {
         assert!(!header.contains('\n'));
         assert!(header.contains("filename*=UTF-8''"));
         assert!(header.contains("%0D%0A"));
+    }
+
+    // --- New v2 / server feature tests ---
+
+    #[tokio::test]
+    async fn legacy_ws_returns_410_and_p2p_still_serves_page() {
+        let app = TestApp::new().await;
+
+        let ws_resp = app
+            .router
+            .clone()
+            .oneshot(Request::builder().uri("/ws").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ws_resp.status(), StatusCode::GONE);
+
+        let p2p_resp = app
+            .router
+            .clone()
+            .oneshot(Request::builder().uri("/p2p").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(p2p_resp.status(), StatusCode::OK);
+        let html = String::from_utf8(body_bytes(p2p_resp).await.to_vec()).unwrap();
+        assert!(html.contains("P2P TRANSFER"));
+    }
+
+    #[tokio::test]
+    async fn sweeper_removes_expired_and_consumed_uploads_only() {
+        let app = TestApp::new().await;
+        let now = unix_timestamp();
+
+        // 1. Live regular upload -> preserved
+        let live_url =
+            json_download_url(app.upload(false, true, "live.txt", b"keep-me").await).await;
+        let live_token = token_from_download_url(&live_url).to_string();
+
+        // 2. Expired regular upload -> deleted
+        let exp_url =
+            json_download_url(app.upload(false, true, "expired.txt", b"old").await).await;
+        let exp_token = token_from_download_url(&exp_url).to_string();
+        sqlx::query("UPDATE shares SET expires_at = ? WHERE token = ?")
+            .bind(now - 5)
+            .bind(&exp_token)
+            .execute(app.pool())
+            .await
+            .unwrap();
+
+        // 3. Consumed one-time upload -> deleted even before shortened deadline
+        let once_url =
+            json_download_url(app.upload(true, true, "once.txt", b"secret").await).await;
+        let once_token = token_from_download_url(&once_url).to_string();
+        let dl_resp = app
+            .router
+            .clone()
+            .oneshot(Request::builder().uri(&once_url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(dl_resp.status(), StatusCode::OK);
+
+        // 4. Unconsumed non-expired one-time upload -> preserved
+        let pending_once_url =
+            json_download_url(app.upload(true, true, "pending.txt", b"wait").await).await;
+        let pending_once_token = token_from_download_url(&pending_once_url).to_string();
+
+        // 5. Expired DB row whose file is already missing on disk -> DB row still cleaned
+        sqlx::query(
+            "INSERT INTO shares (token, filename, size, created_at, expires_at, ip, one_time, downloaded_at)
+             VALUES ('missingfile123', 'gone.txt', 1, 1, ?, '127.0.0.1', 0, NULL)",
+        )
+        .bind(now - 10)
+        .execute(app.pool())
+        .await
+        .unwrap();
+
+        let cleaned = sweep_expired_uploads(app.pool(), &app.upload_dir, now)
+            .await
+            .unwrap();
+        assert_eq!(cleaned, 3);
+
+        assert!(app.upload_dir.join(&live_token).exists());
+        assert!(app.upload_dir.join(&pending_once_token).exists());
+        assert!(!app.upload_dir.join(&exp_token).exists());
+        assert!(!app.upload_dir.join(&once_token).exists());
+
+        let remaining: Vec<String> =
+            sqlx::query_scalar("SELECT token FROM shares ORDER BY token")
+                .fetch_all(app.pool())
+                .await
+                .unwrap();
+        let mut expected = vec![live_token, pending_once_token];
+        expected.sort();
+        assert_eq!(remaining, expected);
+    }
+
+    #[tokio::test]
+    async fn stun_server_replies_with_xor_mapped_address_and_ignores_garbage() {
+        let srv_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_sock.local_addr().unwrap();
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let task = tokio::spawn(stun::run_stun_server(srv_sock, shut_rx));
+
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+
+        // Send non-STUN garbage; server must ignore without crashing.
+        client_sock.send_to(b"not stun", srv_addr).await.unwrap();
+
+        // Build RFC 5389 Binding Request
+        let tx_id: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let mut req = Vec::with_capacity(20);
+        req.extend_from_slice(&stun::STUN_BINDING_REQUEST.to_be_bytes());
+        req.extend_from_slice(&0u16.to_be_bytes());
+        req.extend_from_slice(&stun::STUN_MAGIC_COOKIE.to_be_bytes());
+        req.extend_from_slice(&tx_id);
+
+        client_sock.send_to(&req, srv_addr).await.unwrap();
+
+        let mut buf = [0u8; 256];
+        let (n, from) = tokio::time::timeout(
+            Duration::from_secs(2),
+            client_sock.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(from, srv_addr);
+        assert_eq!(n, 32);
+        assert_eq!(
+            u16::from_be_bytes([buf[0], buf[1]]),
+            stun::STUN_BINDING_RESPONSE
+        );
+        assert_eq!(u16::from_be_bytes([buf[2], buf[3]]), 12);
+        assert_eq!(&buf[4..8], &stun::STUN_MAGIC_COOKIE.to_be_bytes());
+        assert_eq!(&buf[8..20], &tx_id);
+        assert_eq!(
+            u16::from_be_bytes([buf[20], buf[21]]),
+            stun::ATTR_XOR_MAPPED_ADDRESS
+        );
+        assert_eq!(u16::from_be_bytes([buf[22], buf[23]]), 8);
+        assert_eq!(buf[25], 0x01); // IPv4
+        let decoded_port = u16::from_be_bytes([buf[26], buf[27]]) ^ 0x2112;
+        let decoded_ip = std::net::Ipv4Addr::from(
+            u32::from_be_bytes([buf[28], buf[29], buf[30], buf[31]]) ^ stun::STUN_MAGIC_COOKIE,
+        );
+        assert_eq!(
+            SocketAddr::from((decoded_ip, decoded_port)),
+            client_addr
+        );
+
+        shut_tx.send_replace(true);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn mounted_v2_ws_serves_rendezvous_clients() {
+        let hub = Hub::new(Identity::generate(), HubConfig::default());
+        let state = Arc::new(AppState {
+            pool: None,
+            upload_dir: PathBuf::from("data/files"),
+            max_upload_size: MAX_SIZE,
+            legacy_enabled: false,
+            hub: Some(hub.clone()),
+        });
+        let app = build_app(state);
+
+        // Legacy upload route is disabled when legacy_enabled = false.
+        let root_resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(root_resp.status(), StatusCode::NOT_FOUND);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shut_rx.await;
+            })
+            .await
+            .unwrap();
+        });
+
+        let id = Identity::generate();
+        let client = RendezvousClient::connect(format!("ws://{addr}/v2/ws"), id.clone())
+            .await
+            .unwrap();
+        let rec = PeerRecord {
+            peer: id.peer_id(),
+            seq: 1,
+            expires_at: u64::MAX / 2,
+            name: Some("node".into()),
+            handle: None,
+            addresses: vec![client.relay_address()],
+        }
+        .sign(&id)
+        .unwrap();
+        client.publish(&rec).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(client.lookup(&id.peer_id()).await.unwrap(), vec![rec]);
+
+        client.shutdown();
+        hub.shutdown();
+        let _ = shut_tx.send(());
+    }
+
+    #[test]
+    fn config_toml_and_env_overrides() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("server.toml");
+        std::fs::write(
+            &path,
+            r#"
+http_bind = "127.0.0.1:9090"
+public_host = "files.example.com"
+data_dir = "/var/lib/fileshare"
+
+[legacy]
+enabled = false
+cleanup_interval_secs = 120
+
+[rendezvous]
+mailbox_enabled = false
+
+[rendezvous.limits]
+relay_max_channels = 4
+
+[stun]
+enabled = true
+bind = "0.0.0.0:3478"
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = ServerConfig::load(Some(&path)).unwrap();
+        assert_eq!(cfg.http_bind, SocketAddr::from(([127, 0, 0, 1], 9090)));
+        assert!(!cfg.legacy.enabled);
+        assert_eq!(cfg.legacy.cleanup_interval_secs, 120);
+        assert!(!cfg.rendezvous.mailbox_enabled);
+        assert_eq!(cfg.rendezvous.limits.relay_max_channels, 4);
+        assert_eq!(
+            cfg.effective_limits().stun,
+            vec!["stun:files.example.com:3478".to_string()]
+        );
+
+        let overrides: HashMap<&str, &str> = HashMap::from([
+            ("FILESHARE_LEGACY_ENABLED", "true"),
+            ("FILESHARE_LIMITS_RELAY_MAX_CHANNELS", "12"),
+            ("FILESHARE_STUN_ENABLED", "false"),
+        ]);
+        cfg.apply_env_with(|k| overrides.get(k).map(|s| (*s).to_string()))
+            .unwrap();
+        assert!(cfg.legacy.enabled);
+        assert_eq!(cfg.rendezvous.limits.relay_max_channels, 12);
+        assert!(!cfg.stun.enabled);
     }
 }

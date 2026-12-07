@@ -1,3 +1,10 @@
-//! Rendezvous, signalling and relay protocol: shared types, server hub, and client transport/discovery
+//! Rendezvous, signalling, relay and mailbox protocol (`docs/RENDEZVOUS.md`).
 //!
-//! Placeholder: see docs/ARCHITECTURE.md.
+//! * [`proto`]: JSON control messages, binary relay frame codec, and [`proto::Limits`].
+//! * [`server`]: transport-agnostic [`server::Hub`] and `axum` WebSocket handler.
+//! * [`client`]: [`client::RendezvousClient`] implementing `Discovery`, `Transport`,
+//!   signalling and mailbox APIs.
+
+pub mod client;
+pub mod proto;
+pub mod server;
