@@ -10,21 +10,26 @@ name = "fileshared"
 path = "src/main.rs"
 
 [features]
-default = ["rendezvous", "nat", "discovery-lan", "discovery-mainline", "discovery-kad", "discovery-nostr"]
+default = ["rendezvous", "nat", "discovery-lan", "discovery-mainline", "discovery-kad", "discovery-nostr", "blip"]
 rendezvous = ["dep:fileshare-rendezvous"]
 nat = ["dep:fileshare-nat", "dep:futures", "dep:async-trait"]
 discovery-lan = ["dep:fileshare-discovery", "fileshare-discovery/lan"]
 discovery-mainline = ["dep:fileshare-discovery", "fileshare-discovery/mainline"]
 discovery-kad = ["dep:fileshare-discovery", "fileshare-discovery/kad"]
 discovery-nostr = ["dep:fileshare-discovery", "fileshare-discovery/nostr"]
-blip = []
+blip = ["dep:fileshare-blip", "dep:async-trait", "dep:futures", "dep:base64", "dep:url", "dep:uuid", "dep:zeroize"]
 webrtc = []
 
 [dependencies]
 fileshare-rendezvous = { path = "../fileshare-rendezvous", optional = true }
 fileshare-nat = { path = "../fileshare-nat", optional = true }
+fileshare-blip = { path = "../fileshare-blip", optional = true }
 futures = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 fileshare-discovery = { path = "../fileshare-discovery", optional = true, default-features = false }
 fileshare-core.workspace = true
 fileshare-ipc.workspace = true
@@ -41,3 +46,9 @@ thiserror.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+axum.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true

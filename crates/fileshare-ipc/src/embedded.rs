@@ -3,7 +3,10 @@
 use crate::{
     backend::Backend,
     error::{IpcError, Result},
-    protocol::{CodeCreateResult, PeersUpdateParams, StatusResult},
+    protocol::{
+        BlipDeviceInfo, BlipInteropLevel, BlipLoginResult, BlipRequestCodeResult, BlipStatus,
+        BlipTransferSummary, CodeCreateResult, PeersUpdateParams, StatusResult,
+    },
     qr::{format_code_qr, format_peer_qr, parse_qr_uri, ParsedQr},
 };
 use async_trait::async_trait;
@@ -15,13 +18,17 @@ use fileshare_core::{
     manifest::TransferId,
     store::PeerEntry,
     transport::Address,
+    Error as CoreError,
 };
 use std::{
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 /// Hook for `config.get` / `config.set` on [`EmbeddedBackend`].
 ///
@@ -63,23 +70,123 @@ impl ConfigHandler for DefaultConfigHandler {
     }
 }
 
+/// Hook for `blip.*` IPC methods and Blip event bridging on [`EmbeddedBackend`].
+#[async_trait]
+pub trait BlipHandler: Send + Sync + 'static {
+    fn subscribe(&self) -> broadcast::Receiver<Event>;
+    fn transfer_meta(&self, id: TransferId) -> Option<(String, String)>;
+    async fn transfers_list(&self) -> Result<Vec<BlipTransferSummary>>;
+    async fn transfer_get(&self, id: TransferId) -> Result<BlipTransferSummary>;
+    async fn status(&self) -> Result<BlipStatus>;
+    async fn login_request_code(
+        &self,
+        email: String,
+        device_name: Option<String>,
+    ) -> Result<BlipRequestCodeResult>;
+    async fn login_complete(&self, code: String) -> Result<BlipLoginResult>;
+    async fn logout(&self) -> Result<()>;
+    async fn contacts(&self) -> Result<Vec<BlipDeviceInfo>>;
+    async fn search(&self, query: String, limit: Option<u32>) -> Result<Vec<BlipDeviceInfo>>;
+    async fn send(&self, to: String, paths: Vec<PathBuf>) -> Result<TransferId>;
+    async fn accept(&self, id: TransferId, dest: Option<PathBuf>) -> Result<()>;
+    async fn reject(&self, id: TransferId) -> Result<()>;
+    async fn pause(&self, id: TransferId) -> Result<()>;
+    async fn resume(&self, id: TransferId) -> Result<()>;
+    async fn cancel(&self, id: TransferId) -> Result<()>;
+    async fn remove(&self, id: TransferId) -> Result<()>;
+    async fn set_level(&self, level: BlipInteropLevel) -> Result<BlipStatus>;
+}
+
 /// [`Backend`] backed directly by an in-process [`Node`].
 pub struct EmbeddedBackend {
     node: Node,
     config_handler: Arc<dyn ConfigHandler>,
+    blip_handler: Option<Arc<dyn BlipHandler>>,
+    merged_events: broadcast::Sender<Event>,
+    bridge_started: AtomicBool,
+    bridge_stop_tx: watch::Sender<bool>,
     shutdown_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     version: String,
+}
+
+impl Drop for EmbeddedBackend {
+    fn drop(&mut self) {
+        let _ = self.bridge_stop_tx.send(true);
+    }
 }
 
 impl EmbeddedBackend {
     pub fn new(node: Node) -> Self {
         let config_handler = Arc::new(DefaultConfigHandler { node: node.clone() });
+        let (merged_events, _) = broadcast::channel(4096);
+        let (bridge_stop_tx, _) = watch::channel(false);
         Self {
             node,
             config_handler,
+            blip_handler: None,
+            merged_events,
+            bridge_started: AtomicBool::new(false),
+            bridge_stop_tx,
             shutdown_hook: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
         }
+    }
+
+    pub fn with_blip_handler(mut self, handler: Arc<dyn BlipHandler>) -> Self {
+        self.blip_handler = Some(handler);
+        self.ensure_event_bridge();
+        self
+    }
+
+    fn ensure_event_bridge(&self) {
+        let Some(ref blip) = self.blip_handler else {
+            return;
+        };
+        if self.bridge_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let mut node_rx = self.node.subscribe();
+            let mut blip_rx = blip.subscribe();
+            let tx = self.merged_events.clone();
+            let mut stop_node = self.bridge_stop_tx.subscribe();
+            let mut stop_blip = self.bridge_stop_tx.subscribe();
+            let tx2 = tx.clone();
+            handle.spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_node.changed() => break,
+                        res = node_rx.recv() => match res {
+                            Ok(ev) => { let _ = tx.send(ev); }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            });
+            handle.spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_blip.changed() => break,
+                        res = blip_rx.recv() => match res {
+                            Ok(ev) => { let _ = tx2.send(ev); }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            });
+        } else {
+            self.bridge_started.store(false, Ordering::Release);
+        }
+    }
+
+    fn require_blip(&self) -> Result<&Arc<dyn BlipHandler>> {
+        self.blip_handler.as_ref().ok_or_else(|| {
+            IpcError::Core(CoreError::Unsupported(
+                "Blip interoperability is not enabled in this build".into(),
+            ))
+        })
     }
 
     /// Register discovery backends on the node (the node is the single
@@ -205,17 +312,38 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn subscribe(&self) -> Result<broadcast::Receiver<Event>> {
-        Ok(self.node.subscribe())
+        if self.blip_handler.is_some() {
+            self.ensure_event_bridge();
+            Ok(self.merged_events.subscribe())
+        } else {
+            Ok(self.node.subscribe())
+        }
     }
 
     async fn transfers_list(&self) -> Result<Vec<TransferSummary>> {
-        Ok(self.node.transfers())
+        let mut list = self.node.transfers();
+        if let Some(ref blip) = self.blip_handler {
+            if let Ok(blip_list) = blip.transfers_list().await {
+                for b in blip_list {
+                    if !list.iter().any(|t| t.id == b.summary.id) {
+                        list.push(b.summary);
+                    }
+                }
+            }
+        }
+        Ok(list)
     }
 
     async fn transfers_get(&self, id: TransferId) -> Result<TransferSummary> {
-        self.node
-            .transfer(&id)
-            .ok_or_else(|| IpcError::NotFound(format!("transfer {id} not found")))
+        if let Some(t) = self.node.transfer(&id) {
+            return Ok(t);
+        }
+        if let Some(ref blip) = self.blip_handler {
+            if blip.transfer_meta(id).is_some() {
+                return blip.transfer_get(id).await.map(|b| b.summary);
+            }
+        }
+        Err(IpcError::NotFound(format!("transfer {id} not found")))
     }
 
     async fn send(
@@ -226,6 +354,11 @@ impl Backend for EmbeddedBackend {
     ) -> Result<TransferId> {
         if paths.is_empty() {
             return Err(IpcError::InvalidParams("paths cannot be empty".into()));
+        }
+        let trimmed = to.trim();
+        if trimmed.to_ascii_lowercase().starts_with("blip:") {
+            let blip = self.require_blip()?;
+            return blip.send(trimmed.to_string(), paths).await;
         }
         let peer = self.resolve_target(&to).await?;
         let id = self
@@ -248,22 +381,47 @@ impl Backend for EmbeddedBackend {
         files: Option<Vec<u32>>,
         dest_dir: Option<PathBuf>,
     ) -> Result<()> {
+        if let Some(ref blip) = self.blip_handler {
+            if blip.transfer_meta(id).is_some() {
+                if files.as_ref().is_some_and(|f| !f.is_empty()) {
+                    return Err(IpcError::Core(CoreError::Unsupported(
+                        "Blip transfers do not support partial file selection".into(),
+                    )));
+                }
+                return blip.accept(id, dest_dir).await;
+            }
+        }
         self.node.accept(id, AcceptOptions { files, dest_dir })?;
         Ok(())
     }
 
     async fn reject(&self, id: TransferId, reason: Option<String>) -> Result<()> {
+        if let Some(ref blip) = self.blip_handler {
+            if blip.transfer_meta(id).is_some() {
+                return blip.reject(id).await;
+            }
+        }
         self.node
             .reject(id, reason.unwrap_or_else(|| "rejected by user".into()))?;
         Ok(())
     }
 
     async fn pause(&self, id: TransferId) -> Result<()> {
+        if let Some(ref blip) = self.blip_handler {
+            if blip.transfer_meta(id).is_some() {
+                return blip.pause(id).await;
+            }
+        }
         self.node.pause(id)?;
         Ok(())
     }
 
     async fn resume(&self, id: TransferId) -> Result<()> {
+        if let Some(ref blip) = self.blip_handler {
+            if blip.transfer_meta(id).is_some() {
+                return blip.resume(id).await;
+            }
+        }
         self.node.resume(id)?;
         Ok(())
     }
@@ -274,12 +432,22 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn cancel(&self, id: TransferId, reason: Option<String>) -> Result<()> {
+        if let Some(ref blip) = self.blip_handler {
+            if blip.transfer_meta(id).is_some() {
+                return blip.cancel(id).await;
+            }
+        }
         self.node
             .cancel(id, reason.unwrap_or_else(|| "cancelled by user".into()))?;
         Ok(())
     }
 
     async fn remove(&self, id: TransferId) -> Result<()> {
+        if let Some(ref blip) = self.blip_handler {
+            if blip.transfer_meta(id).is_some() {
+                return blip.remove(id).await;
+            }
+        }
         self.node.remove(id)?;
         Ok(())
     }
@@ -405,10 +573,93 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn shutdown(&self) -> Result<()> {
+        let _ = self.bridge_stop_tx.send(true);
         self.node.shutdown();
         if let Some(hook) = &self.shutdown_hook {
             hook();
         }
         Ok(())
+    }
+
+    fn blip_transfer_meta(&self, id: TransferId) -> Option<(String, String)> {
+        self.blip_handler
+            .as_ref()
+            .and_then(|h| h.transfer_meta(id))
+    }
+
+    async fn blip_status(&self) -> Result<BlipStatus> {
+        match &self.blip_handler {
+            Some(h) => h.status().await,
+            None => Ok(BlipStatus {
+                available: false,
+                enabled: false,
+                level: BlipInteropLevel::Off,
+                logged_in: false,
+                connected: false,
+                user_id: None,
+                email: None,
+                device_id: None,
+                origin: None,
+                last_error: None,
+            }),
+        }
+    }
+
+    async fn blip_login_request_code(
+        &self,
+        email: String,
+        device_name: Option<String>,
+    ) -> Result<BlipRequestCodeResult> {
+        self.require_blip()?
+            .login_request_code(email, device_name)
+            .await
+    }
+
+    async fn blip_login_complete(&self, code: String) -> Result<BlipLoginResult> {
+        self.require_blip()?.login_complete(code).await
+    }
+
+    async fn blip_logout(&self) -> Result<()> {
+        self.require_blip()?.logout().await
+    }
+
+    async fn blip_contacts(&self) -> Result<Vec<BlipDeviceInfo>> {
+        self.require_blip()?.contacts().await
+    }
+
+    async fn blip_search(&self, query: String, limit: Option<u32>) -> Result<Vec<BlipDeviceInfo>> {
+        self.require_blip()?.search(query, limit).await
+    }
+
+    async fn blip_send(&self, to: String, paths: Vec<PathBuf>) -> Result<TransferId> {
+        self.require_blip()?.send(to, paths).await
+    }
+
+    async fn blip_accept(&self, id: TransferId, dest: Option<PathBuf>) -> Result<()> {
+        self.require_blip()?.accept(id, dest).await
+    }
+
+    async fn blip_reject(&self, id: TransferId) -> Result<()> {
+        self.require_blip()?.reject(id).await
+    }
+
+    async fn blip_pause(&self, id: TransferId) -> Result<()> {
+        self.require_blip()?.pause(id).await
+    }
+
+    async fn blip_resume(&self, id: TransferId) -> Result<()> {
+        self.require_blip()?.resume(id).await
+    }
+
+    async fn blip_cancel(&self, id: TransferId) -> Result<()> {
+        self.require_blip()?.cancel(id).await
+    }
+
+    async fn blip_transfers(&self) -> Result<Vec<BlipTransferSummary>> {
+        self.require_blip()?.transfers_list().await
+    }
+
+    async fn blip_set_level(&self, level: BlipInteropLevel) -> Result<BlipStatus> {
+        self.require_blip()?.set_level(level).await
     }
 }

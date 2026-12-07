@@ -2,9 +2,9 @@
 
 use crate::{
     format::{
-        format_full_offer, format_nearby, format_peers, format_status, format_transfer_row,
-        peer_entry_to_json, peer_record_to_json, render_qr_unicode, status_to_json,
-        transfer_to_json,
+        format_blip_devices, format_blip_status, format_full_offer, format_nearby, format_peers,
+        format_status, format_transfer_row, peer_entry_to_json, peer_record_to_json,
+        render_qr_unicode, status_to_json, transfer_to_json,
     },
     session::connect_or_embedded,
 };
@@ -16,7 +16,7 @@ use fileshare_core::{
     store::Status,
     transport::Address,
 };
-use fileshare_ipc::{Backend, Endpoint, IpcBackend, PeersUpdateParams};
+use fileshare_ipc::{Backend, BlipInteropLevel, Endpoint, IpcBackend, PeersUpdateParams};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use std::{
     collections::HashMap,
@@ -162,6 +162,8 @@ pub enum Command {
     Daemon(DaemonCmd),
     /// Inspect or modify daemon configuration.
     Config(ConfigCmd),
+    /// Manage Blip interoperability (account, contacts, level).
+    Blip(BlipCmd),
 }
 
 #[derive(Debug, Args)]
@@ -260,6 +262,39 @@ pub struct ConfigCmd {
 pub enum ConfigSub {
     Get { key: Option<String> },
     Set { key: String, value: String },
+}
+
+#[derive(Debug, Args)]
+pub struct BlipCmd {
+    #[command(subcommand)]
+    pub sub: BlipSub,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BlipSub {
+    /// Show Blip account, connection, and interoperability level status.
+    Status,
+    /// Log into a Blip account (prompts interactively for the email code).
+    Login {
+        /// Account email address.
+        #[arg(long)]
+        email: Option<String>,
+        /// Device name registered on Blip.
+        #[arg(long)]
+        device_name: Option<String>,
+    },
+    /// Log out and forget stored Blip credentials.
+    Logout,
+    /// List Blip contacts and their devices.
+    Contacts,
+    /// Search Blip users and devices.
+    Search {
+        query: String,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Set Blip interoperability level (off, signaling, full).
+    Level { level: String },
 }
 
 pub async fn run(cli: Cli) -> Result<(), String> {
@@ -491,6 +526,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
             handle_watch(b.clone(), filter_id, cli.json).await
         }
         Command::Config(cmd) => handle_config(b.clone(), cmd, cli.json).await,
+        Command::Blip(cmd) => handle_blip(b.clone(), cmd, cli.json).await,
         Command::Daemon(_) => unreachable!(),
     };
 
@@ -644,6 +680,98 @@ async fn handle_config(b: Arc<dyn Backend>, cmd: ConfigCmd, json: bool) -> Resul
                     "{}",
                     serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
                 );
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn handle_blip(b: Arc<dyn Backend>, cmd: BlipCmd, json: bool) -> Result<(), String> {
+    match cmd.sub {
+        BlipSub::Status => {
+            let st = b.blip_status().await.map_err(|e| e.to_string())?;
+            if json {
+                print_json(&st)?;
+            } else {
+                print!("{}", format_blip_status(&st));
+            }
+            Ok(())
+        }
+        BlipSub::Login { email, device_name } => {
+            let email = match email {
+                Some(e) if !e.trim().is_empty() => e.trim().to_string(),
+                _ if json => {
+                    return Err("missing --email for blip login in --json mode".into());
+                }
+                _ => {
+                    let entered = prompt_line("Blip email: ")?;
+                    if entered.is_empty() {
+                        return Err("email cannot be empty".into());
+                    }
+                    entered
+                }
+            };
+            let req = b
+                .blip_login_request_code(email.clone(), device_name)
+                .await
+                .map_err(|e| e.to_string())?;
+            if !json {
+                if let Some(exp) = req.expires_at {
+                    println!("Verification code sent to {email} (expires at unix {exp}).");
+                } else {
+                    println!("Verification code sent to {email}.");
+                }
+            }
+            let code = prompt_line(if json { "" } else { "Verification code: " })?;
+            if code.is_empty() {
+                return Err("verification code cannot be empty".into());
+            }
+            let res = b
+                .blip_login_complete(code)
+                .await
+                .map_err(|e| e.to_string())?;
+            print_ok(
+                json,
+                &res,
+                &format!(
+                    "Logged into Blip as {} (user={}, device={}).",
+                    res.email, res.user_id, res.device_id
+                ),
+            )
+        }
+        BlipSub::Logout => {
+            b.blip_logout().await.map_err(|e| e.to_string())?;
+            print_ok(
+                json,
+                &serde_json::json!({ "ok": true }),
+                "Logged out of Blip.",
+            )
+        }
+        BlipSub::Contacts => {
+            let list = b.blip_contacts().await.map_err(|e| e.to_string())?;
+            if json {
+                print_json(&list)?;
+            } else {
+                print!("{}", format_blip_devices(&list));
+            }
+            Ok(())
+        }
+        BlipSub::Search { query, limit } => {
+            let list = b.blip_search(query, limit).await.map_err(|e| e.to_string())?;
+            if json {
+                print_json(&list)?;
+            } else {
+                print!("{}", format_blip_devices(&list));
+            }
+            Ok(())
+        }
+        BlipSub::Level { level } => {
+            let parsed: BlipInteropLevel = level.parse()?;
+            let st = b.blip_set_level(parsed).await.map_err(|e| e.to_string())?;
+            if json {
+                print_json(&st)?;
+            } else {
+                println!("Blip interoperability level set to {}.", st.level);
             }
             Ok(())
         }
@@ -1136,7 +1264,14 @@ fn transfer_pb_msg(t: &TransferSummary) -> String {
 }
 
 fn parse_transfer_id(s: &str) -> Result<TransferId, String> {
-    s.trim()
+    let trimmed = s.trim();
+    if trimmed.len() == 36 && trimmed.chars().filter(|&c| c == '-').count() == 4 {
+        let compact: String = trimmed.chars().filter(|&c| c != '-').collect();
+        return compact
+            .parse::<TransferId>()
+            .map_err(|e| format!("invalid transfer id {s:?}: {e}"));
+    }
+    trimmed
         .parse::<TransferId>()
         .map_err(|e| format!("invalid transfer id {s:?}: {e}"))
 }
@@ -1165,6 +1300,22 @@ fn resolve_abs_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
                 .map_err(|e| format!("invalid path {}: {e}", p.display()))
         })
         .collect()
+}
+
+fn prompt_line(prompt: &str) -> Result<String, String> {
+    if !prompt.is_empty() {
+        print!("{prompt}");
+        io::stdout().flush().map_err(|e| e.to_string())?;
+    }
+    let mut line = String::new();
+    let n = io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Ok(String::new());
+    }
+    Ok(line.trim().to_string())
 }
 
 fn prompt_confirm(prompt: &str) -> Result<bool, String> {

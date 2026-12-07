@@ -7,7 +7,7 @@ use fileshare_core::{
     store::{PeerEntry, Status},
     wire::Role,
 };
-use fileshare_ipc::StatusResult;
+use fileshare_ipc::{BlipDeviceInfo, BlipStatus, StatusResult};
 use qrcode::{render::unicode, QrCode};
 use std::path::Path;
 
@@ -78,6 +78,10 @@ pub fn status_label(status: &Status, paused_local: bool, paused_remote: bool) ->
     }
 }
 
+fn is_blip_transfer(t: &TransferSummary) -> bool {
+    t.peer_fingerprint.starts_with("blip://")
+}
+
 pub fn format_transfer_row(t: &TransferSummary) -> String {
     let role = match t.role {
         Role::Sender => "SEND",
@@ -96,10 +100,16 @@ pub fn format_transfer_row(t: &TransferSummary) -> String {
     } else {
         (t.bytes_done as f64 / t.bytes_total as f64) * 100.0
     };
+    let blip = is_blip_transfer(t);
     let paths = if t.paths.is_empty() {
-        "offline".to_string()
+        if blip {
+            "blip".to_string()
+        } else {
+            "offline".to_string()
+        }
     } else {
-        t.paths
+        let joined = t
+            .paths
             .iter()
             .map(|p| {
                 if p.relayed {
@@ -109,7 +119,12 @@ pub fn format_transfer_row(t: &TransferSummary) -> String {
                 }
             })
             .collect::<Vec<_>>()
-            .join(",")
+            .join(",");
+        if blip {
+            format!("blip:{joined}")
+        } else {
+            joined
+        }
     };
     format!(
         "{}  {}  {:18}  {:>6.1}%  {}/{}  [{}]  {}",
@@ -131,26 +146,37 @@ pub fn format_full_offer(
     dest_override: Option<&Path>,
 ) -> String {
     let mut out = String::new();
+    let blip = is_blip_transfer(t);
     let role = match t.role {
         Role::Sender => "Outbound Offer",
         Role::Receiver => "Incoming Offer",
     };
     out.push_str(&format!("=== {role}: {} ===\n", t.id));
-    out.push_str(&format!(
-        "Peer:        {} ({})\n",
-        t.peer_name.as_deref().unwrap_or("<unnamed>"),
-        t.peer
-    ));
-    out.push_str(&format!("Fingerprint: {}\n", t.peer_fingerprint));
-    out.push_str(&format!("SAS words:   {}\n", t.sas));
-    out.push_str(&format!(
-        "Verified:    {}\n",
-        if t.peer_verified {
-            "YES (verified contact)"
-        } else {
-            "NO (UNVERIFIED — verify fingerprint or SAS words!)"
-        }
-    ));
+    if blip {
+        out.push_str("Protocol:    blip\n");
+        out.push_str(&format!(
+            "Peer:        {}\n",
+            t.peer_name.as_deref().unwrap_or("<unnamed>")
+        ));
+        out.push_str(&format!("Blip Peer:   {}\n", t.peer_fingerprint));
+        out.push_str("SAS words:   <none (Blip transfer)>\n");
+    } else {
+        out.push_str(&format!(
+            "Peer:        {} ({})\n",
+            t.peer_name.as_deref().unwrap_or("<unnamed>"),
+            t.peer
+        ));
+        out.push_str(&format!("Fingerprint: {}\n", t.peer_fingerprint));
+        out.push_str(&format!("SAS words:   {}\n", t.sas));
+        out.push_str(&format!(
+            "Verified:    {}\n",
+            if t.peer_verified {
+                "YES (verified contact)"
+            } else {
+                "NO (UNVERIFIED — verify fingerprint or SAS words!)"
+            }
+        ));
+    }
     out.push_str(&format!(
         "Status:      {}\n",
         status_label(&t.status, t.paused_local, t.paused_remote)
@@ -184,15 +210,26 @@ pub fn format_full_offer(
         }
         let mark = if is_selected { "[x]" } else { "[ ]" };
         let dest_str = resolved_destination(f, base_dest);
-        out.push_str(&format!(
-            "  {mark} [{idx}] {path}  ({hsize} / {bytes} B, blake3:{hash}…)\n      -> {dest}\n",
-            idx = f.index,
-            path = f.path,
-            hsize = human_bytes(f.size),
-            bytes = f.size,
-            hash = hash_prefix(&f.root),
-            dest = dest_str,
-        ));
+        if f.root.is_empty() {
+            out.push_str(&format!(
+                "  {mark} [{idx}] {path}  ({hsize} / {bytes} B)\n      -> {dest}\n",
+                idx = f.index,
+                path = f.path,
+                hsize = human_bytes(f.size),
+                bytes = f.size,
+                dest = dest_str,
+            ));
+        } else {
+            out.push_str(&format!(
+                "  {mark} [{idx}] {path}  ({hsize} / {bytes} B, blake3:{hash}…)\n      -> {dest}\n",
+                idx = f.index,
+                path = f.path,
+                hsize = human_bytes(f.size),
+                bytes = f.size,
+                hash = hash_prefix(&f.root),
+                dest = dest_str,
+            ));
+        }
     }
     out.push_str(&format!(
         "Total:       {} files ({} / {} B)",
@@ -291,8 +328,65 @@ pub fn transfer_to_json(t: &TransferSummary) -> serde_json::Value {
     if let Some(obj) = v.as_object_mut() {
         obj.insert("id".into(), serde_json::Value::String(t.id.to_string()));
         obj.insert("peer".into(), serde_json::Value::String(t.peer.to_string()));
+        if is_blip_transfer(t) {
+            obj.insert("protocol".into(), serde_json::Value::String("blip".into()));
+        }
     }
     v
+}
+
+pub fn format_blip_status(st: &BlipStatus) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Available:   {}\n",
+        if st.available { "yes" } else { "no" }
+    ));
+    out.push_str(&format!("Level:       {}\n", st.level));
+    out.push_str(&format!(
+        "Logged in:   {}\n",
+        if st.logged_in { "yes" } else { "no" }
+    ));
+    out.push_str(&format!(
+        "Connected:   {}\n",
+        if st.connected { "yes" } else { "no" }
+    ));
+    if let Some(ref email) = st.email {
+        out.push_str(&format!("Email:       {email}\n"));
+    }
+    if let Some(ref uid) = st.user_id {
+        out.push_str(&format!("User ID:     {uid}\n"));
+    }
+    if let Some(ref did) = st.device_id {
+        out.push_str(&format!("Device ID:   {did}\n"));
+    }
+    if let Some(ref origin) = st.origin {
+        out.push_str(&format!("Origin:      {origin}\n"));
+    }
+    if let Some(ref err) = st.last_error {
+        out.push_str(&format!("Last error:  {err}\n"));
+    }
+    out
+}
+
+pub fn format_blip_devices(devices: &[BlipDeviceInfo]) -> String {
+    if devices.is_empty() {
+        return "No Blip devices found.\n".to_string();
+    }
+    let mut out = String::new();
+    for d in devices {
+        let name = if d.contact_name.is_empty() {
+            "<unnamed>"
+        } else {
+            &d.contact_name
+        };
+        let status = if d.online { "online" } else { "offline" };
+        let contact = if d.is_contact { " [contact]" } else { "" };
+        out.push_str(&format!(
+            "{name}  {}  [{status}]{contact}\n  device: {}  ({})\n",
+            d.handle, d.device_name, d.address
+        ));
+    }
+    out
 }
 
 pub fn peer_entry_to_json(p: &PeerEntry) -> serde_json::Value {

@@ -3,7 +3,10 @@
 use crate::{
     error::{codes, IpcError, Result},
     protocol::{
-        methods, AcceptParams, CancelParams, CodeCreateParams, CodeCreateResult, CodePairParams,
+        methods, AcceptParams, BlipAcceptParams, BlipDeviceInfo, BlipInteropLevel,
+        BlipLoginCompleteParams, BlipLoginRequestCodeParams, BlipLoginResult,
+        BlipRequestCodeResult, BlipSearchParams, BlipSendParams, BlipSetLevelParams, BlipStatus,
+        BlipTransferSummary, CancelParams, CodeCreateParams, CodeCreateResult, CodePairParams,
         ConfigGetParams, ConfigSetParams, PeerResult, PeersAddParams, PeersUpdateParams,
         QrImportParams, QrMineResult, RejectParams, RpcRequest, SendParams, SendResult,
         StatusResult, TransferIdParams,
@@ -69,6 +72,47 @@ pub trait Backend: Send + Sync + 'static {
         value: serde_json::Value,
     ) -> Result<serde_json::Value>;
     async fn shutdown(&self) -> Result<()>;
+
+    /// Non-RPC metadata hook used by IPC framing to mark Blip transfers/events.
+    fn blip_transfer_meta(&self, _id: TransferId) -> Option<(String, String)> {
+        None
+    }
+
+    async fn blip_status(&self) -> Result<BlipStatus>;
+    async fn blip_login_request_code(
+        &self,
+        email: String,
+        device_name: Option<String>,
+    ) -> Result<BlipRequestCodeResult>;
+    async fn blip_login_complete(&self, code: String) -> Result<BlipLoginResult>;
+    async fn blip_logout(&self) -> Result<()>;
+    async fn blip_contacts(&self) -> Result<Vec<BlipDeviceInfo>>;
+    async fn blip_search(&self, query: String, limit: Option<u32>) -> Result<Vec<BlipDeviceInfo>>;
+    async fn blip_send(&self, to: String, paths: Vec<PathBuf>) -> Result<TransferId>;
+    async fn blip_accept(&self, id: TransferId, dest: Option<PathBuf>) -> Result<()>;
+    async fn blip_reject(&self, id: TransferId) -> Result<()>;
+    async fn blip_pause(&self, id: TransferId) -> Result<()>;
+    async fn blip_resume(&self, id: TransferId) -> Result<()>;
+    async fn blip_cancel(&self, id: TransferId) -> Result<()>;
+    async fn blip_transfers(&self) -> Result<Vec<BlipTransferSummary>>;
+    async fn blip_set_level(&self, level: BlipInteropLevel) -> Result<BlipStatus>;
+}
+
+pub(crate) fn annotate_transfer_json(
+    val: &mut serde_json::Value,
+    id: TransferId,
+    backend: &dyn Backend,
+) {
+    if let Some((user_id, device_id)) = backend.blip_transfer_meta(id) {
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("protocol".into(), serde_json::Value::String("blip".into()));
+            obj.insert("blip_user_id".into(), serde_json::Value::String(user_id));
+            obj.insert(
+                "blip_device_id".into(),
+                serde_json::Value::String(device_id),
+            );
+        }
+    }
 }
 
 fn parse_params<T: serde::de::DeserializeOwned>(val: &serde_json::Value) -> Result<T> {
@@ -102,12 +146,20 @@ async fn dispatch_inner(backend: &dyn Backend, req: &RpcRequest) -> Result<serde
         }
         methods::TRANSFERS_LIST => {
             let r = backend.transfers_list().await?;
-            Ok(serde_json::to_value(r)?)
+            let mut items = Vec::with_capacity(r.len());
+            for t in r {
+                let mut v = serde_json::to_value(&t)?;
+                annotate_transfer_json(&mut v, t.id, backend);
+                items.push(v);
+            }
+            Ok(serde_json::Value::Array(items))
         }
         methods::TRANSFERS_GET => {
             let p: TransferIdParams = parse_params(&req.params)?;
             let r = backend.transfers_get(p.id).await?;
-            Ok(serde_json::to_value(r)?)
+            let mut v = serde_json::to_value(&r)?;
+            annotate_transfer_json(&mut v, r.id, backend);
+            Ok(v)
         }
         methods::SEND => {
             let p: SendParams = parse_params(&req.params)?;
@@ -197,6 +249,74 @@ async fn dispatch_inner(backend: &dyn Backend, req: &RpcRequest) -> Result<serde
         methods::SHUTDOWN => {
             backend.shutdown().await?;
             Ok(serde_json::Value::Bool(true))
+        }
+        methods::BLIP_STATUS => {
+            let r = backend.blip_status().await?;
+            Ok(serde_json::to_value(r)?)
+        }
+        methods::BLIP_LOGIN_REQUEST_CODE => {
+            let p: BlipLoginRequestCodeParams = parse_params(&req.params)?;
+            let r = backend
+                .blip_login_request_code(p.email, p.device_name)
+                .await?;
+            Ok(serde_json::to_value(r)?)
+        }
+        methods::BLIP_LOGIN_COMPLETE => {
+            let p: BlipLoginCompleteParams = parse_params(&req.params)?;
+            let r = backend.blip_login_complete(p.code).await?;
+            Ok(serde_json::to_value(r)?)
+        }
+        methods::BLIP_LOGOUT => {
+            backend.blip_logout().await?;
+            Ok(serde_json::Value::Bool(true))
+        }
+        methods::BLIP_CONTACTS => {
+            let r = backend.blip_contacts().await?;
+            Ok(serde_json::to_value(r)?)
+        }
+        methods::BLIP_SEARCH => {
+            let p: BlipSearchParams = parse_params(&req.params)?;
+            let r = backend.blip_search(p.query, p.limit).await?;
+            Ok(serde_json::to_value(r)?)
+        }
+        methods::BLIP_SEND => {
+            let p: BlipSendParams = parse_params(&req.params)?;
+            let id = backend.blip_send(p.to, p.paths).await?;
+            Ok(serde_json::to_value(SendResult { id })?)
+        }
+        methods::BLIP_ACCEPT => {
+            let p: BlipAcceptParams = parse_params(&req.params)?;
+            backend.blip_accept(p.id, p.dest).await?;
+            Ok(serde_json::Value::Bool(true))
+        }
+        methods::BLIP_REJECT => {
+            let p: TransferIdParams = parse_params(&req.params)?;
+            backend.blip_reject(p.id).await?;
+            Ok(serde_json::Value::Bool(true))
+        }
+        methods::BLIP_PAUSE => {
+            let p: TransferIdParams = parse_params(&req.params)?;
+            backend.blip_pause(p.id).await?;
+            Ok(serde_json::Value::Bool(true))
+        }
+        methods::BLIP_RESUME => {
+            let p: TransferIdParams = parse_params(&req.params)?;
+            backend.blip_resume(p.id).await?;
+            Ok(serde_json::Value::Bool(true))
+        }
+        methods::BLIP_CANCEL => {
+            let p: TransferIdParams = parse_params(&req.params)?;
+            backend.blip_cancel(p.id).await?;
+            Ok(serde_json::Value::Bool(true))
+        }
+        methods::BLIP_TRANSFERS => {
+            let r = backend.blip_transfers().await?;
+            Ok(serde_json::to_value(r)?)
+        }
+        methods::BLIP_SET_LEVEL => {
+            let p: BlipSetLevelParams = parse_params(&req.params)?;
+            let r = backend.blip_set_level(p.level).await?;
+            Ok(serde_json::to_value(r)?)
         }
         other => Err(IpcError::Rpc {
             code: codes::METHOD_NOT_FOUND,
