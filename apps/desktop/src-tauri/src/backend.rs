@@ -1,0 +1,494 @@
+//! Backend selection & embedded configuration support.
+//!
+//! On desktop, connects to `fileshared` via `IpcBackend` (auto-starting the daemon
+//! if it isn't running yet) and falls back to an in-process `EmbeddedBackend`.
+//! On iOS and Android, always runs `EmbeddedBackend` inside the app sandbox.
+
+use fileshare_core::{
+    engine::{Node, NodeBuilder, NodeConfig},
+    store::write_atomic,
+    transport::{tcp::TcpTransport, Transport},
+    Identity,
+};
+use fileshare_ipc::{
+    endpoint::default_endpoint_with_state, Backend, ConfigHandler, EmbeddedBackend, Endpoint,
+    IpcBackend, IpcError, Result as IpcResult,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, RwLock},
+    time::Duration,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackendMode {
+    Daemon,
+    Embedded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BlipLevel {
+    #[default]
+    Off,
+    Signaling,
+    Full,
+}
+
+/// Mirror of `fileshare-daemon`'s `DaemonConfig` shape for embedded mode so the
+/// UI can use a uniform config schema regardless of backend mode.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmbeddedSettingsConfig {
+    pub node: NodeSettingsSection,
+    pub transports: TransportsSettingsSection,
+    pub discovery: DiscoverySettingsSection,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodeSettingsSection {
+    pub display_name: Option<String>,
+    pub state_dir: Option<PathBuf>,
+    pub download_dir: Option<PathBuf>,
+    pub chunk_size: u32,
+    pub max_inflight: usize,
+    pub keep_partial_on_cancel: bool,
+    pub max_sessions_per_peer: usize,
+}
+
+impl Default for NodeSettingsSection {
+    fn default() -> Self {
+        Self {
+            display_name: default_device_name(),
+            state_dir: None,
+            download_dir: None,
+            chunk_size: 256 * 1024,
+            max_inflight: 64,
+            keep_partial_on_cancel: false,
+            max_sessions_per_peer: 4,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TransportsSettingsSection {
+    pub tcp: bool,
+    pub tcp_bind: String,
+    pub quic: bool,
+    pub quic_bind: String,
+    pub relay: bool,
+    pub webrtc: bool,
+    pub blip: bool,
+}
+
+impl Default for TransportsSettingsSection {
+    fn default() -> Self {
+        Self {
+            tcp: true,
+            tcp_bind: "0.0.0.0:0".to_string(),
+            quic: false,
+            quic_bind: "0.0.0.0:0".to_string(),
+            relay: false,
+            webrtc: false,
+            blip: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscoverySettingsSection {
+    pub lan: bool,
+    pub rendezvous: bool,
+    pub rendezvous_servers: Vec<String>,
+    pub mainline: bool,
+    pub kad: bool,
+    pub nostr: bool,
+    pub nostr_relays: Vec<String>,
+    pub blip: bool,
+    pub blip_level: BlipLevel,
+    pub mailbox: bool,
+}
+
+impl Default for DiscoverySettingsSection {
+    fn default() -> Self {
+        Self {
+            lan: true,
+            rendezvous: false,
+            rendezvous_servers: Vec::new(),
+            mainline: false,
+            kad: false,
+            nostr: false,
+            nostr_relays: Vec::new(),
+            blip: false,
+            blip_level: BlipLevel::Off,
+            mailbox: false,
+        }
+    }
+}
+
+fn default_device_name() -> Option<String> {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| Some("My Device".to_string()))
+}
+
+impl EmbeddedSettingsConfig {
+    pub fn load_or_default(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => toml::from_str(&raw).unwrap_or_default(),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> IpcResult<()> {
+        let raw = toml::to_string_pretty(self)
+            .map_err(|e| IpcError::Protocol(format!("failed to serialize config: {e}")))?;
+        write_atomic(path, raw.as_bytes()).map_err(IpcError::from)
+    }
+
+    pub fn to_node_config(&self, state_dir: PathBuf, default_download_dir: PathBuf) -> NodeConfig {
+        let dl = self
+            .node
+            .download_dir
+            .clone()
+            .unwrap_or(default_download_dir);
+        let mut nc = NodeConfig::new(state_dir, dl);
+        nc.display_name = self.node.display_name.clone();
+        nc.chunk_size = self.node.chunk_size.clamp(
+            fileshare_core::manifest::MIN_CHUNK_SIZE,
+            fileshare_core::manifest::MAX_CHUNK_SIZE,
+        );
+        nc.max_inflight = self.node.max_inflight.max(1);
+        nc.keep_partial_on_cancel = self.node.keep_partial_on_cancel;
+        nc.max_sessions_per_peer = self.node.max_sessions_per_peer.max(1);
+        nc
+    }
+}
+
+/// TOML-backed `ConfigHandler` for `EmbeddedBackend` that also applies
+/// `display_name` and `download_dir` live to the running [`Node`].
+pub struct EmbeddedConfigHandler {
+    node: Node,
+    cfg: Arc<RwLock<EmbeddedSettingsConfig>>,
+    path: PathBuf,
+    state_dir: PathBuf,
+    default_download_dir: PathBuf,
+}
+
+impl EmbeddedConfigHandler {
+    pub fn new(
+        node: Node,
+        cfg: EmbeddedSettingsConfig,
+        path: PathBuf,
+        state_dir: PathBuf,
+        default_download_dir: PathBuf,
+    ) -> Self {
+        Self {
+            node,
+            cfg: Arc::new(RwLock::new(cfg)),
+            path,
+            state_dir,
+            default_download_dir,
+        }
+    }
+
+    fn effective_snapshot(&self, cfg: &EmbeddedSettingsConfig) -> IpcResult<serde_json::Value> {
+        let mut val = serde_json::to_value(cfg)?;
+        if let Some(node_obj) = val.get_mut("node").and_then(|v| v.as_object_mut()) {
+            if node_obj
+                .get("state_dir")
+                .is_none_or(|v| v.is_null())
+            {
+                node_obj.insert(
+                    "state_dir".to_string(),
+                    serde_json::to_value(&self.state_dir)?,
+                );
+            }
+            if node_obj
+                .get("download_dir")
+                .is_none_or(|v| v.is_null())
+            {
+                node_obj.insert(
+                    "download_dir".to_string(),
+                    serde_json::to_value(&self.default_download_dir)?,
+                );
+            }
+        }
+        Ok(val)
+    }
+}
+
+impl ConfigHandler for EmbeddedConfigHandler {
+    fn get(&self, key: Option<&str>) -> IpcResult<serde_json::Value> {
+        let guard = self.cfg.read().unwrap();
+        let val = self.effective_snapshot(&guard)?;
+        match key {
+            None => Ok(val),
+            Some(k) => {
+                let mut cur = &val;
+                for part in k.split('.') {
+                    cur = cur
+                        .get(part)
+                        .ok_or_else(|| IpcError::NotFound(format!("unknown config key {k:?}")))?;
+                }
+                Ok(serde_json::json!({ k: cur.clone() }))
+            }
+        }
+    }
+
+    fn set(&self, key: &str, value: serde_json::Value) -> IpcResult<serde_json::Value> {
+        let mut guard = self.cfg.write().unwrap();
+        let mut root = serde_json::to_value(&*guard)?;
+
+        let parts: Vec<&str> = key.split('.').collect();
+        if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+            return Err(IpcError::InvalidParams(format!("invalid config key {key:?}")));
+        }
+
+        let mut target = &mut root;
+        for part in &parts[..parts.len() - 1] {
+            target = target
+                .get_mut(*part)
+                .ok_or_else(|| IpcError::NotFound(format!("unknown config section {part:?}")))?;
+        }
+        let last = parts[parts.len() - 1];
+        let obj = target
+            .as_object_mut()
+            .ok_or_else(|| IpcError::InvalidParams(format!("cannot index into {key:?}")))?;
+        if !obj.contains_key(last) {
+            return Err(IpcError::NotFound(format!("unknown config key {key:?}")));
+        }
+        obj.insert(last.to_string(), value);
+
+        let updated: EmbeddedSettingsConfig = serde_json::from_value(root)
+            .map_err(|e| IpcError::InvalidParams(format!("invalid value for {key:?}: {e}")))?;
+
+        updated.save(&self.path)?;
+
+        // Apply live changes supported by `Node`.
+        if key == "node.display_name" {
+            let node = self.node.clone();
+            let name = updated.node.display_name.clone();
+            tokio::spawn(async move {
+                node.set_display_name(name).await;
+            });
+        } else if key == "node.download_dir" {
+            let dir = updated
+                .node
+                .download_dir
+                .clone()
+                .unwrap_or_else(|| self.default_download_dir.clone());
+            self.node.set_download_dir(dir);
+        }
+
+        let snap = self.effective_snapshot(&updated)?;
+        *guard = updated;
+        Ok(snap)
+    }
+}
+
+pub struct ConnectedBackend {
+    pub backend: Arc<dyn Backend>,
+    pub mode: BackendMode,
+    pub download_dir: PathBuf,
+}
+
+/// Connect to the daemon on desktop (auto-starting `fileshared` if absent),
+/// or fall back to an in-process `EmbeddedBackend`.
+pub async fn connect_backend(
+    state_dir: PathBuf,
+    download_dir: PathBuf,
+) -> Result<ConnectedBackend, String> {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let endpoint = default_endpoint_with_state(&state_dir);
+        if let Some(client) = try_connect_or_autostart(&endpoint).await {
+            let resolved_dl = resolve_backend_download_dir(&client, &download_dir).await;
+            return Ok(ConnectedBackend {
+                backend: Arc::new(client),
+                mode: BackendMode::Daemon,
+                download_dir: resolved_dl,
+            });
+        }
+    }
+
+    start_embedded_backend(state_dir, download_dir).await
+}
+
+pub async fn start_embedded_backend(
+    state_dir: PathBuf,
+    download_dir: PathBuf,
+) -> Result<ConnectedBackend, String> {
+    std::fs::create_dir_all(&state_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&download_dir).map_err(|e| e.to_string())?;
+
+    let cfg_path = state_dir.join("embedded-config.toml");
+    let mut embedded_cfg = EmbeddedSettingsConfig::load_or_default(&cfg_path);
+    if embedded_cfg.node.download_dir.is_none() {
+        embedded_cfg.node.download_dir = Some(download_dir.clone());
+    }
+
+    let identity = Identity::load_or_create(&state_dir.join("identity.key"))
+        .map_err(|e| format!("failed to load device identity: {e}"))?;
+    let node_cfg = embedded_cfg.to_node_config(state_dir.clone(), download_dir.clone());
+    let effective_dl = node_cfg.download_dir.clone();
+
+    let bind = embedded_cfg
+        .transports
+        .tcp_bind
+        .parse()
+        .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap());
+    let tcp: Arc<dyn Transport> = Arc::new(TcpTransport { bind });
+
+    let node = NodeBuilder::new(identity, node_cfg)
+        .transport(tcp)
+        .start()
+        .await
+        .map_err(|e| format!("failed to start embedded node: {e}"))?;
+
+    let handler = Arc::new(EmbeddedConfigHandler::new(
+        node.clone(),
+        embedded_cfg,
+        cfg_path,
+        state_dir,
+        download_dir,
+    ));
+
+    let backend = Arc::new(
+        EmbeddedBackend::new(node)
+            .with_config_handler(handler)
+            .with_version(env!("CARGO_PKG_VERSION")),
+    );
+
+    Ok(ConnectedBackend {
+        backend,
+        mode: BackendMode::Embedded,
+        download_dir: effective_dl,
+    })
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+async fn resolve_backend_download_dir(backend: &IpcBackend, fallback: &Path) -> PathBuf {
+    match backend.config_get(Some("node.download_dir".into())).await {
+        Ok(val) => val
+            .get("node.download_dir")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| fallback.to_path_buf()),
+        Err(_) => fallback.to_path_buf(),
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+async fn try_connect_or_autostart(endpoint: &Endpoint) -> Option<IpcBackend> {
+    match IpcBackend::connect(endpoint.clone()).await {
+        Ok(client) => return Some(client),
+        Err(e) if e.is_not_running() => {
+            tracing::info!("fileshared not running at {endpoint}; attempting auto-start");
+        }
+        Err(e) => {
+            tracing::warn!("IPC connect error ({e}); falling back to embedded backend");
+            return None;
+        }
+    }
+
+    if !spawn_fileshared_detached() {
+        return None;
+    }
+
+    // Poll briefly while fileshared initializes its socket/pipe.
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if let Ok(client) = IpcBackend::connect(endpoint.clone()).await {
+            tracing::info!("connected to auto-started fileshared at {endpoint}");
+            return Some(client);
+        }
+    }
+
+    tracing::warn!("timed out waiting for auto-started fileshared; falling back to embedded node");
+    None
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn find_fileshared_binary() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("FILESHARED_BIN") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let bin_name = if cfg!(windows) {
+        "fileshared.exe"
+    } else {
+        "fileshared"
+    };
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(bin_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+
+    // Fallback to PATH lookup via `which`-style scan so we don't accidentally
+    // execute a broken command without checking.
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn spawn_fileshared_detached() -> bool {
+    let Some(bin) = find_fileshared_binary() else {
+        tracing::info!("fileshared binary not found next to app or on PATH");
+        return false;
+    };
+
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+    }
+
+    match cmd.spawn() {
+        Ok(child) => {
+            tracing::info!(pid = child.id(), path = %bin.display(), "spawned fileshared");
+            true
+        }
+        Err(e) => {
+            tracing::warn!(path = %bin.display(), "failed to spawn fileshared: {e}");
+            false
+        }
+    }
+}
