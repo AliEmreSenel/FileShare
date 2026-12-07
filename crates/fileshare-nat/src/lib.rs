@@ -1,3 +1,14 @@
-//! NAT traversal and QUIC transport: STUN, ICE-style hole punching, port mapping, TURN
-//!
-//! Placeholder: see docs/ARCHITECTURE.md.
+//! Shared-socket QUIC and NAT traversal for the FileShare protocol core.
+
+pub mod candidate;
+pub mod datagram;
+pub mod ice;
+pub mod quic;
+pub mod stun;
+pub mod turn;
+
+#[cfg(feature = "port-mapping")]
+pub mod port_mapping;
+
+pub use ice::{IceConfig, IceTransport, Signaling};
+pub use quic::QuicTransport;
