@@ -672,3 +672,46 @@ async fn relay_stream_eof_on_shutdown_and_transport_agnostic_hub() {
     client_b.shutdown();
     srv.stop().await;
 }
+
+/// A daemon may start while the server is unreachable: `start` must not
+/// fail and must connect, publish and serve lookups once the server is up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_while_server_offline_then_connects() {
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+    let id = Identity::generate();
+    let mut cfg = ClientConfig::new(format!("ws://{addr}/v2/ws"));
+    cfg.reconnect_base = Duration::from_millis(50);
+    cfg.reconnect_max = Duration::from_millis(200);
+    let client = RendezvousClient::start(cfg, id.clone()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let server = ServerGuard::start_on_addr(addr, HubConfig::default()).await;
+    let rec = PeerRecord {
+        peer: id.peer_id(),
+        seq: 1,
+        expires_at: fileshare_core::store::now_secs() + 600,
+        name: Some("late".into()),
+        handle: None,
+        addresses: vec![client.relay_address()],
+    }
+    .sign(&id)
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if client.publish(&rec).await.is_ok() {
+            if let Ok(found) = client.lookup(&id.peer_id()).await {
+                if !found.is_empty() {
+                    break;
+                }
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "client never connected");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Server-allocated nameplate through the Discovery trait.
+    let np = Discovery::claim_nameplate(&client, &rec).await.unwrap();
+    assert!(!np.is_empty());
+    client.shutdown();
+    server.stop().await;
+}
