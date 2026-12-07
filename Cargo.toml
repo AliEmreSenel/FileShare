@@ -46,7 +46,7 @@ ratatui = "0.29"
 crossterm = "0.28"
 indicatif = "0.17"
 qrcode = { version = "0.14", default-features = false }
-toml = "0.8"
+toml = "1.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"
 url = "2.5"
@@ -54,6 +54,11 @@ libc = "0.2"
 fs2 = "0.4"
 assert_cmd = "2"
 predicates = "3"
+axum = { version = "0.8", features = ["multipart", "macros", "ws"] }
+base64 = "0.22"
+rand = "0.9"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 
 [profile.release]
 lto = "thin"
