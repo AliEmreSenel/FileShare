@@ -151,94 +151,84 @@ fn register_rendezvous(
     (builder, discoveries)
 }
 
-fn register_lan_discovery(cfg: &DaemonConfig, _identity: &Identity) -> Vec<Arc<dyn Discovery>> {
-    if !cfg.discovery.lan {
-        return Vec::new();
+/// Backend tuning for the decentralised discovery crate: `[discovery.backends.*]`
+/// tables in the daemon config, with the simple `discovery.<name>` booleans
+/// (and `discovery.nostr_relays`) taking precedence.
+#[cfg(any(
+    feature = "discovery-lan",
+    feature = "discovery-mainline",
+    feature = "discovery-kad",
+    feature = "discovery-nostr"
+))]
+fn discovery_backend_config(cfg: &DaemonConfig) -> fileshare_discovery::DiscoveryConfig {
+    let mut dc: fileshare_discovery::DiscoveryConfig =
+        match toml::Value::Table(cfg.discovery.backends.clone()).try_into() {
+            Ok(dc) => dc,
+            Err(e) => {
+                tracing::warn!("invalid [discovery.backends] config, using defaults: {e}");
+                fileshare_discovery::DiscoveryConfig::default()
+            }
+        };
+    dc.lan.enabled = cfg.discovery.lan;
+    dc.mainline.enabled = cfg.discovery.mainline;
+    dc.kad.enabled = cfg.discovery.kad;
+    dc.nostr.enabled = cfg.discovery.nostr;
+    if !cfg.discovery.nostr_relays.is_empty() {
+        dc.nostr.relays = cfg.discovery.nostr_relays.clone();
     }
-    #[cfg(feature = "discovery-lan")]
-    {
-        // TODO(fileshare-discovery):
-        // Expected constructor signature:
-        //   let lan = fileshare_discovery::lan::LanDiscovery::new(identity.peer_id())?;
-        //   return vec![Arc::new(lan)];
-        tracing::warn!("feature `discovery-lan` enabled, awaiting fileshare-discovery::lan");
-    }
-    #[cfg(not(feature = "discovery-lan"))]
-    {
-        tracing::debug!(
-            "discovery.lan=true in config, skipping because cargo feature `discovery-lan` is not enabled"
-        );
-    }
-    Vec::new()
+    dc
 }
 
-fn register_mainline_discovery(cfg: &DaemonConfig, _identity: &Identity) -> Vec<Arc<dyn Discovery>> {
-    if !cfg.discovery.mainline {
-        return Vec::new();
+/// Build exactly one backend from the discovery crate (others disabled).
+#[cfg(any(
+    feature = "discovery-lan",
+    feature = "discovery-mainline",
+    feature = "discovery-kad",
+    feature = "discovery-nostr"
+))]
+fn build_one(
+    cfg: &DaemonConfig,
+    identity: &Identity,
+    keep: &str,
+) -> Vec<Arc<dyn Discovery>> {
+    let mut dc = discovery_backend_config(cfg);
+    dc.lan.enabled &= keep == "lan";
+    dc.mainline.enabled &= keep == "mainline";
+    dc.kad.enabled &= keep == "kad";
+    dc.nostr.enabled &= keep == "nostr";
+    let out = fileshare_discovery::build(&dc, identity);
+    for d in &out {
+        tracing::info!(backend = d.name(), "registered discovery");
     }
-    #[cfg(feature = "discovery-mainline")]
-    {
-        // TODO(fileshare-discovery):
-        // Expected constructor signature:
-        //   let ml = fileshare_discovery::mainline::MainlineDiscovery::new()?;
-        //   return vec![Arc::new(ml)];
-        tracing::warn!(
-            "feature `discovery-mainline` enabled, awaiting fileshare-discovery::mainline"
-        );
-    }
-    #[cfg(not(feature = "discovery-mainline"))]
-    {
-        tracing::warn!(
-            "discovery.mainline=true in config, but daemon was built without cargo feature `discovery-mainline`"
-        );
-    }
-    Vec::new()
+    out
 }
 
-fn register_kad_discovery(cfg: &DaemonConfig, _identity: &Identity) -> Vec<Arc<dyn Discovery>> {
-    if !cfg.discovery.kad {
-        return Vec::new();
-    }
-    #[cfg(feature = "discovery-kad")]
-    {
-        // TODO(fileshare-discovery):
-        // Expected constructor signature:
-        //   let kad = fileshare_discovery::kad::KadDiscovery::new(identity.clone())?;
-        //   return vec![Arc::new(kad)];
-        tracing::warn!("feature `discovery-kad` enabled, awaiting fileshare-discovery::kad");
-    }
-    #[cfg(not(feature = "discovery-kad"))]
-    {
-        tracing::warn!(
-            "discovery.kad=true in config, but daemon was built without cargo feature `discovery-kad`"
-        );
-    }
-    Vec::new()
+macro_rules! discovery_hook {
+    ($fn_name:ident, $field:ident, $feature:literal, $key:literal) => {
+        fn $fn_name(cfg: &DaemonConfig, identity: &Identity) -> Vec<Arc<dyn Discovery>> {
+            let _ = identity;
+            if !cfg.discovery.$field {
+                return Vec::new();
+            }
+            #[cfg(feature = $feature)]
+            {
+                return build_one(cfg, identity, $key);
+            }
+            #[cfg(not(feature = $feature))]
+            {
+                tracing::warn!(
+                    concat!("discovery.", $key, "=true in config, but the daemon was built without cargo feature `", $feature, "`")
+                );
+                Vec::new()
+            }
+        }
+    };
 }
 
-fn register_nostr_discovery(cfg: &DaemonConfig, _identity: &Identity) -> Vec<Arc<dyn Discovery>> {
-    if !cfg.discovery.nostr {
-        return Vec::new();
-    }
-    #[cfg(feature = "discovery-nostr")]
-    {
-        // TODO(fileshare-discovery):
-        // Expected constructor signature:
-        //   let nostr = fileshare_discovery::nostr::NostrDiscovery::new(&cfg.discovery.nostr_relays)?;
-        //   return vec![Arc::new(nostr)];
-        tracing::warn!(
-            relays = ?cfg.discovery.nostr_relays,
-            "feature `discovery-nostr` enabled, awaiting fileshare-discovery::nostr"
-        );
-    }
-    #[cfg(not(feature = "discovery-nostr"))]
-    {
-        tracing::warn!(
-            "discovery.nostr=true in config, but daemon was built without cargo feature `discovery-nostr`"
-        );
-    }
-    Vec::new()
-}
+discovery_hook!(register_lan_discovery, lan, "discovery-lan", "lan");
+discovery_hook!(register_mainline_discovery, mainline, "discovery-mainline", "mainline");
+discovery_hook!(register_kad_discovery, kad, "discovery-kad", "kad");
+discovery_hook!(register_nostr_discovery, nostr, "discovery-nostr", "nostr");
 
 fn register_webrtc(builder: NodeBuilder, cfg: &DaemonConfig, _identity: &Identity) -> NodeBuilder {
     if !cfg.transports.webrtc {

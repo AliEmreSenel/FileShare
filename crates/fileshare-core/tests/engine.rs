@@ -15,6 +15,8 @@ struct Peer {
     dir: PathBuf,
     seed: [u8; 32],
     name: String,
+    /// Deleted when the peer is dropped (keeps /tmp clean).
+    _tmp: tempfile::TempDir,
 }
 
 fn cfg(dir: &Path) -> NodeConfig {
@@ -43,11 +45,12 @@ async fn start(net: &MemNetwork, disc: &MemDiscovery, name: &str, dir: &Path, se
 }
 
 async fn peer(net: &MemNetwork, disc: &MemDiscovery, name: &str) -> Peer {
-    let dir = tempfile::tempdir().unwrap().keep();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
     let seed = Identity::generate().seed();
     let node = start(net, disc, name, &dir, seed).await;
     node.announce().await;
-    Peer { node, dir, seed, name: name.into() }
+    Peer { node, dir, seed, name: name.into(), _tmp: tmp }
 }
 
 impl Peer {

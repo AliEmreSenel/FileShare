@@ -5,5 +5,37 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["lan", "mainline", "kad", "nostr"]
+lan = ["dep:mdns-sd", "dep:socket2"]
+mainline = ["dep:mainline"]
+kad = ["dep:libp2p"]
+nostr = ["dep:tokio-tungstenite", "dep:rustls", "dep:k256", "dep:sha2", "dep:hex", "dep:url"]
+
 [dependencies]
 fileshare-core.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+postcard.workspace = true
+blake3.workspace = true
+ed25519-dalek.workspace = true
+data-encoding.workspace = true
+getrandom.workspace = true
+futures.workspace = true
+tracing.workspace = true
+
+mdns-sd = { workspace = true, optional = true }
+socket2 = { workspace = true, optional = true }
+mainline = { workspace = true, optional = true }
+libp2p = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+k256 = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
