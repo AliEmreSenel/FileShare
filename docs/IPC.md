@@ -40,7 +40,7 @@ GUI uses, so no daemon is needed there.
 
 ## Blip interoperability (`blip.*`)
 
-When `fileshared` is built with the `blip` feature, Blip transfers are bridged
+When `fileshared` runs with a Blip bridge extension (built out of tree), Blip transfers are bridged
 into `subscribe` events, `transfers.list`, and `transfers.get` alongside native
 FileShare transfers. On the JSON wire, Blip transfer objects and transfer-scoped
 event notifications include `"protocol": "blip"` plus `"blip_user_id"` and

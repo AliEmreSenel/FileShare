@@ -12,6 +12,8 @@ async fn daemon_binary_serves_ipc_persists_config_and_shuts_down_cleanly() {
     let dl = dir.path().join("downloads");
     let cfg = dir.path().join("daemon.toml");
     let sock = dir.path().join("daemon.sock");
+    // Keep the test offline: no default public server, no LAN traffic.
+    std::fs::write(&cfg, "[discovery]\nrendezvous = false\nlan = false\n\n[transports]\nrelay = false\n").unwrap();
 
     let bin = env!("CARGO_BIN_EXE_fileshared");
     let mut child = Command::new(bin)
