@@ -13,7 +13,7 @@ members = [
     "crates/fileshare-daemon",
     "crates/fileshare-cli",
     "crates/fileshare-tui",
-    # "apps/desktop/src-tauri" is added by the GUI work.
+    "apps/desktop/src-tauri",
 ]
 
 [workspace.package]

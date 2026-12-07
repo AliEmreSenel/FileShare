@@ -1,0 +1,155 @@
+export type Role = 'Sender' | 'Receiver';
+
+export type TransferStatus =
+  | 'Offered'
+  | 'AwaitingDecision'
+  | 'Active'
+  | 'Completed'
+  | { Rejected: { reason: string } }
+  | { Cancelled: { by_local: boolean; reason: string } }
+  | { Failed: { reason: string } };
+
+export interface LinkInfo {
+  transport: string;
+  remote: string;
+  relayed: boolean;
+}
+
+export interface FileSummary {
+  index: number;
+  path: string;
+  size: number;
+  root: string;
+  mime: string | null;
+  accepted: boolean;
+  bytes_done: number;
+  destination: string | null;
+  complete: boolean;
+}
+
+export interface TransferSummary {
+  id: string;
+  role: Role;
+  peer: string;
+  peer_name: string | null;
+  peer_fingerprint: string;
+  peer_verified: boolean;
+  sas: string;
+  status: TransferStatus;
+  paused_local: boolean;
+  paused_remote: boolean;
+  message: string | null;
+  files: FileSummary[];
+  bytes_total: number;
+  bytes_done: number;
+  dest_dir: string | null;
+  paths: LinkInfo[];
+  created_at: number;
+}
+
+export interface PeerEntry {
+  peer: string | null;
+  name: string | null;
+  handle: string | null;
+  verified: boolean;
+  auto_accept: boolean;
+  dest_dir: string | null;
+  addresses: string[];
+  last_seen: number;
+}
+
+export interface PeerRecord {
+  peer: string;
+  seq: number;
+  expires_at: number;
+  name: string | null;
+  handle: string | null;
+  addresses: string[];
+}
+
+export interface GuiStatus {
+  peer_id: string;
+  fingerprint: string;
+  name: string | null;
+  listen: string[];
+  discovery: string[];
+  version: string;
+  mode: 'daemon' | 'embedded';
+  download_dir: string;
+  state_dir: string;
+}
+
+export interface CodeWithQr {
+  code: string;
+  qr_uri: string;
+  qr_svg: string;
+}
+
+export interface QrPayload {
+  uri: string;
+  svg: string;
+}
+
+export type BlipLevel = 'off' | 'signaling' | 'full';
+
+export interface AppConfig {
+  node: {
+    display_name: string | null;
+    state_dir?: string | null;
+    download_dir: string | null;
+    chunk_size: number;
+    max_inflight: number;
+    keep_partial_on_cancel: boolean;
+    max_sessions_per_peer: number;
+  };
+  transports: {
+    tcp: boolean;
+    tcp_bind: string;
+    quic: boolean;
+    quic_bind: string;
+    relay: boolean;
+    webrtc: boolean;
+    blip: boolean;
+  };
+  discovery: {
+    lan: boolean;
+    rendezvous: boolean;
+    rendezvous_servers: string[];
+    mainline: boolean;
+    kad: boolean;
+    nostr: boolean;
+    nostr_relays: string[];
+    blip: boolean;
+    blip_level: BlipLevel;
+    mailbox?: boolean;
+  };
+  gui?: {
+    notify_offers: boolean;
+    notify_completions: boolean;
+    mailbox_opt_in: boolean;
+  };
+}
+
+export type BackendEvent =
+  | { type: 'offer_received'; transfer: TransferSummary }
+  | { type: 'transfer_updated'; transfer: TransferSummary }
+  | { type: 'progress'; id: string; bytes_done: number; bytes_total: number }
+  | { type: 'file_completed'; id: string; index: number; path: string }
+  | { type: 'session_up'; peer: string; info: LinkInfo; suite: string }
+  | { type: 'session_down'; peer: string; reason: string }
+  | { type: 'warning'; id: string | null; peer: string | null; message: string };
+
+export type ViewTab = 'home' | 'receive' | 'transfers' | 'settings';
+
+export interface SpeedSample {
+  lastBytes: number;
+  lastAtMs: number;
+  bytesPerSec: number;
+}
+
+export interface ToastItem {
+  id: number;
+  tone: 'info' | 'success' | 'error';
+  message: string;
+}
+

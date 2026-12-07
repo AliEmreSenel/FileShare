@@ -1,0 +1,341 @@
+//! Tauri 2 application bootstrap, tray menu, deep-link routing, and event streaming.
+
+pub mod backend;
+pub mod commands;
+pub mod prefs;
+pub mod qr_svg;
+
+use crate::{
+    backend::{connect_backend, BackendMode},
+    commands::{AppState, BackendService},
+};
+use fileshare_core::{engine::Event, store::Status};
+use std::{path::PathBuf, sync::Arc};
+use tauri::{Emitter, Manager};
+use tauri_plugin_deep_link::DeepLinkExt;
+use tauri_plugin_notification::NotificationExt;
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use tauri::{
+    menu::{MenuBuilder, MenuItemBuilder},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
+
+fn resolve_app_dirs(app: &tauri::App) -> (PathBuf, PathBuf) {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let state_dir = app
+            .path()
+            .app_local_data_dir()
+            .or_else(|_| app.path().app_data_dir())
+            .unwrap_or_else(|_| fileshare_core::engine::default_dirs("fileshare").0);
+        let dl_dir = app
+            .path()
+            .download_dir()
+            .unwrap_or_else(|_| state_dir.join("Downloads"));
+        (state_dir, dl_dir)
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let _ = app;
+        fileshare_core::engine::default_dirs("fileshare")
+    }
+}
+
+fn handle_incoming_urls(app: &tauri::AppHandle, service: &BackendService, urls: Vec<String>) {
+    for raw in urls {
+        let trimmed = raw.trim().to_string();
+        if trimmed.starts_with("fileshare://") {
+            service.push_deep_link(trimmed.clone());
+            let _ = app.emit("fileshare://deep-link", trimmed);
+        }
+    }
+    focus_main_window(app);
+}
+
+fn focus_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn setup_desktop_tray(
+    app: &tauri::AppHandle,
+    mode: BackendMode,
+) -> tauri::Result<tauri::menu::MenuItem<tauri::Wry>> {
+    let mode_label = match mode {
+        BackendMode::Daemon => "Status: Connected to daemon",
+        BackendMode::Embedded => "Status: Embedded mode",
+    };
+    let status_item = MenuItemBuilder::with_id("tray_status", mode_label)
+        .enabled(false)
+        .build(app)?;
+    let send_item = MenuItemBuilder::with_id("tray_send", "Send files…").build(app)?;
+    let show_item = MenuItemBuilder::with_id("tray_show", "Open FileShare").build(app)?;
+    let quit_item = MenuItemBuilder::with_id("tray_quit", "Quit").build(app)?;
+
+    let menu = MenuBuilder::new(app)
+        .item(&status_item)
+        .separator()
+        .item(&send_item)
+        .item(&show_item)
+        .separator()
+        .item(&quit_item)
+        .build()?;
+
+    let tray_icon_bytes = include_bytes!("../icons/tray.png");
+    let icon = tauri::image::Image::from_bytes(tray_icon_bytes)?;
+
+    TrayIconBuilder::with_id("main-tray")
+        .icon(icon)
+        .tooltip("FileShare")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "tray_send" => {
+                focus_main_window(app);
+                let _ = app.emit("fileshare://tray-send", ());
+            }
+            "tray_show" => {
+                focus_main_window(app);
+            }
+            "tray_quit" => {
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                focus_main_window(tray.app_handle());
+            }
+        })
+        .build(app)?;
+
+    Ok(status_item)
+}
+
+fn spawn_event_stream(
+    app: tauri::AppHandle,
+    service: Arc<BackendService>,
+    #[cfg(not(any(target_os = "ios", target_os = "android")))] tray_status: Option<
+        tauri::menu::MenuItem<tauri::Wry>,
+    >,
+) {
+    tauri::async_runtime::spawn(async move {
+        let mut rx = match service.backend().subscribe().await {
+            Ok(rx) => rx,
+            Err(e) => {
+                tracing::error!("failed to subscribe to backend events: {e}");
+                return;
+            }
+        };
+
+        let mut active_count: usize = 0;
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    match &ev {
+                        Event::OfferReceived { transfer } => {
+                            service.unhide_peer(&transfer.peer.to_string());
+                            if service.should_notify_offer() {
+                                let sender = transfer
+                                    .peer_name
+                                    .as_deref()
+                                    .unwrap_or(&transfer.peer_fingerprint);
+                                let body = format!(
+                                    "{sender} wants to send {} file(s)",
+                                    transfer.files.len()
+                                );
+                                let _ = app
+                                    .notification()
+                                    .builder()
+                                    .title("Incoming transfer offer")
+                                    .body(body)
+                                    .show();
+                            }
+                        }
+                        Event::TransferUpdated { transfer } => {
+                            if transfer.status == Status::Completed
+                                && service.should_notify_completion()
+                            {
+                                let peer = transfer
+                                    .peer_name
+                                    .as_deref()
+                                    .unwrap_or(&transfer.peer_fingerprint);
+                                let _ = app
+                                    .notification()
+                                    .builder()
+                                    .title("Transfer complete")
+                                    .body(format!("Finished transfer with {peer}"))
+                                    .show();
+                            }
+                            if let Ok(all) = service.list_transfers().await {
+                                active_count = all
+                                    .iter()
+                                    .filter(|t| {
+                                        matches!(
+                                            t.status,
+                                            Status::Active | Status::Offered | Status::AwaitingDecision
+                                        )
+                                    })
+                                    .count();
+                            }
+                        }
+                        _ => {}
+                    }
+
+                    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                    if let Some(ref item) = tray_status {
+                        let base = match service.mode() {
+                            BackendMode::Daemon => "Daemon",
+                            BackendMode::Embedded => "Embedded",
+                        };
+                        let text = if active_count > 0 {
+                            format!("Status: {base} · {active_count} active")
+                        } else {
+                            format!("Status: {base} · Idle")
+                        };
+                        let _ = item.set_text(text);
+                    }
+
+                    let _ = app.emit("fileshare://event", &ev);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!("event stream lagged by {n} messages");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    let _ = app.emit("fileshare://backend-disconnected", ());
+                    break;
+                }
+            }
+        }
+    });
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .try_init();
+
+    let mut builder = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_deep_link::init());
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            let urls: Vec<String> = args
+                .into_iter()
+                .filter(|a| a.starts_with("fileshare://"))
+                .collect();
+            if let Some(state) = app.try_state::<AppState>() {
+                handle_incoming_urls(app, &state.0, urls);
+            } else {
+                focus_main_window(app);
+            }
+        }));
+    }
+
+    builder
+        .setup(|app| {
+            let (state_dir, download_dir) = resolve_app_dirs(app);
+            let connected = tauri::async_runtime::block_on(connect_backend(
+                state_dir.clone(),
+                download_dir,
+            ))
+            .map_err(std::io::Error::other)?;
+
+            let service = Arc::new(BackendService::new(
+                connected.backend,
+                connected.mode,
+                state_dir,
+                connected.download_dir,
+            ));
+
+            app.manage(AppState(service.clone()));
+
+            // Collect any startup `fileshare://` CLI arguments.
+            let initial_urls: Vec<String> = std::env::args()
+                .skip(1)
+                .filter(|a| a.starts_with("fileshare://"))
+                .collect();
+            for u in initial_urls {
+                service.push_deep_link(u);
+            }
+
+            // Register deep-link listener for runtime URL invocations (macOS/mobile/desktop).
+            let handle_for_dl = app.handle().clone();
+            let svc_for_dl = service.clone();
+            app.deep_link().on_open_url(move |event| {
+                let urls: Vec<String> = event.urls().into_iter().map(|u| u.to_string()).collect();
+                handle_incoming_urls(&handle_for_dl, &svc_for_dl, urls);
+            });
+
+            if let Ok(Some(urls)) = app.deep_link().get_current() {
+                for u in urls {
+                    service.push_deep_link(u.to_string());
+                }
+            }
+
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            let tray_status = match setup_desktop_tray(app.handle(), connected.mode) {
+                Ok(item) => Some(item),
+                Err(e) => {
+                    tracing::warn!("desktop tray icon unavailable: {e}");
+                    None
+                }
+            };
+
+            spawn_event_stream(
+                app.handle().clone(),
+                service,
+                #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                tray_status,
+            );
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_status,
+            commands::list_transfers,
+            commands::get_transfer,
+            commands::send_files,
+            commands::accept_transfer,
+            commands::reject_transfer,
+            commands::pause_transfer,
+            commands::resume_transfer,
+            commands::retry_transfer,
+            commands::cancel_transfer,
+            commands::remove_transfer,
+            commands::list_peers,
+            commands::list_nearby_peers,
+            commands::update_peer,
+            commands::add_peer,
+            commands::remove_peer,
+            commands::peer_sas,
+            commands::create_code,
+            commands::pair_code,
+            commands::my_qr,
+            commands::import_qr,
+            commands::get_config,
+            commands::set_config,
+            commands::preview_offer_paths,
+            commands::take_pending_deep_links,
+            commands::take_pending_shared_paths,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running FileShare");
+}

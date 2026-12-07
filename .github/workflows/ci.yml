@@ -1,0 +1,208 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-check:
+    name: Rust Test & Clippy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Build frontend assets
+        working-directory: apps/desktop
+        run: |
+          bun install --frozen-lockfile || bun install
+          bun run check
+          bun run test
+          bun run build
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Workspace clippy
+        run: |
+          cargo clippy --workspace --all-targets --locked
+          cargo clippy -p fileshare-desktop --no-deps --all-targets --locked -- -D warnings
+
+  desktop-bundle:
+    name: Desktop Bundle (${{ matrix.label }})
+    needs: rust-check
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            args: ""
+          - label: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            args: "--target x86_64-apple-darwin"
+          - label: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            args: "--target aarch64-apple-darwin"
+          - label: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            args: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend packages
+        working-directory: apps/desktop
+        run: bun install --frozen-lockfile || bun install
+
+      - name: Build daemon binary (fileshared)
+        run: cargo build --release --locked -p fileshare-daemon --target ${{ matrix.target }}
+
+      - name: Build Tauri bundle
+        working-directory: apps/desktop
+        run: bunx tauri build ${{ matrix.args }}
+
+      - name: Upload desktop bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: fileshare-desktop-${{ matrix.label }}
+          path: |
+            target/${{ matrix.target }}/release/bundle/**/*
+            target/release/bundle/**/*
+
+  android-build:
+    name: Android APK / AAB
+    needs: rust-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK & SDK components
+        run: |
+          sdkmanager --install "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies & init Android
+        working-directory: apps/desktop
+        run: |
+          bun install --frozen-lockfile || bun install
+          bun run build
+          bunx tauri android init
+          bunx tauri android build --apk --target aarch64
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: fileshare-android-apk
+          path: apps/desktop/src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+
+  ios-macos-build:
+    name: iOS Build (macOS Runner)
+    needs: rust-check
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build unsigned iOS app via Tauri
+        working-directory: apps/desktop
+        run: |
+          bun install --frozen-lockfile || bun install
+          bun run build
+          bunx tauri ios init
+          bunx tauri ios build --export-method debugging || \
+            xcodebuild -workspace src-tauri/gen/apple/FileShare.xcodeproj/project.xcworkspace \
+              -scheme FileShare_iOS -configuration Release -sdk iphoneos \
+              CODE_SIGNING_ALLOWED=NO build
+
+  ios-linux-xtool:
+    name: iOS Build on Linux (xtool — requires Darwin SDK)
+    if: vars.ENABLE_XTOOL_IOS == 'true'
+    needs: rust-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - name: Install frontend packages
+        working-directory: apps/desktop
+        run: bun install --frozen-lockfile || bun install
+      - name: Build iOS via xtool
+        run: ./apps/desktop/scripts/ios-linux.sh --rust-only

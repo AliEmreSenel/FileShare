@@ -1,0 +1,171 @@
+# Building FileShare Desktop & Mobile (Tauri 2)
+
+`apps/desktop` is the Tauri 2 GUI for FileShare supporting **Linux**, **macOS**, **Windows**, **Android**, and **iOS**.
+
+## Architecture overview
+
+- **Frontend** (`apps/desktop/src`): Svelte 5 + Vite + TypeScript.
+- **Rust Tauri core** (`apps/desktop/src-tauri`):
+  - **Desktop**: Connects to `fileshared` over local IPC (`fileshare_ipc::IpcBackend`), automatically spawning `fileshared` if it is not running yet, and falls back to an in-process `fileshare_ipc::EmbeddedBackend` if the daemon binary is unavailable.
+  - **Mobile (iOS / Android)**: Runs `EmbeddedBackend` directly inside the app sandbox using app-local state and download directories.
+
+## Prerequisites
+
+- Rust stable toolchain (`rustc >= 1.94` recommended by Tauri 2 plugins) + Cargo
+- [Bun](https://bun.sh/) (or Node 22+)
+- Install frontend packages:
+  ```sh
+  cd apps/desktop
+  bun install
+  ```
+
+---
+
+## Linux
+
+### System dependencies (webkit2gtk-4.1, GTK3, libsoup3)
+
+- **Debian / Ubuntu**:
+  ```sh
+  sudo apt-get update
+  sudo apt-get install -y \
+    libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev \
+    libayatana-appindicator3-dev librsvg2-dev patchelf
+  ```
+- **Arch Linux**:
+  ```sh
+  sudo pacman -S webkit2gtk-4.1 gtk3 libsoup3 libappindicator-gtk3 librsvg
+  ```
+
+### Build & run
+
+```sh
+cd apps/desktop
+bun run build
+cd ../..
+cargo build -p fileshare-daemon -p fileshare-desktop
+# Or build full Tauri bundle (.deb / .AppImage):
+cd apps/desktop && bunx tauri build
+```
+
+---
+
+## macOS (x86_64 & aarch64)
+
+Requires Xcode Command Line Tools (`xcode-select --install`).
+
+```sh
+rustup target add x86_64-apple-darwin aarch64-apple-darwin
+cd apps/desktop
+bun install
+bunx tauri build --target aarch64-apple-darwin
+bunx tauri build --target x86_64-apple-darwin
+```
+
+---
+
+## Windows
+
+Requires Microsoft Visual Studio Build Tools (C++ workload) and WebView2 (pre-installed on Windows 10/11).
+
+```powershell
+cd apps\desktop
+bun install
+bunx tauri build
+```
+
+---
+
+## Android
+
+Requires JDK 17 and Android SDK + NDK (`ANDROID_HOME`, `NDK_HOME`).
+
+```sh
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+cd apps/desktop
+bun install
+bun run build
+bunx tauri android init
+bunx tauri android build --apk
+```
+
+### Share-sheet plan on Android
+
+Tauri 2 does not ship a first-party OS share-sheet plugin out of the box. The planned integration for `src-tauri/gen/android`:
+
+1. Add `ACTION_SEND` / `ACTION_SEND_MULTIPLE` `<intent-filter>` entries to `AndroidManifest.xml`.
+2. In `MainActivity.kt`, copy incoming `content://` URIs into the app cache directory (since `fileshare-core` reads local file paths) and pass the resolved paths to Rust via JNI / `fileshare://` or `BackendService::push_shared_paths`, which the frontend already drains via `take_pending_shared_paths`.
+
+---
+
+## iOS (macOS host)
+
+Requires Xcode on macOS.
+
+```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+cd apps/desktop
+bun install
+bun run build
+bunx tauri ios init
+bunx tauri ios build
+```
+
+### Share-extension plan on iOS
+
+Because iOS extensions run in a separate process:
+
+1. Add an iOS Share Extension target (`ShareExtension`) and an App Group (`group.io.fileshare.desktop`) in the generated Xcode project.
+2. Have the Share Extension copy shared items into the shared App Group container and open `fileshare://share` via `extensionContext.open(...)`.
+3. Handle `fileshare://share` in `apps/desktop/src-tauri/src/lib.rs` (via `on_open_url`), enqueueing the staged file paths into `BackendService::push_shared_paths` so the Send modal opens pre-populated.
+
+---
+
+## iOS on Linux via `xtool` (`xtool-rs`)
+
+You can cross-compile, sign, and package the iOS app from Linux using [`xtool`](https://github.com/xtool-org/xtool) / `xtool-rs` (tested with `xtool` installed at `~/.cargo/bin/xtool`).
+
+### Prerequisites on Linux
+
+1. `aarch64-apple-ios` Rust target:
+   ```sh
+   rustup target add aarch64-apple-ios
+   ```
+2. A Linux Swift toolchain (`swift 6.4.x` with `clang` and `ld64.lld`) and a Darwin Swift SDK installed from your own Xcode archive:
+   ```sh
+   xtool setup
+   xtool sdk install /path/to/Xcode.xip
+   ```
+3. For device signing/installation: an Apple account or App Store Connect API key (`xtool auth login`), `usbmuxd`, and a paired iOS device.
+
+### Running the build script
+
+```sh
+# Rust staticlib + frontend + Xcode project build + .ipa packaging:
+./apps/desktop/scripts/ios-linux.sh
+
+# Sign and install onto a connected USB iOS device:
+./apps/desktop/scripts/ios-linux.sh --sign --install
+
+# Verify only the Rust staticlib cross-compilation (no Xcode project needed):
+./apps/desktop/scripts/ios-linux.sh --rust-only
+```
+
+Note: Tauri's `tauri ios init` generates `apps/desktop/src-tauri/gen/apple/*.xcodeproj` using `xcodegen` templates; if `gen/apple` has not been generated yet on Linux and `tauri ios init` needs macOS tools, generate `gen/apple` once or use `xtool project build` against the generated `.xcodeproj`.
+
+---
+
+## Running tests
+
+```sh
+# Frontend typecheck + Vitest unit tests
+cd apps/desktop
+bun run check
+bun run test
+
+# Rust workspace tests (includes MemNetwork command-layer tests in fileshare-desktop)
+cargo test --workspace --locked
+
+# Clippy lints
+cargo clippy --workspace --all-targets --locked -- -D warnings
+```
