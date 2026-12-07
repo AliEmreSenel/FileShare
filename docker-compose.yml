@@ -5,6 +5,7 @@ services:
     restart: unless-stopped
     ports:
       - "8080:8080"
+      - "3478:3478/udp"
     volumes:
       - ./data:/app/data
     user: "1001:1001"
