@@ -1,0 +1,526 @@
+//! Direct QUIC transport. Peer authentication is performed by FileShare Noise.
+
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use fileshare_core::{
+    transport::{Address, Link, LinkInfo, Listener, Transport},
+    Error, Result,
+};
+use quinn::{
+    crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig},
+    Connection, Endpoint, Incoming, RecvStream, SendStream, TokioRuntime,
+};
+use rustls::{
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider},
+    pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
+    DigitallySignedStruct, SignatureScheme,
+};
+use subtle::ConstantTimeEq;
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    sync::{mpsc, Semaphore},
+    task::JoinHandle,
+    time::timeout,
+};
+
+use crate::{
+    candidate::host_candidates,
+    datagram::{canonical, DatagramSocket, Hub, NativeSocket, QuinnSocket, SourceHint},
+    stun::StunClient,
+};
+
+pub const ALPN: &[u8] = b"fileshare/2";
+const DIRECT_NAME: &str = "direct.fileshare.invalid";
+const ICE_NAME: &str = "ice.fileshare.invalid";
+const LINK_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_PENDING: usize = 64;
+
+#[derive(Clone)]
+pub struct QuicTransport {
+    pub(crate) path: Arc<QuicPath>,
+}
+
+impl QuicTransport {
+    /// Bind one unconnected UDP socket. An IPv6 wildcard bind is dual-stack.
+    pub fn bind(bind: SocketAddr) -> Result<Self> {
+        Self::from_socket(Arc::new(NativeSocket::bind(bind)?))
+    }
+
+    /// Construct inside a Tokio runtime, using a real or simulated socket.
+    pub fn from_socket(socket: Arc<dyn DatagramSocket>) -> Result<Self> {
+        Ok(Self {
+            path: QuicPath::new(socket, false)?,
+        })
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(self.path.hub.local_addr()?)
+    }
+
+    pub fn stun(&self) -> StunClient {
+        StunClient::new(self.path.hub.clone())
+    }
+}
+
+#[async_trait]
+impl Transport for QuicTransport {
+    fn name(&self) -> &'static str {
+        "quic"
+    }
+
+    fn schemes(&self) -> Vec<&'static str> {
+        vec!["quic"]
+    }
+
+    async fn dial(&self, addr: &Address) -> Result<Link> {
+        let target = addr
+            .as_str()
+            .strip_prefix("quic://")
+            .and_then(|value| value.parse::<SocketAddr>().ok())
+            .filter(|target| target.port() != 0 && !target.ip().is_unspecified())
+            .ok_or_else(|| Error::malformed("expected quic://ip:port"))?;
+        let connection = self.path.connect(target, false).await?;
+        let (send, receive) = timeout(LINK_TIMEOUT, connection.open_bi())
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(link_error)?;
+        Ok(make_link(connection, send, receive, "quic", false, None))
+    }
+
+    async fn listen(&self) -> Result<Box<dyn Listener>> {
+        let (tx, rx) = mpsc::channel(MAX_PENDING);
+        let mut current = self
+            .path
+            .dispatch
+            .direct
+            .lock()
+            .expect("QUIC listener lock");
+        if current.as_ref().is_some_and(|active| !active.is_closed()) {
+            return Err(Error::protocol("QUIC listener already active"));
+        }
+        let addresses = host_candidates(self.local_addr()?, self.path.hub.dual_stack())?
+            .into_iter()
+            .take(32)
+            .map(|host| Address::new(format!("quic://{}", host.address)))
+            .collect::<Result<_>>()?;
+        *current = Some(tx);
+        Ok(Box::new(QuicListener {
+            rx,
+            addresses,
+            _path: self.path.clone(),
+        }))
+    }
+}
+
+struct QuicListener {
+    rx: mpsc::Receiver<Link>,
+    addresses: Vec<Address>,
+    _path: Arc<QuicPath>,
+}
+
+#[async_trait]
+impl Listener for QuicListener {
+    async fn accept(&mut self) -> Result<Link> {
+        self.rx.recv().await.ok_or(Error::Closed)
+    }
+
+    fn addresses(&self) -> Vec<Address> {
+        self.addresses.clone()
+    }
+}
+
+pub(crate) struct QuicPath {
+    endpoint: Endpoint,
+    socket: Arc<QuinnSocket>,
+    pub hub: Arc<Hub>,
+    dispatch: Arc<Dispatch>,
+    task: JoinHandle<()>,
+    relayed: bool,
+}
+
+impl Drop for QuicPath {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[derive(Default)]
+struct Dispatch {
+    direct: Mutex<Option<mpsc::Sender<Link>>>,
+    ice: Mutex<HashMap<[u8; 16], IceTarget>>,
+}
+
+struct IceTarget {
+    proof: [u8; 16],
+    sender: mpsc::Sender<Accepted>,
+}
+
+pub(crate) struct IceRegistration {
+    dispatch: Arc<Dispatch>,
+    id: [u8; 16],
+}
+
+impl Drop for IceRegistration {
+    fn drop(&mut self) {
+        self.dispatch
+            .ice
+            .lock()
+            .expect("QUIC ICE lock")
+            .remove(&self.id);
+    }
+}
+
+impl QuicPath {
+    pub fn new(socket: Arc<dyn DatagramSocket>, relayed: bool) -> Result<Arc<Self>> {
+        // Keep the link TLS provider consistent with Quinn's rustls-ring feature.
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let client_tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(link_error)?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(EphemeralCertificate(provider.clone())))
+            .with_no_client_auth();
+        let mut client_tls = client_tls;
+        client_tls.alpn_protocols = vec![ALPN.to_vec()];
+
+        let certificate =
+            rcgen::generate_simple_self_signed(vec![DIRECT_NAME.into(), ICE_NAME.into()])
+                .map_err(link_error)?;
+        let key = PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der());
+        let mut server_tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(link_error)?
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.cert.der().clone()], key.into())
+            .map_err(link_error)?;
+        server_tls.alpn_protocols = vec![ALPN.to_vec()];
+
+        let mut settings = quinn::TransportConfig::default();
+        settings
+            .max_concurrent_bidi_streams(1u8.into())
+            .max_concurrent_uni_streams(0u8.into())
+            .keep_alive_interval(Some(Duration::from_secs(10)))
+            .max_idle_timeout(Some(
+                Duration::from_secs(30).try_into().map_err(link_error)?,
+            ));
+        if relayed {
+            settings.mtu_discovery_config(None);
+        }
+        let settings = Arc::new(settings);
+        let mut client = quinn::ClientConfig::new(Arc::new(
+            QuicClientConfig::try_from(client_tls).map_err(link_error)?,
+        ));
+        client.transport_config(settings.clone());
+        let mut server = quinn::ServerConfig::with_crypto(Arc::new(
+            QuicServerConfig::try_from(server_tls).map_err(link_error)?,
+        ));
+        server.transport_config(settings).migration(true);
+
+        let (hub, rx) = Hub::new(socket);
+        let socket = QuinnSocket::new(hub.clone(), rx);
+        let mut endpoint = Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(server),
+            socket.clone(),
+            Arc::new(TokioRuntime),
+        )?;
+        endpoint.set_default_client_config(client);
+
+        let dispatch = Arc::<Dispatch>::default();
+        let task = tokio::spawn(accept_loop(endpoint.clone(), dispatch.clone(), relayed));
+        Ok(Arc::new(Self {
+            endpoint,
+            socket,
+            hub,
+            dispatch,
+            task,
+            relayed,
+        }))
+    }
+
+    pub fn prefer_source(&self, target: SocketAddr, ip: Option<IpAddr>) -> Option<SourceHint> {
+        self.socket.prefer_source(target, ip)
+    }
+
+    pub async fn connect(&self, target: SocketAddr, ice: bool) -> Result<Connection> {
+        let target = canonical(target);
+        let local = self.hub.local_addr()?;
+        if local.is_ipv4() != target.is_ipv4() && !self.hub.dual_stack() {
+            return Err(Error::Unsupported("QUIC address family".into()));
+        }
+        let handshake = self
+            .endpoint
+            .connect(target, if ice { ICE_NAME } else { DIRECT_NAME })
+            .map_err(link_error)?;
+        timeout(LINK_TIMEOUT, handshake)
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(link_error)
+    }
+
+    pub fn register_ice(
+        &self,
+        id: [u8; 16],
+        proof: [u8; 16],
+        sender: mpsc::Sender<Accepted>,
+    ) -> Result<IceRegistration> {
+        let mut ice = self.dispatch.ice.lock().expect("QUIC ICE lock");
+        if ice.len() >= MAX_PENDING || ice.contains_key(&id) {
+            return Err(Error::protocol("ICE accept limit or duplicate"));
+        }
+        ice.insert(id, IceTarget { proof, sender });
+        Ok(IceRegistration {
+            id,
+            dispatch: self.dispatch.clone(),
+        })
+    }
+
+    pub async fn nominate(
+        &self,
+        connection: Connection,
+        id: [u8; 16],
+        proof: [u8; 16],
+        remote_relayed: bool,
+        source_hint: Option<SourceHint>,
+    ) -> Result<Link> {
+        let (send, receive) = timeout(Duration::from_secs(2), async {
+            let (mut send, mut receive) = connection.open_bi().await.map_err(link_error)?;
+            let mut hello = [0; 33];
+            hello[..16].copy_from_slice(&id);
+            hello[16..32].copy_from_slice(&proof);
+            hello[32] = u8::from(remote_relayed || self.relayed);
+            send.write_all(&hello).await.map_err(link_error)?;
+            let mut ack = [0];
+            receive.read_exact(&mut ack).await.map_err(link_error)?;
+            if ack != [1] {
+                return Err(Error::protocol("invalid ICE nomination acknowledgement"));
+            }
+            Ok((send, receive))
+        })
+        .await
+        .map_err(|_| Error::Timeout)??;
+        Ok(make_link(
+            connection,
+            send,
+            receive,
+            "ice",
+            remote_relayed || self.relayed,
+            source_hint,
+        ))
+    }
+}
+
+pub(crate) struct Accepted {
+    connection: Connection,
+    send: SendStream,
+    receive: RecvStream,
+    relayed: bool,
+}
+
+impl Accepted {
+    pub async fn acknowledge(mut self) -> Result<Link> {
+        timeout(Duration::from_secs(1), self.send.write_all(&[1]))
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(link_error)?;
+        Ok(make_link(
+            self.connection,
+            self.send,
+            self.receive,
+            "ice",
+            self.relayed,
+            None,
+        ))
+    }
+}
+
+async fn accept_loop(endpoint: Endpoint, dispatch: Arc<Dispatch>, relayed: bool) {
+    let pending = Arc::new(Semaphore::new(MAX_PENDING));
+    while let Some(incoming) = endpoint.accept().await {
+        let Ok(permit) = pending.clone().try_acquire_owned() else {
+            incoming.refuse();
+            continue;
+        };
+        let dispatch = dispatch.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Ok(Err(err)) =
+                timeout(LINK_TIMEOUT, accept_connection(incoming, dispatch, relayed)).await
+            {
+                tracing::trace!(%err, "QUIC incoming link ended");
+            }
+        });
+    }
+}
+
+async fn accept_connection(
+    incoming: Incoming,
+    dispatch: Arc<Dispatch>,
+    relayed: bool,
+) -> Result<()> {
+    let connection = incoming.await.map_err(link_error)?;
+    let hs = connection
+        .handshake_data()
+        .and_then(|data| data.downcast::<HandshakeData>().ok());
+    let ice = hs.as_ref().and_then(|data| data.server_name.as_deref()) == Some(ICE_NAME);
+    if !ice {
+        if relayed {
+            return Err(Error::protocol("direct link on TURN endpoint"));
+        }
+        let tx = dispatch
+            .direct
+            .lock()
+            .expect("QUIC listener lock")
+            .clone()
+            .ok_or(Error::Closed)?;
+        let (send, receive) = connection.accept_bi().await.map_err(link_error)?;
+        return tx
+            .try_send(make_link(connection, send, receive, "quic", false, None))
+            .map_err(|_| Error::Closed);
+    }
+
+    let (send, mut receive) = connection.accept_bi().await.map_err(link_error)?;
+    let mut hello = [0; 33];
+    receive.read_exact(&mut hello).await.map_err(link_error)?;
+    let mut id = [0; 16];
+    id.copy_from_slice(&hello[..16]);
+    let target = {
+        let ice = dispatch.ice.lock().expect("QUIC ICE lock");
+        ice.get(&id)
+            .filter(|target| bool::from(target.proof.ct_eq(&hello[16..32])))
+            .map(|target| target.sender.clone())
+    }
+    .ok_or_else(|| Error::Auth("invalid ICE nomination".into()))?;
+    if hello[32] > 1 {
+        return Err(Error::malformed("invalid ICE link flags"));
+    }
+    target
+        .try_send(Accepted {
+            connection,
+            send,
+            receive,
+            relayed: relayed || hello[32] == 1,
+        })
+        .map_err(|_| Error::Closed)
+}
+
+fn make_link(
+    connection: Connection,
+    send: SendStream,
+    receive: RecvStream,
+    transport: &str,
+    relayed: bool,
+    source_hint: Option<SourceHint>,
+) -> Link {
+    let remote = canonical(connection.remote_address()).to_string();
+    Link {
+        io: Box::new(Bidi {
+            send,
+            receive,
+            _connection: connection,
+            _source_hint: source_hint,
+        }),
+        info: LinkInfo {
+            transport: transport.into(),
+            remote,
+            relayed,
+        },
+    }
+}
+
+struct Bidi {
+    send: SendStream,
+    receive: RecvStream,
+    _connection: Connection,
+    _source_hint: Option<SourceHint>,
+}
+
+impl AsyncRead for Bidi {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.receive).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Bidi {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.send).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.send).poll_shutdown(cx)
+    }
+}
+
+#[derive(Debug)]
+struct EphemeralCertificate(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for EphemeralCertificate {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn link_error(error: impl std::fmt::Display) -> Error {
+    Error::Other(format!("QUIC: {error}"))
+}
