@@ -78,7 +78,7 @@ fsh ls; fsh pause <id>; fsh resume <id>; fsh cancel <id>
 Without a daemon, `fsh` runs an embedded node for a single command
 (`--one-shot`).
 
-Client configuration (`~/.config/fileshare/config.toml` on Linux, the
+Client configuration (`~/.config/fileshare/daemon.toml` on Linux, the
 platform config dir elsewhere, or `fileshared --config <path>`; `fsh config
 get`/`set` edit it through the daemon):
 
