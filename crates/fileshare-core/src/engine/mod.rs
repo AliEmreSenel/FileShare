@@ -679,6 +679,7 @@ impl Node {
         let (close_tx, close_rx) = watch::channel(false);
         let queued = Arc::new(AtomicUsize::new(0));
         let sid;
+        let learn;
         {
             let mut st = self.inner.st.lock().unwrap();
             st.next_sess += 1;
@@ -692,9 +693,25 @@ impl Node {
             st.backoff.remove(&remote);
             if let Some(e) = st.peers.get_mut(&remote) {
                 e.last_seen = crate::store::now_secs();
+                learn = e.name.is_none() && e.addresses.is_empty();
             } else {
                 st.peers.insert(remote, PeerEntry { peer: Some(remote), last_seen: crate::store::now_secs(), ..Default::default() });
+                learn = true;
             }
+        }
+        if learn {
+            // A peer that dialed us (e.g. after code pairing) is unknown here:
+            // fetch its signed record so we can show its name and redial it.
+            let node = self.clone();
+            tokio::spawn(async move {
+                let set = node.inner.discovery.read().unwrap().clone();
+                let fut = set.lookup(&remote);
+                if let Ok(recs) = tokio::time::timeout(Duration::from_secs(15), fut).await {
+                    for r in recs {
+                        node.add_peer_record(&r);
+                    }
+                }
+            });
         }
         self.emit(Event::SessionUp { peer: remote, info: info.clone(), suite: suite.to_string() });
         let _ = ctl_tx.send(Msg::Hello {

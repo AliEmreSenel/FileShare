@@ -344,7 +344,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 .send(to, abs_paths, message)
                 .await
                 .map_err(|e| e.to_string())?;
-            let wait_for_done = session.embedded && !no_wait;
+            let wait_for_done = !no_wait;
             if !wait_for_done {
                 if cli.json {
                     print_json(&serde_json::json!({ "id": tid.to_string() }))?;
@@ -353,11 +353,11 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 }
                 Ok(())
             } else {
-                wait_one_shot_transfer(b.clone(), tid, cli.json).await
+                wait_one_shot_transfer(b.clone(), tid, cli.json, !session.embedded).await
             }
         }
         Command::Receive { code, dir, ttl } => {
-            handle_receive(b.clone(), code, dir, ttl, cli.yes, cli.json).await
+            handle_receive(b.clone(), code, dir, ttl, cli.yes, cli.json, !session.embedded).await
         }
         Command::Accept { id, only, to } => {
             let tid = parse_transfer_id(&id)?;
@@ -385,7 +385,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
 
             if session.embedded {
-                wait_one_shot_transfer(b.clone(), tid, cli.json).await?;
+                wait_one_shot_transfer(b.clone(), tid, cli.json, !session.embedded).await?;
             } else if cli.json {
                 let updated = b.transfers_get(tid).await.map_err(|e| e.to_string())?;
                 print_json(&transfer_to_json(&updated))?;
@@ -408,7 +408,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
             let tid = parse_transfer_id(&id)?;
             b.resume(tid).await.map_err(|e| e.to_string())?;
             if session.embedded && !no_wait {
-                wait_one_shot_transfer(b.clone(), tid, cli.json).await
+                wait_one_shot_transfer(b.clone(), tid, cli.json, !session.embedded).await
             } else {
                 print_ok(
                     cli.json,
@@ -657,6 +657,7 @@ async fn handle_receive(
     ttl: u64,
     yes: bool,
     json: bool,
+    detach: bool,
 ) -> Result<(), String> {
     let mut ev_rx = b.subscribe().await.map_err(|e| e.to_string())?;
     if with_code {
@@ -748,13 +749,17 @@ async fn handle_receive(
     b.accept(offer.id, None, abs_dest)
         .await
         .map_err(|e| e.to_string())?;
-    wait_one_shot_transfer(b, offer.id, json).await
+    wait_one_shot_transfer(b, offer.id, json, detach).await
 }
 
+/// Follow a transfer until it reaches a terminal state. With a daemon
+/// (`detach`), Ctrl-C only stops watching and the transfer continues in the
+/// background; in one-shot mode Ctrl-C pauses it so progress is kept.
 async fn wait_one_shot_transfer(
     b: Arc<dyn Backend>,
     id: TransferId,
     json: bool,
+    detach: bool,
 ) -> Result<(), String> {
     let mut ev_rx = b.subscribe().await.map_err(|e| e.to_string())?;
     let pb = if !json {
@@ -772,6 +777,15 @@ async fn wait_one_shot_transfer(
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
+                if detach {
+                    if let Some(ref pb) = pb {
+                        pb.abandon_with_message("detached; transfer continues in the daemon");
+                    }
+                    if !json {
+                        println!("Transfer {id} continues in the background (`fsh watch` to follow).");
+                    }
+                    return Ok(());
+                }
                 let _ = b.pause(id).await;
                 if let Some(ref pb) = pb {
                     pb.abandon_with_message("paused (Ctrl-C); progress saved");
