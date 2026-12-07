@@ -1,0 +1,1305 @@
+//! Client for the v2 rendezvous, signalling, relay and mailbox protocol.
+//!
+//! [`RendezvousClient`] connects to `ws(s)://host/v2/ws`, authenticates with
+//! the node's Ed25519 [`Identity`], automatically reconnects with exponential
+//! backoff, and implements both [`fileshare_core::discovery::Discovery`] and
+//! [`fileshare_core::transport::Transport`].
+
+use crate::proto::{
+    auth_signing_input, decode_relay_frame, encode_relay_frame, B64Bytes, ClientMsg, Limits,
+    MailboxEntry, ServerMsg, MAX_RELAY_PAYLOAD_BYTES, MAX_TEXT_FRAME_BYTES,
+};
+use async_trait::async_trait;
+use bytes::{Buf, Bytes};
+use fileshare_core::{
+    discovery::{Discovery, SignedPeerRecord},
+    id::PeerId,
+    retry::Backoff,
+    transport::{Address, Link, LinkInfo, Listener, Transport},
+    Error, Identity, Result,
+};
+use futures::{channel::mpsc as fmpsc, Sink, SinkExt, Stream, StreamExt};
+use std::{
+    collections::HashMap,
+    pin::Pin,
+    str::FromStr,
+    sync::{
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        Arc, Mutex, Once,
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio_tungstenite::{
+    connect_async_tls_with_config,
+    tungstenite::{
+        client::IntoClientRequest,
+        http::header::HOST,
+        protocol::WebSocketConfig,
+        Message,
+    },
+    Connector,
+};
+use url::Url;
+
+static INIT_CRYPTO: Once = Once::new();
+
+#[allow(deprecated)]
+fn ensure_crypto_provider() {
+    INIT_CRYPTO.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+const DEFAULT_OUTBOUND_QUEUE: usize = 256;
+const DEFAULT_CHANNEL_OUT_FRAMES: usize = 32;
+const DEFAULT_CHANNEL_IN_FRAMES: usize = 128;
+const DEFAULT_INBOUND_LINKS_CAP: usize = 64;
+const SIGNAL_BROADCAST_CAP: usize = 256;
+const RELAY_WRITE_CHUNK: usize = 32 * 1024;
+
+/// Configuration for [`RendezvousClient`].
+#[derive(Clone)]
+pub struct ClientConfig {
+    pub url: String,
+    pub connect_timeout: Duration,
+    pub request_timeout: Duration,
+    pub reconnect_base: Duration,
+    pub reconnect_max: Duration,
+    pub tls_config: Option<Arc<rustls::ClientConfig>>,
+}
+
+impl ClientConfig {
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            connect_timeout: Duration::from_secs(10),
+            request_timeout: Duration::from_secs(15),
+            reconnect_base: Duration::from_millis(250),
+            reconnect_max: Duration::from_secs(30),
+            tls_config: None,
+        }
+    }
+}
+
+/// Decoded item fetched from a peer's mailbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailboxItemData {
+    pub mid: String,
+    pub from: PeerId,
+    pub blob: Vec<u8>,
+}
+
+/// Stream of incoming signalling messages `(from, json)` from [`RendezvousClient::signals`].
+pub struct SignalStream {
+    rx: broadcast::Receiver<(PeerId, serde_json::Value)>,
+}
+
+impl SignalStream {
+    pub async fn recv(&mut self) -> Option<(PeerId, serde_json::Value)> {
+        loop {
+            match self.rx.recv().await {
+                Ok(item) => return Some(item),
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    }
+}
+
+impl Stream for SignalStream {
+    type Item = (PeerId, serde_json::Value);
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        loop {
+            let fut = self.rx.recv();
+            tokio::pin!(fut);
+            match fut.poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(item)) => return Poll::Ready(Some(item)),
+                Poll::Ready(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Poll::Ready(Err(broadcast::error::RecvError::Closed)) => return Poll::Ready(None),
+            }
+        }
+    }
+}
+
+use std::future::Future;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ConnState {
+    Disconnected,
+    Connected(u64),
+}
+
+struct SessionSenders {
+    ctl_tx: mpsc::Sender<Message>,
+    data_tx: mpsc::Sender<Message>,
+}
+
+struct ChannelEntry {
+    in_tx: mpsc::Sender<Bytes>,
+    closed: Arc<AtomicBool>,
+    forwarder: tokio::task::JoinHandle<()>,
+}
+
+struct PendingDial {
+    target_peer: PeerId,
+    tx: oneshot::Sender<Result<Link>>,
+}
+
+struct ClientState {
+    session: Option<SessionSenders>,
+    limits: Option<Limits>,
+    observed: Option<String>,
+    server_peer: Option<PeerId>,
+    pending_reqs: HashMap<u64, oneshot::Sender<Result<ServerMsg>>>,
+    pending_dials: HashMap<u32, PendingDial>,
+    channels: HashMap<u32, ChannelEntry>,
+    inbound_links_tx: Option<mpsc::Sender<Link>>,
+    last_record: Option<Vec<u8>>,
+    active_nameplates: Vec<String>,
+}
+
+impl Default for ClientState {
+    fn default() -> Self {
+        Self {
+            session: None,
+            limits: None,
+            observed: None,
+            server_peer: None,
+            pending_reqs: HashMap::new(),
+            pending_dials: HashMap::new(),
+            channels: HashMap::new(),
+            inbound_links_tx: None,
+            last_record: None,
+            active_nameplates: Vec::new(),
+        }
+    }
+}
+
+struct Inner {
+    ws_url: Url,
+    relay_scheme: String,
+    authority: String,
+    identity: Identity,
+    cfg: ClientConfig,
+    state: Mutex<ClientState>,
+    next_id: AtomicU64,
+    next_odd_chan: AtomicU32,
+    conn_tx: watch::Sender<ConnState>,
+    signals_tx: broadcast::Sender<(PeerId, serde_json::Value)>,
+    shutdown: watch::Sender<bool>,
+}
+
+/// Client handle to a v2 rendezvous/relay/mailbox server.
+#[derive(Clone)]
+pub struct RendezvousClient {
+    inner: Arc<Inner>,
+}
+
+impl RendezvousClient {
+    /// Connect to `ws(s)://host/v2/ws`, authenticate with `identity`, and spawn
+    /// a background task that auto-reconnects with backoff on disconnect.
+    pub async fn connect(url: impl AsRef<str>, identity: Identity) -> Result<Self> {
+        Self::connect_with_config(ClientConfig::new(url.as_ref()), identity).await
+    }
+
+    /// Connect with custom [`ClientConfig`].
+    pub async fn connect_with_config(cfg: ClientConfig, identity: Identity) -> Result<Self> {
+        ensure_crypto_provider();
+        let (ws_url, relay_scheme, authority) = normalize_ws_url(&cfg.url)?;
+        let (conn_tx, _) = watch::channel(ConnState::Disconnected);
+        let (signals_tx, _) = broadcast::channel(SIGNAL_BROADCAST_CAP);
+        let (shutdown, _) = watch::channel(false);
+
+        let inner = Arc::new(Inner {
+            ws_url,
+            relay_scheme,
+            authority,
+            identity,
+            cfg,
+            state: Mutex::new(ClientState::default()),
+            next_id: AtomicU64::new(1),
+            next_odd_chan: AtomicU32::new(1),
+            conn_tx,
+            signals_tx,
+            shutdown,
+        });
+
+        let client = Self { inner };
+        let initial = client.open_and_auth_session().await?;
+        let epoch = 1u64;
+        let run_handle = client.spawn_session_tasks(initial, epoch);
+
+        let mgr = client.clone();
+        tokio::spawn(async move {
+            mgr.connection_loop(run_handle, epoch).await;
+        });
+
+        Ok(client)
+    }
+
+    /// Relay address at which peers can dial this node through this server.
+    pub fn relay_address(&self) -> Address {
+        Address::new(format!(
+            "{}://{}/{}",
+            self.inner.relay_scheme,
+            self.inner.authority,
+            self.inner.identity.peer_id()
+        ))
+        .expect("valid relay address")
+    }
+
+    /// Server-advertised limits from the latest authentication challenge.
+    pub fn limits(&self) -> Option<Limits> {
+        self.inner.state.lock().unwrap().limits.clone()
+    }
+
+    /// Observed `ip:port` reported by the server in `welcome`.
+    pub fn observed_addr(&self) -> Option<String> {
+        self.inner.state.lock().unwrap().observed.clone()
+    }
+
+    /// Authenticated server [`PeerId`].
+    pub fn server_peer_id(&self) -> Option<PeerId> {
+        self.inner.state.lock().unwrap().server_peer
+    }
+
+    /// Shut down the client and stop background reconnection.
+    pub fn shutdown(&self) {
+        self.inner.shutdown.send_replace(true);
+        self.inner.state.lock().unwrap().inbound_links_tx = None;
+        self.cleanup_session_state();
+    }
+
+    /// Ask the server to allocate a fresh nameplate bound to this connection.
+    pub async fn claim_nameplate(&self) -> Result<String> {
+        let id = self.next_req_id();
+        let resp = self
+            .request(
+                id,
+                ClientMsg::ClaimNameplate {
+                    id,
+                    nameplate: None,
+                },
+            )
+            .await?;
+        match resp {
+            ServerMsg::Nameplate { nameplate, .. } => {
+                let mut st = self.inner.state.lock().unwrap();
+                if !st.active_nameplates.contains(&nameplate) {
+                    st.active_nameplates.push(nameplate.clone());
+                }
+                Ok(nameplate)
+            }
+            ServerMsg::Error { message, .. } => Err(Error::Protocol(message)),
+            _ => Err(Error::Protocol("unexpected response to claim_nameplate".into())),
+        }
+    }
+
+    /// Release a previously claimed nameplate.
+    pub async fn release_nameplate(&self, nameplate: &str) -> Result<()> {
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            st.active_nameplates.retain(|n| n != nameplate);
+        }
+        self.send_ctl(ClientMsg::ReleaseNameplate {
+            nameplate: nameplate.to_string(),
+        })
+        .await
+    }
+
+    /// Send an arbitrary JSON signal payload (<= `limits.max_signal_bytes`) to `to`.
+    pub async fn send_signal(&self, to: PeerId, data: serde_json::Value) -> Result<()> {
+        if let Some(limits) = self.limits() {
+            let size = serde_json::to_vec(&data)
+                .map_err(|e| Error::malformed(e.to_string()))?
+                .len();
+            if size > limits.max_signal_bytes {
+                return Err(Error::malformed(format!(
+                    "signal payload {size} exceeds max_signal_bytes {}",
+                    limits.max_signal_bytes
+                )));
+            }
+        }
+        self.send_ctl(ClientMsg::Signal { to, data }).await
+    }
+
+    /// Subscribe to incoming signals from peers.
+    pub fn signals(&self) -> SignalStream {
+        SignalStream {
+            rx: self.inner.signals_tx.subscribe(),
+        }
+    }
+
+    /// Deposit an encrypted mailbox item for `to` with `ttl_secs`.
+    pub async fn mailbox_put(&self, to: PeerId, blob: &[u8], ttl_secs: u64) -> Result<()> {
+        if let Some(limits) = self.limits() {
+            if limits.mailbox_max_items == 0 || limits.mailbox_max_bytes == 0 {
+                return Err(Error::Unsupported("mailbox is disabled on server".into()));
+            }
+            if blob.len() > limits.mailbox_max_bytes {
+                return Err(Error::malformed(format!(
+                    "mailbox blob {} exceeds limit {}",
+                    blob.len(),
+                    limits.mailbox_max_bytes
+                )));
+            }
+        }
+        let id = self.next_req_id();
+        let resp = self
+            .request(
+                id,
+                ClientMsg::MailboxPut {
+                    id,
+                    to,
+                    blob: B64Bytes(blob.to_vec()),
+                    ttl: ttl_secs,
+                },
+            )
+            .await?;
+        match resp {
+            ServerMsg::Ok { .. } => Ok(()),
+            ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
+            _ => Err(Error::Protocol("unexpected response to mailbox_put".into())),
+        }
+    }
+
+    /// List pending mailbox items addressed to our own [`PeerId`].
+    pub async fn mailbox_list(&self) -> Result<Vec<MailboxEntry>> {
+        let id = self.next_req_id();
+        let resp = self.request(id, ClientMsg::MailboxList { id }).await?;
+        match resp {
+            ServerMsg::Mailbox { items, .. } => Ok(items),
+            ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
+            _ => Err(Error::Protocol("unexpected response to mailbox_list".into())),
+        }
+    }
+
+    /// Retrieve a mailbox item by `mid`.
+    pub async fn mailbox_get(&self, mid: &str) -> Result<MailboxItemData> {
+        let id = self.next_req_id();
+        let resp = self
+            .request(
+                id,
+                ClientMsg::MailboxGet {
+                    id,
+                    mid: mid.to_string(),
+                },
+            )
+            .await?;
+        match resp {
+            ServerMsg::MailboxItem { mid, from, blob, .. } => Ok(MailboxItemData {
+                mid,
+                from,
+                blob: blob.0,
+            }),
+            ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
+            _ => Err(Error::Protocol("unexpected response to mailbox_get".into())),
+        }
+    }
+
+    /// Delete a mailbox item by `mid`.
+    pub async fn mailbox_delete(&self, mid: &str) -> Result<()> {
+        let id = self.next_req_id();
+        let resp = self
+            .request(
+                id,
+                ClientMsg::MailboxDelete {
+                    id,
+                    mid: mid.to_string(),
+                },
+            )
+            .await?;
+        match resp {
+            ServerMsg::Ok { .. } => Ok(()),
+            ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
+            _ => Err(Error::Protocol("unexpected response to mailbox_delete".into())),
+        }
+    }
+
+    fn next_req_id(&self) -> u64 {
+        self.inner.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn alloc_odd_chan(&self) -> u32 {
+        let st = self.inner.state.lock().unwrap();
+        for _ in 0..65_536 {
+            let c = self.inner.next_odd_chan.fetch_add(2, Ordering::Relaxed);
+            if c % 2 == 1
+                && !st.pending_dials.contains_key(&c)
+                && !st.channels.contains_key(&c)
+            {
+                return c;
+            }
+        }
+        1
+    }
+
+    async fn wait_connected(&self, timeout: Duration) -> Result<()> {
+        let mut rx = self.inner.conn_tx.subscribe();
+        if matches!(*rx.borrow(), ConnState::Connected(_)) {
+            return Ok(());
+        }
+        let mut shut = self.inner.shutdown.subscribe();
+        tokio::time::timeout(timeout, async move {
+            loop {
+                tokio::select! {
+                    _ = shut.changed() => return Err(Error::Closed),
+                    r = rx.changed() => {
+                        if r.is_err() {
+                            return Err(Error::Closed);
+                        }
+                        if matches!(*rx.borrow(), ConnState::Connected(_)) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+
+    async fn send_ctl(&self, msg: ClientMsg) -> Result<()> {
+        let json = msg
+            .encode_json()
+            .map_err(|e| Error::malformed(e.to_string()))?;
+        let tx = {
+            let st = self.inner.state.lock().unwrap();
+            st.session.as_ref().map(|s| s.ctl_tx.clone())
+        }
+        .ok_or(Error::Closed)?;
+        tx.send(Message::Text(json.into()))
+            .await
+            .map_err(|_| Error::Closed)
+    }
+
+    async fn request(&self, id: u64, msg: ClientMsg) -> Result<ServerMsg> {
+        let json = msg
+            .encode_json()
+            .map_err(|e| Error::malformed(e.to_string()))?;
+        let (resp_tx, resp_rx) = oneshot::channel();
+        let tx = {
+            let mut st = self.inner.state.lock().unwrap();
+            let Some(sess) = st.session.as_ref() else {
+                return Err(Error::Closed);
+            };
+            let tx = sess.ctl_tx.clone();
+            st.pending_reqs.insert(id, resp_tx);
+            tx
+        };
+        if tx.send(Message::Text(json.into())).await.is_err() {
+            self.inner.state.lock().unwrap().pending_reqs.remove(&id);
+            return Err(Error::Closed);
+        }
+        match tokio::time::timeout(self.inner.cfg.request_timeout, resp_rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(Error::Closed),
+            Err(_) => {
+                self.inner.state.lock().unwrap().pending_reqs.remove(&id);
+                Err(Error::Timeout)
+            }
+        }
+    }
+
+    async fn open_and_auth_session(&self) -> Result<AuthedSession> {
+        let mut req = self
+            .inner
+            .ws_url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| Error::malformed(format!("invalid websocket URL: {e}")))?;
+
+        let host = req
+            .headers()
+            .get(HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or(&self.inner.authority)
+            .to_string();
+
+        // Ensure Host header matches what we sign.
+        if !req.headers().contains_key(HOST) {
+            if let Ok(hv) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&host) {
+                req.headers_mut().insert(HOST, hv);
+            }
+        }
+
+        let mut ws_cfg = WebSocketConfig::default();
+        ws_cfg.max_message_size = Some(MAX_TEXT_FRAME_BYTES);
+        ws_cfg.max_frame_size = Some(MAX_TEXT_FRAME_BYTES);
+
+        let connector = self
+            .inner
+            .cfg
+            .tls_config
+            .as_ref()
+            .map(|c| Connector::Rustls(c.clone()));
+
+        let (mut ws, _) = tokio::time::timeout(
+            self.inner.cfg.connect_timeout,
+            connect_async_tls_with_config(req, Some(ws_cfg), false, connector),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(|e| Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, e)))?;
+
+        // 1. Read challenge
+        let challenge = match tokio::time::timeout(self.inner.cfg.connect_timeout, ws.next()).await
+        {
+            Ok(Some(Ok(Message::Text(t)))) => ServerMsg::decode_json(&t, MAX_TEXT_FRAME_BYTES)
+                .map_err(|e| Error::Protocol(format!("bad challenge: {e}")))?,
+            Ok(Some(Ok(_))) => return Err(Error::Protocol("expected text challenge".into())),
+            Ok(Some(Err(e))) => return Err(Error::Io(std::io::Error::other(e))),
+            Ok(None) => return Err(Error::Closed),
+            Err(_) => return Err(Error::Timeout),
+        };
+
+        let (nonce, server_peer, limits) = match challenge {
+            ServerMsg::Challenge {
+                nonce,
+                server,
+                limits,
+            } => {
+                let n: [u8; 32] = nonce
+                    .0
+                    .try_into()
+                    .map_err(|_| Error::Protocol("invalid challenge nonce len".into()))?;
+                (n, server, limits)
+            }
+            ServerMsg::Error { message, .. } => return Err(Error::Auth(message)),
+            _ => return Err(Error::Protocol("unexpected message instead of challenge".into())),
+        };
+
+        // 2. Send auth
+        let input = auth_signing_input(&nonce, &host);
+        let sig = self.inner.identity.sign(&input);
+        let auth_json = ClientMsg::Auth {
+            peer: self.inner.identity.peer_id(),
+            sig: B64Bytes(sig.to_vec()),
+        }
+        .encode_json()
+        .map_err(|e| Error::malformed(e.to_string()))?;
+
+        ws.send(Message::Text(auth_json.into()))
+            .await
+            .map_err(|e| Error::Io(std::io::Error::other(e)))?;
+
+        // 3. Read welcome
+        let observed = loop {
+            match tokio::time::timeout(self.inner.cfg.connect_timeout, ws.next()).await {
+                Ok(Some(Ok(Message::Text(t)))) => {
+                    match ServerMsg::decode_json(&t, MAX_TEXT_FRAME_BYTES)
+                        .map_err(|e| Error::Protocol(e.to_string()))?
+                    {
+                        ServerMsg::Welcome { observed } => break observed,
+                        ServerMsg::Error { code, message, .. } => {
+                            return Err(if code.contains("auth") {
+                                Error::Auth(message)
+                            } else {
+                                Error::Protocol(message)
+                            });
+                        }
+                        _ => return Err(Error::Protocol("expected welcome".into())),
+                    }
+                }
+                Ok(Some(Ok(Message::Ping(p)))) => {
+                    let _ = ws.send(Message::Pong(p)).await;
+                }
+                Ok(Some(Ok(Message::Pong(_)))) => {}
+                Ok(Some(Ok(_))) => return Err(Error::Protocol("expected welcome frame".into())),
+                Ok(Some(Err(e))) => return Err(Error::Io(std::io::Error::other(e))),
+                Ok(None) => return Err(Error::Closed),
+                Err(_) => return Err(Error::Timeout),
+            }
+        };
+
+        Ok(AuthedSession {
+            ws,
+            server_peer,
+            limits,
+            observed,
+        })
+    }
+
+    fn spawn_session_tasks(
+        &self,
+        sess: AuthedSession,
+        epoch: u64,
+    ) -> tokio::task::JoinHandle<()> {
+        let (ctl_tx, mut ctl_rx) = mpsc::channel::<Message>(DEFAULT_OUTBOUND_QUEUE);
+        let (data_tx, mut data_rx) = mpsc::channel::<Message>(DEFAULT_OUTBOUND_QUEUE);
+
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            st.session = Some(SessionSenders {
+                ctl_tx: ctl_tx.clone(),
+                data_tx,
+            });
+            st.limits = Some(sess.limits);
+            st.observed = Some(sess.observed);
+            st.server_peer = Some(sess.server_peer);
+        }
+        self.inner.conn_tx.send_replace(ConnState::Connected(epoch));
+
+        // Re-publish last record and re-claim active nameplates after reconnect.
+        let (cached_record, cached_nameplates) = {
+            let st = self.inner.state.lock().unwrap();
+            (st.last_record.clone(), st.active_nameplates.clone())
+        };
+        if epoch > 1 && (cached_record.is_some() || !cached_nameplates.is_empty()) {
+            let c = self.clone();
+            tokio::spawn(async move {
+                if let Some(rec) = cached_record {
+                    let _ = c.send_ctl(ClientMsg::Publish { record: B64Bytes(rec) }).await;
+                }
+                for np in cached_nameplates {
+                    let id = c.next_req_id();
+                    let _ = c
+                        .request(
+                            id,
+                            ClientMsg::ClaimNameplate {
+                                id,
+                                nameplate: Some(np),
+                            },
+                        )
+                        .await;
+                }
+            });
+        }
+
+        let (mut ws_sink, mut ws_source) = sess.ws.split();
+        let mut shut_w = self.inner.shutdown.subscribe();
+        let writer = tokio::spawn(async move {
+            loop {
+                let msg = tokio::select! {
+                    biased;
+                    _ = shut_w.changed() => break,
+                    m = ctl_rx.recv() => match m { Some(m) => m, None => break },
+                    m = data_rx.recv() => match m { Some(m) => m, None => break },
+                };
+                if ws_sink.send(msg).await.is_err() {
+                    break;
+                }
+            }
+            let _ = ws_sink.close().await;
+        });
+
+        let client = self.clone();
+        tokio::spawn(async move {
+            let mut shut_r = client.inner.shutdown.subscribe();
+            loop {
+                let next = tokio::select! {
+                    _ = shut_r.changed() => break,
+                    m = ws_source.next() => m,
+                };
+                match next {
+                    Some(Ok(Message::Text(text))) => {
+                        match ServerMsg::decode_json(&text, MAX_TEXT_FRAME_BYTES) {
+                            Ok(msg) => client.handle_server_msg(msg).await,
+                            Err(e) => tracing::debug!("rendezvous ignoring malformed server json: {e}"),
+                        }
+                    }
+                    Some(Ok(Message::Binary(bin))) => {
+                        client.handle_server_binary(&bin).await;
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = ctl_tx.try_send(Message::Pong(p));
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    _ => {}
+                }
+            }
+            writer.abort();
+            client.cleanup_session_state();
+        })
+    }
+
+    async fn connection_loop(
+        self,
+        mut active_task: tokio::task::JoinHandle<()>,
+        mut epoch: u64,
+    ) {
+        let mut backoff = Backoff::new(self.inner.cfg.reconnect_base, self.inner.cfg.reconnect_max);
+        let mut shut = self.inner.shutdown.subscribe();
+
+        loop {
+            tokio::select! {
+                _ = &mut active_task => {}
+                _ = shut.changed() => {
+                    active_task.abort();
+                    return;
+                }
+            }
+
+            if *self.inner.shutdown.borrow() {
+                return;
+            }
+
+            backoff.reset();
+            loop {
+                if *self.inner.shutdown.borrow() {
+                    return;
+                }
+                let delay = backoff.next_delay();
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = shut.changed() => return,
+                }
+                match self.open_and_auth_session().await {
+                    Ok(sess) => {
+                        epoch += 1;
+                        active_task = self.spawn_session_tasks(sess, epoch);
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::debug!("rendezvous reconnect attempt failed: {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn cleanup_session_state(&self) {
+        self.inner.conn_tx.send_replace(ConnState::Disconnected);
+        let (pending_reqs, pending_dials, channels) = {
+            let mut st = self.inner.state.lock().unwrap();
+            st.session = None;
+            (
+                std::mem::take(&mut st.pending_reqs),
+                std::mem::take(&mut st.pending_dials),
+                std::mem::take(&mut st.channels),
+            )
+        };
+        for (_, tx) in pending_reqs {
+            let _ = tx.send(Err(Error::Closed));
+        }
+        for (_, d) in pending_dials {
+            let _ = d.tx.send(Err(Error::Closed));
+        }
+        for (_, ch) in channels {
+            ch.closed.store(true, Ordering::Release);
+            ch.forwarder.abort();
+        }
+    }
+
+    async fn handle_server_msg(&self, msg: ServerMsg) {
+        match msg {
+            ServerMsg::Ok { id }
+            | ServerMsg::Records { id, .. }
+            | ServerMsg::Nameplate { id, .. }
+            | ServerMsg::Mailbox { id, .. }
+            | ServerMsg::MailboxItem { id, .. } => {
+                let tx = self.inner.state.lock().unwrap().pending_reqs.remove(&id);
+                if let Some(tx) = tx {
+                    let _ = tx.send(Ok(msg));
+                }
+            }
+            ServerMsg::Error {
+                id: Some(id),
+                code,
+                message,
+            } => {
+                let tx = self.inner.state.lock().unwrap().pending_reqs.remove(&id);
+                if let Some(tx) = tx {
+                    let _ = tx.send(Err(map_server_err(&code, &message)));
+                }
+            }
+            ServerMsg::Error {
+                id: None,
+                code,
+                message,
+            } => {
+                tracing::warn!("rendezvous server error ({code}): {message}");
+            }
+            ServerMsg::Signal { from, data } => {
+                let _ = self.inner.signals_tx.send((from, data));
+            }
+            ServerMsg::RelayIncoming { from, chan } => {
+                self.handle_relay_incoming(from, chan).await;
+            }
+            ServerMsg::RelayReady { chan } => {
+                let pending = self.inner.state.lock().unwrap().pending_dials.remove(&chan);
+                if let Some(pending) = pending {
+                    let remote = format!(
+                        "{}://{}/{}",
+                        self.inner.relay_scheme, self.inner.authority, pending.target_peer
+                    );
+                    let link_res = self.create_channel_link(chan, remote);
+                    let _ = pending.tx.send(link_res);
+                } else {
+                    let _ = self.send_ctl(ClientMsg::RelayClose { chan }).await;
+                }
+            }
+            ServerMsg::RelayClose { chan } => {
+                let pending = self.inner.state.lock().unwrap().pending_dials.remove(&chan);
+                if let Some(p) = pending {
+                    let _ = p.tx.send(Err(Error::Io(
+                        std::io::ErrorKind::ConnectionRefused.into(),
+                    )));
+                }
+                let entry = self.inner.state.lock().unwrap().channels.remove(&chan);
+                if let Some(entry) = entry {
+                    entry.closed.store(true, Ordering::Release);
+                    entry.forwarder.abort();
+                }
+            }
+            ServerMsg::Challenge { .. } | ServerMsg::Welcome { .. } => {}
+        }
+    }
+
+    async fn handle_relay_incoming(&self, from: PeerId, chan: u32) {
+        if chan == 0 || chan % 2 != 0 {
+            let _ = self.send_ctl(ClientMsg::RelayClose { chan }).await;
+            return;
+        }
+        let listener_tx = {
+            let st = self.inner.state.lock().unwrap();
+            st.inbound_links_tx.clone()
+        };
+        let Some(listener_tx) = listener_tx else {
+            let _ = self.send_ctl(ClientMsg::RelayClose { chan }).await;
+            return;
+        };
+        let remote = format!(
+            "{}://{}/{}",
+            self.inner.relay_scheme, self.inner.authority, from
+        );
+        let Ok(link) = self.create_channel_link(chan, remote) else {
+            let _ = self.send_ctl(ClientMsg::RelayClose { chan }).await;
+            return;
+        };
+        if listener_tx.try_send(link).is_err() {
+            let entry = self.inner.state.lock().unwrap().channels.remove(&chan);
+            if let Some(e) = entry {
+                e.closed.store(true, Ordering::Release);
+                e.forwarder.abort();
+            }
+            let _ = self.send_ctl(ClientMsg::RelayClose { chan }).await;
+            return;
+        }
+        let _ = self.send_ctl(ClientMsg::RelayAccept { chan }).await;
+    }
+
+    fn create_channel_link(&self, chan: u32, remote: String) -> Result<Link> {
+        let data_tx = {
+            let st = self.inner.state.lock().unwrap();
+            st.session.as_ref().map(|s| s.data_tx.clone())
+        }
+        .ok_or(Error::Closed)?;
+
+        let (in_tx, in_rx) = mpsc::channel::<Bytes>(DEFAULT_CHANNEL_IN_FRAMES);
+        let (out_tx, mut out_rx) = fmpsc::channel::<Vec<u8>>(DEFAULT_CHANNEL_OUT_FRAMES);
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_fwd = closed.clone();
+        let client_fwd = self.clone();
+
+        let forwarder = tokio::spawn(async move {
+            while let Some(frame) = out_rx.next().await {
+                if closed_fwd.load(Ordering::Acquire) {
+                    break;
+                }
+                if data_tx.send(Message::Binary(frame.into())).await.is_err() {
+                    break;
+                }
+            }
+            // Write side shut down or dropped -> queue RelayClose on data_tx so it
+            // cannot overtake already-queued binary frames for this channel.
+            let was_closed = closed_fwd.swap(true, Ordering::AcqRel);
+            if !was_closed {
+                if let Ok(json) = (ClientMsg::RelayClose { chan }).encode_json() {
+                    let _ = data_tx.send(Message::Text(json.into())).await;
+                }
+            }
+            let _ = client_fwd.inner.state.lock().unwrap().channels.remove(&chan);
+        });
+
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            if st.channels.contains_key(&chan) {
+                forwarder.abort();
+                return Err(Error::Protocol("duplicate relay channel id".into()));
+            }
+            st.channels.insert(
+                chan,
+                ChannelEntry {
+                    in_tx,
+                    closed: closed.clone(),
+                    forwarder,
+                },
+            );
+        }
+
+        let stream = RelayStream {
+            chan,
+            in_rx,
+            current: Bytes::new(),
+            out_tx,
+            closed,
+            client: self.clone(),
+        };
+        Ok(Link {
+            io: Box::new(stream),
+            info: LinkInfo {
+                transport: "relay-ws".into(),
+                remote,
+                relayed: true,
+            },
+        })
+    }
+
+    async fn handle_server_binary(&self, bin: &[u8]) {
+        let Ok((chan, payload)) = decode_relay_frame(bin) else {
+            return;
+        };
+        let in_tx = {
+            let st = self.inner.state.lock().unwrap();
+            st.channels.get(&chan).map(|c| c.in_tx.clone())
+        };
+        let Some(in_tx) = in_tx else {
+            return;
+        };
+        let data = Bytes::copy_from_slice(payload);
+        match in_tx.try_send(data) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(data)) => {
+                // Brief backpressure without stalling the whole WS forever if reader died.
+                if tokio::time::timeout(Duration::from_secs(2), in_tx.send(data))
+                    .await
+                    .is_err()
+                {
+                    let entry = self.inner.state.lock().unwrap().channels.remove(&chan);
+                    if let Some(e) = entry {
+                        e.closed.store(true, Ordering::Release);
+                        e.forwarder.abort();
+                    }
+                    let _ = self.send_ctl(ClientMsg::RelayClose { chan }).await;
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                let entry = self.inner.state.lock().unwrap().channels.remove(&chan);
+                if let Some(e) = entry {
+                    e.closed.store(true, Ordering::Release);
+                    e.forwarder.abort();
+                }
+                let _ = self.send_ctl(ClientMsg::RelayClose { chan }).await;
+            }
+        }
+    }
+
+    fn parse_relay_addr(&self, addr: &Address) -> Result<PeerId> {
+        if addr.scheme() != self.inner.relay_scheme {
+            return Err(Error::Unsupported(format!(
+                "address scheme {} does not match {}",
+                addr.scheme(),
+                self.inner.relay_scheme
+            )));
+        }
+        let rest = addr.rest();
+        let (host_part, peer_part) = rest
+            .split_once('/')
+            .ok_or_else(|| Error::malformed(format!("missing peer id in relay address {addr}")))?;
+        if host_part != self.inner.authority {
+            return Err(Error::NotFound(format!(
+                "relay host {host_part} does not match connected server {}",
+                self.inner.authority
+            )));
+        }
+        let seg = peer_part
+            .rsplit('/')
+            .find(|s| !s.is_empty())
+            .ok_or_else(|| Error::malformed("empty peer id in relay address"))?;
+        PeerId::from_str(seg)
+    }
+}
+
+struct AuthedSession {
+    ws: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    server_peer: PeerId,
+    limits: Limits,
+    observed: String,
+}
+
+#[async_trait]
+impl Discovery for RendezvousClient {
+    fn name(&self) -> &'static str {
+        "rendezvous"
+    }
+
+    async fn publish(&self, record: &SignedPeerRecord) -> Result<()> {
+        let bytes = postcard::to_stdvec(record)?;
+        {
+            self.inner.state.lock().unwrap().last_record = Some(bytes.clone());
+        }
+        self.send_ctl(ClientMsg::Publish {
+            record: B64Bytes(bytes),
+        })
+        .await
+    }
+
+    async fn lookup(&self, peer: &PeerId) -> Result<Vec<SignedPeerRecord>> {
+        let id = self.next_req_id();
+        let resp = self
+            .request(id, ClientMsg::Lookup { id, peer: *peer })
+            .await?;
+        match resp {
+            ServerMsg::Records { records, .. } => Ok(records
+                .into_iter()
+                .filter_map(|b| postcard::from_bytes::<SignedPeerRecord>(&b.0).ok())
+                .collect()),
+            ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
+            _ => Err(Error::Protocol("unexpected response to lookup".into())),
+        }
+    }
+
+    async fn publish_nameplate(&self, nameplate: &str, record: &SignedPeerRecord) -> Result<()> {
+        self.publish(record).await?;
+        let id = self.next_req_id();
+        let np_opt = (!nameplate.is_empty()).then(|| nameplate.to_string());
+        let resp = self
+            .request(
+                id,
+                ClientMsg::ClaimNameplate {
+                    id,
+                    nameplate: np_opt,
+                },
+            )
+            .await?;
+        match resp {
+            ServerMsg::Nameplate { nameplate: assigned, .. } => {
+                let mut st = self.inner.state.lock().unwrap();
+                if !st.active_nameplates.contains(&assigned) {
+                    st.active_nameplates.push(assigned);
+                }
+                Ok(())
+            }
+            ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
+            _ => Err(Error::Protocol("unexpected response to claim_nameplate".into())),
+        }
+    }
+
+    async fn lookup_nameplate(&self, nameplate: &str) -> Result<Vec<SignedPeerRecord>> {
+        let id = self.next_req_id();
+        let resp = self
+            .request(
+                id,
+                ClientMsg::LookupNameplate {
+                    id,
+                    nameplate: nameplate.to_string(),
+                },
+            )
+            .await?;
+        match resp {
+            ServerMsg::Records { records, .. } => Ok(records
+                .into_iter()
+                .filter_map(|b| postcard::from_bytes::<SignedPeerRecord>(&b.0).ok())
+                .collect()),
+            ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
+            _ => Err(Error::Protocol("unexpected response to lookup_nameplate".into())),
+        }
+    }
+}
+
+#[async_trait]
+impl Transport for RendezvousClient {
+    fn name(&self) -> &'static str {
+        "relay-ws"
+    }
+
+    fn schemes(&self) -> Vec<&'static str> {
+        vec!["relay+ws", "relay+wss"]
+    }
+
+    async fn dial(&self, addr: &Address) -> Result<Link> {
+        let target_peer = self.parse_relay_addr(addr)?;
+        self.wait_connected(Duration::from_secs(3)).await?;
+
+        let chan = self.alloc_odd_chan();
+        let (tx, rx) = oneshot::channel();
+        let ctl_tx = {
+            let mut st = self.inner.state.lock().unwrap();
+            let Some(sess) = st.session.as_ref() else {
+                return Err(Error::Closed);
+            };
+            let ctl_tx = sess.ctl_tx.clone();
+            st.pending_dials
+                .insert(chan, PendingDial { target_peer, tx });
+            ctl_tx
+        };
+
+        let open_json = ClientMsg::RelayOpen {
+            to: target_peer,
+            chan,
+        }
+        .encode_json()
+        .map_err(|e| Error::malformed(e.to_string()))?;
+
+        if ctl_tx.send(Message::Text(open_json.into())).await.is_err() {
+            self.inner.state.lock().unwrap().pending_dials.remove(&chan);
+            return Err(Error::Closed);
+        }
+
+        match tokio::time::timeout(self.inner.cfg.request_timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(Error::Closed),
+            Err(_) => {
+                self.inner.state.lock().unwrap().pending_dials.remove(&chan);
+                let _ = self.send_ctl(ClientMsg::RelayClose { chan }).await;
+                Err(Error::Timeout)
+            }
+        }
+    }
+
+    async fn listen(&self) -> Result<Box<dyn Listener>> {
+        let (tx, rx) = mpsc::channel(DEFAULT_INBOUND_LINKS_CAP);
+        self.inner.state.lock().unwrap().inbound_links_tx = Some(tx);
+        Ok(Box::new(RelayListener {
+            rx,
+            addr: self.relay_address(),
+        }))
+    }
+}
+
+struct RelayListener {
+    rx: mpsc::Receiver<Link>,
+    addr: Address,
+}
+
+#[async_trait]
+impl Listener for RelayListener {
+    async fn accept(&mut self) -> Result<Link> {
+        self.rx.recv().await.ok_or(Error::Closed)
+    }
+
+    fn addresses(&self) -> Vec<Address> {
+        vec![self.addr.clone()]
+    }
+}
+
+struct RelayStream {
+    chan: u32,
+    in_rx: mpsc::Receiver<Bytes>,
+    current: Bytes,
+    out_tx: fmpsc::Sender<Vec<u8>>,
+    closed: Arc<AtomicBool>,
+    client: RendezvousClient,
+}
+
+impl Drop for RelayStream {
+    fn drop(&mut self) {
+        let was_closed = self.closed.swap(true, Ordering::AcqRel);
+        if !was_closed {
+            let client = self.client.clone();
+            let chan = self.chan;
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let entry = client.inner.state.lock().unwrap().channels.remove(&chan);
+                    if let Some(e) = entry {
+                        e.forwarder.abort();
+                    }
+                    let _ = client.send_ctl(ClientMsg::RelayClose { chan }).await;
+                });
+            }
+        }
+    }
+}
+
+impl AsyncRead for RelayStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        while self.current.is_empty() {
+            match self.in_rx.poll_recv(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Ready(Some(chunk)) => {
+                    self.current = chunk;
+                }
+            }
+        }
+        let n = self.current.len().min(buf.remaining());
+        buf.put_slice(&self.current[..n]);
+        self.current.advance(n);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for RelayStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.closed.load(Ordering::Acquire) {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        match Pin::new(&mut self.out_tx).poll_ready(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(_)) => Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())),
+            Poll::Ready(Ok(())) => {
+                let n = data.len().min(RELAY_WRITE_CHUNK).min(MAX_RELAY_PAYLOAD_BYTES);
+                let frame = encode_relay_frame(self.chan, &data[..n])
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+                Pin::new(&mut self.out_tx)
+                    .start_send(frame)
+                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
+                Poll::Ready(Ok(n))
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.out_tx)
+            .poll_flush(cx)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.out_tx)
+            .poll_close(cx)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+    }
+}
+
+fn normalize_ws_url(raw: &str) -> Result<(Url, String, String)> {
+    let mut url =
+        Url::parse(raw).map_err(|e| Error::malformed(format!("invalid rendezvous URL: {e}")))?;
+    let relay_scheme = match url.scheme() {
+        "ws" => "relay+ws".to_string(),
+        "wss" => "relay+wss".to_string(),
+        other => {
+            return Err(Error::malformed(format!(
+                "rendezvous URL scheme must be ws or wss, got {other}"
+            )))
+        }
+    };
+    let host = url
+        .host_str()
+        .ok_or_else(|| Error::malformed("rendezvous URL missing host"))?
+        .to_string();
+    let authority = match url.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host,
+    };
+    if url.path().is_empty() || url.path() == "/" {
+        url.set_path("/v2/ws");
+    }
+    Ok((url, relay_scheme, authority))
+}
+
+fn map_server_err(code: &str, message: &str) -> Error {
+    match code {
+        "not_found" | "peer_offline" => Error::NotFound(message.to_string()),
+        "auth_failed" | "forbidden" => Error::Auth(message.to_string()),
+        "mailbox_disabled" | "relay_disabled" => Error::Unsupported(message.to_string()),
+        _ => Error::Protocol(format!("{code}: {message}")),
+    }
+}

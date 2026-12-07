@@ -1,0 +1,502 @@
+//! Wire types, size bounds, and codecs for the v2 rendezvous/relay protocol
+//! specified in `docs/RENDEZVOUS.md`.
+
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use fileshare_core::id::PeerId;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::str::FromStr;
+
+/// Domain separation prefix for WebSocket authentication signatures.
+pub const AUTH_CONTEXT: &[u8] = b"fileshare v2 rendezvous auth\0";
+
+/// Maximum JSON text frame accepted by client or server (covers 1 MiB base64 mailbox put + JSON framing).
+pub const MAX_TEXT_FRAME_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum payload carried in a single binary relay frame.
+pub const MAX_RELAY_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Maximum binary relay frame size (`u32be channel | payload`).
+pub const MAX_RELAY_FRAME_BYTES: usize = 4 + MAX_RELAY_PAYLOAD_BYTES;
+
+/// Maximum serialized `SignedPeerRecord` accepted on the wire.
+pub const MAX_SIGNED_RECORD_WIRE_BYTES: usize = 16 * 1024;
+
+/// Maximum length of a nameplate string.
+pub const MAX_NAMEPLATE_LEN: usize = 32;
+
+/// Maximum length of a mailbox item id (`mid`).
+pub const MAX_MAILBOX_ID_LEN: usize = 64;
+
+/// Maximum records returned in a single `records` response.
+pub const MAX_RECORDS_PER_RESPONSE: usize = 64;
+
+/// Protocol / codec errors in `fileshare-rendezvous`.
+#[derive(Debug, thiserror::Error)]
+pub enum ProtoError {
+    #[error("message too large ({size} > {max})")]
+    TooLarge { size: usize, max: usize },
+    #[error("invalid JSON message: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("malformed relay frame: {0}")]
+    Frame(String),
+    #[error("invalid field: {0}")]
+    InvalidField(String),
+}
+
+/// Server-advertised limits sent inside the authentication challenge.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limits {
+    pub max_signal_bytes: usize,
+    pub relay_bytes_per_sec: u64,
+    pub relay_max_channels: usize,
+    pub mailbox_max_bytes: usize,
+    pub mailbox_max_items: usize,
+    pub nameplate_ttl_secs: u64,
+    pub record_ttl_secs: u64,
+    #[serde(default)]
+    pub stun: Vec<String>,
+    #[serde(default)]
+    pub turn: Vec<String>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_signal_bytes: 16_384,
+            relay_bytes_per_sec: 5_242_880,
+            relay_max_channels: 8,
+            mailbox_max_bytes: 1_048_576,
+            mailbox_max_items: 32,
+            nameplate_ttl_secs: 600,
+            record_ttl_secs: 3600,
+            stun: Vec::new(),
+            turn: Vec::new(),
+        }
+    }
+}
+
+/// Wrapper for base64-encoded binary values in JSON messages (standard base64 with padding).
+#[derive(Clone, PartialEq, Eq)]
+pub struct B64Bytes(pub Vec<u8>);
+
+impl std::fmt::Debug for B64Bytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "B64Bytes({} bytes)", self.0.len())
+    }
+}
+
+impl From<Vec<u8>> for B64Bytes {
+    fn from(v: Vec<u8>) -> Self {
+        Self(v)
+    }
+}
+
+impl Serialize for B64Bytes {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&B64.encode(&self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for B64Bytes {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        if s.len() > MAX_TEXT_FRAME_BYTES {
+            return Err(serde::de::Error::custom("base64 field too large"));
+        }
+        B64.decode(s.as_bytes())
+            .map(B64Bytes)
+            .map_err(|_| serde::de::Error::custom("invalid standard base64"))
+    }
+}
+
+mod serde_peer_id {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(peer: &PeerId, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&peer.to_string())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PeerId, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        if s.len() > 128 {
+            return Err(serde::de::Error::custom("peer id too long"));
+        }
+        PeerId::from_str(&s).map_err(|_| serde::de::Error::custom("invalid peer id"))
+    }
+}
+
+/// Summary metadata for a stored mailbox item.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailboxEntry {
+    pub mid: String,
+    #[serde(with = "serde_peer_id")]
+    pub from: PeerId,
+    pub size: usize,
+    pub expires: u64,
+}
+
+/// Messages sent from Client -> Server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ClientMsg {
+    Auth {
+        #[serde(with = "serde_peer_id")]
+        peer: PeerId,
+        sig: B64Bytes,
+    },
+    Publish {
+        record: B64Bytes,
+    },
+    Lookup {
+        id: u64,
+        #[serde(with = "serde_peer_id")]
+        peer: PeerId,
+    },
+    ClaimNameplate {
+        id: u64,
+        /// Optional requested nameplate; omitted in standard server-allocated mode.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nameplate: Option<String>,
+    },
+    LookupNameplate {
+        id: u64,
+        nameplate: String,
+    },
+    ReleaseNameplate {
+        nameplate: String,
+    },
+    Signal {
+        #[serde(with = "serde_peer_id")]
+        to: PeerId,
+        data: serde_json::Value,
+    },
+    RelayOpen {
+        #[serde(with = "serde_peer_id")]
+        to: PeerId,
+        chan: u32,
+    },
+    RelayAccept {
+        chan: u32,
+    },
+    RelayClose {
+        chan: u32,
+    },
+    MailboxPut {
+        id: u64,
+        #[serde(with = "serde_peer_id")]
+        to: PeerId,
+        blob: B64Bytes,
+        ttl: u64,
+    },
+    MailboxList {
+        id: u64,
+    },
+    MailboxGet {
+        id: u64,
+        mid: String,
+    },
+    MailboxDelete {
+        id: u64,
+        mid: String,
+    },
+}
+
+/// Messages sent from Server -> Client.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ServerMsg {
+    Challenge {
+        nonce: B64Bytes,
+        #[serde(with = "serde_peer_id")]
+        server: PeerId,
+        limits: Limits,
+    },
+    Welcome {
+        observed: String,
+    },
+    Error {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        code: String,
+        message: String,
+    },
+    Ok {
+        id: u64,
+    },
+    Records {
+        id: u64,
+        records: Vec<B64Bytes>,
+    },
+    Nameplate {
+        id: u64,
+        nameplate: String,
+    },
+    Signal {
+        #[serde(with = "serde_peer_id")]
+        from: PeerId,
+        data: serde_json::Value,
+    },
+    RelayIncoming {
+        #[serde(with = "serde_peer_id")]
+        from: PeerId,
+        chan: u32,
+    },
+    RelayReady {
+        chan: u32,
+    },
+    RelayClose {
+        chan: u32,
+    },
+    Mailbox {
+        id: u64,
+        items: Vec<MailboxEntry>,
+    },
+    MailboxItem {
+        id: u64,
+        mid: String,
+        #[serde(with = "serde_peer_id")]
+        from: PeerId,
+        blob: B64Bytes,
+    },
+}
+
+impl ClientMsg {
+    pub fn encode_json(&self) -> Result<String, ProtoError> {
+        let s = serde_json::to_string(self)?;
+        if s.len() > MAX_TEXT_FRAME_BYTES {
+            return Err(ProtoError::TooLarge {
+                size: s.len(),
+                max: MAX_TEXT_FRAME_BYTES,
+            });
+        }
+        Ok(s)
+    }
+
+    pub fn decode_json(text: &str, max_bytes: usize) -> Result<Self, ProtoError> {
+        let limit = max_bytes.min(MAX_TEXT_FRAME_BYTES);
+        if text.len() > limit {
+            return Err(ProtoError::TooLarge {
+                size: text.len(),
+                max: limit,
+            });
+        }
+        let msg: Self = serde_json::from_str(text)?;
+        msg.validate_bounds()?;
+        Ok(msg)
+    }
+
+    fn validate_bounds(&self) -> Result<(), ProtoError> {
+        match self {
+            ClientMsg::Auth { sig, .. } if sig.0.len() != 64 => {
+                Err(ProtoError::InvalidField("auth sig must be 64 bytes".into()))
+            }
+            ClientMsg::Publish { record } if record.0.len() > MAX_SIGNED_RECORD_WIRE_BYTES => {
+                Err(ProtoError::TooLarge {
+                    size: record.0.len(),
+                    max: MAX_SIGNED_RECORD_WIRE_BYTES,
+                })
+            }
+            ClientMsg::ClaimNameplate {
+                nameplate: Some(np),
+                ..
+            }
+            | ClientMsg::LookupNameplate { nameplate: np, .. }
+            | ClientMsg::ReleaseNameplate { nameplate: np } => validate_nameplate(np),
+            ClientMsg::MailboxGet { mid, .. } | ClientMsg::MailboxDelete { mid, .. } => {
+                validate_mid(mid)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl ServerMsg {
+    pub fn encode_json(&self) -> Result<String, ProtoError> {
+        let s = serde_json::to_string(self)?;
+        if s.len() > MAX_TEXT_FRAME_BYTES {
+            return Err(ProtoError::TooLarge {
+                size: s.len(),
+                max: MAX_TEXT_FRAME_BYTES,
+            });
+        }
+        Ok(s)
+    }
+
+    pub fn decode_json(text: &str, max_bytes: usize) -> Result<Self, ProtoError> {
+        let limit = max_bytes.min(MAX_TEXT_FRAME_BYTES);
+        if text.len() > limit {
+            return Err(ProtoError::TooLarge {
+                size: text.len(),
+                max: limit,
+            });
+        }
+        let msg: Self = serde_json::from_str(text)?;
+        msg.validate_bounds()?;
+        Ok(msg)
+    }
+
+    fn validate_bounds(&self) -> Result<(), ProtoError> {
+        match self {
+            ServerMsg::Challenge { nonce, .. } if nonce.0.len() != 32 => {
+                Err(ProtoError::InvalidField("challenge nonce must be 32 bytes".into()))
+            }
+            ServerMsg::Records { records, .. } => {
+                if records.len() > MAX_RECORDS_PER_RESPONSE {
+                    return Err(ProtoError::TooLarge {
+                        size: records.len(),
+                        max: MAX_RECORDS_PER_RESPONSE,
+                    });
+                }
+                for r in records {
+                    if r.0.len() > MAX_SIGNED_RECORD_WIRE_BYTES {
+                        return Err(ProtoError::TooLarge {
+                            size: r.0.len(),
+                            max: MAX_SIGNED_RECORD_WIRE_BYTES,
+                        });
+                    }
+                }
+                Ok(())
+            }
+            ServerMsg::Nameplate { nameplate, .. } => validate_nameplate(nameplate),
+            ServerMsg::MailboxItem { mid, .. } => validate_mid(mid),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Validate a nameplate identifier.
+pub fn validate_nameplate(np: &str) -> Result<(), ProtoError> {
+    if np.is_empty() || np.len() > MAX_NAMEPLATE_LEN {
+        return Err(ProtoError::InvalidField("nameplate length out of range".into()));
+    }
+    if !np
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(ProtoError::InvalidField("nameplate contains invalid characters".into()));
+    }
+    Ok(())
+}
+
+/// Validate a mailbox item identifier.
+pub fn validate_mid(mid: &str) -> Result<(), ProtoError> {
+    if mid.is_empty() || mid.len() > MAX_MAILBOX_ID_LEN {
+        return Err(ProtoError::InvalidField("mailbox id length out of range".into()));
+    }
+    if !mid
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(ProtoError::InvalidField("mailbox id contains invalid characters".into()));
+    }
+    Ok(())
+}
+
+/// Construct the canonical Ed25519 signature input for rendezvous authentication:
+/// `'fileshare v2 rendezvous auth\0' || nonce || host`.
+pub fn auth_signing_input(nonce: &[u8; 32], host: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(AUTH_CONTEXT.len() + 32 + host.len());
+    out.extend_from_slice(AUTH_CONTEXT);
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(host.as_bytes());
+    out
+}
+
+/// Encode a binary relay frame (`u32be channel | payload`).
+pub fn encode_relay_frame(chan: u32, payload: &[u8]) -> Result<Vec<u8>, ProtoError> {
+    if payload.len() > MAX_RELAY_PAYLOAD_BYTES {
+        return Err(ProtoError::TooLarge {
+            size: payload.len(),
+            max: MAX_RELAY_PAYLOAD_BYTES,
+        });
+    }
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&chan.to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Decode a binary relay frame (`u32be channel | payload`) enforcing frame bounds.
+pub fn decode_relay_frame(frame: &[u8]) -> Result<(u32, &[u8]), ProtoError> {
+    if frame.len() < 4 {
+        return Err(ProtoError::Frame("relay frame shorter than 4 bytes".into()));
+    }
+    if frame.len() > MAX_RELAY_FRAME_BYTES {
+        return Err(ProtoError::TooLarge {
+            size: frame.len(),
+            max: MAX_RELAY_FRAME_BYTES,
+        });
+    }
+    let chan = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]);
+    Ok((chan, &frame[4..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fileshare_core::Identity;
+
+    #[test]
+    fn json_messages_roundtrip_and_match_spec_tags() {
+        let id = Identity::generate().peer_id();
+        let challenge = ServerMsg::Challenge {
+            nonce: B64Bytes(vec![7u8; 32]),
+            server: id,
+            limits: Limits::default(),
+        };
+        let s = challenge.encode_json().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["t"], "challenge");
+        assert_eq!(v["server"], id.to_string());
+        assert_eq!(
+            ServerMsg::decode_json(&s, MAX_TEXT_FRAME_BYTES).unwrap(),
+            challenge
+        );
+
+        let auth = ClientMsg::Auth {
+            peer: id,
+            sig: B64Bytes(vec![9u8; 64]),
+        };
+        let s = auth.encode_json().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["t"], "auth");
+        assert_eq!(v["peer"], id.to_string());
+        assert_eq!(ClientMsg::decode_json(&s, MAX_TEXT_FRAME_BYTES).unwrap(), auth);
+
+        let claim = ClientMsg::ClaimNameplate {
+            id: 8,
+            nameplate: None,
+        };
+        let s = claim.encode_json().unwrap();
+        assert_eq!(s, r#"{"t":"claim_nameplate","id":8}"#);
+        assert_eq!(
+            ClientMsg::decode_json(&s, MAX_TEXT_FRAME_BYTES).unwrap(),
+            claim
+        );
+    }
+
+    #[test]
+    fn relay_frame_codec_enforces_bounds() {
+        let frame = encode_relay_frame(0x0102_0304, b"hello").unwrap();
+        assert_eq!(frame, b"\x01\x02\x03\x04hello");
+        assert_eq!(decode_relay_frame(&frame).unwrap(), (0x0102_0304, b"hello".as_slice()));
+
+        assert!(decode_relay_frame(&[1, 2, 3]).is_err());
+        let oversized = vec![0u8; MAX_RELAY_FRAME_BYTES + 1];
+        assert!(decode_relay_frame(&oversized).is_err());
+        assert!(encode_relay_frame(1, &vec![0u8; MAX_RELAY_PAYLOAD_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn decode_rejects_oversized_and_bad_fields() {
+        let huge = "a".repeat(1025);
+        assert!(ClientMsg::decode_json(&huge, 1024).is_err());
+
+        let id = Identity::generate().peer_id();
+        let bad_sig = format!(r#"{{"t":"auth","peer":"{id}","sig":"AAAA"}}"#);
+        assert!(ClientMsg::decode_json(&bad_sig, MAX_TEXT_FRAME_BYTES).is_err());
+
+        let bad_np = r#"{"t":"lookup_nameplate","id":1,"nameplate":"../evil"}"#;
+        assert!(ClientMsg::decode_json(bad_np, MAX_TEXT_FRAME_BYTES).is_err());
+    }
+}

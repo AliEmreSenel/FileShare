@@ -38,8 +38,16 @@ spake2 = "0.4"
 getrandom = "0.3"
 data-encoding = "2"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 futures = "0.3"
 tempfile = "3"
+axum = { version = "0.8", features = ["multipart", "macros", "ws"] }
+base64 = "0.22"
+rand = "0.9"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
+toml = "1.1"
+url = "2"
 
 [profile.release]
 lto = "thin"
