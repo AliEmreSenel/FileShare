@@ -20,6 +20,7 @@ discovery-nostr = ["dep:fileshare-discovery", "fileshare-discovery/nostr"]
 webrtc = ["dep:fileshare-webrtc"]
 
 [dependencies]
+rustls = { workspace = true }
 fileshare-webrtc = { path = "../fileshare-webrtc", optional = true }
 fileshare-rendezvous = { path = "../fileshare-rendezvous", optional = true }
 fileshare-nat = { path = "../fileshare-nat", optional = true }

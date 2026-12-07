@@ -2250,6 +2250,7 @@ dependencies = [
  "fileshare-webrtc",
  "fs2",
  "futures",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
