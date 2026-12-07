@@ -191,6 +191,8 @@ impl NodeBuilder {
             }
         }
         let inner = Arc::new(Inner {
+            display_name: RwLock::new(self.cfg.display_name.clone()),
+            download_dir: RwLock::new(self.cfg.download_dir.clone()),
             identity: self.identity,
             cfg: self.cfg,
             transports: self.transports,
@@ -238,6 +240,9 @@ struct Inner {
     listen_addrs: Mutex<Vec<Address>>,
     codes: Mutex<HashMap<String, CodeSlot>>,
     shutdown: watch::Sender<bool>,
+    /// Runtime-adjustable copies of the corresponding config fields.
+    display_name: RwLock<Option<String>>,
+    download_dir: RwLock<PathBuf>,
 }
 
 struct CodeSlot {
@@ -298,6 +303,42 @@ impl Node {
             g.push(a);
         }
     }
+    pub fn display_name(&self) -> Option<String> {
+        self.inner.display_name.read().unwrap().clone()
+    }
+
+    /// Change the advertised name; re-announces on all discovery backends.
+    pub async fn set_display_name(&self, name: Option<String>) {
+        *self.inner.display_name.write().unwrap() = name.map(|n| n.chars().take(64).collect());
+        self.announce().await;
+    }
+
+    /// Default directory for accepted transfers (per-peer and per-offer
+    /// choices still take precedence).
+    pub fn download_dir(&self) -> PathBuf {
+        self.inner.download_dir.read().unwrap().clone()
+    }
+
+    pub fn set_download_dir(&self, dir: PathBuf) {
+        *self.inner.download_dir.write().unwrap() = dir;
+    }
+
+    /// Peers currently seen nearby (LAN discovery and similar).
+    pub async fn nearby(&self) -> Vec<PeerRecord> {
+        let set = self.inner.discovery.read().unwrap().clone();
+        set.nearby().await
+    }
+
+    /// Resolve an account handle (our server, Blip, ...) to device records.
+    pub async fn resolve_handle(&self, handle: &str) -> Vec<PeerRecord> {
+        let set = self.inner.discovery.read().unwrap().clone();
+        let recs = set.resolve_handle(handle).await;
+        for r in &recs {
+            self.add_peer_record(r);
+        }
+        recs
+    }
+
     pub fn discovery_names(&self) -> Vec<&'static str> {
         self.inner.discovery.read().unwrap().names()
     }
@@ -332,7 +373,7 @@ impl Node {
             peer: self.peer_id(),
             seq: crate::store::now_millis(),
             expires_at: now + 3600,
-            name: self.inner.cfg.display_name.clone(),
+            name: self.display_name(),
             handle: None,
             addresses: self.listen_addresses(),
         }
@@ -1292,7 +1333,7 @@ impl Node {
     fn accept_inner(&self, id: TransferId, opts: AcceptOptions) -> Result<()> {
         let peer = {
             let mut st = self.inner.st.lock().unwrap();
-            let default_dir = self.inner.cfg.download_dir.clone();
+            let default_dir = self.download_dir();
             let peer_dir = st.transfers.get(&id).and_then(|t| st.peers.get(&t.rec.peer)).and_then(|p| p.dest_dir.clone());
             let t = st.transfers.get_mut(&id).ok_or_else(|| Error::NotFound(id.to_string()))?;
             if t.rec.status != Status::AwaitingDecision {
@@ -1482,7 +1523,7 @@ impl Node {
     fn summary_locked(&self, st: &State, id: &TransferId) -> Option<TransferSummary> {
         let t = st.transfers.get(id)?;
         let peer = st.peers.get(&t.rec.peer);
-        let dest = t.rec.dest_dir.clone().or_else(|| peer.and_then(|p| p.dest_dir.clone())).unwrap_or_else(|| self.inner.cfg.download_dir.clone());
+        let dest = t.rec.dest_dir.clone().or_else(|| peer.and_then(|p| p.dest_dir.clone())).unwrap_or_else(|| self.download_dir());
         let files = t
             .manifest
             .files

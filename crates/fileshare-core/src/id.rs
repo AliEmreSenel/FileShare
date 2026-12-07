@@ -6,14 +6,18 @@
 
 use crate::{Error, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
 const B32: data_encoding::Encoding = data_encoding::BASE32_NOPAD;
 
 /// A device's public identity: an Ed25519 public key.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+///
+/// Serialises as its base32 string in human-readable formats (JSON, TOML)
+/// and as 32 raw bytes in binary formats (the wire protocol).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PeerId(pub [u8; 32]);
+
+crate::id::fixed_id_serde!(PeerId, 32);
 
 impl PeerId {
     pub fn as_bytes(&self) -> &[u8; 32] {
@@ -195,11 +199,79 @@ mod tests {
     }
 
     #[test]
+    fn ids_are_strings_in_json_and_bytes_on_the_wire() {
+        let p = Identity::generate().peer_id();
+        let j = serde_json::to_string(&p).unwrap();
+        assert_eq!(j, format!("\"{p}\""));
+        assert_eq!(serde_json::from_str::<PeerId>(&j).unwrap(), p);
+        // Older state files stored byte arrays.
+        let arr = serde_json::to_string(&p.0).unwrap();
+        assert_eq!(serde_json::from_str::<PeerId>(&arr).unwrap(), p);
+        assert_eq!(postcard::to_stdvec(&p).unwrap(), p.0.to_vec());
+        let t = crate::manifest::TransferId([9; 16]);
+        assert_eq!(serde_json::to_string(&t).unwrap(), "\"09090909090909090909090909090909\"");
+        assert_eq!(postcard::to_stdvec(&t).unwrap(), vec![9; 16]);
+    }
+
+    #[test]
     fn signatures_bind_to_key() {
         let id = Identity::generate();
         let sig = id.sign(b"hello");
         id.peer_id().verify(b"hello", &sig).unwrap();
         assert!(id.peer_id().verify(b"hellp", &sig).is_err());
         assert!(Identity::generate().peer_id().verify(b"hello", &sig).is_err());
+    }
+}
+
+/// Serde for fixed-size byte identifiers: a string (via Display/FromStr) in
+/// human-readable formats, raw bytes otherwise. JSON input may also be a
+/// byte array, for compatibility with state written by older builds.
+macro_rules! fixed_id_serde {
+    ($t:ty, $n:expr) => {
+        impl serde::Serialize for $t {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+                if s.is_human_readable() {
+                    s.collect_str(self)
+                } else {
+                    serde::Serialize::serialize(&self.0, s)
+                }
+            }
+        }
+        impl<'de> serde::Deserialize<'de> for $t {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+                struct V;
+                impl<'de> serde::de::Visitor<'de> for V {
+                    type Value = $t;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(f, "{} as a string or {} bytes", stringify!($t), $n)
+                    }
+                    fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<$t, E> {
+                        v.parse().map_err(E::custom)
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> std::result::Result<$t, A::Error> {
+                        let mut b = [0u8; $n];
+                        for (i, x) in b.iter_mut().enumerate() {
+                            *x = a.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(i, &self))?;
+                        }
+                        if a.next_element::<u8>()?.is_some() {
+                            return Err(serde::de::Error::invalid_length($n + 1, &self));
+                        }
+                        Ok(Self::Value::from_bytes(b))
+                    }
+                }
+                if d.is_human_readable() {
+                    d.deserialize_any(V)
+                } else {
+                    <[u8; $n] as serde::Deserialize>::deserialize(d).map(<$t>::from_bytes)
+                }
+            }
+        }
+    };
+}
+pub(crate) use fixed_id_serde;
+
+impl PeerId {
+    fn from_bytes(b: [u8; 32]) -> Self {
+        PeerId(b)
     }
 }
