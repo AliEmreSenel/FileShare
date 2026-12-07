@@ -103,6 +103,11 @@ pub struct DiscoverySection {
     pub nostr_relays: Vec<String>,
     pub blip: bool,
     pub blip_level: BlipLevel,
+    /// Per-backend tuning (`[discovery.backends.lan]`, `.mainline`, `.kad`,
+    /// `.nostr`), passed through to the discovery crate. The booleans above
+    /// decide which backends run.
+    #[serde(skip_serializing_if = "toml::Table::is_empty")]
+    pub backends: toml::Table,
 }
 
 impl Default for DiscoverySection {
@@ -117,6 +122,7 @@ impl Default for DiscoverySection {
             nostr_relays: Vec::new(),
             blip: false,
             blip_level: BlipLevel::Off,
+            backends: toml::Table::new(),
         }
     }
 }
