@@ -102,3 +102,23 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
 * **Source changes.** The sender re-hashes every chunk it reads. If the
   chunk doesn't match, it reports `SourceChanged` and the transfer fails
   instead of delivering inconsistent data.
+
+## Sealed mailbox transfers
+
+Tiny transfers can travel through a rendezvous server's mailbox while the
+recipient is offline. This is opt-in on both clients (`[mailbox] enabled`),
+and the server enforces its own size limit.
+
+- Payload: `postcard(SealedPayload { manifest: SignedManifest, files: Vec<bytes> })`,
+  containing every file in full.
+- Box: `"FSB1" || eph_pub || ChaCha20-Poly1305(key, nonce = 0, aad = "FSB1" || eph_pub || recipient, payload)`.
+  - `shared = X25519(eph, montgomery(recipient_ed25519))`.
+  - `key = BLAKE3-derive_key("fileshare v2 sealed box", shared || eph_pub || recipient)`.
+- Import: open the box, then verify the manifest signature. Require
+  `manifest.recipient == me`, and verify every file against its manifest
+  root. The transfer then becomes a normal `AwaitingDecision` offer from
+  `manifest.sender`, so the consent and trust rules are unchanged. On
+  acceptance the files are written locally.
+- The sender's transfer stays `Offered`. On the next direct session the
+  receiver answers the re-sent offer with `Done`, so the sender completes it.
+  If the transfer was delivered directly first, the import is a no-op.

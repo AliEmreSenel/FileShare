@@ -26,6 +26,7 @@ pub mod error;
 pub mod id;
 pub mod manifest;
 pub mod retry;
+pub mod sealed;
 pub mod store;
 pub mod transport;
 pub mod wire;

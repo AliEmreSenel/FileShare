@@ -18,7 +18,14 @@ use std::{net::SocketAddr, sync::Arc};
 /// Collected plugin outputs wired into [`NodeBuilder`] and [`fileshare_ipc::EmbeddedBackend`].
 pub struct PluginBundle {
     pub discovery: DiscoverySet,
+    /// Connected rendezvous servers (mailbox, signalling).
+    pub rendezvous: Vec<RendezvousHandle>,
 }
+
+#[cfg(feature = "rendezvous")]
+pub type RendezvousHandle = fileshare_rendezvous::client::RendezvousClient;
+#[cfg(not(feature = "rendezvous"))]
+pub type RendezvousHandle = ();
 
 /// Register all enabled transports, discovery backends, and advertised addresses.
 pub fn register_plugins(
@@ -51,7 +58,7 @@ pub fn register_plugins(
     // ---- Feature-gated plugin hooks ----------------------------------------
     let (b, quic) = register_nat_quic(builder, cfg, identity);
     builder = b;
-    let (b, d) = register_rendezvous(builder, cfg, identity, quic.as_ref());
+    let (b, d, rendezvous) = register_rendezvous(builder, cfg, identity, quic.as_ref());
     builder = b;
     for item in d {
         builder = builder.discovery(item.clone());
@@ -83,7 +90,7 @@ pub fn register_plugins(
         discovery.add(item);
     }
 
-    Ok((builder, PluginBundle { discovery }))
+    Ok((builder, PluginBundle { discovery, rendezvous }))
 }
 
 /// Bind the QUIC transport (also the shared UDP socket used by ICE).
@@ -179,11 +186,13 @@ fn register_rendezvous(
     cfg: &DaemonConfig,
     identity: &Identity,
     quic: Option<&QuicHandle>,
-) -> (NodeBuilder, Vec<Arc<dyn Discovery>>) {
+) -> (NodeBuilder, Vec<Arc<dyn Discovery>>, Vec<RendezvousHandle>) {
     let _ = quic;
+    #[allow(unused_mut)]
+    let mut clients: Vec<RendezvousHandle> = Vec::new();
     let discoveries: Vec<Arc<dyn Discovery>> = Vec::new();
-    if !cfg.discovery.rendezvous && !cfg.transports.relay {
-        return (builder, discoveries);
+    if !cfg.discovery.rendezvous && !cfg.transports.relay && !cfg.mailbox.enabled && !cfg.transports.ice {
+        return (builder, discoveries, clients);
     }
     #[cfg(feature = "rendezvous")]
     {
@@ -217,6 +226,7 @@ fn register_rendezvous(
                             tracing::warn!("transports.ice=true needs transports.quic=true");
                         }
                     }
+                    clients.push(client.clone());
                     if cfg.transports.relay {
                         builder = builder.advertise(client.relay_address());
                         builder = builder.transport(Arc::new(client) as Arc<dyn Transport>);
@@ -226,7 +236,7 @@ fn register_rendezvous(
                 Err(e) => tracing::warn!(%url, "invalid rendezvous server: {e}"),
             }
         }
-        return (builder, discoveries);
+        return (builder, discoveries, clients);
     }
     #[cfg(not(feature = "rendezvous"))]
     {
@@ -234,7 +244,7 @@ fn register_rendezvous(
             "rendezvous/relay enabled in config, but daemon was built without cargo feature `rendezvous`"
         );
     }
-    (builder, discoveries)
+    (builder, discoveries, clients)
 }
 
 /// Backend tuning for the decentralised discovery crate: `[discovery.backends.*]`
