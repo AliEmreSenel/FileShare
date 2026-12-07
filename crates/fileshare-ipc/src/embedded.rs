@@ -18,7 +18,7 @@ use fileshare_core::{
 };
 use std::{
     path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::Arc,
     time::Duration,
 };
 use tokio::sync::broadcast;
@@ -66,7 +66,6 @@ impl ConfigHandler for DefaultConfigHandler {
 /// [`Backend`] backed directly by an in-process [`Node`].
 pub struct EmbeddedBackend {
     node: Node,
-    discovery: RwLock<DiscoverySet>,
     config_handler: Arc<dyn ConfigHandler>,
     shutdown_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     version: String,
@@ -77,21 +76,25 @@ impl EmbeddedBackend {
         let config_handler = Arc::new(DefaultConfigHandler { node: node.clone() });
         Self {
             node,
-            discovery: RwLock::new(DiscoverySet::default()),
             config_handler,
             shutdown_hook: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
         }
     }
 
+    /// Register discovery backends on the node (the node is the single
+    /// source of truth for discovery).
     pub fn with_discovery(self, discovery: DiscoverySet) -> Self {
-        *self.discovery.write().unwrap() = discovery;
+        for d in discovery.backends() {
+            if !self.node.discovery_names().contains(&d.name()) {
+                self.node.add_discovery(d.clone());
+            }
+        }
         self
     }
 
     pub fn add_discovery(&self, d: Arc<dyn Discovery>) {
-        self.node.add_discovery(d.clone());
-        self.discovery.write().unwrap().add(d);
+        self.node.add_discovery(d);
     }
 
     pub fn with_config_handler(mut self, handler: Arc<dyn ConfigHandler>) -> Self {
@@ -152,13 +155,10 @@ impl EmbeddedBackend {
         }
 
         // 4. Handle resolution via discovery if it looks like a handle (`@` or `:`).
-        let set = self.discovery.read().unwrap().clone();
         if trimmed.contains('@') || trimmed.contains(':') {
-            let recs = set.resolve_handle(trimmed).await;
+            let recs = self.node.resolve_handle(trimmed).await;
             if let Some(rec) = recs.into_iter().next() {
-                let peer = rec.peer;
-                self.node.add_peer_record(&rec);
-                return Ok(peer);
+                return Ok(rec.peer);
             }
         }
 
@@ -172,7 +172,7 @@ impl EmbeddedBackend {
         }
 
         // 6. Fallback handle lookup for bare handles.
-        let recs = set.resolve_handle(trimmed).await;
+        let recs = self.node.resolve_handle(trimmed).await;
         if let Some(rec) = recs.into_iter().next() {
             let peer = rec.peer;
             self.node.add_peer_record(&rec);
@@ -192,7 +192,7 @@ impl Backend for EmbeddedBackend {
         Ok(StatusResult {
             peer_id,
             fingerprint: peer_id.fingerprint(),
-            name: self.node.config().display_name.clone(),
+            name: self.node.display_name(),
             listen: self.node.listen_addresses(),
             discovery: self
                 .node
@@ -331,8 +331,7 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn peers_nearby(&self) -> Result<Vec<PeerRecord>> {
-        let set = self.discovery.read().unwrap().clone();
-        Ok(set.nearby().await)
+        Ok(self.node.nearby().await)
     }
 
     async fn code_create(&self, ttl_secs: Option<u64>) -> Result<CodeCreateResult> {
@@ -359,8 +358,8 @@ impl Backend for EmbeddedBackend {
     async fn qr_mine(&self) -> Result<String> {
         let peer = self.node.peer_id();
         let addrs = self.node.listen_addresses();
-        let name = self.node.config().display_name.as_deref();
-        Ok(format_peer_qr(&peer, &addrs, name))
+        let name = self.node.display_name();
+        Ok(format_peer_qr(&peer, &addrs, name.as_deref()))
     }
 
     async fn qr_import(&self, uri: String) -> Result<PeerId> {

@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 default = ["noise", "tcp"]
 noise = ["dep:snow", "dep:spake2"]
-tcp = []
+tcp = ["dep:if-addrs"]
 
 [dependencies]
 tokio.workspace = true
@@ -27,6 +27,7 @@ tracing.workspace = true
 futures.workspace = true
 snow = { workspace = true, optional = true }
 spake2 = { workspace = true, optional = true }
+if-addrs = { version = "0.16", optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

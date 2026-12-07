@@ -181,13 +181,38 @@ pub mod tcp {
             })
         }
         fn addresses(&self) -> Vec<Address> {
-            self.0
-                .local_addr()
-                .ok()
-                .and_then(|a| Address::new(format!("tcp://{a}")).ok())
+            let Ok(local) = self.0.local_addr() else { return Vec::new() };
+            expand_unspecified(local)
                 .into_iter()
+                .filter_map(|a| Address::new(format!("tcp://{a}")).ok())
                 .collect()
         }
+    }
+
+    /// Turn a wildcard bind address (`0.0.0.0:p`, `[::]:p`) into one
+    /// dialable address per local interface. Loopback goes last.
+    pub fn expand_unspecified(local: std::net::SocketAddr) -> Vec<std::net::SocketAddr> {
+        if !local.ip().is_unspecified() {
+            return vec![local];
+        }
+        let want_v6 = local.is_ipv6();
+        let mut out: Vec<std::net::SocketAddr> = if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|i| i.ip())
+            .filter(|ip| match ip {
+                // A `[::]` socket is usually dual-stack, so it can take v4 too.
+                std::net::IpAddr::V4(_) => true,
+                std::net::IpAddr::V6(v6) => want_v6 && (v6.segments()[0] & 0xffc0) != 0xfe80,
+            })
+            .map(|ip| std::net::SocketAddr::new(ip, local.port()))
+            .collect();
+        out.sort_by_key(|a| a.ip().is_loopback());
+        out.dedup();
+        if out.is_empty() {
+            out.push(std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), local.port()));
+        }
+        out
     }
 }
 

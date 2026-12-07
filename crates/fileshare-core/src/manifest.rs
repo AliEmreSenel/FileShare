@@ -32,10 +32,15 @@ const SIG_CONTEXT: &[u8] = b"fileshare v2 manifest\0";
 pub type Hash = [u8; 32];
 
 /// Random 128-bit transfer identifier.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TransferId(pub [u8; 16]);
 
+crate::id::fixed_id_serde!(TransferId, 16);
+
 impl TransferId {
+    fn from_bytes(b: [u8; 16]) -> Self {
+        Self(b)
+    }
     pub fn random() -> Self {
         let mut b = [0u8; 16];
         getrandom::fill(&mut b).expect("OS randomness unavailable");
