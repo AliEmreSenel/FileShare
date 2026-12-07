@@ -1,1418 +1,435 @@
 <!doctype html>
 <html lang="en">
 <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>P2P Transfer - Secure Drop</title>
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-{{nonce}}' https://unpkg.com; style-src 'self' 'unsafe-inline'; connect-src 'self' wss: ws:; base-uri 'self';">
-    <script nonce="{{nonce}}" src="https://unpkg.com/qrcode-generator@2.0.4/dist/qrcode.js"></script>
-    <style>
-        :root {
-            --bg: #0a0a0a;
-            --card: #0d0d0d;
-            --text: #E0E0E0;
-            --border: #FFFFFF;
-            --accent: #B026FF;
-            --accent-hover: #9000FF;
-            --accent2: #FF6B35;
-            --accent3: #00D4FF;
-            --font: 'Courier New', monospace;
-        }
-        * { box-sizing: border-box; }
-
-        @keyframes scanline {
-            0% { transform: translateY(-100%); }
-            100% { transform: translateY(100vh); }
-        }
-
-        @keyframes glitch {
-            0%, 100% { text-shadow: 2px 0 var(--accent2), -2px 0 var(--accent3); }
-            25% { text-shadow: -2px 0 var(--accent2), 2px 0 var(--accent3); }
-            50% { text-shadow: 2px 2px var(--accent2), -2px -2px var(--accent3); }
-            75% { text-shadow: -2px 2px var(--accent2), 2px -2px var(--accent3); }
-        }
-
-        @keyframes pulse {
-            0%, 100% { opacity: 1; }
-            50% { opacity: 0.4; }
-        }
-
-        @keyframes blink {
-            0%, 100% { opacity: 1; }
-            50% { opacity: 0; }
-        }
-
-        @keyframes float {
-            0%, 100% { transform: translateY(0px); }
-            50% { transform: translateY(-5px); }
-        }
-
-        @keyframes codeGlow {
-            0%, 100% { box-shadow: 5px 5px 0 0 var(--accent2), 0 0 20px rgba(255, 107, 53, 0.3); }
-            50% { box-shadow: 5px 5px 0 0 var(--accent2), 0 0 40px rgba(255, 107, 53, 0.5); }
-        }
-
-        body { 
-            margin: 0; 
-            min-height: 100vh; 
-            display: grid; 
-            place-items: center; 
-            background: var(--bg); 
-            color: var(--text); 
-            font-family: var(--font); 
-            padding: 20px;
-            overflow-x: hidden;
-            position: relative;
-        }
-
-        body::before {
-            content: '';
-            position: fixed;
-            top: 0;
-            left: 0;
-            width: 100%;
-            height: 100%;
-            background-image: 
-                linear-gradient(rgba(255,255,255,0.03) 1px, transparent 1px),
-                linear-gradient(90deg, rgba(255,255,255,0.03) 1px, transparent 1px);
-            background-size: 20px 20px;
-            pointer-events: none;
-            z-index: 0;
-        }
-
-        body::after {
-            content: '';
-            position: fixed;
-            top: 0;
-            left: 0;
-            width: 100%;
-            height: 2px;
-            background: linear-gradient(90deg, transparent, var(--accent2), transparent);
-            animation: scanline 6s linear infinite;
-            pointer-events: none;
-            z-index: 0;
-            opacity: 0.15;
-        }
-
-        .container { position: relative; z-index: 1; }
-
-        .side-text {
-            position: fixed;
-            font-size: 0.6rem;
-            color: #222;
-            letter-spacing: 0.3rem;
-            text-transform: uppercase;
-            white-space: nowrap;
-        }
-
-        .side-text.left {
-            left: 20px;
-            top: 50%;
-            transform: rotate(-90deg) translateX(-50%);
-            transform-origin: left center;
-        }
-
-        .side-text.right {
-            right: 20px;
-            top: 50%;
-            transform: rotate(90deg) translateX(50%);
-            transform-origin: right center;
-        }
-
-        .float-decor {
-            position: fixed;
-            font-size: 1.5rem;
-            color: var(--accent2);
-            opacity: 0.15;
-            animation: float 3s ease-in-out infinite;
-        }
-
-        .float-decor:nth-child(1) { top: 10%; left: 5%; animation-delay: 0s; }
-        .float-decor:nth-child(2) { top: 20%; right: 8%; animation-delay: 0.5s; }
-        .float-decor:nth-child(3) { bottom: 15%; left: 10%; animation-delay: 1s; }
-        .float-decor:nth-child(4) { bottom: 25%; right: 5%; animation-delay: 1.5s; }
-
-        .neo-box {
-            background: var(--card);
-            border: 3px solid var(--border);
-            box-shadow: 
-                8px 8px 0 0 var(--border),
-                0 0 30px rgba(255, 107, 53, 0.1);
-            padding: 35px;
-            width: min(540px, 95vw);
-            position: relative;
-        }
-
-        .neo-box::before {
-            content: '[ P2P::ACTIVE ] ─── [ WEBRTC::ENABLED ] ─── [ E2E::ENCRYPTED ]';
-            position: absolute;
-            top: -30px;
-            left: 0;
-            right: 0;
-            font-size: 0.55rem;
-            color: var(--accent2);
-            white-space: nowrap;
-            overflow: hidden;
-            text-align: center;
-            letter-spacing: 0.1rem;
-        }
-
-        .neo-box::after {
-            content: '└────────────────────────────────────────────────────────────────┘';
-            position: absolute;
-            bottom: -25px;
-            left: 50%;
-            transform: translateX(-50%);
-            font-size: 0.5rem;
-            color: #333;
-            white-space: nowrap;
-        }
-
-        .header {
-            display: flex;
-            align-items: center;
-            gap: 12px;
-            border-bottom: 3px solid var(--border);
-            padding-bottom: 15px;
-            margin-bottom: 15px;
-            position: relative;
-        }
-
-        .header::after {
-            content: 'DIRECT';
-            position: absolute;
-            right: 0;
-            top: 0;
-            font-size: 0.6rem;
-            color: #444;
-        }
-
-        .header-icon {
-            font-size: 1.8rem;
-            color: var(--accent2);
-            animation: pulse 2s infinite;
-            text-shadow: 0 0 10px var(--accent2);
-        }
-
-        h1 { 
-            margin: 0; 
-            letter-spacing: -1px; 
-            font-size: 1.3rem;
-        }
-
-        .terminal-line {
-            font-size: 0.65rem;
-            color: #0f0;
-            margin-bottom: 15px;
-            padding: 8px 12px;
-            background: #000;
-            border-left: 3px solid #0f0;
-            font-family: monospace;
-        }
-
-        .terminal-line::before {
-            content: '> ';
-            color: var(--accent3);
-        }
-
-        .status-bar {
-            display: flex;
-            justify-content: space-between;
-            font-size: 0.65rem;
-            color: #555;
-            margin-bottom: 20px;
-            padding: 10px 12px;
-            background: #000;
-            border: 1px solid #222;
-            position: relative;
-        }
-
-        .status-bar::before {
-            content: '⚡';
-            position: absolute;
-            left: -8px;
-            top: 50%;
-            transform: translateY(-50%);
-            color: var(--accent2);
-            font-size: 0.8rem;
-        }
-
-        .status-bar .online { color: #0f0; animation: blink 1s step-end infinite; }
-        .status-bar .online::before { content: '● '; }
-
-        .code-display {
-            font-size: 2.5rem;
-            letter-spacing: 0.6rem;
-            text-align: center;
-            padding: 22px;
-            background: #000;
-            border: 3px solid var(--accent2);
-            margin: 20px 0;
-            font-weight: bold;
-            color: var(--accent2);
-            animation: codeGlow 2s infinite;
-            position: relative;
-        }
-
-        .code-display::before {
-            content: '◢━━━━━◣';
-            position: absolute;
-            top: -12px;
-            left: 50%;
-            transform: translateX(-50%);
-            font-size: 0.5rem;
-            color: #333;
-        }
-
-        .code-display::after {
-            content: '◥━━━━━◤';
-            position: absolute;
-            bottom: -12px;
-            left: 50%;
-            transform: translateX(-50%);
-            font-size: 0.5rem;
-            color: #333;
-        }
-
-        label { 
-            display: block; 
-            margin-bottom: 8px; 
-            font-weight: bold; 
-            font-size: 0.8rem; 
-            color: var(--accent3);
-            text-transform: uppercase;
-            letter-spacing: 0.15rem;
-        }
-
-        label::before { content: '//'; color: #444; margin-right: 5px; }
-
-        input, button {
-            width: 100%;
-            padding: 16px;
-            margin-bottom: 15px;
-            background: #0a0a0a;
-            color: var(--text);
-            border: 3px solid var(--border);
-            font-family: inherit;
-            font-weight: bold;
-            font-size: 1rem;
-            box-shadow: 5px 5px 0 0 var(--border);
-            transition: all 0.1s;
-        }
-
-        input:focus { 
-            outline: none; 
-            border-color: var(--accent3); 
-            box-shadow: 5px 5px 0 0 var(--accent3); 
-        }
-
-        button { 
-            background: var(--accent); 
-            color: #000; 
-            text-transform: uppercase; 
-            cursor: pointer;
-            letter-spacing: 0.15rem;
-            position: relative;
-            overflow: hidden;
-        }
-
-        button::before {
-            content: '';
-            position: absolute;
-            top: 0;
-            left: -100%;
-            width: 100%;
-            height: 100%;
-            background: linear-gradient(90deg, transparent, rgba(255,255,255,0.4), transparent);
-        }
-
-        button:hover::before { animation: shimmer 0.5s forwards; }
-
-        @keyframes shimmer {
-            to { left: 100%; }
-        }
-
-        button:hover { background: var(--accent-hover); color: #fff; }
-        button:disabled { opacity: 0.5; cursor: not-allowed; }
-
-        #drop-zone {
-            border: 3px dashed var(--border);
-            background: #080808;
-            padding: 40px 20px;
-            text-align: center;
-            margin-bottom: 20px;
-            cursor: pointer;
-            position: relative;
-            transition: all 0.2s;
-        }
-
-        #drop-zone::before {
-            content: '◢━━━━━━━━━━━━━━◣';
-            position: absolute;
-            top: 8px;
-            left: 50%;
-            transform: translateX(-50%);
-            font-size: 0.5rem;
-            color: #333;
-        }
-
-        #drop-zone::after {
-            content: '◥━━━━━━━━━━━━━━◤';
-            position: absolute;
-            bottom: 8px;
-            left: 50%;
-            transform: translateX(-50%);
-            font-size: 0.5rem;
-            color: #333;
-        }
-
-        #drop-zone.hover { 
-            background: var(--accent); 
-            color: #000; 
-            border-style: solid;
-            box-shadow: 0 0 30px var(--accent);
-        }
-
-        .status { 
-            padding: 15px; 
-            margin: 15px 0; 
-            border: 2px solid var(--border); 
-            background: #000; 
-            font-size: 0.85rem;
-        }
-        .status.success { border-color: #0f0; color: #0f0; }
-        .status.error { border-color: #f00; color: #f00; }
-
-        .progress-bar { 
-            width: 100%; 
-            height: 24px; 
-            background: #0a0a0a; 
-            margin: 10px 0; 
-            border: 2px solid #333;
-            position: relative;
-            overflow: hidden;
-        }
-
-        .progress-bar::before {
-            content: '';
-            position: absolute;
-            top: 0;
-            left: 0;
-            width: 100%;
-            height: 100%;
-            background: repeating-linear-gradient(
-                90deg,
-                transparent,
-                transparent 10px,
-                rgba(255,255,255,0.03) 10px,
-                rgba(255,255,255,0.03) 20px
-            );
-        }
-
-        .progress-fill { 
-            height: 100%; 
-            background: linear-gradient(90deg, var(--accent3), var(--accent)); 
-            width: 0%; 
-            transition: width 0.3s;
-            box-shadow: 0 0 10px var(--accent3);
-        }
-
-        .hidden { display: none; }
-
-        .tab-btns { display: flex; gap: 10px; margin-bottom: 20px; }
-
-        .tab-btn { 
-            flex: 1; 
-            padding: 14px; 
-            background: #0a0a0a; 
-            border: 3px solid var(--border); 
-            cursor: pointer; 
-            text-align: center; 
-            font-weight: bold; 
-            text-transform: uppercase;
-            letter-spacing: 0.08rem;
-            box-shadow: 4px 4px 0 0 var(--border);
-            transition: all 0.1s;
-        }
-
-        .tab-btn:hover {
-            transform: translate(2px, 2px);
-            box-shadow: 2px 2px 0 0 var(--border);
-        }
-
-        .tab-btn.active { 
-            background: var(--accent2); 
-            color: #000; 
-            box-shadow: 4px 4px 0 0 #000;
-        }
-
-        .section { display: none; }
-        .section.active { display: block; }
-
-        .back-link { 
-            display: block; 
-            text-align: center; 
-            margin-top: 20px; 
-            color: #555; 
-            text-decoration: none;
-            font-size: 0.8rem;
-            padding: 12px;
-            border: 1px solid transparent;
-            transition: all 0.2s;
-        }
-        .back-link:hover { 
-            color: var(--accent3); 
-            border-color: var(--accent3);
-        }
-
-        #qr-container { text-align: center; margin: 20px 0; }
-
-        #qr-code { 
-            display: inline-block; 
-            padding: 15px; 
-            background: #fff; 
-            border: 3px solid var(--border); 
-            box-shadow: 6px 6px 0 0 var(--border);
-        }
-        #qr-code svg { display: block; width: 160px; height: 160px; }
-
-        #qr-label { 
-            font-size: 0.7rem; 
-            margin-top: 15px; 
-            color: var(--accent3); 
-            text-transform: uppercase;
-            letter-spacing: 0.2rem;
-        }
-
-        .footer-decoration {
-            text-align: center;
-            margin-top: 20px;
-            font-size: 0.5rem;
-            color: #222;
-            letter-spacing: 0.3rem;
-        }
-
-        .footer-credits {
-            text-align: center;
-            margin-top: 12px;
-            font-size: 0.75rem;
-            color: #444;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            gap: 8px;
-        }
-
-        .github-link {
-            display: inline-flex;
-            align-items: center;
-            gap: 5px;
-            color: #555;
-            text-decoration: none;
-            transition: color 0.2s;
-        }
-
-        .github-link:hover {
-            color: var(--accent);
-        }
-
-        .github-link svg {
-            transition: transform 0.2s;
-        }
-
-        .github-link:hover svg {
-            transform: scale(1.1);
-        }
-
-        .author {
-            color: #444;
-        }
-
-        .corner-decoration {
-            position: absolute;
-            font-size: 1.5rem;
-            color: var(--accent2);
-            opacity: 0.2;
-        }
-        .corner-decoration.tl { top: -35px; left: -15px; }
-        .corner-decoration.tr { top: -35px; right: -15px; }
-        .corner-decoration.bl { bottom: -35px; left: -15px; }
-        .corner-decoration.br { bottom: -35px; right: -15px; }
-
-        #file-name {
-            padding: 12px;
-            background: #000;
-            border: 2px solid var(--accent);
-            color: var(--accent);
-            margin-bottom: 15px;
-            font-size: 0.85rem;
-            word-break: break-all;
-            box-shadow: 0 0 10px rgba(176, 38, 255, 0.2);
-        }
-
-        #file-name::before { content: '>> '; color: var(--accent3); }
-
-        .divider {
-            text-align: center;
-            margin: 15px 0;
-            font-size: 0.5rem;
-            color: #333;
-            letter-spacing: 0.3rem;
-        }
-
-        .hacker-text {
-            font-size: 0.55rem;
-            color: #1a1a1a;
-            text-align: center;
-            margin-top: 10px;
-            letter-spacing: 0.2rem;
-        }
-
-        .mode-toggle {
-            position: fixed;
-            bottom: 10px;
-            right: 10px;
-            width: 8px;
-            height: 8px;
-            background: transparent;
-            border: none;
-            cursor: pointer;
-            opacity: 0;
-        }
-
-        .mode-toggle:hover { opacity: 0.1; background: var(--accent); }
-
-        body.minimal { background: #111 !important; }
-        body.minimal::before, body.minimal::after { display: none !important; }
-        body.minimal .side-text,
-        body.minimal .float-decor,
-        body.minimal .corner-decoration,
-        body.minimal .terminal-line,
-        body.minimal .hacker-text,
-        body.minimal .footer-decoration,
-        body.minimal .status-bar::before { display: none !important; }
-        body.minimal .neo-box::before,
-        body.minimal .neo-box::after,
-        body.minimal #drop-zone::before,
-        body.minimal #drop-zone::after,
-        body.minimal .code-display::before,
-        body.minimal .code-display::after { display: none !important; }
-        body.minimal .neo-box { 
-            box-shadow: 6px 6px 0 0 var(--border) !important;
-            background: #1a1a1a !important;
-        }
-        body.minimal h1 { animation: none !important; text-shadow: none !important; }
-        body.minimal label::before { display: none !important; }
-        body.minimal #file-name::before { display: none !important; }
-        body.minimal .code-display { animation: none !important; box-shadow: 5px 5px 0 0 var(--accent2) !important; }
-    </style>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>P2P TRANSFER - FileShare v2</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'nonce-{{nonce}}'; style-src 'self' 'unsafe-inline'; connect-src 'self' wss: ws:; base-uri 'self';">
+  <style>
+    :root {
+      --bg: #f6f8fc;
+      --surface: #ffffff;
+      --surface-alt: #f0f4fa;
+      --text: #0f172a;
+      --muted: #526077;
+      --border: #dfe5f0;
+      --accent: #2563eb;
+      --accent-dark: #1d4ed8;
+      --accent-soft: #eff6ff;
+      --ok-bg: #ecfdf3;
+      --ok-fg: #15803d;
+      --warn-bg: #fff7ed;
+      --warn-fg: #c2410c;
+      --err-bg: #fef2f2;
+      --err-fg: #b91c1c;
+      --radius: 16px;
+      --shadow: 0 12px 32px rgba(15, 23, 42, 0.06);
+      --sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --surface: #131c31;
+        --surface-alt: #1b2742;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --border: #253352;
+        --accent: #3b82f6;
+        --accent-dark: #2563eb;
+        --accent-soft: rgba(59, 130, 246, 0.14);
+        --ok-bg: rgba(21, 128, 61, 0.2);
+        --ok-fg: #4ade80;
+        --warn-bg: rgba(194, 65, 12, 0.2);
+        --warn-fg: #fb923c;
+        --err-bg: rgba(185, 28, 28, 0.2);
+        --err-fg: #fca5a5;
+        --shadow: 0 14px 36px rgba(0, 0, 0, 0.35);
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.45;
+      padding: 28px 16px 48px;
+    }
+    .shell {
+      max-width: 820px;
+      margin: 0 auto;
+      display: grid;
+      gap: 20px;
+    }
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 4px 2px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand-mark {
+      width: 38px;
+      height: 38px;
+      border-radius: 12px;
+      background: var(--accent);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      font-size: 1.05rem;
+      letter-spacing: -0.02em;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 1.15rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .brand .subtitle {
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+    .top-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 0.76rem;
+      font-weight: 600;
+      background: var(--surface-alt);
+      color: var(--muted);
+    }
+    .pill.ok { background: var(--ok-bg); color: var(--ok-fg); }
+    .pill.warn { background: var(--warn-bg); color: var(--warn-fg); }
+    .pill.active { background: var(--accent-soft); color: var(--accent); }
+    .nav-link {
+      font-size: 0.82rem;
+      color: var(--muted);
+      text-decoration: none;
+      padding: 6px 10px;
+      border-radius: 10px;
+    }
+    .nav-link:hover { background: var(--surface-alt); color: var(--text); }
+    .banner {
+      padding: 12px 16px;
+      border-radius: 12px;
+      font-size: 0.88rem;
+      font-weight: 500;
+    }
+    .banner.warn { background: var(--warn-bg); color: var(--warn-fg); }
+    .banner.error { background: var(--err-bg); color: var(--err-fg); }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 22px;
+    }
+    .tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      background: var(--surface-alt);
+      padding: 6px;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+    }
+    .tab-btn {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font: inherit;
+      font-weight: 600;
+      padding: 10px 14px;
+      border-radius: 10px;
+      cursor: pointer;
+      transition: background 0.15s, color 0.15s;
+    }
+    .tab-btn.active {
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
+    }
+    .section-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .section-head h2 {
+      margin: 0;
+      font-size: 1rem;
+      font-weight: 700;
+    }
+    .code-box {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px 18px;
+      margin-bottom: 16px;
+    }
+    .code-value {
+      font-family: var(--mono);
+      font-size: 1.25rem;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      word-break: break-all;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 14px;
+    }
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font: inherit;
+      font-size: 0.88rem;
+      font-weight: 600;
+      padding: 10px 16px;
+      border-radius: 11px;
+      cursor: pointer;
+      transition: background 0.15s, opacity 0.15s;
+    }
+    .btn:hover:not(:disabled) { background: var(--surface-alt); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn.primary:hover:not(:disabled) { background: var(--accent-dark); }
+    .btn.secondary { background: var(--surface-alt); }
+    .btn.danger { color: var(--err-fg); border-color: transparent; background: var(--err-bg); }
+    label.field-label {
+      display: block;
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    input[type="text"] {
+      width: 100%;
+      padding: 12px 14px;
+      border-radius: 11px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text);
+      font: inherit;
+      margin-bottom: 14px;
+    }
+    input[type="text"]:focus {
+      outline: 2px solid var(--accent);
+      outline-offset: -1px;
+      background: var(--surface);
+    }
+    .drop-zone {
+      border: 2px dashed var(--border);
+      border-radius: 14px;
+      background: var(--surface-alt);
+      padding: 28px 18px;
+      text-align: center;
+      transition: border-color 0.15s, background 0.15s;
+      margin-bottom: 14px;
+    }
+    .drop-zone.drag {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .drop-zone p { margin: 0 0 12px; color: var(--muted); font-size: 0.9rem; }
+    .picker-row { display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; }
+    .file-table {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      max-height: 220px;
+      overflow-y: auto;
+      margin-top: 10px;
+    }
+    .file-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 12px;
+      font-size: 0.85rem;
+      border-bottom: 1px solid var(--border);
+    }
+    .file-row:last-child { border-bottom: none; }
+    .file-row.selectable { cursor: pointer; }
+    .file-path {
+      flex: 1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: var(--mono);
+      font-size: 0.8rem;
+    }
+    .file-size { color: var(--muted); font-size: 0.8rem; white-space: nowrap; }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .card-title { font-weight: 700; font-size: 0.96rem; }
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 10px;
+      margin: 10px 0;
+    }
+    .meta-item {
+      background: var(--surface-alt);
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: grid;
+      gap: 2px;
+    }
+    .meta-label { font-size: 0.74rem; color: var(--muted); }
+    .sas-words { font-size: 0.9rem; letter-spacing: 0.01em; }
+    .note-box {
+      background: var(--accent-soft);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 0.86rem;
+      margin: 10px 0;
+    }
+    .offer-total { margin-top: 10px; font-size: 0.84rem; font-weight: 600; color: var(--muted); }
+    .transfer-meta {
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .progress-track {
+      width: 100%;
+      height: 10px;
+      border-radius: 999px;
+      background: var(--surface-alt);
+      overflow: hidden;
+      margin: 8px 0 6px;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      transition: width 0.2s ease;
+    }
+    .progress-caption { font-size: 0.82rem; color: var(--muted); }
+    .empty { color: var(--muted); font-size: 0.88rem; margin: 4px 0; }
+    .mono { font-family: var(--mono); }
+    .small { font-size: 0.78rem; }
+    .muted { color: var(--muted); }
+    .stack { display: grid; gap: 14px; }
+    .hidden { display: none !important; }
+  </style>
 </head>
-<body class="minimal">
-    <div class="float-decor">◈</div>
-    <div class="float-decor">◇</div>
-    <div class="float-decor">⬡</div>
-    <div class="float-decor">◆</div>
-
-    <div class="side-text left">PEER-TO-PEER TRANSFER ◈ NO SERVER STORAGE ◈ ENCRYPTED</div>
-    <div class="side-text right">DIRECT BROWSER CONNECTION ◈ END-TO-END ENCRYPTION</div>
-
-    <div class="container">
-        <span class="corner-decoration tl">▛</span>
-        <span class="corner-decoration tr">▜</span>
-        <div class="neo-box">
-            <div class="header">
-                <h1>P2P TRANSFER</h1>
-            </div>
-            
-            
-            
-            
-            
-            <div class="tab-btns">
-                <div class="tab-btn active" data-tab="receive">▼ RECEIVE</div>
-                <div class="tab-btn" data-tab="send">▲ SEND</div>
-            </div>
-
-            <!-- RECEIVE MODE -->
-            <div id="receive" class="section active">
-                <label>YOUR CODE:</label>
-                <div class="code-display" id="my-code">------</div>
-                <div id="qr-container">
-                    <div id="qr-code"></div>
-                    <div id="qr-label">◇ Scan to connect ◇</div>
-                </div>
-                <div id="recv-status" class="status hidden"></div>
-                <div id="recv-progress" class="hidden">
-                    <label>RECEIVING:</label>
-                    <div class="progress-bar"><div class="progress-fill" id="recv-fill"></div></div>
-                    <div id="recv-info"></div>
-                </div>
-            </div>
-
-            <!-- SEND MODE -->
-            <div id="send" class="section">
-                <label>RECEIVER'S CODE:</label>
-                <input type="text" id="target-code" placeholder="Enter 6-digit code" maxlength="6" pattern="[0-9]{6}">
-                
-                <div id="drop-zone">
-                    <span id="drop-lbl">◇ DROP FILE HERE ◇<br><br>━━ OR CLICK TO SELECT ━━</span>
-                    <input type="file" id="file-input" style="display:none">
-                </div>
-                <div id="file-name" class="hidden"></div>
-                
-                <button id="send-btn" disabled>▶ SEND FILE</button>
-                
-                <div id="send-status" class="status hidden"></div>
-                <div id="send-progress" class="hidden">
-                    <label>SENDING:</label>
-                    <div class="progress-bar"><div class="progress-fill" id="send-fill"></div></div>
-                    <div id="send-info"></div>
-                </div>
-            </div>
-
-            <div class="divider">══════════════════════════════════════════</div>
-
-            <a href="/" class="back-link">◄ BACK TO MAIN</a>
-
-            
-            
-            <div class="footer-decoration">═══════════════════════════════════════════</div>
-            
-            <div class="footer-credits">
-                <a href="https://github.com/AliEmreSenel/FileShare" target="_blank" rel="noopener" class="github-link">
-                    <svg height="16" width="16" viewBox="0 0 16 16" fill="currentColor">
-                        <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>
-                    </svg>
-                    GitHub
-                </a>
-                <span class="author">by Ali Emre Senel</span>
-            </div>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">FS</div>
+        <div>
+          <h1>P2P TRANSFER</h1>
+          <div class="subtitle">End-to-end encrypted FileShare v2 · Fingerprint <code class="mono" id="device-fp">…</code></div>
         </div>
-        <span class="corner-decoration bl">▙</span>
-        <span class="corner-decoration br">▟</span>
+      </div>
+      <div class="top-right">
+        <span id="rv-status" class="pill warn">Connecting…</span>
+        <a href="/" class="nav-link">Legacy Upload</a>
+      </div>
+    </header>
+
+    <div id="banner" class="banner hidden"></div>
+
+    <div class="tabs">
+      <button type="button" class="tab-btn active" data-tab="receive">Receive</button>
+      <button type="button" class="tab-btn" data-tab="send">Send Files & Folders</button>
     </div>
 
-    <button class="mode-toggle" id="mode-toggle" title="Toggle minimal mode"></button>
-
-    <script nonce="{{nonce}}">
-    (function () {
-        'use strict';
-
-        // Secret mode toggle (click or press M)
-        const toggleMinimal = () => {
-            document.body.classList.toggle('minimal');
-            localStorage.setItem('minimalMode', document.body.classList.contains('minimal'));
-        };
-        document.getElementById('mode-toggle').addEventListener('click', toggleMinimal);
-        document.addEventListener('keydown', (e) => {
-            if (e.key === 'm' || e.key === 'M') {
-                if (e.target.tagName !== 'INPUT' && e.target.tagName !== 'TEXTAREA') {
-                    toggleMinimal();
-                }
-            }
-        });
-
-        if (localStorage.getItem('minimalMode') === 'true') {
-            document.body.classList.add('minimal');
-        }
-
-        // --- QR Code Generator using external qrcode-generator library ---
-        function generateQR(text) {
-            const qr = qrcode(0, 'M');
-            qr.addData(text);
-            qr.make();
-            return qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
-        }
-
-        // --- State ---
-        let ws = null;
-        let myCode = '';
-        let selectedFile = null;
-        let pc = null;
-        let dc = null;
-
-        // --- Constants ---
-        const CHUNK_SIZE = 64 * 1024; // 64KB chunks for better performance
-
-        // --- Utility Functions ---
-        function formatSize(bytes) {
-            const units = ['B', 'KB', 'MB', 'GB'];
-            let i = 0;
-            while (bytes >= 1024 && i < 3) {
-                bytes /= 1024;
-                i++;
-            }
-            return bytes.toFixed(2) + ' ' + units[i];
-        }
-
-        function showStatus(id, msg, type) {
-            const el = document.getElementById(id);
-            el.textContent = msg;
-            el.className = 'status' + (type ? ' ' + type : '');
-            el.classList.remove('hidden');
-        }
-
-        function updateProgress(mode, current, total) {
-            const pct = (current / total * 100).toFixed(1);
-            document.getElementById(mode + '-fill').style.width = pct + '%';
-            document.getElementById(mode + '-info').textContent =
-                formatSize(current) + ' / ' + formatSize(total) + ' (' + pct + '%)';
-        }
-
-        async function computeChecksum(data) {
-            const hash = await crypto.subtle.digest('SHA-256', data);
-            return Array.from(new Uint8Array(hash))
-                .map(b => b.toString(16).padStart(2, '0'))
-                .join('');
-        }
-
-        function base64Encode(uint8Array) {
-            let binary = '';
-            const len = uint8Array.byteLength;
-            for (let i = 0; i < len; i++) {
-                binary += String.fromCharCode(uint8Array[i]);
-            }
-            return btoa(binary);
-        }
-
-        function base64Decode(base64) {
-            const binary = atob(base64);
-            const len = binary.length;
-            const bytes = new Uint8Array(len);
-            for (let i = 0; i < len; i++) {
-                bytes[i] = binary.charCodeAt(i);
-            }
-            return bytes;
-        }
-
-        // --- Tab Switching ---
-        document.querySelectorAll('.tab-btn').forEach(btn => {
-            btn.addEventListener('click', () => {
-                document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-                document.querySelectorAll('.section').forEach(s => s.classList.remove('active'));
-                btn.classList.add('active');
-                document.getElementById(btn.dataset.tab).classList.add('active');
-            });
-        });
-
-        // --- WebSocket Connection ---
-        function connect() {
-            const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-            ws = new WebSocket(`${proto}//${location.host}/ws`);
-
-            ws.onmessage = async (e) => {
-                const msg = JSON.parse(e.data);
-
-                switch (msg.type) {
-                    case 'code':
-                        myCode = msg.code;
-                        document.getElementById('my-code').textContent = myCode;
-                        // Generate QR code with URL to send page with code pre-filled
-                        const sendUrl = `${location.protocol}//${location.host}/p2p#send:${myCode}`;
-                        document.getElementById('qr-code').innerHTML = generateQR(sendUrl);
-                        break;
-
-                    case 'offer':
-                        await handleOffer(msg.from, msg.data);
-                        break;
-
-                    case 'answer':
-                        if (pc) await pc.setRemoteDescription(msg.data);
-                        break;
-
-                    case 'ice':
-                        if (pc && msg.data) await pc.addIceCandidate(msg.data);
-                        break;
-
-                    case 'relay-start':
-                        ws.send(JSON.stringify({ type: 'relay-ready', target: msg.from }));
-                        break;
-
-                    case 'relay-ready':
-                        if (window.pendingRelaySend) window.pendingRelaySend();
-                        break;
-
-                    case 'relay-meta':
-                        relayReceiver.handleMeta(msg.from, msg.data);
-                        break;
-
-                    case 'relay-chunk':
-                        relayReceiver.handleChunk(msg.data);
-                        break;
-
-                    case 'relay-end':
-                        relayReceiver.handleEnd(msg.data);
-                        break;
-                }
-            };
-
-            ws.onclose = () => setTimeout(connect, 2000);
-        }
-        connect();
-
-        // --- Handle URL hash for direct send mode (from QR code scan) ---
-        function handleUrlHash() {
-            const hash = location.hash;
-            if (hash.startsWith('#send:')) {
-                const code = hash.slice(6);
-                if (code.length === 6 && /^\d{6}$/.test(code)) {
-                    // Switch to send tab
-                    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-                    document.querySelectorAll('.section').forEach(s => s.classList.remove('active'));
-                    document.querySelector('[data-tab="send"]').classList.add('active');
-                    document.getElementById('send').classList.add('active');
-                    // Pre-fill the code
-                    document.getElementById('target-code').value = code;
-                }
-            }
-        }
-
-        // --- File Selection ---
-        const dropZone = document.getElementById('drop-zone');
-        const fileInput = document.getElementById('file-input');
-        const sendBtn = document.getElementById('send-btn');
-
-        dropZone.addEventListener('click', () => fileInput.click());
-
-        ['dragenter', 'dragover'].forEach(e => {
-            dropZone.addEventListener(e, ev => {
-                ev.preventDefault();
-                dropZone.classList.add('hover');
-            });
-        });
-
-        ['dragleave', 'drop'].forEach(e => {
-            dropZone.addEventListener(e, ev => {
-                ev.preventDefault();
-                dropZone.classList.remove('hover');
-            });
-        });
-
-        dropZone.addEventListener('drop', e => {
-            if (e.dataTransfer.files[0]) selectFile(e.dataTransfer.files[0]);
-        });
-
-        fileInput.addEventListener('change', () => {
-            if (fileInput.files[0]) selectFile(fileInput.files[0]);
-        });
-
-        function selectFile(file) {
-            selectedFile = file;
-            document.getElementById('drop-lbl').textContent = '◆ FILE SELECTED ◆';
-            const fn = document.getElementById('file-name');
-            fn.textContent = file.name + ' (' + formatSize(file.size) + ')';
-            fn.classList.remove('hidden');
-            checkReady();
-        }
-
-        document.getElementById('target-code').addEventListener('input', checkReady);
-
-        function checkReady() {
-            const code = document.getElementById('target-code').value;
-            sendBtn.disabled = !(selectedFile && code.length === 6);
-        }
-
-        // Handle URL hash after all setup is complete
-        handleUrlHash();
-
-        // --- File Sender ---
-        sendBtn.addEventListener('click', startSend);
-
-        async function startSend() {
-            const targetCode = document.getElementById('target-code').value;
-            if (!selectedFile || targetCode.length !== 6) return;
-
-            sendBtn.disabled = true;
-            showStatus('send-status', 'Computing checksum...', '');
-
-            // Compute file checksum
-            const fileBuffer = await selectedFile.arrayBuffer();
-            const checksum = await computeChecksum(fileBuffer);
-
-            showStatus('send-status', 'Connecting (trying P2P first)...', '');
-
-            // Generate encryption key
-            const key = await crypto.subtle.generateKey(
-                { name: 'AES-GCM', length: 256 },
-                true,
-                ['encrypt', 'decrypt']
-            );
-            const exportedKey = await crypto.subtle.exportKey('raw', key);
-
-            // Create WebRTC connection
-            pc = new RTCPeerConnection({
-                iceServers: [
-                    { urls: 'stun:stun.l.google.com:19302' },
-                    { urls: 'stun:stun1.l.google.com:19302' }
-                ]
-            });
-
-            let connectionTimeout;
-            let connected = false;
-
-            pc.onicecandidate = e => {
-                if (e.candidate) {
-                    ws.send(JSON.stringify({
-                        type: 'ice',
-                        target: targetCode,
-                        data: e.candidate
-                    }));
-                }
-            };
-
-            pc.oniceconnectionstatechange = () => {
-                const state = pc.iceConnectionState;
-                if ((state === 'failed' || state === 'disconnected') && !connected) {
-                    clearTimeout(connectionTimeout);
-                    fallbackToRelay(targetCode, key, exportedKey, checksum);
-                }
-            };
-
-            // Create data channel
-            dc = pc.createDataChannel('file', { ordered: true });
-            dc.binaryType = 'arraybuffer';
-
-            dc.onopen = async () => {
-                connected = true;
-                clearTimeout(connectionTimeout);
-                showStatus('send-status', 'P2P connected! Sending...', 'success');
-                await sendFileViaDataChannel(key, exportedKey, checksum);
-            };
-
-            dc.onerror = () => {
-                if (!connected) fallbackToRelay(targetCode, key, exportedKey, checksum);
-            };
-
-            // Create and send offer
-            const offer = await pc.createOffer();
-            await pc.setLocalDescription(offer);
-            ws.send(JSON.stringify({ type: 'offer', target: targetCode, data: offer }));
-
-            // Timeout - if no connection in 8 seconds, use relay
-            connectionTimeout = setTimeout(() => {
-                if (!connected) {
-                    fallbackToRelay(targetCode, key, exportedKey, checksum);
-                }
-            }, 8000);
-        }
-
-        async function sendFileViaDataChannel(key, exportedKey, checksum) {
-            document.getElementById('send-progress').classList.remove('hidden');
-
-            // Read file as array buffer and split into chunks
-            const fileBuffer = await selectedFile.arrayBuffer();
-            const fileData = new Uint8Array(fileBuffer);
-            const totalChunks = Math.ceil(fileData.length / CHUNK_SIZE);
-
-            // Send metadata with checksum and total chunks
-            const meta = {
-                name: selectedFile.name,
-                size: selectedFile.size,
-                checksum: checksum,
-                totalChunks: totalChunks,
-                key: Array.from(new Uint8Array(exportedKey))
-            };
-            dc.send(JSON.stringify(meta));
-
-            // Send chunks with sequence numbers
-            let sent = 0;
-            for (let seq = 0; seq < totalChunks; seq++) {
-                const start = seq * CHUNK_SIZE;
-                const end = Math.min(start + CHUNK_SIZE, fileData.length);
-                const chunk = fileData.slice(start, end);
-
-                // Encrypt chunk
-                const iv = crypto.getRandomValues(new Uint8Array(12));
-                const encrypted = await crypto.subtle.encrypt(
-                    { name: 'AES-GCM', iv },
-                    key,
-                    chunk
-                );
-
-                // Create packet: 4 bytes seq + 12 bytes IV + encrypted data
-                const seqBytes = new Uint8Array(4);
-                new DataView(seqBytes.buffer).setUint32(0, seq, false);
-
-                const packet = new Uint8Array(4 + 12 + encrypted.byteLength);
-                packet.set(seqBytes, 0);
-                packet.set(iv, 4);
-                packet.set(new Uint8Array(encrypted), 16);
-
-                // Wait for buffer to drain
-                while (dc.bufferedAmount > 1024 * 1024) {
-                    await new Promise(r => setTimeout(r, 50));
-                }
-
-                dc.send(packet);
-                sent += chunk.length;
-                updateProgress('send', sent, selectedFile.size);
-            }
-
-            // Signal end
-            dc.send('__END__');
-            showStatus('send-status', 'File sent successfully! (P2P)', 'success');
-        }
-
-        // --- Relay Fallback ---
-        async function fallbackToRelay(targetCode, key, exportedKey, checksum) {
-            if (pc) { pc.close(); pc = null; }
-            if (dc) { dc.close(); dc = null; }
-
-            showStatus('send-status', 'P2P blocked, using encrypted relay...', '');
-            ws.send(JSON.stringify({ type: 'relay-start', target: targetCode }));
-
-            window.pendingRelaySend = async () => {
-                document.getElementById('send-progress').classList.remove('hidden');
-
-                // Read file as array buffer
-                const fileBuffer = await selectedFile.arrayBuffer();
-                const fileData = new Uint8Array(fileBuffer);
-                const totalChunks = Math.ceil(fileData.length / CHUNK_SIZE);
-
-                // Send metadata
-                const meta = {
-                    name: selectedFile.name,
-                    size: selectedFile.size,
-                    checksum: checksum,
-                    totalChunks: totalChunks,
-                    key: Array.from(new Uint8Array(exportedKey))
-                };
-                ws.send(JSON.stringify({
-                    type: 'relay-meta',
-                    target: targetCode,
-                    data: meta
-                }));
-
-                // Wait for metadata to be processed
-                await new Promise(r => setTimeout(r, 150));
-
-                // Send chunks with sequence numbers
-                let sent = 0;
-                for (let seq = 0; seq < totalChunks; seq++) {
-                    const start = seq * CHUNK_SIZE;
-                    const end = Math.min(start + CHUNK_SIZE, fileData.length);
-                    const chunk = fileData.slice(start, end);
-
-                    // Encrypt chunk
-                    const iv = crypto.getRandomValues(new Uint8Array(12));
-                    const encrypted = await crypto.subtle.encrypt(
-                        { name: 'AES-GCM', iv },
-                        key,
-                        chunk
-                    );
-
-                    // Create packet: 4 bytes seq + 12 bytes IV + encrypted data
-                    const seqBytes = new Uint8Array(4);
-                    new DataView(seqBytes.buffer).setUint32(0, seq, false);
-
-                    const packet = new Uint8Array(4 + 12 + encrypted.byteLength);
-                    packet.set(seqBytes, 0);
-                    packet.set(iv, 4);
-                    packet.set(new Uint8Array(encrypted), 16);
-
-                    // Base64 encode for WebSocket
-                    const b64 = base64Encode(packet);
-                    ws.send(JSON.stringify({
-                        type: 'relay-chunk',
-                        target: targetCode,
-                        data: { seq: seq, payload: b64 }
-                    }));
-
-                    sent += chunk.length;
-                    updateProgress('send', sent, selectedFile.size);
-
-                    // Throttle
-                    if (seq % 3 === 0) {
-                        await new Promise(r => setTimeout(r, 15));
-                    }
-                }
-
-                // Wait then send end with checksum for verification
-                await new Promise(r => setTimeout(r, 300));
-                ws.send(JSON.stringify({
-                    type: 'relay-end',
-                    target: targetCode,
-                    data: { checksum: checksum, totalChunks: totalChunks }
-                }));
-                showStatus('send-status', 'File sent! Waiting for verification...', 'success');
-            };
-        }
-
-        // --- Relay Receiver (with ordered reassembly) ---
-        const relayReceiver = {
-            key: null,
-            fileName: '',
-            fileSize: 0,
-            checksum: '',
-            totalChunks: 0,
-            chunks: new Map(), // seq -> decrypted data
-            expectedSeq: 0,
-            processing: false,
-            queue: [],
-
-            reset() {
-                this.key = null;
-                this.fileName = '';
-                this.fileSize = 0;
-                this.checksum = '';
-                this.totalChunks = 0;
-                this.chunks = new Map();
-                this.expectedSeq = 0;
-                this.processing = false;
-                this.queue = [];
-            },
-
-            async handleMeta(from, meta) {
-                this.reset();
-                this.fileName = meta.name;
-                this.fileSize = meta.size;
-                this.checksum = meta.checksum;
-                this.totalChunks = meta.totalChunks;
-
-                this.key = await crypto.subtle.importKey(
-                    'raw',
-                    new Uint8Array(meta.key),
-                    'AES-GCM',
-                    false,
-                    ['decrypt']
-                );
-
-                showStatus('recv-status', 'Receiving (relay): ' + this.fileName, 'success');
-                document.getElementById('recv-progress').classList.remove('hidden');
-            },
-
-            handleChunk(data) {
-                this.queue.push({ type: 'chunk', data: data });
-                this.processQueue();
-            },
-
-            handleEnd(data) {
-                this.queue.push({ type: 'end', data: data });
-                this.processQueue();
-            },
-
-            async processQueue() {
-                if (this.processing) return;
-                this.processing = true;
-
-                while (this.queue.length > 0) {
-                    const item = this.queue.shift();
-
-                    if (item.type === 'chunk' && this.key) {
-                        try {
-                            const packet = base64Decode(item.data.payload);
-                            const seq = new DataView(packet.buffer).getUint32(0, false);
-                            const iv = packet.slice(4, 16);
-                            const encrypted = packet.slice(16);
-
-                            const decrypted = await crypto.subtle.decrypt(
-                                { name: 'AES-GCM', iv },
-                                this.key,
-                                encrypted
-                            );
-
-                            this.chunks.set(seq, new Uint8Array(decrypted));
-
-                            const received = this.chunks.size * CHUNK_SIZE;
-                            updateProgress('recv', Math.min(received, this.fileSize), this.fileSize);
-                        } catch (err) {
-                            console.error('Decrypt error at chunk:', err);
-                        }
-                    } else if (item.type === 'end') {
-                        await this.finalize(item.data);
-                    }
-                }
-
-                this.processing = false;
-            },
-
-            async finalize(endData) {
-                // Wait a moment for any remaining chunks
-                await new Promise(r => setTimeout(r, 100));
-
-                // Check we have all chunks
-                if (this.chunks.size !== this.totalChunks) {
-                    showStatus(
-                        'recv-status',
-                        `Missing chunks: got ${this.chunks.size}/${this.totalChunks}`,
-                        'error'
-                    );
-                    return;
-                }
-
-                // Reassemble in order
-                const orderedChunks = [];
-                for (let i = 0; i < this.totalChunks; i++) {
-                    const chunk = this.chunks.get(i);
-                    if (!chunk) {
-                        showStatus('recv-status', `Missing chunk ${i}`, 'error');
-                        return;
-                    }
-                    orderedChunks.push(chunk);
-                }
-
-                // Combine chunks
-                const totalSize = orderedChunks.reduce((sum, c) => sum + c.length, 0);
-                const fileData = new Uint8Array(totalSize);
-                let offset = 0;
-                for (const chunk of orderedChunks) {
-                    fileData.set(chunk, offset);
-                    offset += chunk.length;
-                }
-
-                // Verify checksum
-                const receivedChecksum = await computeChecksum(fileData);
-                if (receivedChecksum !== this.checksum) {
-                    showStatus(
-                        'recv-status',
-                        'Checksum mismatch! File may be corrupted.',
-                        'error'
-                    );
-                    return;
-                }
-
-                // Download file
-                const blob = new Blob([fileData]);
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = this.fileName || 'download';
-                document.body.appendChild(a);
-                a.click();
-                document.body.removeChild(a);
-                URL.revokeObjectURL(url);
-
-                showStatus(
-                    'recv-status',
-                    'File received: ' + this.fileName + ' (' + formatSize(blob.size) + ') ✓ Verified',
-                    'success'
-                );
-
-                this.reset();
-            }
-        };
-
-        // --- WebRTC Receiver ---
-        async function handleOffer(from, offer) {
-            showStatus('recv-status', 'Incoming connection...', '');
-
-            pc = new RTCPeerConnection({
-                iceServers: [
-                    { urls: 'stun:stun.l.google.com:19302' },
-                    { urls: 'stun:stun1.l.google.com:19302' }
-                ]
-            });
-
-            pc.onicecandidate = e => {
-                if (e.candidate) {
-                    ws.send(JSON.stringify({ type: 'ice', target: from, data: e.candidate }));
-                }
-            };
-
-            let key = null;
-            let fileName = '';
-            let fileSize = 0;
-            let checksum = '';
-            let totalChunks = 0;
-            const chunks = new Map();
-
-            pc.ondatachannel = e => {
-                dc = e.channel;
-                dc.binaryType = 'arraybuffer';
-
-                dc.onmessage = async (ev) => {
-                    if (typeof ev.data === 'string') {
-                        if (ev.data === '__END__') {
-                            // Reassemble in order
-                            const orderedChunks = [];
-                            for (let i = 0; i < totalChunks; i++) {
-                                const chunk = chunks.get(i);
-                                if (!chunk) {
-                                    showStatus('recv-status', `Missing chunk ${i}`, 'error');
-                                    return;
-                                }
-                                orderedChunks.push(chunk);
-                            }
-
-                            // Combine
-                            const total = orderedChunks.reduce((s, c) => s + c.length, 0);
-                            const fileData = new Uint8Array(total);
-                            let off = 0;
-                            for (const chunk of orderedChunks) {
-                                fileData.set(chunk, off);
-                                off += chunk.length;
-                            }
-
-                            // Verify checksum
-                            const recvChecksum = await computeChecksum(fileData);
-                            if (recvChecksum !== checksum) {
-                                showStatus('recv-status', 'Checksum mismatch!', 'error');
-                                return;
-                            }
-
-                            // Download
-                            const blob = new Blob([fileData]);
-                            const url = URL.createObjectURL(blob);
-                            const a = document.createElement('a');
-                            a.href = url;
-                            a.download = fileName;
-                            a.click();
-                            URL.revokeObjectURL(url);
-                            showStatus(
-                                'recv-status',
-                                'File received: ' + fileName + ' ✓ Verified',
-                                'success'
-                            );
-                            return;
-                        }
-
-                        // Metadata
-                        const meta = JSON.parse(ev.data);
-                        fileName = meta.name;
-                        fileSize = meta.size;
-                        checksum = meta.checksum;
-                        totalChunks = meta.totalChunks;
-
-                        key = await crypto.subtle.importKey(
-                            'raw',
-                            new Uint8Array(meta.key),
-                            'AES-GCM',
-                            false,
-                            ['decrypt']
-                        );
-
-                        showStatus('recv-status', 'Receiving (P2P): ' + fileName, 'success');
-                        document.getElementById('recv-progress').classList.remove('hidden');
-                    } else {
-                        // Encrypted chunk with sequence
-                        const packet = new Uint8Array(ev.data);
-                        const seq = new DataView(packet.buffer).getUint32(0, false);
-                        const iv = packet.slice(4, 16);
-                        const encrypted = packet.slice(16);
-
-                        try {
-                            const decrypted = await crypto.subtle.decrypt(
-                                { name: 'AES-GCM', iv },
-                                key,
-                                encrypted
-                            );
-                            chunks.set(seq, new Uint8Array(decrypted));
-
-                            const received = chunks.size * CHUNK_SIZE;
-                            updateProgress('recv', Math.min(received, fileSize), fileSize);
-                        } catch (err) {
-                            showStatus('recv-status', 'Decryption failed', 'error');
-                        }
-                    }
-                };
-            };
-
-            await pc.setRemoteDescription(offer);
-            const answer = await pc.createAnswer();
-            await pc.setLocalDescription(answer);
-            ws.send(JSON.stringify({ type: 'answer', target: from, data: answer }));
-        }
-    })();
-    </script>
+    <section class="card" data-panel="receive">
+      <div class="section-head">
+        <h2>Receive with a Pairing Code</h2>
+        <button type="button" id="new-code-btn" class="btn secondary">New Code</button>
+      </div>
+      <div class="code-box">
+        <div>
+          <div class="meta-label">Share this code with the sender</div>
+          <div class="code-value" id="receive-code">…</div>
+        </div>
+        <button type="button" id="copy-code-btn" class="btn primary" disabled>Copy Code</button>
+      </div>
+      <div class="section-head">
+        <h2>Incoming Offers</h2>
+      </div>
+      <p id="offers-empty" class="empty">Waiting for a sender to pair and send an offer…</p>
+      <div id="incoming-offers" class="stack"></div>
+    </section>
+
+    <section class="card hidden" data-panel="send">
+      <div class="section-head">
+        <h2>Send Files & Folders</h2>
+      </div>
+      <label class="field-label" for="target-code">Recipient Pairing Code</label>
+      <input type="text" id="target-code" class="mono" placeholder="482913-violet-otter-tango" autocomplete="off" />
+
+      <div id="drop-zone" class="drop-zone">
+        <p>Drop files or folders here</p>
+        <div class="picker-row">
+          <button type="button" id="pick-files-btn" class="btn secondary">Choose Files</button>
+          <button type="button" id="pick-folder-btn" class="btn secondary">Choose Folder</button>
+        </div>
+        <input type="file" id="file-input" multiple class="hidden" />
+        <input type="file" id="folder-input" webkitdirectory multiple class="hidden" />
+      </div>
+
+      <div id="send-preview" class="hidden">
+        <div class="section-head">
+          <span id="send-total" class="offer-total"></span>
+          <button type="button" id="clear-files-btn" class="btn secondary">Clear</button>
+        </div>
+        <div id="send-file-list" class="file-table"></div>
+      </div>
+
+      <label class="field-label" for="send-note">Optional Note</label>
+      <input type="text" id="send-note" placeholder="Add an optional note shown before accepting" maxlength="4096" />
+
+      <div class="actions">
+        <button type="button" id="send-btn" class="btn primary" disabled>Send Transfer</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <h2>Transfers</h2>
+      </div>
+      <p id="transfers-empty" class="empty">No active or recent transfers yet.</p>
+      <div id="transfers-list" class="stack"></div>
+    </section>
+  </div>
+
+  <script type="module" src="/static/v2/app.js" nonce="{{nonce}}"></script>
 </body>
 </html>

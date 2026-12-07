@@ -70,12 +70,12 @@ async fn transfer(drop_first: bool) {
             .transport(transport)
             .discovery(Arc::new(acl.clone()))
             .suite(Arc::new(NoiseXxAesGcm))
-            .build().await.unwrap();
+            .start().await.unwrap();
         let b = NodeBuilder::new(bob, cfg("bob"))
             .transport(Arc::new(bt))
             .discovery(Arc::new(bcl.clone()))
             .suite(Arc::new(NoiseXxAesGcm))
-            .build().await.unwrap();
+            .start().await.unwrap();
         let mut events = a.subscribe();
         let code = b.create_code(Duration::from_secs(60)).await.unwrap();
         assert_eq!(a.pair_with_code(&code, &bt_addresses).await.unwrap(), b.peer_id());

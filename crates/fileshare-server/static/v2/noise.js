@@ -270,26 +270,34 @@ export async function noiseXX(stream, identity, {
   }
   const tx = initiator ? forward : reverse;
   const rx = initiator ? reverse : forward;
+  let sendChain = Promise.resolve();
   return {
     remote,
     handshakeHash: state.hash,
     info: stream.info,
     close: (error) => stream.close(error),
-    async send(bytes) {
-      if (bytes.length > MAX_MESSAGE) throw new Error("FileShare message too large");
-      let offset = 0;
-      do {
-        const end = Math.min(offset + MAX_PAYLOAD, bytes.length);
-        const plain = concat(Uint8Array.of(Number(end < bytes.length)), bytes.subarray(offset, end));
-        await writeRecord(stream, await tx.apply("encrypt", plain));
-        offset = end;
-      } while (offset < bytes.length);
+    send(bytes) {
+      if (bytes.length > MAX_MESSAGE) {
+        return Promise.reject(new Error("FileShare message too large"));
+      }
+      const run = sendChain.then(async () => {
+        let offset = 0;
+        do {
+          const end = Math.min(offset + MAX_PAYLOAD, bytes.length);
+          const plain = concat(Uint8Array.of(Number(end < bytes.length)), bytes.subarray(offset, end));
+          await writeRecord(stream, await tx.apply("encrypt", plain));
+          offset = end;
+        } while (offset < bytes.length);
+      });
+      sendChain = run.catch(() => {});
+      return run;
     },
     async recv() {
       const parts = [];
       let total = 0;
       for (;;) {
         const plain = await rx.apply("decrypt", await readRecord(stream));
+        if (!plain.length) throw new Error("Empty Noise transport record");
         const flag = plain[0];
         if ((flag !== 0 && flag !== 1) || (flag === 1 && plain.length === 1)) {
           throw new Error("Invalid Noise transport record flag");

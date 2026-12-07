@@ -302,7 +302,10 @@ async fn negotiate(
                 Some(DataChannelEvent::OnClosing | DataChannelEvent::OnClose | DataChannelEvent::OnError) | None => {
                     return Err(Error::Closed);
                 }
-                Some(_) => return Err(Error::protocol("data-channel event before open")),
+                Some(DataChannelEvent::OnMessage(_)) => {
+                    return Err(Error::protocol("data-channel message before open"));
+                }
+                Some(_) => {}
             }
         }
     }
