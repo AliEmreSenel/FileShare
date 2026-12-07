@@ -1,12 +1,43 @@
 use fileshare_core::{
     discovery::PeerRecord,
-    manifest::{chunk_hash, file_root, FileEntry, Manifest, TransferId, DEFAULT_CHUNK_SIZE},
+    manifest::{chunk_hash, file_root, FileEntry, Manifest, TransferId},
     wire::{ChunkRange, Control, ErrorCode, Msg, OfferReply, Role},
     Identity, PROTOCOL_VERSION,
 };
 use fileshare_rendezvous::proto::auth_signing_input;
 use serde_json::{json, Value};
 use snow::Builder;
+
+/// Deterministic `rand_core` source for SPAKE2 scalars. Output byte `i` is
+/// `seed[i % 64]`, which makes SPAKE2 transcripts reproducible.
+struct FixedRng([u8; 64]);
+
+impl rand_core::RngCore for FixedRng {
+    fn next_u32(&mut self) -> u32 {
+        let mut b = [0u8; 4];
+        self.fill_bytes(&mut b);
+        u32::from_le_bytes(b)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut b = [0u8; 8];
+        self.fill_bytes(&mut b);
+        u64::from_le_bytes(b)
+    }
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for (i, byte) in dest.iter_mut().enumerate() {
+            *byte = self.0[i % self.0.len()];
+        }
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+impl rand_core::CryptoRng for FixedRng {}
 
 const IDENTITY_CONTEXT: &[u8] = b"fileshare v2 noise identity\0";
 const CONFIRM: &[u8] = b"fileshare v2 confirm";
@@ -47,18 +78,73 @@ fn frame_and_encrypt(
     records
 }
 
+/// Fixed X25519 keypairs for the Noise vectors. They are constants, not
+/// random draws, so regenerating the file is byte-for-byte reproducible.
+/// `keypair` checks that each public half is the one snow derives from the
+/// private half.
+struct NoiseKeys {
+    alice_s: (&'static str, &'static str),
+    alice_e: (&'static str, &'static str),
+    bob_s: (&'static str, &'static str),
+    bob_e: (&'static str, &'static str),
+}
+
+const XX_KEYS: NoiseKeys = NoiseKeys {
+    alice_s: (
+        "a06273952baaae8662017d92babfb15c97ef149fde5b762acdad311bcc93f2ee",
+        "4ce1cd5b93e72fbb9dba26035bd78f984b643bcfb15a6d567414d6f441103474",
+    ),
+    alice_e: (
+        "272751b8d6a0133b7cc76ec60f31939a7f9b13a055a878d6d9c9b3f2e7fbed5a",
+        "540537257f54b26619fb28efc615a5aaf07aa378debc998d394b378547125417",
+    ),
+    bob_s: (
+        "b9dad18f0316ba24f77dc028d35a970282a9cc64e146f872cf33c62bc829a224",
+        "cbef76cbab96e944ba693df51e8272ba7bdf79f860c98a2bc8a62c457e5b2379",
+    ),
+    bob_e: (
+        "0d02e17313bdc272c3271158e9090acb53dbf33a05bdde40bd58e5b2d41b8e6f",
+        "2cd0fbecc8dc7f39fc98837fa3ad93ea46a62b74fa84305b6471ea0db523393e",
+    ),
+};
+
+const XX_PSK3_KEYS: NoiseKeys = NoiseKeys {
+    alice_s: (
+        "0596f95a18fd666be48755bb7a5a0e32352b7975ea0cfbe2f410c1565d7e6223",
+        "09afa5ee7b857a713296404b15998690fe352d309d13ef648f90254249130032",
+    ),
+    alice_e: (
+        "b998c69e1b077ac32736adafb1977475dbdfd711a3599478558ccc086db1e055",
+        "e9615489489999c4bfee1b9ca65eb20bf79c2aaaba9f24298f7d78a79b447661",
+    ),
+    bob_s: (
+        "a00c341a9ce6cc7549e48e659e88fb4be698e5a0517e80ffa059bb4d8b644922",
+        "cd54952fe3ab436041020bf6272cffbd04c982f8e368118a1f34718bba47f121",
+    ),
+    bob_e: (
+        "9c2347d3f6548efcca8cfebc0f7c458fc978cd6dc4782c79e1ddf85efe5d6d63",
+        "bac8ded5d0e7ee7e3fd88ae9b97dd3dad49a600ab34a4808c0868585a4ee2c44",
+    ),
+};
+
+fn keypair(pair: (&str, &str)) -> snow::Keypair {
+    let private = hex::decode(pair.0).unwrap();
+    let public = hex::decode(pair.1).unwrap();
+    snow::Keypair { private, public }
+}
+
 fn generate_noise_vector(
     pattern: &str,
     psk: Option<[u8; 32]>,
+    keys: &NoiseKeys,
     alice: &Identity,
     bob: &Identity,
 ) -> Value {
     let params: snow::params::NoiseParams = pattern.parse().unwrap();
-    let helper = Builder::new(params.clone());
-    let alice_s = helper.generate_keypair().unwrap();
-    let alice_e = helper.generate_keypair().unwrap();
-    let bob_s = helper.generate_keypair().unwrap();
-    let bob_e = helper.generate_keypair().unwrap();
+    let alice_s = keypair(keys.alice_s);
+    let alice_e = keypair(keys.alice_e);
+    let bob_s = keypair(keys.bob_s);
+    let bob_e = keypair(keys.bob_e);
 
     let mut ib = Builder::new(params.clone())
         .local_private_key(&alice_s.private)
@@ -81,6 +167,7 @@ fn generate_noise_vector(
     // msg1: -> e
     let n1 = hi.write_message(&[], &mut buf).unwrap();
     let msg1 = buf[..n1].to_vec();
+    assert_eq!(&msg1[..32], alice_e.public.as_slice(), "fixed Alice ephemeral public key");
     hr.read_message(&msg1, &mut pl).unwrap();
 
     // msg2: <- e, ee, s, es + responder identity
@@ -88,10 +175,12 @@ fn generate_noise_vector(
     let bob_id_payload = identity_payload(bob, &bob_s.public, &bob_transcript);
     let n2 = hr.write_message(&bob_id_payload, &mut buf).unwrap();
     let msg2 = buf[..n2].to_vec();
+    assert_eq!(&msg2[..32], bob_e.public.as_slice(), "fixed Bob ephemeral public key");
     let alice_verify_transcript = hi.get_handshake_hash().to_vec();
     let k2 = hi.read_message(&msg2, &mut pl).unwrap();
     assert_eq!(alice_verify_transcript, bob_transcript);
     assert_eq!(&pl[..k2], bob_id_payload.as_slice());
+    assert_eq!(hi.get_remote_static(), Some(bob_s.public.as_slice()), "fixed Bob static public key");
 
     // msg3: -> s, se (+ psk) + initiator identity
     let alice_transcript = hi.get_handshake_hash().to_vec();
@@ -102,6 +191,7 @@ fn generate_noise_vector(
     let k3 = hr.read_message(&msg3, &mut pl).unwrap();
     assert_eq!(bob_verify_transcript, alice_transcript);
     assert_eq!(&pl[..k3], alice_id_payload.as_slice());
+    assert_eq!(hr.get_remote_static(), Some(alice_s.public.as_slice()), "fixed Alice static public key");
 
     let handshake_hash = hi.get_handshake_hash().to_vec();
     assert_eq!(handshake_hash, hr.get_handshake_hash());
@@ -151,7 +241,8 @@ fn generate_noise_vector(
     })
 }
 
-fn main() {
+/// Builds every golden vector. Deterministic: the same output on every run.
+pub fn build_vectors() -> Value {
     let seed_a = [0x11u8; 32];
     let seed_b = [0x22u8; 32];
     let alice = Identity::from_seed(seed_a);
@@ -352,22 +443,33 @@ fn main() {
         .map(|(name, msg)| (name.to_string(), json!(hex::encode(msg.encode().unwrap()))))
         .collect();
 
-    let noise_xx = generate_noise_vector("Noise_XX_25519_AESGCM_SHA256", None, &alice, &bob);
+    let noise_xx = generate_noise_vector("Noise_XX_25519_AESGCM_SHA256", None, &XX_KEYS, &alice, &bob);
     let noise_xx_psk3 = generate_noise_vector(
         "Noise_XXpsk3_25519_AESGCM_SHA256",
         Some([0x77u8; 32]),
+        &XX_PSK3_KEYS,
         &alice,
         &bob,
     );
 
-    let (spake_state, spake_msg_b) = spake2::Spake2::<spake2::Ed25519Group>::start_symmetric(
+    // Both SPAKE2 sides draw their scalars from fixed entropy so the whole
+    // exchange is reproducible. The JS client is checked with the same bytes.
+    let entropy_a = [0x5au8; 64];
+    let entropy_b = [0x6bu8; 64];
+    let (spake_a, spake_msg_a) = spake2::Spake2::<spake2::Ed25519Group>::start_symmetric_with_rng(
         &spake2::Password::new(b"violet-otter-tango"),
         &spake2::Identity::new(b"fileshare v2 pake/42"),
+        FixedRng(entropy_a),
     );
-    let spake_msg_a = hex::decode("53aba973e73391264984c723e07258bfe0140a51a4994b257f542cb63957101e90").unwrap();
-    let spake_shared = spake_state.finish(&spake_msg_a).unwrap();
+    let (spake_b, spake_msg_b) = spake2::Spake2::<spake2::Ed25519Group>::start_symmetric_with_rng(
+        &spake2::Password::new(b"violet-otter-tango"),
+        &spake2::Identity::new(b"fileshare v2 pake/42"),
+        FixedRng(entropy_b),
+    );
+    let spake_shared = spake_b.finish(&spake_msg_a).unwrap();
+    assert_eq!(spake_a.finish(&spake_msg_b).unwrap(), spake_shared);
 
-    let out = json!({
+    json!({
         "identity": {
             "seedA": hex::encode(seed_a),
             "peerIdA": alice.peer_id().to_string(),
@@ -399,7 +501,6 @@ fn main() {
             "signedBytes": hex::encode(&signed_manifest.bytes),
             "signedSig": hex::encode(&signed_manifest.sig),
             "digest": hex::encode(manifest_digest),
-            "transferId": DEFAULT_CHUNK_SIZE,
             "transferIdHex": tid.to_string(),
         },
         "messages": encoded_msgs,
@@ -408,12 +509,15 @@ fn main() {
         "spake2": {
             "nameplate": "42",
             "secret": "violet-otter-tango",
-            "entropyA": hex::encode([0x5au8; 64]),
+            "entropyA": hex::encode(entropy_a),
+            "entropyB": hex::encode(entropy_b),
             "msgA": hex::encode(spake_msg_a),
             "msgB": hex::encode(spake_msg_b),
             "sharedKey": hex::encode(spake_shared),
         },
-    });
+    })
+}
 
-    println!("{}", serde_json::to_string_pretty(&out).unwrap());
+fn main() {
+    println!("{}", serde_json::to_string_pretty(&build_vectors()).unwrap());
 }
