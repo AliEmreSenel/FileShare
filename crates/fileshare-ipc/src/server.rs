@@ -89,6 +89,13 @@ impl IpcServer {
                     )));
                 }
             };
+            if path.as_os_str().len() > crate::endpoint::MAX_UNIX_SOCKET_PATH {
+                return Err(IpcError::InvalidParams(format!(
+                    "socket path {} is longer than {} bytes; pass a shorter --socket path",
+                    path.display(),
+                    crate::endpoint::MAX_UNIX_SOCKET_PATH
+                )));
+            }
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
                 let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
@@ -117,7 +124,6 @@ impl IpcServer {
 
         #[cfg(windows)]
         {
-            use tokio::net::windows::named_pipe::ServerOptions;
             let pipe_name = match &endpoint {
                 Endpoint::Pipe(p) => p.clone(),
                 Endpoint::Unix(p) => {
@@ -127,9 +133,7 @@ impl IpcServer {
                     )));
                 }
             };
-            let first_pipe = ServerOptions::new()
-                .first_pipe_instance(true)
-                .create(&pipe_name)?;
+            let first_pipe = create_owner_only_pipe(&pipe_name, true)?;
             Ok(Self {
                 endpoint,
                 backend,
@@ -188,7 +192,6 @@ impl IpcServer {
 
         #[cfg(windows)]
         {
-            use tokio::net::windows::named_pipe::ServerOptions;
             let mut server = self.first_pipe;
             let pipe_name = self.pipe_name;
             let backend = self.backend;
@@ -204,7 +207,7 @@ impl IpcServer {
                 match connected {
                     Ok(()) => {
                         let client = server;
-                        server = ServerOptions::new().create(&pipe_name)?;
+                        server = create_owner_only_pipe(&pipe_name, false)?;
                         let b = backend.clone();
                         let s = shutdown.clone();
                         conns.spawn(async move {
@@ -411,4 +414,53 @@ where
 fn extract_partial_id(line: &str) -> Option<RpcId> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     serde_json::from_value(v.get("id")?.clone()).ok()
+}
+
+/// Create a pipe instance that only the creating user (pipe owner) and
+/// SYSTEM can open, and that rejects remote (SMB) clients. The default DACL
+/// would grant read access to Everyone.
+#[cfg(windows)]
+fn create_owner_only_pipe(
+    name: &str,
+    first: bool,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{
+            Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+            PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        },
+    };
+    // Protected DACL: GENERIC_ALL for SYSTEM and the owner, nothing else.
+    let sddl: Vec<u16> = "D:P(A;;GA;;;SY)(A;;GA;;;OW)\0".encode_utf16().collect();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `sddl` is NUL-terminated UTF-16; `sd` receives a LocalAlloc'd
+    // descriptor that we free below.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    // SAFETY: `sa` and the descriptor it points to outlive the call.
+    let res = unsafe {
+        ServerOptions::new()
+            .first_pipe_instance(first)
+            .reject_remote_clients(true)
+            .create_with_security_attributes_raw(name, &mut sa as *mut SECURITY_ATTRIBUTES as *mut std::ffi::c_void)
+    };
+    // SAFETY: `sd` was allocated by ConvertStringSecurityDescriptor...W.
+    unsafe { LocalFree(sd as _) };
+    res
 }
