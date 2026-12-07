@@ -40,6 +40,10 @@ pub async fn run_daemon_with(
     opts: DaemonOptions,
     extensions: Vec<Arc<dyn extension::DaemonExtension>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Several dependencies enable both rustls backends (libp2p pulls in
+    // aws-lc-rs), so rustls cannot pick a process default on its own. Choose
+    // ring before any extension or backend opens a TLS connection.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let mut cfg = DaemonConfig::load_or_default(&opts.config_path)?;
     if let Some(s) = opts.state_dir {
         cfg.node.state_dir = Some(s);
