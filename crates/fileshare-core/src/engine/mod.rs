@@ -165,6 +165,7 @@ impl NodeBuilder {
         #[cfg(feature = "noise")]
         if self.suites.is_empty() {
             self.suites.push(Arc::new(crypto::noise::NoiseXx));
+            self.suites.push(Arc::new(crypto::noise::NoiseXxAesGcm));
         }
         if self.suites.is_empty() {
             return Err(Error::Unsupported("no secure suite configured".into()));

@@ -1,0 +1,9 @@
+[package]
+name = "fileshare-rendezvous"
+description = "Rendezvous, signalling and relay protocol: shared types, server hub, and client transport/discovery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fileshare-core.workspace = true

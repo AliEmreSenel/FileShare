@@ -1,0 +1,9 @@
+[package]
+name = "fileshare-daemon"
+description = "fileshared: background daemon owning transfers, discovery and state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fileshare-core.workspace = true

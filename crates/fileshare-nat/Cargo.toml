@@ -1,0 +1,9 @@
+[package]
+name = "fileshare-nat"
+description = "NAT traversal and QUIC transport: STUN, ICE-style hole punching, port mapping, TURN"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fileshare-core.workspace = true

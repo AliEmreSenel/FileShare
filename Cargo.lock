@@ -789,6 +789,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
+name = "fileshare-blip"
+version = "0.2.0"
+dependencies = [
+ "fileshare-core",
+]
+
+[[package]]
+name = "fileshare-cli"
+version = "0.2.0"
+dependencies = [
+ "fileshare-core",
+]
+
+[[package]]
 name = "fileshare-core"
 version = "0.2.0"
 dependencies = [
@@ -813,6 +827,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "fileshare-daemon"
+version = "0.2.0"
+dependencies = [
+ "fileshare-core",
+]
+
+[[package]]
+name = "fileshare-discovery"
+version = "0.2.0"
+dependencies = [
+ "fileshare-core",
+]
+
+[[package]]
+name = "fileshare-ipc"
+version = "0.2.0"
+dependencies = [
+ "fileshare-core",
+]
+
+[[package]]
+name = "fileshare-nat"
+version = "0.2.0"
+dependencies = [
+ "fileshare-core",
+]
+
+[[package]]
+name = "fileshare-netsim"
+version = "0.2.0"
+dependencies = [
+ "fileshare-core",
+]
+
+[[package]]
+name = "fileshare-rendezvous"
+version = "0.2.0"
+dependencies = [
+ "fileshare-core",
+]
+
+[[package]]
 name = "fileshare-server"
 version = "0.2.0"
 dependencies = [
@@ -828,6 +884,20 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tower",
+]
+
+[[package]]
+name = "fileshare-tui"
+version = "0.2.0"
+dependencies = [
+ "fileshare-core",
+]
+
+[[package]]
+name = "fileshare-webrtc"
+version = "0.2.0"
+dependencies = [
+ "fileshare-core",
 ]
 
 [[package]]

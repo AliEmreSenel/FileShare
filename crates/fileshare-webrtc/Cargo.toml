@@ -1,0 +1,9 @@
+[package]
+name = "fileshare-webrtc"
+description = "WebRTC data-channel transport for browser interoperability"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fileshare-core.workspace = true
