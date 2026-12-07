@@ -66,6 +66,10 @@ libp2p = { version = "0.57", default-features = false, features = ["kad", "tcp",
 k256 = { version = "0.14", features = ["schnorr"] }
 sha2 = "0.10"
 hex = "0.4"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rcgen = "0.14"
+rand_chacha = "0.9"
+proptest = "1"
 
 [profile.release]
 lto = "thin"
