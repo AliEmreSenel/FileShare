@@ -10,7 +10,7 @@ name = "fileshared"
 path = "src/main.rs"
 
 [features]
-default = ["rendezvous", "nat", "discovery-lan", "discovery-mainline", "discovery-kad", "discovery-nostr", "blip"]
+default = ["rendezvous", "nat", "discovery-lan", "discovery-mainline", "discovery-kad", "discovery-nostr", "blip", "webrtc"]
 rendezvous = ["dep:fileshare-rendezvous"]
 nat = ["dep:fileshare-nat", "dep:futures", "dep:async-trait"]
 discovery-lan = ["dep:fileshare-discovery", "fileshare-discovery/lan"]
@@ -18,9 +18,10 @@ discovery-mainline = ["dep:fileshare-discovery", "fileshare-discovery/mainline"]
 discovery-kad = ["dep:fileshare-discovery", "fileshare-discovery/kad"]
 discovery-nostr = ["dep:fileshare-discovery", "fileshare-discovery/nostr"]
 blip = ["dep:fileshare-blip", "dep:async-trait", "dep:futures", "dep:base64", "dep:url", "dep:uuid", "dep:zeroize"]
-webrtc = []
+webrtc = ["dep:fileshare-webrtc"]
 
 [dependencies]
+fileshare-webrtc = { path = "../fileshare-webrtc", optional = true }
 fileshare-rendezvous = { path = "../fileshare-rendezvous", optional = true }
 fileshare-nat = { path = "../fileshare-nat", optional = true }
 fileshare-blip = { path = "../fileshare-blip", optional = true }
