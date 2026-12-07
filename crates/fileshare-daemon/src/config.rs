@@ -1,0 +1,321 @@
+//! Daemon TOML configuration and `config.get` / `config.set` IPC handler.
+
+use fileshare_core::{engine::NodeConfig, store::write_atomic};
+use fileshare_ipc::{ConfigHandler, IpcError, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, RwLock},
+    time::Duration,
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DaemonConfig {
+    pub node: NodeSection,
+    pub ipc: IpcSection,
+    pub transports: TransportsSection,
+    pub discovery: DiscoverySection,
+    pub logging: LoggingSection,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            node: NodeSection::default(),
+            ipc: IpcSection::default(),
+            transports: TransportsSection::default(),
+            discovery: DiscoverySection::default(),
+            logging: LoggingSection::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodeSection {
+    pub display_name: Option<String>,
+    pub state_dir: Option<PathBuf>,
+    pub download_dir: Option<PathBuf>,
+    pub chunk_size: u32,
+    pub max_inflight: usize,
+    pub keep_partial_on_cancel: bool,
+    pub max_sessions_per_peer: usize,
+    pub advertise_addresses: Vec<String>,
+}
+
+impl Default for NodeSection {
+    fn default() -> Self {
+        Self {
+            display_name: default_hostname(),
+            state_dir: None,
+            download_dir: None,
+            chunk_size: 256 * 1024,
+            max_inflight: 64,
+            keep_partial_on_cancel: false,
+            max_sessions_per_peer: 4,
+            advertise_addresses: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IpcSection {
+    pub socket_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TransportsSection {
+    pub tcp: bool,
+    pub tcp_bind: String,
+    pub quic: bool,
+    pub quic_bind: String,
+    pub relay: bool,
+    pub webrtc: bool,
+    pub blip: bool,
+}
+
+impl Default for TransportsSection {
+    fn default() -> Self {
+        Self {
+            tcp: true,
+            tcp_bind: "0.0.0.0:0".to_string(),
+            quic: false,
+            quic_bind: "0.0.0.0:0".to_string(),
+            relay: false,
+            webrtc: false,
+            blip: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscoverySection {
+    pub lan: bool,
+    pub rendezvous: bool,
+    pub rendezvous_servers: Vec<String>,
+    pub mainline: bool,
+    pub kad: bool,
+    pub nostr: bool,
+    pub nostr_relays: Vec<String>,
+    pub blip: bool,
+    pub blip_level: BlipLevel,
+}
+
+impl Default for DiscoverySection {
+    fn default() -> Self {
+        Self {
+            lan: true,
+            rendezvous: false,
+            rendezvous_servers: Vec::new(),
+            mainline: false,
+            kad: false,
+            nostr: false,
+            nostr_relays: Vec::new(),
+            blip: false,
+            blip_level: BlipLevel::Off,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BlipLevel {
+    Off,
+    Signaling,
+    Full,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoggingSection {
+    pub level: String,
+    pub log_dir: Option<PathBuf>,
+}
+
+impl Default for LoggingSection {
+    fn default() -> Self {
+        Self {
+            level: "info".to_string(),
+            log_dir: None,
+        }
+    }
+}
+
+fn default_hostname() -> Option<String> {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Default OS config file path (`<config_dir>/fileshare/daemon.toml`).
+pub fn default_config_path() -> PathBuf {
+    let base = if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        let p = PathBuf::from(xdg);
+        if !p.as_os_str().is_empty() {
+            p
+        } else {
+            fallback_config_base()
+        }
+    } else {
+        fallback_config_base()
+    };
+    base.join("fileshare").join("daemon.toml")
+}
+
+fn fallback_config_base() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else if cfg!(windows) {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or(home)
+    } else {
+        home.join(".config")
+    }
+}
+
+impl DaemonConfig {
+    pub fn load_or_default(path: &Path) -> Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => toml::from_str::<DaemonConfig>(&raw)
+                .map_err(|e| IpcError::Protocol(format!("invalid config {}: {e}", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(IpcError::Io(e)),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let raw = toml::to_string_pretty(self)
+            .map_err(|e| IpcError::Protocol(format!("failed to serialize config: {e}")))?;
+        write_atomic(path, raw.as_bytes()).map_err(IpcError::from)
+    }
+
+    pub fn resolve_dirs(&self) -> (PathBuf, PathBuf) {
+        let (def_state, def_dl) = fileshare_core::engine::default_dirs("fileshare");
+        let state = self.node.state_dir.clone().unwrap_or(def_state);
+        let download = self.node.download_dir.clone().unwrap_or(def_dl);
+        (state, download)
+    }
+
+    pub fn to_node_config(&self) -> NodeConfig {
+        let (state_dir, download_dir) = self.resolve_dirs();
+        let mut nc = NodeConfig::new(state_dir, download_dir);
+        nc.display_name = self.node.display_name.clone();
+        nc.chunk_size = self
+            .node
+            .chunk_size
+            .clamp(fileshare_core::manifest::MIN_CHUNK_SIZE, fileshare_core::manifest::MAX_CHUNK_SIZE);
+        nc.max_inflight = self.node.max_inflight.max(1);
+        nc.keep_partial_on_cancel = self.node.keep_partial_on_cancel;
+        nc.max_sessions_per_peer = self.node.max_sessions_per_peer.max(1);
+        nc.request_timeout = Duration::from_secs(20);
+        nc
+    }
+}
+
+/// IPC `config.get` / `config.set` handler backed by TOML `DaemonConfig`.
+pub struct DaemonConfigHandler {
+    cfg: Arc<RwLock<DaemonConfig>>,
+    path: Option<PathBuf>,
+}
+
+impl DaemonConfigHandler {
+    pub fn new(cfg: Arc<RwLock<DaemonConfig>>, path: Option<PathBuf>) -> Self {
+        Self { cfg, path }
+    }
+}
+
+impl ConfigHandler for DaemonConfigHandler {
+    fn get(&self, key: Option<&str>) -> Result<serde_json::Value> {
+        let guard = self.cfg.read().unwrap();
+        let val = serde_json::to_value(&*guard)?;
+        match key {
+            None => Ok(val),
+            Some(k) => {
+                let mut cur = &val;
+                for part in k.split('.') {
+                    cur = cur
+                        .get(part)
+                        .ok_or_else(|| IpcError::NotFound(format!("unknown config key {k:?}")))?;
+                }
+                Ok(serde_json::json!({ k: cur.clone() }))
+            }
+        }
+    }
+
+    fn set(&self, key: &str, value: serde_json::Value) -> Result<serde_json::Value> {
+        let mut guard = self.cfg.write().unwrap();
+        let mut root = serde_json::to_value(&*guard)?;
+
+        let parts: Vec<&str> = key.split('.').collect();
+        if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+            return Err(IpcError::InvalidParams(format!("invalid config key {key:?}")));
+        }
+
+        let mut target = &mut root;
+        for part in &parts[..parts.len() - 1] {
+            target = target
+                .get_mut(*part)
+                .ok_or_else(|| IpcError::NotFound(format!("unknown config section {part:?}")))?;
+        }
+        let last = parts[parts.len() - 1];
+        let obj = target
+            .as_object_mut()
+            .ok_or_else(|| IpcError::InvalidParams(format!("cannot index into {key:?}")))?;
+        if !obj.contains_key(last) {
+            return Err(IpcError::NotFound(format!("unknown config key {key:?}")));
+        }
+        obj.insert(last.to_string(), value);
+
+        let updated: DaemonConfig = serde_json::from_value(root)
+            .map_err(|e| IpcError::InvalidParams(format!("invalid value for {key:?}: {e}")))?;
+
+        if let Some(ref p) = self.path {
+            updated.save(p)?;
+        }
+        *guard = updated;
+        Ok(serde_json::to_value(&*guard)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toml_roundtrip_and_config_handler() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("daemon.toml");
+        let cfg = DaemonConfig::load_or_default(&cfg_path).unwrap();
+        assert!(cfg.transports.tcp);
+        assert!(!cfg.transports.quic);
+
+        let shared = Arc::new(RwLock::new(cfg));
+        let handler = DaemonConfigHandler::new(shared, Some(cfg_path.clone()));
+
+        let all = handler.get(None).unwrap();
+        assert_eq!(all["transports"]["tcp"], true);
+
+        let updated = handler
+            .set("node.display_name", serde_json::json!("Workstation"))
+            .unwrap();
+        assert_eq!(updated["node"]["display_name"], "Workstation");
+
+        let reloaded = DaemonConfig::load_or_default(&cfg_path).unwrap();
+        assert_eq!(reloaded.node.display_name.as_deref(), Some("Workstation"));
+
+        assert!(handler
+            .set("node.nonexistent", serde_json::json!(123))
+            .is_err());
+    }
+}
