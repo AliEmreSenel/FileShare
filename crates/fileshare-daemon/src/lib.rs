@@ -1,8 +1,8 @@
 //! `fileshared` daemon library & runtime orchestration.
 
-#[cfg(feature = "blip")]
-pub mod blip;
+pub mod cli;
 pub mod config;
+pub mod extension;
 pub mod lock;
 pub mod mailbox;
 pub mod plugins;
@@ -32,6 +32,14 @@ pub struct DaemonOptions {
 
 /// Start the daemon and block until shutdown (SIGTERM, SIGINT, or IPC `shutdown`).
 pub async fn run_daemon(opts: DaemonOptions) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    run_daemon_with(opts, Vec::new()).await
+}
+
+/// Like [`run_daemon`], with out-of-tree [`extension::DaemonExtension`]s.
+pub async fn run_daemon_with(
+    opts: DaemonOptions,
+    extensions: Vec<Arc<dyn extension::DaemonExtension>>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut cfg = DaemonConfig::load_or_default(&opts.config_path)?;
     if let Some(s) = opts.state_dir {
         cfg.node.state_dir = Some(s);
@@ -60,12 +68,37 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<(), Box<dyn std::error::E
     let node_cfg = cfg.to_node_config();
     let cfg_shared = Arc::new(RwLock::new(cfg));
     let builder = NodeBuilder::new(identity.clone(), node_cfg);
-    let (builder, bundle) = register_plugins_with_config(
+    let (mut builder, mut bundle) = register_plugins_with_config(
         builder,
         cfg_shared.clone(),
         Some(opts.config_path.clone()),
         &identity,
     )?;
+    let mut bridge = None;
+    let mut runners = Vec::new();
+    for ext in &extensions {
+        let ctx = extension::ExtensionContext {
+            config: cfg_shared.clone(),
+            config_path: Some(opts.config_path.clone()),
+            identity: &identity,
+            state_dir: state_dir.clone(),
+        };
+        let reg = ext.register(builder, &ctx)?;
+        builder = reg.builder;
+        for d in reg.discoveries {
+            builder = builder.discovery(d.clone());
+            bundle.discovery.add(d);
+        }
+        if let Some(b) = reg.bridge {
+            if bridge.is_some() {
+                tracing::warn!(extension = ext.name(), "ignoring second account bridge");
+            } else {
+                bridge = Some(b);
+            }
+        }
+        runners.extend(reg.run);
+        tracing::info!(extension = ext.name(), "registered daemon extension");
+    }
 
     let node = builder.start().await?;
     tracing::info!(
@@ -106,16 +139,10 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<(), Box<dyn std::error::E
             let _ = shut_tx_ipc.send(true);
         });
 
-    #[cfg(feature = "blip")]
-    let blip_task = if let Some(driver) = bundle.blip {
-        embedded = embedded.with_blip_handler(driver.clone());
-        let blip_shut = shut_rx.clone();
-        Some(tokio::spawn(async move {
-            driver.run(blip_shut).await;
-        }))
-    } else {
-        None
-    };
+    if let Some(b) = bridge {
+        embedded = embedded.with_blip_handler(b);
+    }
+    let ext_tasks: Vec<_> = runners.into_iter().map(|run| tokio::spawn(run(shut_rx.clone()))).collect();
 
     let backend = Arc::new(embedded);
 
@@ -131,8 +158,7 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<(), Box<dyn std::error::E
     });
 
     server.serve(shut_rx).await?;
-    #[cfg(feature = "blip")]
-    if let Some(t) = blip_task {
+    for t in ext_tasks {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), t).await;
     }
     tracing::info!("shutting down node and flushing transfer progress");

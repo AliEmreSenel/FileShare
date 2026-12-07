@@ -9,6 +9,11 @@ use std::{
     time::Duration,
 };
 
+/// The project's public rendezvous/relay server, used unless configured otherwise.
+pub const DEFAULT_RENDEZVOUS_SERVER: &str = "wss://fs.myc.li/v2/ws";
+/// STUN service of the default server.
+pub const DEFAULT_STUN_SERVER: &str = "fs.myc.li:3478";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DaemonConfig {
@@ -124,9 +129,13 @@ impl Default for TransportsSection {
             tcp_bind: "0.0.0.0:0".to_string(),
             quic: false,
             quic_bind: "0.0.0.0:0".to_string(),
-            relay: false,
+            relay: true,
             ice: false,
-            stun_servers: vec!["stun.l.google.com:19302".to_string(), "stun.cloudflare.com:3478".to_string()],
+            stun_servers: vec![
+                DEFAULT_STUN_SERVER.to_string(),
+                "stun.l.google.com:19302".to_string(),
+                "stun.cloudflare.com:3478".to_string(),
+            ],
             turn_servers: Vec::new(),
             allow_port_spray: false,
             webrtc: false,
@@ -164,8 +173,8 @@ impl Default for DiscoverySection {
     fn default() -> Self {
         Self {
             lan: true,
-            rendezvous: false,
-            rendezvous_servers: Vec::new(),
+            rendezvous: true,
+            rendezvous_servers: vec![DEFAULT_RENDEZVOUS_SERVER.to_string()],
             mainline: false,
             kad: false,
             nostr: false,

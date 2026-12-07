@@ -3,7 +3,7 @@
 //! Only `fileshare-core`'s built-in `TcpTransport` (and Noise suites + `FsStore`
 //! inside `NodeBuilder`) are wired unconditionally today. Sibling crates
 //! (`fileshare-rendezvous`, `fileshare-nat`, `fileshare-discovery`,
-//! `fileshare-webrtc`, `fileshare-blip`) are wired behind cargo features via the
+//! `fileshare-webrtc`) are wired behind cargo features via the
 //! registration hooks below as they land.
 
 use crate::config::DaemonConfig;
@@ -24,8 +24,6 @@ pub struct PluginBundle {
     pub discovery: DiscoverySet,
     /// Connected rendezvous servers (mailbox, signalling).
     pub rendezvous: Vec<RendezvousHandle>,
-    #[cfg(feature = "blip")]
-    pub blip: Option<Arc<crate::blip::BlipDriver>>,
 }
 
 #[cfg(feature = "rendezvous")]
@@ -43,7 +41,7 @@ pub fn register_plugins(
 }
 
 /// Same as [`register_plugins`], sharing the live daemon config handle so runtime
-/// IPC updates (such as `blip.set_level`) persist cleanly.
+/// IPC updates persist cleanly.
 pub fn register_plugins_with_config(
     mut builder: NodeBuilder,
     cfg_shared: Arc<RwLock<DaemonConfig>>,
@@ -101,20 +99,13 @@ pub fn register_plugins_with_config(
     }
 
     builder = register_webrtc(builder, &cfg, identity);
-    let (b, d, _blip_driver) = register_blip(builder, &cfg, cfg_shared, cfg_path, identity)?;
-    builder = b;
-    for item in d {
-        builder = builder.discovery(item.clone());
-        discovery.add(item);
-    }
+    let _ = (cfg_shared, cfg_path);
 
     Ok((
         builder,
         PluginBundle {
             discovery,
             rendezvous,
-            #[cfg(feature = "blip")]
-            blip: _blip_driver,
         },
     ))
 }
@@ -384,44 +375,3 @@ fn register_webrtc(builder: NodeBuilder, cfg: &DaemonConfig, _identity: &Identit
     builder
 }
 
-#[cfg(feature = "blip")]
-type BlipHandle = Option<Arc<crate::blip::BlipDriver>>;
-#[cfg(not(feature = "blip"))]
-type BlipHandle = ();
-
-#[allow(unused_variables, unused_mut)]
-fn register_blip(
-    mut builder: NodeBuilder,
-    cfg: &DaemonConfig,
-    cfg_shared: Arc<RwLock<DaemonConfig>>,
-    cfg_path: Option<PathBuf>,
-    _identity: &Identity,
-) -> Result<(NodeBuilder, Vec<Arc<dyn Discovery>>, BlipHandle)> {
-    let mut discoveries: Vec<Arc<dyn Discovery>> = Vec::new();
-    #[cfg(feature = "blip")]
-    {
-        let driver = crate::blip::BlipDriver::new(cfg_shared, cfg_path)?;
-        if cfg.discovery.blip_level != crate::config::BlipLevel::Off {
-            if cfg.discovery.blip {
-                discoveries.push(driver.discovery() as Arc<dyn Discovery>);
-            }
-            if cfg.transports.blip {
-                builder = builder.transport(driver.transport() as Arc<dyn Transport>);
-            }
-        }
-        tracing::info!(level = ?cfg.discovery.blip_level, "registered Blip driver");
-        return Ok((builder, discoveries, Some(driver)));
-    }
-    #[cfg(not(feature = "blip"))]
-    {
-        if cfg.transports.blip
-            || cfg.discovery.blip
-            || cfg.discovery.blip_level != crate::config::BlipLevel::Off
-        {
-            tracing::warn!(
-                "blip enabled in config, but daemon was built without cargo feature `blip`"
-            );
-        }
-        Ok((builder, discoveries, ()))
-    }
-}

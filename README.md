@@ -30,7 +30,8 @@ What you get
   - Our rendezvous server (signalling, relay, tiny opt-in mailbox).
   - LAN (mDNS plus a multicast beacon).
   - BitTorrent mainline DHT, IPFS Kademlia, and Nostr.
-  - Blip accounts (separate crate; daemon integration in progress).
+  - Account bridges to other services, plugged in through daemon extensions
+    (`fileshare_daemon::extension`).
   - Transports: TCP, QUIC with STUN/ICE hole punching and TURN fallback,
     the WebSocket relay, and WebRTC (in progress).
 - **Extensible.** The core only knows the `Transport`, `SecureSuite`,
@@ -47,7 +48,6 @@ Layout
 | `crates/fileshare-server` | The server: legacy upload pages, rendezvous/relay/mailbox, STUN, TURN |
 | `crates/fileshare-nat` | QUIC transport, ICE-style hole punching, STUN client, TURN client/server, port mapping |
 | `crates/fileshare-discovery` | LAN, mainline DHT, Kademlia and Nostr discovery |
-| `crates/fileshare-blip` | Blip interoperability (account discovery, signalling, transfers) |
 | `crates/fileshare-webrtc` | WebRTC data-channel transport (in progress) |
 | `crates/fileshare-netsim` | Deterministic network simulator and chaos tests |
 | `crates/fileshare-daemon` | `fileshared`, the background daemon that owns transfers |
@@ -91,7 +91,7 @@ relay = true          # fall back to the server's relay
 
 [discovery]
 rendezvous = true
-rendezvous_servers = ["wss://files.example.com/v2/ws"]
+rendezvous_servers = ["wss://fs.myc.li/v2/ws"]   # the default
 lan = true
 mainline = false      # opt-in: publishes your addresses to a public DHT
 kad = false
