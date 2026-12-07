@@ -5,5 +5,26 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "fileshare"
+path = "src/bin/fileshare.rs"
+
+[[bin]]
+name = "fsh"
+path = "src/bin/fsh.rs"
+
 [dependencies]
 fileshare-core.workspace = true
+fileshare-ipc.workspace = true
+tokio.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+indicatif.workspace = true
+qrcode.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+predicates.workspace = true
+tempfile.workspace = true
