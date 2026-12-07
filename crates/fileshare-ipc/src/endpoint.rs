@@ -48,6 +48,9 @@ impl Endpoint {
     }
 }
 
+/// Longest Unix socket path accepted on every supported platform.
+pub const MAX_UNIX_SOCKET_PATH: usize = 100;
+
 pub fn default_endpoint_with_state(state_dir: &Path) -> Endpoint {
     #[cfg(windows)]
     {
@@ -64,13 +67,23 @@ pub fn default_endpoint_with_state(state_dir: &Path) -> Endpoint {
     }
     #[cfg(not(windows))]
     {
-        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
-            let p = PathBuf::from(xdg);
-            if !p.as_os_str().is_empty() {
-                return Endpoint::Unix(p.join("fileshare").join("daemon.sock"));
-            }
+        // sockaddr_un paths are limited to ~104 bytes (macOS) / 108 (Linux):
+        // take the first candidate that fits.
+        let mut candidates = Vec::new();
+        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|x| !x.is_empty()) {
+            candidates.push(PathBuf::from(xdg).join("fileshare").join("daemon.sock"));
         }
-        Endpoint::Unix(state_dir.join("daemon.sock"))
+        candidates.push(state_dir.join("daemon.sock"));
+        if let Some(home) = std::env::var_os("HOME").filter(|x| !x.is_empty()) {
+            candidates.push(PathBuf::from(home).join(".fileshare").join("daemon.sock"));
+        }
+        let first = candidates[0].clone();
+        Endpoint::Unix(
+            candidates
+                .into_iter()
+                .find(|p| p.as_os_str().len() <= MAX_UNIX_SOCKET_PATH)
+                .unwrap_or(first),
+        )
     }
 }
 
