@@ -327,3 +327,45 @@ async fn wrong_peer_address_is_not_trusted() {
     a.node.add_peer_address(b.node.peer_id(), Address::new("mem://b").unwrap());
     a.node.connect(b.node.peer_id()).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sealed_mailbox_transfer_while_offline() {
+    let (net, disc, a, b, src, files) = setup().await;
+    let c = peer(&net, &disc, "c").await;
+    // Nobody can connect: the box has to travel through an untrusted mailbox.
+    net.set_faults(Faults { refuse: true, ..Default::default() });
+    net.kill_all_links();
+    let id = a.node.send(b.node.peer_id(), vec![src.clone()], SendOptions::default()).await.unwrap();
+    assert!(a.node.seal_outgoing(id, 64 * 1024).await.is_err(), "size limit enforced");
+    let boxed = a.node.seal_outgoing(id, 4 << 20).await.unwrap();
+
+    // The mailbox (or anyone else) cannot read, redirect or alter it.
+    assert!(c.node.import_sealed(&boxed).is_err(), "only the recipient can open it");
+    let mut tampered = boxed.clone();
+    let n = tampered.len();
+    tampered[n / 2] ^= 1;
+    assert!(b.node.import_sealed(&tampered).is_err());
+
+    let mut ev = b.node.subscribe();
+    assert_eq!(b.node.import_sealed(&boxed).unwrap(), Some(id));
+    assert_eq!(b.node.import_sealed(&boxed).unwrap(), None, "idempotent");
+    let offer = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(Event::OfferReceived { transfer }) = ev.recv().await {
+                return transfer;
+            }
+        }
+    })
+    .await
+    .expect("sealed offer shown for consent");
+    assert_eq!(offer.peer, a.node.peer_id());
+    assert_eq!(offer.status, Status::AwaitingDecision);
+
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    wait(&b.node, id, 10, "receiver completes offline", |t| t.status == Status::Completed).await;
+    check_received(&b, &files);
+
+    // Once the peers can talk again the sender learns it was delivered.
+    net.set_faults(Faults::default());
+    wait(&a.node, id, 30, "sender marked complete", |t| t.status == Status::Completed).await;
+}

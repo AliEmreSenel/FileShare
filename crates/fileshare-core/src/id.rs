@@ -116,6 +116,12 @@ impl Identity {
         self.key.sign(msg).to_bytes()
     }
 
+    /// The clamped X25519 scalar matching this key's Montgomery public key
+    /// (used to open sealed boxes; never leaves the process).
+    pub(crate) fn x25519_scalar(&self) -> [u8; 32] {
+        self.key.to_scalar_bytes()
+    }
+
     /// Load the identity stored at `path`, creating it (mode 0600) if absent.
     pub fn load_or_create(path: &std::path::Path) -> Result<Self> {
         match std::fs::read(path) {

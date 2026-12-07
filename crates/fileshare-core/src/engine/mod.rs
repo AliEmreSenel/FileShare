@@ -28,6 +28,7 @@ use crate::{
     id::PeerId,
     manifest::{self, Hash, Manifest, SignedManifest, TransferId},
     retry::Backoff,
+    sealed,
     store::{Bitmap, FsStore, PeerEntry, StateStore, Status, TransferRecord},
     transport::{Address, Link, LinkInfo, Transport, TransportSet},
     wire::{ChunkRange, Control, ErrorCode, Msg, OfferReply, Role, MAX_HASHES_PER_MSG, MAX_RANGES},
@@ -1396,9 +1397,185 @@ impl Node {
         };
         // Zero-length-only transfers may already be complete.
         self.finish_empty(&id);
+        // Data that arrived in a sealed mailbox box needs no network.
+        self.fill_from_sealed(&id);
         self.emit_update(&id);
         self.pump_peer(&peer);
         Ok(())
+    }
+
+    // ---- Sealed (mailbox) transfers -------------------------------------
+
+    fn sealed_path(&self, id: &TransferId) -> PathBuf {
+        self.inner.cfg.state_dir.join("sealed").join(format!("{id}.box"))
+    }
+
+    /// Seal an outgoing transfer (manifest plus all file data) to its
+    /// recipient, for delivery through an untrusted mailbox while the peer is
+    /// offline. Fails if the sealed box would exceed `max_bytes` or a source
+    /// changed since it was offered. The transfer stays `Offered`, so a
+    /// direct connection later still works; whichever path finishes first wins.
+    pub async fn seal_outgoing(&self, id: TransferId, max_bytes: usize) -> Result<Vec<u8>> {
+        let (peer, signed, sources, files, chunk) = {
+            let st = self.inner.st.lock().unwrap();
+            let t = st.transfers.get(&id).ok_or_else(|| Error::NotFound(id.to_string()))?;
+            if t.rec.role != Role::Sender || t.rec.status != Status::Offered {
+                return Err(Error::protocol("only pending outgoing offers can be sealed"));
+            }
+            (t.rec.peer, t.signed.clone(), t.rec.sources.clone(), t.manifest.files.clone(), t.manifest.chunk_size)
+        };
+        let total: u64 = files.iter().map(|f| f.size).sum::<u64>() + signed.bytes.len() as u64 + 256 * files.len() as u64;
+        if total + sealed::SEAL_OVERHEAD as u64 > max_bytes as u64 {
+            return Err(Error::Unsupported(format!("transfer too large for the mailbox ({total} > {max_bytes} bytes)")));
+        }
+        let payload = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let mut data = Vec::with_capacity(files.len());
+            for (f, path) in files.iter().zip(&sources) {
+                let bytes = std::fs::read(path)?;
+                let hashes: Vec<Hash> = bytes.chunks(chunk as usize).map(manifest::chunk_hash).collect();
+                if bytes.len() as u64 != f.size || manifest::file_root(chunk, f.size, &hashes) != f.root {
+                    return Err(Error::Integrity(format!("source file {} changed after it was offered", path.display())));
+                }
+                data.push(serde_bytes::ByteBuf::from(bytes));
+            }
+            Ok(postcard::to_stdvec(&SealedPayload { manifest: signed, files: data })?)
+        })
+        .await
+        .map_err(|e| Error::Other(e.to_string()))??;
+        let out = sealed::seal(&peer, &payload)?;
+        if out.len() > max_bytes {
+            return Err(Error::Unsupported("transfer too large for the mailbox".into()));
+        }
+        Ok(out)
+    }
+
+    /// Import a sealed transfer fetched from a mailbox. It becomes a normal
+    /// incoming offer (consent rules apply; trusted peers auto-accept), and
+    /// on acceptance its files are written without any network. Returns
+    /// `None` if the transfer is already known (e.g. it arrived directly).
+    pub fn import_sealed(&self, boxed: &[u8]) -> Result<Option<TransferId>> {
+        let plain = sealed::open(&self.inner.identity, boxed)?;
+        let p: SealedPayload = postcard::from_bytes(&plain)?;
+        let m = p.manifest.verify()?;
+        let me = self.peer_id();
+        if m.recipient != Some(me) {
+            return Err(Error::Auth("sealed transfer is addressed to another device".into()));
+        }
+        if p.files.len() != m.files.len() {
+            return Err(Error::malformed("sealed transfer file count mismatch"));
+        }
+        for (i, (f, data)) in m.files.iter().zip(&p.files).enumerate() {
+            let hashes: Vec<Hash> = data.chunks(m.chunk_size as usize).map(manifest::chunk_hash).collect();
+            if data.len() as u64 != f.size || manifest::file_root(m.chunk_size, f.size, &hashes) != f.root {
+                return Err(Error::Integrity(format!("sealed file {i} does not match its manifest")));
+            }
+        }
+        let id = m.transfer_id;
+        let sender = m.sender;
+        let mut st = self.inner.st.lock().unwrap();
+        if st.transfers.contains_key(&id) {
+            return Ok(None);
+        }
+        let pending = st
+            .transfers
+            .values()
+            .filter(|t| t.rec.peer == sender && t.rec.status == Status::AwaitingDecision)
+            .count();
+        if pending >= self.inner.cfg.max_pending_offers_per_peer {
+            return Err(Error::protocol("too many pending offers from this peer"));
+        }
+        let path = self.sealed_path(&id);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        crate::store::write_atomic(&path, boxed)?;
+        let store = self.inner.store.as_ref();
+        for (i, data) in p.files.iter().enumerate() {
+            let hashes: Vec<Hash> = data.chunks(m.chunk_size as usize).map(manifest::chunk_hash).collect();
+            store.save_hashes(&id, i as u32, &hashes)?;
+        }
+        let now = crate::store::now_secs();
+        let rec = TransferRecord {
+            id,
+            role: Role::Receiver,
+            peer: sender,
+            status: Status::AwaitingDecision,
+            paused_local: false,
+            paused_remote: false,
+            sources: vec![],
+            dest_dir: None,
+            accepted: vec![],
+            finished: vec![None; m.files.len()],
+            notify_pending: false,
+            created_at: now,
+            updated_at: now,
+        };
+        store.save_manifest(&id, &p.manifest)?;
+        store.save_transfer(&rec)?;
+        st.transfers.insert(id, Transfer::new(rec, m, p.manifest));
+        st.peers.entry(sender).or_insert_with(|| PeerEntry { peer: Some(sender), ..Default::default() });
+        let peer_entry = st.peers.get(&sender).cloned();
+        let auto = peer_entry.as_ref().is_some_and(|p| p.auto_accept && p.verified);
+        let summary = self.summary_locked(&st, &id);
+        drop(st);
+        if auto {
+            let dest = peer_entry.and_then(|p| p.dest_dir);
+            self.accept_inner(id, AcceptOptions { files: None, dest_dir: dest })?;
+        } else if let Some(s) = summary {
+            self.emit(Event::OfferReceived { transfer: s });
+        }
+        Ok(Some(id))
+    }
+
+    /// Write the accepted files of a sealed transfer from its stored box.
+    fn fill_from_sealed(&self, id: &TransferId) {
+        let path = self.sealed_path(id);
+        let Ok(boxed) = std::fs::read(&path) else { return };
+        let payload = sealed::open(&self.inner.identity, &boxed)
+            .and_then(|plain| Ok(postcard::from_bytes::<SealedPayload>(&plain)?));
+        let p = match payload {
+            Ok(p) => p,
+            Err(e) => {
+                self.fail(id, format!("stored sealed transfer unreadable: {e}"));
+                return;
+            }
+        };
+        let (mut files_done, mut completed, mut error) = (Vec::new(), false, None);
+        let peer;
+        {
+            let mut st = self.inner.st.lock().unwrap();
+            let Some(t) = st.transfers.get_mut(id) else { return };
+            if t.rec.role != Role::Receiver || t.rec.status != Status::Active {
+                return;
+            }
+            peer = t.rec.peer;
+            let store = self.inner.store.as_ref();
+            'files: for f in t.rec.accepted.clone() {
+                let Some(data) = p.files.get(f as usize) else { continue };
+                for (index, chunk) in data.chunks(t.manifest.chunk_size as usize).enumerate() {
+                    match t.on_chunk(f, index as u64, chunk, &self.inner.cfg, store) {
+                        Ok(out) => {
+                            files_done.extend(out.files_completed);
+                            completed |= out.transfer_completed;
+                        }
+                        Err(e) => {
+                            error = Some(e.to_string());
+                            break 'files;
+                        }
+                    }
+                }
+            }
+            t.maybe_flush(true, store);
+        }
+        for (index, path) in files_done {
+            self.emit(Event::FileCompleted { id: *id, index, path });
+        }
+        if let Some(e) = error {
+            self.fail(id, e);
+            return;
+        }
+        if completed {
+            let _ = std::fs::remove_file(&path);
+            self.send_all(&peer, Msg::Done { id: *id });
+        }
     }
 
     fn finish_empty(&self, id: &TransferId) {
@@ -1425,6 +1602,7 @@ impl Node {
                 return Err(Error::protocol("transfer is not awaiting a decision"));
             }
             t.rec.status = Status::Rejected { reason: reason.clone() };
+            let _ = std::fs::remove_file(self.sealed_path(&id));
             let peer = t.rec.peer;
             let sent = st.send_peer(&peer, Msg::OfferReply { id, reply: OfferReply::Reject { reason } });
             let t = st.transfers.get_mut(&id).unwrap();
@@ -1478,6 +1656,7 @@ impl Node {
             }
             t.rec.status = Status::Cancelled { by_local: true, reason: reason.clone() };
             t.cleanup(keep);
+            let _ = std::fs::remove_file(self.sealed_path(&id));
             let peer = t.rec.peer;
             let sent = st.send_peer(&peer, Msg::Control { id, control: Control::Cancel { reason } });
             let t = st.transfers.get_mut(&id).unwrap();
@@ -1494,6 +1673,7 @@ impl Node {
         match st.transfers.get(&id) {
             Some(t) if t.rec.status.is_terminal() && !t.rec.notify_pending => {
                 st.transfers.remove(&id);
+                let _ = std::fs::remove_file(self.sealed_path(&id));
                 self.inner.store.delete_transfer(&id)
             }
             Some(_) => Err(Error::protocol("transfer still active")),
@@ -2075,6 +2255,13 @@ impl Transfer {
 }
 
 /// Convenience: the default state/download dirs for this OS.
+/// Plaintext of a sealed (mailbox) transfer.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SealedPayload {
+    manifest: SignedManifest,
+    files: Vec<serde_bytes::ByteBuf>,
+}
+
 pub fn default_dirs(app: &str) -> (PathBuf, PathBuf) {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| {

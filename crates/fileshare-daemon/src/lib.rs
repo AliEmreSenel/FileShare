@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod lock;
+pub mod mailbox;
 pub mod plugins;
 
 use crate::{
@@ -76,6 +77,7 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<(), Box<dyn std::error::E
     };
 
     let (shut_tx, shut_rx) = watch::channel(false);
+    mailbox::spawn(node.clone(), bundle.rendezvous.clone(), cfg.mailbox.clone(), state_dir.clone(), shut_rx.clone());
     let shut_tx_ipc = shut_tx.clone();
 
     let cfg_shared = Arc::new(RwLock::new(cfg));

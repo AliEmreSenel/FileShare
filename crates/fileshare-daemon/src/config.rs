@@ -16,7 +16,29 @@ pub struct DaemonConfig {
     pub ipc: IpcSection,
     pub transports: TransportsSection,
     pub discovery: DiscoverySection,
+    pub mailbox: MailboxSection,
     pub logging: LoggingSection,
+}
+
+/// Offline delivery of tiny transfers through the rendezvous servers'
+/// mailboxes. Boxes are sealed end to end to the recipient's device key.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MailboxSection {
+    /// Opt-in: fetch our mailbox and seal small offers to offline peers.
+    pub enabled: bool,
+    /// Largest sealed box we send or accept (servers may allow less).
+    pub max_bytes: usize,
+    /// Seal an offer once its peer has been unreachable this long.
+    pub offline_after_secs: u64,
+    pub poll_secs: u64,
+    pub ttl_secs: u64,
+}
+
+impl Default for MailboxSection {
+    fn default() -> Self {
+        Self { enabled: false, max_bytes: 1024 * 1024, offline_after_secs: 30, poll_secs: 60, ttl_secs: 7 * 24 * 3600 }
+    }
 }
 
 impl Default for DaemonConfig {
@@ -26,6 +48,7 @@ impl Default for DaemonConfig {
             ipc: IpcSection::default(),
             transports: TransportsSection::default(),
             discovery: DiscoverySection::default(),
+            mailbox: MailboxSection::default(),
             logging: LoggingSection::default(),
         }
     }
