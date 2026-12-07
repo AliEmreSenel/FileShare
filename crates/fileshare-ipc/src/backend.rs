@@ -1,0 +1,206 @@
+//! The async [`Backend`] trait shared by `IpcBackend` and `EmbeddedBackend`.
+
+use crate::{
+    error::{codes, IpcError, Result},
+    protocol::{
+        methods, AcceptParams, CancelParams, CodeCreateParams, CodeCreateResult, CodePairParams,
+        ConfigGetParams, ConfigSetParams, PeerResult, PeersAddParams, PeersUpdateParams,
+        QrImportParams, QrMineResult, RejectParams, RpcRequest, SendParams, SendResult,
+        StatusResult, TransferIdParams,
+    },
+};
+use async_trait::async_trait;
+use fileshare_core::{
+    discovery::PeerRecord,
+    engine::{Event, TransferSummary},
+    id::PeerId,
+    manifest::TransferId,
+    store::PeerEntry,
+    transport::Address,
+};
+use std::path::PathBuf;
+use tokio::sync::broadcast;
+
+/// UI-facing backend interface mirroring the IPC method table in `docs/IPC.md`.
+///
+/// Implemented by [`crate::IpcBackend`] (talking to `fileshared` over local IPC)
+/// and [`crate::EmbeddedBackend`] (wrapping an in-process [`fileshare_core::engine::Node`]).
+#[async_trait]
+pub trait Backend: Send + Sync + 'static {
+    async fn status(&self) -> Result<StatusResult>;
+    async fn subscribe(&self) -> Result<broadcast::Receiver<Event>>;
+    async fn transfers_list(&self) -> Result<Vec<TransferSummary>>;
+    async fn transfers_get(&self, id: TransferId) -> Result<TransferSummary>;
+    async fn send(
+        &self,
+        to: String,
+        paths: Vec<PathBuf>,
+        message: Option<String>,
+    ) -> Result<TransferId>;
+    async fn accept(
+        &self,
+        id: TransferId,
+        files: Option<Vec<u32>>,
+        dest_dir: Option<PathBuf>,
+    ) -> Result<()>;
+    async fn reject(&self, id: TransferId, reason: Option<String>) -> Result<()>;
+    async fn pause(&self, id: TransferId) -> Result<()>;
+    async fn resume(&self, id: TransferId) -> Result<()>;
+    async fn retry(&self, id: TransferId) -> Result<()>;
+    async fn cancel(&self, id: TransferId, reason: Option<String>) -> Result<()>;
+    async fn remove(&self, id: TransferId) -> Result<()>;
+    async fn peers_list(&self) -> Result<Vec<PeerEntry>>;
+    async fn peers_update(&self, params: PeersUpdateParams) -> Result<()>;
+    async fn peers_add(
+        &self,
+        peer: PeerId,
+        addresses: Vec<Address>,
+        name: Option<String>,
+    ) -> Result<()>;
+    async fn peers_nearby(&self) -> Result<Vec<PeerRecord>>;
+    async fn code_create(&self, ttl_secs: Option<u64>) -> Result<CodeCreateResult>;
+    async fn code_pair(&self, code: String) -> Result<PeerId>;
+    async fn qr_mine(&self) -> Result<String>;
+    async fn qr_import(&self, uri: String) -> Result<PeerId>;
+    async fn config_get(&self, key: Option<String>) -> Result<serde_json::Value>;
+    async fn config_set(
+        &self,
+        key: String,
+        value: serde_json::Value,
+    ) -> Result<serde_json::Value>;
+    async fn shutdown(&self) -> Result<()>;
+}
+
+fn parse_params<T: serde::de::DeserializeOwned>(val: &serde_json::Value) -> Result<T> {
+    let normalized = if val.is_null() {
+        serde_json::Value::Object(serde_json::Map::new())
+    } else {
+        val.clone()
+    };
+    serde_json::from_value(normalized).map_err(|e| IpcError::InvalidParams(e.to_string()))
+}
+
+/// Dispatch a parsed JSON-RPC request against a [`Backend`].
+pub async fn dispatch_rpc(
+    backend: &dyn Backend,
+    req: &RpcRequest,
+) -> std::result::Result<serde_json::Value, (i64, String)> {
+    let res = dispatch_inner(backend, req).await;
+    res.map_err(|e| e.to_rpc_code_and_message())
+}
+
+async fn dispatch_inner(backend: &dyn Backend, req: &RpcRequest) -> Result<serde_json::Value> {
+    match req.method.as_str() {
+        methods::STATUS => {
+            let r = backend.status().await?;
+            Ok(serde_json::to_value(r)?)
+        }
+        methods::SUBSCRIBE => {
+            // Connection loop handles attaching the event stream; verify backend supports it.
+            let _ = backend.subscribe().await?;
+            Ok(serde_json::Value::Bool(true))
+        }
+        methods::TRANSFERS_LIST => {
+            let r = backend.transfers_list().await?;
+            Ok(serde_json::to_value(r)?)
+        }
+        methods::TRANSFERS_GET => {
+            let p: TransferIdParams = parse_params(&req.params)?;
+            let r = backend.transfers_get(p.id).await?;
+            Ok(serde_json::to_value(r)?)
+        }
+        methods::SEND => {
+            let p: SendParams = parse_params(&req.params)?;
+            let id = backend.send(p.to, p.paths, p.message).await?;
+            Ok(serde_json::to_value(SendResult { id })?)
+        }
+        methods::ACCEPT => {
+            let p: AcceptParams = parse_params(&req.params)?;
+            backend.accept(p.id, p.files, p.dest_dir).await?;
+            Ok(serde_json::Value::Bool(true))
+        }
+        methods::REJECT => {
+            let p: RejectParams = parse_params(&req.params)?;
+            backend.reject(p.id, p.reason).await?;
+            Ok(serde_json::Value::Bool(true))
+        }
+        methods::PAUSE => {
+            let p: TransferIdParams = parse_params(&req.params)?;
+            backend.pause(p.id).await?;
+            Ok(serde_json::Value::Bool(true))
+        }
+        methods::RESUME => {
+            let p: TransferIdParams = parse_params(&req.params)?;
+            backend.resume(p.id).await?;
+            Ok(serde_json::Value::Bool(true))
+        }
+        methods::RETRY => {
+            let p: TransferIdParams = parse_params(&req.params)?;
+            backend.retry(p.id).await?;
+            Ok(serde_json::Value::Bool(true))
+        }
+        methods::CANCEL => {
+            let p: CancelParams = parse_params(&req.params)?;
+            backend.cancel(p.id, p.reason).await?;
+            Ok(serde_json::Value::Bool(true))
+        }
+        methods::REMOVE => {
+            let p: TransferIdParams = parse_params(&req.params)?;
+            backend.remove(p.id).await?;
+            Ok(serde_json::Value::Bool(true))
+        }
+        methods::PEERS_LIST => {
+            let r = backend.peers_list().await?;
+            Ok(serde_json::to_value(r)?)
+        }
+        methods::PEERS_UPDATE => {
+            let p: PeersUpdateParams = parse_params(&req.params)?;
+            backend.peers_update(p).await?;
+            Ok(serde_json::Value::Bool(true))
+        }
+        methods::PEERS_ADD => {
+            let p: PeersAddParams = parse_params(&req.params)?;
+            backend.peers_add(p.peer, p.addresses, p.name).await?;
+            Ok(serde_json::Value::Bool(true))
+        }
+        methods::PEERS_NEARBY => {
+            let r = backend.peers_nearby().await?;
+            Ok(serde_json::to_value(r)?)
+        }
+        methods::CODE_CREATE => {
+            let p: CodeCreateParams = parse_params(&req.params)?;
+            let r = backend.code_create(p.ttl_secs).await?;
+            Ok(serde_json::to_value(r)?)
+        }
+        methods::CODE_PAIR => {
+            let p: CodePairParams = parse_params(&req.params)?;
+            let peer = backend.code_pair(p.code).await?;
+            Ok(serde_json::to_value(PeerResult { peer })?)
+        }
+        methods::QR_MINE => {
+            let uri = backend.qr_mine().await?;
+            Ok(serde_json::to_value(QrMineResult { uri })?)
+        }
+        methods::QR_IMPORT => {
+            let p: QrImportParams = parse_params(&req.params)?;
+            let peer = backend.qr_import(p.uri).await?;
+            Ok(serde_json::to_value(PeerResult { peer })?)
+        }
+        methods::CONFIG_GET => {
+            let p: ConfigGetParams = parse_params(&req.params)?;
+            backend.config_get(p.key).await
+        }
+        methods::CONFIG_SET => {
+            let p: ConfigSetParams = parse_params(&req.params)?;
+            backend.config_set(p.key, p.value).await
+        }
+        methods::SHUTDOWN => {
+            backend.shutdown().await?;
+            Ok(serde_json::Value::Bool(true))
+        }
+        other => Err(IpcError::Rpc {
+            code: codes::METHOD_NOT_FOUND,
+            message: format!("unknown method {other:?}"),
+        }),
+    }
+}
