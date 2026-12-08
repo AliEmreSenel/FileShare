@@ -11,6 +11,7 @@ use fileshare_core::{id::PeerId, store::now_secs, Identity};
 use fileshare_ipc::{IpcError, MethodHandler, Result};
 use fileshare_rendezvous::{
     client::RendezvousClient,
+    pool::RelayPool,
     pass::{RelayPassBody, SignedRelayPass},
     proto::RelayAccess,
 };
@@ -41,6 +42,18 @@ pub fn parse_passes(raw: &[String], identity: &Identity) -> Vec<SignedRelayPass>
             }
         })
         .collect()
+}
+
+/// Split `ws://host:port[/path]#<relay id>` into a URL and an optional key.
+pub fn parse_relay_spec(spec: &str) -> std::result::Result<(String, Option<PeerId>), String> {
+    let (url, pin) = match spec.split_once('#') {
+        Some((u, id)) => (u, Some(id.parse::<PeerId>().map_err(|_| format!("invalid relay id {id:?}"))?)),
+        None => (spec, None),
+    };
+    if !(url.starts_with("ws://") || url.starts_with("wss://")) {
+        return Err("relay URL must start with ws:// or wss://".into());
+    }
+    Ok((url.to_string(), pin))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -109,7 +122,8 @@ pub struct RelayMethods {
     cfg: Arc<RwLock<DaemonConfig>>,
     path: Option<PathBuf>,
     identity: Identity,
-    clients: Vec<RendezvousClient>,
+    pool: Option<RelayPool>,
+    serving: Option<crate::relay_serve::ServeStatus>,
 }
 
 impl RelayMethods {
@@ -117,9 +131,14 @@ impl RelayMethods {
         cfg: Arc<RwLock<DaemonConfig>>,
         path: Option<PathBuf>,
         identity: Identity,
-        clients: Vec<RendezvousClient>,
+        pool: Option<RelayPool>,
+        serving: Option<crate::relay_serve::ServeStatus>,
     ) -> Self {
-        Self { cfg, path, identity, clients }
+        Self { cfg, path, identity, pool, serving }
+    }
+
+    fn clients(&self) -> Vec<RendezvousClient> {
+        self.pool.as_ref().map(|p| p.home_clients()).unwrap_or_default()
     }
 
     fn passes(&self) -> Vec<SignedRelayPass> {
@@ -138,10 +157,8 @@ impl RelayMethods {
     }
 
     async fn present(&self, passes: &[SignedRelayPass]) {
-        for c in &self.clients {
-            if let Err(e) = c.set_passes(passes.to_vec()).await {
-                tracing::debug!(url = c.url(), "presenting relay passes failed: {e}");
-            }
+        if let Some(pool) = &self.pool {
+            pool.set_passes(passes.to_vec()).await;
         }
     }
 
@@ -150,7 +167,7 @@ impl RelayMethods {
         let passes: Vec<PassInfo> =
             self.passes().iter().enumerate().map(|(i, p)| PassInfo::new(i + 1, p, now)).collect();
         let mut servers = Vec::new();
-        for c in &self.clients {
+        for c in &self.clients() {
             let limits = c.limits();
             let mut entry = json!({
                 "url": c.url(),
@@ -167,7 +184,8 @@ impl RelayMethods {
             }
             servers.push(entry);
         }
-        Ok(json!({ "device": self.identity.peer_id(), "passes": passes, "servers": servers }))
+        let serving = self.serving.as_ref().map(|s| s.snapshot());
+        Ok(json!({ "device": self.identity.peer_id(), "passes": passes, "servers": servers, "serving": serving }))
     }
 
     fn issue(&self, p: IssueParams) -> Result<Value> {

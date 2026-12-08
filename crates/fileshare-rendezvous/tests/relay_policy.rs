@@ -308,3 +308,67 @@ async fn passes_can_be_presented_mid_session() {
     let usage = ca.set_passes(vec![pass_for(&owner, &b, |_| {})]).await.unwrap().unwrap();
     assert!(!usage.authorized);
 }
+
+mod pool {
+    use super::*;
+    use fileshare_core::transport::Address;
+    use fileshare_rendezvous::pool::{RelayPool, RelayTarget};
+
+    async fn echo_once(pool_a: &RelayPool, listener_b: &mut Box<dyn fileshare_core::transport::Listener>, addr: &Address) -> bool {
+        let Ok(Ok(mut out)) = tokio::time::timeout(Duration::from_secs(5), pool_a.dial(addr)).await else {
+            return false;
+        };
+        let Ok(Ok(mut inc)) = tokio::time::timeout(Duration::from_secs(3), listener_b.accept()).await else {
+            return false;
+        };
+        out.io.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        inc.io.read_exact(&mut buf).await.unwrap();
+        &buf == b"ping"
+    }
+
+    #[tokio::test]
+    async fn routes_by_host_dials_on_demand_and_pins_relay_keys() {
+        let s1 = Server::start(HubConfig::default()).await;
+        let s2 = Server::start(HubConfig::default()).await;
+        let (a, b) = (Identity::generate(), Identity::generate());
+
+        let pa = RelayPool::new(a.clone(), ClientConfig::new(""));
+        pa.add_home(&s1.url(), None).unwrap();
+        let pb = RelayPool::new(b.clone(), ClientConfig::new(""));
+        let b1 = pb.add_home(&s1.url(), None).unwrap();
+        let b2 = pb.add_home(&s2.url(), Some(s2.id.peer_id())).unwrap();
+        let mut lb = pb.listen().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let via1 = pb.address_via(&b1);
+        let via2 = pb.address_via(&b2);
+        assert_eq!(RelayTarget::parse(&via2).unwrap().relay, Some(s2.id.peer_id()));
+        assert_eq!(lb.addresses().len(), 2);
+
+        // Through the shared home relay, and through s2 (not configured on A).
+        assert!(echo_once(&pa, &mut lb, &via1).await, "via home relay");
+        assert!(echo_once(&pa, &mut lb, &via2).await, "via on-demand pinned relay");
+
+        // A relay answering with another key is refused.
+        let mut wrong = RelayTarget::parse(&via2).unwrap();
+        wrong.relay = Some(Identity::generate().peer_id());
+        assert!(!echo_once(&pa, &mut lb, &wrong.to_address()).await, "impostor relay");
+    }
+}
+
+#[tokio::test]
+async fn probe_dials_back_to_the_callers_own_address() {
+    let home = Server::start(HubConfig::default()).await;
+    let relay_id = Identity::generate();
+    let relay = Server::start_with(relay_id.clone(), HubConfig::default()).await;
+    let c = home.client(&Identity::generate(), vec![]).await;
+    let (url, key) = c.probe(relay.addr.port()).await.unwrap();
+    assert_eq!(key, relay_id.peer_id());
+    assert!(url.starts_with("ws://127.0.0.1:"), "{url}");
+
+    // Nothing listening there.
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    assert!(c.probe(free).await.is_err());
+    assert!(c.probe(0).await.is_err());
+}

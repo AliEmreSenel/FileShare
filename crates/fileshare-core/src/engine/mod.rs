@@ -304,6 +304,13 @@ impl Node {
             g.push(a);
         }
     }
+    /// Stop advertising `a` (call [`Self::announce`] to publish the change).
+    pub fn remove_advertised_address(&self, a: &Address) -> bool {
+        let mut g = self.inner.listen_addrs.lock().unwrap();
+        let before = g.len();
+        g.retain(|x| x != a);
+        g.len() != before
+    }
     pub fn display_name(&self) -> Option<String> {
         self.inner.display_name.read().unwrap().clone()
     }

@@ -453,6 +453,21 @@ impl RendezvousClient {
         &self.inner.cfg.url
     }
 
+    /// Ask the server to dial `ws://<our public IP>:<port>/v2/ws`. Returns
+    /// the URL it tried and the key that answered.
+    pub async fn probe(&self, port: u16) -> Result<(String, PeerId)> {
+        let id = self.next_req_id();
+        match self.request(id, ClientMsg::Probe { id, port }).await? {
+            ServerMsg::Probe { target, server: Some(server), .. } => Ok((target, server)),
+            ServerMsg::Probe { target, error, .. } => Err(Error::NotFound(format!(
+                "{target} is not reachable from the server: {}",
+                error.unwrap_or_default()
+            ))),
+            ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
+            _ => Err(Error::Protocol("unexpected response to probe".into())),
+        }
+    }
+
     /// This peer's relay standing and usage on the server.
     pub async fn relay_usage(&self) -> Result<RelayUsage> {
         let id = self.next_req_id();
@@ -902,7 +917,8 @@ impl RendezvousClient {
             | ServerMsg::Nameplate { id, .. }
             | ServerMsg::Mailbox { id, .. }
             | ServerMsg::MailboxItem { id, .. }
-            | ServerMsg::RelayUsage { id, .. } => {
+            | ServerMsg::RelayUsage { id, .. }
+            | ServerMsg::Probe { id, .. } => {
                 let tx = self.inner.state.lock().unwrap().pending_reqs.remove(&id);
                 if let Some(tx) = tx {
                     let _ = tx.send(Ok(msg));

@@ -248,6 +248,12 @@ pub enum ClientMsg {
     RelayUsage {
         id: u64,
     },
+    /// Ask the server to open `ws://<our observed IP>:<port>/v2/ws` and
+    /// report the key that answers: checks we can serve as a peer relay.
+    Probe {
+        id: u64,
+        port: u16,
+    },
     /// Replace the relay passes presented at `auth`; answered with
     /// `relay_usage`.
     Present {
@@ -318,6 +324,30 @@ pub enum ServerMsg {
         id: u64,
         usage: RelayUsage,
     },
+    Probe {
+        id: u64,
+        /// The address that was dialled.
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_peer_id")]
+        server: Option<PeerId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+}
+
+mod opt_peer_id {
+    use super::*;
+    pub fn serialize<S: Serializer>(p: &Option<PeerId>, s: S) -> Result<S::Ok, S::Error> {
+        match p {
+            Some(p) => s.serialize_some(&p.to_string()),
+            None => s.serialize_none(),
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PeerId>, D::Error> {
+        let v: Option<String> = Option::deserialize(d)?;
+        v.map(|s| PeerId::from_str(&s).map_err(|_| serde::de::Error::custom("invalid peer id")))
+            .transpose()
+    }
 }
 
 impl ClientMsg {

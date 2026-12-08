@@ -26,13 +26,68 @@ pub struct DaemonConfig {
     pub logging: LoggingSection,
 }
 
-/// Using relays that are not open to everyone.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// Peer relays: using other people's relays, and serving as one.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RelaySection {
     /// Relay passes (`fsrp1.…`), presented to relays that trust their
     /// issuer. Managed with `fsh relay pass add/remove`.
     pub passes: Vec<String>,
+    /// Peer relays to stay reachable through, as
+    /// `ws://host:port[/v2/ws]#<relay id>` (the id pins the relay's key).
+    pub use_relays: Vec<String>,
+    /// Look for relays in the public DHT directory that accept this device
+    /// (open ones, or ones trusting an issuer of our passes).
+    pub find_relays: bool,
+    /// Most relays to use from the directory.
+    pub max_relays: usize,
+    /// Serve as a relay for other peers: "off", "auto" (only when the
+    /// rendezvous server can reach us at `listen`), or "on".
+    pub serve: RelayServe,
+    /// WebSocket listener for serving.
+    pub listen: std::net::SocketAddr,
+    /// Public URL to advertise, e.g. "ws://relay.example.org:7480/v2/ws".
+    /// Default: our public IP as seen by the rendezvous server.
+    pub public_url: Option<String>,
+    /// Announce our relay in the public DHT directory so anyone can find it.
+    pub advertise: bool,
+    /// Who may use our relay and how much: the `[rendezvous.relay]` table of
+    /// the server config. Default: only peers holding a pass we issued.
+    pub policy: toml::Table,
+    /// Per-peer default relay bandwidth (bytes/s) and channels when serving.
+    pub bytes_per_sec: u64,
+    pub max_channels: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RelayServe {
+    #[default]
+    Off,
+    Auto,
+    On,
+}
+
+impl Default for RelaySection {
+    fn default() -> Self {
+        let mut policy = toml::Table::new();
+        policy.insert("access".into(), "pass".into());
+        policy.insert("trusted_issuers".into(), toml::Value::Array(vec!["self".into()]));
+        policy.insert("global_bytes_per_sec".into(), toml::Value::Integer(4 << 20));
+        Self {
+            passes: Vec::new(),
+            use_relays: Vec::new(),
+            find_relays: false,
+            max_relays: 2,
+            serve: RelayServe::Off,
+            listen: std::net::SocketAddr::from(([0, 0, 0, 0], 7480)),
+            public_url: None,
+            advertise: true,
+            policy,
+            bytes_per_sec: 2 << 20,
+            max_channels: 8,
+        }
+    }
 }
 
 /// Offline delivery of tiny transfers through the rendezvous servers'

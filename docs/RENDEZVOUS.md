@@ -124,6 +124,46 @@ S→C {"t":"relay_usage","id":5,"usage":{"authorized":true,"bytes_per_sec":52428
 C→S {"t":"present","id":6,"passes":["fsrp1.…"]}     // replace passes mid-session; answered with relay_usage
 ```
 
+## Reachability probe
+
+```
+C→S {"t":"probe","id":7,"port":7480}
+S→C {"t":"probe","id":7,"target":"ws://203.0.113.5:7480/v2/ws","server":"<key in its challenge>"}   // or "error"
+```
+
+The server dials `ws://<the caller's own IP>:<port>/v2/ws`, never anywhere
+else, reads the challenge and reports the key. A device uses this to check
+it can serve as a peer relay. One probe per connection runs at a time.
+
+## Peer relays
+
+Any device can run the hub and relay for others (`[relay] serve` in the
+daemon config). It runs under the device's own key, so its relay passes are
+the ones that device issues. The default policy is `access = "pass"` with
+`trusted_issuers = ["self"]`: the device relays only for peers it gave a
+pass to, capped at 4 MiB/s in total.
+
+Addresses through a peer relay name the relay's key before the peer:
+
+```
+relay+ws://203.0.113.5:7480/<relay id>/<peer id>
+```
+
+A client dialling such an address refuses a relay that answers with another
+key. Clients keep one connection per relay host (`RelayPool`), opening
+connections on demand for relays they only see in other peers' addresses.
+
+**Public directory.** Relays that want to be found announce their port
+(BEP 5 `announce_peer`) on the mainline DHT under the infohash
+`SHA-1("fileshare v2 relay directory")` =
+`d65d07a9585309396b275fc57a2a2f74b13203cf`. A device looking for relays
+lists that infohash (`get_peers`), reads each candidate's challenge (key,
+`relay_access`, `pass_issuers`, rates), connects to those that would accept
+it, keeps the ones whose `relay_usage` says `authorized`, and advertises its
+address through them. With `serve = "auto"` a relay only announces itself
+after the probe above succeeds (trying a PCP/NAT-PMP/UPnP TCP mapping
+first).
+
 ## Limits object
 
 ```json
