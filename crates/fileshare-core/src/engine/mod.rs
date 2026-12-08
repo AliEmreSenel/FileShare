@@ -1116,6 +1116,9 @@ impl Node {
                 return false;
             }
             match c {
+                // Pause state is repeated periodically: only a change counts.
+                Control::Pause if t.rec.paused_remote => return false,
+                Control::Resume if !t.rec.paused_remote => return false,
                 Control::Pause => t.rec.paused_remote = true,
                 Control::Resume => t.rec.paused_remote = false,
                 Control::Cancel { reason } => {
@@ -1274,6 +1277,19 @@ impl Node {
                     peers_to_pump.insert(t.rec.peer);
                 }
                 t.maybe_flush(false, self.inner.store.as_ref());
+            }
+            let mut reassert = Vec::new();
+            for t in st.transfers.values_mut() {
+                if t.rec.status == Status::Active && t.pause_reassert.is_some_and(|at| at <= now) {
+                    t.pause_reassert = Some(now + self.inner.cfg.keepalive);
+                    let control = if t.rec.paused_local { Control::Pause } else { Control::Resume };
+                    reassert.push((t.rec.peer, Msg::Control { id: t.rec.id, control }));
+                }
+            }
+            for (peer, msg) in reassert {
+                if !st.sessions(&peer).is_empty() {
+                    st.send_peer(&peer, msg);
+                }
             }
             let wanted: HashSet<PeerId> = st.transfers.values().filter(|t| t.wants_connection()).map(|t| t.rec.peer).collect();
             for p in wanted {
@@ -1639,6 +1655,7 @@ impl Node {
                 return Err(Error::protocol("transfer already finished"));
             }
             t.rec.paused_local = paused;
+            t.pause_reassert = Some(Instant::now() + self.inner.cfg.keepalive);
             t.inflight.clear();
             t.maybe_flush(true, self.inner.store.as_ref());
             t.touch(self.inner.store.as_ref());
@@ -1839,6 +1856,11 @@ struct Transfer {
     hash_inflight: HashMap<u32, (Instant, u64)>,
     rr: usize,
     last_progress: Option<Instant>,
+    /// After a local pause or resume, when to repeat our pause state. A
+    /// Pause and a later Resume can be reordered across two sessions, or the
+    /// Resume lost on a session that died, leaving the peer paused while the
+    /// new session stays healthy; repeating the latest state heals that.
+    pause_reassert: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -1861,6 +1883,7 @@ impl Transfer {
             inflight: HashMap::new(),
             hash_inflight: HashMap::new(),
             rr: 0,
+            pause_reassert: None,
             last_progress: None,
         }
     }

@@ -21,6 +21,12 @@ use fileshare_netsim::{
 use std::{net::SocketAddr, time::Duration};
 
 async fn run_fuzz_schedule(seed: u64) {
+    if std::env::var_os("RUST_LOG").is_some() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_test_writer()
+            .try_init();
+    }
     let rng = SimRng::new(seed);
     let net = SimNet::new(rng.next_u64());
     net.set_default_profile(LinkProfile::wan());
