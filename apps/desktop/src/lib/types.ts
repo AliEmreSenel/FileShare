@@ -29,6 +29,13 @@ export interface FileSummary {
   failed?: string | null;
 }
 
+/** Which chunks of one file are across, as up to 256 cells (0 none .. 255 all). */
+export interface ChunkMap {
+  index: number;
+  chunks: number;
+  cells: number[];
+}
+
 export interface TransferSummary {
   id: string;
   role: Role;

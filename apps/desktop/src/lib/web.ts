@@ -13,6 +13,7 @@ import type {
   TransferStatus,
   TransferSummary,
 } from './types';
+import { keepStorage, noteTransfer, persistentSink, restoreDownloads } from './web-downloads';
 
 type Client = any;
 type Listener = (ev: BackendEvent) => void;
@@ -69,6 +70,7 @@ function remember(peer: string, name: string | null, verified: boolean) {
     existing.verified ||= verified;
   } else {
     list.push({ peer, name, verified });
+    keepStorage(); // a contact is worth keeping: ask the browser not to evict us
   }
   save(CONTACTS, list);
 }
@@ -105,7 +107,10 @@ async function start(): Promise<Lib> {
           emit({ type: 'offer_received', transfer: summary(ev.transfer) });
           break;
         case 'transferUpdated':
-          if (ev.transfer) emit({ type: 'transfer_updated', transfer: summary(ev.transfer) });
+          if (ev.transfer) {
+            noteTransfer(ev.transfer);
+            emit({ type: 'transfer_updated', transfer: summary(ev.transfer) });
+          }
           break;
         case 'fileCompleted':
           emit({ type: 'file_completed', id: ev.id, index: ev.fileIndex, path: '' });
@@ -128,6 +133,8 @@ async function start(): Promise<Lib> {
           break;
       }
     });
+    // Downloads cut short by a crash or reload pick up where they stopped.
+    await restoreDownloads(c, (path, blob) => client.triggerBrowserDownload(blob, path)).catch(() => 0);
     c.connect().catch(() => {});
     lib = {
       client: c,
@@ -245,14 +252,23 @@ export const webApi = {
       .map((id: string) => summary(l.client.summary(id)));
   },
   getTransfer: async (id: string) => summary((await start()).client.summary(id)),
+  transferChunks: async (id: string) => (await start()).client.chunkMap(id) ?? [],
   sendFiles: async (to: string, paths: string[], message?: string | null) => {
     const l = await start();
     return l.client.sendFiles(to, sources(paths), { message: message ?? null });
   },
   acceptTransfer: async (id: string, picked: number[] | null, _dest: string | null) => {
     const l = await start();
-    const sink = l.createMemorySink((_i, entry, blob) => l.triggerBrowserDownload(blob, entry.path));
-    await l.client.acceptTransfer(id, { files: picked, sink });
+    const t = (l.client as any).transfers.get(id);
+    const n: number = t?.manifest.files.length ?? 0;
+    const accepted = [...new Set(picked ?? [...Array(n).keys()])].filter((i) => i >= 0 && i < n).sort((a, b) => a - b);
+    const deliver = (path: string, blob: Blob) => l.triggerBrowserDownload(blob, path);
+    // On disk where the browser allows it, so large files don't fill memory
+    // and a crash or reload doesn't lose what already arrived.
+    const sink =
+      (t && (await persistentSink(id, t, accepted, deliver))) ??
+      l.createMemorySink((_i, entry, blob) => deliver(entry.path, blob));
+    await l.client.acceptTransfer(id, { files: accepted, sink });
   },
   rejectTransfer: async (id: string) => (await start()).client.rejectTransfer(id, 'declined'),
   pauseTransfer: async (id: string) => (await start()).client.pauseTransfer(id),

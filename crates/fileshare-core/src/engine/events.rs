@@ -28,6 +28,15 @@ pub struct FileSummary {
     pub failed: Option<String>,
 }
 
+/// Which chunks of one file are across (received, or for a sender, sent),
+/// squeezed into at most 256 cells: 0 means none of a cell's chunks, 255 all.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkMap {
+    pub index: u32,
+    pub chunks: u64,
+    pub cells: Vec<u8>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TransferSummary {
     pub id: TransferId,

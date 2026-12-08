@@ -63,6 +63,9 @@ let cb = 0;
   transformCallback: () => ++cb,
   invoke: async (cmd: string) => {
     if (cmd.startsWith('plugin:event|')) return cb;
+    if (cmd === 'transfer_chunks') {
+      return [{ index: 0, chunks: 46, cells: Array.from({ length: 46 }, (_, i) => (i < 27 || i === 30 ? 255 : 0)) }];
+    }
     if (cmd in data) return structuredClone(data[cmd]);
     return null;
   },

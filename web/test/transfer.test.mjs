@@ -243,6 +243,61 @@ test("FileshareClient fails only the file that broke and delivers the rest", asy
     assert.equal(byPath["good.bin"].failed, null);
     assert.equal(transfer.bytesDone, transfer.bytesTotal);
     assert.equal(transfer.bytesTotal, good.length);
+    for (const side of [alice, bob]) {
+      const map = side.chunkMap(id).find((m) => m.index === 0);
+      assert.equal(map.chunks, 4);
+      assert.deepEqual(map.cells, [255, 255, 255, 255]);
+    }
+  } finally {
+    alice.close();
+    bob.close();
+  }
+});
+
+test("FileshareClient resumes a download after the page crashed", async () => {
+  const idB = await newIdentity();
+  const alice = new FileshareClient(await newIdentity(), { chunkSize: 4096, tickMs: 100 });
+  let bob = new FileshareClient(idB, { chunkSize: 4096, tickMs: 100 });
+  // Survives the "crash", like the origin private file system does.
+  const disk = new Map();
+  const diskSink = (onFinish, { stallAt = Infinity } = {}) => ({
+    async open() {},
+    writeChunk(fi, ci, _off, data) {
+      if (ci >= stallAt) return new Promise(() => {}); // the tab dies here
+      disk.set(`${fi}:${ci}`, data.slice());
+      return Promise.resolve();
+    },
+    async finishFile(fi, entry) {
+      const n = Math.ceil(Number(entry.size) / 4096);
+      const parts = Array.from({ length: n }, (_, i) => disk.get(`${fi}:${i}`));
+      onFinish(entry.path, Buffer.concat(parts));
+      return { path: entry.path };
+    },
+    async abortFile() {},
+  });
+  try {
+    let { a, b } = streamPair();
+    await Promise.all([alice.connectDirect(a, { initiator: true }), bob.connectDirect(b, { initiator: false })]);
+    const data = random(4096 * 6 + 100);
+    const offerWait = waitForEvent(bob, (e) => e.type === "offerReceived");
+    const id = await alice.sendFiles(bob.peer, [{ path: "big.bin", file: data }], { chunkSize: 4096 });
+    const { transfer } = await offerWait;
+    const saved = { peer: transfer.peer, signed: bob.transfers.get(id).signed, accepted: [0] };
+    await bob.acceptTransfer(id, { sink: diskSink(() => {}, { stallAt: 3 }) });
+    // Wait until the first chunks are stored, then the tab is gone.
+    for (let i = 0; i < 100 && disk.size < 3; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(disk.size, 3);
+    bob.close();
+
+    bob = new FileshareClient(idB, { chunkSize: 4096, tickMs: 100 });
+    let got = null;
+    const done = { 0: Array.from({ length: 7 }, (_, i) => disk.has(`0:${i}`)) };
+    await bob.restoreReceiver({ ...saved, done }, diskSink((_p, bytes) => (got = bytes)));
+    const finished = waitForEvent(bob, (e) => e.type === "transferUpdated" && e.transfer.id === id && e.transfer.status === "Completed");
+    ({ a, b } = streamPair());
+    await Promise.all([alice.connectDirect(a, { initiator: true }), bob.connectDirect(b, { initiator: false })]);
+    await finished;
+    assert.deepEqual(new Uint8Array(got), data);
   } finally {
     alice.close();
     bob.close();

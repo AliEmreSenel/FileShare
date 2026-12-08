@@ -15,7 +15,7 @@ use crate::{
 use async_trait::async_trait;
 use fileshare_core::{
     discovery::PeerRecord,
-    engine::{Event, TransferSummary},
+    engine::{ChunkMap, Event, TransferSummary},
     id::PeerId,
     manifest::TransferId,
     store::PeerEntry,
@@ -34,6 +34,10 @@ pub trait Backend: Send + Sync + 'static {
     async fn subscribe(&self) -> Result<broadcast::Receiver<Event>>;
     async fn transfers_list(&self) -> Result<Vec<TransferSummary>>;
     async fn transfers_get(&self, id: TransferId) -> Result<TransferSummary>;
+    /// Which chunks of each file are across (empty if unknown, e.g. Blip).
+    async fn transfers_chunks(&self, _id: TransferId) -> Result<Vec<ChunkMap>> {
+        Ok(Vec::new())
+    }
     async fn send(
         &self,
         to: String,
@@ -162,6 +166,10 @@ async fn dispatch_inner(backend: &dyn Backend, req: &RpcRequest) -> Result<serde
                 items.push(v);
             }
             Ok(serde_json::Value::Array(items))
+        }
+        methods::TRANSFERS_CHUNKS => {
+            let p: TransferIdParams = parse_params(&req.params)?;
+            Ok(serde_json::to_value(backend.transfers_chunks(p.id).await?)?)
         }
         methods::TRANSFERS_GET => {
             let p: TransferIdParams = parse_params(&req.params)?;

@@ -8,6 +8,7 @@ import type {
   BackendEvent,
   BlipPerson,
   BlipStatus,
+  ChunkMap,
   CodeWithQr,
   GuiStatus,
   PeerEntry,
@@ -20,6 +21,7 @@ const tauriApi = {
   getStatus: () => invoke<GuiStatus>('get_status'),
   listTransfers: () => invoke<TransferSummary[]>('list_transfers'),
   getTransfer: (id: string) => invoke<TransferSummary>('get_transfer', { id }),
+  transferChunks: (id: string) => invoke<ChunkMap[]>('transfer_chunks', { id }),
   sendFiles: (to: string, paths: string[], message?: string | null) =>
     invoke<string>('send_files', { to, paths, message: message ?? null }),
   acceptTransfer: (id: string, files: number[] | null, destDir: string | null) =>
