@@ -1423,7 +1423,8 @@ mod tests {
         assert!(rendered.contains("Vacation photos"));
         assert!(rendered.contains("0123456789abcdef"));
         assert!(rendered.contains("fedcba9876543210"));
-        assert!(rendered.contains("/tmp/custom/photos/b.jpg"));
+        let custom = Path::new("/tmp/custom").join("photos").join("b.jpg");
+        assert!(rendered.contains(&custom.display().to_string()));
         assert!(rendered.contains("Selected: 1 files"));
     }
 

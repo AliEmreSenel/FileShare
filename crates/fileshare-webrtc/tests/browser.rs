@@ -68,6 +68,9 @@ fn launch(binary: &FsPath, profile: &FsPath, url: &str) -> Browser {
     let child = Command::new(binary)
         .args([
             "--headless=new",
+            // Ubuntu 24.04 runners block the user-namespace sandbox through
+            // AppArmor, and Chromium then exits at start. The page is local.
+            "--no-sandbox",
             "--disable-gpu",
             "--disable-dev-shm-usage",
             "--disable-extensions",
