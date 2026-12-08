@@ -59,6 +59,8 @@ pub struct RendezvousConfig {
     pub enabled: bool,
     pub relay_enabled: bool,
     pub mailbox_enabled: bool,
+    pub quic_enabled: bool,
+    pub quic_bind: SocketAddr,
     pub identity_path: Option<PathBuf>,
     pub max_connections_per_peer: usize,
     pub max_total_records: usize,
@@ -80,6 +82,8 @@ impl Default for RendezvousConfig {
             enabled: true,
             relay_enabled: true,
             mailbox_enabled: true,
+            quic_enabled: false,
+            quic_bind: SocketAddr::from(([0, 0, 0, 0], 4433)),
             identity_path: None,
             max_connections_per_peer: 16,
             max_total_records: 100_000,
@@ -328,6 +332,12 @@ impl ServerConfig {
         if let Some(v) = get("FILESHARE_MAILBOX_ENABLED") {
             self.rendezvous.mailbox_enabled = parse_bool("FILESHARE_MAILBOX_ENABLED", &v)?;
         }
+        if let Some(v) = get("FILESHARE_QUIC_RELAY_ENABLED") {
+            self.rendezvous.quic_enabled = parse_bool("FILESHARE_QUIC_RELAY_ENABLED", &v)?;
+        }
+        if let Some(v) = get("FILESHARE_QUIC_RELAY_BIND") {
+            self.rendezvous.quic_bind = parse_val("FILESHARE_QUIC_RELAY_BIND", &v)?;
+        }
         if let Some(v) = get("FILESHARE_MAX_TOTAL_CONNECTIONS") {
             self.rendezvous.max_total_connections = parse_val("FILESHARE_MAX_TOTAL_CONNECTIONS", &v)?;
         }
@@ -347,6 +357,9 @@ impl ServerConfig {
         }
         if let Some(v) = get("FILESHARE_RELAY_TRUSTED_ISSUERS") {
             self.rendezvous.relay.trusted_issuers = split_csv(&v);
+        }
+        if let Some(v) = get("FILESHARE_RELAY_GROUPS") {
+            self.rendezvous.relay.groups = split_csv(&v);
         }
         if let Some(v) = get("FILESHARE_RELAY_GLOBAL_BYTES_PER_SEC") {
             self.rendezvous.relay.global_bytes_per_sec = parse_val("FILESHARE_RELAY_GLOBAL_BYTES_PER_SEC", &v)?;

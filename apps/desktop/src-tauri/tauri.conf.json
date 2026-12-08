@@ -41,12 +41,27 @@
     },
     "android": {
       "minSdkVersion": 26
+    },
+    "linux": {
+      "deb": {
+        "desktopTemplate": "linux/fileshare.desktop"
+      },
+      "rpm": {
+        "desktopTemplate": "linux/fileshare.desktop"
+      }
+    },
+    "windows": {
+      "nsis": {
+        "installerHooks": "windows/hooks.nsh"
+      }
     }
   },
   "plugins": {
     "deep-link": {
       "desktop": {
-        "schemes": ["fileshare"]
+        "schemes": [
+          "fileshare"
+        ]
       }
     }
   }

@@ -120,6 +120,10 @@ const struct = (fields) => [(r) => {
 }, (w, value) => {
   for (const [key, [, write]] of Object.entries(fields)) write(w, value[key]);
 }];
+const tuple = (fields) => [(r) => fields.map(([read]) => read(r)), (w, values) => {
+  if (!Array.isArray(values) || values.length !== fields.length) throw new Error("Invalid postcard tuple");
+  fields.forEach(([, write], idx) => write(w, values[idx]));
+}];
 const enumeration = (variants) => {
   const names = Object.keys(variants);
   return [(r) => {
@@ -186,6 +190,8 @@ const message = enumeration({
   // client doesn't, so it never arrives here. Kept so later variants line up.
   ChunkZ: struct({ id, file: u32, index: u64, data: bytes(MAX_CHUNK) }),
   Have: struct({ id, file: u32, ranges: vec(1024, range, 2) }),
+  GetChunkMap: struct({ id, file: u32, start: u64, count: u32 }),
+  ChunkMap: struct({ id, file: u32, start: u64, chunks: vec(MAX_HASHES, tuple([u32, hash]), 33) }),
 });
 
 function encode(codec, value) {
@@ -203,7 +209,14 @@ function decode(codec, data) {
 }
 
 function checkMessage(msg) {
-  if (msg.type === "GetHashes" && msg.count > MAX_HASHES) throw new Error("Too many hashes requested");
+  if ((msg.type === "GetHashes" || msg.type === "GetChunkMap") && msg.count > MAX_HASHES) {
+    throw new Error("Too many hashes requested");
+  }
+  if (msg.type === "ChunkMap") {
+    for (const [len] of msg.chunks) {
+      if (len < 1 || len > MAX_CHUNK) throw new Error("Invalid CDC chunk length");
+    }
+  }
   return msg;
 }
 
@@ -225,7 +238,7 @@ export function checkedPath(path) {
 }
 
 export function checkedManifest(value) {
-  if (value.version !== 2 || value.chunkSize < 4096 || value.chunkSize > MAX_CHUNK
+  if ((value.version !== 2 && value.version !== 3) || value.chunkSize < 4096 || value.chunkSize > MAX_CHUNK
       || !value.files.length || value.files.length > MAX_MANIFEST_FILES) throw new Error("Invalid FileShare manifest");
   const paths = new Set();
   const directories = new Map();
@@ -289,5 +302,17 @@ export function fileRoot(chunkSize, size, hashes) {
   const state = blake3.create({ context: utf8("fileshare v2 root") });
   state.update(header);
   for (const hash of hashes) state.update(hash);
+  return state.digest();
+}
+
+export function cdcFileRoot(pairs) {
+  const lenBuf = new Uint8Array(4);
+  const view = new DataView(lenBuf.buffer);
+  const state = blake3.create({ context: utf8("fileshare v3 cdc file root\0") });
+  for (const [len, h] of pairs) {
+    view.setUint32(0, len, true);
+    state.update(lenBuf);
+    state.update(h);
+  }
   return state.digest();
 }

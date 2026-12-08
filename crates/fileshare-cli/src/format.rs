@@ -78,6 +78,153 @@ pub fn status_label(status: &Status, paused_local: bool, paused_remote: bool) ->
     }
 }
 
+/// The status line, with why a transfer is not moving when it isn't.
+pub fn transfer_state(t: &TransferSummary) -> String {
+    let mut s = status_label(&t.status, t.paused_local, t.paused_remote && t.remote_pause.is_none());
+    if t.status.is_terminal() {
+        return s;
+    }
+    if t.paused_remote {
+        if let Some(why) = t.remote_pause {
+            s.push_str(&format!(" [{}]", remote_pause_text(why, t.peer_name.as_deref())));
+        }
+    }
+    if let Some(h) = &t.preparing {
+        s = format!("Preparing [reading and hashing the files before offering them: {}]", hashing_text(h));
+    }
+    if t.waiting_for_unmetered {
+        s.push_str(" [waiting for an unmetered network: `fsh use-metered` to continue anyway]");
+    }
+    if let Some(h) = &t.checking_progress {
+        s.push_str(&format!(" [checking data from before the restart: {}]", hashing_text(h)));
+    } else if t.checking {
+        s.push_str(" [checking data from before the restart]");
+    }
+    if let Some(r) = &t.paused_reason {
+        s.push_str(&format!(" — {r}"));
+    }
+    s
+}
+
+/// `42% of 1.2 GiB, file 2 of 5: name`
+pub fn hashing_text(h: &fileshare_core::engine::Hashing) -> String {
+    let pct = if h.bytes_total == 0 { 100.0 } else { h.bytes_done as f64 * 100.0 / h.bytes_total as f64 };
+    let mut s = format!("{pct:.0}% of {}", human_bytes(h.bytes_total));
+    if h.files_total > 1 {
+        s.push_str(&format!(", file {} of {}", (h.files_done + 1).min(h.files_total), h.files_total));
+    }
+    if let Some(c) = &h.current {
+        s.push_str(&format!(": {c}"));
+    }
+    s
+}
+
+/// Rates per second from activity samples: now, average, peak, and a
+/// sparkline at most `width` wide.
+fn activity_row(label: &str, per_sec: &[u64], total: u64, width: usize) -> String {
+    let now = per_sec.last().copied().unwrap_or(0);
+    let avg = if per_sec.is_empty() { 0 } else { per_sec.iter().sum::<u64>() / per_sec.len() as u64 };
+    let peak = per_sec.iter().copied().max().unwrap_or(0);
+    format!(
+        "{label:<11}{:>14}{:>14}{:>14}{:>12}  {}\n",
+        format!("{}/s", human_bytes(now)),
+        format!("{}/s", human_bytes(avg)),
+        format!("{}/s", human_bytes(peak)),
+        human_bytes(total),
+        sparkline(per_sec, width),
+    )
+}
+
+/// One character per column, each the busiest second it covers.
+pub fn sparkline(values: &[u64], width: usize) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if values.is_empty() || width == 0 {
+        return String::new();
+    }
+    let cols = width.min(values.len());
+    let per = values.len().div_ceil(cols);
+    let buckets: Vec<u64> = values.chunks(per).map(|c| c.iter().copied().max().unwrap_or(0)).collect();
+    let max = buckets.iter().copied().max().unwrap_or(0);
+    buckets
+        .iter()
+        .map(|&v| {
+            if v == 0 || max == 0 {
+                ' '
+            } else {
+                BARS[((v as f64 / max as f64) * 7.0).round() as usize]
+            }
+        })
+        .collect()
+}
+
+/// The activity monitor as text.
+pub fn format_activity(s: &fileshare_core::engine::activity::ActivitySnapshot) -> String {
+    let secs = s.per_second.len();
+    let pick = |f: fn(&fileshare_core::engine::activity::ActivitySample) -> u64| s.per_second.iter().map(f).collect::<Vec<u64>>();
+    let mut out = format!(
+        "{:<11}{:>14}{:>14}{:>14}{:>12}  last {secs}s\n",
+        "",
+        "now",
+        format!("avg {secs}s"),
+        "peak",
+        "total"
+    );
+    out.push_str(&activity_row("Download", &pick(|v| v.net_in), s.totals.net_in, 60));
+    out.push_str(&activity_row("Upload", &pick(|v| v.net_out), s.totals.net_out, 60));
+    out.push_str(&activity_row("Disk write", &pick(|v| v.disk_write), s.totals.disk_write, 60));
+    out.push_str(&activity_row("Disk read", &pick(|v| v.disk_read), s.totals.disk_read, 60));
+    out
+}
+
+/// Why the other device holds a transfer, in words.
+pub fn remote_pause_text(why: fileshare_core::wire::PauseWhy, peer: Option<&str>) -> String {
+    use fileshare_core::wire::PauseWhy;
+    let who = peer.unwrap_or("the other device");
+    match why {
+        PauseWhy::User => format!("paused on {who}"),
+        PauseWhy::Metered => format!("{who} is on a metered network (mobile data) and waits for Wi-Fi"),
+        PauseWhy::CantSave => {
+            format!("{who} can't save the files right now (disk full or folder not writable); it continues once they fix it")
+        }
+    }
+}
+
+/// `2.5 MB/s`, or "unlimited".
+pub fn human_rate(limit: Option<u64>) -> String {
+    match limit {
+        Some(l) => format!("{}/s", human_bytes(l)),
+        None => "unlimited".into(),
+    }
+}
+
+/// Parse `2MB/s`, `500k`, `1.5MiB`, `750000`, or `off` / `none` / `0`
+/// (no limit). k/M/G are powers of 1000; KiB/MiB/GiB of 1024.
+pub fn parse_rate(s: &str) -> Result<Option<u64>, String> {
+    let t = s.trim().to_ascii_lowercase();
+    let t = t.strip_suffix("/s").or_else(|| t.strip_suffix("ps")).unwrap_or(&t).trim();
+    if matches!(t, "off" | "none" | "unlimited" | "0" | "") {
+        return Ok(None);
+    }
+    let split = t.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(t.len());
+    let (num, unit) = t.split_at(split);
+    let n: f64 = num.parse().map_err(|_| format!("not a speed: {s:?} (try 2MB/s, 500k or off)"))?;
+    let mult: f64 = match unit.trim() {
+        "" | "b" => 1.0,
+        "k" | "kb" => 1e3,
+        "kib" => 1024.0,
+        "m" | "mb" => 1e6,
+        "mib" => 1024.0 * 1024.0,
+        "g" | "gb" => 1e9,
+        "gib" => 1024.0 * 1024.0 * 1024.0,
+        other => return Err(format!("unknown unit {other:?} in {s:?} (use k, MB, MiB ...)")),
+    };
+    let bytes = (n * mult).round();
+    if bytes < 1.0 {
+        return Ok(None);
+    }
+    Ok(Some(bytes as u64))
+}
+
 fn is_blip_transfer(t: &TransferSummary) -> bool {
     t.peer_fingerprint.starts_with("blip://")
 }
@@ -104,6 +251,8 @@ pub fn format_transfer_row(t: &TransferSummary) -> String {
     let paths = if t.paths.is_empty() {
         if blip {
             "blip".to_string()
+        } else if t.preparing.is_some() {
+            "hashing".to_string()
         } else {
             "offline".to_string()
         }
@@ -135,7 +284,7 @@ pub fn format_transfer_row(t: &TransferSummary) -> String {
         human_bytes(t.bytes_done),
         human_bytes(t.bytes_total),
         paths,
-        status_label(&t.status, t.paused_local, t.paused_remote)
+        transfer_state(t)
     )
 }
 
@@ -177,10 +326,13 @@ pub fn format_full_offer(
             }
         ));
     }
-    out.push_str(&format!(
-        "Status:      {}\n",
-        status_label(&t.status, t.paused_local, t.paused_remote)
-    ));
+    out.push_str(&format!("Status:      {}\n", transfer_state(t)));
+    if t.rate_limit.is_some() {
+        out.push_str(&format!("Speed limit: {}\n", human_rate(t.rate_limit)));
+    }
+    if t.allow_metered {
+        out.push_str("Mobile data: allowed for this transfer\n");
+    }
     if let Some(ref msg) = t.message {
         out.push_str(&format!("Message:     {msg}\n"));
     }
@@ -209,7 +361,13 @@ pub fn format_full_offer(
             selected_count += 1;
         }
         let mark = if is_selected { "[x]" } else { "[ ]" };
-        let dest_str = resolved_destination(f, base_dest);
+        let mut dest_str = resolved_destination(f, base_dest);
+        if f.priority != fileshare_core::store::FilePriority::Normal {
+            dest_str.push_str(&format!("  (priority: {})", format!("{:?}", f.priority).to_lowercase()));
+        }
+        if let Some(why) = &f.failed {
+            dest_str.push_str(&format!("\n      ! {why}"));
+        }
         if f.root.is_empty() {
             out.push_str(&format!(
                 "  {mark} [{idx}] {path}  ({hsize} / {bytes} B)\n      -> {dest}\n",
@@ -423,4 +581,63 @@ pub fn render_qr_unicode(data: &str) -> Result<String, String> {
         .light_color(unicode::Dense1x2::Dark)
         .quiet_zone(true)
         .build())
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::parse_rate;
+
+    #[test]
+    fn parses_speeds() {
+        assert_eq!(parse_rate("2MB/s"), Ok(Some(2_000_000)));
+        assert_eq!(parse_rate("500k"), Ok(Some(500_000)));
+        assert_eq!(parse_rate("1.5MiB"), Ok(Some(1_572_864)));
+        assert_eq!(parse_rate("750000"), Ok(Some(750_000)));
+        assert_eq!(parse_rate("10 kbps"), Ok(Some(10_000)));
+        assert_eq!(parse_rate("off"), Ok(None));
+        assert_eq!(parse_rate("0"), Ok(None));
+        assert!(parse_rate("fast").is_err());
+        assert!(parse_rate("3 parsecs").is_err());
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+    use fileshare_core::engine::{
+        activity::{ActivitySample, ActivitySnapshot},
+        Hashing,
+    };
+
+    #[test]
+    fn sparkline_scales_to_the_peak_and_squeezes_to_width() {
+        assert_eq!(sparkline(&[0, 1, 2, 4, 8], 5), " ▂▃▅█");
+        // 120 seconds into 60 columns: each column is the busiest of two.
+        let v: Vec<u64> = (0..120).map(|i| if i == 119 { 10 } else { 0 }).collect();
+        let s = sparkline(&v, 60);
+        assert_eq!(s.chars().count(), 60);
+        assert!(s.ends_with('█') && s.trim_end_matches('█').trim().is_empty());
+        assert_eq!(sparkline(&[], 10), "");
+    }
+
+    #[test]
+    fn activity_shows_now_average_peak_and_total() {
+        let mut per_second = vec![ActivitySample::default(); 4];
+        per_second[1].net_in = 4096;
+        per_second[3].net_in = 2048;
+        let snap = ActivitySnapshot { per_second, totals: ActivitySample { net_in: 9999, ..Default::default() }, uptime_secs: 4 };
+        let text = format_activity(&snap);
+        let down = text.lines().find(|l| l.starts_with("Download")).unwrap();
+        // now 2 KiB/s, average 1.5 KiB/s, peak 4 KiB/s.
+        assert!(down.contains("2.00 KiB/s") && down.contains("1.50 KiB/s") && down.contains("4.00 KiB/s"), "{down}");
+        assert!(text.contains("Disk write") && text.contains("last 4s"));
+    }
+
+    #[test]
+    fn hashing_progress_reads_naturally() {
+        let h = Hashing { bytes_done: 50, bytes_total: 200, files_done: 1, files_total: 3, current: Some("b.mov".into()) };
+        assert_eq!(hashing_text(&h), "25% of 200 B, file 2 of 3: b.mov");
+        let one = Hashing { bytes_done: 0, bytes_total: 0, files_done: 0, files_total: 1, current: None };
+        assert_eq!(hashing_text(&one), "100% of 0 B");
+    }
 }

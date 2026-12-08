@@ -4,7 +4,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("i/o: {0}")]
+    #[error("File error: {0}")]
     Io(#[from] io::Error),
     #[error("malformed message: {0}")]
     Malformed(String),
@@ -18,13 +18,13 @@ pub enum Error {
     Integrity(String),
     #[error("unsupported: {0}")]
     Unsupported(String),
-    #[error("not found: {0}")]
+    #[error("Not found: {0}")]
     NotFound(String),
     #[error("transfer cancelled: {0}")]
     Cancelled(String),
-    #[error("timed out")]
+    #[error("Timed out")]
     Timeout,
-    #[error("connection closed")]
+    #[error("The connection closed")]
     Closed,
     #[error("{0}")]
     Other(String),

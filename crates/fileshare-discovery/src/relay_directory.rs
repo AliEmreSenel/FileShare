@@ -9,6 +9,7 @@
 use fileshare_core::{Error, Result};
 use futures::StreamExt;
 use mainline::{async_dht::AsyncDht, Dht, Id};
+use sha1::{Digest, Sha1};
 use std::{
     collections::HashSet,
     net::{SocketAddr, SocketAddrV4},
@@ -21,8 +22,20 @@ pub const DIRECTORY_INFOHASH: [u8; 20] = [
     0xb1, 0x32, 0x03, 0xcf,
 ];
 
+/// Compute deterministic BEP-5 DHT infohash for an operator relay group.
+pub fn group_infohash(group: &str) -> [u8; 20] {
+    let mut h = Sha1::new();
+    h.update(b"fileshare-relay-group/1:");
+    h.update(group.trim().as_bytes());
+    h.finalize().into()
+}
+
 fn directory_id() -> Id {
     Id::from_bytes(DIRECTORY_INFOHASH).expect("20-byte id")
+}
+
+fn group_id(group: &str) -> Id {
+    Id::from_bytes(group_infohash(group)).expect("20-byte id")
 }
 
 #[derive(Clone)]
@@ -51,10 +64,28 @@ impl RelayDirectory {
             .map_err(|e| Error::Other(format!("relay directory announce: {e}")))
     }
 
-    /// Up to `limit` relay endpoints, waiting at most `wait`.
+    /// Up to `limit` relay endpoints in the global directory, waiting at most `wait`.
     pub async fn find(&self, limit: usize, wait: Duration) -> Vec<SocketAddr> {
+        self.find_by_id(directory_id(), limit, wait).await
+    }
+
+    /// Announce a relay port under a specific operator `group` infohash.
+    pub async fn announce_group(&self, group: &str, port: u16) -> Result<()> {
+        self.dht
+            .announce_peer(group_id(group), Some(port))
+            .await
+            .map(|_| ())
+            .map_err(|e| Error::Other(format!("relay group announce: {e}")))
+    }
+
+    /// Up to `limit` relay endpoints for `group`, waiting at most `wait`.
+    pub async fn find_group(&self, group: &str, limit: usize, wait: Duration) -> Vec<SocketAddr> {
+        self.find_by_id(group_id(group), limit, wait).await
+    }
+
+    async fn find_by_id(&self, id: Id, limit: usize, wait: Duration) -> Vec<SocketAddr> {
         let mut seen: HashSet<SocketAddrV4> = HashSet::new();
-        let mut stream = self.dht.get_peers(directory_id());
+        let mut stream = self.dht.get_peers(id);
         let _ = tokio::time::timeout(wait, async {
             while let Some(batch) = stream.next().await {
                 seen.extend(batch);
@@ -76,5 +107,15 @@ mod tests {
         let hex = "d65d07a9585309396b275fc57a2a2f74b13203cf";
         let got: String = super::DIRECTORY_INFOHASH.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(got, hex);
+    }
+
+    #[test]
+    fn group_infohash_is_deterministic_and_distinct() {
+        let a = super::group_infohash("friends");
+        let b = super::group_infohash("friends");
+        let c = super::group_infohash("work");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, super::DIRECTORY_INFOHASH);
     }
 }

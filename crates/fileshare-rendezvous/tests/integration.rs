@@ -756,3 +756,272 @@ async fn record_published_while_offline_reaches_the_server_on_first_connect() {
     other.shutdown();
     server.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quic_relay_and_cross_transport_transfer() {
+    use fileshare_rendezvous::quic::{bind_quic_server, serve_quic};
+    use tokio::sync::watch;
+
+    let hub_id = Identity::generate();
+    let hub = Hub::new(hub_id.clone(), HubConfig::default());
+
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    let app = Router::new().route("/v2/ws", axum_handler(hub.clone()));
+    let (shut_tx, mut shut_rx) = watch::channel(false);
+    let hub_ws = hub.clone();
+    let ws_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            ws_listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = shut_rx.changed().await;
+            hub_ws.shutdown();
+        })
+        .await;
+    });
+
+    let quic_ep = bind_quic_server(
+        "127.0.0.1:0".parse().unwrap(),
+        &hub_id,
+        &["127.0.0.1".into()],
+    )
+    .unwrap();
+    let quic_addr = quic_ep.local_addr().unwrap();
+    let quic_task = tokio::spawn(serve_quic(quic_ep, hub.clone(), shut_tx.subscribe()));
+
+    let id_a = Identity::generate();
+    let id_b = Identity::generate();
+    let mut cfg_a = ClientConfig::new(format!("quic://{quic_addr}"));
+    cfg_a.expected_server = Some(hub_id.peer_id());
+    let mut cfg_b = ClientConfig::new(format!("quic://{quic_addr}"));
+    cfg_b.expected_server = None; // self-signed cert SPKI verified against Challenge.server
+
+    let client_a = RendezvousClient::connect_with_config(cfg_a, id_a.clone()).await.unwrap();
+    let client_b = RendezvousClient::connect_with_config(cfg_b, id_b.clone()).await.unwrap();
+
+    let mut listener_b = client_b.listen().await.unwrap();
+    let addr_b = client_b.relay_address();
+    assert_eq!(addr_b.scheme(), "relay+quic");
+
+    let (mut link_a, link_b) = tokio::try_join!(client_a.dial(&addr_b), listener_b.accept()).unwrap();
+    let payload = b"hello across quic relay";
+    link_a.io.write_all(payload).await.unwrap();
+    link_a.io.shutdown().await.unwrap();
+    let mut got = Vec::new();
+    let mut link_b = link_b;
+    tokio::time::timeout(Duration::from_secs(3), link_b.io.read_to_end(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, payload);
+
+    // Cross-transport: ws:// client dials relay+ws address of a QUIC-connected peer? Wait:
+    // Both share the same Hub peer table, so a ws client can dial peer A via relay+ws://<ws_addr>/<A>
+    // while A listens on QUIC!
+    let mut listener_a = client_a.listen().await.unwrap();
+    let id_c = Identity::generate();
+    let client_c = RendezvousClient::connect(format!("ws://{ws_addr}/v2/ws"), id_c).await.unwrap();
+    let addr_a_via_ws = Address::new(format!("relay+ws://{ws_addr}/{}", id_a.peer_id())).unwrap();
+    let (mut link_c, mut link_a_in) =
+        tokio::try_join!(client_c.dial(&addr_a_via_ws), listener_a.accept()).unwrap();
+    let cross_msg = b"ws to quic via shared hub";
+    link_c.io.write_all(cross_msg).await.unwrap();
+    link_c.io.shutdown().await.unwrap();
+    let mut cross_got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), link_a_in.io.read_to_end(&mut cross_got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cross_got, cross_msg);
+
+    client_a.shutdown();
+    client_b.shutdown();
+    client_c.shutdown();
+    hub.shutdown();
+    shut_tx.send_replace(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), quic_task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pinned_tls_and_quic_rejects_wrong_server_key() {
+    use fileshare_rendezvous::{
+        pool::describe_relay_pinned,
+        quic::{bind_quic_server, server_tls_config, serve_quic, serve_tls_ws_listener},
+    };
+    use tokio::sync::watch;
+
+    let hub_id = Identity::generate();
+    let wrong_id = Identity::generate();
+    let hub = Hub::new(hub_id.clone(), HubConfig::default());
+    let (shut_tx, shut_rx) = watch::channel(false);
+
+    let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_addr = tls_listener.local_addr().unwrap();
+    let tls_cfg = server_tls_config(&hub_id, &["127.0.0.1".into()], None).unwrap();
+    let wss_task = tokio::spawn(serve_tls_ws_listener(tls_listener, tls_cfg, hub.clone(), shut_rx.clone()));
+
+    let quic_ep = bind_quic_server(
+        "127.0.0.1:0".parse().unwrap(),
+        &hub_id,
+        &["127.0.0.1".into()],
+    )
+    .unwrap();
+    let quic_addr = quic_ep.local_addr().unwrap();
+    let quic_task = tokio::spawn(serve_quic(quic_ep, hub.clone(), shut_rx));
+
+    let wss_url = format!("wss://{tls_addr}/v2/ws");
+    let quic_url = format!("quic://{quic_addr}");
+
+    // Unpinned probe succeeds and learns authentic server PeerId via SPKI == Challenge.server.
+    let (got_wss, _) = describe_relay_pinned(&wss_url, None, Duration::from_secs(3)).await.unwrap();
+    assert_eq!(got_wss, hub_id.peer_id());
+    let (got_quic, _) = describe_relay_pinned(&quic_url, None, Duration::from_secs(3)).await.unwrap();
+    assert_eq!(got_quic, hub_id.peer_id());
+
+    // Correct pin succeeds.
+    assert_eq!(
+        describe_relay_pinned(&wss_url, Some(hub_id.peer_id()), Duration::from_secs(3))
+            .await
+            .unwrap()
+            .0,
+        hub_id.peer_id()
+    );
+
+    // Wrong pin must fail for both describe_relay_pinned and RendezvousClient::connect.
+    assert!(describe_relay_pinned(&wss_url, Some(wrong_id.peer_id()), Duration::from_secs(3))
+        .await
+        .is_err());
+    assert!(describe_relay_pinned(&quic_url, Some(wrong_id.peer_id()), Duration::from_secs(3))
+        .await
+        .is_err());
+
+    let mut bad_cfg = ClientConfig::new(&wss_url);
+    bad_cfg.expected_server = Some(wrong_id.peer_id());
+    assert!(RendezvousClient::connect_with_config(bad_cfg, Identity::generate()).await.is_err());
+
+    hub.shutdown();
+    shut_tx.send_replace(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), wss_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), quic_task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_relay_failover_switches_to_backup_hub() {
+    use fileshare_core::transport::Transport;
+    use fileshare_rendezvous::pool::RelayPool;
+
+    let hub1 = ServerGuard::start(HubConfig::default()).await;
+    let hub2 = ServerGuard::start(HubConfig::default()).await;
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+
+    async fn build_multi_relay_node(
+        ws1: &str,
+        ws2: &str,
+        dir: &TempDir,
+    ) -> (Node, RelayPool) {
+        let id = Identity::generate();
+        let mut tpl = ClientConfig::new(ws1);
+        tpl.reconnect_base = Duration::from_millis(60);
+        tpl.reconnect_max = Duration::from_millis(250);
+        let pool = RelayPool::new(id.clone(), tpl);
+        let c1 = pool.add_home(ws1, None).unwrap();
+        let c2 = pool.add_home(ws2, None).unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !(c1.is_connected() && c2.is_connected()) {
+            assert!(tokio::time::Instant::now() < deadline, "relay clients did not connect");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let mut ncfg = NodeConfig::new(dir.path().join("state"), dir.path().join("dl"));
+        ncfg.chunk_size = 16 * 1024;
+        ncfg.reconnect_base = Duration::from_millis(80);
+        ncfg.reconnect_max = Duration::from_millis(300);
+        ncfg.tick = Duration::from_millis(60);
+        let node = NodeBuilder::new(id, ncfg)
+            .transport(Arc::new(pool.clone()))
+            .discovery(Arc::new(c1))
+            .discovery(Arc::new(c2))
+            .start()
+            .await
+            .unwrap();
+        (node, pool)
+    }
+
+    let (node_a, pool_a) = build_multi_relay_node(&hub1.ws_url(), &hub2.ws_url(), &dir_a).await;
+    let (node_b, _pool_b) = build_multi_relay_node(&hub1.ws_url(), &hub2.ws_url(), &dir_b).await;
+
+    pool_a.set_starred(&hub1.ws_url(), true).unwrap();
+    let snap = pool_a.health_snapshot();
+    assert_eq!(snap.len(), 2);
+    assert!(snap[0].starred);
+
+    node_b.announce().await;
+    let hub1_ws = hub1.ws_url();
+    let hub1_host = hub1.addr;
+    hub1.stop().await;
+
+    // Wait briefly until client 1 observes hub1 shutdown.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while pool_a.home_clients().into_iter().any(|c| c.url() == hub1_ws && c.is_connected()) {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let src = dir_a.path().join("failover.bin");
+    let payload: Vec<u8> = (0..(96 * 1024u32)).map(|i| (i % 241) as u8).collect();
+    std::fs::write(&src, &payload).unwrap();
+
+    let mut rx_b = node_b.subscribe();
+    let tid = node_a
+        .send(node_b.peer_id(), vec![src], SendOptions::default())
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Event::OfferReceived { transfer } = rx_b.recv().await.unwrap() {
+                if transfer.id == tid {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    node_b.accept(tid, AcceptOptions::default()).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Event::TransferUpdated { transfer } = rx_b.recv().await.unwrap() {
+                if transfer.id == tid && transfer.status == Status::Completed {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(std::fs::read(dir_b.path().join("dl/failover.bin")).unwrap(), payload);
+
+    // Repeated dial failures quarantine hub1 while hub2 stays healthy.
+    let hub1_addr = Address::new(format!("relay+ws://{hub1_host}/{}", node_b.peer_id())).unwrap();
+    pool_a.note_dial_outcome(&hub1_addr, false, None);
+    pool_a.note_dial_outcome(&hub1_addr, false, None);
+    let after = pool_a.health_snapshot();
+    let h1 = after.iter().find(|s| s.url == hub1_ws).unwrap();
+    let h2 = after.iter().find(|s| s.url != hub1_ws).unwrap();
+    assert!(h1.quarantined && h1.priority < 0);
+    assert!(!h2.quarantined && h2.connected && h2.priority > 0);
+
+    node_a.shutdown();
+    node_b.shutdown();
+    hub2.stop().await;
+}

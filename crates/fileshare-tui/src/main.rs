@@ -104,6 +104,55 @@ async fn main() {
     }
 }
 
+async fn load_identities(app: &mut App, b: &Arc<dyn Backend>) {
+    match b.call_ext("identities.list", serde_json::json!({})).await {
+        Ok(res) => {
+            if let Some(Modal::Identities(ref mut id_state)) = app.modal {
+                id_state.default_slug = res["default"].as_str().unwrap_or("default").to_string();
+                id_state.identities = res["identities"].as_array().cloned().unwrap_or_default();
+                if id_state.cursor >= id_state.identities.len() && !id_state.identities.is_empty() {
+                    id_state.cursor = id_state.identities.len() - 1;
+                }
+                id_state.status_line = Some(format!("{} identity(ies)", id_state.identities.len()));
+            }
+        }
+        Err(e) => {
+            if let Some(Modal::Identities(ref mut id_state)) = app.modal {
+                id_state.status_line = Some(format!("Unavailable: {e}"));
+            }
+        }
+    }
+}
+
+async fn load_relays(app: &mut App, b: &Arc<dyn Backend>) {
+    match b.call_ext("relay.list", serde_json::json!({})).await {
+        Ok(res) => {
+            if let Some(Modal::Relays(ref mut r)) = app.modal {
+                r.relays = res["relays"].as_array().cloned().unwrap_or_default();
+                r.groups = res["groups"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if r.cursor >= r.relays.len() && !r.relays.is_empty() {
+                    r.cursor = r.relays.len() - 1;
+                }
+                r.loading = false;
+                r.status_line = Some(format!("{} relay(s)", r.relays.len()));
+            }
+        }
+        Err(e) => {
+            if let Some(Modal::Relays(ref mut r)) = app.modal {
+                r.loading = false;
+                r.status_line = Some(format!("Unavailable: {e}"));
+            }
+        }
+    }
+}
+
 async fn refresh_all(app: &mut App, b: &Arc<dyn Backend>) {
     if let Ok(st) = b.status().await {
         app.status = Some(st);
@@ -257,6 +306,76 @@ async fn run_loop(
                 }
                 Err(e) => app.set_toast(format!("QR load failed: {e}"), true),
             },
+            Action::LoadRelays => {
+                load_relays(&mut app, &b).await;
+            }
+            Action::DiscoverRelays => {
+                match b.call_ext("relay.discover", serde_json::json!({})).await {
+                    Ok(_) => load_relays(&mut app, &b).await,
+                    Err(e) => {
+                        if let Some(Modal::Relays(ref mut r)) = app.modal {
+                            r.loading = false;
+                            r.status_line = Some(format!("Discover failed: {e}"));
+                        }
+                    }
+                }
+            }
+            Action::StarRelay { url, starred } => {
+                match b
+                    .call_ext("relay.star", serde_json::json!({ "url": url, "starred": starred }))
+                    .await
+                {
+                    Ok(_) => load_relays(&mut app, &b).await,
+                    Err(e) => {
+                        if let Some(Modal::Relays(ref mut r)) = app.modal {
+                            r.loading = false;
+                            r.status_line = Some(format!("Star update failed: {e}"));
+                        }
+                    }
+                }
+            }
+            Action::LoadIdentities => {
+                load_identities(&mut app, &b).await;
+            }
+            Action::CreateIdentity { label } => {
+                match b
+                    .call_ext("identities.create", serde_json::json!({ "label": label }))
+                    .await
+                {
+                    Ok(_) => load_identities(&mut app, &b).await,
+                    Err(e) => {
+                        if let Some(Modal::Identities(ref mut id_state)) = app.modal {
+                            id_state.status_line = Some(format!("Create failed: {e}"));
+                        }
+                    }
+                }
+            }
+            Action::SetDefaultIdentity { slug } => {
+                match b
+                    .call_ext("identities.set_default", serde_json::json!({ "slug": slug }))
+                    .await
+                {
+                    Ok(_) => load_identities(&mut app, &b).await,
+                    Err(e) => {
+                        if let Some(Modal::Identities(ref mut id_state)) = app.modal {
+                            id_state.status_line = Some(format!("Set default failed: {e}"));
+                        }
+                    }
+                }
+            }
+            Action::DeleteIdentity { slug } => {
+                match b
+                    .call_ext("identities.delete", serde_json::json!({ "slug": slug }))
+                    .await
+                {
+                    Ok(_) => load_identities(&mut app, &b).await,
+                    Err(e) => {
+                        if let Some(Modal::Identities(ref mut id_state)) = app.modal {
+                            id_state.status_line = Some(format!("Delete failed: {e}"));
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(())

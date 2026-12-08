@@ -35,13 +35,13 @@ pub enum IpcError {
     #[error("ipc daemon already running at {0}")]
     AlreadyRunning(String),
 
-    #[error("ipc connection closed")]
+    #[error("Lost the connection to the FileShare service. Is it still running?")]
     Closed,
 
-    #[error("ipc request timed out")]
+    #[error("The FileShare service didn't answer in time.")]
     Timeout,
 
-    #[error("protocol error: {0}")]
+    #[error("{0}")]
     Protocol(String),
 
     #[error("invalid params: {0}")]
@@ -50,10 +50,11 @@ pub enum IpcError {
     #[error("not found: {0}")]
     NotFound(String),
 
-    #[error("rpc error ({code}): {message}")]
+    // What the user reads is the message; the code is for programs.
+    #[error("{message}")]
     Rpc { code: i64, message: String },
 
-    #[error("core error: {0}")]
+    #[error("{0}")]
     Core(#[from] CoreError),
 }
 

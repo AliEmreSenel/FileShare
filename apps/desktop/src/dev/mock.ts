@@ -34,6 +34,9 @@ const data: Record<string, unknown> = {
       message: 'Holiday photos!', files: [file(0, 'Holiday/IMG_2041.jpg', 3_400_000), file(1, 'Holiday/IMG_2042.jpg', 2_900_000), file(2, 'Holiday/clip.mov', 48_000_000)], bytes_total: 54_300_000 }),
     transfer({ id: '2'.repeat(32), role: 'Sender', peer: 'p2', peer_name: 'Work laptop',
       files: [file(0, 'Quarterly report.pdf', 12_000_000, 7_000_000)], bytes_total: 12_000_000, bytes_done: 7_000_000 }),
+    transfer({ id: '5'.repeat(32), role: 'Sender', status: 'Offered', peer: 'p1', peer_name: 'Maya',
+      files: [file(0, 'Videos/trip.mov', 4_200_000_000), file(1, 'Videos/notes.txt', 2_000)], bytes_total: 4_200_002_000,
+      preparing: { bytes_done: 1_700_000_000, bytes_total: 4_200_002_000, files_done: 0, files_total: 2, current: 'Videos/trip.mov' } }),
     transfer({ id: '3'.repeat(32), status: 'Completed', peer_name: 'Maya', created_at: now - 300,
       files: [file(0, 'boarding-pass.pdf', 220_000, 220_000)], bytes_total: 220_000, bytes_done: 220_000 }),
     transfer({ id: '4'.repeat(32), role: 'Sender', status: { Failed: { reason: 'connection lost' } }, peer_name: 'Jonas', created_at: now - 900,
@@ -54,6 +57,7 @@ const data: Record<string, unknown> = {
   peer_sas: 'apple-river-stone-maple',
   take_pending_deep_links: [],
   take_pending_shared_paths: [],
+  take_pending_share: [],
   'plugin:dialog|open': ['/Users/ali/Pictures/Holiday/IMG_2041.jpg', 'file:///private/var/mobile/tmp/My%20Notes.txt'],
 };
 
@@ -61,8 +65,24 @@ let cb = 0;
 (window as any).__TAURI_INTERNALS__ = {
   metadata: { currentWindow: { label: 'main' }, currentWebview: { windowLabel: 'main', label: 'main' } },
   transformCallback: () => ++cb,
-  invoke: async (cmd: string) => {
+  invoke: async (cmd: string, args?: { seconds?: number }) => {
     if (cmd.startsWith('plugin:event|')) return cb;
+    if (cmd === 'get_activity') {
+      // A download that ramps up, with bursts of disk writes behind it.
+      const n = args?.seconds ?? 60;
+      const t0 = Math.floor(Date.now() / 1000) - n;
+      const per_second = Array.from({ length: n }, (_, i) => {
+        const t = t0 + i;
+        const net_in = Math.max(0, 6e6 + 4e6 * Math.sin(t / 7) + 1.5e6 * Math.sin(t / 2.3));
+        return {
+          net_in,
+          net_out: 2e5 + 1.5e5 * Math.abs(Math.sin(t / 5)),
+          disk_write: t % 4 === 0 ? net_in * 3.2 : net_in * 0.4,
+          disk_read: t % 9 < 3 ? 2.5e7 : 1e5,
+        };
+      });
+      return { per_second, totals: { net_in: 2.1e9, net_out: 3.4e8, disk_read: 4.4e9, disk_write: 2.1e9 }, uptime_secs: 5400 };
+    }
     if (cmd === 'transfer_map') {
       const n = 180;
       return {

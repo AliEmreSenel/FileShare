@@ -5,7 +5,7 @@ use fileshare_core::{
     engine::{Event, TransferSummary},
     id::PeerId,
     manifest::TransferId,
-    store::PeerEntry,
+    store::{FilePriority, PeerEntry, RateLimits},
     transport::Address,
 };
 use serde::{Deserialize, Deserializer, Serialize};
@@ -147,6 +147,10 @@ pub mod methods {
     pub const PAUSE: &str = "pause";
     pub const RESUME: &str = "resume";
     pub const RETRY: &str = "retry";
+    pub const TRANSFERS_SET_LIMIT: &str = "transfers.set_limit";
+    pub const TRANSFERS_SET_PRIORITY: &str = "transfers.set_priority";
+    pub const TRANSFERS_ALLOW_METERED: &str = "transfers.allow_metered";
+    pub const ACTIVITY_GET: &str = "activity.get";
     pub const CANCEL: &str = "cancel";
     pub const REMOVE: &str = "remove";
     pub const PEERS_LIST: &str = "peers.list";
@@ -190,6 +194,46 @@ pub struct StatusResult {
     pub listen: Vec<Address>,
     pub discovery: Vec<String>,
     pub version: String,
+    /// The network is metered (mobile data ...), as far as we can tell.
+    #[serde(default)]
+    pub metered: bool,
+    /// Transfers wait for an unmetered network.
+    #[serde(default)]
+    pub pause_on_metered: bool,
+    /// App-wide speed limits.
+    #[serde(default)]
+    pub limits: RateLimits,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetLimitParams {
+    #[serde(deserialize_with = "de_transfer_id")]
+    pub id: TransferId,
+    /// Bytes per second; `null` or 0 removes the limit.
+    #[serde(default)]
+    pub limit: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetPriorityParams {
+    #[serde(deserialize_with = "de_transfer_id")]
+    pub id: TransferId,
+    pub files: Vec<u32>,
+    pub priority: FilePriority,
+}
+
+/// The last `seconds` seconds of network and disk activity.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityParams {
+    #[serde(default)]
+    pub seconds: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowMeteredParams {
+    #[serde(deserialize_with = "de_transfer_id")]
+    pub id: TransferId,
+    pub allow: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +248,8 @@ pub struct SendParams {
     pub paths: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_identity: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,6 +337,15 @@ pub struct PeersUpdateParams {
         deserialize_with = "deserialize_double_option"
     )]
     pub dest_dir: Option<Option<PathBuf>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub preferred_identity: Option<Option<String>>,
+    /// Speed limits for this device (replaces the previous ones).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<RateLimits>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

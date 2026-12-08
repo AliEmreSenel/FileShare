@@ -19,7 +19,8 @@
     | 'qr'
     | 'alert'
     | 'camera'
-    | 'wifi';
+    | 'wifi'
+    | 'activity';
   export let size = 20;
 </script>
 
@@ -61,6 +62,8 @@
   {:else if name === 'camera'}
     <path d="M4 8h3l2-3h6l2 3h3v11H4z" />
     <circle cx="12" cy="13" r="3.5" />
+  {:else if name === 'activity'}
+    <path d="M3 12h4l3-8 4 16 3-8h4" />
   {:else if name === 'wifi'}
     <path d="M2.5 9a14 14 0 0 1 19 0M5.5 12.5a9.5 9.5 0 0 1 13 0M8.5 16a5 5 0 0 1 7 0" />
     <path d="M12 19.5v.01" />

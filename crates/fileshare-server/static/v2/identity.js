@@ -67,18 +67,45 @@ export function fingerprint(key) {
     .toUpperCase().match(/.{4}/g).join("-");
 }
 
-export async function loadIdentity() {
-  const candidate = await newIdentity();
-  const db = await new Promise((resolve, reject) => {
+// Browsers without WebCrypto Ed25519 sign with a raw seed. It is never
+// stored as is: a non-extractable AES-GCM key (which, like a WebCrypto
+// Ed25519 key, page script cannot read out) seals it in IndexedDB.
+const SEAL_AAD = utf8("fileshare v2 device seed");
+
+export async function sealIdentity(identity) {
+  if (!identity.seed) return identity;
+  const wrapKey = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  const iv = random(12);
+  const sealed = new Uint8Array(await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: SEAL_AAD }, wrapKey, identity.seed));
+  return { publicKey: identity.publicKey, wrapKey, iv, sealed };
+}
+
+export async function openIdentity(stored) {
+  if (!stored.sealed) return stored;
+  const seed = new Uint8Array(await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: stored.iv, additionalData: SEAL_AAD }, stored.wrapKey, stored.sealed));
+  const identity = identityFromSeed(seed);
+  if (compare(identity.publicKey, stored.publicKey) !== 0) throw new Error("Stored device key is damaged");
+  return identity;
+}
+
+function openDeviceDb() {
+  return new Promise((resolve, reject) => {
     const request = indexedDB.open("fileshare-v2", 1);
     request.onupgradeneeded = () => request.result.createObjectStore("device");
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
   });
+}
+
+export async function loadIdentity() {
+  const candidate = await sealIdentity(await newIdentity());
+  const db = await openDeviceDb();
   try {
     // The read and possible insert share one exclusive transaction, so two
     // tabs starting on a new origin agree on the same identity.
-    return await new Promise((resolve, reject) => {
+    const stored = await new Promise((resolve, reject) => {
       const transaction = db.transaction("device", "readwrite");
       const store = transaction.objectStore("device");
       const get = store.get("identity");
@@ -90,6 +117,17 @@ export async function loadIdentity() {
       transaction.oncomplete = () => resolve(identity);
       transaction.onabort = () => reject(transaction.error ?? new Error("Device storage was interrupted"));
     });
+    // Seeds saved in the clear by earlier versions are sealed now.
+    if (stored.seed && !stored.privateKey) {
+      const sealed = await sealIdentity(stored);
+      await new Promise((resolve) => {
+        const transaction = db.transaction("device", "readwrite");
+        transaction.objectStore("device").put(sealed, "identity");
+        transaction.oncomplete = resolve;
+        transaction.onabort = resolve;
+      });
+    }
+    return await openIdentity(stored);
   } finally {
     db.close();
   }

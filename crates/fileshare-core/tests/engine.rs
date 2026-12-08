@@ -582,3 +582,94 @@ async fn network_change_drops_silent_paths_and_reconnects_fast() {
     assert!(started.elapsed() < Duration::from_millis(3500), "took {:?}", started.elapsed());
     check_received(&b, &files);
 }
+
+async fn custom_peer(
+    net: &MemNetwork,
+    disc: &MemDiscovery,
+    name: &str,
+    tune: impl FnOnce(&mut NodeConfig),
+) -> Peer {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let seed = Identity::generate().seed();
+    let mut c = cfg(&dir);
+    tune(&mut c);
+    let node = NodeBuilder::new(Identity::from_seed(seed), c)
+        .transport(Arc::new(net.transport(name)))
+        .discovery(Arc::new(disc.clone()))
+        .start()
+        .await
+        .unwrap();
+    node.announce().await;
+    Peer { node, dir, seed, name: name.into(), _tmp: tmp }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cdc_v3_transfer_deduplicates_shifted_file() {
+    use fileshare_core::engine::ChunkingMode;
+
+    let net = MemNetwork::new();
+    let disc = MemDiscovery::default();
+    let a = custom_peer(&net, &disc, "a", |c| {
+        c.chunking = ChunkingMode::Cdc;
+    })
+    .await;
+    let b = custom_peer(&net, &disc, "b", |_| {}).await;
+
+    let dir = a.dir.join("cdc_src");
+    std::fs::create_dir_all(&dir).unwrap();
+    let base: Vec<u8> = (0..(512 * 1024u32))
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let mut shifted: Vec<u8> = (0..137u32).map(|i| (i.wrapping_mul(1_103_515_245) >> 11) as u8).collect();
+    shifted.extend_from_slice(&base);
+    std::fs::write(dir.join("base.bin"), &base).unwrap();
+    std::fs::write(dir.join("shifted.bin"), &shifted).unwrap();
+
+    let id = offer_and_accept(&a, &b, &dir).await;
+    wait(&b.node, id, 30, "cdc receiver complete", |t| t.status == Status::Completed).await;
+    wait(&a.node, id, 30, "cdc sender complete", |t| t.status == Status::Completed).await;
+
+    assert_eq!(std::fs::read(b.dir.join("downloads/cdc_src/base.bin")).unwrap(), base);
+    assert_eq!(std::fs::read(b.dir.join("downloads/cdc_src/shifted.bin")).unwrap(), shifted);
+    let rm = b.node.transfer_map(&id).unwrap();
+    assert!(
+        rm.dedup_bytes > 300_000,
+        "expected >300 KiB shifted dedup bytes, got {}",
+        rm.dedup_bytes
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compress_and_dedup_toggles_disable_zstd_and_dedup() {
+    let net = MemNetwork::new();
+    let disc = MemDiscovery::default();
+    let a = custom_peer(&net, &disc, "a", |c| {
+        c.compress = false;
+    })
+    .await;
+    let b = custom_peer(&net, &disc, "b", |c| {
+        c.compress = false;
+        c.dedup = false;
+    })
+    .await;
+
+    let dir = a.dir.join("toggles");
+    std::fs::create_dir_all(&dir).unwrap();
+    let text: Vec<u8> = (0..128_000u32)
+        .map(|i| b"the quick brown fox jumps over the lazy dog\n"[(i % 44) as usize])
+        .collect();
+    std::fs::write(dir.join("a.txt"), &text).unwrap();
+    std::fs::write(dir.join("b.txt"), &text).unwrap();
+
+    let id = offer_and_accept(&a, &b, &dir).await;
+    wait(&b.node, id, 30, "receiver complete", |t| t.status == Status::Completed).await;
+    wait(&a.node, id, 30, "sender complete", |t| t.status == Status::Completed).await;
+
+    assert_eq!(std::fs::read(b.dir.join("downloads/toggles/a.txt")).unwrap(), text);
+    assert_eq!(std::fs::read(b.dir.join("downloads/toggles/b.txt")).unwrap(), text);
+    let rm = b.node.transfer_map(&id).unwrap();
+    assert_eq!(rm.dedup_bytes, 0, "dedup should be disabled");
+    assert_eq!(rm.wire_bytes, rm.raw_bytes, "zstd compression should be disabled");
+    assert_eq!(rm.raw_bytes, (text.len() * 2) as u64);
+}

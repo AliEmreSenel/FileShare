@@ -83,3 +83,30 @@ pub fn apply_metadata(path: &Path, mode: Option<u32>, mtime: Option<i64>) {
         }
     }
 }
+
+/// Make a rename or create in `dir` durable (no-op where unsupported).
+pub fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+/// Out of disk space or over quota.
+pub fn is_storage_full(e: &io::Error) -> bool {
+    if e.kind() == io::ErrorKind::StorageFull || e.kind() == io::ErrorKind::QuotaExceeded {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(e.raw_os_error(), Some(28) | Some(122))
+    }
+    #[cfg(windows)]
+    {
+        matches!(e.raw_os_error(), Some(39) | Some(112))
+    }
+    #[cfg(not(any(unix, windows)))]
+    false
+}

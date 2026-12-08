@@ -1,4 +1,4 @@
-import type { LinkInfo, TransferStatus } from './types';
+import type { Hashing, LinkInfo, TransferStatus, TransferSummary } from './types';
 
 export type FileCategory =
   | 'image'
@@ -208,6 +208,79 @@ export function getStatusInfo(
   }
   return { label: 'Active', tone: 'accent', isTerminal: false, isPaused: false };
 }
+
+/** Status of a transfer, including why it isn't moving when it isn't. */
+export function transferStatus(t: TransferSummary): StatusInfo {
+  const base = getStatusInfo(t.status, t.paused_local, t.paused_remote);
+  if (base.isTerminal) return base;
+  if (t.preparing) {
+    return {
+      label: 'Preparing',
+      tone: 'accent',
+      isTerminal: false,
+      isPaused: false,
+      reason: `Reading and hashing the files before offering them: ${hashingText(t.preparing)}`,
+    };
+  }
+  if (t.paused_reason) {
+    return { label: 'Paused', tone: 'danger', isTerminal: false, isPaused: true, reason: t.paused_reason };
+  }
+  if (t.waiting_for_unmetered && !t.paused_local) {
+    return {
+      label: 'Waiting for Wi-Fi',
+      tone: 'warning',
+      isTerminal: false,
+      isPaused: true,
+      reason: 'You are on mobile data or a metered network',
+    };
+  }
+  if (t.paused_remote && !t.paused_local && t.remote_pause) {
+    const who = t.peer_name || 'The other device';
+    const whom = t.peer_name || 'the other device';
+    const why = {
+      user: { label: `Paused by ${whom}`, reason: `${who} paused this transfer. It continues when they resume it.` },
+      metered: {
+        label: `${who} is waiting for Wi-Fi`,
+        reason: `${who} is on mobile data or a metered network. It continues on Wi-Fi, or if they choose to use mobile data.`,
+      },
+      cant_save: {
+        label: `${who} can't save files`,
+        reason: `${who} can't save the files right now (for example, their storage is full). It continues once they fix it and resume.`,
+      },
+    }[t.remote_pause];
+    return { ...base, tone: t.remote_pause === 'cant_save' ? 'danger' : 'warning', ...why };
+  }
+  if (t.checking && !base.isPaused) {
+    const p = t.checking_progress;
+    return {
+      ...base,
+      label: 'Checking saved data',
+      reason: p ? `Checking what was received before the restart: ${hashingText(p)}` : base.reason,
+    };
+  }
+  return base;
+}
+
+/** Share of hashing done, 0..100. */
+export function hashingPct(h: Hashing): number {
+  return h.bytes_total > 0 ? Math.min(100, (h.bytes_done / h.bytes_total) * 100) : 100;
+}
+
+/** "42% of 1.2 GB · file 2 of 5: name" */
+export function hashingText(h: Hashing): string {
+  let s = `${Math.floor(hashingPct(h))}% of ${formatBytes(h.bytes_total)}`;
+  if (h.files_total > 1) s += ` · file ${Math.min(h.files_done + 1, h.files_total)} of ${h.files_total}`;
+  if (h.current) s += `: ${h.current}`;
+  return s;
+}
+
+/** Bytes per second as "1.5 MB/s", or "No limit". */
+export function formatLimit(bps: number | null | undefined): string {
+  return bps ? `${formatBytes(bps)}/s` : 'No limit';
+}
+
+/** Speed limit choices offered in menus, bytes per second. */
+export const LIMIT_PRESETS = [100_000, 250_000, 500_000, 1_000_000, 2_000_000, 5_000_000, 10_000_000, 25_000_000];
 
 export function computeEtaSeconds(
   bytesDone: number,

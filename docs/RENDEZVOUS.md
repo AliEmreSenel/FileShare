@@ -72,7 +72,7 @@ preamble and Noise run inside it. Relayed links are reported to the user as
 `relayed: true`.
 
 The transport address of a peer reachable through a server is
-`relay+wss://<host>[:port]/<peer id>` (or `relay+ws://` for local testing).
+`relay+wss://<host>[:port]/<peer id>`, `relay+quic://<host>[:port]/<peer id>` (UDP QUIC relay, default port 4433), or `relay+ws://` for local testing.
 
 ## Mailbox (tiny offline deliveries, opt-in)
 
@@ -152,17 +152,17 @@ including browsers, use the logins as their last-resort path.
 
 ```
 C→S {"t":"probe","id":7,"port":7480}
-S→C {"t":"probe","id":7,"target":"ws://203.0.113.5:7480/v2/ws","server":"<key in its challenge>"}   // or "error"
+S→C {"t":"probe","id":7,"target":"wss://203.0.113.5:7480/v2/ws","server":"<key in its challenge>"}   // or "error"
 ```
 
-The server dials `ws://<the caller's own IP>:<port>/v2/ws`, never anywhere
-else, reads the challenge and reports the key. A device uses this to check
+The server dials `wss://<the caller's own IP>:<port>/v2/ws` (with `ws://` fallback for legacy unencrypted relays), never anywhere
+else, validates the peer relay's self-signed Ed25519 TLS certificate against the challenge `server` key, and reports the result. A device uses this to check
 it can serve as a peer relay. One probe per connection runs at a time.
 
 ## Peer relays
 
 Any device can run the hub and relay for others (`[relay] serve` in the
-daemon config). It runs under the device's own key, so its relay passes are
+daemon config). It runs over TLS (`wss://.../v2/ws`, plus optional QUIC on the same UDP port) using a self-signed X.509 certificate bound to the device's Ed25519 key, so its relay passes are
 the ones that device issues. The default policy is `access = "pass"` with
 `trusted_issuers = ["self"]`: the device relays only for peers it gave a
 pass to, capped at 4 MiB/s in total.
@@ -170,10 +170,10 @@ pass to, capped at 4 MiB/s in total.
 Addresses through a peer relay name the relay's key before the peer:
 
 ```
-relay+ws://203.0.113.5:7480/<relay id>/<peer id>
+relay+wss://203.0.113.5:7480/<relay id>/<peer id>
 ```
 
-A client dialling such an address refuses a relay that answers with another
+A client dialling such an address pins both the TLS certificate's Ed25519 SPKI and the challenge key, refusing a relay that answers with another
 key. Clients keep one connection per relay host (`RelayPool`), opening
 connections on demand for relays they only see in other peers' addresses.
 

@@ -38,6 +38,21 @@ pub enum Control {
     Pause,
     Resume,
     Cancel { reason: String },
+    /// `Pause` with the reason, so the other side can say why. Only sent to
+    /// peers that list the `pause-why` feature (older ones can't decode it).
+    PauseFor { why: PauseWhy },
+}
+
+/// Why one side holds a transfer, as shown on the other side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseWhy {
+    /// Its user paused it.
+    User,
+    /// It waits for a network that isn't metered (mobile data).
+    Metered,
+    /// It can't save the files right now (disk full, folder not writable ...).
+    CantSave,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +114,10 @@ pub enum Msg {
     /// peers whose Hello lists "have"). Lets the sender show what really
     /// arrived, not just what it sent.
     Have { id: TransferId, file: u32, ranges: Vec<ChunkRange> },
+    /// Receiver (CDC v3): ask for `(len, hash)` chunk descriptors for a file.
+    GetChunkMap { id: TransferId, file: u32, start: u64, count: u32 },
+    /// Sender (CDC v3): reply with `(len, hash)` chunk descriptors.
+    ChunkMap { id: TransferId, file: u32, start: u64, chunks: Vec<(u32, Hash)> },
 }
 
 impl Msg {
@@ -127,8 +146,16 @@ impl Msg {
             Msg::Hashes { hashes, .. } if hashes.len() > MAX_HASHES_PER_MSG as usize => {
                 Err(Error::malformed("too many hashes"))
             }
-            Msg::GetHashes { count, .. } if *count > MAX_HASHES_PER_MSG => {
+            Msg::GetHashes { count, .. } | Msg::GetChunkMap { count, .. } if *count > MAX_HASHES_PER_MSG => {
                 Err(Error::malformed("too many hashes requested"))
+            }
+            Msg::ChunkMap { chunks, .. }
+                if chunks.len() > MAX_HASHES_PER_MSG as usize
+                    || chunks
+                        .iter()
+                        .any(|&(len, _)| len == 0 || len > crate::manifest::MAX_CHUNK_SIZE) =>
+            {
+                Err(Error::malformed("invalid chunk map entry"))
             }
             Msg::Request { ranges, .. } | Msg::Have { ranges, .. } if ranges.len() > MAX_RANGES => {
                 Err(Error::malformed("too many ranges"))
@@ -158,6 +185,19 @@ mod tests {
     fn roundtrip() {
         let m = Msg::Chunk { id: TransferId([7; 16]), file: 3, index: 99, data: vec![1, 2, 3] };
         assert_eq!(Msg::decode(&m.encode().unwrap()).unwrap(), m);
+    }
+
+    // Older peers know only the first three Control variants: those must
+    // keep their encoding, and the reasoned pause must come after them.
+    #[test]
+    fn control_variants_keep_their_wire_numbers() {
+        let enc = |c: Control| postcard::to_stdvec(&c).unwrap();
+        assert_eq!(enc(Control::Pause), [0]);
+        assert_eq!(enc(Control::Resume), [1]);
+        assert_eq!(enc(Control::Cancel { reason: String::new() })[0], 2);
+        assert_eq!(enc(Control::PauseFor { why: PauseWhy::User }), [3, 0]);
+        assert_eq!(enc(Control::PauseFor { why: PauseWhy::Metered }), [3, 1]);
+        assert_eq!(enc(Control::PauseFor { why: PauseWhy::CantSave }), [3, 2]);
     }
 
     proptest! {

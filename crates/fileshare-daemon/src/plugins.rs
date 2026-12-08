@@ -26,6 +26,8 @@ pub struct PluginBundle {
     pub rendezvous: Vec<RendezvousHandle>,
     /// The relay transport (rendezvous servers and peer relays).
     pub relay_pool: Option<RelayPoolHandle>,
+    /// Concrete LAN discovery handle (used for peer relay announcements/discovery).
+    pub lan: Option<LanHandle>,
 }
 
 #[cfg(feature = "rendezvous")]
@@ -36,6 +38,10 @@ pub type RendezvousHandle = ();
 pub type RelayPoolHandle = fileshare_rendezvous::pool::RelayPool;
 #[cfg(not(feature = "rendezvous"))]
 pub type RelayPoolHandle = ();
+#[cfg(feature = "discovery-lan")]
+pub type LanHandle = Arc<fileshare_discovery::LanDiscovery>;
+#[cfg(not(feature = "discovery-lan"))]
+pub type LanHandle = ();
 
 /// Register all enabled transports, discovery backends, and advertised addresses.
 pub fn register_plugins(
@@ -87,7 +93,8 @@ pub fn register_plugins_with_config(
         discovery.add(item);
     }
 
-    for item in register_lan_discovery(&cfg, identity) {
+    let (lan, lan_items) = register_lan_discovery(&cfg, identity);
+    for item in lan_items {
         builder = builder.discovery(item.clone());
         discovery.add(item);
     }
@@ -113,6 +120,7 @@ pub fn register_plugins_with_config(
             discovery,
             rendezvous,
             relay_pool,
+            lan,
         },
     ))
 }
@@ -321,6 +329,11 @@ fn register_rendezvous(
             builder = builder.transport(Arc::new(pool.clone()) as Arc<dyn Transport>);
             tracing::info!("registered transport: relay pool");
         }
+        for url in &cfg.relay.starred_relays {
+            if let Err(e) = pool.set_starred(url, true) {
+                tracing::warn!(url, "ignoring invalid starred relay entry: {e}");
+            }
+        }
         return (builder, discoveries, clients, Some(pool));
     }
     #[cfg(not(feature = "rendezvous"))]
@@ -406,7 +419,39 @@ macro_rules! discovery_hook {
     };
 }
 
-discovery_hook!(register_lan_discovery, lan, "discovery-lan", "lan");
+fn register_lan_discovery(
+    cfg: &DaemonConfig,
+    identity: &Identity,
+) -> (Option<LanHandle>, Vec<Arc<dyn Discovery>>) {
+    let _ = identity;
+    if !cfg.discovery.lan {
+        return (None, Vec::new());
+    }
+    #[cfg(feature = "discovery-lan")]
+    {
+        let dc = discovery_backend_config(cfg);
+        match fileshare_discovery::LanDiscovery::new(dc.lan, identity) {
+            Ok(lan) => {
+                let handle = Arc::new(lan);
+                let disc: Arc<dyn Discovery> = handle.clone();
+                tracing::info!(backend = disc.name(), "registered discovery");
+                return (Some(handle), vec![disc]);
+            }
+            Err(e) => {
+                tracing::warn!("failed to start lan discovery: {e}");
+                return (None, Vec::new());
+            }
+        }
+    }
+    #[cfg(not(feature = "discovery-lan"))]
+    {
+        tracing::warn!(
+            "discovery.lan=true in config, but the daemon was built without cargo feature `discovery-lan`"
+        );
+        (None, Vec::new())
+    }
+}
+
 discovery_hook!(register_mainline_discovery, mainline, "discovery-mainline", "mainline");
 discovery_hook!(register_kad_discovery, kad, "discovery-kad", "kad");
 discovery_hook!(register_nostr_discovery, nostr, "discovery-nostr", "nostr");

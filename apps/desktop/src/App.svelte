@@ -8,11 +8,15 @@
   import AddSheet from './components/AddSheet.svelte';
   import ContactSheet from './components/ContactSheet.svelte';
   import SettingsSheet from './components/SettingsSheet.svelte';
+  import RelaysSheet from './components/RelaysSheet.svelte';
+  import ActivitySheet from './components/ActivitySheet.svelte';
   import ToastStack from './components/ToastStack.svelte';
   import {
     api,
+    isWeb,
     listenBackendEvents,
     listenDeepLinks,
+    listenShared,
     listenDragDrop,
     listenTraySend,
     pickFilesOrFolders,
@@ -43,6 +47,8 @@
     | { kind: 'send'; paths: string[]; to: Person | null }
     | { kind: 'add' }
     | { kind: 'settings' }
+    | { kind: 'relays' }
+    | { kind: 'activity' }
     | { kind: 'contact'; person: Person }
     | { kind: 'offer'; id: string }
     | null = null;
@@ -219,16 +225,24 @@
     }
   }
 
-  async function send(to: Person, paths: string[], message: string | null) {
+  async function send(to: Person, paths: string[], message: string | null, fromId?: string | null) {
     try {
       if (to.kind === 'blip' && to.blip) {
-        await api.blipSend(to.blip.user_id, paths);
+        if (fromId) {
+          try {
+            await api.externalAccountsSend(to.blip.user_id, paths, fromId);
+          } catch {
+            await api.blipSend(to.blip.user_id, paths);
+          }
+        } else {
+          await api.blipSend(to.blip.user_id, paths);
+        }
       } else if (to.kind === 'nearby' && to.record) {
         await api.addPeer(to.record.peer, to.record.addresses, to.record.name);
-        await api.sendFiles(to.record.peer, paths, message);
+        await api.sendFiles(to.record.peer, paths, message, fromId);
         await loadPeers();
       } else if (to.peer) {
-        await api.sendFiles(to.peer.peer ?? to.peer.handle ?? '', paths, message);
+        await api.sendFiles(to.peer.peer ?? to.peer.handle ?? '', paths, message, fromId);
       }
       sheet = null;
       transfers = await api.listTransfers();
@@ -296,14 +310,36 @@
     return null;
   }
 
+  /** Open the send sheet for files shared from another app or the OS. */
+  async function openShared() {
+    const batches = await api.takePendingShare().catch(() => []);
+    if (batches.length === 0) return;
+    const paths = batches.flatMap((b) => b.paths);
+    const key = [...batches].reverse().find((b) => b.to)?.to ?? null;
+    const to = key ? (everyone.find((x) => x.key === key || x.peer?.peer === key) ?? null) : null;
+    if (sheet?.kind === 'offer') {
+      // Answer the incoming offer first; the share opens when it closes.
+      queuedShare = { paths: [...(queuedShare?.paths ?? []), ...paths], to: to ?? queuedShare?.to ?? null };
+      return;
+    }
+    const prev = sheet?.kind === 'send' ? sheet : null;
+    sheet = { kind: 'send', paths: [...(prev?.paths ?? []), ...paths], to: to ?? prev?.to ?? null };
+  }
+
+  let queuedShare: { paths: string[]; to: Person | null } | null = null;
+  $: if (sheet === null && queuedShare) {
+    sheet = { kind: 'send', paths: queuedShare.paths, to: queuedShare.to };
+    queuedShare = null;
+  }
+
   onMount(async () => {
     await loadAll();
     for (const uri of await api.takePendingDeepLinks().catch(() => [])) await handleLink(uri);
-    const shared = await api.takePendingSharedPaths().catch(() => []);
-    if (shared.length > 0) sheet = { kind: 'send', paths: shared, to: null };
+    await openShared();
 
     unsubs.push(await listenBackendEvents(onEvent));
     unsubs.push(await listenDeepLinks((uri) => void handleLink(uri)));
+    unsubs.push(await listenShared(() => void openShared()));
     unsubs.push(await listenTraySend(() => void pickAndSend(null)));
     unsubs.push(
       await listenDragDrop((p) => {
@@ -351,6 +387,11 @@
     <button type="button" class="icon-btn" aria-label="Add someone" onclick={() => (sheet = { kind: 'add' })}>
       <Icon name="plus" size={22} />
     </button>
+    {#if !isWeb}
+      <button type="button" class="icon-btn" aria-label="Activity" title="Network and disk activity" onclick={() => (sheet = { kind: 'activity' })}>
+        <Icon name="activity" size={21} />
+      </button>
+    {/if}
     <button type="button" class="icon-btn" aria-label="Settings" onclick={() => (sheet = { kind: 'settings' })}>
       <Icon name="gear" size={21} />
     </button>
@@ -520,9 +561,14 @@
     onStatusChanged={async () => {
       status = await api.getStatus().catch(() => status);
     }}
+    onOpenRelays={() => (sheet = { kind: 'relays' })}
     onNotify={notify}
     onClose={() => (sheet = null)}
   />
+{:else if sheet?.kind === 'relays'}
+  <RelaysSheet onNotify={notify} onClose={() => (sheet = null)} />
+{:else if sheet?.kind === 'activity'}
+  <ActivitySheet onClose={() => (sheet = null)} />
 {:else if sheet?.kind === 'contact'}
   <ContactSheet
     person={sheet.person}

@@ -7,10 +7,11 @@
 
 use crate::pass::{SignedRelayPass, MAX_PASSES_PER_AUTH};
 use crate::proto::{
-    auth_signing_input, decode_relay_frame, encode_relay_frame, B64Bytes, ClientMsg, Limits,
-    MailboxEntry, RelayUsage, ServerMsg, TurnCredential, MAX_RELAY_PAYLOAD_BYTES,
-    MAX_TEXT_FRAME_BYTES,
+    auth_signing_input, decode_relay_frame, encode_relay_frame, B64Bytes, ClientMsg, HubFrame,
+    HubTransportError, Limits, MailboxEntry, RelayUsage, ServerMsg, TurnCredential,
+    MAX_RELAY_PAYLOAD_BYTES, MAX_TEXT_FRAME_BYTES,
 };
+use crate::quic::{client_tls_config, connect_quic, TungsteniteHubAdapter};
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use fileshare_core::{
@@ -41,7 +42,6 @@ use tokio_tungstenite::{
         client::IntoClientRequest,
         http::header::HOST,
         protocol::WebSocketConfig,
-        Message,
     },
     Connector,
 };
@@ -144,9 +144,29 @@ enum ConnState {
     Connected(u64),
 }
 
+trait HubBiStream:
+    Stream<Item = std::result::Result<HubFrame, HubTransportError>>
+    + Sink<HubFrame, Error = HubTransportError>
+    + Unpin
+    + Send
+    + 'static
+{
+}
+
+impl<T> HubBiStream for T where
+    T: Stream<Item = std::result::Result<HubFrame, HubTransportError>>
+        + Sink<HubFrame, Error = HubTransportError>
+        + Unpin
+        + Send
+        + 'static
+{
+}
+
+type BoxHubStream = Pin<Box<dyn HubBiStream>>;
+
 struct SessionSenders {
-    ctl_tx: mpsc::Sender<Message>,
-    data_tx: mpsc::Sender<Message>,
+    ctl_tx: mpsc::Sender<HubFrame>,
+    data_tx: mpsc::Sender<HubFrame>,
 }
 
 struct ChannelEntry {
@@ -315,6 +335,11 @@ impl RendezvousClient {
         self.inner.state.lock().unwrap().server_peer
     }
 
+    /// Whether the session to this server is currently open and authenticated.
+    pub fn is_connected(&self) -> bool {
+        matches!(*self.inner.conn_tx.borrow(), ConnState::Connected(_))
+    }
+
     /// Shut down the client and stop background reconnection.
     pub fn shutdown(&self) {
         self.inner.shutdown.send_replace(true);
@@ -426,7 +451,8 @@ impl RendezvousClient {
             .iter()
             .filter(|p| {
                 limits.pass_issuers.contains(&p.body.issuer)
-                    && p.body.subject == me
+                    && p.body.subject.is_none_or(|s| s == me)
+                    && p.body.group.as_ref().is_none_or(|g| limits.groups.contains(g))
                     && p.body.relay.is_none_or(|r| r == *server)
                     && p.body.not_after > now
             })
@@ -612,7 +638,7 @@ impl RendezvousClient {
             st.session.as_ref().map(|s| s.ctl_tx.clone())
         }
         .ok_or(Error::Closed)?;
-        tx.send(Message::Text(json.into()))
+        tx.send(HubFrame::Text(json))
             .await
             .map_err(|_| Error::Closed)
     }
@@ -631,7 +657,7 @@ impl RendezvousClient {
             st.pending_reqs.insert(id, resp_tx);
             tx
         };
-        if tx.send(Message::Text(json.into())).await.is_err() {
+        if tx.send(HubFrame::Text(json)).await.is_err() {
             self.inner.state.lock().unwrap().pending_reqs.remove(&id);
             return Err(Error::Closed);
         }
@@ -646,50 +672,69 @@ impl RendezvousClient {
     }
 
     async fn open_and_auth_session(&self) -> Result<AuthedSession> {
-        let mut req = self
-            .inner
-            .ws_url
-            .as_str()
-            .into_client_request()
-            .map_err(|e| Error::malformed(format!("invalid websocket URL: {e}")))?;
+        let (mut stream, host, captured_spki): (BoxHubStream, String, Option<Arc<Mutex<Option<[u8; 32]>>>>) =
+            if self.inner.ws_url.scheme() == "quic" {
+                let res = connect_quic(
+                    &self.inner.ws_url,
+                    &self.inner.authority,
+                    self.inner.cfg.expected_server,
+                    self.inner.cfg.tls_config.clone(),
+                    self.inner.cfg.connect_timeout,
+                )
+                .await?;
+                (
+                    Box::pin(res.stream),
+                    self.inner.authority.clone(),
+                    Some(res.captured_spki),
+                )
+            } else {
+                let mut req = self
+                    .inner
+                    .ws_url
+                    .as_str()
+                    .into_client_request()
+                    .map_err(|e| Error::malformed(format!("invalid websocket URL: {e}")))?;
 
-        let host = req
-            .headers()
-            .get(HOST)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or(&self.inner.authority)
-            .to_string();
+                let host = req
+                    .headers()
+                    .get(HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or(&self.inner.authority)
+                    .to_string();
 
-        // Ensure Host header matches what we sign.
-        if !req.headers().contains_key(HOST) {
-            if let Ok(hv) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&host) {
-                req.headers_mut().insert(HOST, hv);
-            }
-        }
+                // Ensure Host header matches what we sign.
+                if !req.headers().contains_key(HOST) {
+                    if let Ok(hv) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&host) {
+                        req.headers_mut().insert(HOST, hv);
+                    }
+                }
 
-        let mut ws_cfg = WebSocketConfig::default();
-        ws_cfg.max_message_size = Some(MAX_TEXT_FRAME_BYTES);
-        ws_cfg.max_frame_size = Some(MAX_TEXT_FRAME_BYTES);
+                let mut ws_cfg = WebSocketConfig::default();
+                ws_cfg.max_message_size = Some(MAX_TEXT_FRAME_BYTES);
+                ws_cfg.max_frame_size = Some(MAX_TEXT_FRAME_BYTES);
 
-        let connector = self
-            .inner
-            .cfg
-            .tls_config
-            .as_ref()
-            .map(|c| Connector::Rustls(c.clone()));
+                let connector = if let Some(c) = self.inner.cfg.tls_config.as_ref() {
+                    Some(Connector::Rustls(c.clone()))
+                } else if self.inner.ws_url.scheme() == "wss" && self.inner.cfg.expected_server.is_some() {
+                    Some(Connector::Rustls(client_tls_config(self.inner.cfg.expected_server, None, None)?))
+                } else {
+                    None
+                };
 
-        let (mut ws, _) = tokio::time::timeout(
-            self.inner.cfg.connect_timeout,
-            connect_async_tls_with_config(req, Some(ws_cfg), false, connector),
-        )
-        .await
-        .map_err(|_| Error::Timeout)?
-        .map_err(|e| Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, e)))?;
+                let (ws, _) = tokio::time::timeout(
+                    self.inner.cfg.connect_timeout,
+                    connect_async_tls_with_config(req, Some(ws_cfg), false, connector),
+                )
+                .await
+                .map_err(|_| Error::Timeout)?
+                .map_err(|e| Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, e)))?;
+
+                (Box::pin(TungsteniteHubAdapter(ws)), host, None)
+            };
 
         // 1. Read challenge
-        let challenge = match tokio::time::timeout(self.inner.cfg.connect_timeout, ws.next()).await
-        {
-            Ok(Some(Ok(Message::Text(t)))) => ServerMsg::decode_json(&t, MAX_TEXT_FRAME_BYTES)
+        let challenge = match tokio::time::timeout(self.inner.cfg.connect_timeout, stream.next()).await {
+            Ok(Some(Ok(HubFrame::Text(t)))) => ServerMsg::decode_json(&t, MAX_TEXT_FRAME_BYTES)
                 .map_err(|e| Error::Protocol(format!("bad challenge: {e}")))?,
             Ok(Some(Ok(_))) => return Err(Error::Protocol("expected text challenge".into())),
             Ok(Some(Err(e))) => return Err(Error::Io(std::io::Error::other(e))),
@@ -719,6 +764,15 @@ impl RendezvousClient {
                 )));
             }
         }
+        if let Some(slot) = captured_spki {
+            if let Some(pk) = *slot.lock().unwrap() {
+                if pk != server_peer.0 {
+                    return Err(Error::Auth(format!(
+                        "server TLS key does not match challenge identity {server_peer}"
+                    )));
+                }
+            }
+        }
         // Present only the passes this server can check, so a relay learns
         // nothing about our other groups.
         let passes = self.passes_for(&limits, &server_peer);
@@ -734,14 +788,15 @@ impl RendezvousClient {
         .encode_json()
         .map_err(|e| Error::malformed(e.to_string()))?;
 
-        ws.send(Message::Text(auth_json.into()))
+        stream
+            .send(HubFrame::Text(auth_json))
             .await
             .map_err(|e| Error::Io(std::io::Error::other(e)))?;
 
         // 3. Read welcome
         let (observed, turn) = loop {
-            match tokio::time::timeout(self.inner.cfg.connect_timeout, ws.next()).await {
-                Ok(Some(Ok(Message::Text(t)))) => {
+            match tokio::time::timeout(self.inner.cfg.connect_timeout, stream.next()).await {
+                Ok(Some(Ok(HubFrame::Text(t)))) => {
                     match ServerMsg::decode_json(&t, MAX_TEXT_FRAME_BYTES)
                         .map_err(|e| Error::Protocol(e.to_string()))?
                     {
@@ -756,10 +811,6 @@ impl RendezvousClient {
                         _ => return Err(Error::Protocol("expected welcome".into())),
                     }
                 }
-                Ok(Some(Ok(Message::Ping(p)))) => {
-                    let _ = ws.send(Message::Pong(p)).await;
-                }
-                Ok(Some(Ok(Message::Pong(_)))) => {}
                 Ok(Some(Ok(_))) => return Err(Error::Protocol("expected welcome frame".into())),
                 Ok(Some(Err(e))) => return Err(Error::Io(std::io::Error::other(e))),
                 Ok(None) => return Err(Error::Closed),
@@ -768,7 +819,7 @@ impl RendezvousClient {
         };
 
         Ok(AuthedSession {
-            ws,
+            stream,
             server_peer,
             limits,
             observed,
@@ -781,8 +832,8 @@ impl RendezvousClient {
         sess: AuthedSession,
         epoch: u64,
     ) -> tokio::task::JoinHandle<()> {
-        let (ctl_tx, mut ctl_rx) = mpsc::channel::<Message>(DEFAULT_OUTBOUND_QUEUE);
-        let (data_tx, mut data_rx) = mpsc::channel::<Message>(DEFAULT_OUTBOUND_QUEUE);
+        let (ctl_tx, mut ctl_rx) = mpsc::channel::<HubFrame>(DEFAULT_OUTBOUND_QUEUE);
+        let (data_tx, mut data_rx) = mpsc::channel::<HubFrame>(DEFAULT_OUTBOUND_QUEUE);
 
         {
             let mut st = self.inner.state.lock().unwrap();
@@ -826,7 +877,7 @@ impl RendezvousClient {
             });
         }
 
-        let (mut ws_sink, mut ws_source) = sess.ws.split();
+        let (mut sink, mut source) = sess.stream.split();
         let mut shut_w = self.inner.shutdown.subscribe();
         let writer = tokio::spawn(async move {
             loop {
@@ -836,11 +887,11 @@ impl RendezvousClient {
                     m = ctl_rx.recv() => match m { Some(m) => m, None => break },
                     m = data_rx.recv() => match m { Some(m) => m, None => break },
                 };
-                if ws_sink.send(msg).await.is_err() {
+                if sink.send(msg).await.is_err() {
                     break;
                 }
             }
-            let _ = ws_sink.close().await;
+            let _ = sink.close().await;
         });
 
         let client = self.clone();
@@ -849,24 +900,19 @@ impl RendezvousClient {
             loop {
                 let next = tokio::select! {
                     _ = shut_r.changed() => break,
-                    m = ws_source.next() => m,
+                    m = source.next() => m,
                 };
                 match next {
-                    Some(Ok(Message::Text(text))) => {
+                    Some(Ok(HubFrame::Text(text))) => {
                         match ServerMsg::decode_json(&text, MAX_TEXT_FRAME_BYTES) {
                             Ok(msg) => client.handle_server_msg(msg).await,
                             Err(e) => tracing::debug!("rendezvous ignoring malformed server json: {e}"),
                         }
                     }
-                    Some(Ok(Message::Binary(bin))) => {
+                    Some(Ok(HubFrame::Binary(bin))) => {
                         client.handle_server_binary(&bin).await;
                     }
-                    Some(Ok(Message::Ping(p))) => {
-                        let _ = ctl_tx.try_send(Message::Pong(p));
-                    }
-                    Some(Ok(Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                    _ => {}
+                    Some(Err(_)) | None => break,
                 }
             }
             writer.abort();
@@ -1061,7 +1107,7 @@ impl RendezvousClient {
                 if closed_fwd.load(Ordering::Acquire) {
                     break;
                 }
-                if data_tx.send(Message::Binary(frame.into())).await.is_err() {
+                if data_tx.send(HubFrame::Binary(frame)).await.is_err() {
                     break;
                 }
             }
@@ -1070,7 +1116,7 @@ impl RendezvousClient {
             let was_closed = closed_fwd.swap(true, Ordering::AcqRel);
             if !was_closed {
                 if let Ok(json) = (ClientMsg::RelayClose { chan }).encode_json() {
-                    let _ = data_tx.send(Message::Text(json.into())).await;
+                    let _ = data_tx.send(HubFrame::Text(json)).await;
                 }
             }
             let _ = client_fwd.inner.state.lock().unwrap().channels.remove(&chan);
@@ -1100,10 +1146,15 @@ impl RendezvousClient {
             closed,
             client: self.clone(),
         };
+        let transport_name = if self.inner.relay_scheme == "relay+quic" {
+            "relay-quic"
+        } else {
+            "relay-ws"
+        };
         Ok(Link {
             io: Box::new(stream),
             info: LinkInfo {
-                transport: "relay-ws".into(),
+                transport: transport_name.into(),
                 remote,
                 relayed: true,
             },
@@ -1176,9 +1227,7 @@ impl RendezvousClient {
 }
 
 struct AuthedSession {
-    ws: tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
+    stream: BoxHubStream,
     server_peer: PeerId,
     limits: Limits,
     observed: String,
@@ -1273,11 +1322,15 @@ impl Discovery for RendezvousClient {
 #[async_trait]
 impl Transport for RendezvousClient {
     fn name(&self) -> &'static str {
-        "relay-ws"
+        if self.inner.relay_scheme == "relay+quic" {
+            "relay-quic"
+        } else {
+            "relay-ws"
+        }
     }
 
     fn schemes(&self) -> Vec<&'static str> {
-        vec!["relay+ws", "relay+wss"]
+        vec!["relay+ws", "relay+wss", "relay+quic"]
     }
 
     async fn dial(&self, addr: &Address) -> Result<Link> {
@@ -1304,7 +1357,7 @@ impl Transport for RendezvousClient {
         .encode_json()
         .map_err(|e| Error::malformed(e.to_string()))?;
 
-        if ctl_tx.send(Message::Text(open_json.into())).await.is_err() {
+        if ctl_tx.send(HubFrame::Text(open_json)).await.is_err() {
             self.inner.state.lock().unwrap().pending_dials.remove(&chan);
             return Err(Error::Closed);
         }
@@ -1439,9 +1492,10 @@ fn normalize_ws_url(raw: &str) -> Result<(Url, String, String)> {
     let relay_scheme = match url.scheme() {
         "ws" => "relay+ws".to_string(),
         "wss" => "relay+wss".to_string(),
+        "quic" => "relay+quic".to_string(),
         other => {
             return Err(Error::malformed(format!(
-                "rendezvous URL scheme must be ws or wss, got {other}"
+                "rendezvous URL scheme must be ws, wss, or quic, got {other}"
             )))
         }
     };
@@ -1453,7 +1507,7 @@ fn normalize_ws_url(raw: &str) -> Result<(Url, String, String)> {
         Some(p) => format!("{host}:{p}"),
         None => host,
     };
-    if url.path().is_empty() || url.path() == "/" {
+    if url.scheme() != "quic" && (url.path().is_empty() || url.path() == "/") {
         url.set_path("/v2/ws");
     }
     Ok((url, relay_scheme, authority))

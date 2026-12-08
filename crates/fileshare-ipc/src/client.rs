@@ -11,7 +11,7 @@ use crate::{
         BlipTransferSummary, CancelParams, CodeCreateParams, CodeCreateResult, CodePairParams,
         ConfigGetParams, ConfigSetParams, PeerResult, PeersAddParams, PeersUpdateParams,
         QrImportParams, QrMineResult, RejectParams, RpcError, RpcId, RpcRequest, SendParams,
-        SendResult, ServerMessage, StatusResult, TransferIdParams,
+        SendResult, ServerMessage, StatusResult, TransferIdParams, AllowMeteredParams, SetLimitParams, SetPriorityParams,
     },
     server::{read_line_limited, MAX_IPC_LINE_BYTES},
 };
@@ -21,7 +21,7 @@ use fileshare_core::{
     engine::{Event, TransferMap, TransferSummary},
     id::PeerId,
     manifest::TransferId,
-    store::PeerEntry,
+    store::{FilePriority, PeerEntry},
     transport::Address,
 };
 use std::{
@@ -284,8 +284,26 @@ impl Backend for IpcBackend {
         paths: Vec<PathBuf>,
         message: Option<String>,
     ) -> Result<TransferId> {
+        self.send_as(to, paths, message, None).await
+    }
+
+    async fn send_as(
+        &self,
+        to: String,
+        paths: Vec<PathBuf>,
+        message: Option<String>,
+        from_identity: Option<String>,
+    ) -> Result<TransferId> {
         let res: SendResult = self
-            .call(methods::SEND, SendParams { to, paths, message })
+            .call(
+                methods::SEND,
+                SendParams {
+                    to,
+                    paths,
+                    message,
+                    from_identity,
+                },
+            )
             .await?;
         Ok(res.id)
     }
@@ -324,6 +342,25 @@ impl Backend for IpcBackend {
     async fn resume(&self, id: TransferId) -> Result<()> {
         let _: bool = self.call(methods::RESUME, TransferIdParams { id }).await?;
         Ok(())
+    }
+
+    async fn transfers_set_limit(&self, id: TransferId, limit: Option<u64>) -> Result<()> {
+        let _: bool = self.call(methods::TRANSFERS_SET_LIMIT, SetLimitParams { id, limit }).await?;
+        Ok(())
+    }
+
+    async fn transfers_set_priority(&self, id: TransferId, files: Vec<u32>, priority: FilePriority) -> Result<()> {
+        let _: bool = self.call(methods::TRANSFERS_SET_PRIORITY, SetPriorityParams { id, files, priority }).await?;
+        Ok(())
+    }
+
+    async fn transfers_allow_metered(&self, id: TransferId, allow: bool) -> Result<()> {
+        let _: bool = self.call(methods::TRANSFERS_ALLOW_METERED, AllowMeteredParams { id, allow }).await?;
+        Ok(())
+    }
+
+    async fn activity(&self, seconds: usize) -> Result<fileshare_core::engine::activity::ActivitySnapshot> {
+        self.call(methods::ACTIVITY_GET, crate::protocol::ActivityParams { seconds: Some(seconds) }).await
     }
 
     async fn retry(&self, id: TransferId) -> Result<()> {

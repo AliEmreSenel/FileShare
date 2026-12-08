@@ -2,7 +2,7 @@
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
   import { baseName } from '../lib/api';
-  import { formatBytes, formatSpeed, getStatusInfo } from '../lib/format';
+  import { formatBytes, formatSpeed, hashingPct, transferStatus } from '../lib/format';
   import type { TransferSummary } from '../lib/types';
 
   export let t: TransferSummary;
@@ -17,12 +17,14 @@
   export let onRemove: (id: string) => void;
 
   $: name = t.peer_name || `Device ${t.peer_fingerprint.slice(0, 6)}`;
-  $: info = getStatusInfo(t.status, t.paused_local, t.paused_remote);
+  $: info = transferStatus(t);
   $: someFailed = t.files.some((f) => f.failed);
   $: incoming = t.role === 'Receiver';
   $: needsDecision = t.status === 'AwaitingDecision';
   $: active = t.status === 'Active';
-  $: pct = t.bytes_total > 0 ? Math.min(100, (t.bytes_done / t.bytes_total) * 100) : 0;
+  // Reading and hashing (before sending, or checking after a restart).
+  $: hashing = t.preparing ?? (t.checking ? t.checking_progress : null) ?? null;
+  $: pct = hashing ? hashingPct(hashing) : t.bytes_total > 0 ? Math.min(100, (t.bytes_done / t.bytes_total) * 100) : 0;
   $: what = describeFiles(t);
   $: line = statusLine();
 
@@ -37,9 +39,11 @@
   function statusLine(): string {
     const size = formatBytes(t.bytes_total);
     if (needsDecision) return `wants to send ${what} · ${size}`;
+    if (t.preparing) return `${what} · preparing ${Math.floor(pct)}% of ${size}`;
     if (t.status === 'Offered') return `${what} · waiting for them to accept`;
+    if (active && hashing && !info.isPaused) return `${what} · checking saved data ${Math.floor(pct)}%`;
     if (active) {
-      if (info.isPaused) return `${what} · ${info.label.toLowerCase()}`;
+      if (info.isPaused) return `${what} · ${info.label.toLowerCase()}${t.paused_reason ? `: ${t.paused_reason}` : ''}`;
       const rate = speed > 0 ? ` · ${formatSpeed(speed)}` : '';
       return `${what} · ${formatBytes(t.bytes_done)} of ${size}${rate}`;
     }
@@ -60,8 +64,8 @@
         {#if needsDecision}{name}{:else}{incoming ? 'From' : 'To'} {name}{/if}
       </span>
       <span class="sub" class:bad={info.tone === 'danger' || someFailed}>{line}</span>
-      {#if active}
-        <span class="bar"><span style="width:{pct}%" class:paused={info.isPaused}></span></span>
+      {#if active || t.preparing}
+        <span class="bar" class:hashing={!!hashing}><span style="width:{pct}%" class:paused={info.isPaused}></span></span>
       {/if}
     </span>
   </button>
@@ -169,6 +173,15 @@
 
   .bar span.paused {
     background: var(--warn);
+  }
+
+  /* Hashing, not sending: striped so it doesn't read as transfer progress. */
+  .bar.hashing span {
+    background: repeating-linear-gradient(
+      -45deg,
+      var(--accent) 0 6px,
+      color-mix(in srgb, var(--accent) 55%, transparent) 6px 12px
+    );
   }
 
   .actions {

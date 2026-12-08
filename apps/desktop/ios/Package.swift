@@ -15,6 +15,8 @@ let package = Package(
     platforms: [.iOS(.v17)],
     products: [
         .library(name: "FileShare", targets: ["FileShare"]),
+        // The share-sheet extension (PlugIns/ShareExtension.appex).
+        .executable(name: "ShareExtension", targets: ["ShareExtension"]),
     ],
     dependencies: [
         // Must match the swift-rs crate version in Cargo.lock (same object layout).
@@ -47,8 +49,18 @@ let package = Package(
                 .linkedFramework("Photos"),
                 .linkedFramework("PhotosUI"),
                 .linkedFramework("Security"),
+                .linkedFramework("Intents"),
                 .linkedFramework("SystemConfiguration"),
                 .linkedLibrary("iconv"),
+            ]
+        ),
+        .executableTarget(
+            name: "ShareExtension",
+            path: "Sources/ShareExtension",
+            linkerSettings: [
+                .linkedFramework("UIKit"),
+                .linkedFramework("Intents"),
+                .linkedFramework("UniformTypeIdentifiers"),
             ]
         ),
     ]

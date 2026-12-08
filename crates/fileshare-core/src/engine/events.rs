@@ -3,7 +3,7 @@
 use crate::{
     id::PeerId,
     manifest::TransferId,
-    store::Status,
+    store::{FilePriority, Status},
     transport::LinkInfo,
     wire::Role,
 };
@@ -26,6 +26,9 @@ pub struct FileSummary {
     /// Why this file could not be sent, if it could not.
     #[serde(default)]
     pub failed: Option<String>,
+    /// Receiver: download priority.
+    #[serde(default)]
+    pub priority: FilePriority,
 }
 
 /// Where one file sits in a [`TransferMap`].
@@ -79,6 +82,9 @@ pub struct TransferSummary {
     pub status: Status,
     pub paused_local: bool,
     pub paused_remote: bool,
+    /// Why the peer paused, when it said so (newer peers do).
+    #[serde(default)]
+    pub remote_pause: Option<crate::wire::PauseWhy>,
     pub message: Option<String>,
     pub files: Vec<FileSummary>,
     pub bytes_total: u64,
@@ -87,6 +93,40 @@ pub struct TransferSummary {
     /// Paths currently carrying this transfer (direct/relayed, transport).
     pub paths: Vec<LinkInfo>,
     pub created_at: u64,
+    /// Why this side paused itself (disk full ...), until resumed.
+    #[serde(default)]
+    pub paused_reason: Option<String>,
+    /// Held until the network is no longer metered (mobile data).
+    #[serde(default)]
+    pub waiting_for_unmetered: bool,
+    /// Allowed to use a metered network anyway.
+    #[serde(default)]
+    pub allow_metered: bool,
+    /// This transfer's own speed limit, bytes per second.
+    #[serde(default)]
+    pub rate_limit: Option<u64>,
+    /// Received data from before a restart is being checked.
+    #[serde(default)]
+    pub checking: bool,
+    /// How far that check has got.
+    #[serde(default)]
+    pub checking_progress: Option<Hashing>,
+    /// Sender: the files are being read and hashed; the offer goes out
+    /// when this is done.
+    #[serde(default)]
+    pub preparing: Option<Hashing>,
+}
+
+/// Progress of reading and hashing files (before sending, or checking
+/// received data after a restart).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hashing {
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub files_done: u32,
+    pub files_total: u32,
+    /// The file being read now.
+    pub current: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

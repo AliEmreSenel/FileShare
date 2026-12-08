@@ -58,6 +58,9 @@ pub struct NodeSettingsSection {
     pub max_inflight: usize,
     pub keep_partial_on_cancel: bool,
     pub max_sessions_per_peer: usize,
+    pub compress: bool,
+    pub dedup: bool,
+    pub chunking: fileshare_core::engine::ChunkingMode,
 }
 
 impl Default for NodeSettingsSection {
@@ -70,6 +73,9 @@ impl Default for NodeSettingsSection {
             max_inflight: 64,
             keep_partial_on_cancel: false,
             max_sessions_per_peer: 4,
+            compress: true,
+            dedup: true,
+            chunking: fileshare_core::engine::ChunkingMode::Fixed,
         }
     }
 }
@@ -170,6 +176,9 @@ impl EmbeddedSettingsConfig {
         nc.max_inflight = self.node.max_inflight.max(1);
         nc.keep_partial_on_cancel = self.node.keep_partial_on_cancel;
         nc.max_sessions_per_peer = self.node.max_sessions_per_peer.max(1);
+        nc.compress = self.node.compress;
+        nc.dedup = self.node.dedup;
+        nc.chunking = self.node.chunking;
         nc
     }
 }

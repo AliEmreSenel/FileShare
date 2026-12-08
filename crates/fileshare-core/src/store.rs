@@ -74,6 +74,15 @@ impl Bitmap {
         assert!(i < self.len, "bitmap index out of range");
         self.words[(i / 64) as usize] |= 1 << (i % 64);
     }
+    pub fn clear(&mut self, i: u64) {
+        if i < self.len {
+            self.words[(i / 64) as usize] &= !(1 << (i % 64));
+        }
+    }
+    /// Set indices, in order.
+    pub fn ones(&self) -> impl Iterator<Item = u64> + '_ {
+        (0..self.len).filter(|&i| self.get(i))
+    }
     pub fn count(&self) -> u64 {
         self.words.iter().map(|w| w.count_ones() as u64).sum()
     }
@@ -142,6 +151,9 @@ pub struct TransferRecord {
     pub status: Status,
     pub paused_local: bool,
     pub paused_remote: bool,
+    /// Why the peer paused, when it said so.
+    #[serde(default)]
+    pub remote_pause: Option<crate::wire::PauseWhy>,
     /// Sender: absolute source path for each manifest file.
     pub sources: Vec<PathBuf>,
     /// Receiver: directory files are placed under.
@@ -158,6 +170,49 @@ pub struct TransferRecord {
     pub notify_pending: bool,
     pub created_at: u64,
     pub updated_at: u64,
+    /// Why the transfer paused itself (disk full, folder gone ...), shown
+    /// to the user until it is resumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_reason: Option<String>,
+    /// This transfer's own speed limit in bytes per second (upload for a
+    /// sender, download for a receiver).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<u64>,
+    /// Keep going on a metered network (mobile data) even when transfers
+    /// are set to wait for an unmetered one.
+    #[serde(default)]
+    pub allow_metered: bool,
+    /// Receiver: per-file download priority (files not listed are Normal).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub priority: std::collections::BTreeMap<u32, FilePriority>,
+}
+
+/// Bytes per second each way; `None` means no limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download: Option<u64>,
+}
+
+impl RateLimits {
+    pub fn is_unlimited(&self) -> bool {
+        self.upload.is_none() && self.download.is_none()
+    }
+}
+
+/// How eagerly a receiver fetches a file, as in a torrent client. Higher
+/// priority files are fetched first, so they finish (and can be opened)
+/// before the rest; `Skip` is not fetched at all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FilePriority {
+    Skip,
+    Low,
+    #[default]
+    Normal,
+    High,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -175,6 +230,12 @@ pub struct PeerEntry {
     pub auto_accept: bool,
     /// Where auto-accepted files go (default: download dir).
     pub dest_dir: Option<PathBuf>,
+    /// Preferred local identity slug for outbound sends to this contact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_identity: Option<String>,
+    /// Speed limits for everything exchanged with this device.
+    #[serde(default, skip_serializing_if = "RateLimits::is_unlimited")]
+    pub limits: RateLimits,
     pub addresses: Vec<Address>,
     pub last_seen: u64,
 }
@@ -185,11 +246,35 @@ pub trait StateStore: Send + Sync + 'static {
     fn load_all(&self) -> Result<Vec<(TransferRecord, SignedManifest)>>;
     fn save_hashes(&self, id: &TransferId, file: u32, hashes: &[Hash]) -> Result<()>;
     fn load_hashes(&self, id: &TransferId, file: u32) -> Result<Option<Vec<Hash>>>;
+    fn save_chunk_map(&self, id: &TransferId, file: u32, chunks: &[(u32, Hash)]) -> Result<()>;
+    fn load_chunk_map(&self, id: &TransferId, file: u32) -> Result<Option<Vec<(u32, Hash)>>>;
     fn save_bitmap(&self, id: &TransferId, file: u32, bm: &Bitmap) -> Result<()>;
     fn load_bitmap(&self, id: &TransferId, file: u32, len: u64) -> Result<Option<Bitmap>>;
     fn delete_transfer(&self, id: &TransferId) -> Result<()>;
     fn save_peers(&self, peers: &[PeerEntry]) -> Result<()>;
     fn load_peers(&self) -> Result<Vec<PeerEntry>>;
+    /// A send whose files are still being hashed, so it can start over
+    /// after a restart.
+    fn save_pending_send(&self, _p: &PendingSend) -> Result<()> {
+        Ok(())
+    }
+    fn load_pending_sends(&self) -> Result<Vec<PendingSend>> {
+        Ok(Vec::new())
+    }
+    fn delete_pending_send(&self, _id: &TransferId) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// What the user asked to send, before it becomes a transfer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingSend {
+    pub id: TransferId,
+    pub peer: PeerId,
+    pub paths: Vec<PathBuf>,
+    pub message: Option<String>,
+    pub chunk_size: Option<u32>,
+    pub created_at: u64,
 }
 
 /// Directory-backed store: `<root>/transfers/<id>/...`, `<root>/peers.json`.
@@ -247,6 +332,28 @@ impl StateStore for FsStore {
             (b.len() % 32 == 0).then(|| b.chunks(32).map(|c| c.try_into().unwrap()).collect())
         }))
     }
+    fn save_chunk_map(&self, id: &TransferId, file: u32, chunks: &[(u32, Hash)]) -> Result<()> {
+        let mut raw = Vec::with_capacity(chunks.len() * 36);
+        for (len, hash) in chunks {
+            raw.extend_from_slice(&len.to_le_bytes());
+            raw.extend_from_slice(hash);
+        }
+        write_atomic(&self.dir(id).join(format!("chunkmap-{file}.bin")), &raw)
+    }
+    fn load_chunk_map(&self, id: &TransferId, file: u32) -> Result<Option<Vec<(u32, Hash)>>> {
+        Ok(read_opt(&self.dir(id).join(format!("chunkmap-{file}.bin")))?.and_then(|b| {
+            if b.len() % 36 != 0 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(b.len() / 36);
+            for rec in b.chunks_exact(36) {
+                let len = u32::from_le_bytes(rec[..4].try_into().unwrap());
+                let hash: Hash = rec[4..36].try_into().unwrap();
+                out.push((len, hash));
+            }
+            Some(out)
+        }))
+    }
     fn save_bitmap(&self, id: &TransferId, file: u32, bm: &Bitmap) -> Result<()> {
         write_atomic(&self.dir(id).join(format!("bitmap-{file}.bin")), &bm.to_bytes())
     }
@@ -268,6 +375,35 @@ impl StateStore for FsStore {
             Some(b) => serde_json::from_slice(&b).unwrap_or_default(),
             None => Vec::new(),
         })
+    }
+    fn save_pending_send(&self, p: &PendingSend) -> Result<()> {
+        let j = serde_json::to_vec_pretty(p).map_err(|e| Error::Other(e.to_string()))?;
+        write_atomic(&self.root.join("sending").join(format!("{}.json", p.id)), &j)
+    }
+    fn load_pending_sends(&self) -> Result<Vec<PendingSend>> {
+        let dir = self.root.join("sending");
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = Vec::new();
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "json") {
+                match std::fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+                    Some(s) => out.push(s),
+                    None => tracing::warn!("skipping unreadable pending send {}", p.display()),
+                }
+            }
+        }
+        Ok(out)
+    }
+    fn delete_pending_send(&self, id: &TransferId) -> Result<()> {
+        match std::fs::remove_file(self.root.join("sending").join(format!("{id}.json"))) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
     }
 }
 

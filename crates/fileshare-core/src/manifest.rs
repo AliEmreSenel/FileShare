@@ -14,6 +14,7 @@ use std::{
     collections::HashSet,
     fmt,
     io::Read,
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     path::{Path, PathBuf},
 };
 
@@ -113,7 +114,7 @@ impl Manifest {
 
     /// Structural validation applied to every manifest that is received.
     pub fn validate(&self) -> Result<()> {
-        if self.version != crate::PROTOCOL_VERSION {
+        if self.version != crate::PROTOCOL_VERSION && self.version != crate::PROTOCOL_VERSION_CDC {
             return Err(Error::Unsupported(format!("manifest version {}", self.version)));
         }
         if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&self.chunk_size) {
@@ -232,14 +233,59 @@ pub fn file_root(chunk_size: u32, size: u64, hashes: &[Hash]) -> Hash {
     *h.finalize().as_bytes()
 }
 
+/// How far hashing files has got, readable while it runs, and a way to
+/// stop it.
+#[derive(Debug, Default)]
+pub struct HashProgress {
+    /// Bytes read so far, all files together.
+    pub bytes: AtomicU64,
+    /// Files finished; also the index of the one being read.
+    pub files_done: AtomicU32,
+    /// Set to stop: reading fails with [`Error::Cancelled`].
+    pub cancel: AtomicBool,
+}
+
+/// Counts what goes through a reader, and stops it when cancelled.
+struct Counting<'a, R> {
+    inner: R,
+    progress: &'a HashProgress,
+}
+
+impl<R: Read> Read for Counting<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.progress.cancel.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other(CANCELLED));
+        }
+        let n = self.inner.read(buf)?;
+        self.progress.bytes.fetch_add(n as u64, Ordering::Relaxed);
+        crate::engine::activity::meter().add(crate::engine::activity::Io::DiskRead, n);
+        Ok(n)
+    }
+}
+
+const CANCELLED: &str = "stopped while hashing";
+
+fn cancelled_or(e: std::io::Error) -> Error {
+    if e.kind() == std::io::ErrorKind::Other && e.to_string() == CANCELLED {
+        Error::Cancelled("stopped while preparing".into())
+    } else {
+        e.into()
+    }
+}
+
 /// Hash a file on disk, returning (size, root, chunk hashes).
 pub fn hash_file(path: &Path, chunk_size: u32) -> Result<(u64, Hash, Vec<Hash>)> {
-    let mut f = std::fs::File::open(path)?;
+    hash_file_with(path, chunk_size, &HashProgress::default())
+}
+
+/// [`hash_file`], reporting into `progress`.
+pub fn hash_file_with(path: &Path, chunk_size: u32, progress: &HashProgress) -> Result<(u64, Hash, Vec<Hash>)> {
+    let mut f = Counting { inner: std::fs::File::open(path)?, progress };
     let mut buf = vec![0u8; chunk_size as usize];
     let mut hashes = Vec::new();
     let mut size = 0u64;
     loop {
-        let n = read_full(&mut f, &mut buf)?;
+        let n = read_full(&mut f, &mut buf).map_err(cancelled_or)?;
         if n == 0 {
             break;
         }
@@ -364,11 +410,24 @@ pub fn build_manifest(
     chunk_size: u32,
     message: Option<String>,
 ) -> Result<(Manifest, Vec<Vec<Hash>>)> {
+    build_manifest_with(identity, sources, recipient, chunk_size, message, &HashProgress::default())
+}
+
+/// [`build_manifest`], reporting into `progress`.
+pub fn build_manifest_with(
+    identity: &Identity,
+    sources: &[SourceFile],
+    recipient: Option<PeerId>,
+    chunk_size: u32,
+    message: Option<String>,
+    progress: &HashProgress,
+) -> Result<(Manifest, Vec<Vec<Hash>>)> {
     let mut files = Vec::with_capacity(sources.len());
     let mut all_hashes = Vec::with_capacity(sources.len());
     for s in sources {
         let meta = std::fs::metadata(&s.path)?;
-        let (size, root, hashes) = hash_file(&s.path, chunk_size)?;
+        let (size, root, hashes) = hash_file_with(&s.path, chunk_size, progress)?;
+        progress.files_done.fetch_add(1, Ordering::Relaxed);
         #[cfg(unix)]
         let mode = {
             use std::os::unix::fs::PermissionsExt;
@@ -396,6 +455,69 @@ pub fn build_manifest(
     };
     m.validate()?;
     Ok((m, all_hashes))
+}
+
+/// Build (and FastCDC-chunk) a `v3` manifest for the given sources.
+pub fn build_cdc_manifest(
+    identity: &Identity,
+    sources: &[SourceFile],
+    recipient: Option<PeerId>,
+    message: Option<String>,
+) -> Result<(Manifest, Vec<Vec<(u32, Hash)>>)> {
+    build_cdc_manifest_with(identity, sources, recipient, message, &HashProgress::default())
+}
+
+/// [`build_cdc_manifest`], reporting into `progress`.
+pub fn build_cdc_manifest_with(
+    identity: &Identity,
+    sources: &[SourceFile],
+    recipient: Option<PeerId>,
+    message: Option<String>,
+    progress: &HashProgress,
+) -> Result<(Manifest, Vec<Vec<(u32, Hash)>>)> {
+    let mut files = Vec::with_capacity(sources.len());
+    let mut all_chunks = Vec::with_capacity(sources.len());
+    for s in sources {
+        let meta = std::fs::metadata(&s.path)?;
+        let f = Counting { inner: std::fs::File::open(&s.path)?, progress };
+        let descs = crate::cdc::chunk_reader(
+            f,
+            crate::cdc::CDC_MIN_SIZE as usize,
+            crate::cdc::CDC_AVG_SIZE as usize,
+            crate::cdc::CDC_MAX_SIZE as usize,
+        )
+        .map_err(cancelled_or)?;
+        let size: u64 = descs.iter().map(|c| c.len as u64).sum();
+        progress.files_done.fetch_add(1, Ordering::Relaxed);
+        let root = crate::cdc::cdc_file_root(&descs);
+        let pairs: Vec<(u32, Hash)> = descs.into_iter().map(|c| (c.len, c.hash)).collect();
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            Some(meta.permissions().mode() & 0o777)
+        };
+        #[cfg(not(unix))]
+        let mode = None;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64);
+        files.push(FileEntry { path: s.rel.clone(), size, root, mode, mtime, mime: None });
+        all_chunks.push(pairs);
+    }
+    let m = Manifest {
+        version: crate::PROTOCOL_VERSION_CDC,
+        transfer_id: TransferId::random(),
+        sender: identity.peer_id(),
+        recipient,
+        created_at: crate::store::now_secs(),
+        chunk_size: crate::cdc::CDC_MAX_SIZE,
+        files,
+        message,
+    };
+    m.validate()?;
+    Ok((m, all_chunks))
 }
 
 #[cfg(test)]
