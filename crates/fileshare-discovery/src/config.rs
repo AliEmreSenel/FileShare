@@ -91,8 +91,12 @@ pub struct MainlineConfig {
     pub port: Option<u16>,
     /// Per-RPC UDP request timeout in seconds.
     pub request_timeout_secs: u64,
-    /// Overall timeout for DHT `publish` / `lookup` operations in seconds.
+    /// Overall timeout for DHT `lookup` operations in seconds.
     pub lookup_timeout_secs: u64,
+    /// Overall timeout for DHT `publish` operations in seconds. A BEP-44 put
+    /// first walks to the closest nodes and then stores on each of them,
+    /// which on the public DHT takes 10-20 s.
+    pub publish_timeout_secs: u64,
     /// Periodic record refresh interval in seconds (`0` disables background refresh).
     pub refresh_interval_secs: u64,
 }
@@ -105,7 +109,8 @@ impl Default for MainlineConfig {
             bind_address: None,
             port: None,
             request_timeout_secs: 5,
-            lookup_timeout_secs: 10,
+            lookup_timeout_secs: 15,
+            publish_timeout_secs: 60,
             refresh_interval_secs: 900,
         }
     }
@@ -200,13 +205,15 @@ pub fn default_ipfs_bootstrap() -> Vec<String> {
             .to_string(),
         "/ip4/104.131.131.82/udp/4001/quic-v1/p2p/QmaCpDMGvV2BGHeYERUEnRQAwe3N8SzbUtfsmvsqQLuvuJ"
             .to_string(),
-        "/dns4/ams-1.bootstrap.libp2p.io/tcp/4001/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN"
+        "/dnsaddr/bootstrap.libp2p.io/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN"
             .to_string(),
-        "/dns4/ewr-1.bootstrap.libp2p.io/tcp/4001/p2p/QmQCU2EcMqAqQPR2i9bChDtGNJchTbq5TbXJJ16u19uLTa"
+        "/dnsaddr/bootstrap.libp2p.io/p2p/QmQCU2EcMqAqQPR2i9bChDtGNJchTbq5TbXJJ16u19uLTa"
             .to_string(),
-        "/dns4/nrt-1.bootstrap.libp2p.io/tcp/4001/p2p/QmbLHAnMoJPWSCR5Zhtx6BHJX9KiKNN6tpvbUcqanj75Nb"
+        "/dnsaddr/bootstrap.libp2p.io/p2p/QmbLHAnMoJPWSCR5Zhtx6BHJX9KiKNN6tpvbUcqanj75Nb"
             .to_string(),
-        "/dns4/sjc-1.bootstrap.libp2p.io/tcp/4001/p2p/QmcZf59bWwK5XFi76CZX8cbJ4BhTzzA3gU1ZjYZcYW3dwt"
+        "/dnsaddr/bootstrap.libp2p.io/p2p/QmcZf59bWwK5XFi76CZX8cbJ4BhTzzA3gU1ZjYZcYW3dwt"
+            .to_string(),
+        "/dnsaddr/va1.bootstrap.libp2p.io/p2p/12D3KooWKnDdG3iXw9eTFijk3EWSunZcFi54Zka4wmtqtt6rPxc8"
             .to_string(),
     ]
 }

@@ -118,6 +118,7 @@ async fn mainline_local_testnet_publish_lookup_and_nameplate() {
         port: None,
         request_timeout_secs: 2,
         lookup_timeout_secs: 5,
+        publish_timeout_secs: 5,
         refresh_interval_secs: 0,
     };
 

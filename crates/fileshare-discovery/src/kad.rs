@@ -2,13 +2,11 @@
 //!
 //! Runs a `rust-libp2p` swarm on a dedicated background Tokio task with bounded
 //! connections, bounded record store memory, and periodic record refresh.
-//! Records are stored under `/fileshare/v2/peer/<32-byte PeerId>` and verified
-//! via [`SignedPeerRecord::verify`] on lookup.
+//! Records are published as IPNS records under the peer's own key (see
+//! [`crate::ipns`]), which public IPFS nodes store, and verified via
+//! [`SignedPeerRecord::verify`] on lookup.
 
-use crate::{
-    common::{decode_and_verify_record, encode_signed_record, verify_now, MAX_WIRE_RECORD_BYTES},
-    config::KadConfig,
-};
+use crate::{common::verify_now, config::KadConfig, ipns};
 use async_trait::async_trait;
 use fileshare_core::{
     discovery::{Discovery, SignedPeerRecord},
@@ -32,20 +30,15 @@ use libp2p::{
 use std::{collections::HashMap, time::Duration};
 use tokio::sync::{mpsc, oneshot, watch};
 
-/// Prefix for FileShare peer records in Kademlia.
-pub const KAD_PEER_KEY_PREFIX: &[u8] = b"/fileshare/v2/peer/";
 /// Bounded command channel capacity to the swarm task.
 const CMD_CHANNEL_CAP: usize = 64;
 /// Maximum concurrent in-flight Kademlia queries tracked by the swarm task.
 const MAX_PENDING_QUERIES: usize = 32;
 
-/// Compute the Kademlia [`RecordKey`] for a [`PeerId`]:
-/// `/fileshare/v2/peer/<peer id bytes>`.
+/// The Kademlia [`RecordKey`] of a peer's record: its IPNS name,
+/// `/ipns/<libp2p peer id of the FileShare key>`.
 pub fn peer_record_key(peer: &PeerId) -> RecordKey {
-    let mut raw = Vec::with_capacity(KAD_PEER_KEY_PREFIX.len() + 32);
-    raw.extend_from_slice(KAD_PEER_KEY_PREFIX);
-    raw.extend_from_slice(peer.as_bytes());
-    RecordKey::from(raw)
+    RecordKey::from(ipns::record_key(peer))
 }
 
 mod behaviour {
@@ -144,7 +137,7 @@ impl KadDiscovery {
                 let local_id = key.public().to_peer_id();
                 let store_cfg = MemoryStoreConfig {
                     max_records,
-                    max_value_bytes: MAX_WIRE_RECORD_BYTES,
+                    max_value_bytes: ipns::MAX_IPNS_RECORD_BYTES,
                     max_providers_per_key: 20,
                     max_provided_keys: 256,
                 };
@@ -252,7 +245,7 @@ impl Discovery for KadDiscovery {
     async fn publish(&self, record: &SignedPeerRecord) -> Result<()> {
         let parsed = verify_now(record, Some(&self.identity.peer_id()))?;
         let key = peer_record_key(&parsed.peer);
-        let value = encode_signed_record(record)?;
+        let value = ipns::encode(&self.identity, record, &parsed)?;
 
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -395,10 +388,10 @@ async fn run_swarm_task(
                             }
                             QueryResult::GetRecord(Ok(GetRecordOk::FoundRecord(peer_rec))) => {
                                 if let Some(pending) = pending_gets.get_mut(&id) {
-                                    if let Ok((signed, _)) = decode_and_verify_record(
+                                    if let Ok(signed) = ipns::decode(
                                         &peer_rec.record.value,
                                         now_secs(),
-                                        Some(&pending.expected_peer),
+                                        &pending.expected_peer,
                                     ) {
                                         if !pending.records.contains(&signed) {
                                             pending.records.push(signed);
@@ -463,39 +456,14 @@ fn parse_bootstrap_peers(addrs: &[String]) -> Result<Vec<(Libp2pPeerId, Multiadd
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fileshare_core::{discovery::PeerRecord, transport::Address};
 
     #[test]
-    fn kad_record_key_format_and_bounds() {
+    fn kad_record_key_is_the_ipns_name() {
         let id = Identity::generate();
         let key = peer_record_key(&id.peer_id());
-        let expected_prefix = b"/fileshare/v2/peer/";
-        assert_eq!(key.as_ref().len(), expected_prefix.len() + 32);
-        assert_eq!(&key.as_ref()[..expected_prefix.len()], expected_prefix);
-        assert_eq!(&key.as_ref()[expected_prefix.len()..], id.peer_id().as_bytes());
-
-        // Reject oversized wire payload.
-        let giant = vec![0u8; MAX_WIRE_RECORD_BYTES + 1];
-        assert!(decode_and_verify_record(&giant, now_secs(), Some(&id.peer_id())).is_err());
-
-        // Valid record roundtrip + forged/expired rejection.
-        let now = now_secs();
-        let rec = PeerRecord {
-            peer: id.peer_id(),
-            seq: 7,
-            expires_at: now + 300,
-            name: None,
-            handle: None,
-            addresses: vec![Address::new("tcp://127.0.0.1:7000").unwrap()],
-        }
-        .sign(&id)
-        .unwrap();
-        let wire = encode_signed_record(&rec).unwrap();
-        let (dec, parsed) = decode_and_verify_record(&wire, now, Some(&id.peer_id())).unwrap();
-        assert_eq!(dec, rec);
-        assert_eq!(parsed.peer, id.peer_id());
-        assert!(decode_and_verify_record(&wire, now + 500, Some(&id.peer_id())).is_err());
-        let other = Identity::generate().peer_id();
-        assert!(decode_and_verify_record(&wire, now, Some(&other)).is_err());
+        let kp = libp2p::identity::Keypair::ed25519_from_bytes(id.seed()).unwrap();
+        let mut want = b"/ipns/".to_vec();
+        want.extend_from_slice(&kp.public().to_peer_id().to_bytes());
+        assert_eq!(key.as_ref(), &want[..]);
     }
 }

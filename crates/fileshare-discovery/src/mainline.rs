@@ -157,7 +157,7 @@ impl MainlineDiscovery {
             let dht_bg = dht.clone();
             let id_bg = identity.clone();
             let latest_bg = latest_record.clone();
-            let timeout = Duration::from_secs(config.lookup_timeout_secs.max(1));
+            let timeout = Duration::from_secs(config.publish_timeout_secs.max(1));
             let interval_secs = config.refresh_interval_secs.max(10);
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(interval_secs));
@@ -209,6 +209,10 @@ impl MainlineDiscovery {
         Duration::from_secs(self.config.lookup_timeout_secs.max(1))
     }
 
+    fn publish_timeout(&self) -> Duration {
+        Duration::from_secs(self.config.publish_timeout_secs.max(1))
+    }
+
     fn next_peer_seq(&self, record_seq: u64) -> i64 {
         let candidate = i64::try_from(record_seq).unwrap_or(i64::MAX).max(1);
         let mut g = self.last_peer_seq.lock().unwrap();
@@ -246,7 +250,7 @@ impl Discovery for MainlineDiscovery {
             &value,
             seq,
             PEER_SALT,
-            self.lookup_timeout(),
+            self.publish_timeout(),
         )
         .await?;
 
@@ -279,7 +283,7 @@ impl Discovery for MainlineDiscovery {
             &value,
             seq,
             &salt,
-            self.lookup_timeout(),
+            self.publish_timeout(),
         )
         .await
     }
@@ -294,6 +298,12 @@ impl Discovery for MainlineDiscovery {
     }
 }
 
+/// Wait (bounded) until the node has joined the DHT: a put or get issued
+/// right after start finds no nodes and fails.
+async fn joined(dht: &AsyncDht) {
+    let _ = tokio::time::timeout(Duration::from_secs(30), dht.bootstrapped()).await;
+}
+
 async fn put_mutable_with_retry(
     dht: &AsyncDht,
     signer: SigningKey,
@@ -302,11 +312,23 @@ async fn put_mutable_with_retry(
     salt: &[u8],
     timeout: Duration,
 ) -> Result<()> {
+    joined(dht).await;
     let pubkey = signer.verifying_key().to_bytes();
-    let item = MutableItem::new(signer.clone(), value, seq, Some(salt));
-    let res = tokio::time::timeout(timeout, dht.put_mutable(item, None))
-        .await
-        .map_err(|_| Error::Timeout)?;
+    let mut res = None;
+    // The routing table can still be thin just after bootstrap.
+    for attempt in 0..3 {
+        let item = MutableItem::new(signer.clone(), value, seq, Some(salt));
+        let r = tokio::time::timeout(timeout, dht.put_mutable(item, None))
+            .await
+            .map_err(|_| Error::Timeout)?;
+        let no_nodes = matches!(r, Err(PutMutableError::Query(_)));
+        res = Some(r);
+        if !no_nodes || attempt == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    let res = res.expect("at least one attempt");
 
     match res {
         Ok(_) => Ok(()),
@@ -344,6 +366,7 @@ async fn get_mutable_records(
     expected_peer: Option<&PeerId>,
     timeout: Duration,
 ) -> Result<Vec<SignedPeerRecord>> {
+    joined(dht).await;
     let mut stream = dht.get_mutable(public_key, Some(salt), None);
     let mut out = Vec::new();
     let deadline = tokio::time::Instant::now() + timeout;
