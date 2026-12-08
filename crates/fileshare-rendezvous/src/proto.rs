@@ -44,6 +44,18 @@ pub enum ProtoError {
     InvalidField(String),
 }
 
+/// Transport-agnostic hub frame representation (WebSocket or QUIC).
+#[derive(Clone, Debug)]
+pub enum HubFrame {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+/// Transport error passed to [`crate::server::Hub::serve_stream`].
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct HubTransportError(pub String);
+
 /// Server-advertised limits sent inside the authentication challenge.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
@@ -65,6 +77,9 @@ pub struct Limits {
     /// presents only passes from these issuers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pass_issuers: Vec<PeerId>,
+    /// Optional operator group tags advertised by this relay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
 }
 
 /// Relay access policy, as advertised to clients.
@@ -141,6 +156,7 @@ impl Default for Limits {
             turn: Vec::new(),
             relay_access: RelayAccess::Open,
             pass_issuers: Vec::new(),
+            groups: Vec::new(),
         }
     }
 }

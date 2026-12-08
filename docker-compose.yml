@@ -13,6 +13,7 @@ services:
       # X-Forwarded-For it sets can be trusted. Use "8080:8080" and set
       # FILESHARE_TRUST_PROXY_HEADERS=false if there is no proxy.
       - "127.0.0.1:8080:8080"
+      - "4433:4433/udp"           # QUIC rendezvous/relay (when FILESHARE_QUIC_RELAY_ENABLED=true)
       - "3478:3478/udp"           # STUN
       - "3479:3479/udp"           # TURN control
       - "49160-49200:49160-49200/udp"  # TURN relayed sockets

@@ -139,6 +139,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    let mut hub_identity = None;
     let hub = if cfg.rendezvous.enabled {
         let id_path = cfg.identity_path();
         let identity = Identity::load_or_create(&id_path).map_err(|e| {
@@ -179,6 +180,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else if cfg.turn.enabled {
             tracing::info!("TURN runs without turn.shared_secret: clients get no TURN logins");
         }
+        hub_identity = Some(identity.clone());
         let hub = Hub::new(identity, hub_cfg);
         let usage_path = cfg.data_dir.join("relay-usage.json");
         if let Ok(bytes) = std::fs::read(&usage_path) {
@@ -203,6 +205,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?;
         tracing::info!(bind = %cfg.stun.bind, "STUN Binding UDP server listening");
         Some(tokio::spawn(stun::run_stun_server(udp, shutdown_rx.clone())))
+    } else {
+        None
+    };
+
+    let quic_handle = if cfg.rendezvous.quic_enabled {
+        match (hub.clone(), hub_identity) {
+            (Some(h), Some(id)) => {
+                let sans: Vec<String> = cfg.public_host.iter().cloned().collect();
+                let ep = fileshare_rendezvous::quic::bind_quic_server(
+                    cfg.rendezvous.quic_bind,
+                    &id,
+                    &sans,
+                )
+                .map_err(|e| {
+                    eprintln!(
+                        "CRITICAL: Failed to bind QUIC relay UDP socket {}: {e}",
+                        cfg.rendezvous.quic_bind
+                    );
+                    std::io::Error::other(e.to_string())
+                })?;
+                let bound = ep.local_addr().unwrap_or(cfg.rendezvous.quic_bind);
+                tracing::info!(bind = %bound, "QUIC relay server listening");
+                Some(tokio::spawn(fileshare_rendezvous::quic::serve_quic(
+                    ep,
+                    h,
+                    shutdown_rx.clone(),
+                )))
+            }
+            _ => None,
+        }
     } else {
         None
     };
@@ -294,6 +326,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(h) = stun_handle {
         let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
     }
+    if let Some(h) = quic_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+    }
     if let Some(h) = sweeper_handle {
         let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
     }
@@ -341,12 +376,23 @@ async fn shutdown_signal() {
     }
 }
 
+async fn share_target_without_worker() -> Response {
+    (
+        StatusCode::SEE_OTHER,
+        [(axum::http::header::LOCATION, "/?share=unavailable")],
+    )
+        .into_response()
+}
+
 fn build_app(state: Arc<AppState>) -> Router {
     let max_upload = state.max_upload_size;
     let mut router = Router::new()
         .route("/", get(serve_app_index))
         .route("/assets/{file}", get(serve_app_asset))
         .route("/{file}", get(serve_app_root_file))
+        // The PWA's share target. The service worker answers this POST and
+        // keeps the files; this only runs before it is installed.
+        .route("/share-target", post(share_target_without_worker))
         .route("/p2p", get(show_p2p))
         .route("/static/v2/{file}", get(serve_v2_static))
         .route("/ws", get(ws_gone));
@@ -611,6 +657,7 @@ async fn serve_v2_static(Path(file): Path<String>) -> Response {
         "client.js" => Some(include_str!("../static/v2/client.js")),
         "identity.js" => Some(include_str!("../static/v2/identity.js")),
         "noise.js" => Some(include_str!("../static/v2/noise.js")),
+        "pool.js" => Some(include_str!("../static/v2/pool.js")),
         "rendezvous.js" => Some(include_str!("../static/v2/rendezvous.js")),
         "vendor.js" => Some(include_str!("../static/v2/vendor.js")),
         "wire.js" => Some(include_str!("../static/v2/wire.js")),
@@ -1627,6 +1674,7 @@ bind = "0.0.0.0:3478"
             "client.js",
             "identity.js",
             "noise.js",
+            "pool.js",
             "rendezvous.js",
             "vendor.js",
             "wire.js",

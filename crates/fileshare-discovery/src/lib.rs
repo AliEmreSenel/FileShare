@@ -11,8 +11,9 @@
 //! * `kad` — IPFS / `rust-libp2p` Kademlia DHT.
 //! * `nostr` — Nostr relays (NIP-01 parameterized replaceable events).
 
-mod common;
+pub mod common;
 pub mod config;
+pub use common::{RelayAnnouncement, SignedRelayAnnouncement, RELAY_ANNOUNCE_TTL_SECS};
 
 #[cfg(feature = "kad")]
 pub mod ipns;

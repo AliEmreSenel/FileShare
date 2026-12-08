@@ -372,3 +372,42 @@ async fn probe_dials_back_to_the_callers_own_address() {
     assert!(c.probe(free).await.is_err());
     assert!(c.probe(0).await.is_err());
 }
+
+#[tokio::test]
+async fn v2_common_and_group_passes_enforce_groups_on_hub() {
+    let issuer = Identity::generate();
+    let alice = Identity::generate();
+    let bob = Identity::generate();
+
+    let mut cfg = HubConfig::default();
+    cfg.relay.access = RelayAccess::Pass;
+    cfg.relay.trusted_issuers = vec![issuer.peer_id()];
+    cfg.relay.groups = vec!["crew".into()];
+    let srv = Server::start(cfg).await;
+
+    // A common group pass for "crew" authorizes any peer on this relay.
+    let crew_pass = RelayPassBody::new_v2(
+        issuer.peer_id(),
+        None,
+        Some("crew".into()),
+        now_secs(),
+        3600,
+    )
+    .sign(&issuer)
+    .unwrap();
+    let other_group_pass = RelayPassBody::new_v2(
+        issuer.peer_id(),
+        None,
+        Some("other".into()),
+        now_secs(),
+        3600,
+    )
+    .sign(&issuer)
+    .unwrap();
+
+    let c_alice = srv.client(&alice, vec![crew_pass]).await;
+    assert!(c_alice.relay_usage().await.unwrap().authorized);
+
+    let c_bob = srv.client(&bob, vec![other_group_pass]).await;
+    assert!(!c_bob.relay_usage().await.unwrap().authorized);
+}

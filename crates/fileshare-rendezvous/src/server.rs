@@ -7,6 +7,7 @@ use crate::proto::{
     MailboxEntry, RelayAccess, RelayUsage, ServerMsg, TurnCredential, MAX_RELAY_FRAME_BYTES,
     MAX_TEXT_FRAME_BYTES,
 };
+pub use crate::proto::{HubFrame, HubTransportError};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -119,6 +120,8 @@ pub struct RelayPolicy {
     pub require: RelayRequire,
     /// Issuers whose passes are accepted (with [`RelayAccess::Pass`]).
     pub trusted_issuers: Vec<PeerId>,
+    /// Operator group tags advertised by this relay.
+    pub groups: Vec<String>,
     /// Relay bandwidth across all peers, bytes/s. 0 = unlimited.
     pub global_bytes_per_sec: u64,
     /// Relay channels across all peers. 0 = unlimited.
@@ -165,6 +168,8 @@ pub struct RelayPolicyConfig {
     pub require: String,
     /// Peer ids whose passes are accepted. `"self"` is the hub's own key.
     pub trusted_issuers: Vec<String>,
+    /// Operator group tags advertised by this relay (optional).
+    pub groups: Vec<String>,
     pub global_bytes_per_sec: u64,
     pub max_total_channels: usize,
     pub daily_bytes_per_peer: u64,
@@ -178,6 +183,7 @@ impl Default for RelayPolicyConfig {
             access: RelayAccess::Open,
             require: "either".into(),
             trusted_issuers: Vec::new(),
+            groups: Vec::new(),
             global_bytes_per_sec: 0,
             max_total_channels: 0,
             daily_bytes_per_peer: 0,
@@ -231,10 +237,19 @@ impl RelayPolicyConfig {
         if self.access == RelayAccess::Pass && self.trusted_issuers.is_empty() {
             return Err("relay access \"pass\" needs at least one trusted issuer".into());
         }
+        let mut groups: Vec<String> = self
+            .groups
+            .iter()
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty() && g.len() <= crate::pass::MAX_GROUP_LEN)
+            .collect();
+        groups.sort();
+        groups.dedup();
         Ok(RelayPolicy {
             access: self.access,
             require,
             trusted_issuers,
+            groups,
             global_bytes_per_sec: self.global_bytes_per_sec,
             max_total_channels: self.max_total_channels,
             daily_bytes_per_peer: self.daily_bytes_per_peer,
@@ -255,18 +270,6 @@ pub struct UsageRecord {
     pub month: u64,
     pub month_bytes: u64,
 }
-
-/// Transport-agnostic WebSocket frame representation.
-#[derive(Clone, Debug)]
-pub enum HubFrame {
-    Text(String),
-    Binary(Vec<u8>),
-}
-
-/// Transport error passed to [`Hub::serve_stream`].
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct HubTransportError(pub String);
 
 #[derive(Clone)]
 enum Outbound {
@@ -639,7 +642,10 @@ impl Hub {
             let me = self.identity.peer_id();
             let best = passes
                 .iter()
-                .filter(|p| p.verify_for(peer, &me, &policy.trusted_issuers, now).is_ok())
+                .filter(|p| {
+                    p.verify_for_groups(peer, &me, &policy.trusted_issuers, &policy.groups, now)
+                        .is_ok()
+                })
                 .max_by_key(|p| p.body.not_after);
             if let Some(p) = best {
                 g.authorized = true;
@@ -738,6 +744,7 @@ impl Hub {
         } else {
             Vec::new()
         };
+        l.groups = self.config.relay.groups.clone();
         l
     }
 
@@ -1501,12 +1508,12 @@ impl Hub {
                 let target = SocketAddr::new(ip, port);
                 let probing = self.probing.clone();
                 tokio::spawn(async move {
-                    let (server, error) = match probe_hub(target).await {
-                        Ok(p) => (Some(p), None),
-                        Err(e) => (None, Some(e)),
+                    let (target_url, server, error) = match probe_hub(target).await {
+                        Ok((u, p)) => (u, Some(p), None),
+                        Err(e) => (format!("wss://{target}/v2/ws"), None, Some(e)),
                     };
                     probing.lock().unwrap().remove(&conn_id);
-                    let msg = ServerMsg::Probe { id, target: format!("ws://{target}/v2/ws"), server, error };
+                    let msg = ServerMsg::Probe { id, target: target_url, server, error };
                     if let Ok(json) = msg.encode_json() {
                         let _ = ctl_tx.send(Outbound::Text(json)).await;
                     }
@@ -1902,12 +1909,20 @@ impl<S: Send + Sync> FromRequestParts<S> for MaybeConnectInfo {
     }
 }
 
-/// Open `ws://target/v2/ws` and return the key in its challenge.
-async fn probe_hub(target: SocketAddr) -> Result<PeerId, String> {
-    crate::pool::describe_relay(&format!("ws://{target}/v2/ws"), Duration::from_secs(5))
-        .await
-        .map(|(id, _)| id)
-        .map_err(|e| e.to_string())
+/// Open `wss://target/v2/ws` (peer-key-verified) or fall back to
+/// `ws://target/v2/ws`, returning `(url, key)` from its challenge.
+async fn probe_hub(target: SocketAddr) -> Result<(String, PeerId), String> {
+    let wss = format!("wss://{target}/v2/ws");
+    match crate::pool::describe_relay_pinned(&wss, None, Duration::from_secs(3)).await {
+        Ok((id, _)) => Ok((wss, id)),
+        Err(wss_err) => {
+            let ws = format!("ws://{target}/v2/ws");
+            crate::pool::describe_relay_pinned(&ws, None, Duration::from_secs(3))
+                .await
+                .map(|(id, _)| (ws, id))
+                .map_err(|ws_err| format!("{wss_err}; {ws_err}"))
+        }
+    }
 }
 
 /// Client IP set by a trusted reverse proxy: the first `X-Forwarded-For`

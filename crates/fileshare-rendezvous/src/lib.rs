@@ -11,4 +11,5 @@ pub mod client;
 pub mod pass;
 pub mod pool;
 pub mod proto;
+pub mod quic;
 pub mod server;
