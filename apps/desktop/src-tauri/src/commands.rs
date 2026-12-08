@@ -1005,12 +1005,20 @@ pub struct BlipPerson {
 fn group_blip_devices(devices: Vec<fileshare_ipc::BlipDeviceInfo>) -> Vec<BlipPerson> {
     let mut out: Vec<BlipPerson> = Vec::new();
     for d in devices {
-        let device = if d.device_name.trim().is_empty() { d.device_id.clone() } else { d.device_name.clone() };
+        let device = if !d.device_name.trim().is_empty() {
+            Some(d.device_name.clone())
+        } else if !d.device_id.trim().is_empty() {
+            Some(d.device_id.clone())
+        } else {
+            None
+        };
         if let Some(p) = out.iter_mut().find(|p| p.user_id == d.user_id) {
             p.online |= d.online;
             p.blip_contact |= d.is_contact;
-            if !p.devices.contains(&device) {
-                p.devices.push(device);
+            if let Some(device) = device {
+                if !p.devices.contains(&device) {
+                    p.devices.push(device);
+                }
             }
             continue;
         }
@@ -1023,7 +1031,7 @@ fn group_blip_devices(devices: Vec<fileshare_ipc::BlipDeviceInfo>) -> Vec<BlipPe
             user_id: d.user_id,
             name,
             online: d.online,
-            devices: vec![device],
+            devices: device.into_iter().collect(),
             saved: false,
             blip_contact: d.is_contact,
         });
@@ -1097,6 +1105,15 @@ impl BackendService {
                 });
             }
         }
+        // Sync any locally saved contacts that aren't yet registered on the
+        // Blip server so those accounts can see our devices and online status.
+        for p in &people {
+            if p.saved && !p.blip_contact {
+                if let Err(e) = self.backend.blip_set_contact(p.user_id.clone(), true).await {
+                    tracing::debug!(user_id = %p.user_id, "syncing saved Blip contact failed: {e}");
+                }
+            }
+        }
         Ok(people)
     }
 
@@ -1114,23 +1131,37 @@ impl BackendService {
         Ok(people)
     }
 
-    pub fn blip_save_contact(&self, user_id: String, name: String) -> Result<(), String> {
+    pub async fn blip_save_contact(&self, user_id: String, name: String) -> Result<(), String> {
         let user_id = user_id.trim().to_string();
         if user_id.is_empty() {
             return Err("missing Blip account id".into());
         }
-        let mut prefs = self.prefs.write().unwrap();
-        match prefs.blip_contacts.iter_mut().find(|c| c.user_id == user_id) {
-            Some(c) => c.name = name,
-            None => prefs.blip_contacts.push(crate::prefs::SavedBlipContact { user_id, name }),
+        {
+            let mut prefs = self.prefs.write().unwrap();
+            match prefs.blip_contacts.iter_mut().find(|c| c.user_id == user_id) {
+                Some(c) => c.name = name,
+                None => prefs
+                    .blip_contacts
+                    .push(crate::prefs::SavedBlipContact { user_id: user_id.clone(), name }),
+            }
+            prefs.save(&self.prefs_path)?;
         }
-        prefs.save(&self.prefs_path)
+        if let Err(e) = self.backend.blip_set_contact(user_id.clone(), true).await {
+            tracing::warn!(%user_id, "adding Blip contact on server failed: {e}");
+        }
+        Ok(())
     }
 
-    pub fn blip_forget_contact(&self, user_id: String) -> Result<(), String> {
-        let mut prefs = self.prefs.write().unwrap();
-        prefs.blip_contacts.retain(|c| c.user_id != user_id);
-        prefs.save(&self.prefs_path)
+    pub async fn blip_forget_contact(&self, user_id: String) -> Result<(), String> {
+        {
+            let mut prefs = self.prefs.write().unwrap();
+            prefs.blip_contacts.retain(|c| c.user_id != user_id);
+            prefs.save(&self.prefs_path)?;
+        }
+        if let Err(e) = self.backend.blip_set_contact(user_id.clone(), false).await {
+            tracing::warn!(%user_id, "removing Blip contact on server failed: {e}");
+        }
+        Ok(())
     }
 
     pub async fn blip_send(&self, user_id: String, paths: Vec<String>) -> Result<String, String> {
@@ -1180,13 +1211,20 @@ pub async fn blip_search(state: State<'_, AppState>, query: String) -> Result<Ve
 }
 
 #[tauri::command]
-pub fn blip_save_contact(state: State<'_, AppState>, user_id: String, name: String) -> Result<(), String> {
-    state.0.blip_save_contact(user_id, name)
+pub async fn blip_save_contact(
+    state: State<'_, AppState>,
+    user_id: String,
+    name: String,
+) -> Result<(), String> {
+    state.0.blip_save_contact(user_id, name).await
 }
 
 #[tauri::command]
-pub fn blip_forget_contact(state: State<'_, AppState>, user_id: String) -> Result<(), String> {
-    state.0.blip_forget_contact(user_id)
+pub async fn blip_forget_contact(
+    state: State<'_, AppState>,
+    user_id: String,
+) -> Result<(), String> {
+    state.0.blip_forget_contact(user_id).await
 }
 
 #[tauri::command]

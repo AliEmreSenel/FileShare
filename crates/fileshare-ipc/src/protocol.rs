@@ -166,6 +166,7 @@ pub mod methods {
     pub const BLIP_LOGIN_COMPLETE: &str = "blip.login.complete";
     pub const BLIP_LOGOUT: &str = "blip.logout";
     pub const BLIP_CONTACTS: &str = "blip.contacts";
+    pub const BLIP_SET_CONTACT: &str = "blip.set_contact";
     pub const BLIP_SEARCH: &str = "blip.search";
     pub const BLIP_SEND: &str = "blip.send";
     pub const BLIP_ACCEPT: &str = "blip.accept";

@@ -91,6 +91,14 @@ pub trait Backend: Send + Sync + 'static {
     async fn blip_login_complete(&self, code: String) -> Result<BlipLoginResult>;
     async fn blip_logout(&self) -> Result<()>;
     async fn blip_contacts(&self) -> Result<Vec<BlipDeviceInfo>>;
+    /// Add or remove a Blip account as a contact on the Blip server. Blip
+    /// only exposes our devices and online presence to accounts we have added
+    /// as contacts.
+    async fn blip_set_contact(&self, _user_id: String, _add: bool) -> Result<()> {
+        Err(IpcError::Protocol(
+            "Blip contacts are not supported here".into(),
+        ))
+    }
     async fn blip_search(&self, query: String, limit: Option<u32>) -> Result<Vec<BlipDeviceInfo>>;
     async fn blip_send(&self, to: String, paths: Vec<PathBuf>) -> Result<TransferId>;
     async fn blip_accept(&self, id: TransferId, dest: Option<PathBuf>) -> Result<()>;
@@ -290,6 +298,16 @@ async fn dispatch_inner(backend: &dyn Backend, req: &RpcRequest) -> Result<serde
         methods::BLIP_CONTACTS => {
             let r = backend.blip_contacts().await?;
             Ok(serde_json::to_value(r)?)
+        }
+        methods::BLIP_SET_CONTACT => {
+            #[derive(serde::Deserialize)]
+            struct P {
+                user_id: String,
+                add: bool,
+            }
+            let p: P = parse_params(&req.params)?;
+            backend.blip_set_contact(p.user_id, p.add).await?;
+            Ok(serde_json::Value::Bool(true))
         }
         methods::BLIP_SEARCH => {
             let p: BlipSearchParams = parse_params(&req.params)?;

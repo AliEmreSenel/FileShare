@@ -457,6 +457,16 @@ impl Backend for IpcBackend {
             .await
     }
 
+    async fn blip_set_contact(&self, user_id: String, add: bool) -> Result<()> {
+        let _: bool = self
+            .call(
+                methods::BLIP_SET_CONTACT,
+                serde_json::json!({ "user_id": user_id, "add": add }),
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn blip_search(&self, query: String, limit: Option<u32>) -> Result<Vec<BlipDeviceInfo>> {
         self.call(methods::BLIP_SEARCH, BlipSearchParams { query, limit })
             .await
