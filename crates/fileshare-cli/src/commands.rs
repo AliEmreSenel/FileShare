@@ -75,6 +75,9 @@ pub enum Command {
         /// Optional message shown to the receiver.
         #[arg(short, long)]
         message: Option<String>,
+        /// Local identity slug to send from (default: contact's preferred or active default).
+        #[arg(long)]
+        from: Option<String>,
         /// Queue the offer and return immediately instead of waiting for completion.
         #[arg(long)]
         no_wait: bool,
@@ -166,6 +169,33 @@ pub enum Command {
     Blip(BlipCmd),
     /// Relay passes and relay usage.
     Relay(crate::relay::RelayCmd),
+    /// Manage multiple local device identities (`fsh id list|create|rename|delete|default`).
+    #[command(visible_alias = "identity")]
+    Id(IdCmd),
+}
+
+#[derive(Debug, Args)]
+pub struct IdCmd {
+    #[command(subcommand)]
+    pub sub: Option<IdSub>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum IdSub {
+    /// List configured device identities.
+    List,
+    /// Create a new device identity keypair.
+    Create {
+        label: String,
+        #[arg(long)]
+        slug: Option<String>,
+    },
+    /// Rename an identity label.
+    Rename { slug: String, label: String },
+    /// Delete a non-default identity and its keypair.
+    Delete { slug: String },
+    /// Set the default identity slug for future sessions and outbound sends.
+    Default { slug: String },
 }
 
 #[derive(Debug, Args)]
@@ -199,6 +229,9 @@ pub enum PeersSub {
         auto_accept: Option<bool>,
         #[arg(long)]
         dest_dir: Option<PathBuf>,
+        /// Preferred local identity slug for outbound transfers to this peer (empty clears).
+        #[arg(long)]
+        identity: Option<String>,
     },
 }
 
@@ -374,11 +407,12 @@ async fn execute(cli: Cli) -> Result<(), String> {
             paths,
             to,
             message,
+            from,
             no_wait,
         } => {
             let abs_paths = resolve_abs_paths(&paths)?;
             let tid = b
-                .send(to, abs_paths, message)
+                .send_as(to, abs_paths, message, from)
                 .await
                 .map_err(|e| e.to_string())?;
             let wait_for_done = !no_wait;
@@ -508,6 +542,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 verified: Some(!unverify),
                 auto_accept: auto,
                 dest_dir,
+                preferred_identity: None,
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -530,6 +565,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
         Command::Config(cmd) => handle_config(b.clone(), cmd, cli.json).await,
         Command::Blip(cmd) => handle_blip(b.clone(), cmd, cli.json).await,
         Command::Relay(cmd) => crate::relay::handle_relay(b.clone(), cmd, cli.json).await,
+        Command::Id(cmd) => handle_id(b.clone(), cmd, cli.json).await,
         Command::Daemon(_) => unreachable!(),
     };
 
@@ -584,18 +620,24 @@ async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<
             verified,
             auto_accept,
             dest_dir,
+            identity,
         } => {
             let peer_id = parse_peer_id(&peer)?;
             let dest_dir = match dest_dir {
                 Some(d) => Some(Some(absolutize_path(d)?)),
                 None => None,
             };
+            let preferred_identity = identity.map(|s| {
+                let t = s.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            });
             b.peers_update(PeersUpdateParams {
                 peer: peer_id,
                 name,
                 verified,
                 auto_accept,
                 dest_dir,
+                preferred_identity,
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -604,6 +646,81 @@ async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<
                 &serde_json::json!({ "ok": true, "peer": peer_id.to_string() }),
                 &format!("Updated peer {peer_id}."),
             )
+        }
+    }
+}
+
+async fn handle_id(b: Arc<dyn Backend>, cmd: IdCmd, json: bool) -> Result<(), String> {
+    match cmd.sub.unwrap_or(IdSub::List) {
+        IdSub::List => {
+            let res = b
+                .call_ext("identities.list", serde_json::json!({}))
+                .await
+                .map_err(|e| e.to_string())?;
+            if json {
+                print_json(&res)?;
+            } else {
+                let def = res["default"].as_str().unwrap_or("default");
+                for r in res["identities"].as_array().cloned().unwrap_or_default() {
+                    let slug = r["slug"].as_str().unwrap_or("?");
+                    let star = if slug == def { "*" } else { " " };
+                    println!(
+                        "{star} {:<16} {} [{}] {}",
+                        slug,
+                        r["label"].as_str().unwrap_or(""),
+                        r["fingerprint"].as_str().unwrap_or(""),
+                        r["peer_id"].as_str().unwrap_or(""),
+                    );
+                }
+            }
+            Ok(())
+        }
+        IdSub::Create { label, slug } => {
+            let res = b
+                .call_ext(
+                    "identities.create",
+                    serde_json::json!({ "label": label, "slug": slug }),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            if json {
+                print_json(&res)?;
+            } else {
+                println!(
+                    "Created identity {} ({}) [{}]",
+                    res["slug"].as_str().unwrap_or("?"),
+                    res["label"].as_str().unwrap_or(""),
+                    res["fingerprint"].as_str().unwrap_or(""),
+                );
+            }
+            Ok(())
+        }
+        IdSub::Rename { slug, label } => {
+            let res = b
+                .call_ext(
+                    "identities.rename",
+                    serde_json::json!({ "slug": slug, "label": label }),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            print_ok(json, &res, &format!("Renamed identity {slug}."))
+        }
+        IdSub::Delete { slug } => {
+            let res = b
+                .call_ext("identities.delete", serde_json::json!({ "slug": slug }))
+                .await
+                .map_err(|e| e.to_string())?;
+            print_ok(json, &res, &format!("Deleted identity {slug}."))
+        }
+        IdSub::Default { slug } => {
+            let res = b
+                .call_ext(
+                    "identities.set_default",
+                    serde_json::json!({ "slug": slug }),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            print_ok(json, &res, &format!("Default identity set to {slug}."))
         }
     }
 }

@@ -39,6 +39,10 @@ pub struct RelaySection {
     /// Look for relays in the public DHT directory that accept this device
     /// (open ones, or ones trusting an issuer of our passes).
     pub find_relays: bool,
+    /// Preferred relay URLs or keys (`relay.star`).
+    pub starred_relays: Vec<String>,
+    /// Operator relay group names to subscribe to when discovering relays.
+    pub relay_groups: Vec<String>,
     /// Most relays to use from the directory.
     pub max_relays: usize,
     /// Serve as a relay for other peers: "off", "auto" (only when the
@@ -78,6 +82,8 @@ impl Default for RelaySection {
             passes: Vec::new(),
             use_relays: Vec::new(),
             find_relays: false,
+            starred_relays: Vec::new(),
+            relay_groups: Vec::new(),
             max_relays: 2,
             serve: RelayServe::Off,
             listen: std::net::SocketAddr::from(([0, 0, 0, 0], 7480)),
@@ -136,6 +142,9 @@ pub struct NodeSection {
     pub keep_partial_on_cancel: bool,
     pub max_sessions_per_peer: usize,
     pub advertise_addresses: Vec<String>,
+    pub compress: bool,
+    pub dedup: bool,
+    pub chunking: fileshare_core::engine::ChunkingMode,
 }
 
 impl Default for NodeSection {
@@ -149,6 +158,9 @@ impl Default for NodeSection {
             keep_partial_on_cancel: false,
             max_sessions_per_peer: 4,
             advertise_addresses: Vec::new(),
+            compress: true,
+            dedup: true,
+            chunking: fileshare_core::engine::ChunkingMode::Fixed,
         }
     }
 }
@@ -371,6 +383,9 @@ impl DaemonConfig {
         nc.max_inflight = self.node.max_inflight.max(1);
         nc.keep_partial_on_cancel = self.node.keep_partial_on_cancel;
         nc.max_sessions_per_peer = self.node.max_sessions_per_peer.max(1);
+        nc.compress = self.node.compress;
+        nc.dedup = self.node.dedup;
+        nc.chunking = self.node.chunking;
         nc.request_timeout = Duration::from_secs(20);
         nc
     }

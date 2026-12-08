@@ -44,6 +44,15 @@ pub trait Backend: Send + Sync + 'static {
         paths: Vec<PathBuf>,
         message: Option<String>,
     ) -> Result<TransferId>;
+    async fn send_as(
+        &self,
+        to: String,
+        paths: Vec<PathBuf>,
+        message: Option<String>,
+        _from_identity: Option<String>,
+    ) -> Result<TransferId> {
+        self.send(to, paths, message).await
+    }
     async fn accept(
         &self,
         id: TransferId,
@@ -188,7 +197,9 @@ async fn dispatch_inner(backend: &dyn Backend, req: &RpcRequest) -> Result<serde
         }
         methods::SEND => {
             let p: SendParams = parse_params(&req.params)?;
-            let id = backend.send(p.to, p.paths, p.message).await?;
+            let id = backend
+                .send_as(p.to, p.paths, p.message, p.from_identity)
+                .await?;
             Ok(serde_json::to_value(SendResult { id })?)
         }
         methods::ACCEPT => {

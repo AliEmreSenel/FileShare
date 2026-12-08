@@ -284,8 +284,26 @@ impl Backend for IpcBackend {
         paths: Vec<PathBuf>,
         message: Option<String>,
     ) -> Result<TransferId> {
+        self.send_as(to, paths, message, None).await
+    }
+
+    async fn send_as(
+        &self,
+        to: String,
+        paths: Vec<PathBuf>,
+        message: Option<String>,
+        from_identity: Option<String>,
+    ) -> Result<TransferId> {
         let res: SendResult = self
-            .call(methods::SEND, SendParams { to, paths, message })
+            .call(
+                methods::SEND,
+                SendParams {
+                    to,
+                    paths,
+                    message,
+                    from_identity,
+                },
+            )
             .await?;
         Ok(res.id)
     }

@@ -142,6 +142,7 @@ async fn full_transfer_and_methods_over_ipc() {
         verified: Some(true),
         auto_accept: Some(false),
         dest_dir: None,
+        preferred_identity: None,
     })
     .await
     .unwrap();
