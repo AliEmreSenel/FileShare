@@ -1,0 +1,195 @@
+<script lang="ts">
+  import Avatar from './Avatar.svelte';
+  import Icon from './Icon.svelte';
+  import { baseName } from '../lib/api';
+  import { formatBytes, formatSpeed, getStatusInfo } from '../lib/format';
+  import type { TransferSummary } from '../lib/types';
+
+  export let t: TransferSummary;
+  export let speed = 0;
+  export let onOpen: (t: TransferSummary) => void;
+  export let onAccept: (t: TransferSummary) => void;
+  export let onDecline: (t: TransferSummary) => void;
+  export let onPause: (id: string) => void;
+  export let onResume: (id: string) => void;
+  export let onCancel: (id: string) => void;
+  export let onRetry: (id: string) => void;
+  export let onRemove: (id: string) => void;
+
+  $: name = t.peer_name || `Device ${t.peer_fingerprint.slice(0, 6)}`;
+  $: info = getStatusInfo(t.status, t.paused_local, t.paused_remote);
+  $: incoming = t.role === 'Receiver';
+  $: needsDecision = t.status === 'AwaitingDecision';
+  $: active = t.status === 'Active';
+  $: pct = t.bytes_total > 0 ? Math.min(100, (t.bytes_done / t.bytes_total) * 100) : 0;
+  $: what = describeFiles(t);
+  $: line = statusLine();
+
+  function describeFiles(t: TransferSummary): string {
+    const roots = [...new Set(t.files.map((f) => f.path.split(/[\\/]/)[0]))];
+    const first = roots.length ? baseName(roots[0]) : 'files';
+    if (roots.length <= 1 && t.files.length === 1) return first;
+    if (roots.length === 1) return `${first} (${t.files.length} files)`;
+    return `${first} and ${roots.length - 1} more`;
+  }
+
+  function statusLine(): string {
+    const size = formatBytes(t.bytes_total);
+    if (needsDecision) return `wants to send ${what} · ${size}`;
+    if (t.status === 'Offered') return `${what} · waiting for them to accept`;
+    if (active) {
+      if (info.isPaused) return `${what} · ${info.label.toLowerCase()}`;
+      const rate = speed > 0 ? ` · ${formatSpeed(speed)}` : '';
+      return `${what} · ${formatBytes(t.bytes_done)} of ${size}${rate}`;
+    }
+    if (t.status === 'Completed') return `${incoming ? 'Received' : 'Sent'} ${what} · ${size}`;
+    return `${what} · ${info.label.toLowerCase()}${info.reason ? `: ${info.reason}` : ''}`;
+  }
+</script>
+
+<div class="row" class:attention={needsDecision}>
+  <button type="button" class="tap" onclick={() => onOpen(t)}>
+    <Avatar {name} seed={t.peer} size={40} />
+    <span class="main">
+      <span class="title">
+        {#if needsDecision}{name}{:else}{incoming ? 'From' : 'To'} {name}{/if}
+      </span>
+      <span class="sub" class:bad={info.tone === 'danger'}>{line}</span>
+      {#if active}
+        <span class="bar"><span style="width:{pct}%" class:paused={info.isPaused}></span></span>
+      {/if}
+    </span>
+  </button>
+
+  <span class="actions">
+    {#if needsDecision}
+      <button type="button" class="btn" onclick={() => onDecline(t)}>Decline</button>
+      <button type="button" class="btn primary" onclick={() => onAccept(t)}>Accept</button>
+    {:else if active}
+      {#if t.paused_local}
+        <button type="button" class="icon-btn" aria-label="Resume" onclick={() => onResume(t.id)}>
+          <Icon name="play" size={18} />
+        </button>
+      {:else}
+        <button type="button" class="icon-btn" aria-label="Pause" onclick={() => onPause(t.id)}>
+          <Icon name="pause" size={18} />
+        </button>
+      {/if}
+      <button type="button" class="icon-btn" aria-label="Cancel" onclick={() => onCancel(t.id)}>
+        <Icon name="close" size={18} />
+      </button>
+    {:else if t.status === 'Offered'}
+      <button type="button" class="icon-btn" aria-label="Cancel" onclick={() => onCancel(t.id)}>
+        <Icon name="close" size={18} />
+      </button>
+    {:else if info.isTerminal}
+      {#if t.status !== 'Completed' && !incoming}
+        <button type="button" class="icon-btn" aria-label="Try again" onclick={() => onRetry(t.id)}>
+          <Icon name="retry" size={18} />
+        </button>
+      {/if}
+      <button type="button" class="icon-btn" aria-label="Remove from list" onclick={() => onRemove(t.id)}>
+        <Icon name="close" size={18} />
+      </button>
+    {/if}
+  </span>
+</div>
+
+<style>
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px 6px 0;
+  }
+
+  .row + :global(.row) {
+    border-top: 1px solid var(--line);
+  }
+
+  .tap {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 6px 0 6px 16px;
+    border: none;
+    background: transparent;
+    text-align: left;
+  }
+
+  .main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .title {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .sub {
+    font-size: 13px;
+    color: var(--text-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .sub.bad {
+    color: var(--danger);
+  }
+
+  .bar {
+    margin-top: 5px;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    overflow: hidden;
+  }
+
+  .bar span {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    border-radius: 999px;
+    transition: width 0.3s linear;
+  }
+
+  .bar span.paused {
+    background: var(--warn);
+  }
+
+  .actions {
+    display: flex;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .actions .btn {
+    min-height: 34px;
+    padding: 0 14px;
+    font-size: 14px;
+  }
+
+  @media (max-width: 420px) {
+    .attention {
+      flex-wrap: wrap;
+    }
+
+    .attention .actions {
+      width: 100%;
+      padding-left: 68px;
+    }
+
+    .attention .actions .btn {
+      flex: 1;
+    }
+  }
+</style>

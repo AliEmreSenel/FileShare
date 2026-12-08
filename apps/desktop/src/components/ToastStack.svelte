@@ -41,11 +41,11 @@
     justify-content: space-between;
     gap: 12px;
     padding: 11px 14px;
-    border-radius: var(--radius-md);
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    box-shadow: var(--shadow-md);
-    font-size: 13px;
+    border-radius: 14px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.2);
+    font-size: 14px;
     animation: slide-up 150ms var(--ease);
   }
 
@@ -54,13 +54,13 @@
   }
 
   .toast-success {
-    border-color: var(--success);
+    border-color: var(--ok);
   }
 
   .toast-close {
     background: transparent;
     border: none;
-    color: var(--text-muted);
+    color: var(--text-3);
     font-size: 18px;
     line-height: 1;
     padding: 0 4px;
@@ -70,7 +70,8 @@
     .toast-stack {
       right: 12px;
       left: 12px;
-      bottom: 72px;
+      top: calc(var(--safe-top) + 8px);
+      bottom: auto;
       max-width: none;
     }
   }
