@@ -1,7 +1,7 @@
 <script lang="ts">
   import Sheet from './Sheet.svelte';
   import Icon from './Icon.svelte';
-  import { baseName, isMobile, pickDestinationFolder } from '../lib/api';
+  import { baseName, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
   import { formatBytes, getStatusInfo, splitSasWords } from '../lib/format';
   import type { TransferSummary } from '../lib/types';
 
@@ -72,7 +72,7 @@
     {/each}
   </div>
 
-  {#if deciding && !isMobile}
+  {#if deciding && !isMobile && !isWeb}
     <h3 class="group-title">Save to</h3>
     <div class="group">
       <button type="button" class="cell" onclick={changeDest}>

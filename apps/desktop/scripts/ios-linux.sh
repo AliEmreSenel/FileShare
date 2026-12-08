@@ -121,7 +121,10 @@ fi
 # Mach-O linker on this host.
 # IOS_RUST_MANIFEST / IOS_CARGO_FEATURES let a crate wrapping this app (one
 # that adds daemon extensions) be built the same way.
-cargo rustc --manifest-path "${IOS_RUST_MANIFEST:-$TAURI_DIR/Cargo.toml}" \
+# Run from the crate's directory so its .cargo/config.toml applies.
+MANIFEST="${IOS_RUST_MANIFEST:-$TAURI_DIR/Cargo.toml}"
+cd "$(dirname "$MANIFEST")"
+cargo rustc --manifest-path "$MANIFEST" \
   --target aarch64-apple-ios \
   --lib \
   --crate-type staticlib \

@@ -10,3 +10,7 @@ if (import.meta.env.DEV && !('__TAURI_INTERNALS__' in window)) {
 } else {
   start();
 }
+
+if (import.meta.env.VITE_TARGET === 'web' && 'serviceWorker' in navigator && import.meta.env.PROD) {
+  void navigator.serviceWorker.register('/sw.js');
+}

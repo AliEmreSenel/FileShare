@@ -4,3 +4,4 @@ dist
 *.local
 src-tauri/gen
 src-tauri/target
+dist-web

@@ -344,13 +344,16 @@ async fn shutdown_signal() {
 fn build_app(state: Arc<AppState>) -> Router {
     let max_upload = state.max_upload_size;
     let mut router = Router::new()
+        .route("/", get(serve_app_index))
+        .route("/assets/{file}", get(serve_app_asset))
+        .route("/{file}", get(serve_app_root_file))
         .route("/p2p", get(show_p2p))
         .route("/static/v2/{file}", get(serve_v2_static))
         .route("/ws", get(ws_gone));
 
     if state.legacy_enabled {
         router = router
-            .route("/", get(show_upload))
+            .route("/upload", get(show_upload))
             .route("/u", post(handle_upload))
             .route("/f/{token}", get(show_file))
             .route(
@@ -547,6 +550,58 @@ async fn show_upload() -> Html<String> {
 async fn show_p2p() -> Html<String> {
     let nonce = gen_nonce();
     Html(HTML_P2P.replace("{{nonce}}", &nonce))
+}
+
+/// The web app (apps/desktop built with `--mode web`, see
+/// apps/desktop/scripts/build-web.sh).
+static WEB_APP: include_dir::Dir<'static> = include_dir::include_dir!("$CARGO_MANIFEST_DIR/static/app");
+
+const APP_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+    img-src 'self' data: blob:; connect-src 'self' wss: ws:; worker-src 'self'; manifest-src 'self'; \
+    base-uri 'self'; frame-ancestors 'none'";
+
+fn app_file(path: &str, cache: &'static str) -> Response {
+    let Some(file) = WEB_APP.get_file(path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let kind = match path.rsplit_once('.').map(|(_, ext)| ext) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("png") => "image/png",
+        Some("svg") => "image/svg+xml",
+        Some("webmanifest") => "application/manifest+json",
+        _ => "application/octet-stream",
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, kind),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, cache),
+            (header::CONTENT_SECURITY_POLICY, APP_CSP),
+        ],
+        file.contents(),
+    )
+        .into_response()
+}
+
+async fn serve_app_index() -> Response {
+    app_file("index.html", "no-cache")
+}
+
+/// Hashed bundle files never change.
+async fn serve_app_asset(Path(file): Path<String>) -> Response {
+    app_file(&format!("assets/{file}"), "public, max-age=31536000, immutable")
+}
+
+async fn serve_app_root_file(Path(file): Path<String>) -> Response {
+    match file.as_str() {
+        "sw.js" | "manifest.webmanifest" | "icon-192.png" | "icon-512.png" | "apple-touch-icon.png" => {
+            app_file(&file, "no-cache")
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn serve_v2_static(Path(file): Path<String>) -> Response {
@@ -1451,13 +1506,27 @@ mod tests {
         });
         let app = build_app(state);
 
-        // Legacy upload route is disabled when legacy_enabled = false.
+        // The web app is at the root; the legacy upload page is off.
         let root_resp = app
             .clone()
             .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(root_resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(root_resp.status(), StatusCode::OK);
+        let upload_resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/upload").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(upload_resp.status(), StatusCode::NOT_FOUND);
+        for path in ["/manifest.webmanifest", "/sw.js", "/icon-192.png"] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        }
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

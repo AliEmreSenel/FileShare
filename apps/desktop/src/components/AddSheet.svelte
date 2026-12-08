@@ -149,9 +149,9 @@
     {/if}
   {:else if view === 'mycode'}
     {#if code}
-      <p class="lead">Ask them to choose <b>Enter their code</b> and type:</p>
+      <p class="lead">On their device, ask them to tap <b>+</b>, then <b>Enter their code</b>, and type:</p>
       <div class="code mono">{code.code}</div>
-      <div class="qr">{@html code.qr_svg}</div>
+      {#if code.qr_svg}<div class="qr">{@html code.qr_svg}</div>{/if}
       <p class="hint">Works once, for 10 minutes. Keep this open until they're added.</p>
       <div class="row">
         <button type="button" class="btn" onclick={() => navigator.clipboard?.writeText(code!.code)}>Copy</button>

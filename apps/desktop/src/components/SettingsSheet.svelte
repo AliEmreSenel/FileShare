@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import Sheet from './Sheet.svelte';
   import Avatar from './Avatar.svelte';
-  import { api, baseName, isMobile, pickDestinationFolder } from '../lib/api';
+  import { api, baseName, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
   import type { AppConfig, BlipStatus, GuiStatus, QrPayload } from '../lib/types';
 
   export let status: GuiStatus | null;
@@ -124,7 +124,7 @@
       {qr ? 'Hide my contact card' : 'Show my contact card'}
     </button>
     {#if qr}
-      <div class="qr">{@html qr.svg}</div>
+      {#if qr.svg}<div class="qr">{@html qr.svg}</div>{/if}
       <button type="button" class="btn plain" onclick={() => navigator.clipboard?.writeText(qr!.uri)}>
         Copy link
       </button>
@@ -167,7 +167,7 @@
 
   <h3 class="group-title">This device</h3>
   <div class="group">
-    {#if !isMobile && status}
+    {#if !isMobile && !isWeb && status}
       <button type="button" class="cell" onclick={changeDownloads}>
         <span class="cell-main">
           <span class="cell-title">Save files to</span>
@@ -203,7 +203,7 @@
     {/if}
   </div>
 
-  {#if cfg}
+  {#if cfg?.discovery && cfg?.transports}
     <details>
       <summary class="group-title">Advanced</summary>
       <div class="group">
@@ -257,7 +257,9 @@
     </details>
   {/if}
 
-  <p class="version muted">FileShare {status?.version ?? ''}</p>
+  <p class="version muted">
+    {isWeb ? 'FileShare in the browser. Keep this tab open to receive files.' : `FileShare ${status?.version ?? ''}`}
+  </p>
 </Sheet>
 
 <style>
