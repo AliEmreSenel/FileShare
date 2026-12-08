@@ -28,7 +28,8 @@ impl Tracker {
     pub fn observe(&mut self, ev: &Event) {
         match ev {
             Event::TransferUpdated { transfer } => {
-                if transfer.status == Status::Active && !transfer.paused_local && !transfer.paused_remote {
+                let moving = !transfer.paused_local && !transfer.paused_remote && !transfer.waiting_for_unmetered;
+                if transfer.status == Status::Active && moving {
                     let e = self.active.entry(transfer.id).or_default();
                     e.0 = e.0.max(transfer.bytes_done);
                     e.1 = transfer.bytes_total;
@@ -85,6 +86,19 @@ pub unsafe extern "C" fn fileshare_background_progress(bytes_done: *mut u64, byt
     t.active
 }
 
+/// Called by the iOS shell when the network path changes: 1 metered
+/// (`NWPath.isExpensive` or `isConstrained`), 0 not, -1 unknown/offline.
+/// The daemon's watcher picks it up within a few seconds.
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn fileshare_set_network_metered(state: i32) {
+    fileshare_daemon::metered::set_platform_metered(match state {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +123,11 @@ mod tests {
             dest_dir: None,
             paths: Vec::new(),
             created_at: 0,
+            paused_reason: None,
+            waiting_for_unmetered: false,
+            allow_metered: false,
+            rate_limit: None,
+            checking: false,
         }
     }
 

@@ -2,7 +2,7 @@
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
   import { baseName } from '../lib/api';
-  import { formatBytes, formatSpeed, getStatusInfo } from '../lib/format';
+  import { formatBytes, formatSpeed, transferStatus } from '../lib/format';
   import type { TransferSummary } from '../lib/types';
 
   export let t: TransferSummary;
@@ -17,7 +17,7 @@
   export let onRemove: (id: string) => void;
 
   $: name = t.peer_name || `Device ${t.peer_fingerprint.slice(0, 6)}`;
-  $: info = getStatusInfo(t.status, t.paused_local, t.paused_remote);
+  $: info = transferStatus(t);
   $: someFailed = t.files.some((f) => f.failed);
   $: incoming = t.role === 'Receiver';
   $: needsDecision = t.status === 'AwaitingDecision';
@@ -39,7 +39,7 @@
     if (needsDecision) return `wants to send ${what} · ${size}`;
     if (t.status === 'Offered') return `${what} · waiting for them to accept`;
     if (active) {
-      if (info.isPaused) return `${what} · ${info.label.toLowerCase()}`;
+      if (info.isPaused) return `${what} · ${info.label.toLowerCase()}${t.paused_reason ? `: ${t.paused_reason}` : ''}`;
       const rate = speed > 0 ? ` · ${formatSpeed(speed)}` : '';
       return `${what} · ${formatBytes(t.bytes_done)} of ${size}${rate}`;
     }

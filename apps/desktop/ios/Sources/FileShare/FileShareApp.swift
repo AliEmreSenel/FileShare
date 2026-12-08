@@ -1,5 +1,6 @@
 import BackgroundTasks
 import Intents
+import Network
 import Tauri
 import TauriPluginDialog
 import TauriPluginNotification
@@ -14,6 +15,29 @@ func start_app()
 // transfers and their combined bytes.
 @_silgen_name("fileshare_background_progress")
 func fileshare_background_progress(_ done: UnsafeMutablePointer<UInt64>?, _ total: UnsafeMutablePointer<UInt64>?) -> UInt32
+
+// Defined in the Rust library (background.rs): 1 metered, 0 not, -1 unknown.
+@_silgen_name("fileshare_set_network_metered")
+func fileshare_set_network_metered(_ state: Int32)
+
+/// Tells the daemon whether the network is metered (cellular, a personal
+/// hotspot, Low Data Mode), so transfers can wait for Wi-Fi.
+enum NetworkCost {
+    static let monitor = NWPathMonitor()
+
+    static func install() {
+        monitor.pathUpdateHandler = { path in
+            let state: Int32
+            if path.status != .satisfied {
+                state = -1
+            } else {
+                state = (path.isExpensive || path.isConstrained) ? 1 : 0
+            }
+            fileshare_set_network_metered(state)
+        }
+        monitor.start(queue: DispatchQueue(label: "io.fileshare.network-cost"))
+    }
+}
 
 /// The App Group the share extension writes into.
 let appGroup = "group.io.fileshare.mobile"
@@ -224,6 +248,7 @@ enum BackgroundTime {
 enum FileShareMain {
     static func main() {
         ShareInbox.install()
+        NetworkCost.install()
         BackgroundTime.install()
         start_app()
     }

@@ -3,6 +3,7 @@
   import Sheet from './Sheet.svelte';
   import Avatar from './Avatar.svelte';
   import { api, baseName, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
+  import { formatLimit, LIMIT_PRESETS } from '../lib/format';
   import type {
     AppConfig,
     BlipLevel,
@@ -57,6 +58,12 @@
     } catch (e) {
       onNotify('error', `Could not change setting: ${String(e)}`);
     }
+  }
+
+  const limitChoices = (cur?: number | null) => [...new Set([...LIMIT_PRESETS, ...(cur ? [cur] : [])])].sort((a, b) => a - b);
+  async function setLimit(key: 'node.upload_limit' | 'node.download_limit', v: string) {
+    await set(key, v ? Number(v) : null);
+    await onStatusChanged();
   }
 
   async function saveName() {
@@ -412,6 +419,48 @@
       </label>
     {/if}
   </div>
+
+  {#if cfg?.node && cfg.node.pause_on_metered !== undefined}
+    <h3 class="group-title">Network and speed</h3>
+    <div class="group">
+      <label class="cell">
+        <span class="cell-main">
+          <span class="cell-title">Wait for Wi-Fi</span>
+          <span class="cell-sub">
+            Hold transfers on mobile data and other metered networks. You can still let one continue.
+            {#if status?.metered}<b>You're on a metered network now.</b>{/if}
+          </span>
+        </span>
+        <span class="switch">
+          <input type="checkbox" checked={cfg.node.pause_on_metered} onchange={(e) => set('node.pause_on_metered', e.currentTarget.checked)} />
+          <span></span>
+        </span>
+      </label>
+      <label class="cell">
+        <span class="cell-main">
+          <span class="cell-title">This network is metered</span>
+          <span class="cell-sub">Automatic asks your system{isMobile ? '' : ' (not available on macOS)'}</span>
+        </span>
+        <select class="input" style="width:auto" value={cfg.node.metered ?? 'auto'} onchange={(e) => set('node.metered', e.currentTarget.value)}>
+          <option value="auto">Automatic</option>
+          <option value="always">Always</option>
+          <option value="never">Never</option>
+        </select>
+      </label>
+      {#each [['node.upload_limit', 'Upload limit', cfg.node.upload_limit], ['node.download_limit', 'Download limit', cfg.node.download_limit]] as [key, title, cur]}
+        <label class="cell">
+          <span class="cell-main">
+            <span class="cell-title">{title}</span>
+            <span class="cell-sub">For everything, across all devices and identities</span>
+          </span>
+          <select class="input" style="width:auto" value={cur ? String(cur) : ''} onchange={(e) => setLimit(key as 'node.upload_limit', e.currentTarget.value)}>
+            <option value="">No limit</option>
+            {#each limitChoices(cur as number | null) as l}<option value={String(l)}>{formatLimit(l)}</option>{/each}
+          </select>
+        </label>
+      {/each}
+    </div>
+  {/if}
 
   {#if cfg?.discovery && cfg?.transports}
     <details>

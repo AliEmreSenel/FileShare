@@ -7,7 +7,9 @@ Usage: android-patch.py <src-tauri/gen/android>
   KeystoreBridge) over the generated sources,
 - copies android/res/ (direct-share targets),
 - adds the share intent filters and the shortcuts metadata to MainActivity in
-  AndroidManifest.xml.
+  AndroidManifest.xml,
+- asks for ACCESS_NETWORK_STATE, which NetworkBridge needs to tell whether
+  the network is metered.
 
 Running it twice leaves the project as after one run.
 """
@@ -62,7 +64,10 @@ def main() -> int:
             return 1
         end = text.index("</activity>", m.end())
         text = text[:end] + ADDITIONS.lstrip("\n") + "        " + text[end:]
-        manifest.write_text(text)
+    if "android.permission.ACCESS_NETWORK_STATE" not in text:
+        at = text.index("<application")
+        text = text[:at] + '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    ' + text[at:]
+    manifest.write_text(text)
     print(f"patched {gen}")
     return 0
 

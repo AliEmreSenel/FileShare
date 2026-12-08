@@ -3,8 +3,9 @@
   import Icon from './Icon.svelte';
   import TransferDetails from './TransferDetails.svelte';
   import { baseName, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
-  import { formatBytes, getStatusInfo, splitSasWords } from '../lib/format';
-  import type { TransferSummary } from '../lib/types';
+  import { api } from '../lib/api';
+  import { formatBytes, splitSasWords, transferStatus } from '../lib/format';
+  import type { FilePriority, TransferSummary } from '../lib/types';
 
   export let offer: TransferSummary;
   export let defaultDownloadDir: string;
@@ -22,7 +23,18 @@
   $: deciding = offer.status === 'AwaitingDecision';
   $: chosen = offer.files.filter((f) => selected[f.index]);
   $: chosenBytes = chosen.reduce((a, f) => a + f.size, 0);
-  $: info = getStatusInfo(offer.status, offer.paused_local, offer.paused_remote);
+  $: info = transferStatus(offer);
+  // Torrent-style ordering of what's still to come, for incoming transfers.
+  $: canPrioritise = !isWeb && offer.role === 'Receiver' && offer.status === 'Active' && offer.files.length > 1;
+  let priorityError = '';
+  async function setPriority(index: number, p: FilePriority) {
+    priorityError = '';
+    try {
+      await api.setFilePriority(offer.id, [index], p);
+    } catch (e) {
+      priorityError = String(e);
+    }
+  }
   $: words = splitSasWords(offer.sas);
 
   async function changeDest() {
@@ -80,6 +92,18 @@
         <span class="muted size">{formatBytes(f.size)}</span>
         {#if deciding && offer.files.length > 1}
           <input type="checkbox" bind:checked={selected[f.index]} />
+        {:else if canPrioritise && f.accepted && !f.complete && !f.failed}
+          <select
+            class="prio"
+            aria-label="Priority of {baseName(f.path)}"
+            value={f.priority ?? 'normal'}
+            onchange={(e) => setPriority(f.index, (e.currentTarget as HTMLSelectElement).value as FilePriority)}
+          >
+            <option value="high">First</option>
+            <option value="normal">Normal</option>
+            <option value="low">Last</option>
+            <option value="skip">Skip</option>
+          </select>
         {:else if f.failed}
           <Icon name="alert" size={18} />
         {:else if f.complete}
@@ -88,6 +112,11 @@
       </label>
     {/each}
   </div>
+
+  {#if canPrioritise}
+    <p class="hint">Files marked First finish before the rest, so you can open them sooner. Skipped files aren't downloaded.</p>
+  {/if}
+  {#if priorityError}<p class="hint bad">{priorityError}</p>{/if}
 
   {#if deciding && !isMobile && !isWeb}
     <h3 class="group-title">Save to</h3>
@@ -178,6 +207,22 @@
 
   .bad {
     color: var(--danger);
+  }
+
+  .prio {
+    font: inherit;
+    font-size: 13px;
+    padding: 3px 4px;
+    border-radius: 6px;
+    border: 1px solid var(--border, var(--surface-2));
+    background: var(--surface);
+    color: var(--text);
+  }
+
+  .hint {
+    margin: 6px 4px 0;
+    font-size: 12px;
+    color: var(--text-3);
   }
 
   .fbar {
