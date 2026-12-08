@@ -1182,6 +1182,8 @@ export class FileshareClient {
     const id = hex(idBytes);
     const t = this.transfers.get(id);
     if (!t || t.peer !== sess.peer || this.#isTerminal(t)) return;
+    // Peers repeat their pause state periodically: only a change counts.
+    if ((control.type === "Pause" && t.pausedRemote) || (control.type === "Resume" && !t.pausedRemote)) return;
     if (control.type === "Pause") {
       t.pausedRemote = true;
     } else if (control.type === "Resume") {
