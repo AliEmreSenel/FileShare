@@ -1,0 +1,7 @@
+node_modules
+dist
+.svelte-kit
+*.local
+src-tauri/gen
+src-tauri/target
+dist-web

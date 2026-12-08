@@ -1,0 +1,390 @@
+use async_trait::async_trait;
+use fileshare_core::{
+    discovery::{Discovery, DiscoverySet, MemDiscovery, PeerRecord, SignedPeerRecord},
+    engine::{Event, NodeBuilder, NodeConfig},
+    id::PeerId,
+    store::Status,
+    transport::{Address, MemNetwork},
+    Identity,
+};
+use fileshare_ipc::{
+    codes, Backend, EmbeddedBackend, Endpoint, IpcBackend, IpcError, IpcServer, PeersUpdateParams,
+};
+use std::{path::Path, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    sync::watch,
+};
+
+fn test_cfg(dir: &Path, name: &str) -> NodeConfig {
+    let mut c = NodeConfig::new(dir.join("state"), dir.join("downloads"));
+    c.display_name = Some(name.to_string());
+    c.chunk_size = 4096;
+    c.max_inflight = 16;
+    c.request_timeout = Duration::from_millis(1500);
+    c.idle_timeout = Duration::from_secs(5);
+    c.keepalive = Duration::from_secs(1);
+    c.dial_timeout = Duration::from_secs(2);
+    c.handshake_timeout = Duration::from_secs(3);
+    c.reconnect_base = Duration::from_millis(20);
+    c.reconnect_max = Duration::from_millis(200);
+    c.tick = Duration::from_millis(25);
+    c.flush_every = 8;
+    c
+}
+
+struct MockNearbyDiscovery {
+    record: SignedPeerRecord,
+}
+
+#[async_trait]
+impl Discovery for MockNearbyDiscovery {
+    fn name(&self) -> &'static str {
+        "mock-lan"
+    }
+    async fn publish(&self, _record: &SignedPeerRecord) -> fileshare_core::Result<()> {
+        Ok(())
+    }
+    async fn lookup(&self, _peer: &PeerId) -> fileshare_core::Result<Vec<SignedPeerRecord>> {
+        Ok(vec![])
+    }
+    async fn nearby(&self) -> fileshare_core::Result<Vec<SignedPeerRecord>> {
+        Ok(vec![self.record.clone()])
+    }
+}
+
+async fn spawn_node_with_ipc(
+    net: &MemNetwork,
+    disc: &MemDiscovery,
+    name: &str,
+    dir: &Path,
+) -> (
+    IpcBackend,
+    watch::Sender<bool>,
+    tokio::task::JoinHandle<()>,
+    Endpoint,
+) {
+    let id = Identity::generate();
+    let node = NodeBuilder::new(id, test_cfg(dir, name))
+        .transport(Arc::new(net.transport(name)))
+        .discovery(Arc::new(disc.clone()))
+        .start()
+        .await
+        .unwrap();
+    node.announce().await;
+
+    let mut dset = DiscoverySet::default();
+    dset.add(Arc::new(disc.clone()));
+
+    let (shut_tx, shut_rx) = watch::channel(false);
+    let shut_tx_hook = shut_tx.clone();
+    let embedded = Arc::new(
+        EmbeddedBackend::new(node)
+            .with_discovery(dset)
+            .with_shutdown_hook(move || {
+                let _ = shut_tx_hook.send(true);
+            }),
+    );
+
+    #[cfg(unix)]
+    let endpoint = Endpoint::unix(dir.join("daemon.sock"));
+    #[cfg(windows)]
+    let endpoint = Endpoint::pipe(format!(r"\\.\pipe\fileshare-test-{name}-{}", std::process::id()));
+
+    let server = IpcServer::bind(endpoint.clone(), embedded).await.unwrap();
+    let srv_handle = tokio::spawn(async move {
+        server.serve(shut_rx).await.unwrap();
+    });
+
+    let client = IpcBackend::connect(endpoint.clone()).await.unwrap();
+    (client, shut_tx, srv_handle, endpoint)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_transfer_and_methods_over_ipc() {
+    let net = MemNetwork::new();
+    let disc = MemDiscovery::default();
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+
+    let (a, _shut_a, srv_a, ep_a) = spawn_node_with_ipc(&net, &disc, "Alice", dir_a.path()).await;
+    let (b, _shut_b, srv_b, _ep_b) = spawn_node_with_ipc(&net, &disc, "Bob", dir_b.path()).await;
+
+    // Check socket permissions 0600 on Unix.
+    #[cfg(unix)]
+    if let Endpoint::Unix(ref p) = ep_a {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Status & QR exchange.
+    let st_a = a.status().await.unwrap();
+    let st_b = b.status().await.unwrap();
+    assert_eq!(st_a.name.as_deref(), Some("Alice"));
+    assert_eq!(st_b.name.as_deref(), Some("Bob"));
+    assert!(st_a.discovery.contains(&"mem".to_string()));
+
+    let qr_b = b.qr_mine().await.unwrap();
+    assert!(qr_b.starts_with(&format!("fileshare://peer/{}", st_b.peer_id)));
+    let imported = a.qr_import(qr_b).await.unwrap();
+    assert_eq!(imported, st_b.peer_id);
+
+    let peers_a = a.peers_list().await.unwrap();
+    assert!(peers_a
+        .iter()
+        .any(|p| p.peer == Some(st_b.peer_id) && p.verified));
+
+    // Update peer settings via IPC.
+    a.peers_update(PeersUpdateParams {
+        peer: st_b.peer_id,
+        name: Some("Bobby".into()),
+        verified: Some(true),
+        auto_accept: Some(false),
+        dest_dir: None,
+    })
+    .await
+    .unwrap();
+    let peers_a = a.peers_list().await.unwrap();
+    assert_eq!(
+        peers_a
+            .iter()
+            .find(|p| p.peer == Some(st_b.peer_id))
+            .unwrap()
+            .name
+            .as_deref(),
+        Some("Bobby")
+    );
+
+    // Subscribe on both sides before sending.
+    let mut ev_a = a.subscribe().await.unwrap();
+    let mut ev_b = b.subscribe().await.unwrap();
+
+    // Prepare source files.
+    let src_dir = dir_a.path().join("payload");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let data0: Vec<u8> = (0..120_000u32).map(|i| (i % 251) as u8).collect();
+    let data1 = b"hello world over ipc".to_vec();
+    std::fs::write(src_dir.join("big.bin"), &data0).unwrap();
+    std::fs::write(src_dir.join("small.txt"), &data1).unwrap();
+
+    let tid = a
+        .send(
+            st_b.peer_id.to_string(),
+            vec![src_dir.clone()],
+            Some("test ipc transfer".into()),
+        )
+        .await
+        .unwrap();
+
+    // Wait for OfferReceived on B purely via IPC event stream.
+    let offer = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Ok(Event::OfferReceived { transfer }) = ev_b.recv().await {
+                if transfer.id == tid {
+                    return transfer;
+                }
+            }
+        }
+    })
+    .await
+    .expect("offer not received over IPC");
+
+    assert_eq!(offer.message.as_deref(), Some("test ipc transfer"));
+    assert_eq!(offer.files.len(), 2);
+
+    // Query transfers.list and transfers.get via IPC.
+    let list_b = b.transfers_list().await.unwrap();
+    assert_eq!(list_b.len(), 1);
+    let got_b = b.transfers_get(tid).await.unwrap();
+    assert_eq!(got_b.status, Status::AwaitingDecision);
+
+    // Accept into a custom destination directory via IPC.
+    let custom_dest = dir_b.path().join("custom_recv");
+    b.accept(tid, None, Some(custom_dest.clone())).await.unwrap();
+
+    // Pause and resume via IPC.
+    b.pause(tid).await.unwrap();
+    let paused = b.transfers_get(tid).await.unwrap();
+    assert!(paused.paused_local);
+    b.resume(tid).await.unwrap();
+
+    // Wait for completion event on B and A over IPC.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let t = b.transfers_get(tid).await.unwrap();
+            if t.status == Status::Completed {
+                break;
+            }
+            let _ = ev_b.recv().await;
+        }
+    })
+    .await
+    .expect("receiver completion timeout");
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let t = a.transfers_get(tid).await.unwrap();
+            if t.status == Status::Completed {
+                break;
+            }
+            let _ = ev_a.recv().await;
+        }
+    })
+    .await
+    .expect("sender completion timeout");
+
+    assert_eq!(
+        std::fs::read(custom_dest.join("payload/big.bin")).unwrap(),
+        data0
+    );
+    assert_eq!(
+        std::fs::read(custom_dest.join("payload/small.txt")).unwrap(),
+        data1
+    );
+
+    // Remove finished transfer via IPC.
+    b.remove(tid).await.unwrap();
+    assert!(b.transfers_list().await.unwrap().is_empty());
+
+    // Code pairing via IPC.
+    let code_res = b.code_create(Some(60)).await.unwrap();
+    assert!(code_res.qr_uri.starts_with("fileshare://code/"));
+    let paired_peer = a.code_pair(code_res.code).await.unwrap();
+    assert_eq!(paired_peer, st_b.peer_id);
+
+    // Config get via IPC.
+    let cfg = a.config_get(None).await.unwrap();
+    assert_eq!(cfg["display_name"], "Alice");
+
+    // Reject & cancel via IPC.
+    let tid2 = a
+        .send(st_b.peer_id.to_string(), vec![src_dir.join("small.txt")], None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(t) = b.transfers_get(tid2).await {
+                if t.status == Status::AwaitingDecision {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    b.reject(tid2, Some("nope".into())).await.unwrap();
+    assert!(matches!(
+        b.transfers_get(tid2).await.unwrap().status,
+        Status::Rejected { .. }
+    ));
+
+    // Shutdown via IPC terminates server cleanly.
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), srv_a)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), srv_b)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn peers_nearby_and_jsonrpc_error_handling() {
+    let net = MemNetwork::new();
+    let dir = tempfile::tempdir().unwrap();
+    let id = Identity::generate();
+    let nearby_id = Identity::generate();
+    let nearby_rec = PeerRecord {
+        peer: nearby_id.peer_id(),
+        seq: 1,
+        expires_at: u64::MAX,
+        name: Some("NearbyDevice".into()),
+        handle: None,
+        addresses: vec![Address::new("tcp://127.0.0.1:12345").unwrap()],
+    }
+    .sign(&nearby_id)
+    .unwrap();
+    let mock_disc = Arc::new(MockNearbyDiscovery { record: nearby_rec });
+
+    let node = NodeBuilder::new(id, test_cfg(dir.path(), "Tester"))
+        .transport(Arc::new(net.transport("tester")))
+        .discovery(mock_disc.clone())
+        .start()
+        .await
+        .unwrap();
+    let mut dset = DiscoverySet::default();
+    dset.add(mock_disc);
+    let embedded = Arc::new(EmbeddedBackend::new(node).with_discovery(dset));
+
+    let (shut_tx, shut_rx) = watch::channel(false);
+    #[cfg(unix)]
+    let endpoint = Endpoint::unix(dir.path().join("daemon.sock"));
+    #[cfg(windows)]
+    let endpoint = Endpoint::pipe(format!(r"\\.\pipe\fileshare-err-{}", std::process::id()));
+
+    let server = IpcServer::bind(endpoint.clone(), embedded).await.unwrap();
+    let srv = tokio::spawn(async move {
+        server.serve(shut_rx).await.unwrap();
+    });
+
+    let client = IpcBackend::connect(endpoint.clone()).await.unwrap();
+    let nearby = client.peers_nearby().await.unwrap();
+    assert_eq!(nearby.len(), 1);
+    assert_eq!(nearby[0].peer, nearby_id.peer_id());
+    assert_eq!(nearby[0].name.as_deref(), Some("NearbyDevice"));
+
+    // Not-found error returns RPC code NOT_FOUND.
+    let err = client
+        .transfers_get(fileshare_core::manifest::TransferId([9; 16]))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, IpcError::Rpc { code, .. } if code == codes::NOT_FOUND));
+
+    // Raw JSON-RPC error cases on Unix socket.
+    #[cfg(unix)]
+    if let Endpoint::Unix(ref sock) = endpoint {
+        let stream = tokio::net::UnixStream::connect(sock).await.unwrap();
+        let (rd, mut wr) = tokio::io::split(stream);
+        let mut reader = BufReader::new(rd);
+        let mut line = String::new();
+
+        // Malformed JSON.
+        wr.write_all(b"{not json\n").await.unwrap();
+        wr.flush().await.unwrap();
+        reader.read_line(&mut line).await.unwrap();
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["error"]["code"], codes::PARSE_ERROR);
+
+        // Unknown method.
+        line.clear();
+        wr.write_all(br#"{"jsonrpc":"2.0","id":42,"method":"no.such.method","params":{}}"#)
+            .await
+            .unwrap();
+        wr.write_all(b"\n").await.unwrap();
+        wr.flush().await.unwrap();
+        reader.read_line(&mut line).await.unwrap();
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["id"], 42);
+        assert_eq!(v["error"]["code"], codes::METHOD_NOT_FOUND);
+
+        // Invalid params.
+        line.clear();
+        wr.write_all(br#"{"jsonrpc":"2.0","id":"abc","method":"send","params":{"to":123}}"#)
+            .await
+            .unwrap();
+        wr.write_all(b"\n").await.unwrap();
+        wr.flush().await.unwrap();
+        reader.read_line(&mut line).await.unwrap();
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["id"], "abc");
+        assert_eq!(v["error"]["code"], codes::INVALID_PARAMS);
+    }
+
+    let _ = shut_tx.send(true);
+    let _ = srv.await;
+}

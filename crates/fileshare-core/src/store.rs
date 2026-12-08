@@ -1,0 +1,295 @@
+//! Durable state: transfer records, progress bitmaps, chunk-hash lists and
+//! the peer book. Everything needed to resume after a crash, reboot or an
+//! arbitrarily long offline period lives here.
+//!
+//! Crash-safety invariant: a bit is set in a *persisted* bitmap only after the
+//! corresponding chunk data has been fsynced. So after any crash, the
+//! persisted bitmap is a subset of the chunks actually on disk.
+
+use crate::{
+    id::PeerId,
+    manifest::{Hash, SignedManifest, TransferId},
+    transport::Address,
+    wire::Role,
+    Error, Result,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+pub fn now_millis() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Write via temp file + fsync + rename so readers never see a torn file.
+pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(
+        ".{}.tmp{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("f"),
+        std::process::id()
+    ));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// A fixed-size bitset of verified chunks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bitmap {
+    len: u64,
+    words: Vec<u64>,
+}
+
+impl Bitmap {
+    pub fn new(len: u64) -> Self {
+        Self { len, words: vec![0; len.div_ceil(64) as usize] }
+    }
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn get(&self, i: u64) -> bool {
+        i < self.len && self.words[(i / 64) as usize] >> (i % 64) & 1 == 1
+    }
+    pub fn set(&mut self, i: u64) {
+        assert!(i < self.len, "bitmap index out of range");
+        self.words[(i / 64) as usize] |= 1 << (i % 64);
+    }
+    pub fn count(&self) -> u64 {
+        self.words.iter().map(|w| w.count_ones() as u64).sum()
+    }
+    pub fn is_full(&self) -> bool {
+        self.count() == self.len
+    }
+    /// First unset index at or after `from`.
+    pub fn next_missing(&self, from: u64) -> Option<u64> {
+        let mut i = from;
+        while i < self.len {
+            let w = self.words[(i / 64) as usize] >> (i % 64);
+            if w == u64::MAX >> (i % 64) {
+                i = (i / 64 + 1) * 64;
+                continue;
+            }
+            if !self.get(i) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+    pub fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("bitmap encodes")
+    }
+    pub fn from_bytes(b: &[u8], expect_len: u64) -> Result<Self> {
+        let bm: Bitmap = postcard::from_bytes(b)?;
+        if bm.len != expect_len || bm.words.len() as u64 != expect_len.div_ceil(64) {
+            return Err(Error::malformed("bitmap length mismatch"));
+        }
+        // Clear any stray bits past `len` so count() stays truthful.
+        let mut bm = bm;
+        if bm.len % 64 != 0 {
+            let last = bm.words.len() - 1;
+            bm.words[last] &= (1u64 << (bm.len % 64)) - 1;
+        }
+        Ok(bm)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Status {
+    /// Sender: offer sent (or queued), waiting for the receiver's decision.
+    Offered,
+    /// Receiver: waiting for the local user to accept or reject.
+    AwaitingDecision,
+    Active,
+    Completed,
+    Rejected { reason: String },
+    Cancelled { by_local: bool, reason: String },
+    Failed { reason: String },
+}
+
+impl Status {
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Status::Completed | Status::Rejected { .. } | Status::Cancelled { .. } | Status::Failed { .. })
+    }
+}
+
+/// Persisted per-transfer record (everything except bitmaps and hashes).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TransferRecord {
+    pub id: TransferId,
+    pub role: Role,
+    pub peer: PeerId,
+    pub status: Status,
+    pub paused_local: bool,
+    pub paused_remote: bool,
+    /// Sender: absolute source path for each manifest file.
+    pub sources: Vec<PathBuf>,
+    /// Receiver: directory files are placed under.
+    pub dest_dir: Option<PathBuf>,
+    /// Receiver: accepted file indices.
+    pub accepted: Vec<u32>,
+    /// Receiver: final path of each finished file (index-aligned with manifest).
+    pub finished: Vec<Option<PathBuf>>,
+    /// Files that could not be sent, with the reason. They no longer hold
+    /// up the rest of the transfer.
+    #[serde(default)]
+    pub failed: std::collections::BTreeMap<u32, String>,
+    /// We owe the peer a Cancel/Reject notification.
+    pub notify_pending: bool,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PeerEntry {
+    pub peer: Option<PeerId>,
+    pub name: Option<String>,
+    /// The user picked `name` themselves; the peer's own name never
+    /// replaces it.
+    #[serde(default)]
+    pub nickname: bool,
+    pub handle: Option<String>,
+    /// Pinned via QR, PAKE, SAS comparison, or explicit user action.
+    pub verified: bool,
+    /// Offers from this peer are accepted without prompting.
+    pub auto_accept: bool,
+    /// Where auto-accepted files go (default: download dir).
+    pub dest_dir: Option<PathBuf>,
+    pub addresses: Vec<Address>,
+    pub last_seen: u64,
+}
+
+pub trait StateStore: Send + Sync + 'static {
+    fn save_transfer(&self, rec: &TransferRecord) -> Result<()>;
+    fn save_manifest(&self, id: &TransferId, m: &SignedManifest) -> Result<()>;
+    fn load_all(&self) -> Result<Vec<(TransferRecord, SignedManifest)>>;
+    fn save_hashes(&self, id: &TransferId, file: u32, hashes: &[Hash]) -> Result<()>;
+    fn load_hashes(&self, id: &TransferId, file: u32) -> Result<Option<Vec<Hash>>>;
+    fn save_bitmap(&self, id: &TransferId, file: u32, bm: &Bitmap) -> Result<()>;
+    fn load_bitmap(&self, id: &TransferId, file: u32, len: u64) -> Result<Option<Bitmap>>;
+    fn delete_transfer(&self, id: &TransferId) -> Result<()>;
+    fn save_peers(&self, peers: &[PeerEntry]) -> Result<()>;
+    fn load_peers(&self) -> Result<Vec<PeerEntry>>;
+}
+
+/// Directory-backed store: `<root>/transfers/<id>/...`, `<root>/peers.json`.
+pub struct FsStore {
+    root: PathBuf,
+}
+
+impl FsStore {
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
+        let root = root.into();
+        std::fs::create_dir_all(root.join("transfers"))?;
+        Ok(Self { root })
+    }
+    fn dir(&self, id: &TransferId) -> PathBuf {
+        self.root.join("transfers").join(id.to_string())
+    }
+}
+
+fn read_opt(p: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(p) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+impl StateStore for FsStore {
+    fn save_transfer(&self, rec: &TransferRecord) -> Result<()> {
+        let j = serde_json::to_vec_pretty(rec).map_err(|e| Error::Other(e.to_string()))?;
+        write_atomic(&self.dir(&rec.id).join("record.json"), &j)
+    }
+    fn save_manifest(&self, id: &TransferId, m: &SignedManifest) -> Result<()> {
+        write_atomic(&self.dir(id).join("manifest.bin"), &postcard::to_stdvec(m)?)
+    }
+    fn load_all(&self) -> Result<Vec<(TransferRecord, SignedManifest)>> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(self.root.join("transfers"))? {
+            let d = e?.path();
+            let (Some(r), Some(m)) = (read_opt(&d.join("record.json"))?, read_opt(&d.join("manifest.bin"))?) else {
+                continue;
+            };
+            let (Ok(r), Ok(m)) = (serde_json::from_slice::<TransferRecord>(&r), postcard::from_bytes::<SignedManifest>(&m)) else {
+                tracing::warn!("skipping corrupt transfer state in {}", d.display());
+                continue;
+            };
+            out.push((r, m));
+        }
+        Ok(out)
+    }
+    fn save_hashes(&self, id: &TransferId, file: u32, hashes: &[Hash]) -> Result<()> {
+        write_atomic(&self.dir(id).join(format!("hashes-{file}.bin")), &hashes.concat())
+    }
+    fn load_hashes(&self, id: &TransferId, file: u32) -> Result<Option<Vec<Hash>>> {
+        Ok(read_opt(&self.dir(id).join(format!("hashes-{file}.bin")))?.and_then(|b| {
+            (b.len() % 32 == 0).then(|| b.chunks(32).map(|c| c.try_into().unwrap()).collect())
+        }))
+    }
+    fn save_bitmap(&self, id: &TransferId, file: u32, bm: &Bitmap) -> Result<()> {
+        write_atomic(&self.dir(id).join(format!("bitmap-{file}.bin")), &bm.to_bytes())
+    }
+    fn load_bitmap(&self, id: &TransferId, file: u32, len: u64) -> Result<Option<Bitmap>> {
+        Ok(read_opt(&self.dir(id).join(format!("bitmap-{file}.bin")))?.and_then(|b| Bitmap::from_bytes(&b, len).ok()))
+    }
+    fn delete_transfer(&self, id: &TransferId) -> Result<()> {
+        match std::fs::remove_dir_all(self.dir(id)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+    fn save_peers(&self, peers: &[PeerEntry]) -> Result<()> {
+        let j = serde_json::to_vec_pretty(peers).map_err(|e| Error::Other(e.to_string()))?;
+        write_atomic(&self.root.join("peers.json"), &j)
+    }
+    fn load_peers(&self) -> Result<Vec<PeerEntry>> {
+        Ok(match read_opt(&self.root.join("peers.json"))? {
+            Some(b) => serde_json::from_slice(&b).unwrap_or_default(),
+            None => Vec::new(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn bitmap_model(len in 0u64..700, sets in proptest::collection::vec(0u64..700, 0..300)) {
+            let mut bm = Bitmap::new(len);
+            let mut model = std::collections::BTreeSet::new();
+            for s in sets {
+                if s < len { bm.set(s); model.insert(s); }
+            }
+            prop_assert_eq!(bm.count(), model.len() as u64);
+            prop_assert_eq!(bm.is_full(), model.len() as u64 == len);
+            let first_missing = (0..len).find(|i| !model.contains(i));
+            prop_assert_eq!(bm.next_missing(0), first_missing);
+            let rt = Bitmap::from_bytes(&bm.to_bytes(), len).unwrap();
+            prop_assert_eq!(rt, bm);
+        }
+    }
+}

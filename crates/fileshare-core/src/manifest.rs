@@ -1,0 +1,481 @@
+//! Signed transfer manifests and content hashing.
+//!
+//! A manifest lists exactly what the receiver will get: every relative path,
+//! size, and a BLAKE3 *root* committing to the hash of every chunk. The
+//! sender signs it with its device key. Because the receiver authenticates
+//! the sender's key out-of-band (fingerprint/SAS, PAKE code, QR, or pinned
+//! contact), no server, relay or network attacker can substitute content or
+//! hashes: every byte written to disk is verified against a chunk hash, and
+//! every chunk hash against the signed root.
+
+use crate::{id::PeerId, Error, Identity, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    fmt,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+pub const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;
+pub const MIN_CHUNK_SIZE: u32 = 4 * 1024;
+pub const MAX_CHUNK_SIZE: u32 = 1024 * 1024;
+pub const MAX_FILES: usize = 1_000_000;
+pub const MAX_PATH_BYTES: usize = 4096;
+pub const MAX_COMPONENT_BYTES: usize = 255;
+pub const MAX_MESSAGE_BYTES: usize = 4096;
+/// Upper bound of a postcard-encoded manifest (protects parsers).
+pub const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
+
+const SIG_CONTEXT: &[u8] = b"fileshare v2 manifest\0";
+
+pub type Hash = [u8; 32];
+
+/// Random 128-bit transfer identifier.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TransferId(pub [u8; 16]);
+
+crate::id::fixed_id_serde!(TransferId, 16);
+
+impl TransferId {
+    fn from_bytes(b: [u8; 16]) -> Self {
+        Self(b)
+    }
+    pub fn random() -> Self {
+        let mut b = [0u8; 16];
+        getrandom::fill(&mut b).expect("OS randomness unavailable");
+        Self(b)
+    }
+}
+
+impl fmt::Display for TransferId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&data_encoding::HEXLOWER.encode(&self.0))
+    }
+}
+impl fmt::Debug for TransferId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TransferId({self})")
+    }
+}
+impl std::str::FromStr for TransferId {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        let v = data_encoding::HEXLOWER_PERMISSIVE
+            .decode(s.as_bytes())
+            .map_err(|_| Error::malformed("transfer id is not hex"))?;
+        Ok(Self(v.try_into().map_err(|_| Error::malformed("transfer id must be 16 bytes"))?))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    /// Relative path using `/` separators. Validated by [`validate_rel_path`].
+    pub path: String,
+    pub size: u64,
+    /// BLAKE3 root over this file's chunk hashes (see [`file_root`]).
+    pub root: Hash,
+    /// Unix permission bits (only the 0o777 part is honoured, never setuid).
+    pub mode: Option<u32>,
+    /// Modification time, seconds since the Unix epoch.
+    pub mtime: Option<i64>,
+    /// Advisory MIME type for display only; never used for decisions.
+    pub mime: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub version: u16,
+    pub transfer_id: TransferId,
+    pub sender: PeerId,
+    /// If set, only this peer may accept the transfer.
+    pub recipient: Option<PeerId>,
+    pub created_at: u64,
+    pub chunk_size: u32,
+    pub files: Vec<FileEntry>,
+    /// Optional free-form note from the sender, shown to the receiver.
+    pub message: Option<String>,
+}
+
+impl Manifest {
+    pub fn total_size(&self) -> u64 {
+        self.files.iter().map(|f| f.size).sum()
+    }
+
+    pub fn chunk_count(&self, file: usize) -> u64 {
+        chunk_count(self.files[file].size, self.chunk_size)
+    }
+
+    /// Length of a given chunk.
+    pub fn chunk_len(&self, file: usize, index: u64) -> u32 {
+        chunk_len(self.files[file].size, self.chunk_size, index)
+    }
+
+    /// Structural validation applied to every manifest that is received.
+    pub fn validate(&self) -> Result<()> {
+        if self.version != crate::PROTOCOL_VERSION {
+            return Err(Error::Unsupported(format!("manifest version {}", self.version)));
+        }
+        if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&self.chunk_size) {
+            return Err(Error::malformed("chunk size out of range"));
+        }
+        if self.files.is_empty() || self.files.len() > MAX_FILES {
+            return Err(Error::malformed("file count out of range"));
+        }
+        if self.message.as_ref().is_some_and(|m| m.len() > MAX_MESSAGE_BYTES) {
+            return Err(Error::malformed("message too long"));
+        }
+        let mut seen = HashSet::new();
+        let mut total: u64 = 0;
+        for f in &self.files {
+            validate_rel_path(&f.path)?;
+            // Case-folded uniqueness so the set is extractable on
+            // case-insensitive filesystems (macOS, Windows) too.
+            if !seen.insert(f.path.to_lowercase()) {
+                return Err(Error::malformed(format!("duplicate path {}", f.path)));
+            }
+            total = total
+                .checked_add(f.size)
+                .ok_or_else(|| Error::malformed("total size overflows"))?;
+            if f.mime.as_ref().is_some_and(|m| m.len() > 255) {
+                return Err(Error::malformed("mime too long"));
+            }
+        }
+        // A file must not also be used as a directory ("a" and "a/b").
+        for f in &self.files {
+            let mut prefix = String::new();
+            for comp in f.path.split('/').collect::<Vec<_>>().split_last().unwrap().1 {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(comp);
+                if seen.contains(&prefix.to_lowercase()) {
+                    return Err(Error::malformed(format!("{prefix} is both file and directory")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn sign(&self, identity: &Identity) -> Result<SignedManifest> {
+        if identity.peer_id() != self.sender {
+            return Err(Error::Auth("manifest sender is not the signing identity".into()));
+        }
+        let bytes = postcard::to_stdvec(self)?;
+        let sig = identity.sign(&signing_input(&bytes));
+        Ok(SignedManifest { bytes, sig: sig.to_vec() })
+    }
+}
+
+/// A manifest exactly as signed. The canonical bytes travel on the wire, so
+/// verification never depends on re-serialisation being deterministic.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedManifest {
+    pub bytes: Vec<u8>,
+    pub sig: Vec<u8>,
+}
+
+impl SignedManifest {
+    /// Decode, check the signature against the embedded sender, and validate.
+    pub fn verify(&self) -> Result<Manifest> {
+        if self.bytes.len() > MAX_MANIFEST_BYTES {
+            return Err(Error::malformed("manifest too large"));
+        }
+        let m: Manifest = postcard::from_bytes(&self.bytes)?;
+        let sig: [u8; 64] = self
+            .sig
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::malformed("signature must be 64 bytes"))?;
+        m.sender.verify(&signing_input(&self.bytes), &sig)?;
+        m.validate()?;
+        Ok(m)
+    }
+
+    /// Hash identifying this exact manifest (used in resume tokens).
+    pub fn digest(&self) -> Hash {
+        *blake3::hash(&self.bytes).as_bytes()
+    }
+}
+
+fn signing_input(bytes: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(SIG_CONTEXT.len() + bytes.len());
+    v.extend_from_slice(SIG_CONTEXT);
+    v.extend_from_slice(bytes);
+    v
+}
+
+pub fn chunk_count(size: u64, chunk_size: u32) -> u64 {
+    size.div_ceil(chunk_size as u64)
+}
+
+pub fn chunk_len(size: u64, chunk_size: u32, index: u64) -> u32 {
+    let start = index * chunk_size as u64;
+    debug_assert!(start < size || (size == 0 && index == 0));
+    (size - start).min(chunk_size as u64) as u32
+}
+
+pub fn chunk_hash(data: &[u8]) -> Hash {
+    let mut h = blake3::Hasher::new_derive_key("fileshare v2 chunk");
+    h.update(data);
+    *h.finalize().as_bytes()
+}
+
+/// Root committing to (chunk size, file size, every chunk hash in order).
+pub fn file_root(chunk_size: u32, size: u64, hashes: &[Hash]) -> Hash {
+    let mut h = blake3::Hasher::new_derive_key("fileshare v2 root");
+    h.update(&chunk_size.to_le_bytes());
+    h.update(&size.to_le_bytes());
+    for c in hashes {
+        h.update(c);
+    }
+    *h.finalize().as_bytes()
+}
+
+/// Hash a file on disk, returning (size, root, chunk hashes).
+pub fn hash_file(path: &Path, chunk_size: u32) -> Result<(u64, Hash, Vec<Hash>)> {
+    let mut f = std::fs::File::open(path)?;
+    let mut buf = vec![0u8; chunk_size as usize];
+    let mut hashes = Vec::new();
+    let mut size = 0u64;
+    loop {
+        let n = read_full(&mut f, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hashes.push(chunk_hash(&buf[..n]));
+        size += n as u64;
+        if n < buf.len() {
+            break;
+        }
+    }
+    Ok((size, file_root(chunk_size, size, &hashes), hashes))
+}
+
+pub(crate) fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match r.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
+/// Reject anything that could escape the destination directory or misbehave
+/// on any supported OS. Applied to every received path.
+pub fn validate_rel_path(p: &str) -> Result<()> {
+    let bad = |why: &str| Err(Error::malformed(format!("unsafe path {p:?}: {why}")));
+    if p.is_empty() || p.len() > MAX_PATH_BYTES {
+        return bad("length");
+    }
+    if p.starts_with('/') || p.contains('\\') || p.contains('\0') {
+        return bad("absolute or contains \\ or NUL");
+    }
+    for comp in p.split('/') {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            return bad("empty, . or .. component");
+        }
+        if comp.len() > MAX_COMPONENT_BYTES {
+            return bad("component too long");
+        }
+        if comp.chars().any(|c| c.is_control() || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*')) {
+            return bad("reserved character");
+        }
+        if comp.ends_with(' ') || comp.ends_with('.') {
+            return bad("trailing dot or space");
+        }
+        let stem = comp.split('.').next().unwrap_or("").to_ascii_uppercase();
+        const RESERVED: [&str; 22] = [
+            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
+            "LPT9",
+        ];
+        if RESERVED.contains(&stem.as_str()) {
+            return bad("reserved device name");
+        }
+    }
+    Ok(())
+}
+
+/// Join a validated relative path onto `base`.
+pub fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
+    validate_rel_path(rel)?;
+    let mut out = base.to_path_buf();
+    for comp in rel.split('/') {
+        out.push(comp);
+    }
+    Ok(out)
+}
+
+/// A file the sender will offer, before hashing.
+#[derive(Clone, Debug)]
+pub struct SourceFile {
+    pub path: PathBuf,
+    pub rel: String,
+}
+
+/// Expand user-selected paths (files or directories) into source files with
+/// relative names. Directories keep their own name as the top component.
+pub fn collect_sources(paths: &[PathBuf]) -> Result<Vec<SourceFile>> {
+    let mut out = Vec::new();
+    for p in paths {
+        let meta = std::fs::metadata(p)?;
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| Error::malformed(format!("unusable file name: {}", p.display())))?
+            .to_string();
+        if meta.is_dir() {
+            walk(p, &name, &mut out)?;
+        } else {
+            out.push(SourceFile { path: p.clone(), rel: name });
+        }
+    }
+    Ok(out)
+}
+
+fn walk(dir: &Path, rel: &str, out: &mut Vec<SourceFile>) -> Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<std::io::Result<_>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let ft = e.file_type()?;
+        let Some(name) = e.file_name().to_str().map(str::to_string) else {
+            continue; // non-UTF-8 names cannot be represented portably
+        };
+        let child = format!("{rel}/{name}");
+        if ft.is_dir() {
+            walk(&e.path(), &child, out)?;
+        } else if ft.is_file() {
+            out.push(SourceFile { path: e.path(), rel: child });
+        } // symlinks and specials are skipped deliberately
+    }
+    Ok(())
+}
+
+/// Build (and hash) a manifest for the given sources.
+pub fn build_manifest(
+    identity: &Identity,
+    sources: &[SourceFile],
+    recipient: Option<PeerId>,
+    chunk_size: u32,
+    message: Option<String>,
+) -> Result<(Manifest, Vec<Vec<Hash>>)> {
+    let mut files = Vec::with_capacity(sources.len());
+    let mut all_hashes = Vec::with_capacity(sources.len());
+    for s in sources {
+        let meta = std::fs::metadata(&s.path)?;
+        let (size, root, hashes) = hash_file(&s.path, chunk_size)?;
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            Some(meta.permissions().mode() & 0o777)
+        };
+        #[cfg(not(unix))]
+        let mode = None;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64);
+        files.push(FileEntry { path: s.rel.clone(), size, root, mode, mtime, mime: None });
+        all_hashes.push(hashes);
+    }
+    let m = Manifest {
+        version: crate::PROTOCOL_VERSION,
+        transfer_id: TransferId::random(),
+        sender: identity.peer_id(),
+        recipient,
+        created_at: crate::store::now_secs(),
+        chunk_size,
+        files,
+        message,
+    };
+    m.validate()?;
+    Ok((m, all_hashes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_traversal_and_reserved() {
+        for p in [
+            "", "/etc/passwd", "../x", "a/../b", "a//b", "./a", "a\\b", "C:x", "con", "a/NUL.txt",
+            "a/b.", "x\0y", "a/ ", "a\nb",
+        ] {
+            assert!(validate_rel_path(p).is_err(), "{p:?} accepted");
+        }
+        for p in ["a", "a/b/c.txt", "日本/ファイル.txt", ".hidden", "a b/c"] {
+            validate_rel_path(p).unwrap();
+        }
+    }
+
+    #[test]
+    fn signed_manifest_detects_tampering() {
+        let id = Identity::generate();
+        let m = Manifest {
+            version: crate::PROTOCOL_VERSION,
+            transfer_id: TransferId::random(),
+            sender: id.peer_id(),
+            recipient: None,
+            created_at: 0,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            files: vec![FileEntry {
+                path: "a.txt".into(),
+                size: 3,
+                root: file_root(DEFAULT_CHUNK_SIZE, 3, &[chunk_hash(b"abc")]),
+                mode: None,
+                mtime: None,
+                mime: None,
+            }],
+            message: None,
+        };
+        let s = m.sign(&id).unwrap();
+        assert_eq!(s.verify().unwrap(), m);
+        // A relay flipping any byte of the manifest must be detected.
+        for i in 0..s.bytes.len() {
+            let mut t = s.clone();
+            t.bytes[i] ^= 1;
+            assert!(t.verify().is_err(), "flip at {i} undetected");
+        }
+        // Re-signing with another key changes the sender, which the engine
+        // checks against the authenticated session peer.
+        let other = Identity::generate();
+        assert!(m.sign(&other).is_err());
+    }
+
+    #[test]
+    fn duplicate_and_file_dir_conflicts() {
+        let id = Identity::generate();
+        let mk = |paths: &[&str]| Manifest {
+            version: crate::PROTOCOL_VERSION,
+            transfer_id: TransferId::random(),
+            sender: id.peer_id(),
+            recipient: None,
+            created_at: 0,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            files: paths
+                .iter()
+                .map(|p| FileEntry { path: p.to_string(), size: 0, root: [0; 32], mode: None, mtime: None, mime: None })
+                .collect(),
+            message: None,
+        };
+        assert!(mk(&["a", "A"]).validate().is_err());
+        assert!(mk(&["a", "a/b"]).validate().is_err());
+        mk(&["a/x", "a/y", "b"]).validate().unwrap();
+    }
+
+    #[test]
+    fn chunk_math() {
+        assert_eq!(chunk_count(0, 4096), 0);
+        assert_eq!(chunk_count(1, 4096), 1);
+        assert_eq!(chunk_count(4096, 4096), 1);
+        assert_eq!(chunk_count(4097, 4096), 2);
+        assert_eq!(chunk_len(4097, 4096, 1), 1);
+    }
+}

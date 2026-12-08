@@ -1,0 +1,108 @@
+//! Events and summaries exposed to UIs (GUI, TUI, CLI, daemon IPC).
+
+use crate::{
+    id::PeerId,
+    manifest::TransferId,
+    store::Status,
+    transport::LinkInfo,
+    wire::Role,
+};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FileSummary {
+    pub index: u32,
+    pub path: String,
+    pub size: u64,
+    /// Hex BLAKE3 root the content is verified against.
+    pub root: String,
+    pub mime: Option<String>,
+    pub accepted: bool,
+    pub bytes_done: u64,
+    /// Receiver: where this file will be (or was) written.
+    pub destination: Option<PathBuf>,
+    pub complete: bool,
+    /// Why this file could not be sent, if it could not.
+    #[serde(default)]
+    pub failed: Option<String>,
+}
+
+/// Where one file sits in a [`TransferMap`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSpan {
+    pub index: u32,
+    /// Byte offset of the file with all accepted files laid end to end.
+    pub offset: u64,
+    pub size: u64,
+}
+
+/// The whole transfer as one bar, like a torrent client's: every accepted
+/// file laid end to end at its real (uncompressed) size, cut into at most
+/// 512 cells.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferMap {
+    pub total_bytes: u64,
+    pub chunk_size: u32,
+    pub chunks: u64,
+    /// Per cell: share of its chunks verified by the receiver, 0..=255.
+    pub done: Vec<u8>,
+    /// Per cell: `MAP_*` bits for what else is going on in it.
+    pub flags: Vec<u8>,
+    pub files: Vec<FileSpan>,
+    /// Chunk bytes that went over the wire, and the same chunks unpacked.
+    pub wire_bytes: u64,
+    pub raw_bytes: u64,
+    /// Bytes the receiver copied from identical chunks it already had.
+    pub dedup_bytes: u64,
+}
+
+/// A chunk in the cell is requested and on its way.
+pub const MAP_IN_FLIGHT: u8 = 1;
+/// Sender: a chunk in the cell went out but isn't confirmed yet.
+pub const MAP_SENT: u8 = 2;
+/// Receiver: a chunk in the cell was copied from an identical one.
+pub const MAP_DEDUP: u8 = 4;
+/// The cell belongs to a file that could not be sent.
+pub const MAP_FAILED: u8 = 8;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TransferSummary {
+    pub id: TransferId,
+    pub role: Role,
+    pub peer: PeerId,
+    pub peer_name: Option<String>,
+    pub peer_fingerprint: String,
+    pub peer_verified: bool,
+    /// Words both sides can compare to rule out a man in the middle.
+    pub sas: String,
+    pub status: Status,
+    pub paused_local: bool,
+    pub paused_remote: bool,
+    pub message: Option<String>,
+    pub files: Vec<FileSummary>,
+    pub bytes_total: u64,
+    pub bytes_done: u64,
+    pub dest_dir: Option<PathBuf>,
+    /// Paths currently carrying this transfer (direct/relayed, transport).
+    pub paths: Vec<LinkInfo>,
+    pub created_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    /// A new offer awaits the user's decision.
+    OfferReceived { transfer: TransferSummary },
+    /// Status, pause state or file-level change.
+    TransferUpdated { transfer: TransferSummary },
+    Progress { id: TransferId, bytes_done: u64, bytes_total: u64 },
+    FileCompleted { id: TransferId, index: u32, path: PathBuf },
+    SessionUp { peer: PeerId, info: LinkInfo, suite: String },
+    SessionDown { peer: PeerId, reason: String },
+    /// What we know about a peer changed (e.g. it told us its name).
+    PeerUpdated { peer: PeerId },
+    /// Something the user should know about (integrity failure, source
+    /// changed, peer key mismatch ...).
+    Warning { id: Option<TransferId>, peer: Option<PeerId>, message: String },
+}

@@ -1,26 +1,143 @@
 FileShare
 =========
 
-Minimal file sharing service written in Rust
+Encrypted, resumable peer-to-peer file transfer for Linux, macOS, Windows,
+iOS, Android and the browser, plus a self-hostable server that matches and
+relays peers. Everything is written in Rust, apart from the GUI front end
+(Svelte in Tauri) and the browser client.
+
+What you get
+------------
+
+- **End-to-end encryption, always.** Each session runs Noise XX, with
+  ChaCha20-Poly1305 natively or AES-GCM for browsers, and both sides prove
+  their Ed25519 device keys. Pairing codes (`123456-word-word-word`) add
+  SPAKE2, so a code can only be guessed online, and only three times before
+  it burns. Servers, relays and DHTs only ever see ciphertext.
+- **You see exactly what you receive.** Before you accept, the offer shows
+  the sender's identity and fingerprint, the SAS words to compare, every
+  file with its size and BLAKE3 root, and the exact destination path. You
+  can accept only some files or choose a different folder.
+- **Transfers that survive anything.** The receiver pulls chunks and checks
+  each one against the signed manifest. Progress is written to disk.
+  Transfers resume after network cuts, relay or server restarts, crashes on
+  either side, and days offline, retrying with capped backoff. A tampered
+  chunk is rejected and fetched again.
+- **Either side stays in control.** Each side can pause and resume on its
+  own, and either side can cancel. A receiver can also reject the whole
+  offer or individual files.
+- **Many ways to find and reach peers, each optional.**
+  - Our rendezvous server (signalling, relay, tiny opt-in mailbox).
+  - LAN (mDNS plus a multicast beacon).
+  - BitTorrent mainline DHT, IPFS Kademlia, and Nostr.
+  - Account bridges to other services, plugged in through daemon extensions
+    (`fileshare_daemon::extension`).
+  - Transports: TCP, QUIC with STUN/ICE hole punching and TURN fallback,
+    the WebSocket relay, and WebRTC (in progress).
+- **Relays you control.** A server relays for everyone, for an allowlist,
+  or for holders of a signed relay pass (`fsh relay pass issue <peer>`),
+  with per-peer rate limits, daily/monthly quotas, global bandwidth and
+  channel caps, and per-IP connection limits. A pass holder behind NAT stays
+  reachable by anyone, and that traffic counts against the holder's quota.
+- **Peer relays.** A device with a reachable port can relay for others
+  (`[relay] serve = "auto"`), by default only for peers it issued a pass to.
+  Relays can list themselves in a public directory on the mainline DHT, and
+  devices behind NAT can find relays there that accept them
+  (`find_relays = true`) or use specific ones (`use_relays`).
+- **Extensible.** The core only knows the `Transport`, `SecureSuite`,
+  `Discovery` and `StateStore` traits. Each backend is its own crate behind
+  a cargo feature and a runtime toggle.
+
+Layout
+------
+
+| Path | What it is |
+| --- | --- |
+| `crates/fileshare-core` | Identities, manifests, crypto suites, transfer engine, state store |
+| `crates/fileshare-rendezvous` | `/v2/ws` rendezvous protocol, hub (server side) and client (discovery + relay transport) |
+| `crates/fileshare-server` | The server: legacy upload pages, rendezvous/relay/mailbox, STUN, TURN |
+| `crates/fileshare-nat` | QUIC transport, ICE-style hole punching, STUN client, TURN client/server, port mapping |
+| `crates/fileshare-discovery` | LAN, mainline DHT, Kademlia and Nostr discovery |
+| `crates/fileshare-webrtc` | WebRTC data-channel transport (in progress) |
+| `crates/fileshare-netsim` | Deterministic network simulator and chaos tests |
+| `crates/fileshare-daemon` | `fileshared`, the background daemon that owns transfers |
+| `crates/fileshare-ipc` | JSON-RPC over a local socket or named pipe, shared by every UI |
+| `crates/fileshare-cli` | `fileshare` / `fsh` command line |
+| `crates/fileshare-tui` | Terminal UI |
+| `apps/desktop` | Tauri 2 GUI (desktop, iOS, Android) |
+| `docs/` | Architecture, wire protocol, rendezvous protocol, IPC, building |
 
 Quick start
 -----------
 
-- Build locally: `cargo build --release`
-- Run locally: `cargo run --release` or `./target/release/fileshare`
-- Docker (recommended): `docker compose up --build`
+```sh
+cargo build --release -p fileshare-server -p fileshare-daemon -p fileshare-cli
 
-Notes
------
+# Server (HTTP + /v2/ws rendezvous/relay on :8080, STUN on udp/3478)
+./target/release/fileshare-server --config crates/fileshare-server/config.example.toml
+# or: docker compose up --build
 
-- The project includes a small web UI in the `templates/` folder.
-- See `src/` for the server implementation and configuration options.
+# Client: start the daemon, then use the CLI (or `fileshare-tui`, or the GUI)
+./target/release/fileshared &
+fsh status
+fsh receive --code            # prints a code + QR, waits, shows the offer
+fsh send --to 123456-word-word-word ./photos ./notes.txt
+fsh ls; fsh pause <id>; fsh resume <id>; fsh cancel <id>
+```
+
+Without a daemon, `fsh` runs an embedded node for a single command
+(`--one-shot`).
+
+Client configuration (`~/.config/fileshare/daemon.toml` on Linux, the
+platform config dir elsewhere, or `fileshared --config <path>`; `fsh config
+get`/`set` edit it through the daemon):
+
+```toml
+[transports]
+tcp = true            # direct connections
+quic = true           # QUIC + NAT traversal
+ice = true            # hole punching signalled via the rendezvous server
+relay = true          # fall back to the server's relay
+
+[discovery]
+rendezvous = true
+rendezvous_servers = ["wss://fs.myc.li/v2/ws"]   # the default
+lan = true
+mainline = false      # opt-in: publishes your addresses to a public DHT
+kad = false
+nostr = false
+
+[relay]
+passes = []           # relay passes issued to this device (fsh relay pass add)
+use_relays = []       # peer relays to stay reachable through: "ws://host:port/v2/ws#<relay id>"
+find_relays = false   # look for relays that accept us in the public DHT directory
+serve = "off"         # "auto": relay for others once reachable; "on": always
+listen = "0.0.0.0:7480"
+advertise = true      # list our relay in the public directory when serving
+[relay.policy]        # same keys as the server's [rendezvous.relay]
+access = "pass"
+trusted_issuers = ["self"]
+```
+
+Testing
+-------
+
+```sh
+cargo test --workspace                 # unit, protocol, engine and chaos tests
+scripts/e2e-relay.sh                   # real binaries: server + 2 daemons over the relay,
+                                       # pause, server crash and receiver crash mid-transfer
+scripts/e2e-relay-pass.sh              # relay passes: who may relay, and who pays
+scripts/e2e-peer-relay.sh              # a device serving as a relay for a peer behind NAT
+```
+
+`docs/BUILDING.md` covers mobile and desktop builds.
 
 One-time upload API
 -------------------
 
-The existing upload route can return a one-time download URL as JSON. The
-`download_url` is relative to the FileShare server that handled the request.
+The legacy upload pages (`/`, `/u`, `/f/{token}`, `/d/{token}`) still work.
+An upload can return a one-time download URL as JSON. The `download_url` is
+relative to the FileShare server that handled the request.
 
 ```sh
 curl -H 'Accept: application/json' \
@@ -28,8 +145,6 @@ curl -H 'Accept: application/json' \
   -F 'file=@./example.txt' \
   'https://files.example.com/u?one_time=1'
 ```
-
-Example response:
 
 ```json
 {
@@ -40,8 +155,5 @@ Example response:
 
 The first successful request to `download_url` consumes a one-time link. It
 also shortens the stored expiry to ten minutes after that request when the
-original deadline is later. Existing uploads remain reusable and retain their
-existing behavior.
-
-Physical cleanup of consumed or expired encrypted files is not implemented
-yet; expiry currently controls access only.
+original deadline is later. A background sweeper deletes expired and
+consumed files from disk.

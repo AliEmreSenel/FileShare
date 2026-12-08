@@ -1,0 +1,115 @@
+# Example configuration for fileshare-server.
+# Pass via `--config /path/to/config.toml` or `FILESHARE_CONFIG=/path/to/config.toml`.
+# Every option can also be overridden with `FILESHARE_*` environment variables.
+
+# HTTP / WebSocket listener address.
+http_bind = "0.0.0.0:8080"
+
+# Optional public hostname advertised in rendezvous limits (e.g. "stun:<public_host>:3478").
+# public_host = "files.example.com"
+
+# Base directory for SQLite DB, uploaded files, and the server's Ed25519 identity.
+data_dir = "data"
+
+[legacy]
+# Enable the legacy encrypted upload/download web routes (/, /u, /f/{token}, /d/{token}).
+enabled = true
+# Override default "<data_dir>/files" upload storage path.
+# upload_dir = "data/files"
+# Override default "sqlite://<data_dir>/db.sqlite?mode=rwc".
+# db_url = "sqlite://data/db.sqlite?mode=rwc"
+# Maximum legacy upload size in bytes (default: 100 MiB).
+max_upload_size = 104857600
+# Interval in seconds for physically deleting expired or consumed uploads.
+cleanup_interval_secs = 300
+
+[rendezvous]
+# Enable the v2 rendezvous/signalling/relay/mailbox WebSocket endpoint at /v2/ws.
+enabled = true
+# Enable relay channels over /v2/ws.
+relay_enabled = true
+# Enable opt-in sealed mailbox storage over /v2/ws.
+mailbox_enabled = true
+# Override default "<data_dir>/server_identity.key".
+# identity_path = "data/server_identity.key"
+max_connections_per_peer = 16
+max_total_records = 100000
+max_total_mailbox_bytes = 268435456
+# Open WebSocket sessions, counted from the first byte (before auth). 0 = unlimited.
+max_total_connections = 10000
+# Per client IP (IPv6 per /64).
+max_connections_per_ip = 64
+# Behind nginx/Caddy: take the client IP from X-Forwarded-For / X-Real-IP.
+# Never enable this when clients can reach the server directly.
+trust_proxy_headers = false
+
+[rendezvous.limits]
+max_signal_bytes = 16384
+relay_bytes_per_sec = 5242880
+relay_max_channels = 8
+mailbox_max_bytes = 1048576
+mailbox_max_items = 32
+nameplate_ttl_secs = 600
+record_ttl_secs = 3600
+# Optional explicit STUN/TURN URIs advertised in the rendezvous challenge.
+stun = []
+turn = []
+
+# Who may use the relay, and how much. limits.relay_bytes_per_sec and
+# limits.relay_max_channels above are the per-peer defaults.
+[rendezvous.relay]
+# "open": any peer. "allowlist": only peers with allow = true below.
+# "pass": allowlisted peers plus holders of a relay pass from a trusted issuer
+# (`fsh relay pass issue <peer-id>` on the issuer's device).
+access = "open"
+# "either": a channel opens when one endpoint is authorized, and that
+# endpoint's quota pays for it (an authorized peer stays reachable by anyone).
+# "both": both endpoints must be authorized.
+require = "either"
+# Peer ids whose passes are accepted; "self" is this server's identity.
+trusted_issuers = []
+# Totals across all peers. 0 = unlimited.
+global_bytes_per_sec = 0
+max_total_channels = 0
+# Relayed bytes per peer per UTC day / calendar month. 0 = unlimited.
+# Persisted in <data_dir>/relay-usage.json.
+daily_bytes_per_peer = 0
+monthly_bytes_per_peer = 0
+
+# Per-peer overrides win over the defaults and over passes.
+# [rendezvous.relay.peers."<peer-id>"]
+# allow = true                   # false bans the peer, even as a target
+# bytes_per_sec = 20971520
+# max_channels = 16
+# daily_bytes = 0                # 0 = unlimited
+# monthly_bytes = 0
+# max_connections = 32
+
+[stun]
+# Minimal RFC 5389 STUN Binding server over UDP.
+enabled = true
+bind = "0.0.0.0:3478"
+
+[turn]
+# Built-in UDP TURN relay (last-resort path for clients behind hostile NATs).
+# The control socket also answers STUN Binding requests.
+enabled = false
+# bind = "0.0.0.0:3479"
+urls = []
+# realm = "files.example.com"
+# Local IP that relayed sockets bind to (required when enabled).
+# relay_ip = "203.0.113.10"
+# Public IP for relay_ip when the host sits behind 1:1 NAT.
+# advertise_ip = "203.0.113.10"
+# UDP ports for relayed sockets (publish the same range from a container).
+# relay_ports = [49160, 49200]
+# TURN REST shared secret (>= 16 bytes) and/or static users. With a secret,
+# every client that may use the relay gets its own TURN login after it
+# authenticates (`turn:<public_host>:<bind port>` unless `urls` is set),
+# valid for credential_ttl_secs and renewed before it expires.
+# shared_secret = "change-me-to-a-long-random-secret"
+credential_ttl_secs = 86400
+# [turn.users]
+# alice = "long-random-password"
+# Allow relaying to loopback/private addresses (trusted LAN deployments only).
+allow_private_peers = false

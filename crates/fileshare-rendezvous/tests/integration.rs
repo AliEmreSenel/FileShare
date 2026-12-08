@@ -1,0 +1,758 @@
+use axum::Router;
+use fileshare_core::{
+    crypto::PakeCode,
+    discovery::{Discovery, PeerRecord},
+    engine::{AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions},
+    store::Status,
+    transport::{Address, Transport},
+    Identity,
+};
+use fileshare_rendezvous::{
+    client::{ClientConfig, RendezvousClient},
+    proto::{
+        auth_signing_input, B64Bytes, ClientMsg, Limits, ServerMsg, MAX_TEXT_FRAME_BYTES,
+    },
+    server::{axum_handler, Hub, HubConfig},
+};
+use futures::{SinkExt, StreamExt};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+struct ServerGuard {
+    addr: SocketAddr,
+    hub: Arc<Hub>,
+    shut_tx: Option<oneshot::Sender<()>>,
+    join: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ServerGuard {
+    async fn start(config: HubConfig) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        Self::start_on_listener(listener, addr, config).await
+    }
+
+    async fn start_on_addr(addr: SocketAddr, config: HubConfig) -> Self {
+        let listener = TcpListener::bind(addr).await.unwrap();
+        Self::start_on_listener(listener, addr, config).await
+    }
+
+    async fn start_on_listener(
+        listener: TcpListener,
+        addr: SocketAddr,
+        config: HubConfig,
+    ) -> Self {
+        let hub = Hub::new(Identity::generate(), config);
+        let app = Router::new().route("/v2/ws", axum_handler(hub.clone()));
+        let (shut_tx, shut_rx) = oneshot::channel::<()>();
+        let hub_for_shut = hub.clone();
+        let join = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shut_rx.await;
+                hub_for_shut.shutdown();
+            })
+            .await
+            .unwrap();
+        });
+        Self {
+            addr,
+            hub,
+            shut_tx: Some(shut_tx),
+            join: Some(join),
+        }
+    }
+
+    fn ws_url(&self) -> String {
+        format!("ws://{}/v2/ws", self.addr)
+    }
+
+    async fn stop(mut self) {
+        self.hub.shutdown();
+        if let Some(tx) = self.shut_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(j) = self.join.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), j).await;
+        }
+    }
+}
+
+impl Drop for ServerGuard {
+    fn drop(&mut self) {
+        self.hub.shutdown();
+        if let Some(tx) = self.shut_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+async fn make_relay_only_node(
+    ws_url: &str,
+    dir: &TempDir,
+    chunk_size: u32,
+) -> (Node, RendezvousClient) {
+    let id = Identity::generate();
+    let mut cfg = ClientConfig::new(ws_url);
+    cfg.reconnect_base = Duration::from_millis(80);
+    cfg.reconnect_max = Duration::from_millis(400);
+    let client = RendezvousClient::connect_with_config(cfg, id.clone())
+        .await
+        .unwrap();
+    let arc_client = Arc::new(client.clone());
+
+    let mut ncfg = NodeConfig::new(dir.path().join("state"), dir.path().join("dl"));
+    ncfg.chunk_size = chunk_size;
+    ncfg.reconnect_base = Duration::from_millis(100);
+    ncfg.reconnect_max = Duration::from_millis(500);
+    ncfg.tick = Duration::from_millis(80);
+    ncfg.flush_every = 4;
+
+    let node = NodeBuilder::new(id, ncfg)
+        .transport(arc_client.clone())
+        .discovery(arc_client)
+        .start()
+        .await
+        .unwrap();
+
+    (node, client)
+}
+
+#[tokio::test]
+async fn e2e_file_transfer_only_via_rendezvous_and_relay() {
+    let srv = ServerGuard::start(HubConfig::default()).await;
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+
+    let (node_a, client_a) = make_relay_only_node(&srv.ws_url(), &dir_a, 16 * 1024).await;
+    let (node_b, client_b) = make_relay_only_node(&srv.ws_url(), &dir_b, 16 * 1024).await;
+
+    // Only rendezvous discovery & relay+ws addresses exist.
+    assert!(node_b
+        .listen_addresses()
+        .iter()
+        .all(|a| a.scheme() == "relay+ws"));
+    node_b.announce().await;
+
+    // Create a test payload spanning multiple chunks.
+    let src_path = dir_a.path().join("payload.bin");
+    let payload: Vec<u8> = (0..(150 * 1024u32)).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&src_path, &payload).unwrap();
+
+    let mut rx_b = node_b.subscribe();
+    let tid = node_a
+        .send(node_b.peer_id(), vec![src_path], SendOptions::default())
+        .await
+        .unwrap();
+
+    // Receiver waits for offer and accepts it.
+    let offer = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx_b.recv().await.unwrap() {
+                Event::OfferReceived { transfer } if transfer.id == tid => break transfer,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(offer.paths.iter().all(|p| p.relayed));
+    node_b.accept(tid, AcceptOptions::default()).unwrap();
+
+    // Wait for completion on receiver.
+    let completed = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match rx_b.recv().await.unwrap() {
+                Event::TransferUpdated { transfer }
+                    if transfer.id == tid && transfer.status == Status::Completed =>
+                {
+                    break transfer
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let dest = completed.files[0].destination.as_ref().unwrap();
+    assert_eq!(std::fs::read(dest).unwrap(), payload);
+    assert!(completed.paths.iter().any(|p| p.relayed));
+
+    node_a.shutdown();
+    node_b.shutdown();
+    client_a.shutdown();
+    client_b.shutdown();
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn auth_rejection_bad_sig_and_wrong_peer_publish() {
+    let srv = ServerGuard::start(HubConfig::default()).await;
+
+    // 1. Bad signature during auth must fail and close connection.
+    let (mut ws, _) = connect_async(srv.ws_url()).await.unwrap();
+    let challenge = match ws.next().await.unwrap().unwrap() {
+        Message::Text(t) => ServerMsg::decode_json(&t, MAX_TEXT_FRAME_BYTES).unwrap(),
+        other => panic!("unexpected frame: {other:?}"),
+    };
+    let nonce = match challenge {
+        ServerMsg::Challenge { nonce, .. } => nonce.0,
+        other => panic!("expected challenge, got {other:?}"),
+    };
+    let claimed_id = Identity::generate();
+    let wrong_signer = Identity::generate();
+    let input = auth_signing_input(&nonce.try_into().unwrap(), &srv.addr.to_string());
+    let bad_sig = wrong_signer.sign(&input);
+    let auth_msg = ClientMsg::Auth {
+        peer: claimed_id.peer_id(),
+        sig: B64Bytes(bad_sig.to_vec()),
+        passes: Vec::new(),
+    }
+    .encode_json()
+    .unwrap();
+    ws.send(Message::Text(auth_msg.into())).await.unwrap();
+
+    let resp = match ws.next().await.unwrap().unwrap() {
+        Message::Text(t) => ServerMsg::decode_json(&t, MAX_TEXT_FRAME_BYTES).unwrap(),
+        other => panic!("unexpected frame: {other:?}"),
+    };
+    assert!(matches!(resp, ServerMsg::Error { ref code, .. } if code == "auth_failed"));
+    // Server closes connection afterward.
+    let closed = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .unwrap();
+    assert!(matches!(closed, None | Some(Ok(Message::Close(_))) | Some(Err(_))));
+
+    // 2. Authenticated peer A cannot publish a valid record belonging to peer B.
+    let id_a = Identity::generate();
+    let id_b = Identity::generate();
+    let client_a = RendezvousClient::connect(srv.ws_url(), id_a.clone())
+        .await
+        .unwrap();
+    let rec_b = PeerRecord {
+        peer: id_b.peer_id(),
+        seq: 100,
+        expires_at: u64::MAX / 2,
+        name: Some("spoofed".into()),
+        handle: None,
+        addresses: vec![],
+    }
+    .sign(&id_b)
+    .unwrap();
+
+    client_a.publish(&rec_b).await.unwrap();
+    // Give server a moment to reject the publish, then check lookup(B) is empty.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let found = client_a.lookup(&id_b.peer_id()).await.unwrap();
+    assert!(found.is_empty(), "server must not store record for another peer");
+
+    client_a.shutdown();
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn record_signature_enforcement() {
+    let srv = ServerGuard::start(HubConfig::default()).await;
+    let id_a = Identity::generate();
+    let client_a = RendezvousClient::connect(srv.ws_url(), id_a.clone())
+        .await
+        .unwrap();
+
+    // Tampered signature must be rejected.
+    let mut rec = PeerRecord {
+        peer: id_a.peer_id(),
+        seq: 1,
+        expires_at: u64::MAX / 2,
+        name: Some("alice".into()),
+        handle: None,
+        addresses: vec![Address::new("tcp://127.0.0.1:9000").unwrap()],
+    }
+    .sign(&id_a)
+    .unwrap();
+    rec.sig[0] ^= 0xff;
+    client_a.publish(&rec).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(client_a.lookup(&id_a.peer_id()).await.unwrap().is_empty());
+
+    // Expired record must be rejected.
+    let expired = PeerRecord {
+        peer: id_a.peer_id(),
+        seq: 2,
+        expires_at: 1,
+        name: None,
+        handle: None,
+        addresses: vec![],
+    }
+    .sign(&id_a)
+    .unwrap();
+    client_a.publish(&expired).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(client_a.lookup(&id_a.peer_id()).await.unwrap().is_empty());
+
+    // Valid signed record succeeds.
+    let valid = PeerRecord {
+        peer: id_a.peer_id(),
+        seq: 3,
+        expires_at: u64::MAX / 2,
+        name: Some("alice".into()),
+        handle: None,
+        addresses: vec![client_a.relay_address()],
+    }
+    .sign(&id_a)
+    .unwrap();
+    client_a.publish(&valid).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let looked_up = client_a.lookup(&id_a.peer_id()).await.unwrap();
+    assert_eq!(looked_up.len(), 1);
+    assert_eq!(looked_up[0], valid);
+
+    client_a.shutdown();
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn nameplate_pairing_via_node_create_code_and_pair_with_code() {
+    let srv = ServerGuard::start(HubConfig::default()).await;
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+
+    let (node_a, client_a) = make_relay_only_node(&srv.ws_url(), &dir_a, 16 * 1024).await;
+    let (node_b, client_b) = make_relay_only_node(&srv.ws_url(), &dir_b, 16 * 1024).await;
+
+    // Receiver creates a PAKE code; no hint addresses are given to the sender!
+    let code = node_b.create_code(Duration::from_secs(60)).await.unwrap();
+
+    // Wrong secret word must fail PAKE.
+    let wrong_code = PakeCode {
+        nameplate: code.nameplate.clone(),
+        secret: format!("{}-wrong", code.secret),
+    };
+    assert!(node_a.pair_with_code(&wrong_code, &[]).await.is_err());
+
+    // Correct code pairs via rendezvous nameplate lookup + relay + SPAKE2!
+    let paired = node_a.pair_with_code(&code, &[]).await.unwrap();
+    assert_eq!(paired, node_b.peer_id());
+    assert!(node_a.is_connected(&node_b.peer_id()));
+
+    // Also verify server-allocated nameplate API directly.
+    let allocated = client_b.claim_nameplate().await.unwrap();
+    assert_eq!(allocated.len(), 6);
+    assert!(allocated.chars().all(|c| c.is_ascii_digit()));
+    let recs = client_a.lookup_nameplate(&allocated).await.unwrap();
+    assert_eq!(recs.len(), 1);
+    client_b.release_nameplate(&allocated).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(client_a
+        .lookup_nameplate(&allocated)
+        .await
+        .unwrap()
+        .is_empty());
+
+    node_a.shutdown();
+    node_b.shutdown();
+    client_a.shutdown();
+    client_b.shutdown();
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn relay_limits_channels_and_bandwidth() {
+    let mut cfg = HubConfig::default();
+    cfg.limits = Limits {
+        relay_max_channels: 2,
+        relay_bytes_per_sec: 16 * 1024, // 16 KiB/s
+        ..Limits::default()
+    };
+    let srv = ServerGuard::start(cfg).await;
+
+    let id_a = Identity::generate();
+    let id_b = Identity::generate();
+    let client_a = RendezvousClient::connect(srv.ws_url(), id_a.clone())
+        .await
+        .unwrap();
+    let client_b = RendezvousClient::connect(srv.ws_url(), id_b.clone())
+        .await
+        .unwrap();
+
+    let mut listener_b = client_b.listen().await.unwrap();
+    let addr_b = client_b.relay_address();
+
+    // Channel limit: 2 allowed, 3rd rejected.
+    let mut link1 = client_a.dial(&addr_b).await.unwrap();
+    let mut in1 = listener_b.accept().await.unwrap();
+    let link2 = client_a.dial(&addr_b).await.unwrap();
+    let _in2 = listener_b.accept().await.unwrap();
+
+    assert!(
+        client_a.dial(&addr_b).await.is_err(),
+        "3rd channel should exceed relay_max_channels=2"
+    );
+
+    // Bandwidth limit: 64 KiB at 16 KiB/s with 16 KiB initial burst should take >= ~2.5s.
+    let payload = vec![0x5a_u8; 64 * 1024];
+    let expected = payload.clone();
+    let start = tokio::time::Instant::now();
+    let reader = tokio::spawn(async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        in1.io.read_exact(&mut buf).await.unwrap();
+        buf
+    });
+    link1.io.write_all(&payload).await.unwrap();
+    link1.io.flush().await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(10), reader)
+        .await
+        .unwrap()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(got, expected);
+    assert!(
+        elapsed >= Duration::from_millis(2000),
+        "expected token bucket throttling >= 2s, got {elapsed:?}"
+    );
+
+    drop(link2);
+    drop(link1);
+    client_a.shutdown();
+    client_b.shutdown();
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn server_restart_mid_transfer_resumes() {
+    let mut cfg = HubConfig::default();
+    cfg.limits.relay_bytes_per_sec = 96 * 1024; // 96 KiB/s so ~384 KiB takes ~3-4s
+    let srv = ServerGuard::start(cfg.clone()).await;
+    let addr = srv.addr;
+    let ws_url = srv.ws_url();
+
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+    let (node_a, client_a) = make_relay_only_node(&ws_url, &dir_a, 4 * 1024).await;
+    let (node_b, client_b) = make_relay_only_node(&ws_url, &dir_b, 4 * 1024).await;
+
+    node_b.announce().await;
+
+    let src_path = dir_a.path().join("resume.bin");
+    let payload: Vec<u8> = (0..(384 * 1024u32)).map(|i| (i * 7 % 251) as u8).collect();
+    std::fs::write(&src_path, &payload).unwrap();
+
+    let mut rx_b = node_b.subscribe();
+    let tid = node_a
+        .send(node_b.peer_id(), vec![src_path], SendOptions::default())
+        .await
+        .unwrap();
+
+    // Accept offer.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx_b.recv().await.unwrap() {
+                Event::OfferReceived { transfer } if transfer.id == tid => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    node_b.accept(tid, AcceptOptions::default()).unwrap();
+
+    // Wait until some partial progress has arrived, then kill the server mid-transfer.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx_b.recv().await.unwrap() {
+                Event::Progress {
+                    id,
+                    bytes_done,
+                    bytes_total,
+                } if id == tid && bytes_done > 0 && bytes_done < bytes_total => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    srv.stop().await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // Restart a brand-new Hub on the exact same port!
+    let srv2 = ServerGuard::start_on_addr(addr, cfg).await;
+
+    let completed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match rx_b.recv().await.unwrap() {
+                Event::TransferUpdated { transfer }
+                    if transfer.id == tid && transfer.status == Status::Completed =>
+                {
+                    break transfer
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let dest = completed.files[0].destination.as_ref().unwrap();
+    assert_eq!(std::fs::read(dest).unwrap(), payload);
+
+    node_a.shutdown();
+    node_b.shutdown();
+    client_a.shutdown();
+    client_b.shutdown();
+    srv2.stop().await;
+}
+
+#[tokio::test]
+async fn mailbox_limits_isolation_and_disabled() {
+    let mut cfg = HubConfig::default();
+    cfg.limits.mailbox_max_bytes = 64;
+    cfg.limits.mailbox_max_items = 2;
+    let srv = ServerGuard::start(cfg).await;
+
+    let id_a = Identity::generate();
+    let id_b = Identity::generate();
+    let id_c = Identity::generate();
+    let client_a = RendezvousClient::connect(srv.ws_url(), id_a.clone())
+        .await
+        .unwrap();
+    let client_b = RendezvousClient::connect(srv.ws_url(), id_b.clone())
+        .await
+        .unwrap();
+    let client_c = RendezvousClient::connect(srv.ws_url(), id_c.clone())
+        .await
+        .unwrap();
+
+    // Size limit enforcement.
+    assert!(client_a
+        .mailbox_put(id_b.peer_id(), &vec![1u8; 65], 60)
+        .await
+        .is_err());
+
+    // Item count limit enforcement (max 2).
+    client_a
+        .mailbox_put(id_b.peer_id(), b"msg-1", 60)
+        .await
+        .unwrap();
+    client_a
+        .mailbox_put(id_b.peer_id(), b"msg-2", 60)
+        .await
+        .unwrap();
+    assert!(client_a
+        .mailbox_put(id_b.peer_id(), b"msg-3", 60)
+        .await
+        .is_err());
+
+    // Other peer C cannot see B's items.
+    assert!(client_c.mailbox_list().await.unwrap().is_empty());
+
+    // B lists, reads, and deletes one item, freeing a slot.
+    let items = client_b.mailbox_list().await.unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].from, id_a.peer_id());
+
+    let fetched = client_b.mailbox_get(&items[0].mid).await.unwrap();
+    assert_eq!(fetched.blob, b"msg-1");
+    assert!(client_c.mailbox_get(&items[0].mid).await.is_err());
+
+    client_b.mailbox_delete(&items[0].mid).await.unwrap();
+    assert_eq!(client_b.mailbox_list().await.unwrap().len(), 1);
+
+    // Now a 3rd put succeeds.
+    client_a
+        .mailbox_put(id_b.peer_id(), b"msg-3", 60)
+        .await
+        .unwrap();
+    assert_eq!(client_b.mailbox_list().await.unwrap().len(), 2);
+
+    client_a.shutdown();
+    client_b.shutdown();
+    client_c.shutdown();
+    srv.stop().await;
+
+    // Mailbox disabled server rejects mailbox ops.
+    let mut disabled_cfg = HubConfig::default();
+    disabled_cfg.mailbox_enabled = false;
+    let srv_off = ServerGuard::start(disabled_cfg).await;
+    let c = RendezvousClient::connect(srv_off.ws_url(), id_a.clone())
+        .await
+        .unwrap();
+    assert!(c.mailbox_list().await.is_err());
+    assert!(c.mailbox_put(id_b.peer_id(), b"hi", 60).await.is_err());
+    c.shutdown();
+    srv_off.stop().await;
+}
+
+#[tokio::test]
+async fn signalling_delivers_to_all_peer_connections_and_enforces_size() {
+    let mut cfg = HubConfig::default();
+    cfg.limits.max_signal_bytes = 256;
+    let srv = ServerGuard::start(cfg).await;
+
+    let id_a = Identity::generate();
+    let id_b = Identity::generate();
+
+    let client_a = RendezvousClient::connect(srv.ws_url(), id_a.clone())
+        .await
+        .unwrap();
+    let client_b1 = RendezvousClient::connect(srv.ws_url(), id_b.clone())
+        .await
+        .unwrap();
+    let client_b2 = RendezvousClient::connect(srv.ws_url(), id_b.clone())
+        .await
+        .unwrap();
+
+    let mut sigs1 = client_b1.signals();
+    let mut sigs2 = client_b2.signals();
+
+    let payload = serde_json::json!({"sdp": "offer-123"});
+    client_a
+        .send_signal(id_b.peer_id(), payload.clone())
+        .await
+        .unwrap();
+
+    let r1 = tokio::time::timeout(Duration::from_secs(3), sigs1.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let r2 = tokio::time::timeout(Duration::from_secs(3), sigs2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r1, (id_a.peer_id(), payload.clone()));
+    assert_eq!(r2, (id_a.peer_id(), payload));
+
+    // Oversized signal rejected client-side and server-side.
+    let huge = serde_json::json!({"blob": "x".repeat(512)});
+    assert!(client_a.send_signal(id_b.peer_id(), huge).await.is_err());
+
+    client_a.shutdown();
+    client_b1.shutdown();
+    client_b2.shutdown();
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn relay_stream_eof_on_shutdown_and_transport_agnostic_hub() {
+    let srv = ServerGuard::start(HubConfig::default()).await;
+    let id_a = Identity::generate();
+    let id_b = Identity::generate();
+    let client_a = RendezvousClient::connect(srv.ws_url(), id_a.clone())
+        .await
+        .unwrap();
+    let client_b = RendezvousClient::connect(srv.ws_url(), id_b.clone())
+        .await
+        .unwrap();
+
+    let mut listener_b = client_b.listen().await.unwrap();
+    let mut link_a = client_a.dial(&client_b.relay_address()).await.unwrap();
+    let mut link_b = listener_b.accept().await.unwrap();
+    assert!(link_a.info.relayed);
+    assert!(link_b.info.relayed);
+
+    let msg = b"hello through relay";
+    link_a.io.write_all(msg).await.unwrap();
+    link_a.io.shutdown().await.unwrap();
+
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), link_b.io.read_to_end(&mut received))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received, msg);
+
+    client_a.shutdown();
+    client_b.shutdown();
+    srv.stop().await;
+}
+
+/// A daemon may start while the server is unreachable: `start` must not
+/// fail and must connect, publish and serve lookups once the server is up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_while_server_offline_then_connects() {
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+    let id = Identity::generate();
+    let mut cfg = ClientConfig::new(format!("ws://{addr}/v2/ws"));
+    cfg.reconnect_base = Duration::from_millis(50);
+    cfg.reconnect_max = Duration::from_millis(200);
+    let client = RendezvousClient::start(cfg, id.clone()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let server = ServerGuard::start_on_addr(addr, HubConfig::default()).await;
+    let rec = PeerRecord {
+        peer: id.peer_id(),
+        seq: 1,
+        expires_at: fileshare_core::store::now_secs() + 600,
+        name: Some("late".into()),
+        handle: None,
+        addresses: vec![client.relay_address()],
+    }
+    .sign(&id)
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if client.publish(&rec).await.is_ok() {
+            if let Ok(found) = client.lookup(&id.peer_id()).await {
+                if !found.is_empty() {
+                    break;
+                }
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "client never connected");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Server-allocated nameplate through the Discovery trait.
+    let np = Discovery::claim_nameplate(&client, &rec).await.unwrap();
+    assert!(!np.is_empty());
+    client.shutdown();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn record_published_while_offline_reaches_the_server_on_first_connect() {
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+    let id = Identity::generate();
+    let mut cfg = ClientConfig::new(format!("ws://{addr}/v2/ws"));
+    cfg.reconnect_base = Duration::from_millis(50);
+    cfg.reconnect_max = Duration::from_millis(200);
+    let client = RendezvousClient::start(cfg, id.clone()).unwrap();
+    let rec = PeerRecord {
+        peer: id.peer_id(),
+        seq: 1,
+        expires_at: fileshare_core::store::now_secs() + 600,
+        name: Some("early".into()),
+        handle: None,
+        addresses: vec![client.relay_address()],
+    }
+    .sign(&id)
+    .unwrap();
+    // The node publishes once at startup, before the server is up.
+    assert!(client.publish(&rec).await.is_err());
+
+    let server = ServerGuard::start_on_addr(addr, HubConfig::default()).await;
+    let other = RendezvousClient::connect(server.ws_url(), Identity::generate()).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(found) = other.lookup(&id.peer_id()).await {
+            if !found.is_empty() {
+                break;
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "record never reached the server");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    client.shutdown();
+    other.shutdown();
+    server.stop().await;
+}

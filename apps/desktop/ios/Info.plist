@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Scanning someone's QR code to add them. -->
+	<key>NSCameraUsageDescription</key>
+	<string>Scan someone's FileShare code to add them.</string>
+	<!-- Finding and talking to devices on the same Wi-Fi. -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Find nearby devices and send files to them directly over your network.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_fileshare._udp</string>
+	</array>
+	<!-- Received files show up in the Files app. -->
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
+</dict>
+</plist>

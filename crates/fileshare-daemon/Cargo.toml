@@ -1,0 +1,52 @@
+[package]
+name = "fileshare-daemon"
+description = "fileshared: background daemon owning transfers, discovery and state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fileshared"
+path = "src/main.rs"
+
+[features]
+default = ["rendezvous", "nat", "discovery-lan", "discovery-mainline", "discovery-kad", "discovery-nostr", "webrtc"]
+rendezvous = ["dep:fileshare-rendezvous", "dep:async-trait", "dep:axum"]
+nat = ["dep:fileshare-nat", "fileshare-nat/port-mapping", "dep:futures", "dep:async-trait"]
+discovery-lan = ["dep:fileshare-discovery", "fileshare-discovery/lan"]
+discovery-mainline = ["dep:fileshare-discovery", "fileshare-discovery/mainline"]
+discovery-kad = ["dep:fileshare-discovery", "fileshare-discovery/kad"]
+discovery-nostr = ["dep:fileshare-discovery", "fileshare-discovery/nostr"]
+webrtc = ["dep:fileshare-webrtc"]
+
+[dependencies]
+rustls = { workspace = true }
+fileshare-webrtc = { path = "../fileshare-webrtc", optional = true }
+fileshare-rendezvous = { path = "../fileshare-rendezvous", optional = true }
+axum = { workspace = true, optional = true }
+fileshare-nat = { path = "../fileshare-nat", optional = true }
+futures = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+fileshare-discovery = { path = "../fileshare-discovery", optional = true, default-features = false }
+fileshare-core.workspace = true
+fileshare-ipc.workspace = true
+tokio.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+fs2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# The device key in the system keychain (see src/identity.rs).
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }

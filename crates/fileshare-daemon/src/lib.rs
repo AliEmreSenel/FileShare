@@ -1,0 +1,287 @@
+//! `fileshared` daemon library & runtime orchestration.
+
+pub mod cli;
+pub mod config;
+pub mod extension;
+pub mod identity;
+pub mod lock;
+pub mod mailbox;
+pub mod plugins;
+#[cfg(feature = "rendezvous")]
+pub mod relay;
+#[cfg(feature = "rendezvous")]
+pub mod relay_serve;
+
+use crate::{
+    config::{DaemonConfig, DaemonConfigHandler},
+    lock::InstanceLock,
+    plugins::register_plugins_with_config,
+};
+use fileshare_core::engine::NodeBuilder;
+use fileshare_ipc::{endpoint::default_endpoint_with_state, EmbeddedBackend, Endpoint, IpcServer};
+use std::{
+    path::PathBuf,
+    sync::{Arc, RwLock},
+};
+use tokio::sync::watch;
+
+#[derive(Clone, Debug)]
+pub struct DaemonOptions {
+    pub config_path: PathBuf,
+    pub state_dir: Option<PathBuf>,
+    pub download_dir: Option<PathBuf>,
+    pub socket: Option<String>,
+    pub tcp_bind: Option<String>,
+    pub display_name: Option<String>,
+    /// Also keep the device key in the system keychain (see [`identity`]).
+    pub keychain: bool,
+}
+
+/// Start the daemon and block until shutdown (SIGTERM, SIGINT, or IPC `shutdown`).
+pub async fn run_daemon(opts: DaemonOptions) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    run_daemon_with(opts, Vec::new()).await
+}
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// A daemon running inside another process (the mobile apps), with every
+/// configured transport and discovery backend but no IPC server.
+pub struct EmbeddedDaemon {
+    pub backend: Arc<EmbeddedBackend>,
+    pub node: fileshare_core::engine::Node,
+    shut_tx: watch::Sender<bool>,
+    _lock: InstanceLock,
+}
+
+impl EmbeddedDaemon {
+    /// Stop background tasks and the node.
+    pub fn shutdown(&self) {
+        let _ = self.shut_tx.send(true);
+        self.node.shutdown();
+    }
+
+    /// Becomes `true` when the daemon is asked to stop (e.g. IPC `shutdown`).
+    pub fn shutdown_signal(&self) -> watch::Receiver<bool> {
+        self.shut_tx.subscribe()
+    }
+}
+
+/// Start the daemon in this process without an IPC endpoint.
+pub async fn start_embedded(opts: DaemonOptions) -> Result<EmbeddedDaemon, BoxError> {
+    start_embedded_with(opts, Vec::new()).await
+}
+
+/// [`start_embedded`] with daemon extensions (as [`run_daemon_with`]).
+pub async fn start_embedded_with(
+    opts: DaemonOptions,
+    extensions: Vec<Arc<dyn extension::DaemonExtension>>,
+) -> Result<EmbeddedDaemon, BoxError> {
+    let started = start(opts, extensions).await?;
+    Ok(EmbeddedDaemon {
+        backend: started.backend,
+        node: started.node,
+        shut_tx: started.shut_tx,
+        _lock: started.lock,
+    })
+}
+
+struct Started {
+    backend: Arc<EmbeddedBackend>,
+    node: fileshare_core::engine::Node,
+    endpoint: Endpoint,
+    shut_tx: watch::Sender<bool>,
+    shut_rx: watch::Receiver<bool>,
+    ext_tasks: Vec<tokio::task::JoinHandle<()>>,
+    lock: InstanceLock,
+}
+
+/// Like [`run_daemon`], with out-of-tree [`extension::DaemonExtension`]s.
+pub async fn run_daemon_with(
+    opts: DaemonOptions,
+    extensions: Vec<Arc<dyn extension::DaemonExtension>>,
+) -> Result<(), BoxError> {
+    let Started { backend, node, endpoint, shut_tx, shut_rx, ext_tasks, lock: _lock } = start(opts, extensions).await?;
+    let server = IpcServer::bind(endpoint.clone(), backend).await?;
+    tracing::info!(%endpoint, "IPC server listening");
+
+    // Spawn signal listener for SIGINT and SIGTERM.
+    let shut_tx_sig = shut_tx.clone();
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        tracing::info!("received shutdown signal");
+        let _ = shut_tx_sig.send(true);
+    });
+
+    server.serve(shut_rx).await?;
+    for t in ext_tasks {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), t).await;
+    }
+    tracing::info!("shutting down node and flushing transfer progress");
+    node.shutdown();
+    Ok(())
+}
+
+async fn start(
+    opts: DaemonOptions,
+    extensions: Vec<Arc<dyn extension::DaemonExtension>>,
+) -> Result<Started, BoxError> {
+    // Several dependencies enable both rustls backends (libp2p pulls in
+    // aws-lc-rs), so rustls cannot pick a process default on its own. Choose
+    // ring before any extension or backend opens a TLS connection.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut cfg = DaemonConfig::load_or_default(&opts.config_path)?;
+    if let Some(s) = opts.state_dir {
+        cfg.node.state_dir = Some(s);
+    }
+    if let Some(d) = opts.download_dir {
+        cfg.node.download_dir = Some(d);
+    }
+    if let Some(bind) = opts.tcp_bind {
+        cfg.transports.tcp_bind = bind;
+    }
+    if let Some(name) = opts.display_name {
+        cfg.node.display_name = Some(name);
+    }
+
+    let (state_dir, _download_dir) = cfg.resolve_dirs();
+    std::fs::create_dir_all(&state_dir)?;
+
+    let lock = InstanceLock::acquire(&state_dir).map_err(|e| {
+        format!(
+            "another fileshared instance is already running in {} ({e})",
+            state_dir.display()
+        )
+    })?;
+
+    let identity = identity::load_identity(&state_dir.join("identity.key"), opts.keychain)?;
+    let node_cfg = cfg.to_node_config();
+    let cfg_shared = Arc::new(RwLock::new(cfg));
+    let builder = NodeBuilder::new(identity.clone(), node_cfg);
+    let (mut builder, mut bundle) = register_plugins_with_config(
+        builder,
+        cfg_shared.clone(),
+        Some(opts.config_path.clone()),
+        &identity,
+    )?;
+    let mut bridge = None;
+    let mut runners = Vec::new();
+    for ext in &extensions {
+        let ctx = extension::ExtensionContext {
+            config: cfg_shared.clone(),
+            config_path: Some(opts.config_path.clone()),
+            identity: &identity,
+            state_dir: state_dir.clone(),
+        };
+        let reg = ext.register(builder, &ctx)?;
+        builder = reg.builder;
+        for d in reg.discoveries {
+            builder = builder.discovery(d.clone());
+            bundle.discovery.add(d);
+        }
+        if let Some(b) = reg.bridge {
+            if bridge.is_some() {
+                tracing::warn!(extension = ext.name(), "ignoring second account bridge");
+            } else {
+                bridge = Some(b);
+            }
+        }
+        runners.extend(reg.run);
+        tracing::info!(extension = ext.name(), "registered daemon extension");
+    }
+
+    let node = builder.start().await?;
+    tracing::info!(
+        peer_id = %node.peer_id(),
+        fingerprint = %node.peer_id().fingerprint(),
+        listen = ?node.listen_addresses(),
+        discovery = ?node.discovery_names(),
+        "fileshared node started"
+    );
+
+    let endpoint = {
+        let cfg_guard = cfg_shared.read().unwrap();
+        if let Some(ref sock) = opts.socket {
+            Endpoint::from_user_arg(sock)
+        } else if let Some(ref sock_path) = cfg_guard.ipc.socket_path {
+            Endpoint::unix(sock_path.clone())
+        } else {
+            default_endpoint_with_state(&state_dir)
+        }
+    };
+
+    let (shut_tx, shut_rx) = watch::channel(false);
+    let mailbox_cfg = cfg_shared.read().unwrap().mailbox.clone();
+    mailbox::spawn(node.clone(), bundle.rendezvous.clone(), mailbox_cfg, state_dir.clone(), shut_rx.clone());
+    let shut_tx_ipc = shut_tx.clone();
+
+    #[cfg(feature = "rendezvous")]
+    let relay_methods = {
+        let status =
+            relay_serve::start(cfg_shared.clone(), identity.clone(), bundle.relay_pool.clone(), shut_rx.clone()).await;
+        if let Some(pool) = bundle.relay_pool.clone() {
+            relay_serve::spawn_finder(
+                cfg_shared.clone(),
+                identity.clone(),
+                pool,
+                node.clone(),
+                status.clone(),
+                shut_rx.clone(),
+            );
+        }
+        Arc::new(relay::RelayMethods::new(
+            cfg_shared.clone(),
+            Some(opts.config_path.clone()),
+            identity.clone(),
+            bundle.relay_pool.clone(),
+            Some(status),
+        ))
+    };
+    let cfg_handler = Arc::new(DaemonConfigHandler::new(
+        cfg_shared,
+        Some(opts.config_path.clone()),
+    ));
+
+    #[allow(unused_mut)]
+    let mut embedded = EmbeddedBackend::new(node.clone())
+        .with_discovery(bundle.discovery)
+        .with_config_handler(cfg_handler)
+        .with_version(env!("CARGO_PKG_VERSION"))
+        .with_shutdown_hook(move || {
+            let _ = shut_tx_ipc.send(true);
+        });
+
+    #[cfg(feature = "rendezvous")]
+    {
+        embedded = embedded.with_method_handler("relay.", relay_methods);
+    }
+    if let Some(b) = bridge {
+        embedded = embedded.with_blip_handler(b);
+    }
+    let ext_tasks: Vec<_> = runners.into_iter().map(|run| tokio::spawn(run(shut_rx.clone()))).collect();
+
+    let backend = Arc::new(embedded);
+    Ok(Started { backend, node, endpoint, shut_tx, shut_rx, ext_tasks, lock })
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}

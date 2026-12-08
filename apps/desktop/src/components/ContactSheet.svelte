@@ -1,0 +1,204 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import Sheet from './Sheet.svelte';
+  import Avatar from './Avatar.svelte';
+  import Icon from './Icon.svelte';
+  import { api } from '../lib/api';
+  import { splitSasWords } from '../lib/format';
+  import type { Person } from '../lib/types';
+
+  export let person: Person;
+  export let onChanged: () => Promise<void>;
+  export let onSend: (p: Person) => void;
+  export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
+  export let onClose: () => void;
+
+  let name = person.name;
+  let words: string[] = [];
+  let confirmRemove = false;
+
+  $: peerId = person.peer?.peer ?? null;
+
+  onMount(async () => {
+    if (peerId && !person.verified) {
+      words = splitSasWords(await api.peerSas(peerId).catch(() => ''));
+    }
+  });
+
+  async function saveName() {
+    const n = name.trim();
+    if (!n || n === person.name) return;
+    try {
+      if (person.kind === 'blip' && person.blip) await api.blipSaveContact(person.blip.user_id, n);
+      else if (peerId) await api.updatePeer({ peer: peerId, name: n });
+      await onChanged();
+    } catch (e) {
+      onNotify('error', String(e));
+    }
+  }
+
+  async function setFlag(patch: { verified?: boolean; auto_accept?: boolean }) {
+    if (!peerId) return;
+    try {
+      await api.updatePeer({ peer: peerId, ...patch });
+      await onChanged();
+      if (patch.verified) person = { ...person, verified: true };
+    } catch (e) {
+      onNotify('error', String(e));
+    }
+  }
+
+  async function remove() {
+    try {
+      if (person.kind === 'blip' && person.blip) await api.blipForgetContact(person.blip.user_id);
+      else if (peerId) await api.removePeer(peerId);
+      await onChanged();
+      onClose();
+    } catch (e) {
+      onNotify('error', String(e));
+    }
+  }
+
+  $: detail =
+    person.kind === 'blip'
+      ? `Blip${person.blip?.devices.length ? ` · ${person.blip.devices.join(', ')}` : ''}`
+      : person.online
+        ? 'Connected now'
+        : 'FileShare device';
+</script>
+
+<Sheet title="" {onClose}>
+  <div class="head">
+    <Avatar name={name || person.name} seed={person.key} size={72} online={person.online} />
+    <input
+      class="name"
+      aria-label="Name"
+      bind:value={name}
+      onblur={saveName}
+      onkeydown={(e) => e.key === 'Enter' && (e.currentTarget as HTMLInputElement).blur()}
+    />
+    <p class="muted">{detail}</p>
+    <button type="button" class="btn primary send" onclick={() => onSend(person)}>
+      <Icon name="send" size={18} /> Send files
+    </button>
+  </div>
+
+  {#if peerId}
+    {#if !person.verified && words.length > 0}
+      <h3 class="group-title">Safety check</h3>
+      <div class="group sas">
+        <p class="muted">Compare these words with the ones on their screen. If they match, nobody is in between.</p>
+        <div class="words">{#each words as w}<span>{w}</span>{/each}</div>
+        <button type="button" class="btn plain" onclick={() => setFlag({ verified: true })}>They match</button>
+      </div>
+    {:else if person.verified}
+      <p class="verified"><Icon name="shield" size={16} /> Verified</p>
+    {/if}
+
+    <div class="group" style="margin-top:16px">
+      <label class="cell">
+        <span class="cell-main">
+          <span class="cell-title">Accept files automatically</span>
+          <span class="cell-sub">Skip the question when {person.name} sends</span>
+        </span>
+        <span class="switch">
+          <input
+            type="checkbox"
+            checked={person.peer?.auto_accept}
+            onchange={(e) => setFlag({ auto_accept: e.currentTarget.checked })}
+          />
+          <span></span>
+        </span>
+      </label>
+    </div>
+  {/if}
+
+  <div class="group" style="margin-top:16px">
+    {#if confirmRemove}
+      <div class="cell confirm">
+        <span class="cell-main">Remove {person.name}?</span>
+        <button type="button" class="btn" onclick={() => (confirmRemove = false)}>Keep</button>
+        <button type="button" class="btn danger" onclick={remove}>Remove</button>
+      </div>
+    {:else}
+      <button type="button" class="cell danger-text" onclick={() => (confirmRemove = true)}>
+        Remove contact
+      </button>
+    {/if}
+  </div>
+</Sheet>
+
+<style>
+  .head {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    padding-bottom: 8px;
+  }
+
+  .name {
+    margin-top: 8px;
+    width: 100%;
+    max-width: 320px;
+    text-align: center;
+    font-size: 22px;
+    font-weight: 700;
+    border: none;
+    background: transparent;
+    outline: none;
+    border-radius: 8px;
+    padding: 2px 6px;
+  }
+
+  .name:focus {
+    background: var(--surface);
+  }
+
+  .send {
+    margin-top: 10px;
+    min-width: 180px;
+  }
+
+  .sas {
+    padding: 12px 16px 6px;
+  }
+
+  .sas p {
+    font-size: 14px;
+  }
+
+  .words {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 10px 0 4px;
+  }
+
+  .words span {
+    padding: 4px 10px;
+    border-radius: 8px;
+    background: var(--surface-2);
+    font-weight: 600;
+  }
+
+  .verified {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    color: var(--ok);
+    font-weight: 600;
+    margin-top: 6px;
+  }
+
+  .danger-text {
+    color: var(--danger);
+    justify-content: center;
+    font-weight: 500;
+  }
+
+  .confirm .btn {
+    min-height: 34px;
+  }
+</style>

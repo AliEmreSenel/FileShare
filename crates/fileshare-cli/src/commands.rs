@@ -1,0 +1,1438 @@
+//! CLI command definitions (`clap`) and handlers for both `fileshare` and `fsh`.
+
+use crate::{
+    format::{
+        format_blip_devices, format_blip_status, format_full_offer, format_nearby, format_peers,
+        format_status, format_transfer_row, peer_entry_to_json, peer_record_to_json,
+        render_qr_unicode, status_to_json, transfer_to_json,
+    },
+    session::connect_or_embedded,
+};
+use clap::{Args, Parser, Subcommand};
+use fileshare_core::{
+    engine::{Event, TransferSummary},
+    id::PeerId,
+    manifest::TransferId,
+    store::Status,
+    transport::Address,
+};
+use fileshare_ipc::{Backend, BlipInteropLevel, Endpoint, IpcBackend, PeersUpdateParams};
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use std::{
+    collections::HashMap,
+    io::{self, BufRead, Write},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "fileshare",
+    version,
+    about = "FileShare v2 encrypted peer-to-peer file transfer CLI"
+)]
+pub struct Cli {
+    /// Emit machine-readable JSON on stdout.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Auto-confirm interactive prompts (e.g. accept).
+    #[arg(short = 'y', long, global = true)]
+    pub yes: bool,
+
+    /// Override daemon IPC socket path (Unix) or named pipe (Windows).
+    #[arg(long, global = true, value_name = "ENDPOINT")]
+    pub socket: Option<String>,
+
+    /// Override state directory (used by one-shot embedded mode).
+    #[arg(long, global = true, value_name = "DIR")]
+    pub state_dir: Option<PathBuf>,
+
+    /// Override download directory (used by one-shot embedded mode).
+    #[arg(long, global = true, value_name = "DIR")]
+    pub download_dir: Option<PathBuf>,
+
+    /// Run in one-shot embedded mode even if a daemon is running.
+    #[arg(long, global = true)]
+    pub one_shot: bool,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Send files or directories to a peer, handle, or transfer code.
+    Send {
+        /// Paths to files or directories to send.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Target peer ID, handle, contact name, QR URI, or transfer code.
+        #[arg(long)]
+        to: String,
+        /// Optional message shown to the receiver.
+        #[arg(short, long)]
+        message: Option<String>,
+        /// Queue the offer and return immediately instead of waiting for completion.
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Wait for incoming offers (optionally creating a pairing code).
+    Receive {
+        /// Create and display a one-off PAKE transfer code + QR URI.
+        #[arg(long)]
+        code: bool,
+        /// Destination directory for accepted files.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+        /// Code lifetime in seconds (default: 600).
+        #[arg(long, default_value_t = 600)]
+        ttl: u64,
+    },
+    /// List transfers.
+    #[command(alias = "list")]
+    Ls,
+    /// Show detailed status and file list for a transfer.
+    Show { id: String },
+    /// Accept an incoming transfer offer (displays full offer and confirms unless --yes).
+    Accept {
+        id: String,
+        /// Comma-separated 0-based file indices to accept (e.g. 0,2).
+        #[arg(long, value_delimiter = ',')]
+        only: Option<Vec<u32>>,
+        /// Destination directory override.
+        #[arg(long, value_name = "DIR")]
+        to: Option<PathBuf>,
+    },
+    /// Reject an incoming transfer offer.
+    Reject {
+        id: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Pause an active transfer.
+    Pause { id: String },
+    /// Resume a paused transfer.
+    Resume {
+        id: String,
+        /// In one-shot mode, return immediately instead of waiting for completion.
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Cancel a transfer.
+    Cancel {
+        id: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Retry a failed transfer.
+    Retry { id: String },
+    /// Remove a finished transfer from history (keeps downloaded files).
+    Rm { id: String },
+    /// Manage known and nearby peers.
+    Peers(PeersCmd),
+    /// Mark a peer as trusted/verified (optionally enabling auto-accept).
+    Trust {
+        peer: String,
+        #[arg(long)]
+        auto_accept: bool,
+        #[arg(long)]
+        no_auto_accept: bool,
+        #[arg(long, value_name = "D")]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        unverify: bool,
+    },
+    /// Create a PAKE transfer code or pair with one.
+    Code(CodeCmd),
+    /// Display or import peer QR codes.
+    Qr(QrCmd),
+    /// Show local node identity, listeners, and active discovery backends.
+    Status,
+    /// Watch live transfer progress bars.
+    Watch {
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Manage the background `fileshared` daemon.
+    Daemon(DaemonCmd),
+    /// Inspect or modify daemon configuration.
+    Config(ConfigCmd),
+    /// Manage Blip interoperability (account, contacts, level).
+    Blip(BlipCmd),
+    /// Relay passes and relay usage.
+    Relay(crate::relay::RelayCmd),
+}
+
+#[derive(Debug, Args)]
+pub struct PeersCmd {
+    #[command(subcommand)]
+    pub sub: Option<PeersSub>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PeersSub {
+    /// List known peers.
+    List,
+    /// Add or update addresses for a peer.
+    Add {
+        peer: String,
+        #[arg(required = true)]
+        addresses: Vec<String>,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Show nearby peers seen on LAN / discovery.
+    Nearby,
+    /// Update peer metadata.
+    Update {
+        peer: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        verified: Option<bool>,
+        #[arg(long)]
+        auto_accept: Option<bool>,
+        #[arg(long)]
+        dest_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct CodeCmd {
+    #[command(subcommand)]
+    pub sub: Option<CodeSub>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CodeSub {
+    /// Generate a new one-off transfer code.
+    Create {
+        #[arg(long)]
+        ttl: Option<u64>,
+    },
+    /// Pair with a peer using a transfer code.
+    Pair { code: String },
+}
+
+#[derive(Debug, Args)]
+pub struct QrCmd {
+    #[command(subcommand)]
+    pub sub: Option<QrSub>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum QrSub {
+    /// Display this device's QR code in the terminal.
+    Mine,
+    /// Import and verify a peer QR URI (`fileshare://peer/...` or `fileshare://code/...`).
+    Import { uri: String },
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonCmd {
+    #[command(subcommand)]
+    pub sub: DaemonSub,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonSub {
+    /// Start `fileshared` (background by default, or `--foreground`).
+    Start {
+        #[arg(long)]
+        foreground: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Stop the running `fileshared` daemon via IPC `shutdown`.
+    Stop,
+    /// Check whether `fileshared` is running.
+    Status,
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigCmd {
+    #[command(subcommand)]
+    pub sub: ConfigSub,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigSub {
+    Get { key: Option<String> },
+    Set { key: String, value: String },
+}
+
+#[derive(Debug, Args)]
+pub struct BlipCmd {
+    #[command(subcommand)]
+    pub sub: BlipSub,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BlipSub {
+    /// Show Blip account, connection, and interoperability level status.
+    Status,
+    /// Log into a Blip account (prompts interactively for the email code).
+    Login {
+        /// Account email address.
+        #[arg(long)]
+        email: Option<String>,
+        /// Device name registered on Blip.
+        #[arg(long)]
+        device_name: Option<String>,
+    },
+    /// Log out and forget stored Blip credentials.
+    Logout,
+    /// List Blip contacts and their devices.
+    Contacts,
+    /// Search Blip users and devices.
+    Search {
+        query: String,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Set Blip interoperability level (off, signaling, full).
+    Level { level: String },
+}
+
+pub async fn run(cli: Cli) -> Result<(), String> {
+    let json_mode = cli.json;
+    match execute(cli).await {
+        Ok(()) => Ok(()),
+        Err(msg) => {
+            if json_mode {
+                eprintln!("{}", serde_json::json!({ "error": msg }));
+            } else {
+                eprintln!("error: {msg}");
+            }
+            Err(msg)
+        }
+    }
+}
+
+async fn execute(cli: Cli) -> Result<(), String> {
+    if let Command::Daemon(d) = cli.command {
+        return handle_daemon(
+            d,
+            cli.json,
+            cli.socket.as_deref(),
+            cli.state_dir.as_deref(),
+            cli.download_dir.as_deref(),
+        )
+        .await;
+    }
+
+    let session = connect_or_embedded(
+        cli.socket.as_deref(),
+        cli.state_dir.clone(),
+        cli.download_dir.clone(),
+        cli.one_shot,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let b = session.backend.clone();
+    let res = match cli.command {
+        Command::Status => {
+            let st = b.status().await.map_err(|e| e.to_string())?;
+            if cli.json {
+                print_json(&status_to_json(&st))?;
+            } else {
+                print!("{}", format_status(&st));
+            }
+            Ok(())
+        }
+        Command::Ls => {
+            let list = b.transfers_list().await.map_err(|e| e.to_string())?;
+            if cli.json {
+                let mapped: Vec<_> = list.iter().map(transfer_to_json).collect();
+                print_json(&mapped)?;
+            } else if list.is_empty() {
+                println!("No transfers.");
+            } else {
+                for t in &list {
+                    println!("{}", format_transfer_row(t));
+                }
+            }
+            Ok(())
+        }
+        Command::Show { id } => {
+            let tid = parse_transfer_id(&id)?;
+            let t = b.transfers_get(tid).await.map_err(|e| e.to_string())?;
+            if cli.json {
+                print_json(&transfer_to_json(&t))?;
+            } else {
+                print!("{}", format_full_offer(&t, None, None));
+            }
+            Ok(())
+        }
+        Command::Send {
+            paths,
+            to,
+            message,
+            no_wait,
+        } => {
+            let abs_paths = resolve_abs_paths(&paths)?;
+            let tid = b
+                .send(to, abs_paths, message)
+                .await
+                .map_err(|e| e.to_string())?;
+            let wait_for_done = !no_wait;
+            if !wait_for_done {
+                if cli.json {
+                    print_json(&serde_json::json!({ "id": tid.to_string() }))?;
+                } else {
+                    println!("Transfer created: {tid}");
+                }
+                Ok(())
+            } else {
+                wait_one_shot_transfer(b.clone(), tid, cli.json, !session.embedded).await
+            }
+        }
+        Command::Receive { code, dir, ttl } => {
+            handle_receive(b.clone(), code, dir, ttl, cli.yes, cli.json, !session.embedded).await
+        }
+        Command::Accept { id, only, to } => {
+            let tid = parse_transfer_id(&id)?;
+            let summary = b.transfers_get(tid).await.map_err(|e| e.to_string())?;
+
+            if !cli.json {
+                print!(
+                    "{}",
+                    format_full_offer(&summary, only.as_deref(), to.as_deref())
+                );
+            }
+            if !cli.yes {
+                if cli.json {
+                    return Err("interactive confirmation required before accepting (re-run with --yes)".into());
+                }
+                if !prompt_confirm("Accept this transfer? [y/N] ")? {
+                    println!("Aborted.");
+                    return Ok(());
+                }
+            }
+
+            let abs_dest = to.map(absolutize_path).transpose()?;
+            b.accept(tid, only, abs_dest)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            if session.embedded {
+                wait_one_shot_transfer(b.clone(), tid, cli.json, !session.embedded).await?;
+            } else if cli.json {
+                let updated = b.transfers_get(tid).await.map_err(|e| e.to_string())?;
+                print_json(&transfer_to_json(&updated))?;
+            } else {
+                println!("Accepted {tid}.");
+            }
+            Ok(())
+        }
+        Command::Reject { id, reason } => {
+            let tid = parse_transfer_id(&id)?;
+            b.reject(tid, reason).await.map_err(|e| e.to_string())?;
+            print_ok(cli.json, &serde_json::json!({ "ok": true, "id": tid.to_string() }), &format!("Rejected {tid}."))
+        }
+        Command::Pause { id } => {
+            let tid = parse_transfer_id(&id)?;
+            b.pause(tid).await.map_err(|e| e.to_string())?;
+            print_ok(cli.json, &serde_json::json!({ "ok": true, "id": tid.to_string() }), &format!("Paused {tid}."))
+        }
+        Command::Resume { id, no_wait } => {
+            let tid = parse_transfer_id(&id)?;
+            b.resume(tid).await.map_err(|e| e.to_string())?;
+            if session.embedded && !no_wait {
+                wait_one_shot_transfer(b.clone(), tid, cli.json, !session.embedded).await
+            } else {
+                print_ok(
+                    cli.json,
+                    &serde_json::json!({ "ok": true, "id": tid.to_string() }),
+                    &format!("Resumed {tid}."),
+                )
+            }
+        }
+        Command::Cancel { id, reason } => {
+            let tid = parse_transfer_id(&id)?;
+            b.cancel(tid, reason).await.map_err(|e| e.to_string())?;
+            print_ok(
+                cli.json,
+                &serde_json::json!({ "ok": true, "id": tid.to_string() }),
+                &format!("Cancelled {tid}."),
+            )
+        }
+        Command::Retry { id } => {
+            let tid = parse_transfer_id(&id)?;
+            b.retry(tid).await.map_err(|e| e.to_string())?;
+            print_ok(
+                cli.json,
+                &serde_json::json!({ "ok": true, "id": tid.to_string() }),
+                &format!("Retrying {tid}."),
+            )
+        }
+        Command::Rm { id } => {
+            let tid = parse_transfer_id(&id)?;
+            b.remove(tid).await.map_err(|e| e.to_string())?;
+            print_ok(
+                cli.json,
+                &serde_json::json!({ "ok": true, "id": tid.to_string() }),
+                &format!("Removed {tid}."),
+            )
+        }
+        Command::Peers(cmd) => handle_peers(b.clone(), cmd, cli.json).await,
+        Command::Trust {
+            peer,
+            auto_accept,
+            no_auto_accept,
+            dir,
+            name,
+            unverify,
+        } => {
+            let peer_id = parse_peer_id(&peer)?;
+            let auto = if auto_accept {
+                Some(true)
+            } else if no_auto_accept {
+                Some(false)
+            } else {
+                None
+            };
+            let dest_dir = match dir {
+                Some(d) => Some(Some(absolutize_path(d)?)),
+                None => None,
+            };
+            b.peers_update(PeersUpdateParams {
+                peer: peer_id,
+                name,
+                verified: Some(!unverify),
+                auto_accept: auto,
+                dest_dir,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            print_ok(
+                cli.json,
+                &serde_json::json!({ "ok": true, "peer": peer_id.to_string(), "verified": !unverify }),
+                &format!(
+                    "Updated trust for {} (verified={}).",
+                    peer_id.fingerprint(),
+                    !unverify
+                ),
+            )
+        }
+        Command::Code(cmd) => handle_code(b.clone(), cmd, cli.json).await,
+        Command::Qr(cmd) => handle_qr(b.clone(), cmd, cli.json).await,
+        Command::Watch { id } => {
+            let filter_id = id.as_deref().map(parse_transfer_id).transpose()?;
+            handle_watch(b.clone(), filter_id, cli.json).await
+        }
+        Command::Config(cmd) => handle_config(b.clone(), cmd, cli.json).await,
+        Command::Blip(cmd) => handle_blip(b.clone(), cmd, cli.json).await,
+        Command::Relay(cmd) => crate::relay::handle_relay(b.clone(), cmd, cli.json).await,
+        Command::Daemon(_) => unreachable!(),
+    };
+
+    session.finish().await;
+    res
+}
+
+async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<(), String> {
+    match cmd.sub.unwrap_or(PeersSub::List) {
+        PeersSub::List => {
+            let list = b.peers_list().await.map_err(|e| e.to_string())?;
+            if json {
+                let mapped: Vec<_> = list.iter().map(peer_entry_to_json).collect();
+                print_json(&mapped)?;
+            } else {
+                print!("{}", format_peers(&list));
+            }
+            Ok(())
+        }
+        PeersSub::Nearby => {
+            let list = b.peers_nearby().await.map_err(|e| e.to_string())?;
+            if json {
+                let mapped: Vec<_> = list.iter().map(peer_record_to_json).collect();
+                print_json(&mapped)?;
+            } else {
+                print!("{}", format_nearby(&list));
+            }
+            Ok(())
+        }
+        PeersSub::Add {
+            peer,
+            addresses,
+            name,
+        } => {
+            let peer_id = parse_peer_id(&peer)?;
+            let parsed_addrs: Vec<Address> = addresses
+                .into_iter()
+                .map(|a| Address::new(a).map_err(|e| e.to_string()))
+                .collect::<Result<_, _>>()?;
+            b.peers_add(peer_id, parsed_addrs, name)
+                .await
+                .map_err(|e| e.to_string())?;
+            print_ok(
+                json,
+                &serde_json::json!({ "ok": true, "peer": peer_id.to_string() }),
+                &format!("Added peer {peer_id}."),
+            )
+        }
+        PeersSub::Update {
+            peer,
+            name,
+            verified,
+            auto_accept,
+            dest_dir,
+        } => {
+            let peer_id = parse_peer_id(&peer)?;
+            let dest_dir = match dest_dir {
+                Some(d) => Some(Some(absolutize_path(d)?)),
+                None => None,
+            };
+            b.peers_update(PeersUpdateParams {
+                peer: peer_id,
+                name,
+                verified,
+                auto_accept,
+                dest_dir,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            print_ok(
+                json,
+                &serde_json::json!({ "ok": true, "peer": peer_id.to_string() }),
+                &format!("Updated peer {peer_id}."),
+            )
+        }
+    }
+}
+
+async fn handle_code(b: Arc<dyn Backend>, cmd: CodeCmd, json: bool) -> Result<(), String> {
+    match cmd.sub.unwrap_or(CodeSub::Create { ttl: None }) {
+        CodeSub::Create { ttl } => {
+            let res = b.code_create(ttl).await.map_err(|e| e.to_string())?;
+            if json {
+                print_json(&res)?;
+            } else {
+                println!("Transfer code: {}", res.code);
+                println!("QR URI:        {}", res.qr_uri);
+                if let Ok(art) = render_qr_unicode(&res.qr_uri) {
+                    println!("\n{art}");
+                }
+            }
+            Ok(())
+        }
+        CodeSub::Pair { code } => {
+            let peer = b.code_pair(code).await.map_err(|e| e.to_string())?;
+            print_ok(
+                json,
+                &serde_json::json!({ "peer": peer.to_string() }),
+                &format!("Paired and verified peer {peer} ({}).", peer.fingerprint()),
+            )
+        }
+    }
+}
+
+async fn handle_qr(b: Arc<dyn Backend>, cmd: QrCmd, json: bool) -> Result<(), String> {
+    match cmd.sub.unwrap_or(QrSub::Mine) {
+        QrSub::Mine => {
+            let uri = b.qr_mine().await.map_err(|e| e.to_string())?;
+            if json {
+                print_json(&serde_json::json!({ "uri": uri }))?;
+            } else {
+                let art = render_qr_unicode(&uri)?;
+                println!("{art}");
+                println!("{uri}");
+            }
+            Ok(())
+        }
+        QrSub::Import { uri } => {
+            let peer = b.qr_import(uri).await.map_err(|e| e.to_string())?;
+            print_ok(
+                json,
+                &serde_json::json!({ "peer": peer.to_string() }),
+                &format!("Imported and verified peer {peer} ({}).", peer.fingerprint()),
+            )
+        }
+    }
+}
+
+async fn handle_config(b: Arc<dyn Backend>, cmd: ConfigCmd, json: bool) -> Result<(), String> {
+    match cmd.sub {
+        ConfigSub::Get { key } => {
+            let val = b.config_get(key).await.map_err(|e| e.to_string())?;
+            if json {
+                print_json(&val)?;
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+                );
+            }
+            Ok(())
+        }
+        ConfigSub::Set { key, value } => {
+            let parsed_val: serde_json::Value = serde_json::from_str(&value)
+                .unwrap_or_else(|_| serde_json::Value::String(value));
+            let val = b.config_set(key, parsed_val).await.map_err(|e| e.to_string())?;
+            if json {
+                print_json(&val)?;
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn handle_blip(b: Arc<dyn Backend>, cmd: BlipCmd, json: bool) -> Result<(), String> {
+    match cmd.sub {
+        BlipSub::Status => {
+            let st = b.blip_status().await.map_err(|e| e.to_string())?;
+            if json {
+                print_json(&st)?;
+            } else {
+                print!("{}", format_blip_status(&st));
+            }
+            Ok(())
+        }
+        BlipSub::Login { email, device_name } => {
+            let email = match email {
+                Some(e) if !e.trim().is_empty() => e.trim().to_string(),
+                _ if json => {
+                    return Err("missing --email for blip login in --json mode".into());
+                }
+                _ => {
+                    let entered = prompt_line("Blip email: ")?;
+                    if entered.is_empty() {
+                        return Err("email cannot be empty".into());
+                    }
+                    entered
+                }
+            };
+            let req = b
+                .blip_login_request_code(email.clone(), device_name)
+                .await
+                .map_err(|e| e.to_string())?;
+            if !json {
+                if let Some(exp) = req.expires_at {
+                    println!("Verification code sent to {email} (expires at unix {exp}).");
+                } else {
+                    println!("Verification code sent to {email}.");
+                }
+            }
+            let code = prompt_line(if json { "" } else { "Verification code: " })?;
+            if code.is_empty() {
+                return Err("verification code cannot be empty".into());
+            }
+            let res = b
+                .blip_login_complete(code)
+                .await
+                .map_err(|e| e.to_string())?;
+            print_ok(
+                json,
+                &res,
+                &format!(
+                    "Logged into Blip as {} (user={}, device={}).",
+                    res.email, res.user_id, res.device_id
+                ),
+            )
+        }
+        BlipSub::Logout => {
+            b.blip_logout().await.map_err(|e| e.to_string())?;
+            print_ok(
+                json,
+                &serde_json::json!({ "ok": true }),
+                "Logged out of Blip.",
+            )
+        }
+        BlipSub::Contacts => {
+            let list = b.blip_contacts().await.map_err(|e| e.to_string())?;
+            if json {
+                print_json(&list)?;
+            } else {
+                print!("{}", format_blip_devices(&list));
+            }
+            Ok(())
+        }
+        BlipSub::Search { query, limit } => {
+            let list = b.blip_search(query, limit).await.map_err(|e| e.to_string())?;
+            if json {
+                print_json(&list)?;
+            } else {
+                print!("{}", format_blip_devices(&list));
+            }
+            Ok(())
+        }
+        BlipSub::Level { level } => {
+            let parsed: BlipInteropLevel = level.parse()?;
+            let st = b.blip_set_level(parsed).await.map_err(|e| e.to_string())?;
+            if json {
+                print_json(&st)?;
+            } else {
+                println!("Blip interoperability level set to {}.", st.level);
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn handle_receive(
+    b: Arc<dyn Backend>,
+    with_code: bool,
+    dir: Option<PathBuf>,
+    ttl: u64,
+    yes: bool,
+    json: bool,
+    detach: bool,
+) -> Result<(), String> {
+    let mut ev_rx = b.subscribe().await.map_err(|e| e.to_string())?;
+    if with_code {
+        let res = b.code_create(Some(ttl)).await.map_err(|e| e.to_string())?;
+        if json {
+            print_json(&res)?;
+        } else {
+            println!("Share this transfer code with the sender: {}", res.code);
+            println!("QR URI: {}", res.qr_uri);
+            if let Ok(art) = render_qr_unicode(&res.qr_uri) {
+                println!("\n{art}");
+            }
+        }
+    } else if !json {
+        let st = b.status().await.map_err(|e| e.to_string())?;
+        println!(
+            "Waiting for incoming offer on {} ({})...",
+            st.peer_id, st.fingerprint
+        );
+    }
+
+    let abs_dest = dir.map(absolutize_path).transpose()?;
+
+    // Check any already-pending offers first.
+    let existing = b.transfers_list().await.map_err(|e| e.to_string())?;
+    let mut pending: Option<TransferSummary> = existing
+        .into_iter()
+        .find(|t| t.status == Status::AwaitingDecision);
+
+    if pending.is_none() {
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    if !json {
+                        println!("\nInterrupted.");
+                    }
+                    return Ok(());
+                }
+                ev = ev_rx.recv() => {
+                    match ev {
+                        Ok(Event::OfferReceived { transfer }) => {
+                            pending = Some(transfer);
+                            break;
+                        }
+                        Ok(Event::TransferUpdated { transfer })
+                            if transfer.status == Status::Completed =>
+                        {
+                            // Auto-accepted transfer completed.
+                            if json {
+                                print_json(&transfer_to_json(&transfer))?;
+                            } else {
+                                println!("Auto-accepted transfer {} completed.", transfer.id);
+                            }
+                            return Ok(());
+                        }
+                        Ok(_) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            return Err("event stream closed".into());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let offer = pending.expect("offer set");
+    if !json {
+        print!("{}", format_full_offer(&offer, None, abs_dest.as_deref()));
+    }
+    let accepted = if yes {
+        true
+    } else if json {
+        return Err("confirmation required before accepting (pass --yes)".into());
+    } else {
+        prompt_confirm("Accept this transfer? [y/N] ")?
+    };
+
+    if !accepted {
+        b.reject(offer.id, Some("rejected by user".into()))
+            .await
+            .map_err(|e| e.to_string())?;
+        if !json {
+            println!("Rejected {}.", offer.id);
+        }
+        return Ok(());
+    }
+
+    b.accept(offer.id, None, abs_dest)
+        .await
+        .map_err(|e| e.to_string())?;
+    wait_one_shot_transfer(b, offer.id, json, detach).await
+}
+
+/// Follow a transfer until it reaches a terminal state. With a daemon
+/// (`detach`), Ctrl-C only stops watching and the transfer continues in the
+/// background; in one-shot mode Ctrl-C pauses it so progress is kept.
+async fn wait_one_shot_transfer(
+    b: Arc<dyn Backend>,
+    id: TransferId,
+    json: bool,
+    detach: bool,
+) -> Result<(), String> {
+    let mut ev_rx = b.subscribe().await.map_err(|e| e.to_string())?;
+    let pb = if !json {
+        let initial = b.transfers_get(id).await.map_err(|e| e.to_string())?;
+        let pb = ProgressBar::new(initial.bytes_total.max(1));
+        pb.set_style(progress_style());
+        pb.set_message(format!("{id}"));
+        pb.set_position(initial.bytes_done);
+        Some(pb)
+    } else {
+        None
+    };
+
+    let mut poll = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                if detach {
+                    if let Some(ref pb) = pb {
+                        pb.abandon_with_message("detached; transfer continues in the daemon");
+                    }
+                    if !json {
+                        println!("Transfer {id} continues in the background (`fsh watch` to follow).");
+                    }
+                    return Ok(());
+                }
+                let _ = b.pause(id).await;
+                if let Some(ref pb) = pb {
+                    pb.abandon_with_message("paused (Ctrl-C); progress saved");
+                }
+                if json {
+                    if let Ok(t) = b.transfers_get(id).await {
+                        print_json(&transfer_to_json(&t))?;
+                    }
+                } else {
+                    println!("Transfer {id} paused; progress saved for next resume.");
+                }
+                return Ok(());
+            }
+            _ = poll.tick() => {
+                if let Ok(t) = b.transfers_get(id).await {
+                    if let Some(ref pb) = pb {
+                        pb.set_length(t.bytes_total.max(1));
+                        pb.set_position(t.bytes_done);
+                        pb.set_message(transfer_pb_msg(&t));
+                    }
+                    if t.status.is_terminal() {
+                        if let Some(ref pb) = pb {
+                            pb.finish_with_message(transfer_pb_msg(&t));
+                        }
+                        if json {
+                            print_json(&transfer_to_json(&t))?;
+                        } else {
+                            println!("\n{}", format_transfer_row(&t));
+                        }
+                        return match t.status {
+                            Status::Completed => Ok(()),
+                            Status::Failed { reason } => Err(format!("transfer failed: {reason}")),
+                            Status::Rejected { reason } => Err(format!("transfer rejected: {reason}")),
+                            Status::Cancelled { reason, .. } => Err(format!("transfer cancelled: {reason}")),
+                            _ => Ok(()),
+                        };
+                    }
+                }
+            }
+            ev = ev_rx.recv() => {
+                match ev {
+                    Ok(Event::Progress { id: eid, bytes_done, bytes_total }) if eid == id => {
+                        if let Some(ref pb) = pb {
+                            pb.set_length(bytes_total.max(1));
+                            pb.set_position(bytes_done);
+                        }
+                    }
+                    Ok(Event::TransferUpdated { transfer }) if transfer.id == id => {
+                        if let Some(ref pb) = pb {
+                            pb.set_length(transfer.bytes_total.max(1));
+                            pb.set_position(transfer.bytes_done);
+                            pb.set_message(transfer_pb_msg(&transfer));
+                        }
+                        if transfer.status.is_terminal() {
+                            if let Some(ref pb) = pb {
+                                pb.finish_with_message(transfer_pb_msg(&transfer));
+                            }
+                            if json {
+                                print_json(&transfer_to_json(&transfer))?;
+                            } else {
+                                println!("\n{}", format_transfer_row(&transfer));
+                            }
+                            return match transfer.status {
+                                Status::Completed => Ok(()),
+                                Status::Failed { reason } => Err(format!("transfer failed: {reason}")),
+                                Status::Rejected { reason } => Err(format!("transfer rejected: {reason}")),
+                                Status::Cancelled { reason, .. } => Err(format!("transfer cancelled: {reason}")),
+                                _ => Ok(()),
+                            };
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        return Err("IPC event stream closed".into());
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn handle_watch(
+    b: Arc<dyn Backend>,
+    filter_id: Option<TransferId>,
+    json: bool,
+) -> Result<(), String> {
+    let mut ev_rx = b.subscribe().await.map_err(|e| e.to_string())?;
+    if json {
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => return Ok(()),
+                ev = ev_rx.recv() => {
+                    match ev {
+                        Ok(event) => {
+                            if let Some(fid) = filter_id {
+                                let matches = match &event {
+                                    Event::OfferReceived { transfer } | Event::TransferUpdated { transfer } => transfer.id == fid,
+                                    Event::Progress { id, .. } | Event::FileCompleted { id, .. } => *id == fid,
+                                    Event::Warning { id, .. } => *id == Some(fid),
+                                    _ => false,
+                                };
+                                if !matches {
+                                    continue;
+                                }
+                            }
+                            print_json(&event)?;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+                    }
+                }
+            }
+        }
+    }
+
+    let mp = MultiProgress::new();
+    let mut bars: HashMap<TransferId, ProgressBar> = HashMap::new();
+    let initial = b.transfers_list().await.map_err(|e| e.to_string())?;
+    for t in initial {
+        if filter_id.is_some_and(|fid| fid != t.id) || t.status.is_terminal() {
+            continue;
+        }
+        let pb = mp.add(ProgressBar::new(t.bytes_total.max(1)));
+        pb.set_style(progress_style());
+        pb.set_position(t.bytes_done);
+        pb.set_message(transfer_pb_msg(&t));
+        bars.insert(t.id, pb);
+    }
+
+    if bars.is_empty() {
+        let _ = mp.println("Watching for transfer events (Ctrl-C to stop)...");
+    }
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                for (_, pb) in bars {
+                    pb.finish();
+                }
+                return Ok(());
+            }
+            ev = ev_rx.recv() => {
+                match ev {
+                    Ok(Event::OfferReceived { transfer }) | Ok(Event::TransferUpdated { transfer }) => {
+                        if filter_id.is_some_and(|fid| fid != transfer.id) {
+                            continue;
+                        }
+                        let pb = bars.entry(transfer.id).or_insert_with(|| {
+                            let pb = mp.add(ProgressBar::new(transfer.bytes_total.max(1)));
+                            pb.set_style(progress_style());
+                            pb
+                        });
+                        pb.set_length(transfer.bytes_total.max(1));
+                        pb.set_position(transfer.bytes_done);
+                        pb.set_message(transfer_pb_msg(&transfer));
+                        if transfer.status.is_terminal() {
+                            pb.finish();
+                        }
+                    }
+                    Ok(Event::Progress { id, bytes_done, bytes_total }) => {
+                        if filter_id.is_some_and(|fid| fid != id) {
+                            continue;
+                        }
+                        if let Some(pb) = bars.get(&id) {
+                            pb.set_length(bytes_total.max(1));
+                            pb.set_position(bytes_done);
+                        }
+                    }
+                    Ok(Event::FileCompleted { id, path, .. }) => {
+                        if filter_id.is_some_and(|fid| fid != id) {
+                            continue;
+                        }
+                        let _ = mp.println(format!("completed: {}", path.display()));
+                    }
+                    Ok(Event::Warning { message, .. }) => {
+                        let _ = mp.println(format!("warning: {message}"));
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn handle_daemon(
+    cmd: DaemonCmd,
+    json: bool,
+    socket: Option<&str>,
+    state_dir: Option<&Path>,
+    download_dir: Option<&Path>,
+) -> Result<(), String> {
+    let endpoint = resolve_endpoint(socket, state_dir);
+    match cmd.sub {
+        DaemonSub::Status => {
+            match IpcBackend::connect(endpoint.clone()).await {
+                Ok(client) => {
+                    let st = client.status().await.map_err(|e| e.to_string())?;
+                    if json {
+                        print_json(&serde_json::json!({
+                            "running": true,
+                            "endpoint": endpoint.to_string(),
+                            "status": status_to_json(&st),
+                        }))?;
+                    } else {
+                        println!("Daemon is running at {endpoint}");
+                        print!("{}", format_status(&st));
+                    }
+                    Ok(())
+                }
+                Err(e) if e.is_not_running() => {
+                    if json {
+                        print_json(&serde_json::json!({
+                            "running": false,
+                            "endpoint": endpoint.to_string(),
+                        }))?;
+                    } else {
+                        println!("Daemon is not running (endpoint: {endpoint}).");
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        DaemonSub::Stop => {
+            let client = IpcBackend::connect(endpoint.clone())
+                .await
+                .map_err(|e| format!("cannot connect to daemon at {endpoint}: {e}"))?;
+            client.shutdown().await.map_err(|e| e.to_string())?;
+            print_ok(
+                json,
+                &serde_json::json!({ "stopped": true, "endpoint": endpoint.to_string() }),
+                &format!("Daemon at {endpoint} stopped."),
+            )
+        }
+        DaemonSub::Start { foreground, config } => {
+            if IpcBackend::connect(endpoint.clone()).await.is_ok() {
+                return print_ok(
+                    json,
+                    &serde_json::json!({ "started": false, "already_running": true, "endpoint": endpoint.to_string() }),
+                    &format!("Daemon is already running at {endpoint}."),
+                );
+            }
+
+            let bin = find_daemon_binary();
+            let mut proc_cmd = std::process::Command::new(&bin);
+            if let Some(c) = config {
+                proc_cmd.arg("--config").arg(c);
+            }
+            if let Some(s) = state_dir {
+                proc_cmd.arg("--state-dir").arg(s);
+            }
+            if let Some(d) = download_dir {
+                proc_cmd.arg("--download-dir").arg(d);
+            }
+            if let Some(sock) = socket {
+                proc_cmd.arg("--socket").arg(sock);
+            }
+
+            if foreground {
+                let status = proc_cmd
+                    .status()
+                    .map_err(|e| format!("failed to launch {bin:?}: {e}"))?;
+                if !status.success() {
+                    return Err(format!("fileshared exited with status {status}"));
+                }
+                return Ok(());
+            }
+
+            proc_cmd
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let child = proc_cmd
+                .spawn()
+                .map_err(|e| format!("failed to start {bin:?}: {e}"))?;
+
+            // Wait up to 3s for IPC socket to come up.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                if IpcBackend::connect(endpoint.clone()).await.is_ok() {
+                    return print_ok(
+                        json,
+                        &serde_json::json!({ "started": true, "pid": child.id(), "endpoint": endpoint.to_string() }),
+                        &format!("Started fileshared (pid {}) at {endpoint}.", child.id()),
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(format!(
+                "launched fileshared (pid {}), but IPC did not become ready at {endpoint}",
+                child.id()
+            ))
+        }
+    }
+}
+
+fn find_daemon_binary() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join(if cfg!(windows) {
+                "fileshared.exe"
+            } else {
+                "fileshared"
+            });
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("fileshared")
+}
+
+fn resolve_endpoint(socket: Option<&str>, state_dir: Option<&Path>) -> Endpoint {
+    if let Some(s) = socket {
+        Endpoint::from_user_arg(s)
+    } else if let Some(sd) = state_dir {
+        fileshare_ipc::endpoint::default_endpoint_with_state(sd)
+    } else {
+        Endpoint::default_local()
+    }
+}
+
+fn progress_style() -> ProgressStyle {
+    ProgressStyle::with_template(
+        "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta}) {msg}",
+    )
+    .unwrap_or_else(|_| ProgressStyle::default_bar())
+    .progress_chars("#>-")
+}
+
+fn transfer_pb_msg(t: &TransferSummary) -> String {
+    let path = t
+        .paths
+        .first()
+        .map(|p| {
+            if p.relayed {
+                format!("relayed/{}", p.transport)
+            } else {
+                format!("direct/{}", p.transport)
+            }
+        })
+        .unwrap_or_else(|| "connecting".into());
+    format!("{} [{}]", t.id, path)
+}
+
+fn parse_transfer_id(s: &str) -> Result<TransferId, String> {
+    let trimmed = s.trim();
+    if trimmed.len() == 36 && trimmed.chars().filter(|&c| c == '-').count() == 4 {
+        let compact: String = trimmed.chars().filter(|&c| c != '-').collect();
+        return compact
+            .parse::<TransferId>()
+            .map_err(|e| format!("invalid transfer id {s:?}: {e}"));
+    }
+    trimmed
+        .parse::<TransferId>()
+        .map_err(|e| format!("invalid transfer id {s:?}: {e}"))
+}
+
+fn parse_peer_id(s: &str) -> Result<PeerId, String> {
+    s.trim()
+        .parse::<PeerId>()
+        .map_err(|e| format!("invalid peer id {s:?}: {e}"))
+}
+
+fn absolutize_path(p: PathBuf) -> Result<PathBuf, String> {
+    if p.is_absolute() {
+        Ok(p)
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(p))
+            .map_err(|e| format!("cannot resolve path: {e}"))
+    }
+}
+
+fn resolve_abs_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    paths
+        .iter()
+        .map(|p| {
+            std::fs::canonicalize(p)
+                .map_err(|e| format!("invalid path {}: {e}", p.display()))
+        })
+        .collect()
+}
+
+fn prompt_line(prompt: &str) -> Result<String, String> {
+    if !prompt.is_empty() {
+        print!("{prompt}");
+        io::stdout().flush().map_err(|e| e.to_string())?;
+    }
+    let mut line = String::new();
+    let n = io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Ok(String::new());
+    }
+    Ok(line.trim().to_string())
+}
+
+fn prompt_confirm(prompt: &str) -> Result<bool, String> {
+    print!("{prompt}");
+    io::stdout().flush().map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    let n = io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Ok(false);
+    }
+    let ans = line.trim().to_ascii_lowercase();
+    Ok(matches!(ans.as_str(), "y" | "yes"))
+}
+
+fn print_json<T: serde::Serialize>(val: &T) -> Result<(), String> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(val).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn print_ok<T: serde::Serialize>(json: bool, val: &T, human: &str) -> Result<(), String> {
+    if json {
+        print_json(val)
+    } else {
+        println!("{human}");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fileshare_core::{
+        engine::FileSummary,
+        store::Status,
+        transport::LinkInfo,
+        wire::Role,
+        Identity,
+    };
+
+    #[test]
+    fn offer_formatter_shows_all_security_and_path_details() {
+        let sender = Identity::generate().peer_id();
+        let me = Identity::generate().peer_id();
+        let t = TransferSummary {
+            id: TransferId([0xAB; 16]),
+            role: Role::Receiver,
+            peer: sender,
+            peer_name: Some("Alice".into()),
+            peer_fingerprint: sender.fingerprint(),
+            peer_verified: false,
+            sas: PeerId::sas(&sender, &me),
+            status: Status::AwaitingDecision,
+            paused_local: false,
+            paused_remote: false,
+            message: Some("Vacation photos".into()),
+            files: vec![
+                FileSummary {
+                    index: 0,
+                    path: "photos/a.jpg".into(),
+                    size: 2048,
+                    root: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+                    mime: None,
+                    accepted: true,
+                    bytes_done: 0,
+                    destination: Some(PathBuf::from("/tmp/dl/photos/a.jpg")),
+                    complete: false,
+                    failed: None,
+                },
+                FileSummary {
+                    index: 1,
+                    path: "photos/b.jpg".into(),
+                    size: 4096,
+                    root: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".into(),
+                    mime: None,
+                    accepted: true,
+                    bytes_done: 0,
+                    destination: Some(PathBuf::from("/tmp/dl/photos/b.jpg")),
+                    complete: false,
+                    failed: None,
+                },
+            ],
+            bytes_total: 6144,
+            bytes_done: 0,
+            dest_dir: Some(PathBuf::from("/tmp/dl")),
+            paths: vec![LinkInfo {
+                transport: "tcp".into(),
+                remote: "tcp://127.0.0.1:7000".into(),
+                relayed: false,
+            }],
+            created_at: 1,
+        };
+
+        let rendered = format_full_offer(&t, Some(&[1]), Some(Path::new("/tmp/custom")));
+        assert!(rendered.contains("Alice"));
+        assert!(rendered.contains(&sender.fingerprint()));
+        assert!(rendered.contains(&PeerId::sas(&sender, &me)));
+        assert!(rendered.contains("UNVERIFIED"));
+        assert!(rendered.contains("Vacation photos"));
+        assert!(rendered.contains("0123456789abcdef"));
+        assert!(rendered.contains("fedcba9876543210"));
+        let custom = Path::new("/tmp/custom").join("photos").join("b.jpg");
+        assert!(rendered.contains(&custom.display().to_string()));
+        assert!(rendered.contains("Selected: 1 files"));
+    }
+
+    #[test]
+    fn qr_renders_unicode() {
+        let art = render_qr_unicode("fileshare://peer/abc").unwrap();
+        assert!(!art.is_empty());
+    }
+}
