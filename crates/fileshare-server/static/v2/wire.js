@@ -182,6 +182,10 @@ const message = enumeration({
   Pong: struct({ n: u64 }),
   FileFailed: struct({ id, file: u32, reason: string(4096) }),
   Profile: struct({ name: option(string(128)) }),
+  // zstd-compressed chunk: only sent to peers that list "zstd", which this
+  // client doesn't, so it never arrives here. Kept so later variants line up.
+  ChunkZ: struct({ id, file: u32, index: u64, data: bytes(MAX_CHUNK) }),
+  Have: struct({ id, file: u32, ranges: vec(1024, range, 2) }),
 });
 
 function encode(codec, value) {

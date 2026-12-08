@@ -28,14 +28,43 @@ pub struct FileSummary {
     pub failed: Option<String>,
 }
 
-/// Which chunks of one file are across (received, or for a sender, sent),
-/// squeezed into at most 256 cells: 0 means none of a cell's chunks, 255 all.
+/// Where one file sits in a [`TransferMap`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChunkMap {
+pub struct FileSpan {
     pub index: u32,
-    pub chunks: u64,
-    pub cells: Vec<u8>,
+    /// Byte offset of the file with all accepted files laid end to end.
+    pub offset: u64,
+    pub size: u64,
 }
+
+/// The whole transfer as one bar, like a torrent client's: every accepted
+/// file laid end to end at its real (uncompressed) size, cut into at most
+/// 512 cells.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferMap {
+    pub total_bytes: u64,
+    pub chunk_size: u32,
+    pub chunks: u64,
+    /// Per cell: share of its chunks verified by the receiver, 0..=255.
+    pub done: Vec<u8>,
+    /// Per cell: `MAP_*` bits for what else is going on in it.
+    pub flags: Vec<u8>,
+    pub files: Vec<FileSpan>,
+    /// Chunk bytes that went over the wire, and the same chunks unpacked.
+    pub wire_bytes: u64,
+    pub raw_bytes: u64,
+    /// Bytes the receiver copied from identical chunks it already had.
+    pub dedup_bytes: u64,
+}
+
+/// A chunk in the cell is requested and on its way.
+pub const MAP_IN_FLIGHT: u8 = 1;
+/// Sender: a chunk in the cell went out but isn't confirmed yet.
+pub const MAP_SENT: u8 = 2;
+/// Receiver: a chunk in the cell was copied from an identical one.
+pub const MAP_DEDUP: u8 = 4;
+/// The cell belongs to a file that could not be sent.
+pub const MAP_FAILED: u8 = 8;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TransferSummary {

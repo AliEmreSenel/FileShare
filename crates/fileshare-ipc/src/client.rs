@@ -18,7 +18,7 @@ use crate::{
 use async_trait::async_trait;
 use fileshare_core::{
     discovery::PeerRecord,
-    engine::{ChunkMap, Event, TransferSummary},
+    engine::{Event, TransferMap, TransferSummary},
     id::PeerId,
     manifest::TransferId,
     store::PeerEntry,
@@ -274,8 +274,8 @@ impl Backend for IpcBackend {
             .await
     }
 
-    async fn transfers_chunks(&self, id: TransferId) -> Result<Vec<ChunkMap>> {
-        self.call(methods::TRANSFERS_CHUNKS, TransferIdParams { id }).await
+    async fn transfers_map(&self, id: TransferId) -> Result<TransferMap> {
+        self.call(methods::TRANSFERS_MAP, TransferIdParams { id }).await
     }
 
     async fn send(

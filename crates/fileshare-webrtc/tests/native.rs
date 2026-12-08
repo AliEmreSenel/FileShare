@@ -79,7 +79,17 @@ async fn transfer(drop_first: bool) {
         let mut events = a.subscribe();
         let code = b.create_code(Duration::from_secs(60)).await.unwrap();
         assert_eq!(a.pair_with_code(&code, &bt_addresses).await.unwrap(), b.peer_id());
-        let payload: Vec<u8> = (0..2_500_000u32).map(|i| (i.wrapping_mul(13) >> 8) as u8).collect();
+        // Incompressible and without repeats, so compression and dedup
+        // can't shrink it below the point where the link is cut.
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let payload: Vec<u8> = (0..2_500_000u32)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect();
         let source = tmp.path().join("payload.bin");
         std::fs::write(&source, &payload).unwrap();
         let id = a.send(b.peer_id(), vec![source], SendOptions { chunk_size: Some(64 * 1024), ..Default::default() })
