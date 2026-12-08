@@ -1,19 +1,52 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import Sheet from './Sheet.svelte';
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
-  import { baseName, pickFilesOrFolders } from '../lib/api';
-  import type { Person } from '../lib/types';
+  import { api, baseName, isWeb, pickFilesOrFolders } from '../lib/api';
+  import type { ExternalAccountInfo, IdentityInfo, Person } from '../lib/types';
 
   export let paths: string[];
   export let recipient: Person | null;
   export let people: Person[];
-  export let onSend: (to: Person, paths: string[], message: string | null) => Promise<void>;
+  export let onSend: (
+    to: Person,
+    paths: string[],
+    message: string | null,
+    fromId?: string | null
+  ) => Promise<void>;
   export let onClose: () => void;
 
   let message = '';
   let sending = false;
   let choosing = recipient === null;
+  let identities: IdentityInfo[] = [];
+  let extAccounts: ExternalAccountInfo[] = [];
+  let preferredExtAccounts: Record<string, string> = {};
+  let defaultExtAccount = '';
+  let fromId = '';
+
+  onMount(async () => {
+    if (isWeb) return;
+    const [idRes, extRes] = await Promise.all([
+      api.identitiesList().catch(() => null),
+      api.externalAccountsList().catch(() => null),
+    ]);
+    identities = idRes?.identities ?? [];
+    extAccounts = extRes?.accounts ?? [];
+    preferredExtAccounts = extRes?.preferred_accounts ?? {};
+    defaultExtAccount = extRes?.default ?? '';
+    syncFromSelection(recipient);
+  });
+
+  function syncFromSelection(p: Person | null) {
+    if (!p) return;
+    if (p.kind === 'blip' && p.blip) {
+      fromId = preferredExtAccounts[p.blip.user_id] ?? defaultExtAccount ?? '';
+    } else {
+      fromId = p.peer?.preferred_identity ?? '';
+    }
+  }
 
   async function addMore() {
     const more = await pickFilesOrFolders(false).catch(() => null);
@@ -26,6 +59,7 @@
 
   function choose(p: Person) {
     recipient = p;
+    syncFromSelection(p);
     choosing = false;
   }
 
@@ -33,7 +67,7 @@
     if (!recipient || paths.length === 0) return;
     sending = true;
     try {
-      await onSend(recipient, paths, message.trim() || null);
+      await onSend(recipient, paths, message.trim() || null, fromId || null);
     } finally {
       sending = false;
     }
@@ -97,7 +131,32 @@
     </div>
 
     {#if recipient.kind !== 'blip'}
+      {#if identities.length > 1}
+        <div class="group" style="margin-top:16px">
+          <label class="cell">
+            <span class="cell-main"><span class="cell-title">Send as</span></span>
+            <select class="input" style="width:auto" bind:value={fromId}>
+              <option value="">Default identity</option>
+              {#each identities as id (id.slug)}
+                <option value={id.slug}>{id.label} ({id.fingerprint})</option>
+              {/each}
+            </select>
+          </label>
+        </div>
+      {/if}
       <input class="input note" placeholder="Add a note (optional)" maxlength="500" bind:value={message} />
+    {:else if extAccounts.length > 1}
+      <div class="group" style="margin-top:16px">
+        <label class="cell">
+          <span class="cell-main"><span class="cell-title">Send from account</span></span>
+          <select class="input" style="width:auto" bind:value={fromId}>
+            <option value="">Default account</option>
+            {#each extAccounts as acct (acct.id)}
+              <option value={acct.id}>{acct.email || acct.user_id}</option>
+            {/each}
+          </select>
+        </label>
+      </div>
     {/if}
 
     <svelte:fragment slot="footer">

@@ -1,3 +1,5 @@
+import BackgroundTasks
+import Intents
 import Tauri
 import TauriPluginDialog
 import TauriPluginNotification
@@ -8,43 +10,220 @@ import UIKit
 @_silgen_name("start_app")
 func start_app()
 
-/// iOS suspends an app a few seconds after it leaves the screen, which
-/// would freeze a transfer mid-way. Ask for the extra time iOS grants to
-/// finish work (typically about 30 seconds) every time we go to the
-/// background; transfers that need longer pause and resume on return.
+// Defined in the Rust library (background.rs): the number of running
+// transfers and their combined bytes.
+@_silgen_name("fileshare_background_progress")
+func fileshare_background_progress(_ done: UnsafeMutablePointer<UInt64>?, _ total: UnsafeMutablePointer<UInt64>?) -> UInt32
+
+/// The App Group the share extension writes into.
+let appGroup = "group.io.fileshare.mobile"
+
+func groupContainer() -> URL? {
+    FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup)
+}
+
+/// Where the share extension stages shared files. The Rust side reads
+/// `FILESHARE_SHARE_INBOX` and writes `share-targets.json` next to it.
+enum ShareInbox {
+    static func install() {
+        guard let inbox = groupContainer()?.appendingPathComponent("Inbox", isDirectory: true) else { return }
+        try? FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+        setenv("FILESHARE_SHARE_INBOX", inbox.path, 1)
+    }
+}
+
+/// Offers recent contacts as direct-share suggestions in the share sheet by
+/// donating a send-message interaction for each one.
+enum ShareSuggestions {
+    private struct Target: Decodable {
+        let key: String
+        let name: String
+    }
+
+    nonisolated(unsafe) static var donated: Data?
+
+    static func donate() {
+        guard let file = groupContainer()?.appendingPathComponent("share-targets.json"),
+              let data = try? Data(contentsOf: file), data != donated,
+              let targets = try? JSONDecoder().decode([Target].self, from: data)
+        else { return }
+        donated = data
+        for t in targets {
+            let person = INPerson(
+                personHandle: INPersonHandle(value: t.key, type: .unknown),
+                nameComponents: nil,
+                displayName: t.name,
+                image: nil,
+                contactIdentifier: nil,
+                customIdentifier: t.key
+            )
+            let intent = INSendMessageIntent(
+                recipients: [person],
+                outgoingMessageType: .outgoingMessageText,
+                content: nil,
+                speakableGroupName: INSpeakableString(spokenPhrase: t.name),
+                conversationIdentifier: t.key,
+                serviceName: nil,
+                sender: nil,
+                attachments: nil
+            )
+            let interaction = INInteraction(intent: intent, response: nil)
+            interaction.direction = .outgoing
+            interaction.donate(completion: nil)
+        }
+    }
+}
+
+/// iOS suspends an app soon after it leaves the screen, which would freeze a
+/// transfer mid-way. While transfers run:
+/// - on iOS 26 and later, a continued-processing task keeps them going with
+///   their progress shown by the system, for as long as iOS allows;
+/// - before that, the grace period iOS grants on leaving the app (about 30
+///   seconds); transfers that need longer pause and resume on return.
 enum BackgroundTime {
-    // Only touched on the main queue (notifications are delivered there).
-    nonisolated(unsafe) static var task: UIBackgroundTaskIdentifier = .invalid
+    static let taskPrefix = "io.fileshare.mobile.transfer"
+
+    // All state is touched on the main queue only.
+    nonisolated(unsafe) static var grace: UIBackgroundTaskIdentifier = .invalid
+    nonisolated(unsafe) static var continued: AnyObject?
+    nonisolated(unsafe) static var requested = false
+    nonisolated(unsafe) static var timer: Timer?
+
+    static func progress() -> (count: UInt32, done: UInt64, total: UInt64) {
+        var done: UInt64 = 0
+        var total: UInt64 = 0
+        let n = fileshare_background_progress(&done, &total)
+        return (n, done, total)
+    }
 
     static func install() {
+        registerContinued()
         let center = NotificationCenter.default
         center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { begin() }
+            MainActor.assumeIsolated {
+                ShareSuggestions.donate()
+                if progress().count > 0 && continued == nil { beginGrace() }
+            }
         }
         center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { end() }
+            MainActor.assumeIsolated { endGrace() }
+        }
+        center.addObserver(forName: UIApplication.didFinishLaunchingNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { startPolling() }
         }
     }
 
     @MainActor
-    static func begin() {
-        end()
-        task = UIApplication.shared.beginBackgroundTask(withName: "FileShare transfers") {
-            MainActor.assumeIsolated { end() }
+    static func startPolling() {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+            MainActor.assumeIsolated { tick() }
         }
     }
 
     @MainActor
-    static func end() {
-        guard task != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(task)
-        task = .invalid
+    static func tick() {
+        let p = progress()
+        if p.count == 0 {
+            requested = false
+            endGrace()
+            finishContinued(success: true)
+            return
+        }
+        // Transfers start from a tap (send or accept) with the app on screen,
+        // which is when iOS lets us ask for continued processing.
+        if !requested && UIApplication.shared.applicationState == .active {
+            requested = true
+            submitContinued()
+        }
+        updateContinued(p)
+    }
+
+    @MainActor
+    static func beginGrace() {
+        endGrace()
+        grace = UIApplication.shared.beginBackgroundTask(withName: "FileShare transfers") {
+            MainActor.assumeIsolated { endGrace() }
+        }
+    }
+
+    @MainActor
+    static func endGrace() {
+        guard grace != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(grace)
+        grace = .invalid
+    }
+
+    // MARK: Continued processing (iOS 26+)
+
+    static func registerContinued() {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            BGTaskScheduler.shared.register(forTaskWithIdentifier: "\(taskPrefix).*", using: .main) { task in
+                guard let task = task as? BGContinuedProcessingTask else {
+                    task.setTaskCompleted(success: false)
+                    return
+                }
+                MainActor.assumeIsolated {
+                    continued = task
+                    task.expirationHandler = {
+                        // iOS needs the time back: transfers pause and resume later.
+                        DispatchQueue.main.async { continued = nil }
+                    }
+                    updateContinued(progress())
+                }
+            }
+        }
+        #endif
+    }
+
+    @MainActor
+    static func submitContinued() {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            let request = BGContinuedProcessingTaskRequest(
+                identifier: "\(taskPrefix).\(UUID().uuidString)",
+                title: "Transferring files",
+                subtitle: "FileShare keeps going in the background"
+            )
+            request.strategy = .fail
+            do {
+                try BGTaskScheduler.shared.submit(request)
+            } catch {
+                requested = false
+            }
+        }
+        #endif
+    }
+
+    @MainActor
+    static func updateContinued(_ p: (count: UInt32, done: UInt64, total: UInt64)) {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *), let task = continued as? BGContinuedProcessingTask {
+            // Progress counts kilobytes so large transfers fit comfortably.
+            task.progress.totalUnitCount = Int64(max(p.total / 1024, 1))
+            task.progress.completedUnitCount = Int64(min(p.done, p.total) / 1024)
+            let what = p.count == 1 ? "1 transfer" : "\(p.count) transfers"
+            task.updateTitle("Transferring files", subtitle: what)
+        }
+        #endif
+    }
+
+    @MainActor
+    static func finishContinued(success: Bool) {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *), let task = continued as? BGContinuedProcessingTask {
+            task.setTaskCompleted(success: success)
+        }
+        #endif
+        continued = nil
     }
 }
 
 @main
 enum FileShareMain {
     static func main() {
+        ShareInbox.install()
         BackgroundTime.install()
         start_app()
     }

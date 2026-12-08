@@ -17,5 +17,27 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<!-- Keeps running transfers going in the background (iOS 26+). -->
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>io.fileshare.mobile.transfer.*</string>
+	</array>
+	<!-- Direct-share suggestions for recent contacts. -->
+	<key>NSUserActivityTypes</key>
+	<array>
+		<string>INSendMessageIntent</string>
+	</array>
+	<!-- The share extension hands files over with fileshare://share. -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>io.fileshare.mobile</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>fileshare</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

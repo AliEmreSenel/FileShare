@@ -1,0 +1,135 @@
+//! Progress of running transfers for the phone shells, which keep the app
+//! alive in the background while something is moving.
+//!
+//! The iOS shell polls [`fileshare_background_progress`] about once a second:
+//! when transfers are running it asks iOS for continued background time
+//! (`BGContinuedProcessingTask` on iOS 26, otherwise the short grace period)
+//! and shows their combined progress in the system UI.
+
+use fileshare_core::{engine::Event, manifest::TransferId, store::Status};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Totals {
+    pub active: u32,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+}
+
+#[derive(Default)]
+pub struct Tracker {
+    active: HashMap<TransferId, (u64, u64)>,
+}
+
+impl Tracker {
+    pub fn observe(&mut self, ev: &Event) {
+        match ev {
+            Event::TransferUpdated { transfer } => {
+                if transfer.status == Status::Active && !transfer.paused_local && !transfer.paused_remote {
+                    let e = self.active.entry(transfer.id).or_default();
+                    e.0 = e.0.max(transfer.bytes_done);
+                    e.1 = transfer.bytes_total;
+                } else {
+                    self.active.remove(&transfer.id);
+                }
+            }
+            Event::Progress { id, bytes_done, bytes_total } => {
+                if let Some(e) = self.active.get_mut(id) {
+                    *e = (*bytes_done, *bytes_total);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn totals(&self) -> Totals {
+        self.active.values().fold(Totals::default(), |mut t, (d, n)| {
+            t.active += 1;
+            t.bytes_done += d.min(n);
+            t.bytes_total += n;
+            t
+        })
+    }
+}
+
+fn tracker() -> &'static Mutex<Tracker> {
+    static T: OnceLock<Mutex<Tracker>> = OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+/// Feed every backend event through here.
+pub fn observe(ev: &Event) {
+    tracker().lock().unwrap().observe(ev);
+}
+
+pub fn totals() -> Totals {
+    tracker().lock().unwrap().totals()
+}
+
+/// Number of running transfers; writes their combined bytes. For the iOS shell.
+///
+/// # Safety
+/// `bytes_done` and `bytes_total` must be null or valid for writes.
+#[no_mangle]
+pub unsafe extern "C" fn fileshare_background_progress(bytes_done: *mut u64, bytes_total: *mut u64) -> u32 {
+    let t = totals();
+    if !bytes_done.is_null() {
+        *bytes_done = t.bytes_done;
+    }
+    if !bytes_total.is_null() {
+        *bytes_total = t.bytes_total;
+    }
+    t.active
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fileshare_core::{engine::TransferSummary, wire::Role, PeerId};
+
+    fn summary(id: TransferId, status: Status, done: u64, total: u64) -> TransferSummary {
+        TransferSummary {
+            id,
+            role: Role::Sender,
+            peer: PeerId([7; 32]),
+            peer_name: None,
+            peer_fingerprint: String::new(),
+            peer_verified: false,
+            sas: String::new(),
+            status,
+            paused_local: false,
+            paused_remote: false,
+            message: None,
+            files: Vec::new(),
+            bytes_total: total,
+            bytes_done: done,
+            dest_dir: None,
+            paths: Vec::new(),
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn tracks_only_running_transfers() {
+        let mut t = Tracker::default();
+        let a = TransferId([1; 16]);
+        let b = TransferId([2; 16]);
+        t.observe(&Event::TransferUpdated { transfer: summary(a, Status::Active, 0, 100) });
+        t.observe(&Event::TransferUpdated { transfer: summary(b, Status::Offered, 0, 50) });
+        t.observe(&Event::Progress { id: a, bytes_done: 40, bytes_total: 100 });
+        t.observe(&Event::Progress { id: b, bytes_done: 10, bytes_total: 50 });
+        assert_eq!(t.totals(), Totals { active: 1, bytes_done: 40, bytes_total: 100 });
+
+        let mut paused = summary(a, Status::Active, 40, 100);
+        paused.paused_remote = true;
+        t.observe(&Event::TransferUpdated { transfer: paused });
+        assert_eq!(t.totals().active, 0);
+
+        t.observe(&Event::TransferUpdated { transfer: summary(a, Status::Active, 40, 100) });
+        t.observe(&Event::TransferUpdated { transfer: summary(a, Status::Completed, 100, 100) });
+        assert_eq!(t.totals(), Totals::default());
+    }
+}

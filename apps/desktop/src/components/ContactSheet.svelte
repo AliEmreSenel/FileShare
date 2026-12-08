@@ -3,9 +3,9 @@
   import Sheet from './Sheet.svelte';
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
-  import { api } from '../lib/api';
+  import { api, isWeb } from '../lib/api';
   import { splitSasWords } from '../lib/format';
-  import type { Person } from '../lib/types';
+  import type { ExternalAccountInfo, IdentityInfo, Person } from '../lib/types';
 
   export let person: Person;
   export let onChanged: () => Promise<void>;
@@ -16,12 +16,25 @@
   let name = person.name;
   let words: string[] = [];
   let confirmRemove = false;
+  let identities: IdentityInfo[] = [];
+  let preferredIdentity = person.peer?.preferred_identity ?? '';
+  let extAccounts: ExternalAccountInfo[] = [];
+  let preferredAccount = '';
 
   $: peerId = person.peer?.peer ?? null;
 
   onMount(async () => {
     if (peerId && !person.verified) {
       words = splitSasWords(await api.peerSas(peerId).catch(() => ''));
+    }
+    if (!isWeb && peerId) {
+      const idRes = await api.identitiesList().catch(() => null);
+      identities = idRes?.identities ?? [];
+    }
+    if (!isWeb && person.kind === 'blip' && person.blip) {
+      const extRes = await api.externalAccountsList().catch(() => null);
+      extAccounts = extRes?.accounts ?? [];
+      preferredAccount = extRes?.preferred_accounts?.[person.blip.user_id] ?? '';
     }
   });
 
@@ -37,12 +50,27 @@
     }
   }
 
-  async function setFlag(patch: { verified?: boolean; auto_accept?: boolean }) {
+  async function setFlag(patch: {
+    verified?: boolean;
+    auto_accept?: boolean;
+    preferred_identity?: string | null;
+  }) {
     if (!peerId) return;
     try {
       await api.updatePeer({ peer: peerId, ...patch });
       await onChanged();
       if (patch.verified) person = { ...person, verified: true };
+    } catch (e) {
+      onNotify('error', String(e));
+    }
+  }
+
+  async function setPreferredExtAccount(accountId: string) {
+    if (person.kind !== 'blip' || !person.blip) return;
+    preferredAccount = accountId;
+    try {
+      await api.externalAccountsSetPreferred(person.blip.user_id, accountId || null);
+      await onChanged();
     } catch (e) {
       onNotify('error', String(e));
     }
@@ -109,6 +137,48 @@
           />
           <span></span>
         </span>
+      </label>
+      {#if identities.length > 1}
+        <label class="cell">
+          <span class="cell-main">
+            <span class="cell-title">Send from identity</span>
+            <span class="cell-sub">Used automatically when sending to {person.name}</span>
+          </span>
+          <select
+            class="input"
+            style="width:auto"
+            value={preferredIdentity}
+            onchange={(e) => {
+              preferredIdentity = e.currentTarget.value;
+              void setFlag({ preferred_identity: preferredIdentity || '' });
+            }}
+          >
+            <option value="">Default identity</option>
+            {#each identities as id (id.slug)}
+              <option value={id.slug}>{id.label} ({id.fingerprint})</option>
+            {/each}
+          </select>
+        </label>
+      {/if}
+    </div>
+  {:else if person.kind === 'blip' && extAccounts.length > 1}
+    <div class="group" style="margin-top:16px">
+      <label class="cell">
+        <span class="cell-main">
+          <span class="cell-title">Send from account</span>
+          <span class="cell-sub">Preferred account for {person.name}</span>
+        </span>
+        <select
+          class="input"
+          style="width:auto"
+          value={preferredAccount}
+          onchange={(e) => setPreferredExtAccount(e.currentTarget.value)}
+        >
+          <option value="">Default account</option>
+          {#each extAccounts as acct (acct.id)}
+            <option value={acct.id}>{acct.email || acct.user_id}</option>
+          {/each}
+        </select>
       </label>
     </div>
   {/if}
