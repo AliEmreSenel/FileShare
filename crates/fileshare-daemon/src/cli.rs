@@ -88,6 +88,9 @@ pub async fn cli_main(extensions: Vec<Arc<dyn DaemonExtension>>) {
 
     let opts = DaemonOptions {
         config_path,
+        // A daemon on the default state dir is the user's device; one on a
+        // chosen dir (tests, extra instances) keeps its own key file.
+        keychain: args.state_dir.is_none(),
         state_dir: args.state_dir,
         download_dir: args.download_dir,
         socket: args.socket,
