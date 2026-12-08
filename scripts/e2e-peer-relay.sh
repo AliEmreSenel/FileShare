@@ -42,8 +42,8 @@ RID=$(id_of r); BID=$(id_of b)
 echo "== R serves and is reachable"
 fsh r relay status | tee r/status.out | sed -n '/Serving/,/use_relays/p'
 grep -q "reachable from the internet" r/status.out
-SHARE=$(grep -oE 'ws://[^"]+#[a-z0-9]+' r/status.out)
-[ "$SHARE" = "ws://127.0.0.1:$RPORT/v2/ws#$RID" ]
+SHARE=$(grep -oE 'wss?://[^"]+#[a-z0-9]+' r/status.out)
+[ "$SHARE" = "wss://127.0.0.1:$RPORT/v2/ws#$RID" ]
 
 echo "== R issues B a pass; B uses R"
 fsh b relay pass add "$(fsh r relay pass issue "$BID" --days 1 2>/dev/null)" > /dev/null
@@ -52,7 +52,7 @@ kill $D_b; sleep 1
   echo '[relay]'; echo "passes = $(python3 -c 'import tomllib,json,sys;print(json.dumps(tomllib.load(open(sys.argv[1],"rb"))["relay"]["passes"]))' b/config.toml)"
   echo "use_relays = [\"$SHARE\"]"; } > b/config.new && mv b/config.new b/config.toml
 daemon b; sleep 5
-fsh b status | grep -q "relay+ws://127.0.0.1:$RPORT/$RID/$BID" && echo "B advertises its address through R"
+fsh b status | grep -q "relay+wss://127.0.0.1:$RPORT/$RID/$BID" && echo "B advertises its address through R"
 
 echo "== stranger C -> B through R"
 fsh b receive --yes > /dev/null 2>&1 & pids+=($!)
