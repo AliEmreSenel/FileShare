@@ -181,3 +181,17 @@ cargo test --workspace --locked
 # Clippy lints
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
+
+## Web app
+
+The server embeds a browser build of the app (`crates/fileshare-server/static/app`).
+After changing the UI, rebuild it and commit the result:
+
+```sh
+cd apps/desktop
+bun install            # once
+scripts/build-web.sh   # vite build --mode web, copied into the server crate
+```
+
+`node_modules/.bin/vite` (no `--mode`) serves the UI on a fake backend in a
+plain browser, for working on layouts.

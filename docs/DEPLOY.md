@@ -4,6 +4,13 @@ One container serves the web app, the rendezvous/relay/mailbox WebSocket
 (`/v2/ws`), STUN (UDP 3478) and TURN (UDP 3479 plus a relay port range).
 A TLS reverse proxy on the host terminates HTTPS for the domain.
 
+The web app is at `/`: the same app as on phones and desktops, running in
+the browser. People can install it (Add to Home Screen, or the install
+button in Chrome and Edge), and a link like `https://<host>/?code=<code>`
+opens it ready to pair. It needs HTTPS: browsers only give secure pages
+the crypto it uses. The old upload page, when legacy uploads are on, is at
+`/upload`; old `/f/<token>` links keep working.
+
 ## Run it
 
 ```sh
@@ -70,7 +77,7 @@ proxy reports. Keep it only while port 8080 is reachable from the proxy alone
 ## Checks
 
 ```sh
-curl -sI https://fs.example.org/ | head -1                    # 200
+curl -sI https://fs.example.org/ | head -1                    # 200 (the web app)
 # WebSocket upgrade through the proxy: expect "101 Switching Protocols"
 curl -si --http1.1 -m 3 -H "Connection: Upgrade" -H "Upgrade: websocket" \
   -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
