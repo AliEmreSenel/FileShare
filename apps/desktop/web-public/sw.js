@@ -1,6 +1,6 @@
 // Keeps the app shell available offline and quick to open. The network
 // always wins when it answers, so a new server version shows up at once.
-const CACHE = 'fileshare-app-v1';
+const CACHE = 'fileshare-app-v2';
 const SHELL = ['/', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (e) => {
@@ -16,8 +16,53 @@ self.addEventListener('activate', (e) => {
   );
 });
 
+// Files shared from another app (Web Share Target). They wait in IndexedDB
+// until the page takes them (`takePendingShare` in web.ts).
+const SHARE_DB = 'fileshare-share';
+const SHARE_STORE = 'batches';
+
+function openShareDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(SHARE_DB, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore(SHARE_STORE, { autoIncrement: true });
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function keepShare(request) {
+  try {
+    const form = await request.formData();
+    const files = form
+      .getAll('files')
+      .filter((f) => f && typeof f === 'object' && 'name' in f)
+      .map((f) => ({ name: f.name || 'shared', type: f.type || '', blob: f }));
+    const text = [form.get('title'), form.get('text'), form.get('url')].filter(Boolean).join('\n');
+    if (files.length === 0 && text) {
+      files.push({ name: 'shared.txt', type: 'text/plain', blob: new Blob([text], { type: 'text/plain' }) });
+    }
+    if (files.length > 0) {
+      const db = await openShareDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(SHARE_STORE, 'readwrite');
+        tx.objectStore(SHARE_STORE).add({ files, at: Date.now() });
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+    }
+    return Response.redirect('/?share=1', 303);
+  } catch {
+    return Response.redirect('/?share=failed', 303);
+  }
+}
+
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
+  if (e.request.method === 'POST' && url.origin === location.origin && url.pathname === '/share-target') {
+    e.respondWith(keepShare(e.request));
+    return;
+  }
   if (e.request.method !== 'GET' || url.origin !== location.origin || url.pathname.startsWith('/v2/')) return;
   e.respondWith(
     fetch(e.request)

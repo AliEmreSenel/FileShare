@@ -6,24 +6,41 @@ import { webApi, webDragDrop, webListen, webPickFiles } from './web';
 import type {
   AppConfig,
   BackendEvent,
+  BlipLevel,
   BlipPerson,
   BlipStatus,
   CodeWithQr,
+  ExternalAccountsResponse,
   GuiStatus,
+  IdentitiesListResponse,
+  IdentityInfo,
   PeerEntry,
   PeerRecord,
   QrPayload,
+  RelayInfo,
+  RelayListResponse,
+  RelayPassInfo,
+  RelayStatusResponse,
+  SharedBatch,
   TransferMap,
   TransferSummary,
 } from './types';
+
+const callExt = <T = unknown>(method: string, params: Record<string, unknown> = {}) =>
+  invoke<T>('call_ext', { method, params });
 
 const tauriApi = {
   getStatus: () => invoke<GuiStatus>('get_status'),
   listTransfers: () => invoke<TransferSummary[]>('list_transfers'),
   getTransfer: (id: string) => invoke<TransferSummary>('get_transfer', { id }),
   transferMap: (id: string) => invoke<TransferMap>('transfer_map', { id }),
-  sendFiles: (to: string, paths: string[], message?: string | null) =>
-    invoke<string>('send_files', { to, paths, message: message ?? null }),
+  sendFiles: (to: string, paths: string[], message?: string | null, fromIdentity?: string | null) =>
+    invoke<string>('send_files', {
+      to,
+      paths,
+      message: message ?? null,
+      fromIdentity: fromIdentity ?? null,
+    }),
   acceptTransfer: (id: string, files: number[] | null, destDir: string | null) =>
     invoke<void>('accept_transfer', { id, files, destDir }),
   rejectTransfer: (id: string, reason?: string | null) =>
@@ -42,6 +59,7 @@ const tauriApi = {
     verified?: boolean | null;
     auto_accept?: boolean | null;
     dest_dir?: string | null;
+    preferred_identity?: string | null;
   }) => invoke<void>('update_peer', { input }),
   addPeer: (peer: string, addresses: string[], name?: string | null) =>
     invoke<void>('add_peer', { peer, addresses, name: name ?? null }),
@@ -59,10 +77,12 @@ const tauriApi = {
     invoke<string[]>('preview_offer_paths', { destDir, relPaths }),
   takePendingDeepLinks: () => invoke<string[]>('take_pending_deep_links'),
   takePendingSharedPaths: () => invoke<string[]>('take_pending_shared_paths'),
+  takePendingShare: () => invoke<SharedBatch[]>('take_pending_share'),
   blipStatus: () => invoke<BlipStatus>('blip_status'),
   blipRequestCode: (email: string) => invoke<void>('blip_request_code', { email }),
   blipLogin: (code: string) => invoke<BlipStatus>('blip_login', { code }),
   blipLogout: () => invoke<void>('blip_logout'),
+  blipSetLevel: (level: BlipLevel) => invoke<BlipStatus>('blip_set_level', { level }),
   blipPeople: () => invoke<BlipPerson[]>('blip_people'),
   blipSearch: (query: string) => invoke<BlipPerson[]>('blip_search', { query }),
   blipSaveContact: (userId: string, name: string) =>
@@ -70,6 +90,50 @@ const tauriApi = {
   blipForgetContact: (userId: string) => invoke<void>('blip_forget_contact', { userId }),
   blipSend: (userId: string, paths: string[]) =>
     invoke<string>('blip_send', { userId, paths }),
+  callExt,
+  relayList: () => callExt<RelayListResponse>('relay.list'),
+  relayDiscover: () => callExt<{ discovered: RelayInfo[] }>('relay.discover'),
+  relayStar: (url: string, starred: boolean) =>
+    callExt<{ url: string; starred: boolean }>('relay.star', { url, starred }),
+  relaySetGroups: (groups: string[]) =>
+    callExt<{ groups: string[] }>('relay.groups.set', { groups }),
+  relayAdd: (spec: string) => callExt<{ spec: string; url: string }>('relay.add', { spec }),
+  relayRemove: (url: string) => callExt<{ removed: boolean }>('relay.remove', { url }),
+  relayStatus: () => callExt<RelayStatusResponse>('relay.status'),
+  relayPassIssue: (params: {
+    subject?: string | null;
+    common?: boolean;
+    group?: string | null;
+    days?: number;
+    label?: string | null;
+  }) => callExt<{ pass: string; info: RelayPassInfo }>('relay.pass.issue', params),
+  relayPassAdd: (pass: string) => callExt<RelayPassInfo>('relay.pass.add', { pass }),
+  relayPassRemove: (index: number) => callExt<RelayPassInfo>('relay.pass.remove', { index }),
+  identitiesList: () => callExt<IdentitiesListResponse>('identities.list'),
+  identitiesCreate: (label: string, slug?: string | null) =>
+    callExt<IdentityInfo>('identities.create', { label, slug: slug ?? null }),
+  identitiesRename: (slug: string, label: string) =>
+    callExt<IdentityInfo>('identities.rename', { slug, label }),
+  identitiesDelete: (slug: string) => callExt<{ deleted: string }>('identities.delete', { slug }),
+  identitiesSetDefault: (slug: string) =>
+    callExt<{ default: string }>('identities.set_default', { slug }),
+  externalAccountsList: () => callExt<ExternalAccountsResponse>('blip.accounts.list'),
+  externalAccountsSetDefault: (accountId: string) =>
+    callExt<{ default: string }>('blip.accounts.set_default', { account_id: accountId }),
+  externalAccountsRequestCode: (email: string) =>
+    callExt('blip.accounts.request_code', { email }),
+  externalAccountsLogin: (email: string, code: string) =>
+    callExt('blip.accounts.login', { email, code }),
+  externalAccountsLogout: (accountId: string) =>
+    callExt('blip.accounts.logout', { account_id: accountId }),
+  externalAccountsSend: (to: string, paths: string[], accountId?: string | null) =>
+    callExt<{ id: string }>('blip.accounts.send', {
+      to,
+      paths,
+      account_id: accountId ?? null,
+    }),
+  externalAccountsSetPreferred: (userId: string, accountId: string | null) =>
+    callExt('blip.accounts.set_preferred', { user_id: userId, account_id: accountId }),
 };
 
 /** Built for the browser (served by the FileShare server as a web app). */
@@ -123,6 +187,29 @@ export function listenBackendEvents(cb: (ev: BackendEvent) => void): Promise<Unl
 export function listenDeepLinks(cb: (uri: string) => void): Promise<UnlistenFn> {
   if (isWeb) return Promise.resolve(() => {});
   return listen<string>('fileshare://deep-link', (event) => cb(event.payload));
+}
+
+/** Files shared with the app while it runs (Open with, share sheet, Send to). */
+export function listenShared(cb: () => void): Promise<UnlistenFn> {
+  let timers: ReturnType<typeof setTimeout>[] = [];
+  const onVisible = () => {
+    if (document.visibilityState !== 'visible') return;
+    // Android copies large shares in the background after bringing the app
+    // forward; look again for a few seconds.
+    timers.forEach(clearTimeout);
+    timers = [0, 1500, 4000, 8000].map((ms) => setTimeout(cb, ms));
+  };
+  // Phone share sheets stage files and bring the app forward.
+  document.addEventListener('visibilitychange', onVisible);
+  const stop = () => {
+    document.removeEventListener('visibilitychange', onVisible);
+    timers.forEach(clearTimeout);
+  };
+  if (isWeb) return Promise.resolve(stop);
+  return listen<void>('fileshare://shared', () => cb()).then((un) => () => {
+    stop();
+    un();
+  });
 }
 
 export function listenTraySend(cb: () => void): Promise<UnlistenFn> {

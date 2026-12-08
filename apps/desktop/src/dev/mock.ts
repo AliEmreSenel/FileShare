@@ -54,6 +54,7 @@ const data: Record<string, unknown> = {
   peer_sas: 'apple-river-stone-maple',
   take_pending_deep_links: [],
   take_pending_shared_paths: [],
+  take_pending_share: [],
   'plugin:dialog|open': ['/Users/ali/Pictures/Holiday/IMG_2041.jpg', 'file:///private/var/mobile/tmp/My%20Notes.txt'],
 };
 

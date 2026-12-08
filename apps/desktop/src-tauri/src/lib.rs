@@ -2,12 +2,14 @@
 // Desktop-only items (daemon backend, tray, window controls) are unused on mobile.
 #![cfg_attr(any(target_os = "ios", target_os = "android"), allow(unused))]
 
+pub mod background;
 pub mod backend;
 #[cfg(target_os = "ios")]
 mod ios_log;
 pub mod commands;
 pub mod prefs;
 pub mod qr_svg;
+pub mod share;
 
 use crate::{
     backend::{connect_backend, BackendMode},
@@ -47,15 +49,40 @@ fn resolve_app_dirs(app: &tauri::App) -> (PathBuf, PathBuf) {
     }
 }
 
+/// Route URLs and paths handed to the app by the OS: `fileshare://share`
+/// (a phone share sheet finished staging files), other `fileshare://` links,
+/// and local files from "Open with", "Send to" or the dock.
 fn handle_incoming_urls(app: &tauri::AppHandle, service: &BackendService, urls: Vec<String>) {
-    for raw in urls {
-        let trimmed = raw.trim().to_string();
-        if trimmed.starts_with("fileshare://") {
-            service.push_deep_link(trimmed.clone());
-            let _ = app.emit("fileshare://deep-link", trimmed);
+    let args = share::classify_args(urls);
+    let mut shared = !args.paths.is_empty();
+    if shared {
+        service.push_shared_paths(args.paths);
+    }
+    for link in args.links {
+        if link.starts_with("fileshare://share") {
+            shared = true;
+            continue;
         }
+        service.push_deep_link(link.clone());
+        let _ = app.emit("fileshare://deep-link", link);
+    }
+    if shared {
+        let _ = app.emit("fileshare://shared", ());
     }
     focus_main_window(app);
+}
+
+/// The share-sheet inbox: named by the iOS/Android shell, or the app cache.
+fn share_inbox(app: &tauri::App) -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os(share::INBOX_ENV).filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    if let Ok(cache) = app.path().app_cache_dir() {
+        return Some(cache.join("share-inbox"));
+    }
+    let _ = app;
+    None
 }
 
 fn focus_main_window(app: &tauri::AppHandle) {
@@ -148,6 +175,7 @@ fn spawn_event_stream(
         loop {
             match rx.recv().await {
                 Ok(ev) => {
+                    background::observe(&ev);
                     match &ev {
                         Event::OfferReceived { transfer } => {
                             service.unhide_peer(&transfer.peer.to_string());
@@ -270,10 +298,8 @@ pub fn run() {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            let urls: Vec<String> = args
-                .into_iter()
-                .filter(|a| a.starts_with("fileshare://"))
-                .collect();
+            // The first argument is the executable.
+            let urls: Vec<String> = args.into_iter().skip(1).collect();
             if let Some(state) = app.try_state::<AppState>() {
                 handle_incoming_urls(app, &state.0, urls);
             } else {
@@ -300,13 +326,18 @@ pub fn run() {
 
             app.manage(AppState(service.clone()));
 
-            // Collect any startup `fileshare://` CLI arguments.
-            let initial_urls: Vec<String> = std::env::args()
-                .skip(1)
-                .filter(|a| a.starts_with("fileshare://"))
-                .collect();
-            for u in initial_urls {
-                service.push_deep_link(u);
+            service.set_share_inbox(share_inbox(app));
+
+            // Startup arguments: `fileshare://` links and files to send
+            // ("Open with", "Send to", `fileshare-desktop <files>`).
+            let launch = share::classify_args(std::env::args().skip(1));
+            for u in launch.links {
+                if !u.starts_with("fileshare://share") {
+                    service.push_deep_link(u);
+                }
+            }
+            if !launch.paths.is_empty() {
+                service.push_shared_paths(launch.paths);
             }
 
             // Register deep-link listener for runtime URL invocations (macOS/mobile/desktop).
@@ -319,7 +350,10 @@ pub fn run() {
 
             if let Ok(Some(urls)) = app.deep_link().get_current() {
                 for u in urls {
-                    service.push_deep_link(u.to_string());
+                    let u = u.to_string();
+                    if !u.starts_with("fileshare://share") {
+                        service.push_deep_link(u);
+                    }
                 }
             }
 
@@ -369,16 +403,37 @@ pub fn run() {
             commands::preview_offer_paths,
             commands::take_pending_deep_links,
             commands::take_pending_shared_paths,
+            commands::take_pending_share,
             commands::blip_status,
             commands::blip_request_code,
             commands::blip_login,
             commands::blip_logout,
+            commands::blip_set_level,
             commands::blip_people,
             commands::blip_search,
             commands::blip_save_contact,
             commands::blip_forget_contact,
             commands::blip_send,
+            commands::call_ext,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running FileShare");
+        .build(tauri::generate_context!())
+        .expect("error while building FileShare")
+        .run(|app, event| {
+            // macOS: files dropped on the dock icon or opened with FileShare.
+            // `fileshare://` links arrive through the deep-link plugin instead.
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            if let tauri::RunEvent::Opened { urls } = &event {
+                let files: Vec<String> = urls
+                    .iter()
+                    .filter(|u| u.scheme() == "file")
+                    .map(|u| u.to_string())
+                    .collect();
+                if !files.is_empty() {
+                    if let Some(state) = app.try_state::<AppState>() {
+                        handle_incoming_urls(app, &state.0, files);
+                    }
+                }
+            }
+            let _ = (app, event);
+        });
 }

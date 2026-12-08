@@ -74,6 +74,7 @@ export interface PeerEntry {
   verified: boolean;
   auto_accept: boolean;
   dest_dir: string | null;
+  preferred_identity?: string | null;
   addresses: string[];
   last_seen: number;
 }
@@ -121,6 +122,9 @@ export interface AppConfig {
     max_inflight: number;
     keep_partial_on_cancel: boolean;
     max_sessions_per_peer: number;
+    compress?: boolean;
+    dedup?: boolean;
+    chunking?: 'fixed' | 'cdc';
   };
   transports: {
     tcp: boolean;
@@ -210,3 +214,92 @@ export interface ToastItem {
   message: string;
 }
 
+export interface RelayInfo {
+  url: string;
+  peer_id?: string | null;
+  connected: boolean;
+  configured: boolean;
+  starred: boolean;
+  source: string;
+  access: string;
+  groups: string[];
+  ewma_rtt_ms?: number | null;
+  consecutive_failures: number;
+  quarantined: boolean;
+  priority: number;
+}
+
+export interface RelayListResponse {
+  relays: RelayInfo[];
+  groups: string[];
+  starred: string[];
+}
+
+export interface RelayPassInfo {
+  index: number;
+  version: number;
+  issuer: string;
+  issuer_fingerprint: string;
+  subject?: string | null;
+  common: boolean;
+  group?: string | null;
+  relay?: string | null;
+  not_after: number;
+  expired: boolean;
+  label?: string | null;
+}
+
+export interface RelayStatusResponse {
+  device: string;
+  passes: RelayPassInfo[];
+  servers: unknown[];
+  serving?: {
+    mode: string;
+    relay_id: string;
+    listening?: string | null;
+    public_url?: string | null;
+    share?: string | null;
+    reachable?: boolean | null;
+    advertised: boolean;
+    error?: string | null;
+    using: string[];
+  } | null;
+}
+
+export interface IdentityInfo {
+  slug: string;
+  label: string;
+  peer_id: string;
+  fingerprint: string;
+  is_default: boolean;
+  created_at: number;
+}
+
+export interface IdentitiesListResponse {
+  default: string;
+  identities: IdentityInfo[];
+}
+
+export interface ExternalAccountInfo {
+  id: string;
+  email: string;
+  user_id: string;
+  device_id: string;
+  logged_in: boolean;
+  connected: boolean;
+  needs_reauth?: boolean;
+  is_default: boolean;
+}
+
+export interface ExternalAccountsResponse {
+  default?: string | null;
+  accounts: ExternalAccountInfo[];
+  preferred_accounts?: Record<string, string>;
+}
+
+
+/** Files shared with the app by the OS; `to` is a contact chosen in the share sheet. */
+export interface SharedBatch {
+  paths: string[];
+  to: string | null;
+}

@@ -55,6 +55,9 @@ pub struct UpdatePeerInput {
     /// Outer `Option`: omitted vs provided; inner `Option`: clear (`null`) vs set path.
     #[serde(default)]
     pub dest_dir: Option<Option<String>>,
+    /// Outer `Option`: omitted vs provided; inner `Option`: clear (`null`) vs set identity slug.
+    #[serde(default)]
+    pub preferred_identity: Option<Option<String>>,
 }
 
 /// Paths from the UI as local paths. File pickers on phones return
@@ -85,6 +88,8 @@ pub struct BackendService {
     download_dir: RwLock<PathBuf>,
     pending_deep_links: Mutex<Vec<String>>,
     pending_shared_paths: Mutex<Vec<String>>,
+    /// Where phone share sheets stage shared items (see [`crate::share`]).
+    share_inbox: RwLock<Option<PathBuf>>,
 }
 
 impl BackendService {
@@ -105,6 +110,7 @@ impl BackendService {
             download_dir: RwLock::new(download_dir),
             pending_deep_links: Mutex::new(Vec::new()),
             pending_shared_paths: Mutex::new(Vec::new()),
+            share_inbox: RwLock::new(None),
         }
     }
 
@@ -149,8 +155,31 @@ impl BackendService {
     }
 
     pub fn take_pending_shared_paths(&self) -> Vec<String> {
-        let mut q = self.pending_shared_paths.lock().unwrap();
-        std::mem::take(&mut *q)
+        self.take_pending_share().into_iter().flat_map(|b| b.paths).collect()
+    }
+
+    /// Set the directory phone share sheets copy shared items into.
+    pub fn set_share_inbox(&self, inbox: Option<PathBuf>) {
+        crate::share::prune_staging(&self.share_staging_dir());
+        *self.share_inbox.write().unwrap() = inbox;
+    }
+
+    fn share_staging_dir(&self) -> PathBuf {
+        self.state_dir.join("shared")
+    }
+
+    /// Everything shared with the app since the last call: launcher
+    /// arguments first, then finished share-sheet batches.
+    pub fn take_pending_share(&self) -> Vec<crate::share::SharedBatch> {
+        let mut out = Vec::new();
+        let args = std::mem::take(&mut *self.pending_shared_paths.lock().unwrap());
+        if !args.is_empty() {
+            out.push(crate::share::SharedBatch { paths: args, to: None });
+        }
+        if let Some(inbox) = self.share_inbox.read().unwrap().clone() {
+            out.extend(crate::share::drain_inbox(&inbox, &self.share_staging_dir()));
+        }
+        out
     }
 
     pub async fn get_status(&self) -> Result<GuiStatus, String> {
@@ -197,6 +226,16 @@ impl BackendService {
         paths: Vec<String>,
         message: Option<String>,
     ) -> Result<String, String> {
+        self.send_files_as(to, paths, message, None).await
+    }
+
+    pub async fn send_files_as(
+        &self,
+        to: String,
+        paths: Vec<String>,
+        message: Option<String>,
+        from_identity: Option<String>,
+    ) -> Result<String, String> {
         let cleaned_paths = local_paths(paths);
         if cleaned_paths.is_empty() {
             return Err("Select at least one file or folder to send.".to_string());
@@ -211,7 +250,7 @@ impl BackendService {
 
         let id = self
             .backend
-            .send(to, cleaned_paths, msg)
+            .send_as(to, cleaned_paths, msg, from_identity)
             .await
             .map_err(|e| e.to_string())?;
         Ok(id.to_string())
@@ -272,14 +311,30 @@ impl BackendService {
 
     pub async fn list_peers(&self) -> Result<Vec<PeerEntry>, String> {
         let peers = self.backend.peers_list().await.map_err(|e| e.to_string())?;
-        let prefs = self.prefs.read().unwrap();
-        Ok(peers
-            .into_iter()
-            .filter(|p| match p.peer {
-                Some(id) => !prefs.is_hidden(&id.to_string()),
-                None => true,
-            })
-            .collect())
+        let visible: Vec<PeerEntry> = {
+            let prefs = self.prefs.read().unwrap();
+            peers
+                .into_iter()
+                .filter(|p| match p.peer {
+                    Some(id) => !prefs.is_hidden(&id.to_string()),
+                    None => true,
+                })
+                .collect()
+        };
+        if let Some(inbox) = self.share_inbox.read().unwrap().clone() {
+            let mut recent: Vec<&PeerEntry> = visible.iter().filter(|p| p.peer.is_some()).collect();
+            recent.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+            let targets: Vec<crate::share::ShareTarget> = recent
+                .into_iter()
+                .filter_map(|p| {
+                    let id = p.peer?.to_string();
+                    let name = p.name.clone().unwrap_or_else(|| id.chars().take(8).collect());
+                    Some(crate::share::ShareTarget { key: format!("dev:{id}"), name })
+                })
+                .collect();
+            crate::share::write_share_targets(&inbox, &targets);
+        }
+        Ok(visible)
     }
 
     pub async fn list_nearby_peers(&self) -> Result<Vec<PeerRecord>, String> {
@@ -301,6 +356,7 @@ impl BackendService {
             verified: input.verified,
             auto_accept: input.auto_accept,
             dest_dir,
+            preferred_identity: input.preferred_identity,
         };
         self.backend
             .peers_update(params)
@@ -339,6 +395,7 @@ impl BackendService {
             verified: Some(false),
             auto_accept: Some(false),
             dest_dir: Some(None),
+            preferred_identity: Some(None),
         };
         self.backend
             .peers_update(params)
@@ -562,8 +619,9 @@ pub async fn send_files(
     to: String,
     paths: Vec<String>,
     message: Option<String>,
+    from_identity: Option<String>,
 ) -> Result<String, String> {
-    state.0.send_files(to, paths, message).await
+    state.0.send_files_as(to, paths, message, from_identity).await
 }
 
 #[tauri::command]
@@ -703,6 +761,13 @@ pub async fn take_pending_deep_links(state: State<'_, AppState>) -> Result<Vec<S
 #[tauri::command]
 pub async fn take_pending_shared_paths(state: State<'_, AppState>) -> Result<Vec<String>, String> {
     Ok(state.0.take_pending_shared_paths())
+}
+
+#[tauri::command]
+pub async fn take_pending_share(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::share::SharedBatch>, String> {
+    Ok(state.0.take_pending_share())
 }
 
 // ---------------------------------------------------------------------------
@@ -906,6 +971,7 @@ mod tests {
                 verified: Some(true),
                 auto_accept: Some(true),
                 dest_dir: Some(Some(tmp.path().join("bob-inbox").display().to_string())),
+                preferred_identity: None,
             })
             .await
             .unwrap();
@@ -1078,6 +1144,16 @@ impl BackendService {
         self.backend.blip_logout().await.map_err(|e| e.to_string())
     }
 
+    pub async fn blip_set_level(
+        &self,
+        level: fileshare_ipc::BlipInteropLevel,
+    ) -> Result<fileshare_ipc::BlipStatus, String> {
+        self.backend
+            .blip_set_level(level)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     /// Saved Blip contacts plus the ones the Blip server lists.
     pub async fn blip_people(&self) -> Result<Vec<BlipPerson>, String> {
         let saved = self.prefs.read().unwrap().blip_contacts.clone();
@@ -1175,6 +1251,26 @@ impl BackendService {
             .map(|id| id.to_string())
             .map_err(|e| e.to_string())
     }
+
+    pub async fn call_ext(
+        &self,
+        method: String,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.backend
+            .call_ext(&method, params)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn call_ext(
+    state: State<'_, AppState>,
+    method: String,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    state.0.call_ext(method, params).await
 }
 
 #[tauri::command]
@@ -1198,6 +1294,14 @@ pub async fn blip_login(
 #[tauri::command]
 pub async fn blip_logout(state: State<'_, AppState>) -> Result<(), String> {
     state.0.blip_logout().await
+}
+
+#[tauri::command]
+pub async fn blip_set_level(
+    state: State<'_, AppState>,
+    level: fileshare_ipc::BlipInteropLevel,
+) -> Result<fileshare_ipc::BlipStatus, String> {
+    state.0.blip_set_level(level).await
 }
 
 #[tauri::command]
