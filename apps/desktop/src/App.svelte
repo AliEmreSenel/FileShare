@@ -9,9 +9,11 @@
   import ContactSheet from './components/ContactSheet.svelte';
   import SettingsSheet from './components/SettingsSheet.svelte';
   import RelaysSheet from './components/RelaysSheet.svelte';
+  import ActivitySheet from './components/ActivitySheet.svelte';
   import ToastStack from './components/ToastStack.svelte';
   import {
     api,
+    isWeb,
     listenBackendEvents,
     listenDeepLinks,
     listenShared,
@@ -46,6 +48,7 @@
     | { kind: 'add' }
     | { kind: 'settings' }
     | { kind: 'relays' }
+    | { kind: 'activity' }
     | { kind: 'contact'; person: Person }
     | { kind: 'offer'; id: string }
     | null = null;
@@ -384,6 +387,11 @@
     <button type="button" class="icon-btn" aria-label="Add someone" onclick={() => (sheet = { kind: 'add' })}>
       <Icon name="plus" size={22} />
     </button>
+    {#if !isWeb}
+      <button type="button" class="icon-btn" aria-label="Activity" title="Network and disk activity" onclick={() => (sheet = { kind: 'activity' })}>
+        <Icon name="activity" size={21} />
+      </button>
+    {/if}
     <button type="button" class="icon-btn" aria-label="Settings" onclick={() => (sheet = { kind: 'settings' })}>
       <Icon name="gear" size={21} />
     </button>
@@ -559,6 +567,8 @@
   />
 {:else if sheet?.kind === 'relays'}
   <RelaysSheet onNotify={notify} onClose={() => (sheet = null)} />
+{:else if sheet?.kind === 'activity'}
+  <ActivitySheet onClose={() => (sheet = null)} />
 {:else if sheet?.kind === 'contact'}
   <ContactSheet
     person={sheet.person}

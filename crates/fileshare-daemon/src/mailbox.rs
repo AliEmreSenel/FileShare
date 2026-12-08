@@ -101,6 +101,7 @@ async fn deposit(node: &Node, clients: &[RendezvousHandle], cfg: &MailboxSection
     for t in node.transfers() {
         if t.role != Role::Sender
             || t.status != Status::Offered
+            || t.preparing.is_some()
             || sent.contains(&t.id)
             || t.bytes_total as usize > cfg.max_bytes
             || now.saturating_sub(t.created_at) < cfg.offline_after_secs

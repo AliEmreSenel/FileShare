@@ -359,6 +359,10 @@ impl Backend for IpcBackend {
         Ok(())
     }
 
+    async fn activity(&self, seconds: usize) -> Result<fileshare_core::engine::activity::ActivitySnapshot> {
+        self.call(methods::ACTIVITY_GET, crate::protocol::ActivityParams { seconds: Some(seconds) }).await
+    }
+
     async fn retry(&self, id: TransferId) -> Result<()> {
         let _: bool = self.call(methods::RETRY, TransferIdParams { id }).await?;
         Ok(())

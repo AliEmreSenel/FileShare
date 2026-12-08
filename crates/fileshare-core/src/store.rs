@@ -253,6 +253,28 @@ pub trait StateStore: Send + Sync + 'static {
     fn delete_transfer(&self, id: &TransferId) -> Result<()>;
     fn save_peers(&self, peers: &[PeerEntry]) -> Result<()>;
     fn load_peers(&self) -> Result<Vec<PeerEntry>>;
+    /// A send whose files are still being hashed, so it can start over
+    /// after a restart.
+    fn save_pending_send(&self, _p: &PendingSend) -> Result<()> {
+        Ok(())
+    }
+    fn load_pending_sends(&self) -> Result<Vec<PendingSend>> {
+        Ok(Vec::new())
+    }
+    fn delete_pending_send(&self, _id: &TransferId) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// What the user asked to send, before it becomes a transfer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingSend {
+    pub id: TransferId,
+    pub peer: PeerId,
+    pub paths: Vec<PathBuf>,
+    pub message: Option<String>,
+    pub chunk_size: Option<u32>,
+    pub created_at: u64,
 }
 
 /// Directory-backed store: `<root>/transfers/<id>/...`, `<root>/peers.json`.
@@ -353,6 +375,35 @@ impl StateStore for FsStore {
             Some(b) => serde_json::from_slice(&b).unwrap_or_default(),
             None => Vec::new(),
         })
+    }
+    fn save_pending_send(&self, p: &PendingSend) -> Result<()> {
+        let j = serde_json::to_vec_pretty(p).map_err(|e| Error::Other(e.to_string()))?;
+        write_atomic(&self.root.join("sending").join(format!("{}.json", p.id)), &j)
+    }
+    fn load_pending_sends(&self) -> Result<Vec<PendingSend>> {
+        let dir = self.root.join("sending");
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = Vec::new();
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "json") {
+                match std::fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+                    Some(s) => out.push(s),
+                    None => tracing::warn!("skipping unreadable pending send {}", p.display()),
+                }
+            }
+        }
+        Ok(out)
+    }
+    fn delete_pending_send(&self, id: &TransferId) -> Result<()> {
+        match std::fs::remove_file(self.root.join("sending").join(format!("{id}.json"))) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
     }
 }
 

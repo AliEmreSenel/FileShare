@@ -604,7 +604,7 @@ impl IdentityBackend for IdentityManager {
             Err(e) => return Some(Err(e)),
         };
         Self::seed_contact_on(&node, to_peer, contact);
-        Some(node.send(to_peer, paths, opts).await.map_err(IpcError::from))
+        Some(node.start_send(to_peer, paths, opts).await.map_err(IpcError::from))
     }
 
     fn accept(&self, id: TransferId, opts: AcceptOptions) -> Option<Result<()>> {
@@ -726,7 +726,7 @@ impl MethodHandler for IdentityManager {
                     .await
                 {
                     Some(res) => res?,
-                    None => self.primary_node.send(peer_id, p.paths, opts).await?,
+                    None => self.primary_node.start_send(peer_id, p.paths, opts).await?,
                 };
                 Ok(json!({ "id": tid }))
             }

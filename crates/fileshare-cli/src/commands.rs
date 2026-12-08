@@ -161,6 +161,16 @@ pub enum Command {
         #[arg(long)]
         pause_on_metered: Option<String>,
     },
+    /// Network and disk activity, like a download manager's graph:
+    /// now, average, peak and total, with the last minute drawn.
+    Activity {
+        /// How many seconds to cover (up to 300).
+        #[arg(long, default_value_t = 60)]
+        seconds: usize,
+        /// Keep updating every second until Ctrl-C.
+        #[arg(long)]
+        watch: bool,
+    },
     /// Remove a finished transfer from history (keeps downloaded files).
     Rm { id: String },
     /// Manage known and nearby peers.
@@ -451,6 +461,11 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 .await
                 .map_err(|e| e.to_string())?;
             let wait_for_done = !no_wait;
+            if !wait_for_done && session.embedded {
+                // Without a daemon nothing runs after we exit: hash the
+                // files now, so the offer is saved and goes out later.
+                wait_prepared(b.clone(), tid, cli.json).await?;
+            }
             if !wait_for_done {
                 if cli.json {
                     print_json(&serde_json::json!({ "id": tid.to_string() }))?;
@@ -603,6 +618,28 @@ async fn execute(cli: Cli) -> Result<(), String> {
                     if st.pause_on_metered { " (transfers wait on metered networks)" } else { "" },
                 ),
             )
+        }
+        Command::Activity { seconds, watch } => {
+            loop {
+                let snap = b.activity(seconds).await.map_err(|e| e.to_string())?;
+                if cli.json {
+                    print_json(&serde_json::to_value(&snap).map_err(|e| e.to_string())?)?;
+                    return Ok(());
+                }
+                let text = crate::format::format_activity(&snap);
+                if !watch {
+                    print!("{text}");
+                    return Ok(());
+                }
+                // Redraw in place.
+                print!("\x1b[2J\x1b[H{text}\n(Ctrl-C to stop)\n");
+                use std::io::Write as _;
+                let _ = std::io::stdout().flush();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => return Ok(()),
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+            }
         }
         Command::Rm { id } => {
             let tid = parse_transfer_id(&id)?;
@@ -1160,10 +1197,11 @@ async fn wait_one_shot_transfer(
     let mut ev_rx = b.subscribe().await.map_err(|e| e.to_string())?;
     let pb = if !json {
         let initial = b.transfers_get(id).await.map_err(|e| e.to_string())?;
-        let pb = ProgressBar::new(initial.bytes_total.max(1));
+        let (len, pos) = bar_position(&initial);
+        let pb = ProgressBar::new(len);
         pb.set_style(progress_style());
-        pb.set_message(format!("{id}"));
-        pb.set_position(initial.bytes_done);
+        pb.set_message(transfer_pb_msg(&initial));
+        pb.set_position(pos);
         Some(pb)
     } else {
         None
@@ -1198,8 +1236,9 @@ async fn wait_one_shot_transfer(
             _ = poll.tick() => {
                 if let Ok(t) = b.transfers_get(id).await {
                     if let Some(ref pb) = pb {
-                        pb.set_length(t.bytes_total.max(1));
-                        pb.set_position(t.bytes_done);
+                        let (len, pos) = bar_position(&t);
+                        pb.set_length(len);
+                        pb.set_position(pos);
                         pb.set_message(transfer_pb_msg(&t));
                     }
                     if t.status.is_terminal() {
@@ -1305,9 +1344,10 @@ async fn handle_watch(
         if filter_id.is_some_and(|fid| fid != t.id) || t.status.is_terminal() {
             continue;
         }
-        let pb = mp.add(ProgressBar::new(t.bytes_total.max(1)));
+        let (len, pos) = bar_position(&t);
+        let pb = mp.add(ProgressBar::new(len));
         pb.set_style(progress_style());
-        pb.set_position(t.bytes_done);
+        pb.set_position(pos);
         pb.set_message(transfer_pb_msg(&t));
         bars.insert(t.id, pb);
     }
@@ -1335,8 +1375,9 @@ async fn handle_watch(
                             pb.set_style(progress_style());
                             pb
                         });
-                        pb.set_length(transfer.bytes_total.max(1));
-                        pb.set_position(transfer.bytes_done);
+                        let (len, pos) = bar_position(&transfer);
+                        pb.set_length(len);
+                        pb.set_position(pos);
                         pb.set_message(transfer_pb_msg(&transfer));
                         if transfer.status.is_terminal() {
                             pb.finish();
@@ -1516,7 +1557,52 @@ fn progress_style() -> ProgressStyle {
     .progress_chars("#>-")
 }
 
+/// Wait until a send's files are hashed (its offer is saved), showing
+/// progress.
+async fn wait_prepared(b: Arc<dyn Backend>, id: TransferId, json: bool) -> Result<(), String> {
+    let mut pb: Option<ProgressBar> = None;
+    loop {
+        let t = b.transfers_get(id).await.map_err(|e| e.to_string())?;
+        let Some(h) = &t.preparing else {
+            if let Some(pb) = pb {
+                pb.finish_and_clear();
+            }
+            return match &t.status {
+                Status::Failed { reason } => Err(reason.clone()),
+                Status::Cancelled { reason, .. } => Err(format!("cancelled: {reason}")),
+                _ => Ok(()),
+            };
+        };
+        if !json {
+            let bar = pb.get_or_insert_with(|| {
+                let pb = ProgressBar::new(h.bytes_total.max(1));
+                pb.set_style(progress_style());
+                pb
+            });
+            bar.set_length(h.bytes_total.max(1));
+            bar.set_position(h.bytes_done);
+            bar.set_message(transfer_pb_msg(&t));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// What a progress bar shows: hashing while the files are prepared (or
+/// checked after a restart), the transfer itself otherwise.
+fn bar_position(t: &TransferSummary) -> (u64, u64) {
+    match t.preparing.as_ref().or(t.checking_progress.as_ref()) {
+        Some(h) => (h.bytes_total.max(1), h.bytes_done),
+        None => (t.bytes_total.max(1), t.bytes_done),
+    }
+}
+
 fn transfer_pb_msg(t: &TransferSummary) -> String {
+    if let Some(h) = &t.preparing {
+        return format!("{} [preparing: {}]", t.id, crate::format::hashing_text(h));
+    }
+    if let Some(h) = &t.checking_progress {
+        return format!("{} [checking saved data: {}]", t.id, crate::format::hashing_text(h));
+    }
     let path = t
         .paths
         .first()
@@ -1688,6 +1774,8 @@ mod tests {
             allow_metered: false,
             rate_limit: None,
             checking: false,
+            checking_progress: None,
+            preparing: None,
         };
 
         let rendered = format_full_offer(&t, Some(&[1]), Some(Path::new("/tmp/custom")));

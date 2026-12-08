@@ -319,6 +319,8 @@ async fn fsh_blip_commands_over_ipc_socket() {
                         allow_metered: false,
                         rate_limit: None,
                         checking: false,
+                        checking_progress: None,
+                        preparing: None,
                     },
                 },
             );
@@ -450,6 +452,8 @@ async fn fsh_blip_commands_over_ipc_socket() {
                         allow_metered: false,
                         rate_limit: None,
                         checking: false,
+                        checking_progress: None,
+                        preparing: None,
                     },
                 },
             );

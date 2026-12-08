@@ -108,6 +108,25 @@ pub struct TransferSummary {
     /// Received data from before a restart is being checked.
     #[serde(default)]
     pub checking: bool,
+    /// How far that check has got.
+    #[serde(default)]
+    pub checking_progress: Option<Hashing>,
+    /// Sender: the files are being read and hashed; the offer goes out
+    /// when this is done.
+    #[serde(default)]
+    pub preparing: Option<Hashing>,
+}
+
+/// Progress of reading and hashing files (before sending, or checking
+/// received data after a restart).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hashing {
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub files_done: u32,
+    pub files_total: u32,
+    /// The file being read now.
+    pub current: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

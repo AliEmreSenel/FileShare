@@ -6,7 +6,7 @@
   // but unconfirmed, copied from identical ones, or lost with a failed file.
   import { onDestroy } from 'svelte';
   import { api, baseName, isWeb } from '../lib/api';
-  import { formatBytes, formatEta, formatLimit, formatSpeed, LIMIT_PRESETS } from '../lib/format';
+  import { formatBytes, formatEta, formatLimit, formatSpeed, hashingText, LIMIT_PRESETS } from '../lib/format';
   import type { TransferMap, TransferSummary } from '../lib/types';
 
   export let t: TransferSummary;
@@ -78,7 +78,8 @@
   $: saved = map && map.raw_bytes > 0 && map.wire_bytes < map.raw_bytes ? 1 - map.wire_bytes / map.raw_bytes : 0;
 
   // Controls for a transfer that isn't over yet (not in the browser).
-  $: open_ = !isWeb && (t.status === 'Active' || t.status === 'Offered');
+  // (A send still being prepared has none yet.)
+  $: open_ = !isWeb && (t.status === 'Active' || t.status === 'Offered') && !t.preparing;
   $: limits = [...new Set([...LIMIT_PRESETS, ...(t.rate_limit ? [t.rate_limit] : [])])].sort((a, b) => a - b);
   let problem = '';
   async function run(f: () => Promise<void>) {
@@ -93,6 +94,11 @@
   const allowMetered = (allow: boolean) => run(() => api.allowMetered(t.id, allow));
 </script>
 
+{#if t.preparing}
+  <div class="notice quiet" role="status">
+    <span><b>Preparing.</b> Reading and hashing the files so the other side can verify every piece: {hashingText(t.preparing)}. The offer goes out when this is done.</span>
+  </div>
+{/if}
 {#if open_}
   {#if t.paused_reason}
     <div class="notice bad" role="alert"><b>Paused.</b> {t.paused_reason}</div>
@@ -108,7 +114,9 @@
     </div>
   {/if}
   {#if t.checking}
-    <div class="notice quiet" role="status">Checking the parts saved before FileShare closed…</div>
+    <div class="notice quiet" role="status">
+      Checking the parts saved before FileShare closed{t.checking_progress ? `: ${hashingText(t.checking_progress)}` : '…'}
+    </div>
   {/if}
   {#if problem}<div class="notice bad" role="alert">{problem}</div>{/if}
 {/if}
