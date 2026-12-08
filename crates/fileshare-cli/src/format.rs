@@ -80,9 +80,14 @@ pub fn status_label(status: &Status, paused_local: bool, paused_remote: bool) ->
 
 /// The status line, with why a transfer is not moving when it isn't.
 pub fn transfer_state(t: &TransferSummary) -> String {
-    let mut s = status_label(&t.status, t.paused_local, t.paused_remote);
+    let mut s = status_label(&t.status, t.paused_local, t.paused_remote && t.remote_pause.is_none());
     if t.status.is_terminal() {
         return s;
+    }
+    if t.paused_remote {
+        if let Some(why) = t.remote_pause {
+            s.push_str(&format!(" [{}]", remote_pause_text(why, t.peer_name.as_deref())));
+        }
     }
     if t.waiting_for_unmetered {
         s.push_str(" [waiting for an unmetered network: `fsh use-metered` to continue anyway]");
@@ -94,6 +99,19 @@ pub fn transfer_state(t: &TransferSummary) -> String {
         s.push_str(&format!(" — {r}"));
     }
     s
+}
+
+/// Why the other device holds a transfer, in words.
+pub fn remote_pause_text(why: fileshare_core::wire::PauseWhy, peer: Option<&str>) -> String {
+    use fileshare_core::wire::PauseWhy;
+    let who = peer.unwrap_or("the other device");
+    match why {
+        PauseWhy::User => format!("paused on {who}"),
+        PauseWhy::Metered => format!("{who} is on a metered network (mobile data) and waits for Wi-Fi"),
+        PauseWhy::CantSave => {
+            format!("{who} can't save the files right now (disk full or folder not writable); it continues once they fix it")
+        }
+    }
 }
 
 /// `2.5 MB/s`, or "unlimited".

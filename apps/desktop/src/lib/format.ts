@@ -225,6 +225,22 @@ export function transferStatus(t: TransferSummary): StatusInfo {
       reason: 'You are on mobile data or a metered network',
     };
   }
+  if (t.paused_remote && !t.paused_local && t.remote_pause) {
+    const who = t.peer_name || 'The other device';
+    const whom = t.peer_name || 'the other device';
+    const why = {
+      user: { label: `Paused by ${whom}`, reason: `${who} paused this transfer. It continues when they resume it.` },
+      metered: {
+        label: `${who} is waiting for Wi-Fi`,
+        reason: `${who} is on mobile data or a metered network. It continues on Wi-Fi, or if they choose to use mobile data.`,
+      },
+      cant_save: {
+        label: `${who} can't save files`,
+        reason: `${who} can't save the files right now (for example, their storage is full). It continues once they fix it and resume.`,
+      },
+    }[t.remote_pause];
+    return { ...base, tone: t.remote_pause === 'cant_save' ? 'danger' : 'warning', ...why };
+  }
   if (t.checking && !base.isPaused) return { ...base, label: 'Checking saved data' };
   return base;
 }

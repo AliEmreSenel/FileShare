@@ -214,7 +214,14 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
                     "—".into()
                 };
                 let path_str = format_path_summary(t);
-                let (st_label, st_color) = status_badge(&t.status, t.paused_local, t.paused_remote);
+                let (mut st_label, st_color) = status_badge(&t.status, t.paused_local, t.paused_remote);
+                if t.paused_remote && !t.paused_local && !t.status.is_terminal() {
+                    match t.remote_pause {
+                        Some(fileshare_core::wire::PauseWhy::Metered) => st_label = "Peer waits for Wi-Fi".into(),
+                        Some(fileshare_core::wire::PauseWhy::CantSave) => st_label = "Peer can't save".into(),
+                        _ => {}
+                    }
+                }
 
                 let line1 = Line::from(vec![
                     Span::styled(

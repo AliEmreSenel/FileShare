@@ -38,6 +38,21 @@ pub enum Control {
     Pause,
     Resume,
     Cancel { reason: String },
+    /// `Pause` with the reason, so the other side can say why. Only sent to
+    /// peers that list the `pause-why` feature (older ones can't decode it).
+    PauseFor { why: PauseWhy },
+}
+
+/// Why one side holds a transfer, as shown on the other side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseWhy {
+    /// Its user paused it.
+    User,
+    /// It waits for a network that isn't metered (mobile data).
+    Metered,
+    /// It can't save the files right now (disk full, folder not writable ...).
+    CantSave,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +185,19 @@ mod tests {
     fn roundtrip() {
         let m = Msg::Chunk { id: TransferId([7; 16]), file: 3, index: 99, data: vec![1, 2, 3] };
         assert_eq!(Msg::decode(&m.encode().unwrap()).unwrap(), m);
+    }
+
+    // Older peers know only the first three Control variants: those must
+    // keep their encoding, and the reasoned pause must come after them.
+    #[test]
+    fn control_variants_keep_their_wire_numbers() {
+        let enc = |c: Control| postcard::to_stdvec(&c).unwrap();
+        assert_eq!(enc(Control::Pause), [0]);
+        assert_eq!(enc(Control::Resume), [1]);
+        assert_eq!(enc(Control::Cancel { reason: String::new() })[0], 2);
+        assert_eq!(enc(Control::PauseFor { why: PauseWhy::User }), [3, 0]);
+        assert_eq!(enc(Control::PauseFor { why: PauseWhy::Metered }), [3, 1]);
+        assert_eq!(enc(Control::PauseFor { why: PauseWhy::CantSave }), [3, 2]);
     }
 
     proptest! {

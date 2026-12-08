@@ -41,6 +41,7 @@ fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> T
         status,
         paused_local: false,
         paused_remote: false,
+        remote_pause: None,
         message: Some("Project archive".into()),
         files: vec![
             FileSummary {

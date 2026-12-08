@@ -509,7 +509,7 @@ impl IdentityManager {
 
     fn delete(&self, slug: String) -> Result<Value> {
         let slug = validate_slug(&slug).map_err(IpcError::InvalidParams)?;
-        let removed_node = {
+        {
             let mut g = self.file.lock().unwrap();
             if g.identities.len() <= 1 {
                 return Err(IpcError::InvalidParams(
@@ -534,13 +534,14 @@ impl IdentityManager {
             g.identities.remove(pos);
             save_identities_file(&self.state_dir, &g)?;
             self.keys.lock().unwrap().remove(&slug);
+            // Stop its node before deleting its folder, or its last save
+            // would recreate files in it.
+            if let Some(n) = self.secondary_nodes.lock().unwrap().remove(&slug) {
+                n.shutdown();
+            }
             let _ = std::fs::remove_file(key_path_for(&self.state_dir, &slug));
             let _ = std::fs::remove_dir_all(self.state_dir.join("identities").join(&slug));
             delete_identity_keychain(&keychain_account_for(&slug));
-            self.secondary_nodes.lock().unwrap().remove(&slug)
-        };
-        if let Some(n) = removed_node {
-            n.shutdown();
         }
         Ok(json!({ "deleted": slug }))
     }

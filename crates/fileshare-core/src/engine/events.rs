@@ -82,6 +82,9 @@ pub struct TransferSummary {
     pub status: Status,
     pub paused_local: bool,
     pub paused_remote: bool,
+    /// Why the peer paused, when it said so (newer peers do).
+    #[serde(default)]
+    pub remote_pause: Option<crate::wire::PauseWhy>,
     pub message: Option<String>,
     pub files: Vec<FileSummary>,
     pub bytes_total: u64,
