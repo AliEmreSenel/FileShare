@@ -387,6 +387,7 @@ pub fn run() {
             commands::set_transfer_limit,
             commands::set_file_priority,
             commands::allow_metered,
+            commands::get_activity,
             commands::resume_transfer,
             commands::retry_transfer,
             commands::cancel_transfer,

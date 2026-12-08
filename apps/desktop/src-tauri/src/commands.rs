@@ -314,6 +314,10 @@ impl BackendService {
         self.backend.transfers_allow_metered(tid, allow).await.map_err(|e| e.to_string())
     }
 
+    pub async fn activity(&self, seconds: usize) -> Result<fileshare_core::engine::activity::ActivitySnapshot, String> {
+        self.backend.activity(seconds).await.map_err(|e| e.to_string())
+    }
+
     pub async fn retry_transfer(&self, id: String) -> Result<(), String> {
         let tid = parse_transfer_id(&id)?;
         self.backend.retry(tid).await.map_err(|e| e.to_string())
@@ -696,6 +700,15 @@ pub async fn set_file_priority(
 #[tauri::command]
 pub async fn allow_metered(state: State<'_, AppState>, id: String, allow: bool) -> Result<(), String> {
     state.0.allow_metered(id, allow).await
+}
+
+/// Network and disk use, one sample per second, for the activity monitor.
+#[tauri::command]
+pub async fn get_activity(
+    state: State<'_, AppState>,
+    seconds: usize,
+) -> Result<fileshare_core::engine::activity::ActivitySnapshot, String> {
+    state.0.activity(seconds).await
 }
 
 #[tauri::command]

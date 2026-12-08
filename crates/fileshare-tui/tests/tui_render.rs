@@ -85,6 +85,8 @@ fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> T
         allow_metered: false,
         rate_limit: None,
         checking: false,
+        checking_progress: None,
+        preparing: None,
     }
 }
 

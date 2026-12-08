@@ -87,6 +87,35 @@ export interface TransferSummary {
   checking?: boolean;
   /** Why the other device paused, when it said so. */
   remote_pause?: RemotePause | null;
+  /** How far the check of data from before a restart has got. */
+  checking_progress?: Hashing | null;
+  /** Sending: the files are being read and hashed before the offer goes out. */
+  preparing?: Hashing | null;
+}
+
+/** Progress of reading and hashing files. */
+export interface Hashing {
+  bytes_done: number;
+  bytes_total: number;
+  files_done: number;
+  files_total: number;
+  current: string | null;
+}
+
+/** Bytes moved in one second. */
+export interface ActivitySample {
+  net_in: number;
+  net_out: number;
+  disk_read: number;
+  disk_write: number;
+}
+
+export interface ActivitySnapshot {
+  /** One entry per second, oldest first. */
+  per_second: ActivitySample[];
+  /** Everything since the app started. */
+  totals: ActivitySample;
+  uptime_secs: number;
 }
 
 /** Why the other device holds a transfer. */

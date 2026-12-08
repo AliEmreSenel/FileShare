@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  hashingPct,
   classifyFileType,
   computeEtaSeconds,
   formatBytes,
@@ -124,6 +125,22 @@ describe('transferStatus', () => {
     expect(transferStatus({ ...base, paused_remote: true, remote_pause: 'user' }).label).toBe('Paused by the other device');
     // Older peers don't say why.
     expect(transferStatus({ ...named }).label).toBe('Paused by peer');
+  });
+
+  it('shows hashing before an offer, with progress', () => {
+    const t = { ...base, status: 'Offered', role: 'Sender',
+      preparing: { bytes_done: 512, bytes_total: 2048, files_done: 1, files_total: 3, current: 'b.mov' } } as TransferSummary;
+    const s = transferStatus(t);
+    expect(s.label).toBe('Preparing');
+    expect(s.reason).toContain('25% of 2.00 KB · file 2 of 3: b.mov');
+    expect(hashingPct({ bytes_done: 0, bytes_total: 0, files_done: 0, files_total: 0, current: null })).toBe(100);
+  });
+
+  it('shows how far the check after a restart has got', () => {
+    const s = transferStatus({ ...base, checking: true,
+      checking_progress: { bytes_done: 1, bytes_total: 4, files_done: 0, files_total: 1, current: 'a.bin' } });
+    expect(s.label).toBe('Checking saved data');
+    expect(s.reason).toContain('25%');
   });
 
   it('keeps finished states as they are', () => {

@@ -352,6 +352,7 @@ export const webApi = {
   setTransferLimit: off,
   setFilePriority: off,
   allowMetered: off,
+  getActivity: off,
   cancelTransfer: async (id: string) => (await start()).client.cancelTransfer(id, 'cancelled'),
   removeTransfer: async (id: string) => save(HIDDEN, [...load<string[]>(HIDDEN, []), id]),
   listPeers: async (): Promise<PeerEntry[]> =>

@@ -215,6 +215,10 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
                 };
                 let path_str = format_path_summary(t);
                 let (mut st_label, st_color) = status_badge(&t.status, t.paused_local, t.paused_remote);
+                if let Some(h) = t.preparing.as_ref().or(t.checking_progress.as_ref()) {
+                    let pct = if h.bytes_total == 0 { 100 } else { h.bytes_done * 100 / h.bytes_total };
+                    st_label = format!("{} {pct}%", if t.preparing.is_some() { "Hashing" } else { "Checking" });
+                }
                 if t.paused_remote && !t.paused_local && !t.status.is_terminal() {
                     match t.remote_pause {
                         Some(fileshare_core::wire::PauseWhy::Metered) => st_label = "Peer waits for Wi-Fi".into(),

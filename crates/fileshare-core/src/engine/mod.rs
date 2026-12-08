@@ -17,12 +17,15 @@
 //! * **Either side is in control.** Pause, resume, cancel and reject are
 //!   honoured by both ends and remembered across reconnects.
 
+pub mod activity;
 pub mod events;
 mod fsio;
 mod limits;
 pub use limits::SharedPolicy;
 
-pub use events::{Event, FileSpan, FileSummary, TransferMap, TransferSummary, MAP_DEDUP, MAP_FAILED, MAP_IN_FLIGHT, MAP_SENT};
+pub use events::{Event, FileSpan, FileSummary, Hashing, TransferMap, TransferSummary, MAP_DEDUP, MAP_FAILED, MAP_IN_FLIGHT, MAP_SENT};
+
+use self::activity::{meter, Io};
 
 use self::limits::{tightest, Bucket};
 use crate::{
@@ -33,7 +36,7 @@ use crate::{
     manifest::{self, FileEntry, Hash, Manifest, SignedManifest, TransferId},
     retry::Backoff,
     sealed,
-    store::{Bitmap, FilePriority, FsStore, PeerEntry, RateLimits, StateStore, Status, TransferRecord},
+    store::{Bitmap, FilePriority, FsStore, PeerEntry, PendingSend, RateLimits, StateStore, Status, TransferRecord},
     transport::{Address, Link, LinkInfo, Transport, TransportSet},
     wire::{ChunkRange, Control, ErrorCode, Msg, OfferReply, PauseWhy, Role, MAX_HASHES_PER_MSG, MAX_RANGES},
     Error, Identity, Result, FEATURE_CDC, PROTOCOL_VERSION, PROTOCOL_VERSION_CDC,
@@ -267,6 +270,7 @@ impl NodeBuilder {
         }
         node.spawn_ticker();
         node.spawn_recheck();
+        node.resume_pending_sends();
         Ok(node)
     }
 }
@@ -330,6 +334,20 @@ struct State {
     /// Per-peer speed limit buckets.
     peer_up: HashMap<PeerId, Bucket>,
     peer_down: HashMap<PeerId, Bucket>,
+    /// Sends whose files are still being hashed (or that failed or were
+    /// cancelled while that ran).
+    preparing: HashMap<TransferId, Prep>,
+}
+
+/// A send before its offer exists: the files are being read and hashed.
+struct Prep {
+    pending: PendingSend,
+    /// (name in the offer, path on disk, size when listed)
+    files: Vec<(String, PathBuf, u64)>,
+    sources: Vec<manifest::SourceFile>,
+    progress: Arc<manifest::HashProgress>,
+    /// Offered while hashing runs; Failed or Cancelled after.
+    status: Status,
 }
 
 #[derive(Clone)]
@@ -463,8 +481,13 @@ impl Node {
                 let _ = s.close.send(true);
             }
         }
-        // Handlers still running look transfers up and find none.
+        // Handlers still running look transfers up and find none. Sends
+        // still being prepared stop and start over after a restart.
         st.transfers.clear();
+        for p in st.preparing.values() {
+            p.progress.cancel.store(true, Ordering::Relaxed);
+        }
+        st.preparing.clear();
     }
 
     fn emit(&self, e: Event) {
@@ -941,6 +964,7 @@ impl Node {
                 if tx.send(&bytes).await.is_err() {
                     break;
                 }
+                meter().add(Io::NetOut, bytes.len());
             }
         });
 
@@ -994,6 +1018,7 @@ impl Node {
                     Ok(Err(e)) => break e.to_string(),
                     Ok(Ok(b)) => b,
                 };
+                meter().add(Io::NetIn, bytes.len());
                 last_rx.store(node.inner.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
                 let msg = match Msg::decode(&bytes) {
                     Ok(m) => m,
@@ -1384,7 +1409,7 @@ impl Node {
                 Some(format!("{name} was moved or deleted on the sending device, so it can't be sent."))
             }
             Err(e) => Some(format!("{name} can't be opened on the sending device: {e}.")),
-            Ok(file) => match fsio::read_at(&file, &mut buf, off) {
+            Ok(file) => match fsio::read_at(&file, &mut buf, off).inspect(|_| meter().add(Io::DiskRead, buf.len())) {
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Some(changed(&name)),
                 Err(e) => Some(format!("{name} can't be read on the sending device: {e}.")),
                 Ok(()) if manifest::chunk_hash(&buf) != expect => Some(changed(&name)),
@@ -1915,6 +1940,19 @@ impl Node {
         if self.is_shut_down() {
             return;
         }
+        // Hashing progress has no events of its own: report it here.
+        let hashing: Vec<TransferId> = {
+            let st = self.inner.st.lock().unwrap();
+            st.preparing
+                .iter()
+                .filter(|(_, p)| p.status == Status::Offered)
+                .map(|(id, _)| *id)
+                .chain(st.transfers.values().filter(|t| !t.checking.is_empty()).map(|t| t.rec.id))
+                .collect()
+        };
+        for id in hashing {
+            self.emit_update(&id);
+        }
         let now = Instant::now();
         let mut to_dial = Vec::new();
         let mut peers_to_pump = HashSet::new();
@@ -2018,96 +2056,296 @@ impl Node {
     /// built and persisted; delivery, consent and transfer proceed in the
     /// background and survive restarts.
     pub async fn send(&self, peer: PeerId, paths: Vec<PathBuf>, opts: SendOptions) -> Result<TransferId> {
+        let id = self.register_send(self.pending_send(peer, paths, opts)).await?;
+        self.prepare(id).await?;
+        Ok(id)
+    }
+
+    /// Like [`Node::send`], but returns as soon as the transfer exists.
+    /// While its files are read and hashed it shows as preparing, with
+    /// progress, and can be cancelled; if they can't be read it fails with
+    /// the reason. Problems found right away (a path that doesn't exist,
+    /// nothing to send) are returned here.
+    pub async fn start_send(&self, peer: PeerId, paths: Vec<PathBuf>, opts: SendOptions) -> Result<TransferId> {
+        let id = self.register_send(self.pending_send(peer, paths, opts)).await?;
+        let node = self.clone();
+        tokio::spawn(async move {
+            let _ = node.prepare(id).await;
+        });
+        Ok(id)
+    }
+
+    fn pending_send(&self, peer: PeerId, paths: Vec<PathBuf>, opts: SendOptions) -> PendingSend {
+        PendingSend {
+            id: TransferId::random(),
+            peer,
+            paths,
+            message: opts.message,
+            chunk_size: opts.chunk_size,
+            created_at: crate::store::now_secs(),
+        }
+    }
+
+    /// List the files, remember the send (so it starts over after a
+    /// restart) and show it as preparing.
+    async fn register_send(&self, mut pending: PendingSend) -> Result<TransferId> {
         if self.is_shut_down() {
             return Err(Error::Other("FileShare is shutting down; send again once it has restarted.".into()));
         }
-        let id = self.inner.identity.clone();
-        let chunk = opts.chunk_size.unwrap_or(self.inner.cfg.chunk_size);
-        let msg = opts.message.clone();
-        let use_cdc = if self.inner.cfg.chunking == ChunkingMode::Cdc {
+        let paths = pending.paths.clone();
+        let (paths, sources) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut out = Vec::with_capacity(paths.len());
+            for p in &paths {
+                out.push(std::fs::canonicalize(p).map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => Error::NotFound(format!("{} (it was moved or deleted)", p.display())),
+                    std::io::ErrorKind::PermissionDenied => Error::Other(format!("FileShare isn't allowed to read {}.", p.display())),
+                    _ => Error::Other(format!("{} can't be read: {e}", p.display())),
+                })?);
+            }
+            let sources = manifest::collect_sources(&out)?;
+            if sources.is_empty() {
+                return Err(Error::NotFound("nothing to send: the folders are empty".into()));
+            }
+            Ok((out, sources))
+        })
+        .await
+        .map_err(|e| Error::Other(e.to_string()))??;
+        pending.paths = paths;
+        let files = sources
+            .iter()
+            .map(|s| (s.rel.clone(), s.path.clone(), std::fs::metadata(&s.path).map(|m| m.len()).unwrap_or(0)))
+            .collect();
+        let id = pending.id;
+        {
+            let mut st = self.inner.st.lock().unwrap();
+            // A resumed send the user cancelled while its files were listed.
+            if st.preparing.get(&id).is_some_and(|p| p.status.is_terminal()) {
+                return Err(Error::Cancelled("cancelled while preparing".into()));
+            }
+            self.inner.store.save_pending_send(&pending)?;
+            st.preparing.insert(id, Prep { pending, files, sources, progress: Arc::default(), status: Status::Offered });
+        }
+        self.emit_update(&id);
+        Ok(id)
+    }
+
+    /// Register and prepare a send, showing a failure to start as a failed
+    /// transfer (after a restart or a retry nobody is waiting for an error).
+    async fn run_send(&self, pending: PendingSend) {
+        let id = pending.id;
+        match self.register_send(pending.clone()).await {
+            Ok(_) => {
+                let _ = self.prepare(id).await;
+            }
+            Err(_) if self.is_shut_down() => {}
+            Err(Error::Cancelled(_)) => {}
+            Err(e) => {
+                let reason = format!("The files couldn't be prepared, so nothing was sent: {e}. Send them again once they're back.");
+                let _ = self.inner.store.delete_pending_send(&id);
+                self.inner.st.lock().unwrap().preparing.insert(
+                    id,
+                    Prep { pending, files: Vec::new(), sources: Vec::new(), progress: Arc::default(), status: Status::Failed { reason: reason.clone() } },
+                );
+                self.emit(Event::Warning { id: Some(id), peer: None, message: reason });
+                self.emit_update(&id);
+            }
+        }
+    }
+
+    /// Hash the files of a registered send and turn it into an offer.
+    async fn prepare(&self, tid: TransferId) -> Result<()> {
+        let (pending, sources, progress, use_cdc) = {
             let st = self.inner.st.lock().unwrap();
-            let ss = st.sessions(&peer);
-            ss.is_empty() || ss.iter().any(|s| s.feats.load(Ordering::Relaxed) & FEAT_CDC != 0)
-        } else {
-            false
+            let p = st.preparing.get(&tid).ok_or_else(|| Error::NotFound(format!("transfer {tid}")))?;
+            let use_cdc = self.inner.cfg.chunking == ChunkingMode::Cdc && {
+                let ss = st.sessions(&p.pending.peer);
+                ss.is_empty() || ss.iter().any(|s| s.feats.load(Ordering::Relaxed) & FEAT_CDC != 0)
+            };
+            (p.pending.clone(), p.sources.clone(), p.progress.clone(), use_cdc)
         };
+        let peer = pending.peer;
+        let id = self.inner.identity.clone();
+        let chunk = pending.chunk_size.unwrap_or(self.inner.cfg.chunk_size);
+        let msg = pending.message.clone();
         enum Prepared {
             Fixed(Vec<Vec<Hash>>),
             Cdc(Vec<Vec<(u32, Hash)>>),
         }
-        let (m, prep, sources) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let mut paths = paths;
-            for p in &mut paths {
-                *p = std::fs::canonicalize(&*p)?;
-            }
-            let sources = manifest::collect_sources(&paths)?;
-            if sources.is_empty() {
-                return Err(Error::NotFound("nothing to send".into()));
-            }
+        let prog = progress.clone();
+        let built = tokio::task::spawn_blocking(move || -> Result<_> {
             if use_cdc {
-                let (m, maps) = manifest::build_cdc_manifest(&id, &sources, Some(peer), msg)?;
-                Ok((m, Prepared::Cdc(maps), sources))
+                let (m, maps) = manifest::build_cdc_manifest_with(&id, &sources, Some(peer), msg, &prog)?;
+                Ok((m, Prepared::Cdc(maps)))
             } else {
-                let (m, hashes) = manifest::build_manifest(&id, &sources, Some(peer), chunk, msg)?;
-                Ok((m, Prepared::Fixed(hashes), sources))
+                let (m, hashes) = manifest::build_manifest_with(&id, &sources, Some(peer), chunk, msg, &prog)?;
+                Ok((m, Prepared::Fixed(hashes)))
             }
         })
         .await
-        .map_err(|e| Error::Other(e.to_string()))??;
+        .map_err(|e| Error::Other(e.to_string()))
+        .and_then(|r| r);
+        let (mut m, prep) = match built {
+            Ok(b) => b,
+            Err(e) => {
+                self.prep_failed(&tid, &e);
+                return Err(e);
+            }
+        };
+        m.transfer_id = tid;
         let signed = m.sign(&self.inner.identity)?;
-        let now = crate::store::now_secs();
         let rec = TransferRecord {
-            id: m.transfer_id,
+            id: tid,
             role: Role::Sender,
             peer,
             status: Status::Offered,
             paused_local: false,
             paused_remote: false,
             remote_pause: None,
-            sources: sources.into_iter().map(|s| s.path).collect(),
+            sources: {
+                let st = self.inner.st.lock().unwrap();
+                st.preparing.get(&tid).map(|p| p.sources.iter().map(|s| s.path.clone()).collect()).unwrap_or_default()
+            },
             dest_dir: None,
             accepted: vec![],
             finished: vec![],
             failed: Default::default(),
             notify_pending: false,
-            created_at: now,
-            updated_at: now,
+            created_at: pending.created_at,
+            updated_at: crate::store::now_secs(),
             paused_reason: None,
             rate_limit: None,
             allow_metered: false,
             priority: Default::default(),
         };
         let store = self.inner.store.as_ref();
-        let tid = rec.id;
-        store.save_manifest(&rec.id, &signed)?;
-        store.save_transfer(&rec)?;
-        let mut t = Transfer::new(rec, m, signed.clone());
-        match prep {
-            Prepared::Fixed(hashes) => {
-                for (i, h) in hashes.iter().enumerate() {
-                    store.save_hashes(&tid, i as u32, h)?;
-                }
-                t.hashes = hashes.into_iter().map(|h| Some(Arc::new(h))).collect();
-            }
-            Prepared::Cdc(maps) => {
-                let mut layouts = Vec::with_capacity(maps.len());
-                for (i, pairs) in maps.iter().enumerate() {
-                    store.save_chunk_map(&tid, i as u32, pairs)?;
-                    layouts.push(Some(Arc::new(pairs_to_layout(pairs).ok_or_else(|| {
-                        Error::Integrity("invalid CDC chunk map".into())
-                    })?)));
-                }
-                t.chunk_maps = layouts;
-            }
-        }
         {
+            // Checked and saved under the lock: once cancelled or shut
+            // down, nothing of this send may reach the state folder.
             let mut st = self.inner.st.lock().unwrap();
+            if self.is_shut_down() || st.preparing.get(&tid).is_none_or(|p| p.status != Status::Offered) {
+                return Err(Error::Cancelled("cancelled while preparing".into()));
+            }
+            let saved = (|| -> Result<Transfer> {
+                store.save_manifest(&tid, &signed)?;
+                store.save_transfer(&rec)?;
+                let mut t = Transfer::new(rec, m, signed.clone());
+                match prep {
+                    Prepared::Fixed(hashes) => {
+                        for (i, h) in hashes.iter().enumerate() {
+                            store.save_hashes(&tid, i as u32, h)?;
+                        }
+                        t.hashes = hashes.into_iter().map(|h| Some(Arc::new(h))).collect();
+                    }
+                    Prepared::Cdc(maps) => {
+                        let mut layouts = Vec::with_capacity(maps.len());
+                        for (i, pairs) in maps.iter().enumerate() {
+                            store.save_chunk_map(&tid, i as u32, pairs)?;
+                            layouts.push(Some(Arc::new(
+                                pairs_to_layout(pairs).ok_or_else(|| Error::Integrity("invalid CDC chunk map".into()))?,
+                            )));
+                        }
+                        t.chunk_maps = layouts;
+                    }
+                }
+                Ok(t)
+            })();
+            let t = match saved {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = store.delete_transfer(&tid);
+                    drop(st);
+                    self.prep_failed(&tid, &e);
+                    return Err(e);
+                }
+            };
+            st.preparing.remove(&tid);
             st.transfers.insert(tid, t);
             st.send_peer(&peer, Msg::Offer { manifest: signed });
             st.backoff.remove(&peer);
         }
+        // The transfer is saved: no need to start over after a restart.
+        let _ = store.delete_pending_send(&tid);
         self.emit_update(&tid);
-        Ok(tid)
+        Ok(())
+    }
+
+    /// Hashing stopped with `e`: say why, unless it was cancelled or we
+    /// are shutting down (then it starts over after the restart).
+    fn prep_failed(&self, id: &TransferId, e: &Error) {
+        let reason = {
+            let mut st = self.inner.st.lock().unwrap();
+            let Some(p) = st.preparing.get_mut(id) else { return };
+            if p.status != Status::Offered || self.is_shut_down() {
+                return;
+            }
+            let i = p.progress.files_done.load(Ordering::Relaxed) as usize;
+            let name = p.files.get(i).map(|f| f.0.clone()).unwrap_or_else(|| "a file".into());
+            let reason = match e {
+                Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+                    format!("\"{name}\" was moved or deleted while it was being prepared, so nothing was sent. Send again once it's back.")
+                }
+                Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied => {
+                    format!("FileShare isn't allowed to read \"{name}\", so nothing was sent.")
+                }
+                Error::Io(io) => format!("\"{name}\" couldn't be read ({io}), so nothing was sent."),
+                e => format!("The files couldn't be prepared, so nothing was sent: {e}"),
+            };
+            p.status = Status::Failed { reason: reason.clone() };
+            reason
+        };
+        let _ = self.inner.store.delete_pending_send(id);
+        self.emit(Event::Warning { id: Some(*id), peer: None, message: reason });
+        self.emit_update(id);
+    }
+
+    /// Stop a send that is still being prepared. False if `id` isn't one.
+    fn cancel_prep(&self, id: &TransferId) -> bool {
+        let mut st = self.inner.st.lock().unwrap();
+        let Some(p) = st.preparing.get_mut(id) else { return false };
+        if p.status == Status::Offered {
+            p.progress.cancel.store(true, Ordering::Relaxed);
+            p.status = Status::Cancelled { by_local: true, reason: "Cancelled while its files were being prepared.".into() };
+            let _ = self.inner.store.delete_pending_send(id);
+        }
+        true
+    }
+
+    /// A send that failed while being prepared, taken out to run again.
+    fn take_failed_prep(&self, id: &TransferId) -> Option<PendingSend> {
+        let mut st = self.inner.st.lock().unwrap();
+        match st.preparing.get(id) {
+            Some(p) if matches!(p.status, Status::Failed { .. } | Status::Cancelled { .. }) => st.preparing.remove(id).map(|p| p.pending),
+            _ => None,
+        }
+    }
+
+    /// Sends that were still being prepared when we stopped start over.
+    fn resume_pending_sends(&self) {
+        let pending = match self.inner.store.load_pending_sends() {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("cannot read sends to resume: {e}");
+                return;
+            }
+        };
+        for p in pending {
+            {
+                let mut st = self.inner.st.lock().unwrap();
+                if st.transfers.contains_key(&p.id) {
+                    drop(st);
+                    let _ = self.inner.store.delete_pending_send(&p.id);
+                    continue;
+                }
+                // Listed (and cancellable) at once; the files are filled in
+                // when they have been found again.
+                st.preparing.insert(
+                    p.id,
+                    Prep { pending: p.clone(), files: Vec::new(), sources: Vec::new(), progress: Arc::default(), status: Status::Offered },
+                );
+            }
+            let node = self.clone();
+            tokio::spawn(async move { node.run_send(p).await });
+        }
     }
 
     /// Accept an offer (optionally a subset, optionally into a chosen dir).
@@ -2638,28 +2876,52 @@ impl Node {
     /// ignores flushes, edited by hand ...) then costs only its bad chunks,
     /// and never ends up in a finished file.
     fn spawn_recheck(&self) {
-        type Job = (TransferId, u32, PathBuf, Vec<(u64, u64, u32, Hash)>);
+        type Job = (TransferId, u32, PathBuf, Vec<(u64, u64, u32, Hash)>, Arc<manifest::HashProgress>);
         let jobs: Vec<Job> = {
-            let st = self.inner.st.lock().unwrap();
+            let mut st = self.inner.st.lock().unwrap();
             let mut jobs = Vec::new();
-            for t in st.transfers.values() {
-                for &f in &t.checking {
+            for t in st.transfers.values_mut() {
+                let progress = Arc::new(manifest::HashProgress::default());
+                let mut todo = Vec::new();
+                let mut nothing = Vec::new();
+                let mut files: Vec<u32> = t.checking.iter().copied().collect();
+                files.sort_unstable();
+                for f in files {
                     let fi = f as usize;
-                    let (Some(Some(rf)), Some(path)) = (t.files.get(fi), t.part_path(f)) else { continue };
-                    let Some(hashes) = rf.hashes.as_ref() else { continue };
-                    let chunks = rf
+                    let (Some(Some(rf)), Some(path)) = (t.files.get(fi), t.part_path(f)) else {
+                        nothing.push(f);
+                        continue;
+                    };
+                    let Some(hashes) = rf.hashes.as_ref() else {
+                        nothing.push(f);
+                        continue;
+                    };
+                    let chunks: Vec<_> = rf
                         .bitmap
                         .ones()
                         .filter_map(|i| t.chunk_span(fi, i).map(|(off, len)| (i, off, len, hashes[i as usize])))
                         .collect();
-                    jobs.push((t.rec.id, f, path, chunks));
+                    todo.push((t.rec.id, f, path, chunks, progress.clone()));
                 }
+                // Nothing to read for these: don't hold them back.
+                for f in nothing {
+                    t.checking.remove(&f);
+                }
+                if !todo.is_empty() {
+                    let bytes = todo.iter().flat_map(|j| j.3.iter()).map(|c| c.2 as u64).sum();
+                    t.check_progress = Some((progress, bytes, todo.len() as u32));
+                }
+                jobs.extend(todo);
             }
             jobs
         };
         let node = self.clone();
         tokio::spawn(async move {
-            for (id, f, path, chunks) in jobs {
+            for (id, f, path, chunks, progress) in jobs {
+                if node.is_shut_down() {
+                    return;
+                }
+                let p = progress.clone();
                 let bad = tokio::task::spawn_blocking(move || {
                     let Ok(file) = File::open(&path) else { return chunks.iter().map(|c| c.0).collect() };
                     let mut buf = Vec::new();
@@ -2667,13 +2929,17 @@ impl Node {
                         .iter()
                         .filter(|&&(_, off, len, hash)| {
                             buf.resize(len as usize, 0);
-                            fsio::read_at(&file, &mut buf, off).is_err() || manifest::chunk_hash(&buf) != hash
+                            let bad = fsio::read_at(&file, &mut buf, off).is_err() || manifest::chunk_hash(&buf) != hash;
+                            p.bytes.fetch_add(len as u64, Ordering::Relaxed);
+                            meter().add(Io::DiskRead, len as usize);
+                            bad
                         })
                         .map(|c| c.0)
                         .collect::<Vec<u64>>()
                 })
                 .await
                 .unwrap_or_default();
+                progress.files_done.fetch_add(1, Ordering::Relaxed);
                 node.finish_recheck(id, f, bad);
             }
         });
@@ -2684,6 +2950,9 @@ impl Node {
             let mut st = self.inner.st.lock().unwrap();
             let Some(t) = st.transfers.get_mut(&id) else { return };
             t.checking.remove(&f);
+            if t.checking.is_empty() {
+                t.check_progress = None;
+            }
             let name = t.manifest.files.get(f as usize).map(|e| e.path.clone()).unwrap_or_default();
             if !bad.is_empty() {
                 if let Some(Some(rf)) = t.files.get_mut(f as usize) {
@@ -2715,6 +2984,10 @@ impl Node {
 
     pub fn cancel(&self, id: TransferId, reason: impl Into<String>) -> Result<()> {
         let reason = reason.into();
+        if self.cancel_prep(&id) {
+            self.emit_update(&id);
+            return Ok(());
+        }
         {
             let mut st = self.inner.st.lock().unwrap();
             let keep = self.inner.cfg.keep_partial_on_cancel;
@@ -2738,6 +3011,13 @@ impl Node {
     /// Forget a finished transfer (keeps received files).
     pub fn remove(&self, id: TransferId) -> Result<()> {
         let mut st = self.inner.st.lock().unwrap();
+        if let Some(p) = st.preparing.get(&id) {
+            if !p.status.is_terminal() {
+                return Err(Error::Other("Its files are still being prepared: cancel it first, then remove it.".into()));
+            }
+            st.preparing.remove(&id);
+            return Ok(());
+        }
         match st.transfers.get(&id) {
             Some(t) if t.rec.status.is_terminal() && !t.rec.notify_pending => {
                 st.transfers.remove(&id);
@@ -2767,6 +3047,11 @@ impl Node {
     /// Restart a failed transfer (e.g. after the user restored a source
     /// file or after a hash-list mismatch). Progress is kept.
     pub fn retry(&self, id: TransferId) -> Result<()> {
+        if let Some(pending) = self.take_failed_prep(&id) {
+            let node = self.clone();
+            tokio::spawn(async move { node.run_send(pending).await });
+            return Ok(());
+        }
         let peer = {
             let mut st = self.inner.st.lock().unwrap();
             let t = st.transfers.get_mut(&id).ok_or_else(|| Error::NotFound(format!("transfer {id} (it may have been removed)")))?;
@@ -2788,7 +3073,7 @@ impl Node {
 
     pub fn transfers(&self) -> Vec<TransferSummary> {
         let st = self.inner.st.lock().unwrap();
-        let mut v: Vec<_> = st.transfers.keys().filter_map(|id| self.summary_locked(&st, id)).collect();
+        let mut v: Vec<_> = st.transfers.keys().chain(st.preparing.keys()).filter_map(|id| self.summary_locked(&st, id)).collect();
         v.sort_by_key(|s| std::cmp::Reverse(s.created_at));
         v
     }
@@ -2810,7 +3095,9 @@ impl Node {
     }
 
     fn summary_locked(&self, st: &State, id: &TransferId) -> Option<TransferSummary> {
-        let t = st.transfers.get(id)?;
+        let Some(t) = st.transfers.get(id) else {
+            return st.preparing.get(id).map(|p| self.prep_summary(st, id, p));
+        };
         let peer = st.peers.get(&t.rec.peer);
         let dest = t.rec.dest_dir.clone().or_else(|| peer.and_then(|p| p.dest_dir.clone())).unwrap_or_else(|| self.download_dir());
         let files = t
@@ -2863,7 +3150,74 @@ impl Node {
             allow_metered: t.rec.allow_metered,
             rate_limit: t.rec.rate_limit,
             checking: !t.checking.is_empty(),
+            checking_progress: t.check_progress.as_ref().filter(|_| !t.checking.is_empty()).map(|(p, bytes, files)| Hashing {
+                bytes_done: p.bytes.load(Ordering::Relaxed).min(*bytes),
+                bytes_total: *bytes,
+                files_done: p.files_done.load(Ordering::Relaxed).min(*files),
+                files_total: *files,
+                current: t.checking.iter().min().and_then(|&f| t.manifest.files.get(f as usize)).map(|e| e.path.clone()),
+            }),
+            preparing: None,
         })
+    }
+
+    /// A send still being prepared (or that stopped while it was).
+    fn prep_summary(&self, st: &State, id: &TransferId, p: &Prep) -> TransferSummary {
+        let peer_id = p.pending.peer;
+        let peer = st.peers.get(&peer_id);
+        let running = p.status == Status::Offered;
+        let bytes_total: u64 = p.files.iter().map(|f| f.2).sum();
+        let files_done = p.progress.files_done.load(Ordering::Relaxed).min(p.files.len() as u32);
+        TransferSummary {
+            id: *id,
+            role: Role::Sender,
+            peer: peer_id,
+            peer_name: peer.and_then(|p| p.name.clone()),
+            peer_fingerprint: peer_id.fingerprint(),
+            peer_verified: peer.is_some_and(|p| p.verified),
+            sas: PeerId::sas(&self.peer_id(), &peer_id),
+            status: p.status.clone(),
+            paused_local: false,
+            paused_remote: false,
+            remote_pause: None,
+            message: p.pending.message.clone(),
+            files: p
+                .files
+                .iter()
+                .enumerate()
+                .map(|(i, (name, path, size))| FileSummary {
+                    index: i as u32,
+                    path: name.clone(),
+                    size: *size,
+                    root: String::new(),
+                    mime: None,
+                    accepted: true,
+                    bytes_done: 0,
+                    destination: Some(path.clone()),
+                    complete: false,
+                    failed: None,
+                    priority: FilePriority::Normal,
+                })
+                .collect(),
+            bytes_total,
+            bytes_done: 0,
+            dest_dir: None,
+            paths: Vec::new(),
+            created_at: p.pending.created_at,
+            paused_reason: None,
+            waiting_for_unmetered: false,
+            allow_metered: false,
+            rate_limit: None,
+            checking: false,
+            checking_progress: None,
+            preparing: running.then(|| Hashing {
+                bytes_done: p.progress.bytes.load(Ordering::Relaxed).min(bytes_total),
+                bytes_total,
+                files_done,
+                files_total: p.files.len() as u32,
+                current: p.files.get(files_done as usize).map(|f| f.0.clone()),
+            }),
+        }
     }
 }
 
@@ -3016,6 +3370,8 @@ struct Transfer {
     /// Receiver: files whose stored chunks are being re-checked after a
     /// restart; they are not finalised until that is done.
     checking: HashSet<u32>,
+    /// How far that check has got: (progress, bytes to check, files to check).
+    check_progress: Option<(Arc<manifest::HashProgress>, u64, u32)>,
 }
 
 /// Adaptive compression for one file: a file that keeps failing to shrink
@@ -3091,6 +3447,7 @@ impl Transfer {
             bucket: Bucket::default(),
             held: false,
             checking: HashSet::new(),
+            check_progress: None,
         }
     }
 
@@ -3663,6 +4020,7 @@ impl Transfer {
             rf.handle = Some(File::options().read(true).write(true).create(true).truncate(false).open(&part)?);
         }
         fsio::write_at(rf.handle.as_ref().unwrap(), data, off)?;
+        meter().add(Io::DiskWrite, data.len());
         rf.bitmap.set(index);
         rf.dirty += 1;
         self.inflight.remove(&(file, index));
@@ -3920,6 +4278,7 @@ impl Transfer {
         let mut buf = vec![0u8; len as usize];
         let file = File::open(path).ok()?;
         fsio::read_at(&file, &mut buf, off).ok()?;
+        meter().add(Io::DiskRead, buf.len());
         Some(buf)
     }
 

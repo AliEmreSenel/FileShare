@@ -150,6 +150,7 @@ pub mod methods {
     pub const TRANSFERS_SET_LIMIT: &str = "transfers.set_limit";
     pub const TRANSFERS_SET_PRIORITY: &str = "transfers.set_priority";
     pub const TRANSFERS_ALLOW_METERED: &str = "transfers.allow_metered";
+    pub const ACTIVITY_GET: &str = "activity.get";
     pub const CANCEL: &str = "cancel";
     pub const REMOVE: &str = "remove";
     pub const PEERS_LIST: &str = "peers.list";
@@ -219,6 +220,13 @@ pub struct SetPriorityParams {
     pub id: TransferId,
     pub files: Vec<u32>,
     pub priority: FilePriority,
+}
+
+/// The last `seconds` seconds of network and disk activity.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityParams {
+    #[serde(default)]
+    pub seconds: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

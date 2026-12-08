@@ -1,4 +1,4 @@
-import type { LinkInfo, TransferStatus, TransferSummary } from './types';
+import type { Hashing, LinkInfo, TransferStatus, TransferSummary } from './types';
 
 export type FileCategory =
   | 'image'
@@ -213,6 +213,15 @@ export function getStatusInfo(
 export function transferStatus(t: TransferSummary): StatusInfo {
   const base = getStatusInfo(t.status, t.paused_local, t.paused_remote);
   if (base.isTerminal) return base;
+  if (t.preparing) {
+    return {
+      label: 'Preparing',
+      tone: 'accent',
+      isTerminal: false,
+      isPaused: false,
+      reason: `Reading and hashing the files before offering them: ${hashingText(t.preparing)}`,
+    };
+  }
   if (t.paused_reason) {
     return { label: 'Paused', tone: 'danger', isTerminal: false, isPaused: true, reason: t.paused_reason };
   }
@@ -241,8 +250,28 @@ export function transferStatus(t: TransferSummary): StatusInfo {
     }[t.remote_pause];
     return { ...base, tone: t.remote_pause === 'cant_save' ? 'danger' : 'warning', ...why };
   }
-  if (t.checking && !base.isPaused) return { ...base, label: 'Checking saved data' };
+  if (t.checking && !base.isPaused) {
+    const p = t.checking_progress;
+    return {
+      ...base,
+      label: 'Checking saved data',
+      reason: p ? `Checking what was received before the restart: ${hashingText(p)}` : base.reason,
+    };
+  }
   return base;
+}
+
+/** Share of hashing done, 0..100. */
+export function hashingPct(h: Hashing): number {
+  return h.bytes_total > 0 ? Math.min(100, (h.bytes_done / h.bytes_total) * 100) : 100;
+}
+
+/** "42% of 1.2 GB · file 2 of 5: name" */
+export function hashingText(h: Hashing): string {
+  let s = `${Math.floor(hashingPct(h))}% of ${formatBytes(h.bytes_total)}`;
+  if (h.files_total > 1) s += ` · file ${Math.min(h.files_done + 1, h.files_total)} of ${h.files_total}`;
+  if (h.current) s += `: ${h.current}`;
+  return s;
 }
 
 /** Bytes per second as "1.5 MB/s", or "No limit". */

@@ -75,6 +75,11 @@ pub trait Backend: Send + Sync + 'static {
     async fn transfers_allow_metered(&self, _id: TransferId, _allow: bool) -> Result<()> {
         Err(IpcError::Protocol("metered network settings aren't available here".into()))
     }
+    /// Network and disk activity of the process doing the transfers,
+    /// one sample per second, the last `seconds` of them.
+    async fn activity(&self, seconds: usize) -> Result<fileshare_core::engine::activity::ActivitySnapshot> {
+        Ok(fileshare_core::engine::activity::meter().snapshot(seconds))
+    }
     async fn cancel(&self, id: TransferId, reason: Option<String>) -> Result<()>;
     async fn remove(&self, id: TransferId) -> Result<()>;
     async fn peers_list(&self) -> Result<Vec<PeerEntry>>;
@@ -253,6 +258,11 @@ async fn dispatch_inner(backend: &dyn Backend, req: &RpcRequest) -> Result<serde
             let p: AllowMeteredParams = parse_params(&req.params)?;
             backend.transfers_allow_metered(p.id, p.allow).await?;
             Ok(serde_json::Value::Bool(true))
+        }
+        methods::ACTIVITY_GET => {
+            let p: crate::protocol::ActivityParams = parse_params(&req.params)?;
+            let snap = backend.activity(p.seconds.unwrap_or(60)).await?;
+            Ok(serde_json::to_value(snap)?)
         }
         methods::CANCEL => {
             let p: CancelParams = parse_params(&req.params)?;

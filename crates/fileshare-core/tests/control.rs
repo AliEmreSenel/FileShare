@@ -454,3 +454,128 @@ async fn unwritable_folder_pauses_with_a_clear_reason() {
     assert!(t.paused_reason.is_none());
     check_received(&b, &files);
 }
+
+// -- Preparing (hashing before the offer) -----------------------------------
+
+fn pending_sends(p: &Peer) -> usize {
+    std::fs::read_dir(p.dir.join("state").join("sending")).map(|d| d.count()).unwrap_or(0)
+}
+
+/// A send shows up at once as preparing, reports how far hashing has got,
+/// and can be cancelled before anything is offered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preparing_shows_progress_and_can_be_cancelled() {
+    let (_n, _d, a, b, _src, _) = setup(&[("small.bin", 10)]).await;
+    // Large but sparse: costs no disk space, still has to be read and hashed.
+    let big = a.dir.join("big.img");
+    std::fs::File::create(&big).unwrap().set_len(2 << 30).unwrap();
+    let id = a.node.start_send(b.node.peer_id(), vec![big], SendOptions::default()).await.unwrap();
+    let t = a.node.transfer(&id).expect("listed straight away");
+    let h = t.preparing.expect("shown as preparing");
+    assert_eq!((h.bytes_total, h.files_total, h.current.as_deref()), (2 << 30, 1, Some("big.img")));
+    assert_eq!(t.files.len(), 1);
+    assert_eq!(pending_sends(&a), 1, "remembered for a restart");
+    let t = wait(&a.node, id, 30, "hashing under way", |t| t.preparing.as_ref().is_some_and(|h| h.bytes_done > 0)).await;
+    assert!(t.preparing.unwrap().bytes_done < 2 << 30);
+
+    a.node.cancel(id, "user").unwrap();
+    let t = a.node.transfer(&id).unwrap();
+    assert!(matches!(t.status, Status::Cancelled { by_local: true, .. }) && t.preparing.is_none(), "{:?}", t.status);
+    assert_eq!(pending_sends(&a), 0);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(b.node.transfer(&id).is_none(), "offered although cancelled");
+    a.node.remove(id).unwrap();
+    assert!(a.node.transfer(&id).is_none());
+}
+
+/// Quitting while files are hashed doesn't lose the send: it starts over
+/// after the restart and goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_send_still_being_prepared_starts_over_after_a_restart() {
+    let (net, disc, mut a, b, src, files) = setup(&[("one.bin", 3_000_000), ("two.bin", 2_000_000)]).await;
+    let id = a.node.start_send(b.node.peer_id(), vec![src], SendOptions::default()).await.unwrap();
+    a.node.shutdown();
+    // Stopped mid-hash: nothing offered yet, the send kept for later.
+    assert_eq!(pending_sends(&a), 1);
+    assert!(!a.dir.join("state").join("transfers").join(id.to_string()).join("manifest.bin").exists());
+    a.restart(&net, &disc).await;
+    assert!(a.node.transfer(&id).is_some(), "listed as soon as the app is back");
+    let mut ev = b.node.subscribe();
+    let t = wait(&a.node, id, 30, "sent after restart", |t| t.preparing.is_none() && t.status == Status::Offered).await;
+    assert_eq!(t.files.len(), 2);
+    assert_eq!(pending_sends(&a), 0);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(Event::OfferReceived { transfer }) = ev.recv().await {
+                if transfer.id == id {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("offer not received");
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    wait(&b.node, id, 30, "complete", |t| t.status == Status::Completed).await;
+    check_received(&b, &files);
+}
+
+/// A file that can't be read while preparing fails the send with a reason
+/// that names it; retrying once it's readable sends it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_file_fails_preparing_with_a_clear_reason() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_n, _d, a, b, src, files) = setup(&[("ok.bin", 1000), ("locked.bin", 1000)]).await;
+    let locked = src.join("locked.bin");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&locked).is_ok() {
+        return; // running as root: permissions don't apply
+    }
+    let id = a.node.start_send(b.node.peer_id(), vec![src.clone()], SendOptions::default()).await.unwrap();
+    let t = wait(&a.node, id, 10, "failed", |t| t.status.is_terminal()).await;
+    let Status::Failed { reason } = &t.status else { panic!("{:?}", t.status) };
+    assert!(reason.contains("isn't allowed to read") && reason.contains("locked.bin") && reason.contains("nothing was sent"), "{reason}");
+    assert_eq!(pending_sends(&a), 0);
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut ev = b.node.subscribe();
+    a.node.retry(id).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(Event::OfferReceived { transfer }) = ev.recv().await {
+                if transfer.id == id {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("offer not received after retry");
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    wait(&b.node, id, 20, "complete", |t| t.status == Status::Completed).await;
+    check_received(&b, &files);
+}
+
+// -- Activity monitor --------------------------------------------------------
+
+/// Network and disk use are counted (all nodes in a process share one
+/// meter, so only growth is checked).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn activity_counts_network_and_disk() {
+    use fileshare_core::engine::activity::meter;
+    let before = meter().snapshot(1).totals;
+    let (_n, _d, a, b, src, files) = setup(&[("x.bin", 400_000)]).await;
+    timed_transfer(&a, &b, &src, |_| {}).await;
+    check_received(&b, &files);
+    let after = meter().snapshot(300).totals;
+    assert!(after.net_in >= before.net_in + 400_000, "{before:?} -> {after:?}");
+    assert!(after.net_out >= before.net_out + 400_000);
+    assert!(after.disk_write >= before.disk_write + 400_000);
+    // Hashing before sending, then serving each chunk.
+    assert!(after.disk_read >= before.disk_read + 800_000);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let snap = meter().snapshot(10);
+    assert_eq!(snap.per_second.len(), 10);
+    assert!(snap.per_second.iter().map(|s| s.net_in).sum::<u64>() > 0, "recent seconds show the transfer");
+}

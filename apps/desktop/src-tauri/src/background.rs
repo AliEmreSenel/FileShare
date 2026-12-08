@@ -129,6 +129,8 @@ mod tests {
             allow_metered: false,
             rate_limit: None,
             checking: false,
+            checking_progress: None,
+            preparing: None,
         }
     }
 

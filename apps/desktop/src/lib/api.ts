@@ -4,6 +4,7 @@ import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open } from '@tauri-apps/plugin-dialog';
 import { webApi, webDragDrop, webListen, webPickFiles } from './web';
 import type {
+  ActivitySnapshot,
   AppConfig,
   BackendEvent,
   BlipLevel,
@@ -56,6 +57,7 @@ const tauriApi = {
     invoke<void>('set_file_priority', { id, files, priority }),
   /** Let a transfer use mobile data / a metered network. */
   allowMetered: (id: string, allow: boolean) => invoke<void>('allow_metered', { id, allow }),
+  getActivity: (seconds: number) => invoke<ActivitySnapshot>('get_activity', { seconds }),
   cancelTransfer: (id: string, reason?: string | null) =>
     invoke<void>('cancel_transfer', { id, reason: reason ?? null }),
   removeTransfer: (id: string) => invoke<void>('remove_transfer', { id }),

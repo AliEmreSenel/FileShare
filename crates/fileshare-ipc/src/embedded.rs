@@ -510,7 +510,9 @@ impl Backend for EmbeddedBackend {
                 )));
             }
         }
-        let id = self.node.send(peer, paths, opts).await?;
+        // Returns once the transfer exists; it shows as preparing (with
+        // progress) while its files are hashed.
+        let id = self.node.start_send(peer, paths, opts).await?;
         Ok(id)
     }
 
