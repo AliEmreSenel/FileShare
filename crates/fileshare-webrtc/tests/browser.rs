@@ -98,6 +98,7 @@ async fn static_v2(Path(file): Path<String>) -> Response {
         "client.js" => include_str!("../../fileshare-server/static/v2/client.js"),
         "identity.js" => include_str!("../../fileshare-server/static/v2/identity.js"),
         "noise.js" => include_str!("../../fileshare-server/static/v2/noise.js"),
+        "pool.js" => include_str!("../../fileshare-server/static/v2/pool.js"),
         "rendezvous.js" => include_str!("../../fileshare-server/static/v2/rendezvous.js"),
         "vendor.js" => include_str!("../../fileshare-server/static/v2/vendor.js"),
         "wire.js" => include_str!("../../fileshare-server/static/v2/wire.js"),
@@ -328,4 +329,151 @@ async fn native_sends_folder_to_browser_over_webrtc() {
     })
     .await
     .expect("native -> browser WebRTC transfer timed out");
+}
+
+/// A native node that reaches peers only through the rendezvous relay.
+async fn relay_node(tmp: &FsPath, url: &str) -> (fileshare_core::engine::Node, RendezvousClient) {
+    let id = Identity::generate();
+    let client = RendezvousClient::connect(url, id.clone()).await.unwrap();
+    let mut cfg = NodeConfig::new(tmp.join("relay-state"), tmp.join("relay-dl"));
+    cfg.tick = Duration::from_millis(50);
+    cfg.reconnect_base = Duration::from_millis(50);
+    cfg.reconnect_max = Duration::from_millis(400);
+    cfg.max_inflight = 2;
+    let node = NodeBuilder::new(id, cfg)
+        .transport(Arc::new(client.clone()))
+        .discovery(Arc::new(client.clone()))
+        .suite(Arc::new(NoiseXxAesGcm))
+        .start()
+        .await
+        .unwrap();
+    node.announce().await;
+    (node, client)
+}
+
+/// With WebRTC off in the browser, files still flow through the server relay.
+#[tokio::test]
+async fn browser_sends_to_native_through_the_relay_without_webrtc() {
+    let Some(binary) = chromium() else {
+        eprintln!("SKIP browser_sends_to_native_through_the_relay_without_webrtc: no Chromium (set FILESHARE_CHROMIUM)");
+        return;
+    };
+    timeout(TEST_TIMEOUT, async {
+        let hub = Hub::new(Identity::generate(), HubConfig::default());
+        let (addr, mut reports, server) = serve(hub).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (node, client) = relay_node(tmp.path(), &format!("ws://{addr}/v2/ws")).await;
+        let mut events = node.subscribe();
+
+        let code = node.create_code(Duration::from_secs(60)).await.unwrap().to_string();
+        let _browser = launch(
+            &binary,
+            &tmp.path().join("chrome-relay"),
+            &format!("http://{addr}/#mode=send&rtc=0&code={code}"),
+        );
+        next_report(&mut reports, "paired").await;
+        let offered = next_report(&mut reports, "offered").await;
+        let tid: TransferId = offered["id"].as_str().unwrap().parse().unwrap();
+        while node.transfer(&tid).is_none() {
+            sleep(Duration::from_millis(20)).await;
+        }
+        node.accept(tid, AcceptOptions::default()).unwrap();
+        loop {
+            let summary = node.transfer(&tid).unwrap();
+            assert!(!matches!(summary.status, Status::Failed { .. }), "native receive failed: {:?}", summary.status);
+            if summary.status == Status::Completed {
+                let big = summary.files.iter().find(|f| f.path == "bundle/big.bin").unwrap();
+                assert_eq!(std::fs::read(big.destination.as_ref().unwrap()).unwrap(), browser_payload(29, 150_000));
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        next_report(&mut reports, "completed").await;
+
+        let mut relayed = 0;
+        while let Ok(event) = events.try_recv() {
+            if let Event::SessionUp { info, .. } = event {
+                assert!(info.relayed, "without WebRTC the only path is the relay: {info:?}");
+                relayed += 1;
+            }
+        }
+        assert!(relayed >= 1, "no relayed session was established");
+
+        node.shutdown();
+        client.shutdown();
+        server.abort();
+    })
+    .await
+    .expect("browser -> native relay transfer timed out");
+}
+
+/// The browser's links drop in the middle of a download; the transfer comes
+/// back on a new session and finishes with the right bytes.
+#[tokio::test]
+async fn browser_download_resumes_after_its_link_drops() {
+    let Some(binary) = chromium() else {
+        eprintln!("SKIP browser_download_resumes_after_its_link_drops: no Chromium (set FILESHARE_CHROMIUM)");
+        return;
+    };
+    timeout(TEST_TIMEOUT, async {
+        let hub = Hub::new(Identity::generate(), HubConfig::default());
+        let (addr, mut reports, server) = serve(hub).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (node, client) = relay_node(tmp.path(), &format!("ws://{addr}/v2/ws")).await;
+        let mut events = node.subscribe();
+
+        let _browser = launch(
+            &binary,
+            &tmp.path().join("chrome-drop"),
+            &format!("http://{addr}/#mode=receive&rtc=0&dropAt=60000"),
+        );
+        let ready = next_report(&mut reports, "ready").await;
+        let browser_peer: PeerId = ready["peer"].as_str().unwrap().parse().unwrap();
+        let code = PakeCode::parse(ready["code"].as_str().unwrap()).unwrap();
+        assert_eq!(node.pair_with_code(&code, &[]).await.unwrap(), browser_peer);
+
+        let file = tmp.path().join("big.bin");
+        let big = browser_payload(53, 400_000);
+        std::fs::write(&file, &big).unwrap();
+        let tid = node
+            .send(browser_peer, vec![file], SendOptions { message: None, chunk_size: Some(4096) })
+            .await
+            .unwrap();
+
+        let dropped = next_report(&mut reports, "dropped").await;
+        let dropped_at = std::time::Instant::now();
+        assert!(dropped["bytesDone"].as_u64().unwrap() < big.len() as u64);
+        let completed = next_report(&mut reports, "completed").await;
+        // Lost requests would only be re-sent after the 20 s request timeout.
+        assert!(
+            dropped_at.elapsed() < Duration::from_secs(15),
+            "the download stalled for {:?} after the drop",
+            dropped_at.elapsed()
+        );
+        assert_eq!(completed["drops"], 1);
+        let got = completed["files"].as_array().unwrap()[0]["hex"].as_str().unwrap().to_string();
+        assert_eq!(hex::decode(got).unwrap(), big);
+
+        loop {
+            let summary = node.transfer(&tid).unwrap();
+            assert!(!matches!(summary.status, Status::Failed { .. }), "native send failed: {:?}", summary.status);
+            if summary.status == Status::Completed {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        let mut ups = 0;
+        while let Ok(event) = events.try_recv() {
+            if matches!(event, Event::SessionUp { .. }) {
+                ups += 1;
+            }
+        }
+        assert!(ups >= 2, "the transfer should have continued on a new session (saw {ups})");
+
+        node.shutdown();
+        client.shutdown();
+        server.abort();
+    })
+    .await
+    .expect("browser resume after a dropped link timed out");
 }

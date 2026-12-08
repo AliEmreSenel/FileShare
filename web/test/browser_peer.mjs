@@ -31,8 +31,11 @@ function transferFailed(transfer) {
 }
 
 async function receive(client) {
+
   const pending = [];
   const received = [];
+  const dropAt = Number(params.get("dropAt") ?? 0);
+  let drops = 0;
   client.on((event) => {
     if (event.type === "offerReceived") {
       const transfer = event.transfer;
@@ -49,7 +52,15 @@ async function receive(client) {
       });
       client.acceptTransfer(transfer.id, { sink }).catch((error) => report({ event: "error", message: String(error?.message ?? error) }));
     } else if (event.type === "transferUpdated" && event.transfer.status === "Completed") {
-      Promise.all(pending).then(() => report({ event: "completed", files: received }));
+      Promise.all(pending).then(() => report({ event: "completed", files: received, drops }));
+    } else if (dropAt && event.type === "transferUpdated" && event.transfer.status === "Active"
+      && drops === 0 && Number(event.transfer.bytesDone) >= dropAt) {
+      // Cut every link mid-transfer; the transfer must pick up where it was.
+      drops += 1;
+      report({ event: "dropped", bytesDone: Number(event.transfer.bytesDone) });
+      for (const list of client.sessions.values()) {
+        for (const sess of [...list]) sess.close(new Error("test: link dropped"));
+      }
     } else if (event.type === "transferUpdated" && transferFailed(event.transfer)) {
       report({ event: "failed", status: event.transfer.status, reason: event.transfer.reason ?? null });
     }
@@ -88,6 +99,8 @@ async function main() {
   const identity = await newIdentity();
   const client = new FileshareClient(identity, {
     rendezvousUrl: `ws://${location.host}/v2/ws`,
+    // rtc=0: no WebRTC, so the server relay is the only path.
+    rtc: params.get("rtc") !== "0",
     name: "Browser Interop Peer",
     chunkSize: 4096,
     tickMs: 50,
