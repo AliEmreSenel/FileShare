@@ -1,9 +1,10 @@
 import { concat, equal, hex, peerBytes, peerId, random, utf8 } from "./bytes.js";
 import { fingerprint, sas, verify } from "./identity.js";
 import { authenticate, parseCode } from "./noise.js";
+import { RendezvousPool } from "./pool.js";
 import { Rendezvous } from "./rendezvous.js";
 import {
-  MAX_CHUNK, MAX_HASHES, chunkHash, checkedManifest, decodeManifest, decodeMessage, encodeMessage,
+  MAX_CHUNK, MAX_HASHES, cdcFileRoot, chunkHash, checkedManifest, decodeManifest, decodeMessage, encodeMessage,
   fileRoot, manifestDigest, signManifest,
 } from "./wire.js";
 import { words } from "./words.js";
@@ -184,6 +185,7 @@ export async function collectDropSources(dataTransfer) {
 export class FileshareClient {
   constructor(identity, {
     rendezvousUrl,
+    rendezvousUrls,
     name = "FileShare Web",
     agent = "fileshare-web/2",
     rtc = true,
@@ -213,15 +215,21 @@ export class FileshareClient {
     this.nextSessionId = 0;
     this.closed = false;
 
-    if (rendezvousUrl) {
+    // One server (`rendezvousUrl`) or several (`rendezvousUrls`, in order of
+    // preference) used together with failover.
+    const urls = rendezvousUrls?.length ? rendezvousUrls : rendezvousUrl ? [rendezvousUrl] : [];
+    if (urls.length > 0) {
       const create = rendezvousFactory ?? ((url, id, opts) => new Rendezvous(url, id, opts));
-      this.rendezvous = create(rendezvousUrl, identity, {
+      const opts = {
         rtc,
         link: (stream, hintPeer) => this.acceptLink(stream, hintPeer),
         disconnected: () => {
           this.emit({ type: "rendezvous", online: false });
         },
-      });
+      };
+      this.rendezvous = urls.length === 1
+        ? create(urls[0], identity, opts)
+        : new RendezvousPool(urls, identity, opts, create);
     }
 
     this.tickTimer = setInterval(() => this.#tick(), tickMs);
@@ -572,7 +580,7 @@ export class FileshareClient {
       type: "Hello",
       version: PROTOCOL_VERSION,
       agent: this.agent,
-      features: ["resume", "pause", "file-failed", "profile", "have"],
+      features: ["resume", "pause", "file-failed", "profile", "have", "cdc"],
     }, true);
     // Our name goes only to authenticated peers, inside the session.
     sess.enqueue({ type: "Profile", name: this.name ? String(this.name).slice(0, 64) : null }, true);
@@ -789,26 +797,60 @@ export class FileshareClient {
     t.status = "Active";
     t.recvFiles = new Array(n).fill(null);
 
+    const isCdc = t.manifest.version === 3;
     for (const fi of picked) {
       const entry = t.manifest.files[fi];
-      const count = chunkCount(entry.size, t.manifest.chunkSize);
-      let verifiedHashes = null;
-      if (count === 0) {
-        const emptyRoot = fileRoot(t.manifest.chunkSize, 0n, []);
-        if (!equal(emptyRoot, entry.root)) {
-          throw new Error(`Empty file root mismatch for ${entry.path}`);
+      if (isCdc) {
+        let verifiedHashes = null;
+        if (entry.size === 0n) {
+          if (!equal(cdcFileRoot([]), entry.root)) {
+            throw new Error(`Empty CDC file root mismatch for ${entry.path}`);
+          }
+          verifiedHashes = [];
         }
-        verifiedHashes = [];
+        t.recvFiles[fi] = {
+          isCdc: true,
+          count: 0,
+          hashes: verifiedHashes,
+          offsets: verifiedHashes ? [] : null,
+          lens: verifiedHashes ? new Uint32Array(0) : null,
+          partialHashes: [],
+          partialChunks: [],
+          partialChunkBytes: 0n,
+          done: new Uint8Array(0),
+          doneCount: 0,
+          doneBytes: 0,
+          savedDone: null,
+          opened: false,
+          finalizing: false,
+        };
+      } else {
+        const count = chunkCount(entry.size, t.manifest.chunkSize);
+        let verifiedHashes = null;
+        if (count === 0) {
+          const emptyRoot = fileRoot(t.manifest.chunkSize, 0n, []);
+          if (!equal(emptyRoot, entry.root)) {
+            throw new Error(`Empty file root mismatch for ${entry.path}`);
+          }
+          verifiedHashes = [];
+        }
+        t.recvFiles[fi] = {
+          isCdc: false,
+          count,
+          hashes: verifiedHashes,
+          offsets: null,
+          lens: null,
+          partialHashes: [],
+          partialChunks: [],
+          partialChunkBytes: 0n,
+          done: new Uint8Array(count),
+          doneCount: 0,
+          doneBytes: 0,
+          savedDone: null,
+          opened: false,
+          finalizing: false,
+        };
       }
-      t.recvFiles[fi] = {
-        count,
-        hashes: verifiedHashes,
-        partialHashes: [],
-        done: new Uint8Array(count),
-        doneCount: 0,
-        opened: false,
-        finalizing: false,
-      };
     }
 
     this.#sendToPeer(t.peer, {
@@ -869,22 +911,53 @@ export class FileshareClient {
       sink,
     };
     for (const fi of finished) if (picked.includes(fi)) t.finished[fi] = true;
+    const isCdc = manifest.version === 3;
     for (const fi of picked) {
       const entry = manifest.files[fi];
-      const count = chunkCount(entry.size, manifest.chunkSize);
-      const marks = new Uint8Array(count);
       const have = done[fi];
-      if (have && !t.finished[fi]) for (let i = 0; i < count; i++) marks[i] = have[i] ? 1 : 0;
-      t.recvFiles[fi] = {
-        count,
-        // Hashes are fetched again and checked against the signed root.
-        hashes: count === 0 ? [] : null,
-        partialHashes: [],
-        done: marks,
-        doneCount: marks.reduce((a, b) => a + b, 0),
-        opened: marks.some(Boolean),
-        finalizing: false,
-      };
+      if (isCdc) {
+        const empty = entry.size === 0n;
+        if (empty && !equal(cdcFileRoot([]), entry.root)) {
+          throw new Error(`Empty CDC file root mismatch for ${entry.path}`);
+        }
+        t.recvFiles[fi] = {
+          isCdc: true,
+          count: 0,
+          hashes: empty ? [] : null,
+          offsets: empty ? [] : null,
+          lens: empty ? new Uint32Array(0) : null,
+          partialHashes: [],
+          partialChunks: [],
+          partialChunkBytes: 0n,
+          done: new Uint8Array(0),
+          doneCount: 0,
+          doneBytes: 0,
+          savedDone: !t.finished[fi] && have ? have : null,
+          opened: Boolean(!t.finished[fi] && have && Object.values(have).some(Boolean)),
+          finalizing: false,
+        };
+      } else {
+        const count = chunkCount(entry.size, manifest.chunkSize);
+        const marks = new Uint8Array(count);
+        if (have && !t.finished[fi]) for (let i = 0; i < count; i++) marks[i] = have[i] ? 1 : 0;
+        t.recvFiles[fi] = {
+          isCdc: false,
+          count,
+          // Hashes are fetched again and checked against the signed root.
+          hashes: count === 0 ? [] : null,
+          offsets: null,
+          lens: null,
+          partialHashes: [],
+          partialChunks: [],
+          partialChunkBytes: 0n,
+          done: marks,
+          doneCount: marks.reduce((a, b) => a + b, 0),
+          doneBytes: 0,
+          savedDone: null,
+          opened: marks.some(Boolean),
+          finalizing: false,
+        };
+      }
     }
     this.transfers.set(id, t);
     this.emit({ type: "transferUpdated", transfer: this.summary(id) });
@@ -928,6 +1001,41 @@ export class FileshareClient {
       id: t.idBytes,
       control: { type: paused ? "Pause" : "Resume" },
     }, true);
+    this.emit({ type: "transferUpdated", transfer: this.summary(id) });
+    this.#pumpPeer(t.peer);
+  }
+
+  /**
+   * Restart a failed transfer (e.g. after the user picked a missing file
+   * again or a hash list did not match). Files that finished stay finished.
+   */
+  retryTransfer(id) {
+    const t = this.transfers.get(id);
+    if (!t || t.status !== "Failed") throw new Error("Only failed transfers can be retried");
+    t.status = t.accepted?.length ? "Active" : "Offered";
+    t.reason = null;
+    t.failed = new Map();
+    t.inflight.clear();
+    t.hashInflight.clear();
+    for (const fi of t.accepted ?? []) {
+      const rf = t.recvFiles?.[fi];
+      if (!rf || t.finished[fi] || rf.opened) continue;
+      // The partial file was discarded when it failed: fetch it again.
+      rf.hashes = rf.count === 0 && !rf.isCdc ? [] : null;
+      rf.partialHashes = [];
+      rf.partialChunks = [];
+      rf.partialChunkBytes = 0n;
+      if (rf.isCdc) {
+        rf.offsets = null;
+        rf.lens = null;
+        rf.done = new Uint8Array(0);
+        rf.savedDone = null;
+      } else {
+        rf.done = new Uint8Array(rf.count);
+      }
+      rf.doneCount = 0;
+      rf.doneBytes = 0;
+    }
     this.emit({ type: "transferUpdated", transfer: this.summary(id) });
     this.#pumpPeer(t.peer);
   }
@@ -993,13 +1101,17 @@ export class FileshareClient {
         fileDone = Math.min(size, fileDone);
       } else if (t.role === "Receiver" && t.recvFiles?.[idx]) {
         const rf = t.recvFiles[idx];
-        const cs = t.manifest.chunkSize;
-        fileDone = rf.doneCount * cs;
-        if (size > 0 && rf.done[rf.count - 1]) {
-          const lastLen = chunkLength(entry.size, cs, rf.count - 1);
-          fileDone = fileDone - cs + lastLen;
+        if (rf.isCdc) {
+          fileDone = Math.min(size, rf.doneBytes ?? 0);
+        } else {
+          const cs = t.manifest.chunkSize;
+          fileDone = rf.doneCount * cs;
+          if (size > 0 && rf.done[rf.count - 1]) {
+            const lastLen = chunkLength(entry.size, cs, rf.count - 1);
+            fileDone = fileDone - cs + lastLen;
+          }
+          fileDone = Math.min(size, fileDone);
         }
-        fileDone = Math.min(size, fileDone);
       }
       if (accepted && !failed) {
         bytesTotal += size;
@@ -1075,6 +1187,9 @@ export class FileshareClient {
         break;
       case "Hashes":
         this.#onHashes(sess, msg.id, msg.file, msg.start, msg.hashes);
+        break;
+      case "ChunkMap":
+        this.#onChunkMap(sess, msg.id, msg.file, msg.start, msg.chunks);
         break;
       case "Request":
         this.#onRequest(sess, msg.id, msg.file, msg.ranges);
@@ -1251,6 +1366,81 @@ export class FileshareClient {
     this.#pumpPeer(sess.peer);
   }
 
+  #onChunkMap(sess, idBytes, fileIndex, start, chunks) {
+    const id = hex(idBytes);
+    const t = this.transfers.get(id);
+    if (!t || t.peer !== sess.peer || t.role !== "Receiver" || t.status !== "Active") return;
+    const rf = t.recvFiles?.[fileIndex];
+    if (!rf || !rf.isCdc) return;
+    t.hashInflight.delete(fileIndex);
+    if (rf.hashes || Number(start) !== rf.partialChunks.length) return;
+    const entry = t.manifest.files[fileIndex];
+    if (!chunks.length && rf.partialChunkBytes < entry.size) {
+      rf.partialChunks = [];
+      rf.partialChunkBytes = 0n;
+      this.#failTransfer(id, `Sender sent incomplete CDC chunk map for ${entry.path}`);
+      return;
+    }
+    let nextBytes = rf.partialChunkBytes;
+    for (const [len] of chunks) {
+      if (len < 1 || len > MAX_CHUNK) {
+        this.#failTransfer(id, `Invalid CDC chunk length for ${entry.path}`);
+        return;
+      }
+      nextBytes += BigInt(len);
+    }
+    if (nextBytes > entry.size) {
+      rf.partialChunks = [];
+      rf.partialChunkBytes = 0n;
+      this.#failTransfer(id, `CDC chunk map exceeds file size for ${entry.path}`);
+      return;
+    }
+    rf.partialChunkBytes = nextBytes;
+    rf.partialChunks.push(...chunks);
+    if (rf.partialChunkBytes === entry.size) {
+      const pairs = rf.partialChunks;
+      rf.partialChunks = [];
+      rf.partialChunkBytes = 0n;
+      if (!equal(cdcFileRoot(pairs), entry.root)) {
+        this.#failTransfer(id, `CDC chunk map for ${entry.path} does not match manifest`);
+        return;
+      }
+      const n = pairs.length;
+      const offsets = new Array(n);
+      const lens = new Uint32Array(n);
+      const hashes = new Array(n);
+      let off = 0n;
+      for (let i = 0; i < n; i++) {
+        offsets[i] = off;
+        lens[i] = pairs[i][0];
+        hashes[i] = pairs[i][1];
+        off += BigInt(pairs[i][0]);
+      }
+      const marks = new Uint8Array(n);
+      let doneBytes = 0;
+      if (rf.savedDone) {
+        for (let i = 0; i < n; i++) {
+          if (rf.savedDone[i]) {
+            marks[i] = 1;
+            doneBytes += lens[i];
+          }
+        }
+        rf.savedDone = null;
+      }
+      rf.count = n;
+      rf.offsets = offsets;
+      rf.lens = lens;
+      rf.hashes = hashes;
+      rf.done = marks;
+      rf.doneCount = marks.reduce((a, b) => a + b, 0);
+      rf.doneBytes = doneBytes;
+      if (rf.doneCount === rf.count) {
+        this.#finishReadyFiles(t).catch((error) => this.#failTransfer(id, error?.message || "Could not save file"));
+      }
+    }
+    this.#pumpPeer(sess.peer);
+  }
+
   #onRequest(sess, idBytes, fileIndex, ranges) {
     const id = hex(idBytes);
     const t = this.transfers.get(id);
@@ -1334,7 +1524,7 @@ export class FileshareClient {
       return;
     }
     const entry = t.manifest.files[fileIndex];
-    const expectLen = chunkLength(entry.size, t.manifest.chunkSize, index);
+    const expectLen = rf.isCdc ? rf.lens[index] : chunkLength(entry.size, t.manifest.chunkSize, index);
     if (data.length !== expectLen || !equal(chunkHash(data), rf.hashes[index])) {
       t.inflight.delete(key);
       this.emit({ type: "warning", id, peer: sess.peer, message: `Chunk ${index} of ${entry.path} failed BLAKE3 check` });
@@ -1342,7 +1532,7 @@ export class FileshareClient {
       return;
     }
 
-    const offset = BigInt(index) * BigInt(t.manifest.chunkSize);
+    const offset = rf.isCdc ? rf.offsets[index] : BigInt(index) * BigInt(t.manifest.chunkSize);
     rf.writeChain = (rf.writeChain ?? Promise.resolve()).then(async () => {
       if (t.status !== "Active" || rf.done[index]) return;
       if (!rf.opened) {
@@ -1352,6 +1542,7 @@ export class FileshareClient {
       await t.sink.writeChunk(fileIndex, index, offset, data);
       rf.done[index] = 1;
       rf.doneCount += 1;
+      rf.doneBytes = (rf.doneBytes ?? 0) + data.length;
       (t.unreported ??= []).push([fileIndex, index]);
       t.inflight.delete(key);
       this.emit({ type: "transferUpdated", transfer: this.summary(id) });
@@ -1555,17 +1746,27 @@ export class FileshareClient {
         if (!rf || t.finished[fi] || t.failed?.has(fi)) continue;
         if (!rf.hashes) {
           if (!t.hashInflight.has(fi)) {
-            const start = rf.partialHashes.length;
-            const count = Math.min(rf.count - start, MAX_HASHES);
             const sess = sessions[0];
             t.hashInflight.set(fi, { at: now, sid: sess.id });
-            sess.enqueue({
-              type: "GetHashes",
-              id: t.idBytes,
-              file: fi,
-              start: BigInt(start),
-              count,
-            }, true);
+            if (rf.isCdc) {
+              sess.enqueue({
+                type: "GetChunkMap",
+                id: t.idBytes,
+                file: fi,
+                start: BigInt(rf.partialChunks.length),
+                count: MAX_HASHES,
+              }, true);
+            } else {
+              const start = rf.partialHashes.length;
+              const count = Math.min(rf.count - start, MAX_HASHES);
+              sess.enqueue({
+                type: "GetHashes",
+                id: t.idBytes,
+                file: fi,
+                start: BigInt(start),
+                count,
+              }, true);
+            }
           }
           continue;
         }
@@ -1578,7 +1779,7 @@ export class FileshareClient {
       }
       for (let i = 0; i < wanted.length; i += 8) {
         const batch = wanted.slice(i, i + 8);
-        const sess = sessions[i % sessions.length];
+        const sess = sessions[(i / 8) % sessions.length];
         const byFile = new Map();
         for (const [fi, idx] of batch) {
           t.inflight.set(`${fi}:${idx}`, { at: now, sid: sess.id });
