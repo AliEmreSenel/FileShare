@@ -11,7 +11,12 @@ async fn daemon_binary_serves_ipc_persists_config_and_shuts_down_cleanly() {
     let state = dir.path().join("state");
     let dl = dir.path().join("downloads");
     let cfg = dir.path().join("daemon.toml");
-    let sock = dir.path().join("daemon.sock");
+    // A socket path on Unix, a pipe name on Windows (as `--socket` reads it).
+    let sock = if cfg!(windows) {
+        format!("fileshare-daemon-test-{}", std::process::id())
+    } else {
+        dir.path().join("daemon.sock").to_str().unwrap().to_string()
+    };
     // Keep the test offline: no default public server, no LAN traffic.
     std::fs::write(&cfg, "[discovery]\nrendezvous = false\nlan = false\n\n[transports]\nrelay = false\n").unwrap();
 
@@ -25,7 +30,7 @@ async fn daemon_binary_serves_ipc_persists_config_and_shuts_down_cleanly() {
             "--download-dir",
             dl.to_str().unwrap(),
             "--socket",
-            sock.to_str().unwrap(),
+            &sock,
             "--listen",
             "127.0.0.1:0",
             "--name",
@@ -37,10 +42,7 @@ async fn daemon_binary_serves_ipc_persists_config_and_shuts_down_cleanly() {
         .spawn()
         .expect("spawn fileshared");
 
-    #[cfg(unix)]
-    let endpoint = Endpoint::unix(sock.clone());
-    #[cfg(windows)]
-    let endpoint = Endpoint::pipe(format!(r"\\.\pipe\fileshare-daemon-test-{}", std::process::id()));
+    let endpoint = Endpoint::from_user_arg(&sock);
 
     // Wait up to 5s for IPC socket to come up.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
