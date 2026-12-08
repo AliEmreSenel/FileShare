@@ -221,7 +221,12 @@ impl Inner {
             .with_ice_servers(ice::servers(&self.config, server.client.limits(), &issued))
             .build();
         let handler = Arc::new(Events { gather_tx, stop_tx });
-        let (pc, channel, relayed) = timeout(CONNECT_TIMEOUT, async {
+        // Whatever happens below, a connection that doesn't make it must be
+        // closed: otherwise its driver lives on, keeps its TURN allocation
+        // refreshed, and repeated dials to an offline peer exhaust the TURN
+        // server's per-user quota.
+        let made: std::sync::Mutex<Option<Arc<dyn PeerConnection>>> = std::sync::Mutex::new(None);
+        let attempt = timeout(CONNECT_TIMEOUT, async {
             let pc = Arc::new(PeerConnectionBuilder::new()
                 .with_configuration(config)
                 .with_handler(handler)
@@ -229,6 +234,7 @@ impl Inner {
                 .with_udp_addrs(self.config.bind.clone())
                 .with_data_channel_send_buffer_limit(stream::BUFFER)
                 .build().await.map_err(rtc_error)?) as Arc<dyn PeerConnection>;
+            *made.lock().unwrap() = Some(pc.clone());
             let channel = pc.create_data_channel(
                 LABEL,
                 Some(RTCDataChannelInit { negotiated: Some(0), ..Default::default() }),
@@ -238,7 +244,17 @@ impl Inner {
                 _ = stopped(stop_rx.clone()) => return Err(Error::Closed),
             };
             Ok::<_, Error>((pc, channel, relayed))
-        }).await.map_err(|_| Error::Timeout)??;
+        }).await.map_err(|_| Error::Timeout).and_then(|r| r);
+        let (pc, channel, relayed) = match attempt {
+            Ok(v) => v,
+            Err(err) => {
+                let pc = made.lock().unwrap().take();
+                if let Some(pc) = pc {
+                    let _ = timeout(Duration::from_secs(2), pc.close()).await;
+                }
+                return Err(err);
+            }
+        };
         let info = LinkInfo {
             transport: SCHEME.into(),
             remote: make_address(server, route.key.peer)?.to_string(),

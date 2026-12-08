@@ -1,6 +1,7 @@
 <script lang="ts">
   import Sheet from './Sheet.svelte';
   import Icon from './Icon.svelte';
+  import TransferDetails from './TransferDetails.svelte';
   import { baseName, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
   import { formatBytes, getStatusInfo, splitSasWords } from '../lib/format';
   import type { TransferSummary } from '../lib/types';
@@ -11,6 +12,7 @@
   export let onReject: (id: string) => void;
   export let onVerifyPeer: (peerId: string) => void;
   export let onClose: () => void;
+  export let speed = 0;
 
   let selected: Record<number, boolean> = Object.fromEntries(offer.files.map((f) => [f.index, true]));
   let destDir = offer.dest_dir || defaultDownloadDir;
@@ -48,6 +50,10 @@
     <p class="message">“{offer.message}”</p>
   {/if}
 
+  {#if !deciding && offer.status !== 'Offered'}
+    <TransferDetails t={offer} {speed} />
+  {/if}
+
   <h3 class="group-title">
     {offer.files.length} {offer.files.length === 1 ? 'file' : 'files'} · {formatBytes(offer.bytes_total)}
     {#if !deciding}· {info.label}{/if}
@@ -62,6 +68,9 @@
             <span class="cell-sub bad">{f.failed}</span>
           {:else if f.path.includes('/')}
             <span class="cell-sub">in {f.path.split('/').slice(0, -1).join('/')}</span>
+          {/if}
+          {#if offer.status === 'Active' && f.accepted && !f.complete && !f.failed && f.size > 0}
+            <span class="fbar"><span style="width:{Math.min(100, (f.bytes_done / f.size) * 100)}%"></span></span>
           {/if}
         </span>
         <span class="muted size">{formatBytes(f.size)}</span>
@@ -152,6 +161,21 @@
 
   .bad {
     color: var(--danger);
+  }
+
+  .fbar {
+    display: block;
+    height: 3px;
+    margin-top: 5px;
+    border-radius: 99px;
+    background: var(--surface-2);
+    overflow: hidden;
+  }
+
+  .fbar span {
+    display: block;
+    height: 100%;
+    background: var(--accent);
   }
 
   input[type='checkbox'] {

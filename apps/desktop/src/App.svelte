@@ -538,6 +538,7 @@
 {:else if sheet?.kind === 'offer' && offerOpen}
   <OfferSheet
     offer={offerOpen}
+    speed={speeds[offerOpen.id]?.bytesPerSec ?? 0}
     defaultDownloadDir={status?.download_dir ?? ''}
     onAccept={(id, files, dest) => accept(offerOpen!, files, dest)}
     onReject={decline}

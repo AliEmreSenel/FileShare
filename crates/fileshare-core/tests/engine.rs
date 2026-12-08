@@ -503,3 +503,35 @@ async fn names_travel_only_inside_the_session() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(b.node.transfer(&id).unwrap().peer_name.as_deref(), Some("Mum"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sender_sees_progress_and_both_sides_have_chunk_maps() {
+    let (_net, _d, a, b, src, _files) = setup().await;
+    let mut ev = a.node.subscribe();
+    let id = offer_and_accept(&a, &b, &src).await;
+    // The sender reports progress of its own, before the receiver is done.
+    let saw = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(Event::Progress { id: pid, bytes_done, bytes_total }) = ev.recv().await {
+                if pid == id && bytes_done > 0 && bytes_done <= bytes_total {
+                    return true;
+                }
+            }
+        }
+    })
+    .await;
+    assert_eq!(saw, Ok(true));
+    wait(&b.node, id, 30, "receiver complete", |t| t.status == Status::Completed).await;
+    let ts = wait(&a.node, id, 30, "sender complete", |t| t.status == Status::Completed).await;
+    assert_eq!(ts.bytes_done, ts.bytes_total);
+    for node in [&a.node, &b.node] {
+        let maps = node.chunk_map(&id).unwrap();
+        assert_eq!(maps.len(), 7);
+        for m in &maps {
+            assert_eq!(m.cells.len() as u64, m.chunks.min(256));
+            assert!(m.cells.iter().all(|&c| c == 255), "{m:?}");
+        }
+    }
+    // 333 333 bytes in 4 KiB chunks: 82 chunks, one cell each.
+    assert!(a.node.chunk_map(&id).unwrap().iter().any(|m| m.chunks == 82));
+}

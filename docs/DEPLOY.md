@@ -8,7 +8,11 @@ The web app is at `/`: the same app as on phones and desktops, running in
 the browser. People can install it (Add to Home Screen, or the install
 button in Chrome and Edge), and a link like `https://<host>/#code=<code>`
 opens it ready to pair (the code is in the `#` part, which browsers never
-send to the server). It needs HTTPS: browsers only give secure pages
+send to the server). Downloads in the web app are written chunk by chunk to
+the browser's private storage, so large files don't fill memory and a
+crash or reload resumes them. The device key lives in the browser and
+cannot be exported (scripts can't steal it either): clearing the site's
+data makes it a new device that has to be paired again. It needs HTTPS: browsers only give secure pages
 the crypto it uses. The old upload page, when legacy uploads are on, is at
 `/upload`; old `/f/<token>` links keep working.
 

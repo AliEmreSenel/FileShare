@@ -181,6 +181,11 @@ impl BackendService {
         self.backend.transfers_list().await.map_err(|e| e.to_string())
     }
 
+    pub async fn transfer_chunks(&self, id: String) -> Result<Vec<fileshare_core::engine::ChunkMap>, String> {
+        let tid = parse_transfer_id(&id)?;
+        self.backend.transfers_chunks(tid).await.map_err(|e| e.to_string())
+    }
+
     pub async fn get_transfer(&self, id: String) -> Result<TransferSummary, String> {
         let tid = parse_transfer_id(&id)?;
         self.backend.transfers_get(tid).await.map_err(|e| e.to_string())
@@ -533,6 +538,14 @@ pub async fn get_status(state: State<'_, AppState>) -> Result<GuiStatus, String>
 #[tauri::command]
 pub async fn list_transfers(state: State<'_, AppState>) -> Result<Vec<TransferSummary>, String> {
     state.0.list_transfers().await
+}
+
+#[tauri::command]
+pub async fn transfer_chunks(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<fileshare_core::engine::ChunkMap>, String> {
+    state.0.transfer_chunks(id).await
 }
 
 #[tauri::command]

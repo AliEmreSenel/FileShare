@@ -266,7 +266,9 @@
   {/if}
 
   <p class="version muted">
-    {isWeb ? 'FileShare in the browser. Keep this tab open to receive files.' : `FileShare ${status?.version ?? ''}`}
+    {isWeb
+      ? 'FileShare in the browser. Keep this tab open to receive files; downloads resume if it closes. This browser holds your device key: clearing its site data makes this a new device, so install the app if you want one that lasts.'
+      : `FileShare ${status?.version ?? ''}`}
   </p>
 </Sheet>
 

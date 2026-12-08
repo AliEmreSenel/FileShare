@@ -384,6 +384,51 @@ export class FileshareClient {
     this.#attachSession(channel);
   }
 
+  /** Sender side: remember which chunks went out, for progress. */
+  #markSent(t, fi, index) {
+    t.sentMarks ??= [];
+    let m = t.sentMarks[fi];
+    if (!m) {
+      m = { marks: new Uint8Array(chunkCount(t.manifest.files[fi].size, t.manifest.chunkSize)), count: 0 };
+      t.sentMarks[fi] = m;
+    }
+    if (m.marks[index]) return;
+    m.marks[index] = 1;
+    m.count += 1;
+    const now = Date.now();
+    if (!t.lastProgressAt || now - t.lastProgressAt > 250) {
+      t.lastProgressAt = now;
+      this.emit({ type: "transferUpdated", transfer: this.summary(t.id) });
+    }
+  }
+
+  /**
+   * Which chunks of each accepted file are across (received, or for a
+   * sender, sent), squeezed into at most 256 cells of 0..255 each.
+   */
+  chunkMap(id) {
+    const t = this.transfers.get(id);
+    if (!t) return null;
+    const out = [];
+    for (const fi of t.accepted ?? []) {
+      const entry = t.manifest.files[fi];
+      const n = chunkCount(entry.size, t.manifest.chunkSize);
+      const finished = t.finished?.[fi] || (t.role === "Sender" && t.status === "Completed" && !t.failed?.has(fi));
+      const marks = t.role === "Receiver" ? t.recvFiles?.[fi]?.done : t.sentMarks?.[fi]?.marks;
+      const cellsN = Math.min(256, n);
+      const cells = new Array(cellsN).fill(0);
+      for (let c = 0; c < cellsN; c++) {
+        const lo = Math.floor((c * n) / cellsN);
+        const hi = Math.max(lo + 1, Math.floor(((c + 1) * n) / cellsN));
+        let have = 0;
+        for (let i = lo; i < hi; i++) if (finished || marks?.[i]) have += 1;
+        cells[c] = Math.round((have / (hi - lo)) * 255);
+      }
+      out.push({ index: fi, chunks: n, cells });
+    }
+    return out;
+  }
+
   /** Change our display name and tell everyone we are connected to. */
   setName(name) {
     this.name = name || null;
@@ -716,6 +761,77 @@ export class FileshareClient {
     this.#pumpPeer(t.peer);
   }
 
+  /**
+   * Bring back a download that was in progress when the page went away
+   * (crash, reload, closed tab). `done[fi]` marks the chunks the sink
+   * already holds. The offer is verified again exactly as when it first
+   * arrived. Once a session to the sender is up, both sides resume.
+   */
+  async restoreReceiver({ peer, signed, accepted, done = {}, finished = [], failed = [], createdAt }, sink) {
+    let manifest = decodeManifest(signed.bytes);
+    const remote = peerBytes(peer);
+    if (!equal(manifest.sender, remote)
+        || !(await verify(remote, signed.sig, concat(utf8("fileshare v2 manifest\0"), signed.bytes)))) {
+      throw new Error("Saved offer does not verify");
+    }
+    if (manifest.recipient && !equal(manifest.recipient, this.identity.publicKey)) {
+      throw new Error("Saved offer is for another device");
+    }
+    manifest = checkedManifest(manifest);
+    const id = hex(manifest.id);
+    if (this.transfers.has(id)) return id;
+    const n = manifest.files.length;
+    const picked = Array.from(new Set(accepted.filter((i) => Number.isInteger(i) && i >= 0 && i < n))).sort((a, b) => a - b);
+    if (!picked.length) throw new Error("Saved transfer has no files");
+    this.#rememberPeer(peer, remote);
+    const t = {
+      id,
+      idBytes: manifest.id,
+      role: "Receiver",
+      peer,
+      manifest,
+      signed,
+      digest: manifestDigest(signed),
+      status: "Active",
+      pausedLocal: false,
+      pausedRemote: false,
+      accepted: picked,
+      finished: new Array(n).fill(false),
+      failed: new Map(failed.filter(([fi]) => picked.includes(fi))),
+      recvFiles: new Array(n).fill(null),
+      inflight: new Map(),
+      hashInflight: new Map(),
+      notifyPending: false,
+      byLocal: false,
+      reason: null,
+      createdAt: createdAt ?? Date.now(),
+      sink,
+    };
+    for (const fi of finished) if (picked.includes(fi)) t.finished[fi] = true;
+    for (const fi of picked) {
+      const entry = manifest.files[fi];
+      const count = chunkCount(entry.size, manifest.chunkSize);
+      const marks = new Uint8Array(count);
+      const have = done[fi];
+      if (have && !t.finished[fi]) for (let i = 0; i < count; i++) marks[i] = have[i] ? 1 : 0;
+      t.recvFiles[fi] = {
+        count,
+        // Hashes are fetched again and checked against the signed root.
+        hashes: count === 0 ? [] : null,
+        partialHashes: [],
+        done: marks,
+        doneCount: marks.reduce((a, b) => a + b, 0),
+        opened: marks.some(Boolean),
+        finalizing: false,
+      };
+    }
+    this.transfers.set(id, t);
+    this.emit({ type: "transferUpdated", transfer: this.summary(id) });
+    await this.#finishEmptyFiles(t);
+    this.#pumpPeer(peer);
+    return id;
+  }
+
   rejectTransfer(id, reason = "declined") {
     const t = this.transfers.get(id);
     if (!t || t.role !== "Receiver" || t.status !== "AwaitingDecision") {
@@ -806,6 +922,14 @@ export class FileshareClient {
         fileDone = 0;
       } else if (t.finished[idx] || (t.role === "Sender" && t.status === "Completed" && accepted)) {
         fileDone = size;
+      } else if (t.role === "Sender" && t.sentMarks?.[idx]) {
+        const m = t.sentMarks[idx];
+        const cs = t.manifest.chunkSize;
+        fileDone = m.count * cs;
+        if (size > 0 && m.marks[m.marks.length - 1]) {
+          fileDone = fileDone - cs + chunkLength(entry.size, cs, m.marks.length - 1);
+        }
+        fileDone = Math.min(size, fileDone);
       } else if (t.role === "Receiver" && t.recvFiles?.[idx]) {
         const rf = t.recvFiles[idx];
         const cs = t.manifest.chunkSize;
@@ -1054,6 +1178,10 @@ export class FileshareClient {
         return;
       }
       rf.hashes = list;
+      // A restored download may already hold every chunk.
+      if (rf.doneCount === rf.count) {
+        this.#finishReadyFiles(t).catch((error) => this.#failTransfer(id, error?.message || "Could not save file"));
+      }
     }
     this.#pumpPeer(sess.peer);
   }
@@ -1110,6 +1238,7 @@ export class FileshareClient {
               index: BigInt(index),
               data,
             }, false);
+            this.#markSent(t, fileIndex, index);
           } catch (error) {
             // Browsers refuse to read a picked file that was changed, moved
             // or deleted since: give up on that file only.

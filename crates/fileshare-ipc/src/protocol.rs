@@ -140,6 +140,7 @@ pub mod methods {
     pub const SUBSCRIBE: &str = "subscribe";
     pub const TRANSFERS_LIST: &str = "transfers.list";
     pub const TRANSFERS_GET: &str = "transfers.get";
+    pub const TRANSFERS_CHUNKS: &str = "transfers.chunks";
     pub const SEND: &str = "send";
     pub const ACCEPT: &str = "accept";
     pub const REJECT: &str = "reject";

@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use fileshare_core::{
     crypto::PakeCode,
     discovery::{Discovery, DiscoverySet, PeerRecord},
-    engine::{AcceptOptions, Event, Node, SendOptions, TransferSummary},
+    engine::{AcceptOptions, ChunkMap, Event, Node, SendOptions, TransferSummary},
     id::PeerId,
     manifest::TransferId,
     store::PeerEntry,
@@ -347,6 +347,10 @@ impl Backend for EmbeddedBackend {
             }
         }
         Ok(list)
+    }
+
+    async fn transfers_chunks(&self, id: TransferId) -> Result<Vec<ChunkMap>> {
+        Ok(self.node.chunk_map(&id).unwrap_or_default())
     }
 
     async fn transfers_get(&self, id: TransferId) -> Result<TransferSummary> {

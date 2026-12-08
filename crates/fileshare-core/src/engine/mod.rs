@@ -20,7 +20,7 @@
 pub mod events;
 mod fsio;
 
-pub use events::{Event, FileSummary, TransferSummary};
+pub use events::{ChunkMap, Event, FileSummary, TransferSummary};
 
 use crate::{
     crypto::{self, HandshakeParams, PakeCode, SecureChannel, SecureSuite},
@@ -1132,12 +1132,48 @@ impl Node {
             },
         };
         match problem {
-            None => Ok(Some(Msg::Chunk { id: req.id, file: req.file, index: req.index, data: buf })),
+            None => {
+                self.note_sent(&req.id, req.file, req.index);
+                Ok(Some(Msg::Chunk { id: req.id, file: req.file, index: req.index, data: buf }))
+            }
             Some(reason) => {
                 self.fail_file(&req.id, req.file, reason.clone());
                 Err(Msg::FileFailed { id: req.id, file: req.file, reason })
             }
         }
+    }
+
+    /// Sender: remember a chunk went out, and report progress now and then
+    /// (the receiver reports its own as chunks arrive).
+    fn note_sent(&self, id: &TransferId, file: u32, index: u64) {
+        let progress = {
+            let mut st = self.inner.st.lock().unwrap();
+            let Some(t) = st.transfers.get_mut(id) else { return };
+            let count = t.manifest.chunk_count(file as usize);
+            let Some(slot) = t.sent.get_mut(file as usize) else { return };
+            let bm = slot.get_or_insert_with(|| Bitmap::new(count));
+            if index >= count || bm.get(index) {
+                return;
+            }
+            bm.set(index);
+            let now = Instant::now();
+            if t.last_progress.is_none_or(|p| now.duration_since(p) > Duration::from_millis(250)) {
+                t.last_progress = Some(now);
+                Some((t.bytes_done(), t.bytes_total()))
+            } else {
+                None
+            }
+        };
+        if let Some((bytes_done, bytes_total)) = progress {
+            self.emit(Event::Progress { id: *id, bytes_done, bytes_total });
+        }
+    }
+
+    /// Which chunks of each accepted file are across, for a detailed view.
+    pub fn chunk_map(&self, id: &TransferId) -> Option<Vec<ChunkMap>> {
+        let st = self.inner.st.lock().unwrap();
+        let t = st.transfers.get(id)?;
+        Some(t.rec.accepted.iter().map(|&f| t.chunk_map(f)).collect())
     }
 
     /// Give up on one file of a transfer. Completes (or fails) the transfer
@@ -1993,6 +2029,8 @@ struct Transfer {
     hashes: Vec<Option<Arc<Vec<Hash>>>>,
     /// Receiver: per-file progress (index-aligned with manifest files).
     files: Vec<Option<RecvFile>>,
+    /// Sender: chunks sent so far, per file (in memory; for progress).
+    sent: Vec<Option<Bitmap>>,
     inflight: HashMap<(u32, u64), (Instant, u64)>,
     hash_inflight: HashMap<u32, (Instant, u64)>,
     rr: usize,
@@ -2021,6 +2059,7 @@ impl Transfer {
             signed,
             hashes: vec![None; n],
             files: (0..n).map(|_| None).collect(),
+            sent: (0..n).map(|_| None).collect(),
             inflight: HashMap::new(),
             hash_inflight: HashMap::new(),
             rr: 0,
@@ -2451,22 +2490,47 @@ impl Transfer {
         }
     }
 
+    /// Chunks we hold (receiver) or have sent (sender) for file `i`.
+    fn progress_bitmap(&self, i: usize) -> Option<&Bitmap> {
+        match self.rec.role {
+            Role::Receiver => self.files.get(i).and_then(|f| f.as_ref()).map(|rf| &rf.bitmap),
+            Role::Sender => self.sent.get(i).and_then(|b| b.as_ref()),
+        }
+    }
+
     fn file_bytes_done(&self, i: usize) -> u64 {
         if self.file_complete(i) {
             return self.manifest.files[i].size;
         }
-        match self.files.get(i) {
-            Some(Some(rf)) => {
+        match self.progress_bitmap(i) {
+            Some(bm) if bm.len() > 0 => {
                 let cs = self.manifest.chunk_size as u64;
                 let size = self.manifest.files[i].size;
-                let mut n = rf.bitmap.count() * cs;
-                if size > 0 && rf.bitmap.get(rf.bitmap.len() - 1) {
-                    n = n - cs + (size - (rf.bitmap.len() - 1) * cs);
+                let mut n = bm.count() * cs;
+                if size > 0 && bm.get(bm.len() - 1) {
+                    n = n - cs + (size - (bm.len() - 1) * cs);
                 }
                 n.min(size)
             }
             _ => 0,
         }
+    }
+
+    fn chunk_map(&self, f: u32) -> ChunkMap {
+        let i = f as usize;
+        let n = self.manifest.chunk_count(i);
+        let complete = self.file_complete(i);
+        let bm = self.progress_bitmap(i);
+        let cells_n = n.min(256);
+        let cells = (0..cells_n)
+            .map(|c| {
+                let lo = c * n / cells_n;
+                let hi = ((c + 1) * n / cells_n).max(lo + 1);
+                let have = (lo..hi).filter(|&k| complete || bm.is_some_and(|b| b.get(k))).count() as u64;
+                (have * 255 / (hi - lo)) as u8
+            })
+            .collect();
+        ChunkMap { index: f, chunks: n, cells }
     }
 
     fn bytes_total(&self) -> u64 {
