@@ -2,5 +2,6 @@ version: 1
 bundleID: io.fileshare.mobile
 product: FileShare
 iconPath: AppIcon.png
+infoPath: Info.plist
 resources:
   - Resources/AppIcon.png

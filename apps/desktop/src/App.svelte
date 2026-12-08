@@ -501,7 +501,9 @@
 {:else if sheet?.kind === 'add'}
   <AddSheet
     {blip}
-    nearby={newNearby}
+    {nearby}
+    contacts={peers.flatMap((p) => (p.peer ? [p.peer] : []))}
+    self={status?.peer_id ?? null}
     onAdded={async () => {
       await loadPeers();
       await loadBlip();

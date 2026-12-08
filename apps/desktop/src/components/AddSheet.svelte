@@ -3,17 +3,54 @@
   import Sheet from './Sheet.svelte';
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
+  import QrScanner from './QrScanner.svelte';
   import { api } from '../lib/api';
+  import type { Scanned } from '../lib/qr';
   import type { BlipPerson, BlipStatus, CodeWithQr, PeerRecord } from '../lib/types';
 
   export let blip: BlipStatus | null;
   export let nearby: PeerRecord[];
+  export let contacts: string[] = [];
+  export let self: string | null = null;
+  $: others = nearby.filter((r) => r.peer !== self);
   export let onAdded: () => Promise<void>;
   export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
   export let onOpenSettings: () => void;
   export let onClose: () => void;
 
-  let view: 'menu' | 'mycode' | 'enter' | 'blip' = 'menu';
+  let view: 'menu' | 'mycode' | 'enter' | 'scan' | 'nearby' | 'blip' = 'menu';
+
+  // Nearby devices: refresh while the list is open.
+  let nearbyTimer: ReturnType<typeof setInterval> | null = null;
+  let added = new Set<string>();
+  $: known = new Set([...contacts, ...added]);
+  async function refreshNearby() {
+    nearby = await api.listNearbyPeers().catch(() => nearby);
+  }
+  $: if (view === 'nearby' && !nearbyTimer) {
+    void refreshNearby();
+    nearbyTimer = setInterval(refreshNearby, 2000);
+  } else if (view !== 'nearby' && nearbyTimer) {
+    clearInterval(nearbyTimer);
+    nearbyTimer = null;
+  }
+
+  // Scanned a QR code: pair by its code, or add the contact card.
+  async function onScanned(s: Scanned) {
+    busy = true;
+    try {
+      if (s.kind === 'code') await api.pairCode(s.code);
+      else await api.importQr(s.uri);
+      onNotify('success', 'Contact added.');
+      await onAdded();
+      onClose();
+    } catch (err) {
+      onNotify('error', `Could not add: ${String(err)}`);
+      view = 'menu';
+    } finally {
+      busy = false;
+    }
+  }
 
   // Show my code
   let code: CodeWithQr | null = null;
@@ -71,7 +108,10 @@
       }
     }, 350);
   }
-  onDestroy(() => timer && clearTimeout(timer));
+  onDestroy(() => {
+    if (timer) clearTimeout(timer);
+    if (nearbyTimer) clearInterval(nearbyTimer);
+  });
 
   async function addBlip(p: BlipPerson) {
     try {
@@ -87,6 +127,7 @@
   async function addNearby(r: PeerRecord) {
     try {
       await api.addPeer(r.peer, r.addresses, r.name);
+      added = new Set(added).add(r.peer);
       await onAdded();
       onNotify('success', `${r.name || 'Device'} added.`);
     } catch (e) {
@@ -95,7 +136,14 @@
   }
 
   $: blipReady = !!blip?.available && blip.logged_in;
-  $: title = { menu: 'Add someone', mycode: 'Your code', enter: 'Enter a code', blip: 'Find on Blip' }[view];
+  $: title = {
+    menu: 'Add someone',
+    mycode: 'Your code',
+    enter: 'Enter a code',
+    scan: 'Scan their code',
+    nearby: 'Nearby devices',
+    blip: 'Find on Blip',
+  }[view];
 </script>
 
 <Sheet {title} {onClose} onBack={view === 'menu' ? null : () => (view = 'menu')}>
@@ -106,6 +154,14 @@
         <span class="cell-main">
           <span class="cell-title">Show my code</span>
           <span class="cell-sub">They type it, or scan it, on their device</span>
+        </span>
+        <Icon name="chevron" size={18} />
+      </button>
+      <button type="button" class="cell" onclick={() => (view = 'scan')}>
+        <Icon name="camera" />
+        <span class="cell-main">
+          <span class="cell-title">Scan their code</span>
+          <span class="cell-sub">Use the camera on the QR code they show you</span>
         </span>
         <Icon name="chevron" size={18} />
       </button>
@@ -135,18 +191,20 @@
       {/if}
     </div>
 
-    {#if nearby.length > 0}
-      <h3 class="group-title">Nearby</h3>
-      <div class="group">
-        {#each nearby as r (r.peer)}
-          <div class="cell">
-            <Avatar name={r.name || 'Device'} seed={r.peer} size={36} online />
-            <span class="cell-main"><span class="cell-title">{r.name || 'Unnamed device'}</span></span>
-            <button type="button" class="btn" onclick={() => addNearby(r)}>Add</button>
-          </div>
-        {/each}
-      </div>
-    {/if}
+    <div class="group nearby-entry">
+      <button type="button" class="cell" onclick={() => (view = 'nearby')}>
+        <Icon name="wifi" />
+        <span class="cell-main">
+          <span class="cell-title">Nearby devices</span>
+          <span class="cell-sub">
+            {others.length > 0
+              ? `${others.length} on this network`
+              : 'Devices with FileShare on this network'}
+          </span>
+        </span>
+        <Icon name="chevron" size={18} />
+      </button>
+    </div>
   {:else if view === 'mycode'}
     {#if code}
       <p class="lead">On their device, ask them to tap <b>+</b>, then <b>Enter their code</b>, and type:</p>
@@ -161,6 +219,31 @@
       <p class="hint error">{codeErr}</p>
     {:else}
       <p class="hint">Making a code…</p>
+    {/if}
+  {:else if view === 'scan'}
+    {#if busy}
+      <p class="hint">Adding…</p>
+    {:else}
+      <QrScanner onResult={onScanned} />
+    {/if}
+  {:else if view === 'nearby'}
+    {#if others.length === 0}
+      <p class="hint">Looking for devices with FileShare open on this network…</p>
+    {:else}
+      <div class="group">
+        {#each others as r (r.peer)}
+          <div class="cell">
+            <Avatar name={r.name || 'Device'} seed={r.peer} size={36} online />
+            <span class="cell-main"><span class="cell-title">{r.name || 'Unnamed device'}</span></span>
+            {#if known.has(r.peer)}
+              <span class="muted added"><Icon name="check" size={16} /> Contact</span>
+            {:else}
+              <button type="button" class="btn" onclick={() => addNearby(r)}>Add</button>
+            {/if}
+          </div>
+        {/each}
+      </div>
+      <p class="hint">Added devices stay in your contacts, wherever they are later.</p>
     {/if}
   {:else if view === 'enter'}
     <form onsubmit={submitEntry}>
@@ -278,6 +361,10 @@
   }
 
   .results {
+    margin-top: 12px;
+  }
+
+  .nearby-entry {
     margin-top: 12px;
   }
 
