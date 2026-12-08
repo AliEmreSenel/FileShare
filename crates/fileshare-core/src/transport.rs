@@ -83,11 +83,39 @@ impl fmt::Debug for Link {
     }
 }
 
+/// Recomputes a listener's addresses (e.g. after the network changed).
+pub type AddressSource = std::sync::Arc<dyn Fn() -> Vec<Address> + Send + Sync>;
+
 #[async_trait]
 pub trait Listener: Send {
     async fn accept(&mut self) -> Result<Link>;
     /// Addresses at which peers can reach this listener.
     fn addresses(&self) -> Vec<Address>;
+    /// For listeners whose addresses follow the machine's interfaces (a
+    /// wildcard bind): how to recompute them when the network changes.
+    fn address_source(&self) -> Option<AddressSource> {
+        None
+    }
+}
+
+/// The machine's usable IP addresses, sorted: changes when an interface
+/// comes or goes (Ethernet unplugged, Wi-Fi joined, cellular handover).
+#[cfg(feature = "tcp")]
+pub fn interface_signature() -> Vec<std::net::IpAddr> {
+    let mut v: Vec<std::net::IpAddr> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| !i.is_loopback())
+        .map(|i| i.ip())
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+#[cfg(not(feature = "tcp"))]
+pub fn interface_signature() -> Vec<std::net::IpAddr> {
+    Vec::new()
 }
 
 #[async_trait]
@@ -182,11 +210,16 @@ pub mod tcp {
         }
         fn addresses(&self) -> Vec<Address> {
             let Ok(local) = self.0.local_addr() else { return Vec::new() };
-            expand_unspecified(local)
-                .into_iter()
-                .filter_map(|a| Address::new(format!("tcp://{a}")).ok())
-                .collect()
+            tcp_addresses(local)
         }
+        fn address_source(&self) -> Option<super::AddressSource> {
+            let local = self.0.local_addr().ok()?;
+            local.ip().is_unspecified().then(|| std::sync::Arc::new(move || tcp_addresses(local)) as super::AddressSource)
+        }
+    }
+
+    fn tcp_addresses(local: std::net::SocketAddr) -> Vec<Address> {
+        expand_unspecified(local).into_iter().filter_map(|a| Address::new(format!("tcp://{a}")).ok()).collect()
     }
 
     /// Turn a wildcard bind address (`0.0.0.0:p`, `[::]:p`) into one
@@ -236,6 +269,7 @@ struct MemNetInner {
     listeners: HashMap<String, tokio::sync::mpsc::UnboundedSender<Link>>,
     faults: Faults,
     kill: Vec<tokio::sync::watch::Sender<bool>>,
+    silence: Vec<tokio::sync::watch::Sender<bool>>,
 }
 
 /// A whole in-memory "internet" shared by many [`MemTransport`]s.
@@ -251,6 +285,14 @@ impl MemNetwork {
     }
     pub fn set_faults(&self, f: Faults) {
         self.0.lock().unwrap().faults = f;
+    }
+    /// Make every existing link go silent without an error: writes vanish
+    /// and nothing more arrives, like a cable pulled somewhere upstream.
+    pub fn silence_all_links(&self) {
+        let mut g = self.0.lock().unwrap();
+        for s in g.silence.drain(..) {
+            let _ = s.send(true);
+        }
     }
     /// Abruptly break every existing link (e.g. Wi-Fi → cellular switch).
     pub fn kill_all_links(&self) {
@@ -283,8 +325,13 @@ impl Transport for MemTransport {
             let (a, b) = tokio::io::duplex(256 * 1024);
             let (ktx, krx) = tokio::sync::watch::channel(false);
             g.kill.push(ktx);
+            let (stx, srx) = tokio::sync::watch::channel(false);
+            g.silence.push(stx);
             let f = g.faults.clone();
-            (ChaosIo::new(a, f.clone(), krx.clone()), ChaosIo::new(b, f, krx))
+            (
+                ChaosIo::new(a, f.clone(), krx.clone()).with_silence(srx.clone()),
+                ChaosIo::new(b, f, krx).with_silence(srx),
+            )
         };
         let tx = {
             let g = self.net.0.lock().unwrap();
@@ -330,6 +377,7 @@ pub struct ChaosIo<T> {
     written: u64,
     killed: bool,
     kill: Pin<Box<dyn Future<Output = ()> + Send>>,
+    silence: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl<T> ChaosIo<T> {
@@ -337,7 +385,14 @@ impl<T> ChaosIo<T> {
         let kill = Box::pin(async move {
             let _ = kill.wait_for(|k| *k).await;
         });
-        Self { inner, faults, written: 0, killed: false, kill }
+        Self { inner, faults, written: 0, killed: false, kill, silence: None }
+    }
+    pub fn with_silence(mut self, silence: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.silence = Some(silence);
+        self
+    }
+    fn silent(&self) -> bool {
+        self.silence.as_ref().is_some_and(|s| *s.borrow())
     }
     fn dead(&mut self, cx: &mut Context<'_>) -> bool {
         if !self.killed && self.kill.as_mut().poll(cx).is_ready() {
@@ -356,6 +411,9 @@ impl<T: AsyncRead + Unpin> AsyncRead for ChaosIo<T> {
         if self.dead(cx) {
             return Poll::Ready(Err(broken()));
         }
+        if self.silent() {
+            return Poll::Pending; // nothing will ever arrive
+        }
         Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
@@ -366,6 +424,9 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for ChaosIo<T> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<std::io::Result<usize>> {
         if self.dead(cx) {
             return Poll::Ready(Err(broken()));
+        }
+        if self.silent() {
+            return Poll::Ready(Ok(data.len())); // swallowed
         }
         let mut n = data.len();
         if let Some(cut) = self.faults.cut_after_bytes {

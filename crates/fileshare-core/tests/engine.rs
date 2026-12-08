@@ -32,6 +32,7 @@ fn cfg(dir: &Path) -> NodeConfig {
     c.reconnect_max = Duration::from_millis(300);
     c.tick = Duration::from_millis(25);
     c.flush_every = 8;
+    c.probe_timeout = Duration::from_millis(800);
     c
 }
 
@@ -562,4 +563,22 @@ async fn compressible_data_goes_compressed_and_duplicates_are_copied() {
     // ...and what did cross was mostly compressed.
     assert!(rm.wire_bytes < rm.raw_bytes / 2, "wire {} raw {}", rm.wire_bytes, rm.raw_bytes);
     assert!(rm.flags.iter().any(|f| f & fileshare_core::engine::MAP_DEDUP != 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn network_change_drops_silent_paths_and_reconnects_fast() {
+    let (net, _d, a, b, src, files) = setup().await;
+    let id = offer_and_accept(&a, &b, &src).await;
+    wait(&b.node, id, 10, "data flowing", |t| t.bytes_done > 0).await;
+    // The path dies silently (no reset, no error): without help this is
+    // only noticed by the idle timeout. The OS (or our watcher) reports a
+    // network change, and the transfer moves to a fresh path at once.
+    net.silence_all_links();
+    let started = tokio::time::Instant::now();
+    a.node.network_changed();
+    b.node.network_changed();
+    wait(&b.node, id, 20, "completion over a new path", |t| t.status == Status::Completed).await;
+    // Well under the 5 s idle timeout that would otherwise be the only cure.
+    assert!(started.elapsed() < Duration::from_millis(3500), "took {:?}", started.elapsed());
+    check_received(&b, &files);
 }
