@@ -132,6 +132,12 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
   transfer) is copied locally from disk, re-checked against its hash, and
   never requested. If the copy can't be read back it is fetched instead.
   Identical chunks already on their way are not requested twice.
+* **Network changes.** The node checks the machine's interfaces every
+  two seconds (apps can also call `Node::network_changed` from OS
+  callbacks). On a change it advertises its new addresses at once, resets
+  redial backoff, and pings every session. Sessions that hear nothing back
+  within `probe_timeout` (4 s) are dropped, so transfers move to a working
+  path in seconds instead of waiting for the 45 s idle timeout.
 * **Self-healing.** An active download with nothing in flight (a lost
   reply) is re-pumped on the next tick. A staging file that vanished or
   shrank under the receiver is downloaded again instead of being finalised.

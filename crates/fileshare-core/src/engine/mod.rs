@@ -74,6 +74,8 @@ pub struct NodeConfig {
     pub max_pending_offers_per_peer: usize,
     /// Compress chunks (zstd) for peers that support it, when it helps.
     pub compress: bool,
+    /// After a network change, sessions silent for this long are dropped.
+    pub probe_timeout: Duration,
 }
 
 impl NodeConfig {
@@ -98,6 +100,7 @@ impl NodeConfig {
             max_sessions_per_peer: 4,
             max_pending_offers_per_peer: 16,
             compress: true,
+            probe_timeout: Duration::from_secs(4),
         }
     }
 }
@@ -206,6 +209,9 @@ impl NodeBuilder {
             events,
             st: Mutex::new(state),
             listen_addrs: Mutex::new(self.extra_addresses),
+            listeners: Mutex::new(Vec::new()),
+            net: Mutex::new(NetWatch::default()),
+            epoch: Instant::now(),
             codes: Mutex::new(HashMap::new()),
             shutdown,
         });
@@ -242,11 +248,25 @@ struct Inner {
     events: broadcast::Sender<Event>,
     st: Mutex<State>,
     listen_addrs: Mutex<Vec<Address>>,
+    /// What each listener advertised, and how to recompute it.
+    listeners: Mutex<Vec<(Vec<Address>, Option<crate::transport::AddressSource>)>>,
+    /// Network-change watch: last interface signature, pending probe.
+    net: Mutex<NetWatch>,
+    epoch: Instant,
     codes: Mutex<HashMap<String, CodeSlot>>,
     shutdown: watch::Sender<bool>,
     /// Runtime-adjustable copies of the corresponding config fields.
     display_name: RwLock<Option<String>>,
     download_dir: RwLock<PathBuf>,
+}
+
+#[derive(Default)]
+struct NetWatch {
+    sig: Option<Vec<std::net::IpAddr>>,
+    checked: Option<Instant>,
+    /// Sessions that haven't heard from their peer since this moment are
+    /// closed once the probe window is over.
+    probe: Option<(Instant, u64)>,
 }
 
 struct CodeSlot {
@@ -272,6 +292,8 @@ struct Sess {
     info: LinkInfo,
     close: watch::Sender<bool>,
     feats: Arc<AtomicU8>,
+    /// When we last received anything (ms since the node's epoch).
+    last_rx: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl State {
@@ -565,12 +587,14 @@ impl Node {
 
     fn spawn_listener(&self, mut l: Box<dyn crate::transport::Listener>) {
         {
+            let addrs = l.addresses();
             let mut g = self.inner.listen_addrs.lock().unwrap();
-            for a in l.addresses() {
-                if !g.contains(&a) {
-                    g.push(a);
+            for a in &addrs {
+                if !g.contains(a) {
+                    g.push(a.clone());
                 }
             }
+            self.inner.listeners.lock().unwrap().push((addrs, l.address_source()));
         }
         let node = self.clone();
         let mut shut = self.inner.shutdown.subscribe();
@@ -731,6 +755,7 @@ impl Node {
         let (close_tx, close_rx) = watch::channel(false);
         let queued = Arc::new(AtomicUsize::new(0));
         let feats = Arc::new(AtomicU8::new(0));
+        let last_rx = Arc::new(std::sync::atomic::AtomicU64::new(self.inner.epoch.elapsed().as_millis() as u64));
         let sid;
         let learn;
         {
@@ -742,7 +767,14 @@ impl Node {
                 let old = list.remove(0);
                 let _ = old.close.send(true);
             }
-            list.push(Sess { id: sid, ctl: ctl_tx.clone(), info: info.clone(), close: close_tx, feats: feats.clone() });
+            list.push(Sess {
+                id: sid,
+                ctl: ctl_tx.clone(),
+                info: info.clone(),
+                close: close_tx,
+                feats: feats.clone(),
+                last_rx: last_rx.clone(),
+            });
             st.backoff.remove(&remote);
             if let Some(e) = st.peers.get_mut(&remote) {
                 e.last_seen = crate::store::now_secs();
@@ -846,6 +878,7 @@ impl Node {
                     Ok(Err(e)) => break e.to_string(),
                     Ok(Ok(b)) => b,
                 };
+                last_rx.store(node.inner.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
                 let msg = match Msg::decode(&bytes) {
                     Ok(m) => m,
                     Err(e) => break format!("malformed message: {e}"),
@@ -1522,6 +1555,7 @@ impl Node {
                     _ = shut.changed() => return,
                 }
                 node.tick();
+                node.watch_network();
                 if last_announce.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
                     last_announce = Some(Instant::now());
                     let n = node.clone();
@@ -1529,6 +1563,85 @@ impl Node {
                 }
             }
         });
+    }
+
+    /// Notice the network changing under us (Ethernet unplugged while
+    /// Wi-Fi is up, a phone moving between Wi-Fi and cellular) and recover
+    /// in seconds rather than waiting for timeouts: advertise the new
+    /// addresses at once, probe every session and drop those that went
+    /// silent, and redial without backoff.
+    fn watch_network(&self) {
+        let now = Instant::now();
+        let changed = {
+            let mut w = self.inner.net.lock().unwrap();
+            if let Some((at, since_ms)) = w.probe {
+                if now.duration_since(at) > self.inner.cfg.probe_timeout {
+                    w.probe = None;
+                    let st = self.inner.st.lock().unwrap();
+                    for s in st.sessions.values().flatten() {
+                        // A live path answers our Ping after the probe began.
+                        if s.last_rx.load(Ordering::Relaxed) <= since_ms {
+                            let _ = s.close.send(true);
+                        }
+                    }
+                }
+            }
+            if w.checked.is_some_and(|t| now.duration_since(t) < Duration::from_secs(2)) {
+                return;
+            }
+            w.checked = Some(now);
+            let sig = crate::transport::interface_signature();
+            let changed = w.sig.as_ref().is_some_and(|old| *old != sig);
+            w.sig = Some(sig);
+            if changed {
+                w.probe = Some((now, self.inner.epoch.elapsed().as_millis() as u64));
+            }
+            changed
+        };
+        if changed {
+            self.network_changed_inner(false);
+        }
+    }
+
+    /// Tell the node the network changed (apps can call this from OS
+    /// connectivity callbacks; the node also notices by itself within a
+    /// couple of seconds). Sessions that stay silent for `probe_timeout`
+    /// are dropped and redialled.
+    pub fn network_changed(&self) {
+        self.network_changed_inner(true);
+    }
+
+    fn network_changed_inner(&self, start_probe: bool) {
+        if start_probe {
+            self.inner.net.lock().unwrap().probe = Some((Instant::now(), self.inner.epoch.elapsed().as_millis() as u64));
+        }
+        tracing::info!("network changed; re-announcing and checking connections");
+        {
+            let mut ls = self.inner.listeners.lock().unwrap();
+            let mut g = self.inner.listen_addrs.lock().unwrap();
+            for (old, source) in ls.iter_mut() {
+                let Some(source) = source else { continue };
+                let new = source();
+                g.retain(|a| !old.contains(a) || new.contains(a));
+                for a in &new {
+                    if !g.contains(a) {
+                        g.push(a.clone());
+                    }
+                }
+                *old = new;
+            }
+        }
+        {
+            let mut st = self.inner.st.lock().unwrap();
+            st.backoff.clear();
+            let mut n = 0u64;
+            for s in st.sessions.values().flatten() {
+                n += 1;
+                let _ = s.ctl.send(Msg::Ping { n });
+            }
+        }
+        let node = self.clone();
+        tokio::spawn(async move { node.announce().await });
     }
 
     fn tick(&self) {
