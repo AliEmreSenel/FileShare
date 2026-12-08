@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open } from '@tauri-apps/plugin-dialog';
+import { webApi, webDragDrop, webListen, webPickFiles } from './web';
 import type {
   AppConfig,
   BackendEvent,
@@ -15,7 +16,7 @@ import type {
   TransferSummary,
 } from './types';
 
-export const api = {
+const tauriApi = {
   getStatus: () => invoke<GuiStatus>('get_status'),
   listTransfers: () => invoke<TransferSummary[]>('list_transfers'),
   getTransfer: (id: string) => invoke<TransferSummary>('get_transfer', { id }),
@@ -69,6 +70,11 @@ export const api = {
     invoke<string>('blip_send', { userId, paths }),
 };
 
+/** Built for the browser (served by the FileShare server as a web app). */
+export const isWeb = import.meta.env.VITE_TARGET === 'web';
+
+export const api: typeof tauriApi = isWeb ? (webApi as unknown as typeof tauriApi) : tauriApi;
+
 /** Last component of a path, for showing picked files by name. */
 export function baseName(path: string): string {
   const trimmed = path.replace(/[\\/]+$/, '');
@@ -85,6 +91,7 @@ export function baseName(path: string): string {
 export const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
 
 export async function pickFilesOrFolders(directory: boolean): Promise<string[] | null> {
+  if (isWeb) return webPickFiles(directory);
   const result = await open({
     multiple: !directory,
     directory,
@@ -95,6 +102,7 @@ export async function pickFilesOrFolders(directory: boolean): Promise<string[] |
 }
 
 export async function pickDestinationFolder(defaultPath?: string): Promise<string | null> {
+  if (isWeb) return null;
   const result = await open({
     multiple: false,
     directory: true,
@@ -106,14 +114,17 @@ export async function pickDestinationFolder(defaultPath?: string): Promise<strin
 }
 
 export function listenBackendEvents(cb: (ev: BackendEvent) => void): Promise<UnlistenFn> {
+  if (isWeb) return Promise.resolve(webListen(cb) as unknown as UnlistenFn);
   return listen<BackendEvent>('fileshare://event', (event) => cb(event.payload));
 }
 
 export function listenDeepLinks(cb: (uri: string) => void): Promise<UnlistenFn> {
+  if (isWeb) return Promise.resolve(() => {});
   return listen<string>('fileshare://deep-link', (event) => cb(event.payload));
 }
 
 export function listenTraySend(cb: () => void): Promise<UnlistenFn> {
+  if (isWeb) return Promise.resolve(() => {});
   return listen<void>('fileshare://tray-send', () => cb());
 }
 
@@ -124,6 +135,7 @@ export type DragDropPayload =
   | { type: 'leave' };
 
 export function listenDragDrop(cb: (payload: DragDropPayload) => void): Promise<UnlistenFn> {
+  if (isWeb) return Promise.resolve(webDragDrop(cb));
   return getCurrentWebview().onDragDropEvent((event) => {
     const p = event.payload;
     if (p.type === 'enter') {

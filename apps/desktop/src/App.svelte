@@ -162,6 +162,8 @@
         break;
       case 'session_up':
         online = new Set(online).add(ev.peer);
+        // Someone new may have just been added (a code pairing on their side).
+        if (!peers.some((p) => p.peer === ev.peer)) void loadPeers();
         break;
       case 'session_down': {
         const next = new Set(online);
@@ -171,6 +173,7 @@
       }
       case 'warning':
         notify('info', ev.message);
+        if (ev.peer) void loadPeers();
         break;
     }
   }

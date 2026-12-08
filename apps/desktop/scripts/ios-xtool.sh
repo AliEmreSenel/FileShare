@@ -38,7 +38,7 @@ cp -f "$LIB" "$IOS_DIR/RustLib/libfileshare_desktop_lib.a"
 
 # Swift sources of the exact crate versions the Rust library was built with.
 crate_dir() {
-  cargo metadata --manifest-path "$MANIFEST" --format-version 1 --filter-platform aarch64-apple-ios \
+  (cd "$(dirname "$MANIFEST")" && cargo metadata --manifest-path "$MANIFEST" --format-version 1 --filter-platform aarch64-apple-ios) \
     | python3 -c "import json,sys; m=json.load(sys.stdin); print(next(p['manifest_path'] for p in m['packages'] if p['name']==sys.argv[1]).rsplit('/',1)[0])" "$1"
 }
 vendor() { # <name> <source dir>
