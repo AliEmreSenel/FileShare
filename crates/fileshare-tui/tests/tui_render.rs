@@ -54,6 +54,7 @@ fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> T
                 destination: Some(PathBuf::from("/tmp/dl/docs/spec.pdf")),
                 complete: false,
                 failed: None,
+                priority: Default::default(),
             },
             FileSummary {
                 index: 1,
@@ -66,6 +67,7 @@ fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> T
                 destination: Some(PathBuf::from("/tmp/dl/notes.txt")),
                 complete: false,
                 failed: None,
+                priority: Default::default(),
             },
         ],
         bytes_total: 1024 * 1024 + 2048,
@@ -77,6 +79,11 @@ fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> T
             relayed,
         }],
         created_at: 100,
+        paused_reason: None,
+        waiting_for_unmetered: false,
+        allow_metered: false,
+        rate_limit: None,
+        checking: false,
     }
 }
 
@@ -94,6 +101,9 @@ fn renders_dashboard_with_devices_transfers_speed_eta_and_paths() {
         listen: vec![Address::new("tcp://0.0.0.0:7000").unwrap()],
         discovery: vec!["lan".into(), "rendezvous".into()],
         version: "0.2.0".into(),
+        metered: false,
+        pause_on_metered: false,
+        limits: Default::default(),
     });
     app.update_peers(
         vec![PeerEntry {
@@ -105,6 +115,7 @@ fn renders_dashboard_with_devices_transfers_speed_eta_and_paths() {
             auto_accept: true,
             dest_dir: None,
             preferred_identity: None,
+            limits: Default::default(),
             addresses: vec![Address::new("tcp://10.0.0.2:7000").unwrap()],
             last_seen: 10,
         }],
@@ -214,6 +225,7 @@ fn renders_send_flow_and_code_pair_modals() {
             auto_accept: false,
             dest_dir: None,
             preferred_identity: None,
+            limits: Default::default(),
             addresses: vec![],
             last_seen: 0,
         }],

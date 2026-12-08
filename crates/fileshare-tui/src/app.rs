@@ -1003,6 +1003,7 @@ impl App {
             auto_accept,
             dest_dir: None,
             preferred_identity: None,
+            limits: None,
         }
     }
 }

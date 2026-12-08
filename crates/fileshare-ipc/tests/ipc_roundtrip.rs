@@ -143,6 +143,7 @@ async fn full_transfer_and_methods_over_ipc() {
         auto_accept: Some(false),
         dest_dir: None,
         preferred_identity: None,
+        limits: None,
     })
     .await
     .unwrap();
@@ -388,4 +389,76 @@ async fn peers_nearby_and_jsonrpc_error_handling() {
 
     let _ = shut_tx.send(true);
     let _ = srv.await;
+}
+
+/// Speed limits, priorities and the metered rule are reachable over IPC and
+/// show up in what the UI reads back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transfer_controls_over_ipc() {
+    use fileshare_core::store::{FilePriority, RateLimits};
+    let net = MemNetwork::new();
+    let disc = MemDiscovery::default();
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let (a, _sa, _ha, _ea) = spawn_node_with_ipc(&net, &disc, "Alice", dir_a.path()).await;
+    let (b, _sb, _hb, _eb) = spawn_node_with_ipc(&net, &disc, "Bob", dir_b.path()).await;
+    let b_id = b.status().await.unwrap().peer_id;
+    a.qr_import(b.qr_mine().await.unwrap()).await.unwrap();
+    let a_id = a.status().await.unwrap().peer_id;
+    let src = dir_a.path().join("files");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("one.bin"), vec![1u8; 50_000]).unwrap();
+    std::fs::write(src.join("two.bin"), vec![2u8; 50_000]).unwrap();
+
+    let mut ev = b.subscribe().await.unwrap();
+    let id = a.send(b_id.to_string(), vec![src.clone()], None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(Event::OfferReceived { transfer }) = ev.recv().await {
+                if transfer.id == id {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    b.transfers_set_priority(id, vec![1], FilePriority::High).await.unwrap();
+    b.transfers_set_limit(id, Some(1_000_000)).await.unwrap();
+    b.transfers_allow_metered(id, true).await.unwrap();
+    let t = b.transfers_get(id).await.unwrap();
+    assert_eq!(t.files[1].priority, FilePriority::High);
+    assert_eq!(t.files[0].priority, FilePriority::Normal);
+    assert_eq!(t.rate_limit, Some(1_000_000));
+    assert!(t.allow_metered);
+    // Only the receiver orders files; the sender is told why not.
+    let err = a.transfers_set_priority(id, vec![0], FilePriority::Low).await.unwrap_err();
+    assert!(err.to_string().contains("receiving side"), "{err}");
+
+    b.peers_update(PeersUpdateParams {
+        peer: a_id,
+        name: None,
+        verified: None,
+        auto_accept: None,
+        dest_dir: None,
+        preferred_identity: None,
+        limits: Some(RateLimits { upload: Some(64_000), download: None }),
+    })
+    .await
+    .unwrap();
+    let entry = b.peers_list().await.unwrap().into_iter().find(|p| p.peer == Some(a_id)).unwrap();
+    assert_eq!(entry.limits.upload, Some(64_000));
+
+    b.accept(id, None, None).await.unwrap();
+    for _ in 0..500 {
+        if b.transfers_get(id).await.unwrap().status == Status::Completed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(b.transfers_get(id).await.unwrap().status, Status::Completed);
+    let st = b.status().await.unwrap();
+    assert!(!st.metered);
+    assert_eq!(st.limits, RateLimits::default());
 }

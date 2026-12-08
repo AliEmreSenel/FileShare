@@ -369,7 +369,7 @@ async fn malicious_server_manifest_and_hash_and_chunk_substitution() {
     })
     .await;
     assert!(
-        matches!(summary4.status, Status::Failed { ref reason } if reason.contains("does not match the signed manifest")),
+        matches!(summary4.status, Status::Failed { ref reason } if reason.contains("doesn't match what they offered")),
         "expected clear hash mismatch error, got: {:?}",
         summary4.status
     );
