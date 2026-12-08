@@ -161,6 +161,12 @@ pub struct TurnConfig {
     pub advertise_ip: Option<std::net::IpAddr>,
     /// Allow relaying to loopback/private peers (trusted deployments only).
     pub allow_private_peers: bool,
+    /// Inclusive UDP port range for relayed sockets, e.g. `[49160, 49200]`.
+    /// Publish the same range when running in a container.
+    pub relay_ports: Option<[u16; 2]>,
+    /// Lifetime of the TURN logins handed to clients after authentication
+    /// (needs `shared_secret`). Clients renew them before expiry.
+    pub credential_ttl_secs: u64,
 }
 
 impl Default for TurnConfig {
@@ -175,6 +181,8 @@ impl Default for TurnConfig {
             relay_ip: None,
             advertise_ip: None,
             allow_private_peers: false,
+            relay_ports: None,
+            credential_ttl_secs: 86_400,
         }
     }
 }
@@ -201,6 +209,35 @@ impl ServerConfig {
             .unwrap_or_else(|| self.data_dir.join("server_identity.key"))
     }
 
+    /// `turn:` URLs clients should use: the configured ones, else
+    /// `turn:<public_host>:<bind port>`.
+    pub fn turn_urls(&self) -> Vec<String> {
+        if !self.turn.urls.is_empty() {
+            return self.turn.urls.clone();
+        }
+        match &self.public_host {
+            Some(host) => {
+                let port = self.turn.bind.map(|b| b.port()).unwrap_or(3479);
+                vec![format!("turn:{host}:{port}")]
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Issues per-peer TURN logins when TURN runs with a shared secret.
+    pub fn turn_issuer(&self) -> Option<fileshare_rendezvous::server::TurnIssuer> {
+        let secret = self.turn.shared_secret.as_ref()?;
+        if !self.turn.enabled || secret.len() < 16 {
+            return None;
+        }
+        let urls = self.turn_urls();
+        (!urls.is_empty()).then(|| fileshare_rendezvous::server::TurnIssuer {
+            secret: secret.as_bytes().to_vec(),
+            urls,
+            ttl: std::time::Duration::from_secs(self.turn.credential_ttl_secs.clamp(300, 7 * 86_400)),
+        })
+    }
+
     pub fn effective_limits(&self) -> Limits {
         let l = &self.rendezvous.limits;
         let mut stun = l.stun.clone();
@@ -210,7 +247,8 @@ impl ServerConfig {
             }
         }
         let mut turn = l.turn.clone();
-        if turn.is_empty() && self.turn.enabled && !self.turn.urls.is_empty() {
+        // With a shared secret, clients get URLs with their login instead.
+        if turn.is_empty() && self.turn.enabled && self.turn_issuer().is_none() {
             turn = self.turn.urls.clone();
         }
         Limits {
@@ -336,6 +374,33 @@ impl ServerConfig {
         }
         if let Some(v) = get("FILESHARE_TURN_URLS") {
             self.turn.urls = split_csv(&v);
+        }
+        if let Some(v) = get("FILESHARE_TURN_BIND") {
+            self.turn.bind = Some(parse_val("FILESHARE_TURN_BIND", &v)?);
+        }
+        if let Some(v) = get("FILESHARE_TURN_REALM") {
+            self.turn.realm = Some(v);
+        }
+        if let Some(v) = get("FILESHARE_TURN_SHARED_SECRET") {
+            self.turn.shared_secret = if v.is_empty() { None } else { Some(v) };
+        }
+        if let Some(v) = get("FILESHARE_TURN_RELAY_IP") {
+            self.turn.relay_ip = Some(parse_val("FILESHARE_TURN_RELAY_IP", &v)?);
+        }
+        if let Some(v) = get("FILESHARE_TURN_ADVERTISE_IP") {
+            self.turn.advertise_ip = Some(parse_val("FILESHARE_TURN_ADVERTISE_IP", &v)?);
+        }
+        if let Some(v) = get("FILESHARE_TURN_RELAY_PORTS") {
+            let (lo, hi) = v
+                .split_once('-')
+                .ok_or_else(|| "FILESHARE_TURN_RELAY_PORTS must look like 49160-49200".to_string())?;
+            self.turn.relay_ports = Some([
+                parse_val("FILESHARE_TURN_RELAY_PORTS", lo.trim())?,
+                parse_val("FILESHARE_TURN_RELAY_PORTS", hi.trim())?,
+            ]);
+        }
+        if let Some(v) = get("FILESHARE_TURN_CREDENTIAL_TTL_SECS") {
+            self.turn.credential_ttl_secs = parse_val("FILESHARE_TURN_CREDENTIAL_TTL_SECS", &v)?;
         }
         if let Some(v) = get("FILESHARE_LIMITS_MAX_SIGNAL_BYTES") {
             self.rendezvous.limits.max_signal_bytes =

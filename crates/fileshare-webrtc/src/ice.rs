@@ -1,5 +1,5 @@
 use crate::Config;
-use fileshare_rendezvous::proto::Limits;
+use fileshare_rendezvous::proto::{Limits, TurnCredential};
 use url::Url;
 use webrtc::peer_connection::RTCIceServer;
 
@@ -13,7 +13,7 @@ pub struct TurnServer {
     pub password: String,
 }
 
-pub(crate) fn servers(config: &Config, limits: Option<Limits>) -> Vec<RTCIceServer> {
+pub(crate) fn servers(config: &Config, limits: Option<Limits>, issued: &[TurnCredential]) -> Vec<RTCIceServer> {
     let limits = limits.unwrap_or_default();
     let mut servers = Vec::new();
     for entry in config.stun_servers.iter().chain(&limits.stun).take(MAX_SERVERS) {
@@ -30,6 +30,18 @@ pub(crate) fn servers(config: &Config, limits: Option<Limits>) -> Vec<RTCIceServ
                 username: entry.username.clone(),
                 credential: entry.password.clone(),
             });
+        }
+    }
+    // Short-lived logins issued by the rendezvous server.
+    for cred in issued.iter().take(MAX_SERVERS) {
+        let urls: Vec<String> = cred
+            .urls
+            .iter()
+            .map(|u| normalize(u, "turn"))
+            .filter(|u| u.starts_with("turn:") || u.starts_with("turns:"))
+            .collect();
+        if !urls.is_empty() {
+            add(&mut servers, RTCIceServer { urls, username: cred.username.clone(), credential: cred.password.clone() });
         }
     }
     for entry in limits.turn.iter().take(MAX_SERVERS) {
@@ -109,7 +121,7 @@ mod tests {
             ],
             ..Limits::default()
         };
-        let out = servers(&cfg, Some(limits));
+        let out = servers(&cfg, Some(limits), &[]);
         assert_eq!(out.len(), 6);
         assert_eq!(out[0].urls, vec!["stun:stun.example.com:3478"]);
         assert_eq!(out[1].urls, vec!["stuns:stun2.example.com:5349"]);
