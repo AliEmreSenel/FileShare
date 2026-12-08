@@ -484,16 +484,24 @@ async fn fsh_blip_commands_over_ipc_socket() {
         .unwrap();
     let handler = Arc::new(MockBlipHandler::new());
     let backend = Arc::new(EmbeddedBackend::new(node).with_blip_handler(handler));
-    let sock = dir.path().join("ipc.sock");
+    // A socket path on Unix, a pipe name on Windows (as `--socket` reads it).
+    let sock_str = if cfg!(windows) {
+        format!(
+            "fileshare-test-{}-{}",
+            std::process::id(),
+            dir.path().file_name().unwrap().to_string_lossy()
+        )
+    } else {
+        dir.path().join("ipc.sock").to_str().unwrap().to_string()
+    };
     let (shut_tx, shut_rx) = watch::channel(false);
-    let server = IpcServer::bind(Endpoint::unix(sock.clone()), backend)
+    let server = IpcServer::bind(Endpoint::from_user_arg(&sock_str), backend)
         .await
         .unwrap();
     let srv_task = tokio::spawn(async move {
         server.serve(shut_rx).await.unwrap();
     });
 
-    let sock_str = sock.to_str().unwrap().to_string();
     let send_file = dir.path().join("hello.txt");
     std::fs::write(&send_file, b"hello").unwrap();
     let incoming_tid = "42424242424242424242424242424242";
