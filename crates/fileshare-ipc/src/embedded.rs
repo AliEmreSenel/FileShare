@@ -93,6 +93,10 @@ pub trait BlipHandler: Send + Sync + 'static {
     async fn pause(&self, id: TransferId) -> Result<()>;
     async fn resume(&self, id: TransferId) -> Result<()>;
     async fn cancel(&self, id: TransferId) -> Result<()>;
+    /// Try a failed Blip transfer again.
+    async fn retry(&self, _id: TransferId) -> Result<()> {
+        Err(IpcError::Protocol("retrying Blip transfers is not supported".into()))
+    }
     async fn remove(&self, id: TransferId) -> Result<()>;
     async fn set_level(&self, level: BlipInteropLevel) -> Result<BlipStatus>;
 }
@@ -446,6 +450,11 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn retry(&self, id: TransferId) -> Result<()> {
+        if let Some(ref blip) = self.blip_handler {
+            if blip.transfer_meta(id).is_some() {
+                return blip.retry(id).await;
+            }
+        }
         self.node.retry(id)?;
         Ok(())
     }
