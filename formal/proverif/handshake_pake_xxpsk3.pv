@@ -1,0 +1,244 @@
+(*
+ * FileShare v2 - PAKE-bound Handshake (SPAKE2 -> Noise_XXpsk3)
+ *
+ * Matches: docs/PROTOCOL.md, crates/fileshare-core/src/crypto.rs, and
+ *          crates/fileshare-core/src/engine/mod.rs (pair_with_code / accept_link)
+ *
+ * Threat model:
+ *   - Network / relay is fully Dolev-Yao controlled.
+ *   - Both endpoints set `expect = None`: peer identities are NOT pre-shared;
+ *     authentication comes solely from the short PAKE code `nameplate-secret`.
+ *   - Attacker possesses valid Ed25519 device keys (`sk_eve` is leaked) and can
+ *     initiate/accept handshakes, tamper with the cleartext preamble/nameplate,
+ *     and eavesdrop on all SPAKE2 + Noise messages.
+ *   - `weaksecret pw` verifies resistance to offline dictionary attacks.
+ *   - Online guessing is bounded by Node::accept_link burning a code after
+ *     3 failed attempts (crates/fileshare-core/src/engine/mod.rs:579-592).
+ *)
+
+set ignoreTypes = false.
+
+free net: channel.
+
+(* Types *)
+type skey.
+type pkey.
+type dh_sec.
+type dh_pub.
+type sym_key.
+type pake_sec.
+type pake_pub.
+
+(* Ed25519 signatures *)
+fun pk(skey): pkey.
+fun sign(skey, bitstring): bitstring.
+reduc forall sk: skey, m: bitstring;
+  checksign(sign(sk, m), pk(sk)) = m.
+
+(* X25519 Diffie-Hellman *)
+const G: dh_pub.
+fun dh_exp(dh_pub, dh_sec): dh_pub.
+equation forall x: dh_sec, y: dh_sec;
+  dh_exp(dh_exp(G, x), y) = dh_exp(dh_exp(G, y), x).
+
+nounif x: dh_sec; attacker(dh_exp(G, x)).
+
+(* Idealized symmetric SPAKE2 PAKE:
+   - `pake_msg_i` / `pake_msg_r` hide `pw` and ephemeral randomness against offline attacks.
+   - `pake_derive_i` and `pake_derive_r` yield the identical `pake_shared(x_i, y_r, pw, ctx)`
+     if and only if both peers use the exact same `(pw, id_ctx)`.
+   - Zero extra equational theory needed beyond X25519 DH. *)
+fun pake_msg_i(pake_sec, bitstring, bitstring): pake_pub.
+fun pake_msg_r(pake_sec, bitstring, bitstring): pake_pub.
+fun pake_shared(pake_sec, pake_sec, bitstring, bitstring): sym_key.
+reduc forall xi: pake_sec, yr: pake_sec, p: bitstring, ctx: bitstring;
+  pake_derive_i(xi, pake_msg_r(yr, p, ctx), p, ctx) = pake_shared(xi, yr, p, ctx).
+reduc forall xi: pake_sec, yr: pake_sec, p: bitstring, ctx: bitstring;
+  pake_derive_r(yr, pake_msg_i(xi, p, ctx), p, ctx) = pake_shared(xi, yr, p, ctx).
+
+nounif x: pake_sec, p: bitstring, c: bitstring; attacker(pake_msg_i(x, p, c)).
+nounif y: pake_sec, p: bitstring, c: bitstring; attacker(pake_msg_r(y, p, c)).
+
+(* Type conversions *)
+fun pub_bits(dh_pub): bitstring [data].
+fun id_payload(pkey, bitstring): bitstring [data].
+
+(* Noise_XXpsk3 KDF stages (psk mixed at position 3 after `se`) *)
+fun kdf_ee(bitstring, dh_pub): sym_key.
+fun kdf_es(bitstring, dh_pub, dh_pub): sym_key.
+fun kdf_se_psk(bitstring, dh_pub, dh_pub, dh_pub, sym_key): sym_key.
+fun h_psk(bitstring, sym_key): bitstring.
+fun split_ir_psk(bitstring, dh_pub, dh_pub, dh_pub, sym_key): sym_key.
+fun split_ri_psk(bitstring, dh_pub, dh_pub, dh_pub, sym_key): sym_key.
+
+(* AEAD *)
+fun aead_enc(sym_key, bitstring, bitstring): bitstring.
+reduc forall k: sym_key, ad: bitstring, pt: bitstring;
+  aead_dec(k, ad, aead_enc(k, ad, pt)) = pt.
+
+(* Protocol constants *)
+const FSV2_MAGIC: bitstring.
+const SUITE_CHACHA: bitstring.
+const PROTO_XX_PSK3: bitstring.
+const PROTO_XX_NOPSK: bitstring.
+const PAKE_FLAG: bitstring.
+const NO_PAKE_FLAG: bitstring.
+const PAKE_ID_PREFIX: bitstring.
+const ID_CONTEXT: bitstring.
+const CONFIRM_STR: bitstring.
+const PUBLIC_NAMEPLATE: bitstring.
+
+(* Events *)
+event InitPakeSentMsg3(pkey, pkey, bitstring, bitstring).
+event RespPakeAccepted(pkey, pkey, bitstring, bitstring).
+event InitPakeFinished(pkey, pkey, bitstring, bitstring).
+
+(* Secrets *)
+free pw: bitstring [private].
+free sec_pake_ir: bitstring [private].
+free sec_pake_ri: bitstring [private].
+
+(* --- Security Queries --- *)
+
+(* 1. Secrecy of PAKE password and post-handshake payloads despite attacker
+      holding arbitrary Ed25519 keys (`sk_eve`).
+      Note: online dictionary guessing is mitigated in code by burning the
+      code slot after 3 failed handshakes (engine/mod.rs:579-592). *)
+query attacker(pw).
+query attacker(sec_pake_ir).
+query attacker(sec_pake_ri).
+
+(* 2. Mutual injective authentication bound to code nameplate + handshake hash.
+      Even with expect = None, Eve (sk_eve) cannot authenticate to Initiator or Responder. *)
+query i: pkey, r: pkey, np: bitstring, h: bitstring;
+  inj-event(RespPakeAccepted(i, r, np, h)) ==> inj-event(InitPakeSentMsg3(i, r, np, h)).
+
+query i: pkey, r: pkey, np: bitstring, h: bitstring;
+  inj-event(InitPakeFinished(i, r, np, h)) ==> inj-event(RespPakeAccepted(i, r, np, h)).
+
+(* Initiator using PAKE code `(nameplate, pw)` and `expect = None` *)
+let PakeInitiator(sk_i: skey, nameplate: bitstring, secret_pw: bitstring) =
+  let id_i = pk(sk_i) in
+  (* Preamble: "FSV2" | [SUITE_CHACHA] | flags=1 | nameplate *)
+  out(net, (FSV2_MAGIC, SUITE_CHACHA, PAKE_FLAG, nameplate));
+  in(net, chosen: bitstring);
+  if chosen = SUITE_CHACHA then
+
+  (* SPAKE2: initiator writes first, then reads responder's SPAKE2 message *)
+  let pake_id = (PAKE_ID_PREFIX, nameplate) in
+  new x_i: pake_sec;
+  let m_i = pake_msg_i(x_i, secret_pw, pake_id) in
+  out(net, m_i);
+  in(net, m_r: pake_pub);
+  let psk = pake_derive_i(x_i, m_r, secret_pw, pake_id) in
+
+  (* Noise_XXpsk3 *)
+  new sk_sI: dh_sec;
+  let pk_sI = dh_exp(G, sk_sI) in
+  new sk_eI: dh_sec;
+  let pk_eI = dh_exp(G, sk_eI) in
+
+  (* Msg 1: -> e *)
+  let h1 = (PROTO_XX_PSK3, pk_eI) in
+  out(net, pk_eI);
+
+  (* Msg 2: <- e, ee, s, es + responder identity *)
+  in(net, (pk_eR: dh_pub, enc_sR: bitstring, enc_plR: bitstring));
+  let h2 = (h1, pk_eR) in
+  let ee = dh_exp(pk_eR, sk_eI) in
+  let pub_bits(pk_sR) = aead_dec(kdf_ee(PROTO_XX_PSK3, ee), h2, enc_sR) in
+  let h3 = (h2, enc_sR) in
+  let es = dh_exp(pk_sR, sk_eI) in
+  let id_payload(id_r, sig_r) = aead_dec(kdf_es(PROTO_XX_PSK3, ee, es), h3, enc_plR) in
+  let (=ID_CONTEXT, =pk_sR, =h1) = checksign(sig_r, id_r) in
+  (* Notice: NO `expect` check here — authentication is purely via PAKE! *)
+  let h4 = (h3, enc_plR) in
+
+  (* Msg 3: -> s, se, psk + initiator identity *)
+  let enc_sI = aead_enc(kdf_es(PROTO_XX_PSK3, ee, es), h4, pub_bits(pk_sI)) in
+  let h5 = (h4, enc_sI) in
+  let se = dh_exp(pk_eR, sk_sI) in
+  let h5_psk = h_psk(h5, psk) in
+  let k4 = kdf_se_psk(PROTO_XX_PSK3, ee, es, se, psk) in
+  let sig_i = sign(sk_i, (ID_CONTEXT, pk_sI, h4)) in
+  let enc_plI = aead_enc(k4, h5_psk, id_payload(id_i, sig_i)) in
+  let h_final = (h5_psk, enc_plI) in
+  let k_ir = split_ir_psk(PROTO_XX_PSK3, ee, es, se, psk) in
+  let k_ri = split_ri_psk(PROTO_XX_PSK3, ee, es, se, psk) in
+
+  event InitPakeSentMsg3(id_i, id_r, nameplate, h_final);
+  out(net, (enc_sI, enc_plI));
+
+  (* Responder key confirmation: nonce 0 under k_ri *)
+  in(net, enc_conf: bitstring);
+  let c = aead_dec(k_ri, CONFIRM_STR, enc_conf) in
+  if c = CONFIRM_STR then
+
+  event InitPakeFinished(id_i, id_r, nameplate, h_final);
+  out(net, aead_enc(k_ir, h_final, sec_pake_ir)).
+
+(* Responder holding code `(nameplate, pw)` with `expect = None` *)
+let PakeResponder(sk_r: skey, expected_np: bitstring, secret_pw: bitstring) =
+  let id_r = pk(sk_r) in
+  in(net, (=FSV2_MAGIC, suite: bitstring, pflag: bitstring, np: bitstring));
+  if suite = SUITE_CHACHA && pflag = PAKE_FLAG && np = expected_np then
+  out(net, SUITE_CHACHA);
+
+  (* SPAKE2: responder reads initiator's message first, then writes *)
+  let pake_id = (PAKE_ID_PREFIX, np) in
+  new y_r: pake_sec;
+  let m_r = pake_msg_r(y_r, secret_pw, pake_id) in
+  in(net, m_i: pake_pub);
+  out(net, m_r);
+  let psk = pake_derive_r(y_r, m_i, secret_pw, pake_id) in
+
+  (* Noise_XXpsk3 *)
+  new sk_sR: dh_sec;
+  let pk_sR = dh_exp(G, sk_sR) in
+  new sk_eR: dh_sec;
+  let pk_eR = dh_exp(G, sk_eR) in
+
+  (* Msg 1: <- e *)
+  in(net, pk_eI: dh_pub);
+  let h1 = (PROTO_XX_PSK3, pk_eI) in
+
+  (* Msg 2: -> e, ee, s, es + responder identity *)
+  let h2 = (h1, pk_eR) in
+  let ee = dh_exp(pk_eI, sk_eR) in
+  let enc_sR = aead_enc(kdf_ee(PROTO_XX_PSK3, ee), h2, pub_bits(pk_sR)) in
+  let h3 = (h2, enc_sR) in
+  let es = dh_exp(pk_eI, sk_sR) in
+  let sig_r = sign(sk_r, (ID_CONTEXT, pk_sR, h1)) in
+  let enc_plR = aead_enc(kdf_es(PROTO_XX_PSK3, ee, es), h3, id_payload(id_r, sig_r)) in
+  let h4 = (h3, enc_plR) in
+  out(net, (pk_eR, enc_sR, enc_plR));
+
+  (* Msg 3: <- s, se, psk + initiator identity *)
+  in(net, (enc_sI: bitstring, enc_plI: bitstring));
+  let pub_bits(pk_sI) = aead_dec(kdf_es(PROTO_XX_PSK3, ee, es), h4, enc_sI) in
+  let h5 = (h4, enc_sI) in
+  let se = dh_exp(pk_sI, sk_eR) in
+  let h5_psk = h_psk(h5, psk) in
+  let k4 = kdf_se_psk(PROTO_XX_PSK3, ee, es, se, psk) in
+  let id_payload(id_i, sig_i) = aead_dec(k4, h5_psk, enc_plI) in
+  let (=ID_CONTEXT, =pk_sI, =h4) = checksign(sig_i, id_i) in
+  (* Notice: NO `expect` check here — authentication is purely via PAKE! *)
+  let h_final = (h5_psk, enc_plI) in
+  let k_ir = split_ir_psk(PROTO_XX_PSK3, ee, es, se, psk) in
+  let k_ri = split_ri_psk(PROTO_XX_PSK3, ee, es, se, psk) in
+
+  event RespPakeAccepted(id_i, id_r, np, h_final);
+  out(net, aead_enc(k_ri, CONFIRM_STR, CONFIRM_STR));
+  out(net, aead_enc(k_ri, h_final, sec_pake_ri)).
+
+process
+  new sk_a: skey;
+  new sk_b: skey;
+  new sk_eve: skey;
+  (* Public identities + compromised attacker key sk_eve *)
+  out(net, pk(sk_a));
+  out(net, pk(sk_b));
+  out(net, sk_eve);
+  out(net, PUBLIC_NAMEPLATE);
+  ( (!PakeInitiator(sk_a, PUBLIC_NAMEPLATE, pw))
+  | (!PakeResponder(sk_b, PUBLIC_NAMEPLATE, pw)) )

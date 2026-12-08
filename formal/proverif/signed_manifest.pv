@@ -1,0 +1,233 @@
+(*
+ * FileShare v2 - Signed Manifests, Hash-Root Commitment, and Chunk Integrity
+ *                against a Malicious Relay / Server
+ *
+ * Matches: docs/PROTOCOL.md, docs/ARCHITECTURE.md,
+ *          crates/fileshare-core/src/manifest.rs, and
+ *          crates/fileshare-core/src/engine/mod.rs
+ *
+ * Threat model:
+ *   - The relay / rendezvous server is completely untrusted (Dolev-Yao attacker
+ *     controls `net` AND owns its own compromised Ed25519 key `sk_server`).
+ *   - We model the end-to-end Noise XX channel between Sender `A` (`sk_a`) and
+ *     Receiver `B` (`sk_b`), plus an uninvolved third peer `C` (`sk_c`).
+ *   - We explicitly test:
+ *       1. Secrecy of file contents (`secret_chunk`) against the relay/server.
+ *       2. Manifest integrity: server/relay cannot forge or alter `transfer_id`,
+ *          `sender`, `recipient`, or `file_root` ("server changes hashes").
+ *       3. Recipient binding: a manifest addressed to `B` cannot be accepted by `C`.
+ *       4. Chunk integrity: Receiver only writes chunks matching `chunk_hash`
+ *          and `file_root` committed in the sender-signed manifest.
+ *)
+
+set ignoreTypes = false.
+
+free net: channel.
+
+(* Types *)
+type skey.
+type pkey.
+type dh_sec.
+type dh_pub.
+type sym_key.
+type hash_val.
+type transfer_id.
+
+(* Ed25519 signatures *)
+fun pk(skey): pkey.
+fun sign(skey, bitstring): bitstring.
+reduc forall sk: skey, m: bitstring;
+  checksign(sign(sk, m), pk(sk)) = m.
+
+(* X25519 Diffie-Hellman *)
+const G: dh_pub.
+fun dh_exp(dh_pub, dh_sec): dh_pub.
+equation forall x: dh_sec, y: dh_sec;
+  dh_exp(dh_exp(G, x), y) = dh_exp(dh_exp(G, y), x).
+
+nounif x: dh_sec; attacker(dh_exp(G, x)).
+
+(* Type conversions *)
+fun pub_bits(dh_pub): bitstring [data].
+fun id_payload(pkey, bitstring): bitstring [data].
+
+(* BLAKE3 keyed hashing for chunks and file roots (manifest.rs) *)
+fun chunk_hash(bitstring): hash_val.
+fun file_root(bitstring, bitstring, hash_val): hash_val.
+
+(* Manifest & Wire message constructors *)
+fun manifest_body(transfer_id, pkey, pkey, bitstring, bitstring, bitstring, hash_val): bitstring [data].
+fun signed_manifest(bitstring, bitstring): bitstring [data].
+fun msg_offer(bitstring): bitstring [data].
+fun msg_hashes(transfer_id, hash_val): bitstring [data].
+fun msg_chunk(transfer_id, bitstring): bitstring [data].
+
+(* Noise XX KDF stages *)
+fun kdf_ee(dh_pub): sym_key.
+fun kdf_es(dh_pub, dh_pub): sym_key.
+fun kdf_se(dh_pub, dh_pub, dh_pub): sym_key.
+fun split_sr(dh_pub, dh_pub, dh_pub): sym_key.
+fun split_rs(dh_pub, dh_pub, dh_pub): sym_key.
+
+(* AEAD *)
+fun aead_enc(sym_key, bitstring, bitstring): bitstring.
+reduc forall k: sym_key, ad: bitstring, pt: bitstring;
+  aead_dec(k, ad, aead_enc(k, ad, pt)) = pt.
+
+(* Constants *)
+const PROTO_XX: bitstring.
+const ID_CONTEXT: bitstring.
+const MANIFEST_CONTEXT: bitstring.
+const CONFIRM_STR: bitstring.
+const CHUNK_SIZE_VAL: bitstring.
+const FILE_SIZE_VAL: bitstring.
+const REL_PATH_VAL: bitstring.
+const AD_OFFER: bitstring.
+const AD_HASHES: bitstring.
+const AD_CHUNK: bitstring.
+
+(* Events *)
+event SenderSignedManifest(pkey, pkey, transfer_id, hash_val).
+event SenderOfferedChunk(pkey, pkey, transfer_id, hash_val, bitstring).
+event ReceiverAcceptedManifest(pkey, pkey, transfer_id, hash_val).
+event ReceiverAcceptedChunk(pkey, pkey, transfer_id, hash_val, bitstring).
+
+(* Secret file chunk transferred from A to B *)
+free secret_chunk: bitstring [private].
+
+(* --- Security Queries --- *)
+
+(* 1. Secrecy of file contents against malicious relay/server *)
+query attacker(secret_chunk).
+
+(* 2. Manifest integrity: Receiver only accepts manifests signed by the
+      authenticated session peer for (tid, sender, recipient, file_root) *)
+query s: pkey, r: pkey, tid: transfer_id, root: hash_val;
+  event(ReceiverAcceptedManifest(s, r, tid, root)) ==>
+    event(SenderSignedManifest(s, r, tid, root)).
+
+(* 3. End-to-end chunk & hash integrity (injective):
+      Relay/server cannot alter hashes or substitute file content *)
+query s: pkey, r: pkey, tid: transfer_id, root: hash_val, data: bitstring;
+  inj-event(ReceiverAcceptedChunk(s, r, tid, root, data)) ==>
+    inj-event(SenderOfferedChunk(s, r, tid, root, data)).
+
+(* Sender acts as Noise Initiator, connects to `expect_recip`, signs & sends manifest + chunk *)
+let Sender(sk_s: skey, expect_recip: pkey) =
+  let id_s = pk(sk_s) in
+  new sk_sI: dh_sec; let pk_sI = dh_exp(G, sk_sI) in
+  new sk_eI: dh_sec; let pk_eI = dh_exp(G, sk_eI) in
+
+  (* Noise XX Msg 1: -> e *)
+  let h1 = (PROTO_XX, pk_eI) in
+  out(net, pk_eI);
+
+  (* Noise XX Msg 2: <- e, ee, s, es + responder identity *)
+  in(net, (pk_eR: dh_pub, enc_sR: bitstring, enc_plR: bitstring));
+  let h2 = (h1, pk_eR) in
+  let ee = dh_exp(pk_eR, sk_eI) in
+  let pub_bits(pk_sR) = aead_dec(kdf_ee(ee), h2, enc_sR) in
+  let h3 = (h2, enc_sR) in
+  let es = dh_exp(pk_sR, sk_eI) in
+  let id_payload(id_r, sig_r) = aead_dec(kdf_es(ee, es), h3, enc_plR) in
+  let (=ID_CONTEXT, =pk_sR, =h1) = checksign(sig_r, id_r) in
+  if id_r = expect_recip then
+  let h4 = (h3, enc_plR) in
+
+  (* Noise XX Msg 3: -> s, se + initiator identity *)
+  let enc_sI = aead_enc(kdf_es(ee, es), h4, pub_bits(pk_sI)) in
+  let h5 = (h4, enc_sI) in
+  let se = dh_exp(pk_eR, sk_sI) in
+  let sig_s = sign(sk_s, (ID_CONTEXT, pk_sI, h4)) in
+  let enc_plI = aead_enc(kdf_se(ee, es, se), h5, id_payload(id_s, sig_s)) in
+  let k_sr = split_sr(ee, es, se) in
+  let k_rs = split_rs(ee, es, se) in
+  out(net, (enc_sI, enc_plI));
+
+  (* Responder key confirmation *)
+  in(net, enc_conf: bitstring);
+  let c = aead_dec(k_rs, CONFIRM_STR, enc_conf) in
+  if c = CONFIRM_STR then
+
+  (* Build and sign manifest binding (tid, sender, recipient, file_root) *)
+  new tid: transfer_id;
+  let ch = chunk_hash(secret_chunk) in
+  let root = file_root(CHUNK_SIZE_VAL, FILE_SIZE_VAL, ch) in
+  let m = manifest_body(tid, id_s, id_r, CHUNK_SIZE_VAL, REL_PATH_VAL, FILE_SIZE_VAL, root) in
+  let sig_m = sign(sk_s, (MANIFEST_CONTEXT, m)) in
+  let sm = signed_manifest(m, sig_m) in
+
+  event SenderSignedManifest(id_s, id_r, tid, root);
+  event SenderOfferedChunk(id_s, id_r, tid, root, secret_chunk);
+
+  (* Send Offer, Hashes, and Chunk encrypted on SecureChannel *)
+  out(net, aead_enc(k_sr, AD_OFFER, msg_offer(sm)));
+  out(net, aead_enc(k_sr, AD_HASHES, msg_hashes(tid, ch)));
+  out(net, aead_enc(k_sr, AD_CHUNK, msg_chunk(tid, secret_chunk))).
+
+(* Receiver acts as Noise Responder, verifies manifest, hash list, and chunk *)
+let Receiver(sk_r: skey, expect_sender: pkey) =
+  let id_r = pk(sk_r) in
+  new sk_sR: dh_sec; let pk_sR = dh_exp(G, sk_sR) in
+  new sk_eR: dh_sec; let pk_eR = dh_exp(G, sk_eR) in
+
+  (* Noise XX Msg 1: <- e *)
+  in(net, pk_eI: dh_pub);
+  let h1 = (PROTO_XX, pk_eI) in
+
+  (* Noise XX Msg 2: -> e, ee, s, es + responder identity *)
+  let h2 = (h1, pk_eR) in
+  let ee = dh_exp(pk_eI, sk_eR) in
+  let enc_sR = aead_enc(kdf_ee(ee), h2, pub_bits(pk_sR)) in
+  let h3 = (h2, enc_sR) in
+  let es = dh_exp(pk_eI, sk_sR) in
+  let sig_r = sign(sk_r, (ID_CONTEXT, pk_sR, h1)) in
+  let enc_plR = aead_enc(kdf_es(ee, es), h3, id_payload(id_r, sig_r)) in
+  let h4 = (h3, enc_plR) in
+  out(net, (pk_eR, enc_sR, enc_plR));
+
+  (* Noise XX Msg 3: <- s, se + initiator identity *)
+  in(net, (enc_sI: bitstring, enc_plI: bitstring));
+  let pub_bits(pk_sI) = aead_dec(kdf_es(ee, es), h4, enc_sI) in
+  let h5 = (h4, enc_sI) in
+  let se = dh_exp(pk_sI, sk_eR) in
+  let id_payload(session_peer, sig_i) = aead_dec(kdf_se(ee, es, se), h5, enc_plI) in
+  let (=ID_CONTEXT, =pk_sI, =h4) = checksign(sig_i, session_peer) in
+  if session_peer = expect_sender then
+  let k_sr = split_sr(ee, es, se) in
+  let k_rs = split_rs(ee, es, se) in
+  out(net, aead_enc(k_rs, CONFIRM_STR, CONFIRM_STR));
+
+  (* Receive Offer, Hashes, and Chunk over SecureChannel *)
+  in(net, enc_offer: bitstring);
+  let msg_offer(signed_manifest(m, sig_m)) = aead_dec(k_sr, AD_OFFER, enc_offer) in
+  let manifest_body(tid, m_sender, m_recip, cs, path, fsize, root) = m in
+  (* Verify manifest signature, sender == session_peer, and recipient == self *)
+  let (=MANIFEST_CONTEXT, =m) = checksign(sig_m, m_sender) in
+  if m_sender = session_peer && m_recip = id_r then
+  event ReceiverAcceptedManifest(m_sender, id_r, tid, root);
+
+  in(net, enc_hashes: bitstring);
+  let msg_hashes(=tid, ch) = aead_dec(k_sr, AD_HASHES, enc_hashes) in
+  (* Verify hash list against signed manifest root *)
+  if file_root(cs, fsize, ch) = root then
+
+  in(net, enc_chunk: bitstring);
+  let msg_chunk(=tid, data) = aead_dec(k_sr, AD_CHUNK, enc_chunk) in
+  (* Verify chunk bytes against verified chunk hash *)
+  if chunk_hash(data) = ch then
+  event ReceiverAcceptedChunk(m_sender, id_r, tid, root, data).
+
+process
+  new sk_a: skey;
+  new sk_b: skey;
+  new sk_c: skey;
+  new sk_server: skey;
+  (* Public peer IDs and compromised malicious relay/server key `sk_server` *)
+  out(net, pk(sk_a));
+  out(net, pk(sk_b));
+  out(net, pk(sk_c));
+  out(net, sk_server);
+  ( (!Sender(sk_a, pk(sk_b)))
+  | (!Receiver(sk_b, pk(sk_a)))
+  | (!Receiver(sk_c, pk(sk_a))) )

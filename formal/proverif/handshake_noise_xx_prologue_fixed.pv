@@ -1,0 +1,166 @@
+(*
+ * FileShare v2 - Noise XX Handshake with Preamble Bound into Noise Prologue
+ *
+ * Demonstrates the remediation for the suite-preference downgrade found in
+ * `handshake_noise_xx.pv`: mixing the raw cleartext preamble (offered suites,
+ * flags, nameplate) into the Noise handshake prologue causes any MITM
+ * modification of the offered suite list to break handshake hash agreement,
+ * making suite-preference downgrade impossible (`NegotiatedSuite(..., SUITE_AESGCM)`
+ * becomes unreachable / FALSE).
+ *)
+
+set ignoreTypes = false.
+
+free net: channel.
+
+type skey.
+type pkey.
+type dh_sec.
+type dh_pub.
+type sym_key.
+type suite_id.
+
+fun pk(skey): pkey.
+fun sign(skey, bitstring): bitstring.
+reduc forall sk: skey, m: bitstring;
+  checksign(sign(sk, m), pk(sk)) = m.
+
+const G: dh_pub.
+fun dh_exp(dh_pub, dh_sec): dh_pub.
+equation forall x: dh_sec, y: dh_sec;
+  dh_exp(dh_exp(G, x), y) = dh_exp(dh_exp(G, y), x).
+
+nounif x: dh_sec; attacker(dh_exp(G, x)).
+
+fun pub_bits(dh_pub): bitstring [data].
+fun id_payload(pkey, bitstring): bitstring [data].
+
+fun kdf_ee(suite_id, dh_pub): sym_key.
+fun kdf_es(suite_id, dh_pub, dh_pub): sym_key.
+fun kdf_se(suite_id, dh_pub, dh_pub, dh_pub): sym_key.
+fun split_ir(suite_id, dh_pub, dh_pub, dh_pub): sym_key.
+fun split_ri(suite_id, dh_pub, dh_pub, dh_pub): sym_key.
+
+fun aead_enc(sym_key, bitstring, bitstring): bitstring.
+reduc forall k: sym_key, ad: bitstring, pt: bitstring;
+  aead_dec(k, ad, aead_enc(k, ad, pt)) = pt.
+
+const FSV2_MAGIC: bitstring.
+const ID_CONTEXT: bitstring.
+const CONFIRM_STR: bitstring.
+const SUITE_CHACHA: suite_id.
+const SUITE_AESGCM: suite_id.
+const NO_PAKE_FLAG: bitstring.
+const EMPTY_NAMEPLATE: bitstring.
+
+event InitSentMsg3(pkey, pkey, suite_id, bitstring).
+event RespAccepted(pkey, pkey, suite_id, bitstring).
+event InitFinished(pkey, pkey, suite_id, bitstring).
+event NegotiatedSuite(pkey, pkey, suite_id).
+
+free sec_ir: bitstring [private].
+free sec_ri: bitstring [private].
+
+query attacker(sec_ir).
+query attacker(sec_ri).
+
+query i: pkey, r: pkey, s: suite_id, h: bitstring;
+  inj-event(RespAccepted(i, r, s, h)) ==> inj-event(InitSentMsg3(i, r, s, h)).
+
+query i: pkey, r: pkey, s: suite_id, h: bitstring;
+  inj-event(InitFinished(i, r, s, h)) ==> inj-event(RespAccepted(i, r, s, h)).
+
+(* With the preamble bound into the Noise prologue, an active MITM can NO LONGER
+   downgrade two ChaCha-capable peers to SUITE_AESGCM! Expected: TRUE. *)
+query i: pkey, r: pkey;
+  event(NegotiatedSuite(i, r, SUITE_AESGCM)) ==> false.
+
+let I_with_suite(sk_i: skey, pk_r_expect: pkey, chosen: suite_id, preamble: bitstring) =
+  let id_i = pk(sk_i) in
+  new sk_sI: dh_sec; let pk_sI = dh_exp(G, sk_sI) in
+  new sk_eI: dh_sec; let pk_eI = dh_exp(G, sk_eI) in
+
+  (* Preamble is mixed into initial handshake hash h0 *)
+  let h1 = (chosen, preamble, pk_eI) in
+  out(net, pk_eI);
+
+  in(net, (pk_eR: dh_pub, enc_sR: bitstring, enc_plR: bitstring));
+  let h2 = (h1, pk_eR) in
+  let ee = dh_exp(pk_eR, sk_eI) in
+  let pub_bits(pk_sR) = aead_dec(kdf_ee(chosen, ee), h2, enc_sR) in
+  let h3 = (h2, enc_sR) in
+  let es = dh_exp(pk_sR, sk_eI) in
+  let id_payload(id_r, sig_r) = aead_dec(kdf_es(chosen, ee, es), h3, enc_plR) in
+  let (=ID_CONTEXT, =pk_sR, =h1) = checksign(sig_r, id_r) in
+  if id_r = pk_r_expect then
+  let h4 = (h3, enc_plR) in
+
+  let enc_sI = aead_enc(kdf_es(chosen, ee, es), h4, pub_bits(pk_sI)) in
+  let h5 = (h4, enc_sI) in
+  let se = dh_exp(pk_eR, sk_sI) in
+  let sig_i = sign(sk_i, (ID_CONTEXT, pk_sI, h4)) in
+  let enc_plI = aead_enc(kdf_se(chosen, ee, es, se), h5, id_payload(id_i, sig_i)) in
+  let h_final = (h5, enc_plI) in
+
+  event InitSentMsg3(id_i, id_r, chosen, h_final);
+  out(net, (enc_sI, enc_plI));
+
+  in(net, enc_conf: bitstring);
+  let c = aead_dec(split_ri(chosen, ee, es, se), CONFIRM_STR, enc_conf) in
+  if c = CONFIRM_STR then
+
+  event InitFinished(id_i, id_r, chosen, h_final);
+  event NegotiatedSuite(id_i, id_r, chosen);
+  out(net, aead_enc(split_ir(chosen, ee, es, se), h_final, sec_ir)).
+
+let Initiator(sk_i: skey, pk_r_expect: pkey) =
+  let preamble = (FSV2_MAGIC, SUITE_CHACHA, SUITE_AESGCM, NO_PAKE_FLAG, EMPTY_NAMEPLATE) in
+  out(net, preamble);
+  in(net, chosen_raw: suite_id);
+  if chosen_raw = SUITE_CHACHA then I_with_suite(sk_i, pk_r_expect, SUITE_CHACHA, preamble)
+  else if chosen_raw = SUITE_AESGCM then I_with_suite(sk_i, pk_r_expect, SUITE_AESGCM, preamble).
+
+let R_with_suite(sk_r: skey, pk_i_expect: pkey, chosen: suite_id, preamble: bitstring) =
+  let id_r = pk(sk_r) in
+  new sk_sR: dh_sec; let pk_sR = dh_exp(G, sk_sR) in
+  new sk_eR: dh_sec; let pk_eR = dh_exp(G, sk_eR) in
+
+  in(net, pk_eI: dh_pub);
+  let h1 = (chosen, preamble, pk_eI) in
+  let h2 = (h1, pk_eR) in
+  let ee = dh_exp(pk_eI, sk_eR) in
+  let enc_sR = aead_enc(kdf_ee(chosen, ee), h2, pub_bits(pk_sR)) in
+  let h3 = (h2, enc_sR) in
+  let es = dh_exp(pk_eI, sk_sR) in
+  let sig_r = sign(sk_r, (ID_CONTEXT, pk_sR, h1)) in
+  let enc_plR = aead_enc(kdf_es(chosen, ee, es), h3, id_payload(id_r, sig_r)) in
+  let h4 = (h3, enc_plR) in
+  out(net, (pk_eR, enc_sR, enc_plR));
+
+  in(net, (enc_sI: bitstring, enc_plI: bitstring));
+  let pub_bits(pk_sI) = aead_dec(kdf_es(chosen, ee, es), h4, enc_sI) in
+  let h5 = (h4, enc_sI) in
+  let se = dh_exp(pk_sI, sk_eR) in
+  let id_payload(id_i, sig_i) = aead_dec(kdf_se(chosen, ee, es, se), h5, enc_plI) in
+  let (=ID_CONTEXT, =pk_sI, =h4) = checksign(sig_i, id_i) in
+  if id_i = pk_i_expect then
+  let h_final = (h5, enc_plI) in
+
+  event RespAccepted(id_i, id_r, chosen, h_final);
+  out(net, aead_enc(split_ri(chosen, ee, es, se), CONFIRM_STR, CONFIRM_STR));
+  out(net, aead_enc(split_ri(chosen, ee, es, se), h_final, sec_ri)).
+
+let Responder(sk_r: skey, pk_i_expect: pkey) =
+  in(net, (=FSV2_MAGIC, s1: suite_id, s2: suite_id, =NO_PAKE_FLAG, =EMPTY_NAMEPLATE));
+  let preamble = (FSV2_MAGIC, s1, s2, NO_PAKE_FLAG, EMPTY_NAMEPLATE) in
+  if s1 = SUITE_CHACHA then (out(net, SUITE_CHACHA); R_with_suite(sk_r, pk_i_expect, SUITE_CHACHA, preamble))
+  else if s1 = SUITE_AESGCM then (out(net, SUITE_AESGCM); R_with_suite(sk_r, pk_i_expect, SUITE_AESGCM, preamble))
+  else if s2 = SUITE_CHACHA then (out(net, SUITE_CHACHA); R_with_suite(sk_r, pk_i_expect, SUITE_CHACHA, preamble))
+  else if s2 = SUITE_AESGCM then (out(net, SUITE_AESGCM); R_with_suite(sk_r, pk_i_expect, SUITE_AESGCM, preamble)).
+
+process
+  new sk_a: skey;
+  new sk_b: skey;
+  out(net, pk(sk_a));
+  out(net, pk(sk_b));
+  ( (!Initiator(sk_a, pk(sk_b))) | (!Responder(sk_b, pk(sk_a))) )
