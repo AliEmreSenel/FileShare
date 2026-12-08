@@ -15,6 +15,15 @@ pub struct GuiPrefs {
     pub notify_offers: bool,
     /// Show OS notification when a transfer finishes.
     pub notify_completions: bool,
+    /// Blip accounts kept as contacts, whether or not the Blip server lists
+    /// them as contacts of ours.
+    pub blip_contacts: Vec<SavedBlipContact>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedBlipContact {
+    pub user_id: String,
+    pub name: String,
 }
 
 impl Default for GuiPrefs {
@@ -24,6 +33,7 @@ impl Default for GuiPrefs {
             mailbox_opt_in: false,
             notify_offers: true,
             notify_completions: true,
+            blip_contacts: Vec::new(),
         }
     }
 }

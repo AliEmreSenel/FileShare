@@ -341,11 +341,35 @@ pub async fn start_embedded_backend(
         tcp_bind: None,
         display_name: None,
     };
-    let daemon = fileshare_daemon::start_embedded(opts).await.map_err(|e| format!("failed to start FileShare: {e}"))?;
+    let extensions = crate::daemon_extensions();
+    if extensions.iter().any(|e| e.name() == "blip") {
+        enable_blip_on_first_start(&opts.config_path);
+    }
+    let daemon = fileshare_daemon::start_embedded_with(opts, extensions)
+        .await
+        .map_err(|e| format!("failed to start FileShare: {e}"))?;
     let backend: Arc<dyn Backend> = daemon.backend.clone();
     // The app owns the daemon for its whole life.
     std::mem::forget(daemon);
     Ok(ConnectedBackend { backend, mode: BackendMode::Embedded, download_dir })
+}
+
+/// A build with the Blip extension starts with Blip on, so signing in is
+/// all it takes to use it.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+fn enable_blip_on_first_start(config_path: &Path) {
+    if config_path.exists() {
+        return;
+    }
+    let Ok(mut cfg) = fileshare_daemon::config::DaemonConfig::load_or_default(config_path) else {
+        return;
+    };
+    cfg.discovery.blip = true;
+    cfg.discovery.blip_level = fileshare_daemon::config::BlipLevel::Full;
+    cfg.transports.blip = true;
+    if let Err(e) = cfg.save(config_path) {
+        tracing::warn!("could not write {}: {e}", config_path.display());
+    }
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]

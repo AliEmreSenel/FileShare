@@ -65,7 +65,15 @@ impl EmbeddedDaemon {
 
 /// Start the daemon in this process without an IPC endpoint.
 pub async fn start_embedded(opts: DaemonOptions) -> Result<EmbeddedDaemon, BoxError> {
-    let started = start(opts, Vec::new()).await?;
+    start_embedded_with(opts, Vec::new()).await
+}
+
+/// [`start_embedded`] with daemon extensions (as [`run_daemon_with`]).
+pub async fn start_embedded_with(
+    opts: DaemonOptions,
+    extensions: Vec<Arc<dyn extension::DaemonExtension>>,
+) -> Result<EmbeddedDaemon, BoxError> {
+    let started = start(opts, extensions).await?;
     Ok(EmbeddedDaemon {
         backend: started.backend,
         node: started.node,
