@@ -24,12 +24,18 @@ pub struct PluginBundle {
     pub discovery: DiscoverySet,
     /// Connected rendezvous servers (mailbox, signalling).
     pub rendezvous: Vec<RendezvousHandle>,
+    /// The relay transport (rendezvous servers and peer relays).
+    pub relay_pool: Option<RelayPoolHandle>,
 }
 
 #[cfg(feature = "rendezvous")]
 pub type RendezvousHandle = fileshare_rendezvous::client::RendezvousClient;
 #[cfg(not(feature = "rendezvous"))]
 pub type RendezvousHandle = ();
+#[cfg(feature = "rendezvous")]
+pub type RelayPoolHandle = fileshare_rendezvous::pool::RelayPool;
+#[cfg(not(feature = "rendezvous"))]
+pub type RelayPoolHandle = ();
 
 /// Register all enabled transports, discovery backends, and advertised addresses.
 pub fn register_plugins(
@@ -74,7 +80,7 @@ pub fn register_plugins_with_config(
     // ---- Feature-gated plugin hooks ----------------------------------------
     let (b, quic) = register_nat_quic(builder, &cfg, identity);
     builder = b;
-    let (b, d, rendezvous) = register_rendezvous(builder, &cfg, identity, quic.as_ref());
+    let (b, d, rendezvous, relay_pool) = register_rendezvous(builder, &cfg, identity, quic.as_ref());
     builder = b;
     for item in d {
         builder = builder.discovery(item.clone());
@@ -106,6 +112,7 @@ pub fn register_plugins_with_config(
         PluginBundle {
             discovery,
             rendezvous,
+            relay_pool,
         },
     ))
 }
@@ -203,23 +210,25 @@ fn register_rendezvous(
     cfg: &DaemonConfig,
     identity: &Identity,
     quic: Option<&QuicHandle>,
-) -> (NodeBuilder, Vec<Arc<dyn Discovery>>, Vec<RendezvousHandle>) {
+) -> (NodeBuilder, Vec<Arc<dyn Discovery>>, Vec<RendezvousHandle>, Option<RelayPoolHandle>) {
     let _ = quic;
     #[allow(unused_mut)]
     let mut clients: Vec<RendezvousHandle> = Vec::new();
     let discoveries: Vec<Arc<dyn Discovery>> = Vec::new();
-    if !cfg.discovery.rendezvous && !cfg.transports.relay && !cfg.mailbox.enabled && !cfg.transports.ice {
-        return (builder, discoveries, clients);
+    let peer_relays = !cfg.relay.use_relays.is_empty() || cfg.relay.find_relays;
+    if !cfg.discovery.rendezvous && !cfg.transports.relay && !cfg.mailbox.enabled && !cfg.transports.ice && !peer_relays {
+        return (builder, discoveries, clients, None);
     }
     #[cfg(feature = "rendezvous")]
     {
         let mut builder = builder;
         let mut discoveries = discoveries;
-        let passes = crate::relay::parse_passes(&cfg.relay.passes, identity);
+        let mut template = fileshare_rendezvous::client::ClientConfig::new("");
+        template.passes = crate::relay::parse_passes(&cfg.relay.passes, identity);
+        let pool = fileshare_rendezvous::pool::RelayPool::new(identity.clone(), template);
         for url in &cfg.discovery.rendezvous_servers {
-            let mut ccfg = fileshare_rendezvous::client::ClientConfig::new(url.as_str());
-            ccfg.passes = passes.clone();
-            match fileshare_rendezvous::client::RendezvousClient::start(ccfg, identity.clone()) {
+            let added = if cfg.transports.relay { pool.add_home(url, None) } else { pool.add_quiet(url, None) };
+            match added {
                 Ok(client) => {
                     if cfg.discovery.rendezvous {
                         discoveries.push(Arc::new(client.clone()) as Arc<dyn Discovery>);
@@ -247,15 +256,31 @@ fn register_rendezvous(
                     }
                     clients.push(client.clone());
                     if cfg.transports.relay {
-                        builder = builder.advertise(client.relay_address());
-                        builder = builder.transport(Arc::new(client) as Arc<dyn Transport>);
+                        builder = builder.advertise(pool.address_via(&client));
                     }
                     tracing::info!(%url, "registered rendezvous server");
                 }
                 Err(e) => tracing::warn!(%url, "invalid rendezvous server: {e}"),
             }
         }
-        return (builder, discoveries, clients);
+        // Peer relays we stay reachable through: "ws://host:port[/v2/ws]#<relay id>".
+        for spec in &cfg.relay.use_relays {
+            match crate::relay::parse_relay_spec(spec) {
+                Ok((url, pin)) => match pool.add_home(&url, pin) {
+                    Ok(client) => {
+                        builder = builder.advertise(pool.address_via(&client));
+                        tracing::info!(%url, pinned = pin.is_some(), "using peer relay");
+                    }
+                    Err(e) => tracing::warn!(%url, "invalid peer relay: {e}"),
+                },
+                Err(e) => tracing::warn!(spec, "invalid relay.use_relays entry: {e}"),
+            }
+        }
+        if cfg.transports.relay || peer_relays {
+            builder = builder.transport(Arc::new(pool.clone()) as Arc<dyn Transport>);
+            tracing::info!("registered transport: relay pool");
+        }
+        return (builder, discoveries, clients, Some(pool));
     }
     #[cfg(not(feature = "rendezvous"))]
     {
@@ -263,7 +288,7 @@ fn register_rendezvous(
             "rendezvous/relay enabled in config, but daemon was built without cargo feature `rendezvous`"
         );
     }
-    (builder, discoveries, clients)
+    (builder, discoveries, clients, None)
 }
 
 /// Backend tuning for the decentralised discovery crate: `[discovery.backends.*]`

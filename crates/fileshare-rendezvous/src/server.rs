@@ -245,6 +245,8 @@ enum Outbound {
 
 struct ConnHandle {
     peer: PeerId,
+    /// Client address (after trusted proxy headers).
+    addr: SocketAddr,
     ctl_tx: mpsc::Sender<Outbound>,
     data_tx: mpsc::Sender<Outbound>,
     close_tx: watch::Sender<bool>,
@@ -523,6 +525,8 @@ pub struct Hub {
     state: Mutex<HubState>,
     shutdown: watch::Sender<bool>,
     global_bucket: Option<Mutex<TokenBucket>>,
+    /// Connections with a reachability probe in flight.
+    probing: Arc<Mutex<HashSet<u64>>>,
 }
 
 /// Releases a session slot when the session ends.
@@ -555,6 +559,7 @@ impl Hub {
             state: Mutex::new(HubState::default()),
             shutdown,
             global_bucket,
+            probing: Arc::default(),
         })
     }
 
@@ -870,6 +875,7 @@ impl Hub {
                     cid,
                     ConnHandle {
                         peer: authed_peer,
+                        addr: peer_addr,
                         ctl_tx,
                         data_tx,
                         close_tx,
@@ -1430,6 +1436,36 @@ impl Hub {
                     self.send_ordered_with_data(other_conn, ServerMsg::RelayClose { chan: other_chan });
                 }
             }
+            ClientMsg::Probe { id, port } => {
+                let (ctl_tx, ip) = {
+                    let st = self.state.lock().unwrap();
+                    let Some(c) = st.conns.get(&conn_id) else { return };
+                    let v = (c.ctl_tx.clone(), c.addr.ip());
+                    drop(st);
+                    if port == 0 || !self.probing.lock().unwrap().insert(conn_id) {
+                        self.send_ctl(conn_id, ServerMsg::Error {
+                            id: Some(id),
+                            code: "busy".into(),
+                            message: "one probe at a time, to a non-zero port".into(),
+                        });
+                        return;
+                    }
+                    v
+                };
+                let target = SocketAddr::new(ip, port);
+                let probing = self.probing.clone();
+                tokio::spawn(async move {
+                    let (server, error) = match probe_hub(target).await {
+                        Ok(p) => (Some(p), None),
+                        Err(e) => (None, Some(e)),
+                    };
+                    probing.lock().unwrap().remove(&conn_id);
+                    let msg = ServerMsg::Probe { id, target: format!("ws://{target}/v2/ws"), server, error };
+                    if let Ok(json) = msg.encode_json() {
+                        let _ = ctl_tx.send(Outbound::Text(json)).await;
+                    }
+                });
+            }
             ClientMsg::Present { id, passes } => {
                 let grant = self.grant_for(&peer, &passes, now);
                 {
@@ -1814,6 +1850,14 @@ impl<S: Send + Sync> FromRequestParts<S> for MaybeConnectInfo {
             .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
         Ok(MaybeConnectInfo(addr))
     }
+}
+
+/// Open `ws://target/v2/ws` and return the key in its challenge.
+async fn probe_hub(target: SocketAddr) -> Result<PeerId, String> {
+    crate::pool::describe_relay(&format!("ws://{target}/v2/ws"), Duration::from_secs(5))
+        .await
+        .map(|(id, _)| id)
+        .map_err(|e| e.to_string())
 }
 
 /// Client IP set by a trusted reverse proxy: the first `X-Forwarded-For`

@@ -11,8 +11,8 @@ path = "src/main.rs"
 
 [features]
 default = ["rendezvous", "nat", "discovery-lan", "discovery-mainline", "discovery-kad", "discovery-nostr", "webrtc"]
-rendezvous = ["dep:fileshare-rendezvous", "dep:async-trait"]
-nat = ["dep:fileshare-nat", "dep:futures", "dep:async-trait"]
+rendezvous = ["dep:fileshare-rendezvous", "dep:async-trait", "dep:axum"]
+nat = ["dep:fileshare-nat", "fileshare-nat/port-mapping", "dep:futures", "dep:async-trait"]
 discovery-lan = ["dep:fileshare-discovery", "fileshare-discovery/lan"]
 discovery-mainline = ["dep:fileshare-discovery", "fileshare-discovery/mainline"]
 discovery-kad = ["dep:fileshare-discovery", "fileshare-discovery/kad"]
@@ -23,6 +23,7 @@ webrtc = ["dep:fileshare-webrtc"]
 rustls = { workspace = true }
 fileshare-webrtc = { path = "../fileshare-webrtc", optional = true }
 fileshare-rendezvous = { path = "../fileshare-rendezvous", optional = true }
+axum = { workspace = true, optional = true }
 fileshare-nat = { path = "../fileshare-nat", optional = true }
 futures = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }

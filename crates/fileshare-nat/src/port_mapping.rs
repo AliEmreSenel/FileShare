@@ -28,6 +28,16 @@ impl RouterMapping {
         Ok(Self(PortMapping::start(config)))
     }
 
+    /// Forward a TCP port (e.g. a peer relay's WebSocket listener).
+    pub fn start_tcp(port: u16, description: &str) -> Result<Self> {
+        let port = NonZeroU16::new(port).ok_or_else(|| Error::malformed("TCP port zero"))?;
+        let config = Config::new(Protocol::Tcp, port)
+            .methods([Method::Pcp, Method::NatPmp, Method::Upnp])
+            .description(description)
+            .lifetime(Duration::from_secs(1800));
+        Ok(Self(PortMapping::start(config)))
+    }
+
     pub fn address(&self) -> Option<SocketAddr> {
         self.0.mapping().map(|mapping| mapping.external.into())
     }

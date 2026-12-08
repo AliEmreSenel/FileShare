@@ -147,6 +147,32 @@ pub async fn handle_relay(b: Arc<dyn Backend>, cmd: RelayCmd, json: bool) -> Res
                     println!("  {}", pass_line(p));
                 }
             }
+            let sv = &st["serving"];
+            if sv.is_object() {
+                let mode = sv["mode"].as_str().unwrap_or("off");
+                if mode == "off" {
+                    println!("Serving as a relay: off");
+                } else {
+                    println!("Serving as a relay: {mode}, listening on {}", sv["listening"].as_str().unwrap_or("-"));
+                    if let Some(e) = sv["error"].as_str() {
+                        println!("  error: {e}");
+                    }
+                    match sv["reachable"].as_bool() {
+                        Some(true) => println!("  reachable from the internet"),
+                        Some(false) => println!("  not reachable from the rendezvous server (forward the port, or set relay.public_url)"),
+                        None => println!("  reachability not checked yet"),
+                    }
+                    if let Some(u) = sv["share"].as_str() {
+                        println!("  others use it with: relay.use_relays = [\"{u}\"]");
+                    }
+                    if sv["advertised"] == json!(true) {
+                        println!("  listed in the public relay directory");
+                    }
+                }
+                for u in sv["using"].as_array().cloned().unwrap_or_default() {
+                    println!("Using directory relay: {}", u.as_str().unwrap_or("?"));
+                }
+            }
             for s in st["servers"].as_array().cloned().unwrap_or_default() {
                 println!();
                 println!("{}  ({})", s["url"].as_str().unwrap_or("?"), s["access"].as_str().unwrap_or("open"));

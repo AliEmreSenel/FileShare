@@ -15,8 +15,9 @@ use fileshare_core::{
     manifest::TransferId,
     store::{write_atomic, Status},
     wire::Role,
-    Error,
 };
+#[cfg(feature = "rendezvous")]
+use fileshare_core::Error;
 use std::{collections::HashSet, path::PathBuf, time::Duration};
 use tokio::sync::watch;
 

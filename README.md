@@ -39,6 +39,11 @@ What you get
   with per-peer rate limits, daily/monthly quotas, global bandwidth and
   channel caps, and per-IP connection limits. A pass holder behind NAT stays
   reachable by anyone, and that traffic counts against the holder's quota.
+- **Peer relays.** A device with a reachable port can relay for others
+  (`[relay] serve = "auto"`), by default only for peers it issued a pass to.
+  Relays can list themselves in a public directory on the mainline DHT, and
+  devices behind NAT can find relays there that accept them
+  (`find_relays = true`) or use specific ones (`use_relays`).
 - **Extensible.** The core only knows the `Transport`, `SecureSuite`,
   `Discovery` and `StateStore` traits. Each backend is its own crate behind
   a cargo feature and a runtime toggle.
@@ -101,6 +106,17 @@ lan = true
 mainline = false      # opt-in: publishes your addresses to a public DHT
 kad = false
 nostr = false
+
+[relay]
+passes = []           # relay passes issued to this device (fsh relay pass add)
+use_relays = []       # peer relays to stay reachable through: "ws://host:port/v2/ws#<relay id>"
+find_relays = false   # look for relays that accept us in the public DHT directory
+serve = "off"         # "auto": relay for others once reachable; "on": always
+listen = "0.0.0.0:7480"
+advertise = true      # list our relay in the public directory when serving
+[relay.policy]        # same keys as the server's [rendezvous.relay]
+access = "pass"
+trusted_issuers = ["self"]
 ```
 
 Testing
@@ -111,6 +127,7 @@ cargo test --workspace                 # unit, protocol, engine and chaos tests
 scripts/e2e-relay.sh                   # real binaries: server + 2 daemons over the relay,
                                        # pause, server crash and receiver crash mid-transfer
 scripts/e2e-relay-pass.sh              # relay passes: who may relay, and who pays
+scripts/e2e-peer-relay.sh              # a device serving as a relay for a peer behind NAT
 ```
 
 `docs/BUILDING.md` covers mobile and desktop builds.

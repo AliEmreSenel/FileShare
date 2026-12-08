@@ -8,6 +8,8 @@ pub mod mailbox;
 pub mod plugins;
 #[cfg(feature = "rendezvous")]
 pub mod relay;
+#[cfg(feature = "rendezvous")]
+pub mod relay_serve;
 
 use crate::{
     config::{DaemonConfig, DaemonConfigHandler},
@@ -133,12 +135,27 @@ pub async fn run_daemon_with(
     let shut_tx_ipc = shut_tx.clone();
 
     #[cfg(feature = "rendezvous")]
-    let relay_methods = Arc::new(relay::RelayMethods::new(
-        cfg_shared.clone(),
-        Some(opts.config_path.clone()),
-        identity.clone(),
-        bundle.rendezvous.clone(),
-    ));
+    let relay_methods = {
+        let status =
+            relay_serve::start(cfg_shared.clone(), identity.clone(), bundle.relay_pool.clone(), shut_rx.clone()).await;
+        if let Some(pool) = bundle.relay_pool.clone() {
+            relay_serve::spawn_finder(
+                cfg_shared.clone(),
+                identity.clone(),
+                pool,
+                node.clone(),
+                status.clone(),
+                shut_rx.clone(),
+            );
+        }
+        Arc::new(relay::RelayMethods::new(
+            cfg_shared.clone(),
+            Some(opts.config_path.clone()),
+            identity.clone(),
+            bundle.relay_pool.clone(),
+            Some(status),
+        ))
+    };
     let cfg_handler = Arc::new(DaemonConfigHandler::new(
         cfg_shared,
         Some(opts.config_path.clone()),

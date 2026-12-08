@@ -20,6 +20,8 @@ pub mod kad;
 pub mod lan;
 #[cfg(feature = "mainline")]
 pub mod mainline;
+#[cfg(feature = "mainline")]
+pub mod relay_directory;
 #[cfg(feature = "nostr")]
 pub mod nostr;
 
