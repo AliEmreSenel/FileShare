@@ -2268,7 +2268,9 @@ name = "fileshare-desktop"
 version = "0.2.0"
 dependencies = [
  "fileshare-core",
+ "fileshare-daemon",
  "fileshare-ipc",
+ "libc",
  "qrcode",
  "serde",
  "serde_json",
