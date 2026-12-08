@@ -154,6 +154,7 @@ jobs:
           bun install --frozen-lockfile || bun install
           bun run build
           bunx tauri android init
+          python3 scripts/android-patch.py src-tauri/gen/android
           bunx tauri android build --apk --target aarch64
 
       - name: Upload Android APK
@@ -176,6 +177,12 @@ jobs:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
 
       - uses: Swatinem/rust-cache@v2
+
+      - name: Build the iOS share extension (SwiftPM)
+        working-directory: apps/desktop/ios
+        run: |
+          xcodebuild -scheme ShareExtension -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO build
 
       - name: Build unsigned iOS app via Tauri
         working-directory: apps/desktop
