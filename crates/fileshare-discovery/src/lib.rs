@@ -15,6 +15,8 @@ mod common;
 pub mod config;
 
 #[cfg(feature = "kad")]
+pub mod ipns;
+#[cfg(feature = "kad")]
 pub mod kad;
 #[cfg(feature = "lan")]
 pub mod lan;

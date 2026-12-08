@@ -61,7 +61,7 @@ tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots", "
 mdns-sd = "0.22"
 socket2 = "0.6"
 mainline = "8.0"
-libp2p = { version = "0.57", default-features = false, features = ["kad", "tcp", "quic", "dns", "noise", "yamux", "identify", "tokio", "macros", "ed25519"] }
+libp2p = { version = "0.57", default-features = false, features = ["kad", "tcp", "quic", "dns", "noise", "yamux", "identify", "tokio", "macros", "ed25519", "rsa"] }
 k256 = { version = "0.14", features = ["schnorr"] }
 sha2 = "0.10"
 hex = "0.4"
