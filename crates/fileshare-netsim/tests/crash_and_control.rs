@@ -237,10 +237,14 @@ async fn cancel_from_either_side_during_chaos_cleans_staging() {
         matches!(t.status, Status::Cancelled { .. })
     })
     .await;
-    assert!(matches!(
-        sa2.status,
-        Status::Cancelled { by_local: false, ref reason } if reason == "receiver-abort"
-    ));
+    assert!(
+        matches!(
+            sa2.status,
+            Status::Cancelled { by_local: false, ref reason } if reason == "receiver-abort"
+        ),
+        "sender status after heal: {:?}",
+        sa2.status
+    );
     assert_received_tree_exact(&b.download_dir(), &[]);
     a.assert_outside_untouched();
     b.assert_outside_untouched();
