@@ -16,6 +16,7 @@
 
   let selected: Record<number, boolean> = Object.fromEntries(offer.files.map((f) => [f.index, true]));
   let destDir = offer.dest_dir || defaultDownloadDir;
+  let showWords = false;
 
   $: name = offer.peer_name || `Device ${offer.peer_fingerprint.slice(0, 6)}`;
   $: deciding = offer.status === 'AwaitingDecision';
@@ -31,18 +32,21 @@
 </script>
 
 <Sheet title={deciding ? `From ${name}` : offer.role === 'Receiver' ? `From ${name}` : `To ${name}`} {onClose}>
-  {#if !offer.peer_verified}
+  <!-- Only worth asking before accepting something from someone we haven't
+       verified; once files are moving it's too late to matter. -->
+  {#if deciding && !offer.peer_verified}
     <div class="group sas">
-      <div class="sas-head">
+      <button type="button" class="sas-head" onclick={() => (showWords = !showWords)} aria-expanded={showWords}>
         <Icon name="shield" size={18} />
-        <span>Check that {name} sees the same words</span>
-      </div>
-      <div class="words">
-        {#each words as w}<span>{w}</span>{/each}
-      </div>
-      <button type="button" class="btn plain" onclick={() => onVerifyPeer(offer.peer)}>
-        They match
+        <span>Not verified yet · {showWords ? 'hide' : 'check safety words'}</span>
       </button>
+      {#if showWords}
+        <p class="sas-hint">Ask {name} if they see the same words.</p>
+        <div class="words">
+          {#each words as w}<span>{w}</span>{/each}
+        </div>
+        <button type="button" class="btn plain" onclick={() => onVerifyPeer(offer.peer)}>They match</button>
+      {/if}
     </div>
   {/if}
 
@@ -119,7 +123,7 @@
 
 <style>
   .sas {
-    padding: 14px 16px 8px;
+    padding: 10px 16px 6px;
     margin-bottom: 4px;
   }
 
@@ -127,6 +131,19 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    width: 100%;
+    padding: 0 0 6px;
+    background: none;
+    border: 0;
+    font: inherit;
+    font-size: 14px;
+    color: var(--text-2);
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .sas-hint {
+    margin: 4px 0 0;
     font-size: 14px;
     color: var(--text-2);
   }

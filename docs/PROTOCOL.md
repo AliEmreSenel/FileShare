@@ -61,8 +61,19 @@ per direction, and any AEAD failure closes the session.
 
 Messages are postcard-encoded `wire::Msg`: Hello, Offer, OfferReply,
 GetHashes, Hashes, Request, Chunk, Control, Resume, Done, Error, Ping,
-Pong, FileFailed and Profile. Decoders enforce size bounds, and any decode
-error closes the session.
+Pong, FileFailed, Profile, ChunkZ and Have. Decoders enforce size bounds,
+and any decode error closes the session.
+
+`Hello.features` says what else a peer understands. A sender sends
+`ChunkZ` (a zstd-compressed chunk) only to peers that list `zstd`, and only
+when compression saves at least ~6%. It doesn't try for well-known
+compressed formats (images, video, audio, archives), and a file whose
+chunks keep failing to shrink is only re-probed every 32nd chunk. The
+receiver decompresses into a buffer no larger than the maximum chunk size
+and checks the hash of the result exactly as for `Chunk`. A receiver sends
+`Have { id, file, ranges }` (batched, about twice a second) for chunks it
+has verified and stored, to peers that list `have`. That lets the sender
+show what really arrived rather than what it sent.
 
 `Profile { name }` follows `Hello` on every session, and is sent again when
 the name changes. It is the only way a device name travels between
@@ -116,6 +127,11 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
   destination. The transfer ends `Completed` if any file arrived, or
   `Failed` if none could (partial data is then kept, so a retry after the
   file is restored resumes).
+* **Dedup.** The receiver knows every chunk's hash before it asks for
+  it. A chunk identical to one it already stored (in any file of the
+  transfer) is copied locally from disk, re-checked against its hash, and
+  never requested. If the copy can't be read back it is fetched instead.
+  Identical chunks already on their way are not requested twice.
 * **Self-healing.** An active download with nothing in flight (a lost
   reply) is re-pumped on the next tick. A staging file that vanished or
   shrank under the receiver is downloaded again instead of being finalised.

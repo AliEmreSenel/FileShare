@@ -29,11 +29,22 @@ export interface FileSummary {
   failed?: string | null;
 }
 
-/** Which chunks of one file are across, as up to 256 cells (0 none .. 255 all). */
-export interface ChunkMap {
-  index: number;
+/**
+ * The whole transfer as one bar (torrent-style): accepted files end to end
+ * at their real size, in up to 512 cells.
+ */
+export interface TransferMap {
+  total_bytes: number;
+  chunk_size: number;
   chunks: number;
-  cells: number[];
+  /** Per cell: share of its chunks verified, 0..255. */
+  done: number[];
+  /** Per cell: 1 in flight, 2 sent (not confirmed yet), 4 copied (dedup), 8 failed. */
+  flags: number[];
+  files: { index: number; offset: number; size: number }[];
+  wire_bytes: number;
+  raw_bytes: number;
+  dedup_bytes: number;
 }
 
 export interface TransferSummary {

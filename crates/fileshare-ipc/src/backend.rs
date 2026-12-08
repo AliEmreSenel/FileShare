@@ -15,7 +15,7 @@ use crate::{
 use async_trait::async_trait;
 use fileshare_core::{
     discovery::PeerRecord,
-    engine::{ChunkMap, Event, TransferSummary},
+    engine::{Event, TransferMap, TransferSummary},
     id::PeerId,
     manifest::TransferId,
     store::PeerEntry,
@@ -34,9 +34,9 @@ pub trait Backend: Send + Sync + 'static {
     async fn subscribe(&self) -> Result<broadcast::Receiver<Event>>;
     async fn transfers_list(&self) -> Result<Vec<TransferSummary>>;
     async fn transfers_get(&self, id: TransferId) -> Result<TransferSummary>;
-    /// Which chunks of each file are across (empty if unknown, e.g. Blip).
-    async fn transfers_chunks(&self, _id: TransferId) -> Result<Vec<ChunkMap>> {
-        Ok(Vec::new())
+    /// The transfer as one bar of chunk states (empty if unknown, e.g. Blip).
+    async fn transfers_map(&self, _id: TransferId) -> Result<TransferMap> {
+        Ok(TransferMap::default())
     }
     async fn send(
         &self,
@@ -167,9 +167,9 @@ async fn dispatch_inner(backend: &dyn Backend, req: &RpcRequest) -> Result<serde
             }
             Ok(serde_json::Value::Array(items))
         }
-        methods::TRANSFERS_CHUNKS => {
+        methods::TRANSFERS_MAP => {
             let p: TransferIdParams = parse_params(&req.params)?;
-            Ok(serde_json::to_value(backend.transfers_chunks(p.id).await?)?)
+            Ok(serde_json::to_value(backend.transfers_map(p.id).await?)?)
         }
         methods::TRANSFERS_GET => {
             let p: TransferIdParams = parse_params(&req.params)?;

@@ -252,7 +252,7 @@ export const webApi = {
       .map((id: string) => summary(l.client.summary(id)));
   },
   getTransfer: async (id: string) => summary((await start()).client.summary(id)),
-  transferChunks: async (id: string) => (await start()).client.chunkMap(id) ?? [],
+  transferMap: async (id: string) => (await start()).client.transferMap(id),
   sendFiles: async (to: string, paths: string[], message?: string | null) => {
     const l = await start();
     return l.client.sendFiles(to, sources(paths), { message: message ?? null });

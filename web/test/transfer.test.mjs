@@ -244,9 +244,13 @@ test("FileshareClient fails only the file that broke and delivers the rest", asy
     assert.equal(transfer.bytesDone, transfer.bytesTotal);
     assert.equal(transfer.bytesTotal, good.length);
     for (const side of [alice, bob]) {
-      const map = side.chunkMap(id).find((m) => m.index === 0);
-      assert.equal(map.chunks, 4);
-      assert.deepEqual(map.cells, [255, 255, 255, 255]);
+      const map = side.transferMap(id);
+      assert.equal(map.chunks, 7);
+      assert.equal(map.files.length, 3);
+      assert.equal(map.total_bytes, good.length + changed.length + vanished.length);
+      assert.ok(map.flags.some((f) => f & 8), "failed files are marked");
+      // Everything that isn't part of a failed file is verified.
+      map.done.forEach((d, c) => assert.ok(map.flags[c] & 8 || d === 255, `cell ${c}`));
     }
   } finally {
     alice.close();

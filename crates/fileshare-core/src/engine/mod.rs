@@ -20,7 +20,7 @@
 pub mod events;
 mod fsio;
 
-pub use events::{ChunkMap, Event, FileSummary, TransferSummary};
+pub use events::{Event, FileSpan, FileSummary, TransferMap, TransferSummary, MAP_DEDUP, MAP_FAILED, MAP_IN_FLIGHT, MAP_SENT};
 
 use crate::{
     crypto::{self, HandshakeParams, PakeCode, SecureChannel, SecureSuite},
@@ -39,7 +39,7 @@ use std::{
     fs::File,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU8, AtomicUsize, Ordering},
         Arc, Mutex, RwLock,
     },
     time::Duration,
@@ -72,6 +72,8 @@ pub struct NodeConfig {
     pub keep_partial_on_cancel: bool,
     pub max_sessions_per_peer: usize,
     pub max_pending_offers_per_peer: usize,
+    /// Compress chunks (zstd) for peers that support it, when it helps.
+    pub compress: bool,
 }
 
 impl NodeConfig {
@@ -95,6 +97,7 @@ impl NodeConfig {
             keep_partial_on_cancel: false,
             max_sessions_per_peer: 4,
             max_pending_offers_per_peer: 16,
+            compress: true,
         }
     }
 }
@@ -268,6 +271,7 @@ struct Sess {
     ctl: mpsc::UnboundedSender<Msg>,
     info: LinkInfo,
     close: watch::Sender<bool>,
+    feats: Arc<AtomicU8>,
 }
 
 impl State {
@@ -726,6 +730,7 @@ impl Node {
         let (serve_tx, serve_rx) = mpsc::unbounded_channel::<ServeReq>();
         let (close_tx, close_rx) = watch::channel(false);
         let queued = Arc::new(AtomicUsize::new(0));
+        let feats = Arc::new(AtomicU8::new(0));
         let sid;
         let learn;
         {
@@ -737,7 +742,7 @@ impl Node {
                 let old = list.remove(0);
                 let _ = old.close.send(true);
             }
-            list.push(Sess { id: sid, ctl: ctl_tx.clone(), info: info.clone(), close: close_tx });
+            list.push(Sess { id: sid, ctl: ctl_tx.clone(), info: info.clone(), close: close_tx, feats: feats.clone() });
             st.backoff.remove(&remote);
             if let Some(e) = st.peers.get_mut(&remote) {
                 e.last_seen = crate::store::now_secs();
@@ -765,7 +770,13 @@ impl Node {
         let _ = ctl_tx.send(Msg::Hello {
             version: PROTOCOL_VERSION,
             agent: self.inner.cfg.agent.clone(),
-            features: vec!["resume".into(), "pause".into(), "file-failed".into(), "profile".into()],
+            features: {
+                let mut f: Vec<String> = ["resume", "pause", "file-failed", "profile", "have"].map(String::from).to_vec();
+                if self.inner.cfg.compress {
+                    f.push("zstd".into());
+                }
+                f
+            },
         });
         let _ = ctl_tx.send(Msg::Profile { name: self.display_name() });
 
@@ -797,11 +808,13 @@ impl Node {
         let node = self.clone();
         let q2 = queued.clone();
         let ctl2 = ctl_tx.clone();
+        let f2 = feats.clone();
         let server = tokio::spawn(async move {
             let mut serve_rx = serve_rx;
             while let Some(req) = serve_rx.recv().await {
                 q2.fetch_sub(1, Ordering::Relaxed);
-                match node.read_chunk(remote, &req) {
+                let zstd = f2.load(Ordering::Relaxed) & FEAT_ZSTD != 0;
+                match node.read_chunk(remote, &req, zstd) {
                     Ok(Some(msg)) => {
                         if data_tx.send(msg).await.is_err() {
                             break;
@@ -821,7 +834,7 @@ impl Node {
         let mut rclose = close_rx;
         tokio::spawn(async move {
             let mut rx = rx;
-            let ctx = SessCtx { peer: remote, sid, ctl: ctl_tx, serve: serve_tx, queued };
+            let ctx = SessCtx { peer: remote, sid, ctl: ctl_tx, serve: serve_tx, queued, feats };
             node.on_session_up(&ctx);
             let reason = loop {
                 let frame = tokio::select! {
@@ -888,10 +901,18 @@ impl Node {
 
     fn on_msg(&self, ctx: &SessCtx, msg: Msg) -> Result<()> {
         match msg {
-            Msg::Hello { version, .. } => {
+            Msg::Hello { version, features, .. } => {
                 if version != PROTOCOL_VERSION {
                     return Err(Error::Unsupported(format!("peer speaks protocol {version}")));
                 }
+                let mut bits = 0;
+                if self.inner.cfg.compress && features.iter().any(|f| f == "zstd") {
+                    bits |= FEAT_ZSTD;
+                }
+                if features.iter().any(|f| f == "have") {
+                    bits |= FEAT_HAVE;
+                }
+                ctx.feats.store(bits, Ordering::Relaxed);
             }
             Msg::Ping { n } => {
                 let _ = ctx.ctl.send(Msg::Pong { n });
@@ -902,12 +923,27 @@ impl Node {
             Msg::GetHashes { id, file, start, count } => self.on_get_hashes(ctx, id, file, start, count),
             Msg::Hashes { id, file, start, hashes } => self.on_hashes(ctx, id, file, start, hashes),
             Msg::Request { id, file, ranges } => self.on_request(ctx, id, file, ranges),
-            Msg::Chunk { id, file, index, data } => self.on_chunk(ctx, id, file, index, data),
+            Msg::Chunk { id, file, index, data } => {
+                let wire = data.len();
+                self.on_chunk(ctx, id, file, index, data, wire)
+            }
+            Msg::ChunkZ { id, file, index, data } => {
+                // Bounded: a chunk never decompresses past the largest chunk size.
+                match zstd::bulk::decompress(&data, crate::manifest::MAX_CHUNK_SIZE as usize) {
+                    Ok(raw) => self.on_chunk(ctx, id, file, index, raw, data.len()),
+                    Err(e) => self.emit(Event::Warning {
+                        id: Some(id),
+                        peer: Some(ctx.peer),
+                        message: format!("chunk {index} of file {file} did not decompress ({e}); asking again"),
+                    }),
+                }
+            }
             Msg::Control { id, control } => self.on_control(ctx, id, control),
             Msg::Resume { id, role, manifest_digest, paused } => self.on_resume(ctx, id, role, manifest_digest, paused),
             Msg::Done { id } => self.on_done(ctx, id),
             Msg::Error { id, code, message } => self.on_error(ctx, id, code, message),
             Msg::FileFailed { id, file, reason } => self.on_file_failed(ctx, id, file, reason),
+            Msg::Have { id, file, ranges } => self.on_have(ctx, id, file, ranges),
             Msg::Profile { name } => self.on_profile(ctx, name),
         }
         Ok(())
@@ -1094,8 +1130,8 @@ impl Node {
     /// Runs on the per-session server task (not under the lock while reading).
     /// A file that can no longer be served (gone, changed, unreadable) is
     /// failed on its own; the rest of the transfer carries on.
-    fn read_chunk(&self, peer: PeerId, req: &ServeReq) -> std::result::Result<Option<Msg>, Msg> {
-        let (path, off, len, expect) = {
+    fn read_chunk(&self, peer: PeerId, req: &ServeReq, zstd: bool) -> std::result::Result<Option<Msg>, Msg> {
+        let (path, off, len, expect, try_zstd) = {
             let mut st = self.inner.st.lock().unwrap();
             let Some(t) = st.transfers.get_mut(&req.id) else { return Ok(None) };
             if t.rec.peer != peer
@@ -1117,7 +1153,8 @@ impl Node {
             let Some(hs) = t.sender_hashes(req.file, self.inner.store.as_ref()) else { return Ok(None) };
             let expect = hs[req.index as usize];
             let len = t.manifest.chunk_len(f, req.index);
-            (t.rec.sources[f].clone(), req.index * t.manifest.chunk_size as u64, len, expect)
+            let try_zstd = zstd && t.worth_compressing(f);
+            (t.rec.sources[f].clone(), req.index * t.manifest.chunk_size as u64, len, expect, try_zstd)
         };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
         let mut buf = vec![0u8; len as usize];
@@ -1133,8 +1170,20 @@ impl Node {
         };
         match problem {
             None => {
-                self.note_sent(&req.id, req.file, req.index);
-                Ok(Some(Msg::Chunk { id: req.id, file: req.file, index: req.index, data: buf }))
+                let raw = buf.len();
+                let (msg, won) = match try_zstd.then(|| zstd::bulk::compress(&buf, 3)) {
+                    // Keep it only if it saves a meaningful amount.
+                    Some(Ok(z)) if z.len() + z.len() / 16 < raw => {
+                        (Msg::ChunkZ { id: req.id, file: req.file, index: req.index, data: z }, Some(true))
+                    }
+                    tried => (Msg::Chunk { id: req.id, file: req.file, index: req.index, data: buf }, tried.map(|_| false)),
+                };
+                let wire = match &msg {
+                    Msg::ChunkZ { data, .. } | Msg::Chunk { data, .. } => data.len(),
+                    _ => raw,
+                };
+                self.note_sent(&req.id, req.file, req.index, raw, wire, won);
+                Ok(Some(msg))
             }
             Some(reason) => {
                 self.fail_file(&req.id, req.file, reason.clone());
@@ -1145,10 +1194,20 @@ impl Node {
 
     /// Sender: remember a chunk went out, and report progress now and then
     /// (the receiver reports its own as chunks arrive).
-    fn note_sent(&self, id: &TransferId, file: u32, index: u64) {
+    fn note_sent(&self, id: &TransferId, file: u32, index: u64, raw: usize, wire: usize, compressed: Option<bool>) {
         let progress = {
             let mut st = self.inner.st.lock().unwrap();
             let Some(t) = st.transfers.get_mut(id) else { return };
+            t.raw_bytes += raw as u64;
+            t.wire_bytes += wire as u64;
+            if let Some(z) = t.zstats.get_mut(file as usize) {
+                z.tries += 1;
+                match compressed {
+                    Some(true) => z.misses = 0,
+                    Some(false) => z.misses = z.misses.saturating_add(1),
+                    None => {}
+                }
+            }
             let count = t.manifest.chunk_count(file as usize);
             let Some(slot) = t.sent.get_mut(file as usize) else { return };
             let bm = slot.get_or_insert_with(|| Bitmap::new(count));
@@ -1169,11 +1228,10 @@ impl Node {
         }
     }
 
-    /// Which chunks of each accepted file are across, for a detailed view.
-    pub fn chunk_map(&self, id: &TransferId) -> Option<Vec<ChunkMap>> {
+    /// The whole transfer as one bar of chunk states, for a detailed view.
+    pub fn transfer_map(&self, id: &TransferId) -> Option<TransferMap> {
         let st = self.inner.st.lock().unwrap();
-        let t = st.transfers.get(id)?;
-        Some(t.rec.accepted.iter().map(|&f| t.chunk_map(f)).collect())
+        Some(st.transfers.get(id)?.map())
     }
 
     /// Give up on one file of a transfer. Completes (or fails) the transfer
@@ -1243,9 +1301,11 @@ impl Node {
         }
     }
 
-    fn on_chunk(&self, ctx: &SessCtx, id: TransferId, file: u32, index: u64, data: Vec<u8>) {
+    fn on_chunk(&self, ctx: &SessCtx, id: TransferId, file: u32, index: u64, data: Vec<u8>, wire: usize) {
         let r = self.with_transfer(&ctx.peer, &id, |st, id| {
             let t = st.transfers.get_mut(&id).unwrap();
+            t.wire_bytes += wire as u64;
+            t.raw_bytes += data.len() as u64;
             t.on_chunk(file, index, &data, &self.inner.cfg, self.inner.store.as_ref())
         });
         let Some(r) = r else { return };
@@ -1255,20 +1315,52 @@ impl Node {
             }
             Err(e) => self.fail(&id, e.to_string()),
             Ok(out) => {
-                for (index, path) in out.files_completed {
-                    self.emit(Event::FileCompleted { id, index, path });
-                }
-                if out.progress {
-                    if let Some((d, t)) = self.progress(&id) {
-                        self.emit(Event::Progress { id, bytes_done: d, bytes_total: t });
-                    }
-                }
-                if out.transfer_completed {
-                    self.send_all(&ctx.peer, Msg::Done { id });
-                    self.emit_update(&id);
-                }
+                self.apply_outcome(&ctx.peer, id, out);
                 self.pump_peer(&ctx.peer);
             }
+        }
+    }
+
+    fn apply_outcome(&self, peer: &PeerId, id: TransferId, out: ChunkOutcome) {
+        for (index, path) in out.files_completed {
+            self.emit(Event::FileCompleted { id, index, path });
+        }
+        if out.progress {
+            if let Some((d, t)) = self.progress(&id) {
+                self.emit(Event::Progress { id, bytes_done: d, bytes_total: t });
+            }
+        }
+        if out.transfer_completed {
+            self.send_all(peer, Msg::Done { id });
+            self.emit_update(&id);
+        }
+    }
+
+    /// Sender: the receiver confirms chunks it has verified and stored.
+    fn on_have(&self, ctx: &SessCtx, id: TransferId, file: u32, ranges: Vec<ChunkRange>) {
+        let progress = self.with_transfer(&ctx.peer, &id, |st, id| {
+            let t = st.transfers.get_mut(&id).unwrap();
+            if t.rec.role != Role::Sender || (file as usize) >= t.manifest.files.len() {
+                return None;
+            }
+            let count = t.manifest.chunk_count(file as usize);
+            let bm = t.acked[file as usize].get_or_insert_with(|| Bitmap::new(count));
+            for r in &ranges {
+                for i in r.start..r.start.saturating_add(r.count as u64).min(count) {
+                    bm.set(i);
+                }
+            }
+            t.acks_seen = true;
+            let now = Instant::now();
+            if t.last_progress.is_none_or(|p| now.duration_since(p) > Duration::from_millis(250)) {
+                t.last_progress = Some(now);
+                Some((t.bytes_done(), t.bytes_total()))
+            } else {
+                None
+            }
+        });
+        if let Some(Some((bytes_done, bytes_total))) = progress {
+            self.emit(Event::Progress { id, bytes_done, bytes_total });
         }
     }
 
@@ -1380,21 +1472,39 @@ impl Node {
     // ----- scheduling ------------------------------------------------------
 
     fn pump_peer(&self, peer: &PeerId) {
-        let mut st = self.inner.st.lock().unwrap();
-        let sessions: Vec<Sess> = st.sessions(peer).to_vec();
-        if sessions.is_empty() {
-            return;
-        }
-        let ids: Vec<TransferId> = st
-            .transfers
-            .values()
-            .filter(|t| t.rec.peer == *peer && t.rec.role == Role::Receiver && t.rec.status == Status::Active)
-            .map(|t| t.rec.id)
-            .collect();
-        for id in ids {
-            let t = st.transfers.get_mut(&id).unwrap();
-            for (si, m) in t.pump(&self.inner.cfg, &sessions) {
-                let _ = sessions[si].ctl.send(m);
+        // Chunks identical to ones we already hold are copied locally instead
+        // of fetched; finishing those can free more work, so go round again
+        // (bounded, so one call never hogs the lock).
+        for _ in 0..64 {
+            let outcomes = {
+                let mut st = self.inner.st.lock().unwrap();
+                let sessions: Vec<Sess> = st.sessions(peer).to_vec();
+                if sessions.is_empty() {
+                    return;
+                }
+                let ids: Vec<TransferId> = st
+                    .transfers
+                    .values()
+                    .filter(|t| t.rec.peer == *peer && t.rec.role == Role::Receiver && t.rec.status == Status::Active)
+                    .map(|t| t.rec.id)
+                    .collect();
+                let mut outcomes = Vec::new();
+                for id in ids {
+                    let t = st.transfers.get_mut(&id).unwrap();
+                    for (si, m) in t.pump(&self.inner.cfg, &sessions) {
+                        let _ = sessions[si].ctl.send(m);
+                    }
+                    for out in t.copy_duplicates(&self.inner.cfg, self.inner.store.as_ref()) {
+                        outcomes.push((id, out));
+                    }
+                }
+                outcomes
+            };
+            if outcomes.is_empty() {
+                return;
+            }
+            for (id, out) in outcomes {
+                self.apply_outcome(peer, id, out);
             }
         }
     }
@@ -1448,6 +1558,19 @@ impl Node {
                     peers_to_pump.insert(t.rec.peer);
                 }
                 t.maybe_flush(false, self.inner.store.as_ref());
+            }
+            // Tell senders which chunks arrived (peers that understand it).
+            for t in st.transfers.values_mut().filter(|t| !t.unreported.is_empty()) {
+                let sessions = st.sessions.get(&t.rec.peer).map(|v| v.as_slice()).unwrap_or(&[]);
+                if sessions.is_empty() {
+                    t.unreported.truncate(1 << 16);
+                    continue;
+                }
+                let batch = std::mem::take(&mut t.unreported);
+                let Some(s) = sessions.iter().find(|s| s.feats.load(Ordering::Relaxed) & FEAT_HAVE != 0) else { continue };
+                for m in have_messages(t.rec.id, batch) {
+                    let _ = s.ctl.send(m);
+                }
             }
             let mut reassert = Vec::new();
             for t in st.transfers.values_mut() {
@@ -1999,6 +2122,47 @@ struct SessCtx {
     ctl: mpsc::UnboundedSender<Msg>,
     serve: mpsc::UnboundedSender<ServeReq>,
     queued: Arc<AtomicUsize>,
+    /// What the peer said it supports in its Hello (FEAT_* bits).
+    feats: Arc<AtomicU8>,
+}
+
+const FEAT_ZSTD: u8 = 1;
+const FEAT_HAVE: u8 = 2;
+
+/// Group confirmed chunks into Have messages (sorted runs, bounded size).
+fn have_messages(id: TransferId, mut batch: Vec<(u32, u64)>) -> Vec<Msg> {
+    batch.sort_unstable();
+    batch.dedup();
+    let mut out: Vec<Msg> = Vec::new();
+    for (file, index) in batch {
+        if let Some(Msg::Have { file: f, ranges, .. }) = out.last_mut() {
+            if *f == file {
+                if let Some(r) = ranges.last_mut() {
+                    if r.start + r.count as u64 == index && r.count < u32::MAX {
+                        r.count += 1;
+                        continue;
+                    }
+                }
+                if ranges.len() < MAX_RANGES {
+                    ranges.push(ChunkRange { start: index, count: 1 });
+                    continue;
+                }
+            }
+        }
+        out.push(Msg::Have { id, file, ranges: vec![ChunkRange { start: index, count: 1 }] });
+    }
+    out
+}
+
+/// Formats that are already compressed: not worth trying zstd on.
+fn precompressed(path: &str) -> bool {
+    const EXT: &[&str] = &[
+        "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif", "jxl", "mp4", "m4v", "mov", "mkv", "webm", "avi",
+        "mp3", "m4a", "aac", "ogg", "oga", "opus", "flac", "zip", "gz", "tgz", "bz2", "xz", "txz", "zst", "7z", "rar",
+        "jar", "apk", "aab", "ipa", "dmg", "br", "lz4", "lzma", "docx", "xlsx", "pptx", "odt", "ods", "odp", "epub",
+        "woff", "woff2", "pkg", "deb", "rpm", "cab", "msi",
+    ];
+    path.rsplit_once('.').is_some_and(|(_, e)| EXT.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
 struct ServeReq {
@@ -2031,6 +2195,24 @@ struct Transfer {
     files: Vec<Option<RecvFile>>,
     /// Sender: chunks sent so far, per file (in memory; for progress).
     sent: Vec<Option<Bitmap>>,
+    /// Sender: how compression has been going, per file.
+    zstats: Vec<ZStats>,
+    /// Bytes of chunk data on the wire, and the same chunks uncompressed.
+    wire_bytes: u64,
+    raw_bytes: u64,
+    /// Sender: chunks the receiver confirmed (Have), per file.
+    acked: Vec<Option<Bitmap>>,
+    /// Sender: the receiver sends Have, so `acked` is the real progress.
+    acks_seen: bool,
+    /// Receiver: verified chunks not yet confirmed to the sender.
+    unreported: Vec<(u32, u64)>,
+    /// Receiver: where a verified copy of each chunk hash is stored.
+    have_at: HashMap<Hash, (u32, u64)>,
+    /// Receiver: chunks to copy from an identical one, found by `pump`.
+    copies: Vec<(u32, u64, u32, u64)>,
+    /// Receiver: chunks filled by copying, per file, and their bytes.
+    deduped: Vec<Option<Bitmap>>,
+    dedup_bytes: u64,
     inflight: HashMap<(u32, u64), (Instant, u64)>,
     hash_inflight: HashMap<u32, (Instant, u64)>,
     rr: usize,
@@ -2040,6 +2222,15 @@ struct Transfer {
     /// Resume lost on a session that died, leaving the peer paused while the
     /// new session stays healthy; repeating the latest state heals that.
     pause_reassert: Option<Instant>,
+}
+
+/// Adaptive compression for one file: a file that keeps failing to shrink
+/// (already compressed, encrypted, random) is only probed now and then.
+#[derive(Default)]
+struct ZStats {
+    skip: bool,
+    misses: u8,
+    tries: u64,
 }
 
 #[derive(Default)]
@@ -2052,6 +2243,7 @@ struct ChunkOutcome {
 impl Transfer {
     fn new(rec: TransferRecord, manifest: Manifest, signed: SignedManifest) -> Self {
         let n = manifest.files.len();
+        let zstats = manifest.files.iter().map(|f| ZStats { skip: precompressed(&f.path), ..Default::default() }).collect();
         Self {
             digest: signed.digest(),
             rec,
@@ -2060,6 +2252,16 @@ impl Transfer {
             hashes: vec![None; n],
             files: (0..n).map(|_| None).collect(),
             sent: (0..n).map(|_| None).collect(),
+            zstats,
+            wire_bytes: 0,
+            raw_bytes: 0,
+            acked: (0..n).map(|_| None).collect(),
+            acks_seen: false,
+            unreported: Vec::new(),
+            have_at: HashMap::new(),
+            copies: Vec::new(),
+            deduped: (0..n).map(|_| None).collect(),
+            dedup_bytes: 0,
             inflight: HashMap::new(),
             hash_inflight: HashMap::new(),
             rr: 0,
@@ -2107,6 +2309,13 @@ impl Transfer {
             // The staging file vanished (user deleted it?): start over.
             if bitmap.count() > 0 && !self.part_path(f).is_some_and(|p| p.exists()) {
                 bitmap = Bitmap::new(count);
+            }
+            if let Some(hs) = &hashes {
+                for i in 0..count {
+                    if bitmap.get(i) {
+                        self.have_at.entry(hs[i as usize]).or_insert((f, i));
+                    }
+                }
             }
             self.files[fi] = Some(RecvFile { hashes, partial: Vec::new(), bitmap, handle: None, dirty: 0, last_flush: Instant::now() });
         }
@@ -2216,6 +2425,13 @@ impl Transfer {
             }
             store.save_hashes(&id, file, &list)?;
             rf.hashes = Some(list);
+            if let Some(hs) = rf.hashes.as_ref() {
+                for i in 0..hs.len() as u64 {
+                    if rf.bitmap.get(i) {
+                        self.have_at.entry(hs[i as usize]).or_insert((file, i));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -2230,6 +2446,14 @@ impl Transfer {
         let now = Instant::now();
         let mut wanted: Vec<(u32, u64)> = Vec::new();
         let budget = cfg.max_inflight.saturating_sub(self.inflight.len());
+        // Hashes already on their way: an identical chunk waits for that one
+        // and is then copied locally (dedup) instead of fetched twice.
+        let mut busy: HashSet<Hash> = self
+            .inflight
+            .keys()
+            .filter_map(|&(f, i)| self.files.get(f as usize)?.as_ref()?.hashes.as_ref().map(|h| h[i as usize]))
+            .collect();
+        self.copies.clear();
         for &f in &self.rec.accepted {
             if self.rec.failed.contains_key(&f) {
                 continue;
@@ -2254,7 +2478,16 @@ impl Transfer {
                     break;
                 }
                 if !self.inflight.contains_key(&(f, idx)) {
-                    wanted.push((f, idx));
+                    let h = rf.hashes.as_ref().map(|h| h[idx as usize]).unwrap_or_default();
+                    match self.have_at.get(&h) {
+                        Some(&(sf, si)) if (sf, si) != (f, idx) => {
+                            if self.copies.len() < budget.max(8) {
+                                self.copies.push((f, idx, sf, si));
+                            }
+                        }
+                        _ if busy.insert(h) => wanted.push((f, idx)),
+                        _ => {}
+                    }
                 }
                 i = rf.bitmap.next_missing(idx + 1);
             }
@@ -2307,6 +2540,7 @@ impl Transfer {
             self.inflight.remove(&(file, index));
             return Err(Error::Integrity(format!("chunk {index} of file {file} failed verification; re-requesting")));
         }
+        let hash = hashes[index as usize];
         if rf.handle.is_none() {
             std::fs::create_dir_all(part.parent().unwrap())?;
             rf.handle = Some(File::options().read(true).write(true).create(true).truncate(false).open(&part)?);
@@ -2315,6 +2549,8 @@ impl Transfer {
         rf.bitmap.set(index);
         rf.dirty += 1;
         self.inflight.remove(&(file, index));
+        self.unreported.push((file, index));
+        self.have_at.entry(hash).or_insert((file, index));
         if rf.dirty >= cfg.flush_every {
             Self::flush_file(&self.rec.id, file, rf, store);
         }
@@ -2490,10 +2726,127 @@ impl Transfer {
         }
     }
 
+    /// Fill chunks found identical to ones already stored, by copying them
+    /// from disk. A copy that can't be read back (or no longer matches) is
+    /// forgotten, and the chunk is fetched from the sender instead.
+    fn copy_duplicates(&mut self, cfg: &NodeConfig, store: &dyn StateStore) -> Vec<ChunkOutcome> {
+        let mut out = Vec::new();
+        for (f, idx, sf, si) in std::mem::take(&mut self.copies) {
+            let Some(h) = self.files.get(f as usize).and_then(|r| r.as_ref()?.hashes.as_ref().map(|h| h[idx as usize])) else {
+                continue;
+            };
+            let data = self.read_stored(sf, si).filter(|d| manifest::chunk_hash(d) == h);
+            let Some(data) = data else {
+                self.have_at.remove(&h);
+                continue;
+            };
+            match self.on_chunk(f, idx, &data, cfg, store) {
+                Ok(o) => {
+                    let count = self.manifest.chunk_count(f as usize);
+                    self.deduped[f as usize].get_or_insert_with(|| Bitmap::new(count)).set(idx);
+                    self.dedup_bytes += data.len() as u64;
+                    out.push(o);
+                }
+                Err(_) => {
+                    self.have_at.remove(&h);
+                }
+            }
+        }
+        out
+    }
+
+    /// A verified chunk we stored earlier, read back from its staging file
+    /// (or its final place, if that file is finished).
+    fn read_stored(&self, f: u32, i: u64) -> Option<Vec<u8>> {
+        let fi = f as usize;
+        let path = self.rec.finished.get(fi).cloned().flatten().or_else(|| self.part_path(f))?;
+        let len = self.manifest.chunk_len(fi, i) as usize;
+        let mut buf = vec![0u8; len];
+        let file = File::open(path).ok()?;
+        fsio::read_at(&file, &mut buf, i * self.manifest.chunk_size as u64).ok()?;
+        Some(buf)
+    }
+
+    fn map(&self) -> TransferMap {
+        let files: Vec<u32> =
+            if self.rec.accepted.is_empty() { (0..self.manifest.files.len() as u32).collect() } else { self.rec.accepted.clone() };
+        let cs = self.manifest.chunk_size as u64;
+        let total: u64 = files.iter().map(|&f| self.manifest.files[f as usize].size).sum();
+        let chunks: u64 = files.iter().map(|&f| self.manifest.chunk_count(f as usize)).sum();
+        let mut m = TransferMap {
+            total_bytes: total,
+            chunk_size: self.manifest.chunk_size,
+            chunks,
+            wire_bytes: self.wire_bytes,
+            raw_bytes: self.raw_bytes,
+            dedup_bytes: self.dedup_bytes,
+            ..Default::default()
+        };
+        let n = chunks.min(512) as usize;
+        let mut have = vec![0u64; n];
+        let mut weight = vec![0u64; n];
+        m.flags = vec![0; n];
+        let mut off = 0u64;
+        for &f in &files {
+            let fi = f as usize;
+            let size = self.manifest.files[fi].size;
+            m.files.push(FileSpan { index: f, offset: off, size });
+            if n == 0 || total == 0 {
+                continue;
+            }
+            let complete = self.file_complete(fi);
+            let failed = self.rec.failed.contains_key(&f);
+            let bm = self.progress_bitmap(fi);
+            let sent = self.sent.get(fi).and_then(|b| b.as_ref());
+            let dedup = self.deduped.get(fi).and_then(|b| b.as_ref());
+            for i in 0..self.manifest.chunk_count(fi) {
+                let start = off + i * cs;
+                let len = self.manifest.chunk_len(fi, i) as u64;
+                let done = complete || bm.is_some_and(|b| b.get(i));
+                let mut flag = 0;
+                if failed {
+                    flag |= MAP_FAILED;
+                }
+                if !done {
+                    match self.rec.role {
+                        Role::Receiver if self.inflight.contains_key(&(f, i)) => flag |= MAP_IN_FLIGHT,
+                        Role::Sender if self.acks_seen && sent.is_some_and(|b| b.get(i)) => flag |= MAP_SENT,
+                        _ => {}
+                    }
+                }
+                if dedup.is_some_and(|b| b.get(i)) {
+                    flag |= MAP_DEDUP;
+                }
+                let c0 = (start as u128 * n as u128 / total as u128) as usize;
+                let c1 = (((start + len.max(1) - 1) as u128 * n as u128 / total as u128) as usize).min(n - 1);
+                for c in c0..=c1 {
+                    weight[c] += 1;
+                    if done {
+                        have[c] += 1;
+                    }
+                    m.flags[c] |= flag;
+                }
+            }
+            off += size;
+        }
+        m.done = have.iter().zip(&weight).map(|(&h, &w)| if w == 0 { 0 } else { (h * 255 / w) as u8 }).collect();
+        m
+    }
+
+    fn worth_compressing(&self, f: usize) -> bool {
+        match self.zstats.get(f) {
+            Some(z) if z.skip => false,
+            Some(z) if z.misses >= 4 => z.tries % 32 == 0,
+            Some(_) => true,
+            None => false,
+        }
+    }
+
     /// Chunks we hold (receiver) or have sent (sender) for file `i`.
     fn progress_bitmap(&self, i: usize) -> Option<&Bitmap> {
         match self.rec.role {
             Role::Receiver => self.files.get(i).and_then(|f| f.as_ref()).map(|rf| &rf.bitmap),
+            Role::Sender if self.acks_seen => self.acked.get(i).and_then(|b| b.as_ref()),
             Role::Sender => self.sent.get(i).and_then(|b| b.as_ref()),
         }
     }
@@ -2514,23 +2867,6 @@ impl Transfer {
             }
             _ => 0,
         }
-    }
-
-    fn chunk_map(&self, f: u32) -> ChunkMap {
-        let i = f as usize;
-        let n = self.manifest.chunk_count(i);
-        let complete = self.file_complete(i);
-        let bm = self.progress_bitmap(i);
-        let cells_n = n.min(256);
-        let cells = (0..cells_n)
-            .map(|c| {
-                let lo = c * n / cells_n;
-                let hi = ((c + 1) * n / cells_n).max(lo + 1);
-                let have = (lo..hi).filter(|&k| complete || bm.is_some_and(|b| b.get(k))).count() as u64;
-                (have * 255 / (hi - lo)) as u8
-            })
-            .collect();
-        ChunkMap { index: f, chunks: n, cells }
     }
 
     fn bytes_total(&self) -> u64 {

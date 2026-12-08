@@ -345,7 +345,7 @@ pub fn run() {
             commands::get_status,
             commands::list_transfers,
             commands::get_transfer,
-            commands::transfer_chunks,
+            commands::transfer_map,
             commands::send_files,
             commands::accept_transfer,
             commands::reject_transfer,

@@ -505,7 +505,7 @@ async fn names_travel_only_inside_the_session() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn sender_sees_progress_and_both_sides_have_chunk_maps() {
+async fn sender_sees_progress_and_both_sides_have_transfer_maps() {
     let (_net, _d, a, b, src, _files) = setup().await;
     let mut ev = a.node.subscribe();
     let id = offer_and_accept(&a, &b, &src).await;
@@ -525,13 +525,41 @@ async fn sender_sees_progress_and_both_sides_have_chunk_maps() {
     let ts = wait(&a.node, id, 30, "sender complete", |t| t.status == Status::Completed).await;
     assert_eq!(ts.bytes_done, ts.bytes_total);
     for node in [&a.node, &b.node] {
-        let maps = node.chunk_map(&id).unwrap();
-        assert_eq!(maps.len(), 7);
-        for m in &maps {
-            assert_eq!(m.cells.len() as u64, m.chunks.min(256));
-            assert!(m.cells.iter().all(|&c| c == 255), "{m:?}");
-        }
+        let m = node.transfer_map(&id).unwrap();
+        assert_eq!(m.files.len(), 7);
+        assert_eq!(m.total_bytes, [0u64, 1, 4095, 4096, 4097, 100_000, 333_333].iter().sum::<u64>());
+        assert_eq!(m.done.len() as u64, m.chunks.min(512));
+        assert!(m.done.iter().all(|&c| c == 255), "{m:?}");
+        assert!(m.flags.iter().all(|&f| f & (fileshare_core::engine::MAP_IN_FLIGHT | fileshare_core::engine::MAP_FAILED) == 0));
     }
-    // 333 333 bytes in 4 KiB chunks: 82 chunks, one cell each.
-    assert!(a.node.chunk_map(&id).unwrap().iter().any(|m| m.chunks == 82));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compressible_data_goes_compressed_and_duplicates_are_copied() {
+    let (_net, _d, a, b, _src, _files) = setup().await;
+    // Text-like data compresses; the same content three times dedups; a
+    // random file does neither.
+    let dir = a.dir.join("mixed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let text: Vec<u8> = (0..200_000u32).map(|i| b"the quick brown fox jumps over the lazy dog\n"[(i % 44) as usize]).collect();
+    let noise: Vec<u8> = (0..120_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(dir.join(name), &text).unwrap();
+    }
+    std::fs::write(dir.join("noise.bin"), &noise).unwrap();
+    let id = offer_and_accept(&a, &b, &dir).await;
+    wait(&b.node, id, 30, "receiver complete", |t| t.status == Status::Completed).await;
+    wait(&a.node, id, 30, "sender complete", |t| t.status == Status::Completed).await;
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        assert_eq!(std::fs::read(b.dir.join("downloads/mixed").join(name)).unwrap(), text);
+    }
+    assert_eq!(std::fs::read(b.dir.join("downloads/mixed/noise.bin")).unwrap(), noise);
+    let rm = b.node.transfer_map(&id).unwrap();
+    let sm = a.node.transfer_map(&id).unwrap();
+    // Two of the three identical text files never crossed the wire...
+    assert!(rm.dedup_bytes >= 2 * text.len() as u64, "dedup {} bytes", rm.dedup_bytes);
+    assert!(sm.raw_bytes < (text.len() * 2) as u64, "sender read {} bytes", sm.raw_bytes);
+    // ...and what did cross was mostly compressed.
+    assert!(rm.wire_bytes < rm.raw_bytes / 2, "wire {} raw {}", rm.wire_bytes, rm.raw_bytes);
+    assert!(rm.flags.iter().any(|f| f & fileshare_core::engine::MAP_DEDUP != 0));
 }

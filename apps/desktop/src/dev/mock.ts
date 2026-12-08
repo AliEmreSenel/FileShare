@@ -63,8 +63,15 @@ let cb = 0;
   transformCallback: () => ++cb,
   invoke: async (cmd: string) => {
     if (cmd.startsWith('plugin:event|')) return cb;
-    if (cmd === 'transfer_chunks') {
-      return [{ index: 0, chunks: 46, cells: Array.from({ length: 46 }, (_, i) => (i < 27 || i === 30 ? 255 : 0)) }];
+    if (cmd === 'transfer_map') {
+      const n = 180;
+      return {
+        total_bytes: 12_000_000, chunk_size: 262_144, chunks: n,
+        done: Array.from({ length: n }, (_, i) => (i < 96 || (i > 120 && i < 128) ? 255 : i === 96 ? 128 : 0)),
+        flags: Array.from({ length: n }, (_, i) => (i > 96 && i < 106 ? 1 : i > 120 && i < 124 ? 4 : 0)),
+        files: [{ index: 0, offset: 0, size: 12_000_000 }],
+        wire_bytes: 3_100_000, raw_bytes: 7_000_000, dedup_bytes: 1_048_576,
+      };
     }
     if (cmd in data) return structuredClone(data[cmd]);
     return null;

@@ -85,6 +85,20 @@ pub enum Msg {
     /// The sender's own display name. Sent only inside the encrypted
     /// session, so that names never appear in public discovery records.
     Profile { name: Option<String> },
+    /// A chunk compressed with zstd. Sent only to peers whose Hello lists
+    /// "zstd", and only when it saves space; the receiver checks the hash of
+    /// the decompressed bytes exactly as for `Chunk`.
+    ChunkZ {
+        id: TransferId,
+        file: u32,
+        index: u64,
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
+    /// Receiver: these chunks are verified and stored (sent in batches to
+    /// peers whose Hello lists "have"). Lets the sender show what really
+    /// arrived, not just what it sent.
+    Have { id: TransferId, file: u32, ranges: Vec<ChunkRange> },
 }
 
 impl Msg {
@@ -116,11 +130,11 @@ impl Msg {
             Msg::GetHashes { count, .. } if *count > MAX_HASHES_PER_MSG => {
                 Err(Error::malformed("too many hashes requested"))
             }
-            Msg::Request { ranges, .. } if ranges.len() > MAX_RANGES => {
+            Msg::Request { ranges, .. } | Msg::Have { ranges, .. } if ranges.len() > MAX_RANGES => {
                 Err(Error::malformed("too many ranges"))
             }
             Msg::Profile { name: Some(name) } if name.len() > 128 => Err(Error::malformed("name too long")),
-            Msg::Chunk { data, .. } if data.len() > crate::manifest::MAX_CHUNK_SIZE as usize => {
+            Msg::Chunk { data, .. } | Msg::ChunkZ { data, .. } if data.len() > crate::manifest::MAX_CHUNK_SIZE as usize => {
                 Err(Error::malformed("chunk too large"))
             }
             Msg::Error { message, .. }

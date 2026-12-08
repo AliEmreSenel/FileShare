@@ -402,31 +402,92 @@ export class FileshareClient {
     }
   }
 
+  /** Sender: the receiver confirms chunks it verified and stored. */
+  #onHave(sess, idBytes, fi, ranges) {
+    const t = this.transfers.get(hex(idBytes));
+    if (!t || t.peer !== sess.peer || t.role !== "Sender" || !(fi < t.manifest.files.length)) return;
+    const n = chunkCount(t.manifest.files[fi].size, t.manifest.chunkSize);
+    t.acked ??= [];
+    const m = (t.acked[fi] ??= { marks: new Uint8Array(n), count: 0 });
+    for (const r of ranges) {
+      const start = Number(r.start);
+      for (let i = start; i < Math.min(n, start + r.count); i++) {
+        if (!m.marks[i]) {
+          m.marks[i] = 1;
+          m.count += 1;
+        }
+      }
+    }
+    t.acksSeen = true;
+    const now = Date.now();
+    if (!t.lastProgressAt || now - t.lastProgressAt > 250) {
+      t.lastProgressAt = now;
+      this.emit({ type: "transferUpdated", transfer: this.summary(t.id) });
+    }
+  }
+
   /**
-   * Which chunks of each accepted file are across (received, or for a
-   * sender, sent), squeezed into at most 256 cells of 0..255 each.
+   * The whole transfer as one bar, like a torrent client's: accepted files
+   * end to end at their real size, in at most 512 cells. `done` is the
+   * share of each cell's chunks verified (0..255); `flags` adds 1 = in
+   * flight, 2 = sent but not confirmed, 8 = file failed.
    */
-  chunkMap(id) {
+  transferMap(id) {
     const t = this.transfers.get(id);
     if (!t) return null;
-    const out = [];
-    for (const fi of t.accepted ?? []) {
-      const entry = t.manifest.files[fi];
-      const n = chunkCount(entry.size, t.manifest.chunkSize);
-      const finished = t.finished?.[fi] || (t.role === "Sender" && t.status === "Completed" && !t.failed?.has(fi));
-      const marks = t.role === "Receiver" ? t.recvFiles?.[fi]?.done : t.sentMarks?.[fi]?.marks;
-      const cellsN = Math.min(256, n);
-      const cells = new Array(cellsN).fill(0);
-      for (let c = 0; c < cellsN; c++) {
-        const lo = Math.floor((c * n) / cellsN);
-        const hi = Math.max(lo + 1, Math.floor(((c + 1) * n) / cellsN));
-        let have = 0;
-        for (let i = lo; i < hi; i++) if (finished || marks?.[i]) have += 1;
-        cells[c] = Math.round((have / (hi - lo)) * 255);
-      }
-      out.push({ index: fi, chunks: n, cells });
+    const files = t.accepted?.length ? t.accepted : t.manifest.files.map((_, i) => i);
+    const cs = t.manifest.chunkSize;
+    let total = 0;
+    let chunks = 0;
+    for (const fi of files) {
+      total += Number(t.manifest.files[fi].size);
+      chunks += chunkCount(t.manifest.files[fi].size, cs);
     }
-    return out;
+    const n = Math.min(512, chunks);
+    const have = new Array(n).fill(0);
+    const weight = new Array(n).fill(0);
+    const flags = new Array(n).fill(0);
+    const spans = [];
+    let off = 0;
+    for (const fi of files) {
+      const entry = t.manifest.files[fi];
+      const size = Number(entry.size);
+      spans.push({ index: fi, offset: off, size });
+      if (n > 0 && total > 0) {
+        const count = chunkCount(entry.size, cs);
+        const failed = t.failed?.has(fi);
+        const complete = !failed && (t.finished?.[fi] || (t.role === "Sender" && t.status === "Completed"));
+        const marks = t.role === "Receiver" ? t.recvFiles?.[fi]?.done : (t.acksSeen ? t.acked?.[fi]?.marks : t.sentMarks?.[fi]?.marks);
+        const sent = t.role === "Sender" && t.acksSeen ? t.sentMarks?.[fi]?.marks : null;
+        for (let i = 0; i < count; i++) {
+          const start = off + i * cs;
+          const len = chunkLength(entry.size, cs, i);
+          const done = complete || !!marks?.[i];
+          let flag = failed ? 8 : 0;
+          if (!done && t.role === "Receiver" && t.inflight.has(`${fi}:${i}`)) flag |= 1;
+          if (!done && sent?.[i]) flag |= 2;
+          const c0 = Math.floor((start * n) / total);
+          const c1 = Math.min(n - 1, Math.floor(((start + Math.max(1, len) - 1) * n) / total));
+          for (let c = c0; c <= c1; c++) {
+            weight[c] += 1;
+            if (done) have[c] += 1;
+            flags[c] |= flag;
+          }
+        }
+      }
+      off += size;
+    }
+    return {
+      total_bytes: total,
+      chunk_size: cs,
+      chunks,
+      done: have.map((h, c) => (weight[c] ? Math.floor((h * 255) / weight[c]) : 0)),
+      flags,
+      files: spans,
+      wire_bytes: 0,
+      raw_bytes: 0,
+      dedup_bytes: 0,
+    };
   }
 
   /** Change our display name and tell everyone we are connected to. */
@@ -511,7 +572,7 @@ export class FileshareClient {
       type: "Hello",
       version: PROTOCOL_VERSION,
       agent: this.agent,
-      features: ["resume", "pause", "file-failed", "profile"],
+      features: ["resume", "pause", "file-failed", "profile", "have"],
     }, true);
     // Our name goes only to authenticated peers, inside the session.
     sess.enqueue({ type: "Profile", name: this.name ? String(this.name).slice(0, 64) : null }, true);
@@ -922,8 +983,8 @@ export class FileshareClient {
         fileDone = 0;
       } else if (t.finished[idx] || (t.role === "Sender" && t.status === "Completed" && accepted)) {
         fileDone = size;
-      } else if (t.role === "Sender" && t.sentMarks?.[idx]) {
-        const m = t.sentMarks[idx];
+      } else if (t.role === "Sender" && (t.acksSeen ? t.acked?.[idx] : t.sentMarks?.[idx])) {
+        const m = t.acksSeen ? t.acked[idx] : t.sentMarks[idx];
         const cs = t.manifest.chunkSize;
         fileDone = m.count * cs;
         if (size > 0 && m.marks[m.marks.length - 1]) {
@@ -980,6 +1041,10 @@ export class FileshareClient {
         if (msg.version !== PROTOCOL_VERSION) {
           throw new Error(`Unsupported protocol version ${msg.version}`);
         }
+        sess.features = new Set(msg.features);
+        break;
+      case "Have":
+        this.#onHave(sess, msg.id, msg.file, msg.ranges);
         break;
       case "Profile": {
         const name = String(msg.name ?? "").replace(/[\u0000-\u001f\u007f-\u009f]/g, "").trim().slice(0, 64);
@@ -1287,6 +1352,7 @@ export class FileshareClient {
       await t.sink.writeChunk(fileIndex, index, offset, data);
       rf.done[index] = 1;
       rf.doneCount += 1;
+      (t.unreported ??= []).push([fileIndex, index]);
       t.inflight.delete(key);
       this.emit({ type: "transferUpdated", transfer: this.summary(id) });
       await this.#finishReadyFiles(t);
@@ -1564,6 +1630,28 @@ export class FileshareClient {
       }
     }
     for (const peerKey of pumpPeers) this.#pumpPeer(peerKey);
+    // Tell senders which chunks arrived, if they understand it.
+    for (const t of this.transfers.values()) {
+      if (!t.unreported?.length) continue;
+      const sess = (this.sessions.get(t.peer) ?? []).find((s) => s.features?.has("have"));
+      if (!sess) {
+        if ((this.sessions.get(t.peer)?.length ?? 0) > 0) t.unreported = [];
+        continue;
+      }
+      const batch = t.unreported.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+      t.unreported = [];
+      let cur = null;
+      for (const [file, index] of batch) {
+        if (!cur || cur.file !== file || cur.ranges.length >= 1024) {
+          if (cur) sess.enqueue(cur, true);
+          cur = { type: "Have", id: t.idBytes, file, ranges: [] };
+        }
+        const last = cur.ranges[cur.ranges.length - 1];
+        if (last && Number(last.start) + last.count === index) last.count += 1;
+        else cur.ranges.push({ start: BigInt(index), count: 1 });
+      }
+      if (cur) sess.enqueue(cur, true);
+    }
     if (!this.rendezvous) return;
     for (const peerKey of dialPeers) {
       if ((this.sessions.get(peerKey)?.length ?? 0) > 0) continue;
