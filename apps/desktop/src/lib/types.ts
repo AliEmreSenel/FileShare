@@ -123,11 +123,48 @@ export interface AppConfig {
     blip_level: BlipLevel;
     mailbox?: boolean;
   };
+  relay?: {
+    serve: 'off' | 'auto' | 'on';
+  };
   gui?: {
     notify_offers: boolean;
     notify_completions: boolean;
     mailbox_opt_in: boolean;
   };
+}
+
+export interface BlipStatus {
+  available: boolean;
+  enabled: boolean;
+  level: BlipLevel;
+  logged_in: boolean;
+  connected: boolean;
+  user_id?: string;
+  email?: string;
+  device_id?: string;
+  last_error?: string;
+}
+
+/** A Blip account, one entry per person. */
+export interface BlipPerson {
+  user_id: string;
+  name: string;
+  online: boolean;
+  devices: string[];
+  saved: boolean;
+  blip_contact: boolean;
+}
+
+/** Anyone the user can send to, whatever network reaches them. */
+export interface Person {
+  key: string;
+  kind: 'device' | 'blip' | 'nearby';
+  name: string;
+  online: boolean;
+  verified: boolean;
+  peer?: PeerEntry;
+  blip?: BlipPerson;
+  record?: PeerRecord;
 }
 
 export type BackendEvent =
@@ -139,7 +176,6 @@ export type BackendEvent =
   | { type: 'session_down'; peer: string; reason: string }
   | { type: 'warning'; id: string | null; peer: string | null; message: string };
 
-export type ViewTab = 'home' | 'receive' | 'transfers' | 'settings';
 
 export interface SpeedSample {
   lastBytes: number;

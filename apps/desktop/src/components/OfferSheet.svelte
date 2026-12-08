@@ -1,489 +1,164 @@
 <script lang="ts">
-  import FileTypeIcon from './FileTypeIcon.svelte';
-  import { pickDestinationFolder } from '../lib/api';
-  import {
-    classifyFileType,
-    formatBytes,
-    hashPrefix,
-    splitSasWords,
-  } from '../lib/format';
-  import {
-    computeOfferSummary,
-    createOfferDraft,
-    previewDestinationPath,
-    setAllOfferFiles,
-    setOfferDestDir,
-    toggleOfferFile,
-    type OfferDraft,
-  } from '../lib/offer';
+  import Sheet from './Sheet.svelte';
+  import Icon from './Icon.svelte';
+  import { baseName, isMobile, pickDestinationFolder } from '../lib/api';
+  import { formatBytes, getStatusInfo, splitSasWords } from '../lib/format';
   import type { TransferSummary } from '../lib/types';
 
   export let offer: TransferSummary;
   export let defaultDownloadDir: string;
-  export let onAccept: (id: string, files: number[], destDir: string) => Promise<void>;
-  export let onReject: (id: string) => Promise<void>;
-  export let onVerifyPeer: (peerId: string) => Promise<void>;
+  export let onAccept: (id: string, files: number[], destDir: string) => void;
+  export let onReject: (id: string) => void;
+  export let onVerifyPeer: (peerId: string) => void;
   export let onClose: () => void;
 
-  let draft: OfferDraft = createOfferDraft(offer, defaultDownloadDir);
-  let lastOfferId = offer.id;
-  let busy = false;
-  let verifying = false;
-  let verifiedNow = offer.peer_verified;
+  let selected: Record<number, boolean> = Object.fromEntries(offer.files.map((f) => [f.index, true]));
+  let destDir = offer.dest_dir || defaultDownloadDir;
 
-  $: if (offer.id !== lastOfferId) {
-    lastOfferId = offer.id;
-    draft = createOfferDraft(offer, defaultDownloadDir);
-    verifiedNow = offer.peer_verified;
-  }
+  $: name = offer.peer_name || `Device ${offer.peer_fingerprint.slice(0, 6)}`;
+  $: deciding = offer.status === 'AwaitingDecision';
+  $: chosen = offer.files.filter((f) => selected[f.index]);
+  $: chosenBytes = chosen.reduce((a, f) => a + f.size, 0);
+  $: info = getStatusInfo(offer.status, offer.paused_local, offer.paused_remote);
+  $: words = splitSasWords(offer.sas);
 
-  $: summary = computeOfferSummary(offer, draft);
-  $: sasWords = splitSasWords(offer.sas);
-
-  async function chooseFolder() {
-    const picked = await pickDestinationFolder(draft.destDir);
-    if (picked) {
-      draft = setOfferDestDir(draft, picked);
-    }
-  }
-
-  async function markVerified() {
-    verifying = true;
-    try {
-      await onVerifyPeer(offer.peer);
-      verifiedNow = true;
-    } finally {
-      verifying = false;
-    }
-  }
-
-  async function accept() {
-    if (!summary.canAccept || busy) return;
-    busy = true;
-    try {
-      await onAccept(offer.id, summary.selectedIndices, draft.destDir);
-    } finally {
-      busy = false;
-    }
-  }
-
-  async function reject() {
-    if (busy) return;
-    busy = true;
-    try {
-      await onReject(offer.id);
-    } finally {
-      busy = false;
-    }
-  }
-
-  function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape' && !busy) {
-      onClose();
-    }
+  async function changeDest() {
+    const picked = await pickDestinationFolder(destDir);
+    if (picked) destDir = picked;
   }
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
-
-<div class="modal-backdrop" role="presentation">
-  <div
-    class="modal-panel offer-modal"
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="offer-title"
-  >
-    <div class="offer-header">
-      <div>
-        <div class="offer-eyebrow">Incoming transfer</div>
-        <h2 id="offer-title" class="offer-title">
-          {offer.peer_name || 'Unknown device'}
-        </h2>
-        <div class="offer-identity">
-          <span class="mono fp-text">{offer.peer_fingerprint}</span>
-          {#if verifiedNow}
-            <span class="pill pill-success">Verified contact</span>
-          {:else}
-            <span class="pill pill-warning">Unverified device</span>
-          {/if}
-        </div>
+<Sheet title={deciding ? `From ${name}` : offer.role === 'Receiver' ? `From ${name}` : `To ${name}`} {onClose}>
+  {#if !offer.peer_verified}
+    <div class="group sas">
+      <div class="sas-head">
+        <Icon name="shield" size={18} />
+        <span>Check that {name} sees the same words</span>
       </div>
-      <button type="button" class="btn btn-ghost btn-sm" onclick={onClose} aria-label="Close">
-        Later
+      <div class="words">
+        {#each words as w}<span>{w}</span>{/each}
+      </div>
+      <button type="button" class="btn plain" onclick={() => onVerifyPeer(offer.peer)}>
+        They match
       </button>
     </div>
+  {/if}
 
-    {#if !verifiedNow}
-      <div class="sas-card unverified" role="region" aria-label="Identity verification">
-        <div class="sas-copy">
-          <div class="sas-title">Compare these words with the sender</div>
-          <p class="sas-desc">
-            If both devices show the exact same five words, this connection is authentic and
-            free of interception.
-          </p>
-        </div>
-        <div class="sas-words">
-          {#each sasWords as word}
-            <span class="sas-chip mono">{word}</span>
-          {/each}
-        </div>
-        <div class="sas-actions">
-          <button
-            type="button"
-            class="btn btn-sm"
-            disabled={verifying}
-            onclick={markVerified}
-          >
-            {verifying ? 'Saving…' : 'Words match — mark as verified'}
-          </button>
-        </div>
-      </div>
-    {:else}
-      <div class="sas-inline">
-        <span class="sas-inline-label">SAS words:</span>
-        <span class="mono">{offer.sas}</span>
-      </div>
-    {/if}
+  {#if offer.message}
+    <p class="message">“{offer.message}”</p>
+  {/if}
 
-    {#if offer.message}
-      <div class="offer-message">
-        <span class="msg-label">Message</span>
-        <p class="msg-body">{offer.message}</p>
-      </div>
-    {/if}
+  <h3 class="group-title">
+    {offer.files.length} {offer.files.length === 1 ? 'file' : 'files'} · {formatBytes(offer.bytes_total)}
+    {#if !deciding}· {info.label}{/if}
+  </h3>
+  <div class="group files">
+    {#each offer.files as f (f.index)}
+      <label class="cell">
+        <Icon name="file" size={18} />
+        <span class="cell-main">
+          <span class="cell-title">{baseName(f.path)}</span>
+          {#if f.path.includes('/')}
+            <span class="cell-sub">in {f.path.split('/').slice(0, -1).join('/')}</span>
+          {/if}
+        </span>
+        <span class="muted size">{formatBytes(f.size)}</span>
+        {#if deciding && offer.files.length > 1}
+          <input type="checkbox" bind:checked={selected[f.index]} />
+        {:else if f.complete}
+          <Icon name="check" size={18} />
+        {/if}
+      </label>
+    {/each}
+  </div>
 
-    <div class="dest-box">
-      <div class="dest-head">
-        <div>
-          <div class="dest-label">Destination folder</div>
-          <div class="dest-path mono">{draft.destDir}</div>
-        </div>
-        <button type="button" class="btn btn-sm" onclick={chooseFolder}>
-          Change
+  {#if deciding && !isMobile}
+    <h3 class="group-title">Save to</h3>
+    <div class="group">
+      <button type="button" class="cell" onclick={changeDest}>
+        <Icon name="folder" size={18} />
+        <span class="cell-main"><span class="cell-title">{baseName(destDir) || destDir}</span></span>
+        <span class="btn plain">Change</span>
+      </button>
+    </div>
+  {/if}
+
+  <svelte:fragment slot="footer">
+    {#if deciding}
+      <div class="footer">
+        <button type="button" class="btn" onclick={() => onReject(offer.id)}>Decline</button>
+        <button
+          type="button"
+          class="btn primary"
+          disabled={chosen.length === 0}
+          onclick={() => onAccept(offer.id, chosen.map((f) => f.index), destDir)}
+        >
+          {chosen.length === offer.files.length
+            ? 'Accept'
+            : `Accept ${chosen.length} · ${formatBytes(chosenBytes)}`}
         </button>
       </div>
-    </div>
-
-    <div class="files-section">
-      <div class="files-toolbar">
-        <label class="select-all">
-          <input
-            type="checkbox"
-            checked={summary.allSelected}
-            indeterminate={!summary.allSelected && !summary.noneSelected}
-            onchange={(e) => {
-              draft = setAllOfferFiles(draft, offer.files, e.currentTarget.checked);
-            }}
-          />
-          <span>
-            {summary.selectedCount} of {summary.totalFiles} file{summary.totalFiles === 1 ? '' : 's'}
-          </span>
-        </label>
-        <div class="size-summary mono">
-          {#if summary.selectedCount !== summary.totalFiles}
-            {formatBytes(summary.selectedBytes)} selected ·
-          {/if}
-          Total {formatBytes(summary.totalBytes)}
-        </div>
-      </div>
-
-      <ul class="offer-files" aria-label="Files in offer">
-        {#each offer.files as file (file.index)}
-          {@const checked = Boolean(draft.selected[file.index])}
-          {@const resolved = previewDestinationPath(draft.destDir, file.path)}
-          <li class="offer-file-row" class:unchecked={!checked}>
-            <label class="file-check-label">
-              <input
-                type="checkbox"
-                {checked}
-                onchange={() => {
-                  draft = toggleOfferFile(draft, file.index);
-                }}
-              />
-              <span class="file-icon">
-                <FileTypeIcon category={classifyFileType(file.path, file.mime)} />
-              </span>
-              <span class="file-details">
-                <span class="file-path mono">{file.path}</span>
-                <span class="file-sub">
-                  <span class="mono" title="BLAKE3 root: {file.root}">
-                    #{hashPrefix(file.root, 12)}
-                  </span>
-                  <span>→</span>
-                  <span class="mono dest-preview" title={resolved}>{resolved}</span>
-                </span>
-              </span>
-              <span class="file-size mono">{formatBytes(file.size)}</span>
-            </label>
-          </li>
-        {/each}
-      </ul>
-    </div>
-
-    <div class="offer-footer">
-      <button type="button" class="btn btn-danger" disabled={busy} onclick={reject}>
-        Reject
-      </button>
-      <button
-        type="button"
-        class="btn btn-primary"
-        disabled={busy || !summary.canAccept}
-        onclick={accept}
-      >
-        {#if busy}
-          Accepting…
-        {:else}
-          Accept ({formatBytes(summary.selectedBytes)})
-        {/if}
-      </button>
-    </div>
-  </div>
-</div>
+    {:else}
+      <button type="button" class="btn block" onclick={onClose}>Done</button>
+    {/if}
+  </svelte:fragment>
+</Sheet>
 
 <style>
-  .offer-modal {
-    max-width: 680px;
+  .sas {
+    padding: 14px 16px 8px;
+    margin-bottom: 4px;
   }
 
-  .offer-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 12px;
-  }
-
-  .offer-eyebrow {
-    font-size: 12px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--accent);
-  }
-
-  .offer-title {
-    margin: 2px 0 6px;
-    font-size: 20px;
-    font-weight: 650;
-  }
-
-  .offer-identity {
+  .sas-head {
     display: flex;
     align-items: center;
     gap: 8px;
+    font-size: 14px;
+    color: var(--text-2);
+  }
+
+  .words {
+    display: flex;
     flex-wrap: wrap;
-  }
-
-  .fp-text {
-    font-size: 12.5px;
-    color: var(--text-secondary);
-  }
-
-  .sas-card {
-    padding: 14px;
-    border-radius: var(--radius-md);
-    background: var(--bg-canvas);
-    border: 1px solid var(--border-subtle);
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .sas-card.unverified {
-    border-color: var(--border-strong);
-  }
-
-  .sas-title {
-    font-weight: 600;
-    font-size: 13.5px;
-  }
-
-  .sas-desc {
-    margin: 2px 0 0;
-    font-size: 12.5px;
-    color: var(--text-secondary);
-  }
-
-  .sas-words {
-    display: flex;
     gap: 6px;
-    flex-wrap: wrap;
+    margin: 10px 0 4px;
   }
 
-  .sas-chip {
-    padding: 5px 10px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    font-size: 13px;
+  .words span {
+    padding: 4px 10px;
+    border-radius: 8px;
+    background: var(--surface-2);
     font-weight: 600;
   }
 
-  .sas-actions {
-    display: flex;
-    justify-content: flex-start;
+  .message {
+    margin: 14px 4px 0;
+    font-size: 16px;
   }
 
-  .sas-inline {
-    font-size: 12.5px;
-    color: var(--text-secondary);
-    display: flex;
-    gap: 8px;
-    align-items: center;
-  }
-
-  .sas-inline-label {
-    font-weight: 600;
-  }
-
-  .offer-message {
-    padding: 10px 12px;
-    border-radius: var(--radius-md);
-    background: var(--bg-subtle);
-  }
-
-  .msg-label {
-    font-size: 11.5px;
-    font-weight: 600;
-    color: var(--text-muted);
-    text-transform: uppercase;
-  }
-
-  .msg-body {
-    margin: 2px 0 0;
-    font-size: 13.5px;
-  }
-
-  .dest-box {
-    padding: 12px 14px;
-    border-radius: var(--radius-md);
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-canvas);
-  }
-
-  .dest-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-  }
-
-  .dest-label {
-    font-size: 12px;
-    color: var(--text-secondary);
-    font-weight: 600;
-  }
-
-  .dest-path {
-    margin-top: 2px;
-    font-size: 12.5px;
-    word-break: break-all;
-  }
-
-  .files-section {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .files-toolbar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    font-size: 13px;
-  }
-
-  .select-all {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-
-  .size-summary {
-    font-size: 12.5px;
-    color: var(--text-secondary);
-  }
-
-  .offer-files {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    max-height: 250px;
+  .files {
+    max-height: 46vh;
     overflow-y: auto;
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-md);
-    background: var(--bg-canvas);
   }
 
-  .offer-file-row {
-    border-bottom: 1px solid var(--border-subtle);
-  }
-
-  .offer-file-row:last-child {
-    border-bottom: none;
-  }
-
-  .offer-file-row.unchecked {
-    opacity: 0.55;
-  }
-
-  .file-check-label {
-    display: flex;
-    align-items: flex-start;
-    gap: 10px;
-    padding: 10px 12px;
-    cursor: pointer;
-  }
-
-  .file-check-label input {
-    margin-top: 3px;
-  }
-
-  .file-icon {
-    color: var(--text-secondary);
-    margin-top: 1px;
-    flex-shrink: 0;
-  }
-
-  .file-details {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  .file-path {
+  .size {
     font-size: 13px;
-    font-weight: 550;
-    word-break: break-all;
   }
 
-  .file-sub {
-    font-size: 11.5px;
-    color: var(--text-muted);
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
-    align-items: center;
+  input[type='checkbox'] {
+    width: 20px;
+    height: 20px;
+    accent-color: var(--accent);
   }
 
-  .dest-preview {
-    word-break: break-all;
-  }
-
-  .file-size {
-    font-size: 12.5px;
-    color: var(--text-secondary);
-    flex-shrink: 0;
-  }
-
-  .offer-footer {
-    display: flex;
-    justify-content: flex-end;
+  .footer {
+    display: grid;
+    grid-template-columns: 1fr 2fr;
     gap: 10px;
-    padding-top: 4px;
+  }
+
+  .footer .btn {
+    min-height: 48px;
   }
 </style>

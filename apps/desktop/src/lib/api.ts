@@ -5,6 +5,8 @@ import { open } from '@tauri-apps/plugin-dialog';
 import type {
   AppConfig,
   BackendEvent,
+  BlipPerson,
+  BlipStatus,
   CodeWithQr,
   GuiStatus,
   PeerEntry,
@@ -54,7 +56,33 @@ export const api = {
     invoke<string[]>('preview_offer_paths', { destDir, relPaths }),
   takePendingDeepLinks: () => invoke<string[]>('take_pending_deep_links'),
   takePendingSharedPaths: () => invoke<string[]>('take_pending_shared_paths'),
+  blipStatus: () => invoke<BlipStatus>('blip_status'),
+  blipRequestCode: (email: string) => invoke<void>('blip_request_code', { email }),
+  blipLogin: (code: string) => invoke<BlipStatus>('blip_login', { code }),
+  blipLogout: () => invoke<void>('blip_logout'),
+  blipPeople: () => invoke<BlipPerson[]>('blip_people'),
+  blipSearch: (query: string) => invoke<BlipPerson[]>('blip_search', { query }),
+  blipSaveContact: (userId: string, name: string) =>
+    invoke<void>('blip_save_contact', { userId, name }),
+  blipForgetContact: (userId: string) => invoke<void>('blip_forget_contact', { userId }),
+  blipSend: (userId: string, paths: string[]) =>
+    invoke<string>('blip_send', { userId, paths }),
 };
+
+/** Last component of a path, for showing picked files by name. */
+export function baseName(path: string): string {
+  const trimmed = path.replace(/[\\/]+$/, '');
+  const i = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  const name = i >= 0 ? trimmed.slice(i + 1) : trimmed;
+  // iOS hands out file:// URLs with percent-encoding.
+  try {
+    return decodeURIComponent(name);
+  } catch {
+    return name;
+  }
+}
+
+export const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
 
 export async function pickFilesOrFolders(directory: boolean): Promise<string[] | null> {
   const result = await open({
