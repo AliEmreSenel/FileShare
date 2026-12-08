@@ -13,25 +13,28 @@ func start_app()
 /// finish work (typically about 30 seconds) every time we go to the
 /// background; transfers that need longer pause and resume on return.
 enum BackgroundTime {
-    static var task: UIBackgroundTaskIdentifier = .invalid
+    // Only touched on the main queue (notifications are delivered there).
+    nonisolated(unsafe) static var task: UIBackgroundTaskIdentifier = .invalid
 
     static func install() {
         let center = NotificationCenter.default
         center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
-            begin()
+            MainActor.assumeIsolated { begin() }
         }
         center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
-            end()
+            MainActor.assumeIsolated { end() }
         }
     }
 
+    @MainActor
     static func begin() {
         end()
         task = UIApplication.shared.beginBackgroundTask(withName: "FileShare transfers") {
-            end()
+            MainActor.assumeIsolated { end() }
         }
     }
 
+    @MainActor
     static func end() {
         guard task != .invalid else { return }
         UIApplication.shared.endBackgroundTask(task)
