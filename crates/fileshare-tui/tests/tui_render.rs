@@ -1,0 +1,248 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use fileshare_core::{
+    discovery::PeerRecord,
+    engine::{FileSummary, TransferSummary},
+    id::PeerId,
+    manifest::TransferId,
+    store::{PeerEntry, Status},
+    transport::{Address, LinkInfo},
+    wire::Role,
+    Identity,
+};
+use fileshare_ipc::StatusResult;
+use fileshare_tui::{
+    app::{Action, App, CodePairState, CodeTab, Modal, OfferModalState, Pane, SpeedStats},
+    ui::render,
+};
+use ratatui::{backend::TestBackend, Terminal};
+use std::{path::PathBuf, time::Instant};
+
+fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+    let buf = terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> TransferSummary {
+    TransferSummary {
+        id: TransferId([0x42; 16]),
+        role: Role::Receiver,
+        peer,
+        peer_name: Some("Alice Laptop".into()),
+        peer_fingerprint: peer.fingerprint(),
+        peer_verified: status == Status::Active,
+        sas: PeerId::sas(&peer, &me),
+        status,
+        paused_local: false,
+        paused_remote: false,
+        message: Some("Project archive".into()),
+        files: vec![
+            FileSummary {
+                index: 0,
+                path: "docs/spec.pdf".into(),
+                size: 1024 * 1024,
+                root: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".into(),
+                mime: None,
+                accepted: true,
+                bytes_done: 512 * 1024,
+                destination: Some(PathBuf::from("/tmp/dl/docs/spec.pdf")),
+                complete: false,
+                failed: None,
+            },
+            FileSummary {
+                index: 1,
+                path: "notes.txt".into(),
+                size: 2048,
+                root: "1122334455667788112233445566778811223344556677881122334455667788".into(),
+                mime: None,
+                accepted: true,
+                bytes_done: 0,
+                destination: Some(PathBuf::from("/tmp/dl/notes.txt")),
+                complete: false,
+                failed: None,
+            },
+        ],
+        bytes_total: 1024 * 1024 + 2048,
+        bytes_done: 512 * 1024,
+        dest_dir: Some(PathBuf::from("/tmp/dl")),
+        paths: vec![LinkInfo {
+            transport: if relayed { "relay-ws".into() } else { "quic".into() },
+            remote: "quic://1.2.3.4:4433".into(),
+            relayed,
+        }],
+        created_at: 100,
+    }
+}
+
+#[test]
+fn renders_dashboard_with_devices_transfers_speed_eta_and_paths() {
+    let me = Identity::generate().peer_id();
+    let alice = Identity::generate().peer_id();
+    let bob = Identity::generate().peer_id();
+
+    let mut app = App::new(false, PathBuf::from("/tmp/dl"));
+    app.status = Some(StatusResult {
+        peer_id: me,
+        fingerprint: me.fingerprint(),
+        name: Some("MyDesktop".into()),
+        listen: vec![Address::new("tcp://0.0.0.0:7000").unwrap()],
+        discovery: vec!["lan".into(), "rendezvous".into()],
+        version: "0.2.0".into(),
+    });
+    app.update_peers(
+        vec![PeerEntry {
+            peer: Some(alice),
+            name: Some("Alice Laptop".into()),
+            nickname: false,
+            handle: None,
+            verified: true,
+            auto_accept: true,
+            dest_dir: None,
+            addresses: vec![Address::new("tcp://10.0.0.2:7000").unwrap()],
+            last_seen: 10,
+        }],
+        vec![PeerRecord {
+            peer: bob,
+            seq: 1,
+            expires_at: u64::MAX,
+            name: Some("Bob Phone".into()),
+            handle: None,
+            addresses: vec![Address::new("tcp://10.0.0.9:7000").unwrap()],
+        }],
+    );
+
+    let mut t1 = sample_transfer(alice, me, Status::Active, false);
+    t1.id = TransferId([0x11; 16]);
+    let mut t2 = sample_transfer(bob, me, Status::Active, true);
+    t2.id = TransferId([0x22; 16]);
+    t2.peer_name = Some("Bob Phone".into());
+    app.update_transfers(vec![t1.clone(), t2]);
+    app.speeds.insert(
+        t1.id,
+        SpeedStats {
+            last_bytes: 512 * 1024,
+            last_at: Some(Instant::now()),
+            bytes_per_sec: 256.0 * 1024.0,
+        },
+    );
+
+    let backend = TestBackend::new(130, 36);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let text = buffer_text(&terminal);
+
+    assert!(text.contains("FileShare v2"));
+    assert!(text.contains("MyDesktop"));
+    assert!(text.contains("Daemon IPC"));
+    assert!(text.contains("Alice Laptop"));
+    assert!(text.contains("✓ Verified"));
+    assert!(text.contains("[Auto]"));
+    assert!(text.contains("Bob Phone"));
+    assert!(text.contains("[Nearby]"));
+    assert!(text.contains("Direct (quic)"));
+    assert!(text.contains("Relayed (relay-ws)"));
+    assert!(text.contains("256.0 KiB/s"));
+    assert!(text.contains("ETA 3s"));
+}
+
+#[test]
+fn renders_offer_modal_with_checkboxes_sas_and_destination_picker() {
+    let me = Identity::generate().peer_id();
+    let alice = Identity::generate().peer_id();
+    let offer = sample_transfer(alice, me, Status::AwaitingDecision, false);
+    let sas = offer.sas.clone();
+
+    let mut app = App::new(true, PathBuf::from("/tmp/dl"));
+    let mut modal = OfferModalState::from_transfer(offer, &PathBuf::from("/tmp/dl"));
+    modal.dest_dir = "/tmp/custom-dest".to_string();
+    app.modal = Some(Modal::Offer(modal));
+
+    let backend = TestBackend::new(120, 36);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let text = buffer_text(&terminal);
+
+    assert!(text.contains("Incoming Transfer Offer"));
+    assert!(text.contains("Alice Laptop"));
+    assert!(text.contains(&sas));
+    assert!(text.contains("UNVERIFIED"));
+    assert!(text.contains("/tmp/custom-dest/docs/spec.pdf"));
+    assert!(text.contains("[x] docs/spec.pdf"));
+    assert!(text.contains("blake3:abcdef012345"));
+
+    // Toggle file 0 off via Space, then accept via Enter.
+    let act1 = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert_eq!(act1, Action::None);
+    let act2 = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        act2,
+        Action::Accept {
+            id: TransferId([0x42; 16]),
+            files: Some(vec![1]),
+            dest_dir: Some(PathBuf::from("/tmp/custom-dest")),
+        }
+    );
+}
+
+#[test]
+fn renders_send_flow_and_code_pair_modals() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("report.pdf"), b"pdf-bytes").unwrap();
+    let alice = Identity::generate().peer_id();
+
+    let mut app = App::new(false, PathBuf::from("/tmp/dl"));
+    app.focus = Pane::Devices;
+    app.update_peers(
+        vec![PeerEntry {
+            peer: Some(alice),
+            name: Some("Alice".into()),
+            nickname: false,
+            handle: None,
+            verified: true,
+            auto_accept: false,
+            dest_dir: None,
+            addresses: vec![],
+            last_seen: 0,
+        }],
+        vec![],
+    );
+
+    // Open Send flow with `s` while focused on Devices pane.
+    app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+    if let Some(Modal::Send(ref mut flow)) = app.modal {
+        flow.cwd = dir.path().to_path_buf();
+        flow.reload_dir();
+    }
+
+    let backend = TestBackend::new(120, 36);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Send Files"));
+    assert!(text.contains("1. File Picker"));
+    assert!(text.contains("2. Peer Picker"));
+    assert!(text.contains("report.pdf"));
+    assert!(text.contains("Alice"));
+
+    // Close send modal and open Code Pairing modal.
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    app.modal = Some(Modal::CodePair(CodePairState {
+        tab: CodeTab::CreateCode,
+        generated_code: Some("4721-violet-otter-tango".into()),
+        generated_qr_uri: Some("fileshare://code/4721-violet-otter-tango".into()),
+        my_qr_uri: None,
+        pair_input: String::new(),
+        status_line: None,
+    }));
+
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let code_text = buffer_text(&terminal);
+    assert!(code_text.contains("Code Pairing & QR"));
+    assert!(code_text.contains("4721-violet-otter-tango"));
+}

@@ -1,0 +1,23 @@
+[package]
+name = "fileshare-tui"
+description = "Terminal user interface for FileShare"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fileshare-tui"
+path = "src/main.rs"
+
+[dependencies]
+fileshare-core.workspace = true
+fileshare-ipc.workspace = true
+tokio.workspace = true
+clap.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+qrcode.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

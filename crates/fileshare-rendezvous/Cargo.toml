@@ -1,0 +1,31 @@
+[package]
+name = "fileshare-rendezvous"
+description = "Rendezvous, signalling and relay protocol: shared types, server hub, and client transport/discovery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fileshare-core.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+futures.workspace = true
+getrandom.workspace = true
+hmac = "0.12"
+sha1 = "0.10"
+postcard.workspace = true
+serde_bytes.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }

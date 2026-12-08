@@ -1,0 +1,1199 @@
+//! Tauri command layer and testable [`BackendService`] wrapping [`fileshare_ipc::Backend`].
+
+use crate::{
+    backend::BackendMode,
+    prefs::GuiPrefs,
+    qr_svg::render_qr_svg,
+};
+use fileshare_core::{
+    discovery::PeerRecord,
+    engine::TransferSummary,
+    id::PeerId,
+    manifest::{safe_join, TransferId},
+    store::PeerEntry,
+    transport::Address,
+};
+use fileshare_ipc::{Backend, PeersUpdateParams, StatusResult};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, RwLock},
+};
+use tauri::State;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GuiStatus {
+    #[serde(flatten)]
+    pub node: StatusResult,
+    pub mode: BackendMode,
+    pub download_dir: PathBuf,
+    pub state_dir: PathBuf,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CodeWithQr {
+    pub code: String,
+    pub qr_uri: String,
+    pub qr_svg: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct QrPayload {
+    pub uri: String,
+    pub svg: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct UpdatePeerInput {
+    pub peer: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub verified: Option<bool>,
+    #[serde(default)]
+    pub auto_accept: Option<bool>,
+    /// Outer `Option`: omitted vs provided; inner `Option`: clear (`null`) vs set path.
+    #[serde(default)]
+    pub dest_dir: Option<Option<String>>,
+}
+
+/// Paths from the UI as local paths. File pickers on phones return
+/// `file://` URLs rather than paths.
+pub fn local_paths(paths: Vec<String>) -> Vec<PathBuf> {
+    paths
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            if p.starts_with("file://") {
+                if let Ok(path) = url::Url::parse(&p).and_then(|u| u.to_file_path().map_err(|_| url::ParseError::EmptyHost)) {
+                    return path;
+                }
+            }
+            PathBuf::from(p)
+        })
+        .collect()
+}
+
+/// Core application service backing all Tauri commands and testable without a webview.
+pub struct BackendService {
+    backend: Arc<dyn Backend>,
+    mode: BackendMode,
+    prefs: Arc<RwLock<GuiPrefs>>,
+    prefs_path: PathBuf,
+    state_dir: PathBuf,
+    download_dir: RwLock<PathBuf>,
+    pending_deep_links: Mutex<Vec<String>>,
+    pending_shared_paths: Mutex<Vec<String>>,
+}
+
+impl BackendService {
+    pub fn new(
+        backend: Arc<dyn Backend>,
+        mode: BackendMode,
+        state_dir: PathBuf,
+        download_dir: PathBuf,
+    ) -> Self {
+        let prefs_path = state_dir.join("gui-prefs.toml");
+        let prefs = GuiPrefs::load_or_default(&prefs_path);
+        Self {
+            backend,
+            mode,
+            prefs: Arc::new(RwLock::new(prefs)),
+            prefs_path,
+            state_dir,
+            download_dir: RwLock::new(download_dir),
+            pending_deep_links: Mutex::new(Vec::new()),
+            pending_shared_paths: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn backend(&self) -> &Arc<dyn Backend> {
+        &self.backend
+    }
+
+    pub fn mode(&self) -> BackendMode {
+        self.mode
+    }
+
+    pub fn should_notify_offer(&self) -> bool {
+        self.prefs.read().unwrap().notify_offers
+    }
+
+    pub fn should_notify_completion(&self) -> bool {
+        self.prefs.read().unwrap().notify_completions
+    }
+
+    pub fn unhide_peer(&self, peer_id: &str) {
+        let mut prefs = self.prefs.write().unwrap();
+        if prefs.unhide_peer(peer_id) {
+            let _ = prefs.save(&self.prefs_path);
+        }
+    }
+
+    pub fn push_deep_link(&self, uri: String) {
+        let mut q = self.pending_deep_links.lock().unwrap();
+        if !q.contains(&uri) {
+            q.push(uri);
+        }
+    }
+
+    pub fn take_pending_deep_links(&self) -> Vec<String> {
+        let mut q = self.pending_deep_links.lock().unwrap();
+        std::mem::take(&mut *q)
+    }
+
+    pub fn push_shared_paths(&self, paths: Vec<String>) {
+        let mut q = self.pending_shared_paths.lock().unwrap();
+        q.extend(paths);
+    }
+
+    pub fn take_pending_shared_paths(&self) -> Vec<String> {
+        let mut q = self.pending_shared_paths.lock().unwrap();
+        std::mem::take(&mut *q)
+    }
+
+    pub async fn get_status(&self) -> Result<GuiStatus, String> {
+        let node = self.backend.status().await.map_err(|e| e.to_string())?;
+        let dl = self.effective_download_dir().await;
+        Ok(GuiStatus {
+            node,
+            mode: self.mode,
+            download_dir: dl,
+            state_dir: self.state_dir.clone(),
+        })
+    }
+
+    async fn effective_download_dir(&self) -> PathBuf {
+        if let Ok(cfg) = self.backend.config_get(Some("node.download_dir".into())).await {
+            if let Some(s) = cfg.get("node.download_dir").and_then(|v| v.as_str()) {
+                if !s.is_empty() {
+                    let p = PathBuf::from(s);
+                    *self.download_dir.write().unwrap() = p.clone();
+                    return p;
+                }
+            }
+        }
+        self.download_dir.read().unwrap().clone()
+    }
+
+    pub async fn list_transfers(&self) -> Result<Vec<TransferSummary>, String> {
+        self.backend.transfers_list().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn transfer_map(&self, id: String) -> Result<fileshare_core::engine::TransferMap, String> {
+        let tid = parse_transfer_id(&id)?;
+        self.backend.transfers_map(tid).await.map_err(|e| e.to_string())
+    }
+
+    pub async fn get_transfer(&self, id: String) -> Result<TransferSummary, String> {
+        let tid = parse_transfer_id(&id)?;
+        self.backend.transfers_get(tid).await.map_err(|e| e.to_string())
+    }
+
+    pub async fn send_files(
+        &self,
+        to: String,
+        paths: Vec<String>,
+        message: Option<String>,
+    ) -> Result<String, String> {
+        let cleaned_paths = local_paths(paths);
+        if cleaned_paths.is_empty() {
+            return Err("Select at least one file or folder to send.".to_string());
+        }
+        let msg = message
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+
+        if let Ok(peer) = to.trim().parse::<PeerId>() {
+            self.unhide_peer(&peer.to_string());
+        }
+
+        let id = self
+            .backend
+            .send(to, cleaned_paths, msg)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(id.to_string())
+    }
+
+    pub async fn accept_transfer(
+        &self,
+        id: String,
+        files: Option<Vec<u32>>,
+        dest_dir: Option<String>,
+    ) -> Result<(), String> {
+        let tid = parse_transfer_id(&id)?;
+        let dir = dest_dir
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        self.backend
+            .accept(tid, files, dir)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn reject_transfer(&self, id: String, reason: Option<String>) -> Result<(), String> {
+        let tid = parse_transfer_id(&id)?;
+        self.backend
+            .reject(tid, reason)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn pause_transfer(&self, id: String) -> Result<(), String> {
+        let tid = parse_transfer_id(&id)?;
+        self.backend.pause(tid).await.map_err(|e| e.to_string())
+    }
+
+    pub async fn resume_transfer(&self, id: String) -> Result<(), String> {
+        let tid = parse_transfer_id(&id)?;
+        self.backend.resume(tid).await.map_err(|e| e.to_string())
+    }
+
+    pub async fn retry_transfer(&self, id: String) -> Result<(), String> {
+        let tid = parse_transfer_id(&id)?;
+        self.backend.retry(tid).await.map_err(|e| e.to_string())
+    }
+
+    pub async fn cancel_transfer(&self, id: String, reason: Option<String>) -> Result<(), String> {
+        let tid = parse_transfer_id(&id)?;
+        self.backend
+            .cancel(tid, reason)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn remove_transfer(&self, id: String) -> Result<(), String> {
+        let tid = parse_transfer_id(&id)?;
+        self.backend.remove(tid).await.map_err(|e| e.to_string())
+    }
+
+    pub async fn list_peers(&self) -> Result<Vec<PeerEntry>, String> {
+        let peers = self.backend.peers_list().await.map_err(|e| e.to_string())?;
+        let prefs = self.prefs.read().unwrap();
+        Ok(peers
+            .into_iter()
+            .filter(|p| match p.peer {
+                Some(id) => !prefs.is_hidden(&id.to_string()),
+                None => true,
+            })
+            .collect())
+    }
+
+    pub async fn list_nearby_peers(&self) -> Result<Vec<PeerRecord>, String> {
+        self.backend.peers_nearby().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn update_peer(&self, input: UpdatePeerInput) -> Result<(), String> {
+        let peer = parse_peer_id(&input.peer)?;
+        self.unhide_peer(&peer.to_string());
+        let dest_dir = input.dest_dir.map(|inner| {
+            inner
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        });
+        let params = PeersUpdateParams {
+            peer,
+            name: input.name,
+            verified: input.verified,
+            auto_accept: input.auto_accept,
+            dest_dir,
+        };
+        self.backend
+            .peers_update(params)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn add_peer(
+        &self,
+        peer: String,
+        addresses: Vec<String>,
+        name: Option<String>,
+    ) -> Result<(), String> {
+        let peer_id = parse_peer_id(&peer)?;
+        let parsed_addrs: Vec<Address> = addresses
+            .into_iter()
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .map(Address::new)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        self.unhide_peer(&peer_id.to_string());
+        self.backend
+            .peers_add(peer_id, parsed_addrs, name)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Remove a contact from the UI list and clear trust/auto-accept flags.
+    /// (Hard deletion from the daemon peer book awaits `peers.remove` in `fileshare-ipc`.)
+    pub async fn remove_peer(&self, peer: String) -> Result<(), String> {
+        let peer_id = parse_peer_id(&peer)?;
+        let params = PeersUpdateParams {
+            peer: peer_id,
+            name: Some(String::new()),
+            verified: Some(false),
+            auto_accept: Some(false),
+            dest_dir: Some(None),
+        };
+        self.backend
+            .peers_update(params)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut prefs = self.prefs.write().unwrap();
+        if prefs.hide_peer(&peer_id.to_string()) {
+            prefs.save(&self.prefs_path)?;
+        }
+        Ok(())
+    }
+
+    pub async fn peer_sas(&self, peer: String) -> Result<String, String> {
+        let peer_id = parse_peer_id(&peer)?;
+        let status = self.backend.status().await.map_err(|e| e.to_string())?;
+        Ok(PeerId::sas(&status.peer_id, &peer_id))
+    }
+
+    pub async fn create_code(&self, ttl_secs: Option<u64>) -> Result<CodeWithQr, String> {
+        let res = self
+            .backend
+            .code_create(ttl_secs)
+            .await
+            .map_err(|e| e.to_string())?;
+        let qr_svg = render_qr_svg(&res.qr_uri)?;
+        Ok(CodeWithQr {
+            code: res.code,
+            qr_uri: res.qr_uri,
+            qr_svg,
+        })
+    }
+
+    pub async fn pair_code(&self, code: String) -> Result<String, String> {
+        let peer = self
+            .backend
+            .code_pair(code)
+            .await
+            .map_err(|e| e.to_string())?;
+        let s = peer.to_string();
+        self.unhide_peer(&s);
+        Ok(s)
+    }
+
+    pub async fn my_qr(&self) -> Result<QrPayload, String> {
+        let uri = self.backend.qr_mine().await.map_err(|e| e.to_string())?;
+        let svg = render_qr_svg(&uri)?;
+        Ok(QrPayload { uri, svg })
+    }
+
+    pub async fn import_qr(&self, uri: String) -> Result<String, String> {
+        let peer = self
+            .backend
+            .qr_import(uri)
+            .await
+            .map_err(|e| e.to_string())?;
+        let s = peer.to_string();
+        self.unhide_peer(&s);
+        Ok(s)
+    }
+
+    pub async fn get_config(&self) -> Result<serde_json::Value, String> {
+        let mut cfg = self
+            .backend
+            .config_get(None)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.merge_prefs_into_config(&mut cfg);
+        Ok(cfg)
+    }
+
+    pub async fn set_config(
+        &self,
+        key: String,
+        value: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        if let Some(gui_key) = key.strip_prefix("gui.") {
+            {
+                let mut prefs = self.prefs.write().unwrap();
+                match gui_key {
+                    "notify_offers" => {
+                        prefs.notify_offers = value
+                            .as_bool()
+                            .ok_or_else(|| "notify_offers must be boolean".to_string())?;
+                    }
+                    "notify_completions" => {
+                        prefs.notify_completions = value
+                            .as_bool()
+                            .ok_or_else(|| "notify_completions must be boolean".to_string())?;
+                    }
+                    "mailbox_opt_in" => {
+                        prefs.mailbox_opt_in = value
+                            .as_bool()
+                            .ok_or_else(|| "mailbox_opt_in must be boolean".to_string())?;
+                    }
+                    other => return Err(format!("unknown gui preference {other:?}")),
+                }
+                prefs.save(&self.prefs_path)?;
+            }
+            return self.get_config().await;
+        }
+
+        // Try backend first; if `discovery.mailbox` isn't supported by daemon yet, persist in GuiPrefs.
+        match self.backend.config_set(key.clone(), value.clone()).await {
+            Ok(mut updated) => {
+                if key == "node.download_dir" {
+                    if let Some(s) = value.as_str() {
+                        *self.download_dir.write().unwrap() = PathBuf::from(s);
+                    }
+                }
+                if key == "discovery.mailbox" {
+                    if let Some(b) = value.as_bool() {
+                        let mut prefs = self.prefs.write().unwrap();
+                        prefs.mailbox_opt_in = b;
+                        let _ = prefs.save(&self.prefs_path);
+                    }
+                }
+                self.merge_prefs_into_config(&mut updated);
+                Ok(updated)
+            }
+            Err(err) if key == "discovery.mailbox" => {
+                let b = value
+                    .as_bool()
+                    .ok_or_else(|| format!("discovery.mailbox must be boolean ({err})"))?;
+                {
+                    let mut prefs = self.prefs.write().unwrap();
+                    prefs.mailbox_opt_in = b;
+                    prefs.save(&self.prefs_path)?;
+                }
+                self.get_config().await
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    fn merge_prefs_into_config(&self, cfg: &mut serde_json::Value) {
+        let prefs = self.prefs.read().unwrap();
+        if let Some(root) = cfg.as_object_mut() {
+            let disc = root
+                .entry("discovery")
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            if let Some(disc_obj) = disc.as_object_mut() {
+                disc_obj
+                    .entry("mailbox")
+                    .or_insert_with(|| serde_json::Value::Bool(prefs.mailbox_opt_in));
+            }
+            root.insert(
+                "gui".to_string(),
+                serde_json::json!({
+                    "notify_offers": prefs.notify_offers,
+                    "notify_completions": prefs.notify_completions,
+                    "mailbox_opt_in": prefs.mailbox_opt_in,
+                }),
+            );
+        }
+    }
+
+    pub fn preview_offer_paths(
+        &self,
+        dest_dir: &str,
+        rel_paths: &[String],
+    ) -> Result<Vec<String>, String> {
+        let base = Path::new(dest_dir.trim());
+        rel_paths
+            .iter()
+            .map(|rel| {
+                safe_join(base, rel)
+                    .map(|p| p.display().to_string())
+                    .map_err(|e| e.to_string())
+            })
+            .collect()
+    }
+}
+
+fn parse_transfer_id(s: &str) -> Result<TransferId, String> {
+    s.trim()
+        .parse::<TransferId>()
+        .map_err(|e| format!("invalid transfer id: {e}"))
+}
+
+fn parse_peer_id(s: &str) -> Result<PeerId, String> {
+    s.trim()
+        .parse::<PeerId>()
+        .map_err(|e| format!("invalid peer id: {e}"))
+}
+
+pub struct AppState(pub Arc<BackendService>);
+
+// ---------------------------------------------------------------------------
+// Tauri IPC commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn get_status(state: State<'_, AppState>) -> Result<GuiStatus, String> {
+    state.0.get_status().await
+}
+
+#[tauri::command]
+pub async fn list_transfers(state: State<'_, AppState>) -> Result<Vec<TransferSummary>, String> {
+    state.0.list_transfers().await
+}
+
+#[tauri::command]
+pub async fn transfer_map(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<fileshare_core::engine::TransferMap, String> {
+    state.0.transfer_map(id).await
+}
+
+#[tauri::command]
+pub async fn get_transfer(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<TransferSummary, String> {
+    state.0.get_transfer(id).await
+}
+
+#[tauri::command]
+pub async fn send_files(
+    state: State<'_, AppState>,
+    to: String,
+    paths: Vec<String>,
+    message: Option<String>,
+) -> Result<String, String> {
+    state.0.send_files(to, paths, message).await
+}
+
+#[tauri::command]
+pub async fn accept_transfer(
+    state: State<'_, AppState>,
+    id: String,
+    files: Option<Vec<u32>>,
+    dest_dir: Option<String>,
+) -> Result<(), String> {
+    state.0.accept_transfer(id, files, dest_dir).await
+}
+
+#[tauri::command]
+pub async fn reject_transfer(
+    state: State<'_, AppState>,
+    id: String,
+    reason: Option<String>,
+) -> Result<(), String> {
+    state.0.reject_transfer(id, reason).await
+}
+
+#[tauri::command]
+pub async fn pause_transfer(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.0.pause_transfer(id).await
+}
+
+#[tauri::command]
+pub async fn resume_transfer(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.0.resume_transfer(id).await
+}
+
+#[tauri::command]
+pub async fn retry_transfer(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.0.retry_transfer(id).await
+}
+
+#[tauri::command]
+pub async fn cancel_transfer(
+    state: State<'_, AppState>,
+    id: String,
+    reason: Option<String>,
+) -> Result<(), String> {
+    state.0.cancel_transfer(id, reason).await
+}
+
+#[tauri::command]
+pub async fn remove_transfer(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.0.remove_transfer(id).await
+}
+
+#[tauri::command]
+pub async fn list_peers(state: State<'_, AppState>) -> Result<Vec<PeerEntry>, String> {
+    state.0.list_peers().await
+}
+
+#[tauri::command]
+pub async fn list_nearby_peers(state: State<'_, AppState>) -> Result<Vec<PeerRecord>, String> {
+    state.0.list_nearby_peers().await
+}
+
+#[tauri::command]
+pub async fn update_peer(state: State<'_, AppState>, input: UpdatePeerInput) -> Result<(), String> {
+    state.0.update_peer(input).await
+}
+
+#[tauri::command]
+pub async fn add_peer(
+    state: State<'_, AppState>,
+    peer: String,
+    addresses: Vec<String>,
+    name: Option<String>,
+) -> Result<(), String> {
+    state.0.add_peer(peer, addresses, name).await
+}
+
+#[tauri::command]
+pub async fn remove_peer(state: State<'_, AppState>, peer: String) -> Result<(), String> {
+    state.0.remove_peer(peer).await
+}
+
+#[tauri::command]
+pub async fn peer_sas(state: State<'_, AppState>, peer: String) -> Result<String, String> {
+    state.0.peer_sas(peer).await
+}
+
+#[tauri::command]
+pub async fn create_code(
+    state: State<'_, AppState>,
+    ttl_secs: Option<u64>,
+) -> Result<CodeWithQr, String> {
+    state.0.create_code(ttl_secs).await
+}
+
+#[tauri::command]
+pub async fn pair_code(state: State<'_, AppState>, code: String) -> Result<String, String> {
+    state.0.pair_code(code).await
+}
+
+#[tauri::command]
+pub async fn my_qr(state: State<'_, AppState>) -> Result<QrPayload, String> {
+    state.0.my_qr().await
+}
+
+#[tauri::command]
+pub async fn import_qr(state: State<'_, AppState>, uri: String) -> Result<String, String> {
+    state.0.import_qr(uri).await
+}
+
+#[tauri::command]
+pub async fn get_config(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    state.0.get_config().await
+}
+
+#[tauri::command]
+pub async fn set_config(
+    state: State<'_, AppState>,
+    key: String,
+    value: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    state.0.set_config(key, value).await
+}
+
+#[tauri::command]
+pub async fn preview_offer_paths(
+    state: State<'_, AppState>,
+    dest_dir: String,
+    rel_paths: Vec<String>,
+) -> Result<Vec<String>, String> {
+    state.0.preview_offer_paths(&dest_dir, &rel_paths)
+}
+
+#[tauri::command]
+pub async fn take_pending_deep_links(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    Ok(state.0.take_pending_deep_links())
+}
+
+#[tauri::command]
+pub async fn take_pending_shared_paths(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    Ok(state.0.take_pending_shared_paths())
+}
+
+// ---------------------------------------------------------------------------
+// Command-layer tests over MemNetwork with two in-process EmbeddedBackends
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn file_urls_become_paths() {
+        let got = super::local_paths(vec![
+            "file:///private/var/tmp/My%20Photo.jpg".into(),
+            "/home/a/b.txt".into(),
+            "  ".into(),
+        ]);
+        assert_eq!(
+            got,
+            vec![
+                std::path::PathBuf::from("/private/var/tmp/My Photo.jpg"),
+                std::path::PathBuf::from("/home/a/b.txt")
+            ]
+        );
+    }
+
+    use super::*;
+    use crate::backend::EmbeddedConfigHandler;
+    use crate::backend::EmbeddedSettingsConfig;
+    use fileshare_core::{
+        engine::{Event, NodeBuilder, NodeConfig},
+        store::Status,
+        transport::MemNetwork,
+        Identity,
+    };
+    use fileshare_ipc::EmbeddedBackend;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    async fn spawn_mem_service(
+        net: &MemNetwork,
+        name: &str,
+        root: &Path,
+    ) -> (Arc<BackendService>, fileshare_core::engine::Node) {
+        let state_dir = root.join(format!("{name}-state"));
+        let dl_dir = root.join(format!("{name}-dl"));
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&dl_dir).unwrap();
+
+        let id = Identity::generate();
+        let mut cfg = NodeConfig::new(&state_dir, &dl_dir);
+        cfg.display_name = Some(name.to_string());
+        cfg.tick = Duration::from_millis(50);
+
+        let node = NodeBuilder::new(id, cfg)
+            .transport(Arc::new(net.transport(name)))
+            .start()
+            .await
+            .unwrap();
+
+        let cfg_path = state_dir.join("embedded-config.toml");
+        let mut emb_cfg = EmbeddedSettingsConfig::default();
+        emb_cfg.node.display_name = Some(name.to_string());
+        emb_cfg.node.download_dir = Some(dl_dir.clone());
+        let handler = Arc::new(EmbeddedConfigHandler::new(
+            node.clone(),
+            emb_cfg,
+            cfg_path,
+            state_dir.clone(),
+            dl_dir.clone(),
+        ));
+
+        let backend: Arc<dyn Backend> = Arc::new(
+            EmbeddedBackend::new(node.clone())
+                .with_config_handler(handler)
+                .with_version("0.2.0-test"),
+        );
+
+        let svc = Arc::new(BackendService::new(
+            backend,
+            BackendMode::Embedded,
+            state_dir,
+            dl_dir,
+        ));
+        (svc, node)
+    }
+
+    #[tokio::test]
+    async fn end_to_end_command_layer_over_mem_network() {
+        let tmp = tempfile::tempdir().unwrap();
+        let net = MemNetwork::new();
+
+        let (alice_svc, alice_node) = spawn_mem_service(&net, "alice", tmp.path()).await;
+        let (bob_svc, bob_node) = spawn_mem_service(&net, "bob", tmp.path()).await;
+
+        let alice_status = alice_svc.get_status().await.unwrap();
+        let bob_status = bob_svc.get_status().await.unwrap();
+        assert_eq!(alice_status.mode, BackendMode::Embedded);
+        assert_eq!(alice_status.node.name.as_deref(), Some("alice"));
+
+        // Alice imports Bob's QR URI (pins Bob as verified + learns mem://bob address).
+        let bob_qr = bob_svc.my_qr().await.unwrap();
+        assert!(bob_qr.uri.starts_with("fileshare://peer/"));
+        assert!(bob_qr.svg.contains("<svg"));
+
+        let imported_peer = alice_svc.import_qr(bob_qr.uri).await.unwrap();
+        assert_eq!(imported_peer, bob_status.node.peer_id.to_string());
+
+        // SAS matches on both sides.
+        let sas_a = alice_svc.peer_sas(bob_status.node.peer_id.to_string()).await.unwrap();
+        let sas_b = bob_svc.peer_sas(alice_status.node.peer_id.to_string()).await.unwrap();
+        assert_eq!(sas_a, sas_b);
+        assert_eq!(sas_a.split_whitespace().count(), 5);
+
+        // Prepare two source files for Alice to send.
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let file1 = src_dir.join("hello.txt");
+        let file2 = src_dir.join("skip.txt");
+        std::fs::write(&file1, b"hello fileshare desktop").unwrap();
+        std::fs::write(&file2, b"should not be accepted").unwrap();
+
+        let mut bob_events = bob_svc.backend().subscribe().await.unwrap();
+
+        let tx_id = alice_svc
+            .send_files(
+                bob_status.node.peer_id.to_string(),
+                vec![
+                    file1.display().to_string(),
+                    file2.display().to_string(),
+                ],
+                Some("Review notes".to_string()),
+            )
+            .await
+            .unwrap();
+
+        // Wait for OfferReceived on Bob.
+        let offer = timeout(Duration::from_secs(5), async {
+            loop {
+                match bob_events.recv().await.unwrap() {
+                    Event::OfferReceived { transfer } => return transfer,
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("bob receives offer");
+
+        assert_eq!(offer.id.to_string(), tx_id);
+        assert_eq!(offer.message.as_deref(), Some("Review notes"));
+        assert_eq!(offer.files.len(), 2);
+        assert_eq!(offer.sas, sas_b);
+
+        // Preview safe destination paths.
+        let custom_dest = tmp.path().join("bob-custom");
+        let preview = bob_svc
+            .preview_offer_paths(
+                &custom_dest.display().to_string(),
+                &[offer.files[0].path.clone()],
+            )
+            .unwrap();
+        assert!(preview[0].ends_with("hello.txt"));
+
+        // Bob accepts ONLY file 0 into custom_dest.
+        bob_svc
+            .accept_transfer(
+                tx_id.clone(),
+                Some(vec![0]),
+                Some(custom_dest.display().to_string()),
+            )
+            .await
+            .unwrap();
+
+        // Wait for completion on Bob.
+        timeout(Duration::from_secs(5), async {
+            loop {
+                match bob_events.recv().await.unwrap() {
+                    Event::TransferUpdated { transfer }
+                        if transfer.id.to_string() == tx_id
+                            && transfer.status == Status::Completed =>
+                    {
+                        break;
+                    }
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("bob completes transfer");
+
+        assert_eq!(
+            std::fs::read(custom_dest.join("hello.txt")).unwrap(),
+            b"hello fileshare desktop"
+        );
+        assert!(!custom_dest.join("skip.txt").exists());
+
+        // Contact management: rename, auto_accept, remove (hides locally + clears trust).
+        alice_svc
+            .update_peer(UpdatePeerInput {
+                peer: bob_status.node.peer_id.to_string(),
+                name: Some("Bob Laptop".into()),
+                verified: Some(true),
+                auto_accept: Some(true),
+                dest_dir: Some(Some(tmp.path().join("bob-inbox").display().to_string())),
+            })
+            .await
+            .unwrap();
+        let peers = alice_svc.list_peers().await.unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].name.as_deref(), Some("Bob Laptop"));
+        assert!(peers[0].auto_accept);
+
+        alice_svc
+            .remove_peer(bob_status.node.peer_id.to_string())
+            .await
+            .unwrap();
+        assert!(alice_svc.list_peers().await.unwrap().is_empty());
+
+        // Settings update works in embedded mode and updates live Node.
+        let updated_cfg = alice_svc
+            .set_config("node.display_name".into(), serde_json::json!("Alice Studio"))
+            .await
+            .unwrap();
+        assert_eq!(updated_cfg["node"]["display_name"], "Alice Studio");
+        let updated_cfg2 = alice_svc
+            .set_config("discovery.mailbox".into(), serde_json::json!(true))
+            .await
+            .unwrap();
+        assert_eq!(updated_cfg2["discovery"]["mailbox"], true);
+
+        alice_node.shutdown();
+        bob_node.shutdown();
+    }
+
+    #[tokio::test]
+    async fn code_create_and_reject_flow_over_mem_network() {
+        let tmp = tempfile::tempdir().unwrap();
+        let net = MemNetwork::new();
+
+        let (alice_svc, alice_node) = spawn_mem_service(&net, "alice2", tmp.path()).await;
+        let (bob_svc, bob_node) = spawn_mem_service(&net, "bob2", tmp.path()).await;
+
+        let code_res = bob_svc.create_code(Some(120)).await.unwrap();
+        assert!(code_res.qr_uri.starts_with("fileshare://code/"));
+        assert!(code_res.qr_svg.contains("<svg"));
+
+        // Import Bob peer first so MemNetwork address is known without discovery backend.
+        let bob_qr = bob_svc.my_qr().await.unwrap();
+        let bob_id = alice_svc.import_qr(bob_qr.uri).await.unwrap();
+
+        let f = tmp.path().join("note.txt");
+        std::fs::write(&f, b"reject me").unwrap();
+
+        let mut bob_events = bob_svc.backend().subscribe().await.unwrap();
+        let tx_id = alice_svc
+            .send_files(bob_id, vec![f.display().to_string()], None)
+            .await
+            .unwrap();
+
+        timeout(Duration::from_secs(5), async {
+            loop {
+                match bob_events.recv().await.unwrap() {
+                    Event::OfferReceived { transfer } if transfer.id.to_string() == tx_id => break,
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("offer arrives");
+
+        bob_svc
+            .reject_transfer(tx_id.clone(), Some("not needed".into()))
+            .await
+            .unwrap();
+
+        let summary = bob_svc.get_transfer(tx_id).await.unwrap();
+        assert!(matches!(summary.status, Status::Rejected { .. }));
+
+        alice_node.shutdown();
+        bob_node.shutdown();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blip accounts (available when the backend runs the Blip extension)
+// ---------------------------------------------------------------------------
+
+/// A Blip account as the GUI shows it: one entry per person, not per device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlipPerson {
+    pub user_id: String,
+    pub name: String,
+    pub online: bool,
+    pub devices: Vec<String>,
+    /// Kept in this app's contact list.
+    pub saved: bool,
+    /// Listed as a contact by the Blip server.
+    pub blip_contact: bool,
+}
+
+fn group_blip_devices(devices: Vec<fileshare_ipc::BlipDeviceInfo>) -> Vec<BlipPerson> {
+    let mut out: Vec<BlipPerson> = Vec::new();
+    for d in devices {
+        let device = if d.device_name.trim().is_empty() { d.device_id.clone() } else { d.device_name.clone() };
+        if let Some(p) = out.iter_mut().find(|p| p.user_id == d.user_id) {
+            p.online |= d.online;
+            p.blip_contact |= d.is_contact;
+            if !p.devices.contains(&device) {
+                p.devices.push(device);
+            }
+            continue;
+        }
+        let name = [d.contact_name.trim(), d.handle.trim()]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or("Blip user")
+            .to_string();
+        out.push(BlipPerson {
+            user_id: d.user_id,
+            name,
+            online: d.online,
+            devices: vec![device],
+            saved: false,
+            blip_contact: d.is_contact,
+        });
+    }
+    out
+}
+
+impl BackendService {
+    pub async fn blip_status(&self) -> Result<fileshare_ipc::BlipStatus, String> {
+        self.backend.blip_status().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn blip_request_code(&self, email: String) -> Result<(), String> {
+        let email = email.trim().to_string();
+        if !email.contains('@') {
+            return Err("Enter the email address of your Blip account.".into());
+        }
+        let name = self.backend.status().await.ok().and_then(|s| s.name);
+        self.backend
+            .blip_login_request_code(email, name)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn blip_login(&self, code: String) -> Result<fileshare_ipc::BlipStatus, String> {
+        self.backend
+            .blip_login_complete(code.trim().to_string())
+            .await
+            .map_err(|e| e.to_string())?;
+        // Signalling is what makes the account usable; turn it on with the login.
+        let status = self.blip_status().await?;
+        if status.level == fileshare_ipc::BlipInteropLevel::Off {
+            return self
+                .backend
+                .blip_set_level(fileshare_ipc::BlipInteropLevel::Full)
+                .await
+                .map_err(|e| e.to_string());
+        }
+        Ok(status)
+    }
+
+    pub async fn blip_logout(&self) -> Result<(), String> {
+        self.backend.blip_logout().await.map_err(|e| e.to_string())
+    }
+
+    /// Saved Blip contacts plus the ones the Blip server lists.
+    pub async fn blip_people(&self) -> Result<Vec<BlipPerson>, String> {
+        let saved = self.prefs.read().unwrap().blip_contacts.clone();
+        let mut people = match self.backend.blip_contacts().await {
+            Ok(devices) => group_blip_devices(devices),
+            Err(_) => Vec::new(),
+        };
+        for p in &mut people {
+            if let Some(s) = saved.iter().find(|s| s.user_id == p.user_id) {
+                p.saved = true;
+                if !s.name.trim().is_empty() {
+                    p.name = s.name.clone();
+                }
+            }
+        }
+        for s in saved {
+            if !people.iter().any(|p| p.user_id == s.user_id) {
+                people.push(BlipPerson {
+                    user_id: s.user_id,
+                    name: s.name,
+                    online: false,
+                    devices: Vec::new(),
+                    saved: true,
+                    blip_contact: false,
+                });
+            }
+        }
+        Ok(people)
+    }
+
+    pub async fn blip_search(&self, query: String) -> Result<Vec<BlipPerson>, String> {
+        let q = query.trim().to_string();
+        if q.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let devices = self.backend.blip_search(q, Some(20)).await.map_err(|e| e.to_string())?;
+        let saved = self.prefs.read().unwrap().blip_contacts.clone();
+        let mut people = group_blip_devices(devices);
+        for p in &mut people {
+            p.saved = saved.iter().any(|s| s.user_id == p.user_id);
+        }
+        Ok(people)
+    }
+
+    pub fn blip_save_contact(&self, user_id: String, name: String) -> Result<(), String> {
+        let user_id = user_id.trim().to_string();
+        if user_id.is_empty() {
+            return Err("missing Blip account id".into());
+        }
+        let mut prefs = self.prefs.write().unwrap();
+        match prefs.blip_contacts.iter_mut().find(|c| c.user_id == user_id) {
+            Some(c) => c.name = name,
+            None => prefs.blip_contacts.push(crate::prefs::SavedBlipContact { user_id, name }),
+        }
+        prefs.save(&self.prefs_path)
+    }
+
+    pub fn blip_forget_contact(&self, user_id: String) -> Result<(), String> {
+        let mut prefs = self.prefs.write().unwrap();
+        prefs.blip_contacts.retain(|c| c.user_id != user_id);
+        prefs.save(&self.prefs_path)
+    }
+
+    pub async fn blip_send(&self, user_id: String, paths: Vec<String>) -> Result<String, String> {
+        let paths = local_paths(paths);
+        if paths.is_empty() {
+            return Err("Select at least one file or folder to send.".to_string());
+        }
+        self.backend
+            .blip_send(user_id, paths)
+            .await
+            .map(|id| id.to_string())
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn blip_status(state: State<'_, AppState>) -> Result<fileshare_ipc::BlipStatus, String> {
+    state.0.blip_status().await
+}
+
+#[tauri::command]
+pub async fn blip_request_code(state: State<'_, AppState>, email: String) -> Result<(), String> {
+    state.0.blip_request_code(email).await
+}
+
+#[tauri::command]
+pub async fn blip_login(
+    state: State<'_, AppState>,
+    code: String,
+) -> Result<fileshare_ipc::BlipStatus, String> {
+    state.0.blip_login(code).await
+}
+
+#[tauri::command]
+pub async fn blip_logout(state: State<'_, AppState>) -> Result<(), String> {
+    state.0.blip_logout().await
+}
+
+#[tauri::command]
+pub async fn blip_people(state: State<'_, AppState>) -> Result<Vec<BlipPerson>, String> {
+    state.0.blip_people().await
+}
+
+#[tauri::command]
+pub async fn blip_search(state: State<'_, AppState>, query: String) -> Result<Vec<BlipPerson>, String> {
+    state.0.blip_search(query).await
+}
+
+#[tauri::command]
+pub fn blip_save_contact(state: State<'_, AppState>, user_id: String, name: String) -> Result<(), String> {
+    state.0.blip_save_contact(user_id, name)
+}
+
+#[tauri::command]
+pub fn blip_forget_contact(state: State<'_, AppState>, user_id: String) -> Result<(), String> {
+    state.0.blip_forget_contact(user_id)
+}
+
+#[tauri::command]
+pub async fn blip_send(
+    state: State<'_, AppState>,
+    user_id: String,
+    paths: Vec<String>,
+) -> Result<String, String> {
+    state.0.blip_send(user_id, paths).await
+}

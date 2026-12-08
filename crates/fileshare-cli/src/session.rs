@@ -1,0 +1,77 @@
+//! Backend connection helper: uses `IpcBackend` when daemon is running,
+//! or falls back to an in-process one-shot `EmbeddedBackend`.
+
+use fileshare_core::{
+    engine::NodeBuilder,
+    transport::{tcp::TcpTransport, Transport},
+    Identity,
+};
+use fileshare_ipc::{
+    endpoint::default_endpoint_with_state, Backend, EmbeddedBackend, Endpoint, IpcBackend, IpcError,
+};
+use std::{path::PathBuf, sync::Arc};
+
+pub struct BackendSession {
+    pub backend: Arc<dyn Backend>,
+    pub embedded: bool,
+    pub endpoint: Endpoint,
+}
+
+impl BackendSession {
+    pub async fn finish(self) {
+        if self.embedded {
+            let _ = self.backend.shutdown().await;
+        }
+    }
+}
+
+pub async fn connect_or_embedded(
+    socket: Option<&str>,
+    state_dir: Option<PathBuf>,
+    download_dir: Option<PathBuf>,
+    force_one_shot: bool,
+) -> Result<BackendSession, IpcError> {
+    let (def_state, def_dl) = fileshare_core::engine::default_dirs("fileshare");
+    let state = state_dir.unwrap_or(def_state);
+    let download = download_dir.unwrap_or(def_dl);
+    let endpoint = match socket {
+        Some(s) => Endpoint::from_user_arg(s),
+        None => default_endpoint_with_state(&state),
+    };
+
+    if !force_one_shot {
+        match IpcBackend::connect(endpoint.clone()).await {
+            Ok(client) => {
+                return Ok(BackendSession {
+                    backend: Arc::new(client),
+                    embedded: false,
+                    endpoint,
+                });
+            }
+            Err(e) if e.is_not_running() => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    let identity = Identity::load_or_create(&state.join("identity.key"))?;
+    let mut cfg = fileshare_core::engine::NodeConfig::new(state, download);
+    cfg.display_name = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
+    let tcp: Arc<dyn Transport> = Arc::new(TcpTransport {
+        bind: "0.0.0.0:0".parse().expect("valid bind addr"),
+    });
+    let node = NodeBuilder::new(identity, cfg)
+        .transport(tcp)
+        .start()
+        .await?;
+
+    let backend = Arc::new(EmbeddedBackend::new(node).with_version(env!("CARGO_PKG_VERSION")));
+    Ok(BackendSession {
+        backend,
+        embedded: true,
+        endpoint,
+    })
+}

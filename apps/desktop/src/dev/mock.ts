@@ -1,0 +1,79 @@
+// Development only: a fake backend so the UI renders in a plain browser
+// (`vite` dev server, screenshots). Never bundled into the app.
+const now = Math.floor(Date.now() / 1000);
+const file = (index: number, path: string, size: number, done = 0) => ({
+  index, path, size, root: '', mime: null, accepted: true, bytes_done: done,
+  destination: null, complete: done >= size,
+});
+const transfer = (o: Record<string, unknown>) => ({
+  id: 'a'.repeat(32), role: 'Receiver', peer: 'p1', peer_name: 'Maya', peer_fingerprint: 'k3j2h1',
+  peer_verified: false, sas: 'apple-river-stone-maple', status: 'Active', paused_local: false,
+  paused_remote: false, message: null, files: [], bytes_total: 0, bytes_done: 0, dest_dir: null,
+  paths: [], created_at: now, ...o,
+});
+
+const scenario = new URLSearchParams(location.search).get('mock') ?? 'full';
+const empty = scenario === 'empty';
+
+const data: Record<string, unknown> = {
+  get_status: {
+    peer_id: 'me', fingerprint: 'q7x2-91af', name: 'Ali’s iPhone', listen: [], discovery: [],
+    version: '0.2.0', mode: 'embedded', download_dir: '/Users/ali/Documents', state_dir: '/x',
+  },
+  list_peers: empty ? [] : [
+    { peer: 'p1', name: 'Maya', handle: null, verified: true, auto_accept: false, dest_dir: null, addresses: [], last_seen: now },
+    { peer: 'p2', name: 'Work laptop', handle: null, verified: false, auto_accept: true, dest_dir: null, addresses: [], last_seen: now },
+    { peer: 'p3', name: 'Jonas', handle: null, verified: false, auto_accept: false, dest_dir: null, addresses: [], last_seen: now },
+  ],
+  list_nearby_peers: empty ? [] : [
+    { peer: 'p2', seq: 1, expires_at: now + 99, name: 'Work laptop', handle: null, addresses: [] },
+    { peer: 'p9', seq: 1, expires_at: now + 99, name: 'Living room PC', handle: null, addresses: [] },
+  ],
+  list_transfers: empty ? [] : [
+    transfer({ id: '1'.repeat(32), status: 'AwaitingDecision', peer: 'p3', peer_name: 'Jonas',
+      message: 'Holiday photos!', files: [file(0, 'Holiday/IMG_2041.jpg', 3_400_000), file(1, 'Holiday/IMG_2042.jpg', 2_900_000), file(2, 'Holiday/clip.mov', 48_000_000)], bytes_total: 54_300_000 }),
+    transfer({ id: '2'.repeat(32), role: 'Sender', peer: 'p2', peer_name: 'Work laptop',
+      files: [file(0, 'Quarterly report.pdf', 12_000_000, 7_000_000)], bytes_total: 12_000_000, bytes_done: 7_000_000 }),
+    transfer({ id: '3'.repeat(32), status: 'Completed', peer_name: 'Maya', created_at: now - 300,
+      files: [file(0, 'boarding-pass.pdf', 220_000, 220_000)], bytes_total: 220_000, bytes_done: 220_000 }),
+    transfer({ id: '4'.repeat(32), role: 'Sender', status: { Failed: { reason: 'connection lost' } }, peer_name: 'Jonas', created_at: now - 900,
+      files: [file(0, 'song.mp3', 5_000_000)], bytes_total: 5_000_000 }),
+  ],
+  blip_status: { available: true, enabled: true, level: 'full', logged_in: true, connected: true, email: 'ali@example.com' },
+  blip_people: empty ? [] : [{ user_id: 'u1', name: 'Sam (Blip)', online: false, devices: ['Pixel 8'], saved: true, blip_contact: true }],
+  blip_search: [{ user_id: 'u2', name: 'Alex Kim', online: true, devices: ['MacBook'], saved: false, blip_contact: false }],
+  get_config: {
+    node: { display_name: 'Ali’s iPhone', download_dir: null, chunk_size: 0, max_inflight: 0, keep_partial_on_cancel: false, max_sessions_per_peer: 1 },
+    transports: { tcp: true, tcp_bind: '', quic: true, quic_bind: '', relay: true, webrtc: false, blip: true },
+    discovery: { lan: true, rendezvous: true, rendezvous_servers: ['wss://fs.myc.li'], mainline: true, kad: false, nostr: true, nostr_relays: [], blip: true, blip_level: 'full' },
+    relay: { serve: 'off' },
+    gui: { notify_offers: true, notify_completions: true, mailbox_opt_in: false },
+  },
+  create_code: { code: '42-orbit-maple', qr_uri: 'fileshare://x', qr_svg: '<svg viewBox="0 0 10 10"><rect width="10" height="10" fill="#000"/></svg>' },
+  my_qr: { uri: 'fileshare://me', svg: '<svg viewBox="0 0 10 10"><rect width="10" height="10" fill="#000"/></svg>' },
+  peer_sas: 'apple-river-stone-maple',
+  take_pending_deep_links: [],
+  take_pending_shared_paths: [],
+  'plugin:dialog|open': ['/Users/ali/Pictures/Holiday/IMG_2041.jpg', 'file:///private/var/mobile/tmp/My%20Notes.txt'],
+};
+
+let cb = 0;
+(window as any).__TAURI_INTERNALS__ = {
+  metadata: { currentWindow: { label: 'main' }, currentWebview: { windowLabel: 'main', label: 'main' } },
+  transformCallback: () => ++cb,
+  invoke: async (cmd: string) => {
+    if (cmd.startsWith('plugin:event|')) return cb;
+    if (cmd === 'transfer_map') {
+      const n = 180;
+      return {
+        total_bytes: 12_000_000, chunk_size: 262_144, chunks: n,
+        done: Array.from({ length: n }, (_, i) => (i < 96 || (i > 120 && i < 128) ? 255 : i === 96 ? 128 : 0)),
+        flags: Array.from({ length: n }, (_, i) => (i > 96 && i < 106 ? 1 : i > 120 && i < 124 ? 4 : 0)),
+        files: [{ index: 0, offset: 0, size: 12_000_000 }],
+        wire_bytes: 3_100_000, raw_bytes: 7_000_000, dedup_bytes: 1_048_576,
+      };
+    }
+    if (cmd in data) return structuredClone(data[cmd]);
+    return null;
+  },
+};

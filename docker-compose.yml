@@ -1,18 +1,41 @@
+# FileShare server. Put a TLS reverse proxy in front of port 8080 (see
+# docs/DEPLOY.md); STUN and TURN are UDP and go straight to the container.
+#
+#   cp .env.example .env    # then edit it
+#   docker compose up -d --build
 services:
   fileshare:
     build: .
     container_name: fileshare
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      # Only the reverse proxy on this host talks HTTP to the server, so the
+      # X-Forwarded-For it sets can be trusted. Use "8080:8080" and set
+      # FILESHARE_TRUST_PROXY_HEADERS=false if there is no proxy.
+      - "127.0.0.1:8080:8080"
+      - "3478:3478/udp"           # STUN
+      - "3479:3479/udp"           # TURN control
+      - "49160-49200:49160-49200/udp"  # TURN relayed sockets
+    environment:
+      FILESHARE_PUBLIC_HOST: ${PUBLIC_HOST}
+      FILESHARE_TRUST_PROXY_HEADERS: "true"
+      FILESHARE_TURN_ENABLED: "true"
+      FILESHARE_TURN_REALM: ${PUBLIC_HOST}
+      FILESHARE_TURN_RELAY_IP: 0.0.0.0
+      FILESHARE_TURN_ADVERTISE_IP: ${PUBLIC_IP}
+      FILESHARE_TURN_SHARED_SECRET: ${TURN_SECRET}
+      FILESHARE_TURN_RELAY_PORTS: 49160-49200
+      RUST_LOG: info
+      # Optional: a config file for everything else (relay policy, quotas,
+      # per-peer overrides): mount it and set FILESHARE_CONFIG.
+      # FILESHARE_CONFIG: /app/config.toml
     volumes:
-      - ./data:/app/data
+      - ./data:/app/data          # server identity key, database, relay usage
+      # - ./config.toml:/app/config.toml:ro
     user: "1001:1001"
-    # Security Hardening
-    read_only: true               # Root FS is read-only
-    cap_drop: [ALL]               # Drop all Linux capabilities
+    read_only: true
+    cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
-    # Make /data writable (since root is read-only)
     tmpfs:
-      - /tmp                      # Needed for temporary files during upload
+      - /tmp

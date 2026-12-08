@@ -1,0 +1,15 @@
+{
+  "originHash" : "ea5f976c1c1ef682adf22f5dcf2fb39c314ddf9810474a2e7123638af9c279d2",
+  "pins" : [
+    {
+      "identity" : "swift-rs",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/Brendonovich/swift-rs",
+      "state" : {
+        "revision" : "207e4bfe5d36fdd0cc08f28d1849ff94ac7e24b8",
+        "version" : "1.0.9"
+      }
+    }
+  ],
+  "version" : 3
+}

@@ -1,0 +1,28 @@
+[package]
+name = "fileshare-netsim"
+description = "Deterministic simulated network and chaos test suite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fileshare-core.workspace = true
+tokio = { workspace = true, features = ["full", "test-util"] }
+async-trait.workspace = true
+bytes.workspace = true
+futures.workspace = true
+quinn.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+blake3.workspace = true
+ed25519-dalek.workspace = true
+postcard.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+proptest.workspace = true
+tracing-subscriber.workspace = true

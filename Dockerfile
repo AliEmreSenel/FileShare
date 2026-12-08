@@ -1,23 +1,17 @@
-# Stage 1: Build
-FROM rust:bookworm as builder
-WORKDIR /app
-# Install sqlite3 lib required for compilation
-RUN apt-get update && apt-get install -y libsqlite3-dev
-# Build release binary
+# syntax=docker/dockerfile:1
+# FileShare server: web pages, rendezvous/relay/mailbox (WebSocket), STUN, TURN.
 
-RUN mkdir src
-RUN echo 'fn main() { panic!("Dummy Called!")}' > ./src/main.rs
-COPY ["Cargo.toml", "Cargo.lock",  "./"]
-RUN cargo build --release
+FROM rust:1-bookworm AS builder
+WORKDIR /app
 COPY . .
-RUN touch ./src/main.rs
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/app/target \
+    cargo build --release --locked -p fileshare-server \
+    && cp target/release/fileshare-server /fileshare-server
 
-RUN cargo build --release
-
-# Stage 2: Runtime
-# We use gcr.io/distroless/cc-debian12 because it includes glibc/sqlite libs
-# simpler than fighting with musl/static sqlite for a quick project.
 FROM gcr.io/distroless/cc-debian12
-COPY --from=builder /app/target/release/fileshare /app/fileshare
+COPY --from=builder /fileshare-server /app/fileshare-server
 WORKDIR /app
-CMD ["./fileshare"]
+# HTTP/WebSocket, STUN, TURN control, TURN relayed sockets.
+EXPOSE 8080/tcp 3478/udp 3479/udp 49160-49200/udp
+CMD ["./fileshare-server"]

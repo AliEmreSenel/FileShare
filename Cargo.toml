@@ -1,20 +1,84 @@
-[package]
-name = "fileshare"
-version = "0.1.0"
-edition = "2021"
+[workspace]
+resolver = "2"
+members = [
+    "crates/fileshare-core",
+    "crates/fileshare-server",
+    "crates/fileshare-rendezvous",
+    "crates/fileshare-nat",
+    "crates/fileshare-webrtc",
+    "crates/fileshare-discovery",
+    "crates/fileshare-netsim",
+    "crates/fileshare-ipc",
+    "crates/fileshare-daemon",
+    "crates/fileshare-cli",
+    "crates/fileshare-tui",
+    "apps/desktop/src-tauri",
+]
 
-[dependencies]
-axum = { version = "0.8", features = ["multipart", "macros", "ws"] }
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+
+[workspace.dependencies]
+fileshare-core = { path = "crates/fileshare-core" }
+zstd = { version = "0.13", default-features = false }
 tokio = { version = "1", features = ["full"] }
-tokio-util = { version = "0.7", features = ["io"] } # Needed for file streaming
-sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
-rand = "0.9"
-futures = "0.3" # Common dependency for async stream handling
-chacha20 = "0.9.1"
-sha2 = "0.10.9"
+async-trait = "0.1"
+thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_bytes = "0.11"
+postcard = { version = "1", features = ["use-std"] }
+bytes = "1"
+blake3 = "1.8"
+ed25519-dalek = "2"
+snow = "0.10"
+spake2 = "0.4"
+getrandom = "0.3"
+data-encoding = "2"
+tracing = "0.1"
+futures = "0.3"
+tempfile = "3"
+fileshare-ipc = { path = "crates/fileshare-ipc" }
+clap = { version = "4.5", features = ["derive", "env"] }
+ratatui = "0.29"
+crossterm = "0.28"
+indicatif = "0.17"
+qrcode = { version = "0.14", default-features = false }
+toml = "1.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+url = "2.5"
+libc = "0.2"
+fs2 = "0.4"
+assert_cmd = "2"
+predicates = "3"
+axum = { version = "0.8", features = ["multipart", "macros", "ws"] }
+base64 = "0.22"
+rand = "0.9"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+mdns-sd = "0.22"
+socket2 = "0.6"
+mainline = "8.0"
+libp2p = { version = "0.57", default-features = false, features = ["kad", "tcp", "quic", "dns", "noise", "yamux", "identify", "tokio", "macros", "ed25519", "rsa"] }
+k256 = { version = "0.14", features = ["schnorr"] }
+sha2 = "0.10"
+hex = "0.4"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rcgen = "0.14"
+rand_chacha = "0.9"
+proptest = "1"
 
-[dev-dependencies]
-http-body-util = "0.1"
-tower = { version = "0.5", features = ["util"] }
+[profile.release]
+lto = "thin"
+
+# Quick builds for installing on a test phone: optimised, but no LTO and
+# incremental, so a small change rebuilds in seconds instead of re-running
+# whole-program optimisation (scripts/ios-xtool.sh --fast).
+[profile.ios-dev]
+inherits = "release"
+lto = false
+codegen-units = 64
+incremental = true

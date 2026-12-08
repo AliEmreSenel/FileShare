@@ -1,0 +1,53 @@
+use std::io;
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("i/o: {0}")]
+    Io(#[from] io::Error),
+    #[error("malformed message: {0}")]
+    Malformed(String),
+    #[error("protocol violation: {0}")]
+    Protocol(String),
+    #[error("handshake failed: {0}")]
+    Handshake(String),
+    #[error("authentication failed: {0}")]
+    Auth(String),
+    #[error("integrity check failed: {0}")]
+    Integrity(String),
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("transfer cancelled: {0}")]
+    Cancelled(String),
+    #[error("timed out")]
+    Timeout,
+    #[error("connection closed")]
+    Closed,
+    #[error("{0}")]
+    Other(String),
+}
+
+impl Error {
+    pub fn malformed(m: impl Into<String>) -> Self {
+        Self::Malformed(m.into())
+    }
+    pub fn protocol(m: impl Into<String>) -> Self {
+        Self::Protocol(m.into())
+    }
+    /// Whether retrying on a fresh connection can plausibly succeed.
+    pub fn is_transient(&self) -> bool {
+        !matches!(
+            self,
+            Error::Auth(_) | Error::Cancelled(_) | Error::Unsupported(_)
+        )
+    }
+}
+
+impl From<postcard::Error> for Error {
+    fn from(e: postcard::Error) -> Self {
+        Error::Malformed(e.to_string())
+    }
+}

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#3B66FF"/>
+      <stop offset="100%" stop-color="#1E3FBF"/>
+    </linearGradient>
+    <linearGradient id="sheetBack" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.18"/>
+    </linearGradient>
+    <linearGradient id="sheetFront" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.98"/>
+      <stop offset="100%" stop-color="#EEF2FF" stop-opacity="0.95"/>
+    </linearGradient>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="216" fill="url(#bg)"/>
+  <!-- Back plane -->
+  <rect x="272" y="216" width="384" height="440" rx="56" fill="url(#sheetBack)"/>
+  <!-- Front plane -->
+  <rect x="368" y="344" width="384" height="440" rx="56" fill="url(#sheetFront)"/>
+  <!-- Minimal transfer arrow inside front plane -->
+  <path d="M560 656 V472 M482 546 L560 468 L638 546" fill="none" stroke="#2447CC" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
