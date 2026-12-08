@@ -2,7 +2,8 @@
 
 use crate::app::{
     format_bytes, format_eta, format_speed, qr_lines, App, CodePairState, CodeTab,
-    DeviceRowKind, Modal, OfferModalState, Pane, SendFlowState, SendStep,
+    DeviceRowKind, IdentitiesModalState, Modal, OfferModalState, Pane, RelaysModalState,
+    SendFlowState, SendStep,
 };
 use fileshare_core::{store::Status, wire::Role};
 use ratatui::{
@@ -32,6 +33,8 @@ pub fn render(frame: &mut Frame, app: &App) {
             Modal::Offer(m) => render_offer_modal(frame, m),
             Modal::Send(s) => render_send_modal(frame, app, s),
             Modal::CodePair(c) => render_code_modal(frame, c),
+            Modal::Relays(r) => render_relays_modal(frame, r),
+            Modal::Identities(id) => render_identities_modal(frame, id),
             Modal::Help => render_help_modal(frame),
         }
     }
@@ -326,7 +329,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn footer_keys() -> &'static str {
-    "[Tab] Switch pane  [s] Send  [c] Code/QR  [a] Accept offer  [x] Reject  [p] Pause  [u] Resume  [r] Retry  [K] Cancel  [v] Verify  [?] Help  [q] Quit"
+    "[Tab] Switch pane  [s] Send  [c] Code/QR  [L] Relays  [I] Identities  [a] Accept  [x] Reject  [p] Pause  [u] Resume  [r] Retry  [K] Cancel  [?] Help  [q] Quit"
 }
 
 fn render_offer_modal(frame: &mut Frame, m: &OfferModalState) {
@@ -728,16 +731,205 @@ fn render_code_modal(frame: &mut Frame, c: &CodePairState) {
     );
 }
 
+fn render_relays_modal(frame: &mut Frame, r: &RelaysModalState) {
+    let area = centered_rect(82, 78, frame.area());
+    frame.render_widget(Clear, area);
+
+    let outer = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Relays & Operator Groups ");
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let parts = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(6),
+            Constraint::Length(2),
+        ])
+        .split(inner);
+
+    let group_str = if r.groups.is_empty() {
+        "(none)".to_string()
+    } else {
+        r.groups.join(", ")
+    };
+    let status_note = if r.loading {
+        r.status_line.as_deref().unwrap_or("Loading...")
+    } else {
+        r.status_line.as_deref().unwrap_or("Ready")
+    };
+    let hdr = Paragraph::new(vec![
+        Line::from(format!("Subscribed groups: {group_str}")),
+        Line::from(Span::styled(status_note, Style::default().fg(Color::Gray))),
+    ])
+    .block(Block::default().borders(Borders::BOTTOM));
+    frame.render_widget(hdr, parts[0]);
+
+    let items: Vec<ListItem> = if r.relays.is_empty() {
+        vec![ListItem::new(Span::styled(
+            if r.loading { "Loading relays..." } else { "No relays found. Press [d] to discover." },
+            Style::default().fg(Color::DarkGray),
+        ))]
+    } else {
+        r.relays
+            .iter()
+            .enumerate()
+            .map(|(i, rel)| {
+                let selected = i == r.cursor;
+                let starred = rel["starred"].as_bool().unwrap_or(false);
+                let connected = rel["connected"].as_bool().unwrap_or(false);
+                let quarantined = rel["quarantined"].as_bool().unwrap_or(false);
+                let (state_str, state_color) = if quarantined {
+                    ("quarantined", Color::Red)
+                } else if connected {
+                    ("up", Color::Green)
+                } else {
+                    ("down", Color::Yellow)
+                };
+                let rtt = rel["ewma_rtt_ms"]
+                    .as_u64()
+                    .map(|ms| format!("{ms}ms"))
+                    .unwrap_or_else(|| "—".into());
+                let access = rel["access"].as_str().unwrap_or("open");
+                let groups: Vec<&str> = rel["groups"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                let group_badge = if groups.is_empty() {
+                    "".into()
+                } else {
+                    format!("  [{}]", groups.join(","))
+                };
+                let url = rel["url"].as_str().unwrap_or("?");
+                let line = Line::from(vec![
+                    Span::styled(if selected { "▸ " } else { "  " }, Style::default().fg(Color::Cyan)),
+                    Span::styled(if starred { "★ " } else { "  " }, Style::default().fg(Color::Yellow)),
+                    Span::styled(url, Style::default().add_modifier(Modifier::BOLD)),
+                    Span::raw("  "),
+                    Span::styled(state_str, Style::default().fg(state_color)),
+                    Span::raw(format!("  rtt:{rtt}  {access}{group_badge}")),
+                ]);
+                let mut item = ListItem::new(line);
+                if selected {
+                    item = item.style(Style::default().bg(Color::Rgb(30, 38, 48)));
+                }
+                item
+            })
+            .collect()
+    };
+    frame.render_widget(
+        List::new(items).block(Block::default().borders(Borders::ALL).title("Relays")),
+        parts[1],
+    );
+
+    frame.render_widget(
+        Paragraph::new("[j/k] Navigate  [s] Star/Unstar  [d] Discover  [r] Refresh  [Esc/q] Close")
+            .style(Style::default().fg(Color::Gray)),
+        parts[2],
+    );
+}
+
+fn render_identities_modal(frame: &mut Frame, st: &IdentitiesModalState) {
+    let area = centered_rect(76, 72, frame.area());
+    frame.render_widget(Clear, area);
+
+    let outer = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Device Identities ");
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let parts = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(6),
+            Constraint::Length(2),
+        ])
+        .split(inner);
+
+    let top = if st.creating {
+        vec![
+            Line::from(Span::styled(
+                format!("New identity label: {}_", st.input),
+                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            )),
+            Line::from("Press Enter to create or Esc to cancel."),
+        ]
+    } else {
+        vec![
+            Line::from(format!("Active default slug: {}", st.default_slug)),
+            Line::from(Span::styled(
+                st.status_line.as_deref().unwrap_or("Ready"),
+                Style::default().fg(Color::Gray),
+            )),
+        ]
+    };
+    frame.render_widget(
+        Paragraph::new(top).block(Block::default().borders(Borders::BOTTOM)),
+        parts[0],
+    );
+
+    let items: Vec<ListItem> = if st.identities.is_empty() {
+        vec![ListItem::new(Span::styled(
+            "No identities loaded.",
+            Style::default().fg(Color::DarkGray),
+        ))]
+    } else {
+        st.identities
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let selected = i == st.cursor;
+                let slug = id["slug"].as_str().unwrap_or("?");
+                let label = id["label"].as_str().unwrap_or("");
+                let fp = id["fingerprint"].as_str().unwrap_or("");
+                let is_def = id["is_default"].as_bool().unwrap_or(false) || slug == st.default_slug;
+                let line = Line::from(vec![
+                    Span::styled(if selected { "▸ " } else { "  " }, Style::default().fg(Color::Cyan)),
+                    Span::styled(
+                        if is_def { "* " } else { "  " },
+                        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(label, Style::default().add_modifier(Modifier::BOLD)),
+                    Span::raw(format!("  ({slug})  [{fp}]")),
+                ]);
+                let mut item = ListItem::new(line);
+                if selected {
+                    item = item.style(Style::default().bg(Color::Rgb(30, 38, 48)));
+                }
+                item
+            })
+            .collect()
+    };
+    frame.render_widget(
+        List::new(items).block(Block::default().borders(Borders::ALL).title("Identities")),
+        parts[1],
+    );
+
+    frame.render_widget(
+        Paragraph::new("[j/k] Navigate  [c] Create  [d] Set Default  [x] Delete  [Esc/q] Close")
+            .style(Style::default().fg(Color::Gray)),
+        parts[2],
+    );
+}
+
 fn render_help_modal(frame: &mut Frame) {
     let area = centered_rect(70, 70, frame.area());
     frame.render_widget(Clear, area);
     let lines = vec![
         Line::from(Span::styled("FileShare TUI Keybindings", Style::default().add_modifier(Modifier::BOLD))),
         Line::from(""),
-        Line::from("Global:   Tab switch pane | s Send | c Code/QR | R Refresh | ? Help | q Quit"),
+        Line::from("Global:   Tab switch pane | s Send | c Code/QR | L Relays | I Identities | R Refresh | ? Help | q Quit"),
         Line::from("Devices:  j/k Navigate | v Verify/Unverify | A Toggle auto-accept | s Send to peer"),
         Line::from("Transfer: j/k Navigate | a Open Offer | x Reject | p Pause | u Resume | r Retry | K Cancel | d Remove"),
         Line::from("Offer:    Space Toggle file | A/N All/None | d Edit dest | Enter/y Accept | x/n Reject"),
+        Line::from("Relays:   j/k Navigate | s Star/Unstar | d Discover | r Refresh | Esc Close"),
+        Line::from("Identity: j/k Navigate | c Create | d Set Default | x Delete | Esc Close"),
         Line::from(""),
         Line::from("Press Esc or Enter to close."),
     ];

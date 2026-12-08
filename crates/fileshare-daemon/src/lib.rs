@@ -3,6 +3,7 @@
 pub mod cli;
 pub mod config;
 pub mod extension;
+pub mod identities;
 pub mod identity;
 pub mod lock;
 pub mod mailbox;
@@ -154,7 +155,8 @@ async fn start(
         )
     })?;
 
-    let identity = identity::load_identity(&state_dir.join("identity.key"), opts.keychain)?;
+    let (id_catalog, primary_slug, identity) =
+        identities::load_default_identity_for_daemon(&state_dir, opts.keychain)?;
     let node_cfg = cfg.to_node_config();
     let cfg_shared = Arc::new(RwLock::new(cfg));
     let builder = NodeBuilder::new(identity.clone(), node_cfg);
@@ -165,6 +167,7 @@ async fn start(
         &identity,
     )?;
     let mut bridge = None;
+    let mut extra_methods = Vec::new();
     let mut runners = Vec::new();
     for ext in &extensions {
         let ctx = extension::ExtensionContext {
@@ -186,6 +189,7 @@ async fn start(
                 bridge = Some(b);
             }
         }
+        extra_methods.extend(reg.methods);
         runners.extend(reg.run);
         tracing::info!(extension = ext.name(), "registered daemon extension");
     }
@@ -217,14 +221,21 @@ async fn start(
 
     #[cfg(feature = "rendezvous")]
     let relay_methods = {
-        let status =
-            relay_serve::start(cfg_shared.clone(), identity.clone(), bundle.relay_pool.clone(), shut_rx.clone()).await;
+        let status = relay_serve::start(
+            cfg_shared.clone(),
+            identity.clone(),
+            bundle.relay_pool.clone(),
+            bundle.lan.clone(),
+            shut_rx.clone(),
+        )
+        .await;
         if let Some(pool) = bundle.relay_pool.clone() {
             relay_serve::spawn_finder(
                 cfg_shared.clone(),
                 identity.clone(),
                 pool,
                 node.clone(),
+                bundle.lan.clone(),
                 status.clone(),
                 shut_rx.clone(),
             );
@@ -235,17 +246,32 @@ async fn start(
             identity.clone(),
             bundle.relay_pool.clone(),
             Some(status),
+            Some(node.clone()),
+            bundle.lan.clone(),
         ))
     };
     let cfg_handler = Arc::new(DaemonConfigHandler::new(
-        cfg_shared,
+        cfg_shared.clone(),
         Some(opts.config_path.clone()),
     ));
+    let id_mgr = identities::IdentityManager::new(
+        id_catalog,
+        primary_slug,
+        node.clone(),
+        cfg_shared,
+        shut_rx.clone(),
+    );
+    let id_resume = id_mgr.clone();
+    tokio::spawn(async move {
+        id_resume.resume_secondary_transfers().await;
+    });
 
     #[allow(unused_mut)]
     let mut embedded = EmbeddedBackend::new(node.clone())
         .with_discovery(bundle.discovery)
         .with_config_handler(cfg_handler)
+        .with_identity_backend(id_mgr.clone())
+        .with_method_handler("identities.", id_mgr)
         .with_version(env!("CARGO_PKG_VERSION"))
         .with_shutdown_hook(move || {
             let _ = shut_tx_ipc.send(true);
@@ -257,6 +283,9 @@ async fn start(
     }
     if let Some(b) = bridge {
         embedded = embedded.with_blip_handler(b);
+    }
+    for (prefix, handler) in extra_methods {
+        embedded = embedded.with_method_handler(prefix, handler);
     }
     let ext_tasks: Vec<_> = runners.into_iter().map(|run| tokio::spawn(run(shut_rx.clone()))).collect();
 

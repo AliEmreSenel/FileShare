@@ -244,11 +244,32 @@ impl Default for CodeTab {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct RelaysModalState {
+    pub relays: Vec<serde_json::Value>,
+    pub groups: Vec<String>,
+    pub cursor: usize,
+    pub loading: bool,
+    pub status_line: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct IdentitiesModalState {
+    pub identities: Vec<serde_json::Value>,
+    pub default_slug: String,
+    pub cursor: usize,
+    pub creating: bool,
+    pub input: String,
+    pub status_line: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub enum Modal {
     Offer(OfferModalState),
     Send(SendFlowState),
     CodePair(CodePairState),
+    Relays(RelaysModalState),
+    Identities(IdentitiesModalState),
     Help,
 }
 
@@ -317,6 +338,22 @@ pub enum Action {
         code: String,
     },
     LoadMyQr,
+    LoadRelays,
+    DiscoverRelays,
+    StarRelay {
+        url: String,
+        starred: bool,
+    },
+    LoadIdentities,
+    CreateIdentity {
+        label: String,
+    },
+    SetDefaultIdentity {
+        slug: String,
+    },
+    DeleteIdentity {
+        slug: String,
+    },
 }
 
 pub struct App {
@@ -525,6 +562,20 @@ impl App {
             KeyCode::Char('c') => {
                 self.modal = Some(Modal::CodePair(CodePairState::default()));
                 Action::CreateCode
+            }
+            KeyCode::Char('L') => {
+                self.modal = Some(Modal::Relays(RelaysModalState {
+                    loading: true,
+                    ..Default::default()
+                }));
+                Action::LoadRelays
+            }
+            KeyCode::Char('I') => {
+                self.modal = Some(Modal::Identities(IdentitiesModalState {
+                    status_line: Some("Loading identities...".into()),
+                    ..Default::default()
+                }));
+                Action::LoadIdentities
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 match self.focus {
@@ -829,6 +880,109 @@ impl App {
                 self.modal = Some(Modal::CodePair(c));
                 Action::None
             }
+            Modal::Relays(mut r) => {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => return Action::None,
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        r.cursor = r.cursor.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if !r.relays.is_empty() {
+                            r.cursor = (r.cursor + 1).min(r.relays.len() - 1);
+                        }
+                    }
+                    KeyCode::Char('s') => {
+                        if let Some(item) = r.relays.get(r.cursor) {
+                            if let Some(url) = item["url"].as_str() {
+                                let url = url.to_string();
+                                let starred = item["starred"].as_bool().unwrap_or(false);
+                                r.loading = true;
+                                self.modal = Some(Modal::Relays(r));
+                                return Action::StarRelay {
+                                    url,
+                                    starred: !starred,
+                                };
+                            }
+                        }
+                    }
+                    KeyCode::Char('d') => {
+                        r.loading = true;
+                        r.status_line = Some("Discovering relays...".into());
+                        self.modal = Some(Modal::Relays(r));
+                        return Action::DiscoverRelays;
+                    }
+                    KeyCode::Char('r') => {
+                        r.loading = true;
+                        self.modal = Some(Modal::Relays(r));
+                        return Action::LoadRelays;
+                    }
+                    _ => {}
+                }
+                self.modal = Some(Modal::Relays(r));
+                Action::None
+            }
+            Modal::Identities(mut id_state) => {
+                if id_state.creating {
+                    match key.code {
+                        KeyCode::Esc => {
+                            id_state.creating = false;
+                            id_state.input.clear();
+                        }
+                        KeyCode::Backspace => {
+                            id_state.input.pop();
+                        }
+                        KeyCode::Enter => {
+                            let label = id_state.input.trim().to_string();
+                            id_state.creating = false;
+                            id_state.input.clear();
+                            if !label.is_empty() {
+                                self.modal = Some(Modal::Identities(id_state));
+                                return Action::CreateIdentity { label };
+                            }
+                        }
+                        KeyCode::Char(ch) => id_state.input.push(ch),
+                        _ => {}
+                    }
+                    self.modal = Some(Modal::Identities(id_state));
+                    return Action::None;
+                }
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => return Action::None,
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        id_state.cursor = id_state.cursor.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if !id_state.identities.is_empty() {
+                            id_state.cursor = (id_state.cursor + 1).min(id_state.identities.len() - 1);
+                        }
+                    }
+                    KeyCode::Char('c') => {
+                        id_state.creating = true;
+                        id_state.input.clear();
+                    }
+                    KeyCode::Char('d') => {
+                        if let Some(item) = id_state.identities.get(id_state.cursor) {
+                            if let Some(slug) = item["slug"].as_str() {
+                                let slug = slug.to_string();
+                                self.modal = Some(Modal::Identities(id_state));
+                                return Action::SetDefaultIdentity { slug };
+                            }
+                        }
+                    }
+                    KeyCode::Char('x') => {
+                        if let Some(item) = id_state.identities.get(id_state.cursor) {
+                            if let Some(slug) = item["slug"].as_str() {
+                                let slug = slug.to_string();
+                                self.modal = Some(Modal::Identities(id_state));
+                                return Action::DeleteIdentity { slug };
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                self.modal = Some(Modal::Identities(id_state));
+                Action::None
+            }
         }
     }
 
@@ -848,6 +1002,7 @@ impl App {
             verified,
             auto_accept,
             dest_dir: None,
+            preferred_identity: None,
         }
     }
 }
