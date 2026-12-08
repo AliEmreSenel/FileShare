@@ -75,8 +75,10 @@ export PATH="$XTOOL_BIN_DIR:$PATH"
 CLANG_BIN="$(xtool xcrun --sdk iphoneos --find clang 2>/dev/null || command -v clang)"
 AR_BIN="$(command -v llvm-ar || command -v ar)"
 
-WRAPPER_DIR="$(mktemp -d)"
-trap 'rm -rf "$WRAPPER_DIR"' EXIT
+# A fixed place: cargo keys its build cache on the compiler and linker
+# paths, so a fresh temp dir per run would rebuild every crate every time.
+WRAPPER_DIR="${CARGO_TARGET_DIR:-$TAURI_DIR/target}/ios-toolchain"
+mkdir -p "$WRAPPER_DIR"
 
 # Use the Darwin SDK bundle's ld64.lld (the distro's lld may be too old for
 # the SDK's .tbd files).
@@ -85,11 +87,17 @@ LLD_FLAG=""
 if [[ -x "$SDK_BUNDLE/toolset/bin/ld64.lld" ]]; then
   LLD_FLAG="--ld-path=$SDK_BUNDLE/toolset/bin/ld64.lld"
 fi
-cat > "$WRAPPER_DIR/ios-cc" <<EOF
+cat > "$WRAPPER_DIR/ios-cc.new" <<EOF
 #!/usr/bin/env bash
 # ld64.lld links Mach-O; some dependencies also build a cdylib for iOS.
 exec "$CLANG_BIN" -target arm64-apple-ios15.0 -isysroot "$SDK_PATH" $LLD_FLAG "\$@"
 EOF
+# Only replace it when it changed, so its timestamp stays put too.
+if cmp -s "$WRAPPER_DIR/ios-cc.new" "$WRAPPER_DIR/ios-cc"; then
+  rm -f "$WRAPPER_DIR/ios-cc.new"
+else
+  mv -f "$WRAPPER_DIR/ios-cc.new" "$WRAPPER_DIR/ios-cc"
+fi
 chmod +x "$WRAPPER_DIR/ios-cc"
 
 export CC_aarch64_apple_ios="$WRAPPER_DIR/ios-cc"
@@ -114,7 +122,9 @@ bun run build
 
 echo "==> Building Rust staticlib for aarch64-apple-ios ($CONFIG)"
 CARGO_PROFILE_FLAG=""
-if [[ "$CONFIG" == "Release" ]]; then
+if [[ -n "${IOS_CARGO_PROFILE:-}" ]]; then
+  CARGO_PROFILE_FLAG="--profile $IOS_CARGO_PROFILE"
+elif [[ "$CONFIG" == "Release" ]]; then
   CARGO_PROFILE_FLAG="--release"
 fi
 # Only the static library is linked into the app; the cdylib would need a
