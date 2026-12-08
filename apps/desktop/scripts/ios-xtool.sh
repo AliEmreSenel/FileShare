@@ -17,7 +17,8 @@ for arg in "$@"; do
   case "$arg" in
     --install) INSTALL=1 ;;
     --debug) CONFIG=Debug ;;
-    -h|--help) echo "Usage: $(basename "$0") [--install] [--debug]"; exit 0 ;;
+    --fast) export IOS_CARGO_PROFILE=ios-dev ;;
+    -h|--help) echo "Usage: $(basename "$0") [--install] [--debug] [--fast]"; exit 0 ;;
     *) echo "unknown option $arg" >&2; exit 2 ;;
   esac
 done
@@ -29,6 +30,7 @@ FLAGS=()
 TARGET_DIR="${CARGO_TARGET_DIR:-$TAURI_DIR/target}"
 PROFILE=release
 [[ "$CONFIG" == Debug ]] && PROFILE=debug
+[[ -n "${IOS_CARGO_PROFILE:-}" ]] && PROFILE="$IOS_CARGO_PROFILE"
 # A wrapping crate (IOS_RUST_MANIFEST) names its library IOS_RUST_LIB; the
 # Swift package links it under the app's own name.
 MANIFEST="${IOS_RUST_MANIFEST:-$TAURI_DIR/Cargo.toml}"
@@ -52,7 +54,14 @@ vendor TauriPluginNotification "$(crate_dir tauri-plugin-notification)/ios/Sourc
 
 cd "$IOS_DIR"
 if [[ "$INSTALL" -eq 1 ]]; then
-  xtool dev run --configuration "$(echo "$CONFIG" | tr '[:upper:]' '[:lower:]')"
+  # Signing and installing talk to Apple and the phone; on a flaky
+  # connection retry just this step, never the build before it.
+  for attempt in 1 2 3; do
+    xtool dev run --configuration "$(echo "$CONFIG" | tr '[:upper:]' '[:lower:]')" && break
+    [[ $attempt -eq 3 ]] && exit 1
+    echo "install failed; retrying ($attempt/3)" >&2
+    sleep 3
+  done
 else
   xtool dev build --configuration "$(echo "$CONFIG" | tr '[:upper:]' '[:lower:]')"
 fi

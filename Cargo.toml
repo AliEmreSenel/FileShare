@@ -73,3 +73,12 @@ proptest = "1"
 
 [profile.release]
 lto = "thin"
+
+# Quick builds for installing on a test phone: optimised, but no LTO and
+# incremental, so a small change rebuilds in seconds instead of re-running
+# whole-program optimisation (scripts/ios-xtool.sh --fast).
+[profile.ios-dev]
+inherits = "release"
+lto = false
+codegen-units = 64
+incremental = true
