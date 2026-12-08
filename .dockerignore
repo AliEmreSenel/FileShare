@@ -1,4 +1,12 @@
+.git
 target
 data
-.git
 db.sqlite
+**/node_modules
+apps/desktop/dist
+apps/desktop/ios/.build
+apps/desktop/ios/Vendor
+apps/desktop/ios/RustLib
+apps/desktop/ios/xtool
+apps/desktop/src-tauri/gen
+apps/desktop/src-tauri/target
