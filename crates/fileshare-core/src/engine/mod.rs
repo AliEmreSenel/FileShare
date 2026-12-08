@@ -1141,8 +1141,11 @@ impl Node {
             }
             match &t.rec.status {
                 Status::Completed if t.rec.role == Role::Receiver => return Some(Msg::Done { id }),
-                Status::Cancelled { .. } | Status::Rejected { .. } | Status::Failed { .. } => {
-                    return Some(Msg::Control { id, control: Control::Cancel { reason: "transfer no longer active".into() } })
+                // Give the original reason: this reply can overtake the
+                // pending cancel notice sent on session start, and the peer
+                // keeps whichever arrives first.
+                Status::Cancelled { reason, .. } | Status::Rejected { reason } | Status::Failed { reason } => {
+                    return Some(Msg::Control { id, control: Control::Cancel { reason: reason.clone() } })
                 }
                 _ => {}
             }

@@ -1226,7 +1226,7 @@ export class FileshareClient {
       sess.enqueue({
         type: "Control",
         id: idBytes,
-        control: { type: "Cancel", reason: "transfer no longer active" },
+        control: { type: "Cancel", reason: t.reason ?? "transfer no longer active" },
       }, true);
       return;
     }
