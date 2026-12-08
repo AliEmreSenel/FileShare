@@ -38,6 +38,21 @@ Errors use JSON-RPC error objects `{code, message}`.
 Mobile platforms embed `Node` directly through the same `Backend` trait the
 GUI uses, so no daemon is needed there.
 
+## Relay passes (`relay.*`)
+
+Extensions can serve extra methods under a prefix
+(`EmbeddedBackend::with_method_handler`). Clients reach them with
+`Backend::call_ext`, and unknown methods fall through to it.
+
+| method | params | result |
+| --- | --- | --- |
+| `relay.status` | – | `{device, passes: [pass info], servers: [{url, connected, server, access, usage? \| error?}]}` |
+| `relay.pass.issue` | `{subject, days?, relay?, bytes_per_sec?, daily_bytes?, monthly_bytes?, max_channels?, label?}` | `{pass: "fsrp1.…", info}`, signed with this device's key |
+| `relay.pass.add` | `{pass}` | pass info. Must be issued to this device. Saved to `[relay] passes` and presented to connected servers at once |
+| `relay.pass.remove` | `{index}` | the removed pass info (1-based, as listed) |
+
+`usage` is the server's `relay_usage` answer (see `RENDEZVOUS.md`).
+
 ## Blip interoperability (`blip.*`)
 
 When `fileshared` runs with a Blip bridge extension (built out of tree), Blip transfers are bridged

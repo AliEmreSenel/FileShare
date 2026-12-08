@@ -15,12 +15,18 @@ plaintext, because everything relayed is a Noise session end to end.
 
 ```
 S→C {"t":"challenge","nonce":"<b64 32>","server":"<server peer id>","limits":{...}}
-C→S {"t":"auth","peer":"<peer id>","sig":"<b64 sig over 'fileshare v2 rendezvous auth\0' ‖ nonce ‖ server host as sent in Host header>"}
+C→S {"t":"auth","peer":"<peer id>","sig":"<b64 sig over 'fileshare v2 rendezvous auth\0' ‖ nonce ‖ server host as sent in Host header>",
+     "passes":["fsrp1.…"]}                       // optional, see "Relay access"
 S→C {"t":"welcome","observed":"<ip:port as seen by server>"}
 ```
 
 On error the server sends `{"t":"error","code":"...","message":"..."}` and
-may close the connection. A peer id may have several concurrent connections
+may close the connection. Before the challenge, a server over its session
+caps answers `too_many_connections` and closes. Sessions are counted from the
+first byte, in total and per client IP (IPv6 per /64).
+
+A client that knows the server's key (a peer relay, whose address names it)
+must compare it with `server` in the challenge and refuse a mismatch. A peer id may have several concurrent connections
 (one per device process). Signals go to all of them.
 
 ## Discovery
@@ -55,7 +61,9 @@ C↔S {"t":"relay_close","chan":...}
 ```
 
 The server applies per-peer bandwidth and concurrency limits (`limits` in the
-challenge). A relay channel is a plain byte stream, and the FileShare
+challenge), plus optional server-wide caps on relay bandwidth and channels.
+A refused `relay_open` gets `relay_close` followed by an error: `relay_limit`,
+`relay_forbidden`, `relay_quota`, `peer_offline` or `relay_disabled`. A relay channel is a plain byte stream, and the FileShare
 preamble and Noise run inside it. Relayed links are reported to the user as
 `relayed: true`.
 
@@ -77,10 +85,53 @@ Blobs are sealed to the recipient by the client. The server can't read them,
 and it enforces both size and count limits. The server operator can disable
 the mailbox, and clients must opt in to it.
 
+## Relay access and quotas
+
+A server (or peer relay) relays for everyone, or only for some peers:
+
+* `open`: any authenticated peer.
+* `allowlist`: peers the operator lists.
+* `pass`: allowlisted peers plus holders of a **relay pass** from an issuer
+  the server trusts. The challenge's `limits.pass_issuers` lists those
+  issuers, and a client presents only passes from them.
+
+A pass is signed by the issuer's Ed25519 key for one subject peer:
+
+```
+text  = "fsrp1." || base64url(postcard({body, sig}))
+body  = {version: 1, issuer, subject, relay?, not_before, not_after,
+         bytes_per_sec?, daily_bytes?, monthly_bytes?, max_channels?, label?}
+sig   = Ed25519(issuer, "fileshare v2 relay pass\0" || postcard(body))
+```
+
+The server checks the issuer, subject (the authenticated peer), validity
+window, the optional `relay` binding (its own key) and the signature. A
+valid pass authorizes the peer, and its limits replace the server defaults.
+Per-peer overrides set by the operator win over both. Passes need no server
+state, and the issuer can stay offline.
+
+A relay channel opens when **either** endpoint is authorized (or, if the
+operator chooses, only when both are). Frames each side sends are charged to
+that side if it is authorized, else to the other side. So an authorized peer
+behind NAT stays reachable by anyone, and the traffic counts against its own
+rate and daily/monthly quotas (UTC days, calendar months). A channel whose
+payer runs out of quota is closed with `relay_quota`.
+
+```
+C→S {"t":"relay_usage","id":5}
+S→C {"t":"relay_usage","id":5,"usage":{"authorized":true,"bytes_per_sec":5242880,"max_channels":8,
+     "day_bytes":0,"day_limit":5368709120,"month_bytes":0,"pass_expires":1797000000}}
+C→S {"t":"present","id":6,"passes":["fsrp1.…"]}     // replace passes mid-session; answered with relay_usage
+```
+
 ## Limits object
 
 ```json
 {"max_signal_bytes":16384,"relay_bytes_per_sec":5242880,"relay_max_channels":8,
  "mailbox_max_bytes":1048576,"mailbox_max_items":32,"nameplate_ttl_secs":600,
- "record_ttl_secs":3600,"stun":["stun:host:3478"],"turn":[]}
+ "record_ttl_secs":3600,"stun":["stun:host:3478"],"turn":[],
+ "relay_access":"open","pass_issuers":[]}
 ```
+
+`relay_access` and `pass_issuers` are absent on older servers, which are
+open.

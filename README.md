@@ -34,6 +34,11 @@ What you get
     (`fileshare_daemon::extension`).
   - Transports: TCP, QUIC with STUN/ICE hole punching and TURN fallback,
     the WebSocket relay, and WebRTC (in progress).
+- **Relays you control.** A server relays for everyone, for an allowlist,
+  or for holders of a signed relay pass (`fsh relay pass issue <peer>`),
+  with per-peer rate limits, daily/monthly quotas, global bandwidth and
+  channel caps, and per-IP connection limits. A pass holder behind NAT stays
+  reachable by anyone, and that traffic counts against the holder's quota.
 - **Extensible.** The core only knows the `Transport`, `SecureSuite`,
   `Discovery` and `StateStore` traits. Each backend is its own crate behind
   a cargo feature and a runtime toggle.
@@ -105,6 +110,7 @@ Testing
 cargo test --workspace                 # unit, protocol, engine and chaos tests
 scripts/e2e-relay.sh                   # real binaries: server + 2 daemons over the relay,
                                        # pause, server crash and receiver crash mid-transfer
+scripts/e2e-relay-pass.sh              # relay passes: who may relay, and who pays
 ```
 
 `docs/BUILDING.md` covers mobile and desktop builds.

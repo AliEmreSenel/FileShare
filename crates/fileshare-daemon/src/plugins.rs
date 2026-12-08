@@ -215,8 +215,10 @@ fn register_rendezvous(
     {
         let mut builder = builder;
         let mut discoveries = discoveries;
+        let passes = crate::relay::parse_passes(&cfg.relay.passes, identity);
         for url in &cfg.discovery.rendezvous_servers {
-            let ccfg = fileshare_rendezvous::client::ClientConfig::new(url.as_str());
+            let mut ccfg = fileshare_rendezvous::client::ClientConfig::new(url.as_str());
+            ccfg.passes = passes.clone();
             match fileshare_rendezvous::client::RendezvousClient::start(ccfg, identity.clone()) {
                 Ok(client) => {
                     if cfg.discovery.rendezvous {

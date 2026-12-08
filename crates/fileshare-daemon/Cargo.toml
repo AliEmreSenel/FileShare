@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [features]
 default = ["rendezvous", "nat", "discovery-lan", "discovery-mainline", "discovery-kad", "discovery-nostr", "webrtc"]
-rendezvous = ["dep:fileshare-rendezvous"]
+rendezvous = ["dep:fileshare-rendezvous", "dep:async-trait"]
 nat = ["dep:fileshare-nat", "dep:futures", "dep:async-trait"]
 discovery-lan = ["dep:fileshare-discovery", "fileshare-discovery/lan"]
 discovery-mainline = ["dep:fileshare-discovery", "fileshare-discovery/mainline"]

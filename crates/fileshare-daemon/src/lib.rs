@@ -6,6 +6,8 @@ pub mod extension;
 pub mod lock;
 pub mod mailbox;
 pub mod plugins;
+#[cfg(feature = "rendezvous")]
+pub mod relay;
 
 use crate::{
     config::{DaemonConfig, DaemonConfigHandler},
@@ -43,6 +45,7 @@ pub async fn run_daemon_with(
     // Several dependencies enable both rustls backends (libp2p pulls in
     // aws-lc-rs), so rustls cannot pick a process default on its own. Choose
     // ring before any extension or backend opens a TLS connection.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut cfg = DaemonConfig::load_or_default(&opts.config_path)?;
     if let Some(s) = opts.state_dir {
@@ -129,6 +132,13 @@ pub async fn run_daemon_with(
     mailbox::spawn(node.clone(), bundle.rendezvous.clone(), mailbox_cfg, state_dir.clone(), shut_rx.clone());
     let shut_tx_ipc = shut_tx.clone();
 
+    #[cfg(feature = "rendezvous")]
+    let relay_methods = Arc::new(relay::RelayMethods::new(
+        cfg_shared.clone(),
+        Some(opts.config_path.clone()),
+        identity.clone(),
+        bundle.rendezvous.clone(),
+    ));
     let cfg_handler = Arc::new(DaemonConfigHandler::new(
         cfg_shared,
         Some(opts.config_path.clone()),
@@ -143,6 +153,10 @@ pub async fn run_daemon_with(
             let _ = shut_tx_ipc.send(true);
         });
 
+    #[cfg(feature = "rendezvous")]
+    {
+        embedded = embedded.with_method_handler("relay.", relay_methods);
+    }
     if let Some(b) = bridge {
         embedded = embedded.with_blip_handler(b);
     }
