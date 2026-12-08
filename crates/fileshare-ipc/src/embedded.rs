@@ -86,6 +86,10 @@ pub trait BlipHandler: Send + Sync + 'static {
     async fn login_complete(&self, code: String) -> Result<BlipLoginResult>;
     async fn logout(&self) -> Result<()>;
     async fn contacts(&self) -> Result<Vec<BlipDeviceInfo>>;
+    /// Add or remove a Blip account as a contact on the Blip server.
+    async fn set_contact(&self, _user_id: String, _add: bool) -> Result<()> {
+        Err(IpcError::Protocol("Blip contacts are not supported".into()))
+    }
     async fn search(&self, query: String, limit: Option<u32>) -> Result<Vec<BlipDeviceInfo>>;
     async fn send(&self, to: String, paths: Vec<PathBuf>) -> Result<TransferId>;
     async fn accept(&self, id: TransferId, dest: Option<PathBuf>) -> Result<()>;
@@ -664,6 +668,10 @@ impl Backend for EmbeddedBackend {
 
     async fn blip_contacts(&self) -> Result<Vec<BlipDeviceInfo>> {
         self.require_blip()?.contacts().await
+    }
+
+    async fn blip_set_contact(&self, user_id: String, add: bool) -> Result<()> {
+        self.require_blip()?.set_contact(user_id, add).await
     }
 
     async fn blip_search(&self, query: String, limit: Option<u32>) -> Result<Vec<BlipDeviceInfo>> {
