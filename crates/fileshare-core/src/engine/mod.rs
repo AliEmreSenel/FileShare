@@ -357,9 +357,16 @@ struct Sess {
     info: LinkInfo,
     close: watch::Sender<bool>,
     feats: Arc<AtomicU8>,
-    /// When we last received anything (ms since the node's epoch).
-    last_rx: Arc<std::sync::atomic::AtomicU64>,
+    /// The latest answer to a network-change probe (see `PROBE_PING`).
+    /// Starts at the session's birth: one opened after a probe began is
+    /// on a working path.
+    probe_ack: Arc<std::sync::atomic::AtomicU64>,
 }
+
+/// Pings sent when the network changes carry this bit plus when the probe
+/// began. Only the matching Pong proves the path still works: frames that
+/// were already in flight can still arrive after a path went dead.
+const PROBE_PING: u64 = 1 << 63;
 
 impl State {
     fn sessions(&self, p: &PeerId) -> &[Sess] {
@@ -884,7 +891,7 @@ impl Node {
         let (close_tx, close_rx) = watch::channel(false);
         let queued: Queued = Arc::default();
         let feats = Arc::new(AtomicU8::new(0));
-        let last_rx = Arc::new(std::sync::atomic::AtomicU64::new(self.inner.epoch.elapsed().as_millis() as u64));
+        let probe_ack = Arc::new(std::sync::atomic::AtomicU64::new(PROBE_PING | self.inner.epoch.elapsed().as_millis() as u64));
         let sid;
         let learn;
         {
@@ -902,7 +909,7 @@ impl Node {
                 info: info.clone(),
                 close: close_tx,
                 feats: feats.clone(),
-                last_rx: last_rx.clone(),
+                probe_ack: probe_ack.clone(),
             });
             st.backoff.remove(&remote);
             if let Some(e) = st.peers.get_mut(&remote) {
@@ -1006,7 +1013,7 @@ impl Node {
         let mut rclose = close_rx;
         tokio::spawn(async move {
             let mut rx = rx;
-            let ctx = SessCtx { peer: remote, sid, ctl: ctl_tx, serve: serve_tx, queued, feats };
+            let ctx = SessCtx { peer: remote, sid, ctl: ctl_tx, serve: serve_tx, queued, feats, probe_ack };
             node.on_session_up(&ctx);
             let reason = loop {
                 let frame = tokio::select! {
@@ -1019,11 +1026,13 @@ impl Node {
                     Ok(Ok(b)) => b,
                 };
                 meter().add(Io::NetIn, bytes.len());
-                last_rx.store(node.inner.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
                 let msg = match Msg::decode(&bytes) {
                     Ok(m) => m,
                     Err(e) => break format!("malformed message: {e}"),
                 };
+                if node.is_shut_down() {
+                    break "shut down".to_string();
+                }
                 if let Err(e) = node.on_msg(&ctx, msg) {
                     break format!("protocol error: {e}");
                 }
@@ -1106,7 +1115,11 @@ impl Node {
             Msg::Ping { n } => {
                 let _ = ctx.ctl.send(Msg::Pong { n });
             }
-            Msg::Pong { .. } => {}
+            Msg::Pong { n } => {
+                if n & PROBE_PING != 0 {
+                    ctx.probe_ack.fetch_max(n, Ordering::Relaxed);
+                }
+            }
             Msg::Offer { manifest } => self.on_offer(ctx, manifest)?,
             Msg::OfferReply { id, reply } => self.on_offer_reply(ctx, id, reply),
             Msg::GetHashes { id, file, start, count } => self.on_get_hashes(ctx, id, file, start, count),
@@ -1273,6 +1286,9 @@ impl Node {
             Some(Some(m)) => {
                 let _ = ctx.ctl.send(m);
             }
+            // Gone because we are shutting down: say nothing, the peer
+            // resumes with our next start.
+            None if self.is_shut_down() => {}
             None => {
                 let _ = ctx.ctl.send(Msg::Error { id: Some(id), code: ErrorCode::UnknownTransfer, message: "unknown transfer".into() });
             }
@@ -1311,6 +1327,7 @@ impl Node {
             Some(Some(m)) => {
                 let _ = ctx.ctl.send(m);
             }
+            None if self.is_shut_down() => {}
             None => {
                 let _ = ctx.ctl.send(Msg::Error {
                     id: Some(id),
@@ -1344,6 +1361,7 @@ impl Node {
                 && t.rec.accepted.contains(&file)
         });
         match ok {
+            None if self.is_shut_down() => return,
             None => {
                 let _ = ctx.ctl.send(Msg::Error { id: Some(id), code: ErrorCode::UnknownTransfer, message: "unknown transfer".into() });
                 return;
@@ -1694,6 +1712,9 @@ impl Node {
             None
         });
         match r {
+            // Not "unknown": cleared by our shutdown. A cancel here would
+            // end a transfer that resumes fine after the restart.
+            None if self.is_shut_down() => {}
             None => {
                 let _ = ctx.ctl.send(Msg::Control {
                     id,
@@ -1871,8 +1892,8 @@ impl Node {
                     w.probe = None;
                     let st = self.inner.st.lock().unwrap();
                     for s in st.sessions.values().flatten() {
-                        // A live path answers our Ping after the probe began.
-                        if s.last_rx.load(Ordering::Relaxed) <= since_ms {
+                        // A live path answers the probe's own Ping.
+                        if s.probe_ack.load(Ordering::Relaxed) < PROBE_PING | since_ms {
                             let _ = s.close.send(true);
                         }
                     }
@@ -1904,9 +1925,13 @@ impl Node {
     }
 
     fn network_changed_inner(&self, start_probe: bool) {
-        if start_probe {
-            self.inner.net.lock().unwrap().probe = Some((Instant::now(), self.inner.epoch.elapsed().as_millis() as u64));
-        }
+        let probe = {
+            let mut w = self.inner.net.lock().unwrap();
+            if start_probe {
+                w.probe = Some((Instant::now(), self.inner.epoch.elapsed().as_millis() as u64));
+            }
+            w.probe.map(|(_, since_ms)| PROBE_PING | since_ms)
+        };
         tracing::info!("network changed; re-announcing and checking connections");
         {
             let mut ls = self.inner.listeners.lock().unwrap();
@@ -1929,7 +1954,7 @@ impl Node {
             let mut n = 0u64;
             for s in st.sessions.values().flatten() {
                 n += 1;
-                let _ = s.ctl.send(Msg::Ping { n });
+                let _ = s.ctl.send(Msg::Ping { n: probe.unwrap_or(n) });
             }
         }
         let node = self.clone();
@@ -2249,7 +2274,7 @@ impl Node {
                 }
                 Ok(t)
             })();
-            let t = match saved {
+            let mut t = match saved {
                 Ok(t) => t,
                 Err(e) => {
                     let _ = store.delete_transfer(&tid);
@@ -2259,8 +2284,14 @@ impl Node {
                 }
             };
             st.preparing.remove(&tid);
+            // Held from the start on a metered network (see accept).
+            t.held = self.inner.policy.holding() && !t.rec.allow_metered;
+            let held = t.held.then(|| t.pause_why());
             st.transfers.insert(tid, t);
             st.send_peer(&peer, Msg::Offer { manifest: signed });
+            if let Some(why) = held {
+                st.send_pause(&peer, tid, why);
+            }
             st.backoff.remove(&peer);
         }
         // The transfer is saved: no need to start over after a restart.
@@ -2375,8 +2406,15 @@ impl Node {
             t.rec.status = Status::Active;
             t.init_receiver(self.inner.store.as_ref());
             t.touch(self.inner.store.as_ref());
+            // Held from the start on a metered network, before anything is
+            // asked for; the tick would only catch it up to 500 ms later.
+            t.held = self.inner.policy.holding() && !t.rec.allow_metered;
+            let held = t.held.then(|| t.pause_why());
             let peer = t.rec.peer;
             st.send_peer(&peer, Msg::OfferReply { id, reply: OfferReply::Accept { files } });
+            if let Some(why) = held {
+                st.send_pause(&peer, id, why);
+            }
             peer
         };
         // Zero-length-only transfers may already be complete.
@@ -3230,6 +3268,7 @@ struct SessCtx {
     queued: Queued,
     /// What the peer said it supports in its Hello (FEAT_* bits).
     feats: Arc<AtomicU8>,
+    probe_ack: Arc<std::sync::atomic::AtomicU64>,
 }
 
 const FEAT_ZSTD: u8 = 1;
