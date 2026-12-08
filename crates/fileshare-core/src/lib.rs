@@ -19,6 +19,7 @@
 //! individually-verified chunks, persisted progress bitmaps, and automatic
 //! resumption over any path after any failure.
 
+pub mod cdc;
 pub mod crypto;
 pub mod discovery;
 pub mod engine;
@@ -36,3 +37,7 @@ pub use id::{Identity, PeerId};
 
 /// Protocol version spoken on the wire. Bumped on incompatible changes.
 pub const PROTOCOL_VERSION: u16 = 2;
+/// Manifest version for Restic-style content-defined chunking (negotiated via `"cdc"`).
+pub const PROTOCOL_VERSION_CDC: u16 = 3;
+/// Feature string advertised in `Hello.features` for v3 CDC chunking.
+pub const FEATURE_CDC: &str = "cdc";

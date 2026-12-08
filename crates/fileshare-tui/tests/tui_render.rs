@@ -41,6 +41,7 @@ fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> T
         status,
         paused_local: false,
         paused_remote: false,
+        remote_pause: None,
         message: Some("Project archive".into()),
         files: vec![
             FileSummary {
@@ -54,6 +55,7 @@ fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> T
                 destination: Some(PathBuf::from("/tmp/dl/docs/spec.pdf")),
                 complete: false,
                 failed: None,
+                priority: Default::default(),
             },
             FileSummary {
                 index: 1,
@@ -66,6 +68,7 @@ fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> T
                 destination: Some(PathBuf::from("/tmp/dl/notes.txt")),
                 complete: false,
                 failed: None,
+                priority: Default::default(),
             },
         ],
         bytes_total: 1024 * 1024 + 2048,
@@ -77,6 +80,13 @@ fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> T
             relayed,
         }],
         created_at: 100,
+        paused_reason: None,
+        waiting_for_unmetered: false,
+        allow_metered: false,
+        rate_limit: None,
+        checking: false,
+        checking_progress: None,
+        preparing: None,
     }
 }
 
@@ -94,6 +104,9 @@ fn renders_dashboard_with_devices_transfers_speed_eta_and_paths() {
         listen: vec![Address::new("tcp://0.0.0.0:7000").unwrap()],
         discovery: vec!["lan".into(), "rendezvous".into()],
         version: "0.2.0".into(),
+        metered: false,
+        pause_on_metered: false,
+        limits: Default::default(),
     });
     app.update_peers(
         vec![PeerEntry {
@@ -104,6 +117,8 @@ fn renders_dashboard_with_devices_transfers_speed_eta_and_paths() {
             verified: true,
             auto_accept: true,
             dest_dir: None,
+            preferred_identity: None,
+            limits: Default::default(),
             addresses: vec![Address::new("tcp://10.0.0.2:7000").unwrap()],
             last_seen: 10,
         }],
@@ -172,7 +187,12 @@ fn renders_offer_modal_with_checkboxes_sas_and_destination_picker() {
     assert!(text.contains("Alice Laptop"));
     assert!(text.contains(&sas));
     assert!(text.contains("UNVERIFIED"));
-    assert!(text.contains("/tmp/custom-dest/docs/spec.pdf"));
+    let expected_dest = PathBuf::from("/tmp/custom-dest")
+        .join("docs")
+        .join("spec.pdf")
+        .display()
+        .to_string();
+    assert!(text.contains(&expected_dest), "missing {expected_dest} in:\n{text}");
     assert!(text.contains("[x] docs/spec.pdf"));
     assert!(text.contains("blake3:abcdef012345"));
 
@@ -207,6 +227,8 @@ fn renders_send_flow_and_code_pair_modals() {
             verified: true,
             auto_accept: false,
             dest_dir: None,
+            preferred_identity: None,
+            limits: Default::default(),
             addresses: vec![],
             last_seen: 0,
         }],
@@ -245,4 +267,93 @@ fn renders_send_flow_and_code_pair_modals() {
     let code_text = buffer_text(&terminal);
     assert!(code_text.contains("Code Pairing & QR"));
     assert!(code_text.contains("4721-violet-otter-tango"));
+}
+
+#[test]
+fn renders_relays_modal_and_emits_actions() {
+    let mut app = App::new(false, PathBuf::from("/tmp/dl"));
+    let act = app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE));
+    assert_eq!(act, Action::LoadRelays);
+
+    if let Some(Modal::Relays(ref mut r)) = app.modal {
+        r.loading = false;
+        r.groups = vec!["crew".into()];
+        r.relays = vec![serde_json::json!({
+            "url": "wss://fs.myc.li/v2/ws",
+            "connected": true,
+            "quarantined": false,
+            "starred": false,
+            "ewma_rtt_ms": 24,
+            "access": "open",
+            "groups": ["crew"]
+        })];
+    }
+
+    let backend = TestBackend::new(120, 36);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Relays & Operator Groups"));
+    assert!(text.contains("wss://fs.myc.li/v2/ws"));
+    assert!(text.contains("24ms"));
+    assert!(text.contains("[crew]"));
+
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)),
+        Action::StarRelay {
+            url: "wss://fs.myc.li/v2/ws".into(),
+            starred: true
+        }
+    );
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)),
+        Action::DiscoverRelays
+    );
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        Action::None
+    );
+    assert!(app.modal.is_none());
+}
+
+#[test]
+fn renders_identities_modal_and_emits_actions() {
+    let mut app = App::new(false, PathBuf::from("/tmp/dl"));
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::NONE)),
+        Action::LoadIdentities
+    );
+    if let Some(Modal::Identities(ref mut id)) = app.modal {
+        id.default_slug = "default".into();
+        id.identities = vec![
+            serde_json::json!({ "slug": "default", "label": "Default", "fingerprint": "AAAABBBB", "is_default": true }),
+            serde_json::json!({ "slug": "work", "label": "Work", "fingerprint": "CCCCDDDD", "is_default": false }),
+        ];
+    }
+
+    let backend = TestBackend::new(120, 36);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Device Identities"));
+    assert!(text.contains("Default"));
+    assert!(text.contains("Work"));
+
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)),
+        Action::None
+    );
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)),
+        Action::SetDefaultIdentity { slug: "work".into() }
+    );
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+        Action::DeleteIdentity { slug: "work".into() }
+    );
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        Action::None
+    );
+    assert!(app.modal.is_none());
 }

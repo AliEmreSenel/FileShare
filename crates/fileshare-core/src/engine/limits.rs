@@ -1,0 +1,140 @@
+//! Token buckets for speed limits.
+//!
+//! A limit can be set for the whole node, for one peer and for one transfer;
+//! every byte is charged to each bucket that applies, so whichever limit is
+//! lowest is the one that holds, and transfers sharing a node or peer limit
+//! share its bandwidth.
+//!
+//! Buckets may go into debt: a chunk bigger than what is left is still let
+//! through, and the time to pay the debt back is the wait before the next
+//! one. That keeps the long-run rate exact whatever the chunk size.
+
+use crate::store::RateLimits;
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, RwLock,
+    },
+    time::Duration,
+};
+use tokio::time::Instant;
+
+/// Network rules for the whole app: one per process, shared by every node
+/// it runs (one per identity), so app-wide limits hold across all of them.
+#[derive(Debug, Default)]
+pub struct SharedPolicy {
+    limits: RwLock<RateLimits>,
+    /// App-wide upload and download buckets.
+    pub(crate) buckets: Mutex<(Bucket, Bucket)>,
+    metered: AtomicBool,
+    pause_on_metered: AtomicBool,
+}
+
+impl SharedPolicy {
+    pub fn new(limits: RateLimits, pause_on_metered: bool) -> Self {
+        Self { limits: RwLock::new(limits), pause_on_metered: AtomicBool::new(pause_on_metered), ..Default::default() }
+    }
+    pub fn limits(&self) -> RateLimits {
+        *self.limits.read().unwrap()
+    }
+    pub(crate) fn set_limits(&self, l: RateLimits) {
+        *self.limits.write().unwrap() = l;
+    }
+    pub fn metered(&self) -> bool {
+        self.metered.load(Ordering::Relaxed)
+    }
+    /// Returns whether it changed.
+    pub(crate) fn set_metered(&self, m: bool) -> bool {
+        self.metered.swap(m, Ordering::Relaxed) != m
+    }
+    pub fn pause_on_metered(&self) -> bool {
+        self.pause_on_metered.load(Ordering::Relaxed)
+    }
+    pub(crate) fn set_pause_on_metered(&self, on: bool) {
+        self.pause_on_metered.store(on, Ordering::Relaxed)
+    }
+    /// Metered and set to wait for an unmetered network.
+    pub(crate) fn holding(&self) -> bool {
+        self.metered() && self.pause_on_metered()
+    }
+}
+
+/// How much unused allowance a bucket can save up, in seconds of its rate.
+/// It must cover the engine tick, which paces download requests.
+const BURST_SECS: f64 = 1.0;
+
+#[derive(Debug, Default)]
+pub(crate) struct Bucket {
+    tokens: f64,
+    last: Option<Instant>,
+}
+
+impl Bucket {
+    fn refill(&mut self, rate: u64, now: Instant) {
+        let burst = (rate as f64 * BURST_SECS).max(1.0);
+        self.tokens = match self.last {
+            None => burst,
+            Some(last) => (self.tokens + rate as f64 * now.saturating_duration_since(last).as_secs_f64()).min(burst),
+        };
+        self.last = Some(now);
+    }
+
+    /// Bytes that may go now (negative while in debt); `None` if unlimited.
+    pub fn available(&mut self, rate: Option<u64>, now: Instant) -> Option<f64> {
+        match rate {
+            Some(r) if r > 0 => {
+                self.refill(r, now);
+                Some(self.tokens)
+            }
+            _ => {
+                self.last = None;
+                None
+            }
+        }
+    }
+
+    /// Spend `n` bytes; returns how long to wait before they may go.
+    pub fn charge(&mut self, rate: Option<u64>, n: u64, now: Instant) -> Duration {
+        let Some(tokens) = self.available(rate, now) else { return Duration::ZERO };
+        self.tokens = tokens - n as f64;
+        if self.tokens >= 0.0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64(-self.tokens / rate.unwrap() as f64)
+        }
+    }
+}
+
+/// The smallest allowance among buckets; `None` if none limits.
+pub(crate) fn tightest(values: impl IntoIterator<Item = Option<f64>>) -> Option<f64> {
+    values.into_iter().flatten().fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.min(x))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn debt_paces_to_the_rate() {
+        let mut b = Bucket::default();
+        let start = Instant::now();
+        let mut sent = 0u64;
+        while start.elapsed() < Duration::from_secs(10) {
+            let wait = b.charge(Some(100_000), 30_000, Instant::now());
+            tokio::time::sleep(wait).await;
+            sent += 30_000;
+        }
+        // One second of burst, then 100 kB/s.
+        let rate = (sent as f64 - 100_000.0) / start.elapsed().as_secs_f64();
+        assert!((95_000.0..=105_000.0).contains(&rate), "{rate}");
+    }
+
+    #[test]
+    fn unlimited_never_waits() {
+        let mut b = Bucket::default();
+        assert_eq!(b.charge(None, u64::MAX, Instant::now()), Duration::ZERO);
+        assert_eq!(b.available(None, Instant::now()), None);
+        assert_eq!(tightest([None, Some(5.0), Some(-1.0)]), Some(-1.0));
+        assert_eq!(tightest([None, None]), None);
+    }
+}

@@ -17,29 +17,36 @@
 //! * **Either side is in control.** Pause, resume, cancel and reject are
 //!   honoured by both ends and remembered across reconnects.
 
+pub mod activity;
 pub mod events;
 mod fsio;
+mod limits;
+pub use limits::SharedPolicy;
 
-pub use events::{Event, FileSpan, FileSummary, TransferMap, TransferSummary, MAP_DEDUP, MAP_FAILED, MAP_IN_FLIGHT, MAP_SENT};
+pub use events::{Event, FileSpan, FileSummary, Hashing, TransferMap, TransferSummary, MAP_DEDUP, MAP_FAILED, MAP_IN_FLIGHT, MAP_SENT};
 
+use self::activity::{meter, Io};
+
+use self::limits::{tightest, Bucket};
 use crate::{
+    cdc,
     crypto::{self, HandshakeParams, PakeCode, SecureChannel, SecureSuite},
     discovery::{Discovery, DiscoverySet, PeerRecord, SignedPeerRecord},
     id::PeerId,
-    manifest::{self, Hash, Manifest, SignedManifest, TransferId},
+    manifest::{self, FileEntry, Hash, Manifest, SignedManifest, TransferId},
     retry::Backoff,
     sealed,
-    store::{Bitmap, FsStore, PeerEntry, StateStore, Status, TransferRecord},
+    store::{Bitmap, FilePriority, FsStore, PeerEntry, PendingSend, RateLimits, StateStore, Status, TransferRecord},
     transport::{Address, Link, LinkInfo, Transport, TransportSet},
-    wire::{ChunkRange, Control, ErrorCode, Msg, OfferReply, Role, MAX_HASHES_PER_MSG, MAX_RANGES},
-    Error, Identity, Result, PROTOCOL_VERSION,
+    wire::{ChunkRange, Control, ErrorCode, Msg, OfferReply, PauseWhy, Role, MAX_HASHES_PER_MSG, MAX_RANGES},
+    Error, Identity, Result, FEATURE_CDC, PROTOCOL_VERSION, PROTOCOL_VERSION_CDC,
 };
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicU8, Ordering},
         Arc, Mutex, RwLock,
     },
     time::Duration,
@@ -48,6 +55,20 @@ use tokio::{
     sync::{broadcast, mpsc, watch},
     time::Instant,
 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChunkingMode {
+    #[default]
+    Fixed,
+    Cdc,
+}
+
+/// Chunk requests one session may have queued, whatever `max_inflight` is.
+const MIN_SERVE_QUEUE: usize = 1024;
+
+/// Chunks a session has queued to send and not yet read from disk.
+type Queued = Arc<std::sync::Mutex<HashSet<(TransferId, u32, u64)>>>;
 
 #[derive(Clone, Debug)]
 pub struct NodeConfig {
@@ -74,8 +95,18 @@ pub struct NodeConfig {
     pub max_pending_offers_per_peer: usize,
     /// Compress chunks (zstd) for peers that support it, when it helps.
     pub compress: bool,
+    /// Deduplicate identical chunks locally on receive.
+    pub dedup: bool,
+    /// Chunking strategy (`fixed` v2 or `cdc` v3 when peer supports it).
+    pub chunking: ChunkingMode,
     /// After a network change, sessions silent for this long are dropped.
     pub probe_timeout: Duration,
+    /// Speed limits for the whole node (all peers, all transfers).
+    pub limits: RateLimits,
+    /// On a metered network (mobile data, a metered hotspot), hold
+    /// transfers until an unmetered one is back, unless a transfer is
+    /// allowed to use it.
+    pub pause_on_metered: bool,
 }
 
 impl NodeConfig {
@@ -100,7 +131,11 @@ impl NodeConfig {
             max_sessions_per_peer: 4,
             max_pending_offers_per_peer: 16,
             compress: true,
+            dedup: true,
+            chunking: ChunkingMode::Fixed,
             probe_timeout: Duration::from_secs(4),
+            limits: RateLimits::default(),
+            pause_on_metered: false,
         }
     }
 }
@@ -131,6 +166,7 @@ pub struct NodeBuilder {
     discovery: DiscoverySet,
     store: Option<Arc<dyn StateStore>>,
     extra_addresses: Vec<Address>,
+    policy: Option<Arc<SharedPolicy>>,
 }
 
 impl NodeBuilder {
@@ -143,6 +179,7 @@ impl NodeBuilder {
             discovery: DiscoverySet::default(),
             store: None,
             extra_addresses: Vec::new(),
+            policy: None,
         }
     }
     pub fn transport(mut self, t: Arc<dyn Transport>) -> Self {
@@ -163,6 +200,13 @@ impl NodeBuilder {
     }
     /// Addresses to advertise in addition to listener addresses (public
     /// mappings, relay addresses ...).
+    /// Follow these app-wide rules (speed limits, metered network) instead
+    /// of new ones from the config, e.g. to share them with another node.
+    pub fn policy(mut self, p: Arc<SharedPolicy>) -> Self {
+        self.policy = Some(p);
+        self
+    }
+
     pub fn advertise(mut self, a: Address) -> Self {
         self.extra_addresses.push(a);
         self
@@ -200,6 +244,7 @@ impl NodeBuilder {
         let inner = Arc::new(Inner {
             display_name: RwLock::new(self.cfg.display_name.clone()),
             download_dir: RwLock::new(self.cfg.download_dir.clone()),
+            policy: self.policy.unwrap_or_else(|| Arc::new(SharedPolicy::new(self.cfg.limits, self.cfg.pause_on_metered))),
             identity: self.identity,
             cfg: self.cfg,
             transports: self.transports,
@@ -224,6 +269,8 @@ impl NodeBuilder {
             }
         }
         node.spawn_ticker();
+        node.spawn_recheck();
+        node.resume_pending_sends();
         Ok(node)
     }
 }
@@ -258,6 +305,7 @@ struct Inner {
     /// Runtime-adjustable copies of the corresponding config fields.
     display_name: RwLock<Option<String>>,
     download_dir: RwLock<PathBuf>,
+    policy: Arc<SharedPolicy>,
 }
 
 #[derive(Default)]
@@ -283,6 +331,23 @@ struct State {
     dialing: HashSet<PeerId>,
     backoff: HashMap<PeerId, (Backoff, Instant)>,
     next_sess: u64,
+    /// Per-peer speed limit buckets.
+    peer_up: HashMap<PeerId, Bucket>,
+    peer_down: HashMap<PeerId, Bucket>,
+    /// Sends whose files are still being hashed (or that failed or were
+    /// cancelled while that ran).
+    preparing: HashMap<TransferId, Prep>,
+}
+
+/// A send before its offer exists: the files are being read and hashed.
+struct Prep {
+    pending: PendingSend,
+    /// (name in the offer, path on disk, size when listed)
+    files: Vec<(String, PathBuf, u64)>,
+    sources: Vec<manifest::SourceFile>,
+    progress: Arc<manifest::HashProgress>,
+    /// Offered while hashing runs; Failed or Cancelled after.
+    status: Status,
 }
 
 #[derive(Clone)]
@@ -305,6 +370,16 @@ impl State {
             Some(s) => s.ctl.send(m).is_ok(),
             None => false,
         }
+    }
+    /// Tell the peer whether we hold a transfer, and why when it can read that.
+    fn send_pause(&self, p: &PeerId, id: TransferId, why: Option<PauseWhy>) -> bool {
+        let Some(s) = self.sessions(p).first() else { return false };
+        let control = match why {
+            None => Control::Resume,
+            Some(why) if s.feats.load(Ordering::Relaxed) & FEAT_PAUSE_WHY != 0 => Control::PauseFor { why },
+            Some(_) => Control::Pause,
+        };
+        s.ctl.send(Msg::Control { id, control }).is_ok()
     }
 }
 
@@ -390,15 +465,29 @@ impl Node {
         self.inner.discovery.write().unwrap().remove(name);
     }
 
+    /// Stop for good. Progress is saved, sessions close, and from here on
+    /// this node never writes to its state or download folders again: a
+    /// new node may already own them (a restart in the same process, or
+    /// the identity being deleted), and two writers would race, e.g. both
+    /// finishing the same file under two names.
     pub fn shutdown(&self) {
-        self.flush_all();
         let _ = self.inner.shutdown.send(true);
-        let st = self.inner.st.lock().unwrap();
+        let mut st = self.inner.st.lock().unwrap();
+        for t in st.transfers.values_mut() {
+            t.maybe_flush(true, self.inner.store.as_ref());
+        }
         for ss in st.sessions.values() {
             for s in ss {
                 let _ = s.close.send(true);
             }
         }
+        // Handlers still running look transfers up and find none. Sends
+        // still being prepared stop and start over after a restart.
+        st.transfers.clear();
+        for p in st.preparing.values() {
+            p.progress.cancel.store(true, Ordering::Relaxed);
+        }
+        st.preparing.clear();
     }
 
     fn emit(&self, e: Event) {
@@ -672,9 +761,23 @@ impl Node {
     }
 
     async fn dial_one(&self, addr: &Address, p: &HandshakeParams) -> Result<SecureChannel> {
-        let link = tokio::time::timeout(self.inner.cfg.dial_timeout, self.inner.transports.dial(addr))
-            .await
-            .map_err(|_| Error::Timeout)??;
+        let started = Instant::now();
+        let link_res =
+            tokio::time::timeout(self.inner.cfg.dial_timeout, self.inner.transports.dial(addr))
+                .await
+                .map_err(|_| Error::Timeout)
+                .and_then(|r| r);
+        match &link_res {
+            Ok(_) => self
+                .inner
+                .transports
+                .note_dial_outcome(addr, true, Some(started.elapsed())),
+            Err(_) => self
+                .inner
+                .transports
+                .note_dial_outcome(addr, false, None),
+        }
+        let link = link_res?;
         tokio::time::timeout(
             self.inner.cfg.handshake_timeout,
             crypto::connect(&self.inner.suites, link, &self.inner.identity, p),
@@ -688,17 +791,43 @@ impl Node {
     async fn dial_any(&self, addrs: &[Address], p: &HandshakeParams) -> Result<SecureChannel> {
         use futures::stream::{FuturesUnordered, StreamExt};
         let mut seen = HashSet::new();
-        let mut futs = FuturesUnordered::new();
-        for (i, a) in addrs.iter().enumerate() {
+        let mut direct = Vec::new();
+        let mut relays = Vec::new();
+        for a in addrs {
             if !seen.insert(a.clone()) || self.inner.transports.get(a.scheme()).is_none() {
                 continue;
             }
-            let a = a.clone();
+            if a.scheme().starts_with("relay+") {
+                let prio = self.inner.transports.address_priority(a);
+                relays.push((prio, a.clone()));
+            } else {
+                direct.push(a.clone());
+            }
+        }
+        relays.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let relay_base_ms: u64 = if direct.is_empty() { 0 } else { 150 };
+        let mut ordered: Vec<(Address, u64)> = Vec::with_capacity(direct.len() + relays.len());
+        for (i, a) in direct.into_iter().enumerate() {
+            ordered.push((a, 50 * i.min(20) as u64));
+        }
+        for (i, (prio, a)) in relays.into_iter().enumerate() {
+            let mut delay = relay_base_ms + 50 * i.min(20) as u64;
+            if prio < 0 {
+                delay += 600;
+            }
+            ordered.push((a, delay));
+        }
+
+        let mut futs = FuturesUnordered::new();
+        for (a, delay_ms) in ordered {
             let p = p.clone();
             let n = self.clone();
             futs.push(async move {
-                // Stagger slightly so preferred (earlier) addresses win ties.
-                tokio::time::sleep(Duration::from_millis(50 * i.min(20) as u64)).await;
+                // Stagger slightly so preferred (direct / highest-priority relay) addresses win ties.
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
                 n.dial_one(&a, &p).await
             });
         }
@@ -753,7 +882,7 @@ impl Node {
         let (data_tx, data_rx) = mpsc::channel::<Msg>(8);
         let (serve_tx, serve_rx) = mpsc::unbounded_channel::<ServeReq>();
         let (close_tx, close_rx) = watch::channel(false);
-        let queued = Arc::new(AtomicUsize::new(0));
+        let queued: Queued = Arc::default();
         let feats = Arc::new(AtomicU8::new(0));
         let last_rx = Arc::new(std::sync::atomic::AtomicU64::new(self.inner.epoch.elapsed().as_millis() as u64));
         let sid;
@@ -803,7 +932,9 @@ impl Node {
             version: PROTOCOL_VERSION,
             agent: self.inner.cfg.agent.clone(),
             features: {
-                let mut f: Vec<String> = ["resume", "pause", "file-failed", "profile", "have"].map(String::from).to_vec();
+                let mut f: Vec<String> = ["resume", "pause", "pause-why", "file-failed", "profile", "have", FEATURE_CDC]
+                    .map(String::from)
+                    .to_vec();
                 if self.inner.cfg.compress {
                     f.push("zstd".into());
                 }
@@ -833,6 +964,7 @@ impl Node {
                 if tx.send(&bytes).await.is_err() {
                     break;
                 }
+                meter().add(Io::NetOut, bytes.len());
             }
         });
 
@@ -844,10 +976,18 @@ impl Node {
         let server = tokio::spawn(async move {
             let mut serve_rx = serve_rx;
             while let Some(req) = serve_rx.recv().await {
-                q2.fetch_sub(1, Ordering::Relaxed);
+                q2.lock().unwrap().remove(&(req.id, req.file, req.index));
                 let zstd = f2.load(Ordering::Relaxed) & FEAT_ZSTD != 0;
                 match node.read_chunk(remote, &req, zstd) {
                     Ok(Some(msg)) => {
+                        let wire = match &msg {
+                            Msg::Chunk { data, .. } | Msg::ChunkZ { data, .. } => data.len() as u64,
+                            _ => 0,
+                        };
+                        let wait = node.upload_wait(remote, &req.id, wire);
+                        if !wait.is_zero() {
+                            tokio::time::sleep(wait).await;
+                        }
                         if data_tx.send(msg).await.is_err() {
                             break;
                         }
@@ -878,6 +1018,7 @@ impl Node {
                     Ok(Err(e)) => break e.to_string(),
                     Ok(Ok(b)) => b,
                 };
+                meter().add(Io::NetIn, bytes.len());
                 last_rx.store(node.inner.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
                 let msg = match Msg::decode(&bytes) {
                     Ok(m) => m,
@@ -945,7 +1086,22 @@ impl Node {
                 if features.iter().any(|f| f == "have") {
                     bits |= FEAT_HAVE;
                 }
+                if features.iter().any(|f| f == FEATURE_CDC) {
+                    bits |= FEAT_CDC;
+                }
+                if features.iter().any(|f| f == "pause-why") {
+                    bits |= FEAT_PAUSE_WHY;
+                }
                 ctx.feats.store(bits, Ordering::Relaxed);
+                if bits & FEAT_PAUSE_WHY != 0 {
+                    // The resume handshake only says "paused"; now say why.
+                    let st = self.inner.st.lock().unwrap();
+                    for t in st.transfers.values().filter(|t| t.rec.peer == ctx.peer && !t.rec.status.is_terminal()) {
+                        if let Some(why) = t.pause_why() {
+                            let _ = ctx.ctl.send(Msg::Control { id: t.rec.id, control: Control::PauseFor { why } });
+                        }
+                    }
+                }
             }
             Msg::Ping { n } => {
                 let _ = ctx.ctl.send(Msg::Pong { n });
@@ -977,6 +1133,8 @@ impl Node {
             Msg::Error { id, code, message } => self.on_error(ctx, id, code, message),
             Msg::FileFailed { id, file, reason } => self.on_file_failed(ctx, id, file, reason),
             Msg::Have { id, file, ranges } => self.on_have(ctx, id, file, ranges),
+            Msg::GetChunkMap { id, file, start, count } => self.on_get_chunk_map(ctx, id, file, start, count),
+            Msg::ChunkMap { id, file, start, chunks } => self.on_chunk_map(ctx, id, file, start, chunks),
             Msg::Profile { name } => self.on_profile(ctx, name),
         }
         Ok(())
@@ -1000,6 +1158,9 @@ impl Node {
         }
         let me = self.peer_id();
         let mut st = self.inner.st.lock().unwrap();
+        if self.is_shut_down() {
+            return Ok(());
+        }
         if let Some(t) = st.transfers.get(&m.transfer_id) {
             if t.rec.peer != ctx.peer {
                 return Ok(()); // id collision with another peer's transfer: ignore
@@ -1037,6 +1198,7 @@ impl Node {
             status: Status::AwaitingDecision,
             paused_local: false,
             paused_remote: false,
+            remote_pause: None,
             sources: vec![],
             dest_dir: None,
             accepted: vec![],
@@ -1045,6 +1207,10 @@ impl Node {
             notify_pending: false,
             created_at: now,
             updated_at: now,
+            paused_reason: None,
+            rate_limit: None,
+            allow_metered: false,
+            priority: Default::default(),
         };
         self.inner.store.save_manifest(&rec.id, &signed)?;
         self.inner.store.save_transfer(&rec)?;
@@ -1120,7 +1286,49 @@ impl Node {
             t.on_hashes(file, start, hashes, self.inner.store.as_ref())
         });
         match r {
-            Some(Err(e)) => self.fail(&id, e.to_string()),
+            Some(Err(e)) => self.on_metadata_error(&id, file, e),
+            Some(Ok(())) => self.pump_peer(&ctx.peer),
+            None => {}
+        }
+    }
+
+    fn on_get_chunk_map(&self, ctx: &SessCtx, id: TransferId, file: u32, start: u64, count: u32) {
+        let reply = self.with_transfer(&ctx.peer, &id, |st, id| {
+            let t = st.transfers.get_mut(&id).unwrap();
+            if t.rec.role != Role::Sender
+                || !matches!(t.rec.status, Status::Active | Status::Offered)
+                || !t.is_cdc()
+            {
+                return None;
+            }
+            let map = t.sender_chunk_map(file, self.inner.store.as_ref())?;
+            let s = start.min(map.len() as u64) as usize;
+            let e = (s + count.min(MAX_HASHES_PER_MSG) as usize).min(map.len());
+            let chunks = map[s..e].iter().map(|&(_, len, h)| (len, h)).collect();
+            Some(Msg::ChunkMap { id, file, start, chunks })
+        });
+        match reply {
+            Some(Some(m)) => {
+                let _ = ctx.ctl.send(m);
+            }
+            None => {
+                let _ = ctx.ctl.send(Msg::Error {
+                    id: Some(id),
+                    code: ErrorCode::UnknownTransfer,
+                    message: "unknown transfer".into(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn on_chunk_map(&self, ctx: &SessCtx, id: TransferId, file: u32, start: u64, chunks: Vec<(u32, Hash)>) {
+        let r = self.with_transfer(&ctx.peer, &id, |st, id| {
+            let t = st.transfers.get_mut(&id).unwrap();
+            t.on_chunk_map(file, start, chunks, self.inner.store.as_ref())
+        });
+        match r {
+            Some(Err(e)) => self.on_metadata_error(&id, file, e),
             Some(Ok(())) => self.pump_peer(&ctx.peer),
             None => {}
         }
@@ -1131,7 +1339,7 @@ impl Node {
             let t = &st.transfers[&id];
             t.rec.role == Role::Sender
                 && t.rec.status == Status::Active
-                && !t.rec.paused_local
+                && !t.local_paused()
                 && !t.rec.paused_remote
                 && t.rec.accepted.contains(&file)
         });
@@ -1143,16 +1351,24 @@ impl Node {
             Some(false) => return,
             Some(true) => {}
         }
-        let cap = self.inner.cfg.max_inflight * 4;
-        let mut n = 0usize;
+        // Bounded so a receiver cannot queue unlimited reads, but never below
+        // what any receiver keeps in flight (the browser asks for 32 at
+        // once): dropped requests are only re-sent after the receiver's
+        // request timeout, which stalls the transfer. A chunk already queued
+        // is not queued again: on a slow link the receiver re-asks for
+        // chunks still waiting here, and serving those twice would put every
+        // new request behind a backlog of stale copies.
+        let cap = (self.inner.cfg.max_inflight * 4).max(MIN_SERVE_QUEUE);
+        let mut queued = ctx.queued.lock().unwrap();
         for r in ranges.iter().take(MAX_RANGES) {
             for i in 0..r.count as u64 {
-                if ctx.queued.load(Ordering::Relaxed) >= cap || n >= cap {
+                if queued.len() >= cap {
                     return; // excess is dropped; the receiver will re-request
                 }
                 let Some(index) = r.start.checked_add(i) else { return };
-                ctx.queued.fetch_add(1, Ordering::Relaxed);
-                n += 1;
+                if !queued.insert((id, file, index)) {
+                    continue;
+                }
                 if ctx.serve.send(ServeReq { id, file, index }).is_err() {
                     return;
                 }
@@ -1170,7 +1386,7 @@ impl Node {
             if t.rec.peer != peer
                 || t.rec.role != Role::Sender
                 || t.rec.status != Status::Active
-                || t.rec.paused_local
+                || t.local_paused()
                 || t.rec.paused_remote
                 || !t.rec.accepted.contains(&req.file)
             {
@@ -1180,24 +1396,23 @@ impl Node {
                 return Err(Msg::FileFailed { id: req.id, file: req.file, reason: reason.clone() });
             }
             let f = req.file as usize;
-            if req.index >= t.manifest.chunk_count(f) {
+            let Some((off, len, expect)) = t.sender_chunk_spec(req.file, req.index, self.inner.store.as_ref()) else {
                 return Ok(None);
-            }
-            let Some(hs) = t.sender_hashes(req.file, self.inner.store.as_ref()) else { return Ok(None) };
-            let expect = hs[req.index as usize];
-            let len = t.manifest.chunk_len(f, req.index);
+            };
             let try_zstd = zstd && t.worth_compressing(f);
-            (t.rec.sources[f].clone(), req.index * t.manifest.chunk_size as u64, len, expect, try_zstd)
+            (t.rec.sources[f].clone(), off, len, expect, try_zstd)
         };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
         let mut buf = vec![0u8; len as usize];
         let problem = match File::open(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(format!("{name} was moved or deleted")),
-            Err(e) => Some(format!("{name} can't be opened: {e}")),
-            Ok(file) => match fsio::read_at(&file, &mut buf, off) {
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Some(format!("{name} changed after it was sent")),
-                Err(e) => Some(format!("{name} can't be read: {e}")),
-                Ok(()) if manifest::chunk_hash(&buf) != expect => Some(format!("{name} changed after it was sent")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Some(format!("{name} was moved or deleted on the sending device, so it can't be sent."))
+            }
+            Err(e) => Some(format!("{name} can't be opened on the sending device: {e}.")),
+            Ok(file) => match fsio::read_at(&file, &mut buf, off).inspect(|_| meter().add(Io::DiskRead, buf.len())) {
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Some(changed(&name)),
+                Err(e) => Some(format!("{name} can't be read on the sending device: {e}.")),
+                Ok(()) if manifest::chunk_hash(&buf) != expect => Some(changed(&name)),
                 Ok(()) => None,
             },
         };
@@ -1241,7 +1456,7 @@ impl Node {
                     None => {}
                 }
             }
-            let count = t.manifest.chunk_count(file as usize);
+            let Some(count) = t.file_chunk_count(file as usize) else { return };
             let Some(slot) = t.sent.get_mut(file as usize) else { return };
             let bm = slot.get_or_insert_with(|| Bitmap::new(count));
             if index >= count || bm.get(index) {
@@ -1346,6 +1561,17 @@ impl Node {
             Err(e @ Error::Integrity(_)) => {
                 self.emit(Event::Warning { id: Some(id), peer: Some(ctx.peer), message: e.to_string() });
             }
+            Err(e @ Error::Io(_)) => {
+                // Disk full, folder gone, no permission: nothing received so
+                // far is lost, so pause with the reason instead of failing.
+                let (name, dir) = {
+                    let st = self.inner.st.lock().unwrap();
+                    let Some(t) = st.transfers.get(&id) else { return };
+                    let name = t.manifest.files.get(file as usize).map(|f| f.path.clone()).unwrap_or_default();
+                    (name, t.rec.dest_dir.clone().unwrap_or_else(|| self.download_dir()))
+                };
+                self.pause_with_reason(id, describe_write_error(&e, &name, &dir, "save into"));
+            }
             Err(e) => self.fail(&id, e.to_string()),
             Ok(out) => {
                 self.apply_outcome(&ctx.peer, id, out);
@@ -1355,6 +1581,9 @@ impl Node {
     }
 
     fn apply_outcome(&self, peer: &PeerId, id: TransferId, out: ChunkOutcome) {
+        if let Some(reason) = out.pause {
+            self.pause_with_reason(id, reason);
+        }
         for (index, path) in out.files_completed {
             self.emit(Event::FileCompleted { id, index, path });
         }
@@ -1376,7 +1605,8 @@ impl Node {
             if t.rec.role != Role::Sender || (file as usize) >= t.manifest.files.len() {
                 return None;
             }
-            let count = t.manifest.chunk_count(file as usize);
+            t.ensure_sender_meta(file, self.inner.store.as_ref());
+            let count = t.file_chunk_count(file as usize)?;
             let bm = t.acked[file as usize].get_or_insert_with(|| Bitmap::new(count));
             for r in &ranges {
                 for i in r.start..r.start.saturating_add(r.count as u64).min(count) {
@@ -1405,10 +1635,22 @@ impl Node {
             }
             match c {
                 // Pause state is repeated periodically: only a change counts.
+                // A plain Pause from a peer that gave a reason before keeps it.
                 Control::Pause if t.rec.paused_remote => return false,
+                Control::PauseFor { why } if t.rec.paused_remote && t.rec.remote_pause == Some(why) => return false,
                 Control::Resume if !t.rec.paused_remote => return false,
-                Control::Pause => t.rec.paused_remote = true,
-                Control::Resume => t.rec.paused_remote = false,
+                Control::Pause => {
+                    t.rec.paused_remote = true;
+                    t.rec.remote_pause = None;
+                }
+                Control::PauseFor { why } => {
+                    t.rec.paused_remote = true;
+                    t.rec.remote_pause = Some(why);
+                }
+                Control::Resume => {
+                    t.rec.paused_remote = false;
+                    t.rec.remote_pause = None;
+                }
                 Control::Cancel { reason } => {
                     t.rec.status = Status::Cancelled { by_local: false, reason };
                     t.cleanup(self.inner.cfg.keep_partial_on_cancel);
@@ -1442,6 +1684,9 @@ impl Node {
             }
             if t.rec.paused_remote != paused {
                 t.rec.paused_remote = paused;
+                if !paused {
+                    t.rec.remote_pause = None;
+                }
                 t.touch(self.inner.store.as_ref());
             }
             // An accepted-but-unacknowledged offer: the receiver resuming
@@ -1489,7 +1734,34 @@ impl Node {
                     self.fail(&id, format!("sender reports: {message}"));
                 }
             }
-            _ => self.emit(Event::Warning { id: Some(id), peer: Some(ctx.peer), message: format!("{code:?}: {message}") }),
+            ErrorCode::UnknownTransfer => self.emit(Event::Warning {
+                id: Some(id),
+                peer: Some(ctx.peer),
+                message: "The other device no longer has this transfer (it was removed or cancelled there).".into(),
+            }),
+            _ => self.emit(Event::Warning { id: Some(id), peer: Some(ctx.peer), message: format!("The other device reported a problem: {message}") }),
+        }
+    }
+
+    /// The sender's chunk list for a file couldn't be taken: say why, in
+    /// words, and what to do.
+    fn on_metadata_error(&self, id: &TransferId, file: u32, e: Error) {
+        let (name, dir) = {
+            let st = self.inner.st.lock().unwrap();
+            let Some(t) = st.transfers.get(id) else { return };
+            let name = t.manifest.files.get(file as usize).map(|f| f.path.clone()).unwrap_or_default();
+            (name, self.inner.cfg.state_dir.clone())
+        };
+        match e {
+            Error::Io(_) => self.pause_with_reason(*id, describe_write_error(&e, &name, &dir, "save progress into")),
+            Error::Integrity(_) => self.fail(
+                id,
+                format!(
+                    "The sender's description of \"{name}\" doesn't match what they offered, so nothing of it was kept. \
+                     This points to a bug or tampering on their side; ask them to send it again."
+                ),
+            ),
+            other => self.fail(id, format!("Couldn't use the sender's details for \"{name}\": {other}")),
         }
     }
 
@@ -1522,10 +1794,30 @@ impl Node {
                     .map(|t| t.rec.id)
                     .collect();
                 let mut outcomes = Vec::new();
+                let limit = self.inner.policy.limits().download;
+                let mut app = self.inner.policy.buckets.lock().unwrap();
+                let peer_limit = st.peers.get(peer).and_then(|p| p.limits.download);
+                let now = Instant::now();
+                let st = &mut *st;
                 for id in ids {
                     let t = st.transfers.get_mut(&id).unwrap();
-                    for (si, m) in t.pump(&self.inner.cfg, &sessions) {
+                    // Download limits pace what we ask for: the sender only
+                    // sends what was requested.
+                    let peer_bucket = st.peer_down.entry(*peer).or_default();
+                    let allowance = tightest([
+                        app.1.available(limit, now),
+                        peer_bucket.available(peer_limit, now),
+                        t.bucket.available(t.rec.rate_limit, now),
+                    ]);
+                    let budget = allowance.map(|a| if a > 0.0 { a.ceil() as u64 } else { 0 });
+                    let mut requested = 0u64;
+                    for (si, m) in t.pump(&self.inner.cfg, &sessions, budget, &mut requested) {
                         let _ = sessions[si].ctl.send(m);
+                    }
+                    if requested > 0 {
+                        app.1.charge(limit, requested, now);
+                        peer_bucket.charge(peer_limit, requested, now);
+                        t.bucket.charge(t.rec.rate_limit, requested, now);
                     }
                     for out in t.copy_duplicates(&self.inner.cfg, self.inner.store.as_ref()) {
                         outcomes.push((id, out));
@@ -1648,6 +1940,19 @@ impl Node {
         if self.is_shut_down() {
             return;
         }
+        // Hashing progress has no events of its own: report it here.
+        let hashing: Vec<TransferId> = {
+            let st = self.inner.st.lock().unwrap();
+            st.preparing
+                .iter()
+                .filter(|(_, p)| p.status == Status::Offered)
+                .map(|(id, _)| *id)
+                .chain(st.transfers.values().filter(|t| !t.checking.is_empty()).map(|t| t.rec.id))
+                .collect()
+        };
+        for id in hashing {
+            self.emit_update(&id);
+        }
         let now = Instant::now();
         let mut to_dial = Vec::new();
         let mut peers_to_pump = HashSet::new();
@@ -1655,7 +1960,16 @@ impl Node {
             let mut st = self.inner.st.lock().unwrap();
             let timeout = self.inner.cfg.request_timeout;
             let st = &mut *st;
+            let node_limit = self.inner.policy.limits().download.is_some();
             for t in st.transfers.values_mut() {
+                // A download held back by a speed limit asks for more as its
+                // allowance comes back.
+                let limited = node_limit
+                    || t.rec.rate_limit.is_some()
+                    || st.peers.get(&t.rec.peer).is_some_and(|p| p.limits.download.is_some());
+                if limited && t.rec.role == Role::Receiver && t.rec.status == Status::Active {
+                    peers_to_pump.insert(t.rec.peer);
+                }
                 let before = t.inflight.len() + t.hash_inflight.len();
                 t.inflight.retain(|_, (at, _)| now.duration_since(*at) < timeout);
                 t.hash_inflight.retain(|_, (at, _)| now.duration_since(*at) < timeout);
@@ -1663,7 +1977,7 @@ impl Node {
                 // flight (e.g. after a retry or a lost reply): ask again.
                 let idle = t.rec.role == Role::Receiver
                     && t.rec.status == Status::Active
-                    && !t.rec.paused_local
+                    && !t.local_paused()
                     && !t.rec.paused_remote
                     && t.inflight.is_empty()
                     && t.hash_inflight.is_empty();
@@ -1689,14 +2003,11 @@ impl Node {
             for t in st.transfers.values_mut() {
                 if t.rec.status == Status::Active && t.pause_reassert.is_some_and(|at| at <= now) {
                     t.pause_reassert = Some(now + self.inner.cfg.keepalive);
-                    let control = if t.rec.paused_local { Control::Pause } else { Control::Resume };
-                    reassert.push((t.rec.peer, Msg::Control { id: t.rec.id, control }));
+                    reassert.push((t.rec.peer, t.rec.id, t.pause_why()));
                 }
             }
-            for (peer, msg) in reassert {
-                if !st.sessions(&peer).is_empty() {
-                    st.send_peer(&peer, msg);
-                }
+            for (peer, id, why) in reassert {
+                st.send_pause(&peer, id, why);
             }
             let wanted: HashSet<PeerId> = st.transfers.values().filter(|t| t.wants_connection()).map(|t| t.rec.peer).collect();
             for p in wanted {
@@ -1710,6 +2021,7 @@ impl Node {
                 }
             }
         }
+        self.update_holds();
         for p in peers_to_pump {
             self.pump_peer(&p);
         }
@@ -1744,58 +2056,296 @@ impl Node {
     /// built and persisted; delivery, consent and transfer proceed in the
     /// background and survive restarts.
     pub async fn send(&self, peer: PeerId, paths: Vec<PathBuf>, opts: SendOptions) -> Result<TransferId> {
-        let id = self.inner.identity.clone();
-        let chunk = opts.chunk_size.unwrap_or(self.inner.cfg.chunk_size);
-        let msg = opts.message.clone();
-        let (m, hashes, sources) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let mut paths = paths;
-            for p in &mut paths {
-                *p = std::fs::canonicalize(&*p)?;
+        let id = self.register_send(self.pending_send(peer, paths, opts)).await?;
+        self.prepare(id).await?;
+        Ok(id)
+    }
+
+    /// Like [`Node::send`], but returns as soon as the transfer exists.
+    /// While its files are read and hashed it shows as preparing, with
+    /// progress, and can be cancelled; if they can't be read it fails with
+    /// the reason. Problems found right away (a path that doesn't exist,
+    /// nothing to send) are returned here.
+    pub async fn start_send(&self, peer: PeerId, paths: Vec<PathBuf>, opts: SendOptions) -> Result<TransferId> {
+        let id = self.register_send(self.pending_send(peer, paths, opts)).await?;
+        let node = self.clone();
+        tokio::spawn(async move {
+            let _ = node.prepare(id).await;
+        });
+        Ok(id)
+    }
+
+    fn pending_send(&self, peer: PeerId, paths: Vec<PathBuf>, opts: SendOptions) -> PendingSend {
+        PendingSend {
+            id: TransferId::random(),
+            peer,
+            paths,
+            message: opts.message,
+            chunk_size: opts.chunk_size,
+            created_at: crate::store::now_secs(),
+        }
+    }
+
+    /// List the files, remember the send (so it starts over after a
+    /// restart) and show it as preparing.
+    async fn register_send(&self, mut pending: PendingSend) -> Result<TransferId> {
+        if self.is_shut_down() {
+            return Err(Error::Other("FileShare is shutting down; send again once it has restarted.".into()));
+        }
+        let paths = pending.paths.clone();
+        let (paths, sources) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut out = Vec::with_capacity(paths.len());
+            for p in &paths {
+                out.push(std::fs::canonicalize(p).map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => Error::NotFound(format!("{} (it was moved or deleted)", p.display())),
+                    std::io::ErrorKind::PermissionDenied => Error::Other(format!("FileShare isn't allowed to read {}.", p.display())),
+                    _ => Error::Other(format!("{} can't be read: {e}", p.display())),
+                })?);
             }
-            let sources = manifest::collect_sources(&paths)?;
+            let sources = manifest::collect_sources(&out)?;
             if sources.is_empty() {
-                return Err(Error::NotFound("nothing to send".into()));
+                return Err(Error::NotFound("nothing to send: the folders are empty".into()));
             }
-            let (m, hashes) = manifest::build_manifest(&id, &sources, Some(peer), chunk, msg)?;
-            Ok((m, hashes, sources))
+            Ok((out, sources))
         })
         .await
         .map_err(|e| Error::Other(e.to_string()))??;
+        pending.paths = paths;
+        let files = sources
+            .iter()
+            .map(|s| (s.rel.clone(), s.path.clone(), std::fs::metadata(&s.path).map(|m| m.len()).unwrap_or(0)))
+            .collect();
+        let id = pending.id;
+        {
+            let mut st = self.inner.st.lock().unwrap();
+            // A resumed send the user cancelled while its files were listed.
+            if st.preparing.get(&id).is_some_and(|p| p.status.is_terminal()) {
+                return Err(Error::Cancelled("cancelled while preparing".into()));
+            }
+            self.inner.store.save_pending_send(&pending)?;
+            st.preparing.insert(id, Prep { pending, files, sources, progress: Arc::default(), status: Status::Offered });
+        }
+        self.emit_update(&id);
+        Ok(id)
+    }
+
+    /// Register and prepare a send, showing a failure to start as a failed
+    /// transfer (after a restart or a retry nobody is waiting for an error).
+    async fn run_send(&self, pending: PendingSend) {
+        let id = pending.id;
+        match self.register_send(pending.clone()).await {
+            Ok(_) => {
+                let _ = self.prepare(id).await;
+            }
+            Err(_) if self.is_shut_down() => {}
+            Err(Error::Cancelled(_)) => {}
+            Err(e) => {
+                let reason = format!("The files couldn't be prepared, so nothing was sent: {e}. Send them again once they're back.");
+                let _ = self.inner.store.delete_pending_send(&id);
+                self.inner.st.lock().unwrap().preparing.insert(
+                    id,
+                    Prep { pending, files: Vec::new(), sources: Vec::new(), progress: Arc::default(), status: Status::Failed { reason: reason.clone() } },
+                );
+                self.emit(Event::Warning { id: Some(id), peer: None, message: reason });
+                self.emit_update(&id);
+            }
+        }
+    }
+
+    /// Hash the files of a registered send and turn it into an offer.
+    async fn prepare(&self, tid: TransferId) -> Result<()> {
+        let (pending, sources, progress, use_cdc) = {
+            let st = self.inner.st.lock().unwrap();
+            let p = st.preparing.get(&tid).ok_or_else(|| Error::NotFound(format!("transfer {tid}")))?;
+            let use_cdc = self.inner.cfg.chunking == ChunkingMode::Cdc && {
+                let ss = st.sessions(&p.pending.peer);
+                ss.is_empty() || ss.iter().any(|s| s.feats.load(Ordering::Relaxed) & FEAT_CDC != 0)
+            };
+            (p.pending.clone(), p.sources.clone(), p.progress.clone(), use_cdc)
+        };
+        let peer = pending.peer;
+        let id = self.inner.identity.clone();
+        let chunk = pending.chunk_size.unwrap_or(self.inner.cfg.chunk_size);
+        let msg = pending.message.clone();
+        enum Prepared {
+            Fixed(Vec<Vec<Hash>>),
+            Cdc(Vec<Vec<(u32, Hash)>>),
+        }
+        let prog = progress.clone();
+        let built = tokio::task::spawn_blocking(move || -> Result<_> {
+            if use_cdc {
+                let (m, maps) = manifest::build_cdc_manifest_with(&id, &sources, Some(peer), msg, &prog)?;
+                Ok((m, Prepared::Cdc(maps)))
+            } else {
+                let (m, hashes) = manifest::build_manifest_with(&id, &sources, Some(peer), chunk, msg, &prog)?;
+                Ok((m, Prepared::Fixed(hashes)))
+            }
+        })
+        .await
+        .map_err(|e| Error::Other(e.to_string()))
+        .and_then(|r| r);
+        let (mut m, prep) = match built {
+            Ok(b) => b,
+            Err(e) => {
+                self.prep_failed(&tid, &e);
+                return Err(e);
+            }
+        };
+        m.transfer_id = tid;
         let signed = m.sign(&self.inner.identity)?;
-        let now = crate::store::now_secs();
         let rec = TransferRecord {
-            id: m.transfer_id,
+            id: tid,
             role: Role::Sender,
             peer,
             status: Status::Offered,
             paused_local: false,
             paused_remote: false,
-            sources: sources.into_iter().map(|s| s.path).collect(),
+            remote_pause: None,
+            sources: {
+                let st = self.inner.st.lock().unwrap();
+                st.preparing.get(&tid).map(|p| p.sources.iter().map(|s| s.path.clone()).collect()).unwrap_or_default()
+            },
             dest_dir: None,
             accepted: vec![],
             finished: vec![],
             failed: Default::default(),
             notify_pending: false,
-            created_at: now,
-            updated_at: now,
+            created_at: pending.created_at,
+            updated_at: crate::store::now_secs(),
+            paused_reason: None,
+            rate_limit: None,
+            allow_metered: false,
+            priority: Default::default(),
         };
         let store = self.inner.store.as_ref();
-        for (i, h) in hashes.iter().enumerate() {
-            store.save_hashes(&rec.id, i as u32, h)?;
-        }
-        store.save_manifest(&rec.id, &signed)?;
-        store.save_transfer(&rec)?;
-        let tid = rec.id;
-        let mut t = Transfer::new(rec, m, signed.clone());
-        t.hashes = hashes.into_iter().map(|h| Some(Arc::new(h))).collect();
         {
+            // Checked and saved under the lock: once cancelled or shut
+            // down, nothing of this send may reach the state folder.
             let mut st = self.inner.st.lock().unwrap();
+            if self.is_shut_down() || st.preparing.get(&tid).is_none_or(|p| p.status != Status::Offered) {
+                return Err(Error::Cancelled("cancelled while preparing".into()));
+            }
+            let saved = (|| -> Result<Transfer> {
+                store.save_manifest(&tid, &signed)?;
+                store.save_transfer(&rec)?;
+                let mut t = Transfer::new(rec, m, signed.clone());
+                match prep {
+                    Prepared::Fixed(hashes) => {
+                        for (i, h) in hashes.iter().enumerate() {
+                            store.save_hashes(&tid, i as u32, h)?;
+                        }
+                        t.hashes = hashes.into_iter().map(|h| Some(Arc::new(h))).collect();
+                    }
+                    Prepared::Cdc(maps) => {
+                        let mut layouts = Vec::with_capacity(maps.len());
+                        for (i, pairs) in maps.iter().enumerate() {
+                            store.save_chunk_map(&tid, i as u32, pairs)?;
+                            layouts.push(Some(Arc::new(
+                                pairs_to_layout(pairs).ok_or_else(|| Error::Integrity("invalid CDC chunk map".into()))?,
+                            )));
+                        }
+                        t.chunk_maps = layouts;
+                    }
+                }
+                Ok(t)
+            })();
+            let t = match saved {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = store.delete_transfer(&tid);
+                    drop(st);
+                    self.prep_failed(&tid, &e);
+                    return Err(e);
+                }
+            };
+            st.preparing.remove(&tid);
             st.transfers.insert(tid, t);
             st.send_peer(&peer, Msg::Offer { manifest: signed });
             st.backoff.remove(&peer);
         }
+        // The transfer is saved: no need to start over after a restart.
+        let _ = store.delete_pending_send(&tid);
         self.emit_update(&tid);
-        Ok(tid)
+        Ok(())
+    }
+
+    /// Hashing stopped with `e`: say why, unless it was cancelled or we
+    /// are shutting down (then it starts over after the restart).
+    fn prep_failed(&self, id: &TransferId, e: &Error) {
+        let reason = {
+            let mut st = self.inner.st.lock().unwrap();
+            let Some(p) = st.preparing.get_mut(id) else { return };
+            if p.status != Status::Offered || self.is_shut_down() {
+                return;
+            }
+            let i = p.progress.files_done.load(Ordering::Relaxed) as usize;
+            let name = p.files.get(i).map(|f| f.0.clone()).unwrap_or_else(|| "a file".into());
+            let reason = match e {
+                Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+                    format!("\"{name}\" was moved or deleted while it was being prepared, so nothing was sent. Send again once it's back.")
+                }
+                Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied => {
+                    format!("FileShare isn't allowed to read \"{name}\", so nothing was sent.")
+                }
+                Error::Io(io) => format!("\"{name}\" couldn't be read ({io}), so nothing was sent."),
+                e => format!("The files couldn't be prepared, so nothing was sent: {e}"),
+            };
+            p.status = Status::Failed { reason: reason.clone() };
+            reason
+        };
+        let _ = self.inner.store.delete_pending_send(id);
+        self.emit(Event::Warning { id: Some(*id), peer: None, message: reason });
+        self.emit_update(id);
+    }
+
+    /// Stop a send that is still being prepared. False if `id` isn't one.
+    fn cancel_prep(&self, id: &TransferId) -> bool {
+        let mut st = self.inner.st.lock().unwrap();
+        let Some(p) = st.preparing.get_mut(id) else { return false };
+        if p.status == Status::Offered {
+            p.progress.cancel.store(true, Ordering::Relaxed);
+            p.status = Status::Cancelled { by_local: true, reason: "Cancelled while its files were being prepared.".into() };
+            let _ = self.inner.store.delete_pending_send(id);
+        }
+        true
+    }
+
+    /// A send that failed while being prepared, taken out to run again.
+    fn take_failed_prep(&self, id: &TransferId) -> Option<PendingSend> {
+        let mut st = self.inner.st.lock().unwrap();
+        match st.preparing.get(id) {
+            Some(p) if matches!(p.status, Status::Failed { .. } | Status::Cancelled { .. }) => st.preparing.remove(id).map(|p| p.pending),
+            _ => None,
+        }
+    }
+
+    /// Sends that were still being prepared when we stopped start over.
+    fn resume_pending_sends(&self) {
+        let pending = match self.inner.store.load_pending_sends() {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("cannot read sends to resume: {e}");
+                return;
+            }
+        };
+        for p in pending {
+            {
+                let mut st = self.inner.st.lock().unwrap();
+                if st.transfers.contains_key(&p.id) {
+                    drop(st);
+                    let _ = self.inner.store.delete_pending_send(&p.id);
+                    continue;
+                }
+                // Listed (and cancellable) at once; the files are filled in
+                // when they have been found again.
+                st.preparing.insert(
+                    p.id,
+                    Prep { pending: p.clone(), files: Vec::new(), sources: Vec::new(), progress: Arc::default(), status: Status::Offered },
+                );
+            }
+            let node = self.clone();
+            tokio::spawn(async move { node.run_send(p).await });
+        }
     }
 
     /// Accept an offer (optionally a subset, optionally into a chosen dir).
@@ -1808,9 +2358,9 @@ impl Node {
             let mut st = self.inner.st.lock().unwrap();
             let default_dir = self.download_dir();
             let peer_dir = st.transfers.get(&id).and_then(|t| st.peers.get(&t.rec.peer)).and_then(|p| p.dest_dir.clone());
-            let t = st.transfers.get_mut(&id).ok_or_else(|| Error::NotFound(id.to_string()))?;
+            let t = st.transfers.get_mut(&id).ok_or_else(|| Error::NotFound(format!("transfer {id} (it may have been removed)")))?;
             if t.rec.status != Status::AwaitingDecision {
-                return Err(Error::protocol("transfer is not awaiting a decision"));
+                return Err(Error::Other("This offer was already answered (accepted, declined or withdrawn).".into()));
             }
             let n = t.manifest.files.len() as u32;
             let mut files: Vec<u32> = opts.files.unwrap_or_else(|| (0..n).collect());
@@ -1818,7 +2368,7 @@ impl Node {
             files.sort_unstable();
             files.dedup();
             if files.is_empty() {
-                return Err(Error::protocol("no files selected"));
+                return Err(Error::Other("Pick at least one file to accept.".into()));
             }
             t.rec.dest_dir = Some(opts.dest_dir.or(peer_dir).unwrap_or(default_dir));
             t.rec.accepted = files.clone();
@@ -1850,13 +2400,20 @@ impl Node {
     /// changed since it was offered. The transfer stays `Offered`, so a
     /// direct connection later still works; whichever path finishes first wins.
     pub async fn seal_outgoing(&self, id: TransferId, max_bytes: usize) -> Result<Vec<u8>> {
-        let (peer, signed, sources, files, chunk) = {
+        let (peer, signed, sources, files, chunk, version) = {
             let st = self.inner.st.lock().unwrap();
-            let t = st.transfers.get(&id).ok_or_else(|| Error::NotFound(id.to_string()))?;
+            let t = st.transfers.get(&id).ok_or_else(|| Error::NotFound(format!("transfer {id} (it may have been removed)")))?;
             if t.rec.role != Role::Sender || t.rec.status != Status::Offered {
-                return Err(Error::protocol("only pending outgoing offers can be sealed"));
+                return Err(Error::Other("Only offers still waiting for an answer can be left in the mailbox.".into()));
             }
-            (t.rec.peer, t.signed.clone(), t.rec.sources.clone(), t.manifest.files.clone(), t.manifest.chunk_size)
+            (
+                t.rec.peer,
+                t.signed.clone(),
+                t.rec.sources.clone(),
+                t.manifest.files.clone(),
+                t.manifest.chunk_size,
+                t.manifest.version,
+            )
         };
         let total: u64 = files.iter().map(|f| f.size).sum::<u64>() + signed.bytes.len() as u64 + 256 * files.len() as u64;
         if total + sealed::SEAL_OVERHEAD as u64 > max_bytes as u64 {
@@ -1866,8 +2423,7 @@ impl Node {
             let mut data = Vec::with_capacity(files.len());
             for (f, path) in files.iter().zip(&sources) {
                 let bytes = std::fs::read(path)?;
-                let hashes: Vec<Hash> = bytes.chunks(chunk as usize).map(manifest::chunk_hash).collect();
-                if bytes.len() as u64 != f.size || manifest::file_root(chunk, f.size, &hashes) != f.root {
+                if bytes.len() as u64 != f.size || !verify_sealed_file(version, chunk, f, &bytes) {
                     return Err(Error::Integrity(format!("source file {} changed after it was offered", path.display())));
                 }
                 data.push(serde_bytes::ByteBuf::from(bytes));
@@ -1899,8 +2455,7 @@ impl Node {
             return Err(Error::malformed("sealed transfer file count mismatch"));
         }
         for (i, (f, data)) in m.files.iter().zip(&p.files).enumerate() {
-            let hashes: Vec<Hash> = data.chunks(m.chunk_size as usize).map(manifest::chunk_hash).collect();
-            if data.len() as u64 != f.size || manifest::file_root(m.chunk_size, f.size, &hashes) != f.root {
+            if data.len() as u64 != f.size || !verify_sealed_file(m.version, m.chunk_size, f, data) {
                 return Err(Error::Integrity(format!("sealed file {i} does not match its manifest")));
             }
         }
@@ -1923,8 +2478,21 @@ impl Node {
         crate::store::write_atomic(&path, boxed)?;
         let store = self.inner.store.as_ref();
         for (i, data) in p.files.iter().enumerate() {
-            let hashes: Vec<Hash> = data.chunks(m.chunk_size as usize).map(manifest::chunk_hash).collect();
-            store.save_hashes(&id, i as u32, &hashes)?;
+            if m.version == PROTOCOL_VERSION_CDC {
+                let pairs: Vec<(u32, Hash)> = cdc::chunk_bytes(
+                    data,
+                    cdc::CDC_MIN_SIZE as usize,
+                    cdc::CDC_AVG_SIZE as usize,
+                    cdc::CDC_MAX_SIZE as usize,
+                )
+                .into_iter()
+                .map(|c| (c.len, c.hash))
+                .collect();
+                store.save_chunk_map(&id, i as u32, &pairs)?;
+            } else {
+                let hashes: Vec<Hash> = data.chunks(m.chunk_size as usize).map(manifest::chunk_hash).collect();
+                store.save_hashes(&id, i as u32, &hashes)?;
+            }
         }
         let now = crate::store::now_secs();
         let rec = TransferRecord {
@@ -1934,6 +2502,7 @@ impl Node {
             status: Status::AwaitingDecision,
             paused_local: false,
             paused_remote: false,
+            remote_pause: None,
             sources: vec![],
             dest_dir: None,
             accepted: vec![],
@@ -1942,6 +2511,10 @@ impl Node {
             notify_pending: false,
             created_at: now,
             updated_at: now,
+            paused_reason: None,
+            rate_limit: None,
+            allow_metered: false,
+            priority: Default::default(),
         };
         store.save_manifest(&id, &p.manifest)?;
         store.save_transfer(&rec)?;
@@ -1985,7 +2558,25 @@ impl Node {
             let store = self.inner.store.as_ref();
             'files: for f in t.rec.accepted.clone() {
                 let Some(data) = p.files.get(f as usize) else { continue };
-                for (index, chunk) in data.chunks(t.manifest.chunk_size as usize).enumerate() {
+                let spans: Vec<(u64, u32)> = if t.is_cdc() {
+                    cdc::chunk_bytes(
+                        data,
+                        cdc::CDC_MIN_SIZE as usize,
+                        cdc::CDC_AVG_SIZE as usize,
+                        cdc::CDC_MAX_SIZE as usize,
+                    )
+                    .into_iter()
+                    .map(|c| (c.offset, c.len))
+                    .collect()
+                } else {
+                    let cs = t.manifest.chunk_size as usize;
+                    data.chunks(cs)
+                        .enumerate()
+                        .map(|(idx, s)| ((idx * cs) as u64, s.len() as u32))
+                        .collect()
+                };
+                for (index, (off, len)) in spans.into_iter().enumerate() {
+                    let chunk = &data[off as usize..off as usize + len as usize];
                     match t.on_chunk(f, index as u64, chunk, &self.inner.cfg, store) {
                         Ok(out) => {
                             files_done.extend(out.files_completed);
@@ -2032,9 +2623,9 @@ impl Node {
         let reason = reason.into();
         {
             let mut st = self.inner.st.lock().unwrap();
-            let t = st.transfers.get_mut(&id).ok_or_else(|| Error::NotFound(id.to_string()))?;
+            let t = st.transfers.get_mut(&id).ok_or_else(|| Error::NotFound(format!("transfer {id} (it may have been removed)")))?;
             if t.rec.status != Status::AwaitingDecision {
-                return Err(Error::protocol("transfer is not awaiting a decision"));
+                return Err(Error::Other("This offer was already answered (accepted, declined or withdrawn).".into()));
             }
             t.rec.status = Status::Rejected { reason: reason.clone() };
             let _ = std::fs::remove_file(self.sealed_path(&id));
@@ -2059,18 +2650,23 @@ impl Node {
     fn set_paused(&self, id: TransferId, paused: bool) -> Result<()> {
         let peer = {
             let mut st = self.inner.st.lock().unwrap();
-            let t = st.transfers.get_mut(&id).ok_or_else(|| Error::NotFound(id.to_string()))?;
+            let t = st.transfers.get_mut(&id).ok_or_else(|| Error::NotFound(format!("transfer {id} (it may have been removed)")))?;
             if t.rec.status.is_terminal() {
-                return Err(Error::protocol("transfer already finished"));
+                return Err(Error::Other("This transfer has already finished.".into()));
             }
+            let was = t.local_paused();
             t.rec.paused_local = paused;
+            t.rec.paused_reason = None;
             t.pause_reassert = Some(Instant::now() + self.inner.cfg.keepalive);
             t.inflight.clear();
             t.maybe_flush(true, self.inner.store.as_ref());
             t.touch(self.inner.store.as_ref());
             let peer = t.rec.peer;
-            let c = if paused { Control::Pause } else { Control::Resume };
-            st.send_peer(&peer, Msg::Control { id, control: c });
+            let now_paused = t.local_paused();
+            if now_paused != was || paused {
+                let why = t.pause_why();
+                st.send_pause(&peer, id, why);
+            }
             if !paused {
                 st.backoff.remove(&peer);
             }
@@ -2081,12 +2677,321 @@ impl Node {
         Ok(())
     }
 
+    /// Pause on our side and tell the user why (shown until resumed).
+    fn pause_with_reason(&self, id: TransferId, reason: String) {
+        let paused = {
+            let mut st = self.inner.st.lock().unwrap();
+            let Some(t) = st.transfers.get_mut(&id) else { return };
+            if t.rec.status.is_terminal() {
+                return;
+            }
+            let was = t.local_paused();
+            t.rec.paused_local = true;
+            t.rec.paused_reason = Some(reason.clone());
+            t.pause_reassert = Some(Instant::now() + self.inner.cfg.keepalive);
+            t.inflight.clear();
+            t.maybe_flush(true, self.inner.store.as_ref());
+            t.touch(self.inner.store.as_ref());
+            let peer = t.rec.peer;
+            let why = t.pause_why();
+            st.send_pause(&peer, id, why);
+            !was
+        };
+        if paused {
+            self.emit(Event::Warning { id: Some(id), peer: None, message: reason });
+        }
+        self.emit_update(&id);
+    }
+
+    // -- Speed limits, metered networks, priorities ----------------------
+
+    /// Node-wide speed limits (all peers, all transfers).
+    pub fn rate_limits(&self) -> RateLimits {
+        self.inner.policy.limits()
+    }
+
+    /// The app-wide rules this node follows (shared with nodes built with
+    /// [`NodeBuilder::policy`]).
+    pub fn policy(&self) -> Arc<SharedPolicy> {
+        self.inner.policy.clone()
+    }
+
+    pub fn set_rate_limits(&self, limits: RateLimits) {
+        self.inner.policy.set_limits(limits);
+        let peers: Vec<PeerId> = self.inner.st.lock().unwrap().sessions.keys().copied().collect();
+        for p in peers {
+            self.pump_peer(&p);
+        }
+    }
+
+    /// Limits for one device; see [`PeerEntry::limits`].
+    pub fn set_peer_rate_limits(&self, peer: PeerId, limits: RateLimits) {
+        self.set_peer(peer, |e| e.limits = limits);
+        self.pump_peer(&peer);
+    }
+
+    /// One transfer's own limit (upload if we send, download if we receive).
+    pub fn set_transfer_rate_limit(&self, id: TransferId, limit: Option<u64>) -> Result<()> {
+        let peer = {
+            let mut st = self.inner.st.lock().unwrap();
+            let t = st.transfers.get_mut(&id).ok_or_else(|| Error::NotFound(format!("transfer {id} (it may have been removed)")))?;
+            t.rec.rate_limit = limit.filter(|&l| l > 0);
+            t.touch(self.inner.store.as_ref());
+            t.rec.peer
+        };
+        self.emit_update(&id);
+        self.pump_peer(&peer);
+        Ok(())
+    }
+
+    /// Download order of files, like a torrent client: higher priority
+    /// files are fetched first (each finishes, and can be opened, before
+    /// lower ones), and `Skip` ones not at all. Only the receiver decides.
+    pub fn set_file_priority(&self, id: TransferId, files: &[u32], priority: FilePriority) -> Result<()> {
+        let (peer, out) = {
+            let mut st = self.inner.st.lock().unwrap();
+            let t = st.transfers.get_mut(&id).ok_or_else(|| Error::NotFound(format!("transfer {id} (it may have been removed)")))?;
+            if t.rec.role != Role::Receiver {
+                return Err(Error::Other("Only the receiving side can choose the order of files.".into()));
+            }
+            if t.rec.status.is_terminal() {
+                return Err(Error::Other("This transfer has already finished.".into()));
+            }
+            for &f in files {
+                if f as usize >= t.manifest.files.len() {
+                    return Err(Error::NotFound(format!("file {f}")));
+                }
+                if priority == FilePriority::Normal {
+                    t.rec.priority.remove(&f);
+                } else {
+                    t.rec.priority.insert(f, priority);
+                }
+            }
+            // Skipped files no longer hold the transfer open.
+            let mut out = ChunkOutcome::default();
+            if t.rec.status == Status::Active {
+                out.transfer_completed = t.settle() == Some(true);
+            }
+            t.touch(self.inner.store.as_ref());
+            (t.rec.peer, out)
+        };
+        self.apply_outcome(&peer, id, out);
+        self.emit_update(&id);
+        self.pump_peer(&peer);
+        Ok(())
+    }
+
+    /// Tell the node whether the current network is metered (mobile data,
+    /// a metered hotspot). The platform layer watches for changes.
+    pub fn set_metered(&self, metered: bool) {
+        if self.inner.policy.set_metered(metered) {
+            self.update_holds();
+        }
+    }
+
+    pub fn is_metered(&self) -> bool {
+        self.inner.policy.metered()
+    }
+
+    /// Whether transfers wait for an unmetered network.
+    pub fn set_pause_on_metered(&self, on: bool) {
+        self.inner.policy.set_pause_on_metered(on);
+        self.update_holds();
+    }
+
+    pub fn pause_on_metered(&self) -> bool {
+        self.inner.policy.pause_on_metered()
+    }
+
+    /// Let one transfer use a metered network anyway (or stop letting it).
+    pub fn set_allow_metered(&self, id: TransferId, allow: bool) -> Result<()> {
+        {
+            let mut st = self.inner.st.lock().unwrap();
+            let t = st.transfers.get_mut(&id).ok_or_else(|| Error::NotFound(format!("transfer {id} (it may have been removed)")))?;
+            t.rec.allow_metered = allow;
+            t.touch(self.inner.store.as_ref());
+        }
+        self.update_holds();
+        self.emit_update(&id);
+        Ok(())
+    }
+
+    /// Hold or release transfers for the metered-network rule. The peer
+    /// sees an ordinary pause, so it stops sending (or asking) too.
+    fn update_holds(&self) {
+        let holding = self.inner.policy.holding();
+        let now = Instant::now();
+        let mut changed = Vec::new();
+        {
+            let mut st = self.inner.st.lock().unwrap();
+            let st = &mut *st;
+            let mut msgs = Vec::new();
+            for t in st.transfers.values_mut() {
+                let hold = holding && !t.rec.allow_metered && !t.rec.status.is_terminal();
+                if hold == t.held {
+                    continue;
+                }
+                let was = t.local_paused();
+                t.held = hold;
+                if t.local_paused() != was {
+                    t.inflight.clear();
+                    t.pause_reassert = Some(now + self.inner.cfg.keepalive);
+                    if hold {
+                        t.maybe_flush(true, self.inner.store.as_ref());
+                    }
+                }
+                // Sent even when a user pause already holds it: the
+                // reason shown on the other side may change.
+                msgs.push((t.rec.peer, t.rec.id, t.pause_why()));
+                changed.push((t.rec.id, t.rec.peer));
+            }
+            for (peer, id, why) in msgs {
+                st.send_pause(&peer, id, why);
+            }
+        }
+        for (id, peer) in changed {
+            self.emit_update(&id);
+            self.pump_peer(&peer);
+        }
+    }
+
+    /// How long to wait before sending `n` more bytes of `id` to `peer`.
+    fn upload_wait(&self, peer: PeerId, id: &TransferId, n: u64) -> Duration {
+        let limit = self.inner.policy.limits().upload;
+        let now = Instant::now();
+        let mut st = self.inner.st.lock().unwrap();
+        let st = &mut *st;
+        let peer_limit = st.peers.get(&peer).and_then(|p| p.limits.upload);
+        let mut wait = self.inner.policy.buckets.lock().unwrap().0.charge(limit, n, now);
+        wait = wait.max(st.peer_up.entry(peer).or_default().charge(peer_limit, n, now));
+        if let Some(t) = st.transfers.get_mut(id) {
+            wait = wait.max(t.bucket.charge(t.rec.rate_limit, n, now));
+        }
+        wait
+    }
+
+    /// After a restart, re-read the chunks each unfinished download already
+    /// has and check them against their hashes, in the background. A
+    /// staging file damaged while we were away (power cut on a disk that
+    /// ignores flushes, edited by hand ...) then costs only its bad chunks,
+    /// and never ends up in a finished file.
+    fn spawn_recheck(&self) {
+        type Job = (TransferId, u32, PathBuf, Vec<(u64, u64, u32, Hash)>, Arc<manifest::HashProgress>);
+        let jobs: Vec<Job> = {
+            let mut st = self.inner.st.lock().unwrap();
+            let mut jobs = Vec::new();
+            for t in st.transfers.values_mut() {
+                let progress = Arc::new(manifest::HashProgress::default());
+                let mut todo = Vec::new();
+                let mut nothing = Vec::new();
+                let mut files: Vec<u32> = t.checking.iter().copied().collect();
+                files.sort_unstable();
+                for f in files {
+                    let fi = f as usize;
+                    let (Some(Some(rf)), Some(path)) = (t.files.get(fi), t.part_path(f)) else {
+                        nothing.push(f);
+                        continue;
+                    };
+                    let Some(hashes) = rf.hashes.as_ref() else {
+                        nothing.push(f);
+                        continue;
+                    };
+                    let chunks: Vec<_> = rf
+                        .bitmap
+                        .ones()
+                        .filter_map(|i| t.chunk_span(fi, i).map(|(off, len)| (i, off, len, hashes[i as usize])))
+                        .collect();
+                    todo.push((t.rec.id, f, path, chunks, progress.clone()));
+                }
+                // Nothing to read for these: don't hold them back.
+                for f in nothing {
+                    t.checking.remove(&f);
+                }
+                if !todo.is_empty() {
+                    let bytes = todo.iter().flat_map(|j| j.3.iter()).map(|c| c.2 as u64).sum();
+                    t.check_progress = Some((progress, bytes, todo.len() as u32));
+                }
+                jobs.extend(todo);
+            }
+            jobs
+        };
+        let node = self.clone();
+        tokio::spawn(async move {
+            for (id, f, path, chunks, progress) in jobs {
+                if node.is_shut_down() {
+                    return;
+                }
+                let p = progress.clone();
+                let bad = tokio::task::spawn_blocking(move || {
+                    let Ok(file) = File::open(&path) else { return chunks.iter().map(|c| c.0).collect() };
+                    let mut buf = Vec::new();
+                    chunks
+                        .iter()
+                        .filter(|&&(_, off, len, hash)| {
+                            buf.resize(len as usize, 0);
+                            let bad = fsio::read_at(&file, &mut buf, off).is_err() || manifest::chunk_hash(&buf) != hash;
+                            p.bytes.fetch_add(len as u64, Ordering::Relaxed);
+                            meter().add(Io::DiskRead, len as usize);
+                            bad
+                        })
+                        .map(|c| c.0)
+                        .collect::<Vec<u64>>()
+                })
+                .await
+                .unwrap_or_default();
+                progress.files_done.fetch_add(1, Ordering::Relaxed);
+                node.finish_recheck(id, f, bad);
+            }
+        });
+    }
+
+    fn finish_recheck(&self, id: TransferId, f: u32, bad: Vec<u64>) {
+        let (peer, out, name) = {
+            let mut st = self.inner.st.lock().unwrap();
+            let Some(t) = st.transfers.get_mut(&id) else { return };
+            t.checking.remove(&f);
+            if t.checking.is_empty() {
+                t.check_progress = None;
+            }
+            let name = t.manifest.files.get(f as usize).map(|e| e.path.clone()).unwrap_or_default();
+            if !bad.is_empty() {
+                if let Some(Some(rf)) = t.files.get_mut(f as usize) {
+                    for &i in &bad {
+                        rf.bitmap.clear(i);
+                    }
+                    let _ = self.inner.store.save_bitmap(&id, f, &rf.bitmap);
+                }
+                t.have_at.retain(|_, at| !(at.0 == f && bad.contains(&at.1)));
+            }
+            let out = if t.rec.status == Status::Active { t.finish_ready_files(self.inner.store.as_ref()) } else { ChunkOutcome::default() };
+            (t.rec.peer, out, name)
+        };
+        if !bad.is_empty() {
+            let n = bad.len();
+            self.emit(Event::Warning {
+                id: Some(id),
+                peer: None,
+                message: format!(
+                    "{n} piece{} of \"{name}\" didn't match after the restart (damaged on disk) and will be downloaded again.",
+                    if n == 1 { "" } else { "s" }
+                ),
+            });
+        }
+        self.apply_outcome(&peer, id, out);
+        self.emit_update(&id);
+        self.pump_peer(&peer);
+    }
+
     pub fn cancel(&self, id: TransferId, reason: impl Into<String>) -> Result<()> {
         let reason = reason.into();
+        if self.cancel_prep(&id) {
+            self.emit_update(&id);
+            return Ok(());
+        }
         {
             let mut st = self.inner.st.lock().unwrap();
             let keep = self.inner.cfg.keep_partial_on_cancel;
-            let t = st.transfers.get_mut(&id).ok_or_else(|| Error::NotFound(id.to_string()))?;
+            let t = st.transfers.get_mut(&id).ok_or_else(|| Error::NotFound(format!("transfer {id} (it may have been removed)")))?;
             if t.rec.status.is_terminal() {
                 return Ok(());
             }
@@ -2106,14 +3011,21 @@ impl Node {
     /// Forget a finished transfer (keeps received files).
     pub fn remove(&self, id: TransferId) -> Result<()> {
         let mut st = self.inner.st.lock().unwrap();
+        if let Some(p) = st.preparing.get(&id) {
+            if !p.status.is_terminal() {
+                return Err(Error::Other("Its files are still being prepared: cancel it first, then remove it.".into()));
+            }
+            st.preparing.remove(&id);
+            return Ok(());
+        }
         match st.transfers.get(&id) {
             Some(t) if t.rec.status.is_terminal() && !t.rec.notify_pending => {
                 st.transfers.remove(&id);
                 let _ = std::fs::remove_file(self.sealed_path(&id));
                 self.inner.store.delete_transfer(&id)
             }
-            Some(_) => Err(Error::protocol("transfer still active")),
-            None => Err(Error::NotFound(id.to_string())),
+            Some(_) => Err(Error::Other("This transfer is still going: cancel it first, then remove it.".into())),
+            None => Err(Error::NotFound(format!("transfer {id} (it may have been removed)"))),
         }
     }
 
@@ -2135,11 +3047,16 @@ impl Node {
     /// Restart a failed transfer (e.g. after the user restored a source
     /// file or after a hash-list mismatch). Progress is kept.
     pub fn retry(&self, id: TransferId) -> Result<()> {
+        if let Some(pending) = self.take_failed_prep(&id) {
+            let node = self.clone();
+            tokio::spawn(async move { node.run_send(pending).await });
+            return Ok(());
+        }
         let peer = {
             let mut st = self.inner.st.lock().unwrap();
-            let t = st.transfers.get_mut(&id).ok_or_else(|| Error::NotFound(id.to_string()))?;
+            let t = st.transfers.get_mut(&id).ok_or_else(|| Error::NotFound(format!("transfer {id} (it may have been removed)")))?;
             if !matches!(t.rec.status, Status::Failed { .. }) {
-                return Err(Error::protocol("only failed transfers can be retried"));
+                return Err(Error::Other("Only transfers that failed can be retried.".into()));
             }
             t.rec.status = if t.rec.accepted.is_empty() { Status::Offered } else { Status::Active };
             t.rec.failed.clear();
@@ -2156,7 +3073,7 @@ impl Node {
 
     pub fn transfers(&self) -> Vec<TransferSummary> {
         let st = self.inner.st.lock().unwrap();
-        let mut v: Vec<_> = st.transfers.keys().filter_map(|id| self.summary_locked(&st, id)).collect();
+        let mut v: Vec<_> = st.transfers.keys().chain(st.preparing.keys()).filter_map(|id| self.summary_locked(&st, id)).collect();
         v.sort_by_key(|s| std::cmp::Reverse(s.created_at));
         v
     }
@@ -2178,7 +3095,9 @@ impl Node {
     }
 
     fn summary_locked(&self, st: &State, id: &TransferId) -> Option<TransferSummary> {
-        let t = st.transfers.get(id)?;
+        let Some(t) = st.transfers.get(id) else {
+            return st.preparing.get(id).map(|p| self.prep_summary(st, id, p));
+        };
         let peer = st.peers.get(&t.rec.peer);
         let dest = t.rec.dest_dir.clone().or_else(|| peer.and_then(|p| p.dest_dir.clone())).unwrap_or_else(|| self.download_dir());
         let files = t
@@ -2203,6 +3122,7 @@ impl Node {
                     },
                     complete: t.file_complete(i),
                     failed: t.rec.failed.get(&(i as u32)).cloned(),
+                    priority: t.priority(i as u32),
                 }
             })
             .collect();
@@ -2217,6 +3137,7 @@ impl Node {
             status: t.rec.status.clone(),
             paused_local: t.rec.paused_local,
             paused_remote: t.rec.paused_remote,
+            remote_pause: if t.rec.paused_remote { t.rec.remote_pause } else { None },
             message: t.manifest.message.clone(),
             files,
             bytes_total: t.bytes_total(),
@@ -2224,7 +3145,79 @@ impl Node {
             dest_dir: (t.rec.role == Role::Receiver).then_some(dest),
             paths: st.sessions(&t.rec.peer).iter().map(|s| s.info.clone()).collect(),
             created_at: t.rec.created_at,
+            paused_reason: t.rec.paused_reason.clone(),
+            waiting_for_unmetered: t.held,
+            allow_metered: t.rec.allow_metered,
+            rate_limit: t.rec.rate_limit,
+            checking: !t.checking.is_empty(),
+            checking_progress: t.check_progress.as_ref().filter(|_| !t.checking.is_empty()).map(|(p, bytes, files)| Hashing {
+                bytes_done: p.bytes.load(Ordering::Relaxed).min(*bytes),
+                bytes_total: *bytes,
+                files_done: p.files_done.load(Ordering::Relaxed).min(*files),
+                files_total: *files,
+                current: t.checking.iter().min().and_then(|&f| t.manifest.files.get(f as usize)).map(|e| e.path.clone()),
+            }),
+            preparing: None,
         })
+    }
+
+    /// A send still being prepared (or that stopped while it was).
+    fn prep_summary(&self, st: &State, id: &TransferId, p: &Prep) -> TransferSummary {
+        let peer_id = p.pending.peer;
+        let peer = st.peers.get(&peer_id);
+        let running = p.status == Status::Offered;
+        let bytes_total: u64 = p.files.iter().map(|f| f.2).sum();
+        let files_done = p.progress.files_done.load(Ordering::Relaxed).min(p.files.len() as u32);
+        TransferSummary {
+            id: *id,
+            role: Role::Sender,
+            peer: peer_id,
+            peer_name: peer.and_then(|p| p.name.clone()),
+            peer_fingerprint: peer_id.fingerprint(),
+            peer_verified: peer.is_some_and(|p| p.verified),
+            sas: PeerId::sas(&self.peer_id(), &peer_id),
+            status: p.status.clone(),
+            paused_local: false,
+            paused_remote: false,
+            remote_pause: None,
+            message: p.pending.message.clone(),
+            files: p
+                .files
+                .iter()
+                .enumerate()
+                .map(|(i, (name, path, size))| FileSummary {
+                    index: i as u32,
+                    path: name.clone(),
+                    size: *size,
+                    root: String::new(),
+                    mime: None,
+                    accepted: true,
+                    bytes_done: 0,
+                    destination: Some(path.clone()),
+                    complete: false,
+                    failed: None,
+                    priority: FilePriority::Normal,
+                })
+                .collect(),
+            bytes_total,
+            bytes_done: 0,
+            dest_dir: None,
+            paths: Vec::new(),
+            created_at: p.pending.created_at,
+            paused_reason: None,
+            waiting_for_unmetered: false,
+            allow_metered: false,
+            rate_limit: None,
+            checking: false,
+            checking_progress: None,
+            preparing: running.then(|| Hashing {
+                bytes_done: p.progress.bytes.load(Ordering::Relaxed).min(bytes_total),
+                bytes_total,
+                files_done,
+                files_total: p.files.len() as u32,
+                current: p.files.get(files_done as usize).map(|f| f.0.clone()),
+            }),
+        }
     }
 }
 
@@ -2234,13 +3227,43 @@ struct SessCtx {
     sid: u64,
     ctl: mpsc::UnboundedSender<Msg>,
     serve: mpsc::UnboundedSender<ServeReq>,
-    queued: Arc<AtomicUsize>,
+    queued: Queued,
     /// What the peer said it supports in its Hello (FEAT_* bits).
     feats: Arc<AtomicU8>,
 }
 
 const FEAT_ZSTD: u8 = 1;
 const FEAT_HAVE: u8 = 2;
+const FEAT_CDC: u8 = 4;
+const FEAT_PAUSE_WHY: u8 = 8;
+
+fn verify_sealed_file(version: u16, chunk_size: u32, entry: &FileEntry, data: &[u8]) -> bool {
+    if version == PROTOCOL_VERSION_CDC {
+        let descs = cdc::chunk_bytes(
+            data,
+            cdc::CDC_MIN_SIZE as usize,
+            cdc::CDC_AVG_SIZE as usize,
+            cdc::CDC_MAX_SIZE as usize,
+        );
+        cdc::cdc_file_root(&descs) == entry.root
+    } else {
+        let hashes: Vec<Hash> = data.chunks(chunk_size as usize).map(manifest::chunk_hash).collect();
+        manifest::file_root(chunk_size, entry.size, &hashes) == entry.root
+    }
+}
+
+fn pairs_to_layout(pairs: &[(u32, Hash)]) -> Option<Vec<(u64, u32, Hash)>> {
+    let mut out = Vec::with_capacity(pairs.len());
+    let mut off = 0u64;
+    for &(len, hash) in pairs {
+        if len == 0 || len > manifest::MAX_CHUNK_SIZE {
+            return None;
+        }
+        out.push((off, len, hash));
+        off = off.checked_add(len as u64)?;
+    }
+    Some(out)
+}
 
 /// Group confirmed chunks into Have messages (sorted runs, bounded size).
 fn have_messages(id: TransferId, mut batch: Vec<(u32, u64)>) -> Vec<Msg> {
@@ -2291,6 +3314,9 @@ struct ServeReq {
 struct RecvFile {
     hashes: Option<Vec<Hash>>,
     partial: Vec<Hash>,
+    chunk_map: Option<Vec<(u64, u32, Hash)>>,
+    partial_chunks: Vec<(u32, Hash)>,
+    partial_chunk_bytes: u64,
     bitmap: Bitmap,
     handle: Option<File>,
     dirty: u32,
@@ -2302,8 +3328,10 @@ struct Transfer {
     manifest: Manifest,
     signed: SignedManifest,
     digest: Hash,
-    /// Sender: chunk hashes (lazily loaded from the store).
+    /// Sender: chunk hashes (v2 fixed, lazily loaded from the store).
     hashes: Vec<Option<Arc<Vec<Hash>>>>,
+    /// Sender: `(offset, len, hash)` chunk layout (v3 CDC, lazily loaded from the store).
+    chunk_maps: Vec<Option<Arc<Vec<(u64, u32, Hash)>>>>,
     /// Receiver: per-file progress (index-aligned with manifest files).
     files: Vec<Option<RecvFile>>,
     /// Sender: chunks sent so far, per file (in memory; for progress).
@@ -2335,6 +3363,15 @@ struct Transfer {
     /// Resume lost on a session that died, leaving the peer paused while the
     /// new session stays healthy; repeating the latest state heals that.
     pause_reassert: Option<Instant>,
+    /// This transfer's own speed limit bucket.
+    bucket: Bucket,
+    /// Held back by the node (metered network), apart from any user pause.
+    held: bool,
+    /// Receiver: files whose stored chunks are being re-checked after a
+    /// restart; they are not finalised until that is done.
+    checking: HashSet<u32>,
+    /// How far that check has got: (progress, bytes to check, files to check).
+    check_progress: Option<(Arc<manifest::HashProgress>, u64, u32)>,
 }
 
 /// Adaptive compression for one file: a file that keeps failing to shrink
@@ -2351,6 +3388,32 @@ struct ChunkOutcome {
     files_completed: Vec<(u32, PathBuf)>,
     transfer_completed: bool,
     progress: bool,
+    /// Received data can't be stored right now: pause, with this reason.
+    pause: Option<String>,
+}
+
+/// A source file edited after it was offered can't be sent as offered.
+fn changed(name: &str) -> String {
+    format!("{name} was changed on the sending device after it was offered, so it can't be sent as offered. Send it again to share the new version.")
+}
+
+/// What to tell the user when received data can't be written: which file,
+/// which folder, what went wrong and what to do about it.
+fn describe_write_error(e: &Error, file: &str, dir: &Path, doing: &str) -> String {
+    let dir = dir.display();
+    match e {
+        Error::Io(io) if fsio::is_storage_full(io) => {
+            format!("Not enough free space in {dir} to save \"{file}\". Paused: free up some space, then resume.")
+        }
+        Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied || io.kind() == std::io::ErrorKind::ReadOnlyFilesystem => {
+            format!("FileShare isn't allowed to write to {dir} (to save \"{file}\"). Paused: allow access or pick another folder, then resume.")
+        }
+        Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+            format!("The folder {dir} is no longer there (a removed drive?), so \"{file}\" can't be saved. Paused: reconnect it, then resume.")
+        }
+        Error::Io(io) => format!("Couldn't {doing} {dir} for \"{file}\": {io}. Paused: resume to try again."),
+        other => format!("Couldn't {doing} {dir} for \"{file}\": {other}. Paused: resume to try again."),
+    }
 }
 
 impl Transfer {
@@ -2363,6 +3426,7 @@ impl Transfer {
             manifest,
             signed,
             hashes: vec![None; n],
+            chunk_maps: vec![None; n],
             files: (0..n).map(|_| None).collect(),
             sent: (0..n).map(|_| None).collect(),
             zstats,
@@ -2380,6 +3444,10 @@ impl Transfer {
             rr: 0,
             pause_reassert: None,
             last_progress: None,
+            bucket: Bucket::default(),
+            held: false,
+            checking: HashSet::new(),
+            check_progress: None,
         }
     }
 
@@ -2390,7 +3458,29 @@ impl Transfer {
         }
         let mut t = Self::new(rec, m, signed);
         if t.rec.role == Role::Receiver && !t.rec.accepted.is_empty() {
+            let open = !t.rec.status.is_terminal();
+            if open {
+                // A file recorded as finished whose move into place never
+                // happened (crash in between): its staging file is still
+                // there, so it is finalised again from that.
+                for fi in 0..t.rec.finished.len() {
+                    let Some(dest) = t.rec.finished[fi].clone() else { continue };
+                    let staged = t.part_path(fi as u32).is_some_and(|p| p.exists());
+                    if !dest.exists() && staged {
+                        t.rec.finished[fi] = None;
+                    }
+                }
+            }
             t.init_receiver(store);
+            if open {
+                // Chunks stored before the restart are checked again before
+                // their file is finalised (see `Node::spawn_recheck`).
+                for (fi, rf) in t.files.iter().enumerate() {
+                    if rf.as_ref().is_some_and(|rf| rf.bitmap.count() > 0) {
+                        t.checking.insert(fi as u32);
+                    }
+                }
+            }
         }
         Ok(t)
     }
@@ -2403,34 +3493,173 @@ impl Transfer {
         self.staging_dir().map(|d| d.join(format!("{f}.part")))
     }
 
+    fn is_cdc(&self) -> bool {
+        self.manifest.version == PROTOCOL_VERSION_CDC
+    }
+
+    fn file_chunk_count(&self, fi: usize) -> Option<u64> {
+        if fi >= self.manifest.files.len() {
+            return None;
+        }
+        if !self.is_cdc() {
+            return Some(self.manifest.chunk_count(fi));
+        }
+        match self.rec.role {
+            Role::Sender => self.chunk_maps.get(fi)?.as_ref().map(|m| m.len() as u64),
+            Role::Receiver => self.files.get(fi)?.as_ref()?.chunk_map.as_ref().map(|m| m.len() as u64),
+        }
+    }
+
+    fn chunk_span(&self, fi: usize, index: u64) -> Option<(u64, u32)> {
+        if fi >= self.manifest.files.len() {
+            return None;
+        }
+        if !self.is_cdc() {
+            if index >= self.manifest.chunk_count(fi) {
+                return None;
+            }
+            return Some((index * self.manifest.chunk_size as u64, self.manifest.chunk_len(fi, index)));
+        }
+        let &(off, len, _) = match self.rec.role {
+            Role::Sender => self.chunk_maps.get(fi)?.as_ref()?.get(index as usize)?,
+            Role::Receiver => self.files.get(fi)?.as_ref()?.chunk_map.as_ref()?.get(index as usize)?,
+        };
+        Some((off, len))
+    }
+
+    fn ensure_sender_meta(&mut self, file: u32, store: &dyn StateStore) {
+        if self.is_cdc() {
+            let _ = self.sender_chunk_map(file, store);
+        } else {
+            let _ = self.sender_hashes(file, store);
+        }
+    }
+
+    fn sender_chunk_spec(&mut self, file: u32, index: u64, store: &dyn StateStore) -> Option<(u64, u32, Hash)> {
+        let fi = file as usize;
+        if fi >= self.manifest.files.len() {
+            return None;
+        }
+        if self.is_cdc() {
+            let map = self.sender_chunk_map(file, store)?;
+            return map.get(index as usize).copied();
+        }
+        if index >= self.manifest.chunk_count(fi) {
+            return None;
+        }
+        let hs = self.sender_hashes(file, store)?;
+        Some((
+            index * self.manifest.chunk_size as u64,
+            self.manifest.chunk_len(fi, index),
+            hs[index as usize],
+        ))
+    }
+
+    fn sender_chunk_map(&mut self, file: u32, store: &dyn StateStore) -> Option<Arc<Vec<(u64, u32, Hash)>>> {
+        let fi = file as usize;
+        if fi >= self.chunk_maps.len() {
+            return None;
+        }
+        if self.chunk_maps[fi].is_none() {
+            let entry = &self.manifest.files[fi];
+            let pairs = store.load_chunk_map(&self.rec.id, file).ok().flatten().filter(|p| {
+                p.iter().map(|&(l, _)| l as u64).sum::<u64>() == entry.size
+                    && cdc::cdc_file_root_from_pairs(p) == entry.root
+            })?;
+            let layout = pairs_to_layout(&pairs)?;
+            self.chunk_maps[fi] = Some(Arc::new(layout));
+        }
+        self.chunk_maps[fi].clone()
+    }
+
     fn init_receiver(&mut self, store: &dyn StateStore) {
+        let is_cdc = self.is_cdc();
         for &f in &self.rec.accepted.clone() {
             let fi = f as usize;
             if self.rec.finished.get(fi).cloned().flatten().is_some() {
                 continue;
             }
-            let count = self.manifest.chunk_count(fi);
             let entry = &self.manifest.files[fi];
-            let mut hashes = store.load_hashes(&self.rec.id, f).ok().flatten();
-            if hashes.as_ref().is_some_and(|h| manifest::file_root(self.manifest.chunk_size, entry.size, h) != entry.root) {
-                hashes = None;
-            }
-            if count == 0 {
-                hashes = Some(Vec::new());
-            }
-            let mut bitmap = store.load_bitmap(&self.rec.id, f, count).ok().flatten().unwrap_or_else(|| Bitmap::new(count));
-            // The staging file vanished (user deleted it?): start over.
-            if bitmap.count() > 0 && !self.part_path(f).is_some_and(|p| p.exists()) {
-                bitmap = Bitmap::new(count);
-            }
-            if let Some(hs) = &hashes {
-                for i in 0..count {
-                    if bitmap.get(i) {
-                        self.have_at.entry(hs[i as usize]).or_insert((f, i));
+            if is_cdc {
+                let mut chunk_map = if entry.size == 0 && cdc::cdc_file_root(&[]) == entry.root {
+                    Some(Vec::new())
+                } else {
+                    store
+                        .load_chunk_map(&self.rec.id, f)
+                        .ok()
+                        .flatten()
+                        .filter(|p| {
+                            p.iter().map(|&(l, _)| l as u64).sum::<u64>() == entry.size
+                                && cdc::cdc_file_root_from_pairs(p) == entry.root
+                        })
+                        .and_then(|p| pairs_to_layout(&p))
+                };
+                let hashes = chunk_map
+                    .as_ref()
+                    .map(|m| m.iter().map(|&(_, _, h)| h).collect::<Vec<_>>());
+                let count = hashes.as_ref().map(|h| h.len() as u64).unwrap_or(0);
+                let mut bitmap = if chunk_map.is_some() {
+                    store.load_bitmap(&self.rec.id, f, count).ok().flatten().unwrap_or_else(|| Bitmap::new(count))
+                } else {
+                    Bitmap::new(0)
+                };
+                if bitmap.count() > 0 && !self.part_path(f).is_some_and(|p| p.exists()) {
+                    bitmap = Bitmap::new(count);
+                }
+                if let Some(hs) = &hashes {
+                    for i in 0..count {
+                        if bitmap.get(i) {
+                            self.have_at.entry(hs[i as usize]).or_insert((f, i));
+                        }
                     }
                 }
+                if chunk_map.is_none() && entry.size == 0 {
+                    chunk_map = None;
+                }
+                self.files[fi] = Some(RecvFile {
+                    hashes,
+                    partial: Vec::new(),
+                    chunk_map,
+                    partial_chunks: Vec::new(),
+                    partial_chunk_bytes: 0,
+                    bitmap,
+                    handle: None,
+                    dirty: 0,
+                    last_flush: Instant::now(),
+                });
+            } else {
+                let count = self.manifest.chunk_count(fi);
+                let mut hashes = store.load_hashes(&self.rec.id, f).ok().flatten();
+                if hashes.as_ref().is_some_and(|h| manifest::file_root(self.manifest.chunk_size, entry.size, h) != entry.root) {
+                    hashes = None;
+                }
+                if count == 0 {
+                    hashes = Some(Vec::new());
+                }
+                let mut bitmap = store.load_bitmap(&self.rec.id, f, count).ok().flatten().unwrap_or_else(|| Bitmap::new(count));
+                // The staging file vanished (user deleted it?): start over.
+                if bitmap.count() > 0 && !self.part_path(f).is_some_and(|p| p.exists()) {
+                    bitmap = Bitmap::new(count);
+                }
+                if let Some(hs) = &hashes {
+                    for i in 0..count {
+                        if bitmap.get(i) {
+                            self.have_at.entry(hs[i as usize]).or_insert((f, i));
+                        }
+                    }
+                }
+                self.files[fi] = Some(RecvFile {
+                    hashes,
+                    partial: Vec::new(),
+                    chunk_map: None,
+                    partial_chunks: Vec::new(),
+                    partial_chunk_bytes: 0,
+                    bitmap,
+                    handle: None,
+                    dirty: 0,
+                    last_flush: Instant::now(),
+                });
             }
-            self.files[fi] = Some(RecvFile { hashes, partial: Vec::new(), bitmap, handle: None, dirty: 0, last_flush: Instant::now() });
         }
         if self.rec.finished.len() != self.manifest.files.len() {
             self.rec.finished.resize(self.manifest.files.len(), None);
@@ -2444,13 +3673,33 @@ impl Transfer {
         }
     }
 
+    /// Paused on this side: by the user, or held by the node.
+    fn local_paused(&self) -> bool {
+        self.rec.paused_local || self.held
+    }
+
+    /// Why we hold this transfer, for the peer; None when we don't.
+    fn pause_why(&self) -> Option<PauseWhy> {
+        if self.rec.paused_local {
+            Some(if self.rec.paused_reason.is_some() { PauseWhy::CantSave } else { PauseWhy::User })
+        } else if self.held {
+            Some(PauseWhy::Metered)
+        } else {
+            None
+        }
+    }
+
+    fn priority(&self, f: u32) -> FilePriority {
+        self.rec.priority.get(&f).copied().unwrap_or_default()
+    }
+
     fn wants_connection(&self) -> bool {
         if self.rec.notify_pending {
             return true;
         }
         match self.rec.status {
-            Status::Offered => !self.rec.paused_local,
-            Status::Active => !self.rec.paused_local,
+            Status::Offered => !self.local_paused(),
+            Status::Active => !self.local_paused(),
             _ => false,
         }
     }
@@ -2460,7 +3709,7 @@ impl Transfer {
         let mut out = Vec::new();
         match (&self.rec.status, self.rec.role) {
             (Status::Offered, Role::Sender) => out.push(Msg::Offer { manifest: self.signed.clone() }),
-            (Status::Active, _) => out.push(Msg::Resume { id, role: self.rec.role, manifest_digest: self.digest, paused: self.rec.paused_local }),
+            (Status::Active, _) => out.push(Msg::Resume { id, role: self.rec.role, manifest_digest: self.digest, paused: self.local_paused() }),
             (Status::AwaitingDecision, Role::Receiver) => out.push(Msg::OfferReply { id, reply: OfferReply::Pending }),
             (Status::Cancelled { by_local: true, reason }, _) if self.rec.notify_pending => {
                 out.push(Msg::Control { id, control: Control::Cancel { reason: reason.clone() } })
@@ -2549,25 +3798,122 @@ impl Transfer {
         Ok(())
     }
 
+    fn on_chunk_map(
+        &mut self,
+        file: u32,
+        start: u64,
+        chunks: Vec<(u32, Hash)>,
+        store: &dyn StateStore,
+    ) -> Result<()> {
+        if self.rec.role != Role::Receiver || self.rec.status != Status::Active || !self.is_cdc() {
+            return Ok(());
+        }
+        let fi = file as usize;
+        let Some(entry) = self.manifest.files.get(fi).cloned() else {
+            return Ok(());
+        };
+        let id = self.rec.id;
+        let part = self.part_path(file);
+        let Some(Some(rf)) = self.files.get_mut(fi) else {
+            return Ok(());
+        };
+        self.hash_inflight.remove(&file);
+        if rf.chunk_map.is_some() || start != rf.partial_chunks.len() as u64 {
+            return Ok(());
+        }
+        if chunks.is_empty() && rf.partial_chunk_bytes < entry.size {
+            rf.partial_chunks.clear();
+            rf.partial_chunk_bytes = 0;
+            return Err(Error::Integrity("sender sent an incomplete CDC chunk map".into()));
+        }
+        let mut added = 0u64;
+        for &(len, _) in &chunks {
+            if len == 0 || len > manifest::MAX_CHUNK_SIZE {
+                rf.partial_chunks.clear();
+                rf.partial_chunk_bytes = 0;
+                return Err(Error::Integrity("invalid CDC chunk length".into()));
+            }
+            added = added
+                .checked_add(len as u64)
+                .ok_or_else(|| Error::Integrity("CDC chunk map size overflow".into()))?;
+        }
+        let next_bytes = rf
+            .partial_chunk_bytes
+            .checked_add(added)
+            .ok_or_else(|| Error::Integrity("CDC chunk map size overflow".into()))?;
+        if next_bytes > entry.size {
+            rf.partial_chunks.clear();
+            rf.partial_chunk_bytes = 0;
+            return Err(Error::Integrity("CDC chunk map exceeds file size".into()));
+        }
+        rf.partial_chunk_bytes = next_bytes;
+        rf.partial_chunks.extend(chunks);
+
+        if rf.partial_chunk_bytes == entry.size {
+            let pairs = std::mem::take(&mut rf.partial_chunks);
+            rf.partial_chunk_bytes = 0;
+            if cdc::cdc_file_root_from_pairs(&pairs) != entry.root {
+                return Err(Error::Integrity(format!(
+                    "CDC chunk map for {} does not match the signed manifest",
+                    entry.path
+                )));
+            }
+            let layout = pairs_to_layout(&pairs)
+                .ok_or_else(|| Error::Integrity("invalid CDC chunk layout".into()))?;
+            store.save_chunk_map(&id, file, &pairs)?;
+            let hashes: Vec<Hash> = layout.iter().map(|&(_, _, h)| h).collect();
+            let count = hashes.len() as u64;
+            let mut bitmap = store
+                .load_bitmap(&id, file, count)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| Bitmap::new(count));
+            if bitmap.count() > 0 && !part.is_some_and(|p| p.exists()) {
+                bitmap = Bitmap::new(count);
+            }
+            for i in 0..count {
+                if bitmap.get(i) {
+                    self.have_at.entry(hashes[i as usize]).or_insert((file, i));
+                }
+            }
+            rf.bitmap = bitmap;
+            rf.hashes = Some(hashes);
+            rf.chunk_map = Some(layout);
+        }
+        Ok(())
+    }
+
     /// Decide what to request next. Returns (session index, message) pairs.
-    fn pump(&mut self, cfg: &NodeConfig, sessions: &[Sess]) -> Vec<(usize, Msg)> {
+    /// Ask for the next chunks, highest priority files first. `byte_budget`
+    /// caps the bytes requested (speed limits); what was asked for is added
+    /// to `requested`.
+    fn pump(&mut self, cfg: &NodeConfig, sessions: &[Sess], byte_budget: Option<u64>, requested: &mut u64) -> Vec<(usize, Msg)> {
         let mut out = Vec::new();
-        if self.rec.status != Status::Active || self.rec.paused_local || self.rec.paused_remote || sessions.is_empty() {
+        if self.rec.status != Status::Active || self.local_paused() || self.rec.paused_remote || sessions.is_empty() {
             return out;
         }
         let id = self.rec.id;
+        let is_cdc = self.is_cdc();
         let now = Instant::now();
         let mut wanted: Vec<(u32, u64)> = Vec::new();
         let budget = cfg.max_inflight.saturating_sub(self.inflight.len());
         // Hashes already on their way: an identical chunk waits for that one
         // and is then copied locally (dedup) instead of fetched twice.
-        let mut busy: HashSet<Hash> = self
-            .inflight
-            .keys()
-            .filter_map(|&(f, i)| self.files.get(f as usize)?.as_ref()?.hashes.as_ref().map(|h| h[i as usize]))
-            .collect();
+        let mut busy: HashSet<Hash> = if cfg.dedup {
+            self.inflight
+                .keys()
+                .filter_map(|&(f, i)| self.files.get(f as usize)?.as_ref()?.hashes.as_ref().map(|h| h[i as usize]))
+                .collect()
+        } else {
+            HashSet::new()
+        };
         self.copies.clear();
-        for &f in &self.rec.accepted {
+        let mut order: Vec<u32> = self.rec.accepted.iter().copied().filter(|&f| self.priority(f) != FilePriority::Skip).collect();
+        // Stable: files of equal priority keep their order.
+        order.sort_by_key(|&f| std::cmp::Reverse(self.priority(f)));
+        let mut bytes = 0u64;
+        let over = |bytes: u64| byte_budget.is_some_and(|b| bytes >= b);
+        for f in order {
             if self.rec.failed.contains_key(&f) {
                 continue;
             }
@@ -2575,39 +3921,55 @@ impl Transfer {
             let Some(Some(rf)) = self.files.get(fi) else { continue };
             if rf.hashes.is_none() {
                 if !self.hash_inflight.contains_key(&f) {
-                    let count = self.manifest.chunk_count(fi);
-                    let start = rf.partial.len() as u64;
-                    let n = (count - start).min(MAX_HASHES_PER_MSG as u64) as u32;
                     let si = self.rr % sessions.len();
                     self.rr += 1;
                     self.hash_inflight.insert(f, (now, sessions[si].id));
-                    out.push((si, Msg::GetHashes { id, file: f, start, count: n }));
+                    if is_cdc {
+                        let start = rf.partial_chunks.len() as u64;
+                        out.push((si, Msg::GetChunkMap { id, file: f, start, count: MAX_HASHES_PER_MSG }));
+                    } else {
+                        let count = self.manifest.chunk_count(fi);
+                        let start = rf.partial.len() as u64;
+                        let n = (count - start).min(MAX_HASHES_PER_MSG as u64) as u32;
+                        out.push((si, Msg::GetHashes { id, file: f, start, count: n }));
+                    }
                 }
                 continue;
             }
             let mut i = rf.bitmap.next_missing(0);
             while let Some(idx) = i {
-                if wanted.len() >= budget {
+                if wanted.len() >= budget || over(bytes) {
                     break;
                 }
                 if !self.inflight.contains_key(&(f, idx)) {
                     let h = rf.hashes.as_ref().map(|h| h[idx as usize]).unwrap_or_default();
-                    match self.have_at.get(&h) {
-                        Some(&(sf, si)) if (sf, si) != (f, idx) => {
-                            if self.copies.len() < budget.max(8) {
-                                self.copies.push((f, idx, sf, si));
+                    let len = self.chunk_span(fi, idx).map_or(0, |(_, l)| l as u64);
+                    let mut fetch = false;
+                    if cfg.dedup {
+                        match self.have_at.get(&h) {
+                            Some(&(sf, si)) if (sf, si) != (f, idx) => {
+                                if self.copies.len() < budget.max(8) {
+                                    self.copies.push((f, idx, sf, si));
+                                }
                             }
+                            _ if !over(bytes) && busy.insert(h) => fetch = true,
+                            _ => {}
                         }
-                        _ if busy.insert(h) => wanted.push((f, idx)),
-                        _ => {}
+                    } else {
+                        fetch = !over(bytes);
+                    }
+                    if fetch {
+                        wanted.push((f, idx));
+                        bytes += len;
                     }
                 }
                 i = rf.bitmap.next_missing(idx + 1);
             }
-            if wanted.len() >= budget {
+            if wanted.len() >= budget || over(bytes) {
                 break;
             }
         }
+        *requested += bytes;
         // Spread requests across sessions (multipath) in small batches.
         for batch in wanted.chunks(8) {
             let si = self.rr % sessions.len();
@@ -2637,11 +3999,10 @@ impl Transfer {
         if !self.rec.accepted.contains(&file) || self.rec.failed.contains_key(&file) || fi >= self.manifest.files.len() {
             return Ok(out);
         }
-        if index >= self.manifest.chunk_count(fi) {
+        let Some((off, expect_len_u32)) = self.chunk_span(fi, index) else {
             return Ok(out);
-        }
-        let expect_len = self.manifest.chunk_len(fi, index) as usize;
-        let off = index * self.manifest.chunk_size as u64;
+        };
+        let expect_len = expect_len_u32 as usize;
         let part = self.part_path(file).ok_or_else(|| Error::protocol("no destination"))?;
         let Some(Some(rf)) = self.files.get_mut(fi) else { return Ok(out) };
         let Some(hashes) = rf.hashes.as_ref() else { return Ok(out) };
@@ -2659,6 +4020,7 @@ impl Transfer {
             rf.handle = Some(File::options().read(true).write(true).create(true).truncate(false).open(&part)?);
         }
         fsio::write_at(rf.handle.as_ref().unwrap(), data, off)?;
+        meter().add(Io::DiskWrite, data.len());
         rf.bitmap.set(index);
         rf.dirty += 1;
         self.inflight.remove(&(file, index));
@@ -2717,7 +4079,7 @@ impl Transfer {
         let Some(dest) = self.rec.dest_dir.clone() else { return out };
         for &f in &self.rec.accepted.clone() {
             let fi = f as usize;
-            if self.rec.finished[fi].is_some() || self.rec.failed.contains_key(&f) {
+            if self.rec.finished[fi].is_some() || self.rec.failed.contains_key(&f) || self.checking.contains(&f) {
                 continue;
             }
             let ready = matches!(&self.files[fi], Some(rf) if rf.hashes.is_some() && rf.bitmap.is_full());
@@ -2730,18 +4092,19 @@ impl Transfer {
             // is on disk no longer matches what we received, so fetch the
             // file again rather than finalise garbage or stall.
             let on_disk = std::fs::metadata(&part).map(|m| m.len()).ok();
+            let reset_count = self.file_chunk_count(fi).unwrap_or(0);
             if entry.size > 0 && on_disk.is_none_or(|n| n < entry.size) {
                 tracing::warn!("staging file for {} vanished or shrank; downloading it again", entry.path);
                 if let Some(rf) = self.files[fi].as_mut() {
                     rf.handle = None;
-                    rf.bitmap = Bitmap::new(self.manifest.chunk_count(fi));
+                    rf.bitmap = Bitmap::new(reset_count);
                     rf.dirty = 0;
                     let _ = store.save_bitmap(&self.rec.id, f, &rf.bitmap);
                 }
                 continue;
             }
             let res: Result<PathBuf> = (|| {
-                let mut rf = self.files[fi].take().unwrap();
+                let rf = self.files[fi].as_mut().unwrap();
                 if let Some(h) = rf.handle.take() {
                     if on_disk.is_some_and(|n| n > entry.size) {
                         h.set_len(entry.size)?; // stale, longer leftover
@@ -2755,23 +4118,41 @@ impl Transfer {
                     std::fs::create_dir_all(part.parent().unwrap())?;
                     File::create(&part)?.sync_all()?;
                 }
+                // The full bitmap is stored before the file moves, so the
+                // staging file is never mistaken for a partial one.
+                rf.dirty = 0;
+                let _ = store.save_bitmap(&self.rec.id, f, &rf.bitmap);
                 let target = fsio::unique_path(&manifest::safe_join(&dest, &entry.path)?);
                 if let Some(p) = target.parent() {
                     std::fs::create_dir_all(p)?;
                 }
-                std::fs::rename(&part, &target)?;
+                // Record where the file goes before moving it: a crash in
+                // between then finishes the move on restart (see
+                // `init_receiver`) instead of fetching the file again.
+                self.rec.finished[fi] = Some(target.clone());
+                if let Err(e) = store.save_transfer(&self.rec) {
+                    self.rec.finished[fi] = None;
+                    return Err(e);
+                }
+                if let Err(e) = std::fs::rename(&part, &target) {
+                    self.rec.finished[fi] = None;
+                    let _ = store.save_transfer(&self.rec);
+                    return Err(e.into());
+                }
+                if let Some(p) = target.parent() {
+                    fsio::sync_dir(p);
+                }
                 fsio::apply_metadata(&target, entry.mode, entry.mtime);
-                rf.dirty = 0;
-                let _ = store.save_bitmap(&self.rec.id, f, &rf.bitmap);
-                self.files[fi] = Some(rf);
                 Ok(target)
             })();
             match res {
                 Ok(p) => {
-                    self.rec.finished[fi] = Some(p.clone());
                     out.files_completed.push((f, p));
                 }
-                Err(e) => tracing::warn!("finalising {}: {e}", entry.path),
+                Err(e) => {
+                    tracing::warn!("finalising {}: {e}", entry.path);
+                    out.pause = Some(describe_write_error(&e, &entry.path, &dest, "move it into"));
+                }
             }
         }
         if !out.files_completed.is_empty() {
@@ -2792,11 +4173,27 @@ impl Transfer {
         }
         let all_failed = self.live_files().next().is_none();
         let open = match self.rec.role {
-            Role::Receiver => self.live_files().any(|f| self.rec.finished.get(f as usize).is_none_or(|p| p.is_none())),
+            Role::Receiver => {
+                let unfinished = |f: u32| self.rec.finished.get(f as usize).is_none_or(|p| p.is_none());
+                let wanted_open = self.live_files().any(|f| unfinished(f) && self.priority(f) != FilePriority::Skip);
+                let any_finished = self.live_files().any(|f| !unfinished(f));
+                // Skipped files don't hold the transfer open, but one where
+                // every file is skipped waits rather than "completing".
+                wanted_open || (!any_finished && !all_failed)
+            }
             Role::Sender => !all_failed,
         };
         if open {
             return None;
+        }
+        if self.rec.role == Role::Receiver {
+            let skipped: Vec<u32> = self
+                .live_files()
+                .filter(|&f| self.priority(f) == FilePriority::Skip && self.rec.finished.get(f as usize).is_none_or(|p| p.is_none()))
+                .collect();
+            for f in skipped {
+                self.rec.failed.insert(f, "Skipped: you chose not to download this file".into());
+            }
         }
         self.inflight.clear();
         self.hash_inflight.clear();
@@ -2843,6 +4240,10 @@ impl Transfer {
     /// from disk. A copy that can't be read back (or no longer matches) is
     /// forgotten, and the chunk is fetched from the sender instead.
     fn copy_duplicates(&mut self, cfg: &NodeConfig, store: &dyn StateStore) -> Vec<ChunkOutcome> {
+        if !cfg.dedup {
+            self.copies.clear();
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for (f, idx, sf, si) in std::mem::take(&mut self.copies) {
             let Some(h) = self.files.get(f as usize).and_then(|r| r.as_ref()?.hashes.as_ref().map(|h| h[idx as usize])) else {
@@ -2853,9 +4254,9 @@ impl Transfer {
                 self.have_at.remove(&h);
                 continue;
             };
+            let count = self.file_chunk_count(f as usize).unwrap_or(0);
             match self.on_chunk(f, idx, &data, cfg, store) {
                 Ok(o) => {
-                    let count = self.manifest.chunk_count(f as usize);
                     self.deduped[f as usize].get_or_insert_with(|| Bitmap::new(count)).set(idx);
                     self.dedup_bytes += data.len() as u64;
                     out.push(o);
@@ -2873,19 +4274,19 @@ impl Transfer {
     fn read_stored(&self, f: u32, i: u64) -> Option<Vec<u8>> {
         let fi = f as usize;
         let path = self.rec.finished.get(fi).cloned().flatten().or_else(|| self.part_path(f))?;
-        let len = self.manifest.chunk_len(fi, i) as usize;
-        let mut buf = vec![0u8; len];
+        let (off, len) = self.chunk_span(fi, i)?;
+        let mut buf = vec![0u8; len as usize];
         let file = File::open(path).ok()?;
-        fsio::read_at(&file, &mut buf, i * self.manifest.chunk_size as u64).ok()?;
+        fsio::read_at(&file, &mut buf, off).ok()?;
+        meter().add(Io::DiskRead, buf.len());
         Some(buf)
     }
 
     fn map(&self) -> TransferMap {
         let files: Vec<u32> =
             if self.rec.accepted.is_empty() { (0..self.manifest.files.len() as u32).collect() } else { self.rec.accepted.clone() };
-        let cs = self.manifest.chunk_size as u64;
         let total: u64 = files.iter().map(|&f| self.manifest.files[f as usize].size).sum();
-        let chunks: u64 = files.iter().map(|&f| self.manifest.chunk_count(f as usize)).sum();
+        let chunks: u64 = files.iter().map(|&f| self.file_chunk_count(f as usize).unwrap_or(0)).sum();
         let mut m = TransferMap {
             total_bytes: total,
             chunk_size: self.manifest.chunk_size,
@@ -2912,9 +4313,13 @@ impl Transfer {
             let bm = self.progress_bitmap(fi);
             let sent = self.sent.get(fi).and_then(|b| b.as_ref());
             let dedup = self.deduped.get(fi).and_then(|b| b.as_ref());
-            for i in 0..self.manifest.chunk_count(fi) {
-                let start = off + i * cs;
-                let len = self.manifest.chunk_len(fi, i) as u64;
+            let fc = self.file_chunk_count(fi).unwrap_or(0);
+            for i in 0..fc {
+                let Some((rel_off, chunk_len)) = self.chunk_span(fi, i) else {
+                    continue;
+                };
+                let start = off + rel_off;
+                let len = chunk_len as u64;
                 let done = complete || bm.is_some_and(|b| b.get(i));
                 let mut flag = 0;
                 if failed {
@@ -2968,25 +4373,47 @@ impl Transfer {
         if self.file_complete(i) {
             return self.manifest.files[i].size;
         }
-        match self.progress_bitmap(i) {
-            Some(bm) if bm.len() > 0 => {
-                let cs = self.manifest.chunk_size as u64;
-                let size = self.manifest.files[i].size;
-                let mut n = bm.count() * cs;
-                if size > 0 && bm.get(bm.len() - 1) {
-                    n = n - cs + (size - (bm.len() - 1) * cs);
-                }
-                n.min(size)
-            }
-            _ => 0,
+        let Some(bm) = self.progress_bitmap(i) else {
+            return 0;
+        };
+        if bm.len() == 0 {
+            return 0;
         }
+        let size = self.manifest.files[i].size;
+        if self.is_cdc() {
+            let mut n = 0u64;
+            for idx in 0..bm.len() {
+                if bm.get(idx) {
+                    if let Some((_, len)) = self.chunk_span(i, idx) {
+                        n += len as u64;
+                    }
+                }
+            }
+            return n.min(size);
+        }
+        let cs = self.manifest.chunk_size as u64;
+        let mut n = bm.count() * cs;
+        if size > 0 && bm.get(bm.len() - 1) {
+            n = n - cs + (size - (bm.len() - 1) * cs);
+        }
+        n.min(size)
     }
 
     fn bytes_total(&self) -> u64 {
         if self.rec.accepted.is_empty() {
             return self.manifest.total_size();
         }
-        self.live_files().map(|f| self.manifest.files[f as usize].size).sum()
+        self.counted_files().map(|f| self.manifest.files[f as usize].size).sum()
+    }
+
+    /// Files that count towards progress: live ones the receiver hasn't
+    /// chosen to skip.
+    fn counted_files(&self) -> impl Iterator<Item = u32> + '_ {
+        self.live_files().filter(|&f| {
+            self.rec.role == Role::Sender
+                || self.priority(f) != FilePriority::Skip
+                || self.rec.finished.get(f as usize).is_some_and(|p| p.is_some())
+        })
     }
 
     /// Accepted files that have not been given up on.
@@ -2998,7 +4425,7 @@ impl Transfer {
         if self.rec.status == Status::Completed {
             return self.bytes_total();
         }
-        self.live_files().map(|f| self.file_bytes_done(f as usize)).sum()
+        self.counted_files().map(|f| self.file_bytes_done(f as usize)).sum()
     }
 }
 

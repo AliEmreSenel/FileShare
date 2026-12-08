@@ -75,6 +75,9 @@ pub enum Command {
         /// Optional message shown to the receiver.
         #[arg(short, long)]
         message: Option<String>,
+        /// Local identity slug to send from (default: contact's preferred or active default).
+        #[arg(long)]
+        from: Option<String>,
         /// Queue the offer and return immediately instead of waiting for completion.
         #[arg(long)]
         no_wait: bool,
@@ -129,6 +132,45 @@ pub enum Command {
     },
     /// Retry a failed transfer.
     Retry { id: String },
+    /// Limit one transfer's speed, e.g. `fsh limit <id> 2MB/s` (`off` lifts it).
+    /// Device and app-wide limits also apply; the lowest one wins.
+    Limit { id: String, rate: String },
+    /// Set download priority of files in an incoming transfer, like a
+    /// torrent client: `high` files finish first, `skip` ones aren't fetched.
+    Priority {
+        id: String,
+        /// high, normal, low or skip.
+        priority: String,
+        /// File indices (see `fsh show`) or path endings; none = all files.
+        files: Vec<String>,
+    },
+    /// Let a transfer continue on a metered network (mobile data).
+    UseMetered {
+        id: String,
+        /// Stop allowing it again.
+        #[arg(long)]
+        no: bool,
+    },
+    /// Show or set app-wide speed limits, e.g. `fsh limits --up 1MB/s --down off`.
+    Limits {
+        #[arg(long)]
+        up: Option<String>,
+        #[arg(long)]
+        down: Option<String>,
+        /// Hold transfers on metered networks: on or off.
+        #[arg(long)]
+        pause_on_metered: Option<String>,
+    },
+    /// Network and disk activity, like a download manager's graph:
+    /// now, average, peak and total, with the last minute drawn.
+    Activity {
+        /// How many seconds to cover (up to 300).
+        #[arg(long, default_value_t = 60)]
+        seconds: usize,
+        /// Keep updating every second until Ctrl-C.
+        #[arg(long)]
+        watch: bool,
+    },
     /// Remove a finished transfer from history (keeps downloaded files).
     Rm { id: String },
     /// Manage known and nearby peers.
@@ -166,6 +208,33 @@ pub enum Command {
     Blip(BlipCmd),
     /// Relay passes and relay usage.
     Relay(crate::relay::RelayCmd),
+    /// Manage multiple local device identities (`fsh id list|create|rename|delete|default`).
+    #[command(visible_alias = "identity")]
+    Id(IdCmd),
+}
+
+#[derive(Debug, Args)]
+pub struct IdCmd {
+    #[command(subcommand)]
+    pub sub: Option<IdSub>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum IdSub {
+    /// List configured device identities.
+    List,
+    /// Create a new device identity keypair.
+    Create {
+        label: String,
+        #[arg(long)]
+        slug: Option<String>,
+    },
+    /// Rename an identity label.
+    Rename { slug: String, label: String },
+    /// Delete a non-default identity and its keypair.
+    Delete { slug: String },
+    /// Set the default identity slug for future sessions and outbound sends.
+    Default { slug: String },
 }
 
 #[derive(Debug, Args)]
@@ -199,6 +268,15 @@ pub enum PeersSub {
         auto_accept: Option<bool>,
         #[arg(long)]
         dest_dir: Option<PathBuf>,
+        /// Preferred local identity slug for outbound transfers to this peer (empty clears).
+        #[arg(long)]
+        identity: Option<String>,
+        /// Speed limit sending to this device, e.g. 1MB/s (off lifts it).
+        #[arg(long)]
+        upload_limit: Option<String>,
+        /// Speed limit receiving from this device.
+        #[arg(long)]
+        download_limit: Option<String>,
     },
 }
 
@@ -374,14 +452,20 @@ async fn execute(cli: Cli) -> Result<(), String> {
             paths,
             to,
             message,
+            from,
             no_wait,
         } => {
             let abs_paths = resolve_abs_paths(&paths)?;
             let tid = b
-                .send(to, abs_paths, message)
+                .send_as(to, abs_paths, message, from)
                 .await
                 .map_err(|e| e.to_string())?;
             let wait_for_done = !no_wait;
+            if !wait_for_done && session.embedded {
+                // Without a daemon nothing runs after we exit: hash the
+                // files now, so the offer is saved and goes out later.
+                wait_prepared(b.clone(), tid, cli.json).await?;
+            }
             if !wait_for_done {
                 if cli.json {
                     print_json(&serde_json::json!({ "id": tid.to_string() }))?;
@@ -472,6 +556,91 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 &format!("Retrying {tid}."),
             )
         }
+        Command::Limit { id, rate } => {
+            let tid = parse_transfer_id(&id)?;
+            let limit = crate::format::parse_rate(&rate)?;
+            b.transfers_set_limit(tid, limit).await.map_err(|e| e.to_string())?;
+            print_ok(
+                cli.json,
+                &serde_json::json!({ "ok": true, "id": tid.to_string(), "limit": limit }),
+                &format!("Speed limit for {tid}: {}.", crate::format::human_rate(limit)),
+            )
+        }
+        Command::Priority { id, priority, files } => {
+            let tid = parse_transfer_id(&id)?;
+            let prio: fileshare_core::store::FilePriority = serde_json::from_value(serde_json::json!(priority.to_lowercase()))
+                .map_err(|_| format!("unknown priority {priority:?}: use high, normal, low or skip"))?;
+            let t = b.transfers_get(tid).await.map_err(|e| e.to_string())?;
+            let indices = pick_files(&t, &files)?;
+            b.transfers_set_priority(tid, indices.clone(), prio).await.map_err(|e| e.to_string())?;
+            print_ok(
+                cli.json,
+                &serde_json::json!({ "ok": true, "id": tid.to_string(), "files": indices, "priority": prio }),
+                &format!("Set {} file(s) of {tid} to {}.", indices.len(), priority.to_lowercase()),
+            )
+        }
+        Command::UseMetered { id, no } => {
+            let tid = parse_transfer_id(&id)?;
+            b.transfers_allow_metered(tid, !no).await.map_err(|e| e.to_string())?;
+            let msg = if no {
+                format!("{tid} will wait for an unmetered network again.")
+            } else {
+                format!("{tid} may now use metered networks (mobile data).")
+            };
+            print_ok(cli.json, &serde_json::json!({ "ok": true, "id": tid.to_string(), "allow": !no }), &msg)
+        }
+        Command::Limits { up, down, pause_on_metered } => {
+            if let Some(up) = up {
+                let v = crate::format::parse_rate(&up)?;
+                b.config_set("node.upload_limit".into(), serde_json::json!(v)).await.map_err(|e| e.to_string())?;
+            }
+            if let Some(down) = down {
+                let v = crate::format::parse_rate(&down)?;
+                b.config_set("node.download_limit".into(), serde_json::json!(v)).await.map_err(|e| e.to_string())?;
+            }
+            if let Some(p) = pause_on_metered {
+                let on = match p.to_lowercase().as_str() {
+                    "on" | "yes" | "true" => true,
+                    "off" | "no" | "false" => false,
+                    _ => return Err(format!("--pause-on-metered takes on or off, not {p:?}")),
+                };
+                b.config_set("node.pause_on_metered".into(), serde_json::json!(on)).await.map_err(|e| e.to_string())?;
+            }
+            let st = b.status().await.map_err(|e| e.to_string())?;
+            print_ok(
+                cli.json,
+                &serde_json::json!({ "limits": st.limits, "metered": st.metered, "pause_on_metered": st.pause_on_metered }),
+                &format!(
+                    "Upload:   {}\nDownload: {}\nNetwork:  {}{}",
+                    crate::format::human_rate(st.limits.upload),
+                    crate::format::human_rate(st.limits.download),
+                    if st.metered { "metered" } else { "not metered" },
+                    if st.pause_on_metered { " (transfers wait on metered networks)" } else { "" },
+                ),
+            )
+        }
+        Command::Activity { seconds, watch } => {
+            loop {
+                let snap = b.activity(seconds).await.map_err(|e| e.to_string())?;
+                if cli.json {
+                    print_json(&serde_json::to_value(&snap).map_err(|e| e.to_string())?)?;
+                    return Ok(());
+                }
+                let text = crate::format::format_activity(&snap);
+                if !watch {
+                    print!("{text}");
+                    return Ok(());
+                }
+                // Redraw in place.
+                print!("\x1b[2J\x1b[H{text}\n(Ctrl-C to stop)\n");
+                use std::io::Write as _;
+                let _ = std::io::stdout().flush();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => return Ok(()),
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+            }
+        }
         Command::Rm { id } => {
             let tid = parse_transfer_id(&id)?;
             b.remove(tid).await.map_err(|e| e.to_string())?;
@@ -508,6 +677,8 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 verified: Some(!unverify),
                 auto_accept: auto,
                 dest_dir,
+                preferred_identity: None,
+                limits: None,
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -530,6 +701,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
         Command::Config(cmd) => handle_config(b.clone(), cmd, cli.json).await,
         Command::Blip(cmd) => handle_blip(b.clone(), cmd, cli.json).await,
         Command::Relay(cmd) => crate::relay::handle_relay(b.clone(), cmd, cli.json).await,
+        Command::Id(cmd) => handle_id(b.clone(), cmd, cli.json).await,
         Command::Daemon(_) => unreachable!(),
     };
 
@@ -584,18 +756,50 @@ async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<
             verified,
             auto_accept,
             dest_dir,
+            identity,
+            upload_limit,
+            download_limit,
         } => {
             let peer_id = parse_peer_id(&peer)?;
+            // Only the direction given changes; the other keeps its limit.
+            let limits = if upload_limit.is_some() || download_limit.is_some() {
+                let current = b
+                    .peers_list()
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .find(|p| p.peer == Some(peer_id))
+                    .map(|p| p.limits)
+                    .unwrap_or_default();
+                Some(fileshare_core::store::RateLimits {
+                    upload: match upload_limit {
+                        Some(r) => crate::format::parse_rate(&r)?,
+                        None => current.upload,
+                    },
+                    download: match download_limit {
+                        Some(r) => crate::format::parse_rate(&r)?,
+                        None => current.download,
+                    },
+                })
+            } else {
+                None
+            };
             let dest_dir = match dest_dir {
                 Some(d) => Some(Some(absolutize_path(d)?)),
                 None => None,
             };
+            let preferred_identity = identity.map(|s| {
+                let t = s.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            });
             b.peers_update(PeersUpdateParams {
                 peer: peer_id,
                 name,
                 verified,
                 auto_accept,
                 dest_dir,
+                preferred_identity,
+                limits,
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -604,6 +808,104 @@ async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<
                 &serde_json::json!({ "ok": true, "peer": peer_id.to_string() }),
                 &format!("Updated peer {peer_id}."),
             )
+        }
+    }
+}
+
+/// File indices from `fsh show` numbers or path endings; none means all.
+fn pick_files(t: &TransferSummary, wanted: &[String]) -> Result<Vec<u32>, String> {
+    if wanted.is_empty() {
+        return Ok(t.files.iter().map(|f| f.index).collect());
+    }
+    let mut out = Vec::new();
+    for w in wanted {
+        if let Ok(i) = w.parse::<u32>() {
+            if t.files.iter().any(|f| f.index == i) {
+                out.push(i);
+                continue;
+            }
+        }
+        let hits: Vec<u32> = t.files.iter().filter(|f| f.path.ends_with(w.as_str())).map(|f| f.index).collect();
+        match hits.len() {
+            0 => return Err(format!("no file in {} matches {w:?} (see `fsh show {}`)", t.id, t.id)),
+            1 => out.push(hits[0]),
+            n => return Err(format!("{w:?} matches {n} files; use the numbers from `fsh show {}`", t.id)),
+        }
+    }
+    Ok(out)
+}
+
+async fn handle_id(b: Arc<dyn Backend>, cmd: IdCmd, json: bool) -> Result<(), String> {
+    match cmd.sub.unwrap_or(IdSub::List) {
+        IdSub::List => {
+            let res = b
+                .call_ext("identities.list", serde_json::json!({}))
+                .await
+                .map_err(|e| e.to_string())?;
+            if json {
+                print_json(&res)?;
+            } else {
+                let def = res["default"].as_str().unwrap_or("default");
+                for r in res["identities"].as_array().cloned().unwrap_or_default() {
+                    let slug = r["slug"].as_str().unwrap_or("?");
+                    let star = if slug == def { "*" } else { " " };
+                    println!(
+                        "{star} {:<16} {} [{}] {}",
+                        slug,
+                        r["label"].as_str().unwrap_or(""),
+                        r["fingerprint"].as_str().unwrap_or(""),
+                        r["peer_id"].as_str().unwrap_or(""),
+                    );
+                }
+            }
+            Ok(())
+        }
+        IdSub::Create { label, slug } => {
+            let res = b
+                .call_ext(
+                    "identities.create",
+                    serde_json::json!({ "label": label, "slug": slug }),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            if json {
+                print_json(&res)?;
+            } else {
+                println!(
+                    "Created identity {} ({}) [{}]",
+                    res["slug"].as_str().unwrap_or("?"),
+                    res["label"].as_str().unwrap_or(""),
+                    res["fingerprint"].as_str().unwrap_or(""),
+                );
+            }
+            Ok(())
+        }
+        IdSub::Rename { slug, label } => {
+            let res = b
+                .call_ext(
+                    "identities.rename",
+                    serde_json::json!({ "slug": slug, "label": label }),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            print_ok(json, &res, &format!("Renamed identity {slug}."))
+        }
+        IdSub::Delete { slug } => {
+            let res = b
+                .call_ext("identities.delete", serde_json::json!({ "slug": slug }))
+                .await
+                .map_err(|e| e.to_string())?;
+            print_ok(json, &res, &format!("Deleted identity {slug}."))
+        }
+        IdSub::Default { slug } => {
+            let res = b
+                .call_ext(
+                    "identities.set_default",
+                    serde_json::json!({ "slug": slug }),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            print_ok(json, &res, &format!("Default identity set to {slug}."))
         }
     }
 }
@@ -895,10 +1197,11 @@ async fn wait_one_shot_transfer(
     let mut ev_rx = b.subscribe().await.map_err(|e| e.to_string())?;
     let pb = if !json {
         let initial = b.transfers_get(id).await.map_err(|e| e.to_string())?;
-        let pb = ProgressBar::new(initial.bytes_total.max(1));
+        let (len, pos) = bar_position(&initial);
+        let pb = ProgressBar::new(len);
         pb.set_style(progress_style());
-        pb.set_message(format!("{id}"));
-        pb.set_position(initial.bytes_done);
+        pb.set_message(transfer_pb_msg(&initial));
+        pb.set_position(pos);
         Some(pb)
     } else {
         None
@@ -933,8 +1236,9 @@ async fn wait_one_shot_transfer(
             _ = poll.tick() => {
                 if let Ok(t) = b.transfers_get(id).await {
                     if let Some(ref pb) = pb {
-                        pb.set_length(t.bytes_total.max(1));
-                        pb.set_position(t.bytes_done);
+                        let (len, pos) = bar_position(&t);
+                        pb.set_length(len);
+                        pb.set_position(pos);
                         pb.set_message(transfer_pb_msg(&t));
                     }
                     if t.status.is_terminal() {
@@ -1040,9 +1344,10 @@ async fn handle_watch(
         if filter_id.is_some_and(|fid| fid != t.id) || t.status.is_terminal() {
             continue;
         }
-        let pb = mp.add(ProgressBar::new(t.bytes_total.max(1)));
+        let (len, pos) = bar_position(&t);
+        let pb = mp.add(ProgressBar::new(len));
         pb.set_style(progress_style());
-        pb.set_position(t.bytes_done);
+        pb.set_position(pos);
         pb.set_message(transfer_pb_msg(&t));
         bars.insert(t.id, pb);
     }
@@ -1070,8 +1375,9 @@ async fn handle_watch(
                             pb.set_style(progress_style());
                             pb
                         });
-                        pb.set_length(transfer.bytes_total.max(1));
-                        pb.set_position(transfer.bytes_done);
+                        let (len, pos) = bar_position(&transfer);
+                        pb.set_length(len);
+                        pb.set_position(pos);
                         pb.set_message(transfer_pb_msg(&transfer));
                         if transfer.status.is_terminal() {
                             pb.finish();
@@ -1251,7 +1557,52 @@ fn progress_style() -> ProgressStyle {
     .progress_chars("#>-")
 }
 
+/// Wait until a send's files are hashed (its offer is saved), showing
+/// progress.
+async fn wait_prepared(b: Arc<dyn Backend>, id: TransferId, json: bool) -> Result<(), String> {
+    let mut pb: Option<ProgressBar> = None;
+    loop {
+        let t = b.transfers_get(id).await.map_err(|e| e.to_string())?;
+        let Some(h) = &t.preparing else {
+            if let Some(pb) = pb {
+                pb.finish_and_clear();
+            }
+            return match &t.status {
+                Status::Failed { reason } => Err(reason.clone()),
+                Status::Cancelled { reason, .. } => Err(format!("cancelled: {reason}")),
+                _ => Ok(()),
+            };
+        };
+        if !json {
+            let bar = pb.get_or_insert_with(|| {
+                let pb = ProgressBar::new(h.bytes_total.max(1));
+                pb.set_style(progress_style());
+                pb
+            });
+            bar.set_length(h.bytes_total.max(1));
+            bar.set_position(h.bytes_done);
+            bar.set_message(transfer_pb_msg(&t));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// What a progress bar shows: hashing while the files are prepared (or
+/// checked after a restart), the transfer itself otherwise.
+fn bar_position(t: &TransferSummary) -> (u64, u64) {
+    match t.preparing.as_ref().or(t.checking_progress.as_ref()) {
+        Some(h) => (h.bytes_total.max(1), h.bytes_done),
+        None => (t.bytes_total.max(1), t.bytes_done),
+    }
+}
+
 fn transfer_pb_msg(t: &TransferSummary) -> String {
+    if let Some(h) = &t.preparing {
+        return format!("{} [preparing: {}]", t.id, crate::format::hashing_text(h));
+    }
+    if let Some(h) = &t.checking_progress {
+        return format!("{} [checking saved data: {}]", t.id, crate::format::hashing_text(h));
+    }
     let path = t
         .paths
         .first()
@@ -1379,6 +1730,7 @@ mod tests {
             status: Status::AwaitingDecision,
             paused_local: false,
             paused_remote: false,
+            remote_pause: None,
             message: Some("Vacation photos".into()),
             files: vec![
                 FileSummary {
@@ -1392,6 +1744,7 @@ mod tests {
                     destination: Some(PathBuf::from("/tmp/dl/photos/a.jpg")),
                     complete: false,
                     failed: None,
+                    priority: Default::default(),
                 },
                 FileSummary {
                     index: 1,
@@ -1404,6 +1757,7 @@ mod tests {
                     destination: Some(PathBuf::from("/tmp/dl/photos/b.jpg")),
                     complete: false,
                     failed: None,
+                    priority: Default::default(),
                 },
             ],
             bytes_total: 6144,
@@ -1415,6 +1769,13 @@ mod tests {
                 relayed: false,
             }],
             created_at: 1,
+            paused_reason: None,
+            waiting_for_unmetered: false,
+            allow_metered: false,
+            rate_limit: None,
+            checking: false,
+            checking_progress: None,
+            preparing: None,
         };
 
         let rendered = format_full_offer(&t, Some(&[1]), Some(Path::new("/tmp/custom")));

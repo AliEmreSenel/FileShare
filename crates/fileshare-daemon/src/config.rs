@@ -39,6 +39,10 @@ pub struct RelaySection {
     /// Look for relays in the public DHT directory that accept this device
     /// (open ones, or ones trusting an issuer of our passes).
     pub find_relays: bool,
+    /// Preferred relay URLs or keys (`relay.star`).
+    pub starred_relays: Vec<String>,
+    /// Operator relay group names to subscribe to when discovering relays.
+    pub relay_groups: Vec<String>,
     /// Most relays to use from the directory.
     pub max_relays: usize,
     /// Serve as a relay for other peers: "off", "auto" (only when the
@@ -78,6 +82,8 @@ impl Default for RelaySection {
             passes: Vec::new(),
             use_relays: Vec::new(),
             find_relays: false,
+            starred_relays: Vec::new(),
+            relay_groups: Vec::new(),
             max_relays: 2,
             serve: RelayServe::Off,
             listen: std::net::SocketAddr::from(([0, 0, 0, 0], 7480)),
@@ -136,6 +142,19 @@ pub struct NodeSection {
     pub keep_partial_on_cancel: bool,
     pub max_sessions_per_peer: usize,
     pub advertise_addresses: Vec<String>,
+    pub compress: bool,
+    pub dedup: bool,
+    pub chunking: fileshare_core::engine::ChunkingMode,
+    /// App-wide speed limits in bytes per second (all devices, all
+    /// transfers, all identities); unset means unlimited.
+    pub upload_limit: Option<u64>,
+    pub download_limit: Option<u64>,
+    /// Hold transfers while the network is metered (mobile data, a
+    /// phone's hotspot); each transfer can still be allowed to continue.
+    pub pause_on_metered: bool,
+    /// Whether the network counts as metered: "auto" (ask the system),
+    /// "always" or "never".
+    pub metered: crate::metered::MeteredMode,
 }
 
 impl Default for NodeSection {
@@ -149,6 +168,13 @@ impl Default for NodeSection {
             keep_partial_on_cancel: false,
             max_sessions_per_peer: 4,
             advertise_addresses: Vec::new(),
+            compress: true,
+            dedup: true,
+            chunking: fileshare_core::engine::ChunkingMode::Fixed,
+            upload_limit: None,
+            download_limit: None,
+            pause_on_metered: true,
+            metered: crate::metered::MeteredMode::Auto,
         }
     }
 }
@@ -371,8 +397,20 @@ impl DaemonConfig {
         nc.max_inflight = self.node.max_inflight.max(1);
         nc.keep_partial_on_cancel = self.node.keep_partial_on_cancel;
         nc.max_sessions_per_peer = self.node.max_sessions_per_peer.max(1);
+        nc.compress = self.node.compress;
+        nc.dedup = self.node.dedup;
+        nc.chunking = self.node.chunking;
         nc.request_timeout = Duration::from_secs(20);
+        nc.limits = self.rate_limits();
+        nc.pause_on_metered = self.node.pause_on_metered;
         nc
+    }
+
+    pub fn rate_limits(&self) -> fileshare_core::store::RateLimits {
+        fileshare_core::store::RateLimits {
+            upload: self.node.upload_limit.filter(|&l| l > 0),
+            download: self.node.download_limit.filter(|&l| l > 0),
+        }
     }
 }
 
@@ -380,12 +418,55 @@ impl DaemonConfig {
 pub struct DaemonConfigHandler {
     cfg: Arc<RwLock<DaemonConfig>>,
     path: Option<PathBuf>,
+    node: Option<fileshare_core::engine::Node>,
 }
 
 impl DaemonConfigHandler {
     pub fn new(cfg: Arc<RwLock<DaemonConfig>>, path: Option<PathBuf>) -> Self {
-        Self { cfg, path }
+        Self { cfg, path, node: None }
     }
+
+    /// Apply settings that can change while running to this node (and so
+    /// to every node sharing its policy).
+    pub fn with_node(mut self, node: fileshare_core::engine::Node) -> Self {
+        self.node = Some(node);
+        self
+    }
+}
+
+/// Push the settings a running node can take without a restart.
+pub fn apply_live(cfg: &DaemonConfig, node: &fileshare_core::engine::Node) {
+    node.set_rate_limits(cfg.rate_limits());
+    node.set_pause_on_metered(cfg.node.pause_on_metered);
+    match cfg.node.metered {
+        crate::metered::MeteredMode::Always => node.set_metered(true),
+        crate::metered::MeteredMode::Never => node.set_metered(false),
+        // The watcher (see `spawn_metered_watch`) keeps this one current.
+        crate::metered::MeteredMode::Auto => {}
+    }
+}
+
+/// Follow the system's metered verdict (`node.metered = "auto"`), checking
+/// every few seconds, until `shut` fires.
+pub fn spawn_metered_watch(
+    cfg: Arc<RwLock<DaemonConfig>>,
+    node: fileshare_core::engine::Node,
+    mut shut: tokio::sync::watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        loop {
+            let mode = cfg.read().unwrap().node.metered;
+            let metered = tokio::task::spawn_blocking(move || crate::metered::is_metered(mode)).await.unwrap_or(false);
+            if metered != node.is_metered() {
+                tracing::info!(metered, "network metered state changed");
+            }
+            node.set_metered(metered);
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                _ = shut.changed() => return,
+            }
+        }
+    });
 }
 
 impl ConfigHandler for DaemonConfigHandler {
@@ -437,6 +518,9 @@ impl ConfigHandler for DaemonConfigHandler {
             updated.save(p)?;
         }
         *guard = updated;
+        if let Some(node) = &self.node {
+            apply_live(&guard, node);
+        }
         Ok(serde_json::to_value(&*guard)?)
     }
 }

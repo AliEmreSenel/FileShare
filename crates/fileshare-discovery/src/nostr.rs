@@ -7,7 +7,10 @@
 //! authenticity never relies on the Nostr keypair or relay.
 
 use crate::{
-    common::{decode_and_verify_record, encode_signed_record, verify_now, MAX_WIRE_RECORD_BYTES},
+    common::{
+        decode_and_verify_record, encode_signed_record, verify_now, RelayAnnouncement,
+        SignedRelayAnnouncement, MAX_WIRE_RECORD_BYTES,
+    },
     config::NostrConfig,
 };
 use async_trait::async_trait;
@@ -32,6 +35,8 @@ use tokio_tungstenite::{
 
 /// Domain-separation context for deriving the device's Nostr secp256k1 key.
 pub const NOSTR_KEY_CONTEXT: &str = "fileshare v2 nostr key";
+/// Parameterized replaceable Nostr kind for FileShare relay announcements.
+pub const RELAY_ANNOUNCE_NOSTR_KIND: u16 = 30079;
 /// Maximum WebSocket frame/message size accepted from Nostr relays.
 const MAX_RELAY_MSG_BYTES: usize = 64 * 1024;
 /// Maximum base64 `content` length accepted inside a Nostr event.
@@ -86,11 +91,11 @@ pub fn compute_event_id(
     Ok(out)
 }
 
-/// Construct and sign a parameterized replaceable NIP-01 event carrying `record`.
-pub fn build_peer_event(
+fn sign_nostr_event(
     identity: &Identity,
-    record: &SignedPeerRecord,
     kind: u16,
+    tags: Vec<Vec<String>>,
+    content: String,
     created_at: u64,
 ) -> Result<NostrEvent> {
     if !(30000..=39999).contains(&kind) {
@@ -98,11 +103,6 @@ pub fn build_peer_event(
             "nostr kind must be in 30000..=39999 parameterized replaceable range",
         ));
     }
-    let raw = encode_signed_record(record)?;
-    let content = BASE64.encode(&raw);
-    let peer_str = identity.peer_id().to_string();
-    let tags = vec![vec!["d".to_string(), peer_str]];
-
     let sk = derive_nostr_keypair(identity)?;
     let pubkey_hex = hex::encode(sk.verifying_key().to_bytes());
     let id_bytes = compute_event_id(&pubkey_hex, created_at, kind, &tags, &content)?;
@@ -125,14 +125,7 @@ pub fn build_peer_event(
     })
 }
 
-/// Verify a Nostr event (ID + BIP-340 Schnorr signature + `d` tag) and the inner
-/// [`SignedPeerRecord`] (Ed25519 signature + expiry + optional peer match).
-pub fn verify_and_extract_record(
-    event: &NostrEvent,
-    expected_peer: Option<&PeerId>,
-    expected_kind: u16,
-    now: u64,
-) -> Result<(SignedPeerRecord, PeerRecord)> {
+fn verify_nostr_envelope(event: &NostrEvent, expected_kind: u16) -> Result<(String, Vec<u8>)> {
     if !(30000..=39999).contains(&event.kind) || event.kind != expected_kind {
         return Err(Error::malformed("unexpected nostr event kind"));
     }
@@ -147,14 +140,8 @@ pub fn verify_and_extract_record(
         .tags
         .iter()
         .find(|t| t.len() >= 2 && t[0] == "d")
-        .map(|t| t[1].as_str())
+        .map(|t| t[1].clone())
         .ok_or_else(|| Error::malformed("nostr event missing 'd' tag"))?;
-
-    if let Some(peer) = expected_peer {
-        if d_tag != peer.to_string() {
-            return Err(Error::Auth("nostr event 'd' tag does not match peer".into()));
-        }
-    }
 
     let pk_bytes = decode_hex_fixed::<32>(&event.pubkey)?;
     let id_bytes = decode_hex_fixed::<32>(&event.id)?;
@@ -186,7 +173,89 @@ pub fn verify_and_extract_record(
         .decode(event.content.as_bytes())
         .or_else(|_| BASE64_NOPAD.decode(event.content.as_bytes()))
         .map_err(|_| Error::malformed("invalid base64 in nostr event content"))?;
+    Ok((d_tag, raw))
+}
 
+/// Construct and sign a parameterized replaceable NIP-01 event carrying `record`.
+pub fn build_peer_event(
+    identity: &Identity,
+    record: &SignedPeerRecord,
+    kind: u16,
+    created_at: u64,
+) -> Result<NostrEvent> {
+    let raw = encode_signed_record(record)?;
+    let content = BASE64.encode(&raw);
+    let peer_str = identity.peer_id().to_string();
+    sign_nostr_event(
+        identity,
+        kind,
+        vec![vec!["d".to_string(), peer_str]],
+        content,
+        created_at,
+    )
+}
+
+/// Construct and sign a NIP-01 kind `30079` event carrying a signed relay announcement.
+pub fn build_relay_event(
+    identity: &Identity,
+    signed: &SignedRelayAnnouncement,
+    created_at: u64,
+) -> Result<NostrEvent> {
+    let raw = postcard::to_stdvec(signed)?;
+    let ann = signed.verify(0)?;
+    if ann.peer != identity.peer_id() {
+        return Err(Error::Auth("relay event identity mismatch".into()));
+    }
+    let mut tags = vec![
+        vec!["d".to_string(), format!("fileshare-relay:{}", ann.peer)],
+        vec!["t".to_string(), "fileshare-relay".to_string()],
+    ];
+    for g in &ann.groups {
+        tags.push(vec!["t".to_string(), format!("fileshare-relay-group:{}", g.trim())]);
+    }
+    sign_nostr_event(
+        identity,
+        RELAY_ANNOUNCE_NOSTR_KIND,
+        tags,
+        BASE64.encode(&raw),
+        created_at,
+    )
+}
+
+/// Verify a kind `30079` relay announcement Nostr event.
+pub fn verify_and_extract_relay_announcement(
+    event: &NostrEvent,
+    expected_peer: Option<&PeerId>,
+    now: u64,
+) -> Result<(SignedRelayAnnouncement, RelayAnnouncement)> {
+    let (d_tag, raw) = verify_nostr_envelope(event, RELAY_ANNOUNCE_NOSTR_KIND)?;
+    let signed: SignedRelayAnnouncement = postcard::from_bytes(&raw)?;
+    let ann = signed.verify(now)?;
+    if d_tag != format!("fileshare-relay:{}", ann.peer) {
+        return Err(Error::Auth("nostr relay event 'd' tag does not match peer".into()));
+    }
+    if let Some(p) = expected_peer {
+        if &ann.peer != p {
+            return Err(Error::Auth("relay announcement peer mismatch".into()));
+        }
+    }
+    Ok((signed, ann))
+}
+
+/// Verify a Nostr event (ID + BIP-340 Schnorr signature + `d` tag) and the inner
+/// [`SignedPeerRecord`] (Ed25519 signature + expiry + optional peer match).
+pub fn verify_and_extract_record(
+    event: &NostrEvent,
+    expected_peer: Option<&PeerId>,
+    expected_kind: u16,
+    now: u64,
+) -> Result<(SignedPeerRecord, PeerRecord)> {
+    let (d_tag, raw) = verify_nostr_envelope(event, expected_kind)?;
+    if let Some(peer) = expected_peer {
+        if d_tag != peer.to_string() {
+            return Err(Error::Auth("nostr event 'd' tag does not match peer".into()));
+        }
+    }
     decode_and_verify_record(&raw, now, expected_peer)
 }
 
@@ -488,6 +557,148 @@ async fn lookup_on_relay(
     Ok(out)
 }
 
+/// Publish a signed relay announcement (`kind: 30079`) to Nostr relays.
+pub async fn publish_relay_announcement(
+    relays: &[String],
+    identity: &Identity,
+    signed: &SignedRelayAnnouncement,
+) -> Result<()> {
+    if relays.is_empty() {
+        return Ok(());
+    }
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+    let ev = build_relay_event(identity, signed, now_secs())?;
+    let mut ws_cfg = WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(MAX_RELAY_MSG_BYTES);
+    ws_cfg.max_frame_size = Some(MAX_RELAY_MSG_BYTES);
+    let results = futures::future::join_all(relays.iter().map(|r| {
+        publish_to_relay(r, &ev, ws_cfg, Duration::from_secs(4), Duration::from_secs(4))
+    }))
+    .await;
+    if results.iter().any(|r| r.is_ok()) {
+        Ok(())
+    } else {
+        Err(Error::Other("all nostr relay announcement publishes failed".into()))
+    }
+}
+
+/// Query Nostr relays (`kind: 30079`) for relay announcements, optionally
+/// filtered by an operator group.
+pub async fn query_relay_announcements(
+    relays: &[String],
+    group: Option<&str>,
+    limit: usize,
+) -> Vec<RelayAnnouncement> {
+    if relays.is_empty() {
+        return Vec::new();
+    }
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+    let mut ws_cfg = WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(MAX_RELAY_MSG_BYTES);
+    ws_cfg.max_frame_size = Some(MAX_RELAY_MSG_BYTES);
+    let tag_filter = match group {
+        Some(g) => format!("fileshare-relay-group:{}", g.trim()),
+        None => "fileshare-relay".to_string(),
+    };
+    let futs = relays
+        .iter()
+        .map(|r| query_relay_announcements_on(r, &tag_filter, limit, ws_cfg));
+    let mut seen: std::collections::HashMap<PeerId, RelayAnnouncement> =
+        std::collections::HashMap::new();
+    for ann in futures::future::join_all(futs).await.into_iter().flatten() {
+        let replace = seen.get(&ann.peer).is_none_or(|prev| ann.ts > prev.ts);
+        if replace {
+            seen.insert(ann.peer, ann);
+        }
+    }
+    seen.into_values().take(limit).collect()
+}
+
+async fn query_relay_announcements_on(
+    relay_url: &str,
+    tag_filter: &str,
+    limit: usize,
+    ws_cfg: WebSocketConfig,
+) -> Vec<RelayAnnouncement> {
+    let connect = tokio::time::timeout(
+        Duration::from_secs(4),
+        connect_async_with_config(relay_url, Some(ws_cfg), false),
+    )
+    .await;
+    let Ok(Ok((mut ws, _))) = connect else {
+        return Vec::new();
+    };
+    let sub_id = format!("fsr-{}", SUB_COUNTER.fetch_add(1, Ordering::Relaxed));
+    let req = serde_json::json!([
+        "REQ",
+        sub_id,
+        {
+            "kinds": [RELAY_ANNOUNCE_NOSTR_KIND],
+            "#t": [tag_filter],
+            "limit": limit.clamp(1, 64),
+        }
+    ]);
+    let Ok(req_str) = serde_json::to_string(&req) else {
+        return Vec::new();
+    };
+    if ws.send(Message::Text(req_str.into())).await.is_err() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let now = now_secs();
+    loop {
+        if out.len() >= limit {
+            break;
+        }
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(rem, ws.next()).await {
+            Ok(Some(Ok(Message::Text(txt)))) if txt.len() <= MAX_RELAY_MSG_BYTES => {
+                let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&txt) else {
+                    continue;
+                };
+                if arr.get(1).and_then(|v| v.as_str()) != Some(sub_id.as_str()) {
+                    continue;
+                }
+                match arr.first().and_then(|v| v.as_str()) {
+                    Some("EVENT") => {
+                        if let Some(ev_val) = arr.get(2) {
+                            if let Ok(event) = serde_json::from_value::<NostrEvent>(ev_val.clone()) {
+                                if let Ok((_, ann)) =
+                                    verify_and_extract_relay_announcement(&event, None, now)
+                                {
+                                    out.push(ann);
+                                }
+                            }
+                        }
+                    }
+                    Some("EOSE" | "CLOSED") => break,
+                    _ => {}
+                }
+            }
+            Ok(Some(Ok(Message::Ping(p)))) => {
+                let _ = ws.send(Message::Pong(p)).await;
+            }
+            Ok(Some(Ok(_))) => {}
+            _ => break,
+        }
+    }
+    if let Ok(close) = serde_json::to_string(&serde_json::json!(["CLOSE", sub_id])) {
+        let _ = ws.send(Message::Text(close.into())).await;
+    }
+    let _ = ws.send(Message::Close(None)).await;
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,5 +791,29 @@ mod tests {
         let mut oversized = ev.clone();
         oversized.content = "A".repeat(MAX_NOSTR_CONTENT_LEN + 10);
         assert!(verify_and_extract_record(&oversized, Some(&id.peer_id()), 34250, now).is_err());
+    }
+
+    #[test]
+    fn nostr_relay_announcement_roundtrip_and_spoof_rejection() {
+        let relay = Identity::generate();
+        let other = Identity::generate();
+        let now = now_secs();
+        let ann = RelayAnnouncement {
+            peer: relay.peer_id(),
+            urls: vec!["wss://relay.example:7480/v2/ws".into()],
+            groups: vec!["crew".into()],
+            access: "pass".into(),
+            ts: now,
+            expires_at: now + 3600,
+        };
+        let signed = ann.sign(&relay).unwrap();
+        let ev = build_relay_event(&relay, &signed, now).unwrap();
+        assert_eq!(ev.kind, RELAY_ANNOUNCE_NOSTR_KIND);
+        assert!(ev.tags.iter().any(|t| t == &vec!["t".to_string(), "fileshare-relay-group:crew".to_string()]));
+
+        let (got_signed, got_ann) = verify_and_extract_relay_announcement(&ev, Some(&relay.peer_id()), now).unwrap();
+        assert_eq!(got_signed, signed);
+        assert_eq!(got_ann, ann);
+        assert!(verify_and_extract_relay_announcement(&ev, Some(&other.peer_id()), now).is_err());
     }
 }

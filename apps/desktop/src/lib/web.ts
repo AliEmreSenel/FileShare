@@ -10,6 +10,7 @@ import type {
   GuiStatus,
   PeerEntry,
   QrPayload,
+  SharedBatch,
   TransferStatus,
   TransferSummary,
 } from './types';
@@ -60,6 +61,34 @@ function save(key: string, value: unknown) {
   localStorage.setItem(key, JSON.stringify(value));
 }
 
+const SERVERS = 'fileshare.servers';
+const ownServer = () => `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/v2/ws`;
+
+/** `fs.example.org`, `https://fs.example.org` or a full `wss://…/v2/ws` URL. */
+export function serverUrl(raw: string): string | null {
+  let text = raw.trim();
+  if (!text) return null;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) text = `wss://${text}`;
+  try {
+    const u = new URL(text);
+    if (u.protocol === 'https:') u.protocol = 'wss:';
+    else if (u.protocol === 'http:') u.protocol = 'ws:';
+    if (u.protocol !== 'wss:' && u.protocol !== 'ws:') return null;
+    if (u.username || u.password) return null;
+    if (u.pathname === '/' || u.pathname === '') u.pathname = '/v2/ws';
+    u.hash = '';
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
+/** Servers in order of preference; this page's own server unless changed. */
+const servers = (): string[] => {
+  const list = load<string[]>(SERVERS, []).map(serverUrl).filter((u): u is string => !!u);
+  return list.length ? [...new Set(list)] : [ownServer()];
+};
+
 const contacts = () => load<Contact[]>(CONTACTS, []);
 const deviceName = () => localStorage.getItem(NAME) || 'Web browser';
 
@@ -100,8 +129,7 @@ async function start(): Promise<Lib> {
       import(/* @vite-ignore */ `${base}bytes.js`),
     ]);
     const id = await identity.loadIdentity();
-    const url = `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/v2/ws`;
-    const c = new client.FileshareClient(id, { rendezvousUrl: url, name: deviceName() });
+    const c = new client.FileshareClient(id, { rendezvousUrls: servers(), name: deviceName() });
     c.on((ev: any) => {
       switch (ev.type) {
         case 'offerReceived':
@@ -204,8 +232,10 @@ function summary(t: any): TransferSummary {
   };
 }
 
+/** Our relay address on the preferred server (shared in QR codes and links). */
 function relayAddress(peer: string) {
-  return `relay+${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/${peer}`;
+  const u = new URL(servers()[0]);
+  return `relay+${u.protocol}//${u.host}/${peer}`;
 }
 
 function sources(paths: string[]) {
@@ -225,6 +255,50 @@ export function registerFiles(list: { path: string; file: File }[] | File[]): st
     files.set(id, file);
     return id;
   });
+}
+
+/** Take files other apps shared with the installed web app (see sw.js). */
+async function takeWebShares(): Promise<SharedBatch[]> {
+  if (typeof indexedDB === 'undefined') return [];
+  const params = new URLSearchParams(location.search);
+  if (params.has('share')) {
+    params.delete('share');
+    const q = params.toString();
+    history.replaceState(null, '', location.pathname + (q ? `?${q}` : '') + location.hash);
+  }
+  const db = await new Promise<IDBDatabase | null>((resolve) => {
+    const req = indexedDB.open('fileshare-share', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('batches', { autoIncrement: true });
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => resolve(null);
+  });
+  if (!db) return [];
+  try {
+    const rows = await new Promise<{ files: { name: string; type: string; blob: Blob }[] }[]>(
+      (resolve, reject) => {
+        const tx = db.transaction('batches', 'readwrite');
+        const store = tx.objectStore('batches');
+        const all = store.getAll();
+        all.onsuccess = () => {
+          store.clear();
+          resolve(all.result ?? []);
+        };
+        tx.onerror = () => reject(tx.error);
+      }
+    );
+    return rows
+      .map((row) => ({
+        paths: registerFiles(
+          (row.files ?? []).map(
+            (f) => new File([f.blob], f.name || 'shared', { type: f.type || f.blob.type || '' })
+          )
+        ),
+        to: null,
+      }))
+      .filter((b) => b.paths.length > 0);
+  } finally {
+    db.close();
+  }
 }
 
 const off = () => Promise.reject(new Error('Not available in the browser'));
@@ -274,7 +348,11 @@ export const webApi = {
   rejectTransfer: async (id: string) => (await start()).client.rejectTransfer(id, 'declined'),
   pauseTransfer: async (id: string) => (await start()).client.pauseTransfer(id),
   resumeTransfer: async (id: string) => (await start()).client.resumeTransfer(id),
-  retryTransfer: (_id: string) => off(),
+  retryTransfer: async (id: string) => (await start()).client.retryTransfer(id),
+  setTransferLimit: off,
+  setFilePriority: off,
+  allowMetered: off,
+  getActivity: off,
   cancelTransfer: async (id: string) => (await start()).client.cancelTransfer(id, 'cancelled'),
   removeTransfer: async (id: string) => save(HIDDEN, [...load<string[]>(HIDDEN, []), id]),
   listPeers: async (): Promise<PeerEntry[]> =>
@@ -333,8 +411,32 @@ export const webApi = {
     return id;
   },
   getConfig: async (): Promise<AppConfig> =>
-    ({ node: { display_name: deviceName() } }) as unknown as AppConfig,
+    ({
+      node: { display_name: deviceName() },
+      discovery: { rendezvous: true, rendezvous_servers: servers() },
+    }) as unknown as AppConfig,
   setConfig: async (key: string, value: unknown): Promise<AppConfig> => {
+    if (key === 'discovery.rendezvous_servers') {
+      const list = (Array.isArray(value) ? value : [])
+        .map((v) => serverUrl(String(v)))
+        .filter((u): u is string => !!u);
+      const before = servers().join(' ');
+      if (list.length && list.join(' ') !== ownServer()) save(SERVERS, list);
+      else localStorage.removeItem(SERVERS);
+      const busy = lib
+        ? [...lib.client.transfers.values()].some((t: any) =>
+            ['Active', 'Offered', 'AwaitingDecision'].includes(t.status)
+          )
+        : false;
+      // Reconnect through the new servers now, unless that would cut off a
+      // running transfer; then the change applies when the page next loads.
+      if (servers().join(' ') !== before && lib && !busy) {
+        lib.client.close();
+        lib = null;
+        starting = null;
+        void start();
+      }
+    }
     if (key === 'node.display_name') {
       if (value) localStorage.setItem(NAME, String(value));
       else localStorage.removeItem(NAME);
@@ -355,16 +457,41 @@ export const webApi = {
     history.replaceState(null, '', location.pathname);
     return [`fileshare://code/${code}`];
   },
-  takePendingSharedPaths: async () => [],
+  takePendingSharedPaths: async () => (await takeWebShares()).flatMap((b) => b.paths),
+  takePendingShare: takeWebShares,
   blipStatus: async () => noBlip,
   blipRequestCode: (_e: string) => off(),
   blipLogin: (_c: string) => off(),
   blipLogout: () => off(),
+  blipSetLevel: (_l: string) => off(),
   blipPeople: async () => [],
   blipSearch: async (_q: string) => [],
   blipSaveContact: (_u: string, _n: string) => off(),
   blipForgetContact: (_u: string) => off(),
   blipSend: (_u: string, _p: string[]) => off(),
+  callExt: async (_method: string, _params?: Record<string, unknown>) => off(),
+  relayList: async () => ({ relays: [], groups: [], starred: [] }),
+  relayDiscover: async () => ({ discovered: [] }),
+  relayStar: async () => off(),
+  relaySetGroups: async () => off(),
+  relayAdd: async () => off(),
+  relayRemove: async () => off(),
+  relayStatus: async () => ({ device: '', passes: [], servers: [], serving: null }),
+  relayPassIssue: async () => off(),
+  relayPassAdd: async () => off(),
+  relayPassRemove: async () => off(),
+  identitiesList: async () => ({ default: 'default', identities: [] }),
+  identitiesCreate: async () => off(),
+  identitiesRename: async () => off(),
+  identitiesDelete: async () => off(),
+  identitiesSetDefault: async () => off(),
+  externalAccountsList: async () => ({ default: null, accounts: [], preferred_accounts: {} }),
+  externalAccountsSetDefault: async () => off(),
+  externalAccountsRequestCode: async () => off(),
+  externalAccountsLogin: async () => off(),
+  externalAccountsLogout: async () => off(),
+  externalAccountsSend: async () => off(),
+  externalAccountsSetPreferred: async () => off(),
 };
 
 export function webListen(cb: Listener) {

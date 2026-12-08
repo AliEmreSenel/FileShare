@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  hashingPct,
   classifyFileType,
   computeEtaSeconds,
   formatBytes,
@@ -9,8 +10,8 @@ import {
   hashPrefix,
   initialsFor,
   splitSasWords,
-  summarizeTransferPaths,
-} from './format';
+  summarizeTransferPaths, transferStatus, formatLimit } from './format';
+import type { TransferSummary } from './types';
 
 describe('format helpers', () => {
   it('formats byte sizes across units', () => {
@@ -97,5 +98,57 @@ describe('format helpers', () => {
       isTerminal: true,
       reason: 'disk full',
     });
+  });
+});
+
+describe('transferStatus', () => {
+  const base = {
+    id: 'x', role: 'Receiver', peer: 'p', peer_name: null, peer_fingerprint: 'f', peer_verified: true, sas: '',
+    status: 'Active', paused_local: false, paused_remote: false, message: null, files: [], bytes_total: 10,
+    bytes_done: 1, dest_dir: null, paths: [], created_at: 0,
+  } as unknown as TransferSummary;
+
+  it('says why a transfer paused itself', () => {
+    const s = transferStatus({ ...base, paused_local: true, paused_reason: 'Not enough free space in /data' });
+    expect(s).toMatchObject({ label: 'Paused', tone: 'danger', isPaused: true, reason: 'Not enough free space in /data' });
+  });
+
+  it('shows a metered hold as waiting for Wi-Fi, but a user pause wins', () => {
+    expect(transferStatus({ ...base, waiting_for_unmetered: true })).toMatchObject({ label: 'Waiting for Wi-Fi', isPaused: true });
+    expect(transferStatus({ ...base, waiting_for_unmetered: true, paused_local: true })).toMatchObject({ label: 'Paused' });
+  });
+
+  it('says why the other device paused', () => {
+    const named = { ...base, peer_name: 'Ada', paused_remote: true };
+    expect(transferStatus({ ...named, remote_pause: 'metered' })).toMatchObject({ label: 'Ada is waiting for Wi-Fi', isPaused: true });
+    expect(transferStatus({ ...named, remote_pause: 'cant_save' })).toMatchObject({ tone: 'danger', isPaused: true });
+    expect(transferStatus({ ...base, paused_remote: true, remote_pause: 'user' }).label).toBe('Paused by the other device');
+    // Older peers don't say why.
+    expect(transferStatus({ ...named }).label).toBe('Paused by peer');
+  });
+
+  it('shows hashing before an offer, with progress', () => {
+    const t = { ...base, status: 'Offered', role: 'Sender',
+      preparing: { bytes_done: 512, bytes_total: 2048, files_done: 1, files_total: 3, current: 'b.mov' } } as TransferSummary;
+    const s = transferStatus(t);
+    expect(s.label).toBe('Preparing');
+    expect(s.reason).toContain('25% of 2.00 KB · file 2 of 3: b.mov');
+    expect(hashingPct({ bytes_done: 0, bytes_total: 0, files_done: 0, files_total: 0, current: null })).toBe(100);
+  });
+
+  it('shows how far the check after a restart has got', () => {
+    const s = transferStatus({ ...base, checking: true,
+      checking_progress: { bytes_done: 1, bytes_total: 4, files_done: 0, files_total: 1, current: 'a.bin' } });
+    expect(s.label).toBe('Checking saved data');
+    expect(s.reason).toContain('25%');
+  });
+
+  it('keeps finished states as they are', () => {
+    expect(transferStatus({ ...base, status: 'Completed', waiting_for_unmetered: true }).label).toBe('Completed');
+  });
+
+  it('formats limits', () => {
+    expect(formatLimit(null)).toBe('No limit');
+    expect(formatLimit(2_000_000)).toMatch(/\/s$/);
   });
 });

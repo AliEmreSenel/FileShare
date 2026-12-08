@@ -112,14 +112,46 @@ pub trait MethodHandler: Send + Sync + 'static {
     async fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value>;
 }
 
+/// Optional multi-identity router handling secondary identity sends, transfers, and events.
+#[async_trait]
+pub trait IdentityBackend: Send + Sync + 'static {
+    fn subscribe(&self) -> broadcast::Receiver<Event>;
+    fn transfers_list(&self) -> Vec<TransferSummary>;
+    fn transfer_get(&self, id: TransferId) -> Option<TransferSummary>;
+    fn transfer_map(&self, id: TransferId) -> Option<TransferMap>;
+    fn owns_transfer(&self, id: TransferId) -> bool;
+    async fn send_as(
+        &self,
+        from_identity: Option<&str>,
+        to_peer: PeerId,
+        contact: Option<PeerEntry>,
+        paths: Vec<PathBuf>,
+        opts: SendOptions,
+    ) -> Option<Result<TransferId>>;
+    fn accept(&self, id: TransferId, opts: AcceptOptions) -> Option<Result<()>>;
+    fn reject(&self, id: TransferId, reason: String) -> Option<Result<()>>;
+    fn pause(&self, id: TransferId) -> Option<Result<()>>;
+    fn resume(&self, id: TransferId) -> Option<Result<()>>;
+    fn retry(&self, id: TransferId) -> Option<Result<()>>;
+    fn cancel(&self, id: TransferId, reason: String) -> Option<Result<()>>;
+    fn remove(&self, id: TransferId) -> Option<Result<()>>;
+    /// The node holding transfer `id`, if it is one of these identities'.
+    fn owner_node(&self, _id: TransferId) -> Option<Node> {
+        None
+    }
+}
+
 /// [`Backend`] backed directly by an in-process [`Node`].
 pub struct EmbeddedBackend {
     node: Node,
     config_handler: Arc<dyn ConfigHandler>,
     blip_handler: Option<Arc<dyn BlipHandler>>,
+    identity_backend: Option<Arc<dyn IdentityBackend>>,
     method_handlers: Vec<(String, Arc<dyn MethodHandler>)>,
     merged_events: broadcast::Sender<Event>,
-    bridge_started: AtomicBool,
+    node_bridge_started: AtomicBool,
+    blip_bridge_started: AtomicBool,
+    identity_bridge_started: AtomicBool,
     bridge_stop_tx: watch::Sender<bool>,
     shutdown_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     version: String,
@@ -132,6 +164,18 @@ impl Drop for EmbeddedBackend {
 }
 
 impl EmbeddedBackend {
+    /// The node holding transfer `id`: one of the extra identities', or ours.
+    fn owner(&self, id: TransferId) -> Node {
+        self.identity_backend.as_ref().and_then(|idb| idb.owner_node(id)).unwrap_or_else(|| self.node.clone())
+    }
+
+    fn not_blip(&self, id: TransferId, what: &str) -> Result<()> {
+        if self.blip_handler.as_ref().is_some_and(|b| b.transfer_meta(id).is_some()) {
+            return Err(IpcError::Protocol(format!("{what} aren't available for Blip transfers yet")));
+        }
+        Ok(())
+    }
+
     pub fn new(node: Node) -> Self {
         let config_handler = Arc::new(DefaultConfigHandler { node: node.clone() });
         let (merged_events, _) = broadcast::channel(4096);
@@ -140,9 +184,12 @@ impl EmbeddedBackend {
             node,
             config_handler,
             blip_handler: None,
+            identity_backend: None,
             method_handlers: Vec::new(),
             merged_events,
-            bridge_started: AtomicBool::new(false),
+            node_bridge_started: AtomicBool::new(false),
+            blip_bridge_started: AtomicBool::new(false),
+            identity_bridge_started: AtomicBool::new(false),
             bridge_stop_tx,
             shutdown_hook: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -161,46 +208,66 @@ impl EmbeddedBackend {
         self
     }
 
+    pub fn with_identity_backend(mut self, handler: Arc<dyn IdentityBackend>) -> Self {
+        self.identity_backend = Some(handler);
+        self.ensure_event_bridge();
+        self
+    }
+
+    fn spawn_forwarder(
+        handle: &tokio::runtime::Handle,
+        mut rx: broadcast::Receiver<Event>,
+        tx: broadcast::Sender<Event>,
+        mut stop: watch::Receiver<bool>,
+    ) {
+        handle.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    res = rx.recv() => match res {
+                        Ok(ev) => { let _ = tx.send(ev); }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        });
+    }
+
     fn ensure_event_bridge(&self) {
-        let Some(ref blip) = self.blip_handler else {
-            return;
-        };
-        if self.bridge_started.swap(true, Ordering::AcqRel) {
+        if self.blip_handler.is_none() && self.identity_backend.is_none() {
             return;
         }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let mut node_rx = self.node.subscribe();
-            let mut blip_rx = blip.subscribe();
-            let tx = self.merged_events.clone();
-            let mut stop_node = self.bridge_stop_tx.subscribe();
-            let mut stop_blip = self.bridge_stop_tx.subscribe();
-            let tx2 = tx.clone();
-            handle.spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = stop_node.changed() => break,
-                        res = node_rx.recv() => match res {
-                            Ok(ev) => { let _ = tx.send(ev); }
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(broadcast::error::RecvError::Closed) => break,
-                        }
-                    }
-                }
-            });
-            handle.spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = stop_blip.changed() => break,
-                        res = blip_rx.recv() => match res {
-                            Ok(ev) => { let _ = tx2.send(ev); }
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(broadcast::error::RecvError::Closed) => break,
-                        }
-                    }
-                }
-            });
-        } else {
-            self.bridge_started.store(false, Ordering::Release);
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if !self.node_bridge_started.swap(true, Ordering::AcqRel) {
+            Self::spawn_forwarder(
+                &handle,
+                self.node.subscribe(),
+                self.merged_events.clone(),
+                self.bridge_stop_tx.subscribe(),
+            );
+        }
+        if let Some(ref blip) = self.blip_handler {
+            if !self.blip_bridge_started.swap(true, Ordering::AcqRel) {
+                Self::spawn_forwarder(
+                    &handle,
+                    blip.subscribe(),
+                    self.merged_events.clone(),
+                    self.bridge_stop_tx.subscribe(),
+                );
+            }
+        }
+        if let Some(ref idb) = self.identity_backend {
+            if !self.identity_bridge_started.swap(true, Ordering::AcqRel) {
+                Self::spawn_forwarder(
+                    &handle,
+                    idb.subscribe(),
+                    self.merged_events.clone(),
+                    self.bridge_stop_tx.subscribe(),
+                );
+            }
         }
     }
 
@@ -331,11 +398,14 @@ impl Backend for EmbeddedBackend {
                 .map(str::to_string)
                 .collect(),
             version: self.version.clone(),
+            metered: self.node.is_metered(),
+            pause_on_metered: self.node.pause_on_metered(),
+            limits: self.node.rate_limits(),
         })
     }
 
     async fn subscribe(&self) -> Result<broadcast::Receiver<Event>> {
-        if self.blip_handler.is_some() {
+        if self.blip_handler.is_some() || self.identity_backend.is_some() {
             self.ensure_event_bridge();
             Ok(self.merged_events.subscribe())
         } else {
@@ -345,6 +415,13 @@ impl Backend for EmbeddedBackend {
 
     async fn transfers_list(&self) -> Result<Vec<TransferSummary>> {
         let mut list = self.node.transfers();
+        if let Some(ref idb) = self.identity_backend {
+            for t in idb.transfers_list() {
+                if !list.iter().any(|x| x.id == t.id) {
+                    list.push(t);
+                }
+            }
+        }
         if let Some(ref blip) = self.blip_handler {
             if let Ok(blip_list) = blip.transfers_list().await {
                 for b in blip_list {
@@ -358,12 +435,22 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn transfers_map(&self, id: TransferId) -> Result<TransferMap> {
+        if let Some(ref idb) = self.identity_backend {
+            if let Some(m) = idb.transfer_map(id) {
+                return Ok(m);
+            }
+        }
         Ok(self.node.transfer_map(&id).unwrap_or_default())
     }
 
     async fn transfers_get(&self, id: TransferId) -> Result<TransferSummary> {
         if let Some(t) = self.node.transfer(&id) {
             return Ok(t);
+        }
+        if let Some(ref idb) = self.identity_backend {
+            if let Some(t) = idb.transfer_get(id) {
+                return Ok(t);
+            }
         }
         if let Some(ref blip) = self.blip_handler {
             if blip.transfer_meta(id).is_some() {
@@ -379,6 +466,16 @@ impl Backend for EmbeddedBackend {
         paths: Vec<PathBuf>,
         message: Option<String>,
     ) -> Result<TransferId> {
+        self.send_as(to, paths, message, None).await
+    }
+
+    async fn send_as(
+        &self,
+        to: String,
+        paths: Vec<PathBuf>,
+        message: Option<String>,
+        from_identity: Option<String>,
+    ) -> Result<TransferId> {
         if paths.is_empty() {
             return Err(IpcError::InvalidParams("paths cannot be empty".into()));
         }
@@ -388,17 +485,34 @@ impl Backend for EmbeddedBackend {
             return blip.send(trimmed.to_string(), paths).await;
         }
         let peer = self.resolve_target(&to).await?;
-        let id = self
-            .node
-            .send(
-                peer,
-                paths,
-                SendOptions {
-                    message,
-                    chunk_size: None,
-                },
-            )
-            .await?;
+        let contact = self.node.peers().into_iter().find(|p| p.peer == Some(peer));
+        let chosen_identity = from_identity
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| contact.as_ref().and_then(|c| c.preferred_identity.clone()));
+        let opts = SendOptions {
+            message,
+            chunk_size: None,
+        };
+        if let Some(ref idb) = self.identity_backend {
+            if let Some(res) = idb
+                .send_as(chosen_identity.as_deref(), peer, contact, paths.clone(), opts.clone())
+                .await
+            {
+                return res;
+            }
+        } else if let Some(slug) = chosen_identity.as_deref() {
+            if slug != "default" {
+                return Err(IpcError::InvalidParams(format!(
+                    "multi-identity routing unavailable for {slug:?}"
+                )));
+            }
+        }
+        // Returns once the transfer exists; it shows as preparing (with
+        // progress) while its files are hashed.
+        let id = self.node.start_send(peer, paths, opts).await?;
         Ok(id)
     }
 
@@ -408,6 +522,11 @@ impl Backend for EmbeddedBackend {
         files: Option<Vec<u32>>,
         dest_dir: Option<PathBuf>,
     ) -> Result<()> {
+        if let Some(ref idb) = self.identity_backend {
+            if let Some(res) = idb.accept(id, AcceptOptions { files: files.clone(), dest_dir: dest_dir.clone() }) {
+                return res;
+            }
+        }
         if let Some(ref blip) = self.blip_handler {
             if blip.transfer_meta(id).is_some() {
                 if files.as_ref().is_some_and(|f| !f.is_empty()) {
@@ -423,17 +542,27 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn reject(&self, id: TransferId, reason: Option<String>) -> Result<()> {
+        let msg = reason.unwrap_or_else(|| "rejected by user".into());
+        if let Some(ref idb) = self.identity_backend {
+            if let Some(res) = idb.reject(id, msg.clone()) {
+                return res;
+            }
+        }
         if let Some(ref blip) = self.blip_handler {
             if blip.transfer_meta(id).is_some() {
                 return blip.reject(id).await;
             }
         }
-        self.node
-            .reject(id, reason.unwrap_or_else(|| "rejected by user".into()))?;
+        self.node.reject(id, msg)?;
         Ok(())
     }
 
     async fn pause(&self, id: TransferId) -> Result<()> {
+        if let Some(ref idb) = self.identity_backend {
+            if let Some(res) = idb.pause(id) {
+                return res;
+            }
+        }
         if let Some(ref blip) = self.blip_handler {
             if blip.transfer_meta(id).is_some() {
                 return blip.pause(id).await;
@@ -444,6 +573,11 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn resume(&self, id: TransferId) -> Result<()> {
+        if let Some(ref idb) = self.identity_backend {
+            if let Some(res) = idb.resume(id) {
+                return res;
+            }
+        }
         if let Some(ref blip) = self.blip_handler {
             if blip.transfer_meta(id).is_some() {
                 return blip.resume(id).await;
@@ -454,6 +588,11 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn retry(&self, id: TransferId) -> Result<()> {
+        if let Some(ref idb) = self.identity_backend {
+            if let Some(res) = idb.retry(id) {
+                return res;
+            }
+        }
         if let Some(ref blip) = self.blip_handler {
             if blip.transfer_meta(id).is_some() {
                 return blip.retry(id).await;
@@ -464,17 +603,27 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn cancel(&self, id: TransferId, reason: Option<String>) -> Result<()> {
+        let msg = reason.unwrap_or_else(|| "cancelled by user".into());
+        if let Some(ref idb) = self.identity_backend {
+            if let Some(res) = idb.cancel(id, msg.clone()) {
+                return res;
+            }
+        }
         if let Some(ref blip) = self.blip_handler {
             if blip.transfer_meta(id).is_some() {
                 return blip.cancel(id).await;
             }
         }
-        self.node
-            .cancel(id, reason.unwrap_or_else(|| "cancelled by user".into()))?;
+        self.node.cancel(id, msg)?;
         Ok(())
     }
 
     async fn remove(&self, id: TransferId) -> Result<()> {
+        if let Some(ref idb) = self.identity_backend {
+            if let Some(res) = idb.remove(id) {
+                return res;
+            }
+        }
         if let Some(ref blip) = self.blip_handler {
             if blip.transfer_meta(id).is_some() {
                 return blip.remove(id).await;
@@ -488,7 +637,8 @@ impl Backend for EmbeddedBackend {
         Ok(self.node.peers())
     }
 
-    async fn peers_update(&self, params: PeersUpdateParams) -> Result<()> {
+    async fn peers_update(&self, mut params: PeersUpdateParams) -> Result<()> {
+        let (peer, limits) = (params.peer, params.limits.take());
         self.node.set_peer(params.peer, |e| {
             if let Some(name) = params.name {
                 e.nickname = !name.is_empty();
@@ -503,8 +653,33 @@ impl Backend for EmbeddedBackend {
             if let Some(dest_dir) = params.dest_dir {
                 e.dest_dir = dest_dir;
             }
+            if let Some(preferred_identity) = params.preferred_identity {
+                e.preferred_identity = preferred_identity
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+            }
         });
+        if let Some(limits) = limits {
+            let clean = |l: Option<u64>| l.filter(|&l| l > 0);
+            let limits = fileshare_core::store::RateLimits { upload: clean(limits.upload), download: clean(limits.download) };
+            self.node.set_peer_rate_limits(peer, limits);
+        }
         Ok(())
+    }
+
+    async fn transfers_set_limit(&self, id: TransferId, limit: Option<u64>) -> Result<()> {
+        self.not_blip(id, "Speed limits")?;
+        Ok(self.owner(id).set_transfer_rate_limit(id, limit)?)
+    }
+
+    async fn transfers_set_priority(&self, id: TransferId, files: Vec<u32>, priority: fileshare_core::store::FilePriority) -> Result<()> {
+        self.not_blip(id, "File priorities")?;
+        Ok(self.owner(id).set_file_priority(id, &files, priority)?)
+    }
+
+    async fn transfers_allow_metered(&self, id: TransferId, allow: bool) -> Result<()> {
+        self.not_blip(id, "Mobile data settings")?;
+        Ok(self.owner(id).set_allow_metered(id, allow)?)
     }
 
     async fn peers_add(

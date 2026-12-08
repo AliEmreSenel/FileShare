@@ -19,7 +19,7 @@ the crypto it uses. The old upload page, when legacy uploads are on, is at
 ## Run it
 
 ```sh
-git clone -b t3/rust-cross-platform-transfer https://github.com/AliEmreSenel/FileShare.git
+git clone https://github.com/AliEmreSenel/FileShare.git
 cd FileShare
 cp .env.example .env            # set PUBLIC_HOST, PUBLIC_IP, TURN_SECRET
 mkdir -p data && sudo chown 1001:1001 data

@@ -7,7 +7,7 @@ use crate::{
         BlipLoginCompleteParams, BlipLoginRequestCodeParams, BlipLoginResult,
         BlipRequestCodeResult, BlipSearchParams, BlipSendParams, BlipSetLevelParams, BlipStatus,
         BlipTransferSummary, CancelParams, CodeCreateParams, CodeCreateResult, CodePairParams,
-        ConfigGetParams, ConfigSetParams, PeerResult, PeersAddParams, PeersUpdateParams,
+        AllowMeteredParams, ConfigGetParams, ConfigSetParams, PeerResult, SetLimitParams, SetPriorityParams, PeersAddParams, PeersUpdateParams,
         QrImportParams, QrMineResult, RejectParams, RpcRequest, SendParams, SendResult,
         StatusResult, TransferIdParams,
     },
@@ -18,7 +18,7 @@ use fileshare_core::{
     engine::{Event, TransferMap, TransferSummary},
     id::PeerId,
     manifest::TransferId,
-    store::PeerEntry,
+    store::{FilePriority, PeerEntry},
     transport::Address,
 };
 use std::path::PathBuf;
@@ -44,6 +44,15 @@ pub trait Backend: Send + Sync + 'static {
         paths: Vec<PathBuf>,
         message: Option<String>,
     ) -> Result<TransferId>;
+    async fn send_as(
+        &self,
+        to: String,
+        paths: Vec<PathBuf>,
+        message: Option<String>,
+        _from_identity: Option<String>,
+    ) -> Result<TransferId> {
+        self.send(to, paths, message).await
+    }
     async fn accept(
         &self,
         id: TransferId,
@@ -54,6 +63,23 @@ pub trait Backend: Send + Sync + 'static {
     async fn pause(&self, id: TransferId) -> Result<()>;
     async fn resume(&self, id: TransferId) -> Result<()>;
     async fn retry(&self, id: TransferId) -> Result<()>;
+    /// This transfer's own speed limit (bytes per second; `None` = none).
+    async fn transfers_set_limit(&self, _id: TransferId, _limit: Option<u64>) -> Result<()> {
+        Err(IpcError::Protocol("speed limits aren't available here".into()))
+    }
+    /// Download priority of some files of an incoming transfer.
+    async fn transfers_set_priority(&self, _id: TransferId, _files: Vec<u32>, _priority: FilePriority) -> Result<()> {
+        Err(IpcError::Protocol("file priorities aren't available here".into()))
+    }
+    /// Let a transfer use a metered network (or stop letting it).
+    async fn transfers_allow_metered(&self, _id: TransferId, _allow: bool) -> Result<()> {
+        Err(IpcError::Protocol("metered network settings aren't available here".into()))
+    }
+    /// Network and disk activity of the process doing the transfers,
+    /// one sample per second, the last `seconds` of them.
+    async fn activity(&self, seconds: usize) -> Result<fileshare_core::engine::activity::ActivitySnapshot> {
+        Ok(fileshare_core::engine::activity::meter().snapshot(seconds))
+    }
     async fn cancel(&self, id: TransferId, reason: Option<String>) -> Result<()>;
     async fn remove(&self, id: TransferId) -> Result<()>;
     async fn peers_list(&self) -> Result<Vec<PeerEntry>>;
@@ -188,7 +214,9 @@ async fn dispatch_inner(backend: &dyn Backend, req: &RpcRequest) -> Result<serde
         }
         methods::SEND => {
             let p: SendParams = parse_params(&req.params)?;
-            let id = backend.send(p.to, p.paths, p.message).await?;
+            let id = backend
+                .send_as(p.to, p.paths, p.message, p.from_identity)
+                .await?;
             Ok(serde_json::to_value(SendResult { id })?)
         }
         methods::ACCEPT => {
@@ -215,6 +243,26 @@ async fn dispatch_inner(backend: &dyn Backend, req: &RpcRequest) -> Result<serde
             let p: TransferIdParams = parse_params(&req.params)?;
             backend.retry(p.id).await?;
             Ok(serde_json::Value::Bool(true))
+        }
+        methods::TRANSFERS_SET_LIMIT => {
+            let p: SetLimitParams = parse_params(&req.params)?;
+            backend.transfers_set_limit(p.id, p.limit.filter(|&l| l > 0)).await?;
+            Ok(serde_json::Value::Bool(true))
+        }
+        methods::TRANSFERS_SET_PRIORITY => {
+            let p: SetPriorityParams = parse_params(&req.params)?;
+            backend.transfers_set_priority(p.id, p.files, p.priority).await?;
+            Ok(serde_json::Value::Bool(true))
+        }
+        methods::TRANSFERS_ALLOW_METERED => {
+            let p: AllowMeteredParams = parse_params(&req.params)?;
+            backend.transfers_allow_metered(p.id, p.allow).await?;
+            Ok(serde_json::Value::Bool(true))
+        }
+        methods::ACTIVITY_GET => {
+            let p: crate::protocol::ActivityParams = parse_params(&req.params)?;
+            let snap = backend.activity(p.seconds.unwrap_or(60)).await?;
+            Ok(serde_json::to_value(snap)?)
         }
         methods::CANCEL => {
             let p: CancelParams = parse_params(&req.params)?;

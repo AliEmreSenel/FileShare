@@ -2,7 +2,10 @@
 //! with a rate-limited UDP multicast/broadcast beacon fallback (default port 53317).
 
 use crate::{
-    common::{decode_and_verify_record, encode_signed_record, validate_nameplate, verify_now},
+    common::{
+        decode_and_verify_record, encode_signed_record, validate_nameplate, verify_now,
+        RelayAnnouncement, SignedRelayAnnouncement,
+    },
     config::LanConfig,
 };
 use async_trait::async_trait;
@@ -55,6 +58,10 @@ pub enum LanBeaconMsg {
     QueryNameplate {
         nameplate: String,
     },
+    AnnounceRelay {
+        announcement: SignedRelayAnnouncement,
+    },
+    QueryRelays,
 }
 
 /// Verified outcome of decoding a UDP beacon packet.
@@ -75,6 +82,11 @@ pub enum DecodedBeacon {
     QueryNameplate {
         nameplate: String,
     },
+    AnnounceRelay {
+        signed: SignedRelayAnnouncement,
+        announcement: RelayAnnouncement,
+    },
+    QueryRelays,
 }
 
 /// Encode a [`SignedPeerRecord`] (and optional nameplate) into RFC 6763 TXT key/value pairs.
@@ -214,6 +226,14 @@ pub fn decode_beacon(data: &[u8], now: u64) -> Result<DecodedBeacon> {
             validate_nameplate(&nameplate)?;
             Ok(DecodedBeacon::QueryNameplate { nameplate })
         }
+        LanBeaconMsg::AnnounceRelay { announcement } => {
+            let verified = announcement.verify(now)?;
+            Ok(DecodedBeacon::AnnounceRelay {
+                signed: announcement,
+                announcement: verified,
+            })
+        }
+        LanBeaconMsg::QueryRelays => Ok(DecodedBeacon::QueryRelays),
     }
 }
 
@@ -308,8 +328,10 @@ impl ReplyLimiter {
 struct LanState {
     local_record: Option<SignedPeerRecord>,
     local_nameplates: HashMap<String, LocalNameplate>,
+    local_relay: Option<(SignedRelayAnnouncement, u64)>,
     peers: HashMap<PeerId, CachedPeer>,
     nameplates: HashMap<String, CachedNameplate>,
+    relays: HashMap<PeerId, (SignedRelayAnnouncement, RelayAnnouncement)>,
     limiter: ReplyLimiter,
 }
 
@@ -331,6 +353,10 @@ impl LanState {
         }
         self.nameplates.retain(|_, v| v.expires_at >= now);
         self.local_nameplates.retain(|_, v| v.expires_at >= now);
+        self.relays.retain(|_, (_, a)| a.expires_at > now);
+        if self.local_relay.as_ref().is_some_and(|(_, exp)| *exp <= now) {
+            self.local_relay = None;
+        }
     }
 }
 
@@ -406,8 +432,10 @@ impl LanDiscovery {
         let state = Arc::new(Mutex::new(LanState {
             local_record: None,
             local_nameplates: HashMap::new(),
+            local_relay: None,
             peers: HashMap::new(),
             nameplates: HashMap::new(),
+            relays: HashMap::new(),
             limiter: ReplyLimiter::new(Duration::from_millis(config.min_query_reply_interval_ms)),
         }));
         let notify = Arc::new(Notify::new());
@@ -500,7 +528,7 @@ impl LanDiscovery {
                         tokio::select! {
                             _ = sd.changed() => break,
                             _ = tick.tick() => {
-                                let (rec, nps) = {
+                                let (rec, nps, local_relay) = {
                                     let mut g = st.lock().unwrap();
                                     g.prune(now_secs(), cfg.peer_ttl_secs, cfg.max_cached_peers);
                                     let r = g.local_record.clone();
@@ -509,8 +537,14 @@ impl LanDiscovery {
                                         .iter()
                                         .map(|(k, v)| (k.clone(), v.signed.clone()))
                                         .collect();
-                                    (r, nps)
+                                    let lr = g.local_relay.as_ref().map(|(s, _)| s.clone());
+                                    (r, nps, lr)
                                 };
+                                if let Some(announcement) = local_relay {
+                                    if let Ok(pkt) = encode_beacon(&LanBeaconMsg::AnnounceRelay { announcement }) {
+                                        send_beacon(&sock_tx, &pkt, cfg.beacon_port, mcast, cfg.broadcast).await;
+                                    }
+                                }
                                 if let Some(record) = rec {
                                     if let Ok(pkt) = encode_beacon(&LanBeaconMsg::Announce { record }) {
                                         send_beacon(&sock_tx, &pkt, cfg.beacon_port, mcast, cfg.broadcast).await;
@@ -553,6 +587,34 @@ impl LanDiscovery {
                 .await;
             }
         }
+    }
+
+    /// Announce our own relay over LAN UDP beacons.
+    pub async fn announce_relay(&self, announcement: SignedRelayAnnouncement) -> Result<()> {
+        let verified = announcement.verify(now_secs())?;
+        {
+            let mut g = self.state.lock().unwrap();
+            g.local_relay = Some((announcement.clone(), verified.expires_at));
+        }
+        self.send_msg(&LanBeaconMsg::AnnounceRelay { announcement })
+            .await;
+        Ok(())
+    }
+
+    /// Query LAN peers for active relay announcements and wait up to `wait`.
+    pub async fn discover_relays(&self, wait: Duration) -> Vec<RelayAnnouncement> {
+        self.send_msg(&LanBeaconMsg::QueryRelays).await;
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+        let now = now_secs();
+        let mut g = self.state.lock().unwrap();
+        g.prune(now, self.config.peer_ttl_secs, self.config.max_cached_peers);
+        g.relays
+            .values()
+            .filter(|(_, a)| a.peer != self.peer_id)
+            .map(|(_, a)| a.clone())
+            .collect()
     }
 
     fn register_mdns_record(
@@ -892,6 +954,30 @@ async fn handle_beacon_datagram(
                 None
             }
         }
+        DecodedBeacon::AnnounceRelay { signed, announcement } => {
+            if announcement.peer != self_id {
+                let mut g = state.lock().unwrap();
+                g.prune(now, cfg.peer_ttl_secs, cfg.max_cached_peers);
+                let replace = g
+                    .relays
+                    .get(&announcement.peer)
+                    .is_none_or(|(_, prev)| announcement.ts > prev.ts);
+                if replace {
+                    g.relays.insert(announcement.peer, (signed, announcement));
+                    notify.notify_waiters();
+                }
+            }
+            None
+        }
+        DecodedBeacon::QueryRelays => {
+            let mut g = state.lock().unwrap();
+            g.prune(now, cfg.peer_ttl_secs, cfg.max_cached_peers);
+            g.local_relay
+                .as_ref()
+                .map(|(signed, _)| LanBeaconMsg::AnnounceRelay {
+                    announcement: signed.clone(),
+                })
+        }
     };
 
     if let Some(msg) = reply {
@@ -1107,8 +1193,10 @@ mod tests {
         let mut st = LanState {
             local_record: None,
             local_nameplates: HashMap::new(),
+            local_relay: None,
             peers: HashMap::new(),
             nameplates: HashMap::new(),
+            relays: HashMap::new(),
             limiter: ReplyLimiter::new(Duration::from_millis(50)),
         };
 

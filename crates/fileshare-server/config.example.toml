@@ -30,6 +30,9 @@ enabled = true
 relay_enabled = true
 # Enable opt-in sealed mailbox storage over /v2/ws.
 mailbox_enabled = true
+# Also accept QUIC rendezvous/relay connections (`quic://<host>:4433`) over UDP.
+quic_enabled = false
+quic_bind = "0.0.0.0:4433"
 # Override default "<data_dir>/server_identity.key".
 # identity_path = "data/server_identity.key"
 max_connections_per_peer = 16
@@ -68,6 +71,8 @@ access = "open"
 require = "either"
 # Peer ids whose passes are accepted; "self" is this server's identity.
 trusted_issuers = []
+# Optional operator group names advertised to peers and usable in v2 group passes.
+groups = []
 # Totals across all peers. 0 = unlimited.
 global_bytes_per_sec = 0
 max_total_channels = 0

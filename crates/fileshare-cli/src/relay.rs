@@ -17,6 +17,24 @@ pub struct RelayCmd {
 pub enum RelaySub {
     /// Show relay passes and this device's standing on each server.
     Status,
+    /// List configured and discovered relays with RTT, health, groups, and stars.
+    List,
+    /// Discover relays via Mainline DHT, Nostr, LAN, and verified contacts.
+    Discover,
+    /// Prefer a relay when multiple relays are available.
+    Star { url: String },
+    /// Remove preferred status from a relay.
+    Unstar { url: String },
+    /// Add a peer relay (`ws(s)|quic://host:port[/path][#<peer>]`).
+    Add { spec: String },
+    /// Remove a configured peer relay.
+    Remove { url: String },
+    /// Show or set subscribed operator relay groups.
+    Groups {
+        /// Replace subscribed groups (comma-separated or repeated).
+        #[arg(long, value_delimiter = ',')]
+        set: Option<Vec<String>>,
+    },
     /// Manage relay passes.
     Pass(PassCmd),
 }
@@ -29,10 +47,16 @@ pub struct PassCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum PassSub {
-    /// Sign a pass that lets <PEER> use relays trusting this device as issuer.
+    /// Sign a pass that lets <PEER> (or anyone with --common) use relays trusting you.
     Issue {
-        /// Device id of the peer receiving the pass.
-        peer: PeerId,
+        /// Device id of the peer receiving the pass (omit with --common).
+        peer: Option<PeerId>,
+        /// Issue an fsrp2 common pass usable by any peer.
+        #[arg(long)]
+        common: bool,
+        /// Restrict an fsrp2 pass to relays advertising this operator group.
+        #[arg(long)]
+        group: Option<String>,
         /// Validity in days.
         #[arg(long, default_value_t = 30)]
         days: u64,
@@ -112,6 +136,12 @@ fn pass_line(p: &Value) -> String {
         p["issuer_fingerprint"].as_str().unwrap_or("?"),
         when(p["not_after"].as_u64().unwrap_or(0)),
     );
+    if p["common"] == json!(true) {
+        s += "  [common]";
+    }
+    if let Some(g) = p["group"].as_str() {
+        s += &format!("  group:{g}");
+    }
     if let Some(l) = p["label"].as_str() {
         s += &format!("  \"{l}\"");
     }
@@ -212,14 +242,159 @@ pub async fn handle_relay(b: Arc<dyn Backend>, cmd: RelayCmd, json: bool) -> Res
             }
             Ok(())
         }
+        RelaySub::List => {
+            let res = call(&b, "relay.list", json!({})).await?;
+            if json {
+                return print_json(&res);
+            }
+            let groups = res["groups"].as_array().cloned().unwrap_or_default();
+            if !groups.is_empty() {
+                let gstr: Vec<_> = groups.iter().filter_map(|v| v.as_str()).collect();
+                println!("Subscribed groups: {}", gstr.join(", "));
+            }
+            let relays = res["relays"].as_array().cloned().unwrap_or_default();
+            if relays.is_empty() {
+                println!("No relays found.");
+                return Ok(());
+            }
+            for r in relays {
+                let star = if r["starred"] == json!(true) { "★" } else { " " };
+                let state = if r["quarantined"] == json!(true) {
+                    "quarantined"
+                } else if r["connected"] == json!(true) {
+                    "connected"
+                } else {
+                    "idle"
+                };
+                let rtt = r["ewma_rtt_ms"]
+                    .as_u64()
+                    .map(|ms| format!("{ms}ms"))
+                    .unwrap_or_else(|| "—".into());
+                let access = r["access"].as_str().unwrap_or("open");
+                let source = r["source"].as_str().unwrap_or("?");
+                let gs: Vec<_> = r["groups"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                let group_str = if gs.is_empty() {
+                    "".into()
+                } else {
+                    format!("  groups:[{}]", gs.join(","))
+                };
+                println!(
+                    "{star} {}  {state}  rtt:{rtt}  access:{access}  src:{source}{group_str}",
+                    r["url"].as_str().unwrap_or("?")
+                );
+            }
+            Ok(())
+        }
+        RelaySub::Discover => {
+            let res = call(&b, "relay.discover", json!({})).await?;
+            if json {
+                return print_json(&res);
+            }
+            let list = res["discovered"].as_array().cloned().unwrap_or_default();
+            println!("Discovered {} relay(s):", list.len());
+            for d in list {
+                let gs: Vec<_> = d["groups"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                println!(
+                    "  {}  access:{}  src:{}{}",
+                    d["url"].as_str().unwrap_or("?"),
+                    d["access"].as_str().unwrap_or("?"),
+                    d["source"].as_str().unwrap_or("?"),
+                    if gs.is_empty() {
+                        "".into()
+                    } else {
+                        format!("  groups:[{}]", gs.join(","))
+                    }
+                );
+            }
+            Ok(())
+        }
+        RelaySub::Star { url } => {
+            let res = call(&b, "relay.star", json!({ "url": url, "starred": true })).await?;
+            if json {
+                return print_json(&res);
+            }
+            println!("Starred {}", res["url"].as_str().unwrap_or(&url));
+            Ok(())
+        }
+        RelaySub::Unstar { url } => {
+            let res = call(&b, "relay.star", json!({ "url": url, "starred": false })).await?;
+            if json {
+                return print_json(&res);
+            }
+            println!("Unstarred {}", res["url"].as_str().unwrap_or(&url));
+            Ok(())
+        }
+        RelaySub::Add { spec } => {
+            let res = call(&b, "relay.add", json!({ "spec": spec })).await?;
+            if json {
+                return print_json(&res);
+            }
+            println!("Added relay {}", res["spec"].as_str().unwrap_or(&spec));
+            Ok(())
+        }
+        RelaySub::Remove { url } => {
+            let res = call(&b, "relay.remove", json!({ "url": url })).await?;
+            if json {
+                return print_json(&res);
+            }
+            println!("Removed: {}", res["removed"].as_bool().unwrap_or(false));
+            Ok(())
+        }
+        RelaySub::Groups { set } => {
+            if let Some(groups) = set {
+                let res = call(&b, "relay.groups.set", json!({ "groups": groups })).await?;
+                if json {
+                    return print_json(&res);
+                }
+                let gs: Vec<_> = res["groups"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                println!(
+                    "Subscribed relay groups: {}",
+                    if gs.is_empty() { "(none)".to_string() } else { gs.join(", ") }
+                );
+                Ok(())
+            } else {
+                let res = call(&b, "relay.list", json!({})).await?;
+                if json {
+                    return print_json(&res["groups"]);
+                }
+                let gs: Vec<_> = res["groups"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                println!(
+                    "Subscribed relay groups: {}",
+                    if gs.is_empty() { "(none)".to_string() } else { gs.join(", ") }
+                );
+                Ok(())
+            }
+        }
         RelaySub::Pass(PassCmd { sub }) => match sub {
-            PassSub::Issue { peer, days, relay, rate, daily, monthly, channels, label } => {
+            PassSub::Issue { peer, common, group, days, relay, rate, daily, monthly, channels, label } => {
+                if !common && peer.is_none() {
+                    return Err("specify <PEER> or pass --common".into());
+                }
                 let r = call(
                     &b,
                     "relay.pass.issue",
                     json!({
-                        "subject": peer, "days": days, "relay": relay, "bytes_per_sec": rate,
-                        "daily_bytes": daily, "monthly_bytes": monthly, "max_channels": channels,
+                        "subject": if common { None } else { peer },
+                        "common": common,
+                        "group": group,
+                        "days": days,
+                        "relay": relay,
+                        "bytes_per_sec": rate,
+                        "daily_bytes": daily,
+                        "monthly_bytes": monthly,
+                        "max_channels": channels,
                         "label": label,
                     }),
                 )
@@ -228,7 +403,13 @@ pub async fn handle_relay(b: Arc<dyn Backend>, cmd: RelayCmd, json: bool) -> Res
                     return print_json(&r);
                 }
                 let pass = r["pass"].as_str().unwrap_or_default();
-                eprintln!("Relay pass for {peer}, valid {days} days.");
+                match (common, peer, r["info"]["group"].as_str()) {
+                    (true, _, Some(g)) => eprintln!("Common relay pass for group \"{g}\", valid {days} days."),
+                    (true, _, None) => eprintln!("Common relay pass (any peer), valid {days} days."),
+                    (false, Some(p), Some(g)) => eprintln!("Relay pass for {p} in group \"{g}\", valid {days} days."),
+                    (false, Some(p), None) => eprintln!("Relay pass for {p}, valid {days} days."),
+                    _ => {}
+                }
                 eprintln!("They add it with: fsh relay pass add <pass>");
                 eprintln!("Relays accept it once their owner trusts this device as an issuer:");
                 eprintln!("  trusted_issuers = [\"{}\"]", r["info"]["issuer"].as_str().unwrap_or("?"));

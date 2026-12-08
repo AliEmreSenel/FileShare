@@ -37,13 +37,21 @@ pub struct Registered {
     pub discoveries: Vec<Arc<dyn Discovery>>,
     /// Serves the `blip.*` account-bridge IPC methods.
     pub bridge: Option<Arc<dyn BlipHandler>>,
+    /// Additional prefixed IPC method handlers (`"blip.accounts."`, ...).
+    pub methods: Vec<(String, Arc<dyn fileshare_ipc::MethodHandler>)>,
     /// Started after the node is up; must return once the shutdown flag flips.
     pub run: Option<ExtensionRunner>,
 }
 
 impl Registered {
     pub fn unchanged(builder: NodeBuilder) -> Self {
-        Self { builder, discoveries: Vec::new(), bridge: None, run: None }
+        Self {
+            builder,
+            discoveries: Vec::new(),
+            bridge: None,
+            methods: Vec::new(),
+            run: None,
+        }
     }
 }
 
