@@ -78,9 +78,17 @@ AR_BIN="$(command -v llvm-ar || command -v ar)"
 WRAPPER_DIR="$(mktemp -d)"
 trap 'rm -rf "$WRAPPER_DIR"' EXIT
 
+# Use the Darwin SDK bundle's ld64.lld (the distro's lld may be too old for
+# the SDK's .tbd files).
+SDK_BUNDLE="${SDK_PATH%%/Developer/Platforms/*}"
+LLD_FLAG=""
+if [[ -x "$SDK_BUNDLE/toolset/bin/ld64.lld" ]]; then
+  LLD_FLAG="--ld-path=$SDK_BUNDLE/toolset/bin/ld64.lld"
+fi
 cat > "$WRAPPER_DIR/ios-cc" <<EOF
 #!/usr/bin/env bash
-exec "$CLANG_BIN" -target arm64-apple-ios15.0 -isysroot "$SDK_PATH" "\$@"
+# ld64.lld links Mach-O; some dependencies also build a cdylib for iOS.
+exec "$CLANG_BIN" -target arm64-apple-ios15.0 -isysroot "$SDK_PATH" $LLD_FLAG "\$@"
 EOF
 chmod +x "$WRAPPER_DIR/ios-cc"
 
@@ -89,6 +97,16 @@ export CXX_aarch64_apple_ios="$WRAPPER_DIR/ios-cc"
 export AR_aarch64_apple_ios="$AR_BIN"
 export CARGO_TARGET_AARCH64_APPLE_IOS_LINKER="$WRAPPER_DIR/ios-cc"
 export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}"
+
+# xtool's links put `cc`, `clang` and friends first on PATH; build scripts and
+# proc macros run on this Linux host and must use the host compiler.
+HOST_CC="${HOST_CC:-/usr/bin/cc}"
+HOST_CXX="${HOST_CXX:-/usr/bin/c++}"
+HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+HOST_ENV="$(echo "$HOST_TRIPLE" | tr '[:lower:]-' '[:upper:]_')"
+export "CARGO_TARGET_${HOST_ENV}_LINKER=$HOST_CC"
+export "CC_${HOST_TRIPLE//-/_}=$HOST_CC" "CXX_${HOST_TRIPLE//-/_}=$HOST_CXX"
+export HOST_CC HOST_CXX
 
 echo "==> Building web frontend"
 cd "$APP_DIR"
@@ -99,10 +117,15 @@ CARGO_PROFILE_FLAG=""
 if [[ "$CONFIG" == "Release" ]]; then
   CARGO_PROFILE_FLAG="--release"
 fi
-cargo build --manifest-path "$TAURI_DIR/Cargo.toml" \
+# Only the static library is linked into the app; the cdylib would need a
+# Mach-O linker on this host.
+cargo rustc --manifest-path "$TAURI_DIR/Cargo.toml" \
   --target aarch64-apple-ios \
   --lib \
-  $CARGO_PROFILE_FLAG
+  --crate-type staticlib \
+  --features tauri/custom-protocol \
+  $CARGO_PROFILE_FLAG \
+  -- --print native-static-libs
 
 if [[ "$RUST_ONLY" -eq 1 ]]; then
   echo "==> Rust staticlib build complete (--rust-only)"

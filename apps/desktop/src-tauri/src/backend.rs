@@ -3,6 +3,7 @@
 //! On desktop, connects to `fileshared` via `IpcBackend` (auto-starting the daemon
 //! if it isn't running yet) and falls back to an in-process `EmbeddedBackend`.
 //! On iOS and Android, always runs `EmbeddedBackend` inside the app sandbox.
+#![cfg_attr(any(target_os = "ios", target_os = "android"), allow(unused))]
 
 use fileshare_core::{
     engine::{Node, NodeBuilder, NodeConfig},
@@ -323,6 +324,31 @@ pub async fn connect_backend(
     start_embedded_backend(state_dir, download_dir).await
 }
 
+/// Phones: the full daemon (rendezvous server, NAT traversal, relays,
+/// discovery) in this process, configured by `<state>/config.toml`.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub async fn start_embedded_backend(
+    state_dir: PathBuf,
+    download_dir: PathBuf,
+) -> Result<ConnectedBackend, String> {
+    std::fs::create_dir_all(&state_dir).map_err(|e| format!("{}: {e}", state_dir.display()))?;
+    std::fs::create_dir_all(&download_dir).map_err(|e| format!("{}: {e}", download_dir.display()))?;
+    let opts = fileshare_daemon::DaemonOptions {
+        config_path: state_dir.join("config.toml"),
+        state_dir: Some(state_dir),
+        download_dir: Some(download_dir.clone()),
+        socket: None,
+        tcp_bind: None,
+        display_name: None,
+    };
+    let daemon = fileshare_daemon::start_embedded(opts).await.map_err(|e| format!("failed to start FileShare: {e}"))?;
+    let backend: Arc<dyn Backend> = daemon.backend.clone();
+    // The app owns the daemon for its whole life.
+    std::mem::forget(daemon);
+    Ok(ConnectedBackend { backend, mode: BackendMode::Embedded, download_dir })
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub async fn start_embedded_backend(
     state_dir: PathBuf,
     download_dir: PathBuf,

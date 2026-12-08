@@ -184,7 +184,9 @@
     .sidebar {
       border-right: none;
       border-bottom: 1px solid var(--border-subtle);
-      padding: 12px 16px;
+      /* Clear the phone status bar / notch (viewport-fit=cover). */
+      padding: calc(12px + env(safe-area-inset-top, 0px)) calc(16px + env(safe-area-inset-right, 0px)) 12px
+        calc(16px + env(safe-area-inset-left, 0px));
       flex-direction: row;
       align-items: center;
       justify-content: space-between;

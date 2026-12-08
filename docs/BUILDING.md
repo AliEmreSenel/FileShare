@@ -138,20 +138,32 @@ You can cross-compile, sign, and package the iOS app from Linux using [`xtool`](
    ```
 3. For device signing/installation: an Apple account or App Store Connect API key (`xtool auth login`), `usbmuxd`, and a paired iOS device.
 
-### Running the build script
+### Building and installing
+
+Tauri's iOS project generator (`tauri ios init`) only runs on macOS, so on
+Linux the app is built as the SwiftPM package in `apps/desktop/ios`:
 
 ```sh
-# Rust staticlib + frontend + Xcode project build + .ipa packaging:
-./apps/desktop/scripts/ios-linux.sh
+# Frontend + Rust staticlib + Swift (Tauri and plugin code) + .app:
+./apps/desktop/scripts/ios-xtool.sh
 
-# Sign and install onto a connected USB iOS device:
-./apps/desktop/scripts/ios-linux.sh --sign --install
+# The same, then sign and install on the USB-connected device:
+./apps/desktop/scripts/ios-xtool.sh --install
+xtool launch XTL-<TEAM>.io.fileshare.mobile     # bundle ID as `xtool apps` lists it
 
-# Verify only the Rust staticlib cross-compilation (no Xcode project needed):
+# Only cross-compile the Rust staticlib:
 ./apps/desktop/scripts/ios-linux.sh --rust-only
 ```
 
-Note: Tauri's `tauri ios init` generates `apps/desktop/src-tauri/gen/apple/*.xcodeproj` using `xcodegen` templates; if `gen/apple` has not been generated yet on Linux and `tauri ios init` needs macOS tools, generate `gen/apple` once or use `xtool project build` against the generated `.xcodeproj`.
+`ios-xtool.sh` builds the Rust library with `tauri/custom-protocol` (the UI
+is embedded, no dev server), copies the Swift sources of the exact `tauri`,
+`tauri-plugin-dialog` and `tauri-plugin-notification` versions in
+`Cargo.lock` into `ios/Vendor/`, and links them with the library. The app
+runs the whole daemon in-process (rendezvous server, relays, NAT traversal,
+discovery) with its state in Application Support and received files in
+Documents. Its logs go to the system log: `xtool logs | grep fileshare:`.
+
+A free Apple account signs for 7 days; run `--install` again to renew.
 
 ---
 

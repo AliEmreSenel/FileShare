@@ -39,11 +39,81 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<(), Box<dyn std::error::E
     run_daemon_with(opts, Vec::new()).await
 }
 
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// A daemon running inside another process (the mobile apps), with every
+/// configured transport and discovery backend but no IPC server.
+pub struct EmbeddedDaemon {
+    pub backend: Arc<EmbeddedBackend>,
+    pub node: fileshare_core::engine::Node,
+    shut_tx: watch::Sender<bool>,
+    _lock: InstanceLock,
+}
+
+impl EmbeddedDaemon {
+    /// Stop background tasks and the node.
+    pub fn shutdown(&self) {
+        let _ = self.shut_tx.send(true);
+        self.node.shutdown();
+    }
+
+    /// Becomes `true` when the daemon is asked to stop (e.g. IPC `shutdown`).
+    pub fn shutdown_signal(&self) -> watch::Receiver<bool> {
+        self.shut_tx.subscribe()
+    }
+}
+
+/// Start the daemon in this process without an IPC endpoint.
+pub async fn start_embedded(opts: DaemonOptions) -> Result<EmbeddedDaemon, BoxError> {
+    let started = start(opts, Vec::new()).await?;
+    Ok(EmbeddedDaemon {
+        backend: started.backend,
+        node: started.node,
+        shut_tx: started.shut_tx,
+        _lock: started.lock,
+    })
+}
+
+struct Started {
+    backend: Arc<EmbeddedBackend>,
+    node: fileshare_core::engine::Node,
+    endpoint: Endpoint,
+    shut_tx: watch::Sender<bool>,
+    shut_rx: watch::Receiver<bool>,
+    ext_tasks: Vec<tokio::task::JoinHandle<()>>,
+    lock: InstanceLock,
+}
+
 /// Like [`run_daemon`], with out-of-tree [`extension::DaemonExtension`]s.
 pub async fn run_daemon_with(
     opts: DaemonOptions,
     extensions: Vec<Arc<dyn extension::DaemonExtension>>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(), BoxError> {
+    let Started { backend, node, endpoint, shut_tx, shut_rx, ext_tasks, lock: _lock } = start(opts, extensions).await?;
+    let server = IpcServer::bind(endpoint.clone(), backend).await?;
+    tracing::info!(%endpoint, "IPC server listening");
+
+    // Spawn signal listener for SIGINT and SIGTERM.
+    let shut_tx_sig = shut_tx.clone();
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        tracing::info!("received shutdown signal");
+        let _ = shut_tx_sig.send(true);
+    });
+
+    server.serve(shut_rx).await?;
+    for t in ext_tasks {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), t).await;
+    }
+    tracing::info!("shutting down node and flushing transfer progress");
+    node.shutdown();
+    Ok(())
+}
+
+async fn start(
+    opts: DaemonOptions,
+    extensions: Vec<Arc<dyn extension::DaemonExtension>>,
+) -> Result<Started, BoxError> {
     // Several dependencies enable both rustls backends (libp2p pulls in
     // aws-lc-rs), so rustls cannot pick a process default on its own. Choose
     // ring before any extension or backend opens a TLS connection.
@@ -66,7 +136,7 @@ pub async fn run_daemon_with(
     let (state_dir, _download_dir) = cfg.resolve_dirs();
     std::fs::create_dir_all(&state_dir)?;
 
-    let _lock = InstanceLock::acquire(&state_dir).map_err(|e| {
+    let lock = InstanceLock::acquire(&state_dir).map_err(|e| {
         format!(
             "another fileshared instance is already running in {} ({e})",
             state_dir.display()
@@ -180,25 +250,7 @@ pub async fn run_daemon_with(
     let ext_tasks: Vec<_> = runners.into_iter().map(|run| tokio::spawn(run(shut_rx.clone()))).collect();
 
     let backend = Arc::new(embedded);
-
-    let server = IpcServer::bind(endpoint.clone(), backend).await?;
-    tracing::info!(%endpoint, "IPC server listening");
-
-    // Spawn signal listener for SIGINT and SIGTERM.
-    let shut_tx_sig = shut_tx.clone();
-    tokio::spawn(async move {
-        wait_for_shutdown_signal().await;
-        tracing::info!("received shutdown signal");
-        let _ = shut_tx_sig.send(true);
-    });
-
-    server.serve(shut_rx).await?;
-    for t in ext_tasks {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), t).await;
-    }
-    tracing::info!("shutting down node and flushing transfer progress");
-    node.shutdown();
-    Ok(())
+    Ok(Started { backend, node, endpoint, shut_tx, shut_rx, ext_tasks, lock })
 }
 
 async fn wait_for_shutdown_signal() {

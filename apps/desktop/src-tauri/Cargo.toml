@@ -33,6 +33,13 @@ toml.workspace = true
 thiserror.workspace = true
 url.workspace = true
 
+[target.'cfg(target_os = "ios")'.dependencies]
+libc = "0.2"
+
+# Phones run the whole daemon in the app (no separate process).
+[target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
+fileshare-daemon = { path = "../../../crates/fileshare-daemon" }
+
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 

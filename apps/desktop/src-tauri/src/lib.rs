@@ -1,6 +1,10 @@
 //! Tauri 2 application bootstrap, tray menu, deep-link routing, and event streaming.
+// Desktop-only items (daemon backend, tray, window controls) are unused on mobile.
+#![cfg_attr(any(target_os = "ios", target_os = "android"), allow(unused))]
 
 pub mod backend;
+#[cfg(target_os = "ios")]
+mod ios_log;
 pub mod commands;
 pub mod prefs;
 pub mod qr_svg;
@@ -29,10 +33,11 @@ fn resolve_app_dirs(app: &tauri::App) -> (PathBuf, PathBuf) {
             .app_local_data_dir()
             .or_else(|_| app.path().app_data_dir())
             .unwrap_or_else(|_| fileshare_core::engine::default_dirs("fileshare").0);
-        let dl_dir = app
-            .path()
-            .download_dir()
-            .unwrap_or_else(|_| state_dir.join("Downloads"));
+        // iOS: Documents, which the Files app shows (UIFileSharingEnabled).
+        #[cfg(target_os = "ios")]
+        let dl_dir = app.path().document_dir().unwrap_or_else(|_| state_dir.join("Downloads"));
+        #[cfg(target_os = "android")]
+        let dl_dir = app.path().download_dir().unwrap_or_else(|_| state_dir.join("Downloads"));
         (state_dir, dl_dir)
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -55,6 +60,7 @@ fn handle_incoming_urls(app: &tauri::AppHandle, service: &BackendService, urls: 
 
 fn focus_main_window(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
@@ -222,12 +228,16 @@ fn spawn_event_stream(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .try_init();
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    // iOS apps have no visible stderr: log and report panics to the system log.
+    #[cfg(target_os = "ios")]
+    let _ = {
+        ios_log::install_panic_hook();
+        tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false).with_writer(ios_log::Syslog).try_init()
+    };
+    #[cfg(not(target_os = "ios"))]
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
