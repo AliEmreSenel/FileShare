@@ -132,6 +132,35 @@ pub enum Command {
     },
     /// Retry a failed transfer.
     Retry { id: String },
+    /// Limit one transfer's speed, e.g. `fsh limit <id> 2MB/s` (`off` lifts it).
+    /// Device and app-wide limits also apply; the lowest one wins.
+    Limit { id: String, rate: String },
+    /// Set download priority of files in an incoming transfer, like a
+    /// torrent client: `high` files finish first, `skip` ones aren't fetched.
+    Priority {
+        id: String,
+        /// high, normal, low or skip.
+        priority: String,
+        /// File indices (see `fsh show`) or path endings; none = all files.
+        files: Vec<String>,
+    },
+    /// Let a transfer continue on a metered network (mobile data).
+    UseMetered {
+        id: String,
+        /// Stop allowing it again.
+        #[arg(long)]
+        no: bool,
+    },
+    /// Show or set app-wide speed limits, e.g. `fsh limits --up 1MB/s --down off`.
+    Limits {
+        #[arg(long)]
+        up: Option<String>,
+        #[arg(long)]
+        down: Option<String>,
+        /// Hold transfers on metered networks: on or off.
+        #[arg(long)]
+        pause_on_metered: Option<String>,
+    },
     /// Remove a finished transfer from history (keeps downloaded files).
     Rm { id: String },
     /// Manage known and nearby peers.
@@ -232,6 +261,12 @@ pub enum PeersSub {
         /// Preferred local identity slug for outbound transfers to this peer (empty clears).
         #[arg(long)]
         identity: Option<String>,
+        /// Speed limit sending to this device, e.g. 1MB/s (off lifts it).
+        #[arg(long)]
+        upload_limit: Option<String>,
+        /// Speed limit receiving from this device.
+        #[arg(long)]
+        download_limit: Option<String>,
     },
 }
 
@@ -506,6 +541,69 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 &format!("Retrying {tid}."),
             )
         }
+        Command::Limit { id, rate } => {
+            let tid = parse_transfer_id(&id)?;
+            let limit = crate::format::parse_rate(&rate)?;
+            b.transfers_set_limit(tid, limit).await.map_err(|e| e.to_string())?;
+            print_ok(
+                cli.json,
+                &serde_json::json!({ "ok": true, "id": tid.to_string(), "limit": limit }),
+                &format!("Speed limit for {tid}: {}.", crate::format::human_rate(limit)),
+            )
+        }
+        Command::Priority { id, priority, files } => {
+            let tid = parse_transfer_id(&id)?;
+            let prio: fileshare_core::store::FilePriority = serde_json::from_value(serde_json::json!(priority.to_lowercase()))
+                .map_err(|_| format!("unknown priority {priority:?}: use high, normal, low or skip"))?;
+            let t = b.transfers_get(tid).await.map_err(|e| e.to_string())?;
+            let indices = pick_files(&t, &files)?;
+            b.transfers_set_priority(tid, indices.clone(), prio).await.map_err(|e| e.to_string())?;
+            print_ok(
+                cli.json,
+                &serde_json::json!({ "ok": true, "id": tid.to_string(), "files": indices, "priority": prio }),
+                &format!("Set {} file(s) of {tid} to {}.", indices.len(), priority.to_lowercase()),
+            )
+        }
+        Command::UseMetered { id, no } => {
+            let tid = parse_transfer_id(&id)?;
+            b.transfers_allow_metered(tid, !no).await.map_err(|e| e.to_string())?;
+            let msg = if no {
+                format!("{tid} will wait for an unmetered network again.")
+            } else {
+                format!("{tid} may now use metered networks (mobile data).")
+            };
+            print_ok(cli.json, &serde_json::json!({ "ok": true, "id": tid.to_string(), "allow": !no }), &msg)
+        }
+        Command::Limits { up, down, pause_on_metered } => {
+            if let Some(up) = up {
+                let v = crate::format::parse_rate(&up)?;
+                b.config_set("node.upload_limit".into(), serde_json::json!(v)).await.map_err(|e| e.to_string())?;
+            }
+            if let Some(down) = down {
+                let v = crate::format::parse_rate(&down)?;
+                b.config_set("node.download_limit".into(), serde_json::json!(v)).await.map_err(|e| e.to_string())?;
+            }
+            if let Some(p) = pause_on_metered {
+                let on = match p.to_lowercase().as_str() {
+                    "on" | "yes" | "true" => true,
+                    "off" | "no" | "false" => false,
+                    _ => return Err(format!("--pause-on-metered takes on or off, not {p:?}")),
+                };
+                b.config_set("node.pause_on_metered".into(), serde_json::json!(on)).await.map_err(|e| e.to_string())?;
+            }
+            let st = b.status().await.map_err(|e| e.to_string())?;
+            print_ok(
+                cli.json,
+                &serde_json::json!({ "limits": st.limits, "metered": st.metered, "pause_on_metered": st.pause_on_metered }),
+                &format!(
+                    "Upload:   {}\nDownload: {}\nNetwork:  {}{}",
+                    crate::format::human_rate(st.limits.upload),
+                    crate::format::human_rate(st.limits.download),
+                    if st.metered { "metered" } else { "not metered" },
+                    if st.pause_on_metered { " (transfers wait on metered networks)" } else { "" },
+                ),
+            )
+        }
         Command::Rm { id } => {
             let tid = parse_transfer_id(&id)?;
             b.remove(tid).await.map_err(|e| e.to_string())?;
@@ -543,6 +641,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 auto_accept: auto,
                 dest_dir,
                 preferred_identity: None,
+                limits: None,
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -621,8 +720,33 @@ async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<
             auto_accept,
             dest_dir,
             identity,
+            upload_limit,
+            download_limit,
         } => {
             let peer_id = parse_peer_id(&peer)?;
+            // Only the direction given changes; the other keeps its limit.
+            let limits = if upload_limit.is_some() || download_limit.is_some() {
+                let current = b
+                    .peers_list()
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .find(|p| p.peer == Some(peer_id))
+                    .map(|p| p.limits)
+                    .unwrap_or_default();
+                Some(fileshare_core::store::RateLimits {
+                    upload: match upload_limit {
+                        Some(r) => crate::format::parse_rate(&r)?,
+                        None => current.upload,
+                    },
+                    download: match download_limit {
+                        Some(r) => crate::format::parse_rate(&r)?,
+                        None => current.download,
+                    },
+                })
+            } else {
+                None
+            };
             let dest_dir = match dest_dir {
                 Some(d) => Some(Some(absolutize_path(d)?)),
                 None => None,
@@ -638,6 +762,7 @@ async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<
                 auto_accept,
                 dest_dir,
                 preferred_identity,
+                limits,
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -648,6 +773,29 @@ async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<
             )
         }
     }
+}
+
+/// File indices from `fsh show` numbers or path endings; none means all.
+fn pick_files(t: &TransferSummary, wanted: &[String]) -> Result<Vec<u32>, String> {
+    if wanted.is_empty() {
+        return Ok(t.files.iter().map(|f| f.index).collect());
+    }
+    let mut out = Vec::new();
+    for w in wanted {
+        if let Ok(i) = w.parse::<u32>() {
+            if t.files.iter().any(|f| f.index == i) {
+                out.push(i);
+                continue;
+            }
+        }
+        let hits: Vec<u32> = t.files.iter().filter(|f| f.path.ends_with(w.as_str())).map(|f| f.index).collect();
+        match hits.len() {
+            0 => return Err(format!("no file in {} matches {w:?} (see `fsh show {}`)", t.id, t.id)),
+            1 => out.push(hits[0]),
+            n => return Err(format!("{w:?} matches {n} files; use the numbers from `fsh show {}`", t.id)),
+        }
+    }
+    Ok(out)
 }
 
 async fn handle_id(b: Arc<dyn Backend>, cmd: IdCmd, json: bool) -> Result<(), String> {
@@ -1509,6 +1657,7 @@ mod tests {
                     destination: Some(PathBuf::from("/tmp/dl/photos/a.jpg")),
                     complete: false,
                     failed: None,
+                    priority: Default::default(),
                 },
                 FileSummary {
                     index: 1,
@@ -1521,6 +1670,7 @@ mod tests {
                     destination: Some(PathBuf::from("/tmp/dl/photos/b.jpg")),
                     complete: false,
                     failed: None,
+                    priority: Default::default(),
                 },
             ],
             bytes_total: 6144,
@@ -1532,6 +1682,11 @@ mod tests {
                 relayed: false,
             }],
             created_at: 1,
+            paused_reason: None,
+            waiting_for_unmetered: false,
+            allow_metered: false,
+            rate_limit: None,
+            checking: false,
         };
 
         let rendered = format_full_offer(&t, Some(&[1]), Some(Path::new("/tmp/custom")));

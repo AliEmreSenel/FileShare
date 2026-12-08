@@ -2318,6 +2318,8 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "windows",
+ "zbus 4.4.0",
 ]
 
 [[package]]

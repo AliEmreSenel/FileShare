@@ -346,7 +346,8 @@ impl IdentityManager {
         sec_cfg.relay.serve = RelayServe::Off;
         sec_cfg.relay.find_relays = false;
 
-        let builder = NodeBuilder::new(identity.clone(), sec_cfg.to_node_config());
+        // App-wide limits and the metered rule cover every identity.
+        let builder = NodeBuilder::new(identity.clone(), sec_cfg.to_node_config()).policy(self.primary_node.policy());
         let (builder, _) = register_plugins(builder, &sec_cfg, &identity)?;
         let node = builder.start().await?;
 
@@ -613,6 +614,10 @@ impl IdentityBackend for IdentityManager {
     fn reject(&self, id: TransferId, reason: String) -> Option<Result<()>> {
         self.find_owner(&id)
             .map(|n| n.reject(id, reason).map_err(IpcError::from))
+    }
+
+    fn owner_node(&self, id: TransferId) -> Option<Node> {
+        self.find_owner(&id)
     }
 
     fn pause(&self, id: TransferId) -> Option<Result<()>> {

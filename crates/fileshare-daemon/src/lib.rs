@@ -7,6 +7,7 @@ pub mod identities;
 pub mod identity;
 pub mod lock;
 pub mod mailbox;
+pub mod metered;
 pub mod plugins;
 #[cfg(feature = "rendezvous")]
 pub mod relay;
@@ -250,10 +251,10 @@ async fn start(
             bundle.lan.clone(),
         ))
     };
-    let cfg_handler = Arc::new(DaemonConfigHandler::new(
-        cfg_shared.clone(),
-        Some(opts.config_path.clone()),
-    ));
+    let cfg_handler = Arc::new(
+        DaemonConfigHandler::new(cfg_shared.clone(), Some(opts.config_path.clone())).with_node(node.clone()),
+    );
+    config::spawn_metered_watch(cfg_shared.clone(), node.clone(), shut_rx.clone());
     let id_mgr = identities::IdentityManager::new(
         id_catalog,
         primary_slug,

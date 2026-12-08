@@ -50,9 +50,12 @@ keyring = { version = "3", features = ["apple-native"] }
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
+windows = { version = "0.62", features = ["Networking_Connectivity", "Win32_System_Com"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", default-features = false, features = ["async-secret-service", "async-io", "crypto-rust"] }
+# NetworkManager's metered verdict (src/metered.rs); same zbus as keyring.
+zbus = { version = "4", default-features = false, features = ["async-io"] }
 
 # The device key is sealed by the Android Keystore (KeystoreBridge.kt in the app).
 [target.'cfg(target_os = "android")'.dependencies]

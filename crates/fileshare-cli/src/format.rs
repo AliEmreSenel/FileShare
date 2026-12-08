@@ -78,6 +78,60 @@ pub fn status_label(status: &Status, paused_local: bool, paused_remote: bool) ->
     }
 }
 
+/// The status line, with why a transfer is not moving when it isn't.
+pub fn transfer_state(t: &TransferSummary) -> String {
+    let mut s = status_label(&t.status, t.paused_local, t.paused_remote);
+    if t.status.is_terminal() {
+        return s;
+    }
+    if t.waiting_for_unmetered {
+        s.push_str(" [waiting for an unmetered network: `fsh use-metered` to continue anyway]");
+    }
+    if t.checking {
+        s.push_str(" [checking data from before the restart]");
+    }
+    if let Some(r) = &t.paused_reason {
+        s.push_str(&format!(" — {r}"));
+    }
+    s
+}
+
+/// `2.5 MB/s`, or "unlimited".
+pub fn human_rate(limit: Option<u64>) -> String {
+    match limit {
+        Some(l) => format!("{}/s", human_bytes(l)),
+        None => "unlimited".into(),
+    }
+}
+
+/// Parse `2MB/s`, `500k`, `1.5MiB`, `750000`, or `off` / `none` / `0`
+/// (no limit). k/M/G are powers of 1000; KiB/MiB/GiB of 1024.
+pub fn parse_rate(s: &str) -> Result<Option<u64>, String> {
+    let t = s.trim().to_ascii_lowercase();
+    let t = t.strip_suffix("/s").or_else(|| t.strip_suffix("ps")).unwrap_or(&t).trim();
+    if matches!(t, "off" | "none" | "unlimited" | "0" | "") {
+        return Ok(None);
+    }
+    let split = t.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(t.len());
+    let (num, unit) = t.split_at(split);
+    let n: f64 = num.parse().map_err(|_| format!("not a speed: {s:?} (try 2MB/s, 500k or off)"))?;
+    let mult: f64 = match unit.trim() {
+        "" | "b" => 1.0,
+        "k" | "kb" => 1e3,
+        "kib" => 1024.0,
+        "m" | "mb" => 1e6,
+        "mib" => 1024.0 * 1024.0,
+        "g" | "gb" => 1e9,
+        "gib" => 1024.0 * 1024.0 * 1024.0,
+        other => return Err(format!("unknown unit {other:?} in {s:?} (use k, MB, MiB ...)")),
+    };
+    let bytes = (n * mult).round();
+    if bytes < 1.0 {
+        return Ok(None);
+    }
+    Ok(Some(bytes as u64))
+}
+
 fn is_blip_transfer(t: &TransferSummary) -> bool {
     t.peer_fingerprint.starts_with("blip://")
 }
@@ -135,7 +189,7 @@ pub fn format_transfer_row(t: &TransferSummary) -> String {
         human_bytes(t.bytes_done),
         human_bytes(t.bytes_total),
         paths,
-        status_label(&t.status, t.paused_local, t.paused_remote)
+        transfer_state(t)
     )
 }
 
@@ -177,10 +231,13 @@ pub fn format_full_offer(
             }
         ));
     }
-    out.push_str(&format!(
-        "Status:      {}\n",
-        status_label(&t.status, t.paused_local, t.paused_remote)
-    ));
+    out.push_str(&format!("Status:      {}\n", transfer_state(t)));
+    if t.rate_limit.is_some() {
+        out.push_str(&format!("Speed limit: {}\n", human_rate(t.rate_limit)));
+    }
+    if t.allow_metered {
+        out.push_str("Mobile data: allowed for this transfer\n");
+    }
     if let Some(ref msg) = t.message {
         out.push_str(&format!("Message:     {msg}\n"));
     }
@@ -209,7 +266,13 @@ pub fn format_full_offer(
             selected_count += 1;
         }
         let mark = if is_selected { "[x]" } else { "[ ]" };
-        let dest_str = resolved_destination(f, base_dest);
+        let mut dest_str = resolved_destination(f, base_dest);
+        if f.priority != fileshare_core::store::FilePriority::Normal {
+            dest_str.push_str(&format!("  (priority: {})", format!("{:?}", f.priority).to_lowercase()));
+        }
+        if let Some(why) = &f.failed {
+            dest_str.push_str(&format!("\n      ! {why}"));
+        }
         if f.root.is_empty() {
             out.push_str(&format!(
                 "  {mark} [{idx}] {path}  ({hsize} / {bytes} B)\n      -> {dest}\n",
@@ -423,4 +486,22 @@ pub fn render_qr_unicode(data: &str) -> Result<String, String> {
         .light_color(unicode::Dense1x2::Dark)
         .quiet_zone(true)
         .build())
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::parse_rate;
+
+    #[test]
+    fn parses_speeds() {
+        assert_eq!(parse_rate("2MB/s"), Ok(Some(2_000_000)));
+        assert_eq!(parse_rate("500k"), Ok(Some(500_000)));
+        assert_eq!(parse_rate("1.5MiB"), Ok(Some(1_572_864)));
+        assert_eq!(parse_rate("750000"), Ok(Some(750_000)));
+        assert_eq!(parse_rate("10 kbps"), Ok(Some(10_000)));
+        assert_eq!(parse_rate("off"), Ok(None));
+        assert_eq!(parse_rate("0"), Ok(None));
+        assert!(parse_rate("fast").is_err());
+        assert!(parse_rate("3 parsecs").is_err());
+    }
 }

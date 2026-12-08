@@ -135,6 +135,10 @@ pub trait IdentityBackend: Send + Sync + 'static {
     fn retry(&self, id: TransferId) -> Option<Result<()>>;
     fn cancel(&self, id: TransferId, reason: String) -> Option<Result<()>>;
     fn remove(&self, id: TransferId) -> Option<Result<()>>;
+    /// The node holding transfer `id`, if it is one of these identities'.
+    fn owner_node(&self, _id: TransferId) -> Option<Node> {
+        None
+    }
 }
 
 /// [`Backend`] backed directly by an in-process [`Node`].
@@ -160,6 +164,18 @@ impl Drop for EmbeddedBackend {
 }
 
 impl EmbeddedBackend {
+    /// The node holding transfer `id`: one of the extra identities', or ours.
+    fn owner(&self, id: TransferId) -> Node {
+        self.identity_backend.as_ref().and_then(|idb| idb.owner_node(id)).unwrap_or_else(|| self.node.clone())
+    }
+
+    fn not_blip(&self, id: TransferId, what: &str) -> Result<()> {
+        if self.blip_handler.as_ref().is_some_and(|b| b.transfer_meta(id).is_some()) {
+            return Err(IpcError::Protocol(format!("{what} aren't available for Blip transfers yet")));
+        }
+        Ok(())
+    }
+
     pub fn new(node: Node) -> Self {
         let config_handler = Arc::new(DefaultConfigHandler { node: node.clone() });
         let (merged_events, _) = broadcast::channel(4096);
@@ -382,6 +398,9 @@ impl Backend for EmbeddedBackend {
                 .map(str::to_string)
                 .collect(),
             version: self.version.clone(),
+            metered: self.node.is_metered(),
+            pause_on_metered: self.node.pause_on_metered(),
+            limits: self.node.rate_limits(),
         })
     }
 
@@ -616,7 +635,8 @@ impl Backend for EmbeddedBackend {
         Ok(self.node.peers())
     }
 
-    async fn peers_update(&self, params: PeersUpdateParams) -> Result<()> {
+    async fn peers_update(&self, mut params: PeersUpdateParams) -> Result<()> {
+        let (peer, limits) = (params.peer, params.limits.take());
         self.node.set_peer(params.peer, |e| {
             if let Some(name) = params.name {
                 e.nickname = !name.is_empty();
@@ -637,7 +657,27 @@ impl Backend for EmbeddedBackend {
                     .filter(|s| !s.is_empty());
             }
         });
+        if let Some(limits) = limits {
+            let clean = |l: Option<u64>| l.filter(|&l| l > 0);
+            let limits = fileshare_core::store::RateLimits { upload: clean(limits.upload), download: clean(limits.download) };
+            self.node.set_peer_rate_limits(peer, limits);
+        }
         Ok(())
+    }
+
+    async fn transfers_set_limit(&self, id: TransferId, limit: Option<u64>) -> Result<()> {
+        self.not_blip(id, "Speed limits")?;
+        Ok(self.owner(id).set_transfer_rate_limit(id, limit)?)
+    }
+
+    async fn transfers_set_priority(&self, id: TransferId, files: Vec<u32>, priority: fileshare_core::store::FilePriority) -> Result<()> {
+        self.not_blip(id, "File priorities")?;
+        Ok(self.owner(id).set_file_priority(id, &files, priority)?)
+    }
+
+    async fn transfers_allow_metered(&self, id: TransferId, allow: bool) -> Result<()> {
+        self.not_blip(id, "Mobile data settings")?;
+        Ok(self.owner(id).set_allow_metered(id, allow)?)
     }
 
     async fn peers_add(
