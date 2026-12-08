@@ -19,8 +19,12 @@ export function qrSvg(text: string): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" shape-rendering="crispEdges"><rect width="${size}" height="${size}" fill="#fff"/><path d="${path}" fill="#000"/></svg>`;
 }
 
-/** What a scanned QR code asks for. */
-export type Scanned = { kind: 'code'; code: string } | { kind: 'card'; uri: string };
+/**
+ * What a scanned QR code asks for. A code from a FileShare link keeps the
+ * whole link (`uri`): its `?a=` hints say where the other device listens,
+ * so pairing works even without the rendezvous server.
+ */
+export type Scanned = { kind: 'code'; code: string; uri?: string } | { kind: 'card'; uri: string };
 
 const CODE = /^\d{1,7}-[a-z]+(?:-[a-z]+){1,6}$/;
 
@@ -31,8 +35,11 @@ const CODE = /^\d{1,7}-[a-z]+(?:-[a-z]+){1,6}$/;
 export function parseScanned(raw: string): Scanned | null {
   const text = raw.trim();
   if (text.startsWith('fileshare://code/')) {
-    const code = decodeURIComponent(text.slice('fileshare://code/'.length)).toLowerCase();
-    return CODE.test(code) ? { kind: 'code', code } : null;
+    // The code is the path; address hints follow in the query.
+    const path = text.slice('fileshare://code/'.length).split(/[?#]/)[0];
+    const code = decodeURIComponent(path).toLowerCase();
+    if (!CODE.test(code)) return null;
+    return text.length > 'fileshare://code/'.length + path.length ? { kind: 'code', code, uri: text } : { kind: 'code', code };
   }
   if (text.startsWith('fileshare://peer/')) return { kind: 'card', uri: text };
   try {
