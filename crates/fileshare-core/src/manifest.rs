@@ -113,7 +113,7 @@ impl Manifest {
 
     /// Structural validation applied to every manifest that is received.
     pub fn validate(&self) -> Result<()> {
-        if self.version != crate::PROTOCOL_VERSION {
+        if self.version != crate::PROTOCOL_VERSION && self.version != crate::PROTOCOL_VERSION_CDC {
             return Err(Error::Unsupported(format!("manifest version {}", self.version)));
         }
         if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&self.chunk_size) {
@@ -396,6 +396,54 @@ pub fn build_manifest(
     };
     m.validate()?;
     Ok((m, all_hashes))
+}
+
+/// Build (and FastCDC-chunk) a `v3` manifest for the given sources.
+pub fn build_cdc_manifest(
+    identity: &Identity,
+    sources: &[SourceFile],
+    recipient: Option<PeerId>,
+    message: Option<String>,
+) -> Result<(Manifest, Vec<Vec<(u32, Hash)>>)> {
+    let mut files = Vec::with_capacity(sources.len());
+    let mut all_chunks = Vec::with_capacity(sources.len());
+    for s in sources {
+        let meta = std::fs::metadata(&s.path)?;
+        let (size, descs) = crate::cdc::chunk_file(
+            &s.path,
+            crate::cdc::CDC_MIN_SIZE as usize,
+            crate::cdc::CDC_AVG_SIZE as usize,
+            crate::cdc::CDC_MAX_SIZE as usize,
+        )?;
+        let root = crate::cdc::cdc_file_root(&descs);
+        let pairs: Vec<(u32, Hash)> = descs.into_iter().map(|c| (c.len, c.hash)).collect();
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            Some(meta.permissions().mode() & 0o777)
+        };
+        #[cfg(not(unix))]
+        let mode = None;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64);
+        files.push(FileEntry { path: s.rel.clone(), size, root, mode, mtime, mime: None });
+        all_chunks.push(pairs);
+    }
+    let m = Manifest {
+        version: crate::PROTOCOL_VERSION_CDC,
+        transfer_id: TransferId::random(),
+        sender: identity.peer_id(),
+        recipient,
+        created_at: crate::store::now_secs(),
+        chunk_size: crate::cdc::CDC_MAX_SIZE,
+        files,
+        message,
+    };
+    m.validate()?;
+    Ok((m, all_chunks))
 }
 
 #[cfg(test)]

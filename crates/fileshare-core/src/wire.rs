@@ -99,6 +99,10 @@ pub enum Msg {
     /// peers whose Hello lists "have"). Lets the sender show what really
     /// arrived, not just what it sent.
     Have { id: TransferId, file: u32, ranges: Vec<ChunkRange> },
+    /// Receiver (CDC v3): ask for `(len, hash)` chunk descriptors for a file.
+    GetChunkMap { id: TransferId, file: u32, start: u64, count: u32 },
+    /// Sender (CDC v3): reply with `(len, hash)` chunk descriptors.
+    ChunkMap { id: TransferId, file: u32, start: u64, chunks: Vec<(u32, Hash)> },
 }
 
 impl Msg {
@@ -127,8 +131,16 @@ impl Msg {
             Msg::Hashes { hashes, .. } if hashes.len() > MAX_HASHES_PER_MSG as usize => {
                 Err(Error::malformed("too many hashes"))
             }
-            Msg::GetHashes { count, .. } if *count > MAX_HASHES_PER_MSG => {
+            Msg::GetHashes { count, .. } | Msg::GetChunkMap { count, .. } if *count > MAX_HASHES_PER_MSG => {
                 Err(Error::malformed("too many hashes requested"))
+            }
+            Msg::ChunkMap { chunks, .. }
+                if chunks.len() > MAX_HASHES_PER_MSG as usize
+                    || chunks
+                        .iter()
+                        .any(|&(len, _)| len == 0 || len > crate::manifest::MAX_CHUNK_SIZE) =>
+            {
+                Err(Error::malformed("invalid chunk map entry"))
             }
             Msg::Request { ranges, .. } | Msg::Have { ranges, .. } if ranges.len() > MAX_RANGES => {
                 Err(Error::malformed("too many ranges"))
