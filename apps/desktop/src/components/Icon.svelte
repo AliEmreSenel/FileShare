@@ -17,7 +17,9 @@
     | 'back'
     | 'inbox'
     | 'qr'
-    | 'alert';
+    | 'alert'
+    | 'camera'
+    | 'wifi';
   export let size = 20;
 </script>
 
@@ -56,6 +58,12 @@
     <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
   {:else if name === 'check'}
     <path d="M20 6 9 17l-5-5" />
+  {:else if name === 'camera'}
+    <path d="M4 8h3l2-3h6l2 3h3v11H4z" />
+    <circle cx="12" cy="13" r="3.5" />
+  {:else if name === 'wifi'}
+    <path d="M2.5 9a14 14 0 0 1 19 0M5.5 12.5a9.5 9.5 0 0 1 13 0M8.5 16a5 5 0 0 1 7 0" />
+    <path d="M12 19.5v.01" />
   {:else if name === 'alert'}
     <circle cx="12" cy="12" r="9" />
     <path d="M12 7.5v5.5M12 16.5v.01" />

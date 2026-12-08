@@ -14,6 +14,7 @@ import type {
   TransferSummary,
 } from './types';
 import { keepStorage, noteTransfer, persistentSink, restoreDownloads } from './web-downloads';
+import { qrSvg } from './qr';
 
 type Client = any;
 type Listener = (ev: BackendEvent) => void;
@@ -307,7 +308,10 @@ export const webApi = {
   },
   createCode: async (ttlSecs?: number | null): Promise<CodeWithQr> => {
     const slot = await (await start()).client.createCode((ttlSecs ?? 600) * 1000);
-    return { code: slot.code, qr_uri: `fileshare://code/${slot.code}`, qr_svg: '' };
+    // A web link: any phone camera opens it (in the app or the browser),
+    // and the code stays in the # part, which never reaches the server.
+    const link = `${location.origin}/#code=${slot.code}`;
+    return { code: slot.code, qr_uri: link, qr_svg: qrSvg(link) };
   },
   pairCode: async (code: string) => {
     const l = await start();
@@ -318,7 +322,7 @@ export const webApi = {
   myQr: async (): Promise<QrPayload> => {
     const l = await start();
     const uri = `fileshare://peer/${l.client.peer}?a=${encodeURIComponent(relayAddress(l.client.peer))}&n=${encodeURIComponent(deviceName())}`;
-    return { uri, svg: '' };
+    return { uri, svg: qrSvg(uri) };
   },
   importQr: async (uri: string) => {
     const u = new URL(uri.trim());
