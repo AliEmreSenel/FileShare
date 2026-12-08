@@ -9,6 +9,14 @@ license.workspace = true
 name = "fileshare_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+default = ["mobile-entry"]
+# Export `start_app` for the iOS/Android shell. Builds that wrap this crate
+# to add daemon extensions turn it off and export their own.
+mobile-entry = []
+# Serve the bundled frontend instead of the dev server.
+custom-protocol = ["tauri/custom-protocol"]
+
 [[bin]]
 name = "fileshare-desktop"
 path = "src/main.rs"

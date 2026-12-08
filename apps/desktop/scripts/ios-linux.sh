@@ -119,11 +119,13 @@ if [[ "$CONFIG" == "Release" ]]; then
 fi
 # Only the static library is linked into the app; the cdylib would need a
 # Mach-O linker on this host.
-cargo rustc --manifest-path "$TAURI_DIR/Cargo.toml" \
+# IOS_RUST_MANIFEST / IOS_CARGO_FEATURES let a crate wrapping this app (one
+# that adds daemon extensions) be built the same way.
+cargo rustc --manifest-path "${IOS_RUST_MANIFEST:-$TAURI_DIR/Cargo.toml}" \
   --target aarch64-apple-ios \
   --lib \
   --crate-type staticlib \
-  --features tauri/custom-protocol \
+  --features "${IOS_CARGO_FEATURES:-custom-protocol}" \
   $CARGO_PROFILE_FLAG \
   -- --print native-static-libs
 

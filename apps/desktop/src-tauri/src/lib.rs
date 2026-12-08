@@ -226,7 +226,30 @@ fn spawn_event_stream(
     });
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// Daemon extensions for the in-app daemon on phones (see [`run_with_extensions`]).
+#[cfg(any(target_os = "ios", target_os = "android"))]
+static EXTENSIONS: std::sync::OnceLock<Vec<Arc<dyn fileshare_daemon::extension::DaemonExtension>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn daemon_extensions() -> Vec<Arc<dyn fileshare_daemon::extension::DaemonExtension>> {
+    EXTENSIONS.get().cloned().unwrap_or_default()
+}
+
+/// The daemon crate, for builds that add extensions.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub use fileshare_daemon;
+
+/// Run the app with extensions plugged into the in-app daemon. A build that
+/// adds extensions disables the `mobile-entry` feature and exports its own
+/// `start_app` calling this.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub fn run_with_extensions(extensions: Vec<Arc<dyn fileshare_daemon::extension::DaemonExtension>>) {
+    let _ = EXTENSIONS.set(extensions);
+    run();
+}
+
+#[cfg_attr(all(mobile, feature = "mobile-entry"), tauri::mobile_entry_point)]
 pub fn run() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
@@ -345,6 +368,15 @@ pub fn run() {
             commands::preview_offer_paths,
             commands::take_pending_deep_links,
             commands::take_pending_shared_paths,
+            commands::blip_status,
+            commands::blip_request_code,
+            commands::blip_login,
+            commands::blip_logout,
+            commands::blip_people,
+            commands::blip_search,
+            commands::blip_save_contact,
+            commands::blip_forget_contact,
+            commands::blip_send,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FileShare");

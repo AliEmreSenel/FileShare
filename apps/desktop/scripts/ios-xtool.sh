@@ -29,13 +29,16 @@ FLAGS=()
 TARGET_DIR="${CARGO_TARGET_DIR:-$TAURI_DIR/target}"
 PROFILE=release
 [[ "$CONFIG" == Debug ]] && PROFILE=debug
-LIB="$TARGET_DIR/aarch64-apple-ios/$PROFILE/libfileshare_desktop_lib.a"
+# A wrapping crate (IOS_RUST_MANIFEST) names its library IOS_RUST_LIB; the
+# Swift package links it under the app's own name.
+MANIFEST="${IOS_RUST_MANIFEST:-$TAURI_DIR/Cargo.toml}"
+LIB="$TARGET_DIR/aarch64-apple-ios/$PROFILE/${IOS_RUST_LIB:-libfileshare_desktop_lib.a}"
 mkdir -p "$IOS_DIR/RustLib"
-cp -f "$LIB" "$IOS_DIR/RustLib/"
+cp -f "$LIB" "$IOS_DIR/RustLib/libfileshare_desktop_lib.a"
 
 # Swift sources of the exact crate versions the Rust library was built with.
 crate_dir() {
-  cargo metadata --manifest-path "$TAURI_DIR/Cargo.toml" --format-version 1 --filter-platform aarch64-apple-ios \
+  cargo metadata --manifest-path "$MANIFEST" --format-version 1 --filter-platform aarch64-apple-ios \
     | python3 -c "import json,sys; m=json.load(sys.stdin); print(next(p['manifest_path'] for p in m['packages'] if p['name']==sys.argv[1]).rsplit('/',1)[0])" "$1"
 }
 vendor() { # <name> <source dir>
