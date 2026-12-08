@@ -74,6 +74,15 @@ impl Bitmap {
         assert!(i < self.len, "bitmap index out of range");
         self.words[(i / 64) as usize] |= 1 << (i % 64);
     }
+    pub fn clear(&mut self, i: u64) {
+        if i < self.len {
+            self.words[(i / 64) as usize] &= !(1 << (i % 64));
+        }
+    }
+    /// Set indices, in order.
+    pub fn ones(&self) -> impl Iterator<Item = u64> + '_ {
+        (0..self.len).filter(|&i| self.get(i))
+    }
     pub fn count(&self) -> u64 {
         self.words.iter().map(|w| w.count_ones() as u64).sum()
     }
@@ -158,6 +167,49 @@ pub struct TransferRecord {
     pub notify_pending: bool,
     pub created_at: u64,
     pub updated_at: u64,
+    /// Why the transfer paused itself (disk full, folder gone ...), shown
+    /// to the user until it is resumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_reason: Option<String>,
+    /// This transfer's own speed limit in bytes per second (upload for a
+    /// sender, download for a receiver).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<u64>,
+    /// Keep going on a metered network (mobile data) even when transfers
+    /// are set to wait for an unmetered one.
+    #[serde(default)]
+    pub allow_metered: bool,
+    /// Receiver: per-file download priority (files not listed are Normal).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub priority: std::collections::BTreeMap<u32, FilePriority>,
+}
+
+/// Bytes per second each way; `None` means no limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download: Option<u64>,
+}
+
+impl RateLimits {
+    pub fn is_unlimited(&self) -> bool {
+        self.upload.is_none() && self.download.is_none()
+    }
+}
+
+/// How eagerly a receiver fetches a file, as in a torrent client. Higher
+/// priority files are fetched first, so they finish (and can be opened)
+/// before the rest; `Skip` is not fetched at all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FilePriority {
+    Skip,
+    Low,
+    #[default]
+    Normal,
+    High,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -178,6 +230,9 @@ pub struct PeerEntry {
     /// Preferred local identity slug for outbound sends to this contact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_identity: Option<String>,
+    /// Speed limits for everything exchanged with this device.
+    #[serde(default, skip_serializing_if = "RateLimits::is_unlimited")]
+    pub limits: RateLimits,
     pub addresses: Vec<Address>,
     pub last_seen: u64,
 }

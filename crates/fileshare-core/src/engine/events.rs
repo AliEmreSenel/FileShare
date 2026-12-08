@@ -3,7 +3,7 @@
 use crate::{
     id::PeerId,
     manifest::TransferId,
-    store::Status,
+    store::{FilePriority, Status},
     transport::LinkInfo,
     wire::Role,
 };
@@ -26,6 +26,9 @@ pub struct FileSummary {
     /// Why this file could not be sent, if it could not.
     #[serde(default)]
     pub failed: Option<String>,
+    /// Receiver: download priority.
+    #[serde(default)]
+    pub priority: FilePriority,
 }
 
 /// Where one file sits in a [`TransferMap`].
@@ -87,6 +90,21 @@ pub struct TransferSummary {
     /// Paths currently carrying this transfer (direct/relayed, transport).
     pub paths: Vec<LinkInfo>,
     pub created_at: u64,
+    /// Why this side paused itself (disk full ...), until resumed.
+    #[serde(default)]
+    pub paused_reason: Option<String>,
+    /// Held until the network is no longer metered (mobile data).
+    #[serde(default)]
+    pub waiting_for_unmetered: bool,
+    /// Allowed to use a metered network anyway.
+    #[serde(default)]
+    pub allow_metered: bool,
+    /// This transfer's own speed limit, bytes per second.
+    #[serde(default)]
+    pub rate_limit: Option<u64>,
+    /// Received data from before a restart is being checked.
+    #[serde(default)]
+    pub checking: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

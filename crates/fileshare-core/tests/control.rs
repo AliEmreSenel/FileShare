@@ -1,0 +1,452 @@
+//! Speed limits, metered networks, file priorities, and resuming after
+//! crashes that hit at awkward moments.
+
+use fileshare_core::{
+    discovery::MemDiscovery,
+    engine::{AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions, TransferSummary},
+    manifest::TransferId,
+    store::{FilePriority, RateLimits, Status},
+    transport::MemNetwork,
+    Identity,
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+struct Peer {
+    node: Node,
+    dir: PathBuf,
+    seed: [u8; 32],
+    name: String,
+    _tmp: tempfile::TempDir,
+}
+
+fn cfg(dir: &Path) -> NodeConfig {
+    let mut c = NodeConfig::new(dir.join("state"), dir.join("downloads"));
+    c.chunk_size = 4096;
+    c.max_inflight = 16;
+    c.request_timeout = Duration::from_millis(1500);
+    c.idle_timeout = Duration::from_secs(5);
+    c.keepalive = Duration::from_secs(1);
+    c.dial_timeout = Duration::from_secs(2);
+    c.handshake_timeout = Duration::from_secs(3);
+    c.reconnect_base = Duration::from_millis(20);
+    c.reconnect_max = Duration::from_millis(300);
+    c.tick = Duration::from_millis(25);
+    c.flush_every = 8;
+    c.probe_timeout = Duration::from_millis(800);
+    // Random test data doesn't compress; skip trying.
+    c.compress = false;
+    c
+}
+
+async fn start(net: &MemNetwork, disc: &MemDiscovery, name: &str, dir: &Path, seed: [u8; 32]) -> Node {
+    NodeBuilder::new(Identity::from_seed(seed), cfg(dir))
+        .transport(Arc::new(net.transport(name)))
+        .discovery(Arc::new(disc.clone()))
+        .start()
+        .await
+        .unwrap()
+}
+
+async fn peer(net: &MemNetwork, disc: &MemDiscovery, name: &str) -> Peer {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let seed = Identity::generate().seed();
+    let node = start(net, disc, name, &dir, seed).await;
+    node.announce().await;
+    Peer { node, dir, seed, name: name.into(), _tmp: tmp }
+}
+
+impl Peer {
+    async fn restart(&mut self, net: &MemNetwork, disc: &MemDiscovery) {
+        self.node.shutdown();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        self.node = start(net, disc, &self.name, &self.dir, self.seed).await;
+        self.node.announce().await;
+    }
+}
+
+/// Incompressible bytes, different for each `seed`.
+fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+/// `names` with sizes under `root/set`; returns the folder and contents.
+fn write_files(root: &Path, files: &[(&str, usize)]) -> (PathBuf, Vec<(String, Vec<u8>)>) {
+    let dir = root.join("set");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut out = Vec::new();
+    for (i, (name, len)) in files.iter().enumerate() {
+        let data = noise(*len, i as u64 + 1);
+        std::fs::write(dir.join(name), &data).unwrap();
+        out.push((format!("set/{name}"), data));
+    }
+    (dir, out)
+}
+
+async fn wait(node: &Node, id: TransferId, secs: u64, what: &str, pred: impl Fn(&TransferSummary) -> bool) -> TransferSummary {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(t) = node.transfer(&id) {
+            if pred(&t) {
+                return t;
+            }
+            if tokio::time::Instant::now() > deadline {
+                panic!("timeout waiting for {what}; state: {:?} {}/{} {:?}", t.status, t.bytes_done, t.bytes_total, t.paused_reason);
+            }
+        } else if tokio::time::Instant::now() > deadline {
+            panic!("timeout waiting for {what}: transfer unknown");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Offer `src` from `a` to `b` and wait until `b` has it to decide on.
+async fn offer(a: &Peer, b: &Peer, src: &Path) -> TransferId {
+    let mut ev = b.node.subscribe();
+    let id = a.node.send(b.node.peer_id(), vec![src.to_path_buf()], SendOptions::default()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(Event::OfferReceived { transfer }) = ev.recv().await {
+                if transfer.id == id {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("offer not received");
+    id
+}
+
+fn received(b: &Peer, rel: &str) -> Option<Vec<u8>> {
+    std::fs::read(b.dir.join("downloads").join(rel)).ok()
+}
+
+fn check_received(b: &Peer, files: &[(String, Vec<u8>)]) {
+    for (rel, data) in files {
+        let got = received(b, rel).unwrap_or_else(|| panic!("{rel} missing"));
+        assert!(got == *data, "content mismatch in {rel}");
+    }
+}
+
+/// Nothing named `name (1).ext` and the like: no file was fetched twice.
+fn assert_no_duplicates(b: &Peer) {
+    let dir = b.dir.join("downloads").join("set");
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        assert!(!n.contains(" ("), "duplicate download {n}");
+    }
+}
+
+async fn setup(files: &[(&str, usize)]) -> (MemNetwork, MemDiscovery, Peer, Peer, PathBuf, Vec<(String, Vec<u8>)>) {
+    let net = MemNetwork::new();
+    let disc = MemDiscovery::default();
+    let a = peer(&net, &disc, "a").await;
+    let b = peer(&net, &disc, "b").await;
+    let (src, data) = write_files(&a.dir.join("src"), files);
+    (net, disc, a, b, src, data)
+}
+
+async fn timed_transfer(a: &Peer, b: &Peer, src: &Path, before_accept: impl FnOnce(TransferId)) -> Duration {
+    let id = offer(a, b, src).await;
+    before_accept(id);
+    let started = Instant::now();
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    wait(&b.node, id, 60, "receiver complete", |t| t.status == Status::Completed).await;
+    started.elapsed()
+}
+
+// -- Speed limits -----------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transfer_upload_limit_paces_the_sender() {
+    let (_n, _d, a, b, src, files) = setup(&[("big.bin", 450_000)]).await;
+    let a_node = a.node.clone();
+    // 150 kB/s with a one second burst: about 2 s for 450 kB.
+    let took = timed_transfer(&a, &b, &src, move |id| a_node.set_transfer_rate_limit(id, Some(150_000)).unwrap()).await;
+    check_received(&b, &files);
+    assert!(took >= Duration::from_millis(1700), "limit not applied: {took:?}");
+    assert!(took <= Duration::from_secs(8), "far slower than the limit: {took:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_smallest_of_node_device_and_transfer_limits_wins() {
+    let (_n, _d, a, b, src, files) = setup(&[("big.bin", 450_000)]).await;
+    // Receiver: node 2 MB/s, this device 150 kB/s, this transfer 1 MB/s.
+    b.node.set_rate_limits(RateLimits { upload: None, download: Some(2_000_000) });
+    b.node.set_peer_rate_limits(a.node.peer_id(), RateLimits { upload: None, download: Some(150_000) });
+    let b_node = b.node.clone();
+    let took = timed_transfer(&a, &b, &src, move |id| b_node.set_transfer_rate_limit(id, Some(1_000_000)).unwrap()).await;
+    check_received(&b, &files);
+    assert!(took >= Duration::from_millis(1700), "device limit not applied: {took:?}");
+    assert!(took <= Duration::from_secs(8), "far slower than the limit: {took:?}");
+    assert_eq!(b.node.peers().iter().find(|p| p.peer == Some(a.node.peer_id())).unwrap().limits.download, Some(150_000));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_upload_limit_applies_and_lifting_it_speeds_up() {
+    let (_n, _d, a, b, src, files) = setup(&[("big.bin", 600_000)]).await;
+    a.node.set_rate_limits(RateLimits { upload: Some(20_000), download: None });
+    let id = offer(&a, &b, &src).await;
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mid = b.node.transfer(&id).unwrap();
+    // A 20 kB/s burst plus two seconds: well under 100 kB.
+    assert!(mid.bytes_done < 100_000, "upload limit ignored: {} bytes", mid.bytes_done);
+    a.node.set_rate_limits(RateLimits::default());
+    wait(&b.node, id, 20, "complete once unlimited", |t| t.status == Status::Completed).await;
+    check_received(&b, &files);
+}
+
+// -- Metered networks -------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metered_network_holds_downloads_until_allowed_or_unmetered() {
+    let (_n, _d, a, b, src, files) = setup(&[("one.bin", 200_000), ("two.bin", 200_000)]).await;
+    b.node.set_pause_on_metered(true);
+    b.node.set_metered(true);
+    let id = offer(&a, &b, &src).await;
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    let held = wait(&b.node, id, 10, "held", |t| t.waiting_for_unmetered).await;
+    assert!(!held.paused_local, "a hold is not a user pause");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(b.node.transfer(&id).unwrap().bytes_done, 0, "downloaded on a metered network");
+    // The sender sees an ordinary pause from the other side.
+    wait(&a.node, id, 10, "sender sees pause", |t| t.paused_remote).await;
+
+    // The user lets this one transfer use mobile data.
+    b.node.set_allow_metered(id, true).unwrap();
+    wait(&b.node, id, 10, "progress once allowed", |t| t.bytes_done > 0 && !t.waiting_for_unmetered).await;
+    // Taking that back holds it again; Wi-Fi coming back releases it.
+    b.node.set_allow_metered(id, false).unwrap();
+    wait(&b.node, id, 10, "held again", |t| t.waiting_for_unmetered || t.status == Status::Completed).await;
+    b.node.set_metered(false);
+    wait(&b.node, id, 30, "complete when unmetered", |t| t.status == Status::Completed).await;
+    check_received(&b, &files);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metered_sender_stops_sending_and_a_user_pause_survives_the_release() {
+    let (_n, _d, a, b, src, files) = setup(&[("big.bin", 600_000)]).await;
+    a.node.set_rate_limits(RateLimits { upload: Some(100_000), download: None });
+    a.node.set_pause_on_metered(true);
+    let id = offer(&a, &b, &src).await;
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    wait(&b.node, id, 10, "some progress", |t| t.bytes_done > 0).await;
+    a.node.set_metered(true);
+    wait(&b.node, id, 10, "receiver sees the hold", |t| t.paused_remote).await;
+    let at = b.node.transfer(&id).unwrap().bytes_done;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    // Chunks already on the wire may land; nothing new is sent.
+    assert!(b.node.transfer(&id).unwrap().bytes_done <= at + 16 * 4096, "sender kept sending while metered");
+
+    // The user pauses too: leaving the metered network must not resume it.
+    a.node.pause(id).unwrap();
+    a.node.set_rate_limits(RateLimits::default());
+    a.node.set_metered(false);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let t = a.node.transfer(&id).unwrap();
+    assert!(t.paused_local && !t.waiting_for_unmetered);
+    assert!(b.node.transfer(&id).unwrap().paused_remote);
+    a.node.resume(id).unwrap();
+    wait(&b.node, id, 30, "complete", |t| t.status == Status::Completed).await;
+    check_received(&b, &files);
+}
+
+// -- Priorities -------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn high_priority_files_finish_first_and_skipped_ones_are_not_fetched() {
+    let (_n, _d, a, b, src, files) = setup(&[("a.bin", 150_000), ("b.bin", 150_000), ("c.bin", 150_000)]).await;
+    // Slow enough that the order is visible.
+    a.node.set_rate_limits(RateLimits { upload: Some(250_000), download: None });
+    let id = offer(&a, &b, &src).await;
+    let t = b.node.transfer(&id).unwrap();
+    let index = |name: &str| t.files.iter().find(|f| f.path.ends_with(name)).unwrap().index;
+    let (ia, ib, ic) = (index("a.bin"), index("b.bin"), index("c.bin"));
+    // Decided before accepting, like ticking files in a torrent client.
+    b.node.set_file_priority(id, &[ic], FilePriority::High).unwrap();
+    b.node.set_file_priority(id, &[ia], FilePriority::Skip).unwrap();
+    let mut ev = b.node.subscribe();
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    let mut order = Vec::new();
+    let done = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match ev.recv().await {
+                Ok(Event::FileCompleted { id: i, index, .. }) if i == id => order.push(index),
+                Ok(Event::TransferUpdated { transfer }) if transfer.id == id && transfer.status == Status::Completed => return transfer,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("transfer did not complete");
+    assert_eq!(order, vec![ic, ib], "high priority file must finish first");
+    assert!(received(&b, "set/a.bin").is_none(), "skipped file was downloaded");
+    check_received(&b, &files[1..]);
+    let skipped = &done.files[ia as usize];
+    assert_eq!(skipped.priority, FilePriority::Skip);
+    assert!(skipped.failed.as_deref().unwrap().contains("Skipped"));
+    // Progress counts only what was wanted.
+    assert_eq!(done.bytes_total, 300_000);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn skipping_the_last_open_file_completes_the_transfer() {
+    let (_n, _d, a, b, src, files) = setup(&[("a.bin", 20_000), ("b.bin", 400_000)]).await;
+    a.node.set_rate_limits(RateLimits { upload: Some(60_000), download: None });
+    let id = offer(&a, &b, &src).await;
+    let t = b.node.transfer(&id).unwrap();
+    let ib = t.files.iter().find(|f| f.path.ends_with("b.bin")).unwrap().index;
+    let ia = t.files.iter().find(|f| f.path.ends_with("a.bin")).unwrap().index;
+    b.node.set_file_priority(id, &[ia], FilePriority::High).unwrap();
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    wait(&b.node, id, 20, "a.bin done", |t| t.files[ia as usize].complete).await;
+    b.node.set_file_priority(id, &[ib], FilePriority::Skip).unwrap();
+    wait(&b.node, id, 10, "completed", |t| t.status == Status::Completed).await;
+    wait(&a.node, id, 10, "sender completed", |t| t.status == Status::Completed).await;
+    check_received(&b, &files[..1]);
+    // Only the sender decides nothing; the receiver can't be overruled.
+    assert!(a.node.set_file_priority(id, &[ia], FilePriority::High).is_err());
+}
+
+// -- Resuming after crashes -------------------------------------------------
+
+/// A crash after the receiver recorded where a finished file goes but
+/// before it moved the file there: the restart finishes the move instead of
+/// downloading the file again under a new name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crash_between_recording_and_moving_a_file_finishes_the_move() {
+    let (net, disc, a, mut b, src, files) = setup(&[("a.bin", 30_000), ("b.bin", 600_000)]).await;
+    a.node.set_rate_limits(RateLimits { upload: Some(100_000), download: None });
+    let id = offer(&a, &b, &src).await;
+    let t = b.node.transfer(&id).unwrap();
+    let ia = t.files.iter().find(|f| f.path.ends_with("a.bin")).unwrap().index;
+    b.node.set_file_priority(id, &[ia], FilePriority::High).unwrap();
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    let t = wait(&b.node, id, 20, "a.bin done", |t| t.files[ia as usize].complete).await;
+    let dest = t.files[ia as usize].destination.clone().unwrap();
+    assert!(t.status == Status::Active);
+    b.node.shutdown();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Put the state back to "recorded, not moved yet".
+    let staged = b.dir.join("downloads").join(format!(".fileshare-{id}")).join(format!("{ia}.part"));
+    std::fs::rename(&dest, &staged).unwrap();
+    b.restart(&net, &disc).await;
+    a.node.set_rate_limits(RateLimits::default());
+    wait(&b.node, id, 30, "complete after restart", |t| t.status == Status::Completed).await;
+    check_received(&b, &files);
+    assert_no_duplicates(&b);
+}
+
+/// Chunks the receiver had stored are checked again after a restart; one
+/// damaged on disk while the app was closed is fetched again, and the
+/// finished file is still exact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn damaged_staging_data_is_found_and_refetched_after_restart() {
+    let (net, disc, a, mut b, src, files) = setup(&[("big.bin", 600_000)]).await;
+    a.node.set_rate_limits(RateLimits { upload: Some(150_000), download: None });
+    let id = offer(&a, &b, &src).await;
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    wait(&b.node, id, 20, "some progress", |t| t.bytes_done > 120_000).await;
+    b.node.shutdown();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let staged = b.dir.join("downloads").join(format!(".fileshare-{id}")).join("0.part");
+    let mut data = std::fs::read(&staged).unwrap();
+    for byte in &mut data[100..200] {
+        *byte ^= 0xFF;
+    }
+    std::fs::write(&staged, &data).unwrap();
+
+    b.node = start(&net, &disc, &b.name, &b.dir, b.seed).await;
+    let mut ev = b.node.subscribe();
+    b.node.announce().await;
+    a.node.set_rate_limits(RateLimits::default());
+    let warned = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(Event::Warning { message, .. }) = ev.recv().await {
+                if message.contains("didn't match after the restart") {
+                    return message;
+                }
+            }
+        }
+    })
+    .await
+    .expect("no warning about the damaged piece");
+    assert!(warned.contains("big.bin"), "{warned}");
+    wait(&b.node, id, 30, "complete", |t| t.status == Status::Completed).await;
+    check_received(&b, &files);
+}
+
+/// Restart, kill and restart again many times at random points: the result
+/// is always exact and nothing is downloaded twice under another name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_receiver_crashes_at_random_points() {
+    let (net, disc, mut a, mut b, src, files) =
+        setup(&[("a.bin", 5_000), ("b.bin", 120_000), ("c.bin", 1), ("d.bin", 0), ("e.bin", 250_000)]).await;
+    a.node.set_rate_limits(RateLimits { upload: Some(400_000), download: None });
+    let id = offer(&a, &b, &src).await;
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    for round in 0..8u64 {
+        tokio::time::sleep(Duration::from_millis(60 + (round * 37) % 150)).await;
+        if b.node.transfer(&id).is_some_and(|t| t.status == Status::Completed) {
+            break;
+        }
+        b.restart(&net, &disc).await;
+        if round % 3 == 2 {
+            a.restart(&net, &disc).await;
+            a.node.set_rate_limits(RateLimits { upload: Some(400_000), download: None });
+        }
+    }
+    wait(&b.node, id, 60, "complete after crashes", |t| t.status == Status::Completed).await;
+    check_received(&b, &files);
+    assert_no_duplicates(&b);
+    let leftovers = std::fs::read_dir(b.dir.join("downloads"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".fileshare-"))
+        .count();
+    assert_eq!(leftovers, 0, "staging left behind");
+}
+
+// -- Clear reasons ----------------------------------------------------------
+
+/// A folder that can't be written pauses the transfer (nothing is lost)
+/// and says why and what to do; once fixed, resuming finishes it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unwritable_folder_pauses_with_a_clear_reason() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_n, _d, a, b, src, files) = setup(&[("big.bin", 100_000)]).await;
+    let downloads = b.dir.join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    std::fs::set_permissions(&downloads, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(downloads.join("probe"), b"x").is_ok() {
+        // Running as root: permissions aren't enforced, nothing to test.
+        std::fs::set_permissions(&downloads, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let id = offer(&a, &b, &src).await;
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    let t = wait(&b.node, id, 10, "paused with a reason", |t| t.paused_reason.is_some()).await;
+    let reason = t.paused_reason.unwrap();
+    assert!(reason.contains("isn't allowed to write") && reason.contains("big.bin") && reason.contains("resume"), "{reason}");
+    assert!(t.paused_local && t.status == Status::Active);
+    std::fs::set_permissions(&downloads, std::fs::Permissions::from_mode(0o755)).unwrap();
+    b.node.resume(id).unwrap();
+    let t = wait(&b.node, id, 20, "complete", |t| t.status == Status::Completed).await;
+    assert!(t.paused_reason.is_none());
+    check_received(&b, &files);
+}
