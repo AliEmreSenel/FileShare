@@ -4,7 +4,8 @@
 use crate::pass::SignedRelayPass;
 use crate::proto::{
     auth_signing_input, decode_relay_frame, encode_relay_frame, B64Bytes, ClientMsg, Limits,
-    MailboxEntry, RelayAccess, RelayUsage, ServerMsg, MAX_RELAY_FRAME_BYTES, MAX_TEXT_FRAME_BYTES,
+    MailboxEntry, RelayAccess, RelayUsage, ServerMsg, TurnCredential, MAX_RELAY_FRAME_BYTES,
+    MAX_TEXT_FRAME_BYTES,
 };
 use axum::{
     extract::{
@@ -59,6 +60,35 @@ pub struct HubConfig {
     /// enable behind a reverse proxy that sets them.
     pub trust_proxy_headers: bool,
     pub relay: RelayPolicy,
+    /// Issue TURN logins to peers that may relay.
+    pub turn: Option<TurnIssuer>,
+}
+
+/// Mints TURN REST logins for a TURN server that shares `secret`.
+#[derive(Clone)]
+pub struct TurnIssuer {
+    pub secret: Vec<u8>,
+    /// `turn:host:port` URIs handed to clients.
+    pub urls: Vec<String>,
+    pub ttl: Duration,
+}
+
+impl std::fmt::Debug for TurnIssuer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnIssuer").field("urls", &self.urls).field("ttl", &self.ttl).finish_non_exhaustive()
+    }
+}
+
+impl TurnIssuer {
+    pub fn credential(&self, peer: &PeerId, now: u64) -> TurnCredential {
+        use hmac::{Hmac, Mac};
+        let expires = now.saturating_add(self.ttl.as_secs().max(60));
+        let username = format!("{expires}:{peer}");
+        let mut mac = Hmac::<sha1::Sha1>::new_from_slice(&self.secret).expect("HMAC takes any key length");
+        mac.update(username.as_bytes());
+        let password = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, mac.finalize().into_bytes());
+        TurnCredential { urls: self.urls.clone(), username, password, expires }
+    }
 }
 
 impl Default for HubConfig {
@@ -76,6 +106,7 @@ impl Default for HubConfig {
             max_connections_per_ip: 64,
             trust_proxy_headers: false,
             relay: RelayPolicy::default(),
+            turn: None,
         }
     }
 }
@@ -644,6 +675,20 @@ impl Hub {
         g
     }
 
+    /// TURN logins for `peer`: issued when the hub has a TURN secret and the
+    /// peer may open relay channels itself (TURN relays like the hub does).
+    fn turn_for(&self, peer: &PeerId, now: u64) -> Vec<TurnCredential> {
+        let Some(issuer) = self.config.turn.as_ref().filter(|t| !t.urls.is_empty()) else {
+            return Vec::new();
+        };
+        let allowed = self.state.lock().unwrap().grants.get(peer).is_some_and(|g| g.authorized_at(now));
+        if allowed {
+            vec![issuer.credential(peer, now)]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Relay usage to persist across restarts.
     pub fn relay_usage_snapshot(&self) -> Vec<UsageRecord> {
         let st = self.state.lock().unwrap();
@@ -911,6 +956,7 @@ impl Hub {
 
         let welcome = ServerMsg::Welcome {
             observed: peer_addr.to_string(),
+            turn: self.turn_for(&authed_peer, now_secs()),
         };
         if let Ok(welcome_json) = welcome.encode_json() {
             if stream.send(HubFrame::Text(welcome_json)).await.is_err() {
@@ -1476,6 +1522,10 @@ impl Hub {
                     st.grants.insert(peer, grant);
                 }
                 self.handle_client_msg(conn_id, peer, ClientMsg::RelayUsage { id });
+            }
+            ClientMsg::TurnCredentials { id } => {
+                let turn = self.turn_for(&peer, now);
+                self.send_ctl(conn_id, ServerMsg::TurnCredentials { id, turn });
             }
             ClientMsg::RelayUsage { id } => {
                 let usage = {

@@ -44,7 +44,21 @@ function signalData(data) {
   }
 }
 
-function iceServers(limits) {
+// TURN logins issued in `welcome`: { urls, username, password, expires }.
+function issuedTurn(list) {
+  if (!Array.isArray(list)) return [];
+  const now = Date.now() / 1000;
+  const out = [];
+  for (const c of list.slice(0, 4)) {
+    if (!c || typeof c.username !== "string" || typeof c.password !== "string" || !Array.isArray(c.urls)) continue;
+    if (c.username.length > 256 || c.password.length > 256 || !(c.expires > now)) continue;
+    const urls = c.urls.slice(0, 8).filter((u) => typeof u === "string" && u.length < 512 && /^turns?:[^@\s]+$/.test(u));
+    if (urls.length) out.push({ urls, username: c.username, credential: c.password });
+  }
+  return out;
+}
+
+function iceServers(limits, turnLogins = []) {
   const values = (field) => Array.isArray(limits[field]) ? limits[field].slice(0, 16) : [];
   const stun = values("stun").filter((url) => typeof url === "string" && url.length < 1024
     && /^stuns?:[^/?#@\s]+$/.test(url)).map((urls) => ({ urls }));
@@ -64,7 +78,7 @@ function iceServers(limits) {
       }
     } catch { /* An invalid advertised ICE server cannot disable local candidates. */ }
   }
-  return [...stun, ...turn];
+  return [...stun, ...issuedTurn(turnLogins), ...turn];
 }
 
 async function writable(sendable, ready, limit = BUFFER) {
@@ -90,7 +104,7 @@ class Direct {
     this.candidateCount = 0;
     this.candidateChain = Promise.resolve();
     try {
-      this.pc = new RTCPeerConnection({ iceServers: iceServers(rendezvous.limits) });
+      this.pc = new RTCPeerConnection({ iceServers: iceServers(rendezvous.limits, rendezvous.turn) });
     } catch {
       this.pc = new RTCPeerConnection();
     }
@@ -211,6 +225,7 @@ export class Rendezvous {
     this.nextRequest = 0;
     this.nextChannel = 1;
     this.limits = {};
+    this.turn = [];
     this.maxSignal = MAX_SIGNAL;
     this.online = false;
   }
@@ -247,6 +262,7 @@ export class Rendezvous {
             challenged = true;
             this.authenticate(message).catch((error) => { ready.reject(error); socket.close(); });
           } else if (message.t === "welcome" && challenged) {
+            this.turn = Array.isArray(message.turn) ? message.turn : [];
             this.online = true;
             ready.resolve();
           } else {

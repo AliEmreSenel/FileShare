@@ -10,5 +10,5 @@ pub mod turn;
 #[cfg(feature = "port-mapping")]
 pub mod port_mapping;
 
-pub use ice::{IceConfig, IceTransport, Signaling};
+pub use ice::{IceConfig, IceTransport, Signaling, TurnSource};
 pub use quic::QuicTransport;

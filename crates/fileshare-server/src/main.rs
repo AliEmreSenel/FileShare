@@ -171,8 +171,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_connections_per_ip: cfg.rendezvous.max_connections_per_ip,
             trust_proxy_headers: cfg.rendezvous.trust_proxy_headers,
             relay,
+            turn: cfg.turn_issuer(),
             ..HubConfig::default()
         };
+        if let Some(t) = &hub_cfg.turn {
+            tracing::info!(urls = ?t.urls, "issuing TURN logins to clients");
+        } else if cfg.turn.enabled {
+            tracing::info!("TURN runs without turn.shared_secret: clients get no TURN logins");
+        }
         let hub = Hub::new(identity, hub_cfg);
         let usage_path = cfg.data_dir.join("relay-usage.json");
         if let Ok(bytes) = std::fs::read(&usage_path) {
@@ -1606,6 +1612,7 @@ fn start_turn(t: &config::TurnConfig) -> Option<tokio::task::JoinHandle<()>> {
         tc.relay_advertise_ip = ip;
     }
     tc.allow_private_peers = t.allow_private_peers;
+    tc.relay_ports = t.relay_ports.map(|[lo, hi]| (lo, hi));
     let socket = match NativeSocket::bind(bind) {
         Ok(s) => s,
         Err(e) => {

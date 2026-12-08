@@ -17,8 +17,12 @@ plaintext, because everything relayed is a Noise session end to end.
 S→C {"t":"challenge","nonce":"<b64 32>","server":"<server peer id>","limits":{...}}
 C→S {"t":"auth","peer":"<peer id>","sig":"<b64 sig over 'fileshare v2 rendezvous auth\0' ‖ nonce ‖ server host as sent in Host header>",
      "passes":["fsrp1.…"]}                       // optional, see "Relay access"
-S→C {"t":"welcome","observed":"<ip:port as seen by server>"}
+S→C {"t":"welcome","observed":"<ip:port as seen by server>",
+     "turn":[{"urls":["turn:host:3479"],"username":"<expiry>:<peer id>","password":"<b64>","expires":<unix>}]}
 ```
+
+`turn` is present when the server runs TURN with a shared secret and the
+peer may relay (see "TURN logins").
 
 On error the server sends `{"t":"error","code":"...","message":"..."}` and
 may close the connection. Before the challenge, a server over its session
@@ -123,6 +127,26 @@ S→C {"t":"relay_usage","id":5,"usage":{"authorized":true,"bytes_per_sec":52428
      "day_bytes":0,"day_limit":5368709120,"month_bytes":0,"pass_expires":1797000000}}
 C→S {"t":"present","id":6,"passes":["fsrp1.…"]}     // replace passes mid-session; answered with relay_usage
 ```
+
+## TURN logins
+
+A server that runs its TURN relay with a shared secret gives each
+authenticated peer that may relay its own short-lived login, in `welcome`
+and on request:
+
+```
+C→S {"t":"turn_credentials","id":8}
+S→C {"t":"turn_credentials","id":8,"turn":[{"urls":[...],"username":"...","password":"...","expires":...}]}
+```
+
+This is the TURN REST scheme: `username = "<expiry>:<peer id>"` and
+`password = base64(HMAC-SHA1(secret, username))`, so the TURN relay checks a
+login with the secret alone and refuses it after `expiry`. Logins follow the
+relay policy: under `access = "pass"` or `"allowlist"`, peers that may not
+open relay channels get none. Clients renew a login when it has less than ten
+minutes left, and ask only servers that gave one at authentication (older
+servers do not know the request). Native ICE (QUIC over TURN/UDP) and WebRTC,
+including browsers, use the logins as their last-resort path.
 
 ## Reachability probe
 

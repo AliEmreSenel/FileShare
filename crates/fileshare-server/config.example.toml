@@ -101,8 +101,14 @@ urls = []
 # relay_ip = "203.0.113.10"
 # Public IP for relay_ip when the host sits behind 1:1 NAT.
 # advertise_ip = "203.0.113.10"
-# TURN REST shared secret (>= 16 bytes) and/or static users.
+# UDP ports for relayed sockets (publish the same range from a container).
+# relay_ports = [49160, 49200]
+# TURN REST shared secret (>= 16 bytes) and/or static users. With a secret,
+# every client that may use the relay gets its own TURN login after it
+# authenticates (`turn:<public_host>:<bind port>` unless `urls` is set),
+# valid for credential_ttl_secs and renewed before it expires.
 # shared_secret = "change-me-to-a-long-random-secret"
+credential_ttl_secs = 86400
 # [turn.users]
 # alice = "long-random-password"
 # Allow relaying to loopback/private addresses (trusted LAN deployments only).

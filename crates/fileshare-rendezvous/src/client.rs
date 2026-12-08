@@ -8,7 +8,8 @@
 use crate::pass::{SignedRelayPass, MAX_PASSES_PER_AUTH};
 use crate::proto::{
     auth_signing_input, decode_relay_frame, encode_relay_frame, B64Bytes, ClientMsg, Limits,
-    MailboxEntry, RelayUsage, ServerMsg, MAX_RELAY_PAYLOAD_BYTES, MAX_TEXT_FRAME_BYTES,
+    MailboxEntry, RelayUsage, ServerMsg, TurnCredential, MAX_RELAY_PAYLOAD_BYTES,
+    MAX_TEXT_FRAME_BYTES,
 };
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
@@ -163,6 +164,7 @@ struct ClientState {
     session: Option<SessionSenders>,
     limits: Option<Limits>,
     observed: Option<String>,
+    turn: Vec<TurnCredential>,
     server_peer: Option<PeerId>,
     pending_reqs: HashMap<u64, oneshot::Sender<Result<ServerMsg>>>,
     pending_dials: HashMap<u32, PendingDial>,
@@ -178,6 +180,7 @@ impl Default for ClientState {
             session: None,
             limits: None,
             observed: None,
+            turn: Vec::new(),
             server_peer: None,
             pending_reqs: HashMap::new(),
             pending_dials: HashMap::new(),
@@ -478,6 +481,33 @@ impl RendezvousClient {
         }
     }
 
+    /// TURN logins from this server, renewed when they expire within ten
+    /// minutes. Empty if the server gave none at authentication (it runs no
+    /// TURN, does not let us relay, or predates TURN logins: such servers
+    /// are never asked).
+    pub async fn turn_credentials(&self) -> Result<Vec<TurnCredential>> {
+        let now = fileshare_core::store::now_secs();
+        let cached = self.inner.state.lock().unwrap().turn.clone();
+        if cached.is_empty() || cached.iter().all(|c| c.expires > now + 600) {
+            return Ok(cached);
+        }
+        let id = self.next_req_id();
+        match self.request(id, ClientMsg::TurnCredentials { id }).await? {
+            ServerMsg::TurnCredentials { turn, .. } => {
+                self.inner.state.lock().unwrap().turn = turn.clone();
+                Ok(turn)
+            }
+            ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
+            _ => Err(Error::Protocol("unexpected response to turn_credentials".into())),
+        }
+    }
+
+    /// The TURN logins received at the last authentication, without asking
+    /// the server.
+    pub fn cached_turn_credentials(&self) -> Vec<TurnCredential> {
+        self.inner.state.lock().unwrap().turn.clone()
+    }
+
     pub async fn mailbox_list(&self) -> Result<Vec<MailboxEntry>> {
         let id = self.next_req_id();
         let resp = self.request(id, ClientMsg::MailboxList { id }).await?;
@@ -709,13 +739,13 @@ impl RendezvousClient {
             .map_err(|e| Error::Io(std::io::Error::other(e)))?;
 
         // 3. Read welcome
-        let observed = loop {
+        let (observed, turn) = loop {
             match tokio::time::timeout(self.inner.cfg.connect_timeout, ws.next()).await {
                 Ok(Some(Ok(Message::Text(t)))) => {
                     match ServerMsg::decode_json(&t, MAX_TEXT_FRAME_BYTES)
                         .map_err(|e| Error::Protocol(e.to_string()))?
                     {
-                        ServerMsg::Welcome { observed } => break observed,
+                        ServerMsg::Welcome { observed, turn } => break (observed, turn),
                         ServerMsg::Error { code, message, .. } => {
                             return Err(if code.contains("auth") {
                                 Error::Auth(message)
@@ -742,6 +772,7 @@ impl RendezvousClient {
             server_peer,
             limits,
             observed,
+            turn,
         })
     }
 
@@ -761,6 +792,7 @@ impl RendezvousClient {
             });
             st.limits = Some(sess.limits);
             st.observed = Some(sess.observed);
+            st.turn = sess.turn;
             st.server_peer = Some(sess.server_peer);
         }
         self.inner.conn_tx.send_replace(ConnState::Connected(epoch));
@@ -918,6 +950,7 @@ impl RendezvousClient {
             | ServerMsg::Mailbox { id, .. }
             | ServerMsg::MailboxItem { id, .. }
             | ServerMsg::RelayUsage { id, .. }
+            | ServerMsg::TurnCredentials { id, .. }
             | ServerMsg::Probe { id, .. } => {
                 let tx = self.inner.state.lock().unwrap().pending_reqs.remove(&id);
                 if let Some(tx) = tx {
@@ -1149,6 +1182,7 @@ struct AuthedSession {
     server_peer: PeerId,
     limits: Limits,
     observed: String,
+    turn: Vec<TurnCredential>,
 }
 
 #[async_trait]

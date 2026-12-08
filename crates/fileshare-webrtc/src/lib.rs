@@ -216,8 +216,9 @@ impl Inner {
         let server = &self.servers[route.key.server];
         let (gather_tx, gather_rx) = watch::channel(false);
         let (stop_tx, stop_rx) = watch::channel(false);
+        let issued = server.client.turn_credentials().await.unwrap_or_default();
         let config = RTCConfigurationBuilder::new()
-            .with_ice_servers(ice::servers(&self.config, server.client.limits()))
+            .with_ice_servers(ice::servers(&self.config, server.client.limits(), &issued))
             .build();
         let handler = Arc::new(Events { gather_tx, stop_tx });
         let (pc, channel, relayed) = timeout(CONNECT_TIMEOUT, async {

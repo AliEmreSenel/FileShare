@@ -197,6 +197,45 @@ fn ice_config(cfg: &DaemonConfig) -> fileshare_nat::IceConfig {
     ice
 }
 
+/// Short-lived TURN logins issued by a rendezvous server.
+#[cfg(all(feature = "nat", feature = "rendezvous"))]
+struct RendezvousTurn(fileshare_rendezvous::client::RendezvousClient);
+
+#[cfg(all(feature = "nat", feature = "rendezvous"))]
+#[async_trait::async_trait]
+impl fileshare_nat::TurnSource for RendezvousTurn {
+    async fn endpoints(&self) -> Vec<fileshare_nat::turn::TurnEndpoint> {
+        let creds = self.0.turn_credentials().await.unwrap_or_default();
+        let mut out = Vec::new();
+        for c in creds {
+            for url in &c.urls {
+                let Some(authority) = turn_udp_authority(url) else { continue };
+                if let Ok(Some(addr)) = tokio::net::lookup_host(authority).await.map(|mut a| a.next()) {
+                    out.push(fileshare_nat::turn::TurnEndpoint::new(addr, c.username.clone(), c.password.clone()));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// `turn:host[:port][?transport=udp]` -> `host:port`. Native ICE speaks
+/// TURN over UDP only, so `turns:` and `transport=tcp` are skipped.
+#[cfg(any(test, all(feature = "nat", feature = "rendezvous")))]
+fn turn_udp_authority(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("turn:")?;
+    let rest = rest.strip_prefix("//").unwrap_or(rest);
+    let (host, query) = rest.split_once('?').unwrap_or((rest, ""));
+    if query.split('&').any(|kv| kv.eq_ignore_ascii_case("transport=tcp")) || host.is_empty() || host.contains('@') {
+        return None;
+    }
+    let has_port = match host.rsplit_once(':') {
+        Some((h, p)) => !(h.starts_with('[') && !h.ends_with(']')) && !p.contains(']') && p.parse::<u16>().is_ok(),
+        None => false,
+    };
+    Some(if has_port { host.to_string() } else { format!("{host}:3478") })
+}
+
 /// `ws://host:port/v2/ws` -> `host:port`.
 #[cfg(all(feature = "nat", feature = "rendezvous"))]
 fn url_authority(url: &str) -> &str {
@@ -237,12 +276,14 @@ fn register_rendezvous(
                     if cfg.transports.ice {
                         if let Some(quic) = quic {
                             let sig = Arc::new(RendezvousSignaling(client.clone()));
+                            let mut ice_cfg = ice_config(cfg);
+                            ice_cfg.turn_source = Some(Arc::new(RendezvousTurn(client.clone())));
                             match fileshare_nat::IceTransport::new(
                                 quic.clone(),
                                 identity.peer_id(),
                                 url_authority(url),
                                 sig,
-                                ice_config(cfg),
+                                ice_cfg,
                             ) {
                                 Ok(ice) => {
                                     builder = builder.transport(Arc::new(ice) as Arc<dyn Transport>);
@@ -402,3 +443,20 @@ fn register_webrtc(builder: NodeBuilder, cfg: &DaemonConfig, _identity: &Identit
     builder
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::turn_udp_authority;
+
+    #[test]
+    fn turn_urls_to_udp_authorities() {
+        assert_eq!(turn_udp_authority("turn:fs.example:3479").as_deref(), Some("fs.example:3479"));
+        assert_eq!(turn_udp_authority("turn:fs.example").as_deref(), Some("fs.example:3478"));
+        assert_eq!(turn_udp_authority("turn:fs.example:3478?transport=udp").as_deref(), Some("fs.example:3478"));
+        assert_eq!(turn_udp_authority("turn:[2001:db8::1]:3479").as_deref(), Some("[2001:db8::1]:3479"));
+        assert_eq!(turn_udp_authority("turn:[2001:db8::1]").as_deref(), Some("[2001:db8::1]:3478"));
+        assert_eq!(turn_udp_authority("turn:fs.example?transport=tcp"), None);
+        assert_eq!(turn_udp_authority("turns:fs.example:5349"), None);
+        assert_eq!(turn_udp_authority("stun:fs.example"), None);
+    }
+}

@@ -49,10 +49,19 @@ pub trait Signaling: Send + Sync + 'static {
     fn incoming(&self) -> Signals;
 }
 
+/// TURN servers whose logins change over time, such as short-lived ones
+/// issued by a rendezvous server. Asked each time a relay is allocated.
+#[async_trait]
+pub trait TurnSource: Send + Sync + 'static {
+    async fn endpoints(&self) -> Vec<TurnEndpoint>;
+}
+
 #[derive(Clone, Default)]
 pub struct IceConfig {
     pub stun_servers: Vec<SocketAddr>,
     pub turn_servers: Vec<TurnEndpoint>,
+    /// Tried after `turn_servers`.
+    pub turn_source: Option<Arc<dyn TurnSource>>,
     /// Enable bounded high-port spraying for peers reporting a destination-
     /// dependent mapping. Enable only with a trusted signaling population.
     pub allow_port_spray: bool,
@@ -452,7 +461,7 @@ impl State {
     }
 
     async fn relay(&self) -> Option<Arc<RelayPath>> {
-        if self.config.turn_servers.is_empty() {
+        if self.config.turn_servers.is_empty() && self.config.turn_source.is_none() {
             return None;
         }
         let mut state = self.relay.lock().await;
@@ -468,10 +477,16 @@ impl State {
         }
         state.path = None;
         state.next_try = Some(Instant::now() + Duration::from_secs(3));
+        let mut servers = self.config.turn_servers.clone();
+        if let Some(source) = &self.config.turn_source {
+            if let Ok(dynamic) = timeout(Duration::from_millis(500), source.endpoints()).await {
+                servers.extend(dynamic);
+            }
+        }
         // Bound cold allocation time so a bad TURN service cannot stall direct ICE.
-        let count = self.config.turn_servers.len().min(4);
+        let count = servers.len().min(4);
         for _ in 0..count.min(2) {
-            let endpoint = self.config.turn_servers[state.next_server].clone();
+            let endpoint = servers[state.next_server % count].clone();
             state.next_server = (state.next_server + 1) % count;
             if let Ok(Ok(client)) = timeout(
                 Duration::from_millis(650),

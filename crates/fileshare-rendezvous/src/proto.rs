@@ -100,6 +100,33 @@ pub struct RelayUsage {
     pub pass_expires: Option<u64>,
 }
 
+/// A short-lived TURN login issued after authentication (TURN REST:
+/// `username = "<expiry>:<peer id>"`, `password = base64(HMAC-SHA1(secret,
+/// username))`). The TURN server checks it with the shared secret alone.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCredential {
+    /// `turn:host:port` URIs (UDP).
+    pub urls: Vec<String>,
+    pub username: String,
+    pub password: String,
+    /// Unix seconds after which the TURN server refuses the login.
+    pub expires: u64,
+}
+
+impl std::fmt::Debug for TurnCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnCredential")
+            .field("urls", &self.urls)
+            .field("username", &self.username)
+            .field("expires", &self.expires)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Upper bounds on issued TURN logins, checked by clients.
+pub const MAX_TURN_CREDENTIALS: usize = 4;
+pub const MAX_TURN_URLS: usize = 8;
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -254,6 +281,11 @@ pub enum ClientMsg {
         id: u64,
         port: u16,
     },
+    /// Fresh TURN logins; answered with `turn_credentials` (empty when the
+    /// server issues none to this peer).
+    TurnCredentials {
+        id: u64,
+    },
     /// Replace the relay passes presented at `auth`; answered with
     /// `relay_usage`.
     Present {
@@ -275,6 +307,10 @@ pub enum ServerMsg {
     },
     Welcome {
         observed: String,
+        /// TURN logins for this peer, when the server runs TURN and the
+        /// peer may relay. Refresh with `turn_credentials`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        turn: Vec<TurnCredential>,
     },
     Error {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,6 +359,10 @@ pub enum ServerMsg {
     RelayUsage {
         id: u64,
         usage: RelayUsage,
+    },
+    TurnCredentials {
+        id: u64,
+        turn: Vec<TurnCredential>,
     },
     Probe {
         id: u64,
@@ -434,6 +474,19 @@ impl ServerMsg {
         match self {
             ServerMsg::Challenge { nonce, .. } if nonce.0.len() != 32 => {
                 Err(ProtoError::InvalidField("challenge nonce must be 32 bytes".into()))
+            }
+            ServerMsg::Welcome { turn, .. } | ServerMsg::TurnCredentials { turn, .. } => {
+                if turn.len() > MAX_TURN_CREDENTIALS
+                    || turn.iter().any(|c| {
+                        c.urls.len() > MAX_TURN_URLS
+                            || c.urls.iter().any(|u| u.len() > 512)
+                            || c.username.len() > 256
+                            || c.password.len() > 256
+                    })
+                {
+                    return Err(ProtoError::InvalidField("turn credentials out of bounds".into()));
+                }
+                Ok(())
             }
             ServerMsg::Records { records, .. } => {
                 if records.len() > MAX_RECORDS_PER_RESPONSE {
