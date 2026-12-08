@@ -1,4 +1,4 @@
-import type { LinkInfo, TransferStatus } from './types';
+import type { LinkInfo, TransferStatus, TransferSummary } from './types';
 
 export type FileCategory =
   | 'image'
@@ -208,6 +208,34 @@ export function getStatusInfo(
   }
   return { label: 'Active', tone: 'accent', isTerminal: false, isPaused: false };
 }
+
+/** Status of a transfer, including why it isn't moving when it isn't. */
+export function transferStatus(t: TransferSummary): StatusInfo {
+  const base = getStatusInfo(t.status, t.paused_local, t.paused_remote);
+  if (base.isTerminal) return base;
+  if (t.paused_reason) {
+    return { label: 'Paused', tone: 'danger', isTerminal: false, isPaused: true, reason: t.paused_reason };
+  }
+  if (t.waiting_for_unmetered && !t.paused_local) {
+    return {
+      label: 'Waiting for Wi-Fi',
+      tone: 'warning',
+      isTerminal: false,
+      isPaused: true,
+      reason: 'You are on mobile data or a metered network',
+    };
+  }
+  if (t.checking && !base.isPaused) return { ...base, label: 'Checking saved data' };
+  return base;
+}
+
+/** Bytes per second as "1.5 MB/s", or "No limit". */
+export function formatLimit(bps: number | null | undefined): string {
+  return bps ? `${formatBytes(bps)}/s` : 'No limit';
+}
+
+/** Speed limit choices offered in menus, bytes per second. */
+export const LIMIT_PRESETS = [100_000, 250_000, 500_000, 1_000_000, 2_000_000, 5_000_000, 10_000_000, 25_000_000];
 
 export function computeEtaSeconds(
   bytesDone: number,

@@ -27,6 +27,16 @@ export interface FileSummary {
   complete: boolean;
   /** Why this file could not be sent (deleted, changed or unreadable). */
   failed?: string | null;
+  /** Receiver: download priority (torrent-style). */
+  priority?: FilePriority;
+}
+
+export type FilePriority = 'skip' | 'low' | 'normal' | 'high';
+
+/** Bytes per second each way; null/absent means no limit. */
+export interface RateLimits {
+  upload?: number | null;
+  download?: number | null;
 }
 
 /**
@@ -65,6 +75,16 @@ export interface TransferSummary {
   dest_dir: string | null;
   paths: LinkInfo[];
   created_at: number;
+  /** Why this side paused itself (disk full ...), until resumed. */
+  paused_reason?: string | null;
+  /** Held until the network is no longer metered (mobile data). */
+  waiting_for_unmetered?: boolean;
+  /** Allowed to use a metered network anyway. */
+  allow_metered?: boolean;
+  /** This transfer's own speed limit, bytes per second. */
+  rate_limit?: number | null;
+  /** Data from before a restart is being checked. */
+  checking?: boolean;
 }
 
 export interface PeerEntry {
@@ -75,6 +95,8 @@ export interface PeerEntry {
   auto_accept: boolean;
   dest_dir: string | null;
   preferred_identity?: string | null;
+  /** Speed limits for this device. */
+  limits?: RateLimits;
   addresses: string[];
   last_seen: number;
 }
@@ -95,6 +117,10 @@ export interface GuiStatus {
   listen: string[];
   discovery: string[];
   version: string;
+  /** The network is metered (mobile data), as far as the app can tell. */
+  metered?: boolean;
+  pause_on_metered?: boolean;
+  limits?: RateLimits;
   mode: 'daemon' | 'embedded';
   download_dir: string;
   state_dir: string;
@@ -125,6 +151,13 @@ export interface AppConfig {
     compress?: boolean;
     dedup?: boolean;
     chunking?: 'fixed' | 'cdc';
+    /** App-wide speed limits, bytes per second (null = none). */
+    upload_limit?: number | null;
+    download_limit?: number | null;
+    /** Hold transfers on metered networks (mobile data). */
+    pause_on_metered?: boolean;
+    /** Whether the network counts as metered. */
+    metered?: 'auto' | 'always' | 'never';
   };
   transports: {
     tcp: boolean;

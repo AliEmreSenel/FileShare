@@ -4,8 +4,8 @@
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
   import { api, isWeb } from '../lib/api';
-  import { splitSasWords } from '../lib/format';
-  import type { ExternalAccountInfo, IdentityInfo, Person } from '../lib/types';
+  import { formatLimit, LIMIT_PRESETS, splitSasWords } from '../lib/format';
+  import type { ExternalAccountInfo, IdentityInfo, Person, RateLimits } from '../lib/types';
 
   export let person: Person;
   export let onChanged: () => Promise<void>;
@@ -60,6 +60,20 @@
       await api.updatePeer({ peer: peerId, ...patch });
       await onChanged();
       if (patch.verified) person = { ...person, verified: true };
+    } catch (e) {
+      onNotify('error', String(e));
+    }
+  }
+
+  // Speed limits for everything exchanged with this device.
+  let limits: RateLimits = { ...(person.peer?.limits ?? {}) };
+  const choices = (cur?: number | null) => [...new Set([...LIMIT_PRESETS, ...(cur ? [cur] : [])])].sort((a, b) => a - b);
+  async function setLimit(dir: 'upload' | 'download', v: string) {
+    if (!peerId) return;
+    limits = { ...limits, [dir]: v ? Number(v) : null };
+    try {
+      await api.updatePeer({ peer: peerId, limits });
+      await onChanged();
     } catch (e) {
       onNotify('error', String(e));
     }
@@ -161,6 +175,27 @@
         </label>
       {/if}
     </div>
+
+    {#if !isWeb}
+      <h3 class="group-title">Speed limits for {person.name}</h3>
+      <div class="group">
+        {#each [['upload', 'Sending to them'], ['download', 'Receiving from them']] as [dir, label]}
+          <label class="cell">
+            <span class="cell-main"><span class="cell-title">{label}</span></span>
+            <select
+              class="input"
+              style="width:auto"
+              value={limits[dir as 'upload' | 'download'] ? String(limits[dir as 'upload' | 'download']) : ''}
+              onchange={(e) => setLimit(dir as 'upload' | 'download', e.currentTarget.value)}
+            >
+              <option value="">No limit</option>
+              {#each choices(limits[dir as 'upload' | 'download']) as l}<option value={String(l)}>{formatLimit(l)}</option>{/each}
+            </select>
+          </label>
+        {/each}
+      </div>
+      <p class="muted small-note">App-wide and per-transfer limits apply too; the lowest one wins.</p>
+    {/if}
   {:else if person.kind === 'blip' && extAccounts.length > 1}
     <div class="group" style="margin-top:16px">
       <label class="cell">

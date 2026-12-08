@@ -13,8 +13,10 @@ import type {
   ExternalAccountsResponse,
   GuiStatus,
   IdentitiesListResponse,
+  FilePriority,
   IdentityInfo,
   PeerEntry,
+  RateLimits,
   PeerRecord,
   QrPayload,
   RelayInfo,
@@ -48,6 +50,12 @@ const tauriApi = {
   pauseTransfer: (id: string) => invoke<void>('pause_transfer', { id }),
   resumeTransfer: (id: string) => invoke<void>('resume_transfer', { id }),
   retryTransfer: (id: string) => invoke<void>('retry_transfer', { id }),
+  /** This transfer's own speed limit in bytes/s; null lifts it. */
+  setTransferLimit: (id: string, limit: number | null) => invoke<void>('set_transfer_limit', { id, limit }),
+  setFilePriority: (id: string, files: number[], priority: FilePriority) =>
+    invoke<void>('set_file_priority', { id, files, priority }),
+  /** Let a transfer use mobile data / a metered network. */
+  allowMetered: (id: string, allow: boolean) => invoke<void>('allow_metered', { id, allow }),
   cancelTransfer: (id: string, reason?: string | null) =>
     invoke<void>('cancel_transfer', { id, reason: reason ?? null }),
   removeTransfer: (id: string) => invoke<void>('remove_transfer', { id }),
@@ -60,6 +68,7 @@ const tauriApi = {
     auto_accept?: boolean | null;
     dest_dir?: string | null;
     preferred_identity?: string | null;
+    limits?: RateLimits | null;
   }) => invoke<void>('update_peer', { input }),
   addPeer: (peer: string, addresses: string[], name?: string | null) =>
     invoke<void>('add_peer', { peer, addresses, name: name ?? null }),

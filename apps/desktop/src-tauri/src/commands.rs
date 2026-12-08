@@ -58,6 +58,9 @@ pub struct UpdatePeerInput {
     /// Outer `Option`: omitted vs provided; inner `Option`: clear (`null`) vs set identity slug.
     #[serde(default)]
     pub preferred_identity: Option<Option<String>>,
+    /// Speed limits for this device (bytes per second; absent = unchanged).
+    #[serde(default)]
+    pub limits: Option<fileshare_core::store::RateLimits>,
 }
 
 /// Paths from the UI as local paths. File pickers on phones return
@@ -291,6 +294,26 @@ impl BackendService {
         self.backend.resume(tid).await.map_err(|e| e.to_string())
     }
 
+    pub async fn set_transfer_limit(&self, id: String, limit: Option<u64>) -> Result<(), String> {
+        let tid = parse_transfer_id(&id)?;
+        self.backend.transfers_set_limit(tid, limit.filter(|&l| l > 0)).await.map_err(|e| e.to_string())
+    }
+
+    pub async fn set_file_priority(
+        &self,
+        id: String,
+        files: Vec<u32>,
+        priority: fileshare_core::store::FilePriority,
+    ) -> Result<(), String> {
+        let tid = parse_transfer_id(&id)?;
+        self.backend.transfers_set_priority(tid, files, priority).await.map_err(|e| e.to_string())
+    }
+
+    pub async fn allow_metered(&self, id: String, allow: bool) -> Result<(), String> {
+        let tid = parse_transfer_id(&id)?;
+        self.backend.transfers_allow_metered(tid, allow).await.map_err(|e| e.to_string())
+    }
+
     pub async fn retry_transfer(&self, id: String) -> Result<(), String> {
         let tid = parse_transfer_id(&id)?;
         self.backend.retry(tid).await.map_err(|e| e.to_string())
@@ -357,6 +380,7 @@ impl BackendService {
             auto_accept: input.auto_accept,
             dest_dir,
             preferred_identity: input.preferred_identity,
+            limits: input.limits,
         };
         self.backend
             .peers_update(params)
@@ -396,6 +420,7 @@ impl BackendService {
             auto_accept: Some(false),
             dest_dir: Some(None),
             preferred_identity: Some(None),
+            limits: None,
         };
         self.backend
             .peers_update(params)
@@ -651,6 +676,26 @@ pub async fn pause_transfer(state: State<'_, AppState>, id: String) -> Result<()
 #[tauri::command]
 pub async fn resume_transfer(state: State<'_, AppState>, id: String) -> Result<(), String> {
     state.0.resume_transfer(id).await
+}
+
+#[tauri::command]
+pub async fn set_transfer_limit(state: State<'_, AppState>, id: String, limit: Option<u64>) -> Result<(), String> {
+    state.0.set_transfer_limit(id, limit).await
+}
+
+#[tauri::command]
+pub async fn set_file_priority(
+    state: State<'_, AppState>,
+    id: String,
+    files: Vec<u32>,
+    priority: fileshare_core::store::FilePriority,
+) -> Result<(), String> {
+    state.0.set_file_priority(id, files, priority).await
+}
+
+#[tauri::command]
+pub async fn allow_metered(state: State<'_, AppState>, id: String, allow: bool) -> Result<(), String> {
+    state.0.allow_metered(id, allow).await
 }
 
 #[tauri::command]
@@ -972,6 +1017,7 @@ mod tests {
                 auto_accept: Some(true),
                 dest_dir: Some(Some(tmp.path().join("bob-inbox").display().to_string())),
                 preferred_identity: None,
+                limits: None,
             })
             .await
             .unwrap();

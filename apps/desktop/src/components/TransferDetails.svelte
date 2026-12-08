@@ -5,8 +5,8 @@
   // its real size) showing which chunks are verified, on their way, sent
   // but unconfirmed, copied from identical ones, or lost with a failed file.
   import { onDestroy } from 'svelte';
-  import { api, baseName } from '../lib/api';
-  import { formatBytes, formatEta, formatSpeed } from '../lib/format';
+  import { api, baseName, isWeb } from '../lib/api';
+  import { formatBytes, formatEta, formatLimit, formatSpeed, LIMIT_PRESETS } from '../lib/format';
   import type { TransferMap, TransferSummary } from '../lib/types';
 
   export let t: TransferSummary;
@@ -76,7 +76,42 @@
   }
 
   $: saved = map && map.raw_bytes > 0 && map.wire_bytes < map.raw_bytes ? 1 - map.wire_bytes / map.raw_bytes : 0;
+
+  // Controls for a transfer that isn't over yet (not in the browser).
+  $: open_ = !isWeb && (t.status === 'Active' || t.status === 'Offered');
+  $: limits = [...new Set([...LIMIT_PRESETS, ...(t.rate_limit ? [t.rate_limit] : [])])].sort((a, b) => a - b);
+  let problem = '';
+  async function run(f: () => Promise<void>) {
+    problem = '';
+    try {
+      await f();
+    } catch (e) {
+      problem = String(e);
+    }
+  }
+  const setLimit = (v: string) => run(() => api.setTransferLimit(t.id, v ? Number(v) : null));
+  const allowMetered = (allow: boolean) => run(() => api.allowMetered(t.id, allow));
 </script>
+
+{#if open_}
+  {#if t.paused_reason}
+    <div class="notice bad" role="alert"><b>Paused.</b> {t.paused_reason}</div>
+  {:else if t.waiting_for_unmetered && !t.paused_local}
+    <div class="notice" role="status">
+      <span><b>Waiting for Wi-Fi.</b> You're on mobile data or a metered network, so this transfer waits until you aren't.</span>
+      <button type="button" class="btn plain" onclick={() => allowMetered(true)}>Use mobile data</button>
+    </div>
+  {:else if t.allow_metered}
+    <div class="notice quiet">
+      <span>Allowed to use mobile data.</span>
+      <button type="button" class="btn plain" onclick={() => allowMetered(false)}>Wait for Wi-Fi</button>
+    </div>
+  {/if}
+  {#if t.checking}
+    <div class="notice quiet" role="status">Checking the parts saved before FileShare closed…</div>
+  {/if}
+  {#if problem}<div class="notice bad" role="alert">{problem}</div>{/if}
+{/if}
 
 <div class="summary">
   <div class="big">
@@ -92,6 +127,16 @@
     </div>
   {/if}
 </div>
+
+{#if open_}
+  <label class="limit">
+    <span>Speed limit</span>
+    <select value={t.rate_limit ? String(t.rate_limit) : ''} onchange={(e) => setLimit((e.currentTarget as HTMLSelectElement).value)}>
+      <option value="">No limit</option>
+      {#each limits as l}<option value={String(l)}>{formatLimit(l)}</option>{/each}
+    </select>
+  </label>
+{/if}
 
 <button type="button" class="toggle" onclick={toggle} aria-expanded={open}>
   {open ? 'Hide details' : 'Show details'}
@@ -154,6 +199,47 @@
 {/if}
 
 <style>
+  .notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin: 10px 0 0;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: color-mix(in srgb, #e8a33d 18%, var(--surface));
+    font-size: 14px;
+  }
+
+  .notice.bad {
+    background: color-mix(in srgb, var(--danger) 14%, var(--surface));
+    display: block;
+  }
+
+  .notice.quiet {
+    background: var(--surface-2);
+    color: var(--text-2);
+  }
+
+  .limit {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 8px 0 0;
+    font-size: 14px;
+    color: var(--text-2);
+  }
+
+  .limit select {
+    font: inherit;
+    padding: 4px 6px;
+    border-radius: 8px;
+    border: 1px solid var(--border, var(--surface-2));
+    background: var(--surface);
+    color: var(--text);
+  }
+
   .summary {
     margin: 12px 0 4px;
   }

@@ -9,8 +9,8 @@ import {
   hashPrefix,
   initialsFor,
   splitSasWords,
-  summarizeTransferPaths,
-} from './format';
+  summarizeTransferPaths, transferStatus, formatLimit } from './format';
+import type { TransferSummary } from './types';
 
 describe('format helpers', () => {
   it('formats byte sizes across units', () => {
@@ -97,5 +97,32 @@ describe('format helpers', () => {
       isTerminal: true,
       reason: 'disk full',
     });
+  });
+});
+
+describe('transferStatus', () => {
+  const base = {
+    id: 'x', role: 'Receiver', peer: 'p', peer_name: null, peer_fingerprint: 'f', peer_verified: true, sas: '',
+    status: 'Active', paused_local: false, paused_remote: false, message: null, files: [], bytes_total: 10,
+    bytes_done: 1, dest_dir: null, paths: [], created_at: 0,
+  } as unknown as TransferSummary;
+
+  it('says why a transfer paused itself', () => {
+    const s = transferStatus({ ...base, paused_local: true, paused_reason: 'Not enough free space in /data' });
+    expect(s).toMatchObject({ label: 'Paused', tone: 'danger', isPaused: true, reason: 'Not enough free space in /data' });
+  });
+
+  it('shows a metered hold as waiting for Wi-Fi, but a user pause wins', () => {
+    expect(transferStatus({ ...base, waiting_for_unmetered: true })).toMatchObject({ label: 'Waiting for Wi-Fi', isPaused: true });
+    expect(transferStatus({ ...base, waiting_for_unmetered: true, paused_local: true })).toMatchObject({ label: 'Paused' });
+  });
+
+  it('keeps finished states as they are', () => {
+    expect(transferStatus({ ...base, status: 'Completed', waiting_for_unmetered: true }).label).toBe('Completed');
+  });
+
+  it('formats limits', () => {
+    expect(formatLimit(null)).toBe('No limit');
+    expect(formatLimit(2_000_000)).toMatch(/\/s$/);
   });
 });

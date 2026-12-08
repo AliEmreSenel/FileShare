@@ -349,6 +349,9 @@ export const webApi = {
   pauseTransfer: async (id: string) => (await start()).client.pauseTransfer(id),
   resumeTransfer: async (id: string) => (await start()).client.resumeTransfer(id),
   retryTransfer: async (id: string) => (await start()).client.retryTransfer(id),
+  setTransferLimit: off,
+  setFilePriority: off,
+  allowMetered: off,
   cancelTransfer: async (id: string) => (await start()).client.cancelTransfer(id, 'cancelled'),
   removeTransfer: async (id: string) => save(HIDDEN, [...load<string[]>(HIDDEN, []), id]),
   listPeers: async (): Promise<PeerEntry[]> =>
