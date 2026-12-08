@@ -340,6 +340,7 @@ pub async fn start_embedded_backend(
         socket: None,
         tcp_bind: None,
         display_name: None,
+        keychain: true,
     };
     let extensions = crate::daemon_extensions();
     if extensions.iter().any(|e| e.name() == "blip") {

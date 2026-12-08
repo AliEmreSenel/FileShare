@@ -3,6 +3,7 @@
 pub mod cli;
 pub mod config;
 pub mod extension;
+pub mod identity;
 pub mod lock;
 pub mod mailbox;
 pub mod plugins;
@@ -16,7 +17,7 @@ use crate::{
     lock::InstanceLock,
     plugins::register_plugins_with_config,
 };
-use fileshare_core::{engine::NodeBuilder, Identity};
+use fileshare_core::engine::NodeBuilder;
 use fileshare_ipc::{endpoint::default_endpoint_with_state, EmbeddedBackend, Endpoint, IpcServer};
 use std::{
     path::PathBuf,
@@ -32,6 +33,8 @@ pub struct DaemonOptions {
     pub socket: Option<String>,
     pub tcp_bind: Option<String>,
     pub display_name: Option<String>,
+    /// Also keep the device key in the system keychain (see [`identity`]).
+    pub keychain: bool,
 }
 
 /// Start the daemon and block until shutdown (SIGTERM, SIGINT, or IPC `shutdown`).
@@ -151,7 +154,7 @@ async fn start(
         )
     })?;
 
-    let identity = Identity::load_or_create(&state_dir.join("identity.key"))?;
+    let identity = identity::load_identity(&state_dir.join("identity.key"), opts.keychain)?;
     let node_cfg = cfg.to_node_config();
     let cfg_shared = Arc::new(RwLock::new(cfg));
     let builder = NodeBuilder::new(identity.clone(), node_cfg);
