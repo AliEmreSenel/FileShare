@@ -1,0 +1,97 @@
+# Deploying the server
+
+One container serves the web app, the rendezvous/relay/mailbox WebSocket
+(`/v2/ws`), STUN (UDP 3478) and TURN (UDP 3479 plus a relay port range).
+A TLS reverse proxy on the host terminates HTTPS for the domain.
+
+## Run it
+
+```sh
+git clone -b t3/rust-cross-platform-transfer https://github.com/AliEmreSenel/FileShare.git
+cd FileShare
+cp .env.example .env            # set PUBLIC_HOST, PUBLIC_IP, TURN_SECRET
+mkdir -p data && sudo chown 1001:1001 data
+docker compose up -d --build
+docker compose logs -f          # "issuing TURN logins to clients", "listening"
+```
+
+Moving from the old version: stop it and reuse its `data/` directory.
+`data/server_identity.key` keeps the server's identity; the database and
+uploads are kept as they are.
+
+Firewall: open UDP 3478, 3479 and 49160–49200 to the internet. TCP 8080
+stays local to the proxy.
+
+Updating: `git pull && docker compose up -d --build`.
+
+## Reverse proxy
+
+The proxy must pass WebSocket upgrades on `/v2/ws` and should not buffer or
+time out long-lived connections.
+
+Caddy:
+
+```
+fs.example.org {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+nginx:
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name fs.example.org;
+    # ssl_certificate ... ; ssl_certificate_key ... ;
+    client_max_body_size 100m;          # legacy uploads (legacy.max_upload_size)
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+        proxy_buffering off;
+    }
+}
+# in the http block:
+map $http_upgrade $connection_upgrade { default upgrade; '' close; }
+```
+
+`FILESHARE_TRUST_PROXY_HEADERS=true` makes per-IP limits use the address the
+proxy reports. Keep it only while port 8080 is reachable from the proxy alone
+(the compose file binds it to 127.0.0.1).
+
+## Checks
+
+```sh
+curl -sI https://fs.example.org/ | head -1                    # 200
+# WebSocket upgrade through the proxy: expect "101 Switching Protocols"
+curl -si --http1.1 -m 3 -H "Connection: Upgrade" -H "Upgrade: websocket" \
+  -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
+  https://fs.example.org/v2/ws | head -1
+```
+
+Clients get a TURN login automatically after connecting; `RUST_LOG=debug`
+on the server logs each relay channel and TURN allocation.
+
+## Settings
+
+Everything in `crates/fileshare-server/config.example.toml` can be set in a
+mounted config file (`FILESHARE_CONFIG=/app/config.toml`), and most of it
+through `FILESHARE_*` environment variables (listed in
+`crates/fileshare-server/src/config.rs`). Common ones:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `FILESHARE_RELAY_ACCESS` | `open` | `open`, `allowlist` or `pass` |
+| `FILESHARE_RELAY_GLOBAL_BYTES_PER_SEC` | 0 (no cap) | relay bandwidth across all clients |
+| `FILESHARE_LIMITS_RELAY_BYTES_PER_SEC` | 5 MiB/s | per client |
+| `FILESHARE_RELAY_DAILY_BYTES_PER_PEER` | 0 (no cap) | relayed bytes per client per UTC day |
+| `FILESHARE_MAX_CONNECTIONS_PER_IP` | 64 | WebSocket sessions per IP (IPv6 per /64) |
+| `FILESHARE_TURN_CREDENTIAL_TTL_SECS` | 86400 | lifetime of issued TURN logins |
