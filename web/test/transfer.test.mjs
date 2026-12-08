@@ -203,3 +203,48 @@ test("FileshareClient burns pairing code after 3 wrong guesses and detects mutat
     bob.close();
   }
 });
+
+test("FileshareClient fails only the file that broke and delivers the rest", async () => {
+  const alice = new FileshareClient(await newIdentity(), { chunkSize: 4096, tickMs: 100 });
+  const bob = new FileshareClient(await newIdentity(), { chunkSize: 4096, tickMs: 100 });
+  try {
+    const { a, b } = streamPair();
+    await Promise.all([
+      alice.connectDirect(a, { initiator: true }),
+      bob.connectDirect(b, { initiator: false }),
+    ]);
+    const good = random(4096 * 3 + 7);
+    const changed = random(4096 * 2);
+    const vanished = random(4096);
+    // A picked file that the browser can no longer read (deleted on disk).
+    const gone = { size: vanished.length, slice: (s, e) => (gone.dead ? { arrayBuffer: async () => { throw new Error("NotReadableError"); } } : vanished.slice(s, e)) };
+    const offerWait = waitForEvent(bob, (e) => e.type === "offerReceived");
+    const id = await alice.sendFiles(bob.peer, [
+      { path: "good.bin", file: good },
+      { path: "changed.bin", file: changed },
+      { path: "gone.bin", file: gone },
+    ], { chunkSize: 4096 });
+    await offerWait;
+    changed[5] ^= 0xff;
+    gone.dead = true;
+    const received = new Map();
+    const bobDone = waitForEvent(bob, (e) => e.type === "transferUpdated" && e.transfer.id === id && e.transfer.status === "Completed");
+    const aliceDone = waitForEvent(alice, (e) => e.type === "transferUpdated" && e.transfer.id === id && e.transfer.status === "Completed");
+    await bob.acceptTransfer(id, {
+      sink: createMemorySink((_idx, entry, blob) => received.set(entry.path, blob)),
+    });
+    const { transfer } = await bobDone;
+    await aliceDone;
+    assert.deepEqual([...received.keys()], ["good.bin"]);
+    assert.deepEqual(new Uint8Array(await received.get("good.bin").arrayBuffer()), good);
+    const byPath = Object.fromEntries(transfer.files.map((f) => [f.path, f]));
+    assert.match(byPath["changed.bin"].failed, /changed/);
+    assert.match(byPath["gone.bin"].failed, /can't be read/);
+    assert.equal(byPath["good.bin"].failed, null);
+    assert.equal(transfer.bytesDone, transfer.bytesTotal);
+    assert.equal(transfer.bytesTotal, good.length);
+  } finally {
+    alice.close();
+    bob.close();
+  }
+});

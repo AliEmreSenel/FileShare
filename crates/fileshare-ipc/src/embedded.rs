@@ -474,6 +474,7 @@ impl Backend for EmbeddedBackend {
     async fn peers_update(&self, params: PeersUpdateParams) -> Result<()> {
         self.node.set_peer(params.peer, |e| {
             if let Some(name) = params.name {
+                e.nickname = !name.is_empty();
                 e.name = if name.is_empty() { None } else { Some(name) };
             }
             if let Some(verified) = params.verified {

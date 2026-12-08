@@ -474,6 +474,7 @@ impl App {
             Event::Warning { message, .. } => {
                 self.set_toast(message, true);
             }
+            Event::PeerUpdated { .. } => {}
         }
     }
 

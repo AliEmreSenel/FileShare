@@ -8,6 +8,8 @@ import {
 } from "./wire.js";
 import { words } from "./words.js";
 
+const baseName = (path) => path.split("/").pop() || path;
+
 const PROTOCOL_VERSION = 2;
 const DEFAULT_CHUNK_SIZE = 256 * 1024;
 const MAX_INFLIGHT = 32;
@@ -242,7 +244,7 @@ export class FileshareClient {
   async connect() {
     if (!this.rendezvous) throw new Error("No rendezvous URL configured");
     await this.rendezvous.connect();
-    await this.rendezvous.publish(this.name);
+    await this.rendezvous.publish();
     this.emit({
       type: "rendezvous",
       online: true,
@@ -264,7 +266,7 @@ export class FileshareClient {
     const code = `${nameplate}-${secret}`;
     const slot = { nameplate, secret, code, failures: 0, expiresAt: Date.now() + ttlMs };
     this.codes.set(nameplate, slot);
-    await this.rendezvous.publish(this.name);
+    await this.rendezvous.publish();
     return slot;
   }
 
@@ -382,6 +384,15 @@ export class FileshareClient {
     this.#attachSession(channel);
   }
 
+  /** Change our display name and tell everyone we are connected to. */
+  setName(name) {
+    this.name = name || null;
+    const msg = { type: "Profile", name: this.name ? String(this.name).slice(0, 64) : null };
+    for (const list of this.sessions.values()) {
+      for (const sess of list) sess.enqueue(msg, true);
+    }
+  }
+
   #rememberPeer(peerKey, peerRaw, updates = {}) {
     const existing = this.peers.get(peerKey) ?? {
       peer: peerKey,
@@ -455,8 +466,10 @@ export class FileshareClient {
       type: "Hello",
       version: PROTOCOL_VERSION,
       agent: this.agent,
-      features: ["resume", "pause"],
+      features: ["resume", "pause", "file-failed", "profile"],
     }, true);
+    // Our name goes only to authenticated peers, inside the session.
+    sess.enqueue({ type: "Profile", name: this.name ? String(this.name).slice(0, 64) : null }, true);
 
     for (const transfer of this.transfers.values()) {
       if (transfer.peer !== peerKey) continue;
@@ -787,8 +800,11 @@ export class FileshareClient {
     const files = t.manifest.files.map((entry, idx) => {
       const size = Number(entry.size);
       const accepted = t.status === "AwaitingDecision" || t.status === "Offered" || acceptedSet.has(idx);
+      const failed = t.failed?.get(idx) ?? null;
       let fileDone = 0;
-      if (t.finished[idx] || (t.role === "Sender" && t.status === "Completed" && accepted)) {
+      if (failed) {
+        fileDone = 0;
+      } else if (t.finished[idx] || (t.role === "Sender" && t.status === "Completed" && accepted)) {
         fileDone = size;
       } else if (t.role === "Receiver" && t.recvFiles?.[idx]) {
         const rf = t.recvFiles[idx];
@@ -800,7 +816,7 @@ export class FileshareClient {
         }
         fileDone = Math.min(size, fileDone);
       }
-      if (accepted) {
+      if (accepted && !failed) {
         bytesTotal += size;
         bytesDone += fileDone;
       }
@@ -810,7 +826,8 @@ export class FileshareClient {
         size,
         accepted,
         bytesDone: fileDone,
-        complete: Boolean(t.finished[idx] || (t.role === "Sender" && t.status === "Completed" && accepted)),
+        complete: !failed && Boolean(t.finished[idx] || (t.role === "Sender" && t.status === "Completed" && accepted)),
+        failed,
       };
     });
     if (t.status === "Completed") bytesDone = bytesTotal;
@@ -840,6 +857,16 @@ export class FileshareClient {
           throw new Error(`Unsupported protocol version ${msg.version}`);
         }
         break;
+      case "Profile": {
+        const name = String(msg.name ?? "").replace(/[\u0000-\u001f\u007f-\u009f]/g, "").trim().slice(0, 64);
+        if (!name) break;
+        const p = this.#rememberPeer(sess.peer, sess.remote);
+        if (!p.nickname && p.name !== name) {
+          p.name = name;
+          this.emit({ type: "peerUpdated", peer: sess.peer, name });
+        }
+        break;
+      }
       case "Ping":
         sess.enqueue({ type: "Pong", n: msg.n }, true);
         break;
@@ -877,6 +904,9 @@ export class FileshareClient {
         break;
       case "Error":
         this.#onError(sess, msg.id, msg.code, msg.message);
+        break;
+      case "FileFailed":
+        this.#onFileFailed(sess, msg.id, msg.file, msg.reason);
         break;
     }
   }
@@ -1044,6 +1074,10 @@ export class FileshareClient {
         || !t.accepted.includes(fileIndex)) {
       return;
     }
+    if (t.failed?.has(fileIndex)) {
+      sess.enqueue({ type: "FileFailed", id: t.idBytes, file: fileIndex, reason: t.failed.get(fileIndex) }, true);
+      return;
+    }
     const cap = this.maxInflight * 4;
     let queuedNow = 0;
     for (const r of ranges) {
@@ -1057,20 +1091,16 @@ export class FileshareClient {
         t.servingQueue = t.servingQueue.then(async () => {
           try {
             if (sess.closed || t.status !== "Active" || t.pausedLocal || t.pausedRemote) return;
+            if (t.failed?.has(fileIndex)) return;
             const entry = t.manifest.files[fileIndex];
             const off = BigInt(index) * BigInt(t.manifest.chunkSize);
             const len = chunkLength(entry.size, t.manifest.chunkSize, index);
             const data = await readSourceSlice(t.sources[fileIndex], off, len);
             const expect = t.senderHashes[fileIndex][index];
             if (data.length !== len || !equal(chunkHash(data), expect)) {
-              const reason = `Source file ${entry.path} changed after it was offered`;
-              this.#failTransfer(id, reason);
-              sess.enqueue({
-                type: "Error",
-                id: t.idBytes,
-                code: { type: "SourceChanged" },
-                message: reason,
-              }, true);
+              const reason = `${baseName(entry.path)} changed after it was sent`;
+              this.#failFile(t, fileIndex, reason);
+              sess.enqueue({ type: "FileFailed", id: t.idBytes, file: fileIndex, reason }, true);
               return;
             }
             sess.enqueue({
@@ -1081,12 +1111,12 @@ export class FileshareClient {
               data,
             }, false);
           } catch (error) {
-            sess.enqueue({
-              type: "Error",
-              id: t.idBytes,
-              code: { type: "SourceUnavailable" },
-              message: error?.message || "source read failed",
-            }, true);
+            // Browsers refuse to read a picked file that was changed, moved
+            // or deleted since: give up on that file only.
+            const name = baseName(t.manifest.files[fileIndex].path);
+            const reason = `${name} can't be read any more${error?.message ? ` (${error.message})` : ""}`;
+            this.#failFile(t, fileIndex, reason);
+            sess.enqueue({ type: "FileFailed", id: t.idBytes, file: fileIndex, reason }, true);
           } finally {
             t.servingCount -= 1;
           }
@@ -1099,7 +1129,7 @@ export class FileshareClient {
     const id = hex(idBytes);
     const t = this.transfers.get(id);
     if (!t || t.peer !== sess.peer || t.role !== "Receiver" || t.status !== "Active") return;
-    if (!t.accepted.includes(fileIndex)) return;
+    if (!t.accepted.includes(fileIndex) || t.failed?.has(fileIndex)) return;
     const rf = t.recvFiles?.[fileIndex];
     if (!rf || !rf.hashes) return;
     const index = Number(indexBig);
@@ -1155,7 +1185,7 @@ export class FileshareClient {
     if (t.role !== "Receiver" || t.status !== "Active") return;
     let changed = false;
     for (const fi of t.accepted) {
-      if (t.finished[fi]) continue;
+      if (t.finished[fi] || t.failed?.has(fi)) continue;
       const rf = t.recvFiles?.[fi];
       if (!rf || !rf.hashes || rf.doneCount !== rf.count || rf.finalizing) continue;
       rf.finalizing = true;
@@ -1168,14 +1198,60 @@ export class FileshareClient {
         rf.finalizing = false;
       }
     }
-    if (changed && t.accepted.every((fi) => t.finished[fi])) {
-      t.status = "Completed";
-      const sent = this.#sendAll(t.peer, { type: "Done", id: t.idBytes }, true);
-      t.notifyPending = !sent;
-    }
     if (changed) {
+      this.#settle(t);
       this.emit({ type: "transferUpdated", transfer: this.summary(t.id) });
     }
+  }
+
+  /** Give up on one file; the rest of the transfer carries on. */
+  #failFile(t, fi, reason) {
+    if (this.#isTerminal(t) || !t.accepted.includes(fi) || t.finished[fi]) return;
+    t.failed ??= new Map();
+    if (t.failed.has(fi)) return;
+    t.failed.set(fi, reason);
+    for (const key of [...t.inflight.keys()]) {
+      if (key.startsWith(`${fi}:`)) t.inflight.delete(key);
+    }
+    t.hashInflight.delete(fi);
+    const rf = t.recvFiles?.[fi];
+    if (t.role === "Receiver" && rf?.opened && t.sink?.abortFile) {
+      rf.opened = false;
+      (rf.writeChain ?? Promise.resolve()).catch(() => {})
+        .then(() => t.sink.abortFile(fi, t.manifest.files[fi])).catch(() => {});
+    }
+    this.emit({ type: "warning", id: t.id, peer: t.peer, message: reason });
+    this.#settle(t);
+    this.emit({ type: "transferUpdated", transfer: this.summary(t.id) });
+  }
+
+  /**
+   * Once every accepted file is finished or given up on, end the transfer:
+   * Completed if anything arrived, Failed if nothing could. A sender only
+   * learns that files arrived from the receiver's Done.
+   */
+  #settle(t) {
+    if (t.status !== "Active" || !t.accepted.length) return;
+    const live = t.accepted.filter((fi) => !t.failed?.has(fi));
+    const open = t.role === "Receiver" ? live.some((fi) => !t.finished[fi]) : live.length > 0;
+    if (open) return;
+    t.inflight.clear();
+    t.hashInflight.clear();
+    if (!live.length) {
+      t.status = "Failed";
+      t.reason = t.failed.size === 1 ? [...t.failed.values()][0] : "none of the files could be sent";
+      return;
+    }
+    t.status = "Completed";
+    const sent = this.#sendAll(t.peer, { type: "Done", id: t.idBytes }, true);
+    t.notifyPending = !sent;
+  }
+
+  #onFileFailed(sess, idBytes, fi, reason) {
+    const t = this.transfers.get(hex(idBytes));
+    if (!t || t.peer !== sess.peer || t.role !== "Receiver") return;
+    this.#failFile(t, fi, reason);
+    this.#pumpPeer(t.peer);
   }
 
   #onControl(sess, idBytes, control) {
@@ -1281,7 +1357,7 @@ export class FileshareClient {
       const budget = Math.max(0, this.maxInflight - t.inflight.size);
       for (const fi of t.accepted) {
         const rf = t.recvFiles?.[fi];
-        if (!rf || t.finished[fi]) continue;
+        if (!rf || t.finished[fi] || t.failed?.has(fi)) continue;
         if (!rf.hashes) {
           if (!t.hashInflight.has(fi)) {
             const start = rf.partialHashes.length;
@@ -1349,7 +1425,11 @@ export class FileshareClient {
           expired = true;
         }
       }
-      if (expired) pumpPeers.add(t.peer);
+      // Timed-out requests, or an active download with nothing in flight
+      // (a lost reply): ask again.
+      const idle = t.role === "Receiver" && t.status === "Active" && !t.pausedLocal && !t.pausedRemote
+        && t.inflight.size === 0 && t.hashInflight.size === 0;
+      if (expired || idle) pumpPeers.add(t.peer);
       if ((t.status === "Offered" || t.status === "Active" || t.notifyPending) && !t.pausedLocal) {
         dialPeers.add(t.peer);
       }

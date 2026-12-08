@@ -622,6 +622,10 @@ impl Discovery for LanDiscovery {
         "lan"
     }
 
+    fn local_only(&self) -> bool {
+        true
+    }
+
     async fn publish(&self, record: &SignedPeerRecord) -> Result<()> {
         let parsed = verify_now(record, Some(&self.peer_id))?;
         {

@@ -23,6 +23,9 @@ pub struct FileSummary {
     /// Receiver: where this file will be (or was) written.
     pub destination: Option<PathBuf>,
     pub complete: bool,
+    /// Why this file could not be sent, if it could not.
+    #[serde(default)]
+    pub failed: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -59,6 +62,8 @@ pub enum Event {
     FileCompleted { id: TransferId, index: u32, path: PathBuf },
     SessionUp { peer: PeerId, info: LinkInfo, suite: String },
     SessionDown { peer: PeerId, reason: String },
+    /// What we know about a peer changed (e.g. it told us its name).
+    PeerUpdated { peer: PeerId },
     /// Something the user should know about (integrity failure, source
     /// changed, peer key mismatch ...).
     Warning { id: Option<TransferId>, peer: Option<PeerId>, message: String },

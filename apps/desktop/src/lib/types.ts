@@ -25,6 +25,8 @@ export interface FileSummary {
   bytes_done: number;
   destination: string | null;
   complete: boolean;
+  /** Why this file could not be sent (deleted, changed or unreadable). */
+  failed?: string | null;
 }
 
 export interface TransferSummary {
@@ -173,6 +175,7 @@ export type BackendEvent =
   | { type: 'progress'; id: string; bytes_done: number; bytes_total: number }
   | { type: 'file_completed'; id: string; index: number; path: string }
   | { type: 'session_up'; peer: string; info: LinkInfo; suite: string }
+  | { type: 'peer_updated'; peer: string }
   | { type: 'session_down'; peer: string; reason: string }
   | { type: 'warning'; id: string | null; peer: string | null; message: string };
 

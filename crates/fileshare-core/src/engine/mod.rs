@@ -318,6 +318,13 @@ impl Node {
     /// Change the advertised name; re-announces on all discovery backends.
     pub async fn set_display_name(&self, name: Option<String>) {
         *self.inner.display_name.write().unwrap() = name.map(|n| n.chars().take(64).collect());
+        let profile = Msg::Profile { name: self.display_name() };
+        {
+            let st = self.inner.st.lock().unwrap();
+            for s in st.sessions.values().flatten() {
+                let _ = s.ctl.send(profile.clone());
+            }
+        }
         self.announce().await;
     }
 
@@ -375,13 +382,25 @@ impl Node {
     // ----- peers ------------------------------------------------------------
 
     /// Our signed record, as published to discovery backends.
+    /// Our record as published to servers and public DHTs: keys and
+    /// addresses only. Peers learn our name inside the encrypted session.
     pub fn signed_record(&self) -> Result<SignedPeerRecord> {
+        self.record(None)
+    }
+
+    /// Our record for the local network, where the name is what lets
+    /// people pick us out of the Nearby list.
+    pub fn signed_local_record(&self) -> Result<SignedPeerRecord> {
+        self.record(self.display_name())
+    }
+
+    fn record(&self, name: Option<String>) -> Result<SignedPeerRecord> {
         let now = crate::store::now_secs();
         PeerRecord {
             peer: self.peer_id(),
             seq: crate::store::now_millis(),
             expires_at: now + 3600,
-            name: self.display_name(),
+            name,
             handle: None,
             addresses: self.listen_addresses(),
         }
@@ -390,12 +409,12 @@ impl Node {
 
     /// Publish our record on every enabled discovery backend.
     pub async fn announce(&self) -> Vec<(&'static str, Result<()>)> {
-        let rec = match self.signed_record() {
-            Ok(r) => r,
-            Err(e) => return vec![("self", Err(e))],
+        let (public, local) = match (self.signed_record(), self.signed_local_record()) {
+            (Ok(p), Ok(l)) => (p, l),
+            (Err(e), _) | (_, Err(e)) => return vec![("self", Err(e))],
         };
         let set = self.inner.discovery.read().unwrap().clone();
-        set.publish(&rec).await
+        set.publish(&public, &local).await
     }
 
     /// Learn addresses for a peer (from a QR code, LAN, a contact card ...).
@@ -458,24 +477,24 @@ impl Node {
         let rec = self.signed_record()?;
         let set = self.inner.discovery.read().unwrap().clone();
         // Prefer a server-allocated nameplate (collision-free); otherwise
-        // pick a random local one.
-        let mut nameplate = None;
-        let mut claimed_by = None;
-        for b in set.backends() {
-            if let Ok(np) = b.claim_nameplate(&rec).await {
-                if crate::crypto::PakeCode::parse(&format!("{np}-xxx")).is_ok() && !np.contains('-') {
-                    nameplate = Some(np);
-                    claimed_by = Some(b.name());
-                    break;
+        // pick a random local one. Ask every backend at once and don't let
+        // an unreachable server keep the user waiting.
+        let claims = set.backends().iter().map(|b| {
+            let rec = rec.clone();
+            async move {
+                match tokio::time::timeout(Duration::from_secs(6), b.claim_nameplate(&rec)).await {
+                    Ok(Ok(np)) if crate::crypto::PakeCode::parse(&format!("{np}-xxx")).is_ok() && !np.contains('-') => Some((np, b.name())),
+                    _ => None,
                 }
             }
-        }
-        let nameplate = match nameplate {
-            Some(n) => n,
+        });
+        let claimed = futures::future::join_all(claims).await.into_iter().flatten().next();
+        let (nameplate, claimed_by) = match claimed {
+            Some((n, by)) => (n, Some(by)),
             None => {
                 let mut b = [0u8; 4];
                 getrandom::fill(&mut b).map_err(|e| Error::Other(e.to_string()))?;
-                format!("{}", u32::from_le_bytes(b) % 1_000_000)
+                (format!("{}", u32::from_le_bytes(b) % 1_000_000), None)
             }
         };
         let code = PakeCode::generate(&nameplate, 3);
@@ -483,17 +502,38 @@ impl Node {
             nameplate.clone(),
             CodeSlot { code: code.clone(), failures: 0, expires: Instant::now() + ttl },
         );
-        let mut any = claimed_by.is_some() || set.backends().is_empty();
-        for b in set.backends() {
-            if Some(b.name()) == claimed_by {
-                continue;
+        // Slow backends (DHTs take tens of seconds) publish in the
+        // background; the code is usable as soon as any of them has it.
+        let others: Vec<_> = set.backends().iter().filter(|b| Some(b.name()) != claimed_by).cloned().collect();
+        if !others.is_empty() {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<bool>(others.len());
+            for b in others {
+                let (rec, np, tx) = (rec.clone(), nameplate.clone(), tx.clone());
+                tokio::spawn(async move {
+                    let ok = b.publish_nameplate(&np, &rec).await;
+                    if let Err(e) = &ok {
+                        tracing::debug!("{}: publishing code {np} failed: {e}", b.name());
+                    }
+                    let _ = tx.send(ok.is_ok()).await;
+                });
             }
-            if b.publish_nameplate(&nameplate, &rec).await.is_ok() {
-                any = true;
+            drop(tx);
+            if claimed_by.is_none() {
+                // Nobody allocated it: wait (briefly) for one to carry it.
+                let first_ok = tokio::time::timeout(Duration::from_secs(8), async {
+                    while let Some(ok) = rx.recv().await {
+                        if ok {
+                            return true;
+                        }
+                    }
+                    false
+                })
+                .await
+                .unwrap_or(false);
+                if !first_ok {
+                    tracing::warn!("no discovery backend has the code yet; it may only work nearby until one does");
+                }
             }
-        }
-        if !any {
-            tracing::warn!("no discovery backend accepted the nameplate; code works only with direct addresses");
         }
         Ok(code)
     }
@@ -725,8 +765,9 @@ impl Node {
         let _ = ctl_tx.send(Msg::Hello {
             version: PROTOCOL_VERSION,
             agent: self.inner.cfg.agent.clone(),
-            features: vec!["resume".into(), "pause".into()],
+            features: vec!["resume".into(), "pause".into(), "file-failed".into(), "profile".into()],
         });
+        let _ = ctl_tx.send(Msg::Profile { name: self.display_name() });
 
         // Writer: control messages take priority over bulk chunk data.
         let keepalive = self.inner.cfg.keepalive;
@@ -767,8 +808,8 @@ impl Node {
                         }
                     }
                     Ok(None) => {}
-                    Err((code, message)) => {
-                        let _ = ctl2.send(Msg::Error { id: Some(req.id), code, message });
+                    Err(msg) => {
+                        let _ = ctl2.send(msg);
                     }
                 }
             }
@@ -866,6 +907,8 @@ impl Node {
             Msg::Resume { id, role, manifest_digest, paused } => self.on_resume(ctx, id, role, manifest_digest, paused),
             Msg::Done { id } => self.on_done(ctx, id),
             Msg::Error { id, code, message } => self.on_error(ctx, id, code, message),
+            Msg::FileFailed { id, file, reason } => self.on_file_failed(ctx, id, file, reason),
+            Msg::Profile { name } => self.on_profile(ctx, name),
         }
         Ok(())
     }
@@ -929,6 +972,7 @@ impl Node {
             dest_dir: None,
             accepted: vec![],
             finished: vec![None; m.files.len()],
+            failed: Default::default(),
             notify_pending: false,
             created_at: now,
             updated_at: now,
@@ -1048,7 +1092,9 @@ impl Node {
     }
 
     /// Runs on the per-session server task (not under the lock while reading).
-    fn read_chunk(&self, peer: PeerId, req: &ServeReq) -> std::result::Result<Option<Msg>, (ErrorCode, String)> {
+    /// A file that can no longer be served (gone, changed, unreadable) is
+    /// failed on its own; the rest of the transfer carries on.
+    fn read_chunk(&self, peer: PeerId, req: &ServeReq) -> std::result::Result<Option<Msg>, Msg> {
         let (path, off, len, expect) = {
             let mut st = self.inner.st.lock().unwrap();
             let Some(t) = st.transfers.get_mut(&req.id) else { return Ok(None) };
@@ -1061,6 +1107,9 @@ impl Node {
             {
                 return Ok(None);
             }
+            if let Some(reason) = t.rec.failed.get(&req.file) {
+                return Err(Msg::FileFailed { id: req.id, file: req.file, reason: reason.clone() });
+            }
             let f = req.file as usize;
             if req.index >= t.manifest.chunk_count(f) {
                 return Ok(None);
@@ -1070,14 +1119,92 @@ impl Node {
             let len = t.manifest.chunk_len(f, req.index);
             (t.rec.sources[f].clone(), req.index * t.manifest.chunk_size as u64, len, expect)
         };
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
         let mut buf = vec![0u8; len as usize];
-        let file = File::open(&path).map_err(|e| (ErrorCode::SourceUnavailable, format!("{}: {e}", path.display())))?;
-        fsio::read_at(&file, &mut buf, off).map_err(|e| (ErrorCode::SourceChanged, format!("{}: {e}", path.display())))?;
-        if manifest::chunk_hash(&buf) != expect {
-            self.fail(&req.id, format!("source file {} changed after it was offered", path.display()));
-            return Err((ErrorCode::SourceChanged, "source file changed after it was offered".into()));
+        let problem = match File::open(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(format!("{name} was moved or deleted")),
+            Err(e) => Some(format!("{name} can't be opened: {e}")),
+            Ok(file) => match fsio::read_at(&file, &mut buf, off) {
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Some(format!("{name} changed after it was sent")),
+                Err(e) => Some(format!("{name} can't be read: {e}")),
+                Ok(()) if manifest::chunk_hash(&buf) != expect => Some(format!("{name} changed after it was sent")),
+                Ok(()) => None,
+            },
+        };
+        match problem {
+            None => Ok(Some(Msg::Chunk { id: req.id, file: req.file, index: req.index, data: buf })),
+            Some(reason) => {
+                self.fail_file(&req.id, req.file, reason.clone());
+                Err(Msg::FileFailed { id: req.id, file: req.file, reason })
+            }
         }
-        Ok(Some(Msg::Chunk { id: req.id, file: req.file, index: req.index, data: buf }))
+    }
+
+    /// Give up on one file of a transfer. Completes (or fails) the transfer
+    /// if nothing else is left.
+    fn fail_file(&self, id: &TransferId, file: u32, reason: String) {
+        let (peer, done) = {
+            let mut st = self.inner.st.lock().unwrap();
+            let Some(t) = st.transfers.get_mut(id) else { return };
+            if t.rec.status.is_terminal()
+                || !t.rec.accepted.contains(&file)
+                || t.rec.failed.contains_key(&file)
+                || t.rec.finished.get(file as usize).is_some_and(|f| f.is_some())
+            {
+                return;
+            }
+            t.rec.failed.insert(file, reason.clone());
+            t.inflight.retain(|(f, _), _| *f != file);
+            t.hash_inflight.remove(&file);
+            if let Some(Some(rf)) = t.files.get_mut(file as usize) {
+                rf.handle = None;
+            }
+            let done = t.settle();
+            t.touch(self.inner.store.as_ref());
+            (t.rec.peer, done)
+        };
+        self.emit(Event::Warning { id: Some(*id), peer: None, message: reason });
+        if done == Some(true) {
+            self.send_all(&peer, Msg::Done { id: *id });
+        }
+        self.emit_update(id);
+    }
+
+    /// The peer's own name, from inside the authenticated session. It never
+    /// replaces a nickname the user gave them.
+    fn on_profile(&self, ctx: &SessCtx, name: Option<String>) {
+        let Some(name) = name.map(|n| n.chars().filter(|c| !c.is_control()).take(64).collect::<String>()) else { return };
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let changed = {
+            let mut st = self.inner.st.lock().unwrap();
+            match st.peers.get_mut(&ctx.peer) {
+                Some(e) if !e.nickname && e.name.as_deref() != Some(name.as_str()) => {
+                    e.name = Some(name);
+                    self.save_peers(&st);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.emit(Event::PeerUpdated { peer: ctx.peer });
+            let ids: Vec<TransferId> =
+                self.inner.st.lock().unwrap().transfers.values().filter(|t| t.rec.peer == ctx.peer).map(|t| t.rec.id).collect();
+            for id in ids {
+                self.emit_update(&id);
+            }
+        }
+    }
+
+    fn on_file_failed(&self, ctx: &SessCtx, id: TransferId, file: u32, reason: String) {
+        let ours = self.with_transfer(&ctx.peer, &id, |st, id| st.transfers.get(&id).is_some_and(|t| t.rec.role == Role::Receiver));
+        if ours == Some(true) {
+            self.fail_file(&id, file, reason);
+            self.pump_peer(&ctx.peer);
+        }
     }
 
     fn on_chunk(&self, ctx: &SessCtx, id: TransferId, file: u32, index: u64, data: Vec<u8>) {
@@ -1273,7 +1400,15 @@ impl Node {
                 let before = t.inflight.len() + t.hash_inflight.len();
                 t.inflight.retain(|_, (at, _)| now.duration_since(*at) < timeout);
                 t.hash_inflight.retain(|_, (at, _)| now.duration_since(*at) < timeout);
-                if before != t.inflight.len() + t.hash_inflight.len() {
+                // Requests timed out, or an active download has nothing in
+                // flight (e.g. after a retry or a lost reply): ask again.
+                let idle = t.rec.role == Role::Receiver
+                    && t.rec.status == Status::Active
+                    && !t.rec.paused_local
+                    && !t.rec.paused_remote
+                    && t.inflight.is_empty()
+                    && t.hash_inflight.is_empty();
+                if idle || before != t.inflight.len() + t.hash_inflight.len() {
                     peers_to_pump.insert(t.rec.peer);
                 }
                 t.maybe_flush(false, self.inner.store.as_ref());
@@ -1367,6 +1502,7 @@ impl Node {
             dest_dir: None,
             accepted: vec![],
             finished: vec![],
+            failed: Default::default(),
             notify_pending: false,
             created_at: now,
             updated_at: now,
@@ -1530,6 +1666,7 @@ impl Node {
             dest_dir: None,
             accepted: vec![],
             finished: vec![None; m.files.len()],
+            failed: Default::default(),
             notify_pending: false,
             created_at: now,
             updated_at: now,
@@ -1726,17 +1863,20 @@ impl Node {
     /// Restart a failed transfer (e.g. after the user restored a source
     /// file or after a hash-list mismatch). Progress is kept.
     pub fn retry(&self, id: TransferId) -> Result<()> {
-        {
+        let peer = {
             let mut st = self.inner.st.lock().unwrap();
             let t = st.transfers.get_mut(&id).ok_or_else(|| Error::NotFound(id.to_string()))?;
             if !matches!(t.rec.status, Status::Failed { .. }) {
                 return Err(Error::protocol("only failed transfers can be retried"));
             }
             t.rec.status = if t.rec.accepted.is_empty() { Status::Offered } else { Status::Active };
+            t.rec.failed.clear();
             t.hashes.iter_mut().for_each(|h| *h = None);
             t.touch(self.inner.store.as_ref());
-        }
+            t.rec.peer
+        };
         self.emit_update(&id);
+        self.pump_peer(&peer);
         Ok(())
     }
 
@@ -1790,6 +1930,7 @@ impl Node {
                         t.rec.sources.get(i).cloned()
                     },
                     complete: t.file_complete(i),
+                    failed: t.rec.failed.get(&(i as u32)).cloned(),
                 }
             })
             .collect();
@@ -2051,6 +2192,9 @@ impl Transfer {
         let mut wanted: Vec<(u32, u64)> = Vec::new();
         let budget = cfg.max_inflight.saturating_sub(self.inflight.len());
         for &f in &self.rec.accepted {
+            if self.rec.failed.contains_key(&f) {
+                continue;
+            }
             let fi = f as usize;
             let Some(Some(rf)) = self.files.get(fi) else { continue };
             if rf.hashes.is_none() {
@@ -2105,7 +2249,7 @@ impl Transfer {
             return Ok(out);
         }
         let fi = file as usize;
-        if !self.rec.accepted.contains(&file) || fi >= self.manifest.files.len() {
+        if !self.rec.accepted.contains(&file) || self.rec.failed.contains_key(&file) || fi >= self.manifest.files.len() {
             return Ok(out);
         }
         if index >= self.manifest.chunk_count(fi) {
@@ -2185,7 +2329,7 @@ impl Transfer {
         let Some(dest) = self.rec.dest_dir.clone() else { return out };
         for &f in &self.rec.accepted.clone() {
             let fi = f as usize;
-            if self.rec.finished[fi].is_some() {
+            if self.rec.finished[fi].is_some() || self.rec.failed.contains_key(&f) {
                 continue;
             }
             let ready = matches!(&self.files[fi], Some(rf) if rf.hashes.is_some() && rf.bitmap.is_full());
@@ -2194,9 +2338,30 @@ impl Transfer {
             }
             let part = self.part_path(f).unwrap();
             let entry = self.manifest.files[fi].clone();
+            // Someone deleted or truncated the staging file under us: what
+            // is on disk no longer matches what we received, so fetch the
+            // file again rather than finalise garbage or stall.
+            let on_disk = std::fs::metadata(&part).map(|m| m.len()).ok();
+            if entry.size > 0 && on_disk.is_none_or(|n| n < entry.size) {
+                tracing::warn!("staging file for {} vanished or shrank; downloading it again", entry.path);
+                if let Some(rf) = self.files[fi].as_mut() {
+                    rf.handle = None;
+                    rf.bitmap = Bitmap::new(self.manifest.chunk_count(fi));
+                    rf.dirty = 0;
+                    let _ = store.save_bitmap(&self.rec.id, f, &rf.bitmap);
+                }
+                continue;
+            }
             let res: Result<PathBuf> = (|| {
                 let mut rf = self.files[fi].take().unwrap();
                 if let Some(h) = rf.handle.take() {
+                    if on_disk.is_some_and(|n| n > entry.size) {
+                        h.set_len(entry.size)?; // stale, longer leftover
+                    }
+                    h.sync_all()?;
+                } else if on_disk.is_some_and(|n| n > entry.size) {
+                    let h = File::options().write(true).open(&part)?;
+                    h.set_len(entry.size)?;
                     h.sync_all()?;
                 } else if !part.exists() {
                     std::fs::create_dir_all(part.parent().unwrap())?;
@@ -2222,17 +2387,47 @@ impl Transfer {
             }
         }
         if !out.files_completed.is_empty() {
-            if self.rec.accepted.iter().all(|f| self.rec.finished[*f as usize].is_some()) {
-                self.rec.status = Status::Completed;
-                out.transfer_completed = true;
-                if let Some(s) = self.staging_dir() {
-                    let _ = std::fs::remove_dir_all(s);
-                }
-            }
+            out.transfer_completed = self.settle() == Some(true);
             self.touch(store);
         }
         out
     }
+
+    /// Once every accepted file is finished or given up on, end the
+    /// transfer: Completed if anything arrived, Failed if nothing could.
+    /// Returns Some(completed) when the status changed. A sender only
+    /// learns that files arrived from the receiver's Done, so on its own it
+    /// can only end the transfer as Failed.
+    fn settle(&mut self) -> Option<bool> {
+        if self.rec.status != Status::Active || self.rec.accepted.is_empty() {
+            return None;
+        }
+        let all_failed = self.live_files().next().is_none();
+        let open = match self.rec.role {
+            Role::Receiver => self.live_files().any(|f| self.rec.finished.get(f as usize).is_none_or(|p| p.is_none())),
+            Role::Sender => !all_failed,
+        };
+        if open {
+            return None;
+        }
+        self.inflight.clear();
+        self.hash_inflight.clear();
+        if all_failed {
+            // Partial data stays so that a retry can pick up where it left off.
+            let reason = match self.rec.failed.values().next() {
+                Some(r) if self.rec.failed.len() == 1 => r.clone(),
+                _ => "none of the files could be sent".to_string(),
+            };
+            self.rec.status = Status::Failed { reason };
+            return Some(false);
+        }
+        self.rec.status = Status::Completed;
+        if let Some(s) = self.staging_dir() {
+            let _ = std::fs::remove_dir_all(s);
+        }
+        Some(true)
+    }
+
 
     fn cleanup(&mut self, keep_partial: bool) {
         self.inflight.clear();
@@ -2250,7 +2445,9 @@ impl Transfer {
     fn file_complete(&self, i: usize) -> bool {
         match self.rec.role {
             Role::Receiver => self.rec.finished.get(i).is_some_and(|f| f.is_some()),
-            Role::Sender => self.rec.status == Status::Completed && self.rec.accepted.contains(&(i as u32)),
+            Role::Sender => {
+                self.rec.status == Status::Completed && self.rec.accepted.contains(&(i as u32)) && !self.rec.failed.contains_key(&(i as u32))
+            }
         }
     }
 
@@ -2276,14 +2473,19 @@ impl Transfer {
         if self.rec.accepted.is_empty() {
             return self.manifest.total_size();
         }
-        self.rec.accepted.iter().map(|f| self.manifest.files[*f as usize].size).sum()
+        self.live_files().map(|f| self.manifest.files[f as usize].size).sum()
+    }
+
+    /// Accepted files that have not been given up on.
+    fn live_files(&self) -> impl Iterator<Item = u32> + '_ {
+        self.rec.accepted.iter().copied().filter(|f| !self.rec.failed.contains_key(f))
     }
 
     fn bytes_done(&self) -> u64 {
         if self.rec.status == Status::Completed {
             return self.bytes_total();
         }
-        self.rec.accepted.iter().map(|f| self.file_bytes_done(*f as usize)).sum()
+        self.live_files().map(|f| self.file_bytes_done(f as usize)).sum()
     }
 }
 

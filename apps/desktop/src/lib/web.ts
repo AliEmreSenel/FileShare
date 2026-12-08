@@ -21,6 +21,8 @@ interface Contact {
   peer: string;
   name: string | null;
   verified: boolean;
+  /** The user named this contact; the peer's own name doesn't replace it. */
+  nickname?: boolean;
 }
 
 const CONTACTS = 'fileshare.contacts';
@@ -73,22 +75,16 @@ function remember(peer: string, name: string | null, verified: boolean) {
 
 const emit = (ev: BackendEvent) => listeners.forEach((l) => l(ev));
 
-/** The name a peer publishes on the server, for contacts that came without one. */
-async function learnName(c: Client, peer: string) {
-  try {
-    const records: { name?: string | null }[] = await c.rendezvous.lookup(peer);
-    const name = records.find((r) => r.name)?.name;
-    if (!name) return;
-    const list = contacts();
-    const entry = list.find((x) => x.peer === peer);
-    if (entry && !entry.name) {
-      entry.name = name;
-      save(CONTACTS, list);
-      emit({ type: 'warning', id: null, peer, message: `${name} added to your contacts.` });
-    }
-  } catch {
-    /* offline: keep the generic name */
-  }
+/** A peer told us its name over the encrypted session. */
+function learnName(peer: string, name: string) {
+  const list = contacts();
+  const entry = list.find((x) => x.peer === peer);
+  if (!entry || entry.nickname || entry.name === name) return;
+  const isNew = !entry.name;
+  entry.name = name;
+  save(CONTACTS, list);
+  emit({ type: 'peer_updated', peer });
+  if (isNew) emit({ type: 'warning', id: null, peer, message: `${name} added to your contacts.` });
 }
 
 async function start(): Promise<Lib> {
@@ -117,13 +113,13 @@ async function start(): Promise<Lib> {
         case 'sessionUp': {
           // Anyone met through a code (or whom we dialled) becomes a contact.
           const p = c.peers.get(ev.peer);
-          if (p?.verified) {
-            remember(ev.peer, p.name ?? null, true);
-            if (!p.name) void learnName(c, ev.peer);
-          }
+          if (p?.verified) remember(ev.peer, p.name ?? null, true);
           emit({ type: 'session_up', peer: ev.peer, info: ev.info, suite: '' });
           break;
         }
+        case 'peerUpdated':
+          learnName(ev.peer, ev.name);
+          break;
         case 'sessionDown':
           emit({ type: 'session_down', peer: ev.peer, reason: ev.reason ?? '' });
           break;
@@ -186,6 +182,7 @@ function summary(t: any): TransferSummary {
       bytes_done: f.bytesDone,
       destination: null,
       complete: f.complete,
+      failed: f.failed ?? null,
     })),
     bytes_total: t.bytesTotal,
     bytes_done: t.bytesDone,
@@ -279,7 +276,10 @@ export const webApi = {
     const list = contacts();
     const c = list.find((x) => x.peer === input.peer);
     if (!c) return;
-    if (input.name != null) c.name = input.name || null;
+    if (input.name != null) {
+      c.name = input.name || null;
+      c.nickname = !!input.name;
+    }
     if (input.verified != null) c.verified = input.verified;
     save(CONTACTS, list);
   },
@@ -320,16 +320,17 @@ export const webApi = {
       else localStorage.removeItem(NAME);
       if (lib) {
         lib.client.name = deviceName();
-        lib.client.rendezvous?.publish(deviceName()).catch(() => {});
+        lib.client.setName(deviceName());
       }
     }
     return webApi.getConfig();
   },
   previewOfferPaths: async (_d: string, rel: string[]) => rel,
   takePendingDeepLinks: async () => {
-    // Links like https://<server>/?code=12-alpha-beta open the app and pair.
-    const params = new URLSearchParams(location.search);
-    const code = params.get('code');
+    // Links like https://<server>/#code=12-alpha-beta open the app and
+    // pair. The code lives in the fragment, which browsers never send to
+    // the server: whoever learns a code can try to pair with it first.
+    const code = new URLSearchParams(location.hash.slice(1)).get('code');
     if (!code) return [];
     history.replaceState(null, '', location.pathname);
     return [`fileshare://code/${code}`];

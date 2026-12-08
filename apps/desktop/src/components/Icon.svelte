@@ -16,7 +16,8 @@
     | 'shield'
     | 'back'
     | 'inbox'
-    | 'qr';
+    | 'qr'
+    | 'alert';
   export let size = 20;
 </script>
 
@@ -55,6 +56,9 @@
     <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
   {:else if name === 'check'}
     <path d="M20 6 9 17l-5-5" />
+  {:else if name === 'alert'}
+    <circle cx="12" cy="12" r="9" />
+    <path d="M12 7.5v5.5M12 16.5v.01" />
   {:else if name === 'pause'}
     <path d="M9 5v14M15 5v14" />
   {:else if name === 'play'}

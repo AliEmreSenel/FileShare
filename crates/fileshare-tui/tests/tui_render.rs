@@ -53,6 +53,7 @@ fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> T
                 bytes_done: 512 * 1024,
                 destination: Some(PathBuf::from("/tmp/dl/docs/spec.pdf")),
                 complete: false,
+                failed: None,
             },
             FileSummary {
                 index: 1,
@@ -64,6 +65,7 @@ fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> T
                 bytes_done: 0,
                 destination: Some(PathBuf::from("/tmp/dl/notes.txt")),
                 complete: false,
+                failed: None,
             },
         ],
         bytes_total: 1024 * 1024 + 2048,
@@ -97,6 +99,7 @@ fn renders_dashboard_with_devices_transfers_speed_eta_and_paths() {
         vec![PeerEntry {
             peer: Some(alice),
             name: Some("Alice Laptop".into()),
+            nickname: false,
             handle: None,
             verified: true,
             auto_accept: true,
@@ -199,6 +202,7 @@ fn renders_send_flow_and_code_pair_modals() {
         vec![PeerEntry {
             peer: Some(alice),
             name: Some("Alice".into()),
+            nickname: false,
             handle: None,
             verified: true,
             auto_accept: false,

@@ -18,6 +18,7 @@
 
   $: name = t.peer_name || `Device ${t.peer_fingerprint.slice(0, 6)}`;
   $: info = getStatusInfo(t.status, t.paused_local, t.paused_remote);
+  $: someFailed = t.files.some((f) => f.failed);
   $: incoming = t.role === 'Receiver';
   $: needsDecision = t.status === 'AwaitingDecision';
   $: active = t.status === 'Active';
@@ -42,7 +43,11 @@
       const rate = speed > 0 ? ` · ${formatSpeed(speed)}` : '';
       return `${what} · ${formatBytes(t.bytes_done)} of ${size}${rate}`;
     }
-    if (t.status === 'Completed') return `${incoming ? 'Received' : 'Sent'} ${what} · ${size}`;
+    if (t.status === 'Completed') {
+      const missed = t.files.filter((f) => f.failed).length;
+      const note = missed ? ` · ${missed} ${missed === 1 ? 'file' : 'files'} couldn't be sent` : '';
+      return `${incoming ? 'Received' : 'Sent'} ${what} · ${size}${note}`;
+    }
     return `${what} · ${info.label.toLowerCase()}${info.reason ? `: ${info.reason}` : ''}`;
   }
 </script>
@@ -54,7 +59,7 @@
       <span class="title">
         {#if needsDecision}{name}{:else}{incoming ? 'From' : 'To'} {name}{/if}
       </span>
-      <span class="sub" class:bad={info.tone === 'danger'}>{line}</span>
+      <span class="sub" class:bad={info.tone === 'danger' || someFailed}>{line}</span>
       {#if active}
         <span class="bar"><span style="width:{pct}%" class:paused={info.isPaused}></span></span>
       {/if}
