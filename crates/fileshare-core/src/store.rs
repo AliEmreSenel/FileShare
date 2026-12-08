@@ -175,6 +175,9 @@ pub struct PeerEntry {
     pub auto_accept: bool,
     /// Where auto-accepted files go (default: download dir).
     pub dest_dir: Option<PathBuf>,
+    /// Preferred local identity slug for outbound sends to this contact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_identity: Option<String>,
     pub addresses: Vec<Address>,
     pub last_seen: u64,
 }
@@ -185,6 +188,8 @@ pub trait StateStore: Send + Sync + 'static {
     fn load_all(&self) -> Result<Vec<(TransferRecord, SignedManifest)>>;
     fn save_hashes(&self, id: &TransferId, file: u32, hashes: &[Hash]) -> Result<()>;
     fn load_hashes(&self, id: &TransferId, file: u32) -> Result<Option<Vec<Hash>>>;
+    fn save_chunk_map(&self, id: &TransferId, file: u32, chunks: &[(u32, Hash)]) -> Result<()>;
+    fn load_chunk_map(&self, id: &TransferId, file: u32) -> Result<Option<Vec<(u32, Hash)>>>;
     fn save_bitmap(&self, id: &TransferId, file: u32, bm: &Bitmap) -> Result<()>;
     fn load_bitmap(&self, id: &TransferId, file: u32, len: u64) -> Result<Option<Bitmap>>;
     fn delete_transfer(&self, id: &TransferId) -> Result<()>;
@@ -245,6 +250,28 @@ impl StateStore for FsStore {
     fn load_hashes(&self, id: &TransferId, file: u32) -> Result<Option<Vec<Hash>>> {
         Ok(read_opt(&self.dir(id).join(format!("hashes-{file}.bin")))?.and_then(|b| {
             (b.len() % 32 == 0).then(|| b.chunks(32).map(|c| c.try_into().unwrap()).collect())
+        }))
+    }
+    fn save_chunk_map(&self, id: &TransferId, file: u32, chunks: &[(u32, Hash)]) -> Result<()> {
+        let mut raw = Vec::with_capacity(chunks.len() * 36);
+        for (len, hash) in chunks {
+            raw.extend_from_slice(&len.to_le_bytes());
+            raw.extend_from_slice(hash);
+        }
+        write_atomic(&self.dir(id).join(format!("chunkmap-{file}.bin")), &raw)
+    }
+    fn load_chunk_map(&self, id: &TransferId, file: u32) -> Result<Option<Vec<(u32, Hash)>>> {
+        Ok(read_opt(&self.dir(id).join(format!("chunkmap-{file}.bin")))?.and_then(|b| {
+            if b.len() % 36 != 0 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(b.len() / 36);
+            for rec in b.chunks_exact(36) {
+                let len = u32::from_le_bytes(rec[..4].try_into().unwrap());
+                let hash: Hash = rec[4..36].try_into().unwrap();
+                out.push((len, hash));
+            }
+            Some(out)
         }))
     }
     fn save_bitmap(&self, id: &TransferId, file: u32, bm: &Bitmap) -> Result<()> {

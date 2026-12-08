@@ -23,23 +23,24 @@ mod fsio;
 pub use events::{Event, FileSpan, FileSummary, TransferMap, TransferSummary, MAP_DEDUP, MAP_FAILED, MAP_IN_FLIGHT, MAP_SENT};
 
 use crate::{
+    cdc,
     crypto::{self, HandshakeParams, PakeCode, SecureChannel, SecureSuite},
     discovery::{Discovery, DiscoverySet, PeerRecord, SignedPeerRecord},
     id::PeerId,
-    manifest::{self, Hash, Manifest, SignedManifest, TransferId},
+    manifest::{self, FileEntry, Hash, Manifest, SignedManifest, TransferId},
     retry::Backoff,
     sealed,
     store::{Bitmap, FsStore, PeerEntry, StateStore, Status, TransferRecord},
     transport::{Address, Link, LinkInfo, Transport, TransportSet},
     wire::{ChunkRange, Control, ErrorCode, Msg, OfferReply, Role, MAX_HASHES_PER_MSG, MAX_RANGES},
-    Error, Identity, Result, PROTOCOL_VERSION,
+    Error, Identity, Result, FEATURE_CDC, PROTOCOL_VERSION, PROTOCOL_VERSION_CDC,
 };
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicU8, Ordering},
         Arc, Mutex, RwLock,
     },
     time::Duration,
@@ -48,6 +49,20 @@ use tokio::{
     sync::{broadcast, mpsc, watch},
     time::Instant,
 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChunkingMode {
+    #[default]
+    Fixed,
+    Cdc,
+}
+
+/// Chunk requests one session may have queued, whatever `max_inflight` is.
+const MIN_SERVE_QUEUE: usize = 1024;
+
+/// Chunks a session has queued to send and not yet read from disk.
+type Queued = Arc<std::sync::Mutex<HashSet<(TransferId, u32, u64)>>>;
 
 #[derive(Clone, Debug)]
 pub struct NodeConfig {
@@ -74,6 +89,10 @@ pub struct NodeConfig {
     pub max_pending_offers_per_peer: usize,
     /// Compress chunks (zstd) for peers that support it, when it helps.
     pub compress: bool,
+    /// Deduplicate identical chunks locally on receive.
+    pub dedup: bool,
+    /// Chunking strategy (`fixed` v2 or `cdc` v3 when peer supports it).
+    pub chunking: ChunkingMode,
     /// After a network change, sessions silent for this long are dropped.
     pub probe_timeout: Duration,
 }
@@ -100,6 +119,8 @@ impl NodeConfig {
             max_sessions_per_peer: 4,
             max_pending_offers_per_peer: 16,
             compress: true,
+            dedup: true,
+            chunking: ChunkingMode::Fixed,
             probe_timeout: Duration::from_secs(4),
         }
     }
@@ -672,9 +693,23 @@ impl Node {
     }
 
     async fn dial_one(&self, addr: &Address, p: &HandshakeParams) -> Result<SecureChannel> {
-        let link = tokio::time::timeout(self.inner.cfg.dial_timeout, self.inner.transports.dial(addr))
-            .await
-            .map_err(|_| Error::Timeout)??;
+        let started = Instant::now();
+        let link_res =
+            tokio::time::timeout(self.inner.cfg.dial_timeout, self.inner.transports.dial(addr))
+                .await
+                .map_err(|_| Error::Timeout)
+                .and_then(|r| r);
+        match &link_res {
+            Ok(_) => self
+                .inner
+                .transports
+                .note_dial_outcome(addr, true, Some(started.elapsed())),
+            Err(_) => self
+                .inner
+                .transports
+                .note_dial_outcome(addr, false, None),
+        }
+        let link = link_res?;
         tokio::time::timeout(
             self.inner.cfg.handshake_timeout,
             crypto::connect(&self.inner.suites, link, &self.inner.identity, p),
@@ -688,17 +723,43 @@ impl Node {
     async fn dial_any(&self, addrs: &[Address], p: &HandshakeParams) -> Result<SecureChannel> {
         use futures::stream::{FuturesUnordered, StreamExt};
         let mut seen = HashSet::new();
-        let mut futs = FuturesUnordered::new();
-        for (i, a) in addrs.iter().enumerate() {
+        let mut direct = Vec::new();
+        let mut relays = Vec::new();
+        for a in addrs {
             if !seen.insert(a.clone()) || self.inner.transports.get(a.scheme()).is_none() {
                 continue;
             }
-            let a = a.clone();
+            if a.scheme().starts_with("relay+") {
+                let prio = self.inner.transports.address_priority(a);
+                relays.push((prio, a.clone()));
+            } else {
+                direct.push(a.clone());
+            }
+        }
+        relays.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let relay_base_ms: u64 = if direct.is_empty() { 0 } else { 150 };
+        let mut ordered: Vec<(Address, u64)> = Vec::with_capacity(direct.len() + relays.len());
+        for (i, a) in direct.into_iter().enumerate() {
+            ordered.push((a, 50 * i.min(20) as u64));
+        }
+        for (i, (prio, a)) in relays.into_iter().enumerate() {
+            let mut delay = relay_base_ms + 50 * i.min(20) as u64;
+            if prio < 0 {
+                delay += 600;
+            }
+            ordered.push((a, delay));
+        }
+
+        let mut futs = FuturesUnordered::new();
+        for (a, delay_ms) in ordered {
             let p = p.clone();
             let n = self.clone();
             futs.push(async move {
-                // Stagger slightly so preferred (earlier) addresses win ties.
-                tokio::time::sleep(Duration::from_millis(50 * i.min(20) as u64)).await;
+                // Stagger slightly so preferred (direct / highest-priority relay) addresses win ties.
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
                 n.dial_one(&a, &p).await
             });
         }
@@ -753,7 +814,7 @@ impl Node {
         let (data_tx, data_rx) = mpsc::channel::<Msg>(8);
         let (serve_tx, serve_rx) = mpsc::unbounded_channel::<ServeReq>();
         let (close_tx, close_rx) = watch::channel(false);
-        let queued = Arc::new(AtomicUsize::new(0));
+        let queued: Queued = Arc::default();
         let feats = Arc::new(AtomicU8::new(0));
         let last_rx = Arc::new(std::sync::atomic::AtomicU64::new(self.inner.epoch.elapsed().as_millis() as u64));
         let sid;
@@ -803,7 +864,9 @@ impl Node {
             version: PROTOCOL_VERSION,
             agent: self.inner.cfg.agent.clone(),
             features: {
-                let mut f: Vec<String> = ["resume", "pause", "file-failed", "profile", "have"].map(String::from).to_vec();
+                let mut f: Vec<String> = ["resume", "pause", "file-failed", "profile", "have", FEATURE_CDC]
+                    .map(String::from)
+                    .to_vec();
                 if self.inner.cfg.compress {
                     f.push("zstd".into());
                 }
@@ -844,7 +907,7 @@ impl Node {
         let server = tokio::spawn(async move {
             let mut serve_rx = serve_rx;
             while let Some(req) = serve_rx.recv().await {
-                q2.fetch_sub(1, Ordering::Relaxed);
+                q2.lock().unwrap().remove(&(req.id, req.file, req.index));
                 let zstd = f2.load(Ordering::Relaxed) & FEAT_ZSTD != 0;
                 match node.read_chunk(remote, &req, zstd) {
                     Ok(Some(msg)) => {
@@ -945,6 +1008,9 @@ impl Node {
                 if features.iter().any(|f| f == "have") {
                     bits |= FEAT_HAVE;
                 }
+                if features.iter().any(|f| f == FEATURE_CDC) {
+                    bits |= FEAT_CDC;
+                }
                 ctx.feats.store(bits, Ordering::Relaxed);
             }
             Msg::Ping { n } => {
@@ -977,6 +1043,8 @@ impl Node {
             Msg::Error { id, code, message } => self.on_error(ctx, id, code, message),
             Msg::FileFailed { id, file, reason } => self.on_file_failed(ctx, id, file, reason),
             Msg::Have { id, file, ranges } => self.on_have(ctx, id, file, ranges),
+            Msg::GetChunkMap { id, file, start, count } => self.on_get_chunk_map(ctx, id, file, start, count),
+            Msg::ChunkMap { id, file, start, chunks } => self.on_chunk_map(ctx, id, file, start, chunks),
             Msg::Profile { name } => self.on_profile(ctx, name),
         }
         Ok(())
@@ -1126,6 +1194,48 @@ impl Node {
         }
     }
 
+    fn on_get_chunk_map(&self, ctx: &SessCtx, id: TransferId, file: u32, start: u64, count: u32) {
+        let reply = self.with_transfer(&ctx.peer, &id, |st, id| {
+            let t = st.transfers.get_mut(&id).unwrap();
+            if t.rec.role != Role::Sender
+                || !matches!(t.rec.status, Status::Active | Status::Offered)
+                || !t.is_cdc()
+            {
+                return None;
+            }
+            let map = t.sender_chunk_map(file, self.inner.store.as_ref())?;
+            let s = start.min(map.len() as u64) as usize;
+            let e = (s + count.min(MAX_HASHES_PER_MSG) as usize).min(map.len());
+            let chunks = map[s..e].iter().map(|&(_, len, h)| (len, h)).collect();
+            Some(Msg::ChunkMap { id, file, start, chunks })
+        });
+        match reply {
+            Some(Some(m)) => {
+                let _ = ctx.ctl.send(m);
+            }
+            None => {
+                let _ = ctx.ctl.send(Msg::Error {
+                    id: Some(id),
+                    code: ErrorCode::UnknownTransfer,
+                    message: "unknown transfer".into(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn on_chunk_map(&self, ctx: &SessCtx, id: TransferId, file: u32, start: u64, chunks: Vec<(u32, Hash)>) {
+        let r = self.with_transfer(&ctx.peer, &id, |st, id| {
+            let t = st.transfers.get_mut(&id).unwrap();
+            t.on_chunk_map(file, start, chunks, self.inner.store.as_ref())
+        });
+        match r {
+            Some(Err(e)) => self.fail(&id, e.to_string()),
+            Some(Ok(())) => self.pump_peer(&ctx.peer),
+            None => {}
+        }
+    }
+
     fn on_request(&self, ctx: &SessCtx, id: TransferId, file: u32, ranges: Vec<ChunkRange>) {
         let ok = self.with_transfer(&ctx.peer, &id, |st, id| {
             let t = &st.transfers[&id];
@@ -1143,16 +1253,24 @@ impl Node {
             Some(false) => return,
             Some(true) => {}
         }
-        let cap = self.inner.cfg.max_inflight * 4;
-        let mut n = 0usize;
+        // Bounded so a receiver cannot queue unlimited reads, but never below
+        // what any receiver keeps in flight (the browser asks for 32 at
+        // once): dropped requests are only re-sent after the receiver's
+        // request timeout, which stalls the transfer. A chunk already queued
+        // is not queued again: on a slow link the receiver re-asks for
+        // chunks still waiting here, and serving those twice would put every
+        // new request behind a backlog of stale copies.
+        let cap = (self.inner.cfg.max_inflight * 4).max(MIN_SERVE_QUEUE);
+        let mut queued = ctx.queued.lock().unwrap();
         for r in ranges.iter().take(MAX_RANGES) {
             for i in 0..r.count as u64 {
-                if ctx.queued.load(Ordering::Relaxed) >= cap || n >= cap {
+                if queued.len() >= cap {
                     return; // excess is dropped; the receiver will re-request
                 }
                 let Some(index) = r.start.checked_add(i) else { return };
-                ctx.queued.fetch_add(1, Ordering::Relaxed);
-                n += 1;
+                if !queued.insert((id, file, index)) {
+                    continue;
+                }
                 if ctx.serve.send(ServeReq { id, file, index }).is_err() {
                     return;
                 }
@@ -1180,14 +1298,11 @@ impl Node {
                 return Err(Msg::FileFailed { id: req.id, file: req.file, reason: reason.clone() });
             }
             let f = req.file as usize;
-            if req.index >= t.manifest.chunk_count(f) {
+            let Some((off, len, expect)) = t.sender_chunk_spec(req.file, req.index, self.inner.store.as_ref()) else {
                 return Ok(None);
-            }
-            let Some(hs) = t.sender_hashes(req.file, self.inner.store.as_ref()) else { return Ok(None) };
-            let expect = hs[req.index as usize];
-            let len = t.manifest.chunk_len(f, req.index);
+            };
             let try_zstd = zstd && t.worth_compressing(f);
-            (t.rec.sources[f].clone(), req.index * t.manifest.chunk_size as u64, len, expect, try_zstd)
+            (t.rec.sources[f].clone(), off, len, expect, try_zstd)
         };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
         let mut buf = vec![0u8; len as usize];
@@ -1241,7 +1356,7 @@ impl Node {
                     None => {}
                 }
             }
-            let count = t.manifest.chunk_count(file as usize);
+            let Some(count) = t.file_chunk_count(file as usize) else { return };
             let Some(slot) = t.sent.get_mut(file as usize) else { return };
             let bm = slot.get_or_insert_with(|| Bitmap::new(count));
             if index >= count || bm.get(index) {
@@ -1376,7 +1491,8 @@ impl Node {
             if t.rec.role != Role::Sender || (file as usize) >= t.manifest.files.len() {
                 return None;
             }
-            let count = t.manifest.chunk_count(file as usize);
+            t.ensure_sender_meta(file, self.inner.store.as_ref());
+            let count = t.file_chunk_count(file as usize)?;
             let bm = t.acked[file as usize].get_or_insert_with(|| Bitmap::new(count));
             for r in &ranges {
                 for i in r.start..r.start.saturating_add(r.count as u64).min(count) {
@@ -1747,7 +1863,18 @@ impl Node {
         let id = self.inner.identity.clone();
         let chunk = opts.chunk_size.unwrap_or(self.inner.cfg.chunk_size);
         let msg = opts.message.clone();
-        let (m, hashes, sources) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let use_cdc = if self.inner.cfg.chunking == ChunkingMode::Cdc {
+            let st = self.inner.st.lock().unwrap();
+            let ss = st.sessions(&peer);
+            ss.is_empty() || ss.iter().any(|s| s.feats.load(Ordering::Relaxed) & FEAT_CDC != 0)
+        } else {
+            false
+        };
+        enum Prepared {
+            Fixed(Vec<Vec<Hash>>),
+            Cdc(Vec<Vec<(u32, Hash)>>),
+        }
+        let (m, prep, sources) = tokio::task::spawn_blocking(move || -> Result<_> {
             let mut paths = paths;
             for p in &mut paths {
                 *p = std::fs::canonicalize(&*p)?;
@@ -1756,8 +1883,13 @@ impl Node {
             if sources.is_empty() {
                 return Err(Error::NotFound("nothing to send".into()));
             }
-            let (m, hashes) = manifest::build_manifest(&id, &sources, Some(peer), chunk, msg)?;
-            Ok((m, hashes, sources))
+            if use_cdc {
+                let (m, maps) = manifest::build_cdc_manifest(&id, &sources, Some(peer), msg)?;
+                Ok((m, Prepared::Cdc(maps), sources))
+            } else {
+                let (m, hashes) = manifest::build_manifest(&id, &sources, Some(peer), chunk, msg)?;
+                Ok((m, Prepared::Fixed(hashes), sources))
+            }
         })
         .await
         .map_err(|e| Error::Other(e.to_string()))??;
@@ -1780,14 +1912,28 @@ impl Node {
             updated_at: now,
         };
         let store = self.inner.store.as_ref();
-        for (i, h) in hashes.iter().enumerate() {
-            store.save_hashes(&rec.id, i as u32, h)?;
-        }
+        let tid = rec.id;
         store.save_manifest(&rec.id, &signed)?;
         store.save_transfer(&rec)?;
-        let tid = rec.id;
         let mut t = Transfer::new(rec, m, signed.clone());
-        t.hashes = hashes.into_iter().map(|h| Some(Arc::new(h))).collect();
+        match prep {
+            Prepared::Fixed(hashes) => {
+                for (i, h) in hashes.iter().enumerate() {
+                    store.save_hashes(&tid, i as u32, h)?;
+                }
+                t.hashes = hashes.into_iter().map(|h| Some(Arc::new(h))).collect();
+            }
+            Prepared::Cdc(maps) => {
+                let mut layouts = Vec::with_capacity(maps.len());
+                for (i, pairs) in maps.iter().enumerate() {
+                    store.save_chunk_map(&tid, i as u32, pairs)?;
+                    layouts.push(Some(Arc::new(pairs_to_layout(pairs).ok_or_else(|| {
+                        Error::Integrity("invalid CDC chunk map".into())
+                    })?)));
+                }
+                t.chunk_maps = layouts;
+            }
+        }
         {
             let mut st = self.inner.st.lock().unwrap();
             st.transfers.insert(tid, t);
@@ -1850,13 +1996,20 @@ impl Node {
     /// changed since it was offered. The transfer stays `Offered`, so a
     /// direct connection later still works; whichever path finishes first wins.
     pub async fn seal_outgoing(&self, id: TransferId, max_bytes: usize) -> Result<Vec<u8>> {
-        let (peer, signed, sources, files, chunk) = {
+        let (peer, signed, sources, files, chunk, version) = {
             let st = self.inner.st.lock().unwrap();
             let t = st.transfers.get(&id).ok_or_else(|| Error::NotFound(id.to_string()))?;
             if t.rec.role != Role::Sender || t.rec.status != Status::Offered {
                 return Err(Error::protocol("only pending outgoing offers can be sealed"));
             }
-            (t.rec.peer, t.signed.clone(), t.rec.sources.clone(), t.manifest.files.clone(), t.manifest.chunk_size)
+            (
+                t.rec.peer,
+                t.signed.clone(),
+                t.rec.sources.clone(),
+                t.manifest.files.clone(),
+                t.manifest.chunk_size,
+                t.manifest.version,
+            )
         };
         let total: u64 = files.iter().map(|f| f.size).sum::<u64>() + signed.bytes.len() as u64 + 256 * files.len() as u64;
         if total + sealed::SEAL_OVERHEAD as u64 > max_bytes as u64 {
@@ -1866,8 +2019,7 @@ impl Node {
             let mut data = Vec::with_capacity(files.len());
             for (f, path) in files.iter().zip(&sources) {
                 let bytes = std::fs::read(path)?;
-                let hashes: Vec<Hash> = bytes.chunks(chunk as usize).map(manifest::chunk_hash).collect();
-                if bytes.len() as u64 != f.size || manifest::file_root(chunk, f.size, &hashes) != f.root {
+                if bytes.len() as u64 != f.size || !verify_sealed_file(version, chunk, f, &bytes) {
                     return Err(Error::Integrity(format!("source file {} changed after it was offered", path.display())));
                 }
                 data.push(serde_bytes::ByteBuf::from(bytes));
@@ -1899,8 +2051,7 @@ impl Node {
             return Err(Error::malformed("sealed transfer file count mismatch"));
         }
         for (i, (f, data)) in m.files.iter().zip(&p.files).enumerate() {
-            let hashes: Vec<Hash> = data.chunks(m.chunk_size as usize).map(manifest::chunk_hash).collect();
-            if data.len() as u64 != f.size || manifest::file_root(m.chunk_size, f.size, &hashes) != f.root {
+            if data.len() as u64 != f.size || !verify_sealed_file(m.version, m.chunk_size, f, data) {
                 return Err(Error::Integrity(format!("sealed file {i} does not match its manifest")));
             }
         }
@@ -1923,8 +2074,21 @@ impl Node {
         crate::store::write_atomic(&path, boxed)?;
         let store = self.inner.store.as_ref();
         for (i, data) in p.files.iter().enumerate() {
-            let hashes: Vec<Hash> = data.chunks(m.chunk_size as usize).map(manifest::chunk_hash).collect();
-            store.save_hashes(&id, i as u32, &hashes)?;
+            if m.version == PROTOCOL_VERSION_CDC {
+                let pairs: Vec<(u32, Hash)> = cdc::chunk_bytes(
+                    data,
+                    cdc::CDC_MIN_SIZE as usize,
+                    cdc::CDC_AVG_SIZE as usize,
+                    cdc::CDC_MAX_SIZE as usize,
+                )
+                .into_iter()
+                .map(|c| (c.len, c.hash))
+                .collect();
+                store.save_chunk_map(&id, i as u32, &pairs)?;
+            } else {
+                let hashes: Vec<Hash> = data.chunks(m.chunk_size as usize).map(manifest::chunk_hash).collect();
+                store.save_hashes(&id, i as u32, &hashes)?;
+            }
         }
         let now = crate::store::now_secs();
         let rec = TransferRecord {
@@ -1985,7 +2149,25 @@ impl Node {
             let store = self.inner.store.as_ref();
             'files: for f in t.rec.accepted.clone() {
                 let Some(data) = p.files.get(f as usize) else { continue };
-                for (index, chunk) in data.chunks(t.manifest.chunk_size as usize).enumerate() {
+                let spans: Vec<(u64, u32)> = if t.is_cdc() {
+                    cdc::chunk_bytes(
+                        data,
+                        cdc::CDC_MIN_SIZE as usize,
+                        cdc::CDC_AVG_SIZE as usize,
+                        cdc::CDC_MAX_SIZE as usize,
+                    )
+                    .into_iter()
+                    .map(|c| (c.offset, c.len))
+                    .collect()
+                } else {
+                    let cs = t.manifest.chunk_size as usize;
+                    data.chunks(cs)
+                        .enumerate()
+                        .map(|(idx, s)| ((idx * cs) as u64, s.len() as u32))
+                        .collect()
+                };
+                for (index, (off, len)) in spans.into_iter().enumerate() {
+                    let chunk = &data[off as usize..off as usize + len as usize];
                     match t.on_chunk(f, index as u64, chunk, &self.inner.cfg, store) {
                         Ok(out) => {
                             files_done.extend(out.files_completed);
@@ -2234,13 +2416,42 @@ struct SessCtx {
     sid: u64,
     ctl: mpsc::UnboundedSender<Msg>,
     serve: mpsc::UnboundedSender<ServeReq>,
-    queued: Arc<AtomicUsize>,
+    queued: Queued,
     /// What the peer said it supports in its Hello (FEAT_* bits).
     feats: Arc<AtomicU8>,
 }
 
 const FEAT_ZSTD: u8 = 1;
 const FEAT_HAVE: u8 = 2;
+const FEAT_CDC: u8 = 4;
+
+fn verify_sealed_file(version: u16, chunk_size: u32, entry: &FileEntry, data: &[u8]) -> bool {
+    if version == PROTOCOL_VERSION_CDC {
+        let descs = cdc::chunk_bytes(
+            data,
+            cdc::CDC_MIN_SIZE as usize,
+            cdc::CDC_AVG_SIZE as usize,
+            cdc::CDC_MAX_SIZE as usize,
+        );
+        cdc::cdc_file_root(&descs) == entry.root
+    } else {
+        let hashes: Vec<Hash> = data.chunks(chunk_size as usize).map(manifest::chunk_hash).collect();
+        manifest::file_root(chunk_size, entry.size, &hashes) == entry.root
+    }
+}
+
+fn pairs_to_layout(pairs: &[(u32, Hash)]) -> Option<Vec<(u64, u32, Hash)>> {
+    let mut out = Vec::with_capacity(pairs.len());
+    let mut off = 0u64;
+    for &(len, hash) in pairs {
+        if len == 0 || len > manifest::MAX_CHUNK_SIZE {
+            return None;
+        }
+        out.push((off, len, hash));
+        off = off.checked_add(len as u64)?;
+    }
+    Some(out)
+}
 
 /// Group confirmed chunks into Have messages (sorted runs, bounded size).
 fn have_messages(id: TransferId, mut batch: Vec<(u32, u64)>) -> Vec<Msg> {
@@ -2291,6 +2502,9 @@ struct ServeReq {
 struct RecvFile {
     hashes: Option<Vec<Hash>>,
     partial: Vec<Hash>,
+    chunk_map: Option<Vec<(u64, u32, Hash)>>,
+    partial_chunks: Vec<(u32, Hash)>,
+    partial_chunk_bytes: u64,
     bitmap: Bitmap,
     handle: Option<File>,
     dirty: u32,
@@ -2302,8 +2516,10 @@ struct Transfer {
     manifest: Manifest,
     signed: SignedManifest,
     digest: Hash,
-    /// Sender: chunk hashes (lazily loaded from the store).
+    /// Sender: chunk hashes (v2 fixed, lazily loaded from the store).
     hashes: Vec<Option<Arc<Vec<Hash>>>>,
+    /// Sender: `(offset, len, hash)` chunk layout (v3 CDC, lazily loaded from the store).
+    chunk_maps: Vec<Option<Arc<Vec<(u64, u32, Hash)>>>>,
     /// Receiver: per-file progress (index-aligned with manifest files).
     files: Vec<Option<RecvFile>>,
     /// Sender: chunks sent so far, per file (in memory; for progress).
@@ -2363,6 +2579,7 @@ impl Transfer {
             manifest,
             signed,
             hashes: vec![None; n],
+            chunk_maps: vec![None; n],
             files: (0..n).map(|_| None).collect(),
             sent: (0..n).map(|_| None).collect(),
             zstats,
@@ -2403,34 +2620,173 @@ impl Transfer {
         self.staging_dir().map(|d| d.join(format!("{f}.part")))
     }
 
+    fn is_cdc(&self) -> bool {
+        self.manifest.version == PROTOCOL_VERSION_CDC
+    }
+
+    fn file_chunk_count(&self, fi: usize) -> Option<u64> {
+        if fi >= self.manifest.files.len() {
+            return None;
+        }
+        if !self.is_cdc() {
+            return Some(self.manifest.chunk_count(fi));
+        }
+        match self.rec.role {
+            Role::Sender => self.chunk_maps.get(fi)?.as_ref().map(|m| m.len() as u64),
+            Role::Receiver => self.files.get(fi)?.as_ref()?.chunk_map.as_ref().map(|m| m.len() as u64),
+        }
+    }
+
+    fn chunk_span(&self, fi: usize, index: u64) -> Option<(u64, u32)> {
+        if fi >= self.manifest.files.len() {
+            return None;
+        }
+        if !self.is_cdc() {
+            if index >= self.manifest.chunk_count(fi) {
+                return None;
+            }
+            return Some((index * self.manifest.chunk_size as u64, self.manifest.chunk_len(fi, index)));
+        }
+        let &(off, len, _) = match self.rec.role {
+            Role::Sender => self.chunk_maps.get(fi)?.as_ref()?.get(index as usize)?,
+            Role::Receiver => self.files.get(fi)?.as_ref()?.chunk_map.as_ref()?.get(index as usize)?,
+        };
+        Some((off, len))
+    }
+
+    fn ensure_sender_meta(&mut self, file: u32, store: &dyn StateStore) {
+        if self.is_cdc() {
+            let _ = self.sender_chunk_map(file, store);
+        } else {
+            let _ = self.sender_hashes(file, store);
+        }
+    }
+
+    fn sender_chunk_spec(&mut self, file: u32, index: u64, store: &dyn StateStore) -> Option<(u64, u32, Hash)> {
+        let fi = file as usize;
+        if fi >= self.manifest.files.len() {
+            return None;
+        }
+        if self.is_cdc() {
+            let map = self.sender_chunk_map(file, store)?;
+            return map.get(index as usize).copied();
+        }
+        if index >= self.manifest.chunk_count(fi) {
+            return None;
+        }
+        let hs = self.sender_hashes(file, store)?;
+        Some((
+            index * self.manifest.chunk_size as u64,
+            self.manifest.chunk_len(fi, index),
+            hs[index as usize],
+        ))
+    }
+
+    fn sender_chunk_map(&mut self, file: u32, store: &dyn StateStore) -> Option<Arc<Vec<(u64, u32, Hash)>>> {
+        let fi = file as usize;
+        if fi >= self.chunk_maps.len() {
+            return None;
+        }
+        if self.chunk_maps[fi].is_none() {
+            let entry = &self.manifest.files[fi];
+            let pairs = store.load_chunk_map(&self.rec.id, file).ok().flatten().filter(|p| {
+                p.iter().map(|&(l, _)| l as u64).sum::<u64>() == entry.size
+                    && cdc::cdc_file_root_from_pairs(p) == entry.root
+            })?;
+            let layout = pairs_to_layout(&pairs)?;
+            self.chunk_maps[fi] = Some(Arc::new(layout));
+        }
+        self.chunk_maps[fi].clone()
+    }
+
     fn init_receiver(&mut self, store: &dyn StateStore) {
+        let is_cdc = self.is_cdc();
         for &f in &self.rec.accepted.clone() {
             let fi = f as usize;
             if self.rec.finished.get(fi).cloned().flatten().is_some() {
                 continue;
             }
-            let count = self.manifest.chunk_count(fi);
             let entry = &self.manifest.files[fi];
-            let mut hashes = store.load_hashes(&self.rec.id, f).ok().flatten();
-            if hashes.as_ref().is_some_and(|h| manifest::file_root(self.manifest.chunk_size, entry.size, h) != entry.root) {
-                hashes = None;
-            }
-            if count == 0 {
-                hashes = Some(Vec::new());
-            }
-            let mut bitmap = store.load_bitmap(&self.rec.id, f, count).ok().flatten().unwrap_or_else(|| Bitmap::new(count));
-            // The staging file vanished (user deleted it?): start over.
-            if bitmap.count() > 0 && !self.part_path(f).is_some_and(|p| p.exists()) {
-                bitmap = Bitmap::new(count);
-            }
-            if let Some(hs) = &hashes {
-                for i in 0..count {
-                    if bitmap.get(i) {
-                        self.have_at.entry(hs[i as usize]).or_insert((f, i));
+            if is_cdc {
+                let mut chunk_map = if entry.size == 0 && cdc::cdc_file_root(&[]) == entry.root {
+                    Some(Vec::new())
+                } else {
+                    store
+                        .load_chunk_map(&self.rec.id, f)
+                        .ok()
+                        .flatten()
+                        .filter(|p| {
+                            p.iter().map(|&(l, _)| l as u64).sum::<u64>() == entry.size
+                                && cdc::cdc_file_root_from_pairs(p) == entry.root
+                        })
+                        .and_then(|p| pairs_to_layout(&p))
+                };
+                let hashes = chunk_map
+                    .as_ref()
+                    .map(|m| m.iter().map(|&(_, _, h)| h).collect::<Vec<_>>());
+                let count = hashes.as_ref().map(|h| h.len() as u64).unwrap_or(0);
+                let mut bitmap = if chunk_map.is_some() {
+                    store.load_bitmap(&self.rec.id, f, count).ok().flatten().unwrap_or_else(|| Bitmap::new(count))
+                } else {
+                    Bitmap::new(0)
+                };
+                if bitmap.count() > 0 && !self.part_path(f).is_some_and(|p| p.exists()) {
+                    bitmap = Bitmap::new(count);
+                }
+                if let Some(hs) = &hashes {
+                    for i in 0..count {
+                        if bitmap.get(i) {
+                            self.have_at.entry(hs[i as usize]).or_insert((f, i));
+                        }
                     }
                 }
+                if chunk_map.is_none() && entry.size == 0 {
+                    chunk_map = None;
+                }
+                self.files[fi] = Some(RecvFile {
+                    hashes,
+                    partial: Vec::new(),
+                    chunk_map,
+                    partial_chunks: Vec::new(),
+                    partial_chunk_bytes: 0,
+                    bitmap,
+                    handle: None,
+                    dirty: 0,
+                    last_flush: Instant::now(),
+                });
+            } else {
+                let count = self.manifest.chunk_count(fi);
+                let mut hashes = store.load_hashes(&self.rec.id, f).ok().flatten();
+                if hashes.as_ref().is_some_and(|h| manifest::file_root(self.manifest.chunk_size, entry.size, h) != entry.root) {
+                    hashes = None;
+                }
+                if count == 0 {
+                    hashes = Some(Vec::new());
+                }
+                let mut bitmap = store.load_bitmap(&self.rec.id, f, count).ok().flatten().unwrap_or_else(|| Bitmap::new(count));
+                // The staging file vanished (user deleted it?): start over.
+                if bitmap.count() > 0 && !self.part_path(f).is_some_and(|p| p.exists()) {
+                    bitmap = Bitmap::new(count);
+                }
+                if let Some(hs) = &hashes {
+                    for i in 0..count {
+                        if bitmap.get(i) {
+                            self.have_at.entry(hs[i as usize]).or_insert((f, i));
+                        }
+                    }
+                }
+                self.files[fi] = Some(RecvFile {
+                    hashes,
+                    partial: Vec::new(),
+                    chunk_map: None,
+                    partial_chunks: Vec::new(),
+                    partial_chunk_bytes: 0,
+                    bitmap,
+                    handle: None,
+                    dirty: 0,
+                    last_flush: Instant::now(),
+                });
             }
-            self.files[fi] = Some(RecvFile { hashes, partial: Vec::new(), bitmap, handle: None, dirty: 0, last_flush: Instant::now() });
         }
         if self.rec.finished.len() != self.manifest.files.len() {
             self.rec.finished.resize(self.manifest.files.len(), None);
@@ -2549,6 +2905,91 @@ impl Transfer {
         Ok(())
     }
 
+    fn on_chunk_map(
+        &mut self,
+        file: u32,
+        start: u64,
+        chunks: Vec<(u32, Hash)>,
+        store: &dyn StateStore,
+    ) -> Result<()> {
+        if self.rec.role != Role::Receiver || self.rec.status != Status::Active || !self.is_cdc() {
+            return Ok(());
+        }
+        let fi = file as usize;
+        let Some(entry) = self.manifest.files.get(fi).cloned() else {
+            return Ok(());
+        };
+        let id = self.rec.id;
+        let part = self.part_path(file);
+        let Some(Some(rf)) = self.files.get_mut(fi) else {
+            return Ok(());
+        };
+        self.hash_inflight.remove(&file);
+        if rf.chunk_map.is_some() || start != rf.partial_chunks.len() as u64 {
+            return Ok(());
+        }
+        if chunks.is_empty() && rf.partial_chunk_bytes < entry.size {
+            rf.partial_chunks.clear();
+            rf.partial_chunk_bytes = 0;
+            return Err(Error::Integrity("sender sent an incomplete CDC chunk map".into()));
+        }
+        let mut added = 0u64;
+        for &(len, _) in &chunks {
+            if len == 0 || len > manifest::MAX_CHUNK_SIZE {
+                rf.partial_chunks.clear();
+                rf.partial_chunk_bytes = 0;
+                return Err(Error::Integrity("invalid CDC chunk length".into()));
+            }
+            added = added
+                .checked_add(len as u64)
+                .ok_or_else(|| Error::Integrity("CDC chunk map size overflow".into()))?;
+        }
+        let next_bytes = rf
+            .partial_chunk_bytes
+            .checked_add(added)
+            .ok_or_else(|| Error::Integrity("CDC chunk map size overflow".into()))?;
+        if next_bytes > entry.size {
+            rf.partial_chunks.clear();
+            rf.partial_chunk_bytes = 0;
+            return Err(Error::Integrity("CDC chunk map exceeds file size".into()));
+        }
+        rf.partial_chunk_bytes = next_bytes;
+        rf.partial_chunks.extend(chunks);
+
+        if rf.partial_chunk_bytes == entry.size {
+            let pairs = std::mem::take(&mut rf.partial_chunks);
+            rf.partial_chunk_bytes = 0;
+            if cdc::cdc_file_root_from_pairs(&pairs) != entry.root {
+                return Err(Error::Integrity(format!(
+                    "CDC chunk map for {} does not match the signed manifest",
+                    entry.path
+                )));
+            }
+            let layout = pairs_to_layout(&pairs)
+                .ok_or_else(|| Error::Integrity("invalid CDC chunk layout".into()))?;
+            store.save_chunk_map(&id, file, &pairs)?;
+            let hashes: Vec<Hash> = layout.iter().map(|&(_, _, h)| h).collect();
+            let count = hashes.len() as u64;
+            let mut bitmap = store
+                .load_bitmap(&id, file, count)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| Bitmap::new(count));
+            if bitmap.count() > 0 && !part.is_some_and(|p| p.exists()) {
+                bitmap = Bitmap::new(count);
+            }
+            for i in 0..count {
+                if bitmap.get(i) {
+                    self.have_at.entry(hashes[i as usize]).or_insert((file, i));
+                }
+            }
+            rf.bitmap = bitmap;
+            rf.hashes = Some(hashes);
+            rf.chunk_map = Some(layout);
+        }
+        Ok(())
+    }
+
     /// Decide what to request next. Returns (session index, message) pairs.
     fn pump(&mut self, cfg: &NodeConfig, sessions: &[Sess]) -> Vec<(usize, Msg)> {
         let mut out = Vec::new();
@@ -2556,16 +2997,20 @@ impl Transfer {
             return out;
         }
         let id = self.rec.id;
+        let is_cdc = self.is_cdc();
         let now = Instant::now();
         let mut wanted: Vec<(u32, u64)> = Vec::new();
         let budget = cfg.max_inflight.saturating_sub(self.inflight.len());
         // Hashes already on their way: an identical chunk waits for that one
         // and is then copied locally (dedup) instead of fetched twice.
-        let mut busy: HashSet<Hash> = self
-            .inflight
-            .keys()
-            .filter_map(|&(f, i)| self.files.get(f as usize)?.as_ref()?.hashes.as_ref().map(|h| h[i as usize]))
-            .collect();
+        let mut busy: HashSet<Hash> = if cfg.dedup {
+            self.inflight
+                .keys()
+                .filter_map(|&(f, i)| self.files.get(f as usize)?.as_ref()?.hashes.as_ref().map(|h| h[i as usize]))
+                .collect()
+        } else {
+            HashSet::new()
+        };
         self.copies.clear();
         for &f in &self.rec.accepted {
             if self.rec.failed.contains_key(&f) {
@@ -2575,13 +3020,18 @@ impl Transfer {
             let Some(Some(rf)) = self.files.get(fi) else { continue };
             if rf.hashes.is_none() {
                 if !self.hash_inflight.contains_key(&f) {
-                    let count = self.manifest.chunk_count(fi);
-                    let start = rf.partial.len() as u64;
-                    let n = (count - start).min(MAX_HASHES_PER_MSG as u64) as u32;
                     let si = self.rr % sessions.len();
                     self.rr += 1;
                     self.hash_inflight.insert(f, (now, sessions[si].id));
-                    out.push((si, Msg::GetHashes { id, file: f, start, count: n }));
+                    if is_cdc {
+                        let start = rf.partial_chunks.len() as u64;
+                        out.push((si, Msg::GetChunkMap { id, file: f, start, count: MAX_HASHES_PER_MSG }));
+                    } else {
+                        let count = self.manifest.chunk_count(fi);
+                        let start = rf.partial.len() as u64;
+                        let n = (count - start).min(MAX_HASHES_PER_MSG as u64) as u32;
+                        out.push((si, Msg::GetHashes { id, file: f, start, count: n }));
+                    }
                 }
                 continue;
             }
@@ -2592,14 +3042,18 @@ impl Transfer {
                 }
                 if !self.inflight.contains_key(&(f, idx)) {
                     let h = rf.hashes.as_ref().map(|h| h[idx as usize]).unwrap_or_default();
-                    match self.have_at.get(&h) {
-                        Some(&(sf, si)) if (sf, si) != (f, idx) => {
-                            if self.copies.len() < budget.max(8) {
-                                self.copies.push((f, idx, sf, si));
+                    if cfg.dedup {
+                        match self.have_at.get(&h) {
+                            Some(&(sf, si)) if (sf, si) != (f, idx) => {
+                                if self.copies.len() < budget.max(8) {
+                                    self.copies.push((f, idx, sf, si));
+                                }
                             }
+                            _ if busy.insert(h) => wanted.push((f, idx)),
+                            _ => {}
                         }
-                        _ if busy.insert(h) => wanted.push((f, idx)),
-                        _ => {}
+                    } else {
+                        wanted.push((f, idx));
                     }
                 }
                 i = rf.bitmap.next_missing(idx + 1);
@@ -2637,11 +3091,10 @@ impl Transfer {
         if !self.rec.accepted.contains(&file) || self.rec.failed.contains_key(&file) || fi >= self.manifest.files.len() {
             return Ok(out);
         }
-        if index >= self.manifest.chunk_count(fi) {
+        let Some((off, expect_len_u32)) = self.chunk_span(fi, index) else {
             return Ok(out);
-        }
-        let expect_len = self.manifest.chunk_len(fi, index) as usize;
-        let off = index * self.manifest.chunk_size as u64;
+        };
+        let expect_len = expect_len_u32 as usize;
         let part = self.part_path(file).ok_or_else(|| Error::protocol("no destination"))?;
         let Some(Some(rf)) = self.files.get_mut(fi) else { return Ok(out) };
         let Some(hashes) = rf.hashes.as_ref() else { return Ok(out) };
@@ -2730,11 +3183,12 @@ impl Transfer {
             // is on disk no longer matches what we received, so fetch the
             // file again rather than finalise garbage or stall.
             let on_disk = std::fs::metadata(&part).map(|m| m.len()).ok();
+            let reset_count = self.file_chunk_count(fi).unwrap_or(0);
             if entry.size > 0 && on_disk.is_none_or(|n| n < entry.size) {
                 tracing::warn!("staging file for {} vanished or shrank; downloading it again", entry.path);
                 if let Some(rf) = self.files[fi].as_mut() {
                     rf.handle = None;
-                    rf.bitmap = Bitmap::new(self.manifest.chunk_count(fi));
+                    rf.bitmap = Bitmap::new(reset_count);
                     rf.dirty = 0;
                     let _ = store.save_bitmap(&self.rec.id, f, &rf.bitmap);
                 }
@@ -2843,6 +3297,10 @@ impl Transfer {
     /// from disk. A copy that can't be read back (or no longer matches) is
     /// forgotten, and the chunk is fetched from the sender instead.
     fn copy_duplicates(&mut self, cfg: &NodeConfig, store: &dyn StateStore) -> Vec<ChunkOutcome> {
+        if !cfg.dedup {
+            self.copies.clear();
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for (f, idx, sf, si) in std::mem::take(&mut self.copies) {
             let Some(h) = self.files.get(f as usize).and_then(|r| r.as_ref()?.hashes.as_ref().map(|h| h[idx as usize])) else {
@@ -2853,9 +3311,9 @@ impl Transfer {
                 self.have_at.remove(&h);
                 continue;
             };
+            let count = self.file_chunk_count(f as usize).unwrap_or(0);
             match self.on_chunk(f, idx, &data, cfg, store) {
                 Ok(o) => {
-                    let count = self.manifest.chunk_count(f as usize);
                     self.deduped[f as usize].get_or_insert_with(|| Bitmap::new(count)).set(idx);
                     self.dedup_bytes += data.len() as u64;
                     out.push(o);
@@ -2873,19 +3331,18 @@ impl Transfer {
     fn read_stored(&self, f: u32, i: u64) -> Option<Vec<u8>> {
         let fi = f as usize;
         let path = self.rec.finished.get(fi).cloned().flatten().or_else(|| self.part_path(f))?;
-        let len = self.manifest.chunk_len(fi, i) as usize;
-        let mut buf = vec![0u8; len];
+        let (off, len) = self.chunk_span(fi, i)?;
+        let mut buf = vec![0u8; len as usize];
         let file = File::open(path).ok()?;
-        fsio::read_at(&file, &mut buf, i * self.manifest.chunk_size as u64).ok()?;
+        fsio::read_at(&file, &mut buf, off).ok()?;
         Some(buf)
     }
 
     fn map(&self) -> TransferMap {
         let files: Vec<u32> =
             if self.rec.accepted.is_empty() { (0..self.manifest.files.len() as u32).collect() } else { self.rec.accepted.clone() };
-        let cs = self.manifest.chunk_size as u64;
         let total: u64 = files.iter().map(|&f| self.manifest.files[f as usize].size).sum();
-        let chunks: u64 = files.iter().map(|&f| self.manifest.chunk_count(f as usize)).sum();
+        let chunks: u64 = files.iter().map(|&f| self.file_chunk_count(f as usize).unwrap_or(0)).sum();
         let mut m = TransferMap {
             total_bytes: total,
             chunk_size: self.manifest.chunk_size,
@@ -2912,9 +3369,13 @@ impl Transfer {
             let bm = self.progress_bitmap(fi);
             let sent = self.sent.get(fi).and_then(|b| b.as_ref());
             let dedup = self.deduped.get(fi).and_then(|b| b.as_ref());
-            for i in 0..self.manifest.chunk_count(fi) {
-                let start = off + i * cs;
-                let len = self.manifest.chunk_len(fi, i) as u64;
+            let fc = self.file_chunk_count(fi).unwrap_or(0);
+            for i in 0..fc {
+                let Some((rel_off, chunk_len)) = self.chunk_span(fi, i) else {
+                    continue;
+                };
+                let start = off + rel_off;
+                let len = chunk_len as u64;
                 let done = complete || bm.is_some_and(|b| b.get(i));
                 let mut flag = 0;
                 if failed {
@@ -2968,18 +3429,30 @@ impl Transfer {
         if self.file_complete(i) {
             return self.manifest.files[i].size;
         }
-        match self.progress_bitmap(i) {
-            Some(bm) if bm.len() > 0 => {
-                let cs = self.manifest.chunk_size as u64;
-                let size = self.manifest.files[i].size;
-                let mut n = bm.count() * cs;
-                if size > 0 && bm.get(bm.len() - 1) {
-                    n = n - cs + (size - (bm.len() - 1) * cs);
-                }
-                n.min(size)
-            }
-            _ => 0,
+        let Some(bm) = self.progress_bitmap(i) else {
+            return 0;
+        };
+        if bm.len() == 0 {
+            return 0;
         }
+        let size = self.manifest.files[i].size;
+        if self.is_cdc() {
+            let mut n = 0u64;
+            for idx in 0..bm.len() {
+                if bm.get(idx) {
+                    if let Some((_, len)) = self.chunk_span(i, idx) {
+                        n += len as u64;
+                    }
+                }
+            }
+            return n.min(size);
+        }
+        let cs = self.manifest.chunk_size as u64;
+        let mut n = bm.count() * cs;
+        if size > 0 && bm.get(bm.len() - 1) {
+            n = n - cs + (size - (bm.len() - 1) * cs);
+        }
+        n.min(size)
     }
 
     fn bytes_total(&self) -> u64 {

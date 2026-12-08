@@ -14,6 +14,7 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -130,6 +131,13 @@ pub trait Transport: Send + Sync + 'static {
     async fn listen(&self) -> Result<Box<dyn Listener>> {
         Err(Error::Unsupported(format!("{} cannot listen", self.name())))
     }
+    /// Relative preference score for dialing `addr` (higher = preferred;
+    /// negative = degraded/quarantined).
+    fn address_priority(&self, _addr: &Address) -> i32 {
+        0
+    }
+    /// Record dial success/failure and measured latency for `addr`.
+    fn note_dial_outcome(&self, _addr: &Address, _ok: bool, _rtt: Option<Duration>) {}
 }
 
 /// Registry dispatching dials by address scheme.
@@ -157,6 +165,16 @@ impl TransportSet {
             .get(addr.scheme())
             .ok_or_else(|| Error::Unsupported(format!("no transport for {}", addr.scheme())))?;
         t.dial(addr).await
+    }
+    pub fn address_priority(&self, addr: &Address) -> i32 {
+        self.get(addr.scheme())
+            .map(|t| t.address_priority(addr))
+            .unwrap_or(i32::MIN / 2)
+    }
+    pub fn note_dial_outcome(&self, addr: &Address, ok: bool, rtt: Option<Duration>) {
+        if let Some(t) = self.get(addr.scheme()) {
+            t.note_dial_outcome(addr, ok, rtt);
+        }
     }
 }
 
