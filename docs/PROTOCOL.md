@@ -60,8 +60,16 @@ per direction, and any AEAD failure closes the session.
 ## Messages
 
 Messages are postcard-encoded `wire::Msg`: Hello, Offer, OfferReply,
-GetHashes, Hashes, Request, Chunk, Control, Resume, Done, Error, Ping and
-Pong. Decoders enforce size bounds, and any decode error closes the session.
+GetHashes, Hashes, Request, Chunk, Control, Resume, Done, Error, Ping,
+Pong, FileFailed and Profile. Decoders enforce size bounds, and any decode
+error closes the session.
+
+`Profile { name }` follows `Hello` on every session, and is sent again when
+the name changes. It is the only way a device name travels between
+devices: records published to rendezvous servers and public DHTs carry
+keys and addresses only, and the name is added solely to records on the
+local network (the Nearby list). A received name is display-only and never
+replaces a nickname the user gave the contact.
 
 ## Manifest and hashing
 
@@ -99,9 +107,18 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
 * **Control.** Pause and resume are per side. A transfer moves only when
   neither side has paused it. Cancel is terminal for both sides, and the
   receiver deletes its staging data.
-* **Source changes.** The sender re-hashes every chunk it reads. If the
-  chunk doesn't match, it reports `SourceChanged` and the transfer fails
-  instead of delivering inconsistent data.
+* **Source changes.** The sender re-hashes every chunk it reads. If a
+  source file was deleted, can't be read, or no longer matches what was
+  offered, the sender gives up on that file alone and sends
+  `FileFailed { id, file, reason }` (again for every later request for it).
+  The receiver stops asking for that file, discards its partial data and
+  finishes the others. Nothing unverified is ever written to the
+  destination. The transfer ends `Completed` if any file arrived, or
+  `Failed` if none could (partial data is then kept, so a retry after the
+  file is restored resumes).
+* **Self-healing.** An active download with nothing in flight (a lost
+  reply) is re-pumped on the next tick. A staging file that vanished or
+  shrank under the receiver is downloaded again instead of being finalised.
 
 ## Sealed mailbox transfers
 

@@ -142,7 +142,15 @@
         <div class="cell">
           <span class="cell-main">
             <span class="cell-title">{blip.email ?? 'Signed in'}</span>
-            <span class="cell-sub">{blip.connected ? 'Connected' : (blip.last_error ?? 'Connecting…')}</span>
+            <span class="cell-sub" class:error={!blip.connected && blip.last_error}>
+              {blip.level === 'off'
+                ? 'Turned off'
+                : blip.connected
+                  ? 'Connected'
+                  : blip.last_error
+                    ? `Can't reach Blip: ${blip.last_error}. Retrying…`
+                    : 'Connecting…'}
+            </span>
           </span>
           <button type="button" class="btn" onclick={logout}>Sign out</button>
         </div>
@@ -263,6 +271,10 @@
 </Sheet>
 
 <style>
+  .cell-sub.error {
+    color: var(--danger);
+  }
+
   .me {
     display: flex;
     flex-direction: column;

@@ -417,7 +417,7 @@ fn encode_event_notification(ev: Event, backend: &dyn Backend) -> Option<String>
         Event::OfferReceived { transfer } | Event::TransferUpdated { transfer } => Some(transfer.id),
         Event::Progress { id, .. } | Event::FileCompleted { id, .. } => Some(*id),
         Event::Warning { id, .. } => *id,
-        Event::SessionUp { .. } | Event::SessionDown { .. } => None,
+        Event::SessionUp { .. } | Event::SessionDown { .. } | Event::PeerUpdated { .. } => None,
     };
     let blip_meta = tid.and_then(|id| backend.blip_transfer_meta(id));
     let notif = RpcNotification::event(ev);

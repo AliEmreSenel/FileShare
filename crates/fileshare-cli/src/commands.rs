@@ -1391,6 +1391,7 @@ mod tests {
                     bytes_done: 0,
                     destination: Some(PathBuf::from("/tmp/dl/photos/a.jpg")),
                     complete: false,
+                    failed: None,
                 },
                 FileSummary {
                     index: 1,
@@ -1402,6 +1403,7 @@ mod tests {
                     bytes_done: 0,
                     destination: Some(PathBuf::from("/tmp/dl/photos/b.jpg")),
                     complete: false,
+                    failed: None,
                 },
             ],
             bytes_total: 6144,

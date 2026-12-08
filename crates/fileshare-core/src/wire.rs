@@ -79,6 +79,12 @@ pub enum Msg {
     Error { id: Option<TransferId>, code: ErrorCode, message: String },
     Ping { n: u64 },
     Pong { n: u64 },
+    /// Sender can no longer serve one file (deleted, changed or unreadable).
+    /// The receiver stops asking for it and finishes the others.
+    FileFailed { id: TransferId, file: u32, reason: String },
+    /// The sender's own display name. Sent only inside the encrypted
+    /// session, so that names never appear in public discovery records.
+    Profile { name: Option<String> },
 }
 
 impl Msg {
@@ -113,10 +119,13 @@ impl Msg {
             Msg::Request { ranges, .. } if ranges.len() > MAX_RANGES => {
                 Err(Error::malformed("too many ranges"))
             }
+            Msg::Profile { name: Some(name) } if name.len() > 128 => Err(Error::malformed("name too long")),
             Msg::Chunk { data, .. } if data.len() > crate::manifest::MAX_CHUNK_SIZE as usize => {
                 Err(Error::malformed("chunk too large"))
             }
-            Msg::Error { message, .. } | Msg::Control { control: Control::Cancel { reason: message }, .. }
+            Msg::Error { message, .. }
+            | Msg::Control { control: Control::Cancel { reason: message }, .. }
+            | Msg::FileFailed { reason: message, .. }
                 if message.len() > 4096 =>
             {
                 Err(Error::malformed("text too long"))

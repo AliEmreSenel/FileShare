@@ -303,15 +303,125 @@ async fn trusted_contact_auto_accepts_into_its_folder() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn source_modified_after_offer_fails_safely() {
-    let (_net, _d, a, b, src, _files) = setup().await;
-    let id = a.node.send(b.node.peer_id(), vec![src.clone()], SendOptions::default()).await.unwrap();
-    wait(&b.node, id, 10, "offer arrives", |t| t.status == Status::AwaitingDecision).await;
+async fn source_modified_after_offer_fails_only_that_file() {
+    let (_net, _d, a, b, src, files) = setup().await;
+    let id = a
+        .node
+        .send(b.node.peer_id(), vec![src.clone()], SendOptions::default())
+        .await
+        .unwrap();
+    wait(&b.node, id, 10, "offer arrives", |t| {
+        t.status == Status::AwaitingDecision
+    })
+    .await;
     std::fs::write(src.join("f6.bin"), vec![0xAA; 333_333]).unwrap();
     b.node.accept(id, AcceptOptions::default()).unwrap();
-    let t = wait(&b.node, id, 30, "failure", |t| matches!(t.status, Status::Failed { .. })).await;
-    // Nothing unverified may appear at the destination.
-    assert!(!b.dir.join("downloads/set/f6.bin").exists(), "{:?}", t.status);
+    let t = wait(&b.node, id, 30, "the rest to arrive", |t| {
+        t.status == Status::Completed
+    })
+    .await;
+    // Nothing unverified may appear at the destination...
+    assert!(!b.dir.join("downloads/set/f6.bin").exists());
+    let f6 = t.files.iter().find(|f| f.path.ends_with("f6.bin")).unwrap();
+    assert!(
+        f6.failed.as_deref().is_some_and(|r| r.contains("changed")),
+        "{:?}",
+        f6.failed
+    );
+    assert!(!f6.complete);
+    // ...but everything else does, intact.
+    check_received(
+        &b,
+        &files
+            .iter()
+            .filter(|(p, _)| !p.ends_with("f6.bin"))
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(t.bytes_done, t.bytes_total);
+    let ts = wait(&a.node, id, 10, "sender sees completion", |t| {
+        t.status == Status::Completed
+    })
+    .await;
+    let f6 = ts
+        .files
+        .iter()
+        .find(|f| f.path.ends_with("f6.bin"))
+        .unwrap();
+    assert!(f6.failed.is_some() && !f6.complete);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn source_deleted_mid_transfer_does_not_stall() {
+    let (_net, _d, a, b, src, files) = setup().await;
+    let id = a
+        .node
+        .send(b.node.peer_id(), vec![src.clone()], SendOptions::default())
+        .await
+        .unwrap();
+    wait(&b.node, id, 10, "offer arrives", |t| {
+        t.status == Status::AwaitingDecision
+    })
+    .await;
+    std::fs::remove_file(src.join("sub/dir/f5.bin")).unwrap();
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    let t = wait(&b.node, id, 30, "the rest to arrive", |t| {
+        t.status == Status::Completed
+    })
+    .await;
+    let f5 = t.files.iter().find(|f| f.path.ends_with("f5.bin")).unwrap();
+    assert!(
+        f5.failed.as_deref().is_some_and(|r| r.contains("deleted")),
+        "{:?}",
+        f5.failed
+    );
+    check_received(
+        &b,
+        &files
+            .iter()
+            .filter(|(p, _)| !p.ends_with("f5.bin"))
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn all_sources_gone_fails_and_retry_recovers() {
+    let (_net, _d, a, b, src, files) = setup().await;
+    let file = src.join("f6.bin");
+    let backup = a.dir.join("f6.backup");
+    let id = a
+        .node
+        .send(b.node.peer_id(), vec![file.clone()], SendOptions::default())
+        .await
+        .unwrap();
+    wait(&b.node, id, 10, "offer arrives", |t| {
+        t.status == Status::AwaitingDecision
+    })
+    .await;
+    std::fs::rename(&file, &backup).unwrap();
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    wait(&b.node, id, 30, "receiver fails", |t| {
+        matches!(t.status, Status::Failed { .. })
+    })
+    .await;
+    wait(&a.node, id, 30, "sender fails", |t| {
+        matches!(t.status, Status::Failed { .. })
+    })
+    .await;
+    // The user puts the files back and retries on both ends.
+    std::fs::rename(&backup, &file).unwrap();
+    a.node.retry(id).unwrap();
+    b.node.retry(id).unwrap();
+    wait(&b.node, id, 30, "completion after retry", |t| {
+        t.status == Status::Completed
+    })
+    .await;
+    let (_, data) = files.iter().find(|(p, _)| p.ends_with("f6.bin")).unwrap();
+    assert_eq!(
+        &std::fs::read(b.dir.join("downloads/f6.bin")).unwrap(),
+        data
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -368,4 +478,28 @@ async fn sealed_mailbox_transfer_while_offline() {
     // Once the peers can talk again the sender learns it was delivered.
     net.set_faults(Faults::default());
     wait(&a.node, id, 30, "sender marked complete", |t| t.status == Status::Completed).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn names_travel_only_inside_the_session() {
+    let (_net, _d, a, b, src, _files) = setup().await;
+    a.node.set_display_name(Some("Alice's phone".into())).await;
+    // What servers and DHTs get carries no name.
+    let now = fileshare_core::store::now_secs();
+    assert_eq!(a.node.signed_record().unwrap().verify(now).unwrap().name, None);
+    assert_eq!(a.node.signed_local_record().unwrap().verify(now).unwrap().name.as_deref(), Some("Alice's phone"));
+    // The peer still learns it, from the encrypted session.
+    let id = offer_and_accept(&a, &b, &src).await;
+    let t = wait(&b.node, id, 10, "name over the session", |t| t.peer_name.is_some()).await;
+    assert_eq!(t.peer_name.as_deref(), Some("Alice's phone"));
+    // A rename reaches connected peers; a nickname the user chose sticks.
+    a.node.set_display_name(Some("Alice".into())).await;
+    wait(&b.node, id, 10, "rename", |t| t.peer_name.as_deref() == Some("Alice")).await;
+    b.node.set_peer(a.node.peer_id(), |e| {
+        e.name = Some("Mum".into());
+        e.nickname = true;
+    });
+    a.node.set_display_name(Some("Alice again".into())).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(b.node.transfer(&id).unwrap().peer_name.as_deref(), Some("Mum"));
 }

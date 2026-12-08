@@ -58,13 +58,17 @@
         <Icon name="file" size={18} />
         <span class="cell-main">
           <span class="cell-title">{baseName(f.path)}</span>
-          {#if f.path.includes('/')}
+          {#if f.failed}
+            <span class="cell-sub bad">{f.failed}</span>
+          {:else if f.path.includes('/')}
             <span class="cell-sub">in {f.path.split('/').slice(0, -1).join('/')}</span>
           {/if}
         </span>
         <span class="muted size">{formatBytes(f.size)}</span>
         {#if deciding && offer.files.length > 1}
           <input type="checkbox" bind:checked={selected[f.index]} />
+        {:else if f.failed}
+          <Icon name="alert" size={18} />
         {:else if f.complete}
           <Icon name="check" size={18} />
         {/if}
@@ -144,6 +148,10 @@
 
   .size {
     font-size: 13px;
+  }
+
+  .bad {
+    color: var(--danger);
   }
 
   input[type='checkbox'] {

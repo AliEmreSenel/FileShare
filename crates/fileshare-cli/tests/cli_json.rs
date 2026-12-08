@@ -305,6 +305,7 @@ async fn fsh_blip_commands_over_ipc_socket() {
                             bytes_done: 0,
                             destination: None,
                             complete: false,
+                            failed: None,
                         }],
                         bytes_total: 100,
                         bytes_done: 0,

@@ -327,14 +327,18 @@ export class Rendezvous {
     }
   }
 
-  async publish(name = "FileShare Web") {
+  /**
+   * Publish our signed record: keys and addresses only. The device name is
+   * never given to the server; peers learn it inside the encrypted session.
+   */
+  async publish() {
     const ttl = this.limits.record_ttl_secs;
     const seconds = Number.isSafeInteger(ttl) ? Math.min(900, Math.max(1, ttl)) : 900;
     const bytes = await signPeerRecord({
       peer: this.identity.publicKey,
       seq: Date.now(),
       expiresAt: Math.floor(Date.now() / 1000) + seconds,
-      name: name ? String(name).slice(0, 64) : null,
+      name: null,
       handle: null,
       addresses: this.addresses,
     }, this.identity);

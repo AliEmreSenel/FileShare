@@ -180,6 +180,8 @@ const message = enumeration({
   Error: struct({ id: option(id), code: errorCode, message: string(4096) }),
   Ping: struct({ n: u64 }),
   Pong: struct({ n: u64 }),
+  FileFailed: struct({ id, file: u32, reason: string(4096) }),
+  Profile: struct({ name: option(string(128)) }),
 });
 
 function encode(codec, value) {

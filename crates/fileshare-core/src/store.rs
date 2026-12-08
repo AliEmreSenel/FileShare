@@ -150,6 +150,10 @@ pub struct TransferRecord {
     pub accepted: Vec<u32>,
     /// Receiver: final path of each finished file (index-aligned with manifest).
     pub finished: Vec<Option<PathBuf>>,
+    /// Files that could not be sent, with the reason. They no longer hold
+    /// up the rest of the transfer.
+    #[serde(default)]
+    pub failed: std::collections::BTreeMap<u32, String>,
     /// We owe the peer a Cancel/Reject notification.
     pub notify_pending: bool,
     pub created_at: u64,
@@ -160,6 +164,10 @@ pub struct TransferRecord {
 pub struct PeerEntry {
     pub peer: Option<PeerId>,
     pub name: Option<String>,
+    /// The user picked `name` themselves; the peer's own name never
+    /// replaces it.
+    #[serde(default)]
+    pub nickname: bool,
     pub handle: Option<String>,
     /// Pinned via QR, PAKE, SAS comparison, or explicit user action.
     pub verified: bool,

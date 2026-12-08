@@ -104,6 +104,13 @@ pub trait Discovery: Send + Sync + 'static {
     async fn nearby(&self) -> Result<Vec<SignedPeerRecord>> {
         Ok(Vec::new())
     }
+
+    /// Whether records published here stay on the local network. Only such
+    /// backends get our display name; everything that reaches a server or
+    /// a public DHT carries just keys and addresses.
+    fn local_only(&self) -> bool {
+        false
+    }
 }
 
 /// Fan-out over all enabled discovery backends.
@@ -127,8 +134,13 @@ impl DiscoverySet {
         &self.backends
     }
 
-    pub async fn publish(&self, rec: &SignedPeerRecord) -> Vec<(&'static str, Result<()>)> {
-        let futs = self.backends.iter().map(|b| async move { (b.name(), b.publish(rec).await) });
+    /// Publish `public` everywhere except on local-only backends, which get
+    /// `local` (the same record plus our display name).
+    pub async fn publish(&self, public: &SignedPeerRecord, local: &SignedPeerRecord) -> Vec<(&'static str, Result<()>)> {
+        let futs = self.backends.iter().map(|b| async move {
+            let rec = if b.local_only() { local } else { public };
+            (b.name(), b.publish(rec).await)
+        });
         futures::future::join_all(futs).await
     }
 
@@ -136,19 +148,12 @@ impl DiscoverySet {
     /// with addresses from older records (address lists are hints).
     pub async fn lookup(&self, peer: &PeerId) -> Vec<PeerRecord> {
         let futs = self.backends.iter().map(|b| b.lookup(peer));
-        let all: Vec<SignedPeerRecord> = futures::future::join_all(futs)
-            .await
-            .into_iter()
-            .filter_map(|r| r.ok())
-            .flatten()
-            .collect();
-        merge(all, Some(*peer))
+        merge(first_answers(futs).await, Some(*peer))
     }
 
     pub async fn lookup_nameplate(&self, nameplate: &str) -> Vec<PeerRecord> {
         let futs = self.backends.iter().map(|b| b.lookup_nameplate(nameplate));
-        let all = futures::future::join_all(futs).await.into_iter().filter_map(|r| r.ok()).flatten().collect();
-        merge(all, None)
+        merge(first_answers(futs).await, None)
     }
 
     pub async fn resolve_handle(&self, handle: &str) -> Vec<PeerRecord> {
@@ -162,6 +167,38 @@ impl DiscoverySet {
         let all = futures::future::join_all(futs).await.into_iter().filter_map(|r| r.ok()).flatten().collect();
         merge(all, None)
     }
+}
+
+/// Run lookups on all backends at once. Fast ones (LAN, the rendezvous
+/// server) usually answer in milliseconds while DHTs take many seconds, so
+/// once anything is found we give the rest only a short grace period
+/// instead of waiting for the slowest.
+async fn first_answers<F>(futs: impl Iterator<Item = F>) -> Vec<SignedPeerRecord>
+where
+    F: std::future::Future<Output = Result<Vec<SignedPeerRecord>>>,
+{
+    use futures::StreamExt;
+    const GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
+    let mut pending: futures::stream::FuturesUnordered<F> = futs.collect();
+    let mut found = Vec::new();
+    let mut deadline: Option<tokio::time::Instant> = None;
+    loop {
+        let next = match deadline {
+            None => pending.next().await,
+            Some(d) => match tokio::time::timeout_at(d, pending.next()).await {
+                Ok(n) => n,
+                Err(_) => break,
+            },
+        };
+        let Some(res) = next else { break };
+        if let Ok(recs) = res {
+            if !recs.is_empty() && deadline.is_none() {
+                deadline = Some(tokio::time::Instant::now() + GRACE);
+            }
+            found.extend(recs);
+        }
+    }
+    found
 }
 
 /// Verify, filter to `only` (if given) and merge records per peer.

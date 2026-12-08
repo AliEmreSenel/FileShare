@@ -165,7 +165,12 @@
         // Someone new may have just been added (a code pairing on their side).
         if (!peers.some((p) => p.peer === ev.peer)) void loadPeers();
         break;
-      case 'session_down': {
+      case 'peer_updated':
+        // They told us their name: refresh contacts and their transfers.
+        void loadPeers();
+        void api.listTransfers().then((v) => (transfers = v)).catch(() => {});
+        break;
+            case 'session_down': {
         const next = new Set(online);
         next.delete(ev.peer);
         online = next;
@@ -319,10 +324,19 @@
       })
     );
 
+    // Every 2 s: Blip status while it is still connecting. Every 8 s: the
+    // slower lists and the Blip status otherwise.
+    let ticks = 0;
     timer = setInterval(async () => {
+      ticks += 1;
+      const connecting = !!blip?.logged_in && !blip.connected && blip.level !== 'off';
+      if (connecting || ticks % 4 === 0) {
+        if (blip?.available) blip = await api.blipStatus().catch(() => blip);
+      }
+      if (ticks % 4 !== 0) return;
       nearby = await api.listNearbyPeers().catch(() => nearby);
       if (blip?.logged_in) blipPeople = await api.blipPeople().catch(() => blipPeople);
-    }, 8000);
+    }, 2000);
   });
 
   onDestroy(() => {
