@@ -1644,6 +1644,7 @@ mod tests {
             status: Status::AwaitingDecision,
             paused_local: false,
             paused_remote: false,
+            remote_pause: None,
             message: Some("Vacation photos".into()),
             files: vec![
                 FileSummary {

@@ -117,6 +117,15 @@ describe('transferStatus', () => {
     expect(transferStatus({ ...base, waiting_for_unmetered: true, paused_local: true })).toMatchObject({ label: 'Paused' });
   });
 
+  it('says why the other device paused', () => {
+    const named = { ...base, peer_name: 'Ada', paused_remote: true };
+    expect(transferStatus({ ...named, remote_pause: 'metered' })).toMatchObject({ label: 'Ada is waiting for Wi-Fi', isPaused: true });
+    expect(transferStatus({ ...named, remote_pause: 'cant_save' })).toMatchObject({ tone: 'danger', isPaused: true });
+    expect(transferStatus({ ...base, paused_remote: true, remote_pause: 'user' }).label).toBe('Paused by the other device');
+    // Older peers don't say why.
+    expect(transferStatus({ ...named }).label).toBe('Paused by peer');
+  });
+
   it('keeps finished states as they are', () => {
     expect(transferStatus({ ...base, status: 'Completed', waiting_for_unmetered: true }).label).toBe('Completed');
   });

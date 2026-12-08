@@ -116,6 +116,7 @@ mod tests {
             status,
             paused_local: false,
             paused_remote: false,
+            remote_pause: None,
             message: None,
             files: Vec::new(),
             bytes_total: total,

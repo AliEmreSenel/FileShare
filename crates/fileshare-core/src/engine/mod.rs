@@ -35,7 +35,7 @@ use crate::{
     sealed,
     store::{Bitmap, FilePriority, FsStore, PeerEntry, RateLimits, StateStore, Status, TransferRecord},
     transport::{Address, Link, LinkInfo, Transport, TransportSet},
-    wire::{ChunkRange, Control, ErrorCode, Msg, OfferReply, Role, MAX_HASHES_PER_MSG, MAX_RANGES},
+    wire::{ChunkRange, Control, ErrorCode, Msg, OfferReply, PauseWhy, Role, MAX_HASHES_PER_MSG, MAX_RANGES},
     Error, Identity, Result, FEATURE_CDC, PROTOCOL_VERSION, PROTOCOL_VERSION_CDC,
 };
 use std::{
@@ -353,6 +353,16 @@ impl State {
             None => false,
         }
     }
+    /// Tell the peer whether we hold a transfer, and why when it can read that.
+    fn send_pause(&self, p: &PeerId, id: TransferId, why: Option<PauseWhy>) -> bool {
+        let Some(s) = self.sessions(p).first() else { return false };
+        let control = match why {
+            None => Control::Resume,
+            Some(why) if s.feats.load(Ordering::Relaxed) & FEAT_PAUSE_WHY != 0 => Control::PauseFor { why },
+            Some(_) => Control::Pause,
+        };
+        s.ctl.send(Msg::Control { id, control }).is_ok()
+    }
 }
 
 impl Node {
@@ -437,15 +447,24 @@ impl Node {
         self.inner.discovery.write().unwrap().remove(name);
     }
 
+    /// Stop for good. Progress is saved, sessions close, and from here on
+    /// this node never writes to its state or download folders again: a
+    /// new node may already own them (a restart in the same process, or
+    /// the identity being deleted), and two writers would race, e.g. both
+    /// finishing the same file under two names.
     pub fn shutdown(&self) {
-        self.flush_all();
         let _ = self.inner.shutdown.send(true);
-        let st = self.inner.st.lock().unwrap();
+        let mut st = self.inner.st.lock().unwrap();
+        for t in st.transfers.values_mut() {
+            t.maybe_flush(true, self.inner.store.as_ref());
+        }
         for ss in st.sessions.values() {
             for s in ss {
                 let _ = s.close.send(true);
             }
         }
+        // Handlers still running look transfers up and find none.
+        st.transfers.clear();
     }
 
     fn emit(&self, e: Event) {
@@ -890,7 +909,7 @@ impl Node {
             version: PROTOCOL_VERSION,
             agent: self.inner.cfg.agent.clone(),
             features: {
-                let mut f: Vec<String> = ["resume", "pause", "file-failed", "profile", "have", FEATURE_CDC]
+                let mut f: Vec<String> = ["resume", "pause", "pause-why", "file-failed", "profile", "have", FEATURE_CDC]
                     .map(String::from)
                     .to_vec();
                 if self.inner.cfg.compress {
@@ -1045,7 +1064,19 @@ impl Node {
                 if features.iter().any(|f| f == FEATURE_CDC) {
                     bits |= FEAT_CDC;
                 }
+                if features.iter().any(|f| f == "pause-why") {
+                    bits |= FEAT_PAUSE_WHY;
+                }
                 ctx.feats.store(bits, Ordering::Relaxed);
+                if bits & FEAT_PAUSE_WHY != 0 {
+                    // The resume handshake only says "paused"; now say why.
+                    let st = self.inner.st.lock().unwrap();
+                    for t in st.transfers.values().filter(|t| t.rec.peer == ctx.peer && !t.rec.status.is_terminal()) {
+                        if let Some(why) = t.pause_why() {
+                            let _ = ctx.ctl.send(Msg::Control { id: t.rec.id, control: Control::PauseFor { why } });
+                        }
+                    }
+                }
             }
             Msg::Ping { n } => {
                 let _ = ctx.ctl.send(Msg::Pong { n });
@@ -1102,6 +1133,9 @@ impl Node {
         }
         let me = self.peer_id();
         let mut st = self.inner.st.lock().unwrap();
+        if self.is_shut_down() {
+            return Ok(());
+        }
         if let Some(t) = st.transfers.get(&m.transfer_id) {
             if t.rec.peer != ctx.peer {
                 return Ok(()); // id collision with another peer's transfer: ignore
@@ -1139,6 +1173,7 @@ impl Node {
             status: Status::AwaitingDecision,
             paused_local: false,
             paused_remote: false,
+            remote_pause: None,
             sources: vec![],
             dest_dir: None,
             accepted: vec![],
@@ -1575,10 +1610,22 @@ impl Node {
             }
             match c {
                 // Pause state is repeated periodically: only a change counts.
+                // A plain Pause from a peer that gave a reason before keeps it.
                 Control::Pause if t.rec.paused_remote => return false,
+                Control::PauseFor { why } if t.rec.paused_remote && t.rec.remote_pause == Some(why) => return false,
                 Control::Resume if !t.rec.paused_remote => return false,
-                Control::Pause => t.rec.paused_remote = true,
-                Control::Resume => t.rec.paused_remote = false,
+                Control::Pause => {
+                    t.rec.paused_remote = true;
+                    t.rec.remote_pause = None;
+                }
+                Control::PauseFor { why } => {
+                    t.rec.paused_remote = true;
+                    t.rec.remote_pause = Some(why);
+                }
+                Control::Resume => {
+                    t.rec.paused_remote = false;
+                    t.rec.remote_pause = None;
+                }
                 Control::Cancel { reason } => {
                     t.rec.status = Status::Cancelled { by_local: false, reason };
                     t.cleanup(self.inner.cfg.keep_partial_on_cancel);
@@ -1612,6 +1659,9 @@ impl Node {
             }
             if t.rec.paused_remote != paused {
                 t.rec.paused_remote = paused;
+                if !paused {
+                    t.rec.remote_pause = None;
+                }
                 t.touch(self.inner.store.as_ref());
             }
             // An accepted-but-unacknowledged offer: the receiver resuming
@@ -1915,14 +1965,11 @@ impl Node {
             for t in st.transfers.values_mut() {
                 if t.rec.status == Status::Active && t.pause_reassert.is_some_and(|at| at <= now) {
                     t.pause_reassert = Some(now + self.inner.cfg.keepalive);
-                    let control = if t.local_paused() { Control::Pause } else { Control::Resume };
-                    reassert.push((t.rec.peer, Msg::Control { id: t.rec.id, control }));
+                    reassert.push((t.rec.peer, t.rec.id, t.pause_why()));
                 }
             }
-            for (peer, msg) in reassert {
-                if !st.sessions(&peer).is_empty() {
-                    st.send_peer(&peer, msg);
-                }
+            for (peer, id, why) in reassert {
+                st.send_pause(&peer, id, why);
             }
             let wanted: HashSet<PeerId> = st.transfers.values().filter(|t| t.wants_connection()).map(|t| t.rec.peer).collect();
             for p in wanted {
@@ -1971,6 +2018,9 @@ impl Node {
     /// built and persisted; delivery, consent and transfer proceed in the
     /// background and survive restarts.
     pub async fn send(&self, peer: PeerId, paths: Vec<PathBuf>, opts: SendOptions) -> Result<TransferId> {
+        if self.is_shut_down() {
+            return Err(Error::Other("FileShare is shutting down; send again once it has restarted.".into()));
+        }
         let id = self.inner.identity.clone();
         let chunk = opts.chunk_size.unwrap_or(self.inner.cfg.chunk_size);
         let msg = opts.message.clone();
@@ -2013,6 +2063,7 @@ impl Node {
             status: Status::Offered,
             paused_local: false,
             paused_remote: false,
+            remote_pause: None,
             sources: sources.into_iter().map(|s| s.path).collect(),
             dest_dir: None,
             accepted: vec![],
@@ -2213,6 +2264,7 @@ impl Node {
             status: Status::AwaitingDecision,
             paused_local: false,
             paused_remote: false,
+            remote_pause: None,
             sources: vec![],
             dest_dir: None,
             accepted: vec![],
@@ -2374,8 +2426,8 @@ impl Node {
             let peer = t.rec.peer;
             let now_paused = t.local_paused();
             if now_paused != was || paused {
-                let c = if now_paused { Control::Pause } else { Control::Resume };
-                st.send_peer(&peer, Msg::Control { id, control: c });
+                let why = t.pause_why();
+                st.send_pause(&peer, id, why);
             }
             if !paused {
                 st.backoff.remove(&peer);
@@ -2403,9 +2455,8 @@ impl Node {
             t.maybe_flush(true, self.inner.store.as_ref());
             t.touch(self.inner.store.as_ref());
             let peer = t.rec.peer;
-            if !was {
-                st.send_peer(&peer, Msg::Control { id, control: Control::Pause });
-            }
+            let why = t.pause_why();
+            st.send_pause(&peer, id, why);
             !was
         };
         if paused {
@@ -2550,13 +2601,14 @@ impl Node {
                     if hold {
                         t.maybe_flush(true, self.inner.store.as_ref());
                     }
-                    let c = if hold { Control::Pause } else { Control::Resume };
-                    msgs.push((t.rec.peer, Msg::Control { id: t.rec.id, control: c }));
                 }
+                // Sent even when a user pause already holds it: the
+                // reason shown on the other side may change.
+                msgs.push((t.rec.peer, t.rec.id, t.pause_why()));
                 changed.push((t.rec.id, t.rec.peer));
             }
-            for (peer, m) in msgs {
-                st.send_peer(&peer, m);
+            for (peer, id, why) in msgs {
+                st.send_pause(&peer, id, why);
             }
         }
         for (id, peer) in changed {
@@ -2798,6 +2850,7 @@ impl Node {
             status: t.rec.status.clone(),
             paused_local: t.rec.paused_local,
             paused_remote: t.rec.paused_remote,
+            remote_pause: if t.rec.paused_remote { t.rec.remote_pause } else { None },
             message: t.manifest.message.clone(),
             files,
             bytes_total: t.bytes_total(),
@@ -2828,6 +2881,7 @@ struct SessCtx {
 const FEAT_ZSTD: u8 = 1;
 const FEAT_HAVE: u8 = 2;
 const FEAT_CDC: u8 = 4;
+const FEAT_PAUSE_WHY: u8 = 8;
 
 fn verify_sealed_file(version: u16, chunk_size: u32, entry: &FileEntry, data: &[u8]) -> bool {
     if version == PROTOCOL_VERSION_CDC {
@@ -3265,6 +3319,17 @@ impl Transfer {
     /// Paused on this side: by the user, or held by the node.
     fn local_paused(&self) -> bool {
         self.rec.paused_local || self.held
+    }
+
+    /// Why we hold this transfer, for the peer; None when we don't.
+    fn pause_why(&self) -> Option<PauseWhy> {
+        if self.rec.paused_local {
+            Some(if self.rec.paused_reason.is_some() { PauseWhy::CantSave } else { PauseWhy::User })
+        } else if self.held {
+            Some(PauseWhy::Metered)
+        } else {
+            None
+        }
     }
 
     fn priority(&self, f: u32) -> FilePriority {

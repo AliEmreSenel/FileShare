@@ -294,6 +294,7 @@ async fn fsh_blip_commands_over_ipc_socket() {
                         status: Status::AwaitingDecision,
                         paused_local: false,
                         paused_remote: false,
+                        remote_pause: None,
                         message: None,
                         files: vec![FileSummary {
                             index: 0,
@@ -436,6 +437,7 @@ async fn fsh_blip_commands_over_ipc_socket() {
                         status: Status::Offered,
                         paused_local: false,
                         paused_remote: false,
+                        remote_pause: None,
                         message: None,
                         files: vec![],
                         bytes_total: 5,

@@ -85,7 +85,12 @@ export interface TransferSummary {
   rate_limit?: number | null;
   /** Data from before a restart is being checked. */
   checking?: boolean;
+  /** Why the other device paused, when it said so. */
+  remote_pause?: RemotePause | null;
 }
+
+/** Why the other device holds a transfer. */
+export type RemotePause = 'user' | 'metered' | 'cant_save';
 
 export interface PeerEntry {
   peer: string | null;

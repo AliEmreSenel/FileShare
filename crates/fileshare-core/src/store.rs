@@ -151,6 +151,9 @@ pub struct TransferRecord {
     pub status: Status,
     pub paused_local: bool,
     pub paused_remote: bool,
+    /// Why the peer paused, when it said so.
+    #[serde(default)]
+    pub remote_pause: Option<crate::wire::PauseWhy>,
     /// Sender: absolute source path for each manifest file.
     pub sources: Vec<PathBuf>,
     /// Receiver: directory files are placed under.

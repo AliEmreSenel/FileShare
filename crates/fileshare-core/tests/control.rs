@@ -7,6 +7,7 @@ use fileshare_core::{
     manifest::TransferId,
     store::{FilePriority, RateLimits, Status},
     transport::MemNetwork,
+    wire::PauseWhy,
     Identity,
 };
 use std::{
@@ -223,8 +224,8 @@ async fn metered_network_holds_downloads_until_allowed_or_unmetered() {
     assert!(!held.paused_local, "a hold is not a user pause");
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(b.node.transfer(&id).unwrap().bytes_done, 0, "downloaded on a metered network");
-    // The sender sees an ordinary pause from the other side.
-    wait(&a.node, id, 10, "sender sees pause", |t| t.paused_remote).await;
+    // The sender is told why it stopped.
+    wait(&a.node, id, 10, "sender sees why", |t| t.paused_remote && t.remote_pause == Some(PauseWhy::Metered)).await;
 
     // The user lets this one transfer use mobile data.
     b.node.set_allow_metered(id, true).unwrap();
@@ -246,7 +247,7 @@ async fn metered_sender_stops_sending_and_a_user_pause_survives_the_release() {
     b.node.accept(id, AcceptOptions::default()).unwrap();
     wait(&b.node, id, 10, "some progress", |t| t.bytes_done > 0).await;
     a.node.set_metered(true);
-    wait(&b.node, id, 10, "receiver sees the hold", |t| t.paused_remote).await;
+    wait(&b.node, id, 10, "receiver sees the hold", |t| t.remote_pause == Some(PauseWhy::Metered)).await;
     let at = b.node.transfer(&id).unwrap().bytes_done;
     tokio::time::sleep(Duration::from_millis(800)).await;
     // Chunks already on the wire may land; nothing new is sent.
@@ -259,7 +260,8 @@ async fn metered_sender_stops_sending_and_a_user_pause_survives_the_release() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let t = a.node.transfer(&id).unwrap();
     assert!(t.paused_local && !t.waiting_for_unmetered);
-    assert!(b.node.transfer(&id).unwrap().paused_remote);
+    // ...and the other side now hears it's a user pause, not the network.
+    wait(&b.node, id, 10, "receiver sees a user pause", |t| t.paused_remote && t.remote_pause == Some(PauseWhy::User)).await;
     a.node.resume(id).unwrap();
     wait(&b.node, id, 30, "complete", |t| t.status == Status::Completed).await;
     check_received(&b, &files);
@@ -444,6 +446,8 @@ async fn unwritable_folder_pauses_with_a_clear_reason() {
     let reason = t.paused_reason.unwrap();
     assert!(reason.contains("isn't allowed to write") && reason.contains("big.bin") && reason.contains("resume"), "{reason}");
     assert!(t.paused_local && t.status == Status::Active);
+    // The sender learns it's a problem on the receiving side, not a pause.
+    wait(&a.node, id, 10, "sender told why", |t| t.remote_pause == Some(PauseWhy::CantSave)).await;
     std::fs::set_permissions(&downloads, std::fs::Permissions::from_mode(0o755)).unwrap();
     b.node.resume(id).unwrap();
     let t = wait(&b.node, id, 20, "complete", |t| t.status == Status::Completed).await;
