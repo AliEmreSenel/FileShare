@@ -358,13 +358,20 @@ pub async fn start_embedded_backend(
 /// A build with the Blip extension starts with Blip on, so signing in is
 /// all it takes to use it.
 #[cfg(any(target_os = "ios", target_os = "android"))]
+/// The app has no Blip level switch: Blip is on, or the user signed out.
+/// "On" must include Blip's relay (level Full), or transfers only work on
+/// the same LAN and hang on cellular, where the official app still works.
 fn enable_blip_on_first_start(config_path: &Path) {
-    if config_path.exists() {
-        return;
-    }
+    let existed = config_path.exists();
     let Ok(mut cfg) = fileshare_daemon::config::DaemonConfig::load_or_default(config_path) else {
         return;
     };
+    if existed
+        && (!cfg.discovery.blip
+            || (cfg.discovery.blip_level == fileshare_daemon::config::BlipLevel::Full && cfg.transports.blip))
+    {
+        return;
+    }
     cfg.discovery.blip = true;
     cfg.discovery.blip_level = fileshare_daemon::config::BlipLevel::Full;
     cfg.transports.blip = true;
