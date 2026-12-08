@@ -1,9 +1,10 @@
 //! Transport-agnostic rendezvous, signalling, relay and mailbox hub, plus
 //! the `axum` WebSocket handler mounted at `/v2/ws`.
 
+use crate::pass::SignedRelayPass;
 use crate::proto::{
     auth_signing_input, decode_relay_frame, encode_relay_frame, B64Bytes, ClientMsg, Limits,
-    MailboxEntry, ServerMsg, MAX_RELAY_FRAME_BYTES, MAX_TEXT_FRAME_BYTES,
+    MailboxEntry, RelayAccess, RelayUsage, ServerMsg, MAX_RELAY_FRAME_BYTES, MAX_TEXT_FRAME_BYTES,
 };
 use axum::{
     extract::{
@@ -23,7 +24,7 @@ use futures::{Sink, SinkExt, Stream, StreamExt};
 use std::{
     collections::{HashMap, HashSet},
     convert::Infallible,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -39,6 +40,8 @@ const RELAY_FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 /// Configuration for [`Hub`].
 #[derive(Clone, Debug)]
 pub struct HubConfig {
+    /// Defaults advertised to clients. `relay_bytes_per_sec` and
+    /// `relay_max_channels` are the per-peer defaults.
     pub limits: Limits,
     pub relay_enabled: bool,
     pub mailbox_enabled: bool,
@@ -47,6 +50,15 @@ pub struct HubConfig {
     pub max_total_records: usize,
     pub max_total_mailbox_bytes: usize,
     pub max_nameplates_per_conn: usize,
+    /// Open WebSocket sessions across all clients, counted from the first
+    /// byte (before authentication). 0 = unlimited.
+    pub max_total_connections: usize,
+    /// Open sessions per source IP (IPv6 grouped by /64). 0 = unlimited.
+    pub max_connections_per_ip: usize,
+    /// Take the client address from `X-Forwarded-For` / `X-Real-IP`. Only
+    /// enable behind a reverse proxy that sets them.
+    pub trust_proxy_headers: bool,
+    pub relay: RelayPolicy,
 }
 
 impl Default for HubConfig {
@@ -60,8 +72,157 @@ impl Default for HubConfig {
             max_total_records: 100_000,
             max_total_mailbox_bytes: 256 * 1024 * 1024,
             max_nameplates_per_conn: 8,
+            max_total_connections: 10_000,
+            max_connections_per_ip: 64,
+            trust_proxy_headers: false,
+            relay: RelayPolicy::default(),
         }
     }
+}
+
+/// Who may relay, and how much.
+#[derive(Clone, Debug, Default)]
+pub struct RelayPolicy {
+    pub access: RelayAccess,
+    /// Whether one authorized endpoint is enough to open a channel.
+    pub require: RelayRequire,
+    /// Issuers whose passes are accepted (with [`RelayAccess::Pass`]).
+    pub trusted_issuers: Vec<PeerId>,
+    /// Relay bandwidth across all peers, bytes/s. 0 = unlimited.
+    pub global_bytes_per_sec: u64,
+    /// Relay channels across all peers. 0 = unlimited.
+    pub max_total_channels: usize,
+    /// Default per-peer quotas, in relayed bytes per UTC day / calendar
+    /// month. 0 = unlimited.
+    pub daily_bytes_per_peer: u64,
+    pub monthly_bytes_per_peer: u64,
+    /// Operator overrides, keyed by peer. They win over passes.
+    pub peers: HashMap<PeerId, PeerLimits>,
+}
+
+/// When a relay channel may be opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RelayRequire {
+    /// Either endpoint is authorized. Its quota pays for the channel, so an
+    /// authorized peer behind NAT stays reachable by anyone.
+    #[default]
+    Either,
+    /// Both endpoints must be authorized.
+    Both,
+}
+
+/// Per-peer relay settings. `None` keeps the hub (or pass) value.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PeerLimits {
+    /// `Some(true)`: allowlisted. `Some(false)`: may not use the relay at
+    /// all, not even as a target.
+    pub allow: Option<bool>,
+    pub bytes_per_sec: Option<u64>,
+    pub max_channels: Option<usize>,
+    pub daily_bytes: Option<u64>,
+    pub monthly_bytes: Option<u64>,
+    pub max_connections: Option<usize>,
+}
+
+/// TOML/JSON form of [`RelayPolicy`] plus the session caps, shared by the
+/// server and by daemons acting as peer relays.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RelayPolicyConfig {
+    pub access: RelayAccess,
+    /// `"either"` or `"both"`.
+    pub require: String,
+    /// Peer ids whose passes are accepted. `"self"` is the hub's own key.
+    pub trusted_issuers: Vec<String>,
+    pub global_bytes_per_sec: u64,
+    pub max_total_channels: usize,
+    pub daily_bytes_per_peer: u64,
+    pub monthly_bytes_per_peer: u64,
+    pub peers: HashMap<String, PeerLimitsConfig>,
+}
+
+impl Default for RelayPolicyConfig {
+    fn default() -> Self {
+        Self {
+            access: RelayAccess::Open,
+            require: "either".into(),
+            trusted_issuers: Vec::new(),
+            global_bytes_per_sec: 0,
+            max_total_channels: 0,
+            daily_bytes_per_peer: 0,
+            monthly_bytes_per_peer: 0,
+            peers: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PeerLimitsConfig {
+    pub allow: Option<bool>,
+    pub bytes_per_sec: Option<u64>,
+    pub max_channels: Option<usize>,
+    pub daily_bytes: Option<u64>,
+    pub monthly_bytes: Option<u64>,
+    pub max_connections: Option<usize>,
+}
+
+impl RelayPolicyConfig {
+    /// Resolve peer ids; `hub` is the identity the policy runs under.
+    pub fn to_policy(&self, hub: PeerId) -> Result<RelayPolicy, String> {
+        let parse = |s: &str| -> Result<PeerId, String> {
+            if s == "self" {
+                Ok(hub)
+            } else {
+                s.parse().map_err(|_| format!("invalid peer id {s:?}"))
+            }
+        };
+        let require = match self.require.as_str() {
+            "either" | "" => RelayRequire::Either,
+            "both" => RelayRequire::Both,
+            other => return Err(format!("relay require must be \"either\" or \"both\", not {other:?}")),
+        };
+        let trusted_issuers = self.trusted_issuers.iter().map(|s| parse(s)).collect::<Result<_, _>>()?;
+        let mut peers = HashMap::new();
+        for (k, v) in &self.peers {
+            peers.insert(
+                parse(k)?,
+                PeerLimits {
+                    allow: v.allow,
+                    bytes_per_sec: v.bytes_per_sec,
+                    max_channels: v.max_channels,
+                    daily_bytes: v.daily_bytes,
+                    monthly_bytes: v.monthly_bytes,
+                    max_connections: v.max_connections,
+                },
+            );
+        }
+        if self.access == RelayAccess::Pass && self.trusted_issuers.is_empty() {
+            return Err("relay access \"pass\" needs at least one trusted issuer".into());
+        }
+        Ok(RelayPolicy {
+            access: self.access,
+            require,
+            trusted_issuers,
+            global_bytes_per_sec: self.global_bytes_per_sec,
+            max_total_channels: self.max_total_channels,
+            daily_bytes_per_peer: self.daily_bytes_per_peer,
+            monthly_bytes_per_peer: self.monthly_bytes_per_peer,
+            peers,
+        })
+    }
+}
+
+/// Persisted relay usage for one peer (see [`Hub::relay_usage_snapshot`]).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UsageRecord {
+    pub peer: PeerId,
+    /// Days since the Unix epoch (UTC).
+    pub day: u64,
+    pub day_bytes: u64,
+    /// `year * 12 + month0` (UTC).
+    pub month: u64,
+    pub month_bytes: u64,
 }
 
 /// Transport-agnostic WebSocket frame representation.
@@ -116,6 +277,9 @@ struct RelayPair {
     target_chan: u32,
     target_peer: PeerId,
     state: RelayState,
+    /// Whose rate limit and quota pay for frames sent by each side.
+    opener_payer: PeerId,
+    target_payer: PeerId,
 }
 
 struct StoredMailboxItem {
@@ -141,6 +305,15 @@ impl TokenBucket {
             last_refill: Instant::now(),
             rate,
             burst,
+        }
+    }
+
+    fn set_rate(&mut self, bytes_per_sec: u64) {
+        let rate = bytes_per_sec as f64;
+        if rate != self.rate {
+            self.rate = rate;
+            self.burst = rate.min(256.0 * 1024.0);
+            self.tokens = self.tokens.min(self.burst);
         }
     }
 
@@ -174,6 +347,83 @@ struct HubState {
     buckets: HashMap<PeerId, Arc<Mutex<TokenBucket>>>,
     mailboxes: HashMap<PeerId, Vec<StoredMailboxItem>>,
     total_mailbox_bytes: usize,
+    grants: HashMap<PeerId, Grant>,
+    usage: HashMap<PeerId, Usage>,
+    open_sessions: usize,
+    sessions_per_ip: HashMap<IpAddr, usize>,
+}
+
+/// What a connected peer may do on the relay, fixed at authentication.
+#[derive(Clone, Debug)]
+struct Grant {
+    denied: bool,
+    authorized: bool,
+    bytes_per_sec: u64,
+    max_channels: usize,
+    daily: Option<u64>,
+    monthly: Option<u64>,
+    pass_expires: Option<u64>,
+}
+
+impl Grant {
+    fn authorized_at(&self, now: u64) -> bool {
+        !self.denied && self.authorized && self.pass_expires.is_none_or(|e| now < e)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Usage {
+    day: u64,
+    day_bytes: u64,
+    month: u64,
+    month_bytes: u64,
+}
+
+impl Usage {
+    fn roll(&mut self, now: u64) {
+        let (day, month) = (now / 86_400, month_index(now));
+        if self.day != day {
+            self.day = day;
+            self.day_bytes = 0;
+        }
+        if self.month != month {
+            self.month = month;
+            self.month_bytes = 0;
+        }
+    }
+
+    fn over(&self, g: &Grant) -> bool {
+        g.daily.is_some_and(|l| self.day_bytes >= l) || g.monthly.is_some_and(|l| self.month_bytes >= l)
+    }
+}
+
+/// `year * 12 + month0` for a Unix time, in UTC.
+fn month_index(now: u64) -> u64 {
+    // Civil-from-days (Howard Hinnant), for days since 1970-01-01.
+    let z = (now / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y * 12 + (m - 1)) as u64
+}
+
+/// Sessions are counted per IPv4 address and per IPv6 /64.
+fn ip_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let mut o = v6.octets();
+                o[8..].fill(0);
+                IpAddr::V6(o.into())
+            }
+        },
+    }
 }
 
 impl HubState {
@@ -193,6 +443,8 @@ impl HubState {
             !items.is_empty()
         });
         self.total_mailbox_bytes = self.total_mailbox_bytes.saturating_sub(removed_bytes);
+        let month = month_index(now);
+        self.usage.retain(|_, u| u.month == month);
     }
 
     fn peer_channel_count(&self, peer: &PeerId) -> usize {
@@ -238,6 +490,7 @@ impl HubState {
                 if list.is_empty() {
                     self.peer_conns.remove(&conn.peer);
                     self.buckets.remove(&conn.peer);
+                    self.grants.remove(&conn.peer);
                 }
             }
         }
@@ -269,17 +522,150 @@ pub struct Hub {
     config: HubConfig,
     state: Mutex<HubState>,
     shutdown: watch::Sender<bool>,
+    global_bucket: Option<Mutex<TokenBucket>>,
+}
+
+/// Releases a session slot when the session ends.
+struct SessionSlot<'a> {
+    state: &'a Mutex<HubState>,
+    ip: IpAddr,
+}
+
+impl Drop for SessionSlot<'_> {
+    fn drop(&mut self) {
+        let mut st = self.state.lock().unwrap();
+        st.open_sessions = st.open_sessions.saturating_sub(1);
+        if let Some(n) = st.sessions_per_ip.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                st.sessions_per_ip.remove(&self.ip);
+            }
+        }
+    }
 }
 
 impl Hub {
     pub fn new(identity: Identity, config: HubConfig) -> Arc<Self> {
         let (shutdown, _) = watch::channel(false);
+        let global_bucket = (config.relay.global_bytes_per_sec > 0)
+            .then(|| Mutex::new(TokenBucket::new(config.relay.global_bytes_per_sec)));
         Arc::new(Self {
             identity,
             config,
             state: Mutex::new(HubState::default()),
             shutdown,
+            global_bucket,
         })
+    }
+
+    fn take_session_slot(&self, addr: SocketAddr) -> Result<SessionSlot<'_>, &'static str> {
+        let ip = ip_key(addr.ip());
+        let mut st = self.state.lock().unwrap();
+        if self.config.max_total_connections > 0
+            && st.open_sessions >= self.config.max_total_connections
+        {
+            return Err("server connection limit reached");
+        }
+        let per_ip = st.sessions_per_ip.get(&ip).copied().unwrap_or(0);
+        // Unspecified addresses come from transports without peer info.
+        if self.config.max_connections_per_ip > 0
+            && !ip.is_unspecified()
+            && per_ip >= self.config.max_connections_per_ip
+        {
+            return Err("too many connections from this address");
+        }
+        st.open_sessions += 1;
+        *st.sessions_per_ip.entry(ip).or_insert(0) += 1;
+        Ok(SessionSlot { state: &self.state, ip })
+    }
+
+    /// Work out what `peer` may do, from the policy and any passes it sent.
+    fn grant_for(&self, peer: &PeerId, passes: &[SignedRelayPass], now: u64) -> Grant {
+        let policy = &self.config.relay;
+        let ovr = policy.peers.get(peer).cloned().unwrap_or_default();
+        let nonzero = |v: u64| (v > 0).then_some(v);
+        let mut g = Grant {
+            denied: ovr.allow == Some(false),
+            authorized: false,
+            bytes_per_sec: self.config.limits.relay_bytes_per_sec,
+            max_channels: self.config.limits.relay_max_channels,
+            daily: nonzero(policy.daily_bytes_per_peer),
+            monthly: nonzero(policy.monthly_bytes_per_peer),
+            pass_expires: None,
+        };
+        let allowlisted = ovr.allow == Some(true);
+        g.authorized = match policy.access {
+            RelayAccess::Open => true,
+            RelayAccess::Allowlist => allowlisted,
+            RelayAccess::Pass => allowlisted,
+        };
+        if policy.access == RelayAccess::Pass && !allowlisted {
+            let me = self.identity.peer_id();
+            let best = passes
+                .iter()
+                .filter(|p| p.verify_for(peer, &me, &policy.trusted_issuers, now).is_ok())
+                .max_by_key(|p| p.body.not_after);
+            if let Some(p) = best {
+                g.authorized = true;
+                g.pass_expires = Some(p.body.not_after);
+                let b = &p.body;
+                if let Some(v) = b.bytes_per_sec {
+                    g.bytes_per_sec = v;
+                }
+                if let Some(v) = b.max_channels {
+                    g.max_channels = v as usize;
+                }
+                if b.daily_bytes.is_some() {
+                    g.daily = b.daily_bytes.and_then(nonzero);
+                }
+                if b.monthly_bytes.is_some() {
+                    g.monthly = b.monthly_bytes.and_then(nonzero);
+                }
+                tracing::debug!(%peer, issuer = %b.issuer, label = ?b.label, "relay pass accepted");
+            }
+        }
+        if let Some(v) = ovr.bytes_per_sec {
+            g.bytes_per_sec = v;
+        }
+        if let Some(v) = ovr.max_channels {
+            g.max_channels = v;
+        }
+        if let Some(v) = ovr.daily_bytes {
+            g.daily = nonzero(v);
+        }
+        if let Some(v) = ovr.monthly_bytes {
+            g.monthly = nonzero(v);
+        }
+        g
+    }
+
+    /// Relay usage to persist across restarts.
+    pub fn relay_usage_snapshot(&self) -> Vec<UsageRecord> {
+        let st = self.state.lock().unwrap();
+        st.usage
+            .iter()
+            .filter(|(_, u)| u.day_bytes > 0 || u.month_bytes > 0)
+            .map(|(p, u)| UsageRecord {
+                peer: *p,
+                day: u.day,
+                day_bytes: u.day_bytes,
+                month: u.month,
+                month_bytes: u.month_bytes,
+            })
+            .collect()
+    }
+
+    /// Restore usage saved by [`Self::relay_usage_snapshot`].
+    pub fn load_relay_usage(&self, records: impl IntoIterator<Item = UsageRecord>) {
+        let now = now_secs();
+        let mut st = self.state.lock().unwrap();
+        for r in records {
+            let mut u = Usage { day: r.day, day_bytes: r.day_bytes, month: r.month, month_bytes: r.month_bytes };
+            u.roll(now);
+            if u.day_bytes > 0 || u.month_bytes > 0 {
+                st.usage.insert(r.peer, u);
+            }
+        }
     }
 
     pub fn server_id(&self) -> PeerId {
@@ -296,6 +682,12 @@ impl Hub {
             l.relay_max_channels = 0;
             l.relay_bytes_per_sec = 0;
         }
+        l.relay_access = self.config.relay.access;
+        l.pass_issuers = if self.config.relay.access == RelayAccess::Pass {
+            self.config.relay.trusted_issuers.clone()
+        } else {
+            Vec::new()
+        };
         l
     }
 
@@ -360,6 +752,22 @@ impl Hub {
         if *self.shutdown.borrow() {
             return;
         }
+        let _slot = match self.take_session_slot(peer_addr) {
+            Ok(slot) => slot,
+            Err(reason) => {
+                if let Ok(json) = (ServerMsg::Error {
+                    id: None,
+                    code: "too_many_connections".into(),
+                    message: reason.into(),
+                })
+                .encode_json()
+                {
+                    let _ = stream.send(HubFrame::Text(json)).await;
+                }
+                let _ = stream.close().await;
+                return;
+            }
+        };
 
         let mut nonce = [0u8; 32];
         if getrandom::fill(&mut nonce).is_err() {
@@ -384,7 +792,7 @@ impl Hub {
                     let msg = ClientMsg::decode_json(&text, MAX_TEXT_FRAME_BYTES)
                         .map_err(|e| format!("bad auth message: {e}"))?;
                     match msg {
-                        ClientMsg::Auth { peer, sig } => {
+                        ClientMsg::Auth { peer, sig, passes } => {
                             let sig_arr: [u8; 64] = sig
                                 .0
                                 .as_slice()
@@ -393,7 +801,7 @@ impl Hub {
                             let input = auth_signing_input(&nonce, &host);
                             peer.verify(&input, &sig_arr)
                                 .map_err(|_| "signature verification failed".to_string())?;
-                            Ok(peer)
+                            Ok((peer, passes))
                         }
                         _ => Err("expected auth message first".to_string()),
                     }
@@ -404,8 +812,8 @@ impl Hub {
             }
         };
 
-        let authed_peer = match tokio::time::timeout(self.config.auth_timeout, auth_fut).await {
-            Ok(Ok(peer)) => peer,
+        let (authed_peer, passes) = match tokio::time::timeout(self.config.auth_timeout, auth_fut).await {
+            Ok(Ok(v)) => v,
             Ok(Err(reason)) => {
                 if let Ok(err_json) = (ServerMsg::Error {
                     id: None,
@@ -438,6 +846,14 @@ impl Hub {
         let (data_tx, mut data_rx) = mpsc::channel::<Outbound>(OUTBOUND_DATA_CAP);
         let (close_tx, mut close_rx) = watch::channel(false);
 
+        let grant = self.grant_for(&authed_peer, &passes, now_secs());
+        let max_conns = self
+            .config
+            .relay
+            .peers
+            .get(&authed_peer)
+            .and_then(|o| o.max_connections)
+            .unwrap_or(self.config.max_connections_per_peer);
         let conn_id_opt: Option<u64> = {
             let mut st = self.state.lock().unwrap();
             let count = st
@@ -445,7 +861,7 @@ impl Hub {
                 .get(&authed_peer)
                 .map(|v| v.len())
                 .unwrap_or(0);
-            if count >= self.config.max_connections_per_peer {
+            if count >= max_conns {
                 None
             } else {
                 st.next_conn_id += 1;
@@ -461,13 +877,14 @@ impl Hub {
                     },
                 );
                 st.peer_conns.entry(authed_peer).or_default().push(cid);
+                // The newest connection's passes decide the peer's grant.
                 st.buckets
                     .entry(authed_peer)
-                    .or_insert_with(|| {
-                        Arc::new(Mutex::new(TokenBucket::new(
-                            self.config.limits.relay_bytes_per_sec,
-                        )))
-                    });
+                    .or_insert_with(|| Arc::new(Mutex::new(TokenBucket::new(grant.bytes_per_sec))))
+                    .lock()
+                    .unwrap()
+                    .set_rate(grant.bytes_per_sec);
+                st.grants.insert(authed_peer, grant);
                 Some(cid)
             }
         };
@@ -846,7 +1263,30 @@ impl Hub {
                     );
                     return;
                 }
-                let max_chans = self.config.limits.relay_max_channels;
+                let refuse = |hub: &Self, code: &str, message: &str| {
+                    hub.send_ctl(conn_id, ServerMsg::RelayClose { chan });
+                    hub.send_ctl(
+                        conn_id,
+                        ServerMsg::Error { id: None, code: code.into(), message: message.into() },
+                    );
+                };
+                let max_total = self.config.relay.max_total_channels;
+                if max_total > 0 && st.relays.len() >= max_total {
+                    drop(st);
+                    refuse(self, "relay_limit", "server relay channel limit reached");
+                    return;
+                }
+                let Some(og) = st.grants.get(&peer).cloned() else {
+                    drop(st);
+                    refuse(self, "relay_forbidden", "no relay grant for this connection");
+                    return;
+                };
+                if og.denied {
+                    drop(st);
+                    refuse(self, "relay_forbidden", "this peer may not use the relay");
+                    return;
+                }
+                let max_chans = og.max_channels;
                 if st.peer_channel_count(&peer) >= max_chans {
                     drop(st);
                     self.send_ctl(conn_id, ServerMsg::RelayClose { chan });
@@ -877,7 +1317,39 @@ impl Hub {
                     );
                     return;
                 };
-                if st.peer_channel_count(&to) >= max_chans {
+                let Some(tg) = st.grants.get(&to).cloned() else {
+                    drop(st);
+                    refuse(self, "peer_offline", "target peer is not connected");
+                    return;
+                };
+                let (o_ok, t_ok) = (og.authorized_at(now), tg.authorized_at(now));
+                let allowed = !tg.denied
+                    && match self.config.relay.require {
+                        RelayRequire::Either => o_ok || t_ok,
+                        RelayRequire::Both => o_ok && t_ok,
+                    };
+                if !allowed {
+                    drop(st);
+                    refuse(
+                        self,
+                        "relay_forbidden",
+                        "neither peer is authorized to use this relay",
+                    );
+                    return;
+                }
+                let opener_payer = if o_ok { peer } else { to };
+                let target_payer = if t_ok { to } else { peer };
+                for payer in [opener_payer, target_payer] {
+                    let g = if payer == peer { &og } else { &tg };
+                    let u = st.usage.entry(payer).or_default();
+                    u.roll(now);
+                    if u.over(g) {
+                        drop(st);
+                        refuse(self, "relay_quota", "relay quota exhausted for this period");
+                        return;
+                    }
+                }
+                if st.peer_channel_count(&to) >= tg.max_channels {
                     drop(st);
                     self.send_ctl(conn_id, ServerMsg::RelayClose { chan });
                     self.send_ctl(
@@ -907,6 +1379,8 @@ impl Hub {
                         target_chan,
                         target_peer: to,
                         state: RelayState::Pending,
+                        opener_payer,
+                        target_payer,
                     },
                 );
                 st.relay_index.insert((conn_id, chan), rid);
@@ -954,6 +1428,45 @@ impl Hub {
                 };
                 if let Some((other_conn, other_chan)) = close_other {
                     self.send_ordered_with_data(other_conn, ServerMsg::RelayClose { chan: other_chan });
+                }
+            }
+            ClientMsg::Present { id, passes } => {
+                let grant = self.grant_for(&peer, &passes, now);
+                {
+                    let mut st = self.state.lock().unwrap();
+                    if let Some(b) = st.buckets.get(&peer) {
+                        b.lock().unwrap().set_rate(grant.bytes_per_sec);
+                    }
+                    st.grants.insert(peer, grant);
+                }
+                self.handle_client_msg(conn_id, peer, ClientMsg::RelayUsage { id });
+            }
+            ClientMsg::RelayUsage { id } => {
+                let usage = {
+                    let mut st = self.state.lock().unwrap();
+                    let g = st.grants.get(&peer).cloned();
+                    let u = {
+                        let u = st.usage.entry(peer).or_default();
+                        u.roll(now);
+                        *u
+                    };
+                    g.map(|g| RelayUsage {
+                        authorized: self.config.relay_enabled && g.authorized_at(now),
+                        bytes_per_sec: g.bytes_per_sec,
+                        max_channels: g.max_channels,
+                        day_bytes: u.day_bytes,
+                        day_limit: g.daily,
+                        month_bytes: u.month_bytes,
+                        month_limit: g.monthly,
+                        pass_expires: g.pass_expires,
+                    })
+                };
+                match usage {
+                    Some(usage) => self.send_ctl(conn_id, ServerMsg::RelayUsage { id, usage }),
+                    None => self.send_ctl(
+                        conn_id,
+                        ServerMsg::Error { id: Some(id), code: "not_found".into(), message: "no session".into() },
+                    ),
                 }
             }
             ClientMsg::MailboxPut { id, to, blob, ttl } => {
@@ -1163,7 +1676,7 @@ impl Hub {
     async fn handle_binary_frame(
         &self,
         conn_id: u64,
-        peer: PeerId,
+        _peer: PeerId,
         frame: &[u8],
         close_rx: &mut watch::Receiver<bool>,
     ) {
@@ -1184,19 +1697,56 @@ impl Hub {
                 Some(p) if p.state == RelayState::Active => p,
                 _ => return,
             };
-            let (other_conn, other_chan) = if pair.opener_conn == conn_id {
-                (pair.target_conn, pair.target_chan)
+            let (other_conn, other_chan, payer) = if pair.opener_conn == conn_id {
+                (pair.target_conn, pair.target_chan, pair.opener_payer)
             } else {
-                (pair.opener_conn, pair.opener_chan)
+                (pair.opener_conn, pair.opener_chan, pair.target_payer)
             };
             let data_tx = st.conns.get(&other_conn).map(|c| c.data_tx.clone());
-            let bucket = st.buckets.get(&peer).cloned();
-            (rid, other_conn, other_chan, data_tx, bucket)
+            let bucket = st.buckets.get(&payer).cloned();
+            (rid, other_conn, other_chan, data_tx, bucket, payer)
         };
 
-        let (rid, other_conn, other_chan, Some(data_tx), Some(bucket)) = lookup else {
+        let (rid, other_conn, other_chan, Some(data_tx), Some(bucket), payer) = lookup else {
             return;
         };
+
+        // Charge the payer's quota first; a channel over quota is closed.
+        let over_quota = {
+            let now = now_secs();
+            let mut st = self.state.lock().unwrap();
+            match st.grants.get(&payer).cloned() {
+                Some(g) => {
+                    let u = st.usage.entry(payer).or_default();
+                    u.roll(now);
+                    if u.over(&g) {
+                        true
+                    } else {
+                        u.day_bytes += payload.len() as u64;
+                        u.month_bytes += payload.len() as u64;
+                        false
+                    }
+                }
+                None => true,
+            }
+        };
+        if over_quota {
+            if self.state.lock().unwrap().remove_relay_by_id(rid).is_some() {
+                // Ordered behind data already queued, so nothing in flight is lost.
+                for (c, ch) in [(conn_id, chan), (other_conn, other_chan)] {
+                    self.send_ordered_with_data(
+                        c,
+                        ServerMsg::Error {
+                            id: None,
+                            code: "relay_quota".into(),
+                            message: "relay quota exhausted for this period".into(),
+                        },
+                    );
+                    self.send_ordered_with_data(c, ServerMsg::RelayClose { chan: ch });
+                }
+            }
+            return;
+        }
 
         let wait = {
             let mut b = bucket.lock().unwrap();
@@ -1204,6 +1754,13 @@ impl Hub {
                 Ok(w) => w,
                 Err(()) => return,
             }
+        };
+        let wait = match &self.global_bucket {
+            Some(g) => match g.lock().unwrap().reserve(payload.len()) {
+                Ok(w) => wait.max(w),
+                Err(()) => return,
+            },
+            None => wait,
         };
 
         if !wait.is_zero() {
@@ -1259,6 +1816,19 @@ impl<S: Send + Sync> FromRequestParts<S> for MaybeConnectInfo {
     }
 }
 
+/// Client IP set by a trusted reverse proxy: the first `X-Forwarded-For`
+/// entry, else `X-Real-IP`.
+fn forwarded_ip(headers: &HeaderMap) -> Option<IpAddr> {
+    let first = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .and_then(|v| v.trim().parse::<IpAddr>().ok())
+    };
+    first("x-forwarded-for").or_else(|| first("x-real-ip"))
+}
+
 /// Axum WebSocket route handler to mount at `/v2/ws`.
 pub fn axum_handler<S>(hub: Arc<Hub>) -> MethodRouter<S>
 where
@@ -1273,6 +1843,11 @@ where
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_string();
+                let addr = if hub.config().trust_proxy_headers {
+                    forwarded_ip(&headers).map_or(addr, |ip| SocketAddr::new(ip, addr.port()))
+                } else {
+                    addr
+                };
                 ws.max_message_size(MAX_TEXT_FRAME_BYTES)
                     .max_frame_size(MAX_TEXT_FRAME_BYTES)
                     .on_upgrade(move |socket| handle_axum_ws(socket, hub, addr, host))
@@ -1362,3 +1937,31 @@ impl Sink<HubFrame> for AxumWsAdapter {
 // Keep unused imports silent if feature flags vary
 #[allow(dead_code)]
 fn _keep_hashset(_: HashSet<u32>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn month_index_matches_the_calendar() {
+        let m = |y: u64, mon: u64| y * 12 + mon - 1;
+        assert_eq!(month_index(0), m(1970, 1));
+        assert_eq!(month_index(1_796_601_600), m(2026, 12)); // 2026-12-07
+        assert_eq!(month_index(1_709_164_800), m(2024, 2)); // 2024-02-29
+        assert_eq!(month_index(1_709_164_800 + 86_400), m(2024, 3));
+        assert_eq!(month_index(1_798_761_600 - 1), m(2026, 12)); // 2026-12-31 23:59:59
+        assert_eq!(month_index(1_798_761_600), m(2027, 1));
+        assert_eq!(month_index(951_868_800), m(2000, 3));
+    }
+
+    #[test]
+    fn ipv6_sessions_group_by_64() {
+        let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:bbbb::2".parse().unwrap();
+        let c: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(ip_key(a), ip_key(b));
+        assert_ne!(ip_key(a), ip_key(c));
+        let mapped: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
+        assert_eq!(ip_key(mapped), "192.0.2.1".parse::<IpAddr>().unwrap());
+    }
+}

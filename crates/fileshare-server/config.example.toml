@@ -35,6 +35,13 @@ mailbox_enabled = true
 max_connections_per_peer = 16
 max_total_records = 100000
 max_total_mailbox_bytes = 268435456
+# Open WebSocket sessions, counted from the first byte (before auth). 0 = unlimited.
+max_total_connections = 10000
+# Per client IP (IPv6 per /64).
+max_connections_per_ip = 64
+# Behind nginx/Caddy: take the client IP from X-Forwarded-For / X-Real-IP.
+# Never enable this when clients can reach the server directly.
+trust_proxy_headers = false
 
 [rendezvous.limits]
 max_signal_bytes = 16384
@@ -47,6 +54,36 @@ record_ttl_secs = 3600
 # Optional explicit STUN/TURN URIs advertised in the rendezvous challenge.
 stun = []
 turn = []
+
+# Who may use the relay, and how much. limits.relay_bytes_per_sec and
+# limits.relay_max_channels above are the per-peer defaults.
+[rendezvous.relay]
+# "open": any peer. "allowlist": only peers with allow = true below.
+# "pass": allowlisted peers plus holders of a relay pass from a trusted issuer
+# (`fsh relay pass issue <peer-id>` on the issuer's device).
+access = "open"
+# "either": a channel opens when one endpoint is authorized, and that
+# endpoint's quota pays for it (an authorized peer stays reachable by anyone).
+# "both": both endpoints must be authorized.
+require = "either"
+# Peer ids whose passes are accepted; "self" is this server's identity.
+trusted_issuers = []
+# Totals across all peers. 0 = unlimited.
+global_bytes_per_sec = 0
+max_total_channels = 0
+# Relayed bytes per peer per UTC day / calendar month. 0 = unlimited.
+# Persisted in <data_dir>/relay-usage.json.
+daily_bytes_per_peer = 0
+monthly_bytes_per_peer = 0
+
+# Per-peer overrides win over the defaults and over passes.
+# [rendezvous.relay.peers."<peer-id>"]
+# allow = true                   # false bans the peer, even as a target
+# bytes_per_sec = 20971520
+# max_channels = 16
+# daily_bytes = 0                # 0 = unlimited
+# monthly_bytes = 0
+# max_connections = 32
 
 [stun]
 # Minimal RFC 5389 STUN Binding server over UDP.

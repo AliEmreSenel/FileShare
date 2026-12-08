@@ -97,11 +97,19 @@ pub trait BlipHandler: Send + Sync + 'static {
     async fn set_level(&self, level: BlipInteropLevel) -> Result<BlipStatus>;
 }
 
+/// Serves extra IPC methods under a prefix (see
+/// [`EmbeddedBackend::with_method_handler`]).
+#[async_trait]
+pub trait MethodHandler: Send + Sync + 'static {
+    async fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value>;
+}
+
 /// [`Backend`] backed directly by an in-process [`Node`].
 pub struct EmbeddedBackend {
     node: Node,
     config_handler: Arc<dyn ConfigHandler>,
     blip_handler: Option<Arc<dyn BlipHandler>>,
+    method_handlers: Vec<(String, Arc<dyn MethodHandler>)>,
     merged_events: broadcast::Sender<Event>,
     bridge_started: AtomicBool,
     bridge_stop_tx: watch::Sender<bool>,
@@ -124,12 +132,19 @@ impl EmbeddedBackend {
             node,
             config_handler,
             blip_handler: None,
+            method_handlers: Vec::new(),
             merged_events,
             bridge_started: AtomicBool::new(false),
             bridge_stop_tx,
             shutdown_hook: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
         }
+    }
+
+    /// Route methods starting with `prefix` (e.g. `"relay."`) to `handler`.
+    pub fn with_method_handler(mut self, prefix: impl Into<String>, handler: Arc<dyn MethodHandler>) -> Self {
+        self.method_handlers.push((prefix.into(), handler));
+        self
     }
 
     pub fn with_blip_handler(mut self, handler: Arc<dyn BlipHandler>) -> Self {
@@ -570,6 +585,16 @@ impl Backend for EmbeddedBackend {
         value: serde_json::Value,
     ) -> Result<serde_json::Value> {
         self.config_handler.set(&key, value)
+    }
+
+    async fn call_ext(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+        match self.method_handlers.iter().find(|(p, _)| method.starts_with(p.as_str())) {
+            Some((_, h)) => h.call(method, params).await,
+            None => Err(IpcError::Rpc {
+                code: crate::error::codes::METHOD_NOT_FOUND,
+                message: format!("unknown method {method:?}"),
+            }),
+        }
     }
 
     async fn shutdown(&self) -> Result<()> {

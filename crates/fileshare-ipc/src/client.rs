@@ -417,6 +417,10 @@ impl Backend for IpcBackend {
         self.call(methods::BLIP_STATUS, serde_json::json!({})).await
     }
 
+    async fn call_ext(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+        self.call(method, params).await
+    }
+
     async fn blip_login_request_code(
         &self,
         email: String,

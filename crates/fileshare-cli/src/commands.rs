@@ -164,6 +164,8 @@ pub enum Command {
     Config(ConfigCmd),
     /// Manage Blip interoperability (account, contacts, level).
     Blip(BlipCmd),
+    /// Relay passes and relay usage.
+    Relay(crate::relay::RelayCmd),
 }
 
 #[derive(Debug, Args)]
@@ -527,6 +529,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
         }
         Command::Config(cmd) => handle_config(b.clone(), cmd, cli.json).await,
         Command::Blip(cmd) => handle_blip(b.clone(), cmd, cli.json).await,
+        Command::Relay(cmd) => crate::relay::handle_relay(b.clone(), cmd, cli.json).await,
         Command::Daemon(_) => unreachable!(),
     };
 

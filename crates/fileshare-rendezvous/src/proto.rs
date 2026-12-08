@@ -1,6 +1,7 @@
 //! Wire types, size bounds, and codecs for the v2 rendezvous/relay protocol
 //! specified in `docs/RENDEZVOUS.md`.
 
+use crate::pass::{SignedRelayPass, MAX_PASSES_PER_AUTH};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use fileshare_core::id::PeerId;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -57,6 +58,46 @@ pub struct Limits {
     pub stun: Vec<String>,
     #[serde(default)]
     pub turn: Vec<String>,
+    /// Who may use the relay. Absent in older servers, which are open.
+    #[serde(default)]
+    pub relay_access: RelayAccess,
+    /// Issuer keys whose relay passes this server accepts. A client
+    /// presents only passes from these issuers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pass_issuers: Vec<PeerId>,
+}
+
+/// Relay access policy, as advertised to clients.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayAccess {
+    /// Any authenticated peer.
+    #[default]
+    Open,
+    /// Only peers on the operator's allowlist.
+    Allowlist,
+    /// Allowlisted peers and holders of a pass from a trusted issuer.
+    Pass,
+}
+
+/// A peer's relay standing on one server, returned by `relay_usage`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayUsage {
+    /// The peer may open relay channels by itself (it is allowlisted, holds
+    /// a pass, or the relay is open). Unauthorized peers can still be
+    /// reached through the relay by authorized ones.
+    pub authorized: bool,
+    pub bytes_per_sec: u64,
+    pub max_channels: usize,
+    pub day_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day_limit: Option<u64>,
+    pub month_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub month_limit: Option<u64>,
+    /// When the pass that authorizes this peer expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_expires: Option<u64>,
 }
 
 impl Default for Limits {
@@ -71,6 +112,8 @@ impl Default for Limits {
             record_ttl_secs: 3600,
             stun: Vec::new(),
             turn: Vec::new(),
+            relay_access: RelayAccess::Open,
+            pass_issuers: Vec::new(),
         }
     }
 }
@@ -143,6 +186,9 @@ pub enum ClientMsg {
         #[serde(with = "serde_peer_id")]
         peer: PeerId,
         sig: B64Bytes,
+        /// Relay passes for the issuers listed in the challenge.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        passes: Vec<SignedRelayPass>,
     },
     Publish {
         record: B64Bytes,
@@ -198,6 +244,16 @@ pub enum ClientMsg {
     MailboxDelete {
         id: u64,
         mid: String,
+    },
+    RelayUsage {
+        id: u64,
+    },
+    /// Replace the relay passes presented at `auth`; answered with
+    /// `relay_usage`.
+    Present {
+        id: u64,
+        #[serde(default)]
+        passes: Vec<SignedRelayPass>,
     },
 }
 
@@ -258,6 +314,10 @@ pub enum ServerMsg {
         from: PeerId,
         blob: B64Bytes,
     },
+    RelayUsage {
+        id: u64,
+        usage: RelayUsage,
+    },
 }
 
 impl ClientMsg {
@@ -289,6 +349,11 @@ impl ClientMsg {
         match self {
             ClientMsg::Auth { sig, .. } if sig.0.len() != 64 => {
                 Err(ProtoError::InvalidField("auth sig must be 64 bytes".into()))
+            }
+            ClientMsg::Auth { passes, .. } | ClientMsg::Present { passes, .. }
+                if passes.len() > MAX_PASSES_PER_AUTH =>
+            {
+                Err(ProtoError::InvalidField("too many relay passes".into()))
             }
             ClientMsg::Publish { record } if record.0.len() > MAX_SIGNED_RECORD_WIRE_BYTES => {
                 Err(ProtoError::TooLarge {
@@ -456,6 +521,7 @@ mod tests {
         let auth = ClientMsg::Auth {
             peer: id,
             sig: B64Bytes(vec![9u8; 64]),
+            passes: Vec::new(),
         };
         let s = auth.encode_json().unwrap();
         let v: serde_json::Value = serde_json::from_str(&s).unwrap();

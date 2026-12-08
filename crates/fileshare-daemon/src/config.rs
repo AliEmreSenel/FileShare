@@ -22,7 +22,17 @@ pub struct DaemonConfig {
     pub transports: TransportsSection,
     pub discovery: DiscoverySection,
     pub mailbox: MailboxSection,
+    pub relay: RelaySection,
     pub logging: LoggingSection,
+}
+
+/// Using relays that are not open to everyone.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RelaySection {
+    /// Relay passes (`fsrp1.…`), presented to relays that trust their
+    /// issuer. Managed with `fsh relay pass add/remove`.
+    pub passes: Vec<String>,
 }
 
 /// Offline delivery of tiny transfers through the rendezvous servers'
@@ -54,6 +64,7 @@ impl Default for DaemonConfig {
             transports: TransportsSection::default(),
             discovery: DiscoverySection::default(),
             mailbox: MailboxSection::default(),
+            relay: RelaySection::default(),
             logging: LoggingSection::default(),
         }
     }

@@ -215,6 +215,7 @@ async fn auth_rejection_bad_sig_and_wrong_peer_publish() {
     let auth_msg = ClientMsg::Auth {
         peer: claimed_id.peer_id(),
         sig: B64Bytes(bad_sig.to_vec()),
+        passes: Vec::new(),
     }
     .encode_json()
     .unwrap();
@@ -713,5 +714,45 @@ async fn start_while_server_offline_then_connects() {
     let np = Discovery::claim_nameplate(&client, &rec).await.unwrap();
     assert!(!np.is_empty());
     client.shutdown();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn record_published_while_offline_reaches_the_server_on_first_connect() {
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+    let id = Identity::generate();
+    let mut cfg = ClientConfig::new(format!("ws://{addr}/v2/ws"));
+    cfg.reconnect_base = Duration::from_millis(50);
+    cfg.reconnect_max = Duration::from_millis(200);
+    let client = RendezvousClient::start(cfg, id.clone()).unwrap();
+    let rec = PeerRecord {
+        peer: id.peer_id(),
+        seq: 1,
+        expires_at: fileshare_core::store::now_secs() + 600,
+        name: Some("early".into()),
+        handle: None,
+        addresses: vec![client.relay_address()],
+    }
+    .sign(&id)
+    .unwrap();
+    // The node publishes once at startup, before the server is up.
+    assert!(client.publish(&rec).await.is_err());
+
+    let server = ServerGuard::start_on_addr(addr, HubConfig::default()).await;
+    let other = RendezvousClient::connect(server.ws_url(), Identity::generate()).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(found) = other.lookup(&id.peer_id()).await {
+            if !found.is_empty() {
+                break;
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "record never reached the server");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    client.shutdown();
+    other.shutdown();
     server.stop().await;
 }

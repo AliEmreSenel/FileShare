@@ -5,9 +5,10 @@
 //! backoff, and implements both [`fileshare_core::discovery::Discovery`] and
 //! [`fileshare_core::transport::Transport`].
 
+use crate::pass::{SignedRelayPass, MAX_PASSES_PER_AUTH};
 use crate::proto::{
     auth_signing_input, decode_relay_frame, encode_relay_frame, B64Bytes, ClientMsg, Limits,
-    MailboxEntry, ServerMsg, MAX_RELAY_PAYLOAD_BYTES, MAX_TEXT_FRAME_BYTES,
+    MailboxEntry, RelayUsage, ServerMsg, MAX_RELAY_PAYLOAD_BYTES, MAX_TEXT_FRAME_BYTES,
 };
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
@@ -15,6 +16,7 @@ use fileshare_core::{
     discovery::{Discovery, SignedPeerRecord},
     id::PeerId,
     retry::Backoff,
+    store::now_secs,
     transport::{Address, Link, LinkInfo, Listener, Transport},
     Error, Identity, Result,
 };
@@ -69,6 +71,11 @@ pub struct ClientConfig {
     pub reconnect_base: Duration,
     pub reconnect_max: Duration,
     pub tls_config: Option<Arc<rustls::ClientConfig>>,
+    /// Relay passes to present when the server trusts their issuer.
+    pub passes: Vec<SignedRelayPass>,
+    /// Refuse the server unless its challenge carries this identity. Used for
+    /// peer relays, whose addresses name the relay's key.
+    pub expected_server: Option<PeerId>,
 }
 
 impl ClientConfig {
@@ -80,6 +87,8 @@ impl ClientConfig {
             reconnect_base: Duration::from_millis(250),
             reconnect_max: Duration::from_secs(30),
             tls_config: None,
+            passes: Vec::new(),
+            expected_server: None,
         }
     }
 }
@@ -186,6 +195,7 @@ struct Inner {
     authority: String,
     identity: Identity,
     cfg: ClientConfig,
+    passes: Mutex<Vec<SignedRelayPass>>,
     state: Mutex<ClientState>,
     next_id: AtomicU64,
     next_odd_chan: AtomicU32,
@@ -220,6 +230,7 @@ impl RendezvousClient {
             relay_scheme,
             authority,
             identity,
+            passes: Mutex::new(cfg.passes.clone()),
             cfg,
             state: Mutex::new(ClientState::default()),
             next_id: AtomicU64::new(1),
@@ -256,6 +267,7 @@ impl RendezvousClient {
             relay_scheme,
             authority,
             identity,
+            passes: Mutex::new(cfg.passes.clone()),
             cfg,
             state: Mutex::new(ClientState::default()),
             next_id: AtomicU64::new(1),
@@ -401,6 +413,56 @@ impl RendezvousClient {
     }
 
     /// List pending mailbox items addressed to our own [`PeerId`].
+    fn passes_for(&self, limits: &Limits, server: &PeerId) -> Vec<SignedRelayPass> {
+        let me = self.inner.identity.peer_id();
+        let now = now_secs();
+        self.inner
+            .passes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| {
+                limits.pass_issuers.contains(&p.body.issuer)
+                    && p.body.subject == me
+                    && p.body.relay.is_none_or(|r| r == *server)
+                    && p.body.not_after > now
+            })
+            .take(MAX_PASSES_PER_AUTH)
+            .cloned()
+            .collect()
+    }
+
+    /// Replace the relay passes. They are presented on every (re)connect,
+    /// and to the current session right away when connected.
+    pub async fn set_passes(&self, passes: Vec<SignedRelayPass>) -> Result<Option<RelayUsage>> {
+        *self.inner.passes.lock().unwrap() = passes;
+        let (Some(limits), Some(server)) = (self.limits(), self.server_peer_id()) else {
+            return Ok(None);
+        };
+        let passes = self.passes_for(&limits, &server);
+        let id = self.next_req_id();
+        match self.request(id, ClientMsg::Present { id, passes }).await? {
+            ServerMsg::RelayUsage { usage, .. } => Ok(Some(usage)),
+            ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
+            _ => Err(Error::Protocol("unexpected response to present".into())),
+        }
+    }
+
+    /// The URL this client connects to.
+    pub fn url(&self) -> &str {
+        &self.inner.cfg.url
+    }
+
+    /// This peer's relay standing and usage on the server.
+    pub async fn relay_usage(&self) -> Result<RelayUsage> {
+        let id = self.next_req_id();
+        match self.request(id, ClientMsg::RelayUsage { id }).await? {
+            ServerMsg::RelayUsage { usage, .. } => Ok(usage),
+            ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
+            _ => Err(Error::Protocol("unexpected response to relay_usage".into())),
+        }
+    }
+
     pub async fn mailbox_list(&self) -> Result<Vec<MailboxEntry>> {
         let id = self.next_req_id();
         let resp = self.request(id, ClientMsg::MailboxList { id }).await?;
@@ -605,6 +667,16 @@ impl RendezvousClient {
             ServerMsg::Error { message, .. } => return Err(Error::Auth(message)),
             _ => return Err(Error::Protocol("unexpected message instead of challenge".into())),
         };
+        if let Some(expected) = self.inner.cfg.expected_server {
+            if expected != server_peer {
+                return Err(Error::Auth(format!(
+                    "server identity {server_peer} does not match the expected {expected}"
+                )));
+            }
+        }
+        // Present only the passes this server can check, so a relay learns
+        // nothing about our other groups.
+        let passes = self.passes_for(&limits, &server_peer);
 
         // 2. Send auth
         let input = auth_signing_input(&nonce, &host);
@@ -612,6 +684,7 @@ impl RendezvousClient {
         let auth_json = ClientMsg::Auth {
             peer: self.inner.identity.peer_id(),
             sig: B64Bytes(sig.to_vec()),
+            passes,
         }
         .encode_json()
         .map_err(|e| Error::malformed(e.to_string()))?;
@@ -677,12 +750,15 @@ impl RendezvousClient {
         }
         self.inner.conn_tx.send_replace(ConnState::Connected(epoch));
 
-        // Re-publish last record and re-claim active nameplates after reconnect.
+        // Re-publish the last record and re-claim active nameplates whenever a
+        // session comes up, including the first one: a publish made while the
+        // server was unreachable (e.g. it started after us) only reached the
+        // cache.
         let (cached_record, cached_nameplates) = {
             let st = self.inner.state.lock().unwrap();
             (st.last_record.clone(), st.active_nameplates.clone())
         };
-        if epoch > 1 && (cached_record.is_some() || !cached_nameplates.is_empty()) {
+        if cached_record.is_some() || !cached_nameplates.is_empty() {
             let c = self.clone();
             tokio::spawn(async move {
                 if let Some(rec) = cached_record {
@@ -825,7 +901,8 @@ impl RendezvousClient {
             | ServerMsg::Records { id, .. }
             | ServerMsg::Nameplate { id, .. }
             | ServerMsg::Mailbox { id, .. }
-            | ServerMsg::MailboxItem { id, .. } => {
+            | ServerMsg::MailboxItem { id, .. }
+            | ServerMsg::RelayUsage { id, .. } => {
                 let tx = self.inner.state.lock().unwrap().pending_reqs.remove(&id);
                 if let Some(tx) = tx {
                     let _ = tx.send(Ok(msg));

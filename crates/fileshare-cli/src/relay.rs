@@ -1,0 +1,260 @@
+//! `fsh relay`: relay passes and relay usage.
+
+use crate::format::human_bytes;
+use clap::{Args, Subcommand};
+use fileshare_core::{id::PeerId, store::now_secs};
+use fileshare_ipc::Backend;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+#[derive(Debug, Args)]
+pub struct RelayCmd {
+    #[command(subcommand)]
+    pub sub: RelaySub,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RelaySub {
+    /// Show relay passes and this device's standing on each server.
+    Status,
+    /// Manage relay passes.
+    Pass(PassCmd),
+}
+
+#[derive(Debug, Args)]
+pub struct PassCmd {
+    #[command(subcommand)]
+    pub sub: PassSub,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PassSub {
+    /// Sign a pass that lets <PEER> use relays trusting this device as issuer.
+    Issue {
+        /// Device id of the peer receiving the pass.
+        peer: PeerId,
+        /// Validity in days.
+        #[arg(long, default_value_t = 30)]
+        days: u64,
+        /// Only valid on the relay with this id (default: any relay trusting you).
+        #[arg(long)]
+        relay: Option<PeerId>,
+        /// Bandwidth, e.g. 10MiB (per second).
+        #[arg(long, value_parser = parse_size)]
+        rate: Option<u64>,
+        /// Relayed bytes per day, e.g. 5GiB. 0 = unlimited.
+        #[arg(long, value_parser = parse_size)]
+        daily: Option<u64>,
+        /// Relayed bytes per calendar month.
+        #[arg(long, value_parser = parse_size)]
+        monthly: Option<u64>,
+        /// Concurrent relay channels.
+        #[arg(long)]
+        channels: Option<u32>,
+        /// Note shown to the relay owner, e.g. a group name.
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Store a pass someone issued to this device and start using it.
+    Add { pass: String },
+    /// List stored passes.
+    List,
+    /// Remove a stored pass by its number in `fsh relay pass list`.
+    Remove { index: usize },
+}
+
+/// Parse `1024`, `500K`, `10MiB`, `5GB`, `1.5G` (binary units).
+pub fn parse_size(s: &str) -> Result<u64, String> {
+    let t = s.trim();
+    let split = t.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(t.len());
+    let (num, unit) = t.split_at(split);
+    let n: f64 = num.parse().map_err(|_| format!("invalid size {s:?}"))?;
+    let mult: u64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1 << 10,
+        "m" | "mb" | "mib" => 1 << 20,
+        "g" | "gb" | "gib" => 1 << 30,
+        "t" | "tb" | "tib" => 1 << 40,
+        u => return Err(format!("unknown size unit {u:?}")),
+    };
+    if !n.is_finite() || n < 0.0 {
+        return Err(format!("invalid size {s:?}"));
+    }
+    Ok((n * mult as f64).round() as u64)
+}
+
+fn print_json(v: &Value) -> Result<(), String> {
+    println!("{}", serde_json::to_string_pretty(v).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+fn when(ts: u64) -> String {
+    let now = now_secs();
+    if ts <= now {
+        return "expired".into();
+    }
+    let d = ts - now;
+    match d {
+        0..=3_599 => format!("in {} min", d.div_ceil(60)),
+        3_600..=172_799 => format!("in {} h", d.div_ceil(3_600)),
+        _ => format!("in {} days", d.div_ceil(86_400)),
+    }
+}
+
+fn limit(v: &Value) -> Option<String> {
+    v.as_u64().map(|n| if n == 0 { "unlimited".into() } else { human_bytes(n) })
+}
+
+fn pass_line(p: &Value) -> String {
+    let mut s = format!(
+        "#{}  issuer {}  expires {}",
+        p["index"],
+        p["issuer_fingerprint"].as_str().unwrap_or("?"),
+        when(p["not_after"].as_u64().unwrap_or(0)),
+    );
+    if let Some(l) = p["label"].as_str() {
+        s += &format!("  \"{l}\"");
+    }
+    if let Some(r) = p["relay"].as_str() {
+        s += &format!("  relay {}", &r[..r.len().min(12)]);
+    }
+    for (k, name) in [("bytes_per_sec", "rate"), ("daily_bytes", "daily"), ("monthly_bytes", "monthly")] {
+        if let Some(v) = limit(&p[k]) {
+            s += &format!("  {name} {v}{}", if k == "bytes_per_sec" { "/s" } else { "" });
+        }
+    }
+    s
+}
+
+async fn call(b: &Arc<dyn Backend>, method: &str, params: Value) -> Result<Value, String> {
+    b.call_ext(method, params).await.map_err(|e| e.to_string())
+}
+
+pub async fn handle_relay(b: Arc<dyn Backend>, cmd: RelayCmd, json: bool) -> Result<(), String> {
+    match cmd.sub {
+        RelaySub::Status => {
+            let st = call(&b, "relay.status", json!({})).await?;
+            if json {
+                return print_json(&st);
+            }
+            println!("Device: {}", st["device"].as_str().unwrap_or("?"));
+            let passes = st["passes"].as_array().cloned().unwrap_or_default();
+            if passes.is_empty() {
+                println!("Passes: none");
+            } else {
+                println!("Passes:");
+                for p in &passes {
+                    println!("  {}", pass_line(p));
+                }
+            }
+            for s in st["servers"].as_array().cloned().unwrap_or_default() {
+                println!();
+                println!("{}  ({})", s["url"].as_str().unwrap_or("?"), s["access"].as_str().unwrap_or("open"));
+                if s["connected"] != json!(true) {
+                    println!("  not connected");
+                    continue;
+                }
+                if let Some(e) = s["error"].as_str() {
+                    println!("  usage unavailable: {e}");
+                    continue;
+                }
+                let u = &s["usage"];
+                println!(
+                    "  {}",
+                    if u["authorized"] == json!(true) {
+                        "authorized to relay"
+                    } else {
+                        "not authorized (reachable only through authorized peers)"
+                    }
+                );
+                println!(
+                    "  rate {}/s, {} channels",
+                    human_bytes(u["bytes_per_sec"].as_u64().unwrap_or(0)),
+                    u["max_channels"]
+                );
+                let used = |k: &str, l: &str| {
+                    let n = human_bytes(u[k].as_u64().unwrap_or(0));
+                    match u[l].as_u64() {
+                        Some(l) => format!("{n} of {}", human_bytes(l)),
+                        None => format!("{n} (no limit)"),
+                    }
+                };
+                println!("  today {}, this month {}", used("day_bytes", "day_limit"), used("month_bytes", "month_limit"));
+                if let Some(e) = u["pass_expires"].as_u64() {
+                    println!("  pass expires {}", when(e));
+                }
+            }
+            Ok(())
+        }
+        RelaySub::Pass(PassCmd { sub }) => match sub {
+            PassSub::Issue { peer, days, relay, rate, daily, monthly, channels, label } => {
+                let r = call(
+                    &b,
+                    "relay.pass.issue",
+                    json!({
+                        "subject": peer, "days": days, "relay": relay, "bytes_per_sec": rate,
+                        "daily_bytes": daily, "monthly_bytes": monthly, "max_channels": channels,
+                        "label": label,
+                    }),
+                )
+                .await?;
+                if json {
+                    return print_json(&r);
+                }
+                let pass = r["pass"].as_str().unwrap_or_default();
+                eprintln!("Relay pass for {peer}, valid {days} days.");
+                eprintln!("They add it with: fsh relay pass add <pass>");
+                eprintln!("Relays accept it once their owner trusts this device as an issuer:");
+                eprintln!("  trusted_issuers = [\"{}\"]", r["info"]["issuer"].as_str().unwrap_or("?"));
+                println!("{pass}");
+                Ok(())
+            }
+            PassSub::Add { pass } => {
+                let r = call(&b, "relay.pass.add", json!({ "pass": pass.trim() })).await?;
+                if json {
+                    return print_json(&r);
+                }
+                println!("Added: {}", pass_line(&r));
+                Ok(())
+            }
+            PassSub::List => {
+                let st = call(&b, "relay.status", json!({})).await?;
+                if json {
+                    return print_json(&st["passes"]);
+                }
+                let passes = st["passes"].as_array().cloned().unwrap_or_default();
+                if passes.is_empty() {
+                    println!("No relay passes.");
+                }
+                for p in &passes {
+                    println!("{}", pass_line(p));
+                }
+                Ok(())
+            }
+            PassSub::Remove { index } => {
+                let r = call(&b, "relay.pass.remove", json!({ "index": index })).await?;
+                if json {
+                    return print_json(&r);
+                }
+                println!("Removed: {}", pass_line(&r));
+                Ok(())
+            }
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_size;
+
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_size("1024"), Ok(1024));
+        assert_eq!(parse_size("500K"), Ok(500 << 10));
+        assert_eq!(parse_size("10MiB"), Ok(10 << 20));
+        assert_eq!(parse_size("1.5g"), Ok(3 << 29));
+        assert_eq!(parse_size("0"), Ok(0));
+        assert!(parse_size("ten").is_err());
+        assert!(parse_size("5 parsecs").is_err());
+    }
+}

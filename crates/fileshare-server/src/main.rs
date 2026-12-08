@@ -150,6 +150,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             e
         })?;
         tracing::info!(peer_id = %identity.peer_id(), "rendezvous hub identity ready");
+        let relay = cfg.rendezvous.relay.to_policy(identity.peer_id()).map_err(|e| {
+            eprintln!("CRITICAL: invalid [rendezvous.relay] config: {e}");
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
+        })?;
+        tracing::info!(
+            access = ?relay.access,
+            issuers = relay.trusted_issuers.len(),
+            overrides = relay.peers.len(),
+            "relay policy loaded"
+        );
         let hub_cfg = HubConfig {
             limits: cfg.effective_limits(),
             relay_enabled: cfg.rendezvous.relay_enabled,
@@ -157,9 +167,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_connections_per_peer: cfg.rendezvous.max_connections_per_peer,
             max_total_records: cfg.rendezvous.max_total_records,
             max_total_mailbox_bytes: cfg.rendezvous.max_total_mailbox_bytes,
+            max_total_connections: cfg.rendezvous.max_total_connections,
+            max_connections_per_ip: cfg.rendezvous.max_connections_per_ip,
+            trust_proxy_headers: cfg.rendezvous.trust_proxy_headers,
+            relay,
             ..HubConfig::default()
         };
-        Some(Hub::new(identity, hub_cfg))
+        let hub = Hub::new(identity, hub_cfg);
+        let usage_path = cfg.data_dir.join("relay-usage.json");
+        if let Ok(bytes) = std::fs::read(&usage_path) {
+            match serde_json::from_slice::<Vec<fileshare_rendezvous::server::UsageRecord>>(&bytes) {
+                Ok(records) => hub.load_relay_usage(records),
+                Err(e) => tracing::warn!("ignoring unreadable {}: {e}", usage_path.display()),
+            }
+        }
+        Some(hub)
     } else {
         None
     };
@@ -178,6 +200,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+
+    // Purge expired hub state and persist relay quotas once a minute.
+    let hub_maint = hub.clone().map(|h| {
+        let path = cfg.data_dir.join("relay-usage.json");
+        let mut shut = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                let stop = tokio::select! {
+                    _ = shut.changed() => true,
+                    _ = ticker.tick() => false,
+                };
+                h.purge_expired();
+                save_relay_usage(&h, &path).await;
+                if stop {
+                    break;
+                }
+            }
+        })
+    });
 
     let sweeper_handle = if let Some(ref pool) = pool {
         let p = pool.clone();
@@ -239,6 +282,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(h) = turn_handle {
         h.abort();
     }
+    if let Some(h) = hub_maint {
+        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+    }
     if let Some(h) = stun_handle {
         let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
     }
@@ -247,6 +293,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+async fn save_relay_usage(hub: &Hub, path: &StdPath) {
+    let records = hub.relay_usage_snapshot();
+    if records.is_empty() && !path.exists() {
+        return;
+    }
+    let Ok(json) = serde_json::to_vec(&records) else { return };
+    let tmp = path.with_extension("json.tmp");
+    let res = async {
+        fs::write(&tmp, &json).await?;
+        fs::rename(&tmp, path).await
+    }
+    .await;
+    if let Err(e) = res {
+        tracing::warn!("could not save {}: {e}", path.display());
+    }
 }
 
 async fn shutdown_signal() {

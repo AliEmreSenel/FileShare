@@ -1,4 +1,4 @@
-use fileshare_rendezvous::proto::Limits;
+use fileshare_rendezvous::{proto::Limits, server::RelayPolicyConfig};
 use serde::{Deserialize, Serialize};
 use std::{
     net::SocketAddr,
@@ -63,7 +63,15 @@ pub struct RendezvousConfig {
     pub max_connections_per_peer: usize,
     pub max_total_records: usize,
     pub max_total_mailbox_bytes: usize,
+    /// Open sessions across all clients (counted before auth). 0 = unlimited.
+    pub max_total_connections: usize,
+    /// Open sessions per client IP (IPv6 per /64). 0 = unlimited.
+    pub max_connections_per_ip: usize,
+    /// Use X-Forwarded-For / X-Real-IP as the client address. Only behind
+    /// a reverse proxy that sets them.
+    pub trust_proxy_headers: bool,
     pub limits: LimitsConfig,
+    pub relay: RelayPolicyConfig,
 }
 
 impl Default for RendezvousConfig {
@@ -76,7 +84,11 @@ impl Default for RendezvousConfig {
             max_connections_per_peer: 16,
             max_total_records: 100_000,
             max_total_mailbox_bytes: 256 * 1024 * 1024,
+            max_total_connections: 10_000,
+            max_connections_per_ip: 64,
+            trust_proxy_headers: false,
             limits: LimitsConfig::default(),
+            relay: RelayPolicyConfig::default(),
         }
     }
 }
@@ -211,6 +223,7 @@ impl ServerConfig {
             record_ttl_secs: l.record_ttl_secs,
             stun,
             turn,
+            ..Limits::default()
         }
     }
 
@@ -276,6 +289,38 @@ impl ServerConfig {
         }
         if let Some(v) = get("FILESHARE_MAILBOX_ENABLED") {
             self.rendezvous.mailbox_enabled = parse_bool("FILESHARE_MAILBOX_ENABLED", &v)?;
+        }
+        if let Some(v) = get("FILESHARE_MAX_TOTAL_CONNECTIONS") {
+            self.rendezvous.max_total_connections = parse_val("FILESHARE_MAX_TOTAL_CONNECTIONS", &v)?;
+        }
+        if let Some(v) = get("FILESHARE_MAX_CONNECTIONS_PER_IP") {
+            self.rendezvous.max_connections_per_ip = parse_val("FILESHARE_MAX_CONNECTIONS_PER_IP", &v)?;
+        }
+        if let Some(v) = get("FILESHARE_TRUST_PROXY_HEADERS") {
+            self.rendezvous.trust_proxy_headers = parse_bool("FILESHARE_TRUST_PROXY_HEADERS", &v)?;
+        }
+        if let Some(v) = get("FILESHARE_RELAY_ACCESS") {
+            self.rendezvous.relay.access = match v.as_str() {
+                "open" => fileshare_rendezvous::proto::RelayAccess::Open,
+                "allowlist" => fileshare_rendezvous::proto::RelayAccess::Allowlist,
+                "pass" => fileshare_rendezvous::proto::RelayAccess::Pass,
+                _ => return Err(format!("FILESHARE_RELAY_ACCESS must be open, allowlist or pass, not {v:?}")),
+            };
+        }
+        if let Some(v) = get("FILESHARE_RELAY_TRUSTED_ISSUERS") {
+            self.rendezvous.relay.trusted_issuers = split_csv(&v);
+        }
+        if let Some(v) = get("FILESHARE_RELAY_GLOBAL_BYTES_PER_SEC") {
+            self.rendezvous.relay.global_bytes_per_sec = parse_val("FILESHARE_RELAY_GLOBAL_BYTES_PER_SEC", &v)?;
+        }
+        if let Some(v) = get("FILESHARE_RELAY_MAX_TOTAL_CHANNELS") {
+            self.rendezvous.relay.max_total_channels = parse_val("FILESHARE_RELAY_MAX_TOTAL_CHANNELS", &v)?;
+        }
+        if let Some(v) = get("FILESHARE_RELAY_DAILY_BYTES_PER_PEER") {
+            self.rendezvous.relay.daily_bytes_per_peer = parse_val("FILESHARE_RELAY_DAILY_BYTES_PER_PEER", &v)?;
+        }
+        if let Some(v) = get("FILESHARE_RELAY_MONTHLY_BYTES_PER_PEER") {
+            self.rendezvous.relay.monthly_bytes_per_peer = parse_val("FILESHARE_RELAY_MONTHLY_BYTES_PER_PEER", &v)?;
         }
         if let Some(v) = get("FILESHARE_IDENTITY_PATH") {
             self.rendezvous.identity_path = Some(PathBuf::from(v));
@@ -353,4 +398,58 @@ fn split_csv(v: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fileshare_core::Identity;
+    use fileshare_rendezvous::proto::RelayAccess;
+
+    #[test]
+    fn example_config_parses_and_relay_policy_resolves() {
+        let raw = include_str!("../config.example.toml");
+        let cfg: ServerConfig = toml::from_str(raw).expect("config.example.toml parses");
+        let me = Identity::generate().peer_id();
+        let policy = cfg.rendezvous.relay.to_policy(me).unwrap();
+        assert_eq!(policy.access, RelayAccess::Open);
+        assert_eq!(cfg.rendezvous.max_connections_per_ip, 64);
+    }
+
+    #[test]
+    fn relay_policy_from_toml() {
+        let friend = Identity::generate().peer_id();
+        let raw = format!(
+            r#"
+[rendezvous.relay]
+access = "pass"
+trusted_issuers = ["self", "{friend}"]
+daily_bytes_per_peer = 1000
+
+[rendezvous.relay.peers."{friend}"]
+allow = true
+bytes_per_sec = 5
+"#
+        );
+        let cfg: ServerConfig = toml::from_str(&raw).unwrap();
+        let me = Identity::generate().peer_id();
+        let p = cfg.rendezvous.relay.to_policy(me).unwrap();
+        assert_eq!(p.access, RelayAccess::Pass);
+        assert_eq!(p.trusted_issuers, vec![me, friend]);
+        assert_eq!(p.peers[&friend].bytes_per_sec, Some(5));
+
+        let bad: ServerConfig = toml::from_str("[rendezvous.relay]\naccess = \"pass\"\n").unwrap();
+        assert!(bad.rendezvous.relay.to_policy(me).is_err(), "pass mode without issuers");
+        assert!(toml::from_str::<ServerConfig>("[rendezvous.relay]\nacess = \"open\"\n").is_err());
+
+        let mut env = ServerConfig::default();
+        env.apply_env_with(|k| match k {
+            "FILESHARE_RELAY_ACCESS" => Some("allowlist".into()),
+            "FILESHARE_MAX_CONNECTIONS_PER_IP" => Some("3".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env.rendezvous.relay.access, RelayAccess::Allowlist);
+        assert_eq!(env.rendezvous.max_connections_per_ip, 3);
+    }
 }

@@ -96,6 +96,15 @@ pub trait Backend: Send + Sync + 'static {
     async fn blip_cancel(&self, id: TransferId) -> Result<()>;
     async fn blip_transfers(&self) -> Result<Vec<BlipTransferSummary>>;
     async fn blip_set_level(&self, level: BlipInteropLevel) -> Result<BlipStatus>;
+
+    /// Methods outside the core set, served by an extension handler
+    /// (`relay.*`, ...). Unknown methods end up here.
+    async fn call_ext(&self, method: &str, _params: serde_json::Value) -> Result<serde_json::Value> {
+        Err(IpcError::Rpc {
+            code: codes::METHOD_NOT_FOUND,
+            message: format!("unknown method {method:?}"),
+        })
+    }
 }
 
 pub(crate) fn annotate_transfer_json(
@@ -318,9 +327,6 @@ async fn dispatch_inner(backend: &dyn Backend, req: &RpcRequest) -> Result<serde
             let r = backend.blip_set_level(p.level).await?;
             Ok(serde_json::to_value(r)?)
         }
-        other => Err(IpcError::Rpc {
-            code: codes::METHOD_NOT_FOUND,
-            message: format!("unknown method {other:?}"),
-        }),
+        other => backend.call_ext(other, req.params.clone()).await,
     }
 }
