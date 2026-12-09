@@ -4,7 +4,7 @@
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
   import QrScanner from './QrScanner.svelte';
-  import { api } from '../lib/api';
+  import { api, isWeb } from '../lib/api';
   import type { Scanned } from '../lib/qr';
   import type { BlipPerson, BlipStatus, CodeWithQr, PeerRecord } from '../lib/types';
 
@@ -39,8 +39,10 @@
   async function onScanned(s: Scanned) {
     busy = true;
     try {
-      if (s.kind === 'code') await api.pairCode(s.code);
-      else await api.importQr(s.uri);
+      // A link with address hints pairs through them; a bare code through
+      // the rendezvous server.
+      if (s.kind === 'code' && (!s.uri || isWeb)) await api.pairCode(s.code);
+      else await api.importQr(s.uri!);
       onNotify('success', 'Contact added.');
       await onAdded();
       onClose();

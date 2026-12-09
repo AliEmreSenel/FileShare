@@ -794,28 +794,20 @@ impl RendezvousClient {
             .map_err(|e| Error::Io(std::io::Error::other(e)))?;
 
         // 3. Read welcome
-        let (observed, turn) = loop {
-            match tokio::time::timeout(self.inner.cfg.connect_timeout, stream.next()).await {
-                Ok(Some(Ok(HubFrame::Text(t)))) => {
-                    match ServerMsg::decode_json(&t, MAX_TEXT_FRAME_BYTES)
-                        .map_err(|e| Error::Protocol(e.to_string()))?
-                    {
-                        ServerMsg::Welcome { observed, turn } => break (observed, turn),
-                        ServerMsg::Error { code, message, .. } => {
-                            return Err(if code.contains("auth") {
-                                Error::Auth(message)
-                            } else {
-                                Error::Protocol(message)
-                            });
-                        }
-                        _ => return Err(Error::Protocol("expected welcome".into())),
+        let (observed, turn) = match tokio::time::timeout(self.inner.cfg.connect_timeout, stream.next()).await {
+            Ok(Some(Ok(HubFrame::Text(t)))) => {
+                match ServerMsg::decode_json(&t, MAX_TEXT_FRAME_BYTES).map_err(|e| Error::Protocol(e.to_string()))? {
+                    ServerMsg::Welcome { observed, turn } => (observed, turn),
+                    ServerMsg::Error { code, message, .. } => {
+                        return Err(if code.contains("auth") { Error::Auth(message) } else { Error::Protocol(message) });
                     }
+                    _ => return Err(Error::Protocol("expected welcome".into())),
                 }
-                Ok(Some(Ok(_))) => return Err(Error::Protocol("expected welcome frame".into())),
-                Ok(Some(Err(e))) => return Err(Error::Io(std::io::Error::other(e))),
-                Ok(None) => return Err(Error::Closed),
-                Err(_) => return Err(Error::Timeout),
             }
+            Ok(Some(Ok(_))) => return Err(Error::Protocol("expected welcome frame".into())),
+            Ok(Some(Err(e))) => return Err(Error::Io(std::io::Error::other(e))),
+            Ok(None) => return Err(Error::Closed),
+            Err(_) => return Err(Error::Timeout),
         };
 
         Ok(AuthedSession {

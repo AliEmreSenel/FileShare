@@ -98,7 +98,9 @@ async fn loss_10_percent_quic() {
 
 #[tokio::test(start_paused = true)]
 async fn loss_50_percent_quic() {
-    run_quic_loss_test(0.50, replay_seed(1050), false, 900).await;
+    // Virtual time. At 50% loss sessions keep dropping and redialling;
+    // completion takes 650-930 s across runs, so 900 s failed now and then.
+    run_quic_loss_test(0.50, replay_seed(1050), false, 1800).await;
 }
 
 async fn run_extreme_loss_test(loss_rate: f64, seed: u64, compact: bool, timeout_secs: u64) {

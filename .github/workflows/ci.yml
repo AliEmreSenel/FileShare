@@ -134,6 +134,9 @@ jobs:
           java-version: "17"
 
       - uses: android-actions/setup-android@v3
+        with:
+          # The default also asks for "tools", which the SDK no longer has.
+          packages: platform-tools
 
       - name: Install Android NDK & SDK components
         run: |
@@ -181,6 +184,7 @@ jobs:
       - name: Build the iOS share extension (SwiftPM)
         working-directory: apps/desktop/ios
         run: |
+          ../scripts/ios-xtool.sh --vendor-only
           xcodebuild -scheme ShareExtension -destination 'generic/platform=iOS' \
             CODE_SIGNING_ALLOWED=NO build
 
@@ -190,10 +194,21 @@ jobs:
           bun install --frozen-lockfile || bun install
           bun run build
           bunx tauri ios init
-          bunx tauri ios build --export-method debugging || \
-            xcodebuild -workspace src-tauri/gen/apple/FileShare.xcodeproj/project.xcworkspace \
-              -scheme FileShare_iOS -configuration Release -sdk iphoneos \
-              CODE_SIGNING_ALLOWED=NO build
+          # CI has no Apple development team. Tauri runs xcodebuild from
+          # PATH, so a wrapper turns signing off: Rust, Swift and linking
+          # are all built. Exporting an .ipa needs signing, so a built
+          # archive is what counts here.
+          shim="$RUNNER_TEMP/nosign"
+          mkdir -p "$shim"
+          printf '%s\n' '#!/bin/bash' \
+            'for a in "$@"; do [[ "$a" == -exportArchive ]] && exec /usr/bin/xcodebuild "$@"; done' \
+            'exec /usr/bin/xcodebuild "$@" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""' \
+            > "$shim/xcodebuild"
+          chmod +x "$shim/xcodebuild"
+          PATH="$shim:$PATH" bunx tauri ios build --export-method debugging || true
+          app=$(find src-tauri/gen/apple -maxdepth 8 -type d -path '*.xcarchive/Products/Applications/*.app' | head -1)
+          test -n "$app" || { echo "no iOS app was built" >&2; exit 1; }
+          echo "built $app"; ls -la "$app"
 
   ios-linux-xtool:
     name: iOS Build on Linux (xtool — requires Darwin SDK)

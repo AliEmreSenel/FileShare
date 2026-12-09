@@ -350,7 +350,7 @@ impl BackendService {
         };
         if let Some(inbox) = self.share_inbox.read().unwrap().clone() {
             let mut recent: Vec<&PeerEntry> = visible.iter().filter(|p| p.peer.is_some()).collect();
-            recent.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+            recent.sort_by_key(|a| std::cmp::Reverse(a.last_seen));
             let targets: Vec<crate::share::ShareTarget> = recent
                 .into_iter()
                 .filter_map(|p| {
