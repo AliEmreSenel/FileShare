@@ -6,6 +6,7 @@
   import { api, isWeb } from '../lib/api';
   import { formatLimit, LIMIT_PRESETS, splitSasWords } from '../lib/format';
   import type { ExternalAccountInfo, IdentityInfo, Person, RateLimits } from '../lib/types';
+  import { personVia } from '../lib/via';
 
   export let person: Person;
   export let onChanged: () => Promise<void>;
@@ -37,6 +38,9 @@
       preferredAccount = extRes?.preferred_accounts?.[person.blip.user_id] ?? '';
     }
   });
+
+  // The user's own device: its name is set on the device itself.
+  $: own = !!person.blip?.own;
 
   async function saveName() {
     const n = name.trim();
@@ -103,7 +107,7 @@
 
   $: detail =
     person.kind === 'blip'
-      ? `Blip${person.blip?.devices.length ? ` · ${person.blip.devices.join(', ')}` : ''}`
+      ? `${person.blip?.own ? 'Your device · ' : ''}${person.blip ? personVia(person.blip) : 'Blip'}${person.blip?.devices.length ? ` · ${person.blip.devices.join(', ')}` : ''}`
       : person.online
         ? 'Connected now'
         : 'FileShare device';
@@ -115,6 +119,7 @@
     <input
       class="name"
       aria-label="Name"
+      readonly={own}
       bind:value={name}
       onblur={saveName}
       onkeydown={(e) => e.key === 'Enter' && (e.currentTarget as HTMLInputElement).blur()}
@@ -196,7 +201,7 @@
       </div>
       <p class="muted small-note">App-wide and per-transfer limits apply too; the lowest one wins.</p>
     {/if}
-  {:else if person.kind === 'blip' && extAccounts.length > 1}
+  {:else if person.kind === 'blip' && !own && extAccounts.length > 1}
     <div class="group" style="margin-top:16px">
       <label class="cell">
         <span class="cell-main">
@@ -218,6 +223,7 @@
     </div>
   {/if}
 
+  {#if !own}
   <div class="group" style="margin-top:16px">
     {#if confirmRemove}
       <div class="cell confirm">
@@ -231,6 +237,7 @@
       </button>
     {/if}
   </div>
+  {/if}
 </Sheet>
 
 <style>

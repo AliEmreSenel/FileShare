@@ -6,6 +6,7 @@
   import { api } from '../lib/api';
   import { formatBytes, splitSasWords, transferStatus } from '../lib/format';
   import type { FilePriority, TransferSummary } from '../lib/types';
+  import { linkedPeers, peerLabel, transferVia } from '../lib/via';
 
   export let offer: TransferSummary;
   export let defaultDownloadDir: string;
@@ -19,11 +20,12 @@
   let destDir = offer.dest_dir || defaultDownloadDir;
   let showWords = false;
 
-  $: name = offer.peer_name || `Device ${offer.peer_fingerprint.slice(0, 6)}`;
+  $: name = peerLabel(offer);
   $: deciding = offer.status === 'AwaitingDecision';
   $: chosen = offer.files.filter((f) => selected[f.index]);
   $: chosenBytes = chosen.reduce((a, f) => a + f.size, 0);
   $: info = transferStatus(offer);
+  $: via = transferVia(offer, $linkedPeers);
   // Torrent-style ordering of what's still to come, for incoming transfers.
   $: canPrioritise = !isWeb && offer.role === 'Receiver' && offer.status === 'Active' && offer.files.length > 1;
   let priorityError = '';
@@ -61,6 +63,8 @@
       {/if}
     </div>
   {/if}
+
+  <p class="via">Via {via}</p>
 
   {#if offer.message}
     <p class="message">“{offer.message}”</p>
@@ -151,6 +155,12 @@
 </Sheet>
 
 <style>
+  .via {
+    margin: 0 0 10px;
+    font-size: 13px;
+    color: var(--text-2);
+  }
+
   .sas {
     padding: 10px 16px 6px;
     margin-bottom: 4px;

@@ -170,12 +170,14 @@ async fn start(
     let mut bridge = None;
     let mut extra_methods = Vec::new();
     let mut runners = Vec::new();
+    let node_slot = extension::NodeSlot::default();
     for ext in &extensions {
         let ctx = extension::ExtensionContext {
             config: cfg_shared.clone(),
             config_path: Some(opts.config_path.clone()),
             identity: &identity,
             state_dir: state_dir.clone(),
+            node: node_slot.clone(),
         };
         let reg = ext.register(builder, &ctx)?;
         builder = reg.builder;
@@ -196,6 +198,7 @@ async fn start(
     }
 
     let node = builder.start().await?;
+    let _ = node_slot.set(node.clone());
     tracing::info!(
         peer_id = %node.peer_id(),
         fingerprint = %node.peer_id().fingerprint(),

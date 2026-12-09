@@ -500,6 +500,14 @@ pub struct BlipDeviceInfo {
     pub online: bool,
     pub pushable: bool,
     pub is_contact: bool,
+    /// Set when this Blip device runs FileShare and has proven it: its
+    /// FileShare peer ID. Transfers with it use FileShare's own protocol
+    /// ("FileShare over Blip").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fileshare_peer: Option<String>,
+    /// One of the signed-in account's own other devices.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_self: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

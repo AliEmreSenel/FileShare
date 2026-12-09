@@ -805,11 +805,14 @@ impl Node {
         let mut seen = HashSet::new();
         let mut direct = Vec::new();
         let mut relays = Vec::new();
+        let mut last_resort = Vec::new();
         for a in addrs {
             if !seen.insert(a.clone()) || self.inner.transports.get(a.scheme()).is_none() {
                 continue;
             }
-            if a.scheme().starts_with("relay+") {
+            if self.inner.transports.address_priority(a) <= crate::transport::LAST_RESORT {
+                last_resort.push(a.clone());
+            } else if a.scheme().starts_with("relay+") {
                 let prio = self.inner.transports.address_priority(a);
                 relays.push((prio, a.clone()));
             } else {
@@ -829,6 +832,10 @@ impl Node {
                 delay += 600;
             }
             ordered.push((a, delay));
+        }
+        let last_base_ms: u64 = if ordered.is_empty() { 0 } else { 1500 };
+        for (i, a) in last_resort.into_iter().enumerate() {
+            ordered.push((a, last_base_ms + 250 * i.min(20) as u64));
         }
 
         let mut futs = FuturesUnordered::new();

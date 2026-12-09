@@ -4,6 +4,7 @@
   import { baseName } from '../lib/api';
   import { formatBytes, formatSpeed, hashingPct, transferStatus } from '../lib/format';
   import type { TransferSummary } from '../lib/types';
+  import { linkedPeers, peerLabel, transferVia } from '../lib/via';
 
   export let t: TransferSummary;
   export let speed = 0;
@@ -16,8 +17,9 @@
   export let onRetry: (id: string) => void;
   export let onRemove: (id: string) => void;
 
-  $: name = t.peer_name || `Device ${t.peer_fingerprint.slice(0, 6)}`;
+  $: name = peerLabel(t);
   $: info = transferStatus(t);
+  $: via = transferVia(t, $linkedPeers);
   $: someFailed = t.files.some((f) => f.failed);
   $: incoming = t.role === 'Receiver';
   $: needsDecision = t.status === 'AwaitingDecision';
@@ -26,7 +28,9 @@
   $: hashing = t.preparing ?? (t.checking ? t.checking_progress : null) ?? null;
   $: pct = hashing ? hashingPct(hashing) : t.bytes_total > 0 ? Math.min(100, (t.bytes_done / t.bytes_total) * 100) : 0;
   $: what = describeFiles(t);
-  $: line = statusLine();
+  // Every value the line reads is passed in: `$:` only re-runs when a value
+  // named here changes, not ones read inside the function.
+  $: line = statusLine(t, pct, info, speed, what, hashing);
 
   function describeFiles(t: TransferSummary): string {
     const roots = [...new Set(t.files.map((f) => f.path.split(/[\\/]/)[0]))];
@@ -36,7 +40,17 @@
     return `${first} and ${roots.length - 1} more`;
   }
 
-  function statusLine(): string {
+  function statusLine(
+    t: TransferSummary,
+    pct: number,
+    info: ReturnType<typeof transferStatus>,
+    speed: number,
+    what: string,
+    hashing: unknown,
+  ): string {
+    const needsDecision = t.status === 'AwaitingDecision';
+    const active = t.status === 'Active';
+    const incoming = t.role === 'Receiver';
     const size = formatBytes(t.bytes_total);
     if (needsDecision) return `wants to send ${what} · ${size}`;
     if (t.preparing) return `${what} · preparing ${Math.floor(pct)}% of ${size}`;
@@ -61,7 +75,7 @@
     <Avatar {name} seed={t.peer} size={40} />
     <span class="main">
       <span class="title">
-        {#if needsDecision}{name}{:else}{incoming ? 'From' : 'To'} {name}{/if}
+        {#if needsDecision}{name}{:else}{incoming ? 'From' : 'To'} {name}{/if}<span class="via"> · {via}</span>
       </span>
       <span class="sub" class:bad={info.tone === 'danger' || someFailed}>{line}</span>
       {#if active || t.preparing}
@@ -141,6 +155,12 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .via {
+    font-weight: 400;
+    font-size: 12px;
+    color: var(--text-2);
   }
 
   .sub {

@@ -145,6 +145,28 @@ impl BackendService {
         Ok(Some(grants.into_iter().map(|g| g.path.display().to_string()).collect()))
     }
 
+    /// Files dragged onto the app on iOS or Android, as the shell hands them
+    /// to the page: remember access to the ones read in place, keep the
+    /// copies in the app's own storage. Returns the paths to send.
+    pub fn take_dropped(&self, items: Vec<DroppedItem>) -> Vec<String> {
+        let dir = access_dir(&self.state_dir);
+        let mut paths = Vec::with_capacity(items.len());
+        for item in items {
+            let path = PathBuf::from(&item.path);
+            if let Some(bookmark) = item.bookmark.filter(|b| !b.is_empty()) {
+                let grant = crate::in_place::Grant { path: path.clone(), bookmark };
+                if let Err(e) = crate::in_place::save(&dir, &grant) {
+                    tracing::warn!("cannot remember access to {}: {e}", path.display());
+                }
+            }
+            paths.push(path);
+        }
+        crate::picked::claim_dropped(paths, &self.picked_dir())
+            .into_iter()
+            .map(|p| p.display().to_string())
+            .collect()
+    }
+
     /// Take the document picker's copies among `paths` into the app's own
     /// storage before iOS deletes them. Call right after picking.
     pub fn claim_picked(&self, paths: Vec<String>) -> Vec<String> {
@@ -894,6 +916,23 @@ pub async fn pick_in_place(state: State<'_, AppState>, directory: bool) -> Resul
     state.0.pick_in_place(directory).await
 }
 
+/// One dropped file or folder: where it is and, when it is read in place on
+/// iOS, the bookmark that keeps access to it.
+#[derive(Debug, serde::Deserialize)]
+pub struct DroppedItem {
+    pub path: String,
+    #[serde(default)]
+    pub bookmark: Option<String>,
+}
+
+#[tauri::command]
+pub async fn take_dropped(state: State<'_, AppState>, items: Vec<DroppedItem>) -> Result<Vec<String>, String> {
+    let service = state.0.clone();
+    tauri::async_runtime::spawn_blocking(move || service.take_dropped(items))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub async fn claim_picked(state: State<'_, AppState>, paths: Vec<String>) -> Result<Vec<String>, String> {
     let service = state.0.clone();
@@ -915,6 +954,40 @@ pub async fn take_pending_share(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn own_blip_devices_are_listed_one_by_one_and_people_grouped() {
+        let device = |user: &str, id: &str, name: &str, is_self: bool, fs: Option<&str>| fileshare_ipc::BlipDeviceInfo {
+            user_id: user.into(),
+            device_id: id.into(),
+            handle: format!("blip:{user}"),
+            address: format!("blip://{user}/{id}"),
+            contact_name: if is_self { "Me".into() } else { "Alice".into() },
+            device_name: name.into(),
+            online: true,
+            pushable: true,
+            is_contact: !is_self,
+            fileshare_peer: fs.map(Into::into),
+            is_self,
+        };
+        let people = super::group_blip_devices(vec![
+            device("alice", "a1", "Alice Mac", false, None),
+            device("alice", "a2", "Alice Phone", false, Some("fs-alice")),
+            device("me", "m1", "My iPhone", true, Some("fs-phone")),
+            device("me", "m2", "My Laptop", true, None),
+        ]);
+        assert_eq!(people.len(), 3);
+        let alice = people.iter().find(|p| p.user_id == "alice").unwrap();
+        assert_eq!(alice.devices, ["Alice Mac", "Alice Phone"]);
+        assert_eq!(alice.fileshare_peers, ["fs-alice"]);
+        assert!(!alice.own && alice.send_to.is_none());
+        let own: Vec<_> = people.iter().filter(|p| p.own).collect();
+        assert_eq!(own[0].name, "My iPhone");
+        assert_eq!(own[0].send_to.as_deref(), Some("blip://me/m1"));
+        assert_eq!(own[0].fileshare_peers, ["fs-phone"]);
+        assert_eq!(own[1].name, "My Laptop");
+        assert_eq!(own[1].send_to.as_deref(), Some("blip://me/m2"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn file_urls_become_paths() {
@@ -1042,6 +1115,35 @@ mod tests {
         .await
         .expect("transfer completes");
         assert_eq!(std::fs::read(dest.join("Mete video.mp4")).unwrap(), b"a picked video");
+    }
+
+    /// iOS/Android: a file dropped on the app is sent from where it is when
+    /// the shell could open it in place (and access is remembered for the
+    /// next launch); a copy the shell had to make is kept in the app.
+    #[tokio::test]
+    async fn dropped_files_keep_access_or_are_kept_in_the_app() {
+        let tmp = tempfile::tempdir().unwrap();
+        let net = MemNetwork::new();
+        let (svc, _node) = spawn_mem_service(&net, "alice", tmp.path()).await;
+        let in_place = tmp.path().join("Files/film.mov");
+        std::fs::create_dir_all(in_place.parent().unwrap()).unwrap();
+        std::fs::write(&in_place, b"film").unwrap();
+        let copy = tmp.path().join("cache").join(crate::picked::DROP_DIR).join("d1/IMG_1.heic");
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&copy, b"photo").unwrap();
+
+        let paths = svc.take_dropped(vec![
+            DroppedItem { path: in_place.display().to_string(), bookmark: Some("Ym9vaw==".into()) },
+            DroppedItem { path: copy.display().to_string(), bookmark: None },
+        ]);
+
+        assert_eq!(paths[0], in_place.display().to_string());
+        let grants = crate::in_place::load_all(&access_dir(&svc.state_dir));
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].1.path, in_place);
+        assert!(PathBuf::from(&paths[1]).starts_with(svc.picked_dir()), "{}", paths[1]);
+        assert_eq!(std::fs::read(&paths[1]).unwrap(), b"photo");
+        assert!(!copy.exists());
     }
 
     #[tokio::test]
@@ -1257,6 +1359,16 @@ pub struct BlipPerson {
     pub saved: bool,
     /// Listed as a contact by the Blip server.
     pub blip_contact: bool,
+    /// Their devices that proved they run FileShare (FileShare peer IDs):
+    /// sends to them go with FileShare over Blip.
+    #[serde(default)]
+    pub fileshare_peers: Vec<String>,
+    /// One of the user's own other devices, listed on its own: send to
+    /// `send_to` (its `blip://<account>/<device>` address).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_to: Option<String>,
 }
 
 fn group_blip_devices(devices: Vec<fileshare_ipc::BlipDeviceInfo>) -> Vec<BlipPerson> {
@@ -1269,9 +1381,28 @@ fn group_blip_devices(devices: Vec<fileshare_ipc::BlipDeviceInfo>) -> Vec<BlipPe
         } else {
             None
         };
-        if let Some(p) = out.iter_mut().find(|p| p.user_id == d.user_id) {
+        if d.is_self {
+            out.push(BlipPerson {
+                user_id: d.user_id,
+                name: device.unwrap_or_else(|| "My device".to_string()),
+                online: d.online,
+                devices: Vec::new(),
+                saved: false,
+                blip_contact: false,
+                fileshare_peers: d.fileshare_peer.into_iter().collect(),
+                own: true,
+                send_to: Some(d.address),
+            });
+            continue;
+        }
+        if let Some(p) = out.iter_mut().find(|p| p.user_id == d.user_id && !p.own) {
             p.online |= d.online;
             p.blip_contact |= d.is_contact;
+            if let Some(peer) = d.fileshare_peer {
+                if !p.fileshare_peers.contains(&peer) {
+                    p.fileshare_peers.push(peer);
+                }
+            }
             if let Some(device) = device {
                 if !p.devices.contains(&device) {
                     p.devices.push(device);
@@ -1291,6 +1422,9 @@ fn group_blip_devices(devices: Vec<fileshare_ipc::BlipDeviceInfo>) -> Vec<BlipPe
             devices: device.into_iter().collect(),
             saved: false,
             blip_contact: d.is_contact,
+            fileshare_peers: d.fileshare_peer.into_iter().collect(),
+            own: false,
+            send_to: None,
         });
     }
     out
@@ -1352,7 +1486,7 @@ impl BackendService {
             Ok(devices) => group_blip_devices(devices),
             Err(_) => Vec::new(),
         };
-        for p in &mut people {
+        for p in people.iter_mut().filter(|p| !p.own) {
             if let Some(s) = saved.iter().find(|s| s.user_id == p.user_id) {
                 p.saved = true;
                 if !s.name.trim().is_empty() {
@@ -1369,6 +1503,9 @@ impl BackendService {
                     devices: Vec::new(),
                     saved: true,
                     blip_contact: false,
+                    fileshare_peers: Vec::new(),
+                    own: false,
+                    send_to: None,
                 });
             }
         }

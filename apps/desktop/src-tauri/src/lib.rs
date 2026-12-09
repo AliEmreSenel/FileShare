@@ -8,6 +8,7 @@ pub mod backend;
 mod ios_log;
 pub mod commands;
 pub mod in_place;
+pub mod offer_notice;
 pub mod picked;
 pub mod prefs;
 pub mod qr_svg;
@@ -174,6 +175,8 @@ fn spawn_event_stream(
         };
 
         let mut active_count: usize = 0;
+        // Offers whose notification may still be on screen.
+        let mut notified = std::collections::HashSet::new();
         loop {
             match rx.recv().await {
                 Ok(ev) => {
@@ -182,23 +185,14 @@ fn spawn_event_stream(
                         Event::OfferReceived { transfer } => {
                             service.unhide_peer(&transfer.peer.to_string());
                             if service.should_notify_offer() {
-                                let sender = transfer
-                                    .peer_name
-                                    .as_deref()
-                                    .unwrap_or(&transfer.peer_fingerprint);
-                                let body = format!(
-                                    "{sender} wants to send {} file(s)",
-                                    transfer.files.len()
-                                );
-                                let _ = app
-                                    .notification()
-                                    .builder()
-                                    .title("Incoming transfer offer")
-                                    .body(body)
-                                    .show();
+                                offer_notice::show(&app, transfer);
+                                notified.insert(transfer.id);
                             }
                         }
                         Event::TransferUpdated { transfer } => {
+                            if transfer.status != Status::AwaitingDecision && notified.remove(&transfer.id) {
+                                offer_notice::clear(&app, &transfer.id);
+                            }
                             if transfer.role == fileshare_core::wire::Role::Sender && transfer.status.is_terminal() {
                                 service.prune_picked().await;
                             }
@@ -333,6 +327,7 @@ pub fn run() {
             ));
 
             app.manage(AppState(service.clone()));
+            offer_notice::install(app.handle(), service.clone());
 
             service.set_share_inbox(share_inbox(app));
             {
@@ -394,6 +389,7 @@ pub fn run() {
             commands::transfer_map,
             commands::send_files,
             commands::claim_picked,
+            commands::take_dropped,
             commands::pick_in_place,
             commands::accept_transfer,
             commands::reject_transfer,

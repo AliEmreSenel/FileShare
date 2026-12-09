@@ -244,6 +244,12 @@ export interface BlipPerson {
   devices: string[];
   saved: boolean;
   blip_contact: boolean;
+  /** Their devices that run FileShare: sends go with FileShare over Blip. */
+  fileshare_peers?: string[];
+  /** One of the user's own other devices, listed on its own. */
+  own?: boolean;
+  /** Where to send instead of `user_id` (an own device's Blip address). */
+  send_to?: string;
 }
 
 /** Anyone the user can send to, whatever network reaches them. */

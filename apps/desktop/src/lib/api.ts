@@ -241,15 +241,48 @@ export function listenTraySend(cb: () => void): Promise<UnlistenFn> {
   return listen<void>('fileshare://tray-send', () => cb());
 }
 
+/** A tap on an incoming-offer notification: the offer's transfer ID. */
+export function listenOpenOffer(cb: (id: string) => void): Promise<UnlistenFn> {
+  if (isWeb) return Promise.resolve(() => {});
+  return listen<string>('fileshare://open-offer', (event) => cb(event.payload));
+}
+
 export type DragDropPayload =
   | { type: 'enter'; paths: string[]; position: { x: number; y: number } }
   | { type: 'over'; position: { x: number; y: number } }
   | { type: 'drop'; paths: string[]; position: { x: number; y: number } }
   | { type: 'leave' };
 
-export function listenDragDrop(cb: (payload: DragDropPayload) => void): Promise<UnlistenFn> {
-  if (isWeb) return Promise.resolve(webDragDrop(cb));
-  return getCurrentWebview().onDragDropEvent((event) => {
+/** What the iOS and Android shells send the page while files are dragged
+ * over the app (`fileshare-native-drag` events): positions in CSS pixels,
+ * and on a drop the files, with a bookmark for each one read in place. */
+type NativeDrag =
+  | { type: 'enter'; x: number; y: number }
+  | { type: 'over'; x: number; y: number }
+  | { type: 'leave' }
+  | { type: 'drop'; x: number; y: number; items: { path: string; bookmark?: string }[] };
+
+function listenNativeDrag(cb: (payload: DragDropPayload) => void): UnlistenFn {
+  const on = (e: Event) => {
+    const d = (e as CustomEvent<NativeDrag>).detail;
+    if (d.type === 'leave') return cb({ type: 'leave' });
+    const position = { x: d.x, y: d.y };
+    if (d.type === 'enter') return cb({ type: 'enter', paths: [], position });
+    if (d.type === 'over') return cb({ type: 'over', position });
+    const items = d.items;
+    void invoke<string[]>('take_dropped', { items })
+      .catch(() => items.map((i) => i.path))
+      .then((paths) => cb({ type: 'drop', paths, position }));
+  };
+  window.addEventListener('fileshare-native-drag', on);
+  return () => window.removeEventListener('fileshare-native-drag', on);
+}
+
+export async function listenDragDrop(cb: (payload: DragDropPayload) => void): Promise<UnlistenFn> {
+  if (isWeb) return webDragDrop(cb);
+  // Tauri reports drops on desktop; on iOS and Android the shell does.
+  const native = listenNativeDrag(cb);
+  const desktop = await getCurrentWebview().onDragDropEvent((event) => {
     const p = event.payload;
     if (p.type === 'enter') {
       cb({ type: 'enter', paths: p.paths, position: p.position });
@@ -261,4 +294,8 @@ export function listenDragDrop(cb: (payload: DragDropPayload) => void): Promise<
       cb({ type: 'leave' });
     }
   });
+  return () => {
+    native();
+    desktop();
+  };
 }

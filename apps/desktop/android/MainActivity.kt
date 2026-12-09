@@ -6,7 +6,11 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.system.Os
+import android.view.DragEvent
+import android.webkit.WebView
 import androidx.core.content.pm.ShortcutManagerCompat
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 import kotlin.concurrent.thread
@@ -17,6 +21,11 @@ import kotlin.concurrent.thread
  * FileShare are copied into the share inbox the Rust side drains
  * (src-tauri/src/share.rs), one directory per share, marked `.ready` last.
  * A direct-share pick (a contact shortcut) goes along as `{"to": key}`.
+ *
+ * Also takes files dragged onto the app from another app (split screen):
+ * the page gets `fileshare-native-drag` events with the position and, on a
+ * drop, copies of the files in `cache/fileshare-dropped/<drop>/` (Android
+ * hands over content links, not paths). See `listenDragDrop` in the page.
  */
 class MainActivity : TauriActivity() {
     private fun shareInbox(): File = File(cacheDir, "share-inbox")
@@ -34,6 +43,74 @@ class MainActivity : TauriActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         stageShare(intent)
+    }
+
+    override fun onWebViewCreate(webView: WebView) {
+        super.onWebViewCreate(webView)
+        webView.setOnDragListener { _, event -> onDrag(webView, event) }
+    }
+
+    private fun postDrag(webView: WebView, detail: JSONObject) {
+        webView.evaluateJavascript(
+            "window.dispatchEvent(new CustomEvent('fileshare-native-drag', {detail: $detail}))",
+            null
+        )
+    }
+
+    /** The drag position in the page's CSS pixels. */
+    private fun dragAt(webView: WebView, type: String, event: DragEvent): JSONObject {
+        val density = webView.resources.displayMetrics.density
+        return JSONObject().put("type", type).put("x", (event.x / density).toDouble()).put("y", (event.y / density).toDouble())
+    }
+
+    private fun onDrag(webView: WebView, event: DragEvent): Boolean {
+        when (event.action) {
+            DragEvent.ACTION_DRAG_ENTERED -> postDrag(webView, dragAt(webView, "enter", event))
+            DragEvent.ACTION_DRAG_LOCATION -> postDrag(webView, dragAt(webView, "over", event))
+            DragEvent.ACTION_DRAG_EXITED -> postDrag(webView, JSONObject().put("type", "leave"))
+            DragEvent.ACTION_DROP -> dropped(webView, event)
+            DragEvent.ACTION_DRAG_ENDED -> if (!event.result) postDrag(webView, JSONObject().put("type", "leave"))
+        }
+        // Accept every drag (ACTION_DRAG_STARTED) so the rest arrive too.
+        return true
+    }
+
+    private fun dropped(webView: WebView, event: DragEvent) {
+        val clip = event.clipData ?: return
+        val permissions = requestDragAndDropPermissions(event)
+        val at = dragAt(webView, "drop", event)
+        val dir = File(File(cacheDir, "fileshare-dropped"), UUID.randomUUID().toString())
+        // Large files take a while: copy off the main thread.
+        thread(name = "fileshare-drop") {
+            dir.mkdirs()
+            val items = JSONArray()
+            for (i in 0 until clip.itemCount) {
+                val item = clip.getItemAt(i)
+                try {
+                    val uri = item.uri
+                    if (uri != null) {
+                        val dest = uniqueFile(dir, displayName(uri))
+                        contentResolver.openInputStream(uri)?.use { input ->
+                            dest.outputStream().use { input.copyTo(it) }
+                            items.put(JSONObject().put("path", dest.absolutePath))
+                        }
+                    } else {
+                        val text = item.coerceToText(this)?.toString()
+                        if (!text.isNullOrBlank()) {
+                            val dest = uniqueFile(dir, "Dropped text.txt")
+                            dest.writeText(text)
+                            items.put(JSONObject().put("path", dest.absolutePath))
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+            permissions?.release()
+            if (items.length() == 0) dir.deleteRecursively()
+            runOnUiThread {
+                postDrag(webView, if (items.length() == 0) JSONObject().put("type", "leave") else at.put("items", items))
+            }
+        }
     }
 
     override fun onStop() {

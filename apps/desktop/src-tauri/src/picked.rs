@@ -10,6 +10,11 @@
 //! <state>/picked/<batch>/<files…>    one directory per pick
 //! ```
 //!
+//! Files dragged onto the app on iOS and Android that could not be read
+//! where they are (a photo, an Android content link) arrive as copies the
+//! shell made in `<tmp or cache>/fileshare-dropped/<drop>/`, and are kept
+//! the same way.
+//!
 //! A batch is removed once no unfinished send reads from it (a failed send
 //! keeps it, to be retried) and it is old enough that no send sheet still
 //! holds it.
@@ -32,10 +37,32 @@ pub fn is_picker_copy(path: &Path, tmp: &Path) -> bool {
     named_inbox && inbox.parent().is_some_and(|t| canon(t) == canon(tmp))
 }
 
+/// Where the iOS and Android shells put copies of dropped files, one
+/// directory per drop: `<tmp or cache>/fileshare-dropped/<drop>/<file>`.
+pub const DROP_DIR: &str = "fileshare-dropped";
+
+/// True for a copy a shell made of a dropped file.
+pub fn is_drop_copy(path: &Path) -> bool {
+    path.parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .is_some_and(|n| n == DROP_DIR)
+}
+
 /// Move the picker's copies among `paths` into a new batch under `root`.
 /// Other paths, and copies that cannot be moved, come back unchanged.
 pub fn claim(paths: Vec<PathBuf>, tmp: &Path, root: &Path) -> Vec<PathBuf> {
-    if !paths.iter().any(|p| is_picker_copy(p, tmp)) {
+    claim_matching(paths, root, |p| is_picker_copy(p, tmp))
+}
+
+/// Move the shell's copies of dropped files among `paths` into a new batch
+/// under `root`. Other paths come back unchanged.
+pub fn claim_dropped(paths: Vec<PathBuf>, root: &Path) -> Vec<PathBuf> {
+    claim_matching(paths, root, is_drop_copy)
+}
+
+fn claim_matching(paths: Vec<PathBuf>, root: &Path, is_copy: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    if !paths.iter().any(|p| is_copy(p)) {
         return paths;
     }
     let batch = root.join(batch_name());
@@ -46,7 +73,7 @@ pub fn claim(paths: Vec<PathBuf>, tmp: &Path, root: &Path) -> Vec<PathBuf> {
     paths
         .into_iter()
         .map(|p| {
-            if !is_picker_copy(&p, tmp) {
+            if !is_copy(&p) {
                 return p;
             }
             let Some(name) = p.file_name() else { return p };
@@ -123,6 +150,31 @@ mod tests {
         let root = keep.path().join("state/picked");
         std::fs::create_dir_all(&inbox).unwrap();
         Dirs { tmp, inbox, root, _keep: keep }
+    }
+
+    #[test]
+    fn dropped_copies_move_into_app_storage_and_in_place_files_stay() {
+        let d = dirs();
+        let drop = d.tmp.join(DROP_DIR).join("1F2E");
+        std::fs::create_dir_all(&drop).unwrap();
+        let copy = drop.join("IMG_0001.heic");
+        std::fs::write(&copy, b"photo").unwrap();
+        // A file opened in place (from Files) is sent from where it is.
+        let in_place = d.tmp.join("Documents/film.mov");
+        std::fs::create_dir_all(in_place.parent().unwrap()).unwrap();
+        std::fs::write(&in_place, b"film").unwrap();
+        // Only a file directly inside a drop directory counts as a copy.
+        let stray = d.tmp.join(DROP_DIR).join("loose.txt");
+        std::fs::write(&stray, b"x").unwrap();
+
+        let out = claim_dropped(vec![copy.clone(), in_place.clone(), stray.clone()], &d.root);
+
+        assert!(!copy.exists());
+        assert!(out[0].starts_with(&d.root), "{:?}", out[0]);
+        assert_eq!(std::fs::read(&out[0]).unwrap(), b"photo");
+        assert_eq!(out[1], in_place);
+        assert_eq!(out[2], stray);
+        assert!(in_place.exists() && stray.exists());
     }
 
     #[test]

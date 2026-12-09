@@ -11,14 +11,17 @@
   import RelaysSheet from './components/RelaysSheet.svelte';
   import ActivitySheet from './components/ActivitySheet.svelte';
   import ToastStack from './components/ToastStack.svelte';
+  import { linkedOf, linkedPeers, personVia } from './lib/via';
   import {
     api,
+    baseName,
     isWeb,
     listenBackendEvents,
     listenDeepLinks,
     listenShared,
     listenDragDrop,
     listenTraySend,
+    listenOpenOffer,
     pickFilesOrFolders,
   } from './lib/api';
   import type {
@@ -73,6 +76,7 @@
   }
 
   $: people = buildPeople(peers, nearby, blipPeople, online);
+  $: linkedPeers.set(linkedOf(blipPeople));
 
   function buildPeople(
     peers: PeerEntry[],
@@ -82,9 +86,11 @@
   ): Person[] {
     const near = new Set(nearby.map((r) => r.peer));
     const out: Person[] = [];
+    // A FileShare device met through Blip shows once, as its Blip person.
+    const linked = linkedOf(blipPeople);
     for (const p of peers) {
       const key = p.peer ?? p.handle;
-      if (!key) continue;
+      if (!key || (p.peer && linked.has(p.peer))) continue;
       out.push({
         key: `dev:${key}`,
         kind: 'device',
@@ -96,7 +102,7 @@
     }
     for (const b of blipPeople) {
       out.push({
-        key: `blip:${b.user_id}`,
+        key: `blip:${b.send_to ?? b.user_id}`,
         kind: 'blip',
         name: b.name,
         online: b.online,
@@ -230,12 +236,12 @@
       if (to.kind === 'blip' && to.blip) {
         if (fromId) {
           try {
-            await api.externalAccountsSend(to.blip.user_id, paths, fromId);
+            await api.externalAccountsSend(to.blip.send_to ?? to.blip.user_id, paths, fromId);
           } catch {
-            await api.blipSend(to.blip.user_id, paths);
+            await api.blipSend(to.blip.send_to ?? to.blip.user_id, paths);
           }
         } else {
-          await api.blipSend(to.blip.user_id, paths);
+          await api.blipSend(to.blip.send_to ?? to.blip.user_id, paths);
         }
       } else if (to.kind === 'nearby' && to.record) {
         await api.addPeer(to.record.peer, to.record.addresses, to.record.name);
@@ -249,6 +255,12 @@
     } catch (e) {
       notify('error', `Could not send: ${String(e)}`);
     }
+  }
+
+  async function sendDropped(to: Person, paths: string[]) {
+    const what = paths.length === 1 ? baseName(paths[0]) : `${paths.length} items`;
+    notify('info', `Sending ${what} to ${to.name}`);
+    await send(to, paths, null, null);
   }
 
   async function accept(t: TransferSummary, files: number[] | null = null, dest: string | null = null) {
@@ -342,17 +354,24 @@
     unsubs.push(await listenShared(() => void openShared()));
     unsubs.push(await listenTraySend(() => void pickAndSend(null)));
     unsubs.push(
+      await listenOpenOffer(async (id) => {
+        transfers = await api.listTransfers().catch(() => transfers);
+        if (transfers.some((t) => t.id === id)) sheet = { kind: 'offer', id };
+      }),
+    );
+    unsubs.push(
       await listenDragDrop((p) => {
         if (p.type === 'leave') {
           dragging = false;
           dragOver = null;
         } else if (p.type === 'drop') {
-          const key = personAt(p.position);
+          const to = everyone.find((x) => x.key === personAt(p.position)) ?? null;
           dragging = false;
           dragOver = null;
-          if (p.paths.length > 0) {
-            sheet = { kind: 'send', paths: p.paths, to: everyone.find((x) => x.key === key) ?? null };
-          }
+          if (p.paths.length === 0) return;
+          // On a person: send right away. Anywhere else: choose who.
+          if (to) void sendDropped(to, p.paths);
+          else sheet = { kind: 'send', paths: p.paths, to: null };
         } else {
           dragging = true;
           dragOver = personAt(p.position);
@@ -438,7 +457,7 @@
                     <span class="cell-main">
                       <span class="cell-title">{p.name}</span>
                       <span class="cell-sub">
-                        {p.kind === 'blip' ? 'Blip' : p.online ? 'Online' : 'Device'}{p.verified ? ' · verified' : ''}
+                        {p.kind === 'blip' && p.blip ? `${p.blip.own ? 'Your device · ' : ''}${personVia(p.blip)}` : p.online ? 'Online' : 'Device'}{p.verified ? ' · verified' : ''}
                       </span>
                     </span>
                   </button>
@@ -599,6 +618,18 @@
   />
 {/if}
 
+{#if dragging}
+  <div class="drop-hint" role="status">
+    {#if dragOver}
+      Drop to send to {everyone.find((x) => x.key === dragOver)?.name ?? 'them'}
+    {:else if everyone.length > 0}
+      Drop on someone to send right away, or anywhere to choose
+    {:else}
+      Drop to choose who to send to
+    {/if}
+  </div>
+{/if}
+
 <ToastStack {toasts} onDismiss={(id) => (toasts = toasts.filter((t) => t.id !== id))} />
 
 <style>
@@ -665,10 +696,27 @@
 
   .person.over {
     background: var(--accent-soft);
+    box-shadow: inset 0 0 0 2px var(--accent);
   }
 
   .dragging .person {
     outline: 1px dashed transparent;
+  }
+
+  .drop-hint {
+    position: fixed;
+    left: 50%;
+    bottom: 24px;
+    transform: translateX(-50%);
+    padding: 10px 16px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #fff;
+    font-weight: 600;
+    box-shadow: 0 6px 24px rgb(0 0 0 / 0.2);
+    pointer-events: none;
+    z-index: 50;
+    white-space: nowrap;
   }
 
   .recent-head {
