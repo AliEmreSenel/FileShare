@@ -134,6 +134,9 @@ jobs:
           java-version: "17"
 
       - uses: android-actions/setup-android@v3
+        with:
+          # The default also asks for "tools", which the SDK no longer has.
+          packages: platform-tools
 
       - name: Install Android NDK & SDK components
         run: |
@@ -181,6 +184,7 @@ jobs:
       - name: Build the iOS share extension (SwiftPM)
         working-directory: apps/desktop/ios
         run: |
+          ../scripts/ios-xtool.sh --vendor-only
           xcodebuild -scheme ShareExtension -destination 'generic/platform=iOS' \
             CODE_SIGNING_ALLOWED=NO build
 
