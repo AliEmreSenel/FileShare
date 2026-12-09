@@ -194,10 +194,14 @@ jobs:
           bun install --frozen-lockfile || bun install
           bun run build
           bunx tauri ios init
-          bunx tauri ios build --export-method debugging || \
-            xcodebuild -workspace src-tauri/gen/apple/FileShare.xcodeproj/project.xcworkspace \
-              -scheme FileShare_iOS -configuration Release -sdk iphoneos \
+          # Signing needs a development team, which CI doesn't have: when
+          # that fails, build the generated project unsigned instead.
+          bunx tauri ios build --export-method debugging || {
+            proj=$(ls -d src-tauri/gen/apple/*.xcodeproj | head -1)
+            xcodebuild -project "$proj" -scheme "$(basename "$proj" .xcodeproj)_iOS" \
+              -configuration release -sdk iphoneos -destination 'generic/platform=iOS' \
               CODE_SIGNING_ALLOWED=NO build
+          }
 
   ios-linux-xtool:
     name: iOS Build on Linux (xtool — requires Darwin SDK)
