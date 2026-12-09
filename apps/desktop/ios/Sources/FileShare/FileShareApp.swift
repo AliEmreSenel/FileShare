@@ -6,6 +6,7 @@ import TauriPluginDialog
 import TauriPluginNotification
 import UIKit
 import UniformTypeIdentifiers
+import WebKit
 
 // Defined by `tauri::mobile_entry_point` in the Rust library. It runs
 // UIApplicationMain and never returns.
@@ -397,6 +398,75 @@ enum BackgroundTime {
     }
 }
 
+/// WebKit draws the page in a separate process, which iOS may kill or freeze
+/// while FileShare runs in the background (it keeps going for transfers).
+/// Coming back then shows a black screen until the app is quit. So each time
+/// the app returns to the foreground the page is asked whether it is still
+/// drawn, and reloaded if it doesn't answer or has lost its content; the
+/// transfers live in Rust and carry on regardless.
+enum PageCheck {
+    nonisolated(unsafe) static var returning = false
+
+    static func install() {
+        let center = NotificationCenter.default
+        center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { returning = true }
+        }
+        // Only after a return from the background: at launch the page is
+        // still loading and would look empty.
+        center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated {
+                guard returning else { return }
+                returning = false
+                webViews().forEach(check)
+            }
+        }
+    }
+
+    @MainActor
+    static func webViews() -> [WKWebView] {
+        func find(_ view: UIView) -> [WKWebView] {
+            if let web = view as? WKWebView { return [web] }
+            return view.subviews.flatMap(find)
+        }
+        return UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .flatMap(find)
+    }
+
+    @MainActor
+    static func check(_ web: WKWebView) {
+        guard !web.isLoading else { return }
+        var answered = false
+        web.evaluateJavaScript("document.getElementById('app')?.childElementCount ?? 0") { result, error in
+            MainActor.assumeIsolated {
+                answered = true
+                if let error {
+                    reload(web, because: "the page didn't run: \(error.localizedDescription)")
+                } else if (result as? NSNumber)?.intValue ?? 0 == 0 {
+                    reload(web, because: "the page is empty")
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            MainActor.assumeIsolated {
+                if !answered { reload(web, because: "the page didn't answer") }
+            }
+        }
+    }
+
+    @MainActor
+    static func reload(_ web: WKWebView, because reason: String) {
+        NSLog("FileShare: reloading the page, %@", reason)
+        if web.url == nil, let url = URL(string: "tauri://localhost") {
+            web.load(URLRequest(url: url))
+        } else {
+            web.reload()
+        }
+    }
+}
+
 @main
 enum FileShareMain {
     static func main() {
@@ -404,6 +474,7 @@ enum FileShareMain {
         DocumentPicker.install()
         NetworkCost.install()
         BackgroundTime.install()
+        PageCheck.install()
         start_app()
     }
 }
