@@ -4,7 +4,7 @@
   import { baseName } from '../lib/api';
   import { formatBytes, formatSpeed, hashingPct, transferStatus } from '../lib/format';
   import type { TransferSummary } from '../lib/types';
-  import { linkedPeers, transferVia } from '../lib/via';
+  import { linkedPeers, peerLabel, transferVia } from '../lib/via';
 
   export let t: TransferSummary;
   export let speed = 0;
@@ -17,7 +17,7 @@
   export let onRetry: (id: string) => void;
   export let onRemove: (id: string) => void;
 
-  $: name = t.peer_name || `Device ${t.peer_fingerprint.slice(0, 6)}`;
+  $: name = peerLabel(t);
   $: info = transferStatus(t);
   $: via = transferVia(t, $linkedPeers);
   $: someFailed = t.files.some((f) => f.failed);

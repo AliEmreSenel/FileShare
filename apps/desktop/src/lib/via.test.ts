@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { linkedOf, personVia, transferVia } from './via';
+import { linkedOf, peerLabel, personVia, transferVia } from './via';
 import type { BlipPerson } from './types';
 
 const person = (fileshare_peers: string[]): BlipPerson => ({
@@ -18,6 +18,12 @@ describe('via', () => {
     expect(transferVia({ peer: 'x', peer_fingerprint: 'blip://a/dev' }, linked)).toBe('Blip');
     expect(transferVia({ peer: 'fs1', peer_fingerprint: 'ab12' }, linked)).toBe('FileShare over Blip');
     expect(transferVia({ peer: 'fs2', peer_fingerprint: 'cd34' }, linked)).toBe('FileShare');
+  });
+
+  it('never shows a Blip address as a name', () => {
+    expect(peerLabel({ peer_name: null, peer_fingerprint: 'blip://u/d' })).toBe('Blip device');
+    expect(peerLabel({ peer_name: 'My Phone', peer_fingerprint: 'blip://u/d' })).toBe('My Phone');
+    expect(peerLabel({ peer_name: '', peer_fingerprint: 'AB12CD34' })).toBe('Device AB12CD');
   });
 
   it('names the network a Blip person is reached by', () => {

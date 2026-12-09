@@ -6,7 +6,7 @@
   import { api } from '../lib/api';
   import { formatBytes, splitSasWords, transferStatus } from '../lib/format';
   import type { FilePriority, TransferSummary } from '../lib/types';
-  import { linkedPeers, transferVia } from '../lib/via';
+  import { linkedPeers, peerLabel, transferVia } from '../lib/via';
 
   export let offer: TransferSummary;
   export let defaultDownloadDir: string;
@@ -20,7 +20,7 @@
   let destDir = offer.dest_dir || defaultDownloadDir;
   let showWords = false;
 
-  $: name = offer.peer_name || `Device ${offer.peer_fingerprint.slice(0, 6)}`;
+  $: name = peerLabel(offer);
   $: deciding = offer.status === 'AwaitingDecision';
   $: chosen = offer.files.filter((f) => selected[f.index]);
   $: chosenBytes = chosen.reduce((a, f) => a + f.size, 0);

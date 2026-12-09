@@ -18,6 +18,13 @@ export function transferVia(t: Pick<TransferSummary, 'peer' | 'peer_fingerprint'
   return linked.has(t.peer) ? 'FileShare over Blip' : 'FileShare';
 }
 
+/** Who's on the other end of a transfer, for people to read. */
+export function peerLabel(t: Pick<TransferSummary, 'peer_name' | 'peer_fingerprint'>): string {
+  const name = t.peer_name?.trim();
+  if (name) return name;
+  return t.peer_fingerprint.startsWith('blip://') ? 'Blip device' : `Device ${t.peer_fingerprint.slice(0, 6)}`;
+}
+
 export function personVia(p: BlipPerson): Via {
   return p.fileshare_peers?.length ? 'FileShare over Blip' : 'Blip';
 }

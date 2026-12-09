@@ -49,7 +49,11 @@ pub fn install(app: &AppHandle, service: Arc<BackendService>) {
 }
 
 pub fn show(app: &AppHandle, t: &TransferSummary) {
-    let sender = t.peer_name.as_deref().unwrap_or(&t.peer_fingerprint);
+    let sender = match t.peer_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        Some(name) => name.to_string(),
+        None if t.peer_fingerprint.starts_with("blip://") => "A Blip device".to_string(),
+        None => format!("Device {}", t.peer_fingerprint.get(..6).unwrap_or(&t.peer_fingerprint)),
+    };
     let what = match t.files.as_slice() {
         [one] => one.path.rsplit(['/', '\\']).next().unwrap_or(&one.path).to_string(),
         files => format!("{} files", files.len()),

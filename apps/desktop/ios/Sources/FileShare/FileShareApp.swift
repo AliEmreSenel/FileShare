@@ -625,6 +625,23 @@ enum DropTarget {
 /// notifications shown since it started). Everything else goes on to the
 /// plugin's delegate.
 final class OfferNotifications: NSObject, UNUserNotificationCenterDelegate {
+    /// Background time for answering, ended once (on expiry or after 25 s).
+    final class Grace: @unchecked Sendable {
+        private var task = UIBackgroundTaskIdentifier.invalid
+
+        @MainActor func begin() {
+            task = UIApplication.shared.beginBackgroundTask { [self] in
+                MainActor.assumeIsolated { end() }
+            }
+        }
+
+        @MainActor func end() {
+            guard task != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(task)
+            task = .invalid
+        }
+    }
+
     static let category = "fileshare-offer"
     @MainActor static var shared: OfferNotifications?
     /// The plugin's delegate, which the plugin keeps alive.
@@ -683,17 +700,14 @@ final class OfferNotifications: NSObject, UNUserNotificationCenterDelegate {
         }
         // Time to accept (or decline) before iOS suspends the app again;
         // an accepted transfer then runs on the time BackgroundTime gets.
-        let app = UIApplication.shared
-        var task = UIBackgroundTaskIdentifier.invalid
-        task = app.beginBackgroundTask {
-            app.endBackgroundTask(task)
-            task = .invalid
-        }
-        action.withCString { fileshare_offer_action(Int32(request.identifier) ?? -1, $0) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 25) {
-            if task != .invalid {
-                app.endBackgroundTask(task)
-                task = .invalid
+        let id = Int32(request.identifier) ?? -1
+        // iOS calls a notification delegate on the main thread.
+        MainActor.assumeIsolated {
+            let grace = Grace()
+            grace.begin()
+            action.withCString { fileshare_offer_action(id, $0) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 25) {
+                MainActor.assumeIsolated { grace.end() }
             }
         }
         done()
