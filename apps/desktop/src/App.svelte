@@ -11,6 +11,7 @@
   import RelaysSheet from './components/RelaysSheet.svelte';
   import ActivitySheet from './components/ActivitySheet.svelte';
   import ToastStack from './components/ToastStack.svelte';
+  import { linkedOf, linkedPeers, personVia } from './lib/via';
   import {
     api,
     baseName,
@@ -74,6 +75,7 @@
   }
 
   $: people = buildPeople(peers, nearby, blipPeople, online);
+  $: linkedPeers.set(linkedOf(blipPeople));
 
   function buildPeople(
     peers: PeerEntry[],
@@ -83,9 +85,11 @@
   ): Person[] {
     const near = new Set(nearby.map((r) => r.peer));
     const out: Person[] = [];
+    // A FileShare device met through Blip shows once, as its Blip person.
+    const linked = linkedOf(blipPeople);
     for (const p of peers) {
       const key = p.peer ?? p.handle;
-      if (!key) continue;
+      if (!key || (p.peer && linked.has(p.peer))) continue;
       out.push({
         key: `dev:${key}`,
         kind: 'device',
@@ -97,7 +101,7 @@
     }
     for (const b of blipPeople) {
       out.push({
-        key: `blip:${b.user_id}`,
+        key: `blip:${b.send_to ?? b.user_id}`,
         kind: 'blip',
         name: b.name,
         online: b.online,
@@ -231,12 +235,12 @@
       if (to.kind === 'blip' && to.blip) {
         if (fromId) {
           try {
-            await api.externalAccountsSend(to.blip.user_id, paths, fromId);
+            await api.externalAccountsSend(to.blip.send_to ?? to.blip.user_id, paths, fromId);
           } catch {
-            await api.blipSend(to.blip.user_id, paths);
+            await api.blipSend(to.blip.send_to ?? to.blip.user_id, paths);
           }
         } else {
-          await api.blipSend(to.blip.user_id, paths);
+          await api.blipSend(to.blip.send_to ?? to.blip.user_id, paths);
         }
       } else if (to.kind === 'nearby' && to.record) {
         await api.addPeer(to.record.peer, to.record.addresses, to.record.name);
@@ -446,7 +450,7 @@
                     <span class="cell-main">
                       <span class="cell-title">{p.name}</span>
                       <span class="cell-sub">
-                        {p.kind === 'blip' ? 'Blip' : p.online ? 'Online' : 'Device'}{p.verified ? ' · verified' : ''}
+                        {p.kind === 'blip' && p.blip ? `${p.blip.own ? 'Your device · ' : ''}${personVia(p.blip)}` : p.online ? 'Online' : 'Device'}{p.verified ? ' · verified' : ''}
                       </span>
                     </span>
                   </button>

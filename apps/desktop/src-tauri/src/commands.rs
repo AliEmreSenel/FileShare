@@ -954,6 +954,40 @@ pub async fn take_pending_share(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn own_blip_devices_are_listed_one_by_one_and_people_grouped() {
+        let device = |user: &str, id: &str, name: &str, is_self: bool, fs: Option<&str>| fileshare_ipc::BlipDeviceInfo {
+            user_id: user.into(),
+            device_id: id.into(),
+            handle: format!("blip:{user}"),
+            address: format!("blip://{user}/{id}"),
+            contact_name: if is_self { "Me".into() } else { "Alice".into() },
+            device_name: name.into(),
+            online: true,
+            pushable: true,
+            is_contact: !is_self,
+            fileshare_peer: fs.map(Into::into),
+            is_self,
+        };
+        let people = super::group_blip_devices(vec![
+            device("alice", "a1", "Alice Mac", false, None),
+            device("alice", "a2", "Alice Phone", false, Some("fs-alice")),
+            device("me", "m1", "My iPhone", true, Some("fs-phone")),
+            device("me", "m2", "My Laptop", true, None),
+        ]);
+        assert_eq!(people.len(), 3);
+        let alice = people.iter().find(|p| p.user_id == "alice").unwrap();
+        assert_eq!(alice.devices, ["Alice Mac", "Alice Phone"]);
+        assert_eq!(alice.fileshare_peers, ["fs-alice"]);
+        assert!(!alice.own && alice.send_to.is_none());
+        let own: Vec<_> = people.iter().filter(|p| p.own).collect();
+        assert_eq!(own[0].name, "My iPhone");
+        assert_eq!(own[0].send_to.as_deref(), Some("blip://me/m1"));
+        assert_eq!(own[0].fileshare_peers, ["fs-phone"]);
+        assert_eq!(own[1].name, "My Laptop");
+        assert_eq!(own[1].send_to.as_deref(), Some("blip://me/m2"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn file_urls_become_paths() {
@@ -1325,6 +1359,16 @@ pub struct BlipPerson {
     pub saved: bool,
     /// Listed as a contact by the Blip server.
     pub blip_contact: bool,
+    /// Their devices that proved they run FileShare (FileShare peer IDs):
+    /// sends to them go with FileShare over Blip.
+    #[serde(default)]
+    pub fileshare_peers: Vec<String>,
+    /// One of the user's own other devices, listed on its own: send to
+    /// `send_to` (its `blip://<account>/<device>` address).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_to: Option<String>,
 }
 
 fn group_blip_devices(devices: Vec<fileshare_ipc::BlipDeviceInfo>) -> Vec<BlipPerson> {
@@ -1337,9 +1381,28 @@ fn group_blip_devices(devices: Vec<fileshare_ipc::BlipDeviceInfo>) -> Vec<BlipPe
         } else {
             None
         };
-        if let Some(p) = out.iter_mut().find(|p| p.user_id == d.user_id) {
+        if d.is_self {
+            out.push(BlipPerson {
+                user_id: d.user_id,
+                name: device.unwrap_or_else(|| "My device".to_string()),
+                online: d.online,
+                devices: Vec::new(),
+                saved: false,
+                blip_contact: false,
+                fileshare_peers: d.fileshare_peer.into_iter().collect(),
+                own: true,
+                send_to: Some(d.address),
+            });
+            continue;
+        }
+        if let Some(p) = out.iter_mut().find(|p| p.user_id == d.user_id && !p.own) {
             p.online |= d.online;
             p.blip_contact |= d.is_contact;
+            if let Some(peer) = d.fileshare_peer {
+                if !p.fileshare_peers.contains(&peer) {
+                    p.fileshare_peers.push(peer);
+                }
+            }
             if let Some(device) = device {
                 if !p.devices.contains(&device) {
                     p.devices.push(device);
@@ -1359,6 +1422,9 @@ fn group_blip_devices(devices: Vec<fileshare_ipc::BlipDeviceInfo>) -> Vec<BlipPe
             devices: device.into_iter().collect(),
             saved: false,
             blip_contact: d.is_contact,
+            fileshare_peers: d.fileshare_peer.into_iter().collect(),
+            own: false,
+            send_to: None,
         });
     }
     out
@@ -1420,7 +1486,7 @@ impl BackendService {
             Ok(devices) => group_blip_devices(devices),
             Err(_) => Vec::new(),
         };
-        for p in &mut people {
+        for p in people.iter_mut().filter(|p| !p.own) {
             if let Some(s) = saved.iter().find(|s| s.user_id == p.user_id) {
                 p.saved = true;
                 if !s.name.trim().is_empty() {
@@ -1437,6 +1503,9 @@ impl BackendService {
                     devices: Vec::new(),
                     saved: true,
                     blip_contact: false,
+                    fileshare_peers: Vec::new(),
+                    own: false,
+                    send_to: None,
                 });
             }
         }
