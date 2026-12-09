@@ -12,31 +12,24 @@ APP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 IOS_DIR="$APP_DIR/ios"
 TAURI_DIR="$APP_DIR/src-tauri"
 INSTALL=0
+VENDOR_ONLY=0
 CONFIG=Release
 for arg in "$@"; do
   case "$arg" in
     --install) INSTALL=1 ;;
     --debug) CONFIG=Debug ;;
     --fast) export IOS_CARGO_PROFILE=ios-dev ;;
-    -h|--help) echo "Usage: $(basename "$0") [--install] [--debug] [--fast]"; exit 0 ;;
+    # Only fill Vendor/ (SwiftPM checks every target's path, so even the
+    # share extension alone needs it; CI builds that on macOS).
+    --vendor-only) VENDOR_ONLY=1 ;;
+    -h|--help) echo "Usage: $(basename "$0") [--install] [--debug] [--fast] [--vendor-only]"; exit 0 ;;
     *) echo "unknown option $arg" >&2; exit 2 ;;
   esac
 done
 
-FLAGS=()
-[[ "$CONFIG" == Debug ]] && FLAGS+=(--debug)
-"$SCRIPT_DIR/ios-linux.sh" --rust-only "${FLAGS[@]}"
-
-TARGET_DIR="${CARGO_TARGET_DIR:-$TAURI_DIR/target}"
-PROFILE=release
-[[ "$CONFIG" == Debug ]] && PROFILE=debug
-[[ -n "${IOS_CARGO_PROFILE:-}" ]] && PROFILE="$IOS_CARGO_PROFILE"
 # A wrapping crate (IOS_RUST_MANIFEST) names its library IOS_RUST_LIB; the
 # Swift package links it under the app's own name.
 MANIFEST="${IOS_RUST_MANIFEST:-$TAURI_DIR/Cargo.toml}"
-LIB="$TARGET_DIR/aarch64-apple-ios/$PROFILE/${IOS_RUST_LIB:-libfileshare_desktop_lib.a}"
-mkdir -p "$IOS_DIR/RustLib"
-cp -f "$LIB" "$IOS_DIR/RustLib/libfileshare_desktop_lib.a"
 
 # Swift sources of the exact crate versions the Rust library was built with.
 crate_dir() {
@@ -51,6 +44,19 @@ vendor() { # <name> <source dir>
 vendor Tauri "$(crate_dir tauri)/mobile/ios-api/Sources/Tauri"
 vendor TauriPluginDialog "$(crate_dir tauri-plugin-dialog)/ios/Sources"
 vendor TauriPluginNotification "$(crate_dir tauri-plugin-notification)/ios/Sources"
+[[ "$VENDOR_ONLY" -eq 1 ]] && exit 0
+
+FLAGS=()
+[[ "$CONFIG" == Debug ]] && FLAGS+=(--debug)
+"$SCRIPT_DIR/ios-linux.sh" --rust-only "${FLAGS[@]}"
+
+TARGET_DIR="${CARGO_TARGET_DIR:-$TAURI_DIR/target}"
+PROFILE=release
+[[ "$CONFIG" == Debug ]] && PROFILE=debug
+[[ -n "${IOS_CARGO_PROFILE:-}" ]] && PROFILE="$IOS_CARGO_PROFILE"
+LIB="$TARGET_DIR/aarch64-apple-ios/$PROFILE/${IOS_RUST_LIB:-libfileshare_desktop_lib.a}"
+mkdir -p "$IOS_DIR/RustLib"
+cp -f "$LIB" "$IOS_DIR/RustLib/libfileshare_desktop_lib.a"
 
 cd "$IOS_DIR"
 if [[ "$INSTALL" -eq 1 ]]; then

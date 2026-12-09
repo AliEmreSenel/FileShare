@@ -184,10 +184,13 @@ enum BackgroundTime {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             BGTaskScheduler.shared.register(forTaskWithIdentifier: "\(taskPrefix).*", using: .main) { task in
-                guard let task = task as? BGContinuedProcessingTask else {
+                guard let cast = task as? BGContinuedProcessingTask else {
                     task.setTaskCompleted(success: false)
                     return
                 }
+                // Delivered on the main queue (`using: .main`) and only ever
+                // touched there, so it never actually crosses threads.
+                nonisolated(unsafe) let task = cast
                 MainActor.assumeIsolated {
                     continued = task
                     task.expirationHandler = {

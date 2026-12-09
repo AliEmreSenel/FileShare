@@ -89,7 +89,12 @@ async fn spawn_node_with_ipc(
     #[cfg(unix)]
     let endpoint = Endpoint::unix(dir.join("daemon.sock"));
     #[cfg(windows)]
-    let endpoint = Endpoint::pipe(format!(r"\\.\pipe\fileshare-test-{name}-{}", std::process::id()));
+    let endpoint = {
+        // Tests run in parallel in one process and reuse names: number each pipe.
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Endpoint::pipe(format!(r"\\.\pipe\fileshare-test-{name}-{}-{n}", std::process::id()))
+    };
 
     let server = IpcServer::bind(endpoint.clone(), embedded).await.unwrap();
     let srv_handle = tokio::spawn(async move {
