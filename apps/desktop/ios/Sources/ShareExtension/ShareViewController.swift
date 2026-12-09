@@ -12,7 +12,10 @@ import UniformTypeIdentifiers
 /// suggested contact, its key goes along in `.fileshare-share.json`.
 @objc(ShareViewController)
 final class ShareViewController: UIViewController {
-    static let appGroup = "group.io.fileshare.mobile"
+    /// Read from Info.plist, where signing for a personal team rewrites it
+    /// to the group it registered (`group.XTL-<team>.io.fileshare.mobile`).
+    static let appGroup = Bundle.main.object(forInfoDictionaryKey: "FileShareAppGroup") as? String
+        ?? "group.io.fileshare.mobile"
 
     private let label = UILabel()
     private var started = false

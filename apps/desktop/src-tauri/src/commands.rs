@@ -10,7 +10,8 @@ use fileshare_core::{
     engine::TransferSummary,
     id::PeerId,
     manifest::{safe_join, TransferId},
-    store::PeerEntry,
+    store::{PeerEntry, Status},
+    wire::Role,
     transport::Address,
 };
 use fileshare_ipc::{Backend, PeersUpdateParams, StatusResult};
@@ -93,6 +94,9 @@ pub struct BackendService {
     pending_shared_paths: Mutex<Vec<String>>,
     /// Where phone share sheets stage shared items (see [`crate::share`]).
     share_inbox: RwLock<Option<PathBuf>>,
+    /// iOS: the temporary directory the document picker leaves its copies
+    /// in (see [`crate::picked`]).
+    picker_tmp: Option<PathBuf>,
 }
 
 impl BackendService {
@@ -114,7 +118,66 @@ impl BackendService {
             pending_deep_links: Mutex::new(Vec::new()),
             pending_shared_paths: Mutex::new(Vec::new()),
             share_inbox: RwLock::new(None),
+            picker_tmp: cfg!(target_os = "ios").then(std::env::temp_dir),
         }
+    }
+
+    #[cfg(test)]
+    fn with_picker_tmp(mut self, tmp: PathBuf) -> Self {
+        self.picker_tmp = Some(tmp);
+        self
+    }
+
+    fn picked_dir(&self) -> PathBuf {
+        self.state_dir.join("picked")
+    }
+
+    /// Pick files (or a folder) to send from where they are, on iOS. `Err`
+    /// when this platform has no such picker: use the dialog plugin then.
+    pub async fn pick_in_place(&self, directory: bool) -> Result<Option<Vec<String>>, String> {
+        let Some(grants) = crate::in_place::pick(directory).await? else { return Ok(None) };
+        let dir = access_dir(&self.state_dir);
+        for g in &grants {
+            if let Err(e) = crate::in_place::save(&dir, g) {
+                tracing::warn!("cannot remember access to {}: {e}", g.path.display());
+            }
+        }
+        Ok(Some(grants.into_iter().map(|g| g.path.display().to_string()).collect()))
+    }
+
+    /// Take the document picker's copies among `paths` into the app's own
+    /// storage before iOS deletes them. Call right after picking.
+    pub fn claim_picked(&self, paths: Vec<String>) -> Vec<String> {
+        self.claim(local_paths(paths)).into_iter().map(|p| p.display().to_string()).collect()
+    }
+
+    fn claim(&self, paths: Vec<PathBuf>) -> Vec<PathBuf> {
+        match &self.picker_tmp {
+            Some(tmp) => crate::picked::claim(paths, tmp, &self.picked_dir()),
+            None => paths,
+        }
+    }
+
+    /// Remove picked copies, and forget access to files sent in place, that
+    /// no unfinished send reads any more.
+    pub async fn prune_picked(&self) {
+        let root = self.picked_dir();
+        let access = access_dir(&self.state_dir);
+        if !root.is_dir() && !access.is_dir() {
+            return;
+        }
+        let Ok(all) = self.list_transfers().await else { return };
+        // A failed send keeps its files: it can be retried.
+        let sources: Vec<PathBuf> = all
+            .iter()
+            .filter(|t| t.role == Role::Sender)
+            .filter(|t| !matches!(t.status, Status::Completed | Status::Cancelled { .. } | Status::Rejected { .. }))
+            .flat_map(|t| t.files.iter().filter_map(|f| f.destination.clone()))
+            .collect();
+        let batches = sources.iter().filter_map(|p| crate::picked::batch_of(p, &root)).collect();
+        crate::picked::prune(&root, &batches, crate::picked::UNUSED_MAX_AGE);
+        let in_use = |p: &Path| sources.iter().any(|s| s.starts_with(p));
+        crate::in_place::prune(&access, in_use, crate::in_place::UNUSED_MAX_AGE);
     }
 
     pub fn backend(&self) -> &Arc<dyn Backend> {
@@ -239,7 +302,7 @@ impl BackendService {
         message: Option<String>,
         from_identity: Option<String>,
     ) -> Result<String, String> {
-        let cleaned_paths = local_paths(paths);
+        let cleaned_paths = self.claim(local_paths(paths));
         if cleaned_paths.is_empty() {
             return Err("Select at least one file or folder to send.".to_string());
         }
@@ -821,6 +884,24 @@ pub async fn take_pending_shared_paths(state: State<'_, AppState>) -> Result<Vec
     Ok(state.0.take_pending_shared_paths())
 }
 
+/// Where access to files sent in place is remembered (see [`crate::in_place`]).
+pub fn access_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("access")
+}
+
+#[tauri::command]
+pub async fn pick_in_place(state: State<'_, AppState>, directory: bool) -> Result<Option<Vec<String>>, String> {
+    state.0.pick_in_place(directory).await
+}
+
+#[tauri::command]
+pub async fn claim_picked(state: State<'_, AppState>, paths: Vec<String>) -> Result<Vec<String>, String> {
+    let service = state.0.clone();
+    tauri::async_runtime::spawn_blocking(move || service.claim_picked(paths))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub async fn take_pending_share(
     state: State<'_, AppState>,
@@ -910,6 +991,57 @@ mod tests {
             dl_dir,
         ));
         (svc, node)
+    }
+
+    /// iOS: a file picked in the document picker still arrives after iOS
+    /// empties the picker's inbox, as it did mid-send on a phone.
+    #[tokio::test]
+    async fn a_picked_file_still_sends_after_ios_empties_the_picker_inbox() {
+        let tmp = tempfile::tempdir().unwrap();
+        let net = MemNetwork::new();
+        let (alice_svc, _alice_node) = spawn_mem_service(&net, "alice", tmp.path()).await;
+        let picker_tmp = tmp.path().join("ios-tmp");
+        let alice_svc = Arc::new(Arc::into_inner(alice_svc).unwrap().with_picker_tmp(picker_tmp.clone()));
+        let (bob_svc, _bob_node) = spawn_mem_service(&net, "bob", tmp.path()).await;
+        let bob = bob_svc.get_status().await.unwrap().node.peer_id.to_string();
+        alice_svc.import_qr(bob_svc.my_qr().await.unwrap().uri).await.unwrap();
+
+        let inbox = picker_tmp.join("io.fileshare.mobile-Inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::write(inbox.join("Mete video.mp4"), b"a picked video").unwrap();
+        // The picker hands back a percent-encoded file URL.
+        let url = url::Url::from_file_path(inbox.join("Mete video.mp4")).unwrap().to_string();
+        let picked = alice_svc.claim_picked(vec![url]);
+        std::fs::remove_dir_all(&inbox).unwrap();
+
+        let mut bob_events = bob_svc.backend().subscribe().await.unwrap();
+        let tx = alice_svc.send_files(bob.clone(), picked, None).await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let Event::OfferReceived { transfer } = bob_events.recv().await.unwrap() {
+                    if transfer.id.to_string() == tx {
+                        return;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("offer arrives");
+        let dest = tmp.path().join("bob-got");
+        bob_svc.accept_transfer(tx.clone(), None, Some(dest.display().to_string())).await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let Event::TransferUpdated { transfer } = bob_events.recv().await.unwrap() {
+                    if transfer.id.to_string() == tx && transfer.status.is_terminal() {
+                        assert_eq!(transfer.status, Status::Completed, "{transfer:?}");
+                        return;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("transfer completes");
+        assert_eq!(std::fs::read(dest.join("Mete video.mp4")).unwrap(), b"a picked video");
     }
 
     #[tokio::test]
@@ -1300,7 +1432,7 @@ impl BackendService {
     }
 
     pub async fn blip_send(&self, user_id: String, paths: Vec<String>) -> Result<String, String> {
-        let paths = local_paths(paths);
+        let paths = self.claim(local_paths(paths));
         if paths.is_empty() {
             return Err("Select at least one file or folder to send.".to_string());
         }
