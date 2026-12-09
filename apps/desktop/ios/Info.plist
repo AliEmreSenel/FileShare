@@ -17,6 +17,9 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<!-- Shared with the share extension. Signing for a personal team rewrites it to the group it registers. -->
+	<key>FileShareAppGroup</key>
+	<string>group.io.fileshare.mobile</string>
 	<!-- Keeps running transfers going in the background (iOS 26+). -->
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
