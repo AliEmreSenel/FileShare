@@ -110,3 +110,60 @@ pub fn is_storage_full(e: &io::Error) -> bool {
     #[cfg(not(any(unix, windows)))]
     false
 }
+
+/// Where iOS keeps an app's data container: `/<root>/<UUID>/…`.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+const IOS_CONTAINERS: &str = "var/mobile/Containers/Data/Application";
+
+/// iOS gives an app a new data container path (a new UUID) on every install
+/// and update and moves its files there, so paths saved before still name
+/// the old one. `path` inside an earlier container of the app whose
+/// container is now `home` becomes the same path inside `home`.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub fn into_container(path: &Path, home: &Path) -> Option<PathBuf> {
+    fn split(p: &Path) -> Option<(&str, &Path)> {
+        // `/var` and `/private/var` name the same place.
+        let p = p.strip_prefix("/private").or_else(|_| p.strip_prefix("/")).ok()?;
+        let mut rest = p.strip_prefix(IOS_CONTAINERS).ok()?.components();
+        let uuid = rest.next()?.as_os_str().to_str()?;
+        Some((uuid, rest.as_path()))
+    }
+    let (old, inside) = split(path)?;
+    let (now, _) = split(home)?;
+    (old != now).then(|| home.join(inside))
+}
+
+/// `path`, moved into the app's current container on iOS (see
+/// [`into_container`]); unchanged elsewhere.
+pub fn relocated(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "ios")]
+    if let Some(home) = std::env::var_os("HOME") {
+        if let Some(moved) = into_container(&path, Path::new(&home)) {
+            return moved;
+        }
+    }
+    path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_follow_the_app_into_its_new_ios_container() {
+        let home = Path::new("/private/var/mobile/Containers/Data/Application/NEW-UUID");
+        let old = Path::new("/private/var/mobile/Containers/Data/Application/OLD-UUID/Library/picked/1/a b.mp4");
+        assert_eq!(
+            into_container(old, home),
+            Some(PathBuf::from("/private/var/mobile/Containers/Data/Application/NEW-UUID/Library/picked/1/a b.mp4"))
+        );
+        // `/var` and `/private/var` name the same place.
+        let short = Path::new("/var/mobile/Containers/Data/Application/OLD-UUID/Documents");
+        assert_eq!(into_container(short, home), Some(home.join("Documents")));
+        // Already current, elsewhere on the phone, or not on iOS at all.
+        assert_eq!(into_container(&home.join("tmp/x"), home), None);
+        assert_eq!(into_container(Path::new("/private/var/mobile/Containers/Shared/AppGroup/G/Inbox/x"), home), None);
+        assert_eq!(into_container(old, Path::new("/home/user")), None);
+        assert_eq!(into_container(Path::new("/home/user/a"), home), None);
+    }
+}
