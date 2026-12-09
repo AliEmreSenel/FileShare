@@ -46,11 +46,13 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<(), Box<dyn std::error::E
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// A daemon running inside another process (the mobile apps), with every
-/// configured transport and discovery backend but no IPC server.
+/// A daemon running inside another process (the apps), with every
+/// configured transport and discovery backend. It serves no IPC unless
+/// asked to ([`Self::serve_ipc`]).
 pub struct EmbeddedDaemon {
     pub backend: Arc<EmbeddedBackend>,
     pub node: fileshare_core::engine::Node,
+    endpoint: Endpoint,
     shut_tx: watch::Sender<bool>,
     _lock: InstanceLock,
 }
@@ -65,6 +67,20 @@ impl EmbeddedDaemon {
     /// Becomes `true` when the daemon is asked to stop (e.g. IPC `shutdown`).
     pub fn shutdown_signal(&self) -> watch::Receiver<bool> {
         self.shut_tx.subscribe()
+    }
+
+    /// Serve IPC on the endpoint `fileshared` would use, until shutdown, so
+    /// the CLI and other app windows reach this daemon like a separate one.
+    pub async fn serve_ipc(&self) -> Result<(), BoxError> {
+        let server = IpcServer::bind(self.endpoint.clone(), self.backend.clone()).await?;
+        tracing::info!(endpoint = %self.endpoint, "IPC server listening in the app");
+        let shut_rx = self.shut_tx.subscribe();
+        tokio::spawn(async move {
+            if let Err(e) = server.serve(shut_rx).await {
+                tracing::warn!("in-app IPC server stopped: {e}");
+            }
+        });
+        Ok(())
     }
 }
 
@@ -82,6 +98,7 @@ pub async fn start_embedded_with(
     Ok(EmbeddedDaemon {
         backend: started.backend,
         node: started.node,
+        endpoint: started.endpoint,
         shut_tx: started.shut_tx,
         _lock: started.lock,
     })
