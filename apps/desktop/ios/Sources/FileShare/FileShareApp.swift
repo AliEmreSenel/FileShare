@@ -218,6 +218,30 @@ enum BackgroundTime {
     nonisolated(unsafe) static var continued: AnyObject?
     nonisolated(unsafe) static var requested = false
     nonisolated(unsafe) static var timer: Timer?
+    nonisolated(unsafe) static var rate = Rate()
+
+    /// Bytes per second, smoothed over the last few seconds so the speed and
+    /// time left shown by the system don't jump around with every tick.
+    struct Rate {
+        var lastDone: UInt64 = 0
+        var lastAt: Date?
+        var bytesPerSecond: Double = 0
+
+        mutating func sample(_ done: UInt64, at now: Date = Date()) {
+            defer { lastDone = done; lastAt = now }
+            // A transfer that finished or started changes the sum: start over.
+            guard let then = lastAt, done >= lastDone else {
+                bytesPerSecond = 0
+                return
+            }
+            let dt = now.timeIntervalSince(then)
+            guard dt > 0 else { return }
+            let current = Double(done - lastDone) / dt
+            bytesPerSecond = bytesPerSecond == 0 ? current : bytesPerSecond * 0.7 + current * 0.3
+        }
+
+        mutating func reset() { self = Rate() }
+    }
 
     static func progress() -> (count: UInt32, done: UInt64, total: UInt64) {
         var done: UInt64 = 0
@@ -255,6 +279,7 @@ enum BackgroundTime {
         let p = progress()
         if p.count == 0 {
             requested = false
+            rate.reset()
             endGrace()
             finishContinued(success: true)
             return
@@ -265,7 +290,28 @@ enum BackgroundTime {
             requested = true
             submitContinued()
         }
+        rate.sample(p.done)
         updateContinued(p)
+    }
+
+    /// "2 transfers · 41.3 MB/s · 3 min left"
+    static func summary(_ p: (count: UInt32, done: UInt64, total: UInt64)) -> String {
+        var parts = [p.count == 1 ? "1 transfer" : "\(p.count) transfers"]
+        let speed = rate.bytesPerSecond
+        if speed >= 1 {
+            parts.append(ByteCountFormatter.string(fromByteCount: Int64(speed), countStyle: .file) + "/s")
+            let left = Double(p.total &- min(p.done, p.total)) / speed
+            let format = DateComponentsFormatter()
+            format.unitsStyle = .abbreviated
+            format.maximumUnitCount = left >= 3600 ? 2 : 1
+            format.allowedUnits = [.hour, .minute, .second]
+            if left < 1 {
+                parts.append("almost done")
+            } else if let text = format.string(from: left) {
+                parts.append("\(text) left")
+            }
+        }
+        return parts.joined(separator: " · ")
     }
 
     @MainActor
@@ -335,8 +381,7 @@ enum BackgroundTime {
             // Progress counts kilobytes so large transfers fit comfortably.
             task.progress.totalUnitCount = Int64(max(p.total / 1024, 1))
             task.progress.completedUnitCount = Int64(min(p.done, p.total) / 1024)
-            let what = p.count == 1 ? "1 transfer" : "\(p.count) transfers"
-            task.updateTitle("Transferring files", subtitle: what)
+            task.updateTitle("Transferring files", subtitle: summary(p))
         }
         #endif
     }
