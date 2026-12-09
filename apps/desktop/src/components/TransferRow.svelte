@@ -26,7 +26,9 @@
   $: hashing = t.preparing ?? (t.checking ? t.checking_progress : null) ?? null;
   $: pct = hashing ? hashingPct(hashing) : t.bytes_total > 0 ? Math.min(100, (t.bytes_done / t.bytes_total) * 100) : 0;
   $: what = describeFiles(t);
-  $: line = statusLine();
+  // Every value the line reads is passed in: `$:` only re-runs when a value
+  // named here changes, not ones read inside the function.
+  $: line = statusLine(t, pct, info, speed, what, hashing);
 
   function describeFiles(t: TransferSummary): string {
     const roots = [...new Set(t.files.map((f) => f.path.split(/[\\/]/)[0]))];
@@ -36,7 +38,17 @@
     return `${first} and ${roots.length - 1} more`;
   }
 
-  function statusLine(): string {
+  function statusLine(
+    t: TransferSummary,
+    pct: number,
+    info: ReturnType<typeof transferStatus>,
+    speed: number,
+    what: string,
+    hashing: unknown,
+  ): string {
+    const needsDecision = t.status === 'AwaitingDecision';
+    const active = t.status === 'Active';
+    const incoming = t.role === 'Receiver';
     const size = formatBytes(t.bytes_total);
     if (needsDecision) return `wants to send ${what} · ${size}`;
     if (t.preparing) return `${what} · preparing ${Math.floor(pct)}% of ${size}`;
