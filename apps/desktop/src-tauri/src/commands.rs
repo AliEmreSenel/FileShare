@@ -145,6 +145,28 @@ impl BackendService {
         Ok(Some(grants.into_iter().map(|g| g.path.display().to_string()).collect()))
     }
 
+    /// Files dragged onto the app on iOS or Android, as the shell hands them
+    /// to the page: remember access to the ones read in place, keep the
+    /// copies in the app's own storage. Returns the paths to send.
+    pub fn take_dropped(&self, items: Vec<DroppedItem>) -> Vec<String> {
+        let dir = access_dir(&self.state_dir);
+        let mut paths = Vec::with_capacity(items.len());
+        for item in items {
+            let path = PathBuf::from(&item.path);
+            if let Some(bookmark) = item.bookmark.filter(|b| !b.is_empty()) {
+                let grant = crate::in_place::Grant { path: path.clone(), bookmark };
+                if let Err(e) = crate::in_place::save(&dir, &grant) {
+                    tracing::warn!("cannot remember access to {}: {e}", path.display());
+                }
+            }
+            paths.push(path);
+        }
+        crate::picked::claim_dropped(paths, &self.picked_dir())
+            .into_iter()
+            .map(|p| p.display().to_string())
+            .collect()
+    }
+
     /// Take the document picker's copies among `paths` into the app's own
     /// storage before iOS deletes them. Call right after picking.
     pub fn claim_picked(&self, paths: Vec<String>) -> Vec<String> {
@@ -894,6 +916,23 @@ pub async fn pick_in_place(state: State<'_, AppState>, directory: bool) -> Resul
     state.0.pick_in_place(directory).await
 }
 
+/// One dropped file or folder: where it is and, when it is read in place on
+/// iOS, the bookmark that keeps access to it.
+#[derive(Debug, serde::Deserialize)]
+pub struct DroppedItem {
+    pub path: String,
+    #[serde(default)]
+    pub bookmark: Option<String>,
+}
+
+#[tauri::command]
+pub async fn take_dropped(state: State<'_, AppState>, items: Vec<DroppedItem>) -> Result<Vec<String>, String> {
+    let service = state.0.clone();
+    tauri::async_runtime::spawn_blocking(move || service.take_dropped(items))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub async fn claim_picked(state: State<'_, AppState>, paths: Vec<String>) -> Result<Vec<String>, String> {
     let service = state.0.clone();
@@ -1042,6 +1081,35 @@ mod tests {
         .await
         .expect("transfer completes");
         assert_eq!(std::fs::read(dest.join("Mete video.mp4")).unwrap(), b"a picked video");
+    }
+
+    /// iOS/Android: a file dropped on the app is sent from where it is when
+    /// the shell could open it in place (and access is remembered for the
+    /// next launch); a copy the shell had to make is kept in the app.
+    #[tokio::test]
+    async fn dropped_files_keep_access_or_are_kept_in_the_app() {
+        let tmp = tempfile::tempdir().unwrap();
+        let net = MemNetwork::new();
+        let (svc, _node) = spawn_mem_service(&net, "alice", tmp.path()).await;
+        let in_place = tmp.path().join("Files/film.mov");
+        std::fs::create_dir_all(in_place.parent().unwrap()).unwrap();
+        std::fs::write(&in_place, b"film").unwrap();
+        let copy = tmp.path().join("cache").join(crate::picked::DROP_DIR).join("d1/IMG_1.heic");
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&copy, b"photo").unwrap();
+
+        let paths = svc.take_dropped(vec![
+            DroppedItem { path: in_place.display().to_string(), bookmark: Some("Ym9vaw==".into()) },
+            DroppedItem { path: copy.display().to_string(), bookmark: None },
+        ]);
+
+        assert_eq!(paths[0], in_place.display().to_string());
+        let grants = crate::in_place::load_all(&access_dir(&svc.state_dir));
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].1.path, in_place);
+        assert!(PathBuf::from(&paths[1]).starts_with(svc.picked_dir()), "{}", paths[1]);
+        assert_eq!(std::fs::read(&paths[1]).unwrap(), b"photo");
+        assert!(!copy.exists());
     }
 
     #[tokio::test]

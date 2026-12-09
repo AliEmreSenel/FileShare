@@ -394,6 +394,7 @@ pub fn run() {
             commands::transfer_map,
             commands::send_files,
             commands::claim_picked,
+            commands::take_dropped,
             commands::pick_in_place,
             commands::accept_transfer,
             commands::reject_transfer,

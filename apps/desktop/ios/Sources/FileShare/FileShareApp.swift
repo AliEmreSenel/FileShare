@@ -412,15 +412,29 @@ enum PageCheck {
         center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { returning = true }
         }
-        // Only after a return from the background: at launch the page is
-        // still loading and would look empty.
         center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated {
+                webViews().forEach(redraw)
+                DropTarget.install()
+                // Only after a return from the background: at launch the
+                // page is still loading and would look empty.
                 guard returning else { return }
                 returning = false
                 webViews().forEach(check)
             }
         }
+    }
+
+    /// WebKit sometimes misses that the app came back on screen (opened
+    /// from another app's share sheet, say): the page keeps running and
+    /// taking taps but nothing is drawn, until something like a sheet makes
+    /// it look again. Moving the page out of the window and straight back
+    /// makes it check that it is visible, without anything showing.
+    @MainActor
+    static func redraw(_ web: WKWebView) {
+        guard let parent = web.superview, let index = parent.subviews.firstIndex(of: web) else { return }
+        web.removeFromSuperview()
+        parent.insertSubview(web, at: index)
     }
 
     @MainActor
@@ -463,6 +477,138 @@ enum PageCheck {
             web.load(URLRequest(url: url))
         } else {
             web.reload()
+        }
+    }
+}
+
+/// Files dragged onto FileShare from another app. WebKit would hand the page
+/// only the files' contents, which a 30 GB video can't go through, so the
+/// page's own drop handling is replaced: files that can be read where they
+/// are (from Files) are opened in place with a bookmark, as the document
+/// picker does; the rest (a photo, text) are copied into
+/// `tmp/fileshare-dropped/<drop>/`. The page gets `fileshare-native-drag`
+/// events with the position, then the files (see `listenDragDrop`).
+enum DropTarget {
+    @MainActor static let delegate = Delegate()
+
+    @MainActor
+    static func install() {
+        for web in PageCheck.webViews() where !web.interactions.contains(where: { ($0 as? UIDropInteraction)?.delegate === delegate }) {
+            func strip(_ view: UIView) {
+                for interaction in view.interactions where interaction is UIDropInteraction {
+                    view.removeInteraction(interaction)
+                }
+                view.subviews.forEach(strip)
+            }
+            strip(web)
+            web.addInteraction(UIDropInteraction(delegate: delegate))
+        }
+    }
+
+    @MainActor
+    static func post(_ web: WKWebView?, _ detail: [String: Any]) {
+        guard let web,
+              let data = try? JSONSerialization.data(withJSONObject: detail),
+              let json = String(data: data, encoding: .utf8) else { return }
+        web.evaluateJavaScript(
+            "window.dispatchEvent(new CustomEvent('fileshare-native-drag', {detail: \(json)}))",
+            completionHandler: nil
+        )
+    }
+
+    @MainActor
+    static func at(_ session: UIDropSession, in view: UIView?, _ type: String) -> [String: Any] {
+        let point = view.map { session.location(in: $0) } ?? .zero
+        return ["type": type, "x": point.x, "y": point.y]
+    }
+
+    /// Opens one dropped item: in place when its app allows, else a copy
+    /// into `dir`. Answers `{"path", "bookmark"?}` or nil.
+    nonisolated static func load(_ provider: NSItemProvider, into dir: URL, done: @escaping @Sendable ([String: String]?) -> Void) {
+        let types = provider.registeredTypeIdentifiers
+        guard let type = types.first(where: { UTType($0)?.conforms(to: .item) ?? false }) ?? types.first else {
+            return done(nil)
+        }
+        provider.loadInPlaceFileRepresentation(forTypeIdentifier: type) { url, inPlace, _ in
+            guard let url else { return done(nil) }
+            if inPlace {
+                // Kept until the app quits; the bookmark brings it back after.
+                _ = url.startAccessingSecurityScopedResource()
+                let bookmark = (try? url.bookmarkData())?.base64EncodedString()
+                var item = ["path": url.path]
+                item["bookmark"] = bookmark
+                return done(item)
+            }
+            // A temporary copy, deleted when this returns: keep it.
+            let name = provider.suggestedName.map { name in
+                url.pathExtension.isEmpty || name.hasSuffix(".\(url.pathExtension)") ? name : "\(name).\(url.pathExtension)"
+            } ?? url.lastPathComponent
+            var dest = dir.appendingPathComponent(name)
+            var n = 2
+            while FileManager.default.fileExists(atPath: dest.path) {
+                let stem = (name as NSString).deletingPathExtension
+                let ext = (name as NSString).pathExtension
+                dest = dir.appendingPathComponent(ext.isEmpty ? "\(stem) \(n)" : "\(stem) \(n).\(ext)")
+                n += 1
+            }
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try FileManager.default.copyItem(at: url, to: dest)
+                done(["path": dest.path])
+            } catch {
+                done(nil)
+            }
+        }
+    }
+
+    final class Delegate: NSObject, UIDropInteractionDelegate {
+        func dropInteraction(_ interaction: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
+            session.hasItemsConforming(toTypeIdentifiers: [UTType.item.identifier])
+        }
+
+        func dropInteraction(_ interaction: UIDropInteraction, sessionDidEnter session: UIDropSession) {
+            DropTarget.post(interaction.view as? WKWebView, DropTarget.at(session, in: interaction.view, "enter"))
+        }
+
+        func dropInteraction(_ interaction: UIDropInteraction, sessionDidUpdate session: UIDropSession) -> UIDropProposal {
+            DropTarget.post(interaction.view as? WKWebView, DropTarget.at(session, in: interaction.view, "over"))
+            return UIDropProposal(operation: .copy)
+        }
+
+        func dropInteraction(_ interaction: UIDropInteraction, sessionDidExit session: UIDropSession) {
+            DropTarget.post(interaction.view as? WKWebView, ["type": "leave"])
+        }
+
+        func dropInteraction(_ interaction: UIDropInteraction, performDrop session: UIDropSession) {
+            let web = interaction.view as? WKWebView
+            var detail = DropTarget.at(session, in: interaction.view, "drop")
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("fileshare-dropped", isDirectory: true)
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            let providers = session.items.map(\.itemProvider)
+            let lock = NSLock()
+            nonisolated(unsafe) var items = [[String: String]?](repeating: nil, count: providers.count)
+            let group = DispatchGroup()
+            for (i, provider) in providers.enumerated() {
+                group.enter()
+                DropTarget.load(provider, into: dir) { item in
+                    lock.lock()
+                    items[i] = item
+                    lock.unlock()
+                    group.leave()
+                }
+            }
+            group.notify(queue: .main) {
+                MainActor.assumeIsolated {
+                    let found = items.compactMap { $0 }
+                    guard !found.isEmpty else {
+                        DropTarget.post(web, ["type": "leave"])
+                        return
+                    }
+                    detail["items"] = found
+                    DropTarget.post(web, detail)
+                }
+            }
         }
     }
 }
