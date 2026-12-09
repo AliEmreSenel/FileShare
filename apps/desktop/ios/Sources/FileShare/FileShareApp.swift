@@ -6,6 +6,7 @@ import TauriPluginDialog
 import TauriPluginNotification
 import UIKit
 import UniformTypeIdentifiers
+import UserNotifications
 import WebKit
 
 // Defined by `tauri::mobile_entry_point` in the Rust library. It runs
@@ -21,6 +22,11 @@ func fileshare_background_progress(_ done: UnsafeMutablePointer<UInt64>?, _ tota
 // Defined in the Rust library (background.rs): 1 metered, 0 not, -1 unknown.
 @_silgen_name("fileshare_set_network_metered")
 func fileshare_set_network_metered(_ state: Int32)
+
+// Defined in the Rust library (offer_notice.rs): a button (`accept`,
+// `decline`) or tap on an incoming-offer notification.
+@_silgen_name("fileshare_offer_action")
+func fileshare_offer_action(_ id: Int32, _ action: UnsafePointer<CChar>)
 
 // Defined in the Rust library (in_place.rs): hands Rust the picker below.
 typealias PickDone = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?) -> Void
@@ -613,6 +619,87 @@ enum DropTarget {
     }
 }
 
+/// Incoming-offer notifications answer here, not in the notification
+/// plugin: their Accept and Decline buttons work with the app in the
+/// background, and after iOS relaunched it (the plugin only knows
+/// notifications shown since it started). Everything else goes on to the
+/// plugin's delegate.
+final class OfferNotifications: NSObject, UNUserNotificationCenterDelegate {
+    static let category = "fileshare-offer"
+    @MainActor static var shared: OfferNotifications?
+    /// The plugin's delegate, which the plugin keeps alive.
+    weak var next: UNUserNotificationCenterDelegate?
+
+    static func install() {
+        let center = NotificationCenter.default
+        for name in [UIApplication.didFinishLaunchingNotification, UIApplication.didBecomeActiveNotification] {
+            center.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { take() }
+            }
+        }
+    }
+
+    @MainActor
+    static func take() {
+        let center = UNUserNotificationCenter.current()
+        if center.delegate is OfferNotifications { return }
+        let proxy = OfferNotifications()
+        proxy.next = center.delegate
+        shared = proxy
+        center.delegate = proxy
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        if notification.request.content.categoryIdentifier == Self.category {
+            return done([.banner, .list, .sound])
+        }
+        guard let next, next.responds(to: #selector(UNUserNotificationCenterDelegate.userNotificationCenter(_:willPresent:withCompletionHandler:))) else {
+            return done([.banner, .list, .sound])
+        }
+        next.userNotificationCenter?(center, willPresent: notification, withCompletionHandler: done)
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler done: @escaping () -> Void
+    ) {
+        let request = response.notification.request
+        guard request.content.categoryIdentifier == Self.category else {
+            guard let next, next.responds(to: #selector(UNUserNotificationCenterDelegate.userNotificationCenter(_:didReceive:withCompletionHandler:))) else {
+                return done()
+            }
+            return next.userNotificationCenter?(center, didReceive: response, withCompletionHandler: done) ?? done()
+        }
+        let action: String
+        switch response.actionIdentifier {
+        case UNNotificationDefaultActionIdentifier: action = "tap"
+        case UNNotificationDismissActionIdentifier: action = "dismiss"
+        default: action = response.actionIdentifier
+        }
+        // Time to accept (or decline) before iOS suspends the app again;
+        // an accepted transfer then runs on the time BackgroundTime gets.
+        let app = UIApplication.shared
+        var task = UIBackgroundTaskIdentifier.invalid
+        task = app.beginBackgroundTask {
+            app.endBackgroundTask(task)
+            task = .invalid
+        }
+        action.withCString { fileshare_offer_action(Int32(request.identifier) ?? -1, $0) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25) {
+            if task != .invalid {
+                app.endBackgroundTask(task)
+                task = .invalid
+            }
+        }
+        done()
+    }
+}
+
 @main
 enum FileShareMain {
     static func main() {
@@ -621,6 +708,7 @@ enum FileShareMain {
         NetworkCost.install()
         BackgroundTime.install()
         PageCheck.install()
+        OfferNotifications.install()
         start_app()
     }
 }

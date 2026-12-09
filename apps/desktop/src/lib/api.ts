@@ -241,6 +241,12 @@ export function listenTraySend(cb: () => void): Promise<UnlistenFn> {
   return listen<void>('fileshare://tray-send', () => cb());
 }
 
+/** A tap on an incoming-offer notification: the offer's transfer ID. */
+export function listenOpenOffer(cb: (id: string) => void): Promise<UnlistenFn> {
+  if (isWeb) return Promise.resolve(() => {});
+  return listen<string>('fileshare://open-offer', (event) => cb(event.payload));
+}
+
 export type DragDropPayload =
   | { type: 'enter'; paths: string[]; position: { x: number; y: number } }
   | { type: 'over'; position: { x: number; y: number } }

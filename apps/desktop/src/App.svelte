@@ -21,6 +21,7 @@
     listenShared,
     listenDragDrop,
     listenTraySend,
+    listenOpenOffer,
     pickFilesOrFolders,
   } from './lib/api';
   import type {
@@ -352,6 +353,12 @@
     unsubs.push(await listenDeepLinks((uri) => void handleLink(uri)));
     unsubs.push(await listenShared(() => void openShared()));
     unsubs.push(await listenTraySend(() => void pickAndSend(null)));
+    unsubs.push(
+      await listenOpenOffer(async (id) => {
+        transfers = await api.listTransfers().catch(() => transfers);
+        if (transfers.some((t) => t.id === id)) sheet = { kind: 'offer', id };
+      }),
+    );
     unsubs.push(
       await listenDragDrop((p) => {
         if (p.type === 'leave') {
