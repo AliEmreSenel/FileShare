@@ -13,6 +13,7 @@
   import ToastStack from './components/ToastStack.svelte';
   import {
     api,
+    baseName,
     isWeb,
     listenBackendEvents,
     listenDeepLinks,
@@ -251,6 +252,12 @@
     }
   }
 
+  async function sendDropped(to: Person, paths: string[]) {
+    const what = paths.length === 1 ? baseName(paths[0]) : `${paths.length} items`;
+    notify('info', `Sending ${what} to ${to.name}`);
+    await send(to, paths, null, null);
+  }
+
   async function accept(t: TransferSummary, files: number[] | null = null, dest: string | null = null) {
     try {
       await api.acceptTransfer(t.id, files, dest);
@@ -347,12 +354,13 @@
           dragging = false;
           dragOver = null;
         } else if (p.type === 'drop') {
-          const key = personAt(p.position);
+          const to = everyone.find((x) => x.key === personAt(p.position)) ?? null;
           dragging = false;
           dragOver = null;
-          if (p.paths.length > 0) {
-            sheet = { kind: 'send', paths: p.paths, to: everyone.find((x) => x.key === key) ?? null };
-          }
+          if (p.paths.length === 0) return;
+          // On a person: send right away. Anywhere else: choose who.
+          if (to) void sendDropped(to, p.paths);
+          else sheet = { kind: 'send', paths: p.paths, to: null };
         } else {
           dragging = true;
           dragOver = personAt(p.position);
@@ -599,6 +607,18 @@
   />
 {/if}
 
+{#if dragging}
+  <div class="drop-hint" role="status">
+    {#if dragOver}
+      Drop to send to {everyone.find((x) => x.key === dragOver)?.name ?? 'them'}
+    {:else if everyone.length > 0}
+      Drop on someone to send right away, or anywhere to choose
+    {:else}
+      Drop to choose who to send to
+    {/if}
+  </div>
+{/if}
+
 <ToastStack {toasts} onDismiss={(id) => (toasts = toasts.filter((t) => t.id !== id))} />
 
 <style>
@@ -665,10 +685,27 @@
 
   .person.over {
     background: var(--accent-soft);
+    box-shadow: inset 0 0 0 2px var(--accent);
   }
 
   .dragging .person {
     outline: 1px dashed transparent;
+  }
+
+  .drop-hint {
+    position: fixed;
+    left: 50%;
+    bottom: 24px;
+    transform: translateX(-50%);
+    padding: 10px 16px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #fff;
+    font-weight: 600;
+    box-shadow: 0 6px 24px rgb(0 0 0 / 0.2);
+    pointer-events: none;
+    z-index: 50;
+    white-space: nowrap;
   }
 
   .recent-head {
