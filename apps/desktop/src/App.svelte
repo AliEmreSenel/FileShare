@@ -11,6 +11,8 @@
   import RelaysSheet from './components/RelaysSheet.svelte';
   import ActivitySheet from './components/ActivitySheet.svelte';
   import ToastStack from './components/ToastStack.svelte';
+  import Onboarding from './components/Onboarding.svelte';
+  import { ONBOARDED_KEY, shouldOnboard } from './lib/onboarding';
   import { linkedOf, linkedPeers, personVia } from './lib/via';
   import {
     api,
@@ -48,13 +50,25 @@
 
   let sheet:
     | { kind: 'send'; paths: string[]; to: Person | null }
-    | { kind: 'add' }
+    | { kind: 'add'; start?: 'menu' | 'mycode' | 'enter' | 'nearby' }
     | { kind: 'settings' }
     | { kind: 'relays' }
     | { kind: 'activity' }
     | { kind: 'contact'; person: Person }
     | { kind: 'offer'; id: string }
     | null = null;
+
+  let onboarding = false;
+
+  function finishOnboarding(add: 'mycode' | 'enter' | 'nearby' | null) {
+    try {
+      localStorage.setItem(ONBOARDED_KEY, '1');
+    } catch {
+      // Private browsing: it shows again next time, nothing worse.
+    }
+    onboarding = false;
+    if (add) sheet = { kind: 'add', start: add };
+  }
 
   let dragging = false;
   let dragOver: string | null = null;
@@ -346,6 +360,11 @@
 
   onMount(async () => {
     await loadAll();
+    try {
+      onboarding = !!status && shouldOnboard(localStorage, { contacts: peers.length + blipPeople.length, transfers: transfers.length });
+    } catch {
+      onboarding = false;
+    }
     for (const uri of await api.takePendingDeepLinks().catch(() => [])) await handleLink(uri);
     await openShared();
 
@@ -568,6 +587,7 @@
       await loadPeers();
       await loadBlip();
     }}
+    start={sheet.start ?? 'menu'}
     onNotify={notify}
     onOpenSettings={() => (sheet = { kind: 'settings' })}
     onClose={() => (sheet = null)}
@@ -581,6 +601,10 @@
       status = await api.getStatus().catch(() => status);
     }}
     onOpenRelays={() => (sheet = { kind: 'relays' })}
+    onRunSetup={() => {
+      sheet = null;
+      onboarding = true;
+    }}
     onNotify={notify}
     onClose={() => (sheet = null)}
   />
@@ -628,6 +652,19 @@
       Drop to choose who to send to
     {/if}
   </div>
+{/if}
+
+{#if onboarding}
+  <Onboarding
+    {status}
+    {blip}
+    onStatusChanged={async () => {
+      status = await api.getStatus().catch(() => status);
+    }}
+    onBlipChanged={loadBlip}
+    onNotify={notify}
+    onFinish={finishOnboarding}
+  />
 {/if}
 
 <ToastStack {toasts} onDismiss={(id) => (toasts = toasts.filter((t) => t.id !== id))} />
