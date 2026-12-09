@@ -14,12 +14,17 @@ use std::{
     future::Future,
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, RwLock},
+    sync::{Arc, OnceLock, RwLock},
 };
 use tokio::sync::watch;
 
 pub type ExtensionTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 pub type ExtensionRunner = Box<dyn FnOnce(watch::Receiver<bool>) -> ExtensionTask + Send + 'static>;
+
+/// The running node, filled in once it has started (after every extension
+/// has registered). Extensions that send or receive through FileShare's own
+/// protocol keep this and read it when they need the node.
+pub type NodeSlot = Arc<OnceLock<fileshare_core::engine::Node>>;
 
 /// What the daemon hands an extension while the node is being built.
 pub struct ExtensionContext<'a> {
@@ -29,6 +34,8 @@ pub struct ExtensionContext<'a> {
     pub config_path: Option<PathBuf>,
     pub identity: &'a Identity,
     pub state_dir: PathBuf,
+    /// The node, once started.
+    pub node: NodeSlot,
 }
 
 /// What an extension contributes.

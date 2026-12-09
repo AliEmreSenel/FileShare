@@ -119,6 +119,11 @@ pub fn interface_signature() -> Vec<std::net::IpAddr> {
     Vec::new()
 }
 
+/// Priority of addresses that cost more to try than a plain dial (a dial
+/// through another service's signalling, say): they start well after every
+/// other path, and only win when nothing else connects.
+pub const LAST_RESORT: i32 = -1000;
+
 #[async_trait]
 pub trait Transport: Send + Sync + 'static {
     /// Stable identifier, e.g. "quic", "tcp", "relay-ws".
@@ -132,7 +137,8 @@ pub trait Transport: Send + Sync + 'static {
         Err(Error::Unsupported(format!("{} cannot listen", self.name())))
     }
     /// Relative preference score for dialing `addr` (higher = preferred;
-    /// negative = degraded/quarantined).
+    /// negative = degraded/quarantined; [`LAST_RESORT`] or lower = only
+    /// tried once every other path has had a head start).
     fn address_priority(&self, _addr: &Address) -> i32 {
         0
     }

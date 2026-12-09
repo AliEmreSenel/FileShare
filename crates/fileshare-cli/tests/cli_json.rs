@@ -406,6 +406,8 @@ async fn fsh_blip_commands_over_ipc_socket() {
                 online: true,
                 pushable: true,
                 is_contact: true,
+                fileshare_peer: None,
+                is_self: false,
             }])
         }
         async fn search(
