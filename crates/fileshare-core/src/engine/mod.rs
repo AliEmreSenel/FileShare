@@ -228,12 +228,17 @@ impl NodeBuilder {
         let (events, _) = broadcast::channel(4096);
         let (shutdown, _) = watch::channel(false);
         let mut state = State::default();
-        for p in store.load_peers()? {
+        for mut p in store.load_peers()? {
+            p.dest_dir = p.dest_dir.map(fsio::relocated);
             if let Some(id) = p.peer {
                 state.peers.insert(id, p);
             }
         }
-        for (rec, signed) in store.load_all()? {
+        for (mut rec, signed) in store.load_all()? {
+            // Saved paths may name the app's container before an update (iOS).
+            rec.sources = rec.sources.into_iter().map(fsio::relocated).collect();
+            rec.dest_dir = rec.dest_dir.map(fsio::relocated);
+            rec.finished = rec.finished.into_iter().map(|f| f.map(fsio::relocated)).collect();
             match Transfer::restore(rec, signed, store.as_ref()) {
                 Ok(t) => {
                     state.transfers.insert(t.rec.id, t);
@@ -2361,7 +2366,8 @@ impl Node {
                 return;
             }
         };
-        for p in pending {
+        for mut p in pending {
+            p.paths = p.paths.into_iter().map(fsio::relocated).collect();
             {
                 let mut st = self.inner.st.lock().unwrap();
                 if st.transfers.contains_key(&p.id) {
