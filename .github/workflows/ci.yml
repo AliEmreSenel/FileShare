@@ -194,14 +194,21 @@ jobs:
           bun install --frozen-lockfile || bun install
           bun run build
           bunx tauri ios init
-          # Signing needs a development team, which CI doesn't have: when
-          # that fails, build the generated project unsigned instead.
-          bunx tauri ios build --export-method debugging || {
-            proj=$(ls -d src-tauri/gen/apple/*.xcodeproj | head -1)
-            xcodebuild -project "$proj" -scheme "$(basename "$proj" .xcodeproj)_iOS" \
-              -configuration release -sdk iphoneos -destination 'generic/platform=iOS' \
-              CODE_SIGNING_ALLOWED=NO build
-          }
+          # CI has no Apple development team. Tauri runs xcodebuild from
+          # PATH, so a wrapper turns signing off: Rust, Swift and linking
+          # are all built. Exporting an .ipa needs signing, so a built
+          # archive is what counts here.
+          shim="$RUNNER_TEMP/nosign"
+          mkdir -p "$shim"
+          printf '%s\n' '#!/bin/bash' \
+            'for a in "$@"; do [[ "$a" == -exportArchive ]] && exec /usr/bin/xcodebuild "$@"; done' \
+            'exec /usr/bin/xcodebuild "$@" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""' \
+            > "$shim/xcodebuild"
+          chmod +x "$shim/xcodebuild"
+          PATH="$shim:$PATH" bunx tauri ios build --export-method debugging || true
+          app=$(find src-tauri/gen/apple -maxdepth 8 -type d -path '*.xcarchive/Products/Applications/*.app' | head -1)
+          test -n "$app" || { echo "no iOS app was built" >&2; exit 1; }
+          echo "built $app"; ls -la "$app"
 
   ios-linux-xtool:
     name: iOS Build on Linux (xtool — requires Darwin SDK)
