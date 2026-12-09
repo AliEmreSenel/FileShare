@@ -2293,9 +2293,10 @@ impl Node {
                 st.send_pause(&peer, tid, why);
             }
             st.backoff.remove(&peer);
+            // The transfer is saved: no need to start over after a restart.
+            // Under the lock, so whoever sees it offered finds nothing left.
+            let _ = store.delete_pending_send(&tid);
         }
-        // The transfer is saved: no need to start over after a restart.
-        let _ = store.delete_pending_send(&tid);
         self.emit_update(&tid);
         Ok(())
     }
@@ -2322,9 +2323,10 @@ impl Node {
                 e => format!("The files couldn't be prepared, so nothing was sent: {e}"),
             };
             p.status = Status::Failed { reason: reason.clone() };
+            // Under the lock: whoever sees it failed finds nothing to resume.
+            let _ = self.inner.store.delete_pending_send(id);
             reason
         };
-        let _ = self.inner.store.delete_pending_send(id);
         self.emit(Event::Warning { id: Some(*id), peer: None, message: reason });
         self.emit_update(id);
     }
