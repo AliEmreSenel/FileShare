@@ -40,9 +40,12 @@ qrcode.workspace = true
 toml.workspace = true
 thiserror.workspace = true
 url.workspace = true
+base64.workspace = true
 
 [target.'cfg(target_os = "ios")'.dependencies]
 libc = "0.2"
+# Bookmarks and security-scoped access for files sent in place.
+core-foundation-sys = "0.8"
 
 # Phones run the whole daemon in the app (no separate process).
 [target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]

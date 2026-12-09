@@ -65,8 +65,9 @@ let cb = 0;
 (window as any).__TAURI_INTERNALS__ = {
   metadata: { currentWindow: { label: 'main' }, currentWebview: { windowLabel: 'main', label: 'main' } },
   transformCallback: () => ++cb,
-  invoke: async (cmd: string, args?: { seconds?: number }) => {
+  invoke: async (cmd: string, args?: { seconds?: number; paths?: string[] }) => {
     if (cmd.startsWith('plugin:event|')) return cb;
+    if (cmd === 'claim_picked') return args?.paths ?? [];
     if (cmd === 'get_activity') {
       // A download that ramps up, with bursts of disk writes behind it.
       const n = args?.seconds ?? 60;

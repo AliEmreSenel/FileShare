@@ -5,6 +5,7 @@ import Tauri
 import TauriPluginDialog
 import TauriPluginNotification
 import UIKit
+import UniformTypeIdentifiers
 
 // Defined by `tauri::mobile_entry_point` in the Rust library. It runs
 // UIApplicationMain and never returns.
@@ -19,6 +20,106 @@ func fileshare_background_progress(_ done: UnsafeMutablePointer<UInt64>?, _ tota
 // Defined in the Rust library (background.rs): 1 metered, 0 not, -1 unknown.
 @_silgen_name("fileshare_set_network_metered")
 func fileshare_set_network_metered(_ state: Int32)
+
+// Defined in the Rust library (in_place.rs): hands Rust the picker below.
+typealias PickDone = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?) -> Void
+typealias PickFiles = @convention(c) (Bool, UnsafeMutableRawPointer?, PickDone?) -> Void
+@_silgen_name("fileshare_set_document_picker")
+func fileshare_set_document_picker(_ picker: PickFiles)
+
+/// Picks files to send where they are, without copying them into the app:
+/// a 30 GB video is sent straight from Files. For each pick it starts the
+/// security-scoped access iOS requires (kept until the app quits) and
+/// returns a bookmark, which Rust keeps to take access again after a
+/// restart (see `in_place.rs`).
+enum DocumentPicker {
+    /// What Rust waits on; answered exactly once.
+    struct Reply: @unchecked Sendable {
+        let ctx: UnsafeMutableRawPointer?
+        let done: PickDone?
+
+        func send(_ json: String?) {
+            guard let done else { return }
+            if let json {
+                json.withCString { done(ctx, $0) }
+            } else {
+                done(ctx, nil)
+            }
+        }
+    }
+
+    static func install() {
+        // Names are spelled out: a C function pointer may not capture `Self`.
+        fileshare_set_document_picker { folder, ctx, done in
+            let reply = DocumentPicker.Reply(ctx: ctx, done: done)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { DocumentPicker.present(folder: folder, reply: reply) }
+            }
+        }
+    }
+
+    @MainActor
+    static func present(folder: Bool, reply: Reply) {
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene?.windows.first(where: \.isKeyWindow) ?? scene?.windows.first
+        guard var top = window?.rootViewController else {
+            reply.send(nil)
+            return
+        }
+        while let presented = top.presentedViewController { top = presented }
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: folder ? [.folder] : [.item],
+            asCopy: false
+        )
+        picker.allowsMultipleSelection = !folder
+        let delegate = Delegate(reply: reply)
+        picker.delegate = delegate
+        picker.presentationController?.delegate = delegate
+        Delegate.live.insert(delegate)
+        top.present(picker, animated: true)
+    }
+
+    @MainActor
+    final class Delegate: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+        static var live = Set<Delegate>()
+        let reply: Reply
+        var answered = false
+
+        init(reply: Reply) { self.reply = reply }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            finish(urls)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            finish(nil)
+        }
+
+        func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+            finish(nil)
+        }
+
+        func finish(_ urls: [URL]?) {
+            guard !answered else { return }
+            answered = true
+            Delegate.live.remove(self)
+            guard let urls else {
+                reply.send(nil)
+                return
+            }
+            var picked: [[String: String]] = []
+            for url in urls {
+                // Kept for the life of the app; files inside the app's own
+                // container need none and report false.
+                _ = url.startAccessingSecurityScopedResource()
+                let bookmark = (try? url.bookmarkData())?.base64EncodedString() ?? ""
+                picked.append(["path": url.path, "bookmark": bookmark])
+            }
+            let data = (try? JSONSerialization.data(withJSONObject: picked)) ?? Data("[]".utf8)
+            reply.send(String(decoding: data, as: UTF8.self))
+        }
+    }
+}
 
 /// Tells the daemon whether the network is metered (cellular, a personal
 /// hotspot, Low Data Mode), so transfers can wait for Wi-Fi.
@@ -39,8 +140,11 @@ enum NetworkCost {
     }
 }
 
-/// The App Group the share extension writes into.
-let appGroup = "group.io.fileshare.mobile"
+/// The App Group the share extension writes into. Read from Info.plist:
+/// signing for a personal team registers the group under another id
+/// (`group.XTL-<team>.io.fileshare.mobile`) and rewrites it there.
+let appGroup = Bundle.main.object(forInfoDictionaryKey: "FileShareAppGroup") as? String
+    ?? "group.io.fileshare.mobile"
 
 func groupContainer() -> URL? {
     FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup)
@@ -105,13 +209,39 @@ enum ShareSuggestions {
 /// - before that, the grace period iOS grants on leaving the app (about 30
 ///   seconds); transfers that need longer pause and resume on return.
 enum BackgroundTime {
-    static let taskPrefix = "io.fileshare.mobile.transfer"
+    /// iOS only runs task ids that start with the bundle id, which signing
+    /// for a personal team changes (`XTL-<team>.io.fileshare.mobile`).
+    static let taskPrefix = "\(Bundle.main.bundleIdentifier ?? "io.fileshare.mobile").transfer"
 
     // All state is touched on the main queue only.
     nonisolated(unsafe) static var grace: UIBackgroundTaskIdentifier = .invalid
     nonisolated(unsafe) static var continued: AnyObject?
     nonisolated(unsafe) static var requested = false
     nonisolated(unsafe) static var timer: Timer?
+    nonisolated(unsafe) static var rate = Rate()
+
+    /// Bytes per second, smoothed over the last few seconds so the speed and
+    /// time left shown by the system don't jump around with every tick.
+    struct Rate {
+        var lastDone: UInt64 = 0
+        var lastAt: Date?
+        var bytesPerSecond: Double = 0
+
+        mutating func sample(_ done: UInt64, at now: Date = Date()) {
+            defer { lastDone = done; lastAt = now }
+            // A transfer that finished or started changes the sum: start over.
+            guard let then = lastAt, done >= lastDone else {
+                bytesPerSecond = 0
+                return
+            }
+            let dt = now.timeIntervalSince(then)
+            guard dt > 0 else { return }
+            let current = Double(done - lastDone) / dt
+            bytesPerSecond = bytesPerSecond == 0 ? current : bytesPerSecond * 0.7 + current * 0.3
+        }
+
+        mutating func reset() { self = Rate() }
+    }
 
     static func progress() -> (count: UInt32, done: UInt64, total: UInt64) {
         var done: UInt64 = 0
@@ -121,7 +251,6 @@ enum BackgroundTime {
     }
 
     static func install() {
-        registerContinued()
         let center = NotificationCenter.default
         center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated {
@@ -150,6 +279,7 @@ enum BackgroundTime {
         let p = progress()
         if p.count == 0 {
             requested = false
+            rate.reset()
             endGrace()
             finishContinued(success: true)
             return
@@ -160,7 +290,28 @@ enum BackgroundTime {
             requested = true
             submitContinued()
         }
+        rate.sample(p.done)
         updateContinued(p)
+    }
+
+    /// "2 transfers · 41.3 MB/s · 3 min left"
+    static func summary(_ p: (count: UInt32, done: UInt64, total: UInt64)) -> String {
+        var parts = [p.count == 1 ? "1 transfer" : "\(p.count) transfers"]
+        let speed = rate.bytesPerSecond
+        if speed >= 1 {
+            parts.append(ByteCountFormatter.string(fromByteCount: Int64(speed), countStyle: .file) + "/s")
+            let left = Double(p.total &- min(p.done, p.total)) / speed
+            let format = DateComponentsFormatter()
+            format.unitsStyle = .abbreviated
+            format.maximumUnitCount = left >= 3600 ? 2 : 1
+            format.allowedUnits = [.hour, .minute, .second]
+            if left < 1 {
+                parts.append("almost done")
+            } else if let text = format.string(from: left) {
+                parts.append("\(text) left")
+            }
+        }
+        return parts.joined(separator: " · ")
     }
 
     @MainActor
@@ -180,10 +331,19 @@ enum BackgroundTime {
 
     // MARK: Continued processing (iOS 26+)
 
-    static func registerContinued() {
+    /// Asks iOS to keep the transfers going after the app leaves the screen.
+    /// A continued-processing task is registered when it is requested, under
+    /// its own id (`<bundle id>.transfer.<UUID>`, matching the wildcard in
+    /// Info.plist): iOS rejects registering the wildcard itself at launch
+    /// ("not advertised in Info.plist"). Submitting without a registered
+    /// handler is an assertion failure that kills the app, so a rejected
+    /// registration submits nothing; the grace period still applies.
+    @MainActor
+    static func submitContinued() {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            BGTaskScheduler.shared.register(forTaskWithIdentifier: "\(taskPrefix).*", using: .main) { task in
+            let id = "\(taskPrefix).\(UUID().uuidString)"
+            let accepted = BGTaskScheduler.shared.register(forTaskWithIdentifier: id, using: .main) { task in
                 guard let cast = task as? BGContinuedProcessingTask else {
                     task.setTaskCompleted(success: false)
                     return
@@ -200,25 +360,16 @@ enum BackgroundTime {
                     updateContinued(progress())
                 }
             }
-        }
-        #endif
-    }
-
-    @MainActor
-    static func submitContinued() {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
+            guard accepted else { return }
             let request = BGContinuedProcessingTaskRequest(
-                identifier: "\(taskPrefix).\(UUID().uuidString)",
+                identifier: id,
                 title: "Transferring files",
                 subtitle: "FileShare keeps going in the background"
             )
             request.strategy = .fail
-            do {
-                try BGTaskScheduler.shared.submit(request)
-            } catch {
-                requested = false
-            }
+            // A refusal is not retried until these transfers end: iOS would
+            // refuse every second the same way. The grace period still applies.
+            try? BGTaskScheduler.shared.submit(request)
         }
         #endif
     }
@@ -230,8 +381,7 @@ enum BackgroundTime {
             // Progress counts kilobytes so large transfers fit comfortably.
             task.progress.totalUnitCount = Int64(max(p.total / 1024, 1))
             task.progress.completedUnitCount = Int64(min(p.done, p.total) / 1024)
-            let what = p.count == 1 ? "1 transfer" : "\(p.count) transfers"
-            task.updateTitle("Transferring files", subtitle: what)
+            task.updateTitle("Transferring files", subtitle: summary(p))
         }
         #endif
     }
@@ -251,6 +401,7 @@ enum BackgroundTime {
 enum FileShareMain {
     static func main() {
         ShareInbox.install()
+        DocumentPicker.install()
         NetworkCost.install()
         BackgroundTime.install()
         start_app()

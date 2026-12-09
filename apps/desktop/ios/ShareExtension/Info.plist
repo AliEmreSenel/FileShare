@@ -2,6 +2,9 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<!-- Shared with the share extension. Signing for a personal team rewrites it to the group it registers. -->
+	<key>FileShareAppGroup</key>
+	<string>group.io.fileshare.mobile</string>
 	<key>CFBundleDisplayName</key>
 	<string>FileShare</string>
 	<key>NSExtension</key>

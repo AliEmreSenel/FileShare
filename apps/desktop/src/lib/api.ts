@@ -167,15 +167,28 @@ export function baseName(path: string): string {
 
 export const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
 
+const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+
 export async function pickFilesOrFolders(directory: boolean): Promise<string[] | null> {
   if (isWeb) return webPickFiles(directory);
+  if (isIOS) {
+    // Opens files where they are instead of copying them into the app, so
+    // a 30 GB video sends at once and takes no extra space.
+    try {
+      return await invoke<string[] | null>('pick_in_place', { directory });
+    } catch {
+      // This build has no in-place picker: use the dialog plugin's.
+    }
+  }
   const result = await open({
     multiple: !directory,
     directory,
     title: directory ? 'Choose folder to send' : 'Choose files to send',
   });
   if (!result) return null;
-  return Array.isArray(result) ? result : [result];
+  const paths = Array.isArray(result) ? result : [result];
+  // iOS deletes the picker's copies when it likes; keep them in app storage.
+  return invoke<string[]>('claim_picked', { paths }).catch(() => paths);
 }
 
 export async function pickDestinationFolder(defaultPath?: string): Promise<string | null> {

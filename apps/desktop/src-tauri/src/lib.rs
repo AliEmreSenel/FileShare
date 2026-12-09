@@ -7,6 +7,8 @@ pub mod backend;
 #[cfg(target_os = "ios")]
 mod ios_log;
 pub mod commands;
+pub mod in_place;
+pub mod picked;
 pub mod prefs;
 pub mod qr_svg;
 pub mod share;
@@ -197,6 +199,9 @@ fn spawn_event_stream(
                             }
                         }
                         Event::TransferUpdated { transfer } => {
+                            if transfer.role == fileshare_core::wire::Role::Sender && transfer.status.is_terminal() {
+                                service.prune_picked().await;
+                            }
                             if transfer.status == Status::Completed
                                 && service.should_notify_completion()
                             {
@@ -311,6 +316,9 @@ pub fn run() {
     builder
         .setup(|app| {
             let (state_dir, download_dir) = resolve_app_dirs(app);
+            // Files sent from where they are (iOS) must be readable before
+            // the engine resumes the transfers reading them.
+            in_place::restore_all(&commands::access_dir(&state_dir));
             let connected = tauri::async_runtime::block_on(connect_backend(
                 state_dir.clone(),
                 download_dir,
@@ -327,6 +335,10 @@ pub fn run() {
             app.manage(AppState(service.clone()));
 
             service.set_share_inbox(share_inbox(app));
+            {
+                let service = service.clone();
+                tauri::async_runtime::spawn(async move { service.prune_picked().await });
+            }
 
             // Startup arguments: `fileshare://` links and files to send
             // ("Open with", "Send to", `fileshare-desktop <files>`).
@@ -381,6 +393,8 @@ pub fn run() {
             commands::get_transfer,
             commands::transfer_map,
             commands::send_files,
+            commands::claim_picked,
+            commands::pick_in_place,
             commands::accept_transfer,
             commands::reject_transfer,
             commands::pause_transfer,
