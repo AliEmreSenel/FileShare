@@ -1,19 +1,17 @@
 //! Backend selection & embedded configuration support.
 //!
 //! On desktop, connects to `fileshared` via `IpcBackend` (auto-starting the daemon
-//! if it isn't running yet) and falls back to an in-process `EmbeddedBackend`.
-//! On iOS and Android, always runs `EmbeddedBackend` inside the app sandbox.
+//! if it isn't running yet) and otherwise runs the same daemon in the app.
+//! On iOS and Android, always runs the daemon inside the app sandbox.
 #![cfg_attr(any(target_os = "ios", target_os = "android"), allow(unused))]
 
 use fileshare_core::{
-    engine::{Node, NodeBuilder, NodeConfig},
+    engine::{Node, NodeConfig},
     store::write_atomic,
-    transport::{tcp::TcpTransport, Transport},
-    Identity,
 };
 use fileshare_ipc::{
-    endpoint::default_endpoint_with_state, Backend, ConfigHandler, EmbeddedBackend, Endpoint,
-    IpcBackend, IpcError, Result as IpcResult,
+    endpoint::default_endpoint_with_state, Backend, ConfigHandler, Endpoint, IpcBackend, IpcError,
+    Result as IpcResult,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -311,8 +309,9 @@ pub struct ConnectedBackend {
     pub download_dir: PathBuf,
 }
 
-/// Connect to the daemon on desktop (auto-starting `fileshared` if absent),
-/// or fall back to an in-process `EmbeddedBackend`.
+/// On a computer: connect to `fileshared`, starting it if it isn't running,
+/// and when it can't be started, run the same daemon inside the app. Phones
+/// always run it inside the app.
 pub async fn connect_backend(
     state_dir: PathBuf,
     download_dir: PathBuf,
@@ -320,7 +319,7 @@ pub async fn connect_backend(
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
         let endpoint = default_endpoint_with_state(&state_dir);
-        if let Some(client) = try_connect_or_autostart(&endpoint).await {
+        if let Some(client) = connect_or_autostart(&endpoint).await {
             let resolved_dl = resolve_backend_download_dir(&client, &download_dir).await;
             return Ok(ConnectedBackend {
                 backend: Arc::new(client),
@@ -328,9 +327,59 @@ pub async fn connect_backend(
                 download_dir: resolved_dl,
             });
         }
+        start_in_app(&endpoint, download_dir).await
     }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        start_embedded_backend(state_dir, download_dir).await
+    }
+}
 
-    start_embedded_backend(state_dir, download_dir).await
+/// A computer without a running or startable `fileshared` (it isn't
+/// installed next to the app or on PATH): the full daemon, with its
+/// config, relays and discovery, runs in the app and serves the usual IPC
+/// endpoint, so it behaves as if `fileshared` were running.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+async fn start_in_app(endpoint: &Endpoint, download_dir: PathBuf) -> Result<ConnectedBackend, String> {
+    let opts = fileshare_daemon::DaemonOptions {
+        config_path: fileshare_daemon::config::default_config_path(),
+        state_dir: None,
+        download_dir: None,
+        socket: None,
+        tcp_bind: None,
+        display_name: None,
+        keychain: true,
+    };
+    match fileshare_daemon::start_embedded(opts).await {
+        Ok(daemon) => {
+            if let Err(e) = daemon.serve_ipc().await {
+                tracing::warn!("FileShare runs in the app without IPC: {e}");
+            }
+            let backend: Arc<dyn Backend> = daemon.backend.clone();
+            let resolved_dl = resolve_backend_download_dir(backend.as_ref(), &download_dir).await;
+            tracing::info!("running FileShare inside the app");
+            // The app owns the daemon for its whole life.
+            std::mem::forget(daemon);
+            Ok(ConnectedBackend { backend, mode: BackendMode::Embedded, download_dir: resolved_dl })
+        }
+        Err(e) => {
+            // Most likely a `fileshared` holds the state directory and is
+            // still starting: wait for its endpoint.
+            tracing::warn!("could not start FileShare in the app: {e}");
+            for _ in 0..50 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if let Ok(client) = IpcBackend::connect(endpoint.clone()).await {
+                    let resolved_dl = resolve_backend_download_dir(&client, &download_dir).await;
+                    return Ok(ConnectedBackend {
+                        backend: Arc::new(client),
+                        mode: BackendMode::Daemon,
+                        download_dir: resolved_dl,
+                    });
+                }
+            }
+            Err(format!("failed to start FileShare: {e}"))
+        }
+    }
 }
 
 /// Phones: the full daemon (rendezvous server, NAT traversal, relays,
@@ -389,61 +438,7 @@ fn enable_blip_on_first_start(config_path: &Path) {
     }
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
-pub async fn start_embedded_backend(
-    state_dir: PathBuf,
-    download_dir: PathBuf,
-) -> Result<ConnectedBackend, String> {
-    std::fs::create_dir_all(&state_dir).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&download_dir).map_err(|e| e.to_string())?;
-
-    let cfg_path = state_dir.join("embedded-config.toml");
-    let mut embedded_cfg = EmbeddedSettingsConfig::load_or_default(&cfg_path);
-    if embedded_cfg.node.download_dir.is_none() {
-        embedded_cfg.node.download_dir = Some(download_dir.clone());
-    }
-
-    let identity = Identity::load_or_create(&state_dir.join("identity.key"))
-        .map_err(|e| format!("failed to load device identity: {e}"))?;
-    let node_cfg = embedded_cfg.to_node_config(state_dir.clone(), download_dir.clone());
-    let effective_dl = node_cfg.download_dir.clone();
-
-    let bind = embedded_cfg
-        .transports
-        .tcp_bind
-        .parse()
-        .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap());
-    let tcp: Arc<dyn Transport> = Arc::new(TcpTransport { bind });
-
-    let node = NodeBuilder::new(identity, node_cfg)
-        .transport(tcp)
-        .start()
-        .await
-        .map_err(|e| format!("failed to start embedded node: {e}"))?;
-
-    let handler = Arc::new(EmbeddedConfigHandler::new(
-        node.clone(),
-        embedded_cfg,
-        cfg_path,
-        state_dir,
-        download_dir,
-    ));
-
-    let backend = Arc::new(
-        EmbeddedBackend::new(node)
-            .with_config_handler(handler)
-            .with_version(env!("CARGO_PKG_VERSION")),
-    );
-
-    Ok(ConnectedBackend {
-        backend,
-        mode: BackendMode::Embedded,
-        download_dir: effective_dl,
-    })
-}
-
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
-async fn resolve_backend_download_dir(backend: &IpcBackend, fallback: &Path) -> PathBuf {
+async fn resolve_backend_download_dir(backend: &dyn Backend, fallback: &Path) -> PathBuf {
     match backend.config_get(Some("node.download_dir".into())).await {
         Ok(val) => val
             .get("node.download_dir")
@@ -454,33 +449,41 @@ async fn resolve_backend_download_dir(backend: &IpcBackend, fallback: &Path) -> 
     }
 }
 
+/// How long a `fileshared` we started may take to open its endpoint. The
+/// first start creates the device key and opens every listener.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-async fn try_connect_or_autostart(endpoint: &Endpoint) -> Option<IpcBackend> {
+const AUTOSTART_WAIT: Duration = Duration::from_secs(20);
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+async fn connect_or_autostart(endpoint: &Endpoint) -> Option<IpcBackend> {
     match IpcBackend::connect(endpoint.clone()).await {
         Ok(client) => return Some(client),
         Err(e) if e.is_not_running() => {
             tracing::info!("fileshared not running at {endpoint}; attempting auto-start");
         }
         Err(e) => {
-            tracing::warn!("IPC connect error ({e}); falling back to embedded backend");
+            tracing::warn!("IPC connect error ({e}); running FileShare in the app");
             return None;
         }
     }
 
-    if !spawn_fileshared_detached() {
-        return None;
-    }
-
-    // Poll briefly while fileshared initializes its socket/pipe.
-    for _ in 0..25 {
-        tokio::time::sleep(Duration::from_millis(120)).await;
+    let mut child = spawn_fileshared_detached()?;
+    let step = Duration::from_millis(200);
+    let mut waited = Duration::ZERO;
+    while waited < AUTOSTART_WAIT {
+        tokio::time::sleep(step).await;
+        waited += step;
         if let Ok(client) = IpcBackend::connect(endpoint.clone()).await {
             tracing::info!("connected to auto-started fileshared at {endpoint}");
             return Some(client);
         }
+        if let Ok(Some(status)) = child.try_wait() {
+            tracing::warn!(%status, "fileshared exited while starting; running FileShare in the app");
+            return None;
+        }
     }
 
-    tracing::warn!("timed out waiting for auto-started fileshared; falling back to embedded node");
+    tracing::warn!("timed out waiting for auto-started fileshared; running FileShare in the app");
     None
 }
 
@@ -519,14 +522,34 @@ fn find_fileshared_binary() -> Option<PathBuf> {
         }
     }
 
+    // An app opened from Finder, the Dock or a desktop launcher doesn't get
+    // the shell's PATH (on macOS only /usr/bin:/bin:/usr/sbin:/sbin), so
+    // look where `fileshared` is usually installed.
+    #[cfg(unix)]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let dirs = [
+            home.as_ref().map(|h| h.join(".local/bin")),
+            home.as_ref().map(|h| h.join(".cargo/bin")),
+            Some(PathBuf::from("/opt/homebrew/bin")),
+            Some(PathBuf::from("/usr/local/bin")),
+        ];
+        for dir in dirs.into_iter().flatten() {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
     None
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-fn spawn_fileshared_detached() -> bool {
+fn spawn_fileshared_detached() -> Option<std::process::Child> {
     let Some(bin) = find_fileshared_binary() else {
         tracing::info!("fileshared binary not found next to app or on PATH");
-        return false;
+        return None;
     };
 
     let mut cmd = std::process::Command::new(&bin);
@@ -551,11 +574,11 @@ fn spawn_fileshared_detached() -> bool {
     match cmd.spawn() {
         Ok(child) => {
             tracing::info!(pid = child.id(), path = %bin.display(), "spawned fileshared");
-            true
+            Some(child)
         }
         Err(e) => {
             tracing::warn!(path = %bin.display(), "failed to spawn fileshared: {e}");
-            false
+            None
         }
     }
 }

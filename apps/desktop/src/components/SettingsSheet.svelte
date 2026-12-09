@@ -19,6 +19,7 @@
   export let onBlipChanged: () => Promise<void>;
   export let onStatusChanged: () => Promise<void>;
   export let onOpenRelays: () => void = () => {};
+  export let onRunSetup: () => void = () => {};
   export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
   export let onClose: () => void;
 
@@ -561,6 +562,8 @@
     </details>
   {/if}
 
+  <button type="button" class="btn plain setup-again" onclick={onRunSetup}>Run first-time setup again</button>
+
   <p class="version muted">
     {isWeb
       ? 'FileShare in the browser. Keep this tab open to receive files; downloads resume if it closes. This browser holds your device key: clearing its site data makes this a new device, so install the app if you want one that lasts.'
@@ -660,6 +663,11 @@
 
   details[open] summary::after {
     content: ' ⌄';
+  }
+
+  .setup-again {
+    display: block;
+    margin: 20px auto 0;
   }
 
   .version {

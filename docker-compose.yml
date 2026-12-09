@@ -3,6 +3,9 @@
 #
 #   cp .env.example .env    # then edit it
 #   docker compose up -d --build
+#
+# After editing .env, apply it with `docker compose up -d` (`restart` keeps
+# the old environment). Only variables used below reach the server.
 services:
   fileshare:
     build: .
@@ -26,6 +29,9 @@ services:
       FILESHARE_TURN_ADVERTISE_IP: ${PUBLIC_IP}
       FILESHARE_TURN_SHARED_SECRET: ${TURN_SECRET}
       FILESHARE_TURN_RELAY_PORTS: 49160-49200
+      # Relay speed per peer and across all peers, bytes/s (see .env.example).
+      FILESHARE_LIMITS_RELAY_BYTES_PER_SEC: ${RELAY_BYTES_PER_SEC:-5242880}
+      FILESHARE_RELAY_GLOBAL_BYTES_PER_SEC: ${RELAY_GLOBAL_BYTES_PER_SEC:-0}
       RUST_LOG: info
       # Optional: a config file for everything else (relay policy, quotas,
       # per-peer overrides): mount it and set FILESHARE_CONFIG.

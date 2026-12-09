@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import Sheet from './Sheet.svelte';
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
@@ -17,8 +17,13 @@
   export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
   export let onOpenSettings: () => void;
   export let onClose: () => void;
+  /** The page to open on. */
+  export let start: 'menu' | 'mycode' | 'enter' | 'nearby' = 'menu';
 
-  let view: 'menu' | 'mycode' | 'enter' | 'scan' | 'nearby' | 'blip' = 'menu';
+  let view: 'menu' | 'mycode' | 'enter' | 'scan' | 'nearby' | 'blip' = start === 'mycode' ? 'menu' : start;
+  onMount(() => {
+    if (start === 'mycode') void showCode();
+  });
 
   // Nearby devices: refresh while the list is open.
   let nearbyTimer: ReturnType<typeof setInterval> | null = null;

@@ -27,6 +27,9 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 fileshare-core.workspace = true
 fileshare-ipc.workspace = true
+# Phones run the whole daemon in the app; computers do when `fileshared`
+# can't be started.
+fileshare-daemon = { path = "../../../crates/fileshare-daemon" }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
@@ -46,10 +49,6 @@ base64.workspace = true
 libc = "0.2"
 # Bookmarks and security-scoped access for files sent in place.
 core-foundation-sys = "0.8"
-
-# Phones run the whole daemon in the app (no separate process).
-[target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
-fileshare-daemon = { path = "../../../crates/fileshare-daemon" }
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
