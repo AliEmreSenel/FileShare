@@ -17,7 +17,7 @@ use fileshare_rendezvous::{
     client::RendezvousClient,
     pool::{describe_relay_pinned, RelayPool, RelayTarget},
     proto::{Limits, RelayAccess},
-    quic::{bind_quic_server, server_tls_config, serve_quic, serve_tls_ws_listener},
+    quic::{bind_quic_server, serve_quic, serve_tls_ws_listener, server_tls_config},
     server::{Hub, HubConfig, RelayPolicyConfig},
 };
 use serde::{Deserialize, Serialize};
@@ -80,7 +80,7 @@ impl ServeStatus {
                 s.discovered.push(entry);
             }
             if s.discovered.len() > MAX_DISCOVERED {
-                s.discovered.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+                s.discovered.sort_by_key(|a| std::cmp::Reverse(a.last_seen));
                 s.discovered.truncate(MAX_DISCOVERED);
             }
         });
@@ -133,7 +133,11 @@ fn announce_urls(public_url: Option<&str>, listen: Option<SocketAddr>) -> Vec<St
             let ip = if addr.ip().is_unspecified() {
                 std::net::UdpSocket::bind("0.0.0.0:0")
                     .ok()
-                    .and_then(|s| s.connect("192.0.2.1:80").ok().and_then(|_| s.local_addr().ok()))
+                    .and_then(|s| {
+                        s.connect("192.0.2.1:80")
+                            .ok()
+                            .and_then(|_| s.local_addr().ok())
+                    })
                     .map(|a| a.ip())
                     .filter(|ip| !ip.is_unspecified())
             } else {
@@ -274,7 +278,8 @@ async fn advertise_loop(
     let _ = &lan;
     let _ = (&policy_groups, policy_access);
     #[cfg(feature = "nat")]
-    let _mapping = fileshare_nat::port_mapping::RouterMapping::start_tcp(port, "FileShare relay").ok();
+    let _mapping =
+        fileshare_nat::port_mapping::RouterMapping::start_tcp(port, "FileShare relay").ok();
     #[cfg(feature = "discovery-mainline")]
     let directory = if cfg.relay.advertise {
         fileshare_discovery::relay_directory::RelayDirectory::new()
@@ -348,17 +353,16 @@ async fn advertise_loop(
                     };
                     if let Ok(signed) = ann.sign(&identity) {
                         #[cfg(feature = "discovery-nostr")]
-                        if !cfg.discovery.nostr_relays.is_empty() {
-                            if fileshare_discovery::nostr::publish_relay_announcement(
+                        if !cfg.discovery.nostr_relays.is_empty()
+                            && fileshare_discovery::nostr::publish_relay_announcement(
                                 &cfg.discovery.nostr_relays,
                                 &identity,
                                 &signed,
                             )
                             .await
                             .is_ok()
-                            {
-                                advertised = true;
-                            }
+                        {
+                            advertised = true;
                         }
                         #[cfg(feature = "discovery-lan")]
                         if let Some(ref lan_disc) = lan {
@@ -371,7 +375,9 @@ async fn advertise_loop(
             }
         }
         let _ = advertise;
-        let share = public_url.as_ref().map(|u| format!("{u}#{}", identity.peer_id()));
+        let share = public_url
+            .as_ref()
+            .map(|u| format!("{u}#{}", identity.peer_id()));
         status.update(|s| {
             s.reachable = reachable;
             s.public_url = public_url.clone();
@@ -415,7 +421,9 @@ async fn discover_inner(
     identity: &Identity,
     node: Option<&Node>,
     lan: Option<&crate::plugins::LanHandle>,
-    #[cfg(feature = "discovery-mainline")] directory: Option<&fileshare_discovery::relay_directory::RelayDirectory>,
+    #[cfg(feature = "discovery-mainline")] directory: Option<
+        &fileshare_discovery::relay_directory::RelayDirectory,
+    >,
     status: &ServeStatus,
 ) -> Vec<(DiscoveredRelay, Limits)> {
     #[cfg(not(feature = "discovery-lan"))]
@@ -546,10 +554,14 @@ async fn discover_inner(
                 match describe_relay_pinned(&c.primary, c.expected, Duration::from_secs(3)).await {
                     Ok(res) => (c.primary, res),
                     Err(_) => match c.fallback {
-                        Some(fb) => match describe_relay_pinned(&fb, c.expected, Duration::from_secs(3)).await {
-                            Ok(res) => (fb, res),
-                            Err(_) => return None,
-                        },
+                        Some(fb) => {
+                            match describe_relay_pinned(&fb, c.expected, Duration::from_secs(3))
+                                .await
+                            {
+                                Ok(res) => (fb, res),
+                                Err(_) => return None,
+                            }
+                        }
                         None => return None,
                     },
                 };
@@ -645,7 +657,8 @@ pub fn spawn_finder(
                 )
                 .await;
                 #[cfg(not(feature = "discovery-mainline"))]
-                let found = discover_inner(&cfg_snap, &identity, Some(&node), lan.as_ref(), &status).await;
+                let found =
+                    discover_inner(&cfg_snap, &identity, Some(&node), lan.as_ref(), &status).await;
 
                 let now = now_secs();
                 for (entry, limits) in found {
@@ -662,7 +675,10 @@ pub fn spawn_finder(
                         RelayAccess::Open => true,
                         RelayAccess::Pass => passes.iter().any(|p| {
                             limits.pass_issuers.contains(&p.body.issuer)
-                                && p.body.group.as_ref().is_none_or(|g| limits.groups.contains(g))
+                                && p.body
+                                    .group
+                                    .as_ref()
+                                    .is_none_or(|g| limits.groups.contains(g))
                                 && now < p.body.not_after
                         }),
                         RelayAccess::Allowlist => true,
@@ -721,7 +737,9 @@ mod tests {
         cfg.relay.serve = RelayServe::On;
         cfg.relay.listen = "127.0.0.1:0".parse().unwrap();
         cfg.relay.advertise = false;
-        cfg.relay.policy.insert("access".into(), toml::Value::String("open".into()));
+        cfg.relay
+            .policy
+            .insert("access".into(), toml::Value::String("open".into()));
 
         let shared_cfg = Arc::new(RwLock::new(cfg));
         let (shut_tx, shut_rx) = watch::channel(false);

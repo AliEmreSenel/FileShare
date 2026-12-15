@@ -18,7 +18,11 @@ async fn daemon_binary_serves_ipc_persists_config_and_shuts_down_cleanly() {
         dir.path().join("daemon.sock").to_str().unwrap().to_string()
     };
     // Keep the test offline: no default public server, no LAN traffic.
-    std::fs::write(&cfg, "[discovery]\nrendezvous = false\nlan = false\n\n[transports]\nrelay = false\n").unwrap();
+    std::fs::write(
+        &cfg,
+        "[discovery]\nrendezvous = false\nlan = false\n\n[transports]\nrelay = false\n",
+    )
+    .unwrap();
 
     let bin = env!("CARGO_BIN_EXE_fileshared");
     let mut child = Command::new(bin)
@@ -117,7 +121,11 @@ async fn daemon_binary_serves_ipc_persists_config_and_shuts_down_cleanly() {
 async fn daemon_in_an_app_serves_relay_methods_and_ipc() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path().join("daemon.toml");
-    std::fs::write(&cfg, "[discovery]\nrendezvous = false\nlan = false\n\n[transports]\nrelay = false\n").unwrap();
+    std::fs::write(
+        &cfg,
+        "[discovery]\nrendezvous = false\nlan = false\n\n[transports]\nrelay = false\n",
+    )
+    .unwrap();
     let sock = if cfg!(windows) {
         format!("fileshare-daemon-app-test-{}", std::process::id())
     } else {
@@ -135,13 +143,25 @@ async fn daemon_in_an_app_serves_relay_methods_and_ipc() {
     .await
     .unwrap();
 
-    let listed = daemon.backend.call_ext("relay.list", serde_json::json!({})).await.unwrap();
+    let listed = daemon
+        .backend
+        .call_ext("relay.list", serde_json::json!({}))
+        .await
+        .unwrap();
     assert!(listed.is_object(), "relay.list: {listed}");
 
     daemon.serve_ipc().await.unwrap();
-    let client = IpcBackend::connect(Endpoint::from_user_arg(&sock)).await.unwrap();
-    assert_eq!(client.status().await.unwrap().name.as_deref(), Some("InApp"));
-    let listed = client.call_ext("relay.list", serde_json::json!({})).await.unwrap();
+    let client = IpcBackend::connect(Endpoint::from_user_arg(&sock))
+        .await
+        .unwrap();
+    assert_eq!(
+        client.status().await.unwrap().name.as_deref(),
+        Some("InApp")
+    );
+    let listed = client
+        .call_ext("relay.list", serde_json::json!({}))
+        .await
+        .unwrap();
     assert!(listed.is_object(), "relay.list over IPC: {listed}");
     daemon.shutdown();
 }

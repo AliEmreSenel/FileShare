@@ -77,7 +77,11 @@ impl SimRng {
         if ns == 0 {
             return Duration::ZERO;
         }
-        let sampled = self.inner.lock().unwrap().random_range(0..=ns.min(u64::MAX as u128) as u64);
+        let sampled = self
+            .inner
+            .lock()
+            .unwrap()
+            .random_range(0..=ns.min(u64::MAX as u128) as u64);
         Duration::from_nanos(sampled)
     }
 

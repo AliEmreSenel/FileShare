@@ -35,8 +35,11 @@ impl Server {
         let hub = Hub::new(id.clone(), config);
         let app = Router::new().route("/v2/ws", axum_handler(hub.clone()));
         tokio::spawn(async move {
-            let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-                .await;
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
         Self { addr, hub, id }
     }
@@ -49,7 +52,9 @@ impl Server {
         let mut cfg = ClientConfig::new(self.url());
         cfg.passes = passes;
         cfg.expected_server = Some(self.id.peer_id());
-        RendezvousClient::connect_with_config(cfg, id.clone()).await.unwrap()
+        RendezvousClient::connect_with_config(cfg, id.clone())
+            .await
+            .unwrap()
     }
 }
 
@@ -59,7 +64,11 @@ impl Drop for Server {
     }
 }
 
-fn pass_for(issuer: &Identity, subject: &Identity, f: impl FnOnce(&mut RelayPassBody)) -> SignedRelayPass {
+fn pass_for(
+    issuer: &Identity,
+    subject: &Identity,
+    f: impl FnOnce(&mut RelayPassBody),
+) -> SignedRelayPass {
     let mut body = RelayPassBody::new(issuer.peer_id(), subject.peer_id(), now_secs(), 3_600);
     f(&mut body);
     body.sign(issuer).unwrap()
@@ -68,7 +77,10 @@ fn pass_for(issuer: &Identity, subject: &Identity, f: impl FnOnce(&mut RelayPass
 async fn connect_pair(a: &RendezvousClient, b: &RendezvousClient) -> Option<(Link, Link)> {
     let mut lb = b.listen().await.unwrap();
     let out = a.dial(&b.relay_address()).await.ok()?;
-    let inc = tokio::time::timeout(Duration::from_secs(3), lb.accept()).await.ok()?.ok()?;
+    let inc = tokio::time::timeout(Duration::from_secs(3), lb.accept())
+        .await
+        .ok()?
+        .ok()?;
     Some((out, inc))
 }
 
@@ -83,9 +95,20 @@ fn pass_mode(issuer: &Identity) -> HubConfig {
 async fn pass_holders_relay_and_stay_reachable_by_anyone() {
     let owner = Identity::generate();
     let srv = Server::start(pass_mode(&owner)).await;
-    let (friend, stranger, other) = (Identity::generate(), Identity::generate(), Identity::generate());
+    let (friend, stranger, other) = (
+        Identity::generate(),
+        Identity::generate(),
+        Identity::generate(),
+    );
 
-    let c_friend = srv.client(&friend, vec![pass_for(&owner, &friend, |b| b.label = Some("friends".into()))]).await;
+    let c_friend = srv
+        .client(
+            &friend,
+            vec![pass_for(&owner, &friend, |b| {
+                b.label = Some("friends".into())
+            })],
+        )
+        .await;
     let c_stranger = srv.client(&stranger, vec![]).await;
     let c_other = srv.client(&other, vec![]).await;
 
@@ -100,15 +123,23 @@ async fn pass_holders_relay_and_stay_reachable_by_anyone() {
     assert!(!c_stranger.relay_usage().await.unwrap().authorized);
 
     // Authorized opener, and an authorized target dialled by a stranger.
-    let (mut a, mut b) = connect_pair(&c_friend, &c_stranger).await.expect("friend -> stranger");
+    let (mut a, mut b) = connect_pair(&c_friend, &c_stranger)
+        .await
+        .expect("friend -> stranger");
     a.io.write_all(b"hello").await.unwrap();
     let mut buf = [0u8; 5];
     b.io.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, b"hello");
-    assert!(connect_pair(&c_stranger, &c_friend).await.is_some(), "stranger -> friend");
+    assert!(
+        connect_pair(&c_stranger, &c_friend).await.is_some(),
+        "stranger -> friend"
+    );
 
     // Two strangers cannot use the relay.
-    assert!(connect_pair(&c_stranger, &c_other).await.is_none(), "stranger -> stranger");
+    assert!(
+        connect_pair(&c_stranger, &c_other).await.is_none(),
+        "stranger -> stranger"
+    );
 }
 
 #[tokio::test]
@@ -118,17 +149,35 @@ async fn require_both_and_bad_passes() {
     cfg.relay.require = RelayRequire::Both;
     let relay_id = Identity::generate();
     let srv = Server::start_with(relay_id.clone(), cfg).await;
-    let (a, b, c, d) = (Identity::generate(), Identity::generate(), Identity::generate(), Identity::generate());
+    let (a, b, c, d) = (
+        Identity::generate(),
+        Identity::generate(),
+        Identity::generate(),
+        Identity::generate(),
+    );
     let rogue = Identity::generate();
 
-    let ca = srv.client(&a, vec![pass_for(&owner, &a, |x| x.relay = Some(relay_id.peer_id()))]).await;
+    let ca = srv
+        .client(
+            &a,
+            vec![pass_for(&owner, &a, |x| x.relay = Some(relay_id.peer_id()))],
+        )
+        .await;
     let cb = srv.client(&b, vec![pass_for(&owner, &b, |_| {})]).await;
     // Bound to another relay, and signed by an untrusted key.
-    let cc = srv.client(&c, vec![pass_for(&owner, &c, |x| x.relay = Some(rogue.peer_id()))]).await;
+    let cc = srv
+        .client(
+            &c,
+            vec![pass_for(&owner, &c, |x| x.relay = Some(rogue.peer_id()))],
+        )
+        .await;
     let cd = srv.client(&d, vec![pass_for(&rogue, &d, |_| {})]).await;
 
     assert!(connect_pair(&ca, &cb).await.is_some());
-    assert!(connect_pair(&ca, &cc).await.is_none(), "both must be authorized");
+    assert!(
+        connect_pair(&ca, &cc).await.is_none(),
+        "both must be authorized"
+    );
     assert!(connect_pair(&cd, &ca).await.is_none());
     assert!(!cc.relay_usage().await.unwrap().authorized);
     assert!(!cd.relay_usage().await.unwrap().authorized);
@@ -156,9 +205,19 @@ async fn daily_quota_is_charged_to_the_authorized_side() {
     let srv = Server::start(cfg).await;
     let (friend, stranger) = (Identity::generate(), Identity::generate());
     // The pass lowers the friend's daily quota to 32 KiB.
-    let c_friend = srv.client(&friend, vec![pass_for(&owner, &friend, |b| b.daily_bytes = Some(32 * 1024))]).await;
+    let c_friend = srv
+        .client(
+            &friend,
+            vec![pass_for(&owner, &friend, |b| {
+                b.daily_bytes = Some(32 * 1024)
+            })],
+        )
+        .await;
     let c_stranger = srv.client(&stranger, vec![]).await;
-    assert_eq!(c_friend.relay_usage().await.unwrap().day_limit, Some(32 * 1024));
+    assert_eq!(
+        c_friend.relay_usage().await.unwrap().day_limit,
+        Some(32 * 1024)
+    );
 
     // The stranger sends; the friend (the only authorized side) pays.
     let (mut out, mut inc) = connect_pair(&c_stranger, &c_friend).await.unwrap();
@@ -187,7 +246,10 @@ async fn daily_quota_is_charged_to_the_authorized_side() {
     let fu = c_friend.relay_usage().await.unwrap();
     assert!(fu.day_bytes >= 32 * 1024);
     assert_eq!(c_stranger.relay_usage().await.unwrap().day_bytes, 0);
-    assert!(connect_pair(&c_stranger, &c_friend).await.is_none(), "over quota");
+    assert!(
+        connect_pair(&c_stranger, &c_friend).await.is_none(),
+        "over quota"
+    );
 
     // Usage survives a restart through the snapshot.
     let snap = srv.hub.relay_usage_snapshot();
@@ -200,14 +262,29 @@ async fn daily_quota_is_charged_to_the_authorized_side() {
 
 #[tokio::test]
 async fn allowlist_denylist_and_overrides() {
-    let (vip, plain, banned) = (Identity::generate(), Identity::generate(), Identity::generate());
+    let (vip, plain, banned) = (
+        Identity::generate(),
+        Identity::generate(),
+        Identity::generate(),
+    );
     let mut cfg = HubConfig::default();
     cfg.relay.access = RelayAccess::Allowlist;
     cfg.relay.peers.insert(
         vip.peer_id(),
-        PeerLimits { allow: Some(true), bytes_per_sec: Some(123_456), max_channels: Some(3), ..Default::default() },
+        PeerLimits {
+            allow: Some(true),
+            bytes_per_sec: Some(123_456),
+            max_channels: Some(3),
+            ..Default::default()
+        },
     );
-    cfg.relay.peers.insert(banned.peer_id(), PeerLimits { allow: Some(false), ..Default::default() });
+    cfg.relay.peers.insert(
+        banned.peer_id(),
+        PeerLimits {
+            allow: Some(false),
+            ..Default::default()
+        },
+    );
     let srv = Server::start(cfg).await;
     let c_vip = srv.client(&vip, vec![]).await;
     let c_plain = srv.client(&plain, vec![]).await;
@@ -217,7 +294,10 @@ async fn allowlist_denylist_and_overrides() {
     assert!(u.authorized);
     assert_eq!((u.bytes_per_sec, u.max_channels), (123_456, 3));
     assert!(connect_pair(&c_plain, &c_vip).await.is_some());
-    assert!(connect_pair(&c_vip, &c_banned).await.is_none(), "banned peers are not even targets");
+    assert!(
+        connect_pair(&c_vip, &c_banned).await.is_none(),
+        "banned peers are not even targets"
+    );
     assert!(connect_pair(&c_plain, &c_banned).await.is_none());
 }
 
@@ -232,7 +312,10 @@ async fn global_channel_cap() {
         cs.push(srv.client(id, vec![]).await);
     }
     let _first = connect_pair(&cs[0], &cs[1]).await.expect("first channel");
-    assert!(connect_pair(&cs[2], &cs[3]).await.is_none(), "second channel exceeds the global cap");
+    assert!(
+        connect_pair(&cs[2], &cs[3]).await.is_none(),
+        "second channel exceeds the global cap"
+    );
 }
 
 async fn first_frame(url: &str) -> ServerMsg {
@@ -245,8 +328,10 @@ async fn first_frame(url: &str) -> ServerMsg {
 
 #[tokio::test]
 async fn per_ip_and_global_connection_caps() {
-    let mut cfg = HubConfig::default();
-    cfg.max_connections_per_ip = 2;
+    let cfg = HubConfig {
+        max_connections_per_ip: 2,
+        ..Default::default()
+    };
     let srv = Server::start(cfg).await;
     // Two sessions that never authenticate still hold their slots.
     let (mut w1, _) = connect_async(srv.url()).await.unwrap();
@@ -260,20 +345,33 @@ async fn per_ip_and_global_connection_caps() {
     drop((w1, w2));
     // Slots are released when sessions end.
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(matches!(first_frame(&srv.url()).await, ServerMsg::Challenge { .. }));
+    assert!(matches!(
+        first_frame(&srv.url()).await,
+        ServerMsg::Challenge { .. }
+    ));
 
-    let mut cfg = HubConfig::default();
-    cfg.max_total_connections = 1;
+    let cfg = HubConfig {
+        max_total_connections: 1,
+        ..Default::default()
+    };
     let srv = Server::start(cfg).await;
     let (mut w, _) = connect_async(srv.url()).await.unwrap();
     assert!(matches!(w.next().await, Some(Ok(Message::Text(_)))));
-    assert!(matches!(first_frame(&srv.url()).await, ServerMsg::Error { .. }));
+    assert!(matches!(
+        first_frame(&srv.url()).await,
+        ServerMsg::Error { .. }
+    ));
 }
 
 #[tokio::test]
 async fn global_bandwidth_cap_throttles() {
-    let mut cfg = HubConfig::default();
-    cfg.limits = Limits { relay_bytes_per_sec: 10 << 20, ..Limits::default() };
+    let mut cfg = HubConfig {
+        limits: Limits {
+            relay_bytes_per_sec: 10 << 20,
+            ..Limits::default()
+        },
+        ..Default::default()
+    };
     cfg.relay.global_bytes_per_sec = 16 * 1024;
     let srv = Server::start(cfg).await;
     let (a, b) = (Identity::generate(), Identity::generate());
@@ -286,8 +384,15 @@ async fn global_bandwidth_cap_throttles() {
     });
     out.io.write_all(&vec![1u8; 48 * 1024]).await.unwrap();
     out.io.flush().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), reader).await.unwrap().unwrap();
-    assert!(start.elapsed() >= Duration::from_millis(1500), "{:?}", start.elapsed());
+    tokio::time::timeout(Duration::from_secs(10), reader)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        start.elapsed() >= Duration::from_millis(1500),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 #[tokio::test]
@@ -299,13 +404,23 @@ async fn passes_can_be_presented_mid_session() {
     let cb = srv.client(&b, vec![]).await;
     assert!(connect_pair(&ca, &cb).await.is_none());
 
-    let usage = ca.set_passes(vec![pass_for(&owner, &a, |x| x.bytes_per_sec = Some(777_777))]).await.unwrap().unwrap();
+    let usage = ca
+        .set_passes(vec![pass_for(&owner, &a, |x| {
+            x.bytes_per_sec = Some(777_777)
+        })])
+        .await
+        .unwrap()
+        .unwrap();
     assert!(usage.authorized);
     assert_eq!(usage.bytes_per_sec, 777_777);
     assert!(connect_pair(&ca, &cb).await.is_some());
 
     // Passes for other subjects or untrusted issuers are filtered out.
-    let usage = ca.set_passes(vec![pass_for(&owner, &b, |_| {})]).await.unwrap().unwrap();
+    let usage = ca
+        .set_passes(vec![pass_for(&owner, &b, |_| {})])
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!usage.authorized);
 }
 
@@ -314,11 +429,18 @@ mod pool {
     use fileshare_core::transport::Address;
     use fileshare_rendezvous::pool::{RelayPool, RelayTarget};
 
-    async fn echo_once(pool_a: &RelayPool, listener_b: &mut Box<dyn fileshare_core::transport::Listener>, addr: &Address) -> bool {
-        let Ok(Ok(mut out)) = tokio::time::timeout(Duration::from_secs(5), pool_a.dial(addr)).await else {
+    async fn echo_once(
+        pool_a: &RelayPool,
+        listener_b: &mut Box<dyn fileshare_core::transport::Listener>,
+        addr: &Address,
+    ) -> bool {
+        let Ok(Ok(mut out)) = tokio::time::timeout(Duration::from_secs(5), pool_a.dial(addr)).await
+        else {
             return false;
         };
-        let Ok(Ok(mut inc)) = tokio::time::timeout(Duration::from_secs(3), listener_b.accept()).await else {
+        let Ok(Ok(mut inc)) =
+            tokio::time::timeout(Duration::from_secs(3), listener_b.accept()).await
+        else {
             return false;
         };
         out.io.write_all(b"ping").await.unwrap();
@@ -343,17 +465,26 @@ mod pool {
 
         let via1 = pb.address_via(&b1);
         let via2 = pb.address_via(&b2);
-        assert_eq!(RelayTarget::parse(&via2).unwrap().relay, Some(s2.id.peer_id()));
+        assert_eq!(
+            RelayTarget::parse(&via2).unwrap().relay,
+            Some(s2.id.peer_id())
+        );
         assert_eq!(lb.addresses().len(), 2);
 
         // Through the shared home relay, and through s2 (not configured on A).
         assert!(echo_once(&pa, &mut lb, &via1).await, "via home relay");
-        assert!(echo_once(&pa, &mut lb, &via2).await, "via on-demand pinned relay");
+        assert!(
+            echo_once(&pa, &mut lb, &via2).await,
+            "via on-demand pinned relay"
+        );
 
         // A relay answering with another key is refused.
         let mut wrong = RelayTarget::parse(&via2).unwrap();
         wrong.relay = Some(Identity::generate().peer_id());
-        assert!(!echo_once(&pa, &mut lb, &wrong.to_address()).await, "impostor relay");
+        assert!(
+            !echo_once(&pa, &mut lb, &wrong.to_address()).await,
+            "impostor relay"
+        );
     }
 }
 
@@ -368,7 +499,12 @@ async fn probe_dials_back_to_the_callers_own_address() {
     assert!(url.starts_with("ws://127.0.0.1:"), "{url}");
 
     // Nothing listening there.
-    let free = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let free = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     assert!(c.probe(free).await.is_err());
     assert!(c.probe(0).await.is_err());
 }

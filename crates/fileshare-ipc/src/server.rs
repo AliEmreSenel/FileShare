@@ -50,7 +50,9 @@ pub(crate) async fn read_line_limited<R: AsyncBufRead + Unpin>(
     if buf.last() == Some(&b'\r') {
         buf.pop();
     }
-    String::from_utf8(buf).map(Some).map_err(|_| IpcError::Protocol("non-UTF8 IPC frame".into()))
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| IpcError::Protocol("non-UTF8 IPC frame".into()))
 }
 
 pub struct IpcServer {
@@ -352,9 +354,13 @@ where
                                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                                     }
                                 };
-                                if let Some(json) = encode_event_notification(ev, ev_backend.as_ref()) {
+                                if let Some(json) =
+                                    encode_event_notification(ev, ev_backend.as_ref())
+                                {
                                     if tx.try_send(json).is_err() {
-                                        tracing::debug!("IPC subscriber outbound queue full; dropping event");
+                                        tracing::debug!(
+                                            "IPC subscriber outbound queue full; dropping event"
+                                        );
                                     }
                                 }
                             }
@@ -414,10 +420,16 @@ where
 
 fn encode_event_notification(ev: Event, backend: &dyn Backend) -> Option<String> {
     let tid = match &ev {
-        Event::OfferReceived { transfer } | Event::TransferUpdated { transfer } => Some(transfer.id),
+        Event::OfferReceived { transfer } | Event::TransferUpdated { transfer } => {
+            Some(transfer.id)
+        }
         Event::Progress { id, .. } | Event::FileCompleted { id, .. } => Some(*id),
         Event::Warning { id, .. } => *id,
-        Event::SessionUp { .. } | Event::SessionDown { .. } | Event::PeerUpdated { .. } => None,
+        Event::SessionUp { .. }
+        | Event::SessionDown { .. }
+        | Event::PeerUpdated { .. }
+        | Event::CodeUsed { .. }
+        | Event::CodeBurned { .. } => None,
     };
     let blip_meta = tid.and_then(|id| backend.blip_transfer_meta(id));
     let notif = RpcNotification::event(ev);
@@ -427,10 +439,7 @@ fn encode_event_notification(ev: Event, backend: &dyn Backend) -> Option<String>
     let mut val = serde_json::to_value(&notif).ok()?;
     if let Some(params) = val.get_mut("params").and_then(|v| v.as_object_mut()) {
         params.insert("protocol".into(), serde_json::Value::String("blip".into()));
-        params.insert(
-            "blip_user_id".into(),
-            serde_json::Value::String(user_id),
-        );
+        params.insert("blip_user_id".into(), serde_json::Value::String(user_id));
         params.insert(
             "blip_device_id".into(),
             serde_json::Value::String(device_id),
@@ -459,7 +468,9 @@ fn create_owner_only_pipe(
     use windows_sys::Win32::{
         Foundation::LocalFree,
         Security::{
-            Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
             PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
         },
     };
@@ -489,7 +500,10 @@ fn create_owner_only_pipe(
         ServerOptions::new()
             .first_pipe_instance(first)
             .reject_remote_clients(true)
-            .create_with_security_attributes_raw(name, &mut sa as *mut SECURITY_ATTRIBUTES as *mut std::ffi::c_void)
+            .create_with_security_attributes_raw(
+                name,
+                &mut sa as *mut SECURITY_ATTRIBUTES as *mut std::ffi::c_void,
+            )
     };
     // SAFETY: `sd` was allocated by ConvertStringSecurityDescriptor...W.
     unsafe { LocalFree(sd as _) };

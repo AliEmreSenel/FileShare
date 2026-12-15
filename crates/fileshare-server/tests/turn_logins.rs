@@ -25,7 +25,11 @@ async fn hub(config: HubConfig) -> (Arc<Hub>, String, Identity) {
     let hub = Hub::new(id.clone(), config);
     let app = Router::new().route("/v2/ws", axum_handler(hub.clone()));
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
     });
     (hub, format!("ws://{addr}/v2/ws"), id)
 }
@@ -33,7 +37,10 @@ async fn hub(config: HubConfig) -> (Arc<Hub>, String, Identity) {
 fn turn_server(ports: (u16, u16)) -> SocketAddr {
     let socket = Arc::new(NativeSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap());
     let addr = socket.local_addr().unwrap();
-    let creds = Credentials { users: Default::default(), rest_secret: Some(SECRET.to_vec()) };
+    let creds = Credentials {
+        users: Default::default(),
+        rest_secret: Some(SECRET.to_vec()),
+    };
     let mut config = TurnConfig::new("fileshare.test", creds, addr.ip());
     config.allow_private_peers = true;
     config.relay_ports = Some(ports);
@@ -76,10 +83,15 @@ async fn issued_turn_logins_allocate_on_the_relay_and_respect_relay_access() {
     let member = Identity::generate();
     let mut cfg = ClientConfig::new(&url);
     cfg.expected_server = Some(server_id.peer_id());
-    cfg.passes = vec![RelayPassBody::new(issuer_key.peer_id(), member.peer_id(), now_secs(), 3_600)
-        .sign(&issuer_key)
-        .unwrap()];
-    let client = RendezvousClient::connect_with_config(cfg, member.clone()).await.unwrap();
+    cfg.passes =
+        vec![
+            RelayPassBody::new(issuer_key.peer_id(), member.peer_id(), now_secs(), 3_600)
+                .sign(&issuer_key)
+                .unwrap(),
+        ];
+    let client = RendezvousClient::connect_with_config(cfg, member.clone())
+        .await
+        .unwrap();
     let logins = client.cached_turn_credentials();
     assert_eq!(logins.len(), 1);
     let login = &logins[0];
@@ -97,17 +109,26 @@ async fn issued_turn_logins_allocate_on_the_relay_and_respect_relay_access() {
     endpoint.allow_private_peers = true;
     let allocation = TurnClient::allocate(&quic, endpoint).await.unwrap();
     let port = allocation.address().port();
-    assert!((ports.0..=ports.1).contains(&port), "relay port {port} outside {ports:?}");
+    assert!(
+        (ports.0..=ports.1).contains(&port),
+        "relay port {port} outside {ports:?}"
+    );
 
     // A tampered login is refused.
-    let forged = TurnEndpoint::new(turn_addr, login.username.replace(':', ":x"), login.password.clone());
+    let forged = TurnEndpoint::new(
+        turn_addr,
+        login.username.replace(':', ":x"),
+        login.password.clone(),
+    );
     assert!(TurnClient::allocate(&quic, forged).await.is_err());
 
     // Without a pass the peer may not relay, so it gets no TURN login either.
     let stranger = Identity::generate();
     let mut cfg = ClientConfig::new(&url);
     cfg.expected_server = Some(server_id.peer_id());
-    let client = RendezvousClient::connect_with_config(cfg, stranger).await.unwrap();
+    let client = RendezvousClient::connect_with_config(cfg, stranger)
+        .await
+        .unwrap();
     assert!(client.cached_turn_credentials().is_empty());
     assert!(client.turn_credentials().await.unwrap().is_empty());
 }
@@ -115,16 +136,25 @@ async fn issued_turn_logins_allocate_on_the_relay_and_respect_relay_access() {
 #[tokio::test]
 async fn hubs_without_turn_issue_nothing() {
     let (_hub, url, _) = hub(HubConfig::default()).await;
-    let client = RendezvousClient::connect(&url, Identity::generate()).await.unwrap();
+    let client = RendezvousClient::connect(&url, Identity::generate())
+        .await
+        .unwrap();
     assert!(client.cached_turn_credentials().is_empty());
     assert!(client.turn_credentials().await.unwrap().is_empty());
 }
 
 #[test]
 fn issued_password_is_turn_rest() {
-    let issuer = TurnIssuer { secret: SECRET.to_vec(), urls: vec!["turn:x:1".into()], ttl: Duration::from_secs(600) };
+    let issuer = TurnIssuer {
+        secret: SECRET.to_vec(),
+        urls: vec!["turn:x:1".into()],
+        ttl: Duration::from_secs(600),
+    };
     let peer = Identity::generate().peer_id();
     let c = issuer.credential(&peer, 1_000);
     assert_eq!(c.username, format!("1600:{peer}"));
-    assert_eq!(c.password, turn::rest_password(SECRET, &c.username).unwrap());
+    assert_eq!(
+        c.password,
+        turn::rest_password(SECRET, &c.username).unwrap()
+    );
 }

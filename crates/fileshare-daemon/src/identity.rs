@@ -32,7 +32,13 @@ pub fn delete_identity_keychain(account: &str) {
     keychain::delete(account);
     #[cfg(target_os = "android")]
     android_keystore::delete(account);
-    #[cfg(not(any(target_os = "macos", target_os = "ios", windows, target_os = "linux", target_os = "android")))]
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        windows,
+        target_os = "linux",
+        target_os = "android"
+    )))]
     let _ = account;
 }
 
@@ -50,7 +56,9 @@ mod android_keystore {
 
     const BRIDGE: &str = "io.fileshare.desktop.KeystoreBridge";
 
-    fn with_bridge<R>(f: impl FnOnce(&mut JNIEnv, &JClass, &JObject) -> jni::errors::Result<R>) -> Option<R> {
+    fn with_bridge<R>(
+        f: impl FnOnce(&mut JNIEnv, &JClass, &JObject) -> jni::errors::Result<R>,
+    ) -> Option<R> {
         let ctx = ndk_context::android_context();
         if ctx.vm().is_null() || ctx.context().is_null() {
             return None;
@@ -68,7 +76,12 @@ mod android_keystore {
                 .l()?;
             let name = env.new_string(BRIDGE)?;
             let class: JClass = env
-                .call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[JValue::Object(&name)])?
+                .call_method(
+                    &loader,
+                    "loadClass",
+                    "(Ljava/lang/String;)Ljava/lang/Class;",
+                    &[JValue::Object(&name)],
+                )?
                 .l()?
                 .into();
             f(&mut env, &class, &context)
@@ -109,7 +122,11 @@ mod android_keystore {
                 class,
                 "sealSeed",
                 "(Landroid/content/Context;Ljava/lang/String;[B)Z",
-                &[JValue::Object(context), JValue::Object(&s), JValue::Object(&arr)],
+                &[
+                    JValue::Object(context),
+                    JValue::Object(&s),
+                    JValue::Object(&arr),
+                ],
             )?
             .z()
         })
@@ -153,7 +170,9 @@ mod keychain {
         let entry = match keyring::Entry::new(SERVICE, account) {
             Ok(e) => e,
             Err(e) => {
-                tracing::warn!("system keychain unavailable ({e}); keeping the device key in a file only");
+                tracing::warn!(
+                    "system keychain unavailable ({e}); keeping the device key in a file only"
+                );
                 return Identity::load_or_create(path);
             }
         };
@@ -184,10 +203,15 @@ mod keychain {
             let _ = entry.delete_credential();
         }
     }
-
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios", windows, target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    windows,
+    target_os = "linux",
+    target_os = "android"
+))]
 /// Make the file match the keychain (after a reinstall it is missing).
 pub(crate) fn restore_file(path: &Path, id: &Identity) {
     if let Ok(bytes) = std::fs::read(path) {
@@ -195,7 +219,11 @@ pub(crate) fn restore_file(path: &Path, id: &Identity) {
             return;
         }
         let old = path.with_extension("key.replaced");
-        tracing::warn!("{} differs from the keychain key; moving it to {}", path.display(), old.display());
+        tracing::warn!(
+            "{} differs from the keychain key; moving it to {}",
+            path.display(),
+            old.display()
+        );
         let _ = std::fs::rename(path, &old);
     }
     if let Some(dir) = path.parent() {
@@ -220,7 +248,10 @@ mod tests {
     fn keychain_load_falls_back_gracefully_without_secret_service() {
         let dir = tempfile::tempdir().unwrap();
         let key_path = dir.path().join("identity.key");
-        let acct = format!("test-ephemeral-{}", fileshare_core::manifest::TransferId::random());
+        let acct = format!(
+            "test-ephemeral-{}",
+            fileshare_core::manifest::TransferId::random()
+        );
         let first = load_identity_named(&key_path, &acct, true).unwrap();
         assert!(key_path.exists());
         let second = load_identity_named(&key_path, &acct, true).unwrap();

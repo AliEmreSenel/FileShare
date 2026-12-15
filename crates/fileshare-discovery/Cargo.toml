@@ -8,6 +8,9 @@ license.workspace = true
 [features]
 default = ["lan", "mainline", "kad", "nostr"]
 lan = ["dep:mdns-sd", "dep:socket2"]
+# Use the system's DNS-SD library (Avahi's compatibility layer on Linux)
+# for LAN discovery, as iOS always does.
+dnssd = ["lan"]
 mainline = ["dep:mainline", "dep:sha1"]
 kad = ["dep:libp2p"]
 nostr = ["dep:tokio-tungstenite", "dep:rustls", "dep:k256", "dep:sha2", "dep:hex", "dep:url"]
@@ -25,6 +28,7 @@ data-encoding.workspace = true
 getrandom.workspace = true
 futures.workspace = true
 tracing.workspace = true
+libc.workspace = true
 
 mdns-sd = { workspace = true, optional = true }
 sha1 = { workspace = true, optional = true }

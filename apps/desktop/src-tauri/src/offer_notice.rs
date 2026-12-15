@@ -30,7 +30,9 @@ pub fn install(app: &AppHandle, service: Arc<BackendService>) {
     let offer = ActionType::builder(ACTION_TYPE)
         .actions(vec![
             Action::builder("accept", "Accept").build(),
-            Action::builder("decline", "Decline").destructive(true).build(),
+            Action::builder("decline", "Decline")
+                .destructive(true)
+                .build(),
         ])
         .build();
     if let Err(e) = notifications.register_action_types(vec![offer]) {
@@ -49,13 +51,26 @@ pub fn install(app: &AppHandle, service: Arc<BackendService>) {
 }
 
 pub fn show(app: &AppHandle, t: &TransferSummary) {
-    let sender = match t.peer_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+    let sender = match t
+        .peer_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
         Some(name) => name.to_string(),
         None if t.peer_fingerprint.starts_with("blip://") => "A Blip device".to_string(),
-        None => format!("Device {}", t.peer_fingerprint.get(..6).unwrap_or(&t.peer_fingerprint)),
+        None => format!(
+            "Device {}",
+            t.peer_fingerprint.get(..6).unwrap_or(&t.peer_fingerprint)
+        ),
     };
     let what = match t.files.as_slice() {
-        [one] => one.path.rsplit(['/', '\\']).next().unwrap_or(&one.path).to_string(),
+        [one] => one
+            .path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&one.path)
+            .to_string(),
         files => format!("{} files", files.len()),
     };
     let shown = app
@@ -80,7 +95,9 @@ pub fn clear(app: &AppHandle, id: &TransferId) {
 /// A button or tap on a notification. `notification` is its ID, when the
 /// platform reports it.
 pub fn answer(notification: Option<i32>, action: &str) {
-    let Some((app, service)) = TARGET.get().cloned() else { return };
+    let Some((app, service)) = TARGET.get().cloned() else {
+        return;
+    };
     let action = action.to_owned();
     tauri::async_runtime::spawn(async move {
         let offer = match notification {

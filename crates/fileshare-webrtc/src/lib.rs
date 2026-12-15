@@ -127,16 +127,26 @@ impl WebRtcTransport {
         let mut servers: Vec<Rendezvous> = Vec::new();
         for client in clients {
             let address = client.relay_address();
-            let (authority, peer) = address.rest().split_once('/').ok_or_else(|| Error::malformed("invalid relay address"))?;
+            let (authority, peer) = address
+                .rest()
+                .split_once('/')
+                .ok_or_else(|| Error::malformed("invalid relay address"))?;
             if peer.parse::<PeerId>()? != me {
-                return Err(Error::malformed("rendezvous identity does not match WebRTC identity"));
+                return Err(Error::malformed(
+                    "rendezvous identity does not match WebRTC identity",
+                ));
             }
             if !servers.iter().any(|server| server.authority == authority) {
-                servers.push(Rendezvous { authority: authority.to_owned(), client });
+                servers.push(Rendezvous {
+                    authority: authority.to_owned(),
+                    client,
+                });
             }
         }
         if servers.is_empty() || config.bind.is_empty() {
-            return Err(Error::malformed("WebRTC requires a rendezvous server and a UDP bind address"));
+            return Err(Error::malformed(
+                "WebRTC requires a rendezvous server and a UDP bind address",
+            ));
         }
         let inner = Arc::new(Inner {
             me,
@@ -169,7 +179,11 @@ impl WebRtcTransport {
     }
 
     pub fn addresses(&self) -> Vec<Address> {
-        self.0.servers.iter().filter_map(|server| make_address(server, self.0.me).ok()).collect()
+        self.0
+            .servers
+            .iter()
+            .filter_map(|server| make_address(server, self.0.me).ok())
+            .collect()
     }
 }
 
@@ -184,20 +198,40 @@ impl Inner {
             Entry::Occupied(_) => return Err(Error::protocol("duplicate WebRTC connection")),
             Entry::Vacant(slot) => slot.insert(tx),
         };
-        Ok((Route { inner: Arc::downgrade(self), key }, rx))
+        Ok((
+            Route {
+                inner: Arc::downgrade(self),
+                key,
+            },
+            rx,
+        ))
     }
 
     fn dispatch(self: &Arc<Self>, server: usize, peer: PeerId, signal: Signal) {
-        let key = Key { server, peer, id: signal.id().to_owned() };
+        let key = Key {
+            server,
+            peer,
+            id: signal.id().to_owned(),
+        };
         if let Signal::Offer(offer) = signal {
-            let Some(incoming) = self.incoming.lock().unwrap().clone() else { return };
-            let Ok(delivery) = incoming.try_reserve_owned() else { return };
-            let Ok(permit) = self.permits.clone().try_acquire_owned() else { return };
-            let Ok((route, rx)) = self.register(key) else { return };
+            let Some(incoming) = self.incoming.lock().unwrap().clone() else {
+                return;
+            };
+            let Ok(delivery) = incoming.try_reserve_owned() else {
+                return;
+            };
+            let Ok(permit) = self.permits.clone().try_acquire_owned() else {
+                return;
+            };
+            let Ok((route, rx)) = self.register(key) else {
+                return;
+            };
             let inner = self.clone();
             tokio::spawn(async move {
                 match inner.connect(permit, route, rx, Some(offer)).await {
-                    Ok(link) => { delivery.send(link); }
+                    Ok(link) => {
+                        delivery.send(link);
+                    }
                     Err(err) => tracing::debug!(%peer, %err, "inbound WebRTC setup failed"),
                 }
             });
@@ -261,7 +295,10 @@ impl Inner {
             relayed,
         };
         let io = stream::attach(pc, channel, stop_rx, permit);
-        Ok(Link { io: Box::new(io), info })
+        Ok(Link {
+            io: Box::new(io),
+            info,
+        })
     }
 }
 
@@ -277,17 +314,32 @@ async fn negotiate(
     let outbound = offer.is_none();
     let local = if let Some(offer) = offer {
         pc.set_remote_description(RTCSessionDescription::offer(offer.sdp).map_err(rtc_error)?)
-            .await.map_err(rtc_error)?;
+            .await
+            .map_err(rtc_error)?;
         pc.create_answer(None).await.map_err(rtc_error)?
     } else {
         pc.create_offer(None).await.map_err(rtc_error)?
     };
     pc.set_local_description(local).await.map_err(rtc_error)?;
     let _ = timeout(GATHER_TIMEOUT, gathered.wait_for(|done| *done)).await;
-    let sdp = pc.local_description().await.ok_or_else(|| Error::protocol("missing local SDP"))?.sdp;
-    let description = Description { id: key.id.clone(), sdp };
-    let signal = if outbound { Signal::Offer(description) } else { Signal::Answer(description) };
-    server.client.send_signal(key.peer, signal.encode()?).await?;
+    let sdp = pc
+        .local_description()
+        .await
+        .ok_or_else(|| Error::protocol("missing local SDP"))?
+        .sdp;
+    let description = Description {
+        id: key.id.clone(),
+        sdp,
+    };
+    let signal = if outbound {
+        Signal::Offer(description)
+    } else {
+        Signal::Answer(description)
+    };
+    server
+        .client
+        .send_signal(key.peer, signal.encode()?)
+        .await?;
 
     let mut have_remote = !outbound;
     let mut candidates = Vec::new();
@@ -326,11 +378,20 @@ async fn negotiate(
             }
         }
     }
-    let sctp = pc.sctp().await.ok_or_else(|| Error::protocol("missing SCTP transport"))?;
-    let pair = sctp.transport().ice_transport().get_selected_candidate_pair().await
+    let sctp = pc
+        .sctp()
+        .await
+        .ok_or_else(|| Error::protocol("missing SCTP transport"))?;
+    let pair = sctp
+        .transport()
+        .ice_transport()
+        .get_selected_candidate_pair()
+        .await
         .map_err(rtc_error)?
         .ok_or_else(|| Error::protocol("WebRTC opened without a selected ICE pair"))?;
-    Ok([pair.local(), pair.remote()].iter().any(|candidate| candidate.typ == RTCIceCandidateType::Relay))
+    Ok([pair.local(), pair.remote()]
+        .iter()
+        .any(|candidate| candidate.typ == RTCIceCandidateType::Relay))
 }
 
 struct Events {
@@ -347,7 +408,10 @@ impl PeerConnectionEventHandler for Events {
     }
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
-        if matches!(state, RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed) {
+        if matches!(
+            state,
+            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
+        ) {
             self.stop_tx.send_replace(true);
         }
     }
@@ -369,26 +433,47 @@ fn rtc_error(err: webrtc::error::Error) -> Error {
 
 #[async_trait]
 impl Transport for WebRtcTransport {
-    fn name(&self) -> &'static str { SCHEME }
+    fn name(&self) -> &'static str {
+        SCHEME
+    }
 
-    fn schemes(&self) -> Vec<&'static str> { vec![SCHEME] }
+    fn schemes(&self) -> Vec<&'static str> {
+        vec![SCHEME]
+    }
 
     async fn dial(&self, addr: &Address) -> Result<Link> {
         if addr.scheme() != SCHEME {
             return Err(Error::malformed("expected a WebRTC address"));
         }
-        let (authority, peer) = addr.rest().split_once('/').ok_or_else(|| Error::malformed("missing WebRTC peer id"))?;
+        let (authority, peer) = addr
+            .rest()
+            .split_once('/')
+            .ok_or_else(|| Error::malformed("missing WebRTC peer id"))?;
         let peer = peer.parse()?;
         if peer == self.0.me {
             return Err(Error::malformed("cannot dial our own WebRTC address"));
         }
-        let server = self.0.servers.iter().position(|server| server.authority == authority)
-            .ok_or_else(|| Error::NotFound("no configured WebRTC rendezvous for this address".into()))?;
-        let permit = self.0.permits.clone().try_acquire_owned()
+        let server = self
+            .0
+            .servers
+            .iter()
+            .position(|server| server.authority == authority)
+            .ok_or_else(|| {
+                Error::NotFound("no configured WebRTC rendezvous for this address".into())
+            })?;
+        let permit = self
+            .0
+            .permits
+            .clone()
+            .try_acquire_owned()
             .map_err(|_| Error::Other("WebRTC connection limit reached".into()))?;
         let mut id = [0; 16];
         getrandom::fill(&mut id).map_err(|err| Error::Other(err.to_string()))?;
-        let (route, rx) = self.0.register(Key { server, peer, id: hex::encode(id) })?;
+        let (route, rx) = self.0.register(Key {
+            server,
+            peer,
+            id: hex::encode(id),
+        })?;
         self.0.connect(permit, route, rx, None).await
     }
 
@@ -399,7 +484,10 @@ impl Transport for WebRtcTransport {
         }
         let (tx, rx) = mpsc::channel(MAX_INCOMING);
         *incoming = Some(tx);
-        Ok(Box::new(RtcListener { transport: self.clone(), rx }))
+        Ok(Box::new(RtcListener {
+            transport: self.clone(),
+            rx,
+        }))
     }
 }
 

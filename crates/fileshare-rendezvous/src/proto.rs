@@ -488,9 +488,9 @@ impl ServerMsg {
 
     fn validate_bounds(&self) -> Result<(), ProtoError> {
         match self {
-            ServerMsg::Challenge { nonce, .. } if nonce.0.len() != 32 => {
-                Err(ProtoError::InvalidField("challenge nonce must be 32 bytes".into()))
-            }
+            ServerMsg::Challenge { nonce, .. } if nonce.0.len() != 32 => Err(
+                ProtoError::InvalidField("challenge nonce must be 32 bytes".into()),
+            ),
             ServerMsg::Welcome { turn, .. } | ServerMsg::TurnCredentials { turn, .. } => {
                 if turn.len() > MAX_TURN_CREDENTIALS
                     || turn.iter().any(|c| {
@@ -500,7 +500,9 @@ impl ServerMsg {
                             || c.password.len() > 256
                     })
                 {
-                    return Err(ProtoError::InvalidField("turn credentials out of bounds".into()));
+                    return Err(ProtoError::InvalidField(
+                        "turn credentials out of bounds".into(),
+                    ));
                 }
                 Ok(())
             }
@@ -531,13 +533,17 @@ impl ServerMsg {
 /// Validate a nameplate identifier.
 pub fn validate_nameplate(np: &str) -> Result<(), ProtoError> {
     if np.is_empty() || np.len() > MAX_NAMEPLATE_LEN {
-        return Err(ProtoError::InvalidField("nameplate length out of range".into()));
+        return Err(ProtoError::InvalidField(
+            "nameplate length out of range".into(),
+        ));
     }
     if !np
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
-        return Err(ProtoError::InvalidField("nameplate contains invalid characters".into()));
+        return Err(ProtoError::InvalidField(
+            "nameplate contains invalid characters".into(),
+        ));
     }
     Ok(())
 }
@@ -545,13 +551,17 @@ pub fn validate_nameplate(np: &str) -> Result<(), ProtoError> {
 /// Validate a mailbox item identifier.
 pub fn validate_mid(mid: &str) -> Result<(), ProtoError> {
     if mid.is_empty() || mid.len() > MAX_MAILBOX_ID_LEN {
-        return Err(ProtoError::InvalidField("mailbox id length out of range".into()));
+        return Err(ProtoError::InvalidField(
+            "mailbox id length out of range".into(),
+        ));
     }
     if !mid
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
-        return Err(ProtoError::InvalidField("mailbox id contains invalid characters".into()));
+        return Err(ProtoError::InvalidField(
+            "mailbox id contains invalid characters".into(),
+        ));
     }
     Ok(())
 }
@@ -626,7 +636,10 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&s).unwrap();
         assert_eq!(v["t"], "auth");
         assert_eq!(v["peer"], id.to_string());
-        assert_eq!(ClientMsg::decode_json(&s, MAX_TEXT_FRAME_BYTES).unwrap(), auth);
+        assert_eq!(
+            ClientMsg::decode_json(&s, MAX_TEXT_FRAME_BYTES).unwrap(),
+            auth
+        );
 
         let claim = ClientMsg::ClaimNameplate {
             id: 8,
@@ -644,7 +657,10 @@ mod tests {
     fn relay_frame_codec_enforces_bounds() {
         let frame = encode_relay_frame(0x0102_0304, b"hello").unwrap();
         assert_eq!(frame, b"\x01\x02\x03\x04hello");
-        assert_eq!(decode_relay_frame(&frame).unwrap(), (0x0102_0304, b"hello".as_slice()));
+        assert_eq!(
+            decode_relay_frame(&frame).unwrap(),
+            (0x0102_0304, b"hello".as_slice())
+        );
 
         assert!(decode_relay_frame(&[1, 2, 3]).is_err());
         let oversized = vec![0u8; MAX_RELAY_FRAME_BYTES + 1];

@@ -8,9 +8,10 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 /// Packet loss model for a single link direction.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub enum LossModel {
     /// No packet loss.
+    #[default]
     None,
     /// Independent, identically distributed drop probability in `[0.0, 1.0]`.
     Iid(f64),
@@ -25,12 +26,6 @@ pub enum LossModel {
         /// Drop probability while in Bad state.
         loss_bad: f64,
     },
-}
-
-impl Default for LossModel {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 /// Characteristics of a single unidirectional link between two endpoints.
@@ -182,8 +177,14 @@ impl DirectionalState {
         }
 
         // Bandwidth serialization / queue model.
-        let tx_start = if self.tx_free_at > now { self.tx_free_at } else { now };
-        if let (Some(bps), Some(max_q)) = (self.profile.bandwidth_bps, self.profile.max_queue_packets) {
+        let tx_start = if self.tx_free_at > now {
+            self.tx_free_at
+        } else {
+            now
+        };
+        if let (Some(bps), Some(max_q)) =
+            (self.profile.bandwidth_bps, self.profile.max_queue_packets)
+        {
             if bps > 0 {
                 let queued_dur = tx_start.saturating_duration_since(now);
                 // Approximate queue depth in ~MTU packets.
@@ -208,12 +209,18 @@ impl DirectionalState {
 
         // Mutate payload (truncation / bit corruption).
         let mut data = payload;
-        if self.profile.truncate_prob > 0.0 && data.len() > 1 && rng.chance(self.profile.truncate_prob) {
+        if self.profile.truncate_prob > 0.0
+            && data.len() > 1
+            && rng.chance(self.profile.truncate_prob)
+        {
             let new_len = rng.gen_range_usize(1, data.len());
             data = data.slice(0..new_len);
             out.truncated = true;
         }
-        if self.profile.corrupt_prob > 0.0 && !data.is_empty() && rng.chance(self.profile.corrupt_prob) {
+        if self.profile.corrupt_prob > 0.0
+            && !data.is_empty()
+            && rng.chance(self.profile.corrupt_prob)
+        {
             let max_bits = self.profile.corrupt_max_bits.max(1);
             let bits = rng.gen_range_usize(1, max_bits + 1);
             let mut mut_buf = BytesMut::from(data.as_ref());

@@ -17,8 +17,10 @@
   import {
     api,
     baseName,
+    canPickFolder,
     isWeb,
     listenBackendEvents,
+    listenConnection,
     listenDeepLinks,
     listenShared,
     listenDragDrop,
@@ -30,6 +32,7 @@
     BackendEvent,
     BlipPerson,
     BlipStatus,
+    ConnectionState,
     GuiStatus,
     PeerEntry,
     PeerRecord,
@@ -47,6 +50,8 @@
   let transfers: TransferSummary[] = [];
   let online = new Set<string>();
   let speeds: Record<string, SpeedSample> = {};
+  /** The connection to `fileshared`, when it isn't fine. */
+  let connection: Exclude<ConnectionState, 'back'> | null = null;
 
   let sheet:
     | { kind: 'send'; paths: string[]; to: Person | null }
@@ -104,7 +109,7 @@
     const linked = linkedOf(blipPeople);
     for (const p of peers) {
       const key = p.peer ?? p.handle;
-      if (!key || (p.peer && linked.has(p.peer))) continue;
+      if (!key || p.blocked || (p.peer && linked.has(p.peer))) continue;
       out.push({
         key: `dev:${key}`,
         kind: 'device',
@@ -206,6 +211,20 @@
         notify('info', ev.message);
         if (ev.peer) void loadPeers();
         break;
+      case 'code_used':
+        void loadPeers();
+        break;
+    }
+  }
+
+  function onConnection(state: ConnectionState) {
+    if (state === 'back') {
+      connection = null;
+      // Anything may have changed while it was away.
+      online = new Set();
+      void loadAll();
+    } else {
+      connection = state;
     }
   }
 
@@ -248,15 +267,10 @@
   async function send(to: Person, paths: string[], message: string | null, fromId?: string | null) {
     try {
       if (to.kind === 'blip' && to.blip) {
-        if (fromId) {
-          try {
-            await api.externalAccountsSend(to.blip.send_to ?? to.blip.user_id, paths, fromId);
-          } catch {
-            await api.blipSend(to.blip.send_to ?? to.blip.user_id, paths);
-          }
-        } else {
-          await api.blipSend(to.blip.send_to ?? to.blip.user_id, paths);
-        }
+        // From the chosen account or not at all: falling back to another
+        // account would send as someone the user didn't pick.
+        if (fromId) await api.externalAccountsSend(to.blip.send_to ?? to.blip.user_id, paths, fromId);
+        else await api.blipSend(to.blip.send_to ?? to.blip.user_id, paths);
       } else if (to.kind === 'nearby' && to.record) {
         await api.addPeer(to.record.peer, to.record.addresses, to.record.name);
         await api.sendFiles(to.record.peer, paths, message, fromId);
@@ -369,6 +383,7 @@
     await openShared();
 
     unsubs.push(await listenBackendEvents(onEvent));
+    unsubs.push(await listenConnection(onConnection));
     unsubs.push(await listenDeepLinks((uri) => void handleLink(uri)));
     unsubs.push(await listenShared(() => void openShared()));
     unsubs.push(await listenTraySend(() => void pickAndSend(null)));
@@ -434,6 +449,17 @@
       <Icon name="gear" size={21} />
     </button>
   </header>
+
+  {#if connection}
+    <div class="conn" role="status">
+      {#if connection === 'lost'}
+        <span>Lost the connection to FileShare's background service. Reconnecting…</span>
+      {:else}
+        <span>FileShare's background service stopped and couldn't be started again.</span>
+        <button type="button" class="btn" onclick={() => void api.restartApp()}>Restart FileShare</button>
+      {/if}
+    </div>
+  {/if}
 
   <main>
     <div class="content">
@@ -565,6 +591,11 @@
       <button type="button" class="btn primary" onclick={() => pickAndSend(null)}>
         <Icon name="send" size={18} /> Send files
       </button>
+      {#if canPickFolder}
+        <button type="button" class="btn folder" aria-label="Send a folder" title="Send a folder" onclick={() => pickAndSend(null, true)}>
+          <Icon name="folder" size={18} />
+        </button>
+      {/if}
     </div>
   {/if}
 </div>
@@ -810,12 +841,40 @@
     background: linear-gradient(to top, var(--bg) 55%, transparent);
   }
 
+  .send-bar {
+    gap: 8px;
+  }
+
   .send-bar .btn {
     pointer-events: auto;
     min-height: 50px;
     min-width: 200px;
     font-size: 16px;
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+  }
+
+  .send-bar .btn.folder {
+    min-width: 50px;
+    padding: 0 14px;
+    background: var(--surface);
+    color: var(--accent);
+  }
+
+  .conn {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin: 0 16px 8px;
+    padding: 10px 14px;
+    border-radius: 12px;
+    background: var(--danger-soft);
+    font-size: 14px;
+  }
+
+  .conn span {
+    flex: 1;
+    min-width: 200px;
   }
 
   .wide-only {

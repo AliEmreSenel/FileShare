@@ -69,6 +69,9 @@ pub struct RendezvousConfig {
     pub max_total_connections: usize,
     /// Open sessions per client IP (IPv6 per /64). 0 = unlimited.
     pub max_connections_per_ip: usize,
+    /// Lookups of codes that don't exist, per client IP and 10 minutes.
+    /// Stops anyone sweeping every code. 0 = unlimited.
+    pub nameplate_misses_per_ip: u32,
     /// Use X-Forwarded-For / X-Real-IP as the client address. Only behind
     /// a reverse proxy that sets them.
     pub trust_proxy_headers: bool,
@@ -90,6 +93,7 @@ impl Default for RendezvousConfig {
             max_total_mailbox_bytes: 256 * 1024 * 1024,
             max_total_connections: 10_000,
             max_connections_per_ip: 64,
+            nameplate_misses_per_ip: 20,
             trust_proxy_headers: false,
             limits: LimitsConfig::default(),
             relay: RelayPolicyConfig::default(),
@@ -238,7 +242,9 @@ impl ServerConfig {
         (!urls.is_empty()).then(|| fileshare_rendezvous::server::TurnIssuer {
             secret: secret.as_bytes().to_vec(),
             urls,
-            ttl: std::time::Duration::from_secs(self.turn.credential_ttl_secs.clamp(300, 7 * 86_400)),
+            ttl: std::time::Duration::from_secs(
+                self.turn.credential_ttl_secs.clamp(300, 7 * 86_400),
+            ),
         })
     }
 
@@ -277,10 +283,12 @@ impl ServerConfig {
                 .map_err(|e| format!("failed to parse config '{}': {e}", path.display()))?
         } else if let Ok(env_path) = std::env::var("FILESHARE_CONFIG") {
             let path = PathBuf::from(env_path);
-            let raw = std::fs::read_to_string(&path)
-                .map_err(|e| format!("failed to read FILESHARE_CONFIG '{}': {e}", path.display()))?;
-            toml::from_str::<ServerConfig>(&raw)
-                .map_err(|e| format!("failed to parse FILESHARE_CONFIG '{}': {e}", path.display()))?
+            let raw = std::fs::read_to_string(&path).map_err(|e| {
+                format!("failed to read FILESHARE_CONFIG '{}': {e}", path.display())
+            })?;
+            toml::from_str::<ServerConfig>(&raw).map_err(|e| {
+                format!("failed to parse FILESHARE_CONFIG '{}': {e}", path.display())
+            })?
         } else if Path::new("config.toml").exists() {
             let raw = std::fs::read_to_string("config.toml")
                 .map_err(|e| format!("failed to read config.toml: {e}"))?;
@@ -339,10 +347,16 @@ impl ServerConfig {
             self.rendezvous.quic_bind = parse_val("FILESHARE_QUIC_RELAY_BIND", &v)?;
         }
         if let Some(v) = get("FILESHARE_MAX_TOTAL_CONNECTIONS") {
-            self.rendezvous.max_total_connections = parse_val("FILESHARE_MAX_TOTAL_CONNECTIONS", &v)?;
+            self.rendezvous.max_total_connections =
+                parse_val("FILESHARE_MAX_TOTAL_CONNECTIONS", &v)?;
         }
         if let Some(v) = get("FILESHARE_MAX_CONNECTIONS_PER_IP") {
-            self.rendezvous.max_connections_per_ip = parse_val("FILESHARE_MAX_CONNECTIONS_PER_IP", &v)?;
+            self.rendezvous.max_connections_per_ip =
+                parse_val("FILESHARE_MAX_CONNECTIONS_PER_IP", &v)?;
+        }
+        if let Some(v) = get("FILESHARE_NAMEPLATE_MISSES_PER_IP") {
+            self.rendezvous.nameplate_misses_per_ip =
+                parse_val("FILESHARE_NAMEPLATE_MISSES_PER_IP", &v)?;
         }
         if let Some(v) = get("FILESHARE_TRUST_PROXY_HEADERS") {
             self.rendezvous.trust_proxy_headers = parse_bool("FILESHARE_TRUST_PROXY_HEADERS", &v)?;
@@ -352,7 +366,11 @@ impl ServerConfig {
                 "open" => fileshare_rendezvous::proto::RelayAccess::Open,
                 "allowlist" => fileshare_rendezvous::proto::RelayAccess::Allowlist,
                 "pass" => fileshare_rendezvous::proto::RelayAccess::Pass,
-                _ => return Err(format!("FILESHARE_RELAY_ACCESS must be open, allowlist or pass, not {v:?}")),
+                _ => {
+                    return Err(format!(
+                        "FILESHARE_RELAY_ACCESS must be open, allowlist or pass, not {v:?}"
+                    ))
+                }
             };
         }
         if let Some(v) = get("FILESHARE_RELAY_TRUSTED_ISSUERS") {
@@ -362,16 +380,20 @@ impl ServerConfig {
             self.rendezvous.relay.groups = split_csv(&v);
         }
         if let Some(v) = get("FILESHARE_RELAY_GLOBAL_BYTES_PER_SEC") {
-            self.rendezvous.relay.global_bytes_per_sec = parse_val("FILESHARE_RELAY_GLOBAL_BYTES_PER_SEC", &v)?;
+            self.rendezvous.relay.global_bytes_per_sec =
+                parse_val("FILESHARE_RELAY_GLOBAL_BYTES_PER_SEC", &v)?;
         }
         if let Some(v) = get("FILESHARE_RELAY_MAX_TOTAL_CHANNELS") {
-            self.rendezvous.relay.max_total_channels = parse_val("FILESHARE_RELAY_MAX_TOTAL_CHANNELS", &v)?;
+            self.rendezvous.relay.max_total_channels =
+                parse_val("FILESHARE_RELAY_MAX_TOTAL_CHANNELS", &v)?;
         }
         if let Some(v) = get("FILESHARE_RELAY_DAILY_BYTES_PER_PEER") {
-            self.rendezvous.relay.daily_bytes_per_peer = parse_val("FILESHARE_RELAY_DAILY_BYTES_PER_PEER", &v)?;
+            self.rendezvous.relay.daily_bytes_per_peer =
+                parse_val("FILESHARE_RELAY_DAILY_BYTES_PER_PEER", &v)?;
         }
         if let Some(v) = get("FILESHARE_RELAY_MONTHLY_BYTES_PER_PEER") {
-            self.rendezvous.relay.monthly_bytes_per_peer = parse_val("FILESHARE_RELAY_MONTHLY_BYTES_PER_PEER", &v)?;
+            self.rendezvous.relay.monthly_bytes_per_peer =
+                parse_val("FILESHARE_RELAY_MONTHLY_BYTES_PER_PEER", &v)?;
         }
         if let Some(v) = get("FILESHARE_IDENTITY_PATH") {
             self.rendezvous.identity_path = Some(PathBuf::from(v));
@@ -404,9 +426,9 @@ impl ServerConfig {
             self.turn.advertise_ip = Some(parse_val("FILESHARE_TURN_ADVERTISE_IP", &v)?);
         }
         if let Some(v) = get("FILESHARE_TURN_RELAY_PORTS") {
-            let (lo, hi) = v
-                .split_once('-')
-                .ok_or_else(|| "FILESHARE_TURN_RELAY_PORTS must look like 49160-49200".to_string())?;
+            let (lo, hi) = v.split_once('-').ok_or_else(|| {
+                "FILESHARE_TURN_RELAY_PORTS must look like 49160-49200".to_string()
+            })?;
             self.turn.relay_ports = Some([
                 parse_val("FILESHARE_TURN_RELAY_PORTS", lo.trim())?,
                 parse_val("FILESHARE_TURN_RELAY_PORTS", hi.trim())?,
@@ -517,7 +539,10 @@ bytes_per_sec = 5
         assert_eq!(p.peers[&friend].bytes_per_sec, Some(5));
 
         let bad: ServerConfig = toml::from_str("[rendezvous.relay]\naccess = \"pass\"\n").unwrap();
-        assert!(bad.rendezvous.relay.to_policy(me).is_err(), "pass mode without issuers");
+        assert!(
+            bad.rendezvous.relay.to_policy(me).is_err(),
+            "pass mode without issuers"
+        );
         assert!(toml::from_str::<ServerConfig>("[rendezvous.relay]\nacess = \"open\"\n").is_err());
 
         let mut env = ServerConfig::default();

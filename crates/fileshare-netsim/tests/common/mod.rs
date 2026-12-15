@@ -82,7 +82,10 @@ impl SimPeer {
         entries.sort();
         for name in &entries {
             assert!(
-                matches!(name.as_str(), "state" | "downloads" | "src" | "canary_outside.txt"),
+                matches!(
+                    name.as_str(),
+                    "state" | "downloads" | "src" | "canary_outside.txt"
+                ),
                 "unexpected file/dir created outside destination dir: {name}"
             );
         }
@@ -164,13 +167,12 @@ pub async fn spawn_peer_with_config(
     std::fs::create_dir_all(root.path().join("downloads")).unwrap();
     std::fs::create_dir_all(root.path().join("src")).unwrap();
 
-    let mut builder = NodeBuilder::new(Identity::from_seed(seed), cfg.clone())
-        .discovery(Arc::new(disc.clone()));
+    let mut builder =
+        NodeBuilder::new(Identity::from_seed(seed), cfg.clone()).discovery(Arc::new(disc.clone()));
 
     let mut quic = None;
     if let Some(bind_addr) = bind_quic {
-        let qt = SimQuicTransport::bind(net.clone(), host, bind_addr, quic_cfg)
-            .expect("bind quic");
+        let qt = SimQuicTransport::bind(net.clone(), host, bind_addr, quic_cfg).expect("bind quic");
         for a in qt.advertised_addresses() {
             builder = builder.advertise(a);
         }
@@ -252,7 +254,11 @@ pub async fn make_quic_pair(
 /// - chunk + 1
 /// - multi-MB file (~2.2 MiB)
 /// - 20 small files across nested subdirectories
-pub fn write_standard_tree(src_root: &Path, chunk_size: usize, rng: &SimRng) -> (PathBuf, Vec<(String, Vec<u8>)>) {
+pub fn write_standard_tree(
+    src_root: &Path,
+    chunk_size: usize,
+    rng: &SimRng,
+) -> (PathBuf, Vec<(String, Vec<u8>)>) {
     let set_dir = src_root.join("bundle");
     std::fs::create_dir_all(&set_dir).unwrap();
     let mut expected = Vec::new();
@@ -260,7 +266,10 @@ pub fn write_standard_tree(src_root: &Path, chunk_size: usize, rng: &SimRng) -> 
     let mut specs: Vec<(String, usize)> = vec![
         ("bundle/zero.bin".into(), 0),
         ("bundle/one.bin".into(), 1),
-        ("bundle/edges/chunk_minus_1.bin".into(), chunk_size.saturating_sub(1)),
+        (
+            "bundle/edges/chunk_minus_1.bin".into(),
+            chunk_size.saturating_sub(1),
+        ),
         ("bundle/edges/chunk_exact.bin".into(), chunk_size),
         ("bundle/edges/chunk_plus_1.bin".into(), chunk_size + 1),
         ("bundle/big/multi_mb.bin".into(), 2_200_000),
@@ -290,14 +299,21 @@ pub fn write_standard_tree(src_root: &Path, chunk_size: usize, rng: &SimRng) -> 
 
 /// Compact tree covering edge sizes (0, 1, chunk-1, chunk+1, nested small files,
 /// and multi-chunk file) for extreme 99%-loss tests.
-pub fn write_compact_tree(src_root: &Path, chunk_size: usize, rng: &SimRng) -> (PathBuf, Vec<(String, Vec<u8>)>) {
+pub fn write_compact_tree(
+    src_root: &Path,
+    chunk_size: usize,
+    rng: &SimRng,
+) -> (PathBuf, Vec<(String, Vec<u8>)>) {
     let set_dir = src_root.join("compact");
     std::fs::create_dir_all(&set_dir).unwrap();
     let mut expected = Vec::new();
     let specs: Vec<(String, usize)> = vec![
         ("compact/zero.bin".into(), 0),
         ("compact/one.bin".into(), 1),
-        ("compact/sub/c_minus_1.bin".into(), chunk_size.saturating_sub(1)),
+        (
+            "compact/sub/c_minus_1.bin".into(),
+            chunk_size.saturating_sub(1),
+        ),
         ("compact/sub/c_plus_1.bin".into(), chunk_size + 1),
         ("compact/sub/deep/small_a.bin".into(), 127),
         ("compact/sub/deep/small_b.bin".into(), 511),
@@ -451,8 +467,18 @@ fn collect_dir_files(base: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>
 pub fn assert_terminal_completed(sender: &Node, receiver: &Node, id: TransferId) {
     let st = sender.transfer(&id).expect("sender missing transfer");
     let rt = receiver.transfer(&id).expect("receiver missing transfer");
-    assert_eq!(st.status, Status::Completed, "sender status: {:?}", st.status);
-    assert_eq!(rt.status, Status::Completed, "receiver status: {:?}", rt.status);
+    assert_eq!(
+        st.status,
+        Status::Completed,
+        "sender status: {:?}",
+        st.status
+    );
+    assert_eq!(
+        rt.status,
+        Status::Completed,
+        "receiver status: {:?}",
+        rt.status
+    );
     assert_eq!(st.bytes_done, st.bytes_total);
     assert_eq!(rt.bytes_done, rt.bytes_total);
     assert_eq!(st.bytes_total, rt.bytes_total);
@@ -484,8 +510,8 @@ pub async fn spawn_custom_peer(
     std::fs::create_dir_all(&cfg.download_dir).unwrap();
     std::fs::create_dir_all(root.path().join("src")).unwrap();
 
-    let mut builder = NodeBuilder::new(Identity::from_seed(seed), cfg.clone())
-        .discovery(Arc::new(disc.clone()));
+    let mut builder =
+        NodeBuilder::new(Identity::from_seed(seed), cfg.clone()).discovery(Arc::new(disc.clone()));
     for (t, addrs) in transports {
         for a in addrs {
             builder = builder.advertise(a);

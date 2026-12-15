@@ -13,7 +13,7 @@ Models the preamble suite negotiation (`FSV2`), `Noise_XX_25519_{ChaChaPoly_BLAK
 - Symbolic Dolev-Yao network attacker (`net`) with full control over transport frames, ordering, and preamble bytes.
 - Idealized Ed25519 signatures, X25519 Diffie-Hellman (with standard commutativity equation), collision-resistant Noise KDF stages, and AEAD encryption.
 - Both peers hold long-term Ed25519 identity keys and expect each other's `PeerId`.
-- Mirrors `crates/fileshare-core/src/crypto.rs` where the cleartext preamble is **not** mixed into the Noise prologue.
+- Mirrors the handshake as it was before the preamble was bound (and as it still is with an initiator that doesn't set the *bound* flag): the cleartext preamble is **not** mixed into the Noise prologue.
 
 **Commands & Results:**
 ```bash
@@ -27,7 +27,7 @@ proverif formal/proverif/handshake_noise_xx.pv
 - `event(NegotiatedSuite(i, r, SUITE_AESGCM)) ==> false` — **false (attack trace found)**: because `crypto.rs` does not pass the cleartext preamble into `snow::Builder::prologue`, an active MITM can rewrite the offered suite list `[ChaCha, AesGcm]` to `[AesGcm]` and downgrade the session preference from `SUITE_CHACHA` to `SUITE_AESGCM` when both peers enable both suites. (Both suites are strong AEADs so secrecy and authentication still hold; cross-suite confusion is impossible because the Noise protocol name hashes into `h0`.)
 
 ### 2. `handshake_noise_xx_prologue_fixed.pv`
-Companion model showing the proposed remediation: mixing the raw cleartext preamble into the Noise prologue (`h0`).
+Companion model of the fix, which `crates/fileshare-core/src/crypto.rs` and the browser client (`crates/fileshare-server/static/v2/noise.js`) now apply: initiators set preamble flag bit 2 (*bound*) and both sides mix the raw cleartext preamble into the Noise prologue (`h0`). The implementation also appends the responder's reply (the chosen suite), which only adds to what the prologue binds. A man in the middle who clears the flag makes the two sides use different prologues, so the handshake fails rather than falling back (tested in `crypto.rs`: `stripping_the_bound_flag_breaks_the_handshake`, `rewriting_the_offered_suites_breaks_the_handshake`).
 
 ```bash
 proverif formal/proverif/handshake_noise_xx_prologue_fixed.pv
@@ -42,7 +42,7 @@ Models the PAKE-bound handshake: cleartext preamble with `flags & 1` and `namepl
 - Peer identities are **not** pre-shared (`expect = None`). Authentication relies solely on the transfer code `nameplate-secret`.
 - Attacker controls the network and also possesses a compromised Ed25519 device keypair (`sk_eve`), allowing it to attempt active impersonation.
 - SPAKE2 is modeled as an idealized PAKE (`pake_msg_i` / `pake_msg_r` constructors with `pake_derive_i` / `pake_derive_r` destructors) that reveals nothing about the secret password `pw` to offline observers and yields matching PSKs if and only if both `(pw, nameplate)` match.
-- **Online-guessing bound:** As in any interactive PAKE without rate-limiting in symbolic pi-calculus, an active attacker can test one password guess per online handshake attempt. In the implementation, `Node::accept_link` (`crates/fileshare-core/src/engine/mod.rs:579-592`) enforces an online-guessing bound by burning the code slot after **3** failed handshake attempts.
+- **Online-guessing bound:** As in any interactive PAKE without rate-limiting in symbolic pi-calculus, an active attacker can test one password guess per online handshake attempt. The implementation (`Node::accept_link` in `crates/fileshare-core/src/engine/mod.rs`) burns the code after **3** wrong codes (only failures after the code's key was used count, so dropped connections don't), and a code pairs **one** device: after the first success it is used and withdrawn. Rendezvous servers also rate-limit nameplate lookups that miss, per IP address. None of this is in the model.
 
 **Commands & Results:**
 ```bash

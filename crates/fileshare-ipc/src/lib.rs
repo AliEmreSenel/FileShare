@@ -2,18 +2,16 @@
 
 pub mod backend;
 pub mod client;
+pub mod embedded;
 pub mod endpoint;
 pub mod error;
 pub mod protocol;
 pub mod qr;
 pub mod server;
-pub mod embedded;
 
 pub use backend::{dispatch_rpc, Backend};
 pub use client::{IpcBackend, IpcClientConfig};
-pub use embedded::{
-    BlipHandler, ConfigHandler, EmbeddedBackend, IdentityBackend, MethodHandler,
-};
+pub use embedded::{BlipHandler, ConfigHandler, EmbeddedBackend, IdentityBackend, MethodHandler};
 pub use endpoint::Endpoint;
 pub use error::{codes, IpcError, Result};
 pub use protocol::*;

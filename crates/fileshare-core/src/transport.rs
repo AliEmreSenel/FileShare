@@ -210,7 +210,11 @@ pub mod tcp {
             let s = TcpStream::connect(addr.rest()).await?;
             s.set_nodelay(true)?;
             Ok(Link {
-                info: LinkInfo { transport: "tcp".into(), remote: addr.to_string(), relayed: false },
+                info: LinkInfo {
+                    transport: "tcp".into(),
+                    remote: addr.to_string(),
+                    relayed: false,
+                },
                 io: Box::new(s),
             })
         }
@@ -228,22 +232,34 @@ pub mod tcp {
             let (s, peer) = self.0.accept().await?;
             s.set_nodelay(true)?;
             Ok(Link {
-                info: LinkInfo { transport: "tcp".into(), remote: format!("tcp://{peer}"), relayed: false },
+                info: LinkInfo {
+                    transport: "tcp".into(),
+                    remote: format!("tcp://{peer}"),
+                    relayed: false,
+                },
                 io: Box::new(s),
             })
         }
         fn addresses(&self) -> Vec<Address> {
-            let Ok(local) = self.0.local_addr() else { return Vec::new() };
+            let Ok(local) = self.0.local_addr() else {
+                return Vec::new();
+            };
             tcp_addresses(local)
         }
         fn address_source(&self) -> Option<super::AddressSource> {
             let local = self.0.local_addr().ok()?;
-            local.ip().is_unspecified().then(|| std::sync::Arc::new(move || tcp_addresses(local)) as super::AddressSource)
+            local
+                .ip()
+                .is_unspecified()
+                .then(|| std::sync::Arc::new(move || tcp_addresses(local)) as super::AddressSource)
         }
     }
 
     fn tcp_addresses(local: std::net::SocketAddr) -> Vec<Address> {
-        expand_unspecified(local).into_iter().filter_map(|a| Address::new(format!("tcp://{a}")).ok()).collect()
+        expand_unspecified(local)
+            .into_iter()
+            .filter_map(|a| Address::new(format!("tcp://{a}")).ok())
+            .collect()
     }
 
     /// Turn a wildcard bind address (`0.0.0.0:p`, `[::]:p`) into one
@@ -267,7 +283,10 @@ pub mod tcp {
         out.sort_by_key(|a| a.ip().is_loopback());
         out.dedup();
         if out.is_empty() {
-            out.push(std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), local.port()));
+            out.push(std::net::SocketAddr::new(
+                std::net::Ipv4Addr::LOCALHOST.into(),
+                local.port(),
+            ));
         }
         out
     }
@@ -305,7 +324,10 @@ impl MemNetwork {
         Self::default()
     }
     pub fn transport(&self, name: &str) -> MemTransport {
-        MemTransport { net: self.clone(), name: name.to_string() }
+        MemTransport {
+            net: self.clone(),
+            name: name.to_string(),
+        }
     }
     pub fn set_faults(&self, f: Faults) {
         self.0.lock().unwrap().faults = f;
@@ -316,6 +338,14 @@ impl MemNetwork {
         let mut g = self.0.lock().unwrap();
         for s in g.silence.drain(..) {
             let _ = s.send(true);
+        }
+    }
+    /// Make dials to `alias` reach whoever listens on `target`, like a
+    /// second path (another IP, a relay) to the same node.
+    pub fn alias(&self, alias: &Address, target: &Address) {
+        let mut g = self.0.lock().unwrap();
+        if let Some(tx) = g.listeners.get(target.rest()).cloned() {
+            g.listeners.insert(alias.rest().to_string(), tx);
         }
     }
     /// Abruptly break every existing link (e.g. Wi-Fi → cellular switch).
@@ -364,18 +394,34 @@ impl Transport for MemTransport {
         .ok_or_else(|| Error::Io(std::io::ErrorKind::ConnectionRefused.into()))?;
         tx.send(Link {
             io: Box::new(b),
-            info: LinkInfo { transport: "mem".into(), remote: format!("mem://{}", self.name), relayed: false },
+            info: LinkInfo {
+                transport: "mem".into(),
+                remote: format!("mem://{}", self.name),
+                relayed: false,
+            },
         })
         .map_err(|_| Error::Io(std::io::ErrorKind::ConnectionRefused.into()))?;
         Ok(Link {
             io: Box::new(a),
-            info: LinkInfo { transport: "mem".into(), remote: addr.to_string(), relayed: false },
+            info: LinkInfo {
+                transport: "mem".into(),
+                remote: addr.to_string(),
+                relayed: false,
+            },
         })
     }
     async fn listen(&self) -> Result<Box<dyn Listener>> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        self.net.0.lock().unwrap().listeners.insert(self.name.clone(), tx);
-        Ok(Box::new(MemListener { rx, addr: Address::new(format!("mem://{}", self.name))? }))
+        self.net
+            .0
+            .lock()
+            .unwrap()
+            .listeners
+            .insert(self.name.clone(), tx);
+        Ok(Box::new(MemListener {
+            rx,
+            addr: Address::new(format!("mem://{}", self.name))?,
+        }))
     }
 }
 
@@ -409,7 +455,14 @@ impl<T> ChaosIo<T> {
         let kill = Box::pin(async move {
             let _ = kill.wait_for(|k| *k).await;
         });
-        Self { inner, faults, written: 0, killed: false, kill, silence: None }
+        Self {
+            inner,
+            faults,
+            written: 0,
+            killed: false,
+            kill,
+            silence: None,
+        }
     }
     pub fn with_silence(mut self, silence: tokio::sync::watch::Receiver<bool>) -> Self {
         self.silence = Some(silence);
@@ -422,7 +475,11 @@ impl<T> ChaosIo<T> {
         if !self.killed && self.kill.as_mut().poll(cx).is_ready() {
             self.killed = true;
         }
-        self.killed || self.faults.cut_after_bytes.is_some_and(|n| self.written >= n)
+        self.killed
+            || self
+                .faults
+                .cut_after_bytes
+                .is_some_and(|n| self.written >= n)
     }
 }
 
@@ -431,7 +488,11 @@ fn broken() -> std::io::Error {
 }
 
 impl<T: AsyncRead + Unpin> AsyncRead for ChaosIo<T> {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
         if self.dead(cx) {
             return Poll::Ready(Err(broken()));
         }
@@ -445,7 +506,11 @@ impl<T: AsyncRead + Unpin> AsyncRead for ChaosIo<T> {
 use std::future::Future;
 
 impl<T: AsyncWrite + Unpin> AsyncWrite for ChaosIo<T> {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<std::io::Result<usize>> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
         if self.dead(cx) {
             return Poll::Ready(Err(broken()));
         }
@@ -460,7 +525,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for ChaosIo<T> {
             Some(every) if every > 0 => {
                 let mut v = data[..n].to_vec();
                 for (i, b) in v.iter_mut().enumerate() {
-                    if (self.written + i as u64 + 1) % every == 0 {
+                    if (self.written + i as u64 + 1).is_multiple_of(every) {
                         *b ^= 0x10;
                     }
                 }

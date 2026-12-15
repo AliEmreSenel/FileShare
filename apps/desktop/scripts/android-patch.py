@@ -9,7 +9,10 @@ Usage: android-patch.py <src-tauri/gen/android>
 - adds the share intent filters and the shortcuts metadata to MainActivity in
   AndroidManifest.xml,
 - asks for ACCESS_NETWORK_STATE, which NetworkBridge needs to tell whether
-  the network is metered.
+  the network is metered, and CHANGE_WIFI_MULTICAST_STATE for the multicast
+  lock nearby discovery needs,
+- declares TransferService, the foreground service that keeps transfers
+  going off screen, with the permissions it needs.
 
 Running it twice leaves the project as after one run.
 """
@@ -38,6 +41,21 @@ ADDITIONS = f"""
                 android:resource="@xml/fileshare_shortcuts" />
 """
 
+PERMISSIONS = [
+    "ACCESS_NETWORK_STATE",
+    "CHANGE_WIFI_MULTICAST_STATE",
+    "FOREGROUND_SERVICE",
+    "FOREGROUND_SERVICE_DATA_SYNC",
+    "POST_NOTIFICATIONS",
+]
+SERVICE_MARK = "<!-- fileshare: transfer service -->"
+SERVICE = f"""    {SERVICE_MARK}
+        <service
+            android:name=".TransferService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+"""
+
 
 def main() -> int:
     if len(sys.argv) != 2:
@@ -64,9 +82,13 @@ def main() -> int:
             return 1
         end = text.index("</activity>", m.end())
         text = text[:end] + ADDITIONS.lstrip("\n") + "        " + text[end:]
-    if "android.permission.ACCESS_NETWORK_STATE" not in text:
-        at = text.index("<application")
-        text = text[:at] + '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    ' + text[at:]
+    for permission in PERMISSIONS:
+        if f"android.permission.{permission}" not in text:
+            at = text.index("<application")
+            text = text[:at] + f'<uses-permission android:name="android.permission.{permission}" />\n    ' + text[at:]
+    if SERVICE_MARK not in text:
+        end = text.index("</application>")
+        text = text[:end] + SERVICE + "    " + text[end:]
     manifest.write_text(text)
     print(f"patched {gen}")
     return 0

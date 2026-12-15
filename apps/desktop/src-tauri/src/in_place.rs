@@ -28,7 +28,9 @@ pub struct Grant {
 
 impl Grant {
     pub fn bookmark_bytes(&self) -> Option<Vec<u8>> {
-        base64::engine::general_purpose::STANDARD.decode(&self.bookmark).ok()
+        base64::engine::general_purpose::STANDARD
+            .decode(&self.bookmark)
+            .ok()
     }
 }
 
@@ -55,12 +57,16 @@ pub fn save(dir: &Path, grant: &Grant) -> std::io::Result<()> {
 
 /// Every remembered grant, with the file it is kept in.
 pub fn load_all(dir: &Path) -> Vec<(PathBuf, Grant)> {
-    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
     rd.filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
         .filter_map(|p| {
-            let g = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<Grant>(&b).ok())?;
+            let g = std::fs::read(&p)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Grant>(&b).ok())?;
             Some((p, g))
         })
         .collect()
@@ -89,10 +95,16 @@ pub fn prune(dir: &Path, in_use: impl Fn(&Path) -> bool, max_age: Duration) {
 /// Call before the engine resumes transfers.
 pub fn restore_all(dir: &Path) {
     for (_, grant) in load_all(dir) {
-        let Some(bytes) = grant.bookmark_bytes() else { continue };
+        let Some(bytes) = grant.bookmark_bytes() else {
+            continue;
+        };
         match ios::start_access(&bytes) {
             Some(now) if now != grant.path => {
-                tracing::warn!("{} is now at {}; sends name the old place", grant.path.display(), now.display())
+                tracing::warn!(
+                    "{} is now at {}; sends name the old place",
+                    grant.path.display(),
+                    now.display()
+                )
             }
             Some(_) => {}
             None => tracing::warn!("lost access to {}", grant.path.display()),
@@ -106,7 +118,9 @@ pub fn restore_all(dir: &Path) {
 pub async fn pick(folder: bool) -> Result<Option<Vec<Grant>>, String> {
     let json = ios::pick(folder).await?;
     let Some(json) = json else { return Ok(None) };
-    serde_json::from_str(&json).map(Some).map_err(|e| format!("the file picker answered oddly: {e}"))
+    serde_json::from_str(&json)
+        .map(Some)
+        .map_err(|e| format!("the file picker answered oddly: {e}"))
 }
 
 #[cfg(target_os = "ios")]
@@ -134,7 +148,11 @@ mod ios {
 
     unsafe extern "C" fn done(ctx: *mut c_void, json: *const c_char) {
         let tx = unsafe { Box::from_raw(ctx as *mut oneshot::Sender<Option<String>>) };
-        let json = (!json.is_null()).then(|| unsafe { CStr::from_ptr(json) }.to_string_lossy().into_owned());
+        let json = (!json.is_null()).then(|| {
+            unsafe { CStr::from_ptr(json) }
+                .to_string_lossy()
+                .into_owned()
+        });
         let _ = tx.send(json);
     }
 
@@ -143,7 +161,8 @@ mod ios {
         let (tx, rx) = oneshot::channel::<Option<String>>();
         let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
         unsafe { picker(folder, ctx, done) };
-        rx.await.map_err(|_| "the file picker went away".to_string())
+        rx.await
+            .map_err(|_| "the file picker went away".to_string())
     }
 
     /// Resolve a bookmark and start the access it carries. The URL is kept
@@ -151,7 +170,11 @@ mod ios {
     pub fn start_access(bookmark: &[u8]) -> Option<PathBuf> {
         use core_foundation_sys::{base::*, data::*, url::*};
         unsafe {
-            let data = CFDataCreate(kCFAllocatorDefault, bookmark.as_ptr(), bookmark.len() as CFIndex);
+            let data = CFDataCreate(
+                kCFAllocatorDefault,
+                bookmark.as_ptr(),
+                bookmark.len() as CFIndex,
+            );
             if data.is_null() {
                 return None;
             }
@@ -171,7 +194,8 @@ mod ios {
             }
             CFURLStartAccessingSecurityScopedResource(url);
             let mut buf = vec![0u8; 4096];
-            if CFURLGetFileSystemRepresentation(url, 1, buf.as_mut_ptr(), buf.len() as CFIndex) == 0 {
+            if CFURLGetFileSystemRepresentation(url, 1, buf.as_mut_ptr(), buf.len() as CFIndex) == 0
+            {
                 return None;
             }
             let len = buf.iter().position(|&b| b == 0)?;
@@ -198,7 +222,10 @@ mod tests {
     use super::*;
 
     fn grant(path: &str) -> Grant {
-        Grant { path: PathBuf::from(path), bookmark: base64::engine::general_purpose::STANDARD.encode(b"bookmark") }
+        Grant {
+            path: PathBuf::from(path),
+            bookmark: base64::engine::general_purpose::STANDARD.encode(b"bookmark"),
+        }
     }
 
     #[test]
@@ -221,9 +248,16 @@ mod tests {
         let sources = [video.path.clone(), folder.path.join("a.jpg")];
         let in_use = |p: &Path| sources.iter().any(|s| s.starts_with(p));
         prune(dir.path(), in_use, UNUSED_MAX_AGE);
-        assert_eq!(load_all(dir.path()).len(), 3, "fresh picks may still be in the send sheet");
+        assert_eq!(
+            load_all(dir.path()).len(),
+            3,
+            "fresh picks may still be in the send sheet"
+        );
         prune(dir.path(), in_use, Duration::ZERO);
-        let left: Vec<PathBuf> = load_all(dir.path()).into_iter().map(|(_, g)| g.path).collect();
+        let left: Vec<PathBuf> = load_all(dir.path())
+            .into_iter()
+            .map(|(_, g)| g.path)
+            .collect();
         assert_eq!(left.len(), 2);
         assert!(!left.contains(&done.path));
     }

@@ -131,6 +131,7 @@ async function verifyNoiseVector(vec, label) {
   const alice = identityFromSeed(unhex(golden.identity.seedA));
   const bob = identityFromSeed(unhex(golden.identity.seedB));
   const psk = vec.psk ? unhex(vec.psk) : undefined;
+  const prologue = vec.prologue ? unhex(vec.prologue) : undefined;
   const { a, b, sentA, sentB } = streamPair();
 
   const [sessA, sessB] = await Promise.all([
@@ -138,6 +139,7 @@ async function verifyNoiseVector(vec, label) {
       initiator: true,
       expect: bob.publicKey,
       psk,
+      prologue,
       staticKey: unhex(vec.aliceStaticPriv),
       ephemeralKey: unhex(vec.aliceEphPriv),
     }),
@@ -145,6 +147,7 @@ async function verifyNoiseVector(vec, label) {
       initiator: false,
       expect: alice.publicKey,
       psk,
+      prologue,
       staticKey: unhex(vec.bobStaticPriv),
       ephemeralKey: unhex(vec.bobEphPriv),
     }),
@@ -192,6 +195,10 @@ test("Noise_XX_25519_AESGCM_SHA256 transcript matches Rust snow bit-for-bit", as
 
 test("Noise_XXpsk3_25519_AESGCM_SHA256 transcript matches Rust snow bit-for-bit", async () => {
   await verifyNoiseVector(golden.noiseXxPsk3, "NoiseXXpsk3");
+});
+
+test("Noise_XXpsk3 with the bound preamble as prologue matches Rust snow bit-for-bit", async () => {
+  await verifyNoiseVector(golden.noiseXxPsk3Bound, "NoiseXXpsk3Bound");
 });
 
 test("SPAKE2 symmetric Ed25519 matches Rust spake2 0.4 crate bit-for-bit", async () => {

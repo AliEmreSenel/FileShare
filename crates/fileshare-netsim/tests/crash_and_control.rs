@@ -24,7 +24,8 @@ async fn crash_and_restart_sender_and_receiver_randomly() {
     });
 
     let (ip_a, ip_b) = common::ipv4_pair();
-    let (mut a, mut b, _) = make_quic_pair(&net, ip_a, ip_b, SimQuicConfig::default(), |_| {}).await;
+    let (mut a, mut b, _) =
+        make_quic_pair(&net, ip_a, ip_b, SimQuicConfig::default(), |_| {}).await;
     let rng = net.fork_rng();
     let (src_path, expected) = write_standard_tree(&a.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
 
@@ -34,29 +35,62 @@ async fn crash_and_restart_sender_and_receiver_randomly() {
     for round in 0..4 {
         let wait_ms = rng.gen_range_usize(150, 600) as u64;
         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-        if b.node.transfer(&id).is_some_and(|t| t.status == Status::Completed) {
+        if b.node
+            .transfer(&id)
+            .is_some_and(|t| t.status == Status::Completed)
+        {
             break;
         }
         if round % 2 == 0 {
-            b.restart_node(&net, Some(SocketAddr::new(ip_b, 4433)), SimQuicConfig::default(), None)
-                .await;
-            let restored = b.node.transfer(&id).expect("receiver lost transfer after restart");
-            assert!(matches!(restored.status, Status::Active | Status::Completed));
+            b.restart_node(
+                &net,
+                Some(SocketAddr::new(ip_b, 4433)),
+                SimQuicConfig::default(),
+                None,
+            )
+            .await;
+            let restored = b
+                .node
+                .transfer(&id)
+                .expect("receiver lost transfer after restart");
+            assert!(matches!(
+                restored.status,
+                Status::Active | Status::Completed
+            ));
         } else {
-            a.restart_node(&net, Some(SocketAddr::new(ip_a, 4433)), SimQuicConfig::default(), None)
-                .await;
-            let restored = a.node.transfer(&id).expect("sender lost transfer after restart");
-            assert!(matches!(restored.status, Status::Active | Status::Offered | Status::Completed));
+            a.restart_node(
+                &net,
+                Some(SocketAddr::new(ip_a, 4433)),
+                SimQuicConfig::default(),
+                None,
+            )
+            .await;
+            let restored = a
+                .node
+                .transfer(&id)
+                .expect("sender lost transfer after restart");
+            assert!(matches!(
+                restored.status,
+                Status::Active | Status::Offered | Status::Completed
+            ));
         }
     }
 
-    wait_status(&b.node, id, Duration::from_secs(300), "receiver complete after crashes", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(300),
+        "receiver complete after crashes",
+        |t| t.status == Status::Completed,
+    )
     .await;
-    wait_status(&a.node, id, Duration::from_secs(120), "sender complete after crashes", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &a.node,
+        id,
+        Duration::from_secs(120),
+        "sender complete after crashes",
+        |t| t.status == Status::Completed,
+    )
     .await;
 
     assert_terminal_completed(&a.node, &b.node, id);
@@ -87,16 +121,42 @@ async fn crash_and_restart_relay_server_mid_transfer() {
     let rng = net.fork_rng();
     let sa: [u8; 32] = rng.random_bytes(32).try_into().unwrap();
     let sb: [u8; 32] = rng.random_bytes(32).try_into().unwrap();
-    let a = spawn_peer_with_config("alice", &net, ha, disc.clone(), |_| {}, None, SimQuicConfig::default(), Some(&srv), sa).await;
-    let b = spawn_peer_with_config("bob", &net, hb, disc.clone(), |_| {}, None, SimQuicConfig::default(), Some(&srv), sb).await;
+    let a = spawn_peer_with_config(
+        "alice",
+        &net,
+        ha,
+        disc.clone(),
+        |_| {},
+        None,
+        SimQuicConfig::default(),
+        Some(&srv),
+        sa,
+    )
+    .await;
+    let b = spawn_peer_with_config(
+        "bob",
+        &net,
+        hb,
+        disc.clone(),
+        |_| {},
+        None,
+        SimQuicConfig::default(),
+        Some(&srv),
+        sb,
+    )
+    .await;
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let (src_path, expected) = write_standard_tree(&a.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
     let id = send_and_accept(&a, &b, &src_path, Duration::from_secs(30)).await;
 
-    wait_status(&b.node, id, Duration::from_secs(60), "relay progress", |t| {
-        t.bytes_done > 120_000
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(60),
+        "relay progress",
+        |t| t.bytes_done > 120_000,
+    )
     .await;
 
     // Crash relay twice for random outages, then restart on same address.
@@ -108,13 +168,21 @@ async fn crash_and_restart_relay_server_mid_transfer() {
         tokio::time::sleep(Duration::from_millis(800)).await;
     }
 
-    wait_status(&b.node, id, Duration::from_secs(300), "relay complete after crashes", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(300),
+        "relay complete after crashes",
+        |t| t.status == Status::Completed,
+    )
     .await;
-    wait_status(&a.node, id, Duration::from_secs(60), "sender complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &a.node,
+        id,
+        Duration::from_secs(60),
+        "sender complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
 
     assert_terminal_completed(&a.node, &b.node, id);
@@ -139,17 +207,25 @@ async fn pause_resume_both_sides_during_chaos() {
     let (src_path, expected) = write_standard_tree(&a.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
 
     let id = send_and_accept(&a, &b, &src_path, Duration::from_secs(30)).await;
-    wait_status(&b.node, id, Duration::from_secs(60), "initial progress", |t| {
-        t.bytes_done > 0
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(60),
+        "initial progress",
+        |t| t.bytes_done > 0,
+    )
     .await;
 
     // Receiver pauses; sender must observe paused_remote and after in-flight
     // chunks drain, progress must halt completely.
     b.node.pause(id).unwrap();
-    wait_status(&a.node, id, Duration::from_secs(30), "sender observes remote pause", |t| {
-        t.paused_remote
-    })
+    wait_status(
+        &a.node,
+        id,
+        Duration::from_secs(30),
+        "sender observes remote pause",
+        |t| t.paused_remote,
+    )
     .await;
     // Allow already-dispatched in-flight QUIC chunks (up to max_inflight) to finish draining.
     tokio::time::sleep(Duration::from_secs(8)).await;
@@ -164,9 +240,13 @@ async fn pause_resume_both_sides_during_chaos() {
 
     // Sender also pauses; receiver resuming alone must stay paused.
     a.node.pause(id).unwrap();
-    wait_status(&b.node, id, Duration::from_secs(30), "receiver observes sender pause", |t| {
-        t.paused_remote
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(30),
+        "receiver observes sender pause",
+        |t| t.paused_remote,
+    )
     .await;
     b.node.resume(id).unwrap();
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -174,13 +254,21 @@ async fn pause_resume_both_sides_during_chaos() {
 
     // Sender resumes: transfer proceeds to completion despite loss/reordering.
     a.node.resume(id).unwrap();
-    wait_status(&b.node, id, Duration::from_secs(300), "complete after resume", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(300),
+        "complete after resume",
+        |t| t.status == Status::Completed,
+    )
     .await;
-    wait_status(&a.node, id, Duration::from_secs(60), "sender complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &a.node,
+        id,
+        Duration::from_secs(60),
+        "sender complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
 
     assert_terminal_completed(&a.node, &b.node, id);
@@ -206,14 +294,22 @@ async fn cancel_from_either_side_during_chaos_cleans_staging() {
 
     // Case 1: Sender cancels mid-transfer during loss.
     let id1 = send_and_accept(&a, &b, &big_only, Duration::from_secs(60)).await;
-    wait_status(&b.node, id1, Duration::from_secs(60), "some progress 1", |t| {
-        t.bytes_done > 0
-    })
+    wait_status(
+        &b.node,
+        id1,
+        Duration::from_secs(60),
+        "some progress 1",
+        |t| t.bytes_done > 0,
+    )
     .await;
     a.node.cancel(id1, "sender-abort").unwrap();
-    let rb1 = wait_status(&b.node, id1, Duration::from_secs(60), "receiver cancelled", |t| {
-        matches!(t.status, Status::Cancelled { .. })
-    })
+    let rb1 = wait_status(
+        &b.node,
+        id1,
+        Duration::from_secs(60),
+        "receiver cancelled",
+        |t| matches!(t.status, Status::Cancelled { .. }),
+    )
     .await;
     assert!(matches!(
         rb1.status,
@@ -223,9 +319,13 @@ async fn cancel_from_either_side_during_chaos_cleans_staging() {
 
     // Case 2: Receiver cancels mid-transfer while partitioned, then heals!
     let id2 = send_and_accept(&a, &b, &big_only, Duration::from_secs(60)).await;
-    wait_status(&b.node, id2, Duration::from_secs(60), "some progress 2", |t| {
-        t.bytes_done > 0
-    })
+    wait_status(
+        &b.node,
+        id2,
+        Duration::from_secs(60),
+        "some progress 2",
+        |t| t.bytes_done > 0,
+    )
     .await;
     net.partition(a.host, b.host);
     b.node.cancel(id2, "receiver-abort").unwrap();
@@ -233,9 +333,13 @@ async fn cancel_from_either_side_during_chaos_cleans_staging() {
     tokio::time::sleep(Duration::from_secs(5)).await;
     net.heal(a.host, b.host);
 
-    let sa2 = wait_status(&a.node, id2, Duration::from_secs(60), "sender sees cancel after heal", |t| {
-        matches!(t.status, Status::Cancelled { .. })
-    })
+    let sa2 = wait_status(
+        &a.node,
+        id2,
+        Duration::from_secs(60),
+        "sender sees cancel after heal",
+        |t| matches!(t.status, Status::Cancelled { .. }),
+    )
     .await;
     assert!(
         matches!(

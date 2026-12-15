@@ -3,7 +3,7 @@
   import Sheet from './Sheet.svelte';
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
-  import { api, baseName, isWeb, pickFilesOrFolders } from '../lib/api';
+  import { api, baseName, canPickFolder, isWeb, pickFilesOrFolders } from '../lib/api';
   import type { ExternalAccountInfo, IdentityInfo, Person } from '../lib/types';
 
   export let paths: string[];
@@ -48,8 +48,8 @@
     }
   }
 
-  async function addMore() {
-    const more = await pickFilesOrFolders(false).catch(() => null);
+  async function addMore(folder = false) {
+    const more = await pickFilesOrFolders(folder).catch(() => null);
     if (more) paths = [...new Set([...paths, ...more])];
   }
 
@@ -124,10 +124,16 @@
           </button>
         </div>
       {/each}
-      <button type="button" class="cell add" onclick={addMore}>
+      <button type="button" class="cell add" onclick={() => addMore()}>
         <Icon name="plus" size={18} />
         <span class="cell-main">Add files</span>
       </button>
+      {#if canPickFolder}
+        <button type="button" class="cell add" onclick={() => addMore(true)}>
+          <Icon name="folder" size={18} />
+          <span class="cell-main">Add a folder</span>
+        </button>
+      {/if}
     </div>
 
     {#if recipient.kind !== 'blip'}

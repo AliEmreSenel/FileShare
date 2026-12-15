@@ -39,6 +39,19 @@
   }
   $: words = splitSasWords(offer.sas);
 
+  // Received files: open them, or show them in the file manager.
+  $: canOpen = !isWeb && !isMobile && offer.role === 'Receiver';
+  $: firstSaved = offer.files.find((f) => f.complete && f.destination)?.destination ?? null;
+  let openError = '';
+  async function openFile(path: string, reveal = false) {
+    openError = '';
+    try {
+      await (reveal ? api.revealPath(path) : api.openPath(path));
+    } catch (e) {
+      openError = String(e);
+    }
+  }
+
   async function changeDest() {
     const picked = await pickDestinationFolder(destDir);
     if (picked) destDir = picked;
@@ -110,12 +123,20 @@
           </select>
         {:else if f.failed}
           <Icon name="alert" size={18} />
+        {:else if canOpen && f.complete && f.destination}
+          <button type="button" class="btn plain open" onclick={(e) => { e.preventDefault(); void openFile(f.destination!); }}>Open</button>
         {:else if f.complete}
           <Icon name="check" size={18} />
         {/if}
       </label>
     {/each}
   </div>
+  {#if canOpen && firstSaved}
+    <button type="button" class="btn plain reveal" onclick={() => openFile(firstSaved!, true)}>
+      <Icon name="folder" size={16} /> Show in folder
+    </button>
+  {/if}
+  {#if openError}<p class="hint bad">{openError}</p>{/if}
 
   {#if canPrioritise}
     <p class="hint">Files marked First finish before the rest, so you can open them sooner. Skipped files aren't downloaded.</p>
@@ -155,6 +176,16 @@
 </Sheet>
 
 <style>
+  .open {
+    min-height: 30px;
+    padding: 0 8px;
+  }
+
+  .reveal {
+    margin: 6px 0 0;
+    gap: 6px;
+  }
+
   .via {
     margin: 0 0 10px;
     font-size: 13px;

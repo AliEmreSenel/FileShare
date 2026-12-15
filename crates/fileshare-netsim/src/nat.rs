@@ -173,7 +173,11 @@ impl NatRouter {
         let key = MappingKey {
             proto,
             priv_addr: priv_src,
-            remote: if self.cfg.kind.is_symmetric() { Some(dst) } else { None },
+            remote: if self.cfg.kind.is_symmetric() {
+                Some(dst)
+            } else {
+                None
+            },
         };
 
         if let Some(m) = self.mappings.get_mut(&key) {
@@ -197,7 +201,10 @@ impl NatRouter {
             last_active: now,
         };
         self.mappings.insert(key.clone(), mapping);
-        self.by_pub_port.entry((proto, pub_port)).or_default().push(key);
+        self.by_pub_port
+            .entry((proto, pub_port))
+            .or_default()
+            .push(key);
         SocketAddr::new(self.cfg.public_ip, pub_port)
     }
 
@@ -238,14 +245,26 @@ impl NatRouter {
     }
 
     /// Lookup mapped public address for `priv_src` (without creating one).
-    pub fn mapped_addr(&mut self, proto: PacketProto, priv_src: SocketAddr, dst: Option<SocketAddr>, now: Instant) -> Option<SocketAddr> {
+    pub fn mapped_addr(
+        &mut self,
+        proto: PacketProto,
+        priv_src: SocketAddr,
+        dst: Option<SocketAddr>,
+        now: Instant,
+    ) -> Option<SocketAddr> {
         self.prune(now);
         let key = MappingKey {
             proto,
             priv_addr: priv_src,
-            remote: if self.cfg.kind.is_symmetric() { dst } else { None },
+            remote: if self.cfg.kind.is_symmetric() {
+                dst
+            } else {
+                None
+            },
         };
-        self.mappings.get(&key).map(|m| SocketAddr::new(self.cfg.public_ip, m.pub_port))
+        self.mappings
+            .get(&key)
+            .map(|m| SocketAddr::new(self.cfg.public_ip, m.pub_port))
     }
 
     fn allocate_port(&mut self, proto: PacketProto, priv_src: SocketAddr, rng: &SimRng) -> u16 {
@@ -274,7 +293,10 @@ impl NatRouter {
             NatKind::FullCone | NatKind::AddressRestricted | NatKind::PortRestricted => {
                 // Preserve private port if free (common home-router behavior),
                 // otherwise pick a random free ephemeral port.
-                if priv_src.port() >= min && priv_src.port() <= max && !self.by_pub_port.contains_key(&(proto, priv_src.port())) {
+                if priv_src.port() >= min
+                    && priv_src.port() <= max
+                    && !self.by_pub_port.contains_key(&(proto, priv_src.port()))
+                {
                     return priv_src.port();
                 }
                 for _ in 0..64 {
@@ -318,27 +340,51 @@ mod tests {
         // FullCone: any external host can send to mapped port.
         let mut fc = NatRouter::new(NatConfig::new(NatKind::FullCone, ip(203, 0, 113, 1)));
         let mapped = fc.translate_outbound(PacketProto::Udp, priv_a, ext1, t0, &rng);
-        assert_eq!(fc.translate_inbound(PacketProto::Udp, ext3, mapped, t0), Some(priv_a));
+        assert_eq!(
+            fc.translate_inbound(PacketProto::Udp, ext3, mapped, t0),
+            Some(priv_a)
+        );
 
         // AddressRestricted: ext2 (same IP, diff port) allowed; ext3 (diff IP) blocked.
-        let mut ar = NatRouter::new(NatConfig::new(NatKind::AddressRestricted, ip(203, 0, 113, 2)));
+        let mut ar = NatRouter::new(NatConfig::new(
+            NatKind::AddressRestricted,
+            ip(203, 0, 113, 2),
+        ));
         let mapped = ar.translate_outbound(PacketProto::Udp, priv_a, ext1, t0, &rng);
-        assert_eq!(ar.translate_inbound(PacketProto::Udp, ext2, mapped, t0), Some(priv_a));
-        assert_eq!(ar.translate_inbound(PacketProto::Udp, ext3, mapped, t0), None);
+        assert_eq!(
+            ar.translate_inbound(PacketProto::Udp, ext2, mapped, t0),
+            Some(priv_a)
+        );
+        assert_eq!(
+            ar.translate_inbound(PacketProto::Udp, ext3, mapped, t0),
+            None
+        );
 
         // PortRestricted: only ext1 allowed.
         let mut pr = NatRouter::new(NatConfig::new(NatKind::PortRestricted, ip(203, 0, 113, 3)));
         let mapped = pr.translate_outbound(PacketProto::Udp, priv_a, ext1, t0, &rng);
-        assert_eq!(pr.translate_inbound(PacketProto::Udp, ext1, mapped, t0), Some(priv_a));
-        assert_eq!(pr.translate_inbound(PacketProto::Udp, ext2, mapped, t0), None);
+        assert_eq!(
+            pr.translate_inbound(PacketProto::Udp, ext1, mapped, t0),
+            Some(priv_a)
+        );
+        assert_eq!(
+            pr.translate_inbound(PacketProto::Udp, ext2, mapped, t0),
+            None
+        );
 
         // SymmetricSequential: distinct destinations get sequential ports.
-        let mut ss = NatRouter::new(NatConfig::new(NatKind::SymmetricSequential, ip(203, 0, 113, 4)));
+        let mut ss = NatRouter::new(NatConfig::new(
+            NatKind::SymmetricSequential,
+            ip(203, 0, 113, 4),
+        ));
         let m1 = ss.translate_outbound(PacketProto::Udp, priv_a, ext1, t0, &rng);
         let m2 = ss.translate_outbound(PacketProto::Udp, priv_a, ext2, t0, &rng);
         assert_eq!(m1.port(), 10_000);
         assert_eq!(m2.port(), 10_001);
-        assert_eq!(ss.translate_inbound(PacketProto::Udp, ext1, m1, t0), Some(priv_a));
+        assert_eq!(
+            ss.translate_inbound(PacketProto::Udp, ext1, m1, t0),
+            Some(priv_a)
+        );
         assert_eq!(ss.translate_inbound(PacketProto::Udp, ext2, m1, t0), None);
     }
 }

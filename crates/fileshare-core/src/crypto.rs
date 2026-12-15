@@ -12,6 +12,11 @@
 //! ```
 //! `flags & 1` means the initiator wants a PAKE-bound handshake; the
 //! nameplate (the public half of a transfer code) selects the code.
+//! `flags & 2` means the preamble is bound into the handshake: both sides
+//! use `preamble ‖ reply` as the Noise prologue, so a man in the middle who
+//! rewrites the offered suites (to force a less preferred one) breaks the
+//! handshake. Initiators always set it; responders still accept preambles
+//! without it from older initiators.
 //! Responder answers `u8 len | chosen suite id` (len 0 = no common suite).
 
 use crate::{
@@ -24,6 +29,8 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 
 const MAGIC: &[u8; 4] = b"FSV2";
+const FLAG_PAKE: u8 = 1;
+const FLAG_BOUND: u8 = 2;
 
 #[async_trait]
 pub trait FrameSender: Send {
@@ -73,7 +80,10 @@ impl PakeCode {
         if n.is_empty() || n.len() > 32 || s.len() < 3 {
             return Err(Error::malformed("code too short"));
         }
-        Ok(Self { nameplate: n.to_string(), secret: s.to_lowercase() })
+        Ok(Self {
+            nameplate: n.to_string(),
+            secret: s.to_lowercase(),
+        })
     }
     pub fn generate(nameplate: &str, words: usize) -> Self {
         let mut b = vec![0u8; words];
@@ -83,7 +93,10 @@ impl PakeCode {
             .map(|x| crate::id::sas_word(*x))
             .collect::<Vec<_>>()
             .join("-");
-        Self { nameplate: nameplate.to_string(), secret }
+        Self {
+            nameplate: nameplate.to_string(),
+            secret,
+        }
     }
 }
 
@@ -93,11 +106,26 @@ impl std::fmt::Display for PakeCode {
     }
 }
 
+/// A suite runs its handshake after the preamble. `prologue` is the
+/// cleartext negotiation both sides saw (empty for legacy initiators); the
+/// handshake must fail unless both sides saw the same bytes.
 #[async_trait]
 pub trait SecureSuite: Send + Sync + 'static {
     fn id(&self) -> &'static str;
-    async fn initiate(&self, link: Link, me: &Identity, p: &HandshakeParams) -> Result<SecureChannel>;
-    async fn respond(&self, link: Link, me: &Identity, p: &HandshakeParams) -> Result<SecureChannel>;
+    async fn initiate(
+        &self,
+        link: Link,
+        me: &Identity,
+        p: &HandshakeParams,
+        prologue: &[u8],
+    ) -> Result<SecureChannel>;
+    async fn respond(
+        &self,
+        link: Link,
+        me: &Identity,
+        p: &HandshakeParams,
+        prologue: &[u8],
+    ) -> Result<SecureChannel>;
 }
 
 /// Run the initiator side: preamble, then the first mutually supported suite.
@@ -113,8 +141,11 @@ pub async fn connect(
     for s in suites {
         put_str(&mut pre, s.id());
     }
-    pre.push(p.pake.is_some() as u8);
-    put_str(&mut pre, p.pake.as_ref().map(|c| c.nameplate.as_str()).unwrap_or(""));
+    pre.push(FLAG_BOUND | if p.pake.is_some() { FLAG_PAKE } else { 0 });
+    put_str(
+        &mut pre,
+        p.pake.as_ref().map(|c| c.nameplate.as_str()).unwrap_or(""),
+    );
     link.io.write_all(&pre).await?;
     link.io.flush().await?;
     let chosen = get_str(&mut link.io).await?;
@@ -122,7 +153,8 @@ pub async fn connect(
         .iter()
         .find(|s| s.id() == chosen)
         .ok_or_else(|| Error::Handshake("no common secure suite".into()))?;
-    let ch = suite.initiate(link, me, p).await?;
+    put_str(&mut pre, &chosen);
+    let ch = suite.initiate(link, me, p, &pre).await?;
     check_expect(&ch, p)?;
     Ok(ch)
 }
@@ -156,9 +188,13 @@ pub async fn accept(
     for _ in 0..n {
         offered.push(get_str(&mut link.io).await?);
     }
-    let pake = link.io.read_u8().await? & 1 == 1;
+    let flags = link.io.read_u8().await?;
     let nameplate = get_str(&mut link.io).await?;
-    let pre = Preamble { suites: offered, pake, nameplate };
+    let pre = Preamble {
+        suites: offered,
+        pake: flags & FLAG_PAKE != 0,
+        nameplate,
+    };
     let chosen = pre
         .suites
         .iter()
@@ -173,7 +209,20 @@ pub async fn accept(
     if pre.pake != p.pake.is_some() {
         return Err(Error::Handshake("PAKE expectation mismatch".into()));
     }
-    let ch = suite.respond(link, me, &p).await?;
+    // The preamble as the initiator sent it (every field was read whole,
+    // so this re-encoding is byte-for-byte what came over the wire).
+    let mut prologue = Vec::new();
+    if flags & FLAG_BOUND != 0 {
+        prologue.extend_from_slice(MAGIC);
+        prologue.push(pre.suites.len() as u8);
+        for s in &pre.suites {
+            put_str(&mut prologue, s);
+        }
+        prologue.push(flags);
+        put_str(&mut prologue, &pre.nameplate);
+        prologue.extend_from_slice(&reply);
+    }
+    let ch = suite.respond(link, me, &p, &prologue).await?;
     check_expect(&ch, &p)?;
     Ok(ch)
 }
@@ -234,11 +283,23 @@ pub mod noise {
         fn id(&self) -> &'static str {
             SUITE_CHACHA
         }
-        async fn initiate(&self, link: Link, me: &Identity, p: &HandshakeParams) -> Result<SecureChannel> {
-            run(link, me, p, true, Flavor::ChaCha).await
+        async fn initiate(
+            &self,
+            link: Link,
+            me: &Identity,
+            p: &HandshakeParams,
+            prologue: &[u8],
+        ) -> Result<SecureChannel> {
+            run(link, me, p, prologue, true, Flavor::ChaCha).await
         }
-        async fn respond(&self, link: Link, me: &Identity, p: &HandshakeParams) -> Result<SecureChannel> {
-            run(link, me, p, false, Flavor::ChaCha).await
+        async fn respond(
+            &self,
+            link: Link,
+            me: &Identity,
+            p: &HandshakeParams,
+            prologue: &[u8],
+        ) -> Result<SecureChannel> {
+            run(link, me, p, prologue, false, Flavor::ChaCha).await
         }
     }
 
@@ -247,11 +308,23 @@ pub mod noise {
         fn id(&self) -> &'static str {
             SUITE_AESGCM
         }
-        async fn initiate(&self, link: Link, me: &Identity, p: &HandshakeParams) -> Result<SecureChannel> {
-            run(link, me, p, true, Flavor::AesGcm).await
+        async fn initiate(
+            &self,
+            link: Link,
+            me: &Identity,
+            p: &HandshakeParams,
+            prologue: &[u8],
+        ) -> Result<SecureChannel> {
+            run(link, me, p, prologue, true, Flavor::AesGcm).await
         }
-        async fn respond(&self, link: Link, me: &Identity, p: &HandshakeParams) -> Result<SecureChannel> {
-            run(link, me, p, false, Flavor::AesGcm).await
+        async fn respond(
+            &self,
+            link: Link,
+            me: &Identity,
+            p: &HandshakeParams,
+            prologue: &[u8],
+        ) -> Result<SecureChannel> {
+            run(link, me, p, prologue, false, Flavor::AesGcm).await
         }
     }
 
@@ -296,7 +369,11 @@ pub mod noise {
         Ok(b)
     }
 
-    async fn pake(io: &mut Box<dyn AsyncLink>, code: &PakeCode, initiator: bool) -> Result<Vec<u8>> {
+    async fn pake(
+        io: &mut Box<dyn AsyncLink>,
+        code: &PakeCode,
+        initiator: bool,
+    ) -> Result<Vec<u8>> {
         use spake2::{Ed25519Group, Identity as SId, Password, Spake2};
         let (state, out) = Spake2::<Ed25519Group>::start_symmetric(
             &Password::new(code.secret.as_bytes()),
@@ -312,9 +389,22 @@ pub mod noise {
             write_rec(io, &out).await?;
             t
         };
+        // A malformed SPAKE2 message is not a guess at the code: no Auth
+        // error (those count towards burning the code).
         state
             .finish(&theirs)
-            .map_err(|_| Error::Auth("PAKE failed (wrong code?)".into()))
+            .map_err(|_| Error::Handshake("malformed PAKE message".into()))
+    }
+
+    /// With a code, a failure once the final message carries the
+    /// code-derived key means the code was wrong (or the final message was
+    /// tampered with): an Auth error, which counts as a guess.
+    fn wrong_code(pake: bool, e: Error) -> Error {
+        match e {
+            Error::Auth(_) => e,
+            _ if pake => Error::Auth("wrong code".into()),
+            _ => e,
+        }
     }
 
     fn identity_payload(me: &Identity, static_pub: &[u8], transcript: &[u8]) -> Vec<u8> {
@@ -341,18 +431,34 @@ pub mod noise {
         Ok(peer)
     }
 
-    async fn run(mut link: Link, me: &Identity, p: &HandshakeParams, initiator: bool, flavor: Flavor) -> Result<SecureChannel> {
+    async fn run(
+        mut link: Link,
+        me: &Identity,
+        p: &HandshakeParams,
+        prologue: &[u8],
+        initiator: bool,
+        flavor: Flavor,
+    ) -> Result<SecureChannel> {
         let psk = match &p.pake {
             Some(code) => Some(pake(&mut link.io, code, initiator).await?),
             None => None,
         };
-        let pattern = flavor.pattern(psk.is_some());
+        let with_code = psk.is_some();
+        let pattern = flavor.pattern(with_code);
         let params: snow::params::NoiseParams = pattern.parse().map_err(hs_err)?;
         let builder = Builder::new(params.clone());
         let kp = builder.generate_keypair().map_err(hs_err)?;
-        let mut b = Builder::new(params).local_private_key(&kp.private).map_err(hs_err)?;
+        let mut b = Builder::new(params)
+            .local_private_key(&kp.private)
+            .map_err(hs_err)?
+            .prologue(prologue)
+            .map_err(hs_err)?;
         let psk: Option<[u8; 32]> = psk
-            .map(|k| k.as_slice().try_into().map_err(|_| Error::Handshake("bad PAKE key".into())))
+            .map(|k| {
+                k.as_slice()
+                    .try_into()
+                    .map_err(|_| Error::Handshake("bad PAKE key".into()))
+            })
             .transpose()?;
         if let Some(k) = &psk {
             b = b.psk(3, k).map_err(hs_err)?;
@@ -373,7 +479,10 @@ pub mod noise {
             let mut pl = vec![0u8; MAX_NOISE];
             let transcript = hs.get_handshake_hash().to_vec();
             let k = hs.read_message(&msg, &mut pl).map_err(hs_err)?;
-            let rs = hs.get_remote_static().ok_or_else(|| Error::Handshake("no remote static".into()))?.to_vec();
+            let rs = hs
+                .get_remote_static()
+                .ok_or_else(|| Error::Handshake("no remote static".into()))?
+                .to_vec();
             remote = verify_identity(&pl[..k], &rs, &transcript)?;
             // -> s, se + initiator identity
             let transcript = hs.get_handshake_hash().to_vec();
@@ -390,8 +499,13 @@ pub mod noise {
             write_rec(&mut link.io, &buf[..n]).await?;
             let msg = read_rec(&mut link.io).await?;
             let transcript = hs.get_handshake_hash().to_vec();
-            let k = hs.read_message(&msg, &mut pl).map_err(hs_err)?;
-            let rs = hs.get_remote_static().ok_or_else(|| Error::Handshake("no remote static".into()))?.to_vec();
+            let k = hs
+                .read_message(&msg, &mut pl)
+                .map_err(|e| wrong_code(with_code, hs_err(e)))?;
+            let rs = hs
+                .get_remote_static()
+                .ok_or_else(|| Error::Handshake("no remote static".into()))?
+                .to_vec();
             remote = verify_identity(&pl[..k], &rs, &transcript)?;
         }
         let handshake_hash = hs.get_handshake_hash().to_vec();
@@ -401,9 +515,15 @@ pub mod noise {
         // would only surface later. The responder proves it derived the same
         // keys by sending an authenticated record (nonce 0) first.
         if initiator {
-            let rec = read_rec(&mut link.io).await?;
+            // The responder hangs up instead of confirming when the code
+            // was wrong.
+            let rec = read_rec(&mut link.io)
+                .await
+                .map_err(|e| wrong_code(with_code, e))?;
             let mut out = vec![0u8; MAX_NOISE];
-            let n = ts.read_message(0, &rec, &mut out).map_err(|_| Error::Auth("key confirmation failed (wrong code or MITM)".into()))?;
+            let n = ts
+                .read_message(0, &rec, &mut out)
+                .map_err(|_| Error::Auth("key confirmation failed (wrong code or MITM)".into()))?;
             if &out[..n] != CONFIRM {
                 return Err(Error::Auth("bad key confirmation".into()));
             }
@@ -418,8 +538,18 @@ pub mod noise {
             suite: flavor.id(),
             info: link.info,
             handshake_hash,
-            tx: Box::new(NoiseTx { io: w, ts: ts.clone(), nonce: tx_nonce, buf: vec![0u8; MAX_NOISE] }),
-            rx: Box::new(NoiseRx { io: r, ts, nonce: rx_nonce, buf: vec![0u8; MAX_NOISE] }),
+            tx: Box::new(NoiseTx {
+                io: w,
+                ts: ts.clone(),
+                nonce: tx_nonce,
+                buf: vec![0u8; MAX_NOISE],
+            }),
+            rx: Box::new(NoiseRx {
+                io: r,
+                ts,
+                nonce: rx_nonce,
+                buf: vec![0u8; MAX_NOISE],
+            }),
         })
     }
 
@@ -472,7 +602,9 @@ pub mod noise {
             let mut out = Vec::new();
             loop {
                 let rec = read_rec(&mut self.io).await.map_err(|e| match e {
-                    Error::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => Error::Closed,
+                    Error::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        Error::Closed
+                    }
                     e => e,
                 })?;
                 let n = self
@@ -502,8 +634,21 @@ mod tests {
 
     fn pair() -> (Link, Link) {
         let (a, b) = tokio::io::duplex(1 << 20);
-        let info = LinkInfo { transport: "test".into(), remote: "test://".into(), relayed: false };
-        (Link { io: Box::new(a), info: info.clone() }, Link { io: Box::new(b), info })
+        let info = LinkInfo {
+            transport: "test".into(),
+            remote: "test://".into(),
+            relayed: false,
+        };
+        (
+            Link {
+                io: Box::new(a),
+                info: info.clone(),
+            },
+            Link {
+                io: Box::new(b),
+                info,
+            },
+        )
     }
 
     fn suites() -> Vec<Arc<dyn SecureSuite>> {
@@ -515,9 +660,15 @@ mod tests {
         let (a, b) = pair();
         let (ia, ib) = (Identity::generate(), Identity::generate());
         let s2 = suites();
-        let t = tokio::spawn(async move { accept(&s2, b, &ib, |_| Ok(HandshakeParams::default())).await.unwrap() });
+        let t = tokio::spawn(async move {
+            accept(&s2, b, &ib, |_| Ok(HandshakeParams::default()))
+                .await
+                .unwrap()
+        });
         let only_aes: Vec<Arc<dyn SecureSuite>> = vec![Arc::new(noise::NoiseXxAesGcm)];
-        let mut ca = connect(&only_aes, a, &ia, &HandshakeParams::default()).await.unwrap();
+        let mut ca = connect(&only_aes, a, &ia, &HandshakeParams::default())
+            .await
+            .unwrap();
         let mut cb = t.await.unwrap();
         assert_eq!(ca.suite, noise::SUITE_AESGCM);
         ca.tx.send(b"x").await.unwrap();
@@ -532,9 +683,21 @@ mod tests {
         let s = suites();
         let s2 = suites();
         let t = tokio::spawn(async move {
-            accept(&s2, b, &ib, |_| Ok(HandshakeParams::default())).await.unwrap()
+            accept(&s2, b, &ib, |_| Ok(HandshakeParams::default()))
+                .await
+                .unwrap()
         });
-        let mut ca = connect(&s, a, &ia, &HandshakeParams { expect: Some(pb), pake: None }).await.unwrap();
+        let mut ca = connect(
+            &s,
+            a,
+            &ia,
+            &HandshakeParams {
+                expect: Some(pb),
+                pake: None,
+            },
+        )
+        .await
+        .unwrap();
         let mut cb = t.await.unwrap();
         assert_eq!(ca.remote, pb);
         assert_eq!(cb.remote, pa);
@@ -561,13 +724,183 @@ mod tests {
         let s2 = suites();
         tokio::spawn(async move { accept(&s2, b, &ib, |_| Ok(HandshakeParams::default())).await });
         let other = Identity::generate().peer_id();
-        let r = connect(&suites(), a, &ia, &HandshakeParams { expect: Some(other), pake: None }).await;
+        let r = connect(
+            &suites(),
+            a,
+            &ia,
+            &HandshakeParams {
+                expect: Some(other),
+                pake: None,
+            },
+        )
+        .await;
         assert!(matches!(r, Err(Error::Auth(_))));
+    }
+
+    /// A man in the middle copying bytes between `a` (initiator side) and
+    /// `b` (responder side) and rewriting the initiator's preamble.
+    fn mitm(rewrite: impl FnOnce(Vec<u8>) -> Vec<u8> + Send + 'static) -> (Link, Link) {
+        let (a, mut a_far) = tokio::io::duplex(1 << 20);
+        let (b, mut b_far) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move {
+            // FSV2 | n | n × str | flags | str
+            async fn str_into(r: &mut tokio::io::DuplexStream, out: &mut Vec<u8>) {
+                let n = r.read_u8().await.unwrap();
+                out.push(n);
+                let mut s = vec![0u8; n as usize];
+                r.read_exact(&mut s).await.unwrap();
+                out.extend(s);
+            }
+            let mut pre = vec![0u8; 5];
+            a_far.read_exact(&mut pre).await.unwrap();
+            for _ in 0..pre[4] {
+                str_into(&mut a_far, &mut pre).await;
+            }
+            pre.push(a_far.read_u8().await.unwrap());
+            str_into(&mut a_far, &mut pre).await;
+            b_far.write_all(&rewrite(pre)).await.unwrap();
+            let (mut ar, mut aw) = tokio::io::split(a_far);
+            let (mut br, mut bw) = tokio::io::split(b_far);
+            // Pass end-of-stream on, so a side that gave up is seen to.
+            let up = async {
+                let _ = tokio::io::copy(&mut ar, &mut bw).await;
+                let _ = bw.shutdown().await;
+            };
+            let down = async {
+                let _ = tokio::io::copy(&mut br, &mut aw).await;
+                let _ = aw.shutdown().await;
+            };
+            tokio::join!(up, down);
+        });
+        let info = LinkInfo {
+            transport: "test".into(),
+            remote: "test://".into(),
+            relayed: false,
+        };
+        (
+            Link {
+                io: Box::new(a),
+                info: info.clone(),
+            },
+            Link {
+                io: Box::new(b),
+                info,
+            },
+        )
+    }
+
+    fn encode_pre(suites: &[&str], flags: u8) -> Vec<u8> {
+        let mut v = MAGIC.to_vec();
+        v.push(suites.len() as u8);
+        for s in suites {
+            put_str(&mut v, s);
+        }
+        v.push(flags);
+        put_str(&mut v, "");
+        v
+    }
+
+    #[tokio::test]
+    async fn rewriting_the_offered_suites_breaks_the_handshake() {
+        // Both peers prefer ChaCha; the attacker offers only AES-GCM.
+        let (a, b) = mitm(|_| encode_pre(&[noise::SUITE_AESGCM], FLAG_BOUND));
+        let (ia, ib) = (Identity::generate(), Identity::generate());
+        let s2 = suites();
+        let t =
+            tokio::spawn(
+                async move { accept(&s2, b, &ib, |_| Ok(HandshakeParams::default())).await },
+            );
+        let r = connect(&suites(), a, &ia, &HandshakeParams::default()).await;
+        assert!(r.is_err(), "downgraded handshake must fail");
+        assert!(t.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn stripping_the_bound_flag_breaks_the_handshake() {
+        let (a, b) = mitm(|_| encode_pre(&[noise::SUITE_AESGCM], 0));
+        let (ia, ib) = (Identity::generate(), Identity::generate());
+        let s2 = suites();
+        let t =
+            tokio::spawn(
+                async move { accept(&s2, b, &ib, |_| Ok(HandshakeParams::default())).await },
+            );
+        assert!(connect(&suites(), a, &ia, &HandshakeParams::default())
+            .await
+            .is_err());
+        assert!(t.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn untouched_preamble_passes_through_the_relay() {
+        let (a, b) = mitm(|pre| pre);
+        let (ia, ib) = (Identity::generate(), Identity::generate());
+        let s2 = suites();
+        let t =
+            tokio::spawn(
+                async move { accept(&s2, b, &ib, |_| Ok(HandshakeParams::default())).await },
+            );
+        let ca = connect(&suites(), a, &ia, &HandshakeParams::default())
+            .await
+            .unwrap();
+        assert_eq!(ca.suite, noise::SUITE_CHACHA);
+        assert_eq!(t.await.unwrap().unwrap().handshake_hash, ca.handshake_hash);
+    }
+
+    #[tokio::test]
+    async fn older_initiators_without_binding_still_connect() {
+        let (mut a, b) = pair();
+        let (ia, ib) = (Identity::generate(), Identity::generate());
+        let s2 = suites();
+        let t =
+            tokio::spawn(
+                async move { accept(&s2, b, &ib, |_| Ok(HandshakeParams::default())).await },
+            );
+        a.io.write_all(&encode_pre(&[noise::SUITE_CHACHA], 0))
+            .await
+            .unwrap();
+        assert_eq!(get_str(&mut a.io).await.unwrap(), noise::SUITE_CHACHA);
+        let ca = noise::NoiseXx
+            .initiate(a, &ia, &HandshakeParams::default(), &[])
+            .await
+            .unwrap();
+        assert_eq!(t.await.unwrap().unwrap().handshake_hash, ca.handshake_hash);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_code_is_an_auth_error_on_both_sides() {
+        let (a, b) = pair();
+        let (ia, ib) = (Identity::generate(), Identity::generate());
+        let s2 = suites();
+        let t = tokio::spawn(async move {
+            accept(&s2, b, &ib, |_| {
+                Ok(HandshakeParams {
+                    expect: None,
+                    pake: Some(PakeCode::parse("7-alpha-beta").unwrap()),
+                })
+            })
+            .await
+        });
+        let r = connect(
+            &suites(),
+            a,
+            &ia,
+            &HandshakeParams {
+                expect: None,
+                pake: Some(PakeCode::parse("7-alpha-gamma").unwrap()),
+            },
+        )
+        .await;
+        assert!(matches!(r, Err(Error::Auth(_))), "{:?}", r.err());
+        let r = t.await.unwrap();
+        assert!(matches!(r, Err(Error::Auth(_))), "{:?}", r.err());
     }
 
     #[tokio::test]
     async fn pake_binds_code() {
-        for (ca, cb, ok) in [("12-alpha-beta", "12-alpha-beta", true), ("12-alpha-beta", "12-alpha-gamma", false)] {
+        for (ca, cb, ok) in [
+            ("12-alpha-beta", "12-alpha-beta", true),
+            ("12-alpha-beta", "12-alpha-gamma", false),
+        ] {
             let (a, b) = pair();
             let (ia, ib) = (Identity::generate(), Identity::generate());
             let s2 = suites();
@@ -575,11 +908,23 @@ mod tests {
             let t = tokio::spawn(async move {
                 accept(&s2, b, &ib, move |pre| {
                     assert_eq!(pre.nameplate, "12");
-                    Ok(HandshakeParams { expect: None, pake: Some(cb) })
+                    Ok(HandshakeParams {
+                        expect: None,
+                        pake: Some(cb),
+                    })
                 })
                 .await
             });
-            let r = connect(&suites(), a, &ia, &HandshakeParams { expect: None, pake: Some(PakeCode::parse(ca).unwrap()) }).await;
+            let r = connect(
+                &suites(),
+                a,
+                &ia,
+                &HandshakeParams {
+                    expect: None,
+                    pake: Some(PakeCode::parse(ca).unwrap()),
+                },
+            )
+            .await;
             assert_eq!(r.is_ok(), ok);
             if !ok {
                 let _ = t.await;

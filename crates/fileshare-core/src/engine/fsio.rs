@@ -1,6 +1,10 @@
 //! Positional file I/O and destination helpers.
 
-use std::{fs::File, io, path::{Path, PathBuf}};
+use std::{
+    fs::File,
+    io,
+    path::{Path, PathBuf},
+};
 
 pub fn write_at(f: &File, buf: &[u8], off: u64) -> io::Result<()> {
     #[cfg(unix)]
@@ -79,7 +83,8 @@ pub fn apply_metadata(path: &Path, mode: Option<u32>, mtime: Option<i64>) {
     let _ = mode;
     if let Some(t) = mtime.filter(|t| *t >= 0) {
         if let Ok(f) = File::options().write(true).open(path) {
-            let _ = f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(t as u64));
+            let _ =
+                f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(t as u64));
         }
     }
 }
@@ -123,7 +128,10 @@ const IOS_CONTAINERS: &str = "var/mobile/Containers/Data/Application";
 pub fn into_container(path: &Path, home: &Path) -> Option<PathBuf> {
     fn split(p: &Path) -> Option<(&str, &Path)> {
         // `/var` and `/private/var` name the same place.
-        let p = p.strip_prefix("/private").or_else(|_| p.strip_prefix("/")).ok()?;
+        let p = p
+            .strip_prefix("/private")
+            .or_else(|_| p.strip_prefix("/"))
+            .ok()?;
         let mut rest = p.strip_prefix(IOS_CONTAINERS).ok()?.components();
         let uuid = rest.next()?.as_os_str().to_str()?;
         Some((uuid, rest.as_path()))
@@ -152,17 +160,27 @@ mod tests {
     #[test]
     fn paths_follow_the_app_into_its_new_ios_container() {
         let home = Path::new("/private/var/mobile/Containers/Data/Application/NEW-UUID");
-        let old = Path::new("/private/var/mobile/Containers/Data/Application/OLD-UUID/Library/picked/1/a b.mp4");
+        let old = Path::new(
+            "/private/var/mobile/Containers/Data/Application/OLD-UUID/Library/picked/1/a b.mp4",
+        );
         assert_eq!(
             into_container(old, home),
-            Some(PathBuf::from("/private/var/mobile/Containers/Data/Application/NEW-UUID/Library/picked/1/a b.mp4"))
+            Some(PathBuf::from(
+                "/private/var/mobile/Containers/Data/Application/NEW-UUID/Library/picked/1/a b.mp4"
+            ))
         );
         // `/var` and `/private/var` name the same place.
         let short = Path::new("/var/mobile/Containers/Data/Application/OLD-UUID/Documents");
         assert_eq!(into_container(short, home), Some(home.join("Documents")));
         // Already current, elsewhere on the phone, or not on iOS at all.
         assert_eq!(into_container(&home.join("tmp/x"), home), None);
-        assert_eq!(into_container(Path::new("/private/var/mobile/Containers/Shared/AppGroup/G/Inbox/x"), home), None);
+        assert_eq!(
+            into_container(
+                Path::new("/private/var/mobile/Containers/Shared/AppGroup/G/Inbox/x"),
+                home
+            ),
+            None
+        );
         assert_eq!(into_container(old, Path::new("/home/user")), None);
         assert_eq!(into_container(Path::new("/home/user/a"), home), None);
     }

@@ -8,7 +8,8 @@ use fileshare_core::{
     Identity,
 };
 use fileshare_ipc::{
-    codes, Backend, EmbeddedBackend, Endpoint, IpcBackend, IpcError, IpcServer, PeersUpdateParams,
+    codes, Backend, EmbeddedBackend, Endpoint, IpcBackend, IpcClientConfig, IpcError, IpcServer,
+    PeersUpdateParams,
 };
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio::{
@@ -53,11 +54,46 @@ impl Discovery for MockNearbyDiscovery {
     }
 }
 
+fn test_endpoint(dir: &Path, name: &str) -> Endpoint {
+    #[cfg(unix)]
+    let endpoint = {
+        let _ = name;
+        Endpoint::unix(dir.join("daemon.sock"))
+    };
+    #[cfg(windows)]
+    let endpoint = {
+        let _ = dir;
+        // Tests run in parallel in one process and reuse names: number each pipe.
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Endpoint::pipe(format!(
+            r"\\.\pipe\fileshare-test-{name}-{}-{n}",
+            std::process::id()
+        ))
+    };
+    endpoint
+}
+
 async fn spawn_node_with_ipc(
     net: &MemNetwork,
     disc: &MemDiscovery,
     name: &str,
     dir: &Path,
+) -> (
+    IpcBackend,
+    watch::Sender<bool>,
+    tokio::task::JoinHandle<()>,
+    Endpoint,
+) {
+    serve_node(net, disc, name, dir, test_endpoint(dir, name)).await
+}
+
+async fn serve_node(
+    net: &MemNetwork,
+    disc: &MemDiscovery,
+    name: &str,
+    dir: &Path,
+    endpoint: Endpoint,
 ) -> (
     IpcBackend,
     watch::Sender<bool>,
@@ -85,16 +121,6 @@ async fn spawn_node_with_ipc(
                 let _ = shut_tx_hook.send(true);
             }),
     );
-
-    #[cfg(unix)]
-    let endpoint = Endpoint::unix(dir.join("daemon.sock"));
-    #[cfg(windows)]
-    let endpoint = {
-        // Tests run in parallel in one process and reuse names: number each pipe.
-        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Endpoint::pipe(format!(r"\\.\pipe\fileshare-test-{name}-{}-{n}", std::process::id()))
-    };
 
     let server = IpcServer::bind(endpoint.clone(), embedded).await.unwrap();
     let srv_handle = tokio::spawn(async move {
@@ -208,7 +234,9 @@ async fn full_transfer_and_methods_over_ipc() {
 
     // Accept into a custom destination directory via IPC.
     let custom_dest = dir_b.path().join("custom_recv");
-    b.accept(tid, None, Some(custom_dest.clone())).await.unwrap();
+    b.accept(tid, None, Some(custom_dest.clone()))
+        .await
+        .unwrap();
 
     // Pause and resume via IPC.
     b.pause(tid).await.unwrap();
@@ -266,7 +294,11 @@ async fn full_transfer_and_methods_over_ipc() {
 
     // Reject & cancel via IPC.
     let tid2 = a
-        .send(st_b.peer_id.to_string(), vec![src_dir.join("small.txt")], None)
+        .send(
+            st_b.peer_id.to_string(),
+            vec![src_dir.join("small.txt")],
+            None,
+        )
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -416,7 +448,10 @@ async fn transfer_controls_over_ipc() {
     std::fs::write(src.join("two.bin"), vec![2u8; 50_000]).unwrap();
 
     let mut ev = b.subscribe().await.unwrap();
-    let id = a.send(b_id.to_string(), vec![src.clone()], None).await.unwrap();
+    let id = a
+        .send(b_id.to_string(), vec![src.clone()], None)
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if let Ok(Event::OfferReceived { transfer }) = ev.recv().await {
@@ -429,7 +464,9 @@ async fn transfer_controls_over_ipc() {
     .await
     .unwrap();
 
-    b.transfers_set_priority(id, vec![1], FilePriority::High).await.unwrap();
+    b.transfers_set_priority(id, vec![1], FilePriority::High)
+        .await
+        .unwrap();
     b.transfers_set_limit(id, Some(1_000_000)).await.unwrap();
     b.transfers_allow_metered(id, true).await.unwrap();
     let t = b.transfers_get(id).await.unwrap();
@@ -438,7 +475,10 @@ async fn transfer_controls_over_ipc() {
     assert_eq!(t.rate_limit, Some(1_000_000));
     assert!(t.allow_metered);
     // Only the receiver orders files; the sender is told why not.
-    let err = a.transfers_set_priority(id, vec![0], FilePriority::Low).await.unwrap_err();
+    let err = a
+        .transfers_set_priority(id, vec![0], FilePriority::Low)
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("receiving side"), "{err}");
 
     b.peers_update(PeersUpdateParams {
@@ -448,11 +488,20 @@ async fn transfer_controls_over_ipc() {
         auto_accept: None,
         dest_dir: None,
         preferred_identity: None,
-        limits: Some(RateLimits { upload: Some(64_000), download: None }),
+        limits: Some(RateLimits {
+            upload: Some(64_000),
+            download: None,
+        }),
     })
     .await
     .unwrap();
-    let entry = b.peers_list().await.unwrap().into_iter().find(|p| p.peer == Some(a_id)).unwrap();
+    let entry = b
+        .peers_list()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.peer == Some(a_id))
+        .unwrap();
     assert_eq!(entry.limits.upload, Some(64_000));
 
     b.accept(id, None, None).await.unwrap();
@@ -466,4 +515,68 @@ async fn transfer_controls_over_ipc() {
     let st = b.status().await.unwrap();
     assert!(!st.metered);
     assert_eq!(st.limits, RateLimits::default());
+}
+
+/// A restarted daemon: a client that reconnects says it lost the daemon,
+/// comes back on its own, and keeps receiving events without subscribing again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_app_reconnects_when_the_daemon_restarts() {
+    let net = MemNetwork::new();
+    let disc = MemDiscovery::default();
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = test_endpoint(dir.path(), "restart");
+    let (_first, shut, srv, _) = serve_node(
+        &net,
+        &disc,
+        "First",
+        &dir.path().join("a"),
+        endpoint.clone(),
+    )
+    .await;
+
+    let cfg = IpcClientConfig {
+        reconnect: true,
+        ..Default::default()
+    };
+    let app = IpcBackend::connect_with_config(endpoint.clone(), cfg)
+        .await
+        .unwrap();
+    let mut up = app
+        .connection_state()
+        .expect("a reconnecting client reports its connection");
+    let mut events = app.subscribe().await.unwrap();
+    assert_eq!(app.status().await.unwrap().name.as_deref(), Some("First"));
+
+    shut.send(true).unwrap();
+    srv.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), up.wait_for(|u| !*u))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (second, _shut2, _srv2, _) =
+        serve_node(&net, &disc, "Second", &dir.path().join("b"), endpoint).await;
+    tokio::time::timeout(Duration::from_secs(10), up.wait_for(|u| *u))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(app.status().await.unwrap().name.as_deref(), Some("Second"));
+
+    // Events from the new daemon reach the old subscription.
+    let stranger = Identity::generate().peer_id();
+    second.peers_block(stranger, true).await.unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(Event::PeerUpdated { peer }) = events.recv().await {
+                break peer;
+            }
+        }
+    })
+    .await
+    .expect("events flow after the reconnect");
+    assert_eq!(ev, stranger);
+    assert!(
+        second.connection_state().is_none(),
+        "plain clients don't reconnect"
+    );
 }

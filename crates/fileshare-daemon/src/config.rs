@@ -16,6 +16,7 @@ pub const DEFAULT_STUN_SERVER: &str = "fs.myc.li:3478";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct DaemonConfig {
     pub node: NodeSection,
     pub ipc: IpcSection,
@@ -76,7 +77,10 @@ impl Default for RelaySection {
     fn default() -> Self {
         let mut policy = toml::Table::new();
         policy.insert("access".into(), "pass".into());
-        policy.insert("trusted_issuers".into(), toml::Value::Array(vec!["self".into()]));
+        policy.insert(
+            "trusted_issuers".into(),
+            toml::Value::Array(vec!["self".into()]),
+        );
         policy.insert("global_bytes_per_sec".into(), toml::Value::Integer(4 << 20));
         Self {
             passes: Vec::new(),
@@ -113,20 +117,12 @@ pub struct MailboxSection {
 
 impl Default for MailboxSection {
     fn default() -> Self {
-        Self { enabled: false, max_bytes: 1024 * 1024, offline_after_secs: 30, poll_secs: 60, ttl_secs: 7 * 24 * 3600 }
-    }
-}
-
-impl Default for DaemonConfig {
-    fn default() -> Self {
         Self {
-            node: NodeSection::default(),
-            ipc: IpcSection::default(),
-            transports: TransportsSection::default(),
-            discovery: DiscoverySection::default(),
-            mailbox: MailboxSection::default(),
-            relay: RelaySection::default(),
-            logging: LoggingSection::default(),
+            enabled: false,
+            max_bytes: 1024 * 1024,
+            offline_after_secs: 30,
+            poll_secs: 60,
+            ttl_secs: 7 * 24 * 3600,
         }
     }
 }
@@ -390,10 +386,10 @@ impl DaemonConfig {
         let (state_dir, download_dir) = self.resolve_dirs();
         let mut nc = NodeConfig::new(state_dir, download_dir);
         nc.display_name = self.node.display_name.clone();
-        nc.chunk_size = self
-            .node
-            .chunk_size
-            .clamp(fileshare_core::manifest::MIN_CHUNK_SIZE, fileshare_core::manifest::MAX_CHUNK_SIZE);
+        nc.chunk_size = self.node.chunk_size.clamp(
+            fileshare_core::manifest::MIN_CHUNK_SIZE,
+            fileshare_core::manifest::MAX_CHUNK_SIZE,
+        );
         nc.max_inflight = self.node.max_inflight.max(1);
         nc.keep_partial_on_cancel = self.node.keep_partial_on_cancel;
         nc.max_sessions_per_peer = self.node.max_sessions_per_peer.max(1);
@@ -423,7 +419,11 @@ pub struct DaemonConfigHandler {
 
 impl DaemonConfigHandler {
     pub fn new(cfg: Arc<RwLock<DaemonConfig>>, path: Option<PathBuf>) -> Self {
-        Self { cfg, path, node: None }
+        Self {
+            cfg,
+            path,
+            node: None,
+        }
     }
 
     /// Apply settings that can change while running to this node (and so
@@ -456,7 +456,9 @@ pub fn spawn_metered_watch(
     tokio::spawn(async move {
         loop {
             let mode = cfg.read().unwrap().node.metered;
-            let metered = tokio::task::spawn_blocking(move || crate::metered::is_metered(mode)).await.unwrap_or(false);
+            let metered = tokio::task::spawn_blocking(move || crate::metered::is_metered(mode))
+                .await
+                .unwrap_or(false);
             if metered != node.is_metered() {
                 tracing::info!(metered, "network metered state changed");
             }
@@ -493,7 +495,9 @@ impl ConfigHandler for DaemonConfigHandler {
 
         let parts: Vec<&str> = key.split('.').collect();
         if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
-            return Err(IpcError::InvalidParams(format!("invalid config key {key:?}")));
+            return Err(IpcError::InvalidParams(format!(
+                "invalid config key {key:?}"
+            )));
         }
 
         let mut target = &mut root;

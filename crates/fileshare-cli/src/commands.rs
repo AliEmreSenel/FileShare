@@ -478,7 +478,16 @@ async fn execute(cli: Cli) -> Result<(), String> {
             }
         }
         Command::Receive { code, dir, ttl } => {
-            handle_receive(b.clone(), code, dir, ttl, cli.yes, cli.json, !session.embedded).await
+            handle_receive(
+                b.clone(),
+                code,
+                dir,
+                ttl,
+                cli.yes,
+                cli.json,
+                !session.embedded,
+            )
+            .await
         }
         Command::Accept { id, only, to } => {
             let tid = parse_transfer_id(&id)?;
@@ -492,7 +501,10 @@ async fn execute(cli: Cli) -> Result<(), String> {
             }
             if !cli.yes {
                 if cli.json {
-                    return Err("interactive confirmation required before accepting (re-run with --yes)".into());
+                    return Err(
+                        "interactive confirmation required before accepting (re-run with --yes)"
+                            .into(),
+                    );
                 }
                 if !prompt_confirm("Accept this transfer? [y/N] ")? {
                     println!("Aborted.");
@@ -518,12 +530,20 @@ async fn execute(cli: Cli) -> Result<(), String> {
         Command::Reject { id, reason } => {
             let tid = parse_transfer_id(&id)?;
             b.reject(tid, reason).await.map_err(|e| e.to_string())?;
-            print_ok(cli.json, &serde_json::json!({ "ok": true, "id": tid.to_string() }), &format!("Rejected {tid}."))
+            print_ok(
+                cli.json,
+                &serde_json::json!({ "ok": true, "id": tid.to_string() }),
+                &format!("Rejected {tid}."),
+            )
         }
         Command::Pause { id } => {
             let tid = parse_transfer_id(&id)?;
             b.pause(tid).await.map_err(|e| e.to_string())?;
-            print_ok(cli.json, &serde_json::json!({ "ok": true, "id": tid.to_string() }), &format!("Paused {tid}."))
+            print_ok(
+                cli.json,
+                &serde_json::json!({ "ok": true, "id": tid.to_string() }),
+                &format!("Paused {tid}."),
+            )
         }
         Command::Resume { id, no_wait } => {
             let tid = parse_transfer_id(&id)?;
@@ -559,44 +579,75 @@ async fn execute(cli: Cli) -> Result<(), String> {
         Command::Limit { id, rate } => {
             let tid = parse_transfer_id(&id)?;
             let limit = crate::format::parse_rate(&rate)?;
-            b.transfers_set_limit(tid, limit).await.map_err(|e| e.to_string())?;
+            b.transfers_set_limit(tid, limit)
+                .await
+                .map_err(|e| e.to_string())?;
             print_ok(
                 cli.json,
                 &serde_json::json!({ "ok": true, "id": tid.to_string(), "limit": limit }),
-                &format!("Speed limit for {tid}: {}.", crate::format::human_rate(limit)),
+                &format!(
+                    "Speed limit for {tid}: {}.",
+                    crate::format::human_rate(limit)
+                ),
             )
         }
-        Command::Priority { id, priority, files } => {
+        Command::Priority {
+            id,
+            priority,
+            files,
+        } => {
             let tid = parse_transfer_id(&id)?;
-            let prio: fileshare_core::store::FilePriority = serde_json::from_value(serde_json::json!(priority.to_lowercase()))
-                .map_err(|_| format!("unknown priority {priority:?}: use high, normal, low or skip"))?;
+            let prio: fileshare_core::store::FilePriority = serde_json::from_value(
+                serde_json::json!(priority.to_lowercase()),
+            )
+            .map_err(|_| format!("unknown priority {priority:?}: use high, normal, low or skip"))?;
             let t = b.transfers_get(tid).await.map_err(|e| e.to_string())?;
             let indices = pick_files(&t, &files)?;
-            b.transfers_set_priority(tid, indices.clone(), prio).await.map_err(|e| e.to_string())?;
+            b.transfers_set_priority(tid, indices.clone(), prio)
+                .await
+                .map_err(|e| e.to_string())?;
             print_ok(
                 cli.json,
                 &serde_json::json!({ "ok": true, "id": tid.to_string(), "files": indices, "priority": prio }),
-                &format!("Set {} file(s) of {tid} to {}.", indices.len(), priority.to_lowercase()),
+                &format!(
+                    "Set {} file(s) of {tid} to {}.",
+                    indices.len(),
+                    priority.to_lowercase()
+                ),
             )
         }
         Command::UseMetered { id, no } => {
             let tid = parse_transfer_id(&id)?;
-            b.transfers_allow_metered(tid, !no).await.map_err(|e| e.to_string())?;
+            b.transfers_allow_metered(tid, !no)
+                .await
+                .map_err(|e| e.to_string())?;
             let msg = if no {
                 format!("{tid} will wait for an unmetered network again.")
             } else {
                 format!("{tid} may now use metered networks (mobile data).")
             };
-            print_ok(cli.json, &serde_json::json!({ "ok": true, "id": tid.to_string(), "allow": !no }), &msg)
+            print_ok(
+                cli.json,
+                &serde_json::json!({ "ok": true, "id": tid.to_string(), "allow": !no }),
+                &msg,
+            )
         }
-        Command::Limits { up, down, pause_on_metered } => {
+        Command::Limits {
+            up,
+            down,
+            pause_on_metered,
+        } => {
             if let Some(up) = up {
                 let v = crate::format::parse_rate(&up)?;
-                b.config_set("node.upload_limit".into(), serde_json::json!(v)).await.map_err(|e| e.to_string())?;
+                b.config_set("node.upload_limit".into(), serde_json::json!(v))
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
             if let Some(down) = down {
                 let v = crate::format::parse_rate(&down)?;
-                b.config_set("node.download_limit".into(), serde_json::json!(v)).await.map_err(|e| e.to_string())?;
+                b.config_set("node.download_limit".into(), serde_json::json!(v))
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
             if let Some(p) = pause_on_metered {
                 let on = match p.to_lowercase().as_str() {
@@ -604,7 +655,9 @@ async fn execute(cli: Cli) -> Result<(), String> {
                     "off" | "no" | "false" => false,
                     _ => return Err(format!("--pause-on-metered takes on or off, not {p:?}")),
                 };
-                b.config_set("node.pause_on_metered".into(), serde_json::json!(on)).await.map_err(|e| e.to_string())?;
+                b.config_set("node.pause_on_metered".into(), serde_json::json!(on))
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
             let st = b.status().await.map_err(|e| e.to_string())?;
             print_ok(
@@ -615,7 +668,11 @@ async fn execute(cli: Cli) -> Result<(), String> {
                     crate::format::human_rate(st.limits.upload),
                     crate::format::human_rate(st.limits.download),
                     if st.metered { "metered" } else { "not metered" },
-                    if st.pause_on_metered { " (transfers wait on metered networks)" } else { "" },
+                    if st.pause_on_metered {
+                        " (transfers wait on metered networks)"
+                    } else {
+                        ""
+                    },
                 ),
             )
         }
@@ -790,7 +847,11 @@ async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<
             };
             let preferred_identity = identity.map(|s| {
                 let t = s.trim().to_string();
-                if t.is_empty() { None } else { Some(t) }
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t)
+                }
             });
             b.peers_update(PeersUpdateParams {
                 peer: peer_id,
@@ -825,11 +886,26 @@ fn pick_files(t: &TransferSummary, wanted: &[String]) -> Result<Vec<u32>, String
                 continue;
             }
         }
-        let hits: Vec<u32> = t.files.iter().filter(|f| f.path.ends_with(w.as_str())).map(|f| f.index).collect();
+        let hits: Vec<u32> = t
+            .files
+            .iter()
+            .filter(|f| f.path.ends_with(w.as_str()))
+            .map(|f| f.index)
+            .collect();
         match hits.len() {
-            0 => return Err(format!("no file in {} matches {w:?} (see `fsh show {}`)", t.id, t.id)),
+            0 => {
+                return Err(format!(
+                    "no file in {} matches {w:?} (see `fsh show {}`)",
+                    t.id, t.id
+                ))
+            }
             1 => out.push(hits[0]),
-            n => return Err(format!("{w:?} matches {n} files; use the numbers from `fsh show {}`", t.id)),
+            n => {
+                return Err(format!(
+                    "{w:?} matches {n} files; use the numbers from `fsh show {}`",
+                    t.id
+                ))
+            }
         }
     }
     Ok(out)
@@ -954,7 +1030,10 @@ async fn handle_qr(b: Arc<dyn Backend>, cmd: QrCmd, json: bool) -> Result<(), St
             print_ok(
                 json,
                 &serde_json::json!({ "peer": peer.to_string() }),
-                &format!("Imported and verified peer {peer} ({}).", peer.fingerprint()),
+                &format!(
+                    "Imported and verified peer {peer} ({}).",
+                    peer.fingerprint()
+                ),
             )
         }
     }
@@ -975,9 +1054,12 @@ async fn handle_config(b: Arc<dyn Backend>, cmd: ConfigCmd, json: bool) -> Resul
             Ok(())
         }
         ConfigSub::Set { key, value } => {
-            let parsed_val: serde_json::Value = serde_json::from_str(&value)
-                .unwrap_or_else(|_| serde_json::Value::String(value));
-            let val = b.config_set(key, parsed_val).await.map_err(|e| e.to_string())?;
+            let parsed_val: serde_json::Value =
+                serde_json::from_str(&value).unwrap_or(serde_json::Value::String(value));
+            let val = b
+                .config_set(key, parsed_val)
+                .await
+                .map_err(|e| e.to_string())?;
             if json {
                 print_json(&val)?;
             } else {
@@ -1062,7 +1144,10 @@ async fn handle_blip(b: Arc<dyn Backend>, cmd: BlipCmd, json: bool) -> Result<()
             Ok(())
         }
         BlipSub::Search { query, limit } => {
-            let list = b.blip_search(query, limit).await.map_err(|e| e.to_string())?;
+            let list = b
+                .blip_search(query, limit)
+                .await
+                .map_err(|e| e.to_string())?;
             if json {
                 print_json(&list)?;
             } else {
@@ -1420,36 +1505,34 @@ async fn handle_daemon(
 ) -> Result<(), String> {
     let endpoint = resolve_endpoint(socket, state_dir);
     match cmd.sub {
-        DaemonSub::Status => {
-            match IpcBackend::connect(endpoint.clone()).await {
-                Ok(client) => {
-                    let st = client.status().await.map_err(|e| e.to_string())?;
-                    if json {
-                        print_json(&serde_json::json!({
-                            "running": true,
-                            "endpoint": endpoint.to_string(),
-                            "status": status_to_json(&st),
-                        }))?;
-                    } else {
-                        println!("Daemon is running at {endpoint}");
-                        print!("{}", format_status(&st));
-                    }
-                    Ok(())
+        DaemonSub::Status => match IpcBackend::connect(endpoint.clone()).await {
+            Ok(client) => {
+                let st = client.status().await.map_err(|e| e.to_string())?;
+                if json {
+                    print_json(&serde_json::json!({
+                        "running": true,
+                        "endpoint": endpoint.to_string(),
+                        "status": status_to_json(&st),
+                    }))?;
+                } else {
+                    println!("Daemon is running at {endpoint}");
+                    print!("{}", format_status(&st));
                 }
-                Err(e) if e.is_not_running() => {
-                    if json {
-                        print_json(&serde_json::json!({
-                            "running": false,
-                            "endpoint": endpoint.to_string(),
-                        }))?;
-                    } else {
-                        println!("Daemon is not running (endpoint: {endpoint}).");
-                    }
-                    Ok(())
-                }
-                Err(e) => Err(e.to_string()),
+                Ok(())
             }
-        }
+            Err(e) if e.is_not_running() => {
+                if json {
+                    print_json(&serde_json::json!({
+                        "running": false,
+                        "endpoint": endpoint.to_string(),
+                    }))?;
+                } else {
+                    println!("Daemon is not running (endpoint: {endpoint}).");
+                }
+                Ok(())
+            }
+            Err(e) => Err(e.to_string()),
+        },
         DaemonSub::Stop => {
             let client = IpcBackend::connect(endpoint.clone())
                 .await
@@ -1601,7 +1684,11 @@ fn transfer_pb_msg(t: &TransferSummary) -> String {
         return format!("{} [preparing: {}]", t.id, crate::format::hashing_text(h));
     }
     if let Some(h) = &t.checking_progress {
-        return format!("{} [checking saved data: {}]", t.id, crate::format::hashing_text(h));
+        return format!(
+            "{} [checking saved data: {}]",
+            t.id,
+            crate::format::hashing_text(h)
+        );
     }
     let path = t
         .paths
@@ -1649,10 +1736,7 @@ fn absolutize_path(p: PathBuf) -> Result<PathBuf, String> {
 fn resolve_abs_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     paths
         .iter()
-        .map(|p| {
-            std::fs::canonicalize(p)
-                .map_err(|e| format!("invalid path {}: {e}", p.display()))
-        })
+        .map(|p| std::fs::canonicalize(p).map_err(|e| format!("invalid path {}: {e}", p.display())))
         .collect()
 }
 
@@ -1708,11 +1792,7 @@ fn print_ok<T: serde::Serialize>(json: bool, val: &T, human: &str) -> Result<(),
 mod tests {
     use super::*;
     use fileshare_core::{
-        engine::FileSummary,
-        store::Status,
-        transport::LinkInfo,
-        wire::Role,
-        Identity,
+        engine::FileSummary, store::Status, transport::LinkInfo, wire::Role, Identity,
     };
 
     #[test]

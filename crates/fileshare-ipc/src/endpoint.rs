@@ -61,7 +61,13 @@ pub fn default_endpoint_with_state(state_dir: &Path) -> Endpoint {
             .unwrap_or_else(|| "user".to_string());
         let sanitized: String = user
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         Endpoint::Pipe(format!(r"\\.\pipe\fileshare-{sanitized}"))
     }

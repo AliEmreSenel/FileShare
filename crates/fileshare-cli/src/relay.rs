@@ -90,7 +90,9 @@ pub enum PassSub {
 /// Parse `1024`, `500K`, `10MiB`, `5GB`, `1.5G` (binary units).
 pub fn parse_size(s: &str) -> Result<u64, String> {
     let t = s.trim();
-    let split = t.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(t.len());
+    let split = t
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(t.len());
     let (num, unit) = t.split_at(split);
     let n: f64 = num.parse().map_err(|_| format!("invalid size {s:?}"))?;
     let mult: u64 = match unit.trim().to_ascii_lowercase().as_str() {
@@ -108,7 +110,10 @@ pub fn parse_size(s: &str) -> Result<u64, String> {
 }
 
 fn print_json(v: &Value) -> Result<(), String> {
-    println!("{}", serde_json::to_string_pretty(v).map_err(|e| e.to_string())?);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(v).map_err(|e| e.to_string())?
+    );
     Ok(())
 }
 
@@ -126,7 +131,13 @@ fn when(ts: u64) -> String {
 }
 
 fn limit(v: &Value) -> Option<String> {
-    v.as_u64().map(|n| if n == 0 { "unlimited".into() } else { human_bytes(n) })
+    v.as_u64().map(|n| {
+        if n == 0 {
+            "unlimited".into()
+        } else {
+            human_bytes(n)
+        }
+    })
 }
 
 fn pass_line(p: &Value) -> String {
@@ -148,9 +159,16 @@ fn pass_line(p: &Value) -> String {
     if let Some(r) = p["relay"].as_str() {
         s += &format!("  relay {}", &r[..r.len().min(12)]);
     }
-    for (k, name) in [("bytes_per_sec", "rate"), ("daily_bytes", "daily"), ("monthly_bytes", "monthly")] {
+    for (k, name) in [
+        ("bytes_per_sec", "rate"),
+        ("daily_bytes", "daily"),
+        ("monthly_bytes", "monthly"),
+    ] {
         if let Some(v) = limit(&p[k]) {
-            s += &format!("  {name} {v}{}", if k == "bytes_per_sec" { "/s" } else { "" });
+            s += &format!(
+                "  {name} {v}{}",
+                if k == "bytes_per_sec" { "/s" } else { "" }
+            );
         }
     }
     s
@@ -183,7 +201,10 @@ pub async fn handle_relay(b: Arc<dyn Backend>, cmd: RelayCmd, json: bool) -> Res
                 if mode == "off" {
                     println!("Serving as a relay: off");
                 } else {
-                    println!("Serving as a relay: {mode}, listening on {}", sv["listening"].as_str().unwrap_or("-"));
+                    println!(
+                        "Serving as a relay: {mode}, listening on {}",
+                        sv["listening"].as_str().unwrap_or("-")
+                    );
                     if let Some(e) = sv["error"].as_str() {
                         println!("  error: {e}");
                     }
@@ -205,7 +226,11 @@ pub async fn handle_relay(b: Arc<dyn Backend>, cmd: RelayCmd, json: bool) -> Res
             }
             for s in st["servers"].as_array().cloned().unwrap_or_default() {
                 println!();
-                println!("{}  ({})", s["url"].as_str().unwrap_or("?"), s["access"].as_str().unwrap_or("open"));
+                println!(
+                    "{}  ({})",
+                    s["url"].as_str().unwrap_or("?"),
+                    s["access"].as_str().unwrap_or("open")
+                );
                 if s["connected"] != json!(true) {
                     println!("  not connected");
                     continue;
@@ -235,7 +260,11 @@ pub async fn handle_relay(b: Arc<dyn Backend>, cmd: RelayCmd, json: bool) -> Res
                         None => format!("{n} (no limit)"),
                     }
                 };
-                println!("  today {}, this month {}", used("day_bytes", "day_limit"), used("month_bytes", "month_limit"));
+                println!(
+                    "  today {}, this month {}",
+                    used("day_bytes", "day_limit"),
+                    used("month_bytes", "month_limit")
+                );
                 if let Some(e) = u["pass_expires"].as_u64() {
                     println!("  pass expires {}", when(e));
                 }
@@ -258,7 +287,11 @@ pub async fn handle_relay(b: Arc<dyn Backend>, cmd: RelayCmd, json: bool) -> Res
                 return Ok(());
             }
             for r in relays {
-                let star = if r["starred"] == json!(true) { "★" } else { " " };
+                let star = if r["starred"] == json!(true) {
+                    "★"
+                } else {
+                    " "
+                };
                 let state = if r["quarantined"] == json!(true) {
                     "quarantined"
                 } else if r["connected"] == json!(true) {
@@ -358,7 +391,11 @@ pub async fn handle_relay(b: Arc<dyn Backend>, cmd: RelayCmd, json: bool) -> Res
                     .unwrap_or_default();
                 println!(
                     "Subscribed relay groups: {}",
-                    if gs.is_empty() { "(none)".to_string() } else { gs.join(", ") }
+                    if gs.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        gs.join(", ")
+                    }
                 );
                 Ok(())
             } else {
@@ -372,13 +409,28 @@ pub async fn handle_relay(b: Arc<dyn Backend>, cmd: RelayCmd, json: bool) -> Res
                     .unwrap_or_default();
                 println!(
                     "Subscribed relay groups: {}",
-                    if gs.is_empty() { "(none)".to_string() } else { gs.join(", ") }
+                    if gs.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        gs.join(", ")
+                    }
                 );
                 Ok(())
             }
         }
         RelaySub::Pass(PassCmd { sub }) => match sub {
-            PassSub::Issue { peer, common, group, days, relay, rate, daily, monthly, channels, label } => {
+            PassSub::Issue {
+                peer,
+                common,
+                group,
+                days,
+                relay,
+                rate,
+                daily,
+                monthly,
+                channels,
+                label,
+            } => {
                 if !common && peer.is_none() {
                     return Err("specify <PEER> or pass --common".into());
                 }
@@ -404,15 +456,24 @@ pub async fn handle_relay(b: Arc<dyn Backend>, cmd: RelayCmd, json: bool) -> Res
                 }
                 let pass = r["pass"].as_str().unwrap_or_default();
                 match (common, peer, r["info"]["group"].as_str()) {
-                    (true, _, Some(g)) => eprintln!("Common relay pass for group \"{g}\", valid {days} days."),
-                    (true, _, None) => eprintln!("Common relay pass (any peer), valid {days} days."),
-                    (false, Some(p), Some(g)) => eprintln!("Relay pass for {p} in group \"{g}\", valid {days} days."),
+                    (true, _, Some(g)) => {
+                        eprintln!("Common relay pass for group \"{g}\", valid {days} days.")
+                    }
+                    (true, _, None) => {
+                        eprintln!("Common relay pass (any peer), valid {days} days.")
+                    }
+                    (false, Some(p), Some(g)) => {
+                        eprintln!("Relay pass for {p} in group \"{g}\", valid {days} days.")
+                    }
                     (false, Some(p), None) => eprintln!("Relay pass for {p}, valid {days} days."),
                     _ => {}
                 }
                 eprintln!("They add it with: fsh relay pass add <pass>");
                 eprintln!("Relays accept it once their owner trusts this device as an issuer:");
-                eprintln!("  trusted_issuers = [\"{}\"]", r["info"]["issuer"].as_str().unwrap_or("?"));
+                eprintln!(
+                    "  trusted_issuers = [\"{}\"]",
+                    r["info"]["issuer"].as_str().unwrap_or("?")
+                );
                 println!("{pass}");
                 Ok(())
             }

@@ -583,7 +583,8 @@ impl Server {
             return error_response(msg, 486, "Allocation Quota Reached");
         }
 
-        let Some(socket) = bind_relay(self.config.relay_bind_ip, self.config.relay_ports).await else {
+        let Some(socket) = bind_relay(self.config.relay_bind_ip, self.config.relay_ports).await
+        else {
             return error_response(msg, 508, "Insufficient Capacity");
         };
         let address = SocketAddr::new(self.config.relay_advertise_ip, socket.local_addr()?.port());
@@ -852,6 +853,25 @@ fn channel_data(channel: u16, data: &[u8]) -> Vec<u8> {
     packet
 }
 
+/// Bind a relayed socket, in `ports` when given: start at a random port
+/// and walk the range once.
+async fn bind_relay(ip: IpAddr, ports: Option<(u16, u16)>) -> Option<UdpSocket> {
+    let Some((lo, hi)) = ports.filter(|(lo, hi)| lo <= hi) else {
+        return UdpSocket::bind(SocketAddr::new(ip, 0)).await.ok();
+    };
+    let span = u32::from(hi - lo) + 1;
+    let mut seed = [0u8; 4];
+    let _ = getrandom::fill(&mut seed);
+    let start = u32::from_le_bytes(seed) % span;
+    for i in 0..span {
+        let port = lo + ((start + i) % span) as u16;
+        if let Ok(socket) = UdpSocket::bind(SocketAddr::new(ip, port)).await {
+            return Some(socket);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -879,23 +899,4 @@ mod tests {
             }
         }
     }
-}
-
-/// Bind a relayed socket, in `ports` when given: start at a random port
-/// and walk the range once.
-async fn bind_relay(ip: IpAddr, ports: Option<(u16, u16)>) -> Option<UdpSocket> {
-    let Some((lo, hi)) = ports.filter(|(lo, hi)| lo <= hi) else {
-        return UdpSocket::bind(SocketAddr::new(ip, 0)).await.ok();
-    };
-    let span = u32::from(hi - lo) + 1;
-    let mut seed = [0u8; 4];
-    let _ = getrandom::fill(&mut seed);
-    let start = u32::from_le_bytes(seed) % span;
-    for i in 0..span {
-        let port = lo + ((start + i) % span) as u16;
-        if let Ok(socket) = UdpSocket::bind(SocketAddr::new(ip, port)).await {
-            return Some(socket);
-        }
-    }
-    None
 }

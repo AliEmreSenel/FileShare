@@ -10,8 +10,8 @@
 mod common;
 
 use common::{
-    assert_received_tree_exact, assert_terminal_completed, send_and_accept,
-    spawn_peer_with_config, wait_status, write_compact_tree, DEFAULT_CHUNK_SIZE,
+    assert_received_tree_exact, assert_terminal_completed, send_and_accept, spawn_peer_with_config,
+    wait_status, write_compact_tree, DEFAULT_CHUNK_SIZE,
 };
 use fileshare_core::{discovery::MemDiscovery, store::Status, transport::Address};
 use fileshare_netsim::{
@@ -53,8 +53,16 @@ async fn run_fuzz_schedule(seed: u64) {
     let sa: [u8; 32] = rng.random_bytes(32).try_into().unwrap();
     let sb: [u8; 32] = rng.random_bytes(32).try_into().unwrap();
 
-    let bind_a = if use_nat { None } else { Some(SocketAddr::new(ip_a, 4433)) };
-    let bind_b = if use_nat { None } else { Some(SocketAddr::new(ip_b, 4433)) };
+    let bind_a = if use_nat {
+        None
+    } else {
+        Some(SocketAddr::new(ip_a, 4433))
+    };
+    let bind_b = if use_nat {
+        None
+    } else {
+        Some(SocketAddr::new(ip_b, 4433))
+    };
     let mut current_ip_a = ip_a;
     let mut current_port_a = 4433u16;
 
@@ -89,7 +97,10 @@ async fn run_fuzz_schedule(seed: u64) {
 
     let steps = rng.gen_range_usize(6, 11);
     for _step in 0..steps {
-        if b.node.transfer(&id).is_some_and(|t| t.status == Status::Completed) {
+        if b.node
+            .transfer(&id)
+            .is_some_and(|t| t.status == Status::Completed)
+        {
             break;
         }
         let action = rng.gen_range_usize(0, 10);
@@ -133,7 +144,8 @@ async fn run_fuzz_schedule(seed: u64) {
                 // Interface flap on sender or receiver.
                 let target = if rng.chance(0.5) { ha } else { hb };
                 net.set_interface_up(target, "eth0", false);
-                tokio::time::sleep(Duration::from_millis(rng.gen_range_usize(150, 500) as u64)).await;
+                tokio::time::sleep(Duration::from_millis(rng.gen_range_usize(150, 500) as u64))
+                    .await;
                 net.set_interface_up(target, "eth0", true);
             }
             4 => {
@@ -161,7 +173,8 @@ async fn run_fuzz_schedule(seed: u64) {
             6 => {
                 // Crash & restart relay server.
                 srv.crash();
-                tokio::time::sleep(Duration::from_millis(rng.gen_range_usize(200, 800) as u64)).await;
+                tokio::time::sleep(Duration::from_millis(rng.gen_range_usize(200, 800) as u64))
+                    .await;
                 srv.restart().unwrap();
             }
             7 => {
@@ -191,7 +204,9 @@ async fn run_fuzz_schedule(seed: u64) {
                     current_port_a = rng.gen_range_u16_inclusive(4500, 9000);
                     net.renumber_interface(ha, "eth0", vec![current_ip_a]);
                     if let Some(q) = &a.quic {
-                        if let Ok(new_sock) = q.rebind(SocketAddr::new(current_ip_a, current_port_a)) {
+                        if let Ok(new_sock) =
+                            q.rebind(SocketAddr::new(current_ip_a, current_port_a))
+                        {
                             let addr = Address::new(format!("quic://{new_sock}")).unwrap();
                             a.node.add_advertised_address(addr.clone());
                             b.node.add_peer_address(a.node.peer_id(), addr);
@@ -212,13 +227,21 @@ async fn run_fuzz_schedule(seed: u64) {
     net.set_firewall(hb, FirewallPolicy::default());
     net.set_default_profile(LinkProfile::wan());
 
-    wait_status(&b.node, id, Duration::from_secs(600), "fuzz receiver complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(600),
+        "fuzz receiver complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
-    wait_status(&a.node, id, Duration::from_secs(120), "fuzz sender complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &a.node,
+        id,
+        Duration::from_secs(120),
+        "fuzz sender complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
 
     assert_terminal_completed(&a.node, &b.node, id);

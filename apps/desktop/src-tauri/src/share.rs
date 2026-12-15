@@ -68,7 +68,10 @@ pub fn classify_args<I: IntoIterator<Item = String>>(args: I) -> LaunchArgs {
             continue;
         }
         let path = if arg.starts_with("file://") {
-            match url::Url::parse(arg).ok().and_then(|u| u.to_file_path().ok()) {
+            match url::Url::parse(arg)
+                .ok()
+                .and_then(|u| u.to_file_path().ok())
+            {
                 Some(p) => p,
                 None => continue,
             }
@@ -107,7 +110,9 @@ pub fn drain_inbox(inbox: &Path, staging: &Path) -> Vec<SharedBatch> {
 
     let mut out = Vec::new();
     for (_, src) in batches {
-        let Some(name) = src.file_name() else { continue };
+        let Some(name) = src.file_name() else {
+            continue;
+        };
         if std::fs::create_dir_all(staging).is_err() {
             break;
         }
@@ -169,7 +174,9 @@ pub struct ShareTarget {
 pub fn write_share_targets(inbox: &Path, targets: &[ShareTarget]) {
     let Some(dir) = inbox.parent() else { return };
     let list: Vec<&ShareTarget> = targets.iter().take(MAX_TARGETS).collect();
-    let Ok(json) = serde_json::to_vec(&list) else { return };
+    let Ok(json) = serde_json::to_vec(&list) else {
+        return;
+    };
     let path = dir.join(TARGETS_FILE);
     if std::fs::read(&path).ok().as_deref() == Some(json.as_slice()) {
         return;
@@ -182,7 +189,9 @@ pub fn write_share_targets(inbox: &Path, targets: &[ShareTarget]) {
 
 /// Remove staged batches older than a week; they have been sent or abandoned.
 pub fn prune_staging(staging: &Path) {
-    let Ok(rd) = std::fs::read_dir(staging) else { return };
+    let Ok(rd) = std::fs::read_dir(staging) else {
+        return;
+    };
     let now = SystemTime::now();
     for e in rd.filter_map(|e| e.ok()) {
         let old = e
@@ -280,7 +289,10 @@ mod tests {
         assert!(!done.exists());
         assert!(pending.exists());
         assert!(drain_inbox(&inbox, &staging).is_empty());
-        assert_eq!(std::fs::read(staging.join("b1").join("photo.jpg")).unwrap(), b"jpg");
+        assert_eq!(
+            std::fs::read(staging.join("b1").join("photo.jpg")).unwrap(),
+            b"jpg"
+        );
     }
 
     #[test]
@@ -288,7 +300,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let inbox = dir.path().join("Inbox");
         let targets: Vec<ShareTarget> = (0..10)
-            .map(|i| ShareTarget { key: format!("dev:{i}"), name: format!("P{i}") })
+            .map(|i| ShareTarget {
+                key: format!("dev:{i}"),
+                name: format!("P{i}"),
+            })
             .collect();
         write_share_targets(&inbox, &targets);
         let got: Vec<ShareTarget> =

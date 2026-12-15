@@ -99,7 +99,9 @@ pub trait BlipHandler: Send + Sync + 'static {
     async fn cancel(&self, id: TransferId) -> Result<()>;
     /// Try a failed Blip transfer again.
     async fn retry(&self, _id: TransferId) -> Result<()> {
-        Err(IpcError::Protocol("retrying Blip transfers is not supported".into()))
+        Err(IpcError::Protocol(
+            "retrying Blip transfers is not supported".into(),
+        ))
     }
     async fn remove(&self, id: TransferId) -> Result<()>;
     async fn set_level(&self, level: BlipInteropLevel) -> Result<BlipStatus>;
@@ -166,12 +168,21 @@ impl Drop for EmbeddedBackend {
 impl EmbeddedBackend {
     /// The node holding transfer `id`: one of the extra identities', or ours.
     fn owner(&self, id: TransferId) -> Node {
-        self.identity_backend.as_ref().and_then(|idb| idb.owner_node(id)).unwrap_or_else(|| self.node.clone())
+        self.identity_backend
+            .as_ref()
+            .and_then(|idb| idb.owner_node(id))
+            .unwrap_or_else(|| self.node.clone())
     }
 
     fn not_blip(&self, id: TransferId, what: &str) -> Result<()> {
-        if self.blip_handler.as_ref().is_some_and(|b| b.transfer_meta(id).is_some()) {
-            return Err(IpcError::Protocol(format!("{what} aren't available for Blip transfers yet")));
+        if self
+            .blip_handler
+            .as_ref()
+            .is_some_and(|b| b.transfer_meta(id).is_some())
+        {
+            return Err(IpcError::Protocol(format!(
+                "{what} aren't available for Blip transfers yet"
+            )));
         }
         Ok(())
     }
@@ -197,7 +208,11 @@ impl EmbeddedBackend {
     }
 
     /// Route methods starting with `prefix` (e.g. `"relay."`) to `handler`.
-    pub fn with_method_handler(mut self, prefix: impl Into<String>, handler: Arc<dyn MethodHandler>) -> Self {
+    pub fn with_method_handler(
+        mut self,
+        prefix: impl Into<String>,
+        handler: Arc<dyn MethodHandler>,
+    ) -> Self {
         self.method_handlers.push((prefix.into(), handler));
         self
     }
@@ -498,7 +513,13 @@ impl Backend for EmbeddedBackend {
         };
         if let Some(ref idb) = self.identity_backend {
             if let Some(res) = idb
-                .send_as(chosen_identity.as_deref(), peer, contact, paths.clone(), opts.clone())
+                .send_as(
+                    chosen_identity.as_deref(),
+                    peer,
+                    contact,
+                    paths.clone(),
+                    opts.clone(),
+                )
                 .await
             {
                 return res;
@@ -523,7 +544,13 @@ impl Backend for EmbeddedBackend {
         dest_dir: Option<PathBuf>,
     ) -> Result<()> {
         if let Some(ref idb) = self.identity_backend {
-            if let Some(res) = idb.accept(id, AcceptOptions { files: files.clone(), dest_dir: dest_dir.clone() }) {
+            if let Some(res) = idb.accept(
+                id,
+                AcceptOptions {
+                    files: files.clone(),
+                    dest_dir: dest_dir.clone(),
+                },
+            ) {
                 return res;
             }
         }
@@ -637,7 +664,51 @@ impl Backend for EmbeddedBackend {
         Ok(self.node.peers())
     }
 
+    async fn peers_remove(&self, peer: PeerId) -> Result<()> {
+        if !self.node.remove_peer(&peer) {
+            return Err(IpcError::NotFound(format!(
+                "no contact {}",
+                peer.fingerprint()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn peers_block(&self, peer: PeerId, blocked: bool) -> Result<()> {
+        self.node.block_peer(peer, blocked);
+        Ok(())
+    }
+
+    async fn code_revoke(&self, code: String) -> Result<()> {
+        let nameplate = code
+            .trim()
+            .split('-')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        self.node.revoke_code(&nameplate).await;
+        Ok(())
+    }
+
     async fn peers_update(&self, mut params: PeersUpdateParams) -> Result<()> {
+        // The engine auto-accepts only from verified devices: say so instead
+        // of storing a switch that does nothing.
+        if params.auto_accept == Some(true) && params.verified != Some(true) {
+            let verified = self
+                .node
+                .peers()
+                .iter()
+                .any(|p| p.peer == Some(params.peer) && p.verified);
+            if !verified {
+                return Err(IpcError::InvalidParams(
+                    "Verify this device first: files are only accepted automatically from verified devices.".into(),
+                ));
+            }
+        }
+        if params.verified == Some(false) {
+            // Distrusting a device also stops accepting its files unasked.
+            params.auto_accept = Some(false);
+        }
         let (peer, limits) = (params.peer, params.limits.take());
         self.node.set_peer(params.peer, |e| {
             if let Some(name) = params.name {
@@ -661,7 +732,10 @@ impl Backend for EmbeddedBackend {
         });
         if let Some(limits) = limits {
             let clean = |l: Option<u64>| l.filter(|&l| l > 0);
-            let limits = fileshare_core::store::RateLimits { upload: clean(limits.upload), download: clean(limits.download) };
+            let limits = fileshare_core::store::RateLimits {
+                upload: clean(limits.upload),
+                download: clean(limits.download),
+            };
             self.node.set_peer_rate_limits(peer, limits);
         }
         Ok(())
@@ -672,7 +746,12 @@ impl Backend for EmbeddedBackend {
         Ok(self.owner(id).set_transfer_rate_limit(id, limit)?)
     }
 
-    async fn transfers_set_priority(&self, id: TransferId, files: Vec<u32>, priority: fileshare_core::store::FilePriority) -> Result<()> {
+    async fn transfers_set_priority(
+        &self,
+        id: TransferId,
+        files: Vec<u32>,
+        priority: fileshare_core::store::FilePriority,
+    ) -> Result<()> {
         self.not_blip(id, "File priorities")?;
         Ok(self.owner(id).set_file_priority(id, &files, priority)?)
     }
@@ -772,16 +851,16 @@ impl Backend for EmbeddedBackend {
         self.config_handler.get(key.as_deref())
     }
 
-    async fn config_set(
-        &self,
-        key: String,
-        value: serde_json::Value,
-    ) -> Result<serde_json::Value> {
+    async fn config_set(&self, key: String, value: serde_json::Value) -> Result<serde_json::Value> {
         self.config_handler.set(&key, value)
     }
 
     async fn call_ext(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
-        match self.method_handlers.iter().find(|(p, _)| method.starts_with(p.as_str())) {
+        match self
+            .method_handlers
+            .iter()
+            .find(|(p, _)| method.starts_with(p.as_str()))
+        {
             Some((_, h)) => h.call(method, params).await,
             None => Err(IpcError::Rpc {
                 code: crate::error::codes::METHOD_NOT_FOUND,
@@ -800,9 +879,7 @@ impl Backend for EmbeddedBackend {
     }
 
     fn blip_transfer_meta(&self, id: TransferId) -> Option<(String, String)> {
-        self.blip_handler
-            .as_ref()
-            .and_then(|h| h.transfer_meta(id))
+        self.blip_handler.as_ref().and_then(|h| h.transfer_meta(id))
     }
 
     async fn blip_status(&self) -> Result<BlipStatus> {

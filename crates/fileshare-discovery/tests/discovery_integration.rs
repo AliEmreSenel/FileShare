@@ -207,7 +207,10 @@ async fn nostr_local_mock_relay_publish_and_lookup() {
         NostrConfig, NostrDiscovery,
     };
     use futures::{SinkExt, StreamExt};
-    use std::{collections::HashMap, sync::{Arc, Mutex}};
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
     use tokio::net::TcpListener;
     use tokio_tungstenite::{accept_async, tungstenite::Message};
 

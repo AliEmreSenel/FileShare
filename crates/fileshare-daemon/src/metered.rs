@@ -102,13 +102,26 @@ mod os {
         let context = unsafe { JObject::from_raw(ctx.context().cast()) };
         let result = (|| {
             // App classes aren't visible to FindClass on native threads.
-            let loader = env.call_method(&context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?.l()?;
+            let loader = env
+                .call_method(&context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+                .l()?;
             let name = env.new_string(BRIDGE)?;
             let class: JClass = env
-                .call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[JValue::Object(&name)])?
+                .call_method(
+                    &loader,
+                    "loadClass",
+                    "(Ljava/lang/String;)Ljava/lang/Class;",
+                    &[JValue::Object(&name)],
+                )?
                 .l()?
                 .into();
-            env.call_static_method(&class, "isMetered", "(Landroid/content/Context;)I", &[JValue::Object(&context)])?.i()
+            env.call_static_method(
+                &class,
+                "isMetered",
+                "(Landroid/content/Context;)I",
+                &[JValue::Object(&context)],
+            )?
+            .i()
         })();
         if result.is_err() && env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();

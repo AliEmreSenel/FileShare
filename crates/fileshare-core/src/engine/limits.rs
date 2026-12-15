@@ -32,7 +32,11 @@ pub struct SharedPolicy {
 
 impl SharedPolicy {
     pub fn new(limits: RateLimits, pause_on_metered: bool) -> Self {
-        Self { limits: RwLock::new(limits), pause_on_metered: AtomicBool::new(pause_on_metered), ..Default::default() }
+        Self {
+            limits: RwLock::new(limits),
+            pause_on_metered: AtomicBool::new(pause_on_metered),
+            ..Default::default()
+        }
     }
     pub fn limits(&self) -> RateLimits {
         *self.limits.read().unwrap()
@@ -74,7 +78,9 @@ impl Bucket {
         let burst = (rate as f64 * BURST_SECS).max(1.0);
         self.tokens = match self.last {
             None => burst,
-            Some(last) => (self.tokens + rate as f64 * now.saturating_duration_since(last).as_secs_f64()).min(burst),
+            Some(last) => (self.tokens
+                + rate as f64 * now.saturating_duration_since(last).as_secs_f64())
+            .min(burst),
         };
         self.last = Some(now);
     }
@@ -95,7 +101,9 @@ impl Bucket {
 
     /// Spend `n` bytes; returns how long to wait before they may go.
     pub fn charge(&mut self, rate: Option<u64>, n: u64, now: Instant) -> Duration {
-        let Some(tokens) = self.available(rate, now) else { return Duration::ZERO };
+        let Some(tokens) = self.available(rate, now) else {
+            return Duration::ZERO;
+        };
         self.tokens = tokens - n as f64;
         if self.tokens >= 0.0 {
             Duration::ZERO
@@ -107,7 +115,10 @@ impl Bucket {
 
 /// The smallest allowance among buckets; `None` if none limits.
 pub(crate) fn tightest(values: impl IntoIterator<Item = Option<f64>>) -> Option<f64> {
-    values.into_iter().flatten().fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.min(x))))
+    values
+        .into_iter()
+        .flatten()
+        .fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.min(x))))
 }
 
 #[cfg(test)]

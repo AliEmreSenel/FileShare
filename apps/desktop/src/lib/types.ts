@@ -119,7 +119,7 @@ export interface ActivitySnapshot {
 }
 
 /** Why the other device holds a transfer. */
-export type RemotePause = 'user' | 'metered' | 'cant_save';
+export type RemotePause = 'user' | 'metered' | 'cant_save' | 'failed';
 
 export interface PeerEntry {
   peer: string | null;
@@ -133,6 +133,8 @@ export interface PeerEntry {
   limits?: RateLimits;
   addresses: string[];
   last_seen: number;
+  /** Blocked: it can't connect or send. */
+  blocked?: boolean;
 }
 
 export interface PeerRecord {
@@ -212,7 +214,11 @@ export interface AppConfig {
     nostr_relays: string[];
     blip: boolean;
     blip_level: BlipLevel;
-    mailbox?: boolean;
+  };
+  /** Offline delivery through the servers' mailboxes. */
+  mailbox?: {
+    enabled: boolean;
+    max_bytes: number;
   };
   relay?: {
     serve: 'off' | 'auto' | 'on';
@@ -220,7 +226,6 @@ export interface AppConfig {
   gui?: {
     notify_offers: boolean;
     notify_completions: boolean;
-    mailbox_opt_in: boolean;
   };
 }
 
@@ -272,7 +277,13 @@ export type BackendEvent =
   | { type: 'session_up'; peer: string; info: LinkInfo; suite: string }
   | { type: 'peer_updated'; peer: string }
   | { type: 'session_down'; peer: string; reason: string }
-  | { type: 'warning'; id: string | null; peer: string | null; message: string };
+  | { type: 'warning'; id: string | null; peer: string | null; message: string }
+  | { type: 'code_used'; nameplate: string; peer: string }
+  | { type: 'code_burned'; nameplate: string };
+
+/** The app's connection to `fileshared`: lost (reconnecting), back, or
+ * gone for good (it stopped and could not be started again). */
+export type ConnectionState = 'lost' | 'back' | 'unavailable';
 
 
 export interface SpeedSample {
