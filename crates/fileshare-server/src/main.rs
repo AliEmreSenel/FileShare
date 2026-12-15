@@ -151,10 +151,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             e
         })?;
         tracing::info!(peer_id = %identity.peer_id(), "rendezvous hub identity ready");
-        let relay = cfg.rendezvous.relay.to_policy(identity.peer_id()).map_err(|e| {
-            eprintln!("CRITICAL: invalid [rendezvous.relay] config: {e}");
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
-        })?;
+        let relay = cfg
+            .rendezvous
+            .relay
+            .to_policy(identity.peer_id())
+            .map_err(|e| {
+                eprintln!("CRITICAL: invalid [rendezvous.relay] config: {e}");
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
+            })?;
         tracing::info!(
             access = ?relay.access,
             issuers = relay.trusted_issuers.len(),
@@ -170,6 +174,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_total_mailbox_bytes: cfg.rendezvous.max_total_mailbox_bytes,
             max_total_connections: cfg.rendezvous.max_total_connections,
             max_connections_per_ip: cfg.rendezvous.max_connections_per_ip,
+            nameplate_misses_per_ip: cfg.rendezvous.nameplate_misses_per_ip,
             trust_proxy_headers: cfg.rendezvous.trust_proxy_headers,
             relay,
             turn: cfg.turn_issuer(),
@@ -194,17 +199,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    let turn_handle = if cfg.turn.enabled { start_turn(&cfg.turn) } else { None };
+    let turn_handle = if cfg.turn.enabled {
+        start_turn(&cfg.turn)
+    } else {
+        None
+    };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let stun_handle = if cfg.stun.enabled {
         let udp = UdpSocket::bind(cfg.stun.bind).await.map_err(|e| {
-            eprintln!("CRITICAL: Failed to bind STUN UDP socket {}: {e}", cfg.stun.bind);
+            eprintln!(
+                "CRITICAL: Failed to bind STUN UDP socket {}: {e}",
+                cfg.stun.bind
+            );
             e
         })?;
         tracing::info!(bind = %cfg.stun.bind, "STUN Binding UDP server listening");
-        Some(tokio::spawn(stun::run_stun_server(udp, shutdown_rx.clone())))
+        Some(tokio::spawn(stun::run_stun_server(
+            udp,
+            shutdown_rx.clone(),
+        )))
     } else {
         None
     };
@@ -341,7 +356,9 @@ async fn save_relay_usage(hub: &Hub, path: &StdPath) {
     if records.is_empty() && !path.exists() {
         return;
     }
-    let Ok(json) = serde_json::to_vec(&records) else { return };
+    let Ok(json) = serde_json::to_vec(&records) else {
+        return;
+    };
     let tmp = path.with_extension("json.tmp");
     let res = async {
         fs::write(&tmp, &json).await?;
@@ -600,7 +617,8 @@ async fn show_p2p() -> Html<String> {
 
 /// The web app (apps/desktop built with `--mode web`, see
 /// apps/desktop/scripts/build-web.sh).
-static WEB_APP: include_dir::Dir<'static> = include_dir::include_dir!("$CARGO_MANIFEST_DIR/static/app");
+static WEB_APP: include_dir::Dir<'static> =
+    include_dir::include_dir!("$CARGO_MANIFEST_DIR/static/app");
 
 const APP_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
     img-src 'self' data: blob:; connect-src 'self' wss: ws:; worker-src 'self'; manifest-src 'self'; \
@@ -638,14 +656,19 @@ async fn serve_app_index() -> Response {
 
 /// Hashed bundle files never change.
 async fn serve_app_asset(Path(file): Path<String>) -> Response {
-    app_file(&format!("assets/{file}"), "public, max-age=31536000, immutable")
+    app_file(
+        &format!("assets/{file}"),
+        "public, max-age=31536000, immutable",
+    )
 }
 
 async fn serve_app_root_file(Path(file): Path<String>) -> Response {
     match file.as_str() {
-        "sw.js" | "manifest.webmanifest" | "icon-192.png" | "icon-512.png" | "apple-touch-icon.png" => {
-            app_file(&file, "no-cache")
-        }
+        "sw.js"
+        | "manifest.webmanifest"
+        | "icon-192.png"
+        | "icon-512.png"
+        | "apple-touch-icon.png" => app_file(&file, "no-cache"),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -668,7 +691,10 @@ async fn serve_v2_static(Path(file): Path<String>) -> Response {
         Some(js) => (
             StatusCode::OK,
             [
-                (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+                (
+                    header::CONTENT_TYPE,
+                    "application/javascript; charset=utf-8",
+                ),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
                 (header::CACHE_CONTROL, "no-cache"),
             ],
@@ -997,6 +1023,44 @@ impl IntoResponse for AppError {
         };
         (status, msg.to_string()).into_response()
     }
+}
+
+/// Start the built-in TURN relay. Misconfiguration is logged, not fatal, so
+/// the HTTP and rendezvous services stay up.
+fn start_turn(t: &config::TurnConfig) -> Option<tokio::task::JoinHandle<()>> {
+    use fileshare_nat::{datagram::NativeSocket, turn};
+    let Some(relay_ip) = t.relay_ip else {
+        tracing::error!("turn.enabled=true but turn.relay_ip is not set; TURN disabled");
+        return None;
+    };
+    let bind = t.bind.unwrap_or_else(|| "0.0.0.0:3479".parse().unwrap());
+    let creds = turn::Credentials {
+        users: t.users.clone().into_iter().collect(),
+        rest_secret: t.shared_secret.as_ref().map(|s| s.as_bytes().to_vec()),
+    };
+    let mut tc = turn::TurnConfig::new(
+        t.realm.clone().unwrap_or_else(|| "fileshare".into()),
+        creds,
+        relay_ip,
+    );
+    if let Some(ip) = t.advertise_ip {
+        tc.relay_advertise_ip = ip;
+    }
+    tc.allow_private_peers = t.allow_private_peers;
+    tc.relay_ports = t.relay_ports.map(|[lo, hi]| (lo, hi));
+    let socket = match NativeSocket::bind(bind) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!(%bind, "failed to bind TURN socket: {e}");
+            return None;
+        }
+    };
+    tracing::info!(%bind, %relay_ip, "TURN relay listening");
+    Some(tokio::spawn(async move {
+        if let Err(e) = turn::serve(std::sync::Arc::new(socket), tc).await {
+            tracing::error!("TURN relay stopped: {e}");
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -1425,8 +1489,7 @@ mod tests {
         let live_token = token_from_download_url(&live_url).to_string();
 
         // 2. Expired regular upload -> deleted
-        let exp_url =
-            json_download_url(app.upload(false, true, "expired.txt", b"old").await).await;
+        let exp_url = json_download_url(app.upload(false, true, "expired.txt", b"old").await).await;
         let exp_token = token_from_download_url(&exp_url).to_string();
         sqlx::query("UPDATE shares SET expires_at = ? WHERE token = ?")
             .bind(now - 5)
@@ -1436,13 +1499,17 @@ mod tests {
             .unwrap();
 
         // 3. Consumed one-time upload -> deleted even before shortened deadline
-        let once_url =
-            json_download_url(app.upload(true, true, "once.txt", b"secret").await).await;
+        let once_url = json_download_url(app.upload(true, true, "once.txt", b"secret").await).await;
         let once_token = token_from_download_url(&once_url).to_string();
         let dl_resp = app
             .router
             .clone()
-            .oneshot(Request::builder().uri(&once_url).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri(&once_url)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(dl_resp.status(), StatusCode::OK);
@@ -1472,11 +1539,10 @@ mod tests {
         assert!(!app.upload_dir.join(&exp_token).exists());
         assert!(!app.upload_dir.join(&once_token).exists());
 
-        let remaining: Vec<String> =
-            sqlx::query_scalar("SELECT token FROM shares ORDER BY token")
-                .fetch_all(app.pool())
-                .await
-                .unwrap();
+        let remaining: Vec<String> = sqlx::query_scalar("SELECT token FROM shares ORDER BY token")
+            .fetch_all(app.pool())
+            .await
+            .unwrap();
         let mut expected = vec![live_token, pending_once_token];
         expected.sort();
         assert_eq!(remaining, expected);
@@ -1506,13 +1572,11 @@ mod tests {
         client_sock.send_to(&req, srv_addr).await.unwrap();
 
         let mut buf = [0u8; 256];
-        let (n, from) = tokio::time::timeout(
-            Duration::from_secs(2),
-            client_sock.recv_from(&mut buf),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let (n, from) =
+            tokio::time::timeout(Duration::from_secs(2), client_sock.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(from, srv_addr);
         assert_eq!(n, 32);
         assert_eq!(
@@ -1532,10 +1596,7 @@ mod tests {
         let decoded_ip = std::net::Ipv4Addr::from(
             u32::from_be_bytes([buf[28], buf[29], buf[30], buf[31]]) ^ stun::STUN_MAGIC_COOKIE,
         );
-        assert_eq!(
-            SocketAddr::from((decoded_ip, decoded_port)),
-            client_addr
-        );
+        assert_eq!(SocketAddr::from((decoded_ip, decoded_port)), client_addr);
 
         shut_tx.send_replace(true);
         let _ = task.await;
@@ -1562,7 +1623,12 @@ mod tests {
         assert_eq!(root_resp.status(), StatusCode::OK);
         let upload_resp = app
             .clone()
-            .oneshot(Request::builder().uri("/upload").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/upload")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(upload_resp.status(), StatusCode::NOT_FOUND);
@@ -1692,7 +1758,12 @@ bind = "0.0.0.0:3478"
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "{name}");
-            let ct = resp.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap();
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap();
             assert!(ct.contains("javascript"), "{name}: {ct}");
         }
 
@@ -1709,38 +1780,4 @@ bind = "0.0.0.0:3478"
             .unwrap();
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
-}
-
-/// Start the built-in TURN relay. Misconfiguration is logged, not fatal, so
-/// the HTTP and rendezvous services stay up.
-fn start_turn(t: &config::TurnConfig) -> Option<tokio::task::JoinHandle<()>> {
-    use fileshare_nat::{datagram::NativeSocket, turn};
-    let Some(relay_ip) = t.relay_ip else {
-        tracing::error!("turn.enabled=true but turn.relay_ip is not set; TURN disabled");
-        return None;
-    };
-    let bind = t.bind.unwrap_or_else(|| "0.0.0.0:3479".parse().unwrap());
-    let creds = turn::Credentials {
-        users: t.users.clone().into_iter().collect(),
-        rest_secret: t.shared_secret.as_ref().map(|s| s.as_bytes().to_vec()),
-    };
-    let mut tc = turn::TurnConfig::new(t.realm.clone().unwrap_or_else(|| "fileshare".into()), creds, relay_ip);
-    if let Some(ip) = t.advertise_ip {
-        tc.relay_advertise_ip = ip;
-    }
-    tc.allow_private_peers = t.allow_private_peers;
-    tc.relay_ports = t.relay_ports.map(|[lo, hi]| (lo, hi));
-    let socket = match NativeSocket::bind(bind) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!(%bind, "failed to bind TURN socket: {e}");
-            return None;
-        }
-    };
-    tracing::info!(%bind, %relay_ip, "TURN relay listening");
-    Some(tokio::spawn(async move {
-        if let Err(e) = turn::serve(std::sync::Arc::new(socket), tc).await {
-            tracing::error!("TURN relay stopped: {e}");
-        }
-    }))
 }

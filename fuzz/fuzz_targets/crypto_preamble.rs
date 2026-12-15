@@ -58,10 +58,10 @@ impl SecureSuite for DummySuite {
     fn id(&self) -> &'static str {
         self.0
     }
-    async fn initiate(&self, _link: Link, _me: &Identity, _p: &HandshakeParams) -> Result<SecureChannel> {
+    async fn initiate(&self, _link: Link, _me: &Identity, _p: &HandshakeParams, _prologue: &[u8]) -> Result<SecureChannel> {
         Err(Error::Handshake("fuzz stop".into()))
     }
-    async fn respond(&self, _link: Link, _me: &Identity, _p: &HandshakeParams) -> Result<SecureChannel> {
+    async fn respond(&self, _link: Link, _me: &Identity, _p: &HandshakeParams, _prologue: &[u8]) -> Result<SecureChannel> {
         Err(Error::Handshake("fuzz stop".into()))
     }
 }

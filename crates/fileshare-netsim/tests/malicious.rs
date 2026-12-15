@@ -67,13 +67,21 @@ async fn packet_level_mitm_drop_replay_flip_inject_reorder() {
     let (src_path, expected) = write_standard_tree(&a.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
     let id = send_and_accept(&a, &b, &src_path, Duration::from_secs(60)).await;
 
-    wait_status(&b.node, id, Duration::from_secs(600), "complete under packet MITM", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(600),
+        "complete under packet MITM",
+        |t| t.status == Status::Completed,
+    )
     .await;
-    wait_status(&a.node, id, Duration::from_secs(60), "sender complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &a.node,
+        id,
+        Duration::from_secs(60),
+        "sender complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
 
     assert_terminal_completed(&a.node, &b.node, id);
@@ -96,10 +104,20 @@ async fn stream_level_mitm_tampering_never_corrupts_destination_and_recovers() {
     let ha = net.add_host("alice", ip_a);
     let hb = net.add_host("bob", ip_b);
 
-    let qa = SimQuicTransport::bind(net.clone(), ha, SocketAddr::new(ip_a, 4433), SimQuicConfig::default())
-        .unwrap();
-    let qb = SimQuicTransport::bind(net.clone(), hb, SocketAddr::new(ip_b, 4433), SimQuicConfig::default())
-        .unwrap();
+    let qa = SimQuicTransport::bind(
+        net.clone(),
+        ha,
+        SocketAddr::new(ip_a, 4433),
+        SimQuicConfig::default(),
+    )
+    .unwrap();
+    let qb = SimQuicTransport::bind(
+        net.clone(),
+        hb,
+        SocketAddr::new(ip_b, 4433),
+        SimQuicConfig::default(),
+    )
+    .unwrap();
 
     // Wrap Alice's transport in an active stream-level MITM that flips, injects,
     // replays, reorders, and drops bytes inside Noise XX records!
@@ -163,19 +181,31 @@ async fn stream_level_mitm_tampering_never_corrupts_destination_and_recovers() {
     // Now MITM loses active interception (or peer switches off compromised link):
     // transfer recovers cleanly and completes byte-exact.
     mitm_ctl.set_active(false);
-    wait_status(&b.node, id, Duration::from_secs(60), "offer arrives post-mitm", |t| {
-        t.status == Status::AwaitingDecision
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(60),
+        "offer arrives post-mitm",
+        |t| t.status == Status::AwaitingDecision,
+    )
     .await;
     b.node.accept(id, AcceptOptions::default()).unwrap();
 
-    wait_status(&b.node, id, Duration::from_secs(120), "complete post-mitm", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(120),
+        "complete post-mitm",
+        |t| t.status == Status::Completed,
+    )
     .await;
-    wait_status(&a.node, id, Duration::from_secs(30), "sender complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &a.node,
+        id,
+        Duration::from_secs(30),
+        "sender complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
 
     assert_terminal_completed(&a.node, &b.node, id);
@@ -193,10 +223,20 @@ async fn session_replay_attack_is_rejected() {
     let ha = net.add_host("alice", ip_a);
     let hb = net.add_host("bob", ip_b);
 
-    let qa = SimQuicTransport::bind(net.clone(), ha, SocketAddr::new(ip_a, 4433), SimQuicConfig::default())
-        .unwrap();
-    let qb = SimQuicTransport::bind(net.clone(), hb, SocketAddr::new(ip_b, 4433), SimQuicConfig::default())
-        .unwrap();
+    let qa = SimQuicTransport::bind(
+        net.clone(),
+        ha,
+        SocketAddr::new(ip_a, 4433),
+        SimQuicConfig::default(),
+    )
+    .unwrap();
+    let qb = SimQuicTransport::bind(
+        net.clone(),
+        hb,
+        SocketAddr::new(ip_b, 4433),
+        SimQuicConfig::default(),
+    )
+    .unwrap();
 
     let mitm_ctl = MitmController::new(
         MitmStreamPolicy {
@@ -236,9 +276,13 @@ async fn session_replay_attack_is_rejected() {
     // Session 1: legitimate transfer, recorded by MitmTransport.
     let (src_path, expected) = write_compact_tree(&a.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
     let id = send_and_accept(&a, &b, &src_path, Duration::from_secs(30)).await;
-    wait_status(&b.node, id, Duration::from_secs(60), "session 1 complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(60),
+        "session 1 complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
     assert_received_tree_exact(&b.download_dir(), &expected);
 
@@ -255,7 +299,11 @@ async fn session_replay_attack_is_rejected() {
     tokio::time::sleep(Duration::from_secs(3)).await;
 
     // Bob must NOT accept any new transfer or emit OfferReceived from the replay.
-    assert_eq!(b.node.transfers().len(), 1, "replayed session must not create a transfer");
+    assert_eq!(
+        b.node.transfers().len(),
+        1,
+        "replayed session must not create a transfer"
+    );
     while let Ok(ev) = b_ev.try_recv() {
         assert!(
             !matches!(ev, Event::OfferReceived { .. }),
@@ -275,10 +323,20 @@ async fn malicious_server_manifest_and_hash_and_chunk_substitution() {
     let hv = net.add_host("victim", ip_v);
     let hm = net.add_host("malice", ip_m);
 
-    let qv = SimQuicTransport::bind(net.clone(), hv, SocketAddr::new(ip_v, 4433), SimQuicConfig::default())
-        .unwrap();
-    let qm = SimQuicTransport::bind(net.clone(), hm, SocketAddr::new(ip_m, 4433), SimQuicConfig::default())
-        .unwrap();
+    let qv = SimQuicTransport::bind(
+        net.clone(),
+        hv,
+        SocketAddr::new(ip_v, 4433),
+        SimQuicConfig::default(),
+    )
+    .unwrap();
+    let qm = SimQuicTransport::bind(
+        net.clone(),
+        hm,
+        SocketAddr::new(ip_m, 4433),
+        SimQuicConfig::default(),
+    )
+    .unwrap();
 
     let disc = MemDiscovery::default();
     let rng = net.fork_rng();
@@ -364,9 +422,13 @@ async fn malicious_server_manifest_and_hash_and_chunk_substitution() {
         .unwrap();
     let accepted_id = accept_task.await.unwrap();
     assert_eq!(accepted_id, tid4);
-    let summary4 = wait_status(&victim.node, tid4, Duration::from_secs(10), "fails on bogus hashes", |t| {
-        matches!(t.status, Status::Failed { .. })
-    })
+    let summary4 = wait_status(
+        &victim.node,
+        tid4,
+        Duration::from_secs(10),
+        "fails on bogus hashes",
+        |t| matches!(t.status, Status::Failed { .. }),
+    )
     .await;
     assert!(
         matches!(summary4.status, Status::Failed { ref reason } if reason.contains("doesn't match what they offered")),
@@ -399,8 +461,15 @@ async fn malicious_server_manifest_and_hash_and_chunk_substitution() {
         .unwrap();
     let _ = accept_task2.await.unwrap();
     let t5 = victim.node.transfer(&tid5).unwrap();
-    assert_ne!(t5.status, Status::Completed, "forged chunk must never complete");
-    assert_eq!(t5.bytes_done, 0, "forged chunk must never count as verified progress");
+    assert_ne!(
+        t5.status,
+        Status::Completed,
+        "forged chunk must never complete"
+    );
+    assert_eq!(
+        t5.bytes_done, 0,
+        "forged chunk must never count as verified progress"
+    );
     assert!(!victim.download_dir().join("payload.bin").exists());
     victim.assert_outside_untouched();
 }
@@ -416,9 +485,27 @@ async fn pake_pairing_over_quic_defeats_mitm_and_wrong_codes() {
     let hb = net.add_host("bob", ip_b);
     let he = net.add_host("evil", ip_e);
 
-    let qa = SimQuicTransport::bind(net.clone(), ha, SocketAddr::new(ip_a, 4433), SimQuicConfig::default()).unwrap();
-    let qb = SimQuicTransport::bind(net.clone(), hb, SocketAddr::new(ip_b, 4433), SimQuicConfig::default()).unwrap();
-    let qe = SimQuicTransport::bind(net.clone(), he, SocketAddr::new(ip_e, 4433), SimQuicConfig::default()).unwrap();
+    let qa = SimQuicTransport::bind(
+        net.clone(),
+        ha,
+        SocketAddr::new(ip_a, 4433),
+        SimQuicConfig::default(),
+    )
+    .unwrap();
+    let qb = SimQuicTransport::bind(
+        net.clone(),
+        hb,
+        SocketAddr::new(ip_b, 4433),
+        SimQuicConfig::default(),
+    )
+    .unwrap();
+    let qe = SimQuicTransport::bind(
+        net.clone(),
+        he,
+        SocketAddr::new(ip_e, 4433),
+        SimQuicConfig::default(),
+    )
+    .unwrap();
 
     let disc = MemDiscovery::default();
     let rng = net.fork_rng();
@@ -429,9 +516,33 @@ async fn pake_pairing_over_quic_defeats_mitm_and_wrong_codes() {
     let ta = tempfile::tempdir().unwrap();
     let tb = tempfile::tempdir().unwrap();
     let te = tempfile::tempdir().unwrap();
-    let a = spawn_custom_peer("alice", ha, disc.clone(), fast_node_config(ta.path()), sa, vec![(qa.clone(), qa.advertised_addresses())]).await;
-    let b = spawn_custom_peer("bob", hb, disc.clone(), fast_node_config(tb.path()), sb, vec![(qb.clone(), qb.advertised_addresses())]).await;
-    let _evil = spawn_custom_peer("evil", he, disc.clone(), fast_node_config(te.path()), se, vec![(qe.clone(), qe.advertised_addresses())]).await;
+    let a = spawn_custom_peer(
+        "alice",
+        ha,
+        disc.clone(),
+        fast_node_config(ta.path()),
+        sa,
+        vec![(qa.clone(), qa.advertised_addresses())],
+    )
+    .await;
+    let b = spawn_custom_peer(
+        "bob",
+        hb,
+        disc.clone(),
+        fast_node_config(tb.path()),
+        sb,
+        vec![(qb.clone(), qb.advertised_addresses())],
+    )
+    .await;
+    let _evil = spawn_custom_peer(
+        "evil",
+        he,
+        disc.clone(),
+        fast_node_config(te.path()),
+        se,
+        vec![(qe.clone(), qe.advertised_addresses())],
+    )
+    .await;
 
     // 3 wrong code guesses burn the code over real QUIC + Noise XXpsk3.
     let code = b.node.create_code(Duration::from_secs(60)).await.unwrap();
@@ -440,7 +551,10 @@ async fn pake_pairing_over_quic_defeats_mitm_and_wrong_codes() {
     for _ in 0..3 {
         assert!(a.node.pair_with_code(&wrong, &[]).await.is_err());
     }
-    assert!(a.node.pair_with_code(&code, &[]).await.is_err(), "code should be burned");
+    assert!(
+        a.node.pair_with_code(&code, &[]).await.is_err(),
+        "code should be burned"
+    );
 
     // Valid code pairing succeeds and pins Bob's PeerId.
     let code2 = b.node.create_code(Duration::from_secs(60)).await.unwrap();
@@ -452,6 +566,13 @@ async fn pake_pairing_over_quic_defeats_mitm_and_wrong_codes() {
     a.node.add_peer_address(b.node.peer_id(), evil_addr);
     let (src_path, expected) = write_compact_tree(&a.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
     let id = send_and_accept(&a, &b, &src_path, Duration::from_secs(30)).await;
-    wait_status(&b.node, id, Duration::from_secs(60), "paired transfer complete", |t| t.status == Status::Completed).await;
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(60),
+        "paired transfer complete",
+        |t| t.status == Status::Completed,
+    )
+    .await;
     assert_received_tree_exact(&b.download_dir(), &expected);
 }

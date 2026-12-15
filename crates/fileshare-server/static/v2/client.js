@@ -310,6 +310,9 @@ export class FileshareClient {
         this.#attachSession(channel);
         return targetPeer;
       } catch (error) {
+        // The code was tried and refused: another try would only spend
+        // one of the holder's few allowed guesses.
+        if (error?.wrongCode) throw error;
         lastError = error;
       }
     }
@@ -326,17 +329,31 @@ export class FileshareClient {
 
   async acceptLink(stream, hintPeer) {
     let usedNameplate;
+    let usedSlot;
     try {
       const channel = await authenticate(stream, this.identity, {
         initiator: false,
         claimCode: (nameplate) => {
           const slot = this.codes.get(nameplate);
-          if (!slot || Date.now() > slot.expiresAt) return undefined;
+          if (!slot || slot.usedBy || Date.now() > slot.expiresAt) return undefined;
           usedNameplate = nameplate;
+          usedSlot = slot;
           return slot;
         },
       });
       const remotePeer = peerId(channel.remote);
+      if (usedSlot) {
+        // A code pairs one device. A handshake that was already under way
+        // when another device paired may only finish for that device.
+        if (usedSlot.usedBy && usedSlot.usedBy !== remotePeer) {
+          channel.close(new Error("Pairing code was already used"));
+          usedNameplate = undefined;
+          throw new Error("Pairing code was already used");
+        }
+        usedSlot.usedBy = remotePeer;
+        this.revokeCode(usedNameplate);
+        this.emit({ type: "codeUsed", nameplate: usedNameplate, peer: remotePeer });
+      }
       this.#rememberPeer(remotePeer, channel.remote, {
         verified: Boolean(usedNameplate),
       });
@@ -352,7 +369,9 @@ export class FileshareClient {
         }).catch(() => {});
       }
     } catch (error) {
-      if (usedNameplate) {
+      // Only a code that was tried and refused counts as a guess; dropped
+      // or timed-out connections don't.
+      if (usedNameplate && error?.wrongCode) {
         const slot = this.codes.get(usedNameplate);
         if (slot) {
           slot.failures += 1;

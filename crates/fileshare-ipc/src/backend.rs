@@ -3,13 +3,14 @@
 use crate::{
     error::{codes, IpcError, Result},
     protocol::{
-        methods, AcceptParams, BlipAcceptParams, BlipDeviceInfo, BlipInteropLevel,
-        BlipLoginCompleteParams, BlipLoginRequestCodeParams, BlipLoginResult,
+        methods, AcceptParams, AllowMeteredParams, BlipAcceptParams, BlipDeviceInfo,
+        BlipInteropLevel, BlipLoginCompleteParams, BlipLoginRequestCodeParams, BlipLoginResult,
         BlipRequestCodeResult, BlipSearchParams, BlipSendParams, BlipSetLevelParams, BlipStatus,
         BlipTransferSummary, CancelParams, CodeCreateParams, CodeCreateResult, CodePairParams,
-        AllowMeteredParams, ConfigGetParams, ConfigSetParams, PeerResult, SetLimitParams, SetPriorityParams, PeersAddParams, PeersUpdateParams,
-        QrImportParams, QrMineResult, RejectParams, RpcRequest, SendParams, SendResult,
-        StatusResult, TransferIdParams,
+        CodeRevokeParams, ConfigGetParams, ConfigSetParams, PeerParams, PeerResult, PeersAddParams,
+        PeersBlockParams, PeersUpdateParams, QrImportParams, QrMineResult, RejectParams,
+        RpcRequest, SendParams, SendResult, SetLimitParams, SetPriorityParams, StatusResult,
+        TransferIdParams,
     },
 };
 use async_trait::async_trait;
@@ -32,6 +33,11 @@ use tokio::sync::broadcast;
 pub trait Backend: Send + Sync + 'static {
     async fn status(&self) -> Result<StatusResult>;
     async fn subscribe(&self) -> Result<broadcast::Receiver<Event>>;
+    /// For a backend in another process: `true` while connected to it.
+    /// `None` when the connection can't drop (in-process) or isn't watched.
+    fn connection_state(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        None
+    }
     async fn transfers_list(&self) -> Result<Vec<TransferSummary>>;
     async fn transfers_get(&self, id: TransferId) -> Result<TransferSummary>;
     /// The transfer as one bar of chunk states (empty if unknown, e.g. Blip).
@@ -65,19 +71,33 @@ pub trait Backend: Send + Sync + 'static {
     async fn retry(&self, id: TransferId) -> Result<()>;
     /// This transfer's own speed limit (bytes per second; `None` = none).
     async fn transfers_set_limit(&self, _id: TransferId, _limit: Option<u64>) -> Result<()> {
-        Err(IpcError::Protocol("speed limits aren't available here".into()))
+        Err(IpcError::Protocol(
+            "speed limits aren't available here".into(),
+        ))
     }
     /// Download priority of some files of an incoming transfer.
-    async fn transfers_set_priority(&self, _id: TransferId, _files: Vec<u32>, _priority: FilePriority) -> Result<()> {
-        Err(IpcError::Protocol("file priorities aren't available here".into()))
+    async fn transfers_set_priority(
+        &self,
+        _id: TransferId,
+        _files: Vec<u32>,
+        _priority: FilePriority,
+    ) -> Result<()> {
+        Err(IpcError::Protocol(
+            "file priorities aren't available here".into(),
+        ))
     }
     /// Let a transfer use a metered network (or stop letting it).
     async fn transfers_allow_metered(&self, _id: TransferId, _allow: bool) -> Result<()> {
-        Err(IpcError::Protocol("metered network settings aren't available here".into()))
+        Err(IpcError::Protocol(
+            "metered network settings aren't available here".into(),
+        ))
     }
     /// Network and disk activity of the process doing the transfers,
     /// one sample per second, the last `seconds` of them.
-    async fn activity(&self, seconds: usize) -> Result<fileshare_core::engine::activity::ActivitySnapshot> {
+    async fn activity(
+        &self,
+        seconds: usize,
+    ) -> Result<fileshare_core::engine::activity::ActivitySnapshot> {
         Ok(fileshare_core::engine::activity::meter().snapshot(seconds))
     }
     async fn cancel(&self, id: TransferId, reason: Option<String>) -> Result<()>;
@@ -91,16 +111,26 @@ pub trait Backend: Send + Sync + 'static {
         name: Option<String>,
     ) -> Result<()>;
     async fn peers_nearby(&self) -> Result<Vec<PeerRecord>>;
+    /// Forget a contact (see [`fileshare_core::engine::Node::remove_peer`]).
+    async fn peers_remove(&self, _peer: PeerId) -> Result<()> {
+        Err(IpcError::Protocol(
+            "removing contacts isn't available here".into(),
+        ))
+    }
+    /// Block or unblock a device.
+    async fn peers_block(&self, _peer: PeerId, _blocked: bool) -> Result<()> {
+        Err(IpcError::Protocol("blocking isn't available here".into()))
+    }
     async fn code_create(&self, ttl_secs: Option<u64>) -> Result<CodeCreateResult>;
     async fn code_pair(&self, code: String) -> Result<PeerId>;
+    /// Withdraw a code from `code_create` that is no longer wanted.
+    async fn code_revoke(&self, _code: String) -> Result<()> {
+        Ok(())
+    }
     async fn qr_mine(&self) -> Result<String>;
     async fn qr_import(&self, uri: String) -> Result<PeerId>;
     async fn config_get(&self, key: Option<String>) -> Result<serde_json::Value>;
-    async fn config_set(
-        &self,
-        key: String,
-        value: serde_json::Value,
-    ) -> Result<serde_json::Value>;
+    async fn config_set(&self, key: String, value: serde_json::Value) -> Result<serde_json::Value>;
     async fn shutdown(&self) -> Result<()>;
 
     /// Non-RPC metadata hook used by IPC framing to mark Blip transfers/events.
@@ -137,7 +167,11 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Methods outside the core set, served by an extension handler
     /// (`relay.*`, ...). Unknown methods end up here.
-    async fn call_ext(&self, method: &str, _params: serde_json::Value) -> Result<serde_json::Value> {
+    async fn call_ext(
+        &self,
+        method: &str,
+        _params: serde_json::Value,
+    ) -> Result<serde_json::Value> {
         Err(IpcError::Rpc {
             code: codes::METHOD_NOT_FOUND,
             message: format!("unknown method {method:?}"),
@@ -246,12 +280,16 @@ async fn dispatch_inner(backend: &dyn Backend, req: &RpcRequest) -> Result<serde
         }
         methods::TRANSFERS_SET_LIMIT => {
             let p: SetLimitParams = parse_params(&req.params)?;
-            backend.transfers_set_limit(p.id, p.limit.filter(|&l| l > 0)).await?;
+            backend
+                .transfers_set_limit(p.id, p.limit.filter(|&l| l > 0))
+                .await?;
             Ok(serde_json::Value::Bool(true))
         }
         methods::TRANSFERS_SET_PRIORITY => {
             let p: SetPriorityParams = parse_params(&req.params)?;
-            backend.transfers_set_priority(p.id, p.files, p.priority).await?;
+            backend
+                .transfers_set_priority(p.id, p.files, p.priority)
+                .await?;
             Ok(serde_json::Value::Bool(true))
         }
         methods::TRANSFERS_ALLOW_METERED => {
@@ -291,6 +329,21 @@ async fn dispatch_inner(backend: &dyn Backend, req: &RpcRequest) -> Result<serde
         methods::PEERS_NEARBY => {
             let r = backend.peers_nearby().await?;
             Ok(serde_json::to_value(r)?)
+        }
+        methods::PEERS_REMOVE => {
+            let p: PeerParams = parse_params(&req.params)?;
+            backend.peers_remove(p.peer).await?;
+            Ok(serde_json::Value::Bool(true))
+        }
+        methods::PEERS_BLOCK => {
+            let p: PeersBlockParams = parse_params(&req.params)?;
+            backend.peers_block(p.peer, p.blocked).await?;
+            Ok(serde_json::Value::Bool(true))
+        }
+        methods::CODE_REVOKE => {
+            let p: CodeRevokeParams = parse_params(&req.params)?;
+            backend.code_revoke(p.code).await?;
+            Ok(serde_json::Value::Bool(true))
         }
         methods::CODE_CREATE => {
             let p: CodeCreateParams = parse_params(&req.params)?;

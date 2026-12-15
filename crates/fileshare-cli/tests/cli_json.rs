@@ -44,7 +44,7 @@ fn fileshare_and_fsh_one_shot_json_commands() {
 
     assert_eq!(st1["peer_id"], st2["peer_id"]);
     assert_eq!(st1["fingerprint"], st2["fingerprint"]);
-    assert!(st1["listen"].as_array().unwrap().len() >= 1);
+    assert!(!st1["listen"].as_array().unwrap().is_empty());
 
     // 2. qr mine --json + qr import --json + peers list --json + trust --json.
     let qr_out = cli_cmd("fsh", &state, &dl, &sock)
@@ -56,7 +56,10 @@ fn fileshare_and_fsh_one_shot_json_commands() {
         .clone();
     let qr_val: Value = serde_json::from_slice(&qr_out).unwrap();
     let uri = qr_val["uri"].as_str().unwrap();
-    assert!(uri.starts_with(&format!("fileshare://peer/{}", st1["peer_id"].as_str().unwrap())));
+    assert!(uri.starts_with(&format!(
+        "fileshare://peer/{}",
+        st1["peer_id"].as_str().unwrap()
+    )));
 
     // Import another peer's QR URI.
     let remote = Identity::generate().peer_id();
@@ -240,7 +243,14 @@ fn daemon_status_when_not_running_and_accept_requires_yes_in_json() {
     // `fsh blip login --code` must be rejected (code is interactive, never a CLI arg).
     Command::cargo_bin("fsh")
         .unwrap()
-        .args(["blip", "login", "--email", "bob@mock.invalid", "--code", "123456"])
+        .args([
+            "blip",
+            "login",
+            "--email",
+            "bob@mock.invalid",
+            "--code",
+            "123456",
+        ])
         .assert()
         .failure();
 }
@@ -469,21 +479,48 @@ async fn fsh_blip_commands_over_ipc_socket() {
             Ok(())
         }
         async fn reject(&self, id: TransferId) -> fileshare_ipc::Result<()> {
-            self.transfers.lock().unwrap().get_mut(&id).unwrap().summary.status =
-                Status::Rejected { reason: "Declined".into() };
+            self.transfers
+                .lock()
+                .unwrap()
+                .get_mut(&id)
+                .unwrap()
+                .summary
+                .status = Status::Rejected {
+                reason: "Declined".into(),
+            };
             Ok(())
         }
         async fn pause(&self, id: TransferId) -> fileshare_ipc::Result<()> {
-            self.transfers.lock().unwrap().get_mut(&id).unwrap().summary.paused_local = true;
+            self.transfers
+                .lock()
+                .unwrap()
+                .get_mut(&id)
+                .unwrap()
+                .summary
+                .paused_local = true;
             Ok(())
         }
         async fn resume(&self, id: TransferId) -> fileshare_ipc::Result<()> {
-            self.transfers.lock().unwrap().get_mut(&id).unwrap().summary.paused_local = false;
+            self.transfers
+                .lock()
+                .unwrap()
+                .get_mut(&id)
+                .unwrap()
+                .summary
+                .paused_local = false;
             Ok(())
         }
         async fn cancel(&self, id: TransferId) -> fileshare_ipc::Result<()> {
-            self.transfers.lock().unwrap().get_mut(&id).unwrap().summary.status =
-                Status::Cancelled { by_local: true, reason: "Cancelled".into() };
+            self.transfers
+                .lock()
+                .unwrap()
+                .get_mut(&id)
+                .unwrap()
+                .summary
+                .status = Status::Cancelled {
+                by_local: true,
+                reason: "Cancelled".into(),
+            };
             Ok(())
         }
         async fn remove(&self, id: TransferId) -> fileshare_ipc::Result<()> {
@@ -611,7 +648,9 @@ async fn fsh_blip_commands_over_ipc_socket() {
             .stdout
             .clone();
         let list: Vec<Value> = serde_json::from_slice(&ls_out).unwrap();
-        assert!(list.iter().any(|t| t["id"] == incoming_tid && t["protocol"] == "blip"));
+        assert!(list
+            .iter()
+            .any(|t| t["id"] == incoming_tid && t["protocol"] == "blip"));
 
         // `fsh show` displays Blip peer identity and no fake SAS.
         Command::cargo_bin("fsh")
@@ -625,7 +664,14 @@ async fn fsh_blip_commands_over_ipc_socket() {
         // `fsh accept`, `pause`, `resume`, `cancel` work for Blip transfer IDs.
         Command::cargo_bin("fsh")
             .unwrap()
-            .args(["--socket", &sock_str, "accept", incoming_tid, "--yes", "--json"])
+            .args([
+                "--socket",
+                &sock_str,
+                "accept",
+                incoming_tid,
+                "--yes",
+                "--json",
+            ])
             .assert()
             .success();
         Command::cargo_bin("fsh")
@@ -635,7 +681,14 @@ async fn fsh_blip_commands_over_ipc_socket() {
             .success();
         Command::cargo_bin("fsh")
             .unwrap()
-            .args(["--socket", &sock_str, "resume", incoming_tid, "--no-wait", "--json"])
+            .args([
+                "--socket",
+                &sock_str,
+                "resume",
+                incoming_tid,
+                "--no-wait",
+                "--json",
+            ])
             .assert()
             .success();
         Command::cargo_bin("fsh")

@@ -36,7 +36,9 @@ pub struct SignedPeerRecord {
 impl PeerRecord {
     pub fn sign(&self, id: &Identity) -> Result<SignedPeerRecord> {
         if id.peer_id() != self.peer {
-            return Err(Error::Auth("record peer is not the signing identity".into()));
+            return Err(Error::Auth(
+                "record peer is not the signing identity".into(),
+            ));
         }
         let bytes = postcard::to_stdvec(self)?;
         if bytes.len() > MAX_RECORD_BYTES {
@@ -44,7 +46,10 @@ impl PeerRecord {
         }
         let mut input = RECORD_CONTEXT.to_vec();
         input.extend_from_slice(&bytes);
-        Ok(SignedPeerRecord { sig: id.sign(&input).to_vec(), bytes })
+        Ok(SignedPeerRecord {
+            sig: id.sign(&input).to_vec(),
+            bytes,
+        })
     }
 }
 
@@ -54,7 +59,11 @@ impl SignedPeerRecord {
             return Err(Error::malformed("peer record too large"));
         }
         let r: PeerRecord = postcard::from_bytes(&self.bytes)?;
-        let sig: [u8; 64] = self.sig.as_slice().try_into().map_err(|_| Error::malformed("bad sig len"))?;
+        let sig: [u8; 64] = self
+            .sig
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::malformed("bad sig len"))?;
         let mut input = RECORD_CONTEXT.to_vec();
         input.extend_from_slice(&self.bytes);
         r.peer.verify(&input, &sig)?;
@@ -81,24 +90,40 @@ pub trait Discovery: Send + Sync + 'static {
 
     /// Resolve a human handle to device records (accounts, Blip users ...).
     async fn resolve_handle(&self, _handle: &str) -> Result<Vec<SignedPeerRecord>> {
-        Err(Error::Unsupported(format!("{} cannot resolve handles", self.name())))
+        Err(Error::Unsupported(format!(
+            "{} cannot resolve handles",
+            self.name()
+        )))
     }
 
     /// Ask the backend to allocate a fresh nameplate pointing at `record`
     /// (server-allocated nameplates avoid collisions between users).
     async fn claim_nameplate(&self, _record: &SignedPeerRecord) -> Result<String> {
-        Err(Error::Unsupported(format!("{} cannot allocate nameplates", self.name())))
+        Err(Error::Unsupported(format!(
+            "{} cannot allocate nameplates",
+            self.name()
+        )))
     }
 
     /// Register a short-lived nameplate (public half of a transfer code)
     /// pointing at our record, for code-based pairing.
     async fn publish_nameplate(&self, _nameplate: &str, _record: &SignedPeerRecord) -> Result<()> {
-        Err(Error::Unsupported(format!("{} has no nameplates", self.name())))
+        Err(Error::Unsupported(format!(
+            "{} has no nameplates",
+            self.name()
+        )))
     }
 
     async fn lookup_nameplate(&self, _nameplate: &str) -> Result<Vec<SignedPeerRecord>> {
-        Err(Error::Unsupported(format!("{} has no nameplates", self.name())))
+        Err(Error::Unsupported(format!(
+            "{} has no nameplates",
+            self.name()
+        )))
     }
+
+    /// Stop pointing `nameplate` at us: its code was used or expired.
+    /// Backends that can't withdraw a nameplate let it expire.
+    async fn release_nameplate(&self, _nameplate: &str) {}
 
     /// Records of peers seen nearby (LAN). Polled by UIs.
     async fn nearby(&self) -> Result<Vec<SignedPeerRecord>> {
@@ -136,7 +161,11 @@ impl DiscoverySet {
 
     /// Publish `public` everywhere except on local-only backends, which get
     /// `local` (the same record plus our display name).
-    pub async fn publish(&self, public: &SignedPeerRecord, local: &SignedPeerRecord) -> Vec<(&'static str, Result<()>)> {
+    pub async fn publish(
+        &self,
+        public: &SignedPeerRecord,
+        local: &SignedPeerRecord,
+    ) -> Vec<(&'static str, Result<()>)> {
         let futs = self.backends.iter().map(|b| async move {
             let rec = if b.local_only() { local } else { public };
             (b.name(), b.publish(rec).await)
@@ -156,15 +185,30 @@ impl DiscoverySet {
         merge(first_answers(futs).await, None)
     }
 
+    pub async fn release_nameplate(&self, nameplate: &str) {
+        futures::future::join_all(self.backends.iter().map(|b| b.release_nameplate(nameplate)))
+            .await;
+    }
+
     pub async fn resolve_handle(&self, handle: &str) -> Vec<PeerRecord> {
         let futs = self.backends.iter().map(|b| b.resolve_handle(handle));
-        let all = futures::future::join_all(futs).await.into_iter().filter_map(|r| r.ok()).flatten().collect();
+        let all = futures::future::join_all(futs)
+            .await
+            .into_iter()
+            .filter_map(|r| r.ok())
+            .flatten()
+            .collect();
         merge(all, None)
     }
 
     pub async fn nearby(&self) -> Vec<PeerRecord> {
         let futs = self.backends.iter().map(|b| b.nearby());
-        let all = futures::future::join_all(futs).await.into_iter().filter_map(|r| r.ok()).flatten().collect();
+        let all = futures::future::join_all(futs)
+            .await
+            .into_iter()
+            .filter_map(|r| r.ok())
+            .flatten()
+            .collect();
         merge(all, None)
     }
 }
@@ -215,7 +259,11 @@ pub fn merge(records: Vec<SignedPeerRecord>, only: Option<PeerId>) -> Vec<PeerRe
                 by_peer.insert(r.peer, r);
             }
             Some(cur) => {
-                let (mut newer, older) = if r.seq > cur.seq { (r, cur.clone()) } else { (cur.clone(), r) };
+                let (mut newer, older) = if r.seq > cur.seq {
+                    (r, cur.clone())
+                } else {
+                    (cur.clone(), r)
+                };
                 for a in older.addresses {
                     if !newer.addresses.contains(&a) && newer.addresses.len() < 64 {
                         newer.addresses.push(a);
@@ -231,7 +279,12 @@ pub fn merge(records: Vec<SignedPeerRecord>, only: Option<PeerId>) -> Vec<PeerRe
 /// In-memory discovery for tests and single-process setups.
 #[derive(Clone, Default)]
 pub struct MemDiscovery {
-    inner: Arc<std::sync::Mutex<(HashMap<PeerId, SignedPeerRecord>, HashMap<String, SignedPeerRecord>)>>,
+    inner: Arc<
+        std::sync::Mutex<(
+            HashMap<PeerId, SignedPeerRecord>,
+            HashMap<String, SignedPeerRecord>,
+        )>,
+    >,
 }
 
 #[async_trait]
@@ -245,13 +298,36 @@ impl Discovery for MemDiscovery {
         Ok(())
     }
     async fn lookup(&self, peer: &PeerId) -> Result<Vec<SignedPeerRecord>> {
-        Ok(self.inner.lock().unwrap().0.get(peer).cloned().into_iter().collect())
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .0
+            .get(peer)
+            .cloned()
+            .into_iter()
+            .collect())
     }
     async fn publish_nameplate(&self, nameplate: &str, record: &SignedPeerRecord) -> Result<()> {
-        self.inner.lock().unwrap().1.insert(nameplate.to_string(), record.clone());
+        self.inner
+            .lock()
+            .unwrap()
+            .1
+            .insert(nameplate.to_string(), record.clone());
         Ok(())
     }
     async fn lookup_nameplate(&self, nameplate: &str) -> Result<Vec<SignedPeerRecord>> {
-        Ok(self.inner.lock().unwrap().1.get(nameplate).cloned().into_iter().collect())
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .1
+            .get(nameplate)
+            .cloned()
+            .into_iter()
+            .collect())
+    }
+    async fn release_nameplate(&self, nameplate: &str) {
+        self.inner.lock().unwrap().1.remove(nameplate);
     }
 }

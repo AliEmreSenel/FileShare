@@ -35,16 +35,20 @@ async fn find(finder: &dyn Discovery, rec: &SignedPeerRecord, limit: Duration) -
     loop {
         match finder.lookup(&want.peer).await {
             Ok(found)
-                if found.iter().filter_map(|r| r.verify(now_secs()).ok()).any(|r| {
-                    r.peer == want.peer && r.addresses == want.addresses
-                }) =>
+                if found
+                    .iter()
+                    .filter_map(|r| r.verify(now_secs()).ok())
+                    .any(|r| r.peer == want.peer && r.addresses == want.addresses) =>
             {
                 return started.elapsed()
             }
             Ok(found) => eprintln!("  lookup: {} record(s), not ours yet", found.len()),
             Err(e) => eprintln!("  lookup error: {e}"),
         }
-        assert!(started.elapsed() < limit, "record not found within {limit:?}");
+        assert!(
+            started.elapsed() < limit,
+            "record not found within {limit:?}"
+        );
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
 }
@@ -86,7 +90,10 @@ async fn nostr_publish_then_lookup_from_another_node() {
 #[tokio::test(flavor = "multi_thread")]
 async fn ipfs_kad_publish_then_lookup_from_another_node() {
     if std::env::var_os("RUST_LOG").is_some() {
-        let _ = tracing_subscriber::fmt().with_test_writer().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).try_init();
+        let _ = tracing_subscriber::fmt()
+            .with_test_writer()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .try_init();
     }
     use fileshare_discovery::{KadConfig, KadDiscovery};
     let a = Identity::generate();

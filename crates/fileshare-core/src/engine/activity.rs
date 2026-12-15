@@ -77,7 +77,10 @@ impl Default for ActivityMeter {
 
 impl ActivityMeter {
     pub fn new() -> Self {
-        Self { start: Instant::now(), ring: Mutex::new(Ring::default()) }
+        Self {
+            start: Instant::now(),
+            ring: Mutex::new(Ring::default()),
+        }
     }
 
     pub fn add(&self, io: Io, n: usize) {
@@ -108,7 +111,11 @@ impl Ring {
                 self.secs.push_back((sec, v));
             }
         }
-        while self.secs.front().is_some_and(|(s, _)| s + (HISTORY_SECS as u64) < sec) {
+        while self
+            .secs
+            .front()
+            .is_some_and(|(s, _)| s + (HISTORY_SECS as u64) < sec)
+        {
             self.secs.pop_front();
         }
     }
@@ -131,7 +138,11 @@ impl Ring {
                 _ => per_second.push(ActivitySample::default()),
             }
         }
-        ActivitySnapshot { per_second, totals: self.totals, uptime_secs: now }
+        ActivitySnapshot {
+            per_second,
+            totals: self.totals,
+            uptime_secs: now,
+        }
     }
 }
 
@@ -159,7 +170,15 @@ mod tests {
         assert_eq!(s.per_second[2].net_in, 150);
         assert_eq!(s.per_second[3], ActivitySample::default());
         assert_eq!(s.per_second[4].disk_write, 7);
-        assert_eq!(s.totals, ActivitySample { net_in: 150, net_out: 1, disk_read: 0, disk_write: 7 });
+        assert_eq!(
+            s.totals,
+            ActivitySample {
+                net_in: 150,
+                net_out: 1,
+                disk_read: 0,
+                disk_write: 7
+            }
+        );
     }
 
     #[test]

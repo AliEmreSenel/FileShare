@@ -196,7 +196,8 @@ impl SimQuicTransport {
         let mut out = Vec::new();
         for ip in self.net.host_ips(self.host) {
             if ip.is_ipv4() == want_v4 || local.is_ipv6() {
-                if let Ok(a) = Address::new(format!("quic://{}", SocketAddr::new(ip, local.port()))) {
+                if let Ok(a) = Address::new(format!("quic://{}", SocketAddr::new(ip, local.port())))
+                {
                     out.push(a);
                 }
             }
@@ -436,8 +437,6 @@ impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.0
-            .signature_verification_algorithms
-            .supported_schemes()
+        self.0.signature_verification_algorithms.supported_schemes()
     }
 }

@@ -7,9 +7,13 @@ use std::path::Path;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuiPrefs {
-    /// Contacts removed from the GUI list (awaiting `peers.remove` in `fileshare-ipc`).
+    /// Older versions: contacts removed only from the app's list. Moved to
+    /// the daemon (`peers.remove`) on start, then empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_peers: Vec<String>,
-    /// Local persistence for mailbox opt-in if the connected daemon lacks `discovery.mailbox`.
+    /// Older versions: the offline mailbox switch, which never reached the
+    /// daemon. Moved to its `mailbox.enabled` on start.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mailbox_opt_in: bool,
     /// Show OS notification on incoming transfer offers.
     pub notify_offers: bool,
@@ -49,24 +53,5 @@ impl GuiPrefs {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let raw = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
         write_atomic(path, raw.as_bytes()).map_err(|e| e.to_string())
-    }
-
-    pub fn hide_peer(&mut self, peer: &str) -> bool {
-        if !self.hidden_peers.iter().any(|p| p == peer) {
-            self.hidden_peers.push(peer.to_string());
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn unhide_peer(&mut self, peer: &str) -> bool {
-        let before = self.hidden_peers.len();
-        self.hidden_peers.retain(|p| p != peer);
-        self.hidden_peers.len() != before
-    }
-
-    pub fn is_hidden(&self, peer: &str) -> bool {
-        self.hidden_peers.iter().any(|p| p == peer)
     }
 }

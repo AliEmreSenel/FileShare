@@ -107,12 +107,13 @@ pub fn compact_record_for_bep44(
         if bytes.len() <= BEP44_MAX_VALUE_BYTES {
             return Ok(bytes);
         }
-        if compact.addresses.pop().is_none() {
-            if compact.handle.take().is_none() && compact.name.take().is_none() {
-                return Err(Error::malformed(
-                    "peer record cannot fit within BEP-44 1000-byte limit",
-                ));
-            }
+        if compact.addresses.pop().is_none()
+            && compact.handle.take().is_none()
+            && compact.name.take().is_none()
+        {
+            return Err(Error::malformed(
+                "peer record cannot fit within BEP-44 1000-byte limit",
+            ));
         }
     }
 }
@@ -290,9 +291,7 @@ impl Discovery for MainlineDiscovery {
 
     async fn lookup_nameplate(&self, nameplate: &str) -> Result<Vec<SignedPeerRecord>> {
         validate_nameplate(nameplate)?;
-        let key = nameplate_signing_key(nameplate)
-            .verifying_key()
-            .to_bytes();
+        let key = nameplate_signing_key(nameplate).verifying_key().to_bytes();
         let salt = nameplate_salt(nameplate);
         get_mutable_records(&self.dht, &key, &salt, None, self.lookup_timeout()).await
     }
@@ -335,13 +334,11 @@ async fn put_mutable_with_retry(
         Err(PutMutableError::Concurrency(
             ConcurrencyError::NotMostRecent | ConcurrencyError::ConflictRisk,
         )) => {
-            let existing = tokio::time::timeout(
-                timeout,
-                dht.get_mutable_most_recent(&pubkey, Some(salt)),
-            )
-            .await
-            .ok()
-            .flatten();
+            let existing =
+                tokio::time::timeout(timeout, dht.get_mutable_most_recent(&pubkey, Some(salt)))
+                    .await
+                    .ok()
+                    .flatten();
             let bumped = existing
                 .as_ref()
                 .map(|m| m.seq().saturating_add(1))
@@ -382,8 +379,7 @@ async fn get_mutable_records(
                 if item.value().len() > BEP44_MAX_VALUE_BYTES {
                     continue;
                 }
-                if let Ok((signed, _)) =
-                    decode_and_verify_record(item.value(), now, expected_peer)
+                if let Ok((signed, _)) = decode_and_verify_record(item.value(), now, expected_peer)
                 {
                     if !out.contains(&signed) {
                         out.push(signed);

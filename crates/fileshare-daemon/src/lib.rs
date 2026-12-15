@@ -40,7 +40,9 @@ pub struct DaemonOptions {
 }
 
 /// Start the daemon and block until shutdown (SIGTERM, SIGINT, or IPC `shutdown`).
-pub async fn run_daemon(opts: DaemonOptions) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub async fn run_daemon(
+    opts: DaemonOptions,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     run_daemon_with(opts, Vec::new()).await
 }
 
@@ -119,7 +121,15 @@ pub async fn run_daemon_with(
     opts: DaemonOptions,
     extensions: Vec<Arc<dyn extension::DaemonExtension>>,
 ) -> Result<(), BoxError> {
-    let Started { backend, node, endpoint, shut_tx, shut_rx, ext_tasks, lock: _lock } = start(opts, extensions).await?;
+    let Started {
+        backend,
+        node,
+        endpoint,
+        shut_tx,
+        shut_rx,
+        ext_tasks,
+        lock: _lock,
+    } = start(opts, extensions).await?;
     let server = IpcServer::bind(endpoint.clone(), backend).await?;
     tracing::info!(%endpoint, "IPC server listening");
 
@@ -236,8 +246,13 @@ async fn start(
     };
 
     let (shut_tx, shut_rx) = watch::channel(false);
-    let mailbox_cfg = cfg_shared.read().unwrap().mailbox.clone();
-    mailbox::spawn(node.clone(), bundle.rendezvous.clone(), mailbox_cfg, state_dir.clone(), shut_rx.clone());
+    mailbox::spawn(
+        node.clone(),
+        bundle.rendezvous.clone(),
+        cfg_shared.clone(),
+        state_dir.clone(),
+        shut_rx.clone(),
+    );
     let shut_tx_ipc = shut_tx.clone();
 
     #[cfg(feature = "rendezvous")]
@@ -272,7 +287,8 @@ async fn start(
         ))
     };
     let cfg_handler = Arc::new(
-        DaemonConfigHandler::new(cfg_shared.clone(), Some(opts.config_path.clone())).with_node(node.clone()),
+        DaemonConfigHandler::new(cfg_shared.clone(), Some(opts.config_path.clone()))
+            .with_node(node.clone()),
     );
     config::spawn_metered_watch(cfg_shared.clone(), node.clone(), shut_rx.clone());
     let id_mgr = identities::IdentityManager::new(
@@ -308,10 +324,21 @@ async fn start(
     for (prefix, handler) in extra_methods {
         embedded = embedded.with_method_handler(prefix, handler);
     }
-    let ext_tasks: Vec<_> = runners.into_iter().map(|run| tokio::spawn(run(shut_rx.clone()))).collect();
+    let ext_tasks: Vec<_> = runners
+        .into_iter()
+        .map(|run| tokio::spawn(run(shut_rx.clone())))
+        .collect();
 
     let backend = Arc::new(embedded);
-    Ok(Started { backend, node, endpoint, shut_tx, shut_rx, ext_tasks, lock })
+    Ok(Started {
+        backend,
+        node,
+        endpoint,
+        shut_tx,
+        shut_rx,
+        ext_tasks,
+        lock,
+    })
 }
 
 async fn wait_for_shutdown_signal() {

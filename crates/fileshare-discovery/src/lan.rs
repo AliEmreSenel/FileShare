@@ -354,7 +354,11 @@ impl LanState {
         self.nameplates.retain(|_, v| v.expires_at >= now);
         self.local_nameplates.retain(|_, v| v.expires_at >= now);
         self.relays.retain(|_, (_, a)| a.expires_at > now);
-        if self.local_relay.as_ref().is_some_and(|(_, exp)| *exp <= now) {
+        if self
+            .local_relay
+            .as_ref()
+            .is_some_and(|(_, exp)| *exp <= now)
+        {
             self.local_relay = None;
         }
     }
@@ -362,10 +366,31 @@ impl LanState {
 
 /// Zero-config LAN discovery backend combining mDNS (`_fileshare._udp.local.`)
 /// and a rate-limited UDP multicast/broadcast beacon fallback.
+/// Where DNS-SD goes through the system (see [`crate::dnssd`]).
+const SYSTEM_DNSSD: bool = cfg!(any(target_os = "ios", feature = "dnssd"));
+
+/// LAN discovery through the system's DNS-SD service.
+#[cfg(any(target_os = "ios", feature = "dnssd"))]
+struct Bonjour {
+    _browser: crate::dnssd::Browser,
+    /// What this device advertises, by instance name.
+    registered: Mutex<HashMap<String, crate::dnssd::Registration>>,
+}
+
+/// [`MDNS_SERVICE_TYPE`] as DNS-SD names it, without the domain.
+#[cfg(any(target_os = "ios", feature = "dnssd"))]
+fn dnssd_regtype() -> &'static str {
+    MDNS_SERVICE_TYPE
+        .trim_end_matches("local.")
+        .trim_end_matches('.')
+}
+
 pub struct LanDiscovery {
     config: LanConfig,
     peer_id: PeerId,
     mdns: Option<ServiceDaemon>,
+    #[cfg(any(target_os = "ios", feature = "dnssd"))]
+    bonjour: Option<Bonjour>,
     socket: Option<Arc<UdpSocket>>,
     multicast_addr: Option<Ipv4Addr>,
     state: Arc<Mutex<LanState>>,
@@ -389,7 +414,7 @@ impl LanDiscovery {
         };
 
         let mut mdns_err = None;
-        let mdns = if config.enable_mdns {
+        let mdns = if config.enable_mdns && !SYSTEM_DNSSD {
             match ServiceDaemon::new() {
                 Ok(d) => Some(d),
                 Err(e) => {
@@ -403,7 +428,8 @@ impl LanDiscovery {
         };
 
         let mut beacon_err = None;
-        let socket = if config.enable_beacon {
+        // iOS: multicast and broadcast sockets need an entitlement.
+        let socket = if config.enable_beacon && !cfg!(target_os = "ios") {
             match bind_beacon_socket(
                 config.beacon_port,
                 multicast_addr,
@@ -421,14 +447,6 @@ impl LanDiscovery {
             None
         };
 
-        if mdns.is_none() && socket.is_none() {
-            return Err(Error::Other(format!(
-                "LAN discovery could not start mDNS ({}) or UDP beacon ({})",
-                mdns_err.unwrap_or_else(|| "disabled".into()),
-                beacon_err.unwrap_or_else(|| "disabled".into())
-            )));
-        }
-
         let state = Arc::new(Mutex::new(LanState {
             local_record: None,
             local_nameplates: HashMap::new(),
@@ -439,6 +457,46 @@ impl LanDiscovery {
             limiter: ReplyLimiter::new(Duration::from_millis(config.min_query_reply_interval_ms)),
         }));
         let notify = Arc::new(Notify::new());
+
+        #[cfg(any(target_os = "ios", feature = "dnssd"))]
+        let bonjour = if config.enable_mdns {
+            let (st, nt, cfg) = (state.clone(), notify.clone(), config.clone());
+            let found = move |pairs: Vec<(String, String)>| {
+                handle_txt(
+                    pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                    peer_id,
+                    &cfg,
+                    &st,
+                    &nt,
+                );
+            };
+            match crate::dnssd::Browser::start(dnssd_regtype(), found) {
+                Ok(browser) => Some(Bonjour {
+                    _browser: browser,
+                    registered: Mutex::new(HashMap::new()),
+                }),
+                Err(e) => {
+                    tracing::warn!("Bonjour unavailable: {e}");
+                    mdns_err = Some(e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(any(target_os = "ios", feature = "dnssd"))]
+        let have_bonjour = bonjour.is_some();
+        #[cfg(not(any(target_os = "ios", feature = "dnssd")))]
+        let have_bonjour = false;
+
+        if mdns.is_none() && socket.is_none() && !have_bonjour {
+            return Err(Error::Other(format!(
+                "LAN discovery could not start mDNS ({}) or UDP beacon ({})",
+                mdns_err.unwrap_or_else(|| "disabled".into()),
+                beacon_err.unwrap_or_else(|| "disabled".into())
+            )));
+        }
+
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         if let Some(ref daemon) = mdns {
@@ -521,8 +579,9 @@ impl LanDiscovery {
                 let cfg = config.clone();
                 let mcast = multicast_addr;
                 tokio::spawn(async move {
-                    let mut tick =
-                        tokio::time::interval(Duration::from_secs(cfg.announce_interval_secs.max(1)));
+                    let mut tick = tokio::time::interval(Duration::from_secs(
+                        cfg.announce_interval_secs.max(1),
+                    ));
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     loop {
                         tokio::select! {
@@ -566,6 +625,8 @@ impl LanDiscovery {
             config,
             peer_id,
             mdns,
+            #[cfg(any(target_os = "ios", feature = "dnssd"))]
+            bonjour,
             socket,
             multicast_addr,
             state,
@@ -623,32 +684,41 @@ impl LanDiscovery {
         parsed: &PeerRecord,
         nameplate: Option<&str>,
     ) {
-        let Some(ref daemon) = self.mdns else {
-            return;
-        };
         let Ok(props) = encode_txt_pairs(record, nameplate) else {
             tracing::warn!("record too large for mDNS TXT, skipping mDNS register");
+            return;
+        };
+        let instance_name = match nameplate {
+            None => self.peer_id.to_string(),
+            Some(np) => nameplate_instance(np),
+        };
+        let port = extract_port(parsed).unwrap_or(self.config.beacon_port);
+
+        #[cfg(any(target_os = "ios", feature = "dnssd"))]
+        if let Some(ref bonjour) = self.bonjour {
+            let mut registered = bonjour.registered.lock().unwrap();
+            let updated = registered.get(&instance_name).map(|r| r.update(&props));
+            if !matches!(updated, Some(Ok(()))) {
+                registered.remove(&instance_name);
+                match crate::dnssd::Registration::new(&instance_name, dnssd_regtype(), port, &props)
+                {
+                    Ok(r) => {
+                        registered.insert(instance_name, r);
+                    }
+                    Err(e) => tracing::debug!("Bonjour register failed: {e}"),
+                }
+            }
+            return;
+        }
+
+        let Some(ref daemon) = self.mdns else {
             return;
         };
         let prop_refs: Vec<(&str, &str)> = props
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-
-        let instance_name = match nameplate {
-            None => self.peer_id.to_string(),
-            Some(np) => {
-                let candidate = format!("np-{np}");
-                if candidate.len() <= 63 {
-                    candidate
-                } else {
-                    let h = blake3::hash(np.as_bytes()).to_hex();
-                    format!("np-{}", &h[..16])
-                }
-            }
-        };
         let host_name = format!("{}.local.", self.peer_id);
-        let port = extract_port(parsed).unwrap_or(self.config.beacon_port);
 
         match ServiceInfo::new(
             MDNS_SERVICE_TYPE,
@@ -666,6 +736,17 @@ impl LanDiscovery {
             }
             Err(e) => tracing::debug!("mDNS ServiceInfo build failed: {e}"),
         }
+    }
+}
+
+/// The mDNS instance name advertising a nameplate.
+fn nameplate_instance(np: &str) -> String {
+    let candidate = format!("np-{np}");
+    if candidate.len() <= 63 {
+        candidate
+    } else {
+        let h = blake3::hash(np.as_bytes()).to_hex();
+        format!("np-{}", &h[..16])
     }
 }
 
@@ -715,7 +796,8 @@ impl Discovery for LanDiscovery {
             g.limiter.allow_peer(peer)
         };
         if should_query {
-            self.send_msg(&LanBeaconMsg::QueryPeer { peer: *peer }).await;
+            self.send_msg(&LanBeaconMsg::QueryPeer { peer: *peer })
+                .await;
         }
 
         if let Some(rec) = cached {
@@ -746,7 +828,11 @@ impl Discovery for LanDiscovery {
         }
 
         let g = self.state.lock().unwrap();
-        Ok(g.peers.get(peer).map(|c| c.signed.clone()).into_iter().collect())
+        Ok(g.peers
+            .get(peer)
+            .map(|c| c.signed.clone())
+            .into_iter()
+            .collect())
     }
 
     async fn publish_nameplate(&self, nameplate: &str, record: &SignedPeerRecord) -> Result<()> {
@@ -773,6 +859,30 @@ impl Discovery for LanDiscovery {
         })
         .await;
         Ok(())
+    }
+
+    async fn release_nameplate(&self, nameplate: &str) {
+        let had = self
+            .state
+            .lock()
+            .unwrap()
+            .local_nameplates
+            .remove(nameplate)
+            .is_some();
+        #[cfg(any(target_os = "ios", feature = "dnssd"))]
+        if let Some(ref bonjour) = self.bonjour {
+            bonjour
+                .registered
+                .lock()
+                .unwrap()
+                .remove(&nameplate_instance(nameplate));
+        }
+        if let (true, Some(daemon)) = (had, self.mdns.as_ref()) {
+            let _ = daemon.unregister(&format!(
+                "{}.{MDNS_SERVICE_TYPE}",
+                nameplate_instance(nameplate)
+            ));
+        }
     }
 
     async fn lookup_nameplate(&self, nameplate: &str) -> Result<Vec<SignedPeerRecord>> {
@@ -849,11 +959,18 @@ fn handle_mdns_resolved(
     state: &Arc<Mutex<LanState>>,
     notify: &Arc<Notify>,
 ) {
-    let pairs: Vec<(&str, &str)> = info
-        .get_properties()
-        .iter()
-        .map(|p| (p.key(), p.val_str()))
-        .collect();
+    let pairs = info.get_properties().iter().map(|p| (p.key(), p.val_str()));
+    handle_txt(pairs, self_id, cfg, state, notify);
+}
+
+/// A peer's TXT record, found by mDNS or Bonjour.
+fn handle_txt<'a>(
+    pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+    self_id: PeerId,
+    cfg: &LanConfig,
+    state: &Arc<Mutex<LanState>>,
+    notify: &Arc<Notify>,
+) {
     let now = now_secs();
     let Ok((signed, record, nameplate)) = decode_txt_pairs(pairs, now) else {
         return;
@@ -915,13 +1032,8 @@ async fn handle_beacon_datagram(
                 let expires_at = record
                     .expires_at
                     .min(now.saturating_add(cfg.nameplate_ttl_secs));
-                g.nameplates.insert(
-                    nameplate,
-                    CachedNameplate {
-                        signed,
-                        expires_at,
-                    },
-                );
+                g.nameplates
+                    .insert(nameplate, CachedNameplate { signed, expires_at });
                 notify.notify_waiters();
             }
             None
@@ -954,7 +1066,10 @@ async fn handle_beacon_datagram(
                 None
             }
         }
-        DecodedBeacon::AnnounceRelay { signed, announcement } => {
+        DecodedBeacon::AnnounceRelay {
+            signed,
+            announcement,
+        } => {
             if announcement.peer != self_id {
                 let mut g = state.lock().unwrap();
                 g.prune(now, cfg.peer_ttl_secs, cfg.max_cached_peers);
@@ -994,10 +1109,7 @@ fn insert_peer_if_newer(
     expires_at: u64,
     now: u64,
 ) {
-    let new_seq = signed
-        .verify(now)
-        .map(|r| r.seq)
-        .unwrap_or(0);
+    let new_seq = signed.verify(now).map(|r| r.seq).unwrap_or(0);
     if let Some(existing) = peers.get(&peer) {
         let old_seq = existing.signed.verify(now).map(|r| r.seq).unwrap_or(0);
         if old_seq > new_seq {
@@ -1047,7 +1159,10 @@ fn bind_beacon_socket(
 
     if let Some(mcast) = multicast {
         let _ = sock.set_multicast_loop_v4(loopback);
-        if sock.join_multicast_v4(&mcast, &Ipv4Addr::UNSPECIFIED).is_err() {
+        if sock
+            .join_multicast_v4(&mcast, &Ipv4Addr::UNSPECIFIED)
+            .is_err()
+        {
             if let Err(e) = sock.join_multicast_v4(&mcast, &Ipv4Addr::LOCALHOST) {
                 tracing::debug!("LAN join_multicast_v4 failed on both 0.0.0.0 and 127.0.0.1: {e}");
             }
@@ -1082,7 +1197,9 @@ mod tests {
 
     fn make_record(id: &Identity, n_addrs: usize, expires_at: u64) -> SignedPeerRecord {
         let addrs = (0..n_addrs)
-            .map(|i| Address::new(format!("quic://192.168.1.{}:{}", (i % 250) + 1, 4433 + i)).unwrap())
+            .map(|i| {
+                Address::new(format!("quic://192.168.1.{}:{}", (i % 250) + 1, 4433 + i)).unwrap()
+            })
             .collect();
         PeerRecord {
             peer: id.peer_id(),

@@ -4,9 +4,9 @@
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
   import QrScanner from './QrScanner.svelte';
-  import { api, isWeb } from '../lib/api';
+  import { api, isWeb, listenBackendEvents } from '../lib/api';
   import type { Scanned } from '../lib/qr';
-  import type { BlipPerson, BlipStatus, CodeWithQr, PeerRecord } from '../lib/types';
+  import type { BackendEvent, BlipPerson, BlipStatus, CodeWithQr, PeerRecord } from '../lib/types';
 
   export let blip: BlipStatus | null;
   export let nearby: PeerRecord[];
@@ -65,12 +65,37 @@
   async function showCode() {
     view = 'mycode';
     codeErr = '';
+    dropCode();
     try {
       code = await api.createCode(600);
     } catch (e) {
       codeErr = String(e);
     }
   }
+
+  /** Withdraw the code shown, unless someone used it: nobody else may. */
+  function dropCode() {
+    if (code) void api.revokeCode(code.code).catch(() => {});
+    code = null;
+  }
+  $: if (view !== 'mycode' && code) dropCode();
+
+  const nameplateOf = (c: CodeWithQr | null) => c?.code.split('-')[0];
+  async function onCodeEvent(ev: BackendEvent) {
+    if (ev.type === 'code_used' && ev.nameplate === nameplateOf(code)) {
+      code = null;
+      onNotify('success', 'Contact added.');
+      await onAdded();
+      onClose();
+    } else if (ev.type === 'code_burned' && ev.nameplate === nameplateOf(code)) {
+      code = null;
+      codeErr = 'Too many wrong tries: this code no longer works. Make a new one.';
+    }
+  }
+  let stopEvents: (() => void) | null = null;
+  onMount(async () => {
+    stopEvents = await listenBackendEvents((ev) => void onCodeEvent(ev));
+  });
 
   // Enter a code or link
   let entry = '';
@@ -118,6 +143,8 @@
   onDestroy(() => {
     if (timer) clearTimeout(timer);
     if (nearbyTimer) clearInterval(nearbyTimer);
+    stopEvents?.();
+    dropCode();
   });
 
   async function addBlip(p: BlipPerson) {
@@ -224,6 +251,9 @@
       </div>
     {:else if codeErr}
       <p class="hint error">{codeErr}</p>
+      <div class="row">
+        <button type="button" class="btn" onclick={showCode}>New code</button>
+      </div>
     {:else}
       <p class="hint">Making a code…</p>
     {/if}

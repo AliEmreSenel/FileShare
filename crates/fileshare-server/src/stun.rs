@@ -26,7 +26,7 @@ pub fn handle_stun_packet(packet: &[u8], src: SocketAddr) -> Option<Vec<u8>> {
         return None;
     }
     let msg_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
-    if msg_len % 4 != 0 || 20 + msg_len > packet.len() {
+    if !msg_len.is_multiple_of(4) || 20 + msg_len > packet.len() {
         return None;
     }
     let cookie = u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]);
@@ -119,7 +119,9 @@ mod tests {
 
     #[test]
     fn stun_ipv6_xor_mapped_address_and_malformed_inputs() {
-        let tx_id: [u8; 12] = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0];
+        let tx_id: [u8; 12] = [
+            0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0,
+        ];
         let mut req = Vec::with_capacity(20);
         req.extend_from_slice(&STUN_BINDING_REQUEST.to_be_bytes());
         req.extend_from_slice(&0u16.to_be_bytes());
@@ -130,7 +132,10 @@ mod tests {
         let src = SocketAddr::from((v6, 54321));
         let resp = handle_stun_packet(&req, src).expect("valid v6 request");
         assert_eq!(resp.len(), 44);
-        assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), STUN_BINDING_RESPONSE);
+        assert_eq!(
+            u16::from_be_bytes([resp[0], resp[1]]),
+            STUN_BINDING_RESPONSE
+        );
         assert_eq!(u16::from_be_bytes([resp[2], resp[3]]), 24);
         assert_eq!(resp[25], 0x02); // IPv6 family
 

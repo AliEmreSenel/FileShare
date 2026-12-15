@@ -5,9 +5,8 @@ mod common;
 
 use fileshare_core::transport::Transport;
 use fileshare_netsim::{
-    v4, v6, FirewallPolicy, LinkProfile, LossModel, NatConfig, NatKind, PacketProto,
-    SimInterface, SimNet, SimQuicConfig, SimQuicTransport, SimRelayServer, SimRelayTransport,
-    VpnTunnel,
+    v4, v6, FirewallPolicy, LinkProfile, LossModel, NatConfig, NatKind, PacketProto, SimInterface,
+    SimNet, SimQuicConfig, SimQuicTransport, SimRelayServer, SimRelayTransport, VpnTunnel,
 };
 use std::{
     net::{Ipv6Addr, SocketAddr},
@@ -31,8 +30,8 @@ async fn determinism_same_seed_produces_identical_stats() {
         });
         let a = net.add_host("a", v4(10, 1, 0, 1));
         let b = net.add_host("b", v4(10, 1, 0, 2));
-        let srv = SimRelayServer::start(net.clone(), b, SocketAddr::new(v4(10, 1, 0, 2), 9000))
-            .unwrap();
+        let srv =
+            SimRelayServer::start(net.clone(), b, SocketAddr::new(v4(10, 1, 0, 2), 9000)).unwrap();
         let ta = SimRelayTransport::new(net.clone(), a, "a", srv.addr());
         let tb = SimRelayTransport::new(net.clone(), b, "b", srv.addr());
         let mut lb = tb.listen().await.unwrap();
@@ -91,8 +90,8 @@ async fn quic_over_ipv6_and_vpn_encapsulation() {
 
     // QUIC initial_mtu 1200 fits inside 1400 - 80 = 1320 VPN MTU.
     let qcfg = SimQuicConfig::default();
-    let qa = SimQuicTransport::bind(net.clone(), ha, SocketAddr::new(ip_a, 4433), qcfg.clone())
-        .unwrap();
+    let qa =
+        SimQuicTransport::bind(net.clone(), ha, SocketAddr::new(ip_a, 4433), qcfg.clone()).unwrap();
     let qb = SimQuicTransport::bind(net.clone(), hb, SocketAddr::new(ip_b, 4433), qcfg).unwrap();
     let mut lb = qb.listen().await.unwrap();
 
@@ -122,7 +121,10 @@ async fn nat_timeout_and_cgnat_and_udp_firewall() {
     let mut nat_cfg = NatConfig::new(NatKind::PortRestricted, v4(100, 64, 0, 10));
     nat_cfg.mapping_timeout = Duration::from_secs(10);
     let home_nat = net.add_nat(nat_cfg);
-    let cgnat = net.add_nat(NatConfig::new(NatKind::SymmetricSequential, v4(203, 0, 113, 5)));
+    let cgnat = net.add_nat(NatConfig::new(
+        NatKind::SymmetricSequential,
+        v4(203, 0, 113, 5),
+    ));
 
     let client = net.add_host("client", v4(192, 168, 1, 2));
     net.set_nat_chain(client, vec![home_nat, cgnat]);
@@ -153,8 +155,7 @@ async fn nat_timeout_and_cgnat_and_udp_firewall() {
         },
     );
     let relay_srv =
-        SimRelayServer::start(net.clone(), srv, SocketAddr::new(v4(198, 51, 100, 1), 443))
-            .unwrap();
+        SimRelayServer::start(net.clone(), srv, SocketAddr::new(v4(198, 51, 100, 1), 443)).unwrap();
     let rt_srv = SimRelayTransport::new(net.clone(), srv, "srv", relay_srv.addr());
     let rt_cli = SimRelayTransport::new(net.clone(), client, "cli", relay_srv.addr());
     let mut l = rt_srv.listen().await.unwrap();

@@ -75,7 +75,11 @@ fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> T
         bytes_done: 512 * 1024,
         dest_dir: Some(PathBuf::from("/tmp/dl")),
         paths: vec![LinkInfo {
-            transport: if relayed { "relay-ws".into() } else { "quic".into() },
+            transport: if relayed {
+                "relay-ws".into()
+            } else {
+                "quic".into()
+            },
             remote: "quic://1.2.3.4:4433".into(),
             relayed,
         }],
@@ -121,6 +125,7 @@ fn renders_dashboard_with_devices_transfers_speed_eta_and_paths() {
             limits: Default::default(),
             addresses: vec![Address::new("tcp://10.0.0.2:7000").unwrap()],
             last_seen: 10,
+            blocked: false,
         }],
         vec![PeerRecord {
             peer: bob,
@@ -192,7 +197,10 @@ fn renders_offer_modal_with_checkboxes_sas_and_destination_picker() {
         .join("spec.pdf")
         .display()
         .to_string();
-    assert!(text.contains(&expected_dest), "missing {expected_dest} in:\n{text}");
+    assert!(
+        text.contains(&expected_dest),
+        "missing {expected_dest} in:\n{text}"
+    );
     assert!(text.contains("[x] docs/spec.pdf"));
     assert!(text.contains("blake3:abcdef012345"));
 
@@ -231,6 +239,7 @@ fn renders_send_flow_and_code_pair_modals() {
             limits: Default::default(),
             addresses: vec![],
             last_seen: 0,
+            blocked: false,
         }],
         vec![],
     );
@@ -345,11 +354,15 @@ fn renders_identities_modal_and_emits_actions() {
     );
     assert_eq!(
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)),
-        Action::SetDefaultIdentity { slug: "work".into() }
+        Action::SetDefaultIdentity {
+            slug: "work".into()
+        }
     );
     assert_eq!(
         app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
-        Action::DeleteIdentity { slug: "work".into() }
+        Action::DeleteIdentity {
+            slug: "work".into()
+        }
     );
     assert_eq!(
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),

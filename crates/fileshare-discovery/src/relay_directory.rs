@@ -47,7 +47,9 @@ impl RelayDirectory {
     /// A DHT client of its own (not a routing node).
     pub fn new() -> Result<Self> {
         let dht = Dht::client().map_err(|e| Error::Other(format!("mainline DHT: {e}")))?;
-        Ok(Self { dht: dht.as_async() })
+        Ok(Self {
+            dht: dht.as_async(),
+        })
     }
 
     pub fn with_dht(dht: AsyncDht) -> Self {
@@ -105,7 +107,10 @@ mod tests {
     fn infohash_is_sha1_of_the_label() {
         // python3 -c "import hashlib;print(hashlib.sha1(b'fileshare v2 relay directory').hexdigest())"
         let hex = "d65d07a9585309396b275fc57a2a2f74b13203cf";
-        let got: String = super::DIRECTORY_INFOHASH.iter().map(|b| format!("{b:02x}")).collect();
+        let got: String = super::DIRECTORY_INFOHASH
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         assert_eq!(got, hex);
     }
 

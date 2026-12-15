@@ -77,12 +77,7 @@ pub fn compute_event_id(
     content: &str,
 ) -> Result<[u8; 32]> {
     let canonical = serde_json::to_string(&serde_json::json!([
-        0,
-        pubkey_hex,
-        created_at,
-        kind,
-        tags,
-        content
+        0, pubkey_hex, created_at, kind, tags, content
     ]))
     .map_err(|e| Error::Other(format!("failed to serialize nostr event: {e}")))?;
     let digest = Sha256::digest(canonical.as_bytes());
@@ -211,7 +206,10 @@ pub fn build_relay_event(
         vec!["t".to_string(), "fileshare-relay".to_string()],
     ];
     for g in &ann.groups {
-        tags.push(vec!["t".to_string(), format!("fileshare-relay-group:{}", g.trim())]);
+        tags.push(vec![
+            "t".to_string(),
+            format!("fileshare-relay-group:{}", g.trim()),
+        ]);
     }
     sign_nostr_event(
         identity,
@@ -232,7 +230,9 @@ pub fn verify_and_extract_relay_announcement(
     let signed: SignedRelayAnnouncement = postcard::from_bytes(&raw)?;
     let ann = signed.verify(now)?;
     if d_tag != format!("fileshare-relay:{}", ann.peer) {
-        return Err(Error::Auth("nostr relay event 'd' tag does not match peer".into()));
+        return Err(Error::Auth(
+            "nostr relay event 'd' tag does not match peer".into(),
+        ));
     }
     if let Some(p) = expected_peer {
         if &ann.peer != p {
@@ -253,7 +253,9 @@ pub fn verify_and_extract_record(
     let (d_tag, raw) = verify_nostr_envelope(event, expected_kind)?;
     if let Some(peer) = expected_peer {
         if d_tag != peer.to_string() {
-            return Err(Error::Auth("nostr event 'd' tag does not match peer".into()));
+            return Err(Error::Auth(
+                "nostr event 'd' tag does not match peer".into(),
+            ));
         }
     }
     decode_and_verify_record(&raw, now, expected_peer)
@@ -442,7 +444,9 @@ async fn publish_to_relay(
                             .get(3)
                             .and_then(|v| v.as_str())
                             .unwrap_or("rejected by relay");
-                        break Err(Error::Protocol(format!("nostr relay rejected event: {reason}")));
+                        break Err(Error::Protocol(format!(
+                            "nostr relay rejected event: {reason}"
+                        )));
                     }
                 }
             }
@@ -525,7 +529,8 @@ async fn lookup_on_relay(
                     "EVENT" => {
                         events_seen += 1;
                         if let Some(ev_val) = arr.get(2) {
-                            if let Ok(event) = serde_json::from_value::<NostrEvent>(ev_val.clone()) {
+                            if let Ok(event) = serde_json::from_value::<NostrEvent>(ev_val.clone())
+                            {
                                 if let Ok((signed, _)) =
                                     verify_and_extract_record(&event, Some(peer), kind, now)
                                 {
@@ -575,13 +580,21 @@ pub async fn publish_relay_announcement(
     ws_cfg.max_message_size = Some(MAX_RELAY_MSG_BYTES);
     ws_cfg.max_frame_size = Some(MAX_RELAY_MSG_BYTES);
     let results = futures::future::join_all(relays.iter().map(|r| {
-        publish_to_relay(r, &ev, ws_cfg, Duration::from_secs(4), Duration::from_secs(4))
+        publish_to_relay(
+            r,
+            &ev,
+            ws_cfg,
+            Duration::from_secs(4),
+            Duration::from_secs(4),
+        )
     }))
     .await;
     if results.iter().any(|r| r.is_ok()) {
         Ok(())
     } else {
-        Err(Error::Other("all nostr relay announcement publishes failed".into()))
+        Err(Error::Other(
+            "all nostr relay announcement publishes failed".into(),
+        ))
     }
 }
 
@@ -672,7 +685,8 @@ async fn query_relay_announcements_on(
                 match arr.first().and_then(|v| v.as_str()) {
                     Some("EVENT") => {
                         if let Some(ev_val) = arr.get(2) {
-                            if let Ok(event) = serde_json::from_value::<NostrEvent>(ev_val.clone()) {
+                            if let Ok(event) = serde_json::from_value::<NostrEvent>(ev_val.clone())
+                            {
                                 if let Ok((_, ann)) =
                                     verify_and_extract_relay_announcement(&event, None, now)
                                 {
@@ -809,9 +823,13 @@ mod tests {
         let signed = ann.sign(&relay).unwrap();
         let ev = build_relay_event(&relay, &signed, now).unwrap();
         assert_eq!(ev.kind, RELAY_ANNOUNCE_NOSTR_KIND);
-        assert!(ev.tags.iter().any(|t| t == &vec!["t".to_string(), "fileshare-relay-group:crew".to_string()]));
+        assert!(ev
+            .tags
+            .iter()
+            .any(|t| t == &vec!["t".to_string(), "fileshare-relay-group:crew".to_string()]));
 
-        let (got_signed, got_ann) = verify_and_extract_relay_announcement(&ev, Some(&relay.peer_id()), now).unwrap();
+        let (got_signed, got_ann) =
+            verify_and_extract_relay_announcement(&ev, Some(&relay.peer_id()), now).unwrap();
         assert_eq!(got_signed, signed);
         assert_eq!(got_ann, ann);
         assert!(verify_and_extract_relay_announcement(&ev, Some(&other.peer_id()), now).is_err());

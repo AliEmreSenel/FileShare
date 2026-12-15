@@ -21,11 +21,17 @@ use std::{
 };
 
 pub fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub fn now_millis() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Write via temp file + fsync + rename so readers never see a torn file.
@@ -59,7 +65,10 @@ pub struct Bitmap {
 
 impl Bitmap {
     pub fn new(len: u64) -> Self {
-        Self { len, words: vec![0; len.div_ceil(64) as usize] }
+        Self {
+            len,
+            words: vec![0; len.div_ceil(64) as usize],
+        }
     }
     pub fn len(&self) -> u64 {
         self.len
@@ -115,7 +124,7 @@ impl Bitmap {
         }
         // Clear any stray bits past `len` so count() stays truthful.
         let mut bm = bm;
-        if bm.len % 64 != 0 {
+        if !bm.len.is_multiple_of(64) {
             let last = bm.words.len() - 1;
             bm.words[last] &= (1u64 << (bm.len % 64)) - 1;
         }
@@ -131,14 +140,27 @@ pub enum Status {
     AwaitingDecision,
     Active,
     Completed,
-    Rejected { reason: String },
-    Cancelled { by_local: bool, reason: String },
-    Failed { reason: String },
+    Rejected {
+        reason: String,
+    },
+    Cancelled {
+        by_local: bool,
+        reason: String,
+    },
+    Failed {
+        reason: String,
+    },
 }
 
 impl Status {
     pub fn is_terminal(&self) -> bool {
-        matches!(self, Status::Completed | Status::Rejected { .. } | Status::Cancelled { .. } | Status::Failed { .. })
+        matches!(
+            self,
+            Status::Completed
+                | Status::Rejected { .. }
+                | Status::Cancelled { .. }
+                | Status::Failed { .. }
+        )
     }
 }
 
@@ -205,7 +227,9 @@ impl RateLimits {
 /// How eagerly a receiver fetches a file, as in a torrent client. Higher
 /// priority files are fetched first, so they finish (and can be opened)
 /// before the rest; `Skip` is not fetched at all.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum FilePriority {
     Skip,
@@ -238,6 +262,9 @@ pub struct PeerEntry {
     pub limits: RateLimits,
     pub addresses: Vec<Address>,
     pub last_seen: u64,
+    /// Refuse every connection, offer and mailbox delivery from this device.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocked: bool,
 }
 
 pub trait StateStore: Send + Sync + 'static {
@@ -313,10 +340,16 @@ impl StateStore for FsStore {
         let mut out = Vec::new();
         for e in std::fs::read_dir(self.root.join("transfers"))? {
             let d = e?.path();
-            let (Some(r), Some(m)) = (read_opt(&d.join("record.json"))?, read_opt(&d.join("manifest.bin"))?) else {
+            let (Some(r), Some(m)) = (
+                read_opt(&d.join("record.json"))?,
+                read_opt(&d.join("manifest.bin"))?,
+            ) else {
                 continue;
             };
-            let (Ok(r), Ok(m)) = (serde_json::from_slice::<TransferRecord>(&r), postcard::from_bytes::<SignedManifest>(&m)) else {
+            let (Ok(r), Ok(m)) = (
+                serde_json::from_slice::<TransferRecord>(&r),
+                postcard::from_bytes::<SignedManifest>(&m),
+            ) else {
                 tracing::warn!("skipping corrupt transfer state in {}", d.display());
                 continue;
             };
@@ -325,12 +358,17 @@ impl StateStore for FsStore {
         Ok(out)
     }
     fn save_hashes(&self, id: &TransferId, file: u32, hashes: &[Hash]) -> Result<()> {
-        write_atomic(&self.dir(id).join(format!("hashes-{file}.bin")), &hashes.concat())
+        write_atomic(
+            &self.dir(id).join(format!("hashes-{file}.bin")),
+            &hashes.concat(),
+        )
     }
     fn load_hashes(&self, id: &TransferId, file: u32) -> Result<Option<Vec<Hash>>> {
-        Ok(read_opt(&self.dir(id).join(format!("hashes-{file}.bin")))?.and_then(|b| {
-            (b.len() % 32 == 0).then(|| b.chunks(32).map(|c| c.try_into().unwrap()).collect())
-        }))
+        Ok(
+            read_opt(&self.dir(id).join(format!("hashes-{file}.bin")))?.and_then(|b| {
+                (b.len() % 32 == 0).then(|| b.chunks(32).map(|c| c.try_into().unwrap()).collect())
+            }),
+        )
     }
     fn save_chunk_map(&self, id: &TransferId, file: u32, chunks: &[(u32, Hash)]) -> Result<()> {
         let mut raw = Vec::with_capacity(chunks.len() * 36);
@@ -341,24 +379,30 @@ impl StateStore for FsStore {
         write_atomic(&self.dir(id).join(format!("chunkmap-{file}.bin")), &raw)
     }
     fn load_chunk_map(&self, id: &TransferId, file: u32) -> Result<Option<Vec<(u32, Hash)>>> {
-        Ok(read_opt(&self.dir(id).join(format!("chunkmap-{file}.bin")))?.and_then(|b| {
-            if b.len() % 36 != 0 {
-                return None;
-            }
-            let mut out = Vec::with_capacity(b.len() / 36);
-            for rec in b.chunks_exact(36) {
-                let len = u32::from_le_bytes(rec[..4].try_into().unwrap());
-                let hash: Hash = rec[4..36].try_into().unwrap();
-                out.push((len, hash));
-            }
-            Some(out)
-        }))
+        Ok(
+            read_opt(&self.dir(id).join(format!("chunkmap-{file}.bin")))?.and_then(|b| {
+                if b.len() % 36 != 0 {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(b.len() / 36);
+                for rec in b.as_chunks::<36>().0 {
+                    let len = u32::from_le_bytes(rec[..4].try_into().unwrap());
+                    let hash: Hash = rec[4..36].try_into().unwrap();
+                    out.push((len, hash));
+                }
+                Some(out)
+            }),
+        )
     }
     fn save_bitmap(&self, id: &TransferId, file: u32, bm: &Bitmap) -> Result<()> {
-        write_atomic(&self.dir(id).join(format!("bitmap-{file}.bin")), &bm.to_bytes())
+        write_atomic(
+            &self.dir(id).join(format!("bitmap-{file}.bin")),
+            &bm.to_bytes(),
+        )
     }
     fn load_bitmap(&self, id: &TransferId, file: u32, len: u64) -> Result<Option<Bitmap>> {
-        Ok(read_opt(&self.dir(id).join(format!("bitmap-{file}.bin")))?.and_then(|b| Bitmap::from_bytes(&b, len).ok()))
+        Ok(read_opt(&self.dir(id).join(format!("bitmap-{file}.bin")))?
+            .and_then(|b| Bitmap::from_bytes(&b, len).ok()))
     }
     fn delete_transfer(&self, id: &TransferId) -> Result<()> {
         match std::fs::remove_dir_all(self.dir(id)) {
@@ -378,7 +422,10 @@ impl StateStore for FsStore {
     }
     fn save_pending_send(&self, p: &PendingSend) -> Result<()> {
         let j = serde_json::to_vec_pretty(p).map_err(|e| Error::Other(e.to_string()))?;
-        write_atomic(&self.root.join("sending").join(format!("{}.json", p.id)), &j)
+        write_atomic(
+            &self.root.join("sending").join(format!("{}.json", p.id)),
+            &j,
+        )
     }
     fn load_pending_sends(&self) -> Result<Vec<PendingSend>> {
         let dir = self.root.join("sending");
@@ -391,7 +438,10 @@ impl StateStore for FsStore {
         for e in rd.flatten() {
             let p = e.path();
             if p.extension().is_some_and(|x| x == "json") {
-                match std::fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+                match std::fs::read(&p)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                {
                     Some(s) => out.push(s),
                     None => tracing::warn!("skipping unreadable pending send {}", p.display()),
                 }

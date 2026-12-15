@@ -94,11 +94,13 @@
     }
   }
 
-  async function remove() {
+  async function remove(block = false) {
     try {
       if (person.kind === 'blip' && person.blip) await api.blipForgetContact(person.blip.user_id);
+      else if (peerId && block) await api.blockPeer(peerId, true);
       else if (peerId) await api.removePeer(peerId);
       await onChanged();
+      if (block) onNotify('info', `Blocked ${person.name}. Unblock in Settings.`);
       onClose();
     } catch (e) {
       onNotify('error', String(e));
@@ -146,12 +148,17 @@
       <label class="cell">
         <span class="cell-main">
           <span class="cell-title">Accept files automatically</span>
-          <span class="cell-sub">Skip the question when {person.name} sends</span>
+          <span class="cell-sub">
+            {person.verified
+              ? `Skip the question when ${person.name} sends`
+              : 'Only for verified devices: do the safety check first'}
+          </span>
         </span>
         <span class="switch">
           <input
             type="checkbox"
-            checked={person.peer?.auto_accept}
+            disabled={!person.verified}
+            checked={person.verified && person.peer?.auto_accept}
             onchange={(e) => setFlag({ auto_accept: e.currentTarget.checked })}
           />
           <span></span>
@@ -227,9 +234,17 @@
   <div class="group" style="margin-top:16px">
     {#if confirmRemove}
       <div class="cell confirm">
-        <span class="cell-main">Remove {person.name}?</span>
+        <span class="cell-main">
+          <span class="cell-title">Remove {person.name}?</span>
+          {#if peerId && !isWeb}
+            <span class="cell-sub">Removed, they can still reach you as a new device. Blocked, they can't connect or send.</span>
+          {/if}
+        </span>
         <button type="button" class="btn" onclick={() => (confirmRemove = false)}>Keep</button>
-        <button type="button" class="btn danger" onclick={remove}>Remove</button>
+        {#if peerId && !isWeb}
+          <button type="button" class="btn danger" onclick={() => remove(true)}>Block</button>
+        {/if}
+        <button type="button" class="btn danger" onclick={() => remove()}>Remove</button>
       </div>
     {:else}
       <button type="button" class="cell danger-text" onclick={() => (confirmRemove = true)}>
@@ -308,6 +323,10 @@
     color: var(--danger);
     justify-content: center;
     font-weight: 500;
+  }
+
+  .confirm {
+    flex-wrap: wrap;
   }
 
   .confirm .btn {

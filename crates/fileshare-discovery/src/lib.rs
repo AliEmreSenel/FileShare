@@ -6,7 +6,9 @@
 //!
 //! * `lan` — Zero-config LAN discovery via mDNS (`_fileshare._udp.local.`)
 //!   with a rate-limited UDP multicast/broadcast beacon fallback (default port
-//!   `53317`) and LAN nameplate pairing.
+//!   `53317`) and LAN nameplate pairing. On iOS, which reserves multicast
+//!   for apps Apple grants an entitlement, it goes through Bonjour instead
+//!   ([`dnssd`]; the `dnssd` feature uses the system's DNS-SD elsewhere).
 //! * `mainline` — BitTorrent Mainline DHT (BEP-44 mutable items).
 //! * `kad` — IPFS / `rust-libp2p` Kademlia DHT.
 //! * `nostr` — Nostr relays (NIP-01 parameterized replaceable events).
@@ -15,6 +17,8 @@ pub mod common;
 pub mod config;
 pub use common::{RelayAnnouncement, SignedRelayAnnouncement, RELAY_ANNOUNCE_TTL_SECS};
 
+#[cfg(feature = "lan")]
+pub mod dnssd;
 #[cfg(feature = "kad")]
 pub mod ipns;
 #[cfg(feature = "kad")]
@@ -23,10 +27,10 @@ pub mod kad;
 pub mod lan;
 #[cfg(feature = "mainline")]
 pub mod mainline;
-#[cfg(feature = "mainline")]
-pub mod relay_directory;
 #[cfg(feature = "nostr")]
 pub mod nostr;
+#[cfg(feature = "mainline")]
+pub mod relay_directory;
 
 pub use config::{
     build, default_ipfs_bootstrap, default_mainline_bootstrap, default_nostr_relays,

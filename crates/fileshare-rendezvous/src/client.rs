@@ -38,11 +38,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_tungstenite::{
     connect_async_tls_with_config,
-    tungstenite::{
-        client::IntoClientRequest,
-        http::header::HOST,
-        protocol::WebSocketConfig,
-    },
+    tungstenite::{client::IntoClientRequest, http::header::HOST, protocol::WebSocketConfig},
     Connector,
 };
 use url::Url;
@@ -180,6 +176,7 @@ struct PendingDial {
     tx: oneshot::Sender<Result<Link>>,
 }
 
+#[derive(Default)]
 struct ClientState {
     session: Option<SessionSenders>,
     limits: Option<Limits>,
@@ -192,24 +189,6 @@ struct ClientState {
     inbound_links_tx: Option<mpsc::Sender<Link>>,
     last_record: Option<Vec<u8>>,
     active_nameplates: Vec<String>,
-}
-
-impl Default for ClientState {
-    fn default() -> Self {
-        Self {
-            session: None,
-            limits: None,
-            observed: None,
-            turn: Vec::new(),
-            server_peer: None,
-            pending_reqs: HashMap::new(),
-            pending_dials: HashMap::new(),
-            channels: HashMap::new(),
-            inbound_links_tx: None,
-            last_record: None,
-            active_nameplates: Vec::new(),
-        }
-    }
 }
 
 struct Inner {
@@ -368,7 +347,9 @@ impl RendezvousClient {
                 Ok(nameplate)
             }
             ServerMsg::Error { message, .. } => Err(Error::Protocol(message)),
-            _ => Err(Error::Protocol("unexpected response to claim_nameplate".into())),
+            _ => Err(Error::Protocol(
+                "unexpected response to claim_nameplate".into(),
+            )),
         }
     }
 
@@ -452,7 +433,10 @@ impl RendezvousClient {
             .filter(|p| {
                 limits.pass_issuers.contains(&p.body.issuer)
                     && p.body.subject.is_none_or(|s| s == me)
-                    && p.body.group.as_ref().is_none_or(|g| limits.groups.contains(g))
+                    && p.body
+                        .group
+                        .as_ref()
+                        .is_none_or(|g| limits.groups.contains(g))
                     && p.body.relay.is_none_or(|r| r == *server)
                     && p.body.not_after > now
             })
@@ -487,7 +471,11 @@ impl RendezvousClient {
     pub async fn probe(&self, port: u16) -> Result<(String, PeerId)> {
         let id = self.next_req_id();
         match self.request(id, ClientMsg::Probe { id, port }).await? {
-            ServerMsg::Probe { target, server: Some(server), .. } => Ok((target, server)),
+            ServerMsg::Probe {
+                target,
+                server: Some(server),
+                ..
+            } => Ok((target, server)),
             ServerMsg::Probe { target, error, .. } => Err(Error::NotFound(format!(
                 "{target} is not reachable from the server: {}",
                 error.unwrap_or_default()
@@ -524,7 +512,9 @@ impl RendezvousClient {
                 Ok(turn)
             }
             ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
-            _ => Err(Error::Protocol("unexpected response to turn_credentials".into())),
+            _ => Err(Error::Protocol(
+                "unexpected response to turn_credentials".into(),
+            )),
         }
     }
 
@@ -540,7 +530,9 @@ impl RendezvousClient {
         match resp {
             ServerMsg::Mailbox { items, .. } => Ok(items),
             ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
-            _ => Err(Error::Protocol("unexpected response to mailbox_list".into())),
+            _ => Err(Error::Protocol(
+                "unexpected response to mailbox_list".into(),
+            )),
         }
     }
 
@@ -557,7 +549,9 @@ impl RendezvousClient {
             )
             .await?;
         match resp {
-            ServerMsg::MailboxItem { mid, from, blob, .. } => Ok(MailboxItemData {
+            ServerMsg::MailboxItem {
+                mid, from, blob, ..
+            } => Ok(MailboxItemData {
                 mid,
                 from,
                 blob: blob.0,
@@ -582,7 +576,9 @@ impl RendezvousClient {
         match resp {
             ServerMsg::Ok { .. } => Ok(()),
             ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
-            _ => Err(Error::Protocol("unexpected response to mailbox_delete".into())),
+            _ => Err(Error::Protocol(
+                "unexpected response to mailbox_delete".into(),
+            )),
         }
     }
 
@@ -594,10 +590,7 @@ impl RendezvousClient {
         let st = self.inner.state.lock().unwrap();
         for _ in 0..65_536 {
             let c = self.inner.next_odd_chan.fetch_add(2, Ordering::Relaxed);
-            if c % 2 == 1
-                && !st.pending_dials.contains_key(&c)
-                && !st.channels.contains_key(&c)
-            {
+            if c % 2 == 1 && !st.pending_dials.contains_key(&c) && !st.channels.contains_key(&c) {
                 return c;
             }
         }
@@ -672,75 +665,90 @@ impl RendezvousClient {
     }
 
     async fn open_and_auth_session(&self) -> Result<AuthedSession> {
-        let (mut stream, host, captured_spki): (BoxHubStream, String, Option<Arc<Mutex<Option<[u8; 32]>>>>) =
-            if self.inner.ws_url.scheme() == "quic" {
-                let res = connect_quic(
-                    &self.inner.ws_url,
-                    &self.inner.authority,
-                    self.inner.cfg.expected_server,
-                    self.inner.cfg.tls_config.clone(),
-                    self.inner.cfg.connect_timeout,
-                )
-                .await?;
-                (
-                    Box::pin(res.stream),
-                    self.inner.authority.clone(),
-                    Some(res.captured_spki),
-                )
-            } else {
-                let mut req = self
-                    .inner
-                    .ws_url
-                    .as_str()
-                    .into_client_request()
-                    .map_err(|e| Error::malformed(format!("invalid websocket URL: {e}")))?;
+        let (mut stream, host, captured_spki): (
+            BoxHubStream,
+            String,
+            Option<Arc<Mutex<Option<[u8; 32]>>>>,
+        ) = if self.inner.ws_url.scheme() == "quic" {
+            let res = connect_quic(
+                &self.inner.ws_url,
+                &self.inner.authority,
+                self.inner.cfg.expected_server,
+                self.inner.cfg.tls_config.clone(),
+                self.inner.cfg.connect_timeout,
+            )
+            .await?;
+            (
+                Box::pin(res.stream),
+                self.inner.authority.clone(),
+                Some(res.captured_spki),
+            )
+        } else {
+            let mut req = self
+                .inner
+                .ws_url
+                .as_str()
+                .into_client_request()
+                .map_err(|e| Error::malformed(format!("invalid websocket URL: {e}")))?;
 
-                let host = req
-                    .headers()
-                    .get(HOST)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or(&self.inner.authority)
-                    .to_string();
+            let host = req
+                .headers()
+                .get(HOST)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(&self.inner.authority)
+                .to_string();
 
-                // Ensure Host header matches what we sign.
-                if !req.headers().contains_key(HOST) {
-                    if let Ok(hv) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&host) {
-                        req.headers_mut().insert(HOST, hv);
-                    }
+            // Ensure Host header matches what we sign.
+            if !req.headers().contains_key(HOST) {
+                if let Ok(hv) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&host) {
+                    req.headers_mut().insert(HOST, hv);
                 }
+            }
 
-                let mut ws_cfg = WebSocketConfig::default();
-                ws_cfg.max_message_size = Some(MAX_TEXT_FRAME_BYTES);
-                ws_cfg.max_frame_size = Some(MAX_TEXT_FRAME_BYTES);
+            let mut ws_cfg = WebSocketConfig::default();
+            ws_cfg.max_message_size = Some(MAX_TEXT_FRAME_BYTES);
+            ws_cfg.max_frame_size = Some(MAX_TEXT_FRAME_BYTES);
 
-                let connector = if let Some(c) = self.inner.cfg.tls_config.as_ref() {
-                    Some(Connector::Rustls(c.clone()))
-                } else if self.inner.ws_url.scheme() == "wss" && self.inner.cfg.expected_server.is_some() {
-                    Some(Connector::Rustls(client_tls_config(self.inner.cfg.expected_server, None, None)?))
-                } else {
-                    None
-                };
-
-                let (ws, _) = tokio::time::timeout(
-                    self.inner.cfg.connect_timeout,
-                    connect_async_tls_with_config(req, Some(ws_cfg), false, connector),
-                )
-                .await
-                .map_err(|_| Error::Timeout)?
-                .map_err(|e| Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, e)))?;
-
-                (Box::pin(TungsteniteHubAdapter(ws)), host, None)
+            let connector = if let Some(c) = self.inner.cfg.tls_config.as_ref() {
+                Some(Connector::Rustls(c.clone()))
+            } else if self.inner.ws_url.scheme() == "wss"
+                && self.inner.cfg.expected_server.is_some()
+            {
+                Some(Connector::Rustls(client_tls_config(
+                    self.inner.cfg.expected_server,
+                    None,
+                    None,
+                )?))
+            } else {
+                None
             };
 
-        // 1. Read challenge
-        let challenge = match tokio::time::timeout(self.inner.cfg.connect_timeout, stream.next()).await {
-            Ok(Some(Ok(HubFrame::Text(t)))) => ServerMsg::decode_json(&t, MAX_TEXT_FRAME_BYTES)
-                .map_err(|e| Error::Protocol(format!("bad challenge: {e}")))?,
-            Ok(Some(Ok(_))) => return Err(Error::Protocol("expected text challenge".into())),
-            Ok(Some(Err(e))) => return Err(Error::Io(std::io::Error::other(e))),
-            Ok(None) => return Err(Error::Closed),
-            Err(_) => return Err(Error::Timeout),
+            let (ws, _) = tokio::time::timeout(
+                self.inner.cfg.connect_timeout,
+                connect_async_tls_with_config(req, Some(ws_cfg), false, connector),
+            )
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(|e| {
+                Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    e,
+                ))
+            })?;
+
+            (Box::pin(TungsteniteHubAdapter(ws)), host, None)
         };
+
+        // 1. Read challenge
+        let challenge =
+            match tokio::time::timeout(self.inner.cfg.connect_timeout, stream.next()).await {
+                Ok(Some(Ok(HubFrame::Text(t)))) => ServerMsg::decode_json(&t, MAX_TEXT_FRAME_BYTES)
+                    .map_err(|e| Error::Protocol(format!("bad challenge: {e}")))?,
+                Ok(Some(Ok(_))) => return Err(Error::Protocol("expected text challenge".into())),
+                Ok(Some(Err(e))) => return Err(Error::Io(std::io::Error::other(e))),
+                Ok(None) => return Err(Error::Closed),
+                Err(_) => return Err(Error::Timeout),
+            };
 
         let (nonce, server_peer, limits) = match challenge {
             ServerMsg::Challenge {
@@ -755,7 +763,11 @@ impl RendezvousClient {
                 (n, server, limits)
             }
             ServerMsg::Error { message, .. } => return Err(Error::Auth(message)),
-            _ => return Err(Error::Protocol("unexpected message instead of challenge".into())),
+            _ => {
+                return Err(Error::Protocol(
+                    "unexpected message instead of challenge".into(),
+                ))
+            }
         };
         if let Some(expected) = self.inner.cfg.expected_server {
             if expected != server_peer {
@@ -794,21 +806,28 @@ impl RendezvousClient {
             .map_err(|e| Error::Io(std::io::Error::other(e)))?;
 
         // 3. Read welcome
-        let (observed, turn) = match tokio::time::timeout(self.inner.cfg.connect_timeout, stream.next()).await {
-            Ok(Some(Ok(HubFrame::Text(t)))) => {
-                match ServerMsg::decode_json(&t, MAX_TEXT_FRAME_BYTES).map_err(|e| Error::Protocol(e.to_string()))? {
-                    ServerMsg::Welcome { observed, turn } => (observed, turn),
-                    ServerMsg::Error { code, message, .. } => {
-                        return Err(if code.contains("auth") { Error::Auth(message) } else { Error::Protocol(message) });
+        let (observed, turn) =
+            match tokio::time::timeout(self.inner.cfg.connect_timeout, stream.next()).await {
+                Ok(Some(Ok(HubFrame::Text(t)))) => {
+                    match ServerMsg::decode_json(&t, MAX_TEXT_FRAME_BYTES)
+                        .map_err(|e| Error::Protocol(e.to_string()))?
+                    {
+                        ServerMsg::Welcome { observed, turn } => (observed, turn),
+                        ServerMsg::Error { code, message, .. } => {
+                            return Err(if code.contains("auth") {
+                                Error::Auth(message)
+                            } else {
+                                Error::Protocol(message)
+                            });
+                        }
+                        _ => return Err(Error::Protocol("expected welcome".into())),
                     }
-                    _ => return Err(Error::Protocol("expected welcome".into())),
                 }
-            }
-            Ok(Some(Ok(_))) => return Err(Error::Protocol("expected welcome frame".into())),
-            Ok(Some(Err(e))) => return Err(Error::Io(std::io::Error::other(e))),
-            Ok(None) => return Err(Error::Closed),
-            Err(_) => return Err(Error::Timeout),
-        };
+                Ok(Some(Ok(_))) => return Err(Error::Protocol("expected welcome frame".into())),
+                Ok(Some(Err(e))) => return Err(Error::Io(std::io::Error::other(e))),
+                Ok(None) => return Err(Error::Closed),
+                Err(_) => return Err(Error::Timeout),
+            };
 
         Ok(AuthedSession {
             stream,
@@ -819,11 +838,7 @@ impl RendezvousClient {
         })
     }
 
-    fn spawn_session_tasks(
-        &self,
-        sess: AuthedSession,
-        epoch: u64,
-    ) -> tokio::task::JoinHandle<()> {
+    fn spawn_session_tasks(&self, sess: AuthedSession, epoch: u64) -> tokio::task::JoinHandle<()> {
         let (ctl_tx, mut ctl_rx) = mpsc::channel::<HubFrame>(DEFAULT_OUTBOUND_QUEUE);
         let (data_tx, mut data_rx) = mpsc::channel::<HubFrame>(DEFAULT_OUTBOUND_QUEUE);
 
@@ -852,7 +867,11 @@ impl RendezvousClient {
             let c = self.clone();
             tokio::spawn(async move {
                 if let Some(rec) = cached_record {
-                    let _ = c.send_ctl(ClientMsg::Publish { record: B64Bytes(rec) }).await;
+                    let _ = c
+                        .send_ctl(ClientMsg::Publish {
+                            record: B64Bytes(rec),
+                        })
+                        .await;
                 }
                 for np in cached_nameplates {
                     let id = c.next_req_id();
@@ -898,7 +917,9 @@ impl RendezvousClient {
                     Some(Ok(HubFrame::Text(text))) => {
                         match ServerMsg::decode_json(&text, MAX_TEXT_FRAME_BYTES) {
                             Ok(msg) => client.handle_server_msg(msg).await,
-                            Err(e) => tracing::debug!("rendezvous ignoring malformed server json: {e}"),
+                            Err(e) => {
+                                tracing::debug!("rendezvous ignoring malformed server json: {e}")
+                            }
                         }
                     }
                     Some(Ok(HubFrame::Binary(bin))) => {
@@ -912,11 +933,7 @@ impl RendezvousClient {
         })
     }
 
-    async fn connection_loop(
-        self,
-        mut active_task: tokio::task::JoinHandle<()>,
-        mut epoch: u64,
-    ) {
+    async fn connection_loop(self, mut active_task: tokio::task::JoinHandle<()>, mut epoch: u64) {
         let mut backoff = Backoff::new(self.inner.cfg.reconnect_base, self.inner.cfg.reconnect_max);
         let mut shut = self.inner.shutdown.subscribe();
 
@@ -1034,9 +1051,8 @@ impl RendezvousClient {
             ServerMsg::RelayClose { chan } => {
                 let pending = self.inner.state.lock().unwrap().pending_dials.remove(&chan);
                 if let Some(p) = pending {
-                    let _ = p.tx.send(Err(Error::Io(
-                        std::io::ErrorKind::ConnectionRefused.into(),
-                    )));
+                    let _ =
+                        p.tx.send(Err(Error::Io(std::io::ErrorKind::ConnectionRefused.into())));
                 }
                 let entry = self.inner.state.lock().unwrap().channels.remove(&chan);
                 if let Some(entry) = entry {
@@ -1049,7 +1065,7 @@ impl RendezvousClient {
     }
 
     async fn handle_relay_incoming(&self, from: PeerId, chan: u32) {
-        if chan == 0 || chan % 2 != 0 {
+        if chan == 0 || !chan.is_multiple_of(2) {
             let _ = self.send_ctl(ClientMsg::RelayClose { chan }).await;
             return;
         }
@@ -1111,7 +1127,13 @@ impl RendezvousClient {
                     let _ = data_tx.send(HubFrame::Text(json)).await;
                 }
             }
-            let _ = client_fwd.inner.state.lock().unwrap().channels.remove(&chan);
+            let _ = client_fwd
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .channels
+                .remove(&chan);
         });
 
         {
@@ -1277,7 +1299,10 @@ impl Discovery for RendezvousClient {
             )
             .await?;
         match resp {
-            ServerMsg::Nameplate { nameplate: assigned, .. } => {
+            ServerMsg::Nameplate {
+                nameplate: assigned,
+                ..
+            } => {
                 let mut st = self.inner.state.lock().unwrap();
                 if !st.active_nameplates.contains(&assigned) {
                     st.active_nameplates.push(assigned);
@@ -1285,7 +1310,23 @@ impl Discovery for RendezvousClient {
                 Ok(())
             }
             ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
-            _ => Err(Error::Protocol("unexpected response to claim_nameplate".into())),
+            _ => Err(Error::Protocol(
+                "unexpected response to claim_nameplate".into(),
+            )),
+        }
+    }
+
+    async fn release_nameplate(&self, nameplate: &str) {
+        let held = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .active_nameplates
+            .iter()
+            .any(|n| n == nameplate);
+        if held {
+            let _ = RendezvousClient::release_nameplate(self, nameplate).await;
         }
     }
 
@@ -1306,7 +1347,9 @@ impl Discovery for RendezvousClient {
                 .filter_map(|b| postcard::from_bytes::<SignedPeerRecord>(&b.0).ok())
                 .collect()),
             ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
-            _ => Err(Error::Protocol("unexpected response to lookup_nameplate".into())),
+            _ => Err(Error::Protocol(
+                "unexpected response to lookup_nameplate".into(),
+            )),
         }
     }
 }
@@ -1454,7 +1497,10 @@ impl AsyncWrite for RelayStream {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(_)) => Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())),
             Poll::Ready(Ok(())) => {
-                let n = data.len().min(RELAY_WRITE_CHUNK).min(MAX_RELAY_PAYLOAD_BYTES);
+                let n = data
+                    .len()
+                    .min(RELAY_WRITE_CHUNK)
+                    .min(MAX_RELAY_PAYLOAD_BYTES);
                 let frame = encode_relay_frame(self.chan, &data[..n])
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
                 Pin::new(&mut self.out_tx)

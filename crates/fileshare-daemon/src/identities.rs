@@ -128,8 +128,10 @@ fn save_identities_file(state_dir: &Path, file: &IdentitiesFile) -> std::io::Res
 pub fn load_default_identity_for_daemon(
     state_dir: &Path,
     keychain: bool,
-) -> std::result::Result<(IdentityCatalog, String, Identity), Box<dyn std::error::Error + Send + Sync>>
-{
+) -> std::result::Result<
+    (IdentityCatalog, String, Identity),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
     std::fs::create_dir_all(state_dir)?;
     let path = state_dir.join(IDENTITIES_FILE);
     let mut keys = HashMap::new();
@@ -137,7 +139,8 @@ pub fn load_default_identity_for_daemon(
         Ok(bytes) => {
             let mut parsed: IdentitiesFile = serde_json::from_slice(&bytes)?;
             if parsed.identities.is_empty() {
-                let id = load_identity_named(&key_path_for(state_dir, "default"), "default", keychain)?;
+                let id =
+                    load_identity_named(&key_path_for(state_dir, "default"), "default", keychain)?;
                 parsed.default = "default".to_string();
                 parsed.identities.push(IdentityRecord {
                     slug: "default".to_string(),
@@ -288,7 +291,10 @@ impl IdentityManager {
         }
     }
 
-    fn resolve_target_slug(&self, requested: Option<&str>) -> std::result::Result<String, IpcError> {
+    fn resolve_target_slug(
+        &self,
+        requested: Option<&str>,
+    ) -> std::result::Result<String, IpcError> {
         let g = self.file.lock().unwrap();
         let raw = requested
             .map(str::trim)
@@ -330,11 +336,7 @@ impl IdentityManager {
             .ok_or_else(|| IpcError::NotFound(format!("unknown identity {slug:?}")))?;
 
         let mut sec_cfg = self.cfg.read().unwrap().clone();
-        let sec_state = self
-            .state_dir
-            .join("identities")
-            .join(slug)
-            .join("state");
+        let sec_state = self.state_dir.join("identities").join(slug).join("state");
         std::fs::create_dir_all(&sec_state)?;
         sec_cfg.node.state_dir = Some(sec_state);
         sec_cfg.transports.tcp_bind = "0.0.0.0:0".to_string();
@@ -347,7 +349,8 @@ impl IdentityManager {
         sec_cfg.relay.find_relays = false;
 
         // App-wide limits and the metered rule cover every identity.
-        let builder = NodeBuilder::new(identity.clone(), sec_cfg.to_node_config()).policy(self.primary_node.policy());
+        let builder = NodeBuilder::new(identity.clone(), sec_cfg.to_node_config())
+            .policy(self.primary_node.policy());
         let (builder, _) = register_plugins(builder, &sec_cfg, &identity)?;
         let node = builder.start().await?;
 
@@ -604,7 +607,11 @@ impl IdentityBackend for IdentityManager {
             Err(e) => return Some(Err(e)),
         };
         Self::seed_contact_on(&node, to_peer, contact);
-        Some(node.start_send(to_peer, paths, opts).await.map_err(IpcError::from))
+        Some(
+            node.start_send(to_peer, paths, opts)
+                .await
+                .map_err(IpcError::from),
+        )
     }
 
     fn accept(&self, id: TransferId, opts: AcceptOptions) -> Option<Result<()>> {
@@ -622,15 +629,18 @@ impl IdentityBackend for IdentityManager {
     }
 
     fn pause(&self, id: TransferId) -> Option<Result<()>> {
-        self.find_owner(&id).map(|n| n.pause(id).map_err(IpcError::from))
+        self.find_owner(&id)
+            .map(|n| n.pause(id).map_err(IpcError::from))
     }
 
     fn resume(&self, id: TransferId) -> Option<Result<()>> {
-        self.find_owner(&id).map(|n| n.resume(id).map_err(IpcError::from))
+        self.find_owner(&id)
+            .map(|n| n.resume(id).map_err(IpcError::from))
     }
 
     fn retry(&self, id: TransferId) -> Option<Result<()>> {
-        self.find_owner(&id).map(|n| n.retry(id).map_err(IpcError::from))
+        self.find_owner(&id)
+            .map(|n| n.retry(id).map_err(IpcError::from))
     }
 
     fn cancel(&self, id: TransferId, reason: String) -> Option<Result<()>> {
@@ -670,11 +680,15 @@ impl MethodHandler for IdentityManager {
             },
             "identities.delete" => match field("slug") {
                 Value::String(slug) => self.delete(slug),
-                _ => Err(IpcError::InvalidParams("expected {\"slug\": \"...\"}".into())),
+                _ => Err(IpcError::InvalidParams(
+                    "expected {\"slug\": \"...\"}".into(),
+                )),
             },
             "identities.set_default" => match field("slug") {
                 Value::String(slug) => self.set_default(slug),
-                _ => Err(IpcError::InvalidParams("expected {\"slug\": \"...\"}".into())),
+                _ => Err(IpcError::InvalidParams(
+                    "expected {\"slug\": \"...\"}".into(),
+                )),
             },
             "identities.send" => {
                 #[derive(Deserialize)]

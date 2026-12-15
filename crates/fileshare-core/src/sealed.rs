@@ -34,7 +34,11 @@ fn recipient_point(recipient: &PeerId) -> Result<MontgomeryPoint> {
     Ok(vk.to_montgomery())
 }
 
-fn derive(shared: &MontgomeryPoint, eph: &[u8; 32], recipient: &PeerId) -> Result<ChaCha20Poly1305> {
+fn derive(
+    shared: &MontgomeryPoint,
+    eph: &[u8; 32],
+    recipient: &PeerId,
+) -> Result<ChaCha20Poly1305> {
     if shared.as_bytes() == &[0u8; 32] {
         return Err(Error::Auth("sealed box: low-order point".into()));
     }
@@ -63,7 +67,13 @@ pub fn seal(recipient: &PeerId, msg: &[u8]) -> Result<Vec<u8>> {
     let cipher = derive(&shared, &eph_pub, recipient)?;
     let nonce = [0u8; 12];
     let ct = cipher
-        .encrypt(&nonce.into(), Payload { msg, aad: &aad(&eph_pub, recipient) })
+        .encrypt(
+            &nonce.into(),
+            Payload {
+                msg,
+                aad: &aad(&eph_pub, recipient),
+            },
+        )
         .map_err(|_| Error::Other("sealed box encryption failed".into()))?;
     let mut out = Vec::with_capacity(SEAL_OVERHEAD + msg.len());
     out.extend_from_slice(MAGIC);
@@ -83,7 +93,13 @@ pub fn open(identity: &Identity, sealed: &[u8]) -> Result<Vec<u8>> {
     let cipher = derive(&shared, &eph_pub, &me)?;
     let nonce = [0u8; 12];
     cipher
-        .decrypt(&nonce.into(), Payload { msg: &sealed[36..], aad: &aad(&eph_pub, &me) })
+        .decrypt(
+            &nonce.into(),
+            Payload {
+                msg: &sealed[36..],
+                aad: &aad(&eph_pub, &me),
+            },
+        )
         .map_err(|_| Error::Auth("sealed box does not open with this identity".into()))
 }
 

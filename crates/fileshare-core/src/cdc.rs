@@ -154,7 +154,12 @@ pub fn chunk_reader<R: Read>(
 }
 
 /// Convenience wrapper for chunking an on-disk file.
-pub fn chunk_file(path: &Path, min: usize, avg: usize, max: usize) -> io::Result<(u64, Vec<ChunkDesc>)> {
+pub fn chunk_file(
+    path: &Path,
+    min: usize,
+    avg: usize,
+    max: usize,
+) -> io::Result<(u64, Vec<ChunkDesc>)> {
     let f = File::open(path)?;
     let size = f.metadata()?.len();
     let chunks = chunk_reader(f, min, avg, max)?;
@@ -191,7 +196,9 @@ mod tests {
         let mut out = Vec::with_capacity(len);
         let mut s = 0x1234_5678_9abc_def0u64;
         for _ in 0..len {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             out.push((s >> 32) as u8);
         }
         out
@@ -207,7 +214,12 @@ mod tests {
     #[test]
     fn chunk_bytes_and_reader_are_identical_and_bounded() {
         let data = pseudo_bytes(512 * 1024 + 777);
-        let a = chunk_bytes(&data, CDC_MIN_SIZE as usize, CDC_AVG_SIZE as usize, CDC_MAX_SIZE as usize);
+        let a = chunk_bytes(
+            &data,
+            CDC_MIN_SIZE as usize,
+            CDC_AVG_SIZE as usize,
+            CDC_MAX_SIZE as usize,
+        );
         let b = chunk_reader(
             Cursor::new(&data),
             CDC_MIN_SIZE as usize,
@@ -216,7 +228,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(a, b);
-        assert_eq!(cdc_file_root(&a), cdc_file_root_from_pairs(&a.iter().map(|c| (c.len, c.hash)).collect::<Vec<_>>()));
+        assert_eq!(
+            cdc_file_root(&a),
+            cdc_file_root_from_pairs(&a.iter().map(|c| (c.len, c.hash)).collect::<Vec<_>>())
+        );
 
         let mut rebuilt = Vec::with_capacity(data.len());
         for (idx, c) in a.iter().enumerate() {
@@ -227,7 +242,13 @@ mod tests {
             rebuilt.extend_from_slice(&data[c.offset as usize..c.offset as usize + c.len as usize]);
         }
         assert_eq!(rebuilt, data);
-        assert!(chunk_bytes(&[], CDC_MIN_SIZE as usize, CDC_AVG_SIZE as usize, CDC_MAX_SIZE as usize).is_empty());
+        assert!(chunk_bytes(
+            &[],
+            CDC_MIN_SIZE as usize,
+            CDC_AVG_SIZE as usize,
+            CDC_MAX_SIZE as usize
+        )
+        .is_empty());
     }
 
     #[test]
@@ -236,8 +257,18 @@ mod tests {
         let mut shifted = pseudo_bytes(137);
         shifted.extend_from_slice(&orig);
 
-        let c1 = chunk_bytes(&orig, CDC_MIN_SIZE as usize, CDC_AVG_SIZE as usize, CDC_MAX_SIZE as usize);
-        let c2 = chunk_bytes(&shifted, CDC_MIN_SIZE as usize, CDC_AVG_SIZE as usize, CDC_MAX_SIZE as usize);
+        let c1 = chunk_bytes(
+            &orig,
+            CDC_MIN_SIZE as usize,
+            CDC_AVG_SIZE as usize,
+            CDC_MAX_SIZE as usize,
+        );
+        let c2 = chunk_bytes(
+            &shifted,
+            CDC_MIN_SIZE as usize,
+            CDC_AVG_SIZE as usize,
+            CDC_MAX_SIZE as usize,
+        );
         let s1: HashSet<Hash> = c1.iter().map(|c| c.hash).collect();
         let reused = c2.iter().filter(|c| s1.contains(&c.hash)).count();
         assert!(

@@ -19,7 +19,12 @@ impl Default for Backoff {
 
 impl Backoff {
     pub fn new(base: Duration, max: Duration) -> Self {
-        Self { base, max, factor: 2.0, attempt: 0 }
+        Self {
+            base,
+            max,
+            factor: 2.0,
+            attempt: 0,
+        }
     }
 
     /// Delay before the next attempt; grows until `max`, with ±25 % jitter so

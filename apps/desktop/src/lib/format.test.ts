@@ -123,6 +123,7 @@ describe('transferStatus', () => {
     expect(transferStatus({ ...named, remote_pause: 'metered' })).toMatchObject({ label: 'Ada is waiting for Wi-Fi', isPaused: true });
     expect(transferStatus({ ...named, remote_pause: 'cant_save' })).toMatchObject({ tone: 'danger', isPaused: true });
     expect(transferStatus({ ...base, paused_remote: true, remote_pause: 'user' }).label).toBe('Paused by the other device');
+    expect(transferStatus({ ...named, remote_pause: 'failed' })).toMatchObject({ label: 'Failed on Ada', tone: 'danger', isPaused: true });
     // Older peers don't say why.
     expect(transferStatus({ ...named }).label).toBe('Paused by peer');
   });

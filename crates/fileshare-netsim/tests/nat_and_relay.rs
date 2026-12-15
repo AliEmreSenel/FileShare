@@ -107,22 +107,34 @@ async fn every_nat_pair_via_relay_and_direct_hole_punch() {
                 // Punch holes in each NAT toward the peer's public mapped address.
                 let _ = net.stun_probe(ha, PacketProto::Udp, SocketAddr::new(ip_a, 4433), pub_b);
                 let _ = net.stun_probe(hb, PacketProto::Udp, SocketAddr::new(ip_b, 4433), pub_a);
-                a.node
-                    .add_peer_address(b.node.peer_id(), Address::new(format!("quic://{pub_b}")).unwrap());
-                b.node
-                    .add_peer_address(a.node.peer_id(), Address::new(format!("quic://{pub_a}")).unwrap());
+                a.node.add_peer_address(
+                    b.node.peer_id(),
+                    Address::new(format!("quic://{pub_b}")).unwrap(),
+                );
+                b.node.add_peer_address(
+                    a.node.peer_id(),
+                    Address::new(format!("quic://{pub_a}")).unwrap(),
+                );
             }
 
             let (src_path, expected) =
                 write_compact_tree(&a.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
             let id = send_and_accept(&a, &b, &src_path, Duration::from_secs(30)).await;
-            wait_status(&b.node, id, Duration::from_secs(120), "nat pair complete", |t| {
-                t.status == Status::Completed
-            })
+            wait_status(
+                &b.node,
+                id,
+                Duration::from_secs(120),
+                "nat pair complete",
+                |t| t.status == Status::Completed,
+            )
             .await;
-            wait_status(&a.node, id, Duration::from_secs(30), "nat pair sender", |t| {
-                t.status == Status::Completed
-            })
+            wait_status(
+                &a.node,
+                id,
+                Duration::from_secs(30),
+                "nat pair sender",
+                |t| t.status == Status::Completed,
+            )
             .await;
 
             assert_terminal_completed(&a.node, &b.node, id);
@@ -141,7 +153,10 @@ async fn direct_hole_punch_without_relay_between_cone_nats() {
     net.set_default_profile(LinkProfile::wan());
 
     let nat_a = net.add_nat(NatConfig::new(NatKind::PortRestricted, v4(203, 0, 113, 1)));
-    let nat_b = net.add_nat(NatConfig::new(NatKind::AddressRestricted, v4(203, 0, 114, 1)));
+    let nat_b = net.add_nat(NatConfig::new(
+        NatKind::AddressRestricted,
+        v4(203, 0, 114, 1),
+    ));
 
     let ip_a = v4(192, 168, 10, 2);
     let ip_b = v4(192, 168, 20, 2);
@@ -182,21 +197,33 @@ async fn direct_hole_punch_without_relay_between_cone_nats() {
     .await;
 
     let stun = SocketAddr::new(v4(198, 51, 100, 99), 3478);
-    let pub_a = net.stun_probe(ha, PacketProto::Udp, SocketAddr::new(ip_a, 4433), stun).unwrap();
-    let pub_b = net.stun_probe(hb, PacketProto::Udp, SocketAddr::new(ip_b, 4433), stun).unwrap();
+    let pub_a = net
+        .stun_probe(ha, PacketProto::Udp, SocketAddr::new(ip_a, 4433), stun)
+        .unwrap();
+    let pub_b = net
+        .stun_probe(hb, PacketProto::Udp, SocketAddr::new(ip_b, 4433), stun)
+        .unwrap();
     let _ = net.stun_probe(ha, PacketProto::Udp, SocketAddr::new(ip_a, 4433), pub_b);
     let _ = net.stun_probe(hb, PacketProto::Udp, SocketAddr::new(ip_b, 4433), pub_a);
 
-    a.node
-        .add_peer_address(b.node.peer_id(), Address::new(format!("quic://{pub_b}")).unwrap());
-    b.node
-        .add_peer_address(a.node.peer_id(), Address::new(format!("quic://{pub_a}")).unwrap());
+    a.node.add_peer_address(
+        b.node.peer_id(),
+        Address::new(format!("quic://{pub_b}")).unwrap(),
+    );
+    b.node.add_peer_address(
+        a.node.peer_id(),
+        Address::new(format!("quic://{pub_a}")).unwrap(),
+    );
 
     let (src_path, expected) = write_compact_tree(&a.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
     let id = send_and_accept(&a, &b, &src_path, Duration::from_secs(30)).await;
-    wait_status(&b.node, id, Duration::from_secs(120), "direct NAT punch complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(120),
+        "direct NAT punch complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
     assert_received_tree_exact(&b.download_dir(), &expected);
 }
@@ -222,19 +249,50 @@ async fn hairpinning_on_vs_off_and_cgnat_hairpin() {
     let rng = net.fork_rng();
     let sa: [u8; 32] = rng.random_bytes(32).try_into().unwrap();
     let sb: [u8; 32] = rng.random_bytes(32).try_into().unwrap();
-    let a = spawn_peer_with_config("alice", &net, ha, disc.clone(), |_| {}, Some(SocketAddr::new(ip_a, 4433)), SimQuicConfig::default(), None, sa).await;
-    let b = spawn_peer_with_config("bob", &net, hb, disc.clone(), |_| {}, Some(SocketAddr::new(ip_b, 4434)), SimQuicConfig::default(), None, sb).await;
+    let a = spawn_peer_with_config(
+        "alice",
+        &net,
+        ha,
+        disc.clone(),
+        |_| {},
+        Some(SocketAddr::new(ip_a, 4433)),
+        SimQuicConfig::default(),
+        None,
+        sa,
+    )
+    .await;
+    let b = spawn_peer_with_config(
+        "bob",
+        &net,
+        hb,
+        disc.clone(),
+        |_| {},
+        Some(SocketAddr::new(ip_b, 4434)),
+        SimQuicConfig::default(),
+        None,
+        sb,
+    )
+    .await;
 
     let stun = SocketAddr::new(v4(198, 51, 100, 99), 3478);
-    let pub_b = net.stun_probe(hb, PacketProto::Udp, SocketAddr::new(ip_b, 4434), stun).unwrap();
+    let pub_b = net
+        .stun_probe(hb, PacketProto::Udp, SocketAddr::new(ip_b, 4434), stun)
+        .unwrap();
     assert_eq!(pub_b.ip(), v4(203, 0, 113, 50));
-    a.node.add_peer_address(b.node.peer_id(), Address::new(format!("quic://{pub_b}")).unwrap());
+    a.node.add_peer_address(
+        b.node.peer_id(),
+        Address::new(format!("quic://{pub_b}")).unwrap(),
+    );
 
     let (src, exp) = write_compact_tree(&a.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
     let id = send_and_accept(&a, &b, &src, Duration::from_secs(30)).await;
-    wait_status(&b.node, id, Duration::from_secs(120), "hairpin direct complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(120),
+        "hairpin direct complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
     assert_received_tree_exact(&b.download_dir(), &exp);
 
@@ -252,20 +310,57 @@ async fn hairpinning_on_vs_off_and_cgnat_hairpin() {
     net2.set_nat_chain(h2a, vec![home1, cgnat]);
     net2.set_nat_chain(h2b, vec![home2, cgnat]);
 
-    let srv = SimRelayServer::start(net2.clone(), h2r, SocketAddr::new(v4(198, 51, 100, 1), 443)).unwrap();
+    let srv = SimRelayServer::start(net2.clone(), h2r, SocketAddr::new(v4(198, 51, 100, 1), 443))
+        .unwrap();
     let disc2 = MemDiscovery::default();
-    let a2 = spawn_peer_with_config("a", &net2, h2a, disc2.clone(), |_| {}, Some(SocketAddr::new(v4(192, 168, 1, 2), 4433)), SimQuicConfig::default(), Some(&srv), sa).await;
-    let b2 = spawn_peer_with_config("b", &net2, h2b, disc2.clone(), |_| {}, Some(SocketAddr::new(v4(192, 168, 1, 2), 4433)), SimQuicConfig::default(), Some(&srv), sb).await;
+    let a2 = spawn_peer_with_config(
+        "a",
+        &net2,
+        h2a,
+        disc2.clone(),
+        |_| {},
+        Some(SocketAddr::new(v4(192, 168, 1, 2), 4433)),
+        SimQuicConfig::default(),
+        Some(&srv),
+        sa,
+    )
+    .await;
+    let b2 = spawn_peer_with_config(
+        "b",
+        &net2,
+        h2b,
+        disc2.clone(),
+        |_| {},
+        Some(SocketAddr::new(v4(192, 168, 1, 2), 4433)),
+        SimQuicConfig::default(),
+        Some(&srv),
+        sb,
+    )
+    .await;
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let pub_b2 = net2.stun_probe(h2b, PacketProto::Udp, SocketAddr::new(v4(192, 168, 1, 2), 4433), stun).unwrap();
-    a2.node.add_peer_address(b2.node.peer_id(), Address::new(format!("quic://{pub_b2}")).unwrap());
+    let pub_b2 = net2
+        .stun_probe(
+            h2b,
+            PacketProto::Udp,
+            SocketAddr::new(v4(192, 168, 1, 2), 4433),
+            stun,
+        )
+        .unwrap();
+    a2.node.add_peer_address(
+        b2.node.peer_id(),
+        Address::new(format!("quic://{pub_b2}")).unwrap(),
+    );
 
     let (src2, exp2) = write_compact_tree(&a2.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
     let id2 = send_and_accept(&a2, &b2, &src2, Duration::from_secs(30)).await;
-    wait_status(&b2.node, id2, Duration::from_secs(120), "no-hairpin cgnat relay fallback", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &b2.node,
+        id2,
+        Duration::from_secs(120),
+        "no-hairpin cgnat relay fallback",
+        |t| t.status == Status::Completed,
+    )
     .await;
     assert_received_tree_exact(&b2.download_dir(), &exp2);
     assert!(net2.stats().packets_dropped_nat > 0);
@@ -300,24 +395,57 @@ async fn udp_blocked_firewall_forces_relay_fallback() {
     let sb: [u8; 32] = rng.random_bytes(32).try_into().unwrap();
 
     // Both nodes register BOTH QUIC and Relay transports; QUIC is blocked by firewall.
-    let a = spawn_peer_with_config("alice", &net, ha, disc.clone(), |_| {}, Some(SocketAddr::new(ip_a, 4433)), SimQuicConfig::default(), Some(&srv), sa).await;
-    let b = spawn_peer_with_config("bob", &net, hb, disc.clone(), |_| {}, Some(SocketAddr::new(ip_b, 4433)), SimQuicConfig::default(), Some(&srv), sb).await;
+    let a = spawn_peer_with_config(
+        "alice",
+        &net,
+        ha,
+        disc.clone(),
+        |_| {},
+        Some(SocketAddr::new(ip_a, 4433)),
+        SimQuicConfig::default(),
+        Some(&srv),
+        sa,
+    )
+    .await;
+    let b = spawn_peer_with_config(
+        "bob",
+        &net,
+        hb,
+        disc.clone(),
+        |_| {},
+        Some(SocketAddr::new(ip_b, 4433)),
+        SimQuicConfig::default(),
+        Some(&srv),
+        sb,
+    )
+    .await;
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let (src_path, expected) = write_compact_tree(&a.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
     let id = send_and_accept(&a, &b, &src_path, Duration::from_secs(30)).await;
-    let summary = wait_status(&b.node, id, Duration::from_secs(120), "relay fallback complete", |t| {
-        t.status == Status::Completed
-    })
+    let summary = wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(120),
+        "relay fallback complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
-    wait_status(&a.node, id, Duration::from_secs(30), "sender complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &a.node,
+        id,
+        Duration::from_secs(30),
+        "sender complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
 
     assert_terminal_completed(&a.node, &b.node, id);
     assert_received_tree_exact(&b.download_dir(), &expected);
-    assert!(net.stats().packets_dropped_firewall > 0, "UDP attempts must hit firewall");
+    assert!(
+        net.stats().packets_dropped_firewall > 0,
+        "UDP attempts must hit firewall"
+    );
     assert!(
         summary.paths.is_empty() || summary.paths.iter().all(|p| p.relayed),
         "active path should be relayed"

@@ -247,8 +247,13 @@ export function transferStatus(t: TransferSummary): StatusInfo {
         label: `${who} can't save files`,
         reason: `${who} can't save the files right now (for example, their storage is full). It continues once they fix it and resume.`,
       },
+      failed: {
+        label: `Failed on ${whom}`,
+        reason: `It failed on ${whom}'s side. It continues if they retry it there.`,
+      },
     }[t.remote_pause];
-    return { ...base, tone: t.remote_pause === 'cant_save' ? 'danger' : 'warning', ...why };
+    const danger = t.remote_pause === 'cant_save' || t.remote_pause === 'failed';
+    return { ...base, tone: danger ? 'danger' : 'warning', ...why };
   }
   if (t.checking && !base.isPaused) {
     const p = t.checking_progress;

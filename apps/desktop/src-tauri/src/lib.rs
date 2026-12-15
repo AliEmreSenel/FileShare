@@ -2,16 +2,17 @@
 // Desktop-only items (daemon backend, tray, window controls) are unused on mobile.
 #![cfg_attr(any(target_os = "ios", target_os = "android"), allow(unused))]
 
-pub mod background;
 pub mod backend;
-#[cfg(target_os = "ios")]
-mod ios_log;
+pub mod background;
 pub mod commands;
 pub mod in_place;
+#[cfg(target_os = "ios")]
+mod ios_log;
 pub mod offer_notice;
 pub mod picked;
 pub mod prefs;
 pub mod qr_svg;
+mod reveal;
 pub mod share;
 
 use crate::{
@@ -40,9 +41,15 @@ fn resolve_app_dirs(app: &tauri::App) -> (PathBuf, PathBuf) {
             .unwrap_or_else(|_| fileshare_core::engine::default_dirs("fileshare").0);
         // iOS: Documents, which the Files app shows (UIFileSharingEnabled).
         #[cfg(target_os = "ios")]
-        let dl_dir = app.path().document_dir().unwrap_or_else(|_| state_dir.join("Downloads"));
+        let dl_dir = app
+            .path()
+            .document_dir()
+            .unwrap_or_else(|_| state_dir.join("Downloads"));
         #[cfg(target_os = "android")]
-        let dl_dir = app.path().download_dir().unwrap_or_else(|_| state_dir.join("Downloads"));
+        let dl_dir = app
+            .path()
+            .download_dir()
+            .unwrap_or_else(|_| state_dir.join("Downloads"));
         (state_dir, dl_dir)
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -183,17 +190,20 @@ fn spawn_event_stream(
                     background::observe(&ev);
                     match &ev {
                         Event::OfferReceived { transfer } => {
-                            service.unhide_peer(&transfer.peer.to_string());
                             if service.should_notify_offer() {
                                 offer_notice::show(&app, transfer);
                                 notified.insert(transfer.id);
                             }
                         }
                         Event::TransferUpdated { transfer } => {
-                            if transfer.status != Status::AwaitingDecision && notified.remove(&transfer.id) {
+                            if transfer.status != Status::AwaitingDecision
+                                && notified.remove(&transfer.id)
+                            {
                                 offer_notice::clear(&app, &transfer.id);
                             }
-                            if transfer.role == fileshare_core::wire::Role::Sender && transfer.status.is_terminal() {
+                            if transfer.role == fileshare_core::wire::Role::Sender
+                                && transfer.status.is_terminal()
+                            {
                                 service.prune_picked().await;
                             }
                             if transfer.status == Status::Completed
@@ -216,7 +226,9 @@ fn spawn_event_stream(
                                     .filter(|t| {
                                         matches!(
                                             t.status,
-                                            Status::Active | Status::Offered | Status::AwaitingDecision
+                                            Status::Active
+                                                | Status::Offered
+                                                | Status::AwaitingDecision
                                         )
                                     })
                                     .count();
@@ -245,9 +257,93 @@ fn spawn_event_stream(
                     tracing::warn!("event stream lagged by {n} messages");
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    let _ = app.emit("fileshare://backend-disconnected", ());
+                    let _ = app.emit(CONNECTION_EVENT, Connection::Unavailable);
                     break;
                 }
+            }
+        }
+    });
+}
+
+/// Tells the page how the connection to `fileshared` is doing.
+const CONNECTION_EVENT: &str = "fileshare://connection";
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Connection {
+    /// Lost; reconnecting.
+    Lost,
+    /// Back: everything shown may be stale.
+    Back,
+    /// Gone, and it could not be started again.
+    Unavailable,
+}
+
+/// Follow the connection to `fileshared`: tell the page when it is lost and
+/// back, and start `fileshared` again when it stopped instead of restarting.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn watch_daemon(
+    app: tauri::AppHandle,
+    service: Arc<BackendService>,
+    tray_status: Option<tauri::menu::MenuItem<tauri::Wry>>,
+) {
+    let Some(mut up) = service.backend().connection_state() else {
+        return;
+    };
+    let set_tray = move |text: &str| {
+        if let Some(item) = &tray_status {
+            let _ = item.set_text(text);
+        }
+    };
+    tauri::async_runtime::spawn(async move {
+        loop {
+            if up.wait_for(|u| !*u).await.is_err() {
+                return;
+            }
+            let _ = app.emit(CONNECTION_EVENT, Connection::Lost);
+            set_tray("Status: Reconnecting to fileshared…");
+            // A restart (an update, `systemctl restart`) is back within a
+            // few seconds; otherwise it stopped, so start it again.
+            let back = tokio::time::timeout(std::time::Duration::from_secs(4), up.wait_for(|u| *u))
+                .await
+                .is_ok();
+            if !back {
+                tracing::warn!("fileshared stopped; starting it again");
+                if !backend::restart_daemon() {
+                    let _ = app.emit(CONNECTION_EVENT, Connection::Unavailable);
+                    set_tray("Status: fileshared stopped");
+                }
+            }
+            if up.wait_for(|u| *u).await.is_err() {
+                return;
+            }
+            let _ = app.emit(CONNECTION_EVENT, Connection::Back);
+            set_tray("Status: Connected to daemon");
+        }
+    });
+}
+
+/// When the app runs the daemon itself, closing the window must not stop
+/// transfers: hide it to the tray instead. Quit from the tray menu.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn close_to_tray(app: &tauri::AppHandle) {
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    let w = win.clone();
+    let told = std::sync::atomic::AtomicBool::new(false);
+    let app = app.clone();
+    win.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = w.hide();
+            if !told.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let _ = app
+                    .notification()
+                    .builder()
+                    .title("FileShare is still running")
+                    .body("It keeps sending and receiving in the background. Quit it from the tray icon.")
+                    .show();
             }
         }
     });
@@ -284,7 +380,11 @@ pub fn run() {
     #[cfg(target_os = "ios")]
     let _ = {
         ios_log::install_panic_hook();
-        tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false).with_writer(ios_log::Syslog).try_init()
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(ios_log::Syslog)
+            .try_init()
     };
     #[cfg(not(target_os = "ios"))]
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
@@ -313,11 +413,9 @@ pub fn run() {
             // Files sent from where they are (iOS) must be readable before
             // the engine resumes the transfers reading them.
             in_place::restore_all(&commands::access_dir(&state_dir));
-            let connected = tauri::async_runtime::block_on(connect_backend(
-                state_dir.clone(),
-                download_dir,
-            ))
-            .map_err(std::io::Error::other)?;
+            let connected =
+                tauri::async_runtime::block_on(connect_backend(state_dir.clone(), download_dir))
+                    .map_err(std::io::Error::other)?;
 
             let service = Arc::new(BackendService::new(
                 connected.backend,
@@ -373,6 +471,20 @@ pub fn run() {
                 }
             };
 
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            {
+                // Without a tray icon a hidden window could never be quit.
+                if connected.mode == BackendMode::Embedded && tray_status.is_some() {
+                    close_to_tray(app.handle());
+                }
+                watch_daemon(app.handle().clone(), service.clone(), tray_status.clone());
+            }
+
+            {
+                let service = service.clone();
+                tauri::async_runtime::spawn(async move { service.migrate_gui_prefs().await });
+            }
+
             spawn_event_stream(
                 app.handle().clone(),
                 service,
@@ -407,6 +519,11 @@ pub fn run() {
             commands::update_peer,
             commands::add_peer,
             commands::remove_peer,
+            commands::block_peer,
+            commands::revoke_code,
+            commands::reveal_path,
+            commands::open_path,
+            commands::restart_app,
             commands::peer_sas,
             commands::create_code,
             commands::pair_code,

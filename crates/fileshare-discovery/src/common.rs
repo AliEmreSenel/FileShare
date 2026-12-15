@@ -1,7 +1,12 @@
 //! Shared bounded wire-encoding and verification helpers for discovery backends.
 
 #![cfg_attr(
-    not(any(feature = "lan", feature = "mainline", feature = "kad", feature = "nostr")),
+    not(any(
+        feature = "lan",
+        feature = "mainline",
+        feature = "kad",
+        feature = "nostr"
+    )),
     allow(dead_code)
 )]
 
@@ -40,10 +45,14 @@ impl RelayAnnouncement {
             return Err(Error::malformed("relay announcement expired"));
         }
         if self.urls.is_empty() || self.urls.len() > 8 {
-            return Err(Error::malformed("relay announcement url count out of bounds"));
+            return Err(Error::malformed(
+                "relay announcement url count out of bounds",
+            ));
         }
         for u in &self.urls {
-            if u.len() > 256 || !(u.starts_with("ws://") || u.starts_with("wss://") || u.starts_with("quic://")) {
+            if u.len() > 256
+                || !(u.starts_with("ws://") || u.starts_with("wss://") || u.starts_with("quic://"))
+            {
                 return Err(Error::malformed("invalid relay announcement url"));
             }
         }
@@ -104,7 +113,9 @@ pub(crate) const MAX_WIRE_RECORD_BYTES: usize = MAX_RECORD_BYTES + 256;
 /// Encode a [`SignedPeerRecord`] into bounded postcard bytes.
 pub(crate) fn encode_signed_record(record: &SignedPeerRecord) -> Result<Vec<u8>> {
     if record.bytes.len() > MAX_RECORD_BYTES {
-        return Err(Error::malformed("peer record bytes exceed MAX_RECORD_BYTES"));
+        return Err(Error::malformed(
+            "peer record bytes exceed MAX_RECORD_BYTES",
+        ));
     }
     if record.sig.len() != 64 {
         return Err(Error::malformed("peer record signature must be 64 bytes"));
@@ -130,7 +141,9 @@ pub(crate) fn decode_and_verify_record(
     }
     let signed: SignedPeerRecord = postcard::from_bytes(raw)?;
     if signed.bytes.len() > MAX_RECORD_BYTES || signed.sig.len() != 64 {
-        return Err(Error::malformed("signed peer record field size out of bounds"));
+        return Err(Error::malformed(
+            "signed peer record field size out of bounds",
+        ));
     }
     let verified = signed.verify(now)?;
     if let Some(expected) = expected_peer {
