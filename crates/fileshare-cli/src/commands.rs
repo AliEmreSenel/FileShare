@@ -2,9 +2,10 @@
 
 use crate::{
     format::{
-        format_blip_devices, format_blip_status, format_full_offer, format_nearby, format_peers,
-        format_status, format_transfer_row, peer_entry_to_json, peer_record_to_json,
-        render_qr_unicode, status_to_json, transfer_to_json,
+        format_blip_devices, format_blip_status, format_bluetooth_devices, format_bluetooth_status,
+        format_full_offer, format_nearby, format_peers, format_status, format_transfer_row,
+        peer_entry_to_json, peer_record_to_json, render_qr_unicode, status_to_json,
+        transfer_to_json,
     },
     session::connect_or_embedded,
 };
@@ -208,6 +209,9 @@ pub enum Command {
     Blip(BlipCmd),
     /// Relay passes and relay usage.
     Relay(crate::relay::RelayCmd),
+    /// What Bluetooth does here, and devices that take files over it
+    /// (send with `fsh send FILE --to bluetooth://ADDRESS`).
+    Bluetooth(BluetoothCmd),
     /// Manage multiple local device identities (`fsh id list|create|rename|delete|default`).
     #[command(visible_alias = "identity")]
     Id(IdCmd),
@@ -342,6 +346,24 @@ pub struct ConfigCmd {
 pub enum ConfigSub {
     Get { key: Option<String> },
     Set { key: String, value: String },
+}
+
+#[derive(Debug, Args)]
+pub struct BluetoothCmd {
+    #[command(subcommand)]
+    pub sub: Option<BluetoothSub>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BluetoothSub {
+    /// The adapter, and whether receiving and LE discovery run.
+    Status,
+    /// Devices files can be sent to: paired ones, and with --scan any
+    /// others nearby (takes a few seconds).
+    Devices {
+        #[arg(long)]
+        scan: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -758,12 +780,42 @@ async fn execute(cli: Cli) -> Result<(), String> {
         Command::Config(cmd) => handle_config(b.clone(), cmd, cli.json).await,
         Command::Blip(cmd) => handle_blip(b.clone(), cmd, cli.json).await,
         Command::Relay(cmd) => crate::relay::handle_relay(b.clone(), cmd, cli.json).await,
+        Command::Bluetooth(cmd) => handle_bluetooth(b.clone(), cmd, cli.json).await,
         Command::Id(cmd) => handle_id(b.clone(), cmd, cli.json).await,
         Command::Daemon(_) => unreachable!(),
     };
 
     session.finish().await;
     res
+}
+
+async fn handle_bluetooth(
+    b: Arc<dyn Backend>,
+    cmd: BluetoothCmd,
+    json: bool,
+) -> Result<(), String> {
+    let (method, params) = match cmd.sub.unwrap_or(BluetoothSub::Status) {
+        BluetoothSub::Status => ("bluetooth.status", serde_json::Value::Null),
+        BluetoothSub::Devices { scan } => {
+            ("bluetooth.devices", serde_json::json!({ "scan": scan }))
+        }
+    };
+    let v = b
+        .call_ext(method, params)
+        .await
+        .map_err(|e| e.to_string())?;
+    if json {
+        return print_json(&v);
+    }
+    print!(
+        "{}",
+        if method == "bluetooth.status" {
+            format_bluetooth_status(&v)
+        } else {
+            format_bluetooth_devices(&v)
+        }
+    );
+    Ok(())
 }
 
 async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<(), String> {

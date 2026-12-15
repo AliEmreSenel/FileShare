@@ -38,7 +38,7 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | `code.revoke` | `{code}` | `true`; withdraws an unused code |
 | `qr.mine` | – | `{uri}`: `fileshare://peer/<peer id>?a=<addr>&a=...&n=<name>` |
 | `qr.import` | `{uri}` | `{peer}` (pins the key as verified) |
-| `config.get` / `config.set` | `{key?, value?}` | config object. `mailbox.enabled` and the `node` limits apply at once; most others at the next start |
+| `config.get` / `config.set` | `{key?, value?}` | config object. `mailbox.enabled`, `bluetooth.receive`, `discovery.bluetooth` and the `node` limits apply at once; most others at the next start |
 | `shutdown` | – | `true` |
 
 Events (`params` of `"event"` notifications) are `offer_received`,
@@ -94,6 +94,23 @@ Extensions can serve extra methods under a prefix
 | `relay.pass.remove` | `{index}` | the removed pass info (1-based, as listed) |
 
 `usage` is the server's `relay_usage` answer (see `RENDEZVOUS.md`).
+
+## Bluetooth (`bluetooth.*`)
+
+Served by `fileshared` built with the `bluetooth` feature (the default).
+Bluetooth transfers are bridged into the ordinary `transfer.*` methods and
+events, like Blip ones: `transfer.send` to `bluetooth://AA:BB:CC:DD:EE:FF`
+pushes files to that device, incoming pushes arrive as `OfferReceived`
+(never auto-accepted), and their `peer_fingerprint` is `bluetooth://` and
+the address. Accept, reject, cancel, retry (sender) and remove work;
+pause, speed limits and choosing files don't. Config: `bluetooth.receive`
+and `discovery.bluetooth` (both off by default, applied within seconds).
+
+| method | params | result |
+| --- | --- | --- |
+| `bluetooth.status` | – | `{adapter: {name, address, powered}?, files, system_share, receiving, receive_problem?, discovery, discovering, discovery_problem?}`. `files`: Object Push works here (Linux, Windows); `system_share`: `bluetooth.share` does (Android); `discovery`: BLE discovery does |
+| `bluetooth.devices` | `{scan?}` | `[{address, name?, paired, kind?}]`: paired devices that take files, plus, with `scan`, others found in 8 s. `kind` is `"phone"`, `"computer"`, … |
+| `bluetooth.share` | `{paths}` | `null`; hands the files to the system's Bluetooth sharing (Android only) |
 
 ## Blip interoperability (`blip.*`)
 

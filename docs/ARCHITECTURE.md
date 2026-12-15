@@ -30,6 +30,7 @@ secure-channel suites and user interfaces.
 | `fileshare-nat` | NAT traversal: STUN codec, client and server, candidate gathering, UDP hole punching coordinated over rendezvous signalling, UPnP-IGD/NAT-PMP/PCP port mapping, TURN server, and the QUIC transport (`quic://`, `ice://`). |
 | `fileshare-webrtc` | WebRTC data-channel transport (str0m) so native nodes and browsers interoperate. |
 | `fileshare-discovery` | Decentralised discovery backends behind cargo features: `lan` (mDNS + broadcast), `mainline` (BEP-44), `kad` (libp2p Kademlia, IPFS DHT), `nostr`. |
+| `fileshare-bluetooth` | Bluetooth: file transfer with any device over OBEX Object Push (BlueZ on Linux, WinRT on Windows, the system's share on Android), and a BLE `Discovery` backend that finds FileShare devices (also iOS and macOS). See INTEROP-AIRDROP-BLUETOOTH.md. |
 | `fileshare-blip` | Unofficial Blip interoperability: accounts, discovery, signalling and relays, bit-exact with Blip's protocols. Off by default, with per-user levels: `off`, `signaling`, `full`. |
 | `fileshare-netsim` | Deterministic simulated network (loss, reordering, duplication, corruption, latency, NAT behaviours, address changes, partitions) and the chaos test suite. |
 | `fileshare-ipc` | Local IPC protocol between the daemon and UIs. |

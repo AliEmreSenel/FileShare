@@ -10,6 +10,8 @@ import type {
   BlipLevel,
   BlipPerson,
   BlipStatus,
+  BluetoothDevice,
+  BluetoothStatus,
   CodeWithQr,
   ConnectionState,
   ExternalAccountsResponse,
@@ -111,6 +113,11 @@ const tauriApi = {
   blipSend: (userId: string, paths: string[]) =>
     invoke<string>('blip_send', { userId, paths }),
   callExt,
+  bluetoothStatus: () => callExt<BluetoothStatus>('bluetooth.status'),
+  /** Paired devices that take files; `scan` also looks for others (8 s). */
+  bluetoothDevices: (scan = false) => callExt<BluetoothDevice[]>('bluetooth.devices', { scan }),
+  /** Hand files to the system's Bluetooth sharing (Android). */
+  bluetoothShare: (paths: string[]) => callExt<null>('bluetooth.share', { paths }),
   relayList: () => callExt<RelayListResponse>('relay.list'),
   relayDiscover: () => callExt<{ discovered: RelayInfo[] }>('relay.discover'),
   relayStar: (url: string, starred: boolean) =>

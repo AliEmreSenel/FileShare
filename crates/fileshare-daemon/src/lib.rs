@@ -1,5 +1,7 @@
 //! `fileshared` daemon library & runtime orchestration.
 
+#[cfg(feature = "bluetooth")]
+pub mod bluetooth;
 pub mod cli;
 pub mod config;
 pub mod extension;
@@ -224,6 +226,14 @@ async fn start(
         tracing::info!(extension = ext.name(), "registered daemon extension");
     }
 
+    #[cfg(feature = "bluetooth")]
+    let ble = bluetooth::discovery(&identity);
+    #[cfg(feature = "bluetooth")]
+    if let Some(b) = &ble {
+        builder = builder.discovery(b.clone());
+        bundle.discovery.add(b.clone());
+    }
+
     let node = builder.start().await?;
     let _ = node_slot.set(node.clone());
     tracing::info!(
@@ -254,6 +264,9 @@ async fn start(
         shut_rx.clone(),
     );
     let shut_tx_ipc = shut_tx.clone();
+    #[cfg(feature = "bluetooth")]
+    let (bt_transfers, bt_methods) =
+        bluetooth::start(cfg_shared.clone(), ble, shut_rx.clone()).await;
 
     #[cfg(feature = "rendezvous")]
     let relay_methods = {
@@ -320,6 +333,13 @@ async fn start(
     }
     if let Some(b) = bridge {
         embedded = embedded.with_blip_handler(b);
+    }
+    #[cfg(feature = "bluetooth")]
+    {
+        if let Some(t) = bt_transfers {
+            embedded = embedded.with_transfer_bridge(t);
+        }
+        embedded = embedded.with_method_handler("bluetooth.", bt_methods);
     }
     for (prefix, handler) in extra_methods {
         embedded = embedded.with_method_handler(prefix, handler);

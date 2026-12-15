@@ -10,7 +10,7 @@ name = "fileshared"
 path = "src/main.rs"
 
 [features]
-default = ["rendezvous", "nat", "discovery-lan", "discovery-mainline", "discovery-kad", "discovery-nostr", "webrtc"]
+default = ["rendezvous", "nat", "discovery-lan", "discovery-mainline", "discovery-kad", "discovery-nostr", "webrtc", "bluetooth"]
 rendezvous = ["dep:fileshare-rendezvous", "dep:async-trait", "dep:axum"]
 nat = ["dep:fileshare-nat", "fileshare-nat/port-mapping", "dep:futures", "dep:async-trait"]
 discovery-lan = ["dep:fileshare-discovery", "fileshare-discovery/lan"]
@@ -18,6 +18,8 @@ discovery-mainline = ["dep:fileshare-discovery", "fileshare-discovery/mainline"]
 discovery-kad = ["dep:fileshare-discovery", "fileshare-discovery/kad"]
 discovery-nostr = ["dep:fileshare-discovery", "fileshare-discovery/nostr"]
 webrtc = ["dep:fileshare-webrtc"]
+# Object Push with any device, and finding FileShare devices over Bluetooth LE.
+bluetooth = ["dep:fileshare-bluetooth"]
 
 [dependencies]
 rustls = { workspace = true }
@@ -28,6 +30,7 @@ fileshare-nat = { path = "../fileshare-nat", optional = true }
 futures = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
 fileshare-discovery = { path = "../fileshare-discovery", optional = true, default-features = false }
+fileshare-bluetooth = { path = "../fileshare-bluetooth", optional = true }
 fileshare-core.workspace = true
 fileshare-ipc.workspace = true
 tokio.workspace = true

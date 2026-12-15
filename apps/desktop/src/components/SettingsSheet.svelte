@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import Sheet from './Sheet.svelte';
   import Avatar from './Avatar.svelte';
   import { api, baseName, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
@@ -8,6 +8,7 @@
     AppConfig,
     BlipLevel,
     BlipStatus,
+    BluetoothStatus,
     ExternalAccountInfo,
     GuiStatus,
     IdentityInfo,
@@ -65,9 +66,23 @@
     extAccounts = res?.accounts ?? [];
   }
 
+  let bt: BluetoothStatus | null = null;
+  let btTimer: ReturnType<typeof setInterval> | null = null;
+
+  async function refreshBluetooth() {
+    if (isWeb) return;
+    bt = await api.bluetoothStatus().catch(() => null);
+  }
+
   onMount(async () => {
     cfg = await api.getConfig().catch(() => null);
-    await Promise.all([refreshIdentities(), refreshExtAccounts(), refreshBlocked()]);
+    await Promise.all([refreshIdentities(), refreshExtAccounts(), refreshBlocked(), refreshBluetooth()]);
+    // Bluetooth follows the switches within a few seconds; show how it went.
+    if (bt) btTimer = setInterval(refreshBluetooth, 2000);
+  });
+
+  onDestroy(() => {
+    if (btTimer) clearInterval(btTimer);
   });
 
   async function set(key: string, value: unknown, needsRestart = false) {
@@ -471,6 +486,56 @@
       </label>
     {/if}
   </div>
+
+  {#if bt && cfg && (bt.discovery || bt.files)}
+    <h3 class="group-title">Bluetooth</h3>
+    <div class="group">
+      {#if bt.discovery}
+        <label class="cell">
+          <span class="cell-main">
+            <span class="cell-title">Find FileShare devices over Bluetooth</span>
+            <span class="cell-sub">
+              {#if cfg.discovery.bluetooth && bt.discovery_problem}
+                <b>{bt.discovery_problem}</b>
+              {:else}
+                Finds them nearby even without Wi-Fi. Anyone nearby can see this device's name.
+              {/if}
+            </span>
+          </span>
+          <span class="switch">
+            <input
+              type="checkbox"
+              checked={Boolean(cfg.discovery.bluetooth)}
+              onchange={(e) => set('discovery.bluetooth', e.currentTarget.checked)}
+            />
+            <span></span>
+          </span>
+        </label>
+      {/if}
+      {#if bt.files && cfg.bluetooth}
+        <label class="cell">
+          <span class="cell-main">
+            <span class="cell-title">Take files sent over Bluetooth</span>
+            <span class="cell-sub">
+              {#if cfg.bluetooth.receive && bt.receive_problem}
+                <b>{bt.receive_problem}</b>
+              {:else}
+                Any phone or computer can "Send via Bluetooth" to this one. You're asked before anything is saved.
+              {/if}
+            </span>
+          </span>
+          <span class="switch">
+            <input
+              type="checkbox"
+              checked={cfg.bluetooth.receive}
+              onchange={(e) => set('bluetooth.receive', e.currentTarget.checked)}
+            />
+            <span></span>
+          </span>
+        </label>
+      {/if}
+    </div>
+  {/if}
 
   {#if blocked.length > 0}
     <h3 class="group-title">Blocked devices</h3>

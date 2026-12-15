@@ -59,6 +59,7 @@ pub fn show(app: &AppHandle, t: &TransferSummary) {
     {
         Some(name) => name.to_string(),
         None if t.peer_fingerprint.starts_with("blip://") => "A Blip device".to_string(),
+        None if t.peer_fingerprint.starts_with("bluetooth://") => "A Bluetooth device".to_string(),
         None => format!(
             "Device {}",
             t.peer_fingerprint.get(..6).unwrap_or(&t.peer_fingerprint)
