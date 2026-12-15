@@ -24,7 +24,18 @@ pub struct DaemonConfig {
     pub discovery: DiscoverySection,
     pub mailbox: MailboxSection,
     pub relay: RelaySection,
+    pub bluetooth: BluetoothSection,
     pub logging: LoggingSection,
+}
+
+/// File transfer with any device over Bluetooth (OBEX Object Push).
+/// Sending needs no switch; finding FileShare devices over Bluetooth LE is
+/// `discovery.bluetooth`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BluetoothSection {
+    /// Take files other devices send over Bluetooth, as offers to accept.
+    pub receive: bool,
 }
 
 /// Peer relays: using other people's relays, and serving as one.
@@ -244,6 +255,9 @@ pub struct DiscoverySection {
     pub nostr_relays: Vec<String>,
     pub blip: bool,
     pub blip_level: BlipLevel,
+    /// Be visible to, and find, FileShare devices nearby over Bluetooth LE.
+    /// Off by default: anyone nearby can read the device's name and key.
+    pub bluetooth: bool,
     /// Optional custom Blip API origin (defaults to production Blip origin).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blip_origin: Option<String>,
@@ -269,6 +283,7 @@ impl Default for DiscoverySection {
             nostr_relays: Vec::new(),
             blip: false,
             blip_level: BlipLevel::Off,
+            bluetooth: false,
             blip_origin: None,
             blip_ca_cert: None,
             backends: toml::Table::new(),

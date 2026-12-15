@@ -1,0 +1,50 @@
+[package]
+name = "fileshare-bluetooth"
+description = "Bluetooth for FileShare: file transfer with any device (OBEX Object Push) and finding FileShare devices over Bluetooth LE"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fileshare-core.workspace = true
+fileshare-ipc.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+postcard.workspace = true
+blake3.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_Advertisement",
+    "Devices_Bluetooth_GenericAttributeProfile",
+    "Devices_Bluetooth_Rfcomm",
+    "Devices_Enumeration",
+    "Devices_Radios",
+    "Foundation",
+    "Foundation_Collections",
+    "Networking",
+    "Networking_Sockets",
+    "Storage_Streams",
+    "Win32_System_Com",
+] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSObject", "NSString", "NSUUID", "NSValue"] }
+objc2-core-bluetooth = { version = "0.3", default-features = false, features = ["std", "bitflags", "dispatch2", "CBAdvertisementData", "CBCentralManagerConstants", "CBAttribute", "CBCentral", "CBCentralManager", "CBCharacteristic", "CBError", "CBManager", "CBPeer", "CBPeripheral", "CBPeripheralManager", "CBService", "CBUUID", "CBATTRequest"] }
+dispatch2 = "0.3"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
+
+[dev-dependencies]
+tempfile.workspace = true

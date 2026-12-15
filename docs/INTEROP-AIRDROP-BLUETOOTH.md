@@ -1,7 +1,8 @@
-# Interoperability with AirDrop and Bluetooth file transfer: feasibility
+# Interoperability with AirDrop and Bluetooth file transfer
 
-Status: study, December 2026. Nothing here is implemented yet. macOS is out
-of scope for AirDrop (it has AirDrop).
+Status, December 2026: AirDrop is a study, nothing of it is built. Bluetooth
+is built (crate `fileshare-bluetooth`, see [What's built](#whats-built)).
+macOS is out of scope for AirDrop (it has AirDrop).
 
 ## Summary
 
@@ -10,16 +11,16 @@ of scope for AirDrop (it has AirDrop).
 | **Send to AirDrop** | Possible with a monitor-mode Wi-Fi card, root, and our own AWDL stack. Large effort, fragile | Not possible (no frame injection; no Wi-Fi Aware API) | Only if AirDrop over Wi-Fi Aware gets documented; not for third-party apps today | Already there: the system share sheet | No |
 | **Receive from AirDrop** | Same as sending | Not possible | Same as sending | System only: AirDropped files land in Files or Photos, and the share extension sends them on | No |
 | **AirDrop over the internet** | Not possible: needs Apple accounts and Apple's servers | Not possible | Not possible | System only | No |
-| **Bluetooth OPP send** | Yes, through BlueZ `obexd` (D-Bus) | Yes, RFCOMM + our own OBEX PUT | Yes, by handing files to the system's Bluetooth share | Not possible (no OBEX; Classic Bluetooth needs MFi) | No (Web Bluetooth has no RFCOMM) |
-| **Bluetooth OPP receive** | Yes, an `obexd` agent | Probably, conflicts with the system's own receiver | No (only the system receives; files go to its folder) | Not possible | No |
-| **Bluetooth discovery** | Yes (BlueZ) | Yes (WinRT) | Yes (needs `BLUETOOTH_SCAN`) | BLE only, FileShare-to-FileShare | No |
+| **Bluetooth OPP send** | **Built** (BlueZ profile API + our own OBEX) | **Built** (RFCOMM + our own OBEX) | **Built**: hands files to the system's Bluetooth share | Not possible (no OBEX; Classic Bluetooth needs MFi) | No (Web Bluetooth has no RFCOMM) |
+| **Bluetooth OPP receive** | **Built** | **Built**, may lose to Windows' own receiver | No (only the system receives; files go to its folder) | Not possible | No |
+| **Bluetooth discovery** | **Built**: OPP devices, and FileShare devices over BLE | **Built**: same | **Built**: FileShare devices over BLE | **Built**: FileShare devices over BLE (in the app) | No |
 
-Recommendation: do **Bluetooth OPP on Linux** (send and receive) and
-**OPP send on Windows and Android** as an optional daemon extension, plus
-BLE-based discovery of other FileShare devices. Do **not** build AirDrop
-interop now: the only open path (AWDL on Linux) needs special hardware and
-root, and breaks the machine's Wi-Fi while it runs. Revisit when Apple's
-DMA obligations produce documented file-transfer interop (below).
+Bluetooth: built as above (Object Push on Linux and Windows, the system's
+share on Android, BLE discovery of FileShare devices everywhere but the
+browser). AirDrop: do **not** build it now: the only open path (AWDL on
+Linux) needs special hardware and root, and breaks the machine's Wi-Fi
+while it runs. Revisit when Apple's DMA obligations produce documented
+file-transfer interop (below).
 
 ## AirDrop
 
@@ -144,14 +145,69 @@ Bluetooth), handing over to Wi-Fi, the LAN or a relay for the transfer.
 That is a new `Discovery` backend publishing a short signed hint, feasible
 on every platform but the browser.
 
-### Plan if we do it
+### What's built
 
-1. Daemon extension `bluetooth-opp` (Linux first): discovery of OPP
-   devices into *Nearby* as a new peer kind, `send` to them, and incoming
-   pushes as offers (unverified, never auto-accepted, size-capped).
-2. Windows: send-only, then try receiving.
-3. Android: "Send via Bluetooth" hands off to the system.
-4. BLE discovery of FileShare devices as its own backend.
+Crate `fileshare-bluetooth`, part of `fileshared` and the apps (daemon
+feature `bluetooth`, on by default). Both parts are off until turned on in
+Settings, and follow the switches while running.
+
+**Object Push** (`opp.rs`, `obex.rs`). FileShare speaks OBEX itself (a
+small codec: CONNECT, PUT, DISCONNECT, ABORT) over an RFCOMM link the
+platform gives it, so `obexd` isn't needed and pushes go through the usual
+offer flow.
+
+* Sending: `fsh send FILE --to bluetooth://AA:BB:CC:DD:EE:FF`, or a device
+  under *Bluetooth* in the app (paired devices that offer OPP, phones and
+  computers; *Look for devices* also scans). Folders go file by file. Each
+  file waits for the other side to accept; a refusal ends the transfer as
+  declined, and a failed one can be retried.
+* Receiving (`[bluetooth] receive = true`): the first object of a
+  connection becomes an offer like any other, never auto-accepted; once
+  accepted, the rest of that connection joins it. Unanswered offers are
+  declined after 100 s. Files are staged next to their destination, synced,
+  then renamed to a name that doesn't exist yet (`a (1).txt`); nothing is
+  overwritten. Objects without a length are capped at 4 GiB.
+* Linux: BlueZ over D-Bus (`zbus`): `ProfileManager1.RegisterProfile` for
+  the OPP client and server roles, `Device1.ConnectProfile` to connect, and
+  the socket BlueZ hands to `Profile1.NewConnection`. If `obexd` already
+  serves OPP, receiving reports it.
+* Windows: WinRT `RfcommDeviceService` and `StreamSocket` to send;
+  `RfcommServiceProvider` with our own SDP record to receive, which may
+  lose to Windows' own receiver (`fsquirt`) when that is open.
+* Android: no API for Object Push, so the app hands files to the system's
+  Bluetooth sharing (`bluetooth.share`, `BluetoothShare.kt`), which asks
+  for a device. Receiving stays with the system.
+
+Transfers show up next to FileShare's own, with `bluetooth://ADDRESS` as
+the fingerprint. They have no safety words, pause, speed limits or file
+choice: Object Push has none of that.
+
+**Finding FileShare devices over Bluetooth LE** (`ble.rs`,
+`[discovery] bluetooth = true`). A `Discovery` backend: each device
+advertises service `625bd8b3-5bcd-4551-8eae-e6c071fe214b` and serves its
+signed peer record from one readable characteristic
+(`625bd8b4-…`), re-signed with as many addresses as fit 512 bytes (relays
+first, then hole-punched and direct ones). Devices scan for the service,
+read each one found at most once a minute, check the signature, and list
+it under *Nearby* for 150 s; the transfer itself goes over Wi-Fi, the LAN
+or a relay as usual. Anyone nearby can read the device's name and key,
+which is why it is off by default.
+
+* Linux: BlueZ `GattManager1`, `LEAdvertisingManager1` and a filtered LE
+  scan. Windows: `GattServiceProvider` and `BluetoothLEAdvertisementWatcher`.
+  iOS and macOS: Core Bluetooth (in the app only: a process without
+  `NSBluetoothAlwaysUsageDescription` would be killed, so `fileshared` on
+  macOS reports it can't; iOS only while the app is open). Android:
+  `BleBridge.kt`, asking for *Nearby devices* when turned on.
+
+**IPC**: `bluetooth.status`, `bluetooth.devices`, `bluetooth.share` (see
+`IPC.md`). **CLI**: `fsh bluetooth [status|devices --scan]`.
+
+**Tested**: the OBEX codec, Object Push end to end over in-memory links
+(accepting, declining, retrying, no overwrites, cleanup), record trimming
+and verification, unit tests; registration of both roles and the LE
+service on a real BlueZ adapter. Not yet tried against another device;
+Windows, Apple and Android are checked by compiling.
 
 [apple-sec]: https://support.apple.com/guide/security/sec2261183f4/web
 [opendrop]: https://pypi.org/project/opendrop/

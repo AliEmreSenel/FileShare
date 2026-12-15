@@ -12,6 +12,9 @@
 	<array>
 		<string>_fileshare._udp</string>
 	</array>
+	<!-- Finding FileShare devices over Bluetooth, when turned on in Settings. -->
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Find nearby FileShare devices over Bluetooth, even without Wi-Fi.</string>
 	<!-- Received files show up in the Files app. -->
 	<key>UIFileSharingEnabled</key>
 	<true/>

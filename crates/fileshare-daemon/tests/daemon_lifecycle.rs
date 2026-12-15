@@ -163,5 +163,12 @@ async fn daemon_in_an_app_serves_relay_methods_and_ipc() {
         .await
         .unwrap();
     assert!(listed.is_object(), "relay.list over IPC: {listed}");
+    // Bluetooth answers whether or not this machine has any: off by default.
+    let bt = client
+        .call_ext("bluetooth.status", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(bt["discovering"], false, "bluetooth.status: {bt}");
+    assert_eq!(bt["receiving"], false, "bluetooth.status: {bt}");
     daemon.shutdown();
 }
