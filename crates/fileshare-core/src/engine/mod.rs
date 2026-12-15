@@ -21,6 +21,7 @@ pub mod activity;
 pub mod events;
 mod fsio;
 mod limits;
+pub use fsio::unique_path;
 pub use limits::SharedPolicy;
 
 pub use events::{

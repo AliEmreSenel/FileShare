@@ -93,7 +93,7 @@
             <Avatar name={p.name} seed={p.key} size={36} online={p.online} />
             <span class="cell-main">
               <span class="cell-title">{p.name}</span>
-              <span class="cell-sub">{p.kind === 'blip' ? 'Blip' : p.kind === 'nearby' ? 'Nearby' : p.online ? 'Online' : 'Device'}</span>
+              <span class="cell-sub">{p.kind === 'blip' ? 'Blip' : p.kind === 'bluetooth' ? 'Bluetooth' : p.kind === 'nearby' ? 'Nearby' : p.online ? 'Online' : 'Device'}</span>
             </span>
           </button>
         {/each}
@@ -136,7 +136,8 @@
       {/if}
     </div>
 
-    {#if recipient.kind !== 'blip'}
+    <!-- Notes and identities are FileShare's: Blip and Bluetooth have neither. -->
+    {#if recipient.kind === 'device' || recipient.kind === 'nearby'}
       {#if identities.length > 1}
         <div class="group" style="margin-top:16px">
           <label class="cell">
@@ -151,7 +152,7 @@
         </div>
       {/if}
       <input class="input note" placeholder="Add a note (optional)" maxlength="500" bind:value={message} />
-    {:else if extAccounts.length > 1}
+    {:else if recipient.kind === 'blip' && extAccounts.length > 1}
       <div class="group" style="margin-top:16px">
         <label class="cell">
           <span class="cell-main"><span class="cell-title">Send from account</span></span>
@@ -172,7 +173,7 @@
         disabled={sending || paths.length === 0}
         onclick={send}
       >
-        {sending ? 'Sending…' : `Send to ${recipient.name}`}
+        {sending ? 'Sending…' : recipient.kind === 'bluetooth' && !recipient.bluetooth ? 'Send via Bluetooth' : `Send to ${recipient.name}`}
       </button>
     </svelte:fragment>
   </Sheet>

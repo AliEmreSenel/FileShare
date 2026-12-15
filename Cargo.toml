@@ -7,6 +7,7 @@ members = [
     "crates/fileshare-nat",
     "crates/fileshare-webrtc",
     "crates/fileshare-discovery",
+    "crates/fileshare-bluetooth",
     "crates/fileshare-netsim",
     "crates/fileshare-ipc",
     "crates/fileshare-daemon",
