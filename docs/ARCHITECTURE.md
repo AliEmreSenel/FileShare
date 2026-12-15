@@ -38,7 +38,7 @@ secure-channel suites and user interfaces.
 | `fileshare-tui` | Full-screen terminal UI over IPC. |
 | `fileshare-server` | Public server: the legacy web upload/download routes (unchanged), the v2 browser P2P page, rendezvous/relay, STUN/TURN, and the mailbox. One binary, each part toggled in config. |
 | `apps/desktop` | Tauri 2 GUI for desktop and mobile. |
-| `formal/` | ProVerif/Tamarin models of the handshake and transfer protocol. Kani harnesses live next to the code. |
+| `formal/` | ProVerif models of the handshake, code pairing and signed manifests (see its README). There are no Tamarin models or Kani proofs. |
 
 ## Extension rules
 
@@ -65,3 +65,31 @@ secure-channel suites and user interfaces.
    case-collisions) and files never overwrite existing ones.
 5. Nothing is accepted without consent, except from peers the user marked
    verified and auto-accept.
+
+## Phones in the background
+
+* **Android**: while a transfer runs, a foreground service of type
+  `dataSync` (`TransferService`) keeps the process alive and shows its
+  progress. It stops when nothing is active, and after Android's daily
+  six-hour `dataSync` limit. The app holds a Wi-Fi multicast lock so LAN
+  discovery receives mDNS and broadcast replies.
+* **iOS**: a running transfer gets a background grace period, then a
+  `BGContinuedProcessingTask` on iOS 26. Nearby discovery uses the system's
+  Bonjour (DNS-SD) API, which needs only `NSBonjourServices` and the
+  local-network prompt, not Apple's restricted multicast entitlement.
+* **Waking a phone for an incoming offer is not implemented.** A suspended
+  app can't answer a dial, so a sender's offer waits until the receiver
+  opens the app, or goes to the offline mailbox. Waking it needs a push
+  channel: APNs for iOS (an Apple developer key held by the server
+  operator), and FCM or UnifiedPush for Android. The design would be for
+  the rendezvous server to send a content-free push ("someone is trying to
+  reach you") when a peer dials an absent registration or deposits into its
+  mailbox. The phone would register its push token with that server only,
+  and the push would carry no sender or file details, so the server and
+  push provider learn only that a wake-up happened. iOS limits silent pushes, so a visible notification is the
+  reliable form there.
+
+## Interoperability with AirDrop and Bluetooth
+
+See [INTEROP-AIRDROP-BLUETOOTH.md](INTEROP-AIRDROP-BLUETOOTH.md) for what is
+feasible on each platform and the recommended order of work.
