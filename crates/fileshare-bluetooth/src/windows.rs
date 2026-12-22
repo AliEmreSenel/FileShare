@@ -3,7 +3,7 @@
 //! service provider and an advertisement watcher.
 
 use crate::{
-    ble::{Beacon, Shared, RECORD_UUID, SERVICE_UUID},
+    ble::{Beacon, Health, Running, Shared, RECORD_UUID, SERVICE_UUID},
     Adapter, BoxLink, Device, Incoming, Listening, Radio,
 };
 use async_trait::async_trait;
@@ -18,7 +18,7 @@ use windows::{
         Bluetooth::{
             Advertisement::{
                 BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementWatcher,
-                BluetoothLEScanningMode,
+                BluetoothLEAdvertisementWatcherStatus, BluetoothLEScanningMode,
             },
             BluetoothAdapter, BluetoothAddressType, BluetoothCacheMode, BluetoothDevice,
             BluetoothError, BluetoothLEDevice, BluetoothMajorClass,
@@ -343,6 +343,19 @@ struct BeaconGuard {
     _record: GattLocalCharacteristic,
 }
 
+impl Running for BeaconGuard {
+    fn health(&self) -> Health {
+        // Turning Bluetooth off aborts the watcher.
+        match self.watcher.Status() {
+            Ok(
+                BluetoothLEAdvertisementWatcherStatus::Created
+                | BluetoothLEAdvertisementWatcherStatus::Started,
+            ) => Health::Working,
+            _ => Health::Stopped,
+        }
+    }
+}
+
 impl Drop for BeaconGuard {
     fn drop(&mut self) {
         let _ = self.provider.StopAdvertising();
@@ -352,16 +365,22 @@ impl Drop for BeaconGuard {
 
 #[async_trait]
 impl Beacon for WinBeacon {
-    async fn start(&self, shared: Arc<Shared>) -> io::Result<Listening> {
+    async fn start(&self, shared: Arc<Shared>) -> io::Result<Box<dyn Running>> {
         mta();
         let made = GattServiceProvider::CreateAsync(guid(SERVICE_UUID))
             .map_err(err)?
             .await
             .map_err(err)?;
-        if made.Error().map_err(err)? != BluetoothError::Success {
-            return Err(io::Error::other(
-                "This Bluetooth adapter can't be found by other devices (no peripheral role)",
-            ));
+        match made.Error().map_err(err)? {
+            BluetoothError::Success => {}
+            BluetoothError::RadioNotAvailable => {
+                return Err(io::Error::other("Bluetooth is off"));
+            }
+            _ => {
+                return Err(io::Error::other(
+                    "This Bluetooth adapter can't be found by other devices (no peripheral role)",
+                ))
+            }
         }
         let provider = made.ServiceProvider().map_err(err)?;
         let params = GattLocalCharacteristicParameters::new().map_err(err)?;
@@ -420,7 +439,8 @@ impl Beacon for WinBeacon {
                       args: Ref<BluetoothLEAdvertisementReceivedEventArgs>| {
                     let args = args.ok()?;
                     let (address, kind) = (args.BluetoothAddress()?, args.BluetoothAddressType()?);
-                    if !shared.should_read(&format_address(address)) {
+                    let from = format_address(address);
+                    if !shared.should_read(&from) {
                         return Ok(());
                     }
                     let (shared, reads) = (shared.clone(), reads.clone());
@@ -429,7 +449,7 @@ impl Beacon for WinBeacon {
                         let _one = reads.acquire().await;
                         match read_record(address, kind).await {
                             Ok(value) => {
-                                shared.found(&value);
+                                shared.found(&from, &value);
                             }
                             Err(e) => {
                                 tracing::debug!(error = %e, "couldn't read a FileShare record")

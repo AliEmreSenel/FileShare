@@ -112,7 +112,7 @@ lan = true
 mainline = false      # opt-in: publishes your addresses to a public DHT
 kad = false
 nostr = false
-bluetooth = false     # opt-in: be found by FileShare devices nearby over Bluetooth LE
+bluetooth = true      # find, and be found by, FileShare devices nearby over Bluetooth LE
 
 [bluetooth]
 receive = false       # take files sent with "Send via Bluetooth" (asks first)

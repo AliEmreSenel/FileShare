@@ -104,7 +104,7 @@ pushes files to that device, incoming pushes arrive as `OfferReceived`
 (never auto-accepted), and their `peer_fingerprint` is `bluetooth://` and
 the address. Accept, reject, cancel, retry (sender) and remove work;
 pause, speed limits and choosing files don't. Config: `bluetooth.receive`
-and `discovery.bluetooth` (both off by default, applied within seconds).
+(off by default) and `discovery.bluetooth` (on); both apply within seconds.
 
 | method | params | result |
 | --- | --- | --- |

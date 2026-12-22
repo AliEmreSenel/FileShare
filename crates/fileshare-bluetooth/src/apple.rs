@@ -2,10 +2,7 @@
 //! other FileShare devices as a central. Everything runs on one serial
 //! dispatch queue; the delegate is only touched there.
 
-use crate::{
-    ble::{Beacon, Shared, RECORD_UUID, SERVICE_UUID},
-    Listening,
-};
+use crate::ble::{Beacon, Health, Running, Shared, RECORD_UUID, SERVICE_UUID};
 use async_trait::async_trait;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::{
@@ -16,10 +13,11 @@ use objc2::{
 };
 use objc2_core_bluetooth::{
     CBATTError, CBATTRequest, CBAdvertisementDataServiceUUIDsKey, CBAttributePermissions,
-    CBCentralManager, CBCentralManagerDelegate, CBCentralManagerScanOptionAllowDuplicatesKey,
-    CBCharacteristic, CBCharacteristicProperties, CBManagerState, CBMutableCharacteristic,
-    CBMutableService, CBPeripheral, CBPeripheralDelegate, CBPeripheralManager,
-    CBPeripheralManagerDelegate, CBService, CBUUID,
+    CBCentralManager, CBCentralManagerDelegate, CBCentralManagerOptionShowPowerAlertKey,
+    CBCentralManagerScanOptionAllowDuplicatesKey, CBCharacteristic, CBCharacteristicProperties,
+    CBManager, CBManagerAuthorization, CBManagerState, CBMutableCharacteristic, CBMutableService,
+    CBPeripheral, CBPeripheralDelegate, CBPeripheralManager, CBPeripheralManagerDelegate,
+    CBPeripheralManagerOptionShowPowerAlertKey, CBService, CBUUID,
 };
 use objc2_foundation::{
     ns_string, NSArray, NSBundle, NSData, NSDictionary, NSError, NSNumber, NSObject,
@@ -32,7 +30,6 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::sync::oneshot;
 
 /// Reads at once, and how long one may take before it's given up.
 const READS: usize = 2;
@@ -42,8 +39,8 @@ struct Ivars {
     shared: Arc<Shared>,
     service: Retained<CBUUID>,
     record: Retained<CBUUID>,
-    /// The central's first state, for `start` to wait on.
-    ready: Mutex<Option<oneshot::Sender<CBManagerState>>>,
+    /// The central's last state.
+    state: Arc<Mutex<CBManagerState>>,
     central: OnceCell<Retained<CBCentralManager>>,
     /// Devices being read, by Core Bluetooth's identifier for them.
     reading: RefCell<HashMap<String, (Retained<CBPeripheral>, Instant)>>,
@@ -105,9 +102,7 @@ define_class!(
         #[unsafe(method(centralManagerDidUpdateState:))]
         fn central_manager_did_update_state(&self, central: &CBCentralManager) {
             let state = unsafe { central.state() };
-            if let Some(tx) = self.ivars().ready.lock().unwrap().take() {
-                let _ = tx.send(state);
-            }
+            *self.ivars().state.lock().unwrap() = state;
             if state == CBManagerState::PoweredOn {
                 let uuids = NSArray::from_slice(&[&*self.ivars().service]);
                 let yes = NSNumber::numberWithBool(true);
@@ -229,7 +224,8 @@ define_class!(
         ) {
             if error.is_none() {
                 if let Some(value) = unsafe { characteristic.value() } {
-                    self.ivars().shared.found(&value.to_vec());
+                    let id = unsafe { peripheral.identifier() }.UUIDString().to_string();
+                    self.ivars().shared.found(&id, &value.to_vec());
                 }
             }
             self.hang_up(peripheral);
@@ -243,13 +239,13 @@ fn same(a: &CBUUID, b: &CBUUID) -> bool {
 }
 
 impl Delegate {
-    fn new(shared: Arc<Shared>, ready: oneshot::Sender<CBManagerState>) -> Retained<Self> {
+    fn new(shared: Arc<Shared>, state: Arc<Mutex<CBManagerState>>) -> Retained<Self> {
         let uuid = |s: &str| unsafe { CBUUID::UUIDWithString(&NSString::from_str(s)) };
         let this = Self::alloc().set_ivars(Ivars {
             shared,
             service: uuid(SERVICE_UUID),
             record: uuid(RECORD_UUID),
-            ready: Mutex::new(Some(ready)),
+            state,
             central: OnceCell::new(),
             reading: RefCell::default(),
         });
@@ -293,7 +289,7 @@ impl Delegate {
 }
 
 /// The managers and their delegate. Only touched on `queue`.
-struct Running {
+struct Managers {
     delegate: Retained<Delegate>,
     peripheral: Retained<CBPeripheralManager>,
 }
@@ -306,22 +302,47 @@ unsafe impl<T> Sync for OnQueue<T> {}
 
 struct Guard {
     queue: DispatchRetained<DispatchQueue>,
-    running: Option<OnQueue<Running>>,
+    managers: Option<OnQueue<Managers>>,
+    state: Arc<Mutex<CBManagerState>>,
+}
+
+impl Running for Guard {
+    /// The managers follow Bluetooth and the permission by themselves, so
+    /// they are never made again: that would ask or warn again.
+    fn health(&self) -> Health {
+        let why = match *self.state.lock().unwrap() {
+            CBManagerState::PoweredOn => return Health::Working,
+            _ if asking() => "Allow FileShare to use Bluetooth to find devices nearby",
+            CBManagerState::PoweredOff => "Bluetooth is off",
+            CBManagerState::Unauthorized => {
+                "FileShare isn't allowed to use Bluetooth (see Settings → Privacy → Bluetooth)"
+            }
+            CBManagerState::Unsupported => "This device doesn't have Bluetooth LE",
+            _ => "Bluetooth isn't ready yet",
+        };
+        Health::Waiting(why.into())
+    }
+}
+
+/// Whether the user hasn't answered the system's Bluetooth question yet.
+fn asking() -> bool {
+    let answer = unsafe { CBManager::authorization_class() };
+    answer == CBManagerAuthorization::NotDetermined
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        let Some(running) = self.running.take() else {
+        let Some(managers) = self.managers.take() else {
             return;
         };
         // Stop and release everything on the queue, so no callback runs
         // half-way through.
         self.queue.exec_sync(move || {
-            let running = running;
-            let Running {
+            let managers = managers;
+            let Managers {
                 delegate,
                 peripheral,
-            } = running.0;
+            } = managers.0;
             unsafe {
                 peripheral.stopAdvertising();
                 peripheral.removeAllServices();
@@ -340,7 +361,7 @@ pub struct CoreBluetooth;
 
 #[async_trait]
 impl Beacon for CoreBluetooth {
-    async fn start(&self, shared: Arc<Shared>) -> io::Result<Listening> {
+    async fn start(&self, shared: Arc<Shared>) -> io::Result<Box<dyn Running>> {
         // Without a usage description the system kills the process on
         // first use (a command-line fileshared has none).
         let described = NSBundle::mainBundle()
@@ -352,49 +373,46 @@ impl Beacon for CoreBluetooth {
             ));
         }
         let queue = DispatchQueue::new("io.fileshare.bluetooth", None);
-        let (tx, rx) = oneshot::channel();
-        let mut running = None;
-        let slot = OnQueue(&mut running);
-        let shared = OnQueue(shared);
+        let state = Arc::new(Mutex::new(CBManagerState::Unknown));
+        let mut managers = None;
+        let slot = OnQueue(&mut managers);
+        let shared = OnQueue((shared, state.clone()));
         let on = OnQueue(queue.clone());
+        // The first one asks for the permission.
         queue.exec_sync(move || {
             let (slot, shared, queue) = (slot, shared, on.0);
-            let delegate = Delegate::new(shared.0, tx);
+            let (shared, state) = shared.0;
+            let delegate = Delegate::new(shared, state);
+            // Settings says so when Bluetooth is off; no system alert.
+            let no = NSNumber::numberWithBool(false);
+            let no: &AnyObject = &no;
+            let quiet = |key: &NSString| NSDictionary::from_slices(&[key], &[no]);
             let central = unsafe {
-                CBCentralManager::initWithDelegate_queue(
+                CBCentralManager::initWithDelegate_queue_options(
                     CBCentralManager::alloc(),
                     Some(ProtocolObject::from_ref(&*delegate)),
                     Some(&queue),
-                )
-            };
-            let peripheral = unsafe {
-                CBPeripheralManager::initWithDelegate_queue(
-                    CBPeripheralManager::alloc(),
-                    Some(ProtocolObject::from_ref(&*delegate)),
-                    Some(&queue),
+                    Some(&quiet(CBCentralManagerOptionShowPowerAlertKey)),
                 )
             };
             let _ = delegate.ivars().central.set(central);
-            *slot.0 = Some(OnQueue(Running {
+            let peripheral = unsafe {
+                CBPeripheralManager::initWithDelegate_queue_options(
+                    CBPeripheralManager::alloc(),
+                    Some(ProtocolObject::from_ref(&*delegate)),
+                    Some(&queue),
+                    Some(&quiet(CBPeripheralManagerOptionShowPowerAlertKey)),
+                )
+            };
+            *slot.0 = Some(OnQueue(Managers {
                 delegate,
                 peripheral,
             }));
         });
-        let guard = Guard { queue, running };
-        let state = tokio::time::timeout(Duration::from_secs(5), rx)
-            .await
-            .map_err(|_| io::Error::other("Bluetooth didn't answer"))?
-            .map_err(|_| io::Error::other("Bluetooth didn't answer"))?;
-        match state {
-            CBManagerState::PoweredOn => Ok(Box::new(guard)),
-            CBManagerState::PoweredOff => Err(io::Error::other("Bluetooth is off")),
-            CBManagerState::Unauthorized => Err(io::Error::other(
-                "FileShare isn't allowed to use Bluetooth (see Settings → Privacy → Bluetooth)",
-            )),
-            CBManagerState::Unsupported => {
-                Err(io::Error::other("This device doesn't have Bluetooth LE"))
-            }
-            _ => Err(io::Error::other("Bluetooth isn't ready yet")),
-        }
+        Ok(Box::new(Guard {
+            queue,
+            managers,
+            state,
+        }))
     }
 }

@@ -54,7 +54,7 @@ object BleBridge {
 
     @JvmStatic external fun served(): ByteArray?
     @JvmStatic external fun shouldRead(address: String): Boolean
-    @JvmStatic external fun found(value: ByteArray)
+    @JvmStatic external fun found(address: String, value: ByteArray)
 
     /** The activity on screen, to ask for permissions from. */
     @JvmStatic var activity: WeakReference<Activity>? = null
@@ -109,6 +109,11 @@ object BleBridge {
         }
     }
 
+    /** False once Bluetooth was turned off, which ends everything here. */
+    @JvmStatic
+    fun running(): Boolean =
+        app.getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == true
+
     @JvmStatic
     fun stop() {
         try {
@@ -158,7 +163,7 @@ object BleBridge {
         }
         scan.startScan(
             listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE)).build()),
-            ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_POWER).build(),
+            ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_BALANCED).build(),
             scanCallback,
         )
         scanner = scan
@@ -238,7 +243,7 @@ object BleBridge {
 
     private fun read(gatt: BluetoothGatt, value: ByteArray?, status: Int) {
         if (status == BluetoothGatt.GATT_SUCCESS && value != null && value.isNotEmpty()) {
-            try { found(value) } catch (_: Throwable) {}
+            try { found(gatt.device.address, value) } catch (_: Throwable) {}
         }
         main.post { done(gatt) }
     }

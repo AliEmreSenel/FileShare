@@ -3,10 +3,7 @@
 //! the ones it reads. Files go through the system's own Bluetooth sharing
 //! ([`share`]): Android has no API for Object Push.
 
-use crate::{
-    ble::{Beacon, Shared},
-    Listening,
-};
+use crate::ble::{Beacon, Health, Running, Shared};
 use async_trait::async_trait;
 use jni::{
     objects::{JByteArray, JClass, JObject, JString, JValue},
@@ -73,9 +70,21 @@ fn outcome(env: &mut JNIEnv, value: JObject) -> jni::errors::Result<Result<(), S
 
 pub struct AndroidBeacon;
 
-struct Running;
+struct Started;
 
-impl Drop for Running {
+impl Running for Started {
+    fn health(&self) -> Health {
+        let running = call("io.fileshare.desktop.BleBridge", |env, class, _| {
+            env.call_static_method(class, "running", "()Z", &[])?.z()
+        });
+        match running {
+            Ok(false) => Health::Stopped,
+            _ => Health::Working,
+        }
+    }
+}
+
+impl Drop for Started {
     fn drop(&mut self) {
         let _ = call("io.fileshare.desktop.BleBridge", |env, class, _| {
             env.call_static_method(class, "stop", "()V", &[])?;
@@ -87,7 +96,7 @@ impl Drop for Running {
 
 #[async_trait]
 impl Beacon for AndroidBeacon {
-    async fn start(&self, shared: Arc<Shared>) -> io::Result<Listening> {
+    async fn start(&self, shared: Arc<Shared>) -> io::Result<Box<dyn Running>> {
         *SHARED.lock().unwrap() = Some(shared);
         let started = tokio::task::spawn_blocking(|| {
             call("io.fileshare.desktop.BleBridge", |env, class, context| {
@@ -105,7 +114,7 @@ impl Beacon for AndroidBeacon {
         .await
         .map_err(io::Error::other)??;
         match started {
-            Ok(()) => Ok(Box::new(Running)),
+            Ok(()) => Ok(Box::new(Started)),
             Err(why) => {
                 *SHARED.lock().unwrap() = None;
                 Err(io::Error::other(why))
@@ -170,14 +179,18 @@ pub extern "system" fn Java_io_fileshare_desktop_BleBridge_shouldRead(
     }
 }
 
-/// `BleBridge.found(value)`: a record read from another device.
+/// `BleBridge.found(address, value)`: a record read from another device.
 #[no_mangle]
 pub extern "system" fn Java_io_fileshare_desktop_BleBridge_found(
-    env: JNIEnv,
+    mut env: JNIEnv,
     _class: JClass,
+    address: JString,
     value: JByteArray,
 ) {
+    let Ok(address) = env.get_string(&address).map(String::from) else {
+        return;
+    };
     if let (Some(s), Ok(bytes)) = (shared(), env.convert_byte_array(&value)) {
-        s.found(&bytes);
+        s.found(&address, &bytes);
     }
 }

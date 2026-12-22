@@ -148,10 +148,12 @@
     record: r,
   }));
   // Bluetooth: devices that take files (paired ones, and any found by
-  // looking), or on Android the system's own Bluetooth sharing.
+  // looking), or on Android the system's own Bluetooth sharing. One that runs
+  // FileShare is under Nearby, where files take the faster network; without
+  // a network, Bluetooth is all there is.
   $: btShown = !!bt && (bt.system_share || (bt.files && !!bt.adapter));
   $: btPeople = [
-    ...btDevices.map<Person>((d) => ({
+    ...btDevices.filter((d) => !d.peer || !navigator.onLine).map<Person>((d) => ({
       key: `bt:${d.address}`,
       kind: 'bluetooth',
       name: d.name?.trim() || d.address,
@@ -455,8 +457,8 @@
       })
     );
 
-    // Every 2 s: Blip status while it is still connecting. Every 8 s: the
-    // slower lists and the Blip status otherwise.
+    // Every 2 s: who is nearby, and Blip status while it is still
+    // connecting. Every 8 s: the slower lists and the Blip status otherwise.
     let ticks = 0;
     timer = setInterval(async () => {
       ticks += 1;
@@ -464,8 +466,8 @@
       if (connecting || ticks % 4 === 0) {
         if (blip?.available) blip = await api.blipStatus().catch(() => blip);
       }
-      if (ticks % 4 !== 0) return;
       nearby = await api.listNearbyPeers().catch(() => nearby);
+      if (ticks % 4 !== 0) return;
       if (blip?.logged_in) blipPeople = await api.blipPeople().catch(() => blipPeople);
       await loadBluetooth();
     }, 2000);
@@ -578,6 +580,11 @@
               {/each}
             </div>
           {/if}
+        {/if}
+        {#if nearbyPeople.length === 0 && (bt?.discovering || bt?.discovery_problem)}
+          <p class="nearby-note muted">
+            {bt.discovering ? 'Looking for devices nearby that have FileShare open…' : bt.discovery_problem}
+          </p>
         {/if}
 
         {#if btShown}
@@ -905,6 +912,11 @@
 
   .empty .btn {
     margin-top: 12px;
+  }
+
+  .nearby-note {
+    margin: 14px 16px 0;
+    font-size: 14px;
   }
 
   .hint {

@@ -56,10 +56,7 @@ async fn connect_backend(args: &Args) -> Result<(Arc<dyn Backend>, bool, PathBuf
     let identity =
         Identity::load_or_create(&state.join("identity.key")).map_err(|e| e.to_string())?;
     let mut cfg = fileshare_core::engine::NodeConfig::new(state, download.clone());
-    cfg.display_name = std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .ok()
-        .filter(|s| !s.trim().is_empty());
+    cfg.display_name = fileshare_ipc::hostname();
     let tcp: Arc<dyn Transport> = Arc::new(TcpTransport {
         bind: "0.0.0.0:0".parse().expect("valid bind addr"),
     });

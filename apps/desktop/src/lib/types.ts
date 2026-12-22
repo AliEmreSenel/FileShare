@@ -285,6 +285,8 @@ export interface BluetoothDevice {
   paired: boolean;
   /** 'phone', 'computer', ... */
   kind: string | null;
+  /** It runs FileShare: sent to this peer, files go over Wi-Fi or the internet. */
+  peer?: string | null;
 }
 
 /** Anyone the user can send to, whatever network reaches them. */

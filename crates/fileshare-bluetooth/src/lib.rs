@@ -68,6 +68,16 @@ pub struct Device {
     pub kind: Option<String>,
 }
 
+/// A [`Device`] as `bluetooth.devices` lists it.
+#[derive(Serialize)]
+struct Listed {
+    #[serde(flatten)]
+    device: Device,
+    /// It runs FileShare and is nearby: sent to this, files go over Wi-Fi or
+    /// the internet instead, faster and from any distance.
+    peer: Option<fileshare_core::PeerId>,
+}
+
 /// The platform's Bluetooth Classic, as Object Push needs it.
 #[async_trait]
 pub trait Radio: Send + Sync + 'static {
@@ -202,7 +212,11 @@ impl MethodHandler for Bluetooth {
                     .await
                     .map_err(|e| IpcError::Protocol(e.to_string()))?;
                 opp.learn_names(&devices);
-                Ok(serde_json::to_value(devices)?)
+                let listed = devices.into_iter().map(|device| Listed {
+                    peer: (self.ble.as_ref()).and_then(|b| b.peer_at(&device.address)),
+                    device,
+                });
+                Ok(serde_json::to_value(listed.collect::<Vec<_>>())?)
             }
             "bluetooth.share" => {
                 let p: ShareParams = serde_json::from_value(params)

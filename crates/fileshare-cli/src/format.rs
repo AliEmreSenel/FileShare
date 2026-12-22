@@ -635,7 +635,7 @@ pub fn format_bluetooth_devices(v: &serde_json::Value) -> String {
         let s = |k: &str| d.get(k).and_then(|x| x.as_str()).unwrap_or("");
         let paired = d.get("paired").and_then(|x| x.as_bool()) == Some(true);
         out.push_str(&format!(
-            "bluetooth://{}  {:24}  {}{}\n",
+            "bluetooth://{}  {:24}  {}{}{}\n",
             s("address"),
             if s("name").is_empty() {
                 "<unnamed>"
@@ -647,7 +647,11 @@ pub fn format_bluetooth_devices(v: &serde_json::Value) -> String {
             } else {
                 s("kind")
             },
-            if paired { ", paired" } else { "" }
+            if paired { ", paired" } else { "" },
+            match s("peer") {
+                "" => String::new(),
+                peer => format!(", runs FileShare (faster: --to {peer})"),
+            }
         ));
     }
     out

@@ -148,8 +148,9 @@ on every platform but the browser.
 ### What's built
 
 Crate `fileshare-bluetooth`, part of `fileshared` and the apps (daemon
-feature `bluetooth`, on by default). Both parts are off until turned on in
-Settings, and follow the switches while running.
+feature `bluetooth`, on by default). Finding FileShare devices is on by
+default, receiving files from anything else is not; both follow their
+switches in Settings while running.
 
 **Object Push** (`opp.rs`, `obex.rs`). FileShare speaks OBEX itself (a
 small codec: CONNECT, PUT, DISCONNECT, ABORT) over an RFCOMM link the
@@ -190,15 +191,22 @@ signed peer record from one readable characteristic
 first, then hole-punched and direct ones). Devices scan for the service,
 read each one found at most once a minute, check the signature, and list
 it under *Nearby* for 150 s; the transfer itself goes over Wi-Fi, the LAN
-or a relay as usual. Anyone nearby can read the device's name and key,
-which is why it is off by default.
+or a relay as usual. Anyone nearby can read the device's name and key, as
+on the LAN; the switch in Settings turns it off. Scanning never pauses, and
+starts again by itself after Bluetooth was off or restarted.
 
-* Linux: BlueZ `GattManager1`, `LEAdvertisingManager1` and a filtered LE
-  scan. Windows: `GattServiceProvider` and `BluetoothLEAdvertisementWatcher`.
-  iOS and macOS: Core Bluetooth (in the app only: a process without
+* Linux: BlueZ `GattManager1`, `LEAdvertisingManager1` and an
+  `AdvertisementMonitor1`: the controller listens for the service passively,
+  so other programs' scans aren't affected. Without one, a filtered LE
+  scan. A device that reads our record is read back over the same
+  connection: that is how a paired phone is found, as its changing
+  addresses hide it from controllers that do the monitoring.
+* Windows: `GattServiceProvider` and `BluetoothLEAdvertisementWatcher`.
+* iOS and macOS: Core Bluetooth (in the app only: a process without
   `NSBluetoothAlwaysUsageDescription` would be killed, so `fileshared` on
-  macOS reports it can't; iOS only while the app is open). Android:
-  `BleBridge.kt`, asking for *Nearby devices* when turned on.
+  macOS reports it can't; iOS only while the app is open).
+* Android: `BleBridge.kt`. Both phones ask for the permission the first
+  time.
 
 **IPC**: `bluetooth.status`, `bluetooth.devices`, `bluetooth.share` (see
 `IPC.md`). **CLI**: `fsh bluetooth [status|devices --scan]`.
@@ -206,8 +214,16 @@ which is why it is off by default.
 **Tested**: the OBEX codec, Object Push end to end over in-memory links
 (accepting, declining, retrying, no overwrites, cleanup), record trimming
 and verification, unit tests; registration of both roles and the LE
-service on a real BlueZ adapter. Not yet tried against another device;
-Windows, Apple and Android are checked by compiling.
+service on a real BlueZ adapter. Discovery between a Linux laptop and an
+iPhone on different networks, in both directions. Object Push hasn't been
+tried against another device yet; Windows, macOS and Android are checked by
+compiling.
+
+**If a phone is seen but never listed**: some adapters lose every LE link
+that moves to the 2M PHY (seen on a Realtek RTL8852, USB 0bda:2852: the
+link dies right after `LE PHY Update Complete` in `btmon`). Selecting the
+PHYs without `LE2MTX LE2MRX` in `btmgmt phy` avoids it until the adapter
+restarts.
 
 [apple-sec]: https://support.apple.com/guide/security/sec2261183f4/web
 [opendrop]: https://pypi.org/project/opendrop/

@@ -19,3 +19,29 @@ pub use error::{codes, IpcError, Result};
 pub use protocol::*;
 pub use qr::{format_code_qr, format_peer_qr, parse_qr_uri, ParsedQr};
 pub use server::IpcServer;
+
+/// This computer's name, to go by until the user picks another. `None`
+/// where the system has none worth showing (phones say `localhost`).
+pub fn hostname() -> Option<String> {
+    let env = |name| std::env::var(name).ok();
+    env("HOSTNAME")
+        .or_else(|| env("COMPUTERNAME"))
+        .or_else(system_hostname)
+        .map(|s| s.trim().trim_end_matches(".local").to_string())
+        .filter(|s| !s.is_empty() && s != "localhost")
+}
+
+/// Shells rarely export `HOSTNAME`, and services never have it.
+#[cfg(unix)]
+fn system_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: the length is that of `buf`, less one so it stays terminated.
+    let r = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) };
+    let name = std::ffi::CStr::from_bytes_until_nul(&buf).ok()?;
+    (r == 0).then(|| name.to_string_lossy().into_owned())
+}
+
+#[cfg(not(unix))]
+fn system_hostname() -> Option<String> {
+    None
+}

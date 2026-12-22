@@ -4,17 +4,18 @@
 //! (`ProfileManager1`); bluetoothd does the SDP and RFCOMM and hands over
 //! connected sockets, and this crate speaks OBEX on them. That works with
 //! or without BlueZ's own `obexd`. LE: a GATT application and an
-//! advertisement (`GattManager1`, `LEAdvertisingManager1`), and discovery
-//! filtered to FileShare's service. Registrations end with the D-Bus
-//! connection that made them, so each guard owns its own connection.
+//! advertisement (`GattManager1`, `LEAdvertisingManager1`), and an
+//! advertisement monitor for FileShare's service, or else discovery filtered
+//! to it. Registrations end with the D-Bus connection that made them, so
+//! each guard owns its own connection.
 
 use crate::{
-    ble::{Beacon, Shared, RECORD_UUID, SERVICE_UUID},
+    ble::{Beacon, Health, Running, Shared, MAX_VALUE, RECORD_UUID, SERVICE_UUID},
     Adapter, BoxLink, Device, Incoming, Listening, Radio, OPP_UUID,
 };
 use async_trait::async_trait;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     os::fd::{AsRawFd, OwnedFd},
     pin::Pin,
@@ -39,6 +40,8 @@ const GATT_ROOT: &str = "/org/fileshare/ble";
 const GATT_SERVICE: &str = "/org/fileshare/ble/service0";
 const GATT_RECORD: &str = "/org/fileshare/ble/service0/char0";
 const ADVERT_PATH: &str = "/org/fileshare/ble/advert0";
+const MONITOR_ROOT: &str = "/org/fileshare/monitor";
+const MONITOR_PATH: &str = "/org/fileshare/monitor/monitor0";
 
 #[proxy(interface = "org.bluez.Adapter1", default_service = "org.bluez")]
 trait Adapter1 {
@@ -60,6 +63,8 @@ trait Device1 {
     fn connect_profile(&self, uuid: &str) -> zbus::Result<()>;
     #[zbus(property)]
     fn alias(&self) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn connected(&self) -> zbus::Result<bool>;
     #[zbus(property)]
     fn services_resolved(&self) -> zbus::Result<bool>;
 }
@@ -105,6 +110,14 @@ trait LEAdvertisingManager1 {
         advertisement: &ObjectPath<'_>,
         options: HashMap<&str, Value<'_>>,
     ) -> zbus::Result<()>;
+}
+
+#[proxy(
+    interface = "org.bluez.AdvertisementMonitorManager1",
+    default_service = "org.bluez"
+)]
+trait AdvertisementMonitorManager1 {
+    fn register_monitor(&self, application: &ObjectPath<'_>) -> zbus::Result<()>;
 }
 
 fn err(e: zbus::Error) -> io::Error {
@@ -517,7 +530,7 @@ impl GattService {
 }
 
 /// `org.bluez.GattCharacteristic1`: our signed record, read-only.
-struct RecordCharacteristic(Arc<Shared>);
+struct RecordCharacteristic(Arc<Shared>, mpsc::UnboundedSender<Seen>);
 
 #[interface(name = "org.bluez.GattCharacteristic1")]
 impl RecordCharacteristic {
@@ -527,6 +540,10 @@ impl RecordCharacteristic {
             .get("offset")
             .and_then(|v| u16::try_from(v).ok())
             .unwrap_or(0) as usize;
+        let reader = options.get("device").and_then(|v| v.try_clone().ok());
+        if let Some(Ok(device)) = reader.map(OwnedObjectPath::try_from) {
+            let _ = self.1.send(Seen::Reader(device));
+        }
         value.get(offset..).unwrap_or_default().to_vec()
     }
     #[zbus(property, name = "UUID")]
@@ -544,11 +561,13 @@ impl RecordCharacteristic {
 }
 
 /// `org.bluez.LEAdvertisement1`: say FileShare is here.
-struct Advertisement;
+struct Advertisement(mpsc::UnboundedSender<Seen>);
 
 #[interface(name = "org.bluez.LEAdvertisement1")]
 impl Advertisement {
-    fn release(&self) {}
+    fn release(&self) {
+        let _ = self.0.send(Seen::Released);
+    }
     #[zbus(property, name = "Type")]
     fn kind(&self) -> String {
         "peripheral".into()
@@ -559,9 +578,61 @@ impl Advertisement {
     }
 }
 
+/// What BlueZ says while the beacon runs.
+enum Seen {
+    /// A device with our service is around, or no longer is.
+    Device(OwnedObjectPath, bool),
+    /// This one read our record.
+    Reader(OwnedObjectPath),
+    /// It dropped our registrations: the adapter went away.
+    Released,
+}
+
+/// `org.bluez.AdvertisementMonitor1`: have the controller listen for our
+/// service all the time. Unlike discovery that is passive, leaves scanning
+/// for other devices alone and goes on while connecting.
+struct Monitor(mpsc::UnboundedSender<Seen>);
+
+#[interface(name = "org.bluez.AdvertisementMonitor1")]
+impl Monitor {
+    fn release(&self) {
+        let _ = self.0.send(Seen::Released);
+    }
+    fn activate(&self) {
+        tracing::debug!("the advertisement monitor is active");
+    }
+    fn device_found(&self, device: OwnedObjectPath) {
+        let _ = self.0.send(Seen::Device(device, true));
+    }
+    fn device_lost(&self, device: OwnedObjectPath) {
+        let _ = self.0.send(Seen::Device(device, false));
+    }
+    #[zbus(property, name = "Type")]
+    fn kind(&self) -> String {
+        "or_patterns".into()
+    }
+    /// Our service in the list of 128-bit services, incomplete or complete.
+    #[zbus(property)]
+    fn patterns(&self) -> Vec<(u8, u8, Vec<u8>)> {
+        let uuid = u128::from_str_radix(&SERVICE_UUID.replace('-', ""), 16).unwrap();
+        let bytes = uuid.to_le_bytes().to_vec();
+        vec![(0, 0x06, bytes.clone()), (0, 0x07, bytes)]
+    }
+}
+
 struct BeaconGuard {
     _conn: Connection,
     scanner: tokio::task::JoinHandle<()>,
+}
+
+impl Running for BeaconGuard {
+    fn health(&self) -> Health {
+        if self.scanner.is_finished() {
+            Health::Stopped
+        } else {
+            Health::Working
+        }
+    }
 }
 
 impl Drop for BeaconGuard {
@@ -572,7 +643,7 @@ impl Drop for BeaconGuard {
 
 #[async_trait]
 impl Beacon for BluezBeacon {
-    async fn start(&self, shared: Arc<Shared>) -> io::Result<Listening> {
+    async fn start(&self, shared: Arc<Shared>) -> io::Result<Box<dyn Running>> {
         // Its own connection: the application and advertisement go away
         // with it.
         let conn = Connection::system().await.map_err(err)?;
@@ -583,11 +654,18 @@ impl Beacon for BluezBeacon {
             .await
             .map_err(err)?;
         server.at(GATT_SERVICE, GattService).await.map_err(err)?;
+        let (tx, rx) = mpsc::unbounded_channel();
         server
-            .at(GATT_RECORD, RecordCharacteristic(shared.clone()))
+            .at(
+                GATT_RECORD,
+                RecordCharacteristic(shared.clone(), tx.clone()),
+            )
             .await
             .map_err(err)?;
-        server.at(ADVERT_PATH, Advertisement).await.map_err(err)?;
+        server
+            .at(ADVERT_PATH, Advertisement(tx.clone()))
+            .await
+            .map_err(err)?;
         GattManager1Proxy::builder(&conn)
             .path(adapter.as_ref())
             .map_err(err)?
@@ -606,7 +684,14 @@ impl Beacon for BluezBeacon {
             .register_advertisement(&ObjectPath::try_from(ADVERT_PATH).unwrap(), HashMap::new())
             .await
             .map_err(err)?;
-        let scanner = tokio::spawn(scan(conn.clone(), adapter, shared));
+        let monitored = match monitor(&conn, &adapter, tx).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::debug!(error = %e, "no advertisement monitor, scanning instead");
+                false
+            }
+        };
+        let scanner = tokio::spawn(scan(conn.clone(), adapter, shared, rx, monitored));
         Ok(Box::new(BeaconGuard {
             _conn: conn,
             scanner,
@@ -614,61 +699,136 @@ impl Beacon for BluezBeacon {
     }
 }
 
-/// Look for FileShare's service a few seconds at a time, and read the
-/// record of each device that has it.
-async fn scan(conn: Connection, adapter: OwnedObjectPath, shared: Arc<Shared>) {
-    let Ok(a) = adapter_proxy(&conn, &adapter).await else {
+async fn monitor(
+    conn: &Connection,
+    adapter: &OwnedObjectPath,
+    seen: mpsc::UnboundedSender<Seen>,
+) -> io::Result<()> {
+    let server = conn.object_server();
+    server
+        .at(MONITOR_ROOT, zbus::fdo::ObjectManager)
+        .await
+        .map_err(err)?;
+    server.at(MONITOR_PATH, Monitor(seen)).await.map_err(err)?;
+    AdvertisementMonitorManager1Proxy::builder(conn)
+        .path(adapter.as_ref())
+        .map_err(err)?
+        .build()
+        .await
+        .map_err(err)?
+        .register_monitor(&ObjectPath::try_from(MONITOR_ROOT).unwrap())
+        .await
+        .map_err(err)
+}
+
+/// Read the record of each device around that has FileShare's service, as
+/// the monitor reports them (`monitored`) or by scanning all the time, and
+/// of each one that reads ours: neither way finds a paired phone, whose
+/// changing addresses hide it from controllers that do the monitoring, and
+/// whose services BlueZ lists as they were when it was paired. Returns when
+/// Bluetooth is turned off or restarted.
+async fn scan(
+    conn: Connection,
+    adapter: OwnedObjectPath,
+    shared: Arc<Shared>,
+    mut seen: mpsc::UnboundedReceiver<Seen>,
+    monitored: bool,
+) {
+    let (Ok(a), Ok(bus)) = (
+        adapter_proxy(&conn, &adapter).await,
+        zbus::fdo::DBusProxy::new(&conn).await,
+    ) else {
         return;
     };
-    let filter = HashMap::from([
-        ("UUIDs", Value::from(vec![SERVICE_UUID])),
-        ("Transport", Value::from("le")),
-    ]);
-    if let Err(e) = a.set_discovery_filter(filter).await {
-        tracing::warn!(error = %e, "Bluetooth LE discovery filter");
+    let owner = || async {
+        bus.get_name_owner("org.bluez".try_into().unwrap())
+            .await
+            .ok()
+    };
+    let started_with = owner().await;
+    if !monitored {
+        let filter = HashMap::from([
+            ("UUIDs", Value::from(vec![SERVICE_UUID])),
+            ("Transport", Value::from("le")),
+        ]);
+        if let Err(e) = a.set_discovery_filter(filter).await {
+            tracing::warn!(error = %e, "Bluetooth LE discovery filter");
+        }
     }
-    let prefix = format!("{}/", adapter.as_str());
+    let mut near: HashSet<OwnedObjectPath> = HashSet::new();
+    let mut tick = tokio::time::interval(Duration::from_secs(3));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        let _ = a.start_discovery().await;
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        // Connecting works better with discovery off.
-        let _ = a.stop_discovery().await;
-        let Ok((_, all)) = objects(&conn).await else {
-            tokio::time::sleep(Duration::from_secs(20)).await;
-            continue;
+        let mut due = Vec::new();
+        tokio::select! {
+            event = seen.recv() => match event {
+                Some(Seen::Device(device, true)) => {
+                    near.insert(device);
+                }
+                Some(Seen::Device(device, false)) => {
+                    near.remove(&device);
+                }
+                Some(Seen::Reader(device)) => {
+                    let address = address_of(device.as_str());
+                    if address.is_some_and(|a| shared.should_read_back(&a)) {
+                        due.push(device);
+                    }
+                }
+                Some(Seen::Released) | None => return,
+            },
+            _ = tick.tick() => {
+                let on = a.powered().await.unwrap_or(false);
+                if !on || owner().await != started_with {
+                    return;
+                }
+                if !monitored {
+                    // An error when it's still going.
+                    let _ = a.start_discovery().await;
+                    near = in_range(&conn, &adapter).await;
+                }
+            }
+        }
+        let is_due = |d: &&OwnedObjectPath| {
+            address_of(d.as_str()).is_some_and(|address| shared.should_read(&address))
         };
-        for (path, ifaces) in &all {
-            let Some(props) = ifaces
-                .iter()
-                .find(|(i, _)| i.as_str() == "org.bluez.Device1")
-                .map(|(_, p)| p)
-            else {
-                continue;
-            };
-            if !path.as_str().starts_with(&prefix) {
-                continue;
+        due.extend(near.iter().filter(is_due).cloned());
+        for device in due {
+            let address = address_of(device.as_str()).unwrap_or_default();
+            if !monitored {
+                // Connecting works better with discovery off.
+                let _ = a.stop_discovery().await;
             }
-            let uuids: Vec<String> = prop(props, "UUIDs").unwrap_or_default();
-            if !uuids.iter().any(|u| u.eq_ignore_ascii_case(SERVICE_UUID)) {
-                continue;
-            }
-            let Some(address) = prop::<String>(props, "Address") else {
-                continue;
-            };
-            if !shared.should_read(&address) {
-                continue;
-            }
-            match read_record(&conn, path).await {
+            match read_record(&conn, &device).await {
                 Ok(value) => {
-                    if shared.found(&value).is_none() {
+                    if shared.found(&address, &value).is_none() {
                         tracing::debug!(%address, "not a valid FileShare record");
                     }
                 }
                 Err(e) => tracing::debug!(%address, error = %e, "couldn't read a FileShare record"),
             }
         }
-        tokio::time::sleep(Duration::from_secs(20)).await;
     }
+}
+
+/// Devices with our service that discovery hears now: only those have an
+/// `RSSI`; BlueZ also remembers paired ones that are gone.
+async fn in_range(conn: &Connection, adapter: &OwnedObjectPath) -> HashSet<OwnedObjectPath> {
+    let prefix = format!("{}/", adapter.as_str());
+    let Ok((_, all)) = objects(conn).await else {
+        return HashSet::new();
+    };
+    all.into_iter()
+        .filter(|(path, ifaces)| {
+            path.as_str().starts_with(&prefix)
+                && ifaces.iter().any(|(i, props)| {
+                    i.as_str() == "org.bluez.Device1"
+                        && props.contains_key("RSSI")
+                        && prop::<Vec<String>>(props, "UUIDs")
+                            .is_some_and(|u| u.iter().any(|u| u.eq_ignore_ascii_case(SERVICE_UUID)))
+                })
+        })
+        .map(|(path, _)| path)
+        .collect()
 }
 
 async fn read_record(conn: &Connection, device: &OwnedObjectPath) -> io::Result<Vec<u8>> {
@@ -678,12 +838,19 @@ async fn read_record(conn: &Connection, device: &OwnedObjectPath) -> io::Result<
         .build()
         .await
         .map_err(err)?;
+    // Leave a connection alone that something else made.
+    let mut ours = false;
     let read = async {
-        d.connect().await.map_err(err)?;
-        for _ in 0..40 {
-            if d.services_resolved().await.unwrap_or(false) {
+        let mut waited = 0;
+        while !d.services_resolved().await.unwrap_or(false) {
+            if !d.connected().await.unwrap_or(false) {
+                ours = true;
+                d.connect().await.map_err(err)?;
+            }
+            if waited == 40 {
                 break;
             }
+            waited += 1;
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         let (_, all) = objects(conn).await?;
@@ -700,20 +867,30 @@ async fn read_record(conn: &Connection, device: &OwnedObjectPath) -> io::Result<
             })
             .map(|(p, _)| p.clone())
             .ok_or_else(|| io::Error::other("no FileShare record there"))?;
-        GattCharacteristic1Proxy::builder(conn)
+        let characteristic = GattCharacteristic1Proxy::builder(conn)
             .path(characteristic.as_ref())
             .map_err(err)?
             .build()
             .await
-            .map_err(err)?
-            .read_value(HashMap::new())
-            .await
-            .map_err(err)
+            .map_err(err)?;
+        // Each read gives what fits one packet.
+        let mut value = Vec::new();
+        while value.len() < MAX_VALUE {
+            let from = HashMap::from([("offset", Value::from(value.len() as u16))]);
+            let part = characteristic.read_value(from).await.map_err(err)?;
+            if part.is_empty() {
+                break;
+            }
+            value.extend(part);
+        }
+        Ok(value)
     };
     let value = tokio::time::timeout(Duration::from_secs(20), read)
         .await
         .unwrap_or_else(|_| Err(io::Error::other("timed out")));
-    let _ = d.disconnect().await;
+    if ours {
+        let _ = d.disconnect().await;
+    }
     value
 }
 
@@ -749,5 +926,42 @@ mod tests {
             .expect("advertise");
         tokio::time::sleep(Duration::from_secs(2)).await;
         drop((guard, ble));
+    }
+
+    /// With FileShare open on another device: prints what is found.
+    #[tokio::test]
+    #[ignore]
+    async fn live_finds_devices_nearby() {
+        use crate::ble::BleDiscovery;
+        use fileshare_core::{
+            discovery::{Discovery, PeerRecord},
+            store::now_secs,
+            Identity,
+        };
+        let id = Identity::generate();
+        let ble = BleDiscovery::new(id.clone(), Arc::new(BluezBeacon));
+        let record = PeerRecord {
+            peer: id.peer_id(),
+            seq: 1,
+            expires_at: now_secs() + 600,
+            name: Some("FileShare live test".into()),
+            handle: None,
+            addresses: vec![],
+        };
+        ble.publish(&record.sign(&id).unwrap()).await.unwrap();
+        let (shut, shut_rx) = tokio::sync::watch::channel(false);
+        let running = tokio::spawn(ble.clone().run(|| true, shut_rx));
+        for second in 0..40 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let found: Vec<_> = ble.nearby().await.unwrap();
+            let names = found.iter().map(|s| s.verify(now_secs()).unwrap().name);
+            println!(
+                "{second} s: {:?} {:?}",
+                ble.state(),
+                names.collect::<Vec<_>>()
+            );
+        }
+        shut.send(true).unwrap();
+        running.await.unwrap();
     }
 }

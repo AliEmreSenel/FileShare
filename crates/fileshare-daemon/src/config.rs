@@ -167,7 +167,7 @@ pub struct NodeSection {
 impl Default for NodeSection {
     fn default() -> Self {
         Self {
-            display_name: default_hostname(),
+            display_name: fileshare_ipc::hostname(),
             state_dir: None,
             download_dir: None,
             chunk_size: 256 * 1024,
@@ -256,7 +256,7 @@ pub struct DiscoverySection {
     pub blip: bool,
     pub blip_level: BlipLevel,
     /// Be visible to, and find, FileShare devices nearby over Bluetooth LE.
-    /// Off by default: anyone nearby can read the device's name and key.
+    /// Anyone nearby can read the device's name and key, as on the LAN.
     pub bluetooth: bool,
     /// Optional custom Blip API origin (defaults to production Blip origin).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -283,7 +283,7 @@ impl Default for DiscoverySection {
             nostr_relays: Vec::new(),
             blip: false,
             blip_level: BlipLevel::Off,
-            bluetooth: false,
+            bluetooth: true,
             blip_origin: None,
             blip_ca_cert: None,
             backends: toml::Table::new(),
@@ -333,14 +333,6 @@ impl Default for LoggingSection {
             log_dir: None,
         }
     }
-}
-
-fn default_hostname() -> Option<String> {
-    std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
 }
 
 /// Default OS config file path (`<config_dir>/fileshare/daemon.toml`).

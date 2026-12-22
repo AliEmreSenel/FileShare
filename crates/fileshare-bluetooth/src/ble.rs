@@ -8,7 +8,6 @@
 //! them. The record is trimmed to fit one attribute (512 bytes), keeping
 //! the addresses most likely to work from elsewhere.
 
-use crate::Listening;
 use async_trait::async_trait;
 use fileshare_core::{
     discovery::{Discovery, PeerRecord, SignedPeerRecord},
@@ -31,16 +30,31 @@ pub const MAX_VALUE: usize = 512;
 /// A device not seen again for this long is no longer nearby.
 const NEARBY_FOR: Duration = Duration::from_secs(150);
 /// Read a device's record again at most this often.
-pub const REREAD_AFTER: Duration = Duration::from_secs(60);
+const REREAD_AFTER: Duration = Duration::from_secs(60);
+/// After a read that didn't work. Longer than one may take.
+const RETRY_AFTER: Duration = Duration::from_secs(20);
 const MAX_SEEN: usize = 256;
 
 /// What the platform code and the discovery backend share.
 #[derive(Default)]
 pub struct Shared {
     served: RwLock<Option<Vec<u8>>>,
-    seen: Mutex<HashMap<PeerId, (SignedPeerRecord, Instant)>>,
-    /// When each Bluetooth address was last read, so it isn't read again.
-    read_at: Mutex<HashMap<String, Instant>>,
+    seen: Mutex<HashMap<PeerId, Seen>>,
+    /// When each Bluetooth address is next due a read.
+    due: Mutex<HashMap<String, Instant>>,
+}
+
+struct Seen {
+    record: SignedPeerRecord,
+    at: Instant,
+    /// The Bluetooth address it was read from.
+    address: String,
+}
+
+impl Seen {
+    fn is_nearby(&self) -> bool {
+        self.at.elapsed() < NEARBY_FOR
+    }
 }
 
 impl Shared {
@@ -51,56 +65,92 @@ impl Shared {
 
     /// Whether the device at `address` is due a read.
     pub fn should_read(&self, address: &str) -> bool {
-        let mut map = self.read_at.lock().unwrap();
+        self.due_within(address, Duration::ZERO)
+    }
+
+    /// The device at `address` just read our record, so it is here: whether
+    /// to read its record now too, a little before it is due.
+    pub fn should_read_back(&self, address: &str) -> bool {
+        self.due_within(address, REREAD_AFTER / 2)
+    }
+
+    fn due_within(&self, address: &str, early: Duration) -> bool {
+        let mut due = self.due.lock().unwrap();
         let now = Instant::now();
-        map.retain(|_, t| now.duration_since(*t) < REREAD_AFTER);
-        if map.contains_key(address) {
+        due.retain(|_, t| *t > now);
+        if due.get(address).is_some_and(|t| *t > now + early) {
             return false;
         }
-        map.insert(address.to_string(), now);
+        due.insert(address.to_string(), now + RETRY_AFTER);
         true
     }
 
-    /// A value read from another device. Returns the peer when it was a
-    /// valid record.
-    pub fn found(&self, value: &[u8]) -> Option<PeerId> {
+    /// A value read from the device at `address`. Returns the peer when it
+    /// was a valid record.
+    pub fn found(&self, address: &str, value: &[u8]) -> Option<PeerId> {
         let signed: SignedPeerRecord = postcard::from_bytes(value).ok()?;
         let record = signed.verify(now_secs()).ok()?;
+        self.due
+            .lock()
+            .unwrap()
+            .insert(address.to_string(), Instant::now() + REREAD_AFTER);
         let mut seen = self.seen.lock().unwrap();
-        let now = Instant::now();
-        seen.retain(|_, (_, t)| now.duration_since(*t) < NEARBY_FOR);
+        seen.retain(|_, s| s.is_nearby());
         if seen.len() >= MAX_SEEN && !seen.contains_key(&record.peer) {
             return None;
         }
-        let newer = seen
-            .get(&record.peer)
-            .and_then(|(s, _)| s.verify(now_secs()).ok())
-            .is_none_or(|old| record.seq >= old.seq);
-        if newer {
-            seen.insert(record.peer, (signed, now));
-        } else if let Some(e) = seen.get_mut(&record.peer) {
-            e.1 = now;
-        }
+        // An older record than the one we have (from another address, say)
+        // still says the device is here.
+        let newest = match seen.remove(&record.peer) {
+            Some(old) if (old.record.verify(now_secs())).is_ok_and(|o| o.seq > record.seq) => {
+                old.record
+            }
+            _ => signed,
+        };
+        seen.insert(
+            record.peer,
+            Seen {
+                record: newest,
+                at: Instant::now(),
+                address: address.to_string(),
+            },
+        );
         Some(record.peer)
     }
 
     fn nearby(&self) -> Vec<SignedPeerRecord> {
-        let now = Instant::now();
-        self.seen
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|(_, t)| now.duration_since(*t) < NEARBY_FOR)
-            .map(|(s, _)| s.clone())
-            .collect()
+        let seen = self.seen.lock().unwrap();
+        let nearby = seen.values().filter(|s| s.is_nearby());
+        nearby.map(|s| s.record.clone()).collect()
+    }
+
+    /// The FileShare device at a Bluetooth address, if one is nearby.
+    fn peer_at(&self, address: &str) -> Option<PeerId> {
+        let seen = self.seen.lock().unwrap();
+        let mut nearby = seen.iter().filter(|(_, s)| s.is_nearby());
+        nearby.find(|(_, s)| s.address == address).map(|(p, _)| *p)
     }
 }
 
+/// How a started [`Beacon`] is doing.
+pub enum Health {
+    Working,
+    /// Not now, for this reason. It goes on by itself when it can.
+    Waiting(String),
+    /// It has to be started again.
+    Stopped,
+}
+
+/// A started [`Beacon`]; dropping it stops it.
+pub trait Running: Send {
+    fn health(&self) -> Health;
+}
+
 /// The platform's Bluetooth LE: advertise and serve the record, and look
-/// for others, until the returned guard is dropped.
+/// for others all the time.
 #[async_trait]
 pub trait Beacon: Send + Sync + 'static {
-    async fn start(&self, shared: Arc<Shared>) -> std::io::Result<Listening>;
+    async fn start(&self, shared: Arc<Shared>) -> std::io::Result<Box<dyn Running>>;
 }
 
 pub struct BleDiscovery {
@@ -126,47 +176,65 @@ impl BleDiscovery {
         self.state.lock().unwrap().clone()
     }
 
-    /// Advertise and look while `enabled()` says so, until `shut`.
+    /// The FileShare device at a Bluetooth address, if one is nearby.
+    pub fn peer_at(&self, address: &str) -> Option<PeerId> {
+        self.shared.peer_at(address)
+    }
+
+    fn set_state(&self, now: (bool, Option<String>)) {
+        let mut state = self.state.lock().unwrap();
+        if *state == now {
+            return;
+        }
+        match &now {
+            (true, _) => {
+                tracing::info!("visible to and looking for FileShare devices over Bluetooth")
+            }
+            (false, Some(why)) => tracing::warn!(%why, "Bluetooth discovery isn't working"),
+            (false, None) => tracing::info!("Bluetooth discovery is off"),
+        }
+        *state = now;
+    }
+
+    /// Advertise and look while `enabled()` says so, until `shut`. Starts
+    /// again by itself when Bluetooth comes back.
     pub async fn run(
         self: Arc<Self>,
         enabled: impl Fn() -> bool + Send + 'static,
         mut shut: watch::Receiver<bool>,
     ) {
-        let mut running: Option<Listening> = None;
+        let mut running: Option<Box<dyn Running>> = None;
         let mut tick = tokio::time::interval(Duration::from_secs(3));
         loop {
             tokio::select! {
                 _ = shut.changed() => break,
                 _ = tick.tick() => {}
             }
-            let want = enabled();
-            if want && running.is_none() {
-                match self.beacon.start(self.shared.clone()).await {
-                    Ok(guard) => {
-                        running = Some(guard);
-                        *self.state.lock().unwrap() = (true, None);
-                        tracing::info!(
-                            "visible to and looking for FileShare devices over Bluetooth"
-                        );
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        let mut state = self.state.lock().unwrap();
-                        if state.1.as_deref() != Some(&msg) {
-                            tracing::warn!(error = %msg, "Bluetooth discovery can't start");
-                        }
-                        *state = (false, Some(msg));
-                    }
-                }
-            } else if !want && running.is_some() {
+            if !enabled() {
                 running = None;
-                *self.state.lock().unwrap() = (false, None);
-            } else if !want {
-                *self.state.lock().unwrap() = (false, None);
+                self.set_state((false, None));
+                continue;
+            }
+            if running
+                .as_ref()
+                .is_some_and(|r| matches!(r.health(), Health::Stopped))
+            {
+                running = None;
+            }
+            if running.is_none() {
+                match self.beacon.start(self.shared.clone()).await {
+                    Ok(r) => running = Some(r),
+                    Err(e) => self.set_state((false, Some(e.to_string()))),
+                }
+            }
+            match running.as_ref().map(|r| r.health()) {
+                Some(Health::Working) => self.set_state((true, None)),
+                Some(Health::Waiting(why)) => self.set_state((false, Some(why))),
+                Some(Health::Stopped) | None => {}
             }
         }
         drop(running);
-        *self.state.lock().unwrap() = (false, None);
+        self.set_state((false, None));
     }
 }
 
@@ -176,14 +244,16 @@ impl BleDiscovery {
 pub fn trimmed(record: &PeerRecord, identity: &Identity) -> Result<Vec<u8>> {
     fn rank(scheme: &str) -> u8 {
         match scheme {
-            "relay" | "ws" | "wss" => 0,
-            "ice" => 1,
+            s if s.starts_with("relay") => 0,
+            "ice" | "webrtc" => 1,
             "quic" => 2,
             "tcp" => 3,
             _ => 4,
         }
     }
     let mut addresses = record.addresses.clone();
+    // Means the reader itself, over there.
+    addresses.retain(|a| !a.rest().starts_with("127.") && !a.rest().starts_with("[::1]"));
     addresses.sort_by_key(|a| rank(a.scheme()));
     let mut out = PeerRecord {
         addresses: Vec::new(),
@@ -234,7 +304,7 @@ impl Discovery for BleDiscovery {
             .lock()
             .unwrap()
             .get(peer)
-            .map(|(s, _)| vec![s.clone()])
+            .map(|s| vec![s.record.clone()])
             .unwrap_or_default())
     }
 
@@ -247,6 +317,7 @@ impl Discovery for BleDiscovery {
 mod tests {
     use super::*;
     use fileshare_core::transport::Address;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
     fn record(id: &Identity, addresses: usize) -> PeerRecord {
         PeerRecord {
@@ -257,7 +328,10 @@ mod tests {
             handle: Some("alice@example.org".into()),
             addresses: (0..addresses)
                 .map(|i| Address::new(format!("tcp://192.168.1.{i}:53317")).unwrap())
-                .chain([Address::new("relay://relay.example.org/abcdefabcdef").unwrap()])
+                .chain([
+                    Address::new("quic://127.0.0.1:5000").unwrap(),
+                    Address::new("relay+wss://relay.example.org/abcdefabcdef").unwrap(),
+                ])
                 .collect(),
         }
     }
@@ -270,7 +344,8 @@ mod tests {
         let back: SignedPeerRecord = postcard::from_bytes(&value).unwrap();
         let r = back.verify(now_secs()).unwrap();
         assert_eq!(r.peer, id.peer_id());
-        assert!(r.addresses[0].as_str().starts_with("relay://"));
+        assert!(r.addresses[0].as_str().starts_with("relay+wss://"));
+        assert!(r.addresses[1].as_str().starts_with("tcp://"));
         assert!(r.addresses.len() > 3);
         assert!(r.handle.is_none());
         assert_eq!(r.name.as_ref().unwrap().chars().count(), 40);
@@ -281,14 +356,16 @@ mod tests {
         let shared = Shared::default();
         let id = Identity::generate();
         let value = trimmed(&record(&id, 2), &id).unwrap();
-        assert_eq!(shared.found(&value), Some(id.peer_id()));
+        assert_eq!(shared.found("AA", &value), Some(id.peer_id()));
+        assert_eq!(shared.peer_at("AA"), Some(id.peer_id()));
+        assert_eq!(shared.peer_at("BB"), None);
         assert_eq!(shared.nearby().len(), 1);
         // Tampering breaks the signature.
         let mut bad = value.clone();
         let n = bad.len();
         bad[n / 2] ^= 1;
-        assert_eq!(shared.found(&bad), None);
-        assert_eq!(shared.found(b"junk"), None);
+        assert_eq!(shared.found("AA", &bad), None);
+        assert_eq!(shared.found("AA", b"junk"), None);
         assert_eq!(shared.nearby().len(), 1);
     }
 
@@ -298,5 +375,67 @@ mod tests {
         assert!(shared.should_read("AA"));
         assert!(!shared.should_read("AA"));
         assert!(shared.should_read("BB"));
+        // Sooner when it didn't work.
+        let id = Identity::generate();
+        shared.found("AA", &trimmed(&record(&id, 2), &id).unwrap());
+        {
+            let due = shared.due.lock().unwrap();
+            assert!(due["AA"] > due["BB"] + Duration::from_secs(30));
+        }
+        // It reads ours every minute as well: read back then, not at once.
+        assert!(!shared.should_read_back("AA"));
+        let soon = Instant::now() + REREAD_AFTER / 3;
+        shared.due.lock().unwrap().insert("AA".into(), soon);
+        assert!(shared.should_read_back("AA"));
+    }
+
+    /// A stopped beacon is started again, and one that waits is kept.
+    #[tokio::test(start_paused = true)]
+    async fn it_starts_again_when_it_stops() {
+        #[derive(Default)]
+        struct Fake {
+            starts: AtomicUsize,
+            health: Arc<AtomicUsize>,
+        }
+        struct Guard(Arc<AtomicUsize>);
+        impl Running for Guard {
+            fn health(&self) -> Health {
+                match self.0.load(SeqCst) {
+                    0 => Health::Working,
+                    1 => Health::Waiting("Bluetooth is off".into()),
+                    _ => Health::Stopped,
+                }
+            }
+        }
+        #[async_trait]
+        impl Beacon for Fake {
+            async fn start(&self, _: Arc<Shared>) -> std::io::Result<Box<dyn Running>> {
+                self.starts.fetch_add(1, SeqCst);
+                self.health.store(0, SeqCst);
+                Ok(Box::new(Guard(self.health.clone())))
+            }
+        }
+        let fake = Arc::new(Fake::default());
+        let ble = BleDiscovery::new(Identity::generate(), fake.clone());
+        let on = Arc::new(AtomicBool::new(true));
+        let (shut, shut_rx) = watch::channel(false);
+        let enabled = on.clone();
+        let task = tokio::spawn(ble.clone().run(move || enabled.load(SeqCst), shut_rx));
+        let tick = || tokio::time::sleep(Duration::from_secs(4));
+        tick().await;
+        assert_eq!(ble.state(), (true, None));
+        fake.health.store(1, SeqCst);
+        tick().await;
+        assert_eq!(ble.state(), (false, Some("Bluetooth is off".into())));
+        assert_eq!(fake.starts.load(SeqCst), 1);
+        fake.health.store(2, SeqCst);
+        tick().await;
+        assert_eq!(ble.state(), (true, None));
+        assert_eq!(fake.starts.load(SeqCst), 2);
+        on.store(false, SeqCst);
+        tick().await;
+        assert_eq!(ble.state(), (false, None));
+        shut.send(true).unwrap();
+        task.await.unwrap();
     }
 }

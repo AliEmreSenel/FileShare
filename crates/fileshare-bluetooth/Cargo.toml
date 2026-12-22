@@ -39,7 +39,7 @@ windows = { version = "0.62", features = [
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSObject", "NSString", "NSUUID", "NSValue"] }
-objc2-core-bluetooth = { version = "0.3", default-features = false, features = ["std", "bitflags", "dispatch2", "CBAdvertisementData", "CBCentralManagerConstants", "CBAttribute", "CBCentral", "CBCentralManager", "CBCharacteristic", "CBError", "CBManager", "CBPeer", "CBPeripheral", "CBPeripheralManager", "CBService", "CBUUID", "CBATTRequest"] }
+objc2-core-bluetooth = { version = "0.3", default-features = false, features = ["std", "bitflags", "dispatch2", "CBAdvertisementData", "CBCentralManagerConstants", "CBPeripheralManagerConstants", "CBAttribute", "CBCentral", "CBCentralManager", "CBCharacteristic", "CBError", "CBManager", "CBPeer", "CBPeripheral", "CBPeripheralManager", "CBService", "CBUUID", "CBATTRequest"] }
 dispatch2 = "0.3"
 
 [target.'cfg(target_os = "android")'.dependencies]
@@ -48,3 +48,4 @@ ndk-context = "0.1"
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
