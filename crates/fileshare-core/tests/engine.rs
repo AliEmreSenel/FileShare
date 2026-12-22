@@ -868,26 +868,27 @@ async fn compressible_data_goes_compressed_and_duplicates_are_copied() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn network_change_drops_silent_paths_and_reconnects_fast() {
-    let (net, _d, a, b, src, files) = setup().await;
-    let id = offer_and_accept(&a, &b, &src).await;
+    // Only the probe can save this transfer in time: the idle timeout, the
+    // other way to notice a dead path, is far beyond the wait below. (Not
+    // measured with a tight time limit: CI machines can freeze for seconds.)
+    let net = MemNetwork::new();
+    let disc = MemDiscovery::default();
+    let patient = |c: &mut NodeConfig| c.idle_timeout = Duration::from_secs(120);
+    let a = custom_peer(&net, &disc, "a", patient).await;
+    let b = custom_peer(&net, &disc, "b", patient).await;
+    let files = write_tree(&a.dir.join("src"));
+    let id = offer_and_accept(&a, &b, &a.dir.join("src/set")).await;
     wait(&b.node, id, 10, "data flowing", |t| t.bytes_done > 0).await;
     // The path dies silently (no reset, no error): without help this is
     // only noticed by the idle timeout. The OS (or our watcher) reports a
     // network change, and the transfer moves to a fresh path at once.
     net.silence_all_links();
-    let started = tokio::time::Instant::now();
     a.node.network_changed();
     b.node.network_changed();
     wait(&b.node, id, 20, "completion over a new path", |t| {
         t.status == Status::Completed
     })
     .await;
-    // Well under the 5 s idle timeout that would otherwise be the only cure.
-    assert!(
-        started.elapsed() < Duration::from_millis(3500),
-        "took {:?}",
-        started.elapsed()
-    );
     check_received(&b, &files);
 }
 
