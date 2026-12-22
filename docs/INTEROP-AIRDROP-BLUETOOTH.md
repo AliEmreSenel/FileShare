@@ -195,13 +195,14 @@ over Wi-Fi, the LAN or a relay as usual, and over Bluetooth (below). Anyone near
 on the LAN; the switch in Settings turns it off. It never stops looking, and
 starts again by itself after Bluetooth was off or restarted.
 
-* Linux: BlueZ `GattManager1`, `LEAdvertisingManager1` and an
-  `AdvertisementMonitor1`, or a filtered LE scan for 6 of every 30 s where
-  there is no monitor or the controller itself would be it
-  (`controller-patterns`): a Realtek one lost connections that came in
-  meanwhile and stopped advertising, without an error. A device that reads our record is read back over the same
-  connection: that is how a paired phone is found, as its changing
-  addresses hide it from controllers that do the monitoring.
+* Linux: BlueZ `GattManager1`, `LEAdvertisingManager1` and a filtered LE
+  scan for 6 of every 30 s, or of every 5 minutes while a link over
+  Bluetooth is open, which a scan slows to a third or cuts. Not an
+  `AdvertisementMonitor1`: that scans without pause, and an adapter kept two
+  of them going after the program that made them was gone. A device that
+  reads our record is read back over the same connection: that is how a
+  paired phone is found, whose services BlueZ lists as they were when it was
+  paired.
 * Windows: `GattServiceProvider` and `BluetoothLEAdvertisementWatcher`.
 * iOS and macOS: Core Bluetooth (in the app only: a process without
   `NSBluetoothAlwaysUsageDescription` would be killed, so `fileshared` on
@@ -231,15 +232,17 @@ after the last transfer.
 (accepting, declining, retrying, no overwrites, cleanup), record trimming
 and verification, unit tests; registration of both roles and the LE
 service on a real BlueZ adapter. Discovery between a Linux laptop and an
-iPhone on different networks, in both directions. Object Push hasn't been
+iPhone on different networks, in both directions, and files from the laptop
+to the iPhone over Bluetooth alone and next to Wi-Fi. Object Push hasn't been
 tried against another device yet; Windows, macOS and Android are checked by
 compiling.
 
-**If a phone is seen but never listed**: some adapters lose every LE link
-that moves to the 2M PHY (seen on a Realtek RTL8852, USB 0bda:2852: the
-link dies right after `LE PHY Update Complete` in `btmon`). Selecting the
-PHYs without `LE2MTX LE2MRX` in `btmgmt phy` avoids it until the adapter
-restarts.
+**Speed**, measured from a laptop (Realtek RTL8852) to an iPhone over
+Bluetooth LE: 13-15 KB/s, or 3-8 KB/s while the kernel scans in the
+background, which can also cut the link (it then opens again). The kernel
+scans whenever a paired LE device that connects by itself, such as a
+keyboard, is off or away; a program can't stop that. So a share of a few MB
+is fine over Bluetooth alone, and next to a network it adds little.
 
 [apple-sec]: https://support.apple.com/guide/security/sec2261183f4/web
 [opendrop]: https://pypi.org/project/opendrop/

@@ -193,6 +193,50 @@ impl Listener {
     }
 }
 
+/// Receive into `buf` once there is something. 0: the connection is over.
+pub fn poll_recv(
+    fd: &AsyncFd<OwnedFd>,
+    cx: &mut Context<'_>,
+    buf: &mut [u8],
+) -> Poll<io::Result<usize>> {
+    loop {
+        let mut guard = ready!(fd.poll_read_ready(cx))?;
+        // The kernel tells of a lost connection once, and a send may be what
+        // hears it. All a receive gets then is "nothing yet", for good.
+        let over = guard.ready().is_read_closed();
+        let got = guard.try_io(|fd| {
+            // SAFETY: receives into a buffer of the length given.
+            let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+            usize::try_from(n).map_err(|_| io::Error::last_os_error())
+        });
+        match got {
+            Ok(r) => return Poll::Ready(r),
+            Err(_would_block) if over => return Poll::Ready(Ok(0)),
+            Err(_would_block) => {}
+        }
+    }
+}
+
+/// Send `data`, or some of it, once there is room. No SIGPIPE.
+pub fn poll_send(
+    fd: &AsyncFd<OwnedFd>,
+    cx: &mut Context<'_>,
+    data: &[u8],
+) -> Poll<io::Result<usize>> {
+    loop {
+        let mut guard = ready!(fd.poll_write_ready(cx))?;
+        let sent = guard.try_io(|fd| {
+            let (at, len) = (data.as_ptr().cast(), data.len());
+            // SAFETY: sends from a buffer of the length given.
+            let n = unsafe { libc::send(fd.as_raw_fd(), at, len, libc::MSG_NOSIGNAL) };
+            usize::try_from(n).map_err(|_| io::Error::last_os_error())
+        });
+        if let Ok(r) = sent {
+            return Poll::Ready(r);
+        }
+    }
+}
+
 /// An open channel as a byte stream.
 pub struct Channel {
     fd: AsyncFd<OwnedFd>,
@@ -222,26 +266,13 @@ impl AsyncRead for Channel {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let me = self.get_mut();
-        while me.read == me.packet.len() {
-            let mut guard = ready!(me.fd.poll_read_ready(cx))?;
+        if me.read == me.packet.len() {
             me.read = 0;
             me.packet.resize(MTU.into(), 0);
-            let packet = &mut me.packet;
-            let got = guard.try_io(|fd| {
-                // SAFETY: receives into a buffer of the length given.
-                let n = unsafe {
-                    libc::recv(fd.as_raw_fd(), packet.as_mut_ptr().cast(), packet.len(), 0)
-                };
-                usize::try_from(n).map_err(|_| io::Error::last_os_error())
-            });
-            me.packet
-                .truncate(got.as_ref().map_or(0, |r| *r.as_ref().unwrap_or(&0)));
-            match got {
-                Ok(Ok(0)) => return Poll::Ready(Ok(())),
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => return Poll::Ready(Err(e)),
-                Err(_would_block) => {}
-            }
+            let got = poll_recv(&me.fd, cx, &mut me.packet);
+            let len = if let Poll::Ready(Ok(n)) = got { n } else { 0 };
+            me.packet.truncate(len);
+            ready!(got)?;
         }
         let n = buf.remaining().min(me.packet.len() - me.read);
         buf.put_slice(&me.packet[me.read..me.read + n]);
@@ -257,24 +288,7 @@ impl AsyncWrite for Channel {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let data = &data[..data.len().min(self.send_mtu)];
-        loop {
-            let mut guard = ready!(self.fd.poll_write_ready(cx))?;
-            let sent = guard.try_io(|fd| {
-                // SAFETY: sends from a buffer of the length given.
-                let n = unsafe {
-                    libc::send(
-                        fd.as_raw_fd(),
-                        data.as_ptr().cast(),
-                        data.len(),
-                        libc::MSG_NOSIGNAL,
-                    )
-                };
-                usize::try_from(n).map_err(|_| io::Error::last_os_error())
-            });
-            if let Ok(r) = sent {
-                return Poll::Ready(r);
-            }
-        }
+        poll_send(&self.fd, cx, data)
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -299,5 +313,20 @@ mod tests {
         assert_eq!(format(a), "AA:BB:CC:DD:EE:0F");
         assert!(parse("AA:BB").is_err() && parse("").is_err());
         assert_eq!(size_of::<SockAddr>(), 14);
+    }
+
+    /// A Unix socket for datagrams, once shut down, says what a Bluetooth one
+    /// does after a send took its error: "hung up" to epoll, "nothing yet"
+    /// to a receive.
+    #[tokio::test]
+    async fn a_lost_connection_ends_the_stream() {
+        let (socket, _other) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket.shutdown(std::net::Shutdown::Both).unwrap();
+        let fd = register(socket.into()).unwrap();
+        let mut buf = [0; 8];
+        let got = std::future::poll_fn(|cx| poll_recv(&fd, cx, &mut buf));
+        let got = tokio::time::timeout(std::time::Duration::from_secs(2), got).await;
+        assert_eq!(got.expect("it never ended").unwrap(), 0);
     }
 }

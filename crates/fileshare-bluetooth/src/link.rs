@@ -92,6 +92,11 @@ impl Links {
     pub fn is_open(&self, address: &str) -> bool {
         self.open.lock().unwrap().contains_key(address)
     }
+
+    /// Whether any link is open: looking for devices would slow it down.
+    pub fn any_open(&self) -> bool {
+        !self.open.lock().unwrap().is_empty()
+    }
 }
 
 /// The address links to `peer` go to, while it takes them at `psm`.
@@ -299,7 +304,9 @@ mod tests {
         inc.io.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"hello");
         assert!(alice.links.is_open("AA") && bob.links.is_open("BB"));
+        assert!(alice.links.any_open());
         drop((out, inc));
         assert!(!alice.links.is_open("AA") && !bob.links.is_open("BB"));
+        assert!(!alice.links.any_open());
     }
 }
