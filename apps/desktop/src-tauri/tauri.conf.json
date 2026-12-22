@@ -38,7 +38,7 @@
     ],
     "iOS": {
       "minimumSystemVersion": "15.0",
-      "frameworks": ["SystemConfiguration"]
+      "frameworks": ["SystemConfiguration", "CoreBluetooth"]
     },
     "android": {
       "minSdkVersion": 26
