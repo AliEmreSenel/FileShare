@@ -44,6 +44,8 @@ const GATT_RECORD: &str = "/org/fileshare/ble/service0/char0";
 const ADVERT_PATH: &str = "/org/fileshare/ble/advert0";
 const MONITOR_ROOT: &str = "/org/fileshare/monitor";
 const MONITOR_PATH: &str = "/org/fileshare/monitor/monitor0";
+/// Without a monitor, look around for the first two of this many ticks.
+const LOOK_EVERY: u32 = 10;
 
 #[proxy(interface = "org.bluez.Adapter1", default_service = "org.bluez")]
 trait Adapter1 {
@@ -122,6 +124,8 @@ trait LEAdvertisingManager1 {
 )]
 trait AdvertisementMonitorManager1 {
     fn register_monitor(&self, application: &ObjectPath<'_>) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn supported_features(&self) -> zbus::Result<Vec<String>>;
 }
 
 fn err(e: zbus::Error) -> io::Error {
@@ -758,30 +762,38 @@ impl Beacon for BluezBeacon {
     }
 }
 
+/// Have BlueZ report FileShare devices as they come and go. Not where the
+/// controller does the monitoring itself: some (Realtek) lose connections
+/// that come in meanwhile, and stop advertising without a word.
 async fn monitor(
     conn: &Connection,
     adapter: &OwnedObjectPath,
     seen: mpsc::UnboundedSender<Seen>,
 ) -> io::Result<()> {
+    let monitors = AdvertisementMonitorManager1Proxy::builder(conn)
+        .path(adapter.as_ref())
+        .map_err(err)?
+        .build()
+        .await
+        .map_err(err)?;
+    let features = monitors.supported_features().await.map_err(err)?;
+    if features.iter().any(|f| f == "controller-patterns") {
+        return Err(io::Error::other("the controller would do it"));
+    }
     let server = conn.object_server();
     server
         .at(MONITOR_ROOT, zbus::fdo::ObjectManager)
         .await
         .map_err(err)?;
     server.at(MONITOR_PATH, Monitor(seen)).await.map_err(err)?;
-    AdvertisementMonitorManager1Proxy::builder(conn)
-        .path(adapter.as_ref())
-        .map_err(err)?
-        .build()
-        .await
-        .map_err(err)?
+    monitors
         .register_monitor(&ObjectPath::try_from(MONITOR_ROOT).unwrap())
         .await
         .map_err(err)
 }
 
 /// Read the record of each device around that has FileShare's service, as
-/// the monitor reports them (`monitored`) or by scanning all the time, and
+/// the monitor reports them (`monitored`) or by scanning now and then, and
 /// of each one that reads ours: neither way finds a paired phone, whose
 /// changing addresses hide it from controllers that do the monitoring, and
 /// whose services BlueZ lists as they were when it was paired. Returns when
@@ -815,6 +827,7 @@ async fn scan(
         }
     }
     let mut near: HashSet<OwnedObjectPath> = HashSet::new();
+    let mut ticks = 0..;
     let mut tick = tokio::time::interval(Duration::from_secs(3));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -840,10 +853,14 @@ async fn scan(
                 if !on || owner().await != started_with {
                     return;
                 }
-                if !monitored {
-                    // An error when it's still going.
-                    let _ = a.start_discovery().await;
-                    near = in_range(&conn, &adapter).await;
+                match ticks.next().unwrap_or(0) % LOOK_EVERY {
+                    _ if monitored => {}
+                    0 => _ = a.start_discovery().await,
+                    2 => {
+                        near = in_range(&conn, &adapter).await;
+                        let _ = a.stop_discovery().await;
+                    }
+                    _ => {}
                 }
             }
         }

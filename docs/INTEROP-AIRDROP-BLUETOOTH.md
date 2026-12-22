@@ -192,13 +192,14 @@ signed peer record from one readable characteristic
 for the service, read each one found at most once a minute, check the
 signature, and list it under *Nearby* for 150 s; the transfer itself goes
 over Wi-Fi, the LAN or a relay as usual, and over Bluetooth (below). Anyone nearby can read the device's name and key, as
-on the LAN; the switch in Settings turns it off. Scanning never pauses, and
+on the LAN; the switch in Settings turns it off. It never stops looking, and
 starts again by itself after Bluetooth was off or restarted.
 
 * Linux: BlueZ `GattManager1`, `LEAdvertisingManager1` and an
-  `AdvertisementMonitor1`: the controller listens for the service passively,
-  so other programs' scans aren't affected. Without one, a filtered LE
-  scan. A device that reads our record is read back over the same
+  `AdvertisementMonitor1`, or a filtered LE scan for 6 of every 30 s where
+  there is no monitor or the controller itself would be it
+  (`controller-patterns`): a Realtek one lost connections that came in
+  meanwhile and stopped advertising, without an error. A device that reads our record is read back over the same
   connection: that is how a paired phone is found, as its changing
   addresses hide it from controllers that do the monitoring.
 * Windows: `GattServiceProvider` and `BluetoothLEAdvertisementWatcher`.
