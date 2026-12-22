@@ -134,10 +134,14 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
   and checks it against the root. It then keeps up to `max_inflight` chunk
   requests outstanding. Requests time out and are re-issued. Duplicates are
   ignored.
-* **Multipath.** A device can be reached over several sessions at once: LAN
-  or internet (direct), a relay when nothing direct works, Bluetooth. While
-  files move, the kinds of path that are missing are tried (at once, then
-  every 5 to 60 s). The receiver measures each session's speed, keeps about
+* **Multipath.** A device can be reached over several sessions at once: one
+  directly over each network it is on (Ethernet, Wi-Fi), one through each of
+  the other device's relays while nothing direct works, and one over
+  Bluetooth, up to `max_sessions_per_peer` (4). While files move, the paths
+  that are missing are tried (at once, then every 5 to 60 s); each side sees
+  to its own networks. Extra networks are left alone when they are metered
+  and `pause_on_metered` is on, and when a VPN carries all traffic, so
+  nothing goes around it. The receiver measures each session's speed, keeps about
   4 s of requests queued on it, and asks for each chunk where it arrives
   soonest. A path adding less than 2 % is only kept as a spare. One that goes
   silent (2 s or more, depending on its speed) loses its chunks to the others.

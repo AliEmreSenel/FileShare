@@ -25,6 +25,7 @@ pub mod discovery;
 pub mod engine;
 pub mod error;
 pub mod id;
+pub mod interface;
 pub mod manifest;
 pub mod retry;
 pub mod sealed;

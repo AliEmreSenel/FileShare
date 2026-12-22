@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 default = ["noise", "tcp"]
 noise = ["dep:snow", "dep:spake2"]
-tcp = ["dep:if-addrs"]
+tcp = ["dep:if-addrs", "dep:socket2"]
 
 [dependencies]
 tokio.workspace = true
@@ -31,6 +31,7 @@ zstd.workspace = true
 snow = { workspace = true, optional = true }
 spake2 = { workspace = true, optional = true }
 if-addrs = { version = "0.16", optional = true }
+socket2 = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

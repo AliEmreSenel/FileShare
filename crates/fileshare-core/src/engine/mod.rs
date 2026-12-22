@@ -39,6 +39,7 @@ use crate::{
     crypto::{self, HandshakeParams, PakeCode, SecureChannel, SecureSuite},
     discovery::{Discovery, DiscoverySet, PeerRecord, SignedPeerRecord},
     id::PeerId,
+    interface::Interface,
     manifest::{self, FileEntry, Hash, Manifest, SignedManifest, TransferId},
     retry::Backoff,
     sealed,
@@ -119,6 +120,9 @@ pub struct NodeConfig {
     /// transfers until an unmetered one is back, unless a transfer is
     /// allowed to use it.
     pub pause_on_metered: bool,
+    /// The network interfaces a transfer may use side by side. Called off
+    /// the async threads.
+    pub interfaces: fn() -> Vec<Interface>,
 }
 
 impl NodeConfig {
@@ -148,6 +152,7 @@ impl NodeConfig {
             probe_timeout: Duration::from_secs(4),
             limits: RateLimits::default(),
             pause_on_metered: false,
+            interfaces: crate::interface::interfaces,
         }
     }
 }
@@ -410,15 +415,10 @@ impl State {
     fn sessions(&self, p: &PeerId) -> &[Sess] {
         self.sessions.get(p).map(|v| v.as_slice()).unwrap_or(&[])
     }
-    /// Devices to try for paths of these kinds, next to the ones they have:
-    /// those with files on the move. Also lets go of Bluetooth links no
-    /// transfer needs any more, which would only drain batteries.
-    fn more_paths(
-        &mut self,
-        me: PeerId,
-        now: Instant,
-        cfg: &NodeConfig,
-    ) -> Vec<(PeerId, Vec<Kind>)> {
+    /// Devices to look for more paths to: those with files on the move.
+    /// Also lets go of Bluetooth links no transfer needs any more, which
+    /// would only drain batteries.
+    fn more_paths(&mut self, me: PeerId, now: Instant, cfg: &NodeConfig) -> Vec<PeerId> {
         let mut busy: HashMap<PeerId, bool> = HashMap::new();
         for t in self.transfers.values() {
             if !t.rec.status.is_terminal() {
@@ -438,16 +438,8 @@ impl State {
         }
         let mut out = Vec::new();
         for (p, _) in busy.into_iter().filter(|(_, moving)| *moving) {
-            let have: Vec<Kind> = self
-                .sessions(&p)
-                .iter()
-                .map(|s| Kind::of(&s.info))
-                .collect();
-            let missing: Vec<Kind> = [Kind::Direct, Kind::Relayed, Kind::Nearby]
-                .into_iter()
-                .filter(|k| k.is_missing(&have))
-                .collect();
-            if have.is_empty() || missing.is_empty() || self.dialing.contains(&p) {
+            let has = self.sessions(&p).len();
+            if !(1..cfg.max_sessions_per_peer).contains(&has) || self.dialing.contains(&p) {
                 continue;
             }
             // Both sides want this. One goes first, or there would be two of
@@ -462,7 +454,7 @@ impl State {
             if *at <= now {
                 *at = now + backoff.next_delay();
                 self.dialing.insert(p);
-                out.push((p, missing));
+                out.push(p);
             }
         }
         out
@@ -901,7 +893,7 @@ impl Node {
                     let node = node.clone();
                     async move {
                         tokio::time::sleep(Duration::from_millis(delay)).await;
-                        node.dial_link(&a).await
+                        node.dial_link(&a, None).await
                     }
                 })
                 .collect();
@@ -1095,15 +1087,19 @@ impl Node {
     }
 
     /// Open a transport link to `addr`, without a handshake.
-    async fn dial_link(&self, addr: &Address) -> Result<Link> {
+    async fn dial_link(&self, addr: &Address, from: Option<&Interface>) -> Result<Link> {
         let started = Instant::now();
         let link_res = tokio::time::timeout(
             self.inner.cfg.dial_timeout,
-            self.inner.transports.dial(addr),
+            self.inner.transports.dial(addr, from),
         )
         .await
         .map_err(|_| Error::Timeout)
         .and_then(|r| r);
+        if from.is_some() {
+            // Says little about the address: not every network leads there.
+            return link_res;
+        }
         self.inner.transports.note_dial_outcome(
             addr,
             link_res.is_ok(),
@@ -1112,8 +1108,13 @@ impl Node {
         link_res
     }
 
-    async fn dial_one(&self, addr: &Address, p: &HandshakeParams) -> Result<SecureChannel> {
-        let link = self.dial_link(addr).await?;
+    async fn dial_one(
+        &self,
+        addr: &Address,
+        from: Option<&Interface>,
+        p: &HandshakeParams,
+    ) -> Result<SecureChannel> {
+        let link = self.dial_link(addr, from).await?;
         tokio::time::timeout(
             self.inner.cfg.handshake_timeout,
             crypto::connect(&self.inner.suites, link, &self.inner.identity, p),
@@ -1124,7 +1125,12 @@ impl Node {
 
     /// Dial all candidate addresses concurrently; first authenticated
     /// session wins (happy-eyeballs across IPs, transports and relays).
-    async fn dial_any(&self, addrs: &[Address], p: &HandshakeParams) -> Result<SecureChannel> {
+    async fn dial_any(
+        &self,
+        addrs: &[Address],
+        from: Option<&Interface>,
+        p: &HandshakeParams,
+    ) -> Result<SecureChannel> {
         use futures::stream::{FuturesUnordered, StreamExt};
         let mut futs = FuturesUnordered::new();
         for (a, delay_ms) in self.dial_plan(addrs) {
@@ -1135,7 +1141,7 @@ impl Node {
                 if delay_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 }
-                n.dial_one(&a, &p).await
+                n.dial_one(&a, from, &p).await
             });
         }
         let mut last = Error::NotFound("no dialable address".into());
@@ -1203,7 +1209,9 @@ impl Node {
             return Err(Error::Auth("this device is blocked".into()));
         }
         let addrs = self.addresses_of(peer).await;
-        self.dial_peer(peer, &addrs).await
+        let ch = self.dial_peer(peer, &addrs, None).await?;
+        self.register_session(ch);
+        Ok(())
     }
 
     /// Every address known for `peer`, looked up again.
@@ -1227,36 +1235,52 @@ impl Node {
         addrs
     }
 
-    /// Open paths of `kinds` to a device that is connected already.
-    async fn add_paths(&self, peer: PeerId, kinds: &[Kind]) {
-        let addrs = self.addresses_of(peer).await;
-        let of = |nearby: bool| -> Vec<Address> {
-            let mut some = addrs.clone();
-            some.retain(|a| {
-                let kind = Kind::of_address(a);
-                kinds.contains(&kind) && (kind == Kind::Nearby) == nearby
-            });
-            some
+    /// Open the paths that are missing to a device that is connected already.
+    async fn add_paths(&self, peer: PeerId) {
+        let source = self.inner.cfg.interfaces;
+        let found = tokio::task::spawn_blocking(source).await;
+        let mut interfaces = found.unwrap_or_default();
+        if self.inner.policy.pause_on_metered() {
+            interfaces.retain(|i| !i.metered);
+        }
+        let wanted = |addrs: Option<&[Address]>| {
+            let st = self.inner.st.lock().unwrap();
+            let have: Vec<_> = st.sessions(&peer).iter().map(|s| s.info.clone()).collect();
+            let known = st.peers.get(&peer).map(|e| e.addresses.as_slice());
+            let addrs = addrs.or(known).unwrap_or_default();
+            paths::wanted(&have, addrs.iter(), &interfaces)
         };
-        let (network, nearby) = (of(false), of(true));
-        let _ = tokio::join!(
-            self.dial_peer(peer, &network),
-            self.dial_peer(peer, &nearby)
-        );
+        if wanted(None).is_empty() {
+            return;
+        }
+        let mut addrs = self.addresses_of(peer).await;
+        // The best relays first: there may not be room for all.
+        addrs.sort_by_key(|a| std::cmp::Reverse(self.inner.transports.address_priority(a)));
+        let wants = wanted(Some(&addrs));
+        let dials = wants.iter().map(|w| async {
+            let mut some = addrs.clone();
+            some.retain(|a| w.suits(a));
+            if let Ok(ch) = self.dial_peer(peer, &some, w.from()).await {
+                let max = self.inner.cfg.max_sessions_per_peer;
+                if self.inner.st.lock().unwrap().sessions(&peer).len() < max {
+                    self.register_session(ch);
+                }
+            }
+        });
+        futures::future::join_all(dials).await;
     }
 
-    async fn dial_peer(&self, peer: PeerId, addrs: &[Address]) -> Result<()> {
-        let ch = self
-            .dial_any(
-                addrs,
-                &HandshakeParams {
-                    expect: Some(peer),
-                    pake: None,
-                },
-            )
-            .await?;
-        self.register_session(ch);
-        Ok(())
+    async fn dial_peer(
+        &self,
+        peer: PeerId,
+        addrs: &[Address],
+        from: Option<&Interface>,
+    ) -> Result<SecureChannel> {
+        let p = HandshakeParams {
+            expect: Some(peer),
+            pake: None,
+        };
+        self.dial_any(addrs, from, &p).await
     }
 
     fn is_shut_down(&self) -> bool {
@@ -2844,10 +2868,10 @@ impl Node {
                 }
             });
         }
-        for (p, kinds) in to_widen {
+        for p in to_widen {
             let n = self.clone();
             tokio::spawn(async move {
-                n.add_paths(p, &kinds).await;
+                n.add_paths(p).await;
                 n.inner.st.lock().unwrap().dialing.remove(&p);
             });
         }

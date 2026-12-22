@@ -375,6 +375,7 @@ impl Transport for SimRelayTransport {
                 transport: "relay".into(),
                 remote: addr.to_string(),
                 relayed: true,
+                via: None,
             },
         })
     }
@@ -464,6 +465,7 @@ impl Transport for SimRelayTransport {
                                 transport: "relay".into(),
                                 remote: format!("relay://{from}"),
                                 relayed: true,
+                                via: None,
                             },
                         });
                     });

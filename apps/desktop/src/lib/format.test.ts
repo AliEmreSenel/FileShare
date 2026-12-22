@@ -86,6 +86,10 @@ describe('format helpers', () => {
         ble,
       ])
     ).toMatchObject({ kind: 'multipath', label: 'Multipath · QUIC + Bluetooth' });
+    const over = (via: string) => ({ transport: 'quic', remote: '1.2.3.4:4433', relayed: false, via });
+    expect(summarizeTransferPaths([over('eth0'), over('wlan0'), ble])).toMatchObject({
+      label: 'Multipath · 2 × QUIC + Bluetooth',
+    });
   });
 
   it('maps transfer statuses including pause flags', () => {

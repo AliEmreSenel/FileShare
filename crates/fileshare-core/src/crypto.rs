@@ -638,6 +638,7 @@ mod tests {
             transport: "test".into(),
             remote: "test://".into(),
             relayed: false,
+            via: None,
         };
         (
             Link {
@@ -776,6 +777,7 @@ mod tests {
             transport: "test".into(),
             remote: "test://".into(),
             relayed: false,
+            via: None,
         };
         (
             Link {

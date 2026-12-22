@@ -17,6 +17,7 @@ use bytes::{Buf, Bytes};
 use fileshare_core::{
     discovery::{Discovery, SignedPeerRecord},
     id::PeerId,
+    interface::{self, Interface},
     retry::Backoff,
     store::now_secs,
     transport::{Address, Link, LinkInfo, Listener, Transport},
@@ -37,7 +38,7 @@ use std::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_tungstenite::{
-    connect_async_tls_with_config,
+    client_async_tls_with_config,
     tungstenite::{client::IntoClientRequest, http::header::HOST, protocol::WebSocketConfig},
     Connector,
 };
@@ -73,6 +74,9 @@ pub struct ClientConfig {
     /// Refuse the server unless its challenge carries this identity. Used for
     /// peer relays, whose addresses name the relay's key.
     pub expected_server: Option<PeerId>,
+    /// Connect over this interface, and only for links opened by dialling:
+    /// the connection ends with the last of them.
+    pub interface: Option<Interface>,
 }
 
 impl ClientConfig {
@@ -86,6 +90,7 @@ impl ClientConfig {
             tls_config: None,
             passes: Vec::new(),
             expected_server: None,
+            interface: None,
         }
     }
 }
@@ -183,6 +188,8 @@ struct ClientState {
     observed: Option<String>,
     turn: Vec<TurnCredential>,
     server_peer: Option<PeerId>,
+    /// The interface the connection runs over.
+    via: Option<String>,
     pending_reqs: HashMap<u64, oneshot::Sender<Result<ServerMsg>>>,
     pending_dials: HashMap<u32, PendingDial>,
     channels: HashMap<u32, ChannelEntry>,
@@ -665,6 +672,7 @@ impl RendezvousClient {
     }
 
     async fn open_and_auth_session(&self) -> Result<AuthedSession> {
+        let local_ip;
         let (mut stream, host, captured_spki): (
             BoxHubStream,
             String,
@@ -676,8 +684,10 @@ impl RendezvousClient {
                 self.inner.cfg.expected_server,
                 self.inner.cfg.tls_config.clone(),
                 self.inner.cfg.connect_timeout,
+                self.inner.cfg.interface.as_ref(),
             )
             .await?;
+            local_ip = res.local_ip;
             (
                 Box::pin(res.stream),
                 self.inner.authority.clone(),
@@ -723,18 +733,22 @@ impl RendezvousClient {
                 None
             };
 
-            let (ws, _) = tokio::time::timeout(
-                self.inner.cfg.connect_timeout,
-                connect_async_tls_with_config(req, Some(ws_cfg), false, connector),
-            )
+            let url = &self.inner.ws_url;
+            let to = format!(
+                "{}:{}",
+                url.host_str().unwrap_or_default(),
+                url.port_or_known_default().unwrap_or(443)
+            );
+            let (ws, ip) = tokio::time::timeout(self.inner.cfg.connect_timeout, async {
+                let tcp = interface::connect(to, self.inner.cfg.interface.as_ref()).await?;
+                let ip = tcp.local_addr()?.ip();
+                let ws = client_async_tls_with_config(req, tcp, Some(ws_cfg), connector).await;
+                let refused = |e| std::io::Error::new(std::io::ErrorKind::ConnectionRefused, e);
+                Ok::<_, std::io::Error>((ws.map_err(refused)?.0, ip))
+            })
             .await
-            .map_err(|_| Error::Timeout)?
-            .map_err(|e| {
-                Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionRefused,
-                    e,
-                ))
-            })?;
+            .map_err(|_| Error::Timeout)??;
+            local_ip = Some(ip);
 
             (Box::pin(TungsteniteHubAdapter(ws)), host, None)
         };
@@ -831,6 +845,10 @@ impl RendezvousClient {
 
         Ok(AuthedSession {
             stream,
+            via: match &self.inner.cfg.interface {
+                Some(i) => Some(i.name.clone()),
+                None => local_ip.and_then(interface::name_of),
+            },
             server_peer,
             limits,
             observed,
@@ -852,6 +870,7 @@ impl RendezvousClient {
             st.observed = Some(sess.observed);
             st.turn = sess.turn;
             st.server_peer = Some(sess.server_peer);
+            st.via = sess.via;
         }
         self.inner.conn_tx.send_replace(ConnState::Connected(epoch));
 
@@ -1098,11 +1117,11 @@ impl RendezvousClient {
     }
 
     fn create_channel_link(&self, chan: u32, remote: String) -> Result<Link> {
-        let data_tx = {
+        let (data_tx, via) = {
             let st = self.inner.state.lock().unwrap();
-            st.session.as_ref().map(|s| s.data_tx.clone())
-        }
-        .ok_or(Error::Closed)?;
+            let session = st.session.as_ref().ok_or(Error::Closed)?;
+            (session.data_tx.clone(), st.via.clone())
+        };
 
         let (in_tx, in_rx) = mpsc::channel::<Bytes>(DEFAULT_CHANNEL_IN_FRAMES);
         let (out_tx, mut out_rx) = fmpsc::channel::<Vec<u8>>(DEFAULT_CHANNEL_OUT_FRAMES);
@@ -1171,6 +1190,7 @@ impl RendezvousClient {
                 transport: transport_name.into(),
                 remote,
                 relayed: true,
+                via,
             },
         })
     }
@@ -1242,6 +1262,7 @@ impl RendezvousClient {
 
 struct AuthedSession {
     stream: BoxHubStream,
+    via: Option<String>,
     server_peer: PeerId,
     limits: Limits,
     observed: String,
@@ -1446,16 +1467,25 @@ struct RelayStream {
 impl Drop for RelayStream {
     fn drop(&mut self) {
         let was_closed = self.closed.swap(true, Ordering::AcqRel);
-        if !was_closed {
+        let for_links = self.client.inner.cfg.interface.is_some();
+        if !was_closed || for_links {
             let client = self.client.clone();
             let chan = self.chan;
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
-                    let entry = client.inner.state.lock().unwrap().channels.remove(&chan);
+                    let (entry, last) = {
+                        let mut st = client.inner.state.lock().unwrap();
+                        (st.channels.remove(&chan), st.channels.is_empty())
+                    };
                     if let Some(e) = entry {
                         e.forwarder.abort();
                     }
-                    let _ = client.send_ctl(ClientMsg::RelayClose { chan }).await;
+                    if !was_closed {
+                        let _ = client.send_ctl(ClientMsg::RelayClose { chan }).await;
+                    }
+                    if for_links && last {
+                        client.shutdown();
+                    }
                 });
             }
         }

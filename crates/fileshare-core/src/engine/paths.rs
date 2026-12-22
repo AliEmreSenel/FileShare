@@ -1,12 +1,15 @@
-//! Sharing transfers between every path to a device: Wi-Fi or LAN, a
-//! relay, Bluetooth.
+//! Sharing transfers between every path to a device: each network the
+//! machine is on, each relay, Bluetooth.
 //!
 //! The receiver measures how fast each path delivers and gives every chunk
 //! to the one that has it here soonest, so a slow path adds its share and
 //! never holds the others up. A path that goes silent loses its chunks to
 //! the others within seconds, well before its connection is given up on.
 
-use crate::transport::{Address, LinkInfo};
+use crate::{
+    interface::Interface,
+    transport::{Address, LinkInfo},
+};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -35,12 +38,89 @@ impl Kind {
             _ => Self::Direct,
         }
     }
+}
 
-    /// Whether a transfer running over paths of these kinds should get one
-    /// of this kind as well. A relay is only for want of a direct path.
-    pub fn is_missing(self, have: &[Kind]) -> bool {
-        !have.contains(&self) && (self != Self::Relayed || !have.contains(&Self::Direct))
+/// The host a relay is on, from an address or the remote of a link: the same
+/// for its WebSocket and QUIC ports.
+fn relay_host(address: &str) -> &str {
+    let rest = address.split_once("://").map_or(address, |(_, r)| r);
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    match host.rsplit_once(':') {
+        Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => host,
     }
+}
+
+/// A path worth having next to the ones there are.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Want {
+    Any(Kind),
+    /// Through the relay on this host.
+    Through(String),
+    /// Over this interface of ours.
+    Over(Kind, Interface),
+}
+
+impl Want {
+    pub fn suits(&self, a: &Address) -> bool {
+        match self {
+            Self::Any(kind) | Self::Over(kind, _) => Kind::of_address(a) == *kind,
+            Self::Through(host) => {
+                Kind::of_address(a) == Kind::Relayed && relay_host(a.as_str()) == host
+            }
+        }
+    }
+
+    pub fn from(&self) -> Option<&Interface> {
+        match self {
+            Self::Over(_, i) => Some(i),
+            _ => None,
+        }
+    }
+}
+
+/// What to add to the paths `have`, for a device with these `addresses` and
+/// a machine with these `interfaces`: one directly over each of our
+/// networks (the other side sees to its own), or through each relay while
+/// nothing is direct, and one over Bluetooth.
+pub(super) fn wanted<'a>(
+    have: &[LinkInfo],
+    addresses: impl Iterator<Item = &'a Address>,
+    interfaces: &[Interface],
+) -> Vec<Want> {
+    let of = |kind| have.iter().filter(move |l| Kind::of(l) == kind);
+    let has = |kind| of(kind).next().is_some();
+    let mut out = Vec::new();
+    if !has(Kind::Direct) {
+        out.push(Want::Any(Kind::Direct));
+    }
+    if !has(Kind::Nearby) {
+        out.push(Want::Any(Kind::Nearby));
+    }
+    let kind = if has(Kind::Direct) {
+        Kind::Direct
+    } else {
+        for a in addresses.filter(|a| Kind::of_address(a) == Kind::Relayed) {
+            let want = Want::Through(relay_host(a.as_str()).into());
+            let used =
+                of(Kind::Relayed).any(|l| want == Want::Through(relay_host(&l.remote).into()));
+            if !used && !out.contains(&want) {
+                out.push(want);
+            }
+        }
+        Kind::Relayed
+    };
+    // Which one a path uses isn't always known. It counts for the first
+    // that nothing is known to use.
+    let unknown = of(kind).filter(|l| l.via.is_none()).count();
+    if has(kind) {
+        let free = interfaces
+            .iter()
+            .filter(|i| !of(kind).any(|l| l.via.as_ref() == Some(&i.name)));
+        out.extend(free.skip(unknown).map(|i| Want::Over(kind, i.clone())));
+    }
+    out
 }
 
 /// Ask a path for this much ahead: enough to keep it busy, little enough
@@ -281,14 +361,58 @@ mod tests {
     #[test]
     fn which_paths_to_add() {
         use Kind::*;
-        let missing = |have: &[Kind]| {
-            let mut all = vec![Direct, Relayed, Nearby];
-            all.retain(|k| k.is_missing(have));
-            all
+        let link = |remote: &str, via: Option<&str>| LinkInfo {
+            transport: remote.split("://").next().unwrap().into(),
+            remote: remote.into(),
+            relayed: remote.starts_with("relay+"),
+            via: via.map(Into::into),
         };
-        assert_eq!(missing(&[Direct]), [Nearby]);
-        assert_eq!(missing(&[Relayed]), [Direct, Nearby]);
-        assert_eq!(missing(&[Nearby]), [Direct, Relayed]);
-        assert_eq!(missing(&[Direct, Nearby]), []);
+        let on = |name: &str| Interface {
+            name: name.into(),
+            index: None,
+            ips: Vec::new(),
+            metered: false,
+        };
+        let addresses: Vec<Address> = [
+            "quic://192.168.1.5:7000",
+            "relay+wss://one.example/peer",
+            "relay+quic://key@one.example:7480/peer",
+            "relay+wss://two.example:8443/peer",
+        ]
+        .map(|a| Address::new(a).unwrap())
+        .into();
+        let wants = |have: &[LinkInfo], interfaces: &[Interface]| {
+            wanted(have, addresses.iter(), interfaces)
+        };
+        let through = |host: &str| Want::Through(format!("{host}.example"));
+        let (eth, wifi) = (on("eth0"), on("wlan0"));
+        let both = [eth.clone(), wifi.clone()];
+        let ble = link("ble://peer/192", None);
+        let direct = link("quic://192.168.1.5:7000", Some("eth0"));
+        let relay = link("relay+wss://one.example/peer", Some("eth0"));
+
+        // Every relay, a direct path and Bluetooth; one relay is had by
+        // any of its addresses.
+        let all = [Want::Any(Direct), through("one"), through("two")];
+        assert_eq!(wants(std::slice::from_ref(&ble), &both), all);
+        assert_eq!(
+            wants(&[ble.clone(), relay.clone()], &both),
+            [
+                Want::Any(Direct),
+                through("two"),
+                Want::Over(Relayed, wifi.clone())
+            ]
+        );
+        // With a direct path no relay is needed, but each network is used.
+        let got = wants(&[direct.clone(), relay], &both);
+        assert_eq!(got, [Want::Any(Nearby), Want::Over(Direct, wifi)]);
+        let got = wants(&[direct, ble.clone()], &both[..1]);
+        assert_eq!(got, []);
+        let unknown = link("webrtc://one.example/peer", None);
+        assert_eq!(wants(&[unknown, ble], &both[..1]), []);
+        // Which addresses to try for one.
+        let suit = |w: &Want| addresses.iter().filter(|a| w.suits(a)).count();
+        assert_eq!(suit(&through("one")), 2);
+        assert_eq!(suit(&Want::Over(Direct, eth)), 1);
     }
 }

@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use fileshare_core::{
     discovery::MemDiscovery,
     engine::{AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions, TransferSummary},
+    interface::Interface,
     manifest::TransferId,
     store::Status,
     transport::{Address, Link, LinkInfo, Listener, Transport, BLE},
@@ -25,22 +26,20 @@ use tokio::{
     time::Instant,
 };
 
-/// A kind of network with a speed. At 0 bytes per second it takes no new
+/// A network with a speed. At 0 bytes per second it takes no new
 /// links and the ones it has go silent, without an error.
 #[derive(Clone)]
 struct Net(Arc<NetInner>);
 
 struct NetInner {
-    scheme: &'static str,
     speed: AtomicU64,
     carried: AtomicU64,
     listeners: Mutex<HashMap<String, mpsc::UnboundedSender<Link>>>,
 }
 
 impl Net {
-    fn new(scheme: &'static str, speed: u64) -> Self {
+    fn new(speed: u64) -> Self {
         Self(Arc::new(NetInner {
-            scheme,
             speed: speed.into(),
             carried: 0.into(),
             listeners: Mutex::default(),
@@ -93,45 +92,86 @@ impl Net {
     }
 }
 
-struct Plug(Net, &'static str);
-struct Port(mpsc::UnboundedReceiver<Link>, Address);
+/// A device's plugs into networks, all with addresses of one scheme. Each
+/// network has a label: the interface to it, or the host a relay is on.
+#[derive(Clone)]
+struct Plug {
+    scheme: &'static str,
+    nets: Vec<(&'static str, Net)>,
+    device: &'static str,
+}
 
-#[async_trait]
-impl Transport for Plug {
-    fn name(&self) -> &'static str {
-        self.0 .0.scheme
+struct Port(mpsc::UnboundedReceiver<Link>, Vec<Address>);
+
+impl Plug {
+    fn is_relay(&self) -> bool {
+        self.scheme.starts_with("relay+")
     }
-    fn schemes(&self) -> Vec<&'static str> {
-        vec![self.0 .0.scheme]
+
+    fn addresses(&self) -> Vec<Address> {
+        let hosts = self.nets.iter().map(|(label, _)| match self.is_relay() {
+            true => format!("{}://{label}/{}", self.scheme, self.device),
+            false => format!("{}://{}", self.scheme, self.device),
+        });
+        let mut all: Vec<_> = hosts.map(|a| Address::new(a).unwrap()).collect();
+        all.dedup();
+        all
     }
-    async fn dial(&self, addr: &Address) -> Result<Link> {
-        let net = &self.0;
-        let to = net.0.listeners.lock().unwrap().get(addr.rest()).cloned();
+
+    fn connect(&self, addr: &Address, label: &str) -> Result<Link> {
         let refused = || Error::Io(std::io::ErrorKind::ConnectionRefused.into());
+        let (label, net) = self
+            .nets
+            .iter()
+            .find(|(l, _)| *l == label)
+            .ok_or_else(refused)?;
         if net.0.speed.load(Relaxed) == 0 {
             return Err(refused());
         }
+        let to = addr.rest().rsplit('/').next().unwrap();
+        let to = net.0.listeners.lock().unwrap().get(to).cloned();
         let (a, b) = tokio::io::duplex(16 * 1024);
         let link = |io, remote: String| Link {
             io: Box::new(io),
             info: LinkInfo {
-                transport: net.0.scheme.into(),
+                transport: self.scheme.into(),
                 remote,
-                relayed: false,
+                relayed: self.is_relay(),
+                via: (!self.is_relay()).then(|| label.to_string()),
             },
         };
-        let theirs = link(b, format!("{}://{}", net.0.scheme, self.1));
+        let theirs = link(b, format!("{}://{label}/{}", self.scheme, self.device));
         to.ok_or_else(refused)?
             .send(theirs)
             .map_err(|_| refused())?;
         Ok(link(net.slow(a), addr.to_string()))
     }
+}
+
+#[async_trait]
+impl Transport for Plug {
+    fn name(&self) -> &'static str {
+        self.scheme
+    }
+    fn schemes(&self) -> Vec<&'static str> {
+        vec![self.scheme]
+    }
+    async fn dial(&self, addr: &Address) -> Result<Link> {
+        match addr.rest().split_once('/') {
+            Some((host, _)) => self.connect(addr, host),
+            None => self.connect(addr, self.nets[0].0),
+        }
+    }
+    async fn dial_from(&self, addr: &Address, from: &Interface) -> Result<Link> {
+        self.connect(addr, &from.name)
+    }
     async fn listen(&self) -> Result<Box<dyn Listener>> {
         let (tx, rx) = mpsc::unbounded_channel();
-        let net = &self.0 .0;
-        net.listeners.lock().unwrap().insert(self.1.into(), tx);
-        let addr = Address::new(format!("{}://{}", net.scheme, self.1))?;
-        Ok(Box::new(Port(rx, addr)))
+        for (_, net) in &self.nets {
+            let mut listeners = net.0.listeners.lock().unwrap();
+            listeners.insert(self.device.into(), tx.clone());
+        }
+        Ok(Box::new(Port(rx, self.addresses())))
     }
 }
 
@@ -141,8 +181,18 @@ impl Listener for Port {
         self.0.recv().await.ok_or(Error::Closed)
     }
     fn addresses(&self) -> Vec<Address> {
-        vec![self.1.clone()]
+        self.1.clone()
     }
+}
+
+fn ethernet_and_wifi() -> Vec<Interface> {
+    let on = |name: &str| Interface {
+        name: name.into(),
+        index: None,
+        ips: Vec::new(),
+        metered: false,
+    };
+    vec![on("eth"), on("wifi")]
 }
 
 struct Pair {
@@ -153,8 +203,14 @@ struct Pair {
     id: TransferId,
 }
 
-/// Two devices on both networks, and a file of `size` bytes accepted.
+/// Two devices with Wi-Fi and Bluetooth, and a file of `size` bytes accepted.
 async fn sending(wifi: &Net, bluetooth: &Net, size: usize) -> Pair {
+    let on = |scheme, net: &Net| (scheme, vec![("wifi", net.clone())]);
+    sending_over(&[on("wifi", wifi), on(BLE, bluetooth)], size).await
+}
+
+/// The same for devices on the networks behind these schemes.
+async fn sending_over(plugs: &[(&'static str, Vec<(&'static str, Net)>)], size: usize) -> Pair {
     let dir = tempfile::tempdir().unwrap();
     let disc = MemDiscovery::default();
     let node = |name: &'static str, dir: &Path| {
@@ -162,11 +218,16 @@ async fn sending(wifi: &Net, bluetooth: &Net, size: usize) -> Pair {
         c.chunk_size = 16 * 1024;
         c.compress = false;
         c.dedup = false;
-        NodeBuilder::new(Identity::generate(), c)
-            .transport(Arc::new(Plug(wifi.clone(), name)))
-            .transport(Arc::new(Plug(bluetooth.clone(), name)))
-            .discovery(Arc::new(disc.clone()))
-            .start()
+        c.interfaces = ethernet_and_wifi;
+        let mut node = NodeBuilder::new(Identity::generate(), c).discovery(Arc::new(disc.clone()));
+        for (scheme, nets) in plugs {
+            node = node.transport(Arc::new(Plug {
+                scheme,
+                nets: nets.clone(),
+                device: name,
+            }));
+        }
+        node.start()
     };
     let a = node("a", dir.path()).await.unwrap();
     let b = node("b", dir.path()).await.unwrap();
@@ -228,7 +289,7 @@ impl Pair {
 
 #[tokio::test(start_paused = true)]
 async fn both_paths_carry_a_share() {
-    let (wifi, bluetooth) = (Net::new("wifi", 90_000), Net::new(BLE, 30_000));
+    let (wifi, bluetooth) = (Net::new(90_000), Net::new(30_000));
     let started = Instant::now();
     let p = sending(&wifi, &bluetooth, 2_400_000).await;
     p.completes_within(60).await;
@@ -239,10 +300,26 @@ async fn both_paths_carry_a_share() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn each_network_and_each_relay_carries_a_share() {
+    for (scheme, one, two) in [("lan", "eth", "wifi"), ("relay+mem", "r1.test", "r2.test")] {
+        let (fast, slow) = (Net::new(90_000), Net::new(60_000));
+        let started = Instant::now();
+        let nets = vec![(one, fast.clone()), (two, slow.clone())];
+        let p = sending_over(&[(scheme, nets)], 3_000_000).await;
+        p.until("both", 20, |t| t.paths.len() == 2).await;
+        p.completes_within(60).await;
+        // Alone, the fast one needs 33 s; both at full speed 20 s.
+        let took = started.elapsed().as_secs_f64();
+        assert!(took < 26.0, "{scheme}: took {took} s");
+        assert!(slow.carried() > 800_000, "{scheme}: {}", slow.carried());
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_slow_path_never_holds_a_fast_one_up() {
     let mut took = Vec::new();
     for slow in [0, 20_000] {
-        let (wifi, bluetooth) = (Net::new("wifi", 4_000_000), Net::new(BLE, slow));
+        let (wifi, bluetooth) = (Net::new(4_000_000), Net::new(slow));
         let started = Instant::now();
         let p = sending(&wifi, &bluetooth, 8_000_000).await;
         p.completes_within(60).await;
@@ -256,7 +333,7 @@ async fn a_slow_path_never_holds_a_fast_one_up() {
 
 #[tokio::test(start_paused = true)]
 async fn a_transfer_moves_to_wifi_when_that_turns_up() {
-    let (wifi, bluetooth) = (Net::new("wifi", 0), Net::new(BLE, 50_000));
+    let (wifi, bluetooth) = (Net::new(0), Net::new(50_000));
     let p = sending(&wifi, &bluetooth, 5_000_000).await;
     p.until("start over Bluetooth", 20, |t| t.bytes_done > 100_000)
         .await;
@@ -270,7 +347,7 @@ async fn a_transfer_moves_to_wifi_when_that_turns_up() {
 
 #[tokio::test(start_paused = true)]
 async fn a_transfer_goes_on_when_wifi_goes_silent() {
-    let (wifi, bluetooth) = (Net::new("wifi", 400_000), Net::new(BLE, 60_000));
+    let (wifi, bluetooth) = (Net::new(400_000), Net::new(60_000));
     let p = sending(&wifi, &bluetooth, 3_000_000).await;
     p.until("both paths", 20, |t| {
         t.paths.len() == 2 && t.bytes_done > 1_000_000

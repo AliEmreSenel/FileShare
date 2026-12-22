@@ -6,6 +6,7 @@ use std::{
     net::{IpAddr, SocketAddr},
 };
 
+use fileshare_core::interface::is_tunnel;
 use serde::{Deserialize, Serialize};
 
 use crate::{datagram::canonical, quic::QuicTransport, stun::NatBehaviour};
@@ -96,22 +97,7 @@ pub fn host_candidates(bind: SocketAddr, dual_stack: bool) -> io::Result<Vec<Can
         {
             continue;
         }
-        let name = interface.name.to_ascii_lowercase();
-        let kind = if interface.is_p2p()
-            || [
-                "tun",
-                "tap",
-                "utun",
-                "wg",
-                "tailscale",
-                "wireguard",
-                "vpn",
-                "zt",
-                "ppp",
-            ]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-        {
+        let kind = if is_tunnel(&interface.name, interface.is_p2p()) {
             Kind::Tunnel
         } else {
             Kind::Host

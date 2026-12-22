@@ -178,6 +178,7 @@ impl SimQuicTransport {
                 transport: "quic".into(),
                 remote: addr.to_string(),
                 relayed: false,
+                via: None,
             },
         })
     }
@@ -257,6 +258,7 @@ impl Transport for SimQuicTransport {
                             transport: "quic".into(),
                             remote: format!("quic://{remote}"),
                             relayed: false,
+                            via: None,
                         },
                     });
                 });

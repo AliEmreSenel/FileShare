@@ -193,7 +193,7 @@
       <div class="cell">
         <span class="cell-main">
           <span class="cell-title">{p.relayed ? 'Through a relay' : 'Direct'} · {transportName(p.transport)}</span>
-          <span class="cell-sub mono">{p.remote}</span>
+          <span class="cell-sub mono">{p.remote}{p.via ? ` via ${p.via}` : ''}</span>
         </span>
       </div>
     {/each}

@@ -413,8 +413,13 @@ impl DaemonConfig {
         nc.chunking = self.node.chunking;
         nc.request_timeout = Duration::from_secs(20);
         nc.limits = self.rate_limits();
-        nc.pause_on_metered = self.node.pause_on_metered;
+        nc.pause_on_metered = self.pause_on_metered();
+        nc.interfaces = crate::metered::interfaces;
         nc
+    }
+
+    fn pause_on_metered(&self) -> bool {
+        self.node.pause_on_metered && self.node.metered != crate::metered::MeteredMode::Never
     }
 
     pub fn rate_limits(&self) -> fileshare_core::store::RateLimits {
@@ -452,7 +457,7 @@ impl DaemonConfigHandler {
 /// Push the settings a running node can take without a restart.
 pub fn apply_live(cfg: &DaemonConfig, node: &fileshare_core::engine::Node) {
     node.set_rate_limits(cfg.rate_limits());
-    node.set_pause_on_metered(cfg.node.pause_on_metered);
+    node.set_pause_on_metered(cfg.pause_on_metered());
     match cfg.node.metered {
         crate::metered::MeteredMode::Always => node.set_metered(true),
         crate::metered::MeteredMode::Never => node.set_metered(false),

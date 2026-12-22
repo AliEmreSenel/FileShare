@@ -127,6 +127,7 @@ impl Counted {
                 transport: BLE.into(),
                 remote,
                 relayed: false,
+                via: None,
             },
         }
     }
