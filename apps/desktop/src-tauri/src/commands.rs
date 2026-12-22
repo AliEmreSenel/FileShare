@@ -231,8 +231,11 @@ impl BackendService {
         self.mode
     }
 
+    /// Whether the app shows incoming offers itself: on Linux a separate
+    /// `fileshared` does.
     pub fn should_notify_offer(&self) -> bool {
-        self.prefs.read().unwrap().notify_offers
+        let daemon_does = cfg!(target_os = "linux") && self.mode == BackendMode::Daemon;
+        !daemon_does && self.prefs.read().unwrap().notify_offers
     }
 
     pub fn should_notify_completion(&self) -> bool {
@@ -242,6 +245,10 @@ impl BackendService {
     /// Older versions hid removed contacts and kept the mailbox switch in
     /// the app's own preferences. Hand both to the daemon, once.
     pub async fn migrate_gui_prefs(&self) {
+        // Turned off before the daemon showed offers itself.
+        if !self.prefs.read().unwrap().notify_offers {
+            self.share_notify_offers().await;
+        }
         let (hidden, mailbox) = {
             let prefs = self.prefs.read().unwrap();
             (prefs.hidden_peers.clone(), prefs.mailbox_opt_in)
@@ -700,6 +707,9 @@ impl BackendService {
                 }
                 prefs.save(&self.prefs_path)?;
             }
+            if gui_key == "notify_offers" {
+                self.share_notify_offers().await;
+            }
             return self.get_config().await;
         }
 
@@ -715,6 +725,15 @@ impl BackendService {
         }
         self.merge_prefs_into_config(&mut updated);
         Ok(updated)
+    }
+
+    /// Tell the daemon, which may show offers itself, about the app's switch.
+    async fn share_notify_offers(&self) {
+        let on = self.prefs.read().unwrap().notify_offers;
+        let key = "node.notify_offers".to_string();
+        if let Err(e) = self.backend.config_set(key, on.into()).await {
+            tracing::debug!("the daemon doesn't know about offer notifications: {e}");
+        }
     }
 
     fn merge_prefs_into_config(&self, cfg: &mut serde_json::Value) {

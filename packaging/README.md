@@ -8,6 +8,10 @@ Service definitions and platform notes for running `fileshared` in the backgroun
   systemctl --user daemon-reload
   systemctl --user enable --now fileshared.service
   ```
+  It expects `fileshared` in `~/.local/bin`. Incoming files show as desktop
+  notifications with Accept and Decline, whether or not the app is open
+  (`node.notify_offers = false` in the config, or the app's settings, turns
+  them off).
 - **macOS (launchd user agent)**: [launchd/org.fileshare.daemon.plist](launchd/org.fileshare.daemon.plist)
   ```sh
   cp packaging/launchd/org.fileshare.daemon.plist ~/Library/LaunchAgents/

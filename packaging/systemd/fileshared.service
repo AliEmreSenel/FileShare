@@ -1,21 +1,19 @@
 [Unit]
 Description=FileShare peer-to-peer file transfer daemon
-Documentation=https://github.com/fileshare/fileshare
-After=network-online.target
-Wants=network-online.target
+Documentation=https://github.com/AliEmreSenel/FileShare
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/fileshared
+# A system-wide install: ExecStart=/usr/local/bin/fileshared
+ExecStart=%h/.local/bin/fileshared
 Restart=on-failure
-RestartSec=5
+# An open app starts its own copy 4 s after losing this one: be back sooner.
+RestartSec=1
 KillSignal=SIGTERM
 TimeoutStopSec=15
 Environment=RUST_LOG=info
-
-# Hardening (compatible with user-mode home/Downloads access)
 NoNewPrivileges=yes
-PrivateTmp=yes
+# No PrivateTmp: files sent from /tmp must be readable.
 
 [Install]
 WantedBy=default.target
