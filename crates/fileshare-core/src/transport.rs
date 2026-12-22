@@ -124,6 +124,9 @@ pub fn interface_signature() -> Vec<std::net::IpAddr> {
 /// other path, and only win when nothing else connects.
 pub const LAST_RESORT: i32 = -1000;
 
+/// Transport name and address scheme of Bluetooth LE links.
+pub const BLE: &str = "ble";
+
 #[async_trait]
 pub trait Transport: Send + Sync + 'static {
     /// Stable identifier, e.g. "quic", "tcp", "relay-ws".

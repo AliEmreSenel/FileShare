@@ -132,8 +132,15 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
 
 * **Pull.** The receiver fetches each file's hash list (`GetHashes`, in pages)
   and checks it against the root. It then keeps up to `max_inflight` chunk
-  requests outstanding, spread over all live sessions to the peer
-  (multipath). Requests time out and are re-issued. Duplicates are ignored.
+  requests outstanding. Requests time out and are re-issued. Duplicates are
+  ignored.
+* **Multipath.** A device can be reached over several sessions at once: LAN
+  or internet (direct), a relay when nothing direct works, Bluetooth. While
+  files move, the kinds of path that are missing are tried (at once, then
+  every 5 to 60 s). The receiver measures each session's speed, keeps about
+  4 s of requests queued on it, and asks for each chunk where it arrives
+  soonest. A path adding less than 2 % is only kept as a spare. One that goes
+  silent (2 s or more, depending on its speed) loses its chunks to the others.
 * **Durability.** Chunk data is written to
   `<dest>/.fileshare-<id>/<file>.part`. The bitmap is persisted only after
   `fsync` of the data. Completed files are renamed to a unique path.
