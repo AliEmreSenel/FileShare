@@ -25,8 +25,15 @@ use crate::{
     Error, Identity, Result,
 };
 use async_trait::async_trait;
-use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use std::{
+    pin::Pin,
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc,
+    },
+    task::{Context, Poll},
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 
 const MAGIC: &[u8; 4] = b"FSV2";
 const FLAG_PAKE: u8 = 1;
@@ -51,6 +58,9 @@ pub struct SecureChannel {
     pub handshake_hash: Vec<u8>,
     pub tx: Box<dyn FrameSender>,
     pub rx: Box<dyn FrameReceiver>,
+    /// How many bytes came so far. A message can take a slow link a minute;
+    /// this shows that it's coming.
+    pub received: Arc<AtomicU64>,
 }
 
 /// Inputs to a handshake.
@@ -533,6 +543,7 @@ pub mod noise {
         }
         let (tx_nonce, rx_nonce) = if initiator { (0, 1) } else { (1, 0) };
         let (r, w) = tokio::io::split(link.io);
+        let received = Arc::<AtomicU64>::default();
         Ok(SecureChannel {
             remote,
             suite: flavor.id(),
@@ -545,11 +556,12 @@ pub mod noise {
                 buf: vec![0u8; MAX_NOISE],
             }),
             rx: Box::new(NoiseRx {
-                io: r,
+                io: Counted(r, received.clone()),
                 ts,
                 nonce: rx_nonce,
                 buf: vec![0u8; MAX_NOISE],
             }),
+            received,
         })
     }
 
@@ -589,8 +601,25 @@ pub mod noise {
         }
     }
 
+    /// Counts what's read, as it comes.
+    struct Counted(ReadHalf<Box<dyn AsyncLink>>, Arc<AtomicU64>);
+
+    impl AsyncRead for Counted {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let before = buf.filled().len();
+            let read = Pin::new(&mut self.0).poll_read(cx, buf);
+            self.1
+                .fetch_add((buf.filled().len() - before) as u64, Relaxed);
+            read
+        }
+    }
+
     struct NoiseRx {
-        io: ReadHalf<Box<dyn AsyncLink>>,
+        io: Counted,
         ts: Arc<StatelessTransportState>,
         nonce: u64,
         buf: Vec<u8>,

@@ -145,6 +145,8 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
   4 s of requests queued on it, and asks for each chunk where it arrives
   soonest. A path adding less than 2 % is only kept as a spare. One that goes
   silent (2 s or more, depending on its speed) loses its chunks to the others.
+  A chunk may take a slow path a minute: every time limit, the idle timeout
+  included, counts from the last bytes that came, not from the last message.
 * **Durability.** Chunk data is written to
   `<dest>/.fileshare-<id>/<file>.part`. The bitmap is persisted only after
   `fsync` of the data. Completed files are renamed to a unique path.
@@ -184,7 +186,8 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
   two seconds (apps can also call `Node::network_changed` from OS
   callbacks). On a change it advertises its new addresses at once, resets
   redial backoff, and pings every session. Sessions that hear nothing back
-  within `probe_timeout` (4 s) are dropped, so transfers move to a working
+  within `probe_timeout` (4 s) are dropped (not Bluetooth, which no network
+  change affects), so transfers move to a working
   path in seconds instead of waiting for the 45 s idle timeout.
 * **Self-healing.** An active download with nothing in flight (a lost
   reply) is re-pumped on the next tick. A staging file that vanished or

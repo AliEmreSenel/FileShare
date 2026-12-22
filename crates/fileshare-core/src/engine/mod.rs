@@ -59,7 +59,7 @@ use std::{
     fs::File,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU64, AtomicU8, Ordering},
         Arc, Mutex, RwLock,
     },
     time::Duration,
@@ -400,7 +400,7 @@ struct Sess {
     /// The latest answer to a network-change probe (see `PROBE_PING`).
     /// Starts at the session's birth: one opened after a probe began is
     /// on a working path.
-    probe_ack: Arc<std::sync::atomic::AtomicU64>,
+    probe_ack: Arc<AtomicU64>,
     speed: Arc<Mutex<Speed>>,
     /// When a transfer last needed this path.
     used: Instant,
@@ -1304,6 +1304,7 @@ impl Node {
             info,
             tx,
             rx,
+            received,
             ..
         } = ch;
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
@@ -1312,7 +1313,7 @@ impl Node {
         let (close_tx, close_rx) = watch::channel(false);
         let queued: Queued = Arc::default();
         let feats = Arc::new(AtomicU8::new(0));
-        let probe_ack = Arc::new(std::sync::atomic::AtomicU64::new(
+        let probe_ack = Arc::new(AtomicU64::new(
             PROBE_PING | self.inner.epoch.elapsed().as_millis() as u64,
         ));
         let sid;
@@ -1334,7 +1335,7 @@ impl Node {
                 close: close_tx,
                 feats: feats.clone(),
                 probe_ack: probe_ack.clone(),
-                speed: Arc::default(),
+                speed: Arc::new(Mutex::new(Speed::new(received.clone()))),
                 used: Instant::now(),
             });
             // Best kind first: control messages take the first.
@@ -1475,12 +1476,12 @@ impl Node {
             let reason = loop {
                 let frame = tokio::select! {
                     _ = rclose.changed() => break "closed locally".to_string(),
-                    r = tokio::time::timeout(idle, rx.recv()) => r,
+                    r = next_message(rx.as_mut(), &received, idle) => r,
                 };
                 let bytes = match frame {
-                    Err(_) => break "idle timeout".to_string(),
-                    Ok(Err(e)) => break e.to_string(),
-                    Ok(Ok(b)) => b,
+                    None => break "idle timeout".to_string(),
+                    Some(Err(e)) => break e.to_string(),
+                    Some(Ok(b)) => b,
                 };
                 meter().add(Io::NetIn, bytes.len());
                 let msg = match Msg::decode(&bytes) {
@@ -2249,7 +2250,12 @@ impl Node {
         let r = self.with_transfer(&ctx.peer, &id, |st, id| {
             if let Some(s) = st.sessions(&ctx.peer).iter().find(|s| s.id == ctx.sid) {
                 let mut speed = s.speed.lock().unwrap();
-                speed.arrived(Instant::now(), data.len() as u64);
+                let asked = st
+                    .transfers
+                    .get(&id)
+                    .and_then(|t| t.inflight.get(&(file, index)));
+                let asked = asked.filter(|c| c.sess == ctx.sid).map(|c| c.at);
+                speed.arrived(Instant::now(), data.len() as u64, asked);
             }
             let t = st.transfers.get_mut(&id).unwrap();
             t.wire_bytes += wire as u64;
@@ -2652,7 +2658,10 @@ impl Node {
                     let st = self.inner.st.lock().unwrap();
                     for s in st.sessions.values().flatten() {
                         // A live path answers the probe's own Ping.
-                        if s.probe_ack.load(Ordering::Relaxed) < PROBE_PING | since_ms {
+                        // Bluetooth isn't on the network that changed.
+                        if Kind::of(&s.info) != Kind::Nearby
+                            && s.probe_ack.load(Ordering::Relaxed) < PROBE_PING | since_ms
+                        {
                             let _ = s.close.send(true);
                         }
                     }
@@ -2759,6 +2768,9 @@ impl Node {
             let timeout = self.inner.cfg.request_timeout;
             let st = &mut *st;
             let node_limit = self.inner.policy.limits().download.is_some();
+            for s in st.sessions.values().flatten() {
+                s.speed.lock().unwrap().look(now);
+            }
             for t in st.transfers.values_mut() {
                 // A download held back by a speed limit asks for more as its
                 // allowance comes back.
@@ -2772,7 +2784,14 @@ impl Node {
                     peers_to_pump.insert(t.rec.peer);
                 }
                 let before = t.inflight.len() + t.hash_inflight.len();
-                t.inflight.retain(|_, c| now < c.until);
+                let paths = st.sessions.get(&t.rec.peer).map_or(&[][..], |s| s);
+                t.inflight.retain(|_, c| {
+                    now < c.until
+                        || paths.iter().any(|s| {
+                            let speed = s.speed.lock().unwrap();
+                            s.id == c.sess && speed.is_coming(now, c.at, timeout)
+                        })
+                });
                 t.hash_inflight
                     .retain(|_, (at, _)| now.duration_since(*at) < timeout);
                 // Requests timed out, or an active download has nothing in
@@ -4412,6 +4431,23 @@ impl Node {
     }
 }
 
+/// The next message on a session. None: not a byte came for `idle`.
+async fn next_message(
+    rx: &mut dyn crypto::FrameReceiver,
+    received: &AtomicU64,
+    idle: Duration,
+) -> Option<Result<Vec<u8>>> {
+    let mut message = rx.recv();
+    loop {
+        let before = received.load(Ordering::Relaxed);
+        match tokio::time::timeout(idle, &mut message).await {
+            Ok(m) => return Some(m),
+            Err(_) if received.load(Ordering::Relaxed) == before => return None,
+            Err(_) => {}
+        }
+    }
+}
+
 /// A chunk asked for: of which session, and when to ask again.
 struct InFlight {
     at: Instant,
@@ -4428,7 +4464,7 @@ struct SessCtx {
     queued: Queued,
     /// What the peer said it supports in its Hello (FEAT_* bits).
     feats: Arc<AtomicU8>,
-    probe_ack: Arc<std::sync::atomic::AtomicU64>,
+    probe_ack: Arc<AtomicU64>,
 }
 
 /// First try for more paths to a connected device, then less often.

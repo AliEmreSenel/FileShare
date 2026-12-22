@@ -211,11 +211,19 @@ async fn sending(wifi: &Net, bluetooth: &Net, size: usize) -> Pair {
 
 /// The same for devices on the networks behind these schemes.
 async fn sending_over(plugs: &[(&'static str, Vec<(&'static str, Net)>)], size: usize) -> Pair {
+    sending_in_chunks(plugs, size, 16 * 1024).await
+}
+
+async fn sending_in_chunks(
+    plugs: &[(&'static str, Vec<(&'static str, Net)>)],
+    size: usize,
+    chunk_size: u32,
+) -> Pair {
     let dir = tempfile::tempdir().unwrap();
     let disc = MemDiscovery::default();
     let node = |name: &'static str, dir: &Path| {
         let mut c = NodeConfig::new(dir.join(name), dir.join("got"));
-        c.chunk_size = 16 * 1024;
+        c.chunk_size = chunk_size;
         c.compress = false;
         c.dedup = false;
         c.interfaces = ethernet_and_wifi;
@@ -313,6 +321,21 @@ async fn each_network_and_each_relay_carries_a_share() {
         assert!(took < 26.0, "{scheme}: took {took} s");
         assert!(slow.carried() > 800_000, "{scheme}: {}", slow.carried());
     }
+}
+
+/// Bluetooth at its slowest: a chunk takes longer than most time limits.
+/// That it is coming shows only in its pieces.
+#[tokio::test(start_paused = true)]
+async fn a_chunk_may_take_a_slow_path_a_minute() {
+    let bluetooth = Net::new(5_000);
+    let started = Instant::now();
+    let nets = vec![("bluetooth", bluetooth.clone())];
+    let p = sending_in_chunks(&[(BLE, nets)], 1_500_000, 256 * 1024).await;
+    p.completes_within(400).await;
+    // 300 s at full speed, with nothing sent twice.
+    let took = started.elapsed().as_secs_f64();
+    assert!(took < 315.0, "took {took} s");
+    assert!(bluetooth.carried() < 1_550_000, "{}", bluetooth.carried());
 }
 
 #[tokio::test(start_paused = true)]

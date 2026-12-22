@@ -10,7 +10,13 @@ use crate::{
     interface::Interface,
     transport::{Address, LinkInfo},
 };
-use std::time::Duration;
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::time::Instant;
 
 /// How a path gets to the device, best first.
@@ -137,6 +143,9 @@ const BENCH: Duration = Duration::from_secs(10);
 /// Measure over at least this long once there is a first measurement.
 const SAMPLE: Duration = Duration::from_millis(500);
 
+/// Bytes that show a chunk is on its way: more than a few pings add up to.
+const PIECE: u64 = 2048;
+
 /// How fast a path delivers, in bytes per second.
 #[derive(Default)]
 pub(super) struct Speed {
@@ -145,18 +154,66 @@ pub(super) struct Speed {
     bytes: u64,
     heard: Option<Instant>,
     benched: Option<Instant>,
+    /// Everything the path received, parts of a chunk included.
+    received: Arc<AtomicU64>,
+    /// What that was at `heard`, and at `since`.
+    received_heard: u64,
+    received_since: u64,
+    /// When the latest request that was answered was made.
+    answered: Option<Instant>,
 }
 
 impl Speed {
-    /// An idle path was asked for chunks: its time counts from now.
-    pub fn asked(&mut self, now: Instant) {
-        self.since = Some(now);
-        self.heard = Some(now);
-        self.bytes = 0;
+    pub fn new(received: Arc<AtomicU64>) -> Self {
+        Self {
+            received,
+            ..Self::default()
+        }
     }
 
-    pub fn arrived(&mut self, now: Instant, len: u64) {
+    /// An idle path was asked for chunks: its time counts from now.
+    pub fn asked(&mut self, now: Instant) {
+        self.hear(now);
+        self.start(now);
+    }
+
+    fn start(&mut self, now: Instant) {
+        self.since = Some(now);
+        self.bytes = 0;
+        self.received_since = self.received.load(Relaxed);
+    }
+
+    fn hear(&mut self, now: Instant) {
         self.heard = Some(now);
+        self.received_heard = self.received.load(Relaxed);
+    }
+
+    /// Note the pieces that came since the last look.
+    pub fn look(&mut self, now: Instant) {
+        if self.received.load(Relaxed) - self.received_heard >= PIECE {
+            self.hear(now);
+        }
+    }
+
+    /// Whether what was asked of the path at `asked` is still on its way,
+    /// however long it takes: pieces keep coming, and nothing asked for
+    /// later came first (a path answers in order).
+    pub fn is_coming(&self, now: Instant, asked: Instant, timeout: Duration) -> bool {
+        self.answered.is_none_or(|t| t <= asked)
+            && (self.heard).is_some_and(|t| t > asked && now.duration_since(t) < timeout)
+    }
+
+    /// The speed so far of a path whose first chunk is still on its way.
+    fn so_far(&self, now: Instant) -> Option<f64> {
+        let took = now.duration_since(self.since?);
+        let bytes = self.received.load(Relaxed) - self.received_since;
+        (took >= SAMPLE && bytes >= PIECE).then(|| bytes as f64 / took.as_secs_f64())
+    }
+
+    /// A chunk asked for at `asked` is here.
+    pub fn arrived(&mut self, now: Instant, len: u64, asked: Option<Instant>) {
+        self.hear(now);
+        self.answered = self.answered.max(asked);
         self.benched = None;
         self.bytes += len;
         let Some(since) = self.since else { return };
@@ -166,8 +223,7 @@ impl Speed {
         }
         let measured = self.bytes as f64 / took.as_secs_f64().max(1e-3);
         self.rate = Some(self.rate.map_or(measured, |r| (r + measured) / 2.0));
-        self.since = Some(now);
-        self.bytes = 0;
+        self.start(now);
     }
 
     /// Whether a path that owes us chunks has gone quiet for too long.
@@ -202,7 +258,7 @@ impl Lane {
     pub fn new(sess: u64, speed: &Speed, now: Instant, chunks: usize, queued: u64) -> Self {
         Self {
             sess,
-            rate: speed.rate,
+            rate: (speed.rate).or_else(|| speed.so_far(now).filter(|_| chunks > 0)),
             chunks,
             queued,
             benched: speed.benched.is_some_and(|t| t > now),
@@ -349,13 +405,47 @@ mod tests {
         s.asked(Instant::now());
         for _ in 0..20 {
             tokio::time::advance(Duration::from_millis(250)).await;
-            s.arrived(Instant::now(), 25_000);
+            s.arrived(Instant::now(), 25_000, None);
         }
         let rate = s.rate.unwrap();
         assert!((95e3..105e3).contains(&rate), "{rate}");
         assert!(!s.is_silent(Instant::now(), 25_000));
         tokio::time::advance(Duration::from_secs(3)).await;
         assert!(s.is_silent(Instant::now(), 25_000));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pieces_show_a_chunk_is_coming() {
+        let limit = Duration::from_secs(20);
+        let received = Arc::<AtomicU64>::default();
+        let mut s = Speed::new(received.clone());
+        let asked = Instant::now();
+        s.asked(asked);
+        for _ in 0..30 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            received.fetch_add(6_000, Relaxed);
+            s.look(Instant::now());
+        }
+        let now = Instant::now();
+        assert!(s.is_coming(now, asked, limit) && !s.is_silent(now, 256_000));
+        let lane = |s: &Speed, chunks| Lane::new(1, s, now, chunks, 256_000).rate;
+        assert_eq!((lane(&s, 1), lane(&s, 0)), (Some(6_000.0), None));
+
+        // What was asked for later came first: that request got lost.
+        let mut overtaken = s;
+        overtaken.arrived(now, 256_000, Some(asked + Duration::from_secs(1)));
+        assert!(!overtaken.is_coming(now, asked, limit));
+
+        // Pings don't count.
+        let mut s = Speed::new(received.clone());
+        s.asked(now);
+        for _ in 0..20 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            received.fetch_add(20, Relaxed);
+            s.look(Instant::now());
+        }
+        assert!(!s.is_coming(Instant::now(), now, limit));
+        assert!(s.is_silent(Instant::now(), 256_000));
     }
 
     #[test]
