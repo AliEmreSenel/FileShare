@@ -187,11 +187,11 @@ choice: Object Push has none of that.
 `[discovery] bluetooth = true`). A `Discovery` backend: each device
 advertises service `625bd8b3-5bcd-4551-8eae-e6c071fe214b` and serves its
 signed peer record from one readable characteristic
-(`625bd8b4-…`), re-signed with as many addresses as fit 512 bytes (relays
-first, then hole-punched and direct ones). Devices scan for the service,
-read each one found at most once a minute, check the signature, and list
-it under *Nearby* for 150 s; the transfer itself goes over Wi-Fi, the LAN
-or a relay as usual. Anyone nearby can read the device's name and key, as
+(`625bd8b4-…`), re-signed with as many addresses as fit 512 bytes
+(Bluetooth itself, relays, then hole-punched and direct ones). Devices scan
+for the service, read each one found at most once a minute, check the
+signature, and list it under *Nearby* for 150 s; the transfer itself goes
+over Wi-Fi, the LAN or a relay as usual, and over Bluetooth (below). Anyone nearby can read the device's name and key, as
 on the LAN; the switch in Settings turns it off. Scanning never pauses, and
 starts again by itself after Bluetooth was off or restarted.
 
@@ -207,6 +207,21 @@ starts again by itself after Bluetooth was off or restarted.
   macOS reports it can't; iOS only while the app is open).
 * Android: `BleBridge.kt`. Both phones ask for the permission the first
   time.
+
+**Links over Bluetooth LE** (`link.rs`). A transport like the others
+(`ble`), on L2CAP channels: a device says where it takes them in the record
+it serves (`ble://PEER/PSM`). With no network it is the only path; next to
+others the engine opens it as well and gives it chunks as fast as it
+delivers them, if that ends the transfer sooner (see *Multipath* in
+`PROTOCOL.md`). So a transfer starts over whatever connects first, moves to
+Wi-Fi or the internet when that turns up, and goes on over Bluetooth when it
+drops. The engine's own handshake runs on top: no pairing. Links close 30 s
+after the last transfer.
+
+* Linux: L2CAP sockets from the kernel (`l2cap.rs`; BlueZ has no D-Bus API
+  for them). iOS and macOS: `CBL2CAPChannel`, through the socket behind its
+  streams. Android 10+: `BluetoothSocket`, pumped by `BleBridge.kt`.
+* Windows: apps have no API for L2CAP channels, so it only finds devices.
 
 **IPC**: `bluetooth.status`, `bluetooth.devices`, `bluetooth.share` (see
 `IPC.md`). **CLI**: `fsh bluetooth [status|devices --scan]`.

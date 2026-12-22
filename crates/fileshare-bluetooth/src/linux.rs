@@ -11,6 +11,8 @@
 
 use crate::{
     ble::{Beacon, Health, Running, Shared, MAX_VALUE, RECORD_UUID, SERVICE_UUID},
+    l2cap,
+    link::Opened,
     Adapter, BoxLink, Device, Incoming, Listening, Radio, OPP_UUID,
 };
 use async_trait::async_trait;
@@ -61,6 +63,8 @@ trait Device1 {
     fn connect(&self) -> zbus::Result<()>;
     fn disconnect(&self) -> zbus::Result<()>;
     fn connect_profile(&self, uuid: &str) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn address_type(&self) -> zbus::Result<String>;
     #[zbus(property)]
     fn alias(&self) -> zbus::Result<String>;
     #[zbus(property)]
@@ -621,10 +625,14 @@ impl Monitor {
 }
 
 struct BeaconGuard {
-    _conn: Connection,
+    conn: Connection,
+    adapter: OwnedObjectPath,
     scanner: tokio::task::JoinHandle<()>,
+    /// Takes links other devices open.
+    acceptor: Option<tokio::task::JoinHandle<()>>,
 }
 
+#[async_trait]
 impl Running for BeaconGuard {
     fn health(&self) -> Health {
         if self.scanner.is_finished() {
@@ -633,11 +641,34 @@ impl Running for BeaconGuard {
             Health::Working
         }
     }
+
+    async fn open(&self, address: &str, psm: u16) -> io::Result<Opened> {
+        let path = format!(
+            "{}/dev_{}",
+            self.adapter.as_str(),
+            address.replace(':', "_")
+        );
+        let device = Device1Proxy::builder(&self.conn)
+            .path(path.as_str())
+            .map_err(err)?
+            .build()
+            .await
+            .map_err(err)?;
+        let random = device.address_type().await.map_err(err)? == "random";
+        let io = l2cap::connect(address, random, psm).await?;
+        Ok(Opened {
+            io: Box::new(io),
+            keep: None,
+        })
+    }
 }
 
 impl Drop for BeaconGuard {
     fn drop(&mut self) {
         self.scanner.abort();
+        if let Some(a) = &self.acceptor {
+            a.abort();
+        }
     }
 }
 
@@ -691,10 +722,38 @@ impl Beacon for BluezBeacon {
                 false
             }
         };
-        let scanner = tokio::spawn(scan(conn.clone(), adapter, shared, rx, monitored));
+        let acceptor = match l2cap::Listener::bind() {
+            Ok(listener) => {
+                shared.links.set_psm(Some(listener.psm));
+                let shared = shared.clone();
+                Some(tokio::spawn(async move {
+                    loop {
+                        match listener.accept().await {
+                            Ok((address, io)) => shared.links.accepted(address, || {
+                                Ok(Opened {
+                                    io: Box::new(io),
+                                    keep: None,
+                                })
+                            }),
+                            Err(e) => {
+                                tracing::debug!(error = %e, "taking Bluetooth links");
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                            }
+                        }
+                    }
+                }))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "can't take links over Bluetooth");
+                None
+            }
+        };
+        let scanner = tokio::spawn(scan(conn.clone(), adapter.clone(), shared, rx, monitored));
         Ok(Box::new(BeaconGuard {
-            _conn: conn,
+            conn,
+            adapter,
             scanner,
+            acceptor,
         }))
     }
 }
@@ -798,7 +857,7 @@ async fn scan(
                 // Connecting works better with discovery off.
                 let _ = a.stop_discovery().await;
             }
-            match read_record(&conn, &device).await {
+            match read_record(&conn, &device, || shared.links.is_open(&address)).await {
                 Ok(value) => {
                     if shared.found(&address, &value).is_none() {
                         tracing::debug!(%address, "not a valid FileShare record");
@@ -831,7 +890,13 @@ async fn in_range(conn: &Connection, adapter: &OwnedObjectPath) -> HashSet<Owned
         .collect()
 }
 
-async fn read_record(conn: &Connection, device: &OwnedObjectPath) -> io::Result<Vec<u8>> {
+/// Read the record of `device`. The connection made for that ends after,
+/// unless it is `in_use` by then.
+async fn read_record(
+    conn: &Connection,
+    device: &OwnedObjectPath,
+    in_use: impl Fn() -> bool,
+) -> io::Result<Vec<u8>> {
     let d = Device1Proxy::builder(conn)
         .path(device.as_ref())
         .map_err(err)?
@@ -888,7 +953,7 @@ async fn read_record(conn: &Connection, device: &OwnedObjectPath) -> io::Result<
     let value = tokio::time::timeout(Duration::from_secs(20), read)
         .await
         .unwrap_or_else(|_| Err(io::Error::other("timed out")));
-    if ours {
+    if ours && !in_use() {
         let _ = d.disconnect().await;
     }
     value

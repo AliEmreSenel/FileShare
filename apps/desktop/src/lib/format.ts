@@ -119,19 +119,23 @@ export interface PathBadge {
   detail: string;
 }
 
+export function transportName(transport: string): string {
+  return transport === 'ble' ? 'Bluetooth' : transport.toUpperCase();
+}
+
 export function summarizeTransferPaths(paths: LinkInfo[]): PathBadge {
   if (!paths || paths.length === 0) {
     return { kind: 'pending', label: 'Connecting', detail: 'No active transport link yet' };
   }
   const hasDirect = paths.some((p) => !p.relayed);
   const hasRelayed = paths.some((p) => p.relayed);
-  const transports = Array.from(new Set(paths.map((p) => p.transport.toUpperCase())));
+  const transports = Array.from(new Set(paths.map((p) => transportName(p.transport))));
 
-  if (hasDirect && hasRelayed) {
+  if ((hasDirect && hasRelayed) || (transports.length > 1 && transports.includes('Bluetooth'))) {
     return {
       kind: 'multipath',
       label: `Multipath · ${transports.join(' + ')}`,
-      detail: 'Direct and relayed paths active simultaneously',
+      detail: 'Several paths at once, each taking what it can carry',
     };
   }
   if (hasRelayed) {

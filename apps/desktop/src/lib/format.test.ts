@@ -78,6 +78,14 @@ describe('format helpers', () => {
         { transport: 'relay-ws', remote: 'relay+wss://r.example/x', relayed: true },
       ])
     ).toMatchObject({ kind: 'multipath', label: 'Multipath · QUIC + RELAY-WS' });
+    const ble = { transport: 'ble', remote: 'ble://AA:BB:CC:DD:EE:FF', relayed: false };
+    expect(summarizeTransferPaths([ble])).toMatchObject({ label: 'Direct · Bluetooth' });
+    expect(
+      summarizeTransferPaths([
+        { transport: 'quic', remote: 'quic://1.2.3.4:4433', relayed: false },
+        ble,
+      ])
+    ).toMatchObject({ kind: 'multipath', label: 'Multipath · QUIC + Bluetooth' });
   });
 
   it('maps transfer statuses including pause flags', () => {

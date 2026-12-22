@@ -259,7 +259,9 @@ async fn start(
     let ble = bluetooth::discovery(&identity);
     #[cfg(feature = "bluetooth")]
     if let Some(b) = &ble {
-        builder = builder.discovery(b.clone());
+        builder = builder
+            .discovery(b.clone())
+            .transport(Arc::new(b.transport()));
         bundle.discovery.add(b.clone());
     }
 

@@ -3,11 +3,13 @@
 //! Each device advertises FileShare's service and serves its signed peer
 //! record from one readable characteristic. A device that sees the service
 //! connects, reads the record, checks its signature and lists the peer as
-//! nearby; files then go over the LAN or a relay as usual. Records are
-//! signed by the device key, so Bluetooth can hide devices but never forge
-//! them. The record is trimmed to fit one attribute (512 bytes), keeping
-//! the addresses most likely to work from elsewhere.
+//! nearby; files then go over the LAN or a relay as usual, and over
+//! Bluetooth itself ([`crate::link`]). Records are signed by the device key,
+//! so Bluetooth can hide devices but never forge them. The record is trimmed
+//! to fit one attribute (512 bytes), keeping the addresses most likely to
+//! work from elsewhere.
 
+use crate::link;
 use async_trait::async_trait;
 use fileshare_core::{
     discovery::{Discovery, PeerRecord, SignedPeerRecord},
@@ -42,6 +44,7 @@ pub struct Shared {
     seen: Mutex<HashMap<PeerId, Seen>>,
     /// When each Bluetooth address is next due a read.
     due: Mutex<HashMap<String, Instant>>,
+    pub(crate) links: link::Links,
 }
 
 struct Seen {
@@ -124,6 +127,13 @@ impl Shared {
         nearby.map(|s| s.record.clone()).collect()
     }
 
+    /// The Bluetooth address of a FileShare device nearby.
+    pub(crate) fn address_of(&self, peer: &PeerId) -> Option<String> {
+        let seen = self.seen.lock().unwrap();
+        let s = seen.get(peer).filter(|s| s.is_nearby())?;
+        Some(s.address.clone())
+    }
+
     /// The FileShare device at a Bluetooth address, if one is nearby.
     fn peer_at(&self, address: &str) -> Option<PeerId> {
         let seen = self.seen.lock().unwrap();
@@ -142,8 +152,14 @@ pub enum Health {
 }
 
 /// A started [`Beacon`]; dropping it stops it.
-pub trait Running: Send {
+#[async_trait]
+pub trait Running: Send + Sync {
     fn health(&self) -> Health;
+    /// Open a data channel to the device at `address`, where it takes them
+    /// at `psm`.
+    async fn open(&self, _address: &str, _psm: u16) -> std::io::Result<link::Opened> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// The platform's Bluetooth LE: advertise and serve the record, and look
@@ -158,6 +174,8 @@ pub struct BleDiscovery {
     shared: Arc<Shared>,
     beacon: Arc<dyn Beacon>,
     state: Mutex<(bool, Option<String>)>,
+    /// The record last published, and where it said links are taken.
+    published: Mutex<(Option<PeerRecord>, Option<u16>)>,
 }
 
 impl BleDiscovery {
@@ -167,7 +185,24 @@ impl BleDiscovery {
             shared: Arc::default(),
             beacon,
             state: Mutex::new((false, None)),
+            published: Mutex::default(),
         })
+    }
+
+    /// Links over Bluetooth to and from the devices this finds.
+    pub fn transport(&self) -> link::BleTransport {
+        link::BleTransport::new(self.shared.clone())
+    }
+
+    /// Serve the published record, with where links are taken now.
+    fn serve(&self) -> Result<()> {
+        let mut published = self.published.lock().unwrap();
+        published.1 = self.shared.links.psm();
+        if let (Some(record), psm) = &*published {
+            let value = trimmed(record, &self.identity, *psm)?;
+            *self.shared.served.write().unwrap() = Some(value);
+        }
+        Ok(())
     }
 
     /// Whether it is advertising and looking now, and if it should be but
@@ -203,7 +238,7 @@ impl BleDiscovery {
         enabled: impl Fn() -> bool + Send + 'static,
         mut shut: watch::Receiver<bool>,
     ) {
-        let mut running: Option<Box<dyn Running>> = None;
+        let mut running: Option<Arc<dyn Running>> = None;
         let mut tick = tokio::time::interval(Duration::from_secs(3));
         loop {
             tokio::select! {
@@ -212,6 +247,7 @@ impl BleDiscovery {
             }
             if !enabled() {
                 running = None;
+                self.shared.links.set_opener(None);
                 self.set_state((false, None));
                 continue;
             }
@@ -223,9 +259,13 @@ impl BleDiscovery {
             }
             if running.is_none() {
                 match self.beacon.start(self.shared.clone()).await {
-                    Ok(r) => running = Some(r),
+                    Ok(r) => running = Some(r.into()),
                     Err(e) => self.set_state((false, Some(e.to_string()))),
                 }
+                self.shared.links.set_opener(running.as_ref());
+            }
+            if self.published.lock().unwrap().1 != self.shared.links.psm() {
+                let _ = self.serve();
             }
             match running.as_ref().map(|r| r.health()) {
                 Some(Health::Working) => self.set_state((true, None)),
@@ -238,10 +278,10 @@ impl BleDiscovery {
     }
 }
 
-/// `record`, re-signed with as many of its addresses as fit one attribute,
-/// those most likely to work from elsewhere first (relays, then the
-/// hole-punched and direct ones).
-pub fn trimmed(record: &PeerRecord, identity: &Identity) -> Result<Vec<u8>> {
+/// `record`, re-signed with as many of its addresses as fit one attribute:
+/// Bluetooth itself (links are taken at `psm`), then those most likely to
+/// work from elsewhere (relays, then the hole-punched and direct ones).
+pub fn trimmed(record: &PeerRecord, identity: &Identity, psm: Option<u16>) -> Result<Vec<u8>> {
     fn rank(scheme: &str) -> u8 {
         match scheme {
             s if s.starts_with("relay") => 0,
@@ -255,6 +295,9 @@ pub fn trimmed(record: &PeerRecord, identity: &Identity) -> Result<Vec<u8>> {
     // Means the reader itself, over there.
     addresses.retain(|a| !a.rest().starts_with("127.") && !a.rest().starts_with("[::1]"));
     addresses.sort_by_key(|a| rank(a.scheme()));
+    if let Some(psm) = psm {
+        addresses.insert(0, link::address(&record.peer, psm)?);
+    }
     let mut out = PeerRecord {
         addresses: Vec::new(),
         name: record
@@ -292,9 +335,8 @@ impl Discovery for BleDiscovery {
 
     async fn publish(&self, record: &SignedPeerRecord) -> Result<()> {
         let record = record.verify(now_secs())?;
-        let value = trimmed(&record, &self.identity)?;
-        *self.shared.served.write().unwrap() = Some(value);
-        Ok(())
+        self.published.lock().unwrap().0 = Some(record);
+        self.serve()
     }
 
     async fn lookup(&self, peer: &PeerId) -> Result<Vec<SignedPeerRecord>> {
@@ -339,7 +381,7 @@ mod tests {
     #[test]
     fn a_trimmed_record_fits_and_keeps_relays_first() {
         let id = Identity::generate();
-        let value = trimmed(&record(&id, 40), &id).unwrap();
+        let value = trimmed(&record(&id, 40), &id, None).unwrap();
         assert!(value.len() <= MAX_VALUE, "{}", value.len());
         let back: SignedPeerRecord = postcard::from_bytes(&value).unwrap();
         let r = back.verify(now_secs()).unwrap();
@@ -349,13 +391,20 @@ mod tests {
         assert!(r.addresses.len() > 3);
         assert!(r.handle.is_none());
         assert_eq!(r.name.as_ref().unwrap().chars().count(), 40);
+        // Where links are taken comes before all of them.
+        let value = trimmed(&record(&id, 40), &id, Some(0x80)).unwrap();
+        assert!(value.len() <= MAX_VALUE, "{}", value.len());
+        let back: SignedPeerRecord = postcard::from_bytes(&value).unwrap();
+        let r = back.verify(now_secs()).unwrap();
+        assert_eq!(r.addresses[0], link::address(&r.peer, 0x80).unwrap());
+        assert!(r.addresses[1].as_str().starts_with("relay+wss://"));
     }
 
     #[test]
     fn found_records_are_verified_and_listed() {
         let shared = Shared::default();
         let id = Identity::generate();
-        let value = trimmed(&record(&id, 2), &id).unwrap();
+        let value = trimmed(&record(&id, 2), &id, None).unwrap();
         assert_eq!(shared.found("AA", &value), Some(id.peer_id()));
         assert_eq!(shared.peer_at("AA"), Some(id.peer_id()));
         assert_eq!(shared.peer_at("BB"), None);
@@ -377,7 +426,7 @@ mod tests {
         assert!(shared.should_read("BB"));
         // Sooner when it didn't work.
         let id = Identity::generate();
-        shared.found("AA", &trimmed(&record(&id, 2), &id).unwrap());
+        shared.found("AA", &trimmed(&record(&id, 2), &id, None).unwrap());
         {
             let due = shared.due.lock().unwrap();
             assert!(due["AA"] > due["BB"] + Duration::from_secs(30));

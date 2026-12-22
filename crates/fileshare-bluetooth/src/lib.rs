@@ -4,6 +4,7 @@
 //!   (OBEX Object Push), shown like FileShare's own transfers.
 //! - [`ble`]: finding FileShare devices nearby over Bluetooth LE, as a
 //!   discovery backend.
+//! - [`link`]: sending to them over Bluetooth LE, as a transport.
 //!
 //! Platforms: BlueZ over D-Bus on Linux (both), WinRT on Windows (both),
 //! Core Bluetooth on Apple platforms (LE only: iOS has no Object Push) and
@@ -11,6 +12,7 @@
 //! Bluetooth sharing). See docs/INTEROP-AIRDROP-BLUETOOTH.md.
 
 pub mod ble;
+pub mod link;
 pub mod obex;
 pub mod opp;
 
@@ -18,6 +20,8 @@ pub mod opp;
 pub mod android;
 #[cfg(target_vendor = "apple")]
 mod apple;
+#[cfg(target_os = "linux")]
+mod l2cap;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(windows)]

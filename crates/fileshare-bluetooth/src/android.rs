@@ -1,17 +1,22 @@
 //! Android: the app's Kotlin (`BleBridge` in apps/desktop/android) drives
 //! Bluetooth LE, asking this side for the record to serve and handing it
-//! the ones it reads. Files go through the system's own Bluetooth sharing
+//! the ones it reads, and pumps links through local sockets. Files for
+//! other devices go through the system's own Bluetooth sharing
 //! ([`share`]): Android has no API for Object Push.
 
-use crate::ble::{Beacon, Health, Running, Shared};
+use crate::{
+    ble::{Beacon, Health, Running, Shared},
+    link::Opened,
+};
 use async_trait::async_trait;
 use jni::{
     objects::{JByteArray, JClass, JObject, JString, JValue},
-    sys::{jboolean, jbyteArray, JNI_FALSE, JNI_TRUE},
+    sys::{jboolean, jbyteArray, jint, JNI_FALSE, JNI_TRUE},
     JNIEnv, JavaVM,
 };
 use std::{
     io,
+    os::fd::{FromRawFd, OwnedFd},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -72,6 +77,7 @@ pub struct AndroidBeacon;
 
 struct Started;
 
+#[async_trait]
 impl Running for Started {
     fn health(&self) -> Health {
         let running = call("io.fileshare.desktop.BleBridge", |env, class, _| {
@@ -82,6 +88,35 @@ impl Running for Started {
             _ => Health::Working,
         }
     }
+
+    async fn open(&self, address: &str, psm: u16) -> io::Result<Opened> {
+        let address = address.to_string();
+        let fd = tokio::task::spawn_blocking(move || {
+            call("io.fileshare.desktop.BleBridge", |env, class, _| {
+                let address = env.new_string(address)?;
+                env.call_static_method(
+                    class,
+                    "open",
+                    "(Ljava/lang/String;I)I",
+                    &[JValue::Object(&address), JValue::Int(psm.into())],
+                )?
+                .i()
+            })
+        })
+        .await
+        .map_err(io::Error::other)??;
+        opened(fd).ok_or_else(|| io::Error::other("the device didn't open a link"))?()
+    }
+}
+
+/// Finishes a link from the descriptor BleBridge gave away.
+fn opened(fd: i32) -> Option<impl FnOnce() -> io::Result<Opened> + Send> {
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: BleBridge detached it: nobody else has it.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    Some(move || Opened::piped(fd, None))
 }
 
 impl Drop for Started {
@@ -192,5 +227,32 @@ pub extern "system" fn Java_io_fileshare_desktop_BleBridge_found(
     };
     if let (Some(s), Ok(bytes)) = (shared(), env.convert_byte_array(&value)) {
         s.found(&address, &bytes);
+    }
+}
+
+/// `BleBridge.listening(psm)`: where it takes links.
+#[no_mangle]
+pub extern "system" fn Java_io_fileshare_desktop_BleBridge_listening(
+    _env: JNIEnv,
+    _class: JClass,
+    psm: jint,
+) {
+    if let Some(s) = shared() {
+        s.links.set_psm(u16::try_from(psm).ok());
+    }
+}
+
+/// `BleBridge.opened(address, fd)`: another device opened a link.
+#[no_mangle]
+pub extern "system" fn Java_io_fileshare_desktop_BleBridge_opened(
+    mut env: JNIEnv,
+    _class: JClass,
+    address: JString,
+    fd: jint,
+) {
+    let link = opened(fd);
+    let address = env.get_string(&address).map(String::from);
+    if let (Some(s), Some(link), Ok(address)) = (shared(), link, address) {
+        s.links.accepted(address, link);
     }
 }
