@@ -3,6 +3,9 @@
 //! so an answer finds its offer without state kept in between: on iOS the
 //! app may have been suspended or relaunched before the user answers.
 //!
+//! On Linux a separate `fileshared` shows them instead, with or without the
+//! app (`fileshare_daemon::notify`); here only when the daemon runs in the app.
+//!
 //! Desktop and Android answer through the notification plugin; iOS through
 //! the app's own notification delegate (`OfferNotifications` in
 //! FileShareApp.swift), which calls [`fileshare_offer_action`].
@@ -51,34 +54,13 @@ pub fn install(app: &AppHandle, service: Arc<BackendService>) {
 }
 
 pub fn show(app: &AppHandle, t: &TransferSummary) {
-    let sender = match t
-        .peer_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-    {
-        Some(name) => name.to_string(),
-        None if t.peer_fingerprint.starts_with("blip://") => "A Blip device".to_string(),
-        None => format!(
-            "Device {}",
-            t.peer_fingerprint.get(..6).unwrap_or(&t.peer_fingerprint)
-        ),
-    };
-    let what = match t.files.as_slice() {
-        [one] => one
-            .path
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(&one.path)
-            .to_string(),
-        files => format!("{} files", files.len()),
-    };
+    let (title, body) = fileshare_daemon::notify::offer_text(t);
     let shown = app
         .notification()
         .builder()
         .id(notification_id(&t.id))
-        .title(format!("{sender} wants to send you files"))
-        .body(format!("{what} · {}", human_bytes(t.bytes_total)))
+        .title(title)
+        .body(body)
         .action_type_id(ACTION_TYPE)
         .extra("transfer", t.id.to_string())
         .show();
@@ -130,21 +112,6 @@ pub fn answer(notification: Option<i32>, action: &str) {
     });
 }
 
-fn human_bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut value = n as f64;
-    let mut unit = 0;
-    while value >= 1000.0 && unit < UNITS.len() - 1 {
-        value /= 1000.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{n} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
-}
-
 /// iOS: the app's notification delegate hands over a button or tap.
 ///
 /// # Safety
@@ -170,12 +137,5 @@ mod tests {
         let mut other = [0u8; 16];
         other[3] = 7;
         assert_eq!(notification_id(&TransferId(other)), 7);
-    }
-
-    #[test]
-    fn sizes_read_like_the_app() {
-        assert_eq!(human_bytes(681), "681 B");
-        assert_eq!(human_bytes(681_000), "681.0 KB");
-        assert_eq!(human_bytes(25_400_000_000), "25.4 GB");
     }
 }

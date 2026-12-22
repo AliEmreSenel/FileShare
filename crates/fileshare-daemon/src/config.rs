@@ -24,7 +24,18 @@ pub struct DaemonConfig {
     pub discovery: DiscoverySection,
     pub mailbox: MailboxSection,
     pub relay: RelaySection,
+    pub bluetooth: BluetoothSection,
     pub logging: LoggingSection,
+}
+
+/// File transfer with any device over Bluetooth (OBEX Object Push).
+/// Sending needs no switch; finding FileShare devices over Bluetooth LE is
+/// `discovery.bluetooth`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BluetoothSection {
+    /// Take files other devices send over Bluetooth, as offers to accept.
+    pub receive: bool,
 }
 
 /// Peer relays: using other people's relays, and serving as one.
@@ -151,12 +162,18 @@ pub struct NodeSection {
     /// Whether the network counts as metered: "auto" (ask the system),
     /// "always" or "never".
     pub metered: crate::metered::MeteredMode,
+    /// Show incoming offers as notifications with Accept and Decline
+    /// (Linux; elsewhere the app shows them).
+    pub notify_offers: bool,
+    /// Show the progress and results of transfers as notifications (Linux;
+    /// elsewhere the app shows the results).
+    pub notify_transfers: bool,
 }
 
 impl Default for NodeSection {
     fn default() -> Self {
         Self {
-            display_name: default_hostname(),
+            display_name: fileshare_ipc::hostname(),
             state_dir: None,
             download_dir: None,
             chunk_size: 256 * 1024,
@@ -171,6 +188,8 @@ impl Default for NodeSection {
             download_limit: None,
             pause_on_metered: true,
             metered: crate::metered::MeteredMode::Auto,
+            notify_offers: true,
+            notify_transfers: true,
         }
     }
 }
@@ -244,6 +263,9 @@ pub struct DiscoverySection {
     pub nostr_relays: Vec<String>,
     pub blip: bool,
     pub blip_level: BlipLevel,
+    /// Be visible to, and find, FileShare devices nearby over Bluetooth LE.
+    /// Anyone nearby can read the device's name and key, as on the LAN.
+    pub bluetooth: bool,
     /// Optional custom Blip API origin (defaults to production Blip origin).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blip_origin: Option<String>,
@@ -269,6 +291,7 @@ impl Default for DiscoverySection {
             nostr_relays: Vec::new(),
             blip: false,
             blip_level: BlipLevel::Off,
+            bluetooth: true,
             blip_origin: None,
             blip_ca_cert: None,
             backends: toml::Table::new(),
@@ -318,14 +341,6 @@ impl Default for LoggingSection {
             log_dir: None,
         }
     }
-}
-
-fn default_hostname() -> Option<String> {
-    std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
 }
 
 /// Default OS config file path (`<config_dir>/fileshare/daemon.toml`).

@@ -30,10 +30,15 @@ What you get
   - Our rendezvous server (signalling, relay, tiny opt-in mailbox).
   - LAN (mDNS plus a multicast beacon).
   - BitTorrent mainline DHT, IPFS Kademlia, and Nostr.
+  - Bluetooth LE, between FileShare devices nearby, even without Wi-Fi.
   - Account bridges to other services, plugged in through daemon extensions
     (`fileshare_daemon::extension`).
   - Transports: TCP, QUIC with STUN/ICE hole punching and TURN fallback,
     the WebSocket relay, and WebRTC (in progress).
+- **Bluetooth with anything.** Send files to any phone or computer that
+  takes "Send via Bluetooth" (OBEX Object Push), and receive from them as
+  ordinary offers, on Linux and Windows; Android hands files to the system's
+  Bluetooth sharing.
 - **Relays you control.** A server relays for everyone, for an allowlist,
   or for holders of a signed relay pass (`fsh relay pass issue <peer>`),
   with per-peer rate limits, daily/monthly quotas, global bandwidth and
@@ -58,6 +63,7 @@ Layout
 | `crates/fileshare-server` | The server: legacy upload pages, rendezvous/relay/mailbox, STUN, TURN |
 | `crates/fileshare-nat` | QUIC transport, ICE-style hole punching, STUN client, TURN client/server, port mapping |
 | `crates/fileshare-discovery` | LAN, mainline DHT, Kademlia and Nostr discovery |
+| `crates/fileshare-bluetooth` | Bluetooth: Object Push file transfer with any device, BLE discovery of FileShare devices |
 | `crates/fileshare-webrtc` | WebRTC data-channel transport (in progress) |
 | `crates/fileshare-netsim` | Deterministic network simulator and chaos tests |
 | `crates/fileshare-daemon` | `fileshared`, the background daemon that owns transfers |
@@ -106,6 +112,10 @@ lan = true
 mainline = false      # opt-in: publishes your addresses to a public DHT
 kad = false
 nostr = false
+bluetooth = true      # find, and be found by, FileShare devices nearby over Bluetooth LE
+
+[bluetooth]
+receive = false       # take files sent with "Send via Bluetooth" (asks first)
 
 [relay]
 passes = []           # relay passes issued to this device (fsh relay pass add)

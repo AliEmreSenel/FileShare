@@ -32,6 +32,8 @@
     BackendEvent,
     BlipPerson,
     BlipStatus,
+    BluetoothDevice,
+    BluetoothStatus,
     ConnectionState,
     GuiStatus,
     PeerEntry,
@@ -47,6 +49,9 @@
   let nearby: PeerRecord[] = [];
   let blip: BlipStatus | null = null;
   let blipPeople: BlipPerson[] = [];
+  let bt: BluetoothStatus | null = null;
+  let btDevices: BluetoothDevice[] = [];
+  let btScanning = false;
   let transfers: TransferSummary[] = [];
   let online = new Set<string>();
   let speeds: Record<string, SpeedSample> = {};
@@ -142,7 +147,25 @@
     verified: false,
     record: r,
   }));
-  $: everyone = [...people, ...nearbyPeople];
+  // Bluetooth: devices that take files (paired ones, and any found by
+  // looking), or on Android the system's own Bluetooth sharing. One that runs
+  // FileShare is under Nearby, where files take the faster network; without
+  // a network, Bluetooth is all there is.
+  $: btShown = !!bt && (bt.system_share || (bt.files && !!bt.adapter));
+  $: btPeople = [
+    ...btDevices.filter((d) => !d.peer || !navigator.onLine).map<Person>((d) => ({
+      key: `bt:${d.address}`,
+      kind: 'bluetooth',
+      name: d.name?.trim() || d.address,
+      online: false,
+      verified: false,
+      bluetooth: d,
+    })),
+    ...(bt?.system_share
+      ? [{ key: 'bt:system', kind: 'bluetooth', name: 'Send via Bluetooth', online: false, verified: false } as Person]
+      : []),
+  ];
+  $: everyone = [...people, ...nearbyPeople, ...btPeople];
 
   // ---- transfers ----------------------------------------------------------
 
@@ -239,6 +262,24 @@
     blipPeople = blip?.logged_in ? await api.blipPeople().catch(() => []) : [];
   }
 
+  async function loadBluetooth() {
+    if (isWeb || btScanning) return;
+    bt = await api.bluetoothStatus().catch(() => null);
+    btDevices = bt?.files && bt.adapter?.powered ? await api.bluetoothDevices().catch(() => btDevices) : [];
+  }
+
+  async function lookForBluetooth() {
+    btScanning = true;
+    try {
+      btDevices = await api.bluetoothDevices(true);
+      if (btDevices.length === 0) notify('info', 'No devices that take files over Bluetooth were found. Is the other one visible?');
+    } catch (e) {
+      notify('error', String(e));
+    } finally {
+      btScanning = false;
+    }
+  }
+
   async function loadAll() {
     try {
       [status, peers, transfers] = await Promise.all([
@@ -250,7 +291,7 @@
       notify('error', `FileShare is not running: ${String(e)}`);
     }
     nearby = await api.listNearbyPeers().catch(() => []);
-    await loadBlip();
+    await Promise.all([loadBlip(), loadBluetooth()]);
   }
 
   // ---- actions ------------------------------------------------------------
@@ -271,6 +312,9 @@
         // account would send as someone the user didn't pick.
         if (fromId) await api.externalAccountsSend(to.blip.send_to ?? to.blip.user_id, paths, fromId);
         else await api.blipSend(to.blip.send_to ?? to.blip.user_id, paths);
+      } else if (to.kind === 'bluetooth') {
+        if (to.bluetooth) await api.sendFiles(`bluetooth://${to.bluetooth.address}`, paths, null, null);
+        else await api.bluetoothShare(paths);
       } else if (to.kind === 'nearby' && to.record) {
         await api.addPeer(to.record.peer, to.record.addresses, to.record.name);
         await api.sendFiles(to.record.peer, paths, message, fromId);
@@ -328,7 +372,15 @@
     transfers = transfers.filter((t) => !recent.includes(t));
   }
 
+  /** Show an offer still waiting for an answer (from its notification). */
+  async function openOffer(id: string) {
+    transfers = await api.listTransfers().catch(() => transfers);
+    if (transfers.some((t) => t.id === id)) sheet = { kind: 'offer', id };
+  }
+
   async function handleLink(uri: string) {
+    const offer = uri.match(/^fileshare:\/\/offer\/([^/?#]+)/)?.[1];
+    if (offer) return openOffer(offer);
     try {
       await api.importQr(uri);
       await loadPeers();
@@ -387,12 +439,7 @@
     unsubs.push(await listenDeepLinks((uri) => void handleLink(uri)));
     unsubs.push(await listenShared(() => void openShared()));
     unsubs.push(await listenTraySend(() => void pickAndSend(null)));
-    unsubs.push(
-      await listenOpenOffer(async (id) => {
-        transfers = await api.listTransfers().catch(() => transfers);
-        if (transfers.some((t) => t.id === id)) sheet = { kind: 'offer', id };
-      }),
-    );
+    unsubs.push(await listenOpenOffer((id) => void openOffer(id)));
     unsubs.push(
       await listenDragDrop((p) => {
         if (p.type === 'leave') {
@@ -413,8 +460,8 @@
       })
     );
 
-    // Every 2 s: Blip status while it is still connecting. Every 8 s: the
-    // slower lists and the Blip status otherwise.
+    // Every 2 s: who is nearby, and Blip status while it is still
+    // connecting. Every 8 s: the slower lists and the Blip status otherwise.
     let ticks = 0;
     timer = setInterval(async () => {
       ticks += 1;
@@ -422,9 +469,10 @@
       if (connecting || ticks % 4 === 0) {
         if (blip?.available) blip = await api.blipStatus().catch(() => blip);
       }
-      if (ticks % 4 !== 0) return;
       nearby = await api.listNearbyPeers().catch(() => nearby);
+      if (ticks % 4 !== 0) return;
       if (blip?.logged_in) blipPeople = await api.blipPeople().catch(() => blipPeople);
+      await loadBluetooth();
     }, 2000);
   });
 
@@ -483,7 +531,7 @@
           </div>
         {/if}
 
-        {#if everyone.length === 0}
+        {#if people.length === 0 && nearbyPeople.length === 0}
           <div class="empty">
             <div class="empty-icon"><Icon name="send" size={30} /></div>
             <h2>Send files to anyone</h2>
@@ -528,13 +576,50 @@
                     <Avatar name={p.name} seed={p.key} size={42} online />
                     <span class="cell-main">
                       <span class="cell-title">{p.name}</span>
-                      <span class="cell-sub">On your network</span>
+                      <span class="cell-sub">Runs FileShare</span>
                     </span>
                   </button>
                 </div>
               {/each}
             </div>
           {/if}
+        {/if}
+        {#if nearbyPeople.length === 0 && (bt?.discovering || bt?.discovery_problem)}
+          <p class="nearby-note muted">
+            {bt.discovering ? 'Looking for devices nearby that have FileShare open…' : bt.discovery_problem}
+          </p>
+        {/if}
+
+        {#if btShown}
+          <h3 class="group-title">Bluetooth</h3>
+          <div class="group">
+            {#each btPeople as p (p.key)}
+              <div class="person" class:over={dragOver === p.key} data-drop={p.key}>
+                <button type="button" class="cell tap" onclick={() => pickAndSend(p)}>
+                  <span class="bt-icon"><Icon name="bluetooth" size={22} /></span>
+                  <span class="cell-main">
+                    <span class="cell-title">{p.name}</span>
+                    <span class="cell-sub">
+                      {p.bluetooth
+                        ? `${p.bluetooth.kind === 'phone' ? 'Phone' : p.bluetooth.kind === 'computer' ? 'Computer' : 'Device'}${p.bluetooth.paired ? ' · paired' : ''}`
+                        : 'Pick a device nearby'}
+                    </span>
+                  </span>
+                </button>
+              </div>
+            {/each}
+            {#if bt?.files}
+              <button type="button" class="cell tap" disabled={btScanning || !bt.adapter?.powered} onclick={lookForBluetooth}>
+                <span class="bt-icon"><Icon name="search" size={20} /></span>
+                <span class="cell-main">
+                  <span class="cell-title">{btScanning ? 'Looking for devices…' : 'Look for devices'}</span>
+                  <span class="cell-sub">
+                    {bt.adapter?.powered ? 'Phones and computers nearby that take files over Bluetooth' : 'Bluetooth is off'}
+                  </span>
+                </span>
+              </button>
+            {/if}
+          </div>
         {/if}
       </section>
 
@@ -793,6 +878,17 @@
     justify-content: space-between;
   }
 
+  .bt-icon {
+    display: grid;
+    place-items: center;
+    width: 42px;
+    height: 42px;
+    flex: none;
+    border-radius: 50%;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
   .empty {
     display: flex;
     flex-direction: column;
@@ -819,6 +915,11 @@
 
   .empty .btn {
     margin-top: 12px;
+  }
+
+  .nearby-note {
+    margin: 14px 16px 0;
+    font-size: 14px;
   }
 
   .hint {

@@ -51,6 +51,8 @@ let package = Package(
                 .linkedFramework("Security"),
                 .linkedFramework("Intents"),
                 .linkedFramework("SystemConfiguration"),
+                // Finding FileShare devices over Bluetooth LE.
+                .linkedFramework("CoreBluetooth"),
                 .linkedLibrary("iconv"),
             ]
         ),

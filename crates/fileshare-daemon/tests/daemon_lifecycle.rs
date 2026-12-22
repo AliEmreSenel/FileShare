@@ -20,7 +20,7 @@ async fn daemon_binary_serves_ipc_persists_config_and_shuts_down_cleanly() {
     // Keep the test offline: no default public server, no LAN traffic.
     std::fs::write(
         &cfg,
-        "[discovery]\nrendezvous = false\nlan = false\n\n[transports]\nrelay = false\n",
+        "[discovery]\nrendezvous = false\nlan = false\nbluetooth = false\n\n[transports]\nrelay = false\n",
     )
     .unwrap();
 
@@ -123,7 +123,7 @@ async fn daemon_in_an_app_serves_relay_methods_and_ipc() {
     let cfg = dir.path().join("daemon.toml");
     std::fs::write(
         &cfg,
-        "[discovery]\nrendezvous = false\nlan = false\n\n[transports]\nrelay = false\n",
+        "[discovery]\nrendezvous = false\nlan = false\nbluetooth = false\n\n[transports]\nrelay = false\n",
     )
     .unwrap();
     let sock = if cfg!(windows) {
@@ -163,5 +163,12 @@ async fn daemon_in_an_app_serves_relay_methods_and_ipc() {
         .await
         .unwrap();
     assert!(listed.is_object(), "relay.list over IPC: {listed}");
+    // Bluetooth answers whether or not this machine has any: off by default.
+    let bt = client
+        .call_ext("bluetooth.status", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(bt["discovering"], false, "bluetooth.status: {bt}");
+    assert_eq!(bt["receiving"], false, "bluetooth.status: {bt}");
     daemon.shutdown();
 }

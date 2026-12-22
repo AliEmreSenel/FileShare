@@ -23,7 +23,7 @@ use fileshare_core::{
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -114,6 +114,97 @@ pub trait MethodHandler: Send + Sync + 'static {
     async fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value>;
 }
 
+/// Transfers with devices that don't speak FileShare (Blip accounts,
+/// Bluetooth file transfer), listed and controlled like FileShare's own.
+/// Each bridge owns its transfer ids; [`EmbeddedBackend`] routes by them,
+/// and `send` by target.
+#[async_trait]
+pub trait TransferBridge: Send + Sync + 'static {
+    /// What users call these transfers, for messages ("Blip", "Bluetooth").
+    fn name(&self) -> &'static str;
+    /// Whether a `send` target (`blip:...`, `bluetooth://...`) is ours.
+    fn handles(&self, to: &str) -> bool;
+    fn owns(&self, id: TransferId) -> bool;
+    fn subscribe(&self) -> broadcast::Receiver<Event>;
+    async fn list(&self) -> Result<Vec<TransferSummary>>;
+    async fn get(&self, id: TransferId) -> Result<TransferSummary>;
+    async fn send(&self, to: String, paths: Vec<PathBuf>) -> Result<TransferId>;
+    async fn accept(&self, id: TransferId, dest: Option<PathBuf>) -> Result<()>;
+    async fn reject(&self, id: TransferId) -> Result<()>;
+    async fn cancel(&self, id: TransferId) -> Result<()>;
+    async fn remove(&self, id: TransferId) -> Result<()>;
+    async fn pause(&self, _id: TransferId) -> Result<()> {
+        Err(not_for(self.name(), "pausing"))
+    }
+    async fn resume(&self, _id: TransferId) -> Result<()> {
+        Err(not_for(self.name(), "resuming"))
+    }
+    async fn retry(&self, _id: TransferId) -> Result<()> {
+        Err(not_for(self.name(), "retrying"))
+    }
+}
+
+fn not_for(bridge: &str, what: &str) -> IpcError {
+    IpcError::Core(CoreError::Unsupported(format!(
+        "{bridge} transfers don't support {what}"
+    )))
+}
+
+/// The Blip account bridge's transfers, as a [`TransferBridge`].
+struct BlipTransfers(Arc<dyn BlipHandler>);
+
+#[async_trait]
+impl TransferBridge for BlipTransfers {
+    fn name(&self) -> &'static str {
+        "Blip"
+    }
+    fn handles(&self, to: &str) -> bool {
+        to.to_ascii_lowercase().starts_with("blip:")
+    }
+    fn owns(&self, id: TransferId) -> bool {
+        self.0.transfer_meta(id).is_some()
+    }
+    fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.0.subscribe()
+    }
+    async fn list(&self) -> Result<Vec<TransferSummary>> {
+        Ok(self
+            .0
+            .transfers_list()
+            .await?
+            .into_iter()
+            .map(|b| b.summary)
+            .collect())
+    }
+    async fn get(&self, id: TransferId) -> Result<TransferSummary> {
+        self.0.transfer_get(id).await.map(|b| b.summary)
+    }
+    async fn send(&self, to: String, paths: Vec<PathBuf>) -> Result<TransferId> {
+        self.0.send(to, paths).await
+    }
+    async fn accept(&self, id: TransferId, dest: Option<PathBuf>) -> Result<()> {
+        self.0.accept(id, dest).await
+    }
+    async fn reject(&self, id: TransferId) -> Result<()> {
+        self.0.reject(id).await
+    }
+    async fn cancel(&self, id: TransferId) -> Result<()> {
+        self.0.cancel(id).await
+    }
+    async fn remove(&self, id: TransferId) -> Result<()> {
+        self.0.remove(id).await
+    }
+    async fn pause(&self, id: TransferId) -> Result<()> {
+        self.0.pause(id).await
+    }
+    async fn resume(&self, id: TransferId) -> Result<()> {
+        self.0.resume(id).await
+    }
+    async fn retry(&self, id: TransferId) -> Result<()> {
+        self.0.retry(id).await
+    }
+}
+
 /// Optional multi-identity router handling secondary identity sends, transfers, and events.
 #[async_trait]
 pub trait IdentityBackend: Send + Sync + 'static {
@@ -148,11 +239,13 @@ pub struct EmbeddedBackend {
     node: Node,
     config_handler: Arc<dyn ConfigHandler>,
     blip_handler: Option<Arc<dyn BlipHandler>>,
+    bridges: Vec<Arc<dyn TransferBridge>>,
     identity_backend: Option<Arc<dyn IdentityBackend>>,
     method_handlers: Vec<(String, Arc<dyn MethodHandler>)>,
     merged_events: broadcast::Sender<Event>,
     node_bridge_started: AtomicBool,
-    blip_bridge_started: AtomicBool,
+    /// How many of `bridges` have their events forwarded.
+    bridges_forwarded: AtomicUsize,
     identity_bridge_started: AtomicBool,
     bridge_stop_tx: watch::Sender<bool>,
     shutdown_hook: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -174,17 +267,16 @@ impl EmbeddedBackend {
             .unwrap_or_else(|| self.node.clone())
     }
 
-    fn not_blip(&self, id: TransferId, what: &str) -> Result<()> {
-        if self
-            .blip_handler
-            .as_ref()
-            .is_some_and(|b| b.transfer_meta(id).is_some())
-        {
-            return Err(IpcError::Protocol(format!(
-                "{what} aren't available for Blip transfers yet"
-            )));
+    /// The bridge holding transfer `id`, if it isn't FileShare's own.
+    fn bridge_of(&self, id: TransferId) -> Option<&Arc<dyn TransferBridge>> {
+        self.bridges.iter().find(|b| b.owns(id))
+    }
+
+    fn not_bridged(&self, id: TransferId, what: &str) -> Result<()> {
+        match self.bridge_of(id) {
+            Some(b) => Err(not_for(b.name(), what)),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     pub fn new(node: Node) -> Self {
@@ -195,11 +287,12 @@ impl EmbeddedBackend {
             node,
             config_handler,
             blip_handler: None,
+            bridges: Vec::new(),
             identity_backend: None,
             method_handlers: Vec::new(),
             merged_events,
             node_bridge_started: AtomicBool::new(false),
-            blip_bridge_started: AtomicBool::new(false),
+            bridges_forwarded: AtomicUsize::new(0),
             identity_bridge_started: AtomicBool::new(false),
             bridge_stop_tx,
             shutdown_hook: None,
@@ -218,7 +311,13 @@ impl EmbeddedBackend {
     }
 
     pub fn with_blip_handler(mut self, handler: Arc<dyn BlipHandler>) -> Self {
-        self.blip_handler = Some(handler);
+        self.blip_handler = Some(handler.clone());
+        self.with_transfer_bridge(Arc::new(BlipTransfers(handler)))
+    }
+
+    /// Show and control another kind of transfer (see [`TransferBridge`]).
+    pub fn with_transfer_bridge(mut self, bridge: Arc<dyn TransferBridge>) -> Self {
+        self.bridges.push(bridge);
         self.ensure_event_bridge();
         self
     }
@@ -250,7 +349,7 @@ impl EmbeddedBackend {
     }
 
     fn ensure_event_bridge(&self) {
-        if self.blip_handler.is_none() && self.identity_backend.is_none() {
+        if self.bridges.is_empty() && self.identity_backend.is_none() {
             return;
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -264,15 +363,16 @@ impl EmbeddedBackend {
                 self.bridge_stop_tx.subscribe(),
             );
         }
-        if let Some(ref blip) = self.blip_handler {
-            if !self.blip_bridge_started.swap(true, Ordering::AcqRel) {
-                Self::spawn_forwarder(
-                    &handle,
-                    blip.subscribe(),
-                    self.merged_events.clone(),
-                    self.bridge_stop_tx.subscribe(),
-                );
-            }
+        let started = self
+            .bridges_forwarded
+            .swap(self.bridges.len(), Ordering::AcqRel);
+        for bridge in self.bridges.iter().skip(started) {
+            Self::spawn_forwarder(
+                &handle,
+                bridge.subscribe(),
+                self.merged_events.clone(),
+                self.bridge_stop_tx.subscribe(),
+            );
         }
         if let Some(ref idb) = self.identity_backend {
             if !self.identity_bridge_started.swap(true, Ordering::AcqRel) {
@@ -420,7 +520,7 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn subscribe(&self) -> Result<broadcast::Receiver<Event>> {
-        if self.blip_handler.is_some() || self.identity_backend.is_some() {
+        if !self.bridges.is_empty() || self.identity_backend.is_some() {
             self.ensure_event_bridge();
             Ok(self.merged_events.subscribe())
         } else {
@@ -437,11 +537,11 @@ impl Backend for EmbeddedBackend {
                 }
             }
         }
-        if let Some(ref blip) = self.blip_handler {
-            if let Ok(blip_list) = blip.transfers_list().await {
-                for b in blip_list {
-                    if !list.iter().any(|t| t.id == b.summary.id) {
-                        list.push(b.summary);
+        for bridge in &self.bridges {
+            if let Ok(theirs) = bridge.list().await {
+                for t in theirs {
+                    if !list.iter().any(|x| x.id == t.id) {
+                        list.push(t);
                     }
                 }
             }
@@ -467,10 +567,8 @@ impl Backend for EmbeddedBackend {
                 return Ok(t);
             }
         }
-        if let Some(ref blip) = self.blip_handler {
-            if blip.transfer_meta(id).is_some() {
-                return blip.transfer_get(id).await.map(|b| b.summary);
-            }
+        if let Some(bridge) = self.bridge_of(id) {
+            return bridge.get(id).await;
         }
         Err(IpcError::NotFound(format!("transfer {id} not found")))
     }
@@ -495,9 +593,19 @@ impl Backend for EmbeddedBackend {
             return Err(IpcError::InvalidParams("paths cannot be empty".into()));
         }
         let trimmed = to.trim();
-        if trimmed.to_ascii_lowercase().starts_with("blip:") {
-            let blip = self.require_blip()?;
-            return blip.send(trimmed.to_string(), paths).await;
+        if let Some(bridge) = self.bridges.iter().find(|b| b.handles(trimmed)) {
+            return bridge.send(trimmed.to_string(), paths).await;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        for (prefix, what) in [
+            ("blip:", "Blip interoperability"),
+            ("bluetooth://", "Bluetooth file transfer"),
+        ] {
+            if lower.starts_with(prefix) {
+                return Err(IpcError::Core(CoreError::Unsupported(format!(
+                    "{what} is not enabled here"
+                ))));
+            }
         }
         let peer = self.resolve_target(&to).await?;
         let contact = self.node.peers().into_iter().find(|p| p.peer == Some(peer));
@@ -554,15 +662,21 @@ impl Backend for EmbeddedBackend {
                 return res;
             }
         }
-        if let Some(ref blip) = self.blip_handler {
-            if blip.transfer_meta(id).is_some() {
-                if files.as_ref().is_some_and(|f| !f.is_empty()) {
-                    return Err(IpcError::Core(CoreError::Unsupported(
-                        "Blip transfers do not support partial file selection".into(),
-                    )));
+        if let Some(bridge) = self.bridge_of(id) {
+            // Every file, as the app's offer sheet sends it, is no choice.
+            if let Some(files) = files.filter(|f| !f.is_empty()) {
+                let every: std::collections::BTreeSet<u32> = bridge
+                    .get(id)
+                    .await?
+                    .files
+                    .iter()
+                    .map(|f| f.index)
+                    .collect();
+                if files.into_iter().collect::<std::collections::BTreeSet<_>>() != every {
+                    return Err(not_for(bridge.name(), "choosing files"));
                 }
-                return blip.accept(id, dest_dir).await;
             }
+            return bridge.accept(id, dest_dir).await;
         }
         self.node.accept(id, AcceptOptions { files, dest_dir })?;
         Ok(())
@@ -575,10 +689,8 @@ impl Backend for EmbeddedBackend {
                 return res;
             }
         }
-        if let Some(ref blip) = self.blip_handler {
-            if blip.transfer_meta(id).is_some() {
-                return blip.reject(id).await;
-            }
+        if let Some(bridge) = self.bridge_of(id) {
+            return bridge.reject(id).await;
         }
         self.node.reject(id, msg)?;
         Ok(())
@@ -590,10 +702,8 @@ impl Backend for EmbeddedBackend {
                 return res;
             }
         }
-        if let Some(ref blip) = self.blip_handler {
-            if blip.transfer_meta(id).is_some() {
-                return blip.pause(id).await;
-            }
+        if let Some(bridge) = self.bridge_of(id) {
+            return bridge.pause(id).await;
         }
         self.node.pause(id)?;
         Ok(())
@@ -605,10 +715,8 @@ impl Backend for EmbeddedBackend {
                 return res;
             }
         }
-        if let Some(ref blip) = self.blip_handler {
-            if blip.transfer_meta(id).is_some() {
-                return blip.resume(id).await;
-            }
+        if let Some(bridge) = self.bridge_of(id) {
+            return bridge.resume(id).await;
         }
         self.node.resume(id)?;
         Ok(())
@@ -620,10 +728,8 @@ impl Backend for EmbeddedBackend {
                 return res;
             }
         }
-        if let Some(ref blip) = self.blip_handler {
-            if blip.transfer_meta(id).is_some() {
-                return blip.retry(id).await;
-            }
+        if let Some(bridge) = self.bridge_of(id) {
+            return bridge.retry(id).await;
         }
         self.node.retry(id)?;
         Ok(())
@@ -636,10 +742,8 @@ impl Backend for EmbeddedBackend {
                 return res;
             }
         }
-        if let Some(ref blip) = self.blip_handler {
-            if blip.transfer_meta(id).is_some() {
-                return blip.cancel(id).await;
-            }
+        if let Some(bridge) = self.bridge_of(id) {
+            return bridge.cancel(id).await;
         }
         self.node.cancel(id, msg)?;
         Ok(())
@@ -651,10 +755,8 @@ impl Backend for EmbeddedBackend {
                 return res;
             }
         }
-        if let Some(ref blip) = self.blip_handler {
-            if blip.transfer_meta(id).is_some() {
-                return blip.remove(id).await;
-            }
+        if let Some(bridge) = self.bridge_of(id) {
+            return bridge.remove(id).await;
         }
         self.node.remove(id)?;
         Ok(())
@@ -742,7 +844,7 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn transfers_set_limit(&self, id: TransferId, limit: Option<u64>) -> Result<()> {
-        self.not_blip(id, "Speed limits")?;
+        self.not_bridged(id, "speed limits")?;
         Ok(self.owner(id).set_transfer_rate_limit(id, limit)?)
     }
 
@@ -752,12 +854,12 @@ impl Backend for EmbeddedBackend {
         files: Vec<u32>,
         priority: fileshare_core::store::FilePriority,
     ) -> Result<()> {
-        self.not_blip(id, "File priorities")?;
+        self.not_bridged(id, "file priorities")?;
         Ok(self.owner(id).set_file_priority(id, &files, priority)?)
     }
 
     async fn transfers_allow_metered(&self, id: TransferId, allow: bool) -> Result<()> {
-        self.not_blip(id, "Mobile data settings")?;
+        self.not_bridged(id, "mobile data settings")?;
         Ok(self.owner(id).set_allow_metered(id, allow)?)
     }
 

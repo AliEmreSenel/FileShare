@@ -29,8 +29,9 @@ import kotlin.concurrent.thread
  * drop, copies of the files in `cache/fileshare-dropped/<drop>/` (Android
  * hands over content links, not paths). See `listenDragDrop` in the page.
  *
- * Starts [TransferService] so transfers go on off screen, and holds the
- * Wi-Fi multicast lock nearby discovery needs ([NetworkBridge.holdMulticast]).
+ * Starts [TransferService] so transfers go on off screen, holds the Wi-Fi
+ * multicast lock nearby discovery needs ([NetworkBridge.holdMulticast]), and
+ * lets [BleBridge] ask for the Bluetooth permissions from it.
  */
 class MainActivity : TauriActivity() {
     private fun shareInbox(): File = File(cacheDir, "share-inbox")
@@ -66,6 +67,7 @@ class MainActivity : TauriActivity() {
         stageShare(intent)
         super.onCreate(savedInstanceState)
         NetworkBridge.holdMulticast(this)
+        BleBridge.activity = java.lang.ref.WeakReference(this)
     }
 
     override fun onNewIntent(intent: Intent) {

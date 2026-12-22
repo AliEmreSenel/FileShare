@@ -231,17 +231,24 @@ impl BackendService {
         self.mode
     }
 
+    /// On Linux a separate `fileshared` shows notifications itself.
+    fn daemon_notifies(&self) -> bool {
+        cfg!(target_os = "linux") && self.mode == BackendMode::Daemon
+    }
+
     pub fn should_notify_offer(&self) -> bool {
-        self.prefs.read().unwrap().notify_offers
+        !self.daemon_notifies() && self.prefs.read().unwrap().notify_offers
     }
 
     pub fn should_notify_completion(&self) -> bool {
-        self.prefs.read().unwrap().notify_completions
+        !self.daemon_notifies() && self.prefs.read().unwrap().notify_completions
     }
 
     /// Older versions hid removed contacts and kept the mailbox switch in
     /// the app's own preferences. Hand both to the daemon, once.
     pub async fn migrate_gui_prefs(&self) {
+        // Turned off before the daemon showed notifications itself.
+        self.share_notify_switches(false).await;
         let (hidden, mailbox) = {
             let prefs = self.prefs.read().unwrap();
             (prefs.hidden_peers.clone(), prefs.mailbox_opt_in)
@@ -700,6 +707,7 @@ impl BackendService {
                 }
                 prefs.save(&self.prefs_path)?;
             }
+            self.share_notify_switches(true).await;
             return self.get_config().await;
         }
 
@@ -715,6 +723,23 @@ impl BackendService {
         }
         self.merge_prefs_into_config(&mut updated);
         Ok(updated)
+    }
+
+    /// Tell the daemon, which may show notifications itself, about the app's
+    /// switches; those that are on only if `all`.
+    async fn share_notify_switches(&self, all: bool) {
+        let switches = {
+            let prefs = self.prefs.read().unwrap();
+            [
+                ("node.notify_offers", prefs.notify_offers),
+                ("node.notify_transfers", prefs.notify_completions),
+            ]
+        };
+        for (key, on) in switches.into_iter().filter(|(_, on)| all || !on) {
+            if let Err(e) = self.backend.config_set(key.into(), on.into()).await {
+                tracing::debug!("the daemon doesn't know {key}: {e}");
+            }
+        }
     }
 
     fn merge_prefs_into_config(&self, cfg: &mut serde_json::Value) {

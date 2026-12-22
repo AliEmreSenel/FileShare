@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Files "Send via Bluetooth" may hand to the system (BluetoothShare.kt):
+     received files, picked and dropped copies, anything else on the device. -->
+<paths>
+    <files-path name="files" path="." />
+    <cache-path name="cache" path="." />
+    <external-files-path name="external-files" path="." />
+    <external-path name="external" path="." />
+    <root-path name="root" path="." />
+</paths>

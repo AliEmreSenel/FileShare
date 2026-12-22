@@ -2244,6 +2244,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "fileshare-bluetooth"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "dispatch2",
+ "fileshare-core",
+ "fileshare-ipc",
+ "jni 0.21.1",
+ "libc",
+ "ndk-context",
+ "objc2",
+ "objc2-core-bluetooth",
+ "objc2-foundation",
+ "postcard",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "windows",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "fileshare-cli"
 version = "0.2.0"
 dependencies = [
@@ -2297,6 +2322,7 @@ dependencies = [
  "async-trait",
  "axum",
  "clap",
+ "fileshare-bluetooth",
  "fileshare-core",
  "fileshare-discovery",
  "fileshare-ipc",
@@ -2318,6 +2344,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "url",
  "windows",
  "zbus 4.4.0",
 ]
@@ -5277,6 +5304,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "73ad74d880bb43877038da939b7427bba67e9dd42004a18b809ba7d87cee241c"
 dependencies = [
  "bitflags 2.13.2",
+ "objc2",
+ "objc2-foundation",
+]
+
+[[package]]
+name = "objc2-core-bluetooth"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79b30b9eacc37434a61377866f68b27acef9fa5496f25cc9ca8b2549032e0394"
+dependencies = [
+ "bitflags 2.13.2",
+ "dispatch2",
  "objc2",
  "objc2-foundation",
 ]
@@ -8783,6 +8822,7 @@ dependencies = [
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -10428,6 +10468,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_repr",
+ "tokio",
  "tracing",
  "uds_windows",
  "uuid",

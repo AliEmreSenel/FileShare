@@ -1,0 +1,763 @@
+//! OBEX Object Push: the client and server halves of Bluetooth file
+//! transfer (OPP), over any reliable byte stream (an RFCOMM socket).
+//!
+//! Only what OPP uses: CONNECT, PUT, DISCONNECT and ABORT, with the Name,
+//! Type, Length, Body and End-of-Body headers (IrOBEX 1.5, Bluetooth OPP 1.2).
+//! A packet is an opcode, a 16-bit big-endian length covering the whole
+//! packet, CONNECT's own fields, then headers.
+
+use std::fmt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+const CONNECT: u8 = 0x80;
+const DISCONNECT: u8 = 0x81;
+const PUT: u8 = 0x02;
+const PUT_FINAL: u8 = 0x82;
+const ABORT: u8 = 0xFF;
+const OBEX_VERSION: u8 = 0x10;
+
+/// Response codes. Each carries the final bit.
+pub mod code {
+    pub const CONTINUE: u8 = 0x90;
+    pub const SUCCESS: u8 = 0xA0;
+    pub const BAD_REQUEST: u8 = 0xC0;
+    pub const FORBIDDEN: u8 = 0xC3;
+    pub const NOT_ACCEPTABLE: u8 = 0xC6;
+    pub const ENTITY_TOO_LARGE: u8 = 0xCD;
+    pub const UNSUPPORTED_MEDIA: u8 = 0xCF;
+    pub const INTERNAL_ERROR: u8 = 0xD0;
+    pub const NOT_IMPLEMENTED: u8 = 0xD1;
+    pub const SERVICE_UNAVAILABLE: u8 = 0xD3;
+}
+
+const H_NAME: u8 = 0x01;
+const H_TYPE: u8 = 0x42;
+const H_LENGTH: u8 = 0xC3;
+const H_BODY: u8 = 0x48;
+const H_END_OF_BODY: u8 = 0x49;
+
+/// The largest packet we accept, and offer when connecting.
+pub const MAX_PACKET: usize = 0x8000;
+/// Every peer must take packets this large.
+const MIN_PACKET: usize = 255;
+
+#[derive(Debug)]
+pub enum ObexError {
+    Io(std::io::Error),
+    Malformed(&'static str),
+    /// The other side answered with this response code.
+    Refused(u8),
+    /// The other side stopped the object half way.
+    Aborted,
+    /// The connection closed half way through an object.
+    Disconnected,
+    /// More data than the object's stated length, or than allowed.
+    TooLarge,
+    /// The file being sent ended before its size said.
+    SourceChanged,
+}
+
+impl ObexError {
+    /// Whether the other side turned the object down (as opposed to failing).
+    pub fn declined(&self) -> bool {
+        matches!(
+            self,
+            Self::Refused(code::FORBIDDEN | code::NOT_ACCEPTABLE | code::UNSUPPORTED_MEDIA)
+        )
+    }
+}
+
+impl fmt::Display for ObexError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "{e}"),
+            Self::Malformed(what) => write!(f, "the other device sent a bad packet ({what})"),
+            Self::Refused(code::FORBIDDEN | code::NOT_ACCEPTABLE) => {
+                f.write_str("the other device declined it")
+            }
+            Self::Refused(code::UNSUPPORTED_MEDIA) => {
+                f.write_str("the other device doesn't take this kind of file")
+            }
+            Self::Refused(code::ENTITY_TOO_LARGE) => f.write_str("too large for the other device"),
+            Self::Refused(code::SERVICE_UNAVAILABLE) => f.write_str("the other device is busy"),
+            Self::Refused(c) => write!(f, "the other device refused it (OBEX {c:#04x})"),
+            Self::Aborted => f.write_str("the other device stopped sending"),
+            Self::Disconnected => f.write_str("the connection closed"),
+            Self::TooLarge => f.write_str("larger than allowed"),
+            Self::SourceChanged => f.write_str("the file changed while it was being sent"),
+        }
+    }
+}
+
+impl std::error::Error for ObexError {}
+
+impl From<std::io::Error> for ObexError {
+    fn from(e: std::io::Error) -> Self {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            Self::Disconnected
+        } else {
+            Self::Io(e)
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, ObexError>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Header {
+    Name(String),
+    Type(String),
+    Length(u32),
+    Body(Vec<u8>),
+    EndOfBody(Vec<u8>),
+    Other,
+}
+
+#[derive(Debug, Default)]
+struct Packet {
+    code: u8,
+    /// CONNECT's version, flags and maximum packet length.
+    connect: Option<(u8, u8, u16)>,
+    headers: Vec<Header>,
+}
+
+impl Packet {
+    fn new(code: u8) -> Self {
+        Self {
+            code,
+            ..Self::default()
+        }
+    }
+
+    fn with(mut self, h: Header) -> Self {
+        self.headers.push(h);
+        self
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = vec![self.code, 0, 0];
+        if let Some((version, flags, max)) = self.connect {
+            out.extend([version, flags]);
+            out.extend(max.to_be_bytes());
+        }
+        for h in &self.headers {
+            match h {
+                Header::Name(name) => {
+                    // Null-terminated UTF-16BE; an empty name is just the prefix.
+                    let mut text: Vec<u8> =
+                        name.encode_utf16().flat_map(u16::to_be_bytes).collect();
+                    if !name.is_empty() {
+                        text.extend([0, 0]);
+                    }
+                    put_sequence(&mut out, H_NAME, &text);
+                }
+                Header::Type(mime) => {
+                    let mut text = mime.as_bytes().to_vec();
+                    text.push(0);
+                    put_sequence(&mut out, H_TYPE, &text);
+                }
+                Header::Length(n) => {
+                    out.push(H_LENGTH);
+                    out.extend(n.to_be_bytes());
+                }
+                Header::Body(b) => put_sequence(&mut out, H_BODY, b),
+                Header::EndOfBody(b) => put_sequence(&mut out, H_END_OF_BODY, b),
+                Header::Other => {}
+            }
+        }
+        let len = out.len() as u16;
+        out[1..3].copy_from_slice(&len.to_be_bytes());
+        out
+    }
+
+    fn name(&self) -> Option<&str> {
+        self.headers.iter().find_map(|h| match h {
+            Header::Name(n) => Some(n.as_str()),
+            _ => None,
+        })
+    }
+
+    fn body(&self) -> impl Iterator<Item = &[u8]> {
+        self.headers.iter().filter_map(|h| match h {
+            Header::Body(b) | Header::EndOfBody(b) => Some(b.as_slice()),
+            _ => None,
+        })
+    }
+
+    fn has_body(&self) -> bool {
+        self.body().next().is_some()
+    }
+}
+
+fn put_sequence(out: &mut Vec<u8>, id: u8, data: &[u8]) {
+    out.push(id);
+    out.extend(((data.len() + 3) as u16).to_be_bytes());
+    out.extend_from_slice(data);
+}
+
+fn parse_headers(mut b: &[u8]) -> Result<Vec<Header>> {
+    let mut out = Vec::new();
+    while let Some(&id) = b.first() {
+        let (value, rest): (&[u8], &[u8]) = match id & 0xC0 {
+            0x00 | 0x40 => {
+                if b.len() < 3 {
+                    return Err(ObexError::Malformed("short header"));
+                }
+                let len = u16::from_be_bytes([b[1], b[2]]) as usize;
+                if len < 3 || len > b.len() {
+                    return Err(ObexError::Malformed("header length"));
+                }
+                (&b[3..len], &b[len..])
+            }
+            0x80 => {
+                if b.len() < 2 {
+                    return Err(ObexError::Malformed("short header"));
+                }
+                (&b[1..2], &b[2..])
+            }
+            _ => {
+                if b.len() < 5 {
+                    return Err(ObexError::Malformed("short header"));
+                }
+                (&b[1..5], &b[5..])
+            }
+        };
+        out.push(match id {
+            H_NAME => {
+                if value.len() % 2 != 0 {
+                    return Err(ObexError::Malformed("odd-length name"));
+                }
+                let units: Vec<u16> = value
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_be_bytes(*c))
+                    .collect();
+                let units = units.strip_suffix(&[0]).unwrap_or(&units);
+                Header::Name(String::from_utf16_lossy(units))
+            }
+            H_TYPE => {
+                let text = value.strip_suffix(&[0]).unwrap_or(value);
+                Header::Type(String::from_utf8_lossy(text).into_owned())
+            }
+            H_LENGTH => Header::Length(u32::from_be_bytes(value.try_into().unwrap())),
+            H_BODY => Header::Body(value.to_vec()),
+            H_END_OF_BODY => Header::EndOfBody(value.to_vec()),
+            _ => Header::Other,
+        });
+        b = rest;
+    }
+    Ok(out)
+}
+
+/// Read one packet. CONNECT requests carry their own fields, and so does
+/// the reply to ours (`connect_reply`). `Ok(None)`: the stream ended
+/// cleanly between packets.
+async fn read_packet<S: AsyncRead + Unpin>(
+    io: &mut S,
+    connect_reply: bool,
+) -> Result<Option<Packet>> {
+    let mut head = [0u8; 3];
+    let first = io.read(&mut head[..1]).await?;
+    if first == 0 {
+        return Ok(None);
+    }
+    io.read_exact(&mut head[1..]).await?;
+    let len = u16::from_be_bytes([head[1], head[2]]) as usize;
+    let connect = connect_reply || head[0] == CONNECT;
+    let fields = if connect { 4 } else { 0 };
+    if len < 3 + fields || len > MAX_PACKET {
+        return Err(ObexError::Malformed("packet length"));
+    }
+    let mut rest = vec![0u8; len - 3];
+    io.read_exact(&mut rest).await?;
+    let mut p = Packet::new(head[0]);
+    if connect {
+        p.connect = Some((rest[0], rest[1], u16::from_be_bytes([rest[2], rest[3]])));
+    }
+    p.headers = parse_headers(&rest[fields..])?;
+    Ok(Some(p))
+}
+
+async fn write_packet<S: AsyncWrite + Unpin>(io: &mut S, p: &Packet) -> Result<()> {
+    io.write_all(&p.encode()).await?;
+    io.flush().await?;
+    Ok(())
+}
+
+/// The sending side of an Object Push connection.
+pub struct Client<S> {
+    io: S,
+    /// The largest packet the other side takes.
+    max: usize,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
+    pub async fn connect(mut io: S) -> Result<Self> {
+        let mut hello = Packet::new(CONNECT);
+        hello.connect = Some((OBEX_VERSION, 0, MAX_PACKET as u16));
+        write_packet(&mut io, &hello).await?;
+        let reply = read_packet(&mut io, true)
+            .await?
+            .ok_or(ObexError::Disconnected)?;
+        if reply.code != code::SUCCESS {
+            return Err(ObexError::Refused(reply.code));
+        }
+        let theirs = reply.connect.map_or(MIN_PACKET, |(_, _, m)| m as usize);
+        Ok(Self {
+            io,
+            max: theirs.clamp(MIN_PACKET, MAX_PACKET),
+        })
+    }
+
+    async fn exchange(&mut self, p: &Packet) -> Result<u8> {
+        write_packet(&mut self.io, p).await?;
+        let reply = read_packet(&mut self.io, false)
+            .await?
+            .ok_or(ObexError::Disconnected)?;
+        Ok(reply.code)
+    }
+
+    /// Push one object of exactly `len` bytes read from `body`.
+    /// `progress` gets the bytes sent so far, first with 0 once the other
+    /// side has taken the object (that is, accepted it).
+    pub async fn put<R: AsyncRead + Unpin>(
+        &mut self,
+        name: &str,
+        mime: Option<&str>,
+        len: u64,
+        mut body: R,
+        mut progress: impl FnMut(u64),
+    ) -> Result<()> {
+        let mut first = Packet::new(PUT).with(Header::Name(name.to_string()));
+        if let Some(m) = mime {
+            first = first.with(Header::Type(m.to_string()));
+        }
+        if let Ok(n) = u32::try_from(len) {
+            first = first.with(Header::Length(n));
+        }
+        if len == 0 {
+            let mut only = first.with(Header::EndOfBody(Vec::new()));
+            only.code = PUT_FINAL;
+            return match self.exchange(&only).await? {
+                code::SUCCESS => {
+                    progress(0);
+                    Ok(())
+                }
+                c => Err(ObexError::Refused(c)),
+            };
+        }
+        match self.exchange(&first).await? {
+            code::CONTINUE => progress(0),
+            c => return Err(ObexError::Refused(c)),
+        }
+        // The packet header and the body header take three bytes each.
+        let chunk = self.max - 6;
+        let mut buf = vec![0u8; chunk];
+        let mut sent = 0u64;
+        while sent < len {
+            let want = chunk.min((len - sent) as usize);
+            let mut got = 0;
+            while got < want {
+                match body.read(&mut buf[got..want]).await? {
+                    0 => return Err(ObexError::SourceChanged),
+                    n => got += n,
+                }
+            }
+            sent += got as u64;
+            let last = sent == len;
+            let data = buf[..got].to_vec();
+            let packet = if last {
+                Packet::new(PUT_FINAL).with(Header::EndOfBody(data))
+            } else {
+                Packet::new(PUT).with(Header::Body(data))
+            };
+            let expect = if last { code::SUCCESS } else { code::CONTINUE };
+            match self.exchange(&packet).await? {
+                c if c == expect => progress(sent),
+                c => return Err(ObexError::Refused(c)),
+            }
+        }
+        Ok(())
+    }
+
+    /// End the session politely.
+    pub async fn disconnect(mut self) {
+        let _ = self.exchange(&Packet::new(DISCONNECT)).await;
+        let _ = self.io.shutdown().await;
+    }
+}
+
+/// An object the other side wants to push.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+    /// As the sender named it: untrusted, may be empty or contain paths.
+    pub name: String,
+    pub mime: Option<String>,
+    pub length: Option<u64>,
+}
+
+/// The receiving side of an Object Push connection: [`Server::next`] waits
+/// for an object, then either [`Server::refuse`] it or [`Server::receive`]
+/// and [`Server::finish`] it.
+pub struct Server<S> {
+    io: S,
+    /// Body bytes that came with the packets [`Server::next`] read.
+    pending: Vec<u8>,
+    /// Whether those packets already ended the object.
+    ended: bool,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Server<S> {
+    pub fn new(io: S) -> Self {
+        Self {
+            io,
+            pending: Vec::new(),
+            ended: false,
+        }
+    }
+
+    async fn respond(&mut self, code: u8) -> Result<()> {
+        write_packet(&mut self.io, &Packet::new(code)).await
+    }
+
+    /// Wait for the next object, answering everything else on the way.
+    /// `None` once the other side disconnects. The object's PUT is left
+    /// unanswered: the sender waits until it is accepted or refused.
+    pub async fn next(&mut self) -> Result<Option<Offer>> {
+        self.pending.clear();
+        self.ended = false;
+        loop {
+            let Some(p) = read_packet(&mut self.io, false).await? else {
+                return Ok(None);
+            };
+            match p.code {
+                CONNECT => {
+                    let mut reply = Packet::new(code::SUCCESS);
+                    reply.connect = Some((OBEX_VERSION, 0, MAX_PACKET as u16));
+                    write_packet(&mut self.io, &reply).await?;
+                }
+                DISCONNECT => {
+                    self.respond(code::SUCCESS).await?;
+                    return Ok(None);
+                }
+                ABORT => self.respond(code::SUCCESS).await?,
+                PUT | PUT_FINAL => return self.offer(p).await.map(Some),
+                _ => self.respond(code::NOT_IMPLEMENTED).await?,
+            }
+        }
+    }
+
+    /// Gather an object's headers. They may be spread over several packets;
+    /// the first one with a name, body or the final bit is left unanswered.
+    async fn offer(&mut self, mut p: Packet) -> Result<Offer> {
+        let mut offer = Offer {
+            name: String::new(),
+            mime: None,
+            length: None,
+        };
+        loop {
+            for h in &p.headers {
+                match h {
+                    Header::Name(n) => offer.name = n.clone(),
+                    Header::Type(t) => offer.mime = Some(t.clone()),
+                    Header::Length(n) => offer.length = Some(u64::from(*n)),
+                    _ => {}
+                }
+            }
+            for b in p.body() {
+                self.pending.extend_from_slice(b);
+            }
+            self.ended = p.code == PUT_FINAL;
+            if p.name().is_some() || p.has_body() || self.ended {
+                return Ok(offer);
+            }
+            self.respond(code::CONTINUE).await?;
+            p = match read_packet(&mut self.io, false).await? {
+                Some(p) if p.code == PUT || p.code == PUT_FINAL => p,
+                Some(p) if p.code == ABORT => {
+                    self.respond(code::SUCCESS).await?;
+                    return Err(ObexError::Aborted);
+                }
+                Some(_) => {
+                    self.respond(code::BAD_REQUEST).await?;
+                    return Err(ObexError::Malformed("expected PUT"));
+                }
+                None => return Err(ObexError::Disconnected),
+            };
+        }
+    }
+
+    /// Turn the pending object down with `code` (say [`code::FORBIDDEN`]).
+    pub async fn refuse(&mut self, code: u8) -> Result<()> {
+        self.pending.clear();
+        self.respond(code).await
+    }
+
+    /// Take the pending object into `out`, at most `limit` bytes. Returns
+    /// its size once its last packet is in; answer it with
+    /// [`Server::finish`] after saving it.
+    pub async fn receive<W: AsyncWrite + Unpin>(
+        &mut self,
+        out: &mut W,
+        limit: u64,
+        mut progress: impl FnMut(u64),
+    ) -> Result<u64> {
+        let first = std::mem::take(&mut self.pending);
+        let mut total = first.len() as u64;
+        if total > limit {
+            self.respond(code::ENTITY_TOO_LARGE).await?;
+            return Err(ObexError::TooLarge);
+        }
+        out.write_all(&first).await?;
+        progress(total);
+        if self.ended {
+            return Ok(total);
+        }
+        self.respond(code::CONTINUE).await?;
+        loop {
+            let p = read_packet(&mut self.io, false)
+                .await?
+                .ok_or(ObexError::Disconnected)?;
+            match p.code {
+                PUT | PUT_FINAL => {
+                    for b in p.body() {
+                        total += b.len() as u64;
+                        if total > limit {
+                            self.respond(code::ENTITY_TOO_LARGE).await?;
+                            return Err(ObexError::TooLarge);
+                        }
+                        out.write_all(b).await?;
+                    }
+                    progress(total);
+                    if p.code == PUT_FINAL {
+                        out.flush().await?;
+                        return Ok(total);
+                    }
+                    self.respond(code::CONTINUE).await?;
+                }
+                ABORT => {
+                    self.respond(code::SUCCESS).await?;
+                    return Err(ObexError::Aborted);
+                }
+                DISCONNECT => {
+                    self.respond(code::SUCCESS).await?;
+                    return Err(ObexError::Disconnected);
+                }
+                _ => {
+                    self.respond(code::BAD_REQUEST).await?;
+                    return Err(ObexError::Malformed("expected PUT"));
+                }
+            }
+        }
+    }
+
+    /// Answer the object [`Server::receive`] took: saved, or not.
+    pub async fn finish(&mut self, saved: bool) -> Result<()> {
+        self.respond(if saved {
+            code::SUCCESS
+        } else {
+            code::INTERNAL_ERROR
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headers_round_trip() {
+        let p = Packet::new(PUT)
+            .with(Header::Name("Ünïcödé 📷.jpg".into()))
+            .with(Header::Type("image/jpeg".into()))
+            .with(Header::Length(123_456))
+            .with(Header::Body(vec![1, 2, 3]));
+        let bytes = p.encode();
+        assert_eq!(
+            u16::from_be_bytes([bytes[1], bytes[2]]) as usize,
+            bytes.len()
+        );
+        let back = parse_headers(&bytes[3..]).unwrap();
+        assert_eq!(back, p.headers);
+        // An empty name is the bare prefix, and reads back empty.
+        let empty = Packet::new(PUT).with(Header::Name(String::new())).encode();
+        assert_eq!(&empty[3..], &[H_NAME, 0, 3]);
+        assert_eq!(
+            parse_headers(&empty[3..]).unwrap(),
+            vec![Header::Name(String::new())]
+        );
+    }
+
+    #[test]
+    fn bad_headers_are_refused() {
+        // A sequence header claiming more bytes than there are.
+        assert!(parse_headers(&[H_BODY, 0, 9, 1]).is_err());
+        assert!(parse_headers(&[H_BODY, 0, 2]).is_err());
+        assert!(parse_headers(&[H_LENGTH, 0, 0]).is_err());
+        assert!(parse_headers(&[H_NAME, 0, 4, 0]).is_err());
+    }
+
+    async fn serve_all(
+        io: tokio::io::DuplexStream,
+        accept: bool,
+        limit: u64,
+    ) -> Vec<(Offer, Result<Vec<u8>>)> {
+        let mut server = Server::new(io);
+        let mut got = Vec::new();
+        while let Some(offer) = server.next().await.unwrap() {
+            if !accept {
+                server.refuse(code::FORBIDDEN).await.unwrap();
+                got.push((offer, Err(ObexError::Refused(code::FORBIDDEN))));
+                continue;
+            }
+            let mut data = Vec::new();
+            match server.receive(&mut data, limit, |_| {}).await {
+                Ok(n) => {
+                    assert_eq!(n as usize, data.len());
+                    server.finish(true).await.unwrap();
+                    got.push((offer, Ok(data)));
+                }
+                Err(e) => {
+                    got.push((offer, Err(e)));
+                    break;
+                }
+            }
+        }
+        got
+    }
+
+    #[tokio::test]
+    async fn pushes_files_of_every_size() {
+        let (a, b) = tokio::io::duplex(4096);
+        let server = tokio::spawn(serve_all(b, true, u64::MAX));
+        let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let mut client = Client::connect(a).await.unwrap();
+        let mut seen = Vec::new();
+        client
+            .put("empty.txt", None, 0, &[][..], |n| seen.push(n))
+            .await
+            .unwrap();
+        client
+            .put(
+                "one.bin",
+                Some("application/octet-stream"),
+                1,
+                &[7u8][..],
+                |_| {},
+            )
+            .await
+            .unwrap();
+        client
+            .put("big.bin", None, big.len() as u64, &big[..], |n| {
+                seen.push(n)
+            })
+            .await
+            .unwrap();
+        client.disconnect().await;
+        let got = server.await.unwrap();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0].0.name, "empty.txt");
+        assert_eq!(got[0].1.as_ref().unwrap(), &Vec::<u8>::new());
+        assert_eq!(got[1].0.mime.as_deref(), Some("application/octet-stream"));
+        assert_eq!(got[1].0.length, Some(1));
+        assert_eq!(got[1].1.as_ref().unwrap(), &vec![7u8]);
+        assert_eq!(got[2].0.length, Some(big.len() as u64));
+        assert_eq!(got[2].1.as_ref().unwrap(), &big);
+        // Accepted (0), then progress up to the whole file.
+        assert_eq!(seen.first(), Some(&0));
+        assert_eq!(seen.last(), Some(&(big.len() as u64)));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_reaches_the_sender() {
+        let (a, b) = tokio::io::duplex(4096);
+        let server = tokio::spawn(serve_all(b, false, u64::MAX));
+        let mut client = Client::connect(a).await.unwrap();
+        let err = client
+            .put("no.txt", None, 5, &b"hello"[..], |_| {})
+            .await
+            .unwrap_err();
+        assert!(err.declined(), "{err}");
+        client.disconnect().await;
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_limit_stops_a_large_object() {
+        let (a, b) = tokio::io::duplex(4096);
+        let server = tokio::spawn(serve_all(b, true, 1000));
+        let mut client = Client::connect(a).await.unwrap();
+        let data = vec![1u8; 50_000];
+        let err = client
+            .put("big", None, data.len() as u64, &data[..], |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ObexError::Refused(code::ENTITY_TOO_LARGE)),
+            "{err}"
+        );
+        let got = server.await.unwrap();
+        assert!(matches!(got[0].1, Err(ObexError::TooLarge)));
+    }
+
+    #[tokio::test]
+    async fn a_short_source_is_caught() {
+        let (a, b) = tokio::io::duplex(4096);
+        tokio::spawn(serve_all(b, true, u64::MAX));
+        let mut client = Client::connect(a).await.unwrap();
+        let err = client
+            .put("short", None, 10, &b"abc"[..], |_| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ObexError::SourceChanged));
+    }
+
+    #[tokio::test]
+    async fn headers_spread_over_packets_are_gathered() {
+        // Some senders put the length first and the name in a later packet.
+        let (mut a, b) = tokio::io::duplex(4096);
+        let server = tokio::spawn(serve_all(b, true, u64::MAX));
+        let mut hello = Packet::new(CONNECT);
+        hello.connect = Some((OBEX_VERSION, 0, 1024));
+        write_packet(&mut a, &hello).await.unwrap();
+        assert_eq!(
+            read_packet(&mut a, true).await.unwrap().unwrap().code,
+            code::SUCCESS
+        );
+        write_packet(&mut a, &Packet::new(PUT).with(Header::Length(2)))
+            .await
+            .unwrap();
+        assert_eq!(
+            read_packet(&mut a, false).await.unwrap().unwrap().code,
+            code::CONTINUE
+        );
+        let last = Packet::new(PUT_FINAL)
+            .with(Header::Name("late.txt".into()))
+            .with(Header::EndOfBody(b"hi".to_vec()));
+        write_packet(&mut a, &last).await.unwrap();
+        assert_eq!(
+            read_packet(&mut a, false).await.unwrap().unwrap().code,
+            code::SUCCESS
+        );
+        write_packet(&mut a, &Packet::new(DISCONNECT))
+            .await
+            .unwrap();
+        let got = server.await.unwrap();
+        assert_eq!(got[0].0.name, "late.txt");
+        assert_eq!(got[0].0.length, Some(2));
+        assert_eq!(got[0].1.as_ref().unwrap(), b"hi");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_packet_is_rejected() {
+        let (mut a, b) = tokio::io::duplex(64);
+        let server = tokio::spawn(async move { Server::new(b).next().await });
+        a.write_all(&[PUT, 0xFF, 0xFF]).await.unwrap();
+        assert!(matches!(
+            server.await.unwrap(),
+            Err(ObexError::Malformed("packet length"))
+        ));
+    }
+}

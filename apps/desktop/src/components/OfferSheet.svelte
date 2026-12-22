@@ -26,6 +26,8 @@
   $: chosenBytes = chosen.reduce((a, f) => a + f.size, 0);
   $: info = transferStatus(offer);
   $: via = transferVia(offer, $linkedPeers);
+  /** Blip and Bluetooth transfers come whole and have no safety words. */
+  $: foreign = via === 'Blip' || via === 'Bluetooth';
   // Torrent-style ordering of what's still to come, for incoming transfers.
   $: canPrioritise = !isWeb && offer.role === 'Receiver' && offer.status === 'Active' && offer.files.length > 1;
   let priorityError = '';
@@ -61,7 +63,7 @@
 <Sheet title={deciding ? `From ${name}` : offer.role === 'Receiver' ? `From ${name}` : `To ${name}`} {onClose}>
   <!-- Only worth asking before accepting something from someone we haven't
        verified; once files are moving it's too late to matter. -->
-  {#if deciding && !offer.peer_verified}
+  {#if deciding && !offer.peer_verified && !foreign}
     <div class="group sas">
       <button type="button" class="sas-head" onclick={() => (showWords = !showWords)} aria-expanded={showWords}>
         <Icon name="shield" size={18} />
@@ -107,7 +109,7 @@
           {/if}
         </span>
         <span class="muted size">{formatBytes(f.size)}</span>
-        {#if deciding && offer.files.length > 1}
+        {#if deciding && offer.files.length > 1 && !foreign}
           <input type="checkbox" bind:checked={selected[f.index]} />
         {:else if canPrioritise && f.accepted && !f.complete && !f.failed}
           <select

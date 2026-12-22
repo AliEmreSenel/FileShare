@@ -290,8 +290,16 @@ pub fn parse_rate(s: &str) -> Result<Option<u64>, String> {
     Ok(Some(bytes as u64))
 }
 
-fn is_blip_transfer(t: &TransferSummary) -> bool {
-    t.peer_fingerprint.starts_with("blip://")
+/// The other network a transfer goes over, when it isn't FileShare's own:
+/// its name in output, and in a sentence.
+fn foreign_protocol(t: &TransferSummary) -> Option<(&'static str, &'static str)> {
+    if t.peer_fingerprint.starts_with("blip://") {
+        Some(("blip", "Blip"))
+    } else if t.peer_fingerprint.starts_with("bluetooth://") {
+        Some(("bluetooth", "Bluetooth"))
+    } else {
+        None
+    }
 }
 
 pub fn format_transfer_row(t: &TransferSummary) -> String {
@@ -312,10 +320,10 @@ pub fn format_transfer_row(t: &TransferSummary) -> String {
     } else {
         (t.bytes_done as f64 / t.bytes_total as f64) * 100.0
     };
-    let blip = is_blip_transfer(t);
+    let foreign = foreign_protocol(t);
     let paths = if t.paths.is_empty() {
-        if blip {
-            "blip".to_string()
+        if let Some((protocol, _)) = foreign {
+            protocol.to_string()
         } else if t.preparing.is_some() {
             "hashing".to_string()
         } else {
@@ -334,10 +342,9 @@ pub fn format_transfer_row(t: &TransferSummary) -> String {
             })
             .collect::<Vec<_>>()
             .join(",");
-        if blip {
-            format!("blip:{joined}")
-        } else {
-            joined
+        match foreign {
+            Some((protocol, _)) => format!("{protocol}:{joined}"),
+            None => joined,
         }
     };
     format!(
@@ -360,20 +367,23 @@ pub fn format_full_offer(
     dest_override: Option<&Path>,
 ) -> String {
     let mut out = String::new();
-    let blip = is_blip_transfer(t);
     let role = match t.role {
         Role::Sender => "Outbound Offer",
         Role::Receiver => "Incoming Offer",
     };
     out.push_str(&format!("=== {role}: {} ===\n", t.id));
-    if blip {
-        out.push_str("Protocol:    blip\n");
+    if let Some((protocol, name)) = foreign_protocol(t) {
+        out.push_str(&format!("Protocol:    {protocol}\n"));
         out.push_str(&format!(
             "Peer:        {}\n",
             t.peer_name.as_deref().unwrap_or("<unnamed>")
         ));
-        out.push_str(&format!("Blip Peer:   {}\n", t.peer_fingerprint));
-        out.push_str("SAS words:   <none (Blip transfer)>\n");
+        out.push_str(&format!(
+            "{:<12} {}\n",
+            format!("{name} Peer:"),
+            t.peer_fingerprint
+        ));
+        out.push_str(&format!("SAS words:   <none ({name} transfer)>\n"));
     } else {
         out.push_str(&format!(
             "Peer:        {} ({})\n",
@@ -558,11 +568,93 @@ pub fn transfer_to_json(t: &TransferSummary) -> serde_json::Value {
     if let Some(obj) = v.as_object_mut() {
         obj.insert("id".into(), serde_json::Value::String(t.id.to_string()));
         obj.insert("peer".into(), serde_json::Value::String(t.peer.to_string()));
-        if is_blip_transfer(t) {
-            obj.insert("protocol".into(), serde_json::Value::String("blip".into()));
+        if let Some((protocol, _)) = foreign_protocol(t) {
+            obj.insert(
+                "protocol".into(),
+                serde_json::Value::String(protocol.into()),
+            );
         }
     }
     v
+}
+
+/// `bluetooth.status`, for people to read.
+pub fn format_bluetooth_status(v: &serde_json::Value) -> String {
+    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+    let yes = |k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
+    let state = |on: bool, problem: Option<String>| match (on, problem) {
+        (true, _) => "on".to_string(),
+        (false, Some(p)) => format!("off ({p})"),
+        (false, None) => "off".to_string(),
+    };
+    let mut out = String::new();
+    let adapter = v.get("adapter").filter(|a| !a.is_null());
+    out.push_str(&format!(
+        "Adapter:     {}\n",
+        match adapter {
+            Some(a) => format!(
+                "{} {}{}",
+                a.get("name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("<unnamed>"),
+                a.get("address").and_then(|x| x.as_str()).unwrap_or(""),
+                if a.get("powered").and_then(|x| x.as_bool()) == Some(true) {
+                    ""
+                } else {
+                    " (off)"
+                }
+            ),
+            None => "none".to_string(),
+        }
+    ));
+    if yes("files") {
+        out.push_str(&format!(
+            "Receiving:   {}\n",
+            state(yes("receiving"), text("receive_problem"))
+        ));
+    } else {
+        out.push_str("Files:       not over Bluetooth on this platform\n");
+    }
+    if yes("discovery") {
+        out.push_str(&format!(
+            "LE discovery: {}\n",
+            state(yes("discovering"), text("discovery_problem"))
+        ));
+    }
+    out
+}
+
+/// `bluetooth.devices`, one per line.
+pub fn format_bluetooth_devices(v: &serde_json::Value) -> String {
+    let list = v.as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        return "No devices that take files over Bluetooth found. --scan also looks for unpaired ones (make them visible first).\n".to_string();
+    }
+    let mut out = String::new();
+    for d in list {
+        let s = |k: &str| d.get(k).and_then(|x| x.as_str()).unwrap_or("");
+        let paired = d.get("paired").and_then(|x| x.as_bool()) == Some(true);
+        out.push_str(&format!(
+            "bluetooth://{}  {:24}  {}{}{}\n",
+            s("address"),
+            if s("name").is_empty() {
+                "<unnamed>"
+            } else {
+                s("name")
+            },
+            if s("kind").is_empty() {
+                "device"
+            } else {
+                s("kind")
+            },
+            if paired { ", paired" } else { "" },
+            match s("peer") {
+                "" => String::new(),
+                peer => format!(", runs FileShare (faster: --to {peer})"),
+            }
+        ));
+    }
+    out
 }
 
 pub fn format_blip_status(st: &BlipStatus) -> String {
