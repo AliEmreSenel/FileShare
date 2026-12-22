@@ -4,7 +4,7 @@ use fileshare_core::{
     discovery::MemDiscovery,
     engine::{AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions, TransferSummary},
     manifest::TransferId,
-    store::Status,
+    store::{RateLimits, Status},
     transport::{Address, Faults, MemNetwork},
     Identity,
 };
@@ -759,6 +759,11 @@ async fn names_travel_only_inside_the_session() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sender_sees_progress_and_both_sides_have_transfer_maps() {
     let (_net, _d, a, b, src, _files) = setup().await;
+    // Slow enough for the receiver to confirm some of it on the way.
+    b.node.set_rate_limits(RateLimits {
+        download: Some(150_000),
+        ..Default::default()
+    });
     let mut ev = a.node.subscribe();
     let id = offer_and_accept(&a, &b, &src).await;
     // The sender reports progress of its own, before the receiver is done.
@@ -770,7 +775,7 @@ async fn sender_sees_progress_and_both_sides_have_transfer_maps() {
                 bytes_total,
             }) = ev.recv().await
             {
-                if pid == id && bytes_done > 0 && bytes_done <= bytes_total {
+                if pid == id && bytes_done > 0 && bytes_done < bytes_total {
                     return true;
                 }
             }
