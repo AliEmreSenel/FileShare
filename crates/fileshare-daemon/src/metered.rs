@@ -9,6 +9,7 @@
 //!   [`set_platform_metered`].
 //! - Elsewhere (macOS): unknown; `node.metered = "always"` forces it.
 
+use fileshare_core::interface::Interface;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -61,23 +62,56 @@ pub fn detect() -> Option<bool> {
     os::detect()
 }
 
+/// The networks a transfer can use side by side, and which are metered.
+/// Blocking, like [`detect`].
+pub fn interfaces() -> Vec<Interface> {
+    #[allow(unused_mut)]
+    let mut all = fileshare_core::interface::interfaces();
+    #[cfg(target_os = "linux")]
+    if all.len() > 1 {
+        os::ask_about(&mut all);
+    }
+    all
+}
+
 #[cfg(target_os = "linux")]
 mod os {
+    use fileshare_core::interface::Interface;
+    use zbus::{
+        blocking::{Connection, Proxy},
+        zvariant::OwnedObjectPath,
+    };
+
+    const NM: &str = "org.freedesktop.NetworkManager";
+    const NM_PATH: &str = "/org/freedesktop/NetworkManager";
+
     /// NMMetered: 1 yes, 2 no, 3 guess yes, 4 guess no, 0 unknown.
-    pub fn detect() -> Option<bool> {
-        let conn = zbus::blocking::Connection::system().ok()?;
-        let proxy = zbus::blocking::Proxy::new(
-            &conn,
-            "org.freedesktop.NetworkManager",
-            "/org/freedesktop/NetworkManager",
-            "org.freedesktop.NetworkManager",
-        )
-        .ok()?;
-        match proxy.get_property::<u32>("Metered").ok()? {
+    fn metered(of: &Proxy) -> Option<bool> {
+        match of.get_property::<u32>("Metered").ok()? {
             1 | 3 => Some(true),
             2 | 4 => Some(false),
             _ => None,
         }
+    }
+
+    pub fn detect() -> Option<bool> {
+        let conn = Connection::system().ok()?;
+        metered(&Proxy::new(&conn, NM, NM_PATH, NM).ok()?)
+    }
+
+    pub fn ask_about(all: &mut [Interface]) -> Option<()> {
+        let conn = Connection::system().ok()?;
+        let manager = Proxy::new(&conn, NM, NM_PATH, NM).ok()?;
+        for i in all {
+            let verdict = (|| {
+                let device: OwnedObjectPath =
+                    manager.call("GetDeviceByIpIface", &(&i.name,)).ok()?;
+                let kind = "org.freedesktop.NetworkManager.Device";
+                metered(&Proxy::new(&conn, NM, device, kind).ok()?)
+            })();
+            i.metered = verdict.unwrap_or(i.metered);
+        }
+        Some(())
     }
 }
 
@@ -184,5 +218,6 @@ mod live {
     #[test]
     fn ask_network_manager() {
         eprintln!("NetworkManager metered verdict: {:?}", super::os::detect());
+        eprintln!("networks: {:#?}", super::interfaces());
     }
 }

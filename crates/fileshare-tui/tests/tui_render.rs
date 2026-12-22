@@ -82,6 +82,7 @@ fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> T
             },
             remote: "quic://1.2.3.4:4433".into(),
             relayed,
+            via: None,
         }],
         created_at: 100,
         paused_reason: None,

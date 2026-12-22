@@ -293,6 +293,7 @@ impl Inner {
             transport: SCHEME.into(),
             remote: make_address(server, route.key.peer)?.to_string(),
             relayed,
+            via: None,
         };
         let io = stream::attach(pc, channel, stop_rx, permit);
         Ok(Link {

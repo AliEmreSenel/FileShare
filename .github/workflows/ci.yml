@@ -102,6 +102,9 @@ jobs:
       - name: Peer relays
         run: BIN=target/debug scripts/e2e-peer-relay.sh
 
+      - name: E2E over two network interfaces
+        run: sudo BIN=target/debug scripts/e2e-interfaces.sh
+
   fuzz:
     name: Fuzz (short run per target)
     runs-on: ubuntu-latest

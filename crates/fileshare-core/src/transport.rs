@@ -5,7 +5,7 @@
 //! every transport, so new ones (QUIC, WebRTC, relays, Bluetooth, Blip ...)
 //! plug in by implementing [`Transport`] and registering it on the node.
 
-use crate::{Error, Result};
+use crate::{interface::Interface, Error, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -71,6 +71,9 @@ pub struct LinkInfo {
     pub remote: String,
     /// True if bytes pass through a third party (relay, TURN, Blip relay).
     pub relayed: bool,
+    /// The network interface of this machine that it uses, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
 }
 
 pub struct Link {
@@ -124,6 +127,9 @@ pub fn interface_signature() -> Vec<std::net::IpAddr> {
 /// other path, and only win when nothing else connects.
 pub const LAST_RESORT: i32 = -1000;
 
+/// Transport name and address scheme of Bluetooth LE links.
+pub const BLE: &str = "ble";
+
 #[async_trait]
 pub trait Transport: Send + Sync + 'static {
     /// Stable identifier, e.g. "quic", "tcp", "relay-ws".
@@ -131,6 +137,11 @@ pub trait Transport: Send + Sync + 'static {
     /// Address schemes this transport can dial.
     fn schemes(&self) -> Vec<&'static str>;
     async fn dial(&self, addr: &Address) -> Result<Link>;
+    /// Dial `addr` over one network interface, whatever the system prefers.
+    async fn dial_from(&self, _addr: &Address, _from: &Interface) -> Result<Link> {
+        let why = format!("{} can't choose an interface", self.name());
+        Err(Error::Unsupported(why))
+    }
     /// Start accepting inbound links. Transports that cannot listen (pure
     /// clients) return `Unsupported`.
     async fn listen(&self) -> Result<Box<dyn Listener>> {
@@ -166,11 +177,17 @@ impl TransportSet {
     pub fn all(&self) -> &[Arc<dyn Transport>] {
         &self.all
     }
-    pub async fn dial(&self, addr: &Address) -> Result<Link> {
+    /// Dial `addr`, over interface `from` if there is one.
+    pub async fn dial(&self, addr: &Address, from: Option<&Interface>) -> Result<Link> {
         let t = self
             .get(addr.scheme())
             .ok_or_else(|| Error::Unsupported(format!("no transport for {}", addr.scheme())))?;
-        t.dial(addr).await
+        let Some(from) = from else {
+            return t.dial(addr).await;
+        };
+        let mut link = t.dial_from(addr, from).await?;
+        link.info.via = Some(from.name.clone());
+        Ok(link)
     }
     pub fn address_priority(&self, addr: &Address) -> i32 {
         self.get(addr.scheme())
@@ -191,6 +208,7 @@ impl TransportSet {
 #[cfg(feature = "tcp")]
 pub mod tcp {
     use super::*;
+    use crate::interface::{connect, name_of};
     use tokio::net::{TcpListener, TcpStream};
 
     /// Plain TCP. Encryption is provided by the secure suite above it.
@@ -207,21 +225,28 @@ pub mod tcp {
             vec!["tcp"]
         }
         async fn dial(&self, addr: &Address) -> Result<Link> {
-            let s = TcpStream::connect(addr.rest()).await?;
-            s.set_nodelay(true)?;
-            Ok(Link {
-                info: LinkInfo {
-                    transport: "tcp".into(),
-                    remote: addr.to_string(),
-                    relayed: false,
-                },
-                io: Box::new(s),
-            })
+            link(connect(addr.rest(), None).await?, addr.to_string())
+        }
+        async fn dial_from(&self, addr: &Address, from: &Interface) -> Result<Link> {
+            link(connect(addr.rest(), Some(from)).await?, addr.to_string())
         }
         async fn listen(&self) -> Result<Box<dyn Listener>> {
             let l = TcpListener::bind(self.bind).await?;
             Ok(Box::new(TcpL(l)))
         }
+    }
+
+    fn link(s: TcpStream, remote: String) -> Result<Link> {
+        s.set_nodelay(true)?;
+        Ok(Link {
+            info: LinkInfo {
+                transport: "tcp".into(),
+                remote,
+                relayed: false,
+                via: name_of(s.local_addr()?.ip()),
+            },
+            io: Box::new(s),
+        })
     }
 
     struct TcpL(TcpListener);
@@ -230,15 +255,7 @@ pub mod tcp {
     impl Listener for TcpL {
         async fn accept(&mut self) -> Result<Link> {
             let (s, peer) = self.0.accept().await?;
-            s.set_nodelay(true)?;
-            Ok(Link {
-                info: LinkInfo {
-                    transport: "tcp".into(),
-                    remote: format!("tcp://{peer}"),
-                    relayed: false,
-                },
-                io: Box::new(s),
-            })
+            link(s, format!("tcp://{peer}"))
         }
         fn addresses(&self) -> Vec<Address> {
             let Ok(local) = self.0.local_addr() else {
@@ -398,6 +415,7 @@ impl Transport for MemTransport {
                 transport: "mem".into(),
                 remote: format!("mem://{}", self.name),
                 relayed: false,
+                via: None,
             },
         })
         .map_err(|_| Error::Io(std::io::ErrorKind::ConnectionRefused.into()))?;
@@ -407,6 +425,7 @@ impl Transport for MemTransport {
                 transport: "mem".into(),
                 remote: addr.to_string(),
                 relayed: false,
+                via: None,
             },
         })
     }
