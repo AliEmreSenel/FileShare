@@ -145,13 +145,19 @@ pub async fn run_daemon_with(
         ext_tasks.push(tokio::spawn(async move {
             let shown = match zbus::Connection::session().await {
                 Ok(bus) => {
-                    let enabled = move || cfg.read().unwrap().node.notify_offers;
-                    notify::run(bus, backend, enabled, shut_rx).await
+                    let show = move || {
+                        let node = &cfg.read().unwrap().node;
+                        notify::Show {
+                            offers: node.notify_offers,
+                            transfers: node.notify_transfers,
+                        }
+                    };
+                    notify::run(bus, backend, show, shut_rx).await
                 }
                 Err(e) => Err(e.into()),
             };
             if let Err(e) = shown {
-                tracing::info!("no desktop notifications for incoming files: {e}");
+                tracing::info!("no desktop notifications: {e}");
             }
         }));
     }

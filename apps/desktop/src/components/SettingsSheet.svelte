@@ -484,6 +484,13 @@
           <span></span>
         </span>
       </label>
+      <label class="cell">
+        <span class="cell-main"><span class="cell-title">Notify me about transfers</span></span>
+        <span class="switch">
+          <input type="checkbox" checked={cfg.gui.notify_completions} onchange={(e) => set('gui.notify_completions', e.currentTarget.checked)} />
+          <span></span>
+        </span>
+      </label>
     {/if}
   </div>
 

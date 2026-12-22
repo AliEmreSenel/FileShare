@@ -1,41 +1,96 @@
-//! Incoming offers as desktop notifications with Accept and Decline.
+//! Transfers as desktop notifications: incoming offers with Accept and
+//! Decline, how a running transfer is getting on, and how it ended.
 //!
 //! On Linux `fileshared` shows them itself (org.freedesktop.Notifications),
 //! so they arrive, and their buttons work, with no app window open; an app
-//! connected to it leaves them to it. Elsewhere the app shows them, with
-//! the same words ([`offer_text`]).
+//! connected to it leaves them to it. Elsewhere the app shows offers and
+//! results, with the same words ([`offer_text`], [`outcome_text`]).
 
-use fileshare_core::engine::TransferSummary;
+use fileshare_core::{engine::TransferSummary, store::Status, wire::Role};
 
 /// Title and body of an offer's notification.
 pub fn offer_text(t: &TransferSummary) -> (String, String) {
-    let sender = match t
-        .peer_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-    {
+    (
+        format!("{} wants to send you files", capital(who(t), t)),
+        format!("{} · {}", what(t), human_bytes(t.bytes_total)),
+    )
+}
+
+/// Title and body saying how a finished transfer went; `None` when that is
+/// no news, because it was ended here.
+pub fn outcome_text(t: &TransferSummary) -> Option<(String, String)> {
+    let (who, what) = (who(t), what(t));
+    let receiving = t.role == Role::Receiver;
+    Some(match &t.status {
+        Status::Completed => {
+            let title = match receiving {
+                true => format!("Received from {who}"),
+                false => format!("Sent to {who}"),
+            };
+            let missed = match t.files.iter().filter(|f| f.failed.is_some()).count() {
+                0 => String::new(),
+                1 => " · 1 file couldn't be sent".into(),
+                n => format!(" · {n} files couldn't be sent"),
+            };
+            let size = human_bytes(t.bytes_total);
+            (title, format!("{what} · {size}{missed}"))
+        }
+        Status::Failed { reason } => {
+            let title = match receiving {
+                true => format!("Couldn't receive files from {who}"),
+                false => format!("Couldn't send files to {who}"),
+            };
+            (title, format!("{what} · {reason}"))
+        }
+        Status::Rejected { .. } if !receiving => {
+            (format!("{} declined your files", capital(who, t)), what)
+        }
+        Status::Cancelled {
+            by_local: false, ..
+        } => (format!("{} cancelled the transfer", capital(who, t)), what),
+        _ => return None,
+    })
+}
+
+fn name(t: &TransferSummary) -> Option<&str> {
+    let name = t.peer_name.as_deref().map(str::trim);
+    name.filter(|n| !n.is_empty())
+}
+
+/// The other side, inside a sentence.
+fn who(t: &TransferSummary) -> String {
+    match name(t) {
         Some(name) => name.to_string(),
-        None if t.peer_fingerprint.starts_with("blip://") => "A Blip device".to_string(),
-        None if t.peer_fingerprint.starts_with("bluetooth://") => "A Bluetooth device".to_string(),
+        None if t.peer_fingerprint.starts_with("blip://") => "a Blip device".to_string(),
+        None if t.peer_fingerprint.starts_with("bluetooth://") => "a Bluetooth device".to_string(),
         None => format!(
-            "Device {}",
+            "device {}",
             t.peer_fingerprint.get(..6).unwrap_or(&t.peer_fingerprint)
         ),
-    };
-    let what = match t.files.as_slice() {
-        [one] => one
-            .path
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(&one.path)
-            .to_string(),
+    }
+}
+
+/// [`who`] starting a sentence. Names stay as their owners wrote them.
+fn capital(who: String, t: &TransferSummary) -> String {
+    match name(t) {
+        Some(_) => who,
+        None => who[..1].to_uppercase() + &who[1..],
+    }
+}
+
+/// `photo.jpg`, `Holiday (12 files)` or `3 files`.
+fn what(t: &TransferSummary) -> String {
+    let root = |path: &str| path.split(['/', '\\']).next().unwrap_or(path).to_string();
+    match t.files.as_slice() {
+        [one] => {
+            let file = one.path.rsplit(['/', '\\']).next();
+            file.unwrap_or(&one.path).to_string()
+        }
+        [first, rest @ ..] if rest.iter().all(|f| root(&f.path) == root(&first.path)) => {
+            format!("{} ({} files)", root(&first.path), t.files.len())
+        }
         files => format!("{} files", files.len()),
-    };
-    (
-        format!("{sender} wants to send you files"),
-        format!("{what} · {}", human_bytes(t.bytes_total)),
-    )
+    }
 }
 
 fn human_bytes(n: u64) -> String {
@@ -54,10 +109,11 @@ fn human_bytes(n: u64) -> String {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::run;
+pub use linux::{run, Show};
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use super::{human_bytes, offer_text, outcome_text, what, who};
     use fileshare_core::{
         engine::{Event, TransferSummary},
         manifest::TransferId,
@@ -66,16 +122,45 @@ mod linux {
     };
     use fileshare_ipc::Backend;
     use futures::StreamExt;
-    use std::{collections::HashMap, sync::Arc};
-    use tokio::sync::{broadcast::error::RecvError, watch};
+    use std::{
+        collections::HashMap,
+        path::{Path, PathBuf},
+        sync::Arc,
+        time::Duration,
+    };
+    use tokio::{
+        sync::{broadcast::error::RecvError, watch},
+        time::Instant,
+    };
     use zbus::zvariant::Value;
 
-    // The buttons' keys carry the offer, so an answer can't reach another
-    // one, whatever became of notification numbers meanwhile.
-    const ACCEPT: &str = "accept:";
-    const DECLINE: &str = "decline:";
+    // The buttons' keys are one of these, a colon and the transfer, so an
+    // answer can't reach another one, whatever became of notification
+    // numbers meanwhile.
+    const ACCEPT: &str = "accept";
+    const DECLINE: &str = "decline";
+    const PAUSE: &str = "pause";
+    const RESUME: &str = "resume";
+    const CANCEL: &str = "cancel";
+    const OPEN: &str = "open";
+    const REVEAL: &str = "show";
     /// The key of a click on the notification itself.
-    const OPEN: &str = "default";
+    const CLICK: &str = "default";
+
+    /// Transfers done sooner than this only show their result.
+    const PROGRESS_AFTER: Duration = Duration::from_millis(1500);
+    /// Without a byte for this long, a transfer is waiting for the other side.
+    const STALLED_AFTER: Duration = Duration::from_secs(5);
+    /// The server closed a notification because its time was up.
+    const EXPIRED: u32 = 1;
+
+    /// What to show.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Show {
+        pub offers: bool,
+        /// Progress and results.
+        pub transfers: bool,
+    }
 
     // `no_autostart`: at login, calling before the desktop is up must not
     // make D-Bus start some other notification server in its place.
@@ -102,188 +187,621 @@ mod linux {
         fn close_notification(&self, id: u32) -> zbus::Result<()>;
         #[zbus(no_autostart)]
         fn get_capabilities(&self) -> zbus::Result<Vec<String>>;
-        #[zbus(signal)]
-        fn action_invoked(&self, id: u32, action_key: String) -> zbus::Result<()>;
     }
 
-    /// Show offers on `bus` while `enabled`, and act on their buttons, until
-    /// `shut` fires.
+    #[zbus::proxy(
+        interface = "org.freedesktop.FileManager1",
+        default_service = "org.freedesktop.FileManager1",
+        default_path = "/org/freedesktop/FileManager1"
+    )]
+    trait FileManager {
+        fn show_items(&self, uris: &[&str], startup_id: &str) -> zbus::Result<()>;
+    }
+
+    /// Show transfers on `bus`, as `show` says at the time, and act on their
+    /// buttons, until `shut` fires.
     pub async fn run(
         bus: zbus::Connection,
         backend: Arc<dyn Backend>,
-        enabled: impl Fn() -> bool + Send + 'static,
+        show: impl Fn() -> Show + Send + 'static,
         mut shut: watch::Receiver<bool>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let server = NotificationsProxy::new(&bus).await?;
-        let mut pressed = server.receive_action_invoked().await?;
+        // One stream for all signals: a press comes before the closing that
+        // follows it.
+        let mut signals = server.inner().receive_all_signals().await?;
         let mut servers = server.inner().receive_owner_changed().await?;
         let mut events = backend.subscribe().await?;
-        let mut shown = Shown {
+        let mut second = tokio::time::interval(Duration::from_secs(1));
+        second.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut cards = Cards {
+            bus,
             server: server.clone(),
-            ids: HashMap::new(),
+            backend,
+            markup: None,
+            live: HashMap::new(),
+            results: HashMap::new(),
         };
-        if enabled() {
-            shown.pending(backend.as_ref()).await;
-        }
+        cards.catch_up(show()).await;
         loop {
             tokio::select! {
                 _ = shut.changed() => break,
                 // At login the daemon is up before the desktop; and a
                 // restarted notification server forgot what it showed.
                 Some(owner) = servers.next() => {
-                    if owner.is_some() && enabled() {
-                        shown.pending(backend.as_ref()).await;
+                    if owner.is_some() {
+                        cards.markup = None;
+                        cards.show_again(show()).await;
                     }
                 }
-                Some(signal) = pressed.next() => {
-                    if let Ok(args) = signal.args() {
-                        shown.answer(&backend, args.id, &args.action_key);
+                Some(signal) = signals.next() => {
+                    let header = signal.header();
+                    match header.member().map(|m| m.as_str()) {
+                        Some("ActionInvoked") => {
+                            if let Ok((number, key)) = signal.body().deserialize::<(u32, String)>() {
+                                cards.pressed(number, &key);
+                            }
+                        }
+                        Some("NotificationClosed") => {
+                            if let Ok((number, why)) = signal.body().deserialize::<(u32, u32)>() {
+                                cards.closed(number, why);
+                            }
+                        }
+                        _ => {}
                     }
                 }
+                _ = second.tick(), if cards.moving() => cards.progress(show()).await,
                 event = events.recv() => match event {
-                    Ok(Event::OfferReceived { transfer }) if enabled() => {
-                        shown.offer(&transfer).await;
+                    Ok(Event::OfferReceived { transfer } | Event::TransferUpdated { transfer }) => {
+                        cards.update(transfer, show()).await;
                     }
-                    Ok(Event::TransferUpdated { transfer })
-                        if transfer.status != Status::AwaitingDecision =>
-                    {
-                        shown.close(&transfer.id).await;
+                    Ok(Event::Progress { id, bytes_done, bytes_total }) => {
+                        cards.moved(&id, bytes_done, bytes_total);
                     }
-                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Ok(_) => {}
+                    Err(RecvError::Lagged(_)) => cards.catch_up(show()).await,
                     Err(RecvError::Closed) => break,
                 },
             }
         }
         // Nobody would answer the buttons any more.
-        for n in shown.ids.into_values() {
-            let _ = shown.server.close_notification(n).await;
+        for card in cards.live.values().filter(|c| c.number != 0) {
+            let _ = cards.server.close_notification(card.number).await;
         }
         Ok(())
     }
 
-    /// The offers on screen, and their notification numbers.
-    struct Shown {
-        server: NotificationsProxy<'static>,
-        ids: HashMap<TransferId, u32>,
+    /// An unfinished transfer and its notification.
+    struct Card {
+        transfer: TransferSummary,
+        /// Its notification's number, 0 without one.
+        number: u32,
+        /// What that says.
+        says: Option<Notice>,
+        /// A button was just pressed, which may close it.
+        pressed: bool,
+        /// The user closed it: nothing more until the result.
+        dismissed: bool,
+        /// Since when bytes are moving, if they are.
+        moving_since: Option<Instant>,
+        moved_at: Instant,
+        /// When the speed was last worked out, and the bytes done then.
+        measured: (Instant, u64),
+        speed: f64,
     }
 
-    impl Shown {
-        async fn pending(&mut self, backend: &dyn Backend) {
-            for t in backend.transfers_list().await.unwrap_or_default() {
-                self.offer(&t).await;
+    #[derive(Clone, Debug, PartialEq)]
+    struct Notice {
+        title: String,
+        body: String,
+        /// Keys (without the transfer) and labels.
+        buttons: Vec<(&'static str, &'static str)>,
+        percent: Option<i32>,
+        /// Stays until it is answered or replaced.
+        stay: bool,
+    }
+
+    struct Cards {
+        bus: zbus::Connection,
+        server: NotificationsProxy<'static>,
+        backend: Arc<dyn Backend>,
+        /// Whether bodies may hold markup, once asked.
+        markup: Option<bool>,
+        live: HashMap<TransferId, Card>,
+        /// Notifications of finished transfers still around, for their
+        /// buttons.
+        results: HashMap<TransferId, u32>,
+    }
+
+    impl Cards {
+        /// Take in every transfer, at the start or after missing events.
+        async fn catch_up(&mut self, on: Show) {
+            for t in self.backend.transfers_list().await.unwrap_or_default() {
+                self.update(t, on).await;
             }
         }
 
-        async fn offer(&mut self, t: &TransferSummary) {
-            if t.status != Status::AwaitingDecision || t.role != Role::Receiver {
+        async fn show_again(&mut self, on: Show) {
+            let ids: Vec<_> = self.live.keys().copied().collect();
+            for id in ids {
+                if let Some(card) = self.live.get_mut(&id) {
+                    card.says = None;
+                }
+                self.offer(&id, on).await;
+            }
+        }
+
+        async fn update(&mut self, t: TransferSummary, on: Show) {
+            let id = t.id;
+            if t.status.is_terminal() {
+                // Only news when it was still going a moment ago.
+                let Some(card) = self.live.remove(&id) else {
+                    return;
+                };
+                let asking = card.transfer.status == Status::AwaitingDecision;
+                let withdrawn = asking && t.status != Status::Completed;
+                if card.number != 0 || !withdrawn {
+                    self.finish(card.number, &t, on).await;
+                }
                 return;
             }
-            let (title, body) = super::offer_text(t);
-            let accept = format!("{ACCEPT}{}", t.id);
-            let decline = format!("{DECLINE}{}", t.id);
-            let actions = [&accept, "Accept", &decline, "Decline", OPEN, "Open"];
-            let replaces = self.ids.get(&t.id).copied().unwrap_or(0);
-            match show(&self.server, replaces, &title, &body, &actions).await {
-                Ok(id) => {
-                    self.ids.insert(t.id, id);
+            let now = Instant::now();
+            let card = self.live.entry(id).or_insert_with(|| Card {
+                transfer: t.clone(),
+                number: 0,
+                says: None,
+                pressed: false,
+                dismissed: false,
+                moving_since: None,
+                moved_at: now,
+                measured: (now, t.bytes_done),
+                speed: 0.0,
+            });
+            let was = std::mem::replace(&mut card.transfer, t).status;
+            if card.transfer.status == Status::AwaitingDecision {
+                self.offer(&id, on).await;
+            } else if was == Status::AwaitingDecision {
+                let number = std::mem::take(&mut card.number);
+                (card.says, card.dismissed, card.pressed) = (None, false, false);
+                if number != 0 {
+                    let _ = self.server.close_notification(number).await;
+                }
+            }
+        }
+
+        async fn offer(&mut self, id: &TransferId, on: Show) {
+            let Some(card) = self.live.get(id) else {
+                return;
+            };
+            let t = &card.transfer;
+            let wanted = on.offers && t.role == Role::Receiver;
+            if !wanted || t.status != Status::AwaitingDecision || card.says.is_some() {
+                return;
+            }
+            let (title, body) = offer_text(t);
+            let notice = Notice {
+                title,
+                body,
+                buttons: vec![(ACCEPT, "Accept"), (DECLINE, "Decline")],
+                percent: None,
+                stay: true,
+            };
+            self.say(id, notice).await;
+        }
+
+        /// Show `notice` as the card's notification.
+        async fn say(&mut self, id: &TransferId, notice: Notice) {
+            let number = self.live.get(id).map_or(0, |c| c.number);
+            match self.show(number, Some(id), &notice).await {
+                Ok(number) => {
+                    if let Some(card) = self.live.get_mut(id) {
+                        (card.number, card.says) = (number, Some(notice));
+                        card.pressed = false;
+                    }
                 }
                 // Shown when a notification server comes up.
-                Err(e) => tracing::info!(id = %t.id, "cannot show the offer notification: {e}"),
+                Err(e) => tracing::debug!(%id, "cannot show a notification: {e}"),
             }
         }
 
-        async fn close(&mut self, id: &TransferId) {
-            if let Some(n) = self.ids.remove(id) {
-                let _ = self.server.close_notification(n).await;
+        async fn finish(&mut self, number: u32, t: &TransferSummary, on: Show) {
+            let Some((title, body)) = outcome_text(t).filter(|_| on.transfers) else {
+                if number != 0 {
+                    let _ = self.server.close_notification(number).await;
+                }
+                return;
+            };
+            let got = t.status == Status::Completed && t.role == Role::Receiver;
+            let buttons = match received(t).filter(|_| got) {
+                Some((_, true)) => vec![(OPEN, "Open"), (REVEAL, "Show in folder")],
+                Some((_, false)) => vec![(OPEN, "Open folder")],
+                None => vec![],
+            };
+            let notice = Notice {
+                title,
+                body,
+                buttons,
+                percent: None,
+                stay: false,
+            };
+            match self.show(number, Some(&t.id), &notice).await {
+                Ok(number) => {
+                    self.results.insert(t.id, number);
+                }
+                Err(e) => tracing::debug!(id = %t.id, "cannot show a notification: {e}"),
             }
         }
 
-        /// Act on a button. Every application's presses arrive here; ours
-        /// have our keys, or our number for a click on the notification.
-        fn answer(&self, backend: &Arc<dyn Backend>, number: u32, key: &str) {
-            if key == OPEN {
-                if let Some((id, _)) = self.ids.iter().find(|(_, n)| **n == number) {
-                    tokio::spawn(open_app(*id));
+        fn moved(&mut self, id: &TransferId, done: u64, total: u64) {
+            let Some(card) = self.live.get_mut(id) else {
+                return;
+            };
+            let now = Instant::now();
+            if card.moving_since.is_none() {
+                card.moving_since = Some(now);
+                card.measured = (now, card.transfer.bytes_done);
+                card.speed = 0.0;
+            }
+            card.moved_at = now;
+            card.transfer.bytes_done = done;
+            card.transfer.bytes_total = total;
+        }
+
+        /// Whether any progress needs showing or keeping up to date.
+        fn moving(&self) -> bool {
+            self.live.values().any(Card::moving)
+        }
+
+        /// Once a second.
+        async fn progress(&mut self, on: Show) {
+            let now = Instant::now();
+            let ids: Vec<_> = self.live.keys().copied().collect();
+            for id in ids {
+                let Some(card) = self.live.get_mut(&id).filter(|c| c.moving()) else {
+                    continue;
+                };
+                if !on.transfers {
+                    let number = std::mem::take(&mut card.number);
+                    (card.says, card.moving_since) = (None, None);
+                    if number != 0 {
+                        let _ = self.server.close_notification(number).await;
+                    }
+                    continue;
+                }
+                card.measure(now);
+                let notice = card.progress(now);
+                if !notice.stay && card.number == 0 && !card.pressed {
+                    // Shown once it goes on.
+                    card.moving_since = None;
+                    continue;
+                }
+                let short = |since| now.duration_since(since) < PROGRESS_AFTER;
+                let too_soon = card.number == 0 && card.moving_since.is_none_or(short);
+                if !too_soon && card.says.as_ref() != Some(&notice) {
+                    self.say(&id, notice).await;
+                }
+            }
+        }
+
+        fn closed(&mut self, number: u32, why: u32) {
+            self.results.retain(|_, n| *n != number);
+            let Some(card) = self.live.values_mut().find(|c| c.number == number) else {
+                return;
+            };
+            if card.transfer.status == Status::AwaitingDecision {
+                return;
+            }
+            card.number = 0;
+            let waiting = card.says.take().is_some_and(|n| !n.stay);
+            if !card.pressed {
+                // One that was waiting went away by itself, and comes back
+                // when it goes on.
+                card.dismissed = !(waiting && why == EXPIRED);
+                card.moving_since = None;
+            }
+        }
+
+        /// Act on a button. Every application's presses arrive here, and
+        /// those of another `fileshared` on this desktop, which may well know
+        /// the same transfer: only what this one shows is answered.
+        fn pressed(&mut self, number: u32, key: &str) {
+            if key == CLICK {
+                let shown = self.live.iter().map(|(id, c)| (id, c.number));
+                let mut shown = shown.chain(self.results.iter().map(|(id, n)| (id, *n)));
+                if let Some((id, _)) = shown.find(|(_, n)| *n == number) {
+                    tokio::spawn(launch(format!("fileshare://offer/{id}").into()));
                 }
                 return;
             }
-            let (accept, id) = match (key.strip_prefix(ACCEPT), key.strip_prefix(DECLINE)) {
-                (Some(id), _) => (true, id),
-                (_, Some(id)) => (false, id),
+            let Some((verb, id)) = key.split_once(':') else {
+                return;
+            };
+            let Ok(id) = id.parse::<TransferId>() else {
+                return;
+            };
+            let backend = self.backend.clone();
+            if self.results.get(&id) == Some(&number) {
+                let bus = self.bus.clone();
+                let reveal = verb == REVEAL;
+                self.act("The files can't be opened", async move {
+                    let t = backend.transfers_get(id).await.map_err(|e| e.to_string())?;
+                    open_received(&bus, &t, reveal).await
+                });
+                return;
+            }
+            let Some(card) = self.live.get_mut(&id).filter(|c| c.number != 0) else {
+                return;
+            };
+            let answering = verb == ACCEPT || verb == DECLINE;
+            let awaiting = card.transfer.status == Status::AwaitingDecision;
+            if answering != awaiting || (!answering && card.number != number) {
+                return;
+            }
+            card.pressed = true;
+            let verb = verb.to_string();
+            let failed = match verb.as_str() {
+                ACCEPT => "The files can't be received",
+                DECLINE => "The files can't be declined",
+                PAUSE => "The transfer can't be paused",
+                RESUME => "The transfer can't go on",
+                CANCEL => "The transfer can't be cancelled",
                 _ => return,
             };
-            // The sender's daemon, if it's on this desktop too, knows the
-            // transfer as well: only answer what is shown here.
-            let Some(id) = id.parse().ok().filter(|id| self.ids.contains_key(id)) else {
-                return;
-            };
-            let (backend, server) = (backend.clone(), self.server.clone());
-            tokio::spawn(async move {
-                let (done, failed) = if accept {
-                    let done = backend.accept(id, None, None).await;
-                    (done, "The files can't be received")
-                } else {
-                    let done = backend.reject(id, None).await;
-                    (done, "The files can't be declined")
-                };
-                if let Err(e) = done {
-                    tracing::warn!(%id, accept, "answering from the notification failed: {e}");
-                    let _ = show(&server, 0, failed, &e.to_string(), &[]).await;
+            self.act(failed, async move {
+                match verb.as_str() {
+                    ACCEPT => backend.accept(id, None, None).await,
+                    DECLINE => backend.reject(id, None).await,
+                    PAUSE => backend.pause(id).await,
+                    RESUME => backend.resume(id).await,
+                    _ => backend.cancel(id, None).await,
                 }
+                .map_err(|e| e.to_string())
             });
+        }
+
+        /// Run `work` for a button, and say so when it doesn't work.
+        fn act(
+            &self,
+            failed: &'static str,
+            work: impl std::future::Future<Output = Result<(), String>> + Send + 'static,
+        ) {
+            let (server, markup) = (self.server.clone(), self.markup.unwrap_or(true));
+            tokio::spawn(async move {
+                let Err(e) = work.await else { return };
+                tracing::warn!("a notification's button: {failed}: {e}");
+                let notice = Notice {
+                    title: failed.into(),
+                    body: e,
+                    buttons: vec![],
+                    percent: None,
+                    stay: false,
+                };
+                let _ = show(&server, markup, 0, None, &notice).await;
+            });
+        }
+
+        async fn show(
+            &mut self,
+            replaces: u32,
+            id: Option<&TransferId>,
+            notice: &Notice,
+        ) -> zbus::Result<u32> {
+            let markup = match self.markup {
+                Some(m) => m,
+                None => {
+                    let can = self.server.get_capabilities().await?;
+                    *self.markup.insert(can.iter().any(|c| c == "body-markup"))
+                }
+            };
+            show(&self.server, markup, replaces, id, notice).await
+        }
+    }
+
+    impl Card {
+        fn moving(&self) -> bool {
+            self.transfer.status == Status::Active
+                && !self.dismissed
+                && (self.number != 0 || self.moving_since.is_some())
+        }
+
+        fn measure(&mut self, now: Instant) {
+            let (then, before) = self.measured;
+            let secs = now.duration_since(then).as_secs_f64();
+            if secs < 0.5 {
+                return;
+            }
+            let done = self.transfer.bytes_done;
+            let speed = done.saturating_sub(before) as f64 / secs;
+            self.speed = match self.speed {
+                0.0 => speed,
+                old => old * 0.6 + speed * 0.4,
+            };
+            self.measured = (now, done);
+        }
+
+        fn progress(&self, now: Instant) -> Notice {
+            let t = &self.transfer;
+            let (who, what) = (who(t), what(t));
+            let paused = if let Some(why) = &t.paused_reason {
+                Some(format!("paused: {why}"))
+            } else if t.paused_local {
+                Some("paused".into())
+            } else if t.waiting_for_unmetered {
+                Some("waiting for Wi-Fi".into())
+            } else if t.paused_remote {
+                Some(format!("paused by {who}"))
+            } else if now.duration_since(self.moved_at) > STALLED_AFTER {
+                Some(format!("waiting for {who}"))
+            } else {
+                None
+            };
+            let (done, total) = (t.bytes_done.min(t.bytes_total), t.bytes_total);
+            let state = paused.clone().unwrap_or_else(|| {
+                let mut s = format!("{} of {}", human_bytes(done), human_bytes(total));
+                if self.speed >= 1.0 {
+                    let left = ((total - done) as f64 / self.speed).ceil() as u64;
+                    s += &format!(" · {}/s", human_bytes(self.speed as u64));
+                    s += &format!(" · {}", time_left(left));
+                }
+                s
+            });
+            let mut buttons = vec![(CANCEL, "Cancel")];
+            // Object Push can't pause.
+            if !t.peer_fingerprint.starts_with("bluetooth://") {
+                let pause = match t.paused_local || t.paused_reason.is_some() {
+                    true => (RESUME, "Resume"),
+                    false => (PAUSE, "Pause"),
+                };
+                buttons.insert(0, pause);
+            }
+            Notice {
+                title: match t.role {
+                    Role::Receiver => format!("Receiving from {who}"),
+                    Role::Sender => format!("Sending to {who}"),
+                },
+                body: format!("{what} · {state}"),
+                buttons,
+                percent: Some((done * 100).checked_div(total).unwrap_or(100) as i32),
+                stay: paused.is_none(),
+            }
+        }
+    }
+
+    fn time_left(secs: u64) -> String {
+        match secs {
+            0..60 => format!("{secs} s left"),
+            60..3600 => format!("{} min left", secs.div_ceil(60)),
+            _ => format!("{} h {} min left", secs / 3600, secs % 3600 / 60),
         }
     }
 
     async fn show(
         server: &NotificationsProxy<'_>,
+        markup: bool,
         replaces: u32,
-        title: &str,
-        body: &str,
-        actions: &[&str],
+        id: Option<&TransferId>,
+        notice: &Notice,
     ) -> zbus::Result<u32> {
         // File names come from the other device: where bodies may hold
         // markup, theirs must not count as any.
-        let markup = server
-            .get_capabilities()
-            .await
-            .is_ok_and(|c| c.iter().any(|c| c == "body-markup"));
         let body = if markup {
-            body.replace('&', "&amp;")
+            (notice.body.replace('&', "&amp;"))
                 .replace('<', "&lt;")
                 .replace('>', "&gt;")
         } else {
-            body.to_string()
+            notice.body.clone()
         };
-        let hints = HashMap::from([("category", Value::from("transfer"))]);
-        // 0: an offer stays until it is answered.
-        let expire = if actions.is_empty() { -1 } else { 0 };
+        let mut actions = Vec::new();
+        if let Some(id) = id {
+            for (key, label) in &notice.buttons {
+                actions.extend([format!("{key}:{id}"), label.to_string()]);
+            }
+            actions.extend([CLICK.to_string(), "Open FileShare".to_string()]);
+        }
+        let actions: Vec<&str> = actions.iter().map(String::as_str).collect();
+        let mut hints = HashMap::from([("category", Value::from("transfer"))]);
+        if let Some(percent) = notice.percent {
+            hints.extend([
+                // A progress bar, where notifications have one.
+                ("value", Value::from(percent)),
+                // Not for the history; that gets the result.
+                ("transient", Value::from(true)),
+                // Pausing must not close it.
+                ("resident", Value::from(true)),
+                ("suppress-sound", Value::from(true)),
+            ]);
+        }
+        // 0: until it is closed. -1: as long as the desktop likes.
+        let expire = if notice.stay { 0 } else { -1 };
         let icon = "fileshare-desktop";
         server
             .notify(
                 "FileShare",
                 replaces,
                 icon,
-                title,
+                &notice.title,
                 &body,
-                actions,
+                &actions,
                 hints,
                 expire,
             )
             .await
     }
 
-    /// Open an offer in the app, outside this service: the app must neither
+    /// Where a finished transfer's files are: the one file or folder it
+    /// brought, or (`false`) the folder that holds them.
+    fn received(t: &TransferSummary) -> Option<(PathBuf, bool)> {
+        let root = |file: &Path| match &t.dest_dir {
+            Some(dir) => {
+                let top = file.strip_prefix(dir).ok()?.components().next()?;
+                Some(dir.join(top))
+            }
+            None => Some(file.to_path_buf()),
+        };
+        let files = t.files.iter().filter(|f| f.complete);
+        let mut roots = files.filter_map(|f| root(f.destination.as_deref()?));
+        let first = roots.next()?;
+        if roots.all(|r| r == first) {
+            Some((first, true))
+        } else {
+            Some((first.parent()?.to_path_buf(), false))
+        }
+    }
+
+    async fn open_received(
+        bus: &zbus::Connection,
+        t: &TransferSummary,
+        reveal: bool,
+    ) -> Result<(), String> {
+        let (path, _) = received(t).ok_or("There is nothing to open.")?;
+        if !path.exists() {
+            return Err(format!("{} was moved or deleted.", path.display()));
+        }
+        if reveal {
+            let uri = url::Url::from_file_path(&path).map_err(|_| "Its path is not absolute.")?;
+            // Files, Dolphin, Nemo, Thunar... select it. Without one of
+            // those, open the folder.
+            let shown = match FileManagerProxy::new(bus).await {
+                Ok(files) => files.show_items(&[uri.as_str()], "").await,
+                Err(e) => Err(e),
+            };
+            if shown.is_ok() {
+                return Ok(());
+            }
+        }
+        let target = match path.parent() {
+            Some(folder) if reveal => folder,
+            _ => &path,
+        };
+        launch(target.into()).await;
+        Ok(())
+    }
+
+    /// Open a link or a file, outside this service: the app must neither
     /// stop with it nor share its sandbox.
-    async fn open_app(id: TransferId) {
-        let link = format!("fileshare://offer/{id}");
+    async fn launch(what: std::ffi::OsString) {
         let started = tokio::process::Command::new("systemd-run")
-            .args(["--user", "--quiet", "--collect", "xdg-open", &link])
+            .args(["--user", "--quiet", "--collect", "--expand-environment=no"])
+            .arg("xdg-open")
+            .arg(&what)
             .status()
             .await;
         if !started.is_ok_and(|s| s.success()) {
-            if let Err(e) = tokio::process::Command::new("xdg-open").arg(&link).spawn() {
-                tracing::warn!("cannot open the app: {e}");
+            if let Err(e) = tokio::process::Command::new("xdg-open").arg(&what).spawn() {
+                tracing::warn!("cannot open {what:?}: {e}");
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn times_read_like_people_say_them() {
+            assert_eq!(time_left(9), "9 s left");
+            assert_eq!(time_left(61), "2 min left");
+            assert_eq!(time_left(3 * 3600 + 125), "3 h 2 min left");
         }
     }
 }

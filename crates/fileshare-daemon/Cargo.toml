@@ -61,6 +61,7 @@ keyring = { version = "3", default-features = false, features = ["async-secret-s
 # (src/notify.rs); same zbus as keyring.
 zbus = { version = "4", default-features = false, features = ["async-io"] }
 futures.workspace = true
+url.workspace = true
 
 # The device key is sealed by the Android Keystore (KeystoreBridge.kt in the app).
 [target.'cfg(target_os = "android")'.dependencies]

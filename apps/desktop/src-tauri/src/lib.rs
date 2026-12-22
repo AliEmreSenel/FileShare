@@ -209,16 +209,12 @@ fn spawn_event_stream(
                             if transfer.status == Status::Completed
                                 && service.should_notify_completion()
                             {
-                                let peer = transfer
-                                    .peer_name
-                                    .as_deref()
-                                    .unwrap_or(&transfer.peer_fingerprint);
-                                let _ = app
-                                    .notification()
-                                    .builder()
-                                    .title("Transfer complete")
-                                    .body(format!("Finished transfer with {peer}"))
-                                    .show();
+                                if let Some((title, body)) =
+                                    fileshare_daemon::notify::outcome_text(transfer)
+                                {
+                                    let _ =
+                                        app.notification().builder().title(title).body(body).show();
+                                }
                             }
                             if let Ok(all) = service.list_transfers().await {
                                 active_count = all
