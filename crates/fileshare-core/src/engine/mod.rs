@@ -1283,8 +1283,7 @@ impl Node {
             let mut serve_rx = serve_rx;
             while let Some(req) = serve_rx.recv().await {
                 q2.lock().unwrap().remove(&(req.id, req.file, req.index));
-                let zstd = f2.load(Ordering::Relaxed) & FEAT_ZSTD != 0;
-                match node.read_chunk(remote, &req, zstd) {
+                match node.read_chunk(remote, &req, f2.load(Ordering::Relaxed)) {
                     Ok(Some(msg)) => {
                         let wire = match &msg {
                             Msg::Chunk { data, .. } | Msg::ChunkZ { data, .. } => data.len() as u64,
@@ -1822,7 +1821,7 @@ impl Node {
         &self,
         peer: PeerId,
         req: &ServeReq,
-        zstd: bool,
+        feats: u8,
     ) -> std::result::Result<Option<Msg>, Msg> {
         let (path, off, len, expect, try_zstd) = {
             let mut st = self.inner.st.lock().unwrap();
@@ -1851,7 +1850,10 @@ impl Node {
             else {
                 return Ok(None);
             };
-            let try_zstd = zstd && t.worth_compressing(f);
+            let try_zstd = feats & FEAT_ZSTD != 0 && t.worth_compressing(f);
+            // Known before the first Have: counting what was sent until then
+            // would jump ahead by all that's buffered on the way, and back.
+            t.peer_acks |= feats & FEAT_HAVE != 0;
             (t.rec.sources[f].clone(), off, len, expect, try_zstd)
         };
         let name = path
@@ -2173,7 +2175,7 @@ impl Node {
                     bm.set(i);
                 }
             }
-            t.acks_seen = true;
+            t.peer_acks = true;
             let now = Instant::now();
             if t.last_progress
                 .is_none_or(|p| now.duration_since(p) > Duration::from_millis(250))
@@ -4379,7 +4381,7 @@ struct Transfer {
     /// Sender: chunks the receiver confirmed (Have), per file.
     acked: Vec<Option<Bitmap>>,
     /// Sender: the receiver sends Have, so `acked` is the real progress.
-    acks_seen: bool,
+    peer_acks: bool,
     /// Receiver: verified chunks not yet confirmed to the sender.
     unreported: Vec<(u32, u64)>,
     /// Receiver: where a verified copy of each chunk hash is stored.
@@ -4482,7 +4484,7 @@ impl Transfer {
             wire_bytes: 0,
             raw_bytes: 0,
             acked: (0..n).map(|_| None).collect(),
-            acks_seen: false,
+            peer_acks: false,
             unreported: Vec::new(),
             have_at: HashMap::new(),
             copies: Vec::new(),
@@ -5627,7 +5629,7 @@ impl Transfer {
                         Role::Receiver if self.inflight.contains_key(&(f, i)) => {
                             flag |= MAP_IN_FLIGHT
                         }
-                        Role::Sender if self.acks_seen && sent.is_some_and(|b| b.get(i)) => {
+                        Role::Sender if self.peer_acks && sent.is_some_and(|b| b.get(i)) => {
                             flag |= MAP_SENT
                         }
                         _ => {}
@@ -5674,7 +5676,7 @@ impl Transfer {
                 .get(i)
                 .and_then(|f| f.as_ref())
                 .map(|rf| &rf.bitmap),
-            Role::Sender if self.acks_seen => self.acked.get(i).and_then(|b| b.as_ref()),
+            Role::Sender if self.peer_acks => self.acked.get(i).and_then(|b| b.as_ref()),
             Role::Sender => self.sent.get(i).and_then(|b| b.as_ref()),
         }
     }
