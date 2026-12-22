@@ -69,18 +69,26 @@ fn chromium() -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// Kills the browser when the test ends, including on panic.
-struct Browser(Child);
+/// Kills the browser when the test ends, including on panic, and prints its
+/// log, which the test harness shows only for a failed test.
+struct Browser {
+    process: Child,
+    log: PathBuf,
+}
 
 impl Drop for Browser {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let exited = self.process.try_wait();
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        let log = std::fs::read_to_string(&self.log).unwrap_or_default();
+        eprintln!("Chromium (exited early: {exited:?}):\n{log}");
     }
 }
 
 fn launch(binary: &FsPath, profile: &FsPath, url: &str) -> Browser {
-    let child = Command::new(binary)
+    let log = profile.with_extension("log");
+    let process = Command::new(binary)
         .args([
             "--headless=new",
             // Ubuntu 24.04 runners block the user-namespace sandbox through
@@ -92,6 +100,7 @@ fn launch(binary: &FsPath, profile: &FsPath, url: &str) -> Browser {
             "--disable-background-networking",
             "--no-first-run",
             "--no-default-browser-check",
+            "--enable-logging=stderr",
             // Advertise real interface addresses instead of mDNS names, which
             // a native peer cannot resolve.
             "--disable-features=WebRtcHideLocalIpsWithMdns",
@@ -100,10 +109,10 @@ fn launch(binary: &FsPath, profile: &FsPath, url: &str) -> Browser {
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap())
         .spawn()
         .expect("failed to start Chromium");
-    Browser(child)
+    Browser { process, log }
 }
 
 async fn static_v2(Path(file): Path<String>) -> Response {
