@@ -623,3 +623,34 @@ async fn multi_node_concurrent_transfers() {
     b.assert_outside_untouched();
     c.assert_outside_untouched();
 }
+
+/// A slow, buffering path: what the sender has written runs far ahead of
+/// what arrived. Its progress is what arrived, from the first chunk on.
+#[tokio::test(start_paused = true)]
+async fn sender_progress_never_runs_ahead_of_the_receiver() {
+    let net = SimNet::new(replay_seed(5108));
+    net.set_default_profile(LinkProfile {
+        latency: Duration::from_millis(400),
+        ..Default::default()
+    });
+    let (ip_a, ip_b) = common::ipv4_pair();
+    let (a, b, _) = make_quic_pair(&net, ip_a, ip_b, SimQuicConfig::default(), |_| {}).await;
+    let src = a.src_dir().join("big.bin");
+    std::fs::write(&src, vec![7u8; 200 * DEFAULT_CHUNK_SIZE as usize]).unwrap();
+    let id = send_and_accept(&a, &b, &src, Duration::from_secs(30)).await;
+    loop {
+        let sent = a.node.transfer(&id).unwrap();
+        let got = b.node.transfer(&id).unwrap();
+        assert!(
+            sent.bytes_done <= got.bytes_done,
+            "sender shows {} of {}, receiver has {}",
+            sent.bytes_done,
+            sent.bytes_total,
+            got.bytes_done
+        );
+        if sent.status == Status::Completed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

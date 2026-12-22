@@ -2344,6 +2344,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "url",
  "windows",
  "zbus 4.4.0",
 ]

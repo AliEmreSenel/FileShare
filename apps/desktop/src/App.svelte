@@ -372,7 +372,15 @@
     transfers = transfers.filter((t) => !recent.includes(t));
   }
 
+  /** Show an offer still waiting for an answer (from its notification). */
+  async function openOffer(id: string) {
+    transfers = await api.listTransfers().catch(() => transfers);
+    if (transfers.some((t) => t.id === id)) sheet = { kind: 'offer', id };
+  }
+
   async function handleLink(uri: string) {
+    const offer = uri.match(/^fileshare:\/\/offer\/([^/?#]+)/)?.[1];
+    if (offer) return openOffer(offer);
     try {
       await api.importQr(uri);
       await loadPeers();
@@ -431,12 +439,7 @@
     unsubs.push(await listenDeepLinks((uri) => void handleLink(uri)));
     unsubs.push(await listenShared(() => void openShared()));
     unsubs.push(await listenTraySend(() => void pickAndSend(null)));
-    unsubs.push(
-      await listenOpenOffer(async (id) => {
-        transfers = await api.listTransfers().catch(() => transfers);
-        if (transfers.some((t) => t.id === id)) sheet = { kind: 'offer', id };
-      }),
-    );
+    unsubs.push(await listenOpenOffer((id) => void openOffer(id)));
     unsubs.push(
       await listenDragDrop((p) => {
         if (p.type === 'leave') {

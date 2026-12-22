@@ -162,6 +162,12 @@ pub struct NodeSection {
     /// Whether the network counts as metered: "auto" (ask the system),
     /// "always" or "never".
     pub metered: crate::metered::MeteredMode,
+    /// Show incoming offers as notifications with Accept and Decline
+    /// (Linux; elsewhere the app shows them).
+    pub notify_offers: bool,
+    /// Show the progress and results of transfers as notifications (Linux;
+    /// elsewhere the app shows the results).
+    pub notify_transfers: bool,
 }
 
 impl Default for NodeSection {
@@ -182,6 +188,8 @@ impl Default for NodeSection {
             download_limit: None,
             pause_on_metered: true,
             metered: crate::metered::MeteredMode::Auto,
+            notify_offers: true,
+            notify_transfers: true,
         }
     }
 }

@@ -10,6 +10,7 @@ pub mod identity;
 pub mod lock;
 pub mod mailbox;
 pub mod metered;
+pub mod notify;
 pub mod plugins;
 #[cfg(feature = "rendezvous")]
 pub mod relay;
@@ -116,6 +117,7 @@ struct Started {
     shut_rx: watch::Receiver<bool>,
     ext_tasks: Vec<tokio::task::JoinHandle<()>>,
     lock: InstanceLock,
+    cfg: Arc<RwLock<DaemonConfig>>,
 }
 
 /// Like [`run_daemon`], with out-of-tree [`extension::DaemonExtension`]s.
@@ -129,11 +131,38 @@ pub async fn run_daemon_with(
         endpoint,
         shut_tx,
         shut_rx,
-        ext_tasks,
+        #[allow(unused_mut)]
+        mut ext_tasks,
         lock: _lock,
+        cfg,
     } = start(opts, extensions).await?;
-    let server = IpcServer::bind(endpoint.clone(), backend).await?;
+    let server = IpcServer::bind(endpoint.clone(), backend.clone()).await?;
     tracing::info!(%endpoint, "IPC server listening");
+
+    #[cfg(target_os = "linux")]
+    {
+        let shut_rx = shut_rx.clone();
+        ext_tasks.push(tokio::spawn(async move {
+            let shown = match zbus::Connection::session().await {
+                Ok(bus) => {
+                    let show = move || {
+                        let node = &cfg.read().unwrap().node;
+                        notify::Show {
+                            offers: node.notify_offers,
+                            transfers: node.notify_transfers,
+                        }
+                    };
+                    notify::run(bus, backend, show, shut_rx).await
+                }
+                Err(e) => Err(e.into()),
+            };
+            if let Err(e) = shown {
+                tracing::info!("no desktop notifications: {e}");
+            }
+        }));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cfg;
 
     // Spawn signal listener for SIGINT and SIGTERM.
     let shut_tx_sig = shut_tx.clone();
@@ -308,7 +337,7 @@ async fn start(
         id_catalog,
         primary_slug,
         node.clone(),
-        cfg_shared,
+        cfg_shared.clone(),
         shut_rx.clone(),
     );
     let id_resume = id_mgr.clone();
@@ -358,6 +387,7 @@ async fn start(
         shut_rx,
         ext_tasks,
         lock,
+        cfg: cfg_shared,
     })
 }
 
