@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end check with the real binaries: a device with two network
-# interfaces of 20 Mbit/s each sends a file faster than one of them can,
+# interfaces of 10 Mbit/s each sends a file faster than one of them can,
 # first directly and then with nothing but a relay. Runs in network
 # namespaces of its own, as root or as a user who may create them.
 #
@@ -12,7 +12,7 @@ if [ -z "${IN_NS:-}" ]; then
   IN_NS=1 exec unshare "${map[@]}" -nm "$0" "$@"
 fi
 BIN=${BIN:-target/debug}; BIN=$(cd "$BIN" && pwd)
-S=${E2E_DIR:-$PWD/target/e2e}; SIZE_MB=${SIZE_MB:-40}
+S=${E2E_DIR:-$PWD/target/e2e}; SIZE_MB=${SIZE_MB:-30}
 pids=(); cleanup() { kill "${pids[@]}" 2>/dev/null || true; }; trap cleanup EXIT
 
 # One switch: a server, `a` with Ethernet and Wi-Fi, and `b`.
@@ -25,7 +25,7 @@ plug() { # device interface address
 }
 for n in a b; do ip netns add $n; ip netns exec $n ip link set lo up; done
 plug a eth0 10.9.0.2; plug a wlan0 10.9.0.3; plug b eth0 10.9.0.4
-for i in eth0 wlan0; do ip netns exec a tc qdisc add dev $i root netem rate 20mbit limit 200; done
+for i in eth0 wlan0; do ip netns exec a tc qdisc add dev $i root netem rate 10mbit limit 200; done
 
 fsh() { local n=$1; shift; "$BIN/fsh" --socket "$S/$n/sock" "$@"; }
 sent() { ip netns exec a cat "/sys/class/net/$1/statistics/tx_bytes" 2>/dev/null \
@@ -63,7 +63,7 @@ T
     st=$(fsh a --json show "$ID" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["status"],*[p["transport"]+":"+p.get("via","?") for p in d["paths"]])')
     case "$st" in Completed*) break;; esac; sleep 0.5
   done
-  took=$(( ($(date +%s%N) - start) / 1000000 )); alone=$((SIZE_MB * 8000 / 20))
+  took=$(( ($(date +%s%N) - start) / 1000000 )); alone=$((SIZE_MB * 8000 / 10))
   e=$(( ($(sent eth0) - e) / 1000 )); w=$(( ($(sent wlan0) - w) / 1000 ))
   echo "$st; $took ms (one interface needs $alone ms); eth0 $e kB, wlan0 $w kB"
   cmp "$S/file.bin" "$S/b/dl/file.bin"

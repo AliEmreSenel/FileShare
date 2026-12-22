@@ -208,12 +208,12 @@ mod with_sockets {
             for i in interfaces() {
                 assert!(!i.ips.is_empty(), "{i:?}");
                 assert_eq!(name_of(i.ips[0]).as_ref(), Some(&i.name));
-                let ip = i.ips[0];
-                let listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
-                let to = listener.local_addr().unwrap();
                 // The machine's own addresses are on the loopback interface
                 // only: held to another one, there is no way there.
-                if cfg!(target_os = "linux") {
+                #[cfg(target_os = "linux")]
+                {
+                    let listener = tokio::net::TcpListener::bind((i.ips[0], 0)).await;
+                    let to = listener.unwrap().local_addr().unwrap();
                     let s = i.socket(to, Type::STREAM).unwrap();
                     assert_eq!(s.device().unwrap().unwrap(), i.name.as_bytes());
                 }

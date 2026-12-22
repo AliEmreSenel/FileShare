@@ -92,6 +92,7 @@ fuzz_target!(|data: &[u8]| {
                 transport: "fuzz".into(),
                 remote: "fuzz://peer".into(),
                 relayed: false,
+                via: None,
             },
         };
         let _ = rt.block_on(crypto::accept(suites, link, id, |pre| {
