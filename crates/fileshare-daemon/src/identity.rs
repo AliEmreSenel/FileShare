@@ -229,14 +229,15 @@ pub(crate) fn restore_file(path: &Path, id: &Identity) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Err(e) = fileshare_core::store::write_atomic(path, &id.seed()) {
-        tracing::warn!("could not write {}: {e}", path.display());
-        return;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    match fileshare_core::store::write_atomic(path, &id.seed()) {
+        Err(e) => tracing::warn!("could not write {}: {e}", path.display()),
+        #[cfg(unix)]
+        Ok(()) => {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        #[cfg(not(unix))]
+        Ok(()) => {}
     }
 }
 

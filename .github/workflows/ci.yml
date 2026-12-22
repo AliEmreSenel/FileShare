@@ -117,10 +117,16 @@ jobs:
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
 
+      # gen_corpus is the seed generator, not a fuzz target: run it once to
+      # write corpus/<target>/ from real encodings, then fuzz the rest.
+      - name: Generate seed corpora
+        working-directory: fuzz
+        run: cargo run --bin gen_corpus
+
       - name: Run each target for 60 s
         working-directory: fuzz
         run: |
-          for t in $(cargo fuzz list); do
+          for t in $(cargo fuzz list | grep -vx gen_corpus); do
             echo "::group::$t"
             mkdir -p "corpus/$t"
             cargo fuzz run "$t" "corpus/$t" -- -max_total_time=60 -rss_limit_mb=1024

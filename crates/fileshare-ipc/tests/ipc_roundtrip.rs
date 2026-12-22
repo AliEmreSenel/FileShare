@@ -12,10 +12,9 @@ use fileshare_ipc::{
     PeersUpdateParams,
 };
 use std::{path::Path, sync::Arc, time::Duration};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    sync::watch,
-};
+#[cfg(unix)]
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::watch;
 
 fn test_cfg(dir: &Path, name: &str) -> NodeConfig {
     let mut c = NodeConfig::new(dir.join("state"), dir.join("downloads"));
@@ -138,6 +137,7 @@ async fn full_transfer_and_methods_over_ipc() {
     let dir_a = tempfile::tempdir().unwrap();
     let dir_b = tempfile::tempdir().unwrap();
 
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let (a, _shut_a, srv_a, ep_a) = spawn_node_with_ipc(&net, &disc, "Alice", dir_a.path()).await;
     let (b, _shut_b, srv_b, _ep_b) = spawn_node_with_ipc(&net, &disc, "Bob", dir_b.path()).await;
 
