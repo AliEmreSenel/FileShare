@@ -131,7 +131,8 @@ async fn run_extreme_loss_test(loss_rate: f64, seed: u64, compact: bool, timeout
     )
     .unwrap();
 
-    let rt_a = SimRelayTransport::with_tcp_config(net.clone(), ha, "alice", srv.addr(), tcp_cfg.clone());
+    let rt_a =
+        SimRelayTransport::with_tcp_config(net.clone(), ha, "alice", srv.addr(), tcp_cfg.clone());
     let rt_b = SimRelayTransport::with_tcp_config(net.clone(), hb, "bob", srv.addr(), tcp_cfg);
 
     let rng = net.fork_rng();
@@ -141,7 +142,11 @@ async fn run_extreme_loss_test(loss_rate: f64, seed: u64, compact: bool, timeout
     let tmp_b = tempfile::tempdir().unwrap();
     let mut cfg_a = fast_node_config(tmp_a.path());
     let mut cfg_b = fast_node_config(tmp_b.path());
-    let chunk_sz = if loss_rate >= 0.99 { 4096 } else { DEFAULT_CHUNK_SIZE };
+    let chunk_sz = if loss_rate >= 0.99 {
+        4096
+    } else {
+        DEFAULT_CHUNK_SIZE
+    };
     for c in [&mut cfg_a, &mut cfg_b] {
         c.chunk_size = chunk_sz;
         c.dial_timeout = Duration::from_secs(600);
@@ -241,13 +246,21 @@ async fn bursty_loss_gilbert_elliott_quic() {
     let (src_path, expected) = write_standard_tree(&a.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
 
     let id = send_and_accept(&a, &b, &src_path, Duration::from_secs(120)).await;
-    wait_status(&b.node, id, Duration::from_secs(600), "receiver complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(600),
+        "receiver complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
-    wait_status(&a.node, id, Duration::from_secs(60), "sender complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &a.node,
+        id,
+        Duration::from_secs(60),
+        "sender complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
 
     assert_terminal_completed(&a.node, &b.node, id);
@@ -276,13 +289,21 @@ async fn heavy_reordering_and_duplication_quic() {
     let (src_path, expected) = write_standard_tree(&a.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
 
     let id = send_and_accept(&a, &b, &src_path, Duration::from_secs(60)).await;
-    wait_status(&b.node, id, Duration::from_secs(1800), "receiver complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(1800),
+        "receiver complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
-    wait_status(&a.node, id, Duration::from_secs(60), "sender complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &a.node,
+        id,
+        Duration::from_secs(60),
+        "sender complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
 
     assert_terminal_completed(&a.node, &b.node, id);
@@ -311,13 +332,21 @@ async fn corruption_and_truncation_quic() {
     let (src_path, expected) = write_standard_tree(&a.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
 
     let id = send_and_accept(&a, &b, &src_path, Duration::from_secs(120)).await;
-    wait_status(&b.node, id, Duration::from_secs(600), "receiver complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(600),
+        "receiver complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
-    wait_status(&a.node, id, Duration::from_secs(60), "sender complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &a.node,
+        id,
+        Duration::from_secs(60),
+        "sender complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
 
     assert_terminal_completed(&a.node, &b.node, id);
@@ -362,14 +391,40 @@ async fn tiny_mtu_and_vpn_encapsulation() {
     let rng = net.fork_rng();
     let sa: [u8; 32] = rng.random_bytes(32).try_into().unwrap();
     let sb: [u8; 32] = rng.random_bytes(32).try_into().unwrap();
-    let a = spawn_peer_with_config("alice", &net, ha, disc.clone(), |_| {}, Some(SocketAddr::new(ip_a, 4433)), qcfg.clone(), None, sa).await;
-    let b = spawn_peer_with_config("bob", &net, hb, disc.clone(), |_| {}, Some(SocketAddr::new(ip_b, 4433)), qcfg, None, sb).await;
+    let a = spawn_peer_with_config(
+        "alice",
+        &net,
+        ha,
+        disc.clone(),
+        |_| {},
+        Some(SocketAddr::new(ip_a, 4433)),
+        qcfg.clone(),
+        None,
+        sa,
+    )
+    .await;
+    let b = spawn_peer_with_config(
+        "bob",
+        &net,
+        hb,
+        disc.clone(),
+        |_| {},
+        Some(SocketAddr::new(ip_b, 4433)),
+        qcfg,
+        None,
+        sb,
+    )
+    .await;
 
     let (src_path, expected) = write_standard_tree(&a.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
     let id = send_and_accept(&a, &b, &src_path, Duration::from_secs(60)).await;
-    wait_status(&b.node, id, Duration::from_secs(300), "vpn tiny mtu quic complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(300),
+        "vpn tiny mtu quic complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
     assert_received_tree_exact(&b.download_dir(), &expected);
 
@@ -391,8 +446,10 @@ async fn tiny_mtu_and_vpn_encapsulation() {
         240,
     )
     .unwrap();
-    let rt_a = fileshare_netsim::SimRelayTransport::with_mss(net2.clone(), h2a, "a2", srv.addr(), 240);
-    let rt_b = fileshare_netsim::SimRelayTransport::with_mss(net2.clone(), h2b, "b2", srv.addr(), 240);
+    let rt_a =
+        fileshare_netsim::SimRelayTransport::with_mss(net2.clone(), h2a, "a2", srv.addr(), 240);
+    let rt_b =
+        fileshare_netsim::SimRelayTransport::with_mss(net2.clone(), h2b, "b2", srv.addr(), 240);
 
     let tmp_a = tempfile::tempdir().unwrap();
     let a2 = common::spawn_custom_peer(
@@ -418,9 +475,13 @@ async fn tiny_mtu_and_vpn_encapsulation() {
 
     let (src2, exp2) = write_compact_tree(&a2.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
     let id2 = send_and_accept(&a2, &b2, &src2, Duration::from_secs(60)).await;
-    wait_status(&b2.node, id2, Duration::from_secs(300), "tiny mtu 300B relay", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &b2.node,
+        id2,
+        Duration::from_secs(300),
+        "tiny mtu 300B relay",
+        |t| t.status == Status::Completed,
+    )
     .await;
     assert_received_tree_exact(&b2.download_dir(), &exp2);
 }
@@ -443,13 +504,21 @@ async fn bandwidth_throttled_and_congested_queue() {
     let (src_path, expected) = write_standard_tree(&a.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
 
     let id = send_and_accept(&a, &b, &src_path, Duration::from_secs(60)).await;
-    wait_status(&b.node, id, Duration::from_secs(600), "congested transfer complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(600),
+        "congested transfer complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
-    wait_status(&a.node, id, Duration::from_secs(60), "sender complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &a.node,
+        id,
+        Duration::from_secs(60),
+        "sender complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
 
     assert_terminal_completed(&a.node, &b.node, id);
@@ -477,9 +546,42 @@ async fn multi_node_concurrent_transfers() {
     let sb: [u8; 32] = rng.random_bytes(32).try_into().unwrap();
     let sc: [u8; 32] = rng.random_bytes(32).try_into().unwrap();
 
-    let a = spawn_peer_with_config("alice", &net, ha, disc.clone(), |_| {}, Some(SocketAddr::new(v4(10, 4, 0, 1), 4433)), SimQuicConfig::default(), None, sa).await;
-    let b = spawn_peer_with_config("bob", &net, hb, disc.clone(), |_| {}, Some(SocketAddr::new(v4(10, 4, 0, 2), 4433)), SimQuicConfig::default(), None, sb).await;
-    let c = spawn_peer_with_config("carol", &net, hc, disc.clone(), |_| {}, Some(SocketAddr::new(v4(10, 4, 0, 3), 4433)), SimQuicConfig::default(), None, sc).await;
+    let a = spawn_peer_with_config(
+        "alice",
+        &net,
+        ha,
+        disc.clone(),
+        |_| {},
+        Some(SocketAddr::new(v4(10, 4, 0, 1), 4433)),
+        SimQuicConfig::default(),
+        None,
+        sa,
+    )
+    .await;
+    let b = spawn_peer_with_config(
+        "bob",
+        &net,
+        hb,
+        disc.clone(),
+        |_| {},
+        Some(SocketAddr::new(v4(10, 4, 0, 2), 4433)),
+        SimQuicConfig::default(),
+        None,
+        sb,
+    )
+    .await;
+    let c = spawn_peer_with_config(
+        "carol",
+        &net,
+        hc,
+        disc.clone(),
+        |_| {},
+        Some(SocketAddr::new(v4(10, 4, 0, 3), 4433)),
+        SimQuicConfig::default(),
+        None,
+        sc,
+    )
+    .await;
 
     let (src_ab, exp_ab) = write_compact_tree(&a.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
     let (src_cb, exp_cb) = write_compact_tree(&c.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
@@ -497,13 +599,21 @@ async fn multi_node_concurrent_transfers() {
         send_and_accept(&c, &b, &cb_dir, Duration::from_secs(60))
     );
 
-    wait_status(&b.node, id_ab, Duration::from_secs(300), "A->B complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &b.node,
+        id_ab,
+        Duration::from_secs(300),
+        "A->B complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
-    wait_status(&b.node, id_cb, Duration::from_secs(300), "C->B complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &b.node,
+        id_cb,
+        Duration::from_secs(300),
+        "C->B complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
 
     let mut all_expected = exp_ab;
@@ -512,4 +622,35 @@ async fn multi_node_concurrent_transfers() {
     a.assert_outside_untouched();
     b.assert_outside_untouched();
     c.assert_outside_untouched();
+}
+
+/// A slow, buffering path: what the sender has written runs far ahead of
+/// what arrived. Its progress is what arrived, from the first chunk on.
+#[tokio::test(start_paused = true)]
+async fn sender_progress_never_runs_ahead_of_the_receiver() {
+    let net = SimNet::new(replay_seed(5108));
+    net.set_default_profile(LinkProfile {
+        latency: Duration::from_millis(400),
+        ..Default::default()
+    });
+    let (ip_a, ip_b) = common::ipv4_pair();
+    let (a, b, _) = make_quic_pair(&net, ip_a, ip_b, SimQuicConfig::default(), |_| {}).await;
+    let src = a.src_dir().join("big.bin");
+    std::fs::write(&src, vec![7u8; 200 * DEFAULT_CHUNK_SIZE as usize]).unwrap();
+    let id = send_and_accept(&a, &b, &src, Duration::from_secs(30)).await;
+    loop {
+        let sent = a.node.transfer(&id).unwrap();
+        let got = b.node.transfer(&id).unwrap();
+        assert!(
+            sent.bytes_done <= got.bytes_done,
+            "sender shows {} of {}, receiver has {}",
+            sent.bytes_done,
+            sent.bytes_total,
+            got.bytes_done
+        );
+        if sent.status == Status::Completed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

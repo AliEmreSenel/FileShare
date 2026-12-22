@@ -136,6 +136,7 @@ fn keypair(pair: (&str, &str)) -> snow::Keypair {
 fn generate_noise_vector(
     pattern: &str,
     psk: Option<[u8; 32]>,
+    prologue: &[u8],
     keys: &NoiseKeys,
     alice: &Identity,
     bob: &Identity,
@@ -149,9 +150,13 @@ fn generate_noise_vector(
     let mut ib = Builder::new(params.clone())
         .local_private_key(&alice_s.private)
         .unwrap()
+        .prologue(prologue)
+        .unwrap()
         .fixed_ephemeral_key_for_testing_only(&alice_e.private);
     let mut rb = Builder::new(params)
         .local_private_key(&bob_s.private)
+        .unwrap()
+        .prologue(prologue)
         .unwrap()
         .fixed_ephemeral_key_for_testing_only(&bob_e.private);
     if let Some(ref k) = psk {
@@ -167,7 +172,11 @@ fn generate_noise_vector(
     // msg1: -> e
     let n1 = hi.write_message(&[], &mut buf).unwrap();
     let msg1 = buf[..n1].to_vec();
-    assert_eq!(&msg1[..32], alice_e.public.as_slice(), "fixed Alice ephemeral public key");
+    assert_eq!(
+        &msg1[..32],
+        alice_e.public.as_slice(),
+        "fixed Alice ephemeral public key"
+    );
     hr.read_message(&msg1, &mut pl).unwrap();
 
     // msg2: <- e, ee, s, es + responder identity
@@ -175,12 +184,20 @@ fn generate_noise_vector(
     let bob_id_payload = identity_payload(bob, &bob_s.public, &bob_transcript);
     let n2 = hr.write_message(&bob_id_payload, &mut buf).unwrap();
     let msg2 = buf[..n2].to_vec();
-    assert_eq!(&msg2[..32], bob_e.public.as_slice(), "fixed Bob ephemeral public key");
+    assert_eq!(
+        &msg2[..32],
+        bob_e.public.as_slice(),
+        "fixed Bob ephemeral public key"
+    );
     let alice_verify_transcript = hi.get_handshake_hash().to_vec();
     let k2 = hi.read_message(&msg2, &mut pl).unwrap();
     assert_eq!(alice_verify_transcript, bob_transcript);
     assert_eq!(&pl[..k2], bob_id_payload.as_slice());
-    assert_eq!(hi.get_remote_static(), Some(bob_s.public.as_slice()), "fixed Bob static public key");
+    assert_eq!(
+        hi.get_remote_static(),
+        Some(bob_s.public.as_slice()),
+        "fixed Bob static public key"
+    );
 
     // msg3: -> s, se (+ psk) + initiator identity
     let alice_transcript = hi.get_handshake_hash().to_vec();
@@ -191,7 +208,11 @@ fn generate_noise_vector(
     let k3 = hr.read_message(&msg3, &mut pl).unwrap();
     assert_eq!(bob_verify_transcript, alice_transcript);
     assert_eq!(&pl[..k3], alice_id_payload.as_slice());
-    assert_eq!(hr.get_remote_static(), Some(alice_s.public.as_slice()), "fixed Alice static public key");
+    assert_eq!(
+        hr.get_remote_static(),
+        Some(alice_s.public.as_slice()),
+        "fixed Alice static public key"
+    );
 
     let handshake_hash = hi.get_handshake_hash().to_vec();
     assert_eq!(handshake_hash, hr.get_handshake_hash());
@@ -219,6 +240,7 @@ fn generate_noise_vector(
     json!({
         "pattern": pattern,
         "psk": psk.map(hex::encode),
+        "prologue": hex::encode(prologue),
         "aliceStaticPriv": hex::encode(&alice_s.private),
         "aliceStaticPub": hex::encode(&alice_s.public),
         "aliceEphPriv": hex::encode(&alice_e.private),
@@ -443,10 +465,38 @@ pub fn build_vectors() -> Value {
         .map(|(name, msg)| (name.to_string(), json!(hex::encode(msg.encode().unwrap()))))
         .collect();
 
-    let noise_xx = generate_noise_vector("Noise_XX_25519_AESGCM_SHA256", None, &XX_KEYS, &alice, &bob);
+    let noise_xx = generate_noise_vector(
+        "Noise_XX_25519_AESGCM_SHA256",
+        None,
+        &[],
+        &XX_KEYS,
+        &alice,
+        &bob,
+    );
     let noise_xx_psk3 = generate_noise_vector(
         "Noise_XXpsk3_25519_AESGCM_SHA256",
         Some([0x77u8; 32]),
+        &[],
+        &XX_PSK3_KEYS,
+        &alice,
+        &bob,
+    );
+    // What the browser binds: its preamble (one suite, flags = PAKE |
+    // bound, nameplate "42") followed by the responder's reply.
+    let suite = fileshare_core::crypto::noise::SUITE_AESGCM;
+    let mut bound = b"FSV2".to_vec();
+    bound.push(1);
+    bound.push(suite.len() as u8);
+    bound.extend_from_slice(suite.as_bytes());
+    bound.push(3);
+    bound.push(2);
+    bound.extend_from_slice(b"42");
+    bound.push(suite.len() as u8);
+    bound.extend_from_slice(suite.as_bytes());
+    let noise_xx_psk3_bound = generate_noise_vector(
+        "Noise_XXpsk3_25519_AESGCM_SHA256",
+        Some([0x77u8; 32]),
+        &bound,
         &XX_PSK3_KEYS,
         &alice,
         &bob,
@@ -506,6 +556,7 @@ pub fn build_vectors() -> Value {
         "messages": encoded_msgs,
         "noiseXx": noise_xx,
         "noiseXxPsk3": noise_xx_psk3,
+        "noiseXxPsk3Bound": noise_xx_psk3_bound,
         "spake2": {
             "nameplate": "42",
             "secret": "violet-otter-tango",
@@ -519,5 +570,8 @@ pub fn build_vectors() -> Value {
 }
 
 fn main() {
-    println!("{}", serde_json::to_string_pretty(&build_vectors()).unwrap());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&build_vectors()).unwrap()
+    );
 }

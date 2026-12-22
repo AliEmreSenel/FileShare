@@ -119,7 +119,7 @@ export interface ActivitySnapshot {
 }
 
 /** Why the other device holds a transfer. */
-export type RemotePause = 'user' | 'metered' | 'cant_save';
+export type RemotePause = 'user' | 'metered' | 'cant_save' | 'failed';
 
 export interface PeerEntry {
   peer: string | null;
@@ -133,6 +133,8 @@ export interface PeerEntry {
   limits?: RateLimits;
   addresses: string[];
   last_seen: number;
+  /** Blocked: it can't connect or send. */
+  blocked?: boolean;
 }
 
 export interface PeerRecord {
@@ -212,7 +214,17 @@ export interface AppConfig {
     nostr_relays: string[];
     blip: boolean;
     blip_level: BlipLevel;
-    mailbox?: boolean;
+    /** Be found by and find FileShare devices over Bluetooth LE. */
+    bluetooth?: boolean;
+  };
+  bluetooth?: {
+    /** Take files sent with "Send via Bluetooth" (asks first). */
+    receive: boolean;
+  };
+  /** Offline delivery through the servers' mailboxes. */
+  mailbox?: {
+    enabled: boolean;
+    max_bytes: number;
   };
   relay?: {
     serve: 'off' | 'auto' | 'on';
@@ -220,7 +232,6 @@ export interface AppConfig {
   gui?: {
     notify_offers: boolean;
     notify_completions: boolean;
-    mailbox_opt_in: boolean;
   };
 }
 
@@ -252,16 +263,44 @@ export interface BlipPerson {
   send_to?: string;
 }
 
+/** `bluetooth.status`: what Bluetooth can do here and is doing. */
+export interface BluetoothStatus {
+  adapter: { name: string | null; address: string | null; powered: boolean } | null;
+  /** Files can be sent to and taken from any device (Linux, Windows). */
+  files: boolean;
+  /** Files can be handed to the system's Bluetooth sharing (Android). */
+  system_share: boolean;
+  receiving: boolean;
+  receive_problem: string | null;
+  /** FileShare devices can be found over Bluetooth LE here. */
+  discovery: boolean;
+  discovering: boolean;
+  discovery_problem: string | null;
+}
+
+/** A device files can be sent to over Bluetooth (`bluetooth.devices`). */
+export interface BluetoothDevice {
+  address: string;
+  name: string | null;
+  paired: boolean;
+  /** 'phone', 'computer', ... */
+  kind: string | null;
+  /** It runs FileShare: sent to this peer, files go over Wi-Fi or the internet. */
+  peer?: string | null;
+}
+
 /** Anyone the user can send to, whatever network reaches them. */
 export interface Person {
   key: string;
-  kind: 'device' | 'blip' | 'nearby';
+  /** 'bluetooth' without `bluetooth`: the system's Bluetooth sharing. */
+  kind: 'device' | 'blip' | 'nearby' | 'bluetooth';
   name: string;
   online: boolean;
   verified: boolean;
   peer?: PeerEntry;
   blip?: BlipPerson;
   record?: PeerRecord;
+  bluetooth?: BluetoothDevice;
 }
 
 export type BackendEvent =
@@ -272,7 +311,13 @@ export type BackendEvent =
   | { type: 'session_up'; peer: string; info: LinkInfo; suite: string }
   | { type: 'peer_updated'; peer: string }
   | { type: 'session_down'; peer: string; reason: string }
-  | { type: 'warning'; id: string | null; peer: string | null; message: string };
+  | { type: 'warning'; id: string | null; peer: string | null; message: string }
+  | { type: 'code_used'; nameplate: string; peer: string }
+  | { type: 'code_burned'; nameplate: string };
+
+/** The app's connection to `fileshared`: lost (reconnecting), back, or
+ * gone for good (it stopped and could not be started again). */
+export type ConnectionState = 'lost' | 'back' | 'unavailable';
 
 
 export interface SpeedSample {

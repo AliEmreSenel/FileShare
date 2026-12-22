@@ -14,8 +14,8 @@ use std::{
     collections::HashSet,
     fmt,
     io::Read,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
 pub const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;
@@ -65,7 +65,9 @@ impl std::str::FromStr for TransferId {
         let v = data_encoding::HEXLOWER_PERMISSIVE
             .decode(s.as_bytes())
             .map_err(|_| Error::malformed("transfer id is not hex"))?;
-        Ok(Self(v.try_into().map_err(|_| Error::malformed("transfer id must be 16 bytes"))?))
+        Ok(Self(v.try_into().map_err(|_| {
+            Error::malformed("transfer id must be 16 bytes")
+        })?))
     }
 }
 
@@ -115,7 +117,10 @@ impl Manifest {
     /// Structural validation applied to every manifest that is received.
     pub fn validate(&self) -> Result<()> {
         if self.version != crate::PROTOCOL_VERSION && self.version != crate::PROTOCOL_VERSION_CDC {
-            return Err(Error::Unsupported(format!("manifest version {}", self.version)));
+            return Err(Error::Unsupported(format!(
+                "manifest version {}",
+                self.version
+            )));
         }
         if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&self.chunk_size) {
             return Err(Error::malformed("chunk size out of range"));
@@ -123,7 +128,11 @@ impl Manifest {
         if self.files.is_empty() || self.files.len() > MAX_FILES {
             return Err(Error::malformed("file count out of range"));
         }
-        if self.message.as_ref().is_some_and(|m| m.len() > MAX_MESSAGE_BYTES) {
+        if self
+            .message
+            .as_ref()
+            .is_some_and(|m| m.len() > MAX_MESSAGE_BYTES)
+        {
             return Err(Error::malformed("message too long"));
         }
         let mut seen = HashSet::new();
@@ -145,13 +154,22 @@ impl Manifest {
         // A file must not also be used as a directory ("a" and "a/b").
         for f in &self.files {
             let mut prefix = String::new();
-            for comp in f.path.split('/').collect::<Vec<_>>().split_last().unwrap().1 {
+            for comp in f
+                .path
+                .split('/')
+                .collect::<Vec<_>>()
+                .split_last()
+                .unwrap()
+                .1
+            {
                 if !prefix.is_empty() {
                     prefix.push('/');
                 }
                 prefix.push_str(comp);
                 if seen.contains(&prefix.to_lowercase()) {
-                    return Err(Error::malformed(format!("{prefix} is both file and directory")));
+                    return Err(Error::malformed(format!(
+                        "{prefix} is both file and directory"
+                    )));
                 }
             }
         }
@@ -160,11 +178,16 @@ impl Manifest {
 
     pub fn sign(&self, identity: &Identity) -> Result<SignedManifest> {
         if identity.peer_id() != self.sender {
-            return Err(Error::Auth("manifest sender is not the signing identity".into()));
+            return Err(Error::Auth(
+                "manifest sender is not the signing identity".into(),
+            ));
         }
         let bytes = postcard::to_stdvec(self)?;
         let sig = identity.sign(&signing_input(&bytes));
-        Ok(SignedManifest { bytes, sig: sig.to_vec() })
+        Ok(SignedManifest {
+            bytes,
+            sig: sig.to_vec(),
+        })
     }
 }
 
@@ -279,8 +302,15 @@ pub fn hash_file(path: &Path, chunk_size: u32) -> Result<(u64, Hash, Vec<Hash>)>
 }
 
 /// [`hash_file`], reporting into `progress`.
-pub fn hash_file_with(path: &Path, chunk_size: u32, progress: &HashProgress) -> Result<(u64, Hash, Vec<Hash>)> {
-    let mut f = Counting { inner: std::fs::File::open(path)?, progress };
+pub fn hash_file_with(
+    path: &Path,
+    chunk_size: u32,
+    progress: &HashProgress,
+) -> Result<(u64, Hash, Vec<Hash>)> {
+    let mut f = Counting {
+        inner: std::fs::File::open(path)?,
+        progress,
+    };
     let mut buf = vec![0u8; chunk_size as usize];
     let mut hashes = Vec::new();
     let mut size = 0u64;
@@ -328,7 +358,10 @@ pub fn validate_rel_path(p: &str) -> Result<()> {
         if comp.len() > MAX_COMPONENT_BYTES {
             return bad("component too long");
         }
-        if comp.chars().any(|c| c.is_control() || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*')) {
+        if comp
+            .chars()
+            .any(|c| c.is_control() || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+        {
             return bad("reserved character");
         }
         if comp.ends_with(' ') || comp.ends_with('.') {
@@ -337,8 +370,7 @@ pub fn validate_rel_path(p: &str) -> Result<()> {
         let stem = comp.split('.').next().unwrap_or("").to_ascii_uppercase();
         const RESERVED: [&str; 22] = [
             "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
-            "LPT9",
+            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
         ];
         if RESERVED.contains(&stem.as_str()) {
             return bad("reserved device name");
@@ -378,7 +410,10 @@ pub fn collect_sources(paths: &[PathBuf]) -> Result<Vec<SourceFile>> {
         if meta.is_dir() {
             walk(p, &name, &mut out)?;
         } else {
-            out.push(SourceFile { path: p.clone(), rel: name });
+            out.push(SourceFile {
+                path: p.clone(),
+                rel: name,
+            });
         }
     }
     Ok(out)
@@ -396,7 +431,10 @@ fn walk(dir: &Path, rel: &str, out: &mut Vec<SourceFile>) -> Result<()> {
         if ft.is_dir() {
             walk(&e.path(), &child, out)?;
         } else if ft.is_file() {
-            out.push(SourceFile { path: e.path(), rel: child });
+            out.push(SourceFile {
+                path: e.path(),
+                rel: child,
+            });
         } // symlinks and specials are skipped deliberately
     }
     Ok(())
@@ -410,7 +448,14 @@ pub fn build_manifest(
     chunk_size: u32,
     message: Option<String>,
 ) -> Result<(Manifest, Vec<Vec<Hash>>)> {
-    build_manifest_with(identity, sources, recipient, chunk_size, message, &HashProgress::default())
+    build_manifest_with(
+        identity,
+        sources,
+        recipient,
+        chunk_size,
+        message,
+        &HashProgress::default(),
+    )
 }
 
 /// [`build_manifest`], reporting into `progress`.
@@ -440,7 +485,14 @@ pub fn build_manifest_with(
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64);
-        files.push(FileEntry { path: s.rel.clone(), size, root, mode, mtime, mime: None });
+        files.push(FileEntry {
+            path: s.rel.clone(),
+            size,
+            root,
+            mode,
+            mtime,
+            mime: None,
+        });
         all_hashes.push(hashes);
     }
     let m = Manifest {
@@ -464,7 +516,13 @@ pub fn build_cdc_manifest(
     recipient: Option<PeerId>,
     message: Option<String>,
 ) -> Result<(Manifest, Vec<Vec<(u32, Hash)>>)> {
-    build_cdc_manifest_with(identity, sources, recipient, message, &HashProgress::default())
+    build_cdc_manifest_with(
+        identity,
+        sources,
+        recipient,
+        message,
+        &HashProgress::default(),
+    )
 }
 
 /// [`build_cdc_manifest`], reporting into `progress`.
@@ -479,7 +537,10 @@ pub fn build_cdc_manifest_with(
     let mut all_chunks = Vec::with_capacity(sources.len());
     for s in sources {
         let meta = std::fs::metadata(&s.path)?;
-        let f = Counting { inner: std::fs::File::open(&s.path)?, progress };
+        let f = Counting {
+            inner: std::fs::File::open(&s.path)?,
+            progress,
+        };
         let descs = crate::cdc::chunk_reader(
             f,
             crate::cdc::CDC_MIN_SIZE as usize,
@@ -503,7 +564,14 @@ pub fn build_cdc_manifest_with(
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64);
-        files.push(FileEntry { path: s.rel.clone(), size, root, mode, mtime, mime: None });
+        files.push(FileEntry {
+            path: s.rel.clone(),
+            size,
+            root,
+            mode,
+            mtime,
+            mime: None,
+        });
         all_chunks.push(pairs);
     }
     let m = Manifest {
@@ -527,8 +595,20 @@ mod tests {
     #[test]
     fn rejects_traversal_and_reserved() {
         for p in [
-            "", "/etc/passwd", "../x", "a/../b", "a//b", "./a", "a\\b", "C:x", "con", "a/NUL.txt",
-            "a/b.", "x\0y", "a/ ", "a\nb",
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../b",
+            "a//b",
+            "./a",
+            "a\\b",
+            "C:x",
+            "con",
+            "a/NUL.txt",
+            "a/b.",
+            "x\0y",
+            "a/ ",
+            "a\nb",
         ] {
             assert!(validate_rel_path(p).is_err(), "{p:?} accepted");
         }
@@ -583,7 +663,14 @@ mod tests {
             chunk_size: DEFAULT_CHUNK_SIZE,
             files: paths
                 .iter()
-                .map(|p| FileEntry { path: p.to_string(), size: 0, root: [0; 32], mode: None, mtime: None, mime: None })
+                .map(|p| FileEntry {
+                    path: p.to_string(),
+                    size: 0,
+                    root: [0; 32],
+                    mode: None,
+                    mtime: None,
+                    mime: None,
+                })
                 .collect(),
             message: None,
         };

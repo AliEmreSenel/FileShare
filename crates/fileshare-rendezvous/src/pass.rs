@@ -250,8 +250,11 @@ impl SignedRelayPass {
                 sig: &'a [u8; 64],
             }
             if let Ok(v1) = WireV1Body::from_body(&self.body) {
-                return postcard::to_allocvec(&RawV1 { body: v1, sig: &self.sig })
-                    .expect("pass serializes");
+                return postcard::to_allocvec(&RawV1 {
+                    body: v1,
+                    sig: &self.sig,
+                })
+                .expect("pass serializes");
             }
         }
         #[derive(Serialize)]
@@ -260,7 +263,11 @@ impl SignedRelayPass {
             #[serde(with = "serde_sig")]
             sig: &'a [u8; 64],
         }
-        postcard::to_allocvec(&RawV2 { body: &self.body, sig: &self.sig }).expect("pass serializes")
+        postcard::to_allocvec(&RawV2 {
+            body: &self.body,
+            sig: &self.sig,
+        })
+        .expect("pass serializes")
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self, PassError> {
@@ -279,10 +286,17 @@ impl SignedRelayPass {
                 if p.body.version != 1 {
                     return Err(PassError::Version(p.body.version));
                 }
-                if p.body.label.as_ref().is_some_and(|l| l.len() > MAX_LABEL_LEN) {
+                if p.body
+                    .label
+                    .as_ref()
+                    .is_some_and(|l| l.len() > MAX_LABEL_LEN)
+                {
                     return Err(PassError::Malformed);
                 }
-                Ok(Self { body: p.body.into_body(), sig: p.sig })
+                Ok(Self {
+                    body: p.body.into_body(),
+                    sig: p.sig,
+                })
             }
             2 => {
                 #[derive(Deserialize)]
@@ -295,13 +309,24 @@ impl SignedRelayPass {
                 if p.body.version != 2 {
                     return Err(PassError::Version(p.body.version));
                 }
-                if p.body.label.as_ref().is_some_and(|l| l.len() > MAX_LABEL_LEN) {
+                if p.body
+                    .label
+                    .as_ref()
+                    .is_some_and(|l| l.len() > MAX_LABEL_LEN)
+                {
                     return Err(PassError::Malformed);
                 }
-                if p.body.group.as_ref().is_some_and(|g| g.trim().is_empty() || g.len() > MAX_GROUP_LEN) {
+                if p.body
+                    .group
+                    .as_ref()
+                    .is_some_and(|g| g.trim().is_empty() || g.len() > MAX_GROUP_LEN)
+                {
                     return Err(PassError::Malformed);
                 }
-                Ok(Self { body: p.body, sig: p.sig })
+                Ok(Self {
+                    body: p.body,
+                    sig: p.sig,
+                })
             }
             v => Err(PassError::Version(v)),
         }
@@ -362,7 +387,11 @@ impl SignedRelayPass {
 
 impl std::fmt::Display for SignedRelayPass {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let prefix = if self.body.version == 2 { PASS_PREFIX_V2 } else { PASS_PREFIX };
+        let prefix = if self.body.version == 2 {
+            PASS_PREFIX_V2
+        } else {
+            PASS_PREFIX
+        };
         write!(f, "{prefix}{}", B64URL.encode(self.to_bytes()))
     }
 }
@@ -432,7 +461,10 @@ mod tests {
         let back: SignedRelayPass = text.parse().unwrap();
         assert_eq!(back, pass);
         let json = serde_json::to_string(&pass).unwrap();
-        assert_eq!(serde_json::from_str::<SignedRelayPass>(&json).unwrap(), pass);
+        assert_eq!(
+            serde_json::from_str::<SignedRelayPass>(&json).unwrap(),
+            pass
+        );
 
         let trusted = [issuer.peer_id()];
         assert_eq!(pass.verify_for(&alice, &relay, &trusted, now), Ok(()));
@@ -440,7 +472,10 @@ mod tests {
             pass.verify_for(&relay, &relay, &trusted, now),
             Err(PassError::WrongSubject)
         );
-        assert_eq!(pass.verify_for(&alice, &relay, &[relay], now), Err(PassError::UntrustedIssuer));
+        assert_eq!(
+            pass.verify_for(&alice, &relay, &[relay], now),
+            Err(PassError::UntrustedIssuer)
+        );
         assert_eq!(
             pass.verify_for(&alice, &relay, &trusted, now + 86_400),
             Err(PassError::Expired)
@@ -453,7 +488,10 @@ mod tests {
         // Tampering with any limit breaks the signature.
         let mut forged = pass.clone();
         forged.body.daily_bytes = None;
-        assert_eq!(forged.verify_for(&alice, &relay, &trusted, now), Err(PassError::Signature));
+        assert_eq!(
+            forged.verify_for(&alice, &relay, &trusted, now),
+            Err(PassError::Signature)
+        );
 
         // Relay binding.
         let mut bound = RelayPassBody::new(issuer.peer_id(), alice, now, 60);
@@ -500,8 +538,14 @@ mod tests {
         assert_eq!(text.parse::<SignedRelayPass>().unwrap(), pass);
 
         let groups = vec!["crew".to_string()];
-        assert_eq!(pass.verify_for_groups(&alice, &relay, &trusted, &groups, now), Ok(()));
-        assert_eq!(pass.verify_for_groups(&bob, &relay, &trusted, &groups, now), Ok(()));
+        assert_eq!(
+            pass.verify_for_groups(&alice, &relay, &trusted, &groups, now),
+            Ok(())
+        );
+        assert_eq!(
+            pass.verify_for_groups(&bob, &relay, &trusted, &groups, now),
+            Ok(())
+        );
         assert_eq!(
             pass.verify_for_groups(&alice, &relay, &trusted, &["other".to_string()], now),
             Err(PassError::WrongGroup)

@@ -1,5 +1,7 @@
 //! `fileshared` daemon library & runtime orchestration.
 
+#[cfg(feature = "bluetooth")]
+pub mod bluetooth;
 pub mod cli;
 pub mod config;
 pub mod extension;
@@ -8,6 +10,7 @@ pub mod identity;
 pub mod lock;
 pub mod mailbox;
 pub mod metered;
+pub mod notify;
 pub mod plugins;
 #[cfg(feature = "rendezvous")]
 pub mod relay;
@@ -40,7 +43,9 @@ pub struct DaemonOptions {
 }
 
 /// Start the daemon and block until shutdown (SIGTERM, SIGINT, or IPC `shutdown`).
-pub async fn run_daemon(opts: DaemonOptions) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub async fn run_daemon(
+    opts: DaemonOptions,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     run_daemon_with(opts, Vec::new()).await
 }
 
@@ -112,6 +117,7 @@ struct Started {
     shut_rx: watch::Receiver<bool>,
     ext_tasks: Vec<tokio::task::JoinHandle<()>>,
     lock: InstanceLock,
+    cfg: Arc<RwLock<DaemonConfig>>,
 }
 
 /// Like [`run_daemon`], with out-of-tree [`extension::DaemonExtension`]s.
@@ -119,9 +125,44 @@ pub async fn run_daemon_with(
     opts: DaemonOptions,
     extensions: Vec<Arc<dyn extension::DaemonExtension>>,
 ) -> Result<(), BoxError> {
-    let Started { backend, node, endpoint, shut_tx, shut_rx, ext_tasks, lock: _lock } = start(opts, extensions).await?;
-    let server = IpcServer::bind(endpoint.clone(), backend).await?;
+    let Started {
+        backend,
+        node,
+        endpoint,
+        shut_tx,
+        shut_rx,
+        #[allow(unused_mut)]
+        mut ext_tasks,
+        lock: _lock,
+        cfg,
+    } = start(opts, extensions).await?;
+    let server = IpcServer::bind(endpoint.clone(), backend.clone()).await?;
     tracing::info!(%endpoint, "IPC server listening");
+
+    #[cfg(target_os = "linux")]
+    {
+        let shut_rx = shut_rx.clone();
+        ext_tasks.push(tokio::spawn(async move {
+            let shown = match zbus::Connection::session().await {
+                Ok(bus) => {
+                    let show = move || {
+                        let node = &cfg.read().unwrap().node;
+                        notify::Show {
+                            offers: node.notify_offers,
+                            transfers: node.notify_transfers,
+                        }
+                    };
+                    notify::run(bus, backend, show, shut_rx).await
+                }
+                Err(e) => Err(e.into()),
+            };
+            if let Err(e) = shown {
+                tracing::info!("no desktop notifications: {e}");
+            }
+        }));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cfg;
 
     // Spawn signal listener for SIGINT and SIGTERM.
     let shut_tx_sig = shut_tx.clone();
@@ -214,6 +255,14 @@ async fn start(
         tracing::info!(extension = ext.name(), "registered daemon extension");
     }
 
+    #[cfg(feature = "bluetooth")]
+    let ble = bluetooth::discovery(&identity);
+    #[cfg(feature = "bluetooth")]
+    if let Some(b) = &ble {
+        builder = builder.discovery(b.clone());
+        bundle.discovery.add(b.clone());
+    }
+
     let node = builder.start().await?;
     let _ = node_slot.set(node.clone());
     tracing::info!(
@@ -236,9 +285,17 @@ async fn start(
     };
 
     let (shut_tx, shut_rx) = watch::channel(false);
-    let mailbox_cfg = cfg_shared.read().unwrap().mailbox.clone();
-    mailbox::spawn(node.clone(), bundle.rendezvous.clone(), mailbox_cfg, state_dir.clone(), shut_rx.clone());
+    mailbox::spawn(
+        node.clone(),
+        bundle.rendezvous.clone(),
+        cfg_shared.clone(),
+        state_dir.clone(),
+        shut_rx.clone(),
+    );
     let shut_tx_ipc = shut_tx.clone();
+    #[cfg(feature = "bluetooth")]
+    let (bt_transfers, bt_methods) =
+        bluetooth::start(cfg_shared.clone(), ble, shut_rx.clone()).await;
 
     #[cfg(feature = "rendezvous")]
     let relay_methods = {
@@ -272,14 +329,15 @@ async fn start(
         ))
     };
     let cfg_handler = Arc::new(
-        DaemonConfigHandler::new(cfg_shared.clone(), Some(opts.config_path.clone())).with_node(node.clone()),
+        DaemonConfigHandler::new(cfg_shared.clone(), Some(opts.config_path.clone()))
+            .with_node(node.clone()),
     );
     config::spawn_metered_watch(cfg_shared.clone(), node.clone(), shut_rx.clone());
     let id_mgr = identities::IdentityManager::new(
         id_catalog,
         primary_slug,
         node.clone(),
-        cfg_shared,
+        cfg_shared.clone(),
         shut_rx.clone(),
     );
     let id_resume = id_mgr.clone();
@@ -305,13 +363,32 @@ async fn start(
     if let Some(b) = bridge {
         embedded = embedded.with_blip_handler(b);
     }
+    #[cfg(feature = "bluetooth")]
+    {
+        if let Some(t) = bt_transfers {
+            embedded = embedded.with_transfer_bridge(t);
+        }
+        embedded = embedded.with_method_handler("bluetooth.", bt_methods);
+    }
     for (prefix, handler) in extra_methods {
         embedded = embedded.with_method_handler(prefix, handler);
     }
-    let ext_tasks: Vec<_> = runners.into_iter().map(|run| tokio::spawn(run(shut_rx.clone()))).collect();
+    let ext_tasks: Vec<_> = runners
+        .into_iter()
+        .map(|run| tokio::spawn(run(shut_rx.clone())))
+        .collect();
 
     let backend = Arc::new(embedded);
-    Ok(Started { backend, node, endpoint, shut_tx, shut_rx, ext_tasks, lock })
+    Ok(Started {
+        backend,
+        node,
+        endpoint,
+        shut_tx,
+        shut_rx,
+        ext_tasks,
+        lock,
+        cfg: cfg_shared,
+    })
 }
 
 async fn wait_for_shutdown_signal() {

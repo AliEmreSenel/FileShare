@@ -133,16 +133,50 @@ pub struct Hashing {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     /// A new offer awaits the user's decision.
-    OfferReceived { transfer: TransferSummary },
+    OfferReceived {
+        transfer: TransferSummary,
+    },
     /// Status, pause state or file-level change.
-    TransferUpdated { transfer: TransferSummary },
-    Progress { id: TransferId, bytes_done: u64, bytes_total: u64 },
-    FileCompleted { id: TransferId, index: u32, path: PathBuf },
-    SessionUp { peer: PeerId, info: LinkInfo, suite: String },
-    SessionDown { peer: PeerId, reason: String },
+    TransferUpdated {
+        transfer: TransferSummary,
+    },
+    Progress {
+        id: TransferId,
+        bytes_done: u64,
+        bytes_total: u64,
+    },
+    FileCompleted {
+        id: TransferId,
+        index: u32,
+        path: PathBuf,
+    },
+    SessionUp {
+        peer: PeerId,
+        info: LinkInfo,
+        suite: String,
+    },
+    SessionDown {
+        peer: PeerId,
+        reason: String,
+    },
     /// What we know about a peer changed (e.g. it told us its name).
-    PeerUpdated { peer: PeerId },
+    PeerUpdated {
+        peer: PeerId,
+    },
     /// Something the user should know about (integrity failure, source
     /// changed, peer key mismatch ...).
-    Warning { id: Option<TransferId>, peer: Option<PeerId>, message: String },
+    Warning {
+        id: Option<TransferId>,
+        peer: Option<PeerId>,
+        message: String,
+    },
+    /// A code we created paired a device; it can't be used again.
+    CodeUsed {
+        nameplate: String,
+        peer: PeerId,
+    },
+    /// A code we created was disabled after too many wrong guesses.
+    CodeBurned {
+        nameplate: String,
+    },
 }

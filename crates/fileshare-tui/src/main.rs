@@ -53,12 +53,10 @@ async fn connect_backend(args: &Args) -> Result<(Arc<dyn Backend>, bool, PathBuf
         }
     }
 
-    let identity = Identity::load_or_create(&state.join("identity.key")).map_err(|e| e.to_string())?;
+    let identity =
+        Identity::load_or_create(&state.join("identity.key")).map_err(|e| e.to_string())?;
     let mut cfg = fileshare_core::engine::NodeConfig::new(state, download.clone());
-    cfg.display_name = std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .ok()
-        .filter(|s| !s.trim().is_empty());
+    cfg.display_name = fileshare_ipc::hostname();
     let tcp: Arc<dyn Transport> = Arc::new(TcpTransport {
         bind: "0.0.0.0:0".parse().expect("valid bind addr"),
     });
@@ -188,7 +186,9 @@ async fn run_loop(
 
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     loop {
-        terminal.draw(|f| render(f, &app)).map_err(|e| e.to_string())?;
+        terminal
+            .draw(|f| render(f, &app))
+            .map_err(|e| e.to_string())?;
 
         let action = tokio::select! {
             _ = tick.tick() => {
@@ -210,15 +210,17 @@ async fn run_loop(
             Action::None => {}
             Action::Quit => break,
             Action::Refresh => refresh_all(&mut app, &b).await,
-            Action::Accept { id, files, dest_dir } => {
-                match b.accept(id, files, dest_dir).await {
-                    Ok(()) => {
-                        app.set_toast(format!("Accepted transfer {id}"), false);
-                        refresh_all(&mut app, &b).await;
-                    }
-                    Err(e) => app.set_toast(format!("Accept failed: {e}"), true),
+            Action::Accept {
+                id,
+                files,
+                dest_dir,
+            } => match b.accept(id, files, dest_dir).await {
+                Ok(()) => {
+                    app.set_toast(format!("Accepted transfer {id}"), false);
+                    refresh_all(&mut app, &b).await;
                 }
-            }
+                Err(e) => app.set_toast(format!("Accept failed: {e}"), true),
+            },
             Action::Reject { id } => match b.reject(id, Some("rejected in TUI".into())).await {
                 Ok(()) => {
                     app.set_toast(format!("Rejected {id}"), false);
@@ -322,7 +324,10 @@ async fn run_loop(
             }
             Action::StarRelay { url, starred } => {
                 match b
-                    .call_ext("relay.star", serde_json::json!({ "url": url, "starred": starred }))
+                    .call_ext(
+                        "relay.star",
+                        serde_json::json!({ "url": url, "starred": starred }),
+                    )
                     .await
                 {
                     Ok(_) => load_relays(&mut app, &b).await,
@@ -352,7 +357,10 @@ async fn run_loop(
             }
             Action::SetDefaultIdentity { slug } => {
                 match b
-                    .call_ext("identities.set_default", serde_json::json!({ "slug": slug }))
+                    .call_ext(
+                        "identities.set_default",
+                        serde_json::json!({ "slug": slug }),
+                    )
                     .await
                 {
                     Ok(_) => load_identities(&mut app, &b).await,

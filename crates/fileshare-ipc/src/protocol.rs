@@ -157,8 +157,11 @@ pub mod methods {
     pub const PEERS_UPDATE: &str = "peers.update";
     pub const PEERS_ADD: &str = "peers.add";
     pub const PEERS_NEARBY: &str = "peers.nearby";
+    pub const PEERS_REMOVE: &str = "peers.remove";
+    pub const PEERS_BLOCK: &str = "peers.block";
     pub const CODE_CREATE: &str = "code.create";
     pub const CODE_PAIR: &str = "code.pair";
+    pub const CODE_REVOKE: &str = "code.revoke";
     pub const QR_MINE: &str = "qr.mine";
     pub const QR_IMPORT: &str = "qr.import";
     pub const CONFIG_GET: &str = "config.get";
@@ -372,6 +375,30 @@ pub struct CodeCreateResult {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodePairParams {
     pub code: String,
+}
+
+/// `code.revoke`: a code from `code.create`, or just its nameplate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeRevokeParams {
+    pub code: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerParams {
+    #[serde(deserialize_with = "de_peer_id")]
+    pub peer: PeerId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeersBlockParams {
+    #[serde(deserialize_with = "de_peer_id")]
+    pub peer: PeerId,
+    #[serde(default = "yes")]
+    pub blocked: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

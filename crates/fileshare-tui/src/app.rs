@@ -197,8 +197,8 @@ impl SendFlowState {
                     });
                 }
             }
-            dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-            files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            dirs.sort_by_key(|a| a.name.to_lowercase());
+            files.sort_by_key(|a| a.name.to_lowercase());
             items.extend(dirs);
             items.extend(files);
         }
@@ -221,8 +221,9 @@ impl SendFlowState {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CodeTab {
+    #[default]
     CreateCode,
     PairInput,
     MyQr,
@@ -236,12 +237,6 @@ pub struct CodePairState {
     pub my_qr_uri: Option<String>,
     pub pair_input: String,
     pub status_line: Option<String>,
-}
-
-impl Default for CodeTab {
-    fn default() -> Self {
-        Self::CreateCode
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -484,10 +479,7 @@ impl App {
                 bytes_done,
                 bytes_total,
             } => {
-                self.speeds
-                    .entry(id)
-                    .or_default()
-                    .update(bytes_done, now);
+                self.speeds.entry(id).or_default().update(bytes_done, now);
                 if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
                     t.bytes_done = bytes_done;
                     t.bytes_total = bytes_total;
@@ -511,7 +503,10 @@ impl App {
             Event::Warning { message, .. } => {
                 self.set_toast(message, true);
             }
-            Event::PeerUpdated { .. } => {}
+            Event::CodeUsed { peer, .. } => {
+                self.set_toast(format!("Paired with {}", peer.fingerprint()), false);
+            }
+            Event::PeerUpdated { .. } | Event::CodeBurned { .. } => {}
         }
     }
 
@@ -640,31 +635,26 @@ impl App {
                 }
                 Action::None
             }
-            KeyCode::Char('p') if self.focus == Pane::Transfers => {
-                self.selected_transfer()
-                    .map(|t| Action::Pause { id: t.id })
-                    .unwrap_or(Action::None)
-            }
-            KeyCode::Char('u') if self.focus == Pane::Transfers => {
-                self.selected_transfer()
-                    .map(|t| Action::Resume { id: t.id })
-                    .unwrap_or(Action::None)
-            }
-            KeyCode::Char('r') if self.focus == Pane::Transfers => {
-                self.selected_transfer()
-                    .map(|t| Action::Retry { id: t.id })
-                    .unwrap_or(Action::None)
-            }
-            KeyCode::Char('K') | KeyCode::Delete if self.focus == Pane::Transfers => {
-                self.selected_transfer()
-                    .map(|t| Action::Cancel { id: t.id })
-                    .unwrap_or(Action::None)
-            }
-            KeyCode::Char('d') if self.focus == Pane::Transfers => {
-                self.selected_transfer()
-                    .map(|t| Action::Remove { id: t.id })
-                    .unwrap_or(Action::None)
-            }
+            KeyCode::Char('p') if self.focus == Pane::Transfers => self
+                .selected_transfer()
+                .map(|t| Action::Pause { id: t.id })
+                .unwrap_or(Action::None),
+            KeyCode::Char('u') if self.focus == Pane::Transfers => self
+                .selected_transfer()
+                .map(|t| Action::Resume { id: t.id })
+                .unwrap_or(Action::None),
+            KeyCode::Char('r') if self.focus == Pane::Transfers => self
+                .selected_transfer()
+                .map(|t| Action::Retry { id: t.id })
+                .unwrap_or(Action::None),
+            KeyCode::Char('K') | KeyCode::Delete if self.focus == Pane::Transfers => self
+                .selected_transfer()
+                .map(|t| Action::Cancel { id: t.id })
+                .unwrap_or(Action::None),
+            KeyCode::Char('d') if self.focus == Pane::Transfers => self
+                .selected_transfer()
+                .map(|t| Action::Remove { id: t.id })
+                .unwrap_or(Action::None),
             KeyCode::Char('R') => Action::Refresh,
             _ => Action::None,
         }
@@ -676,7 +666,10 @@ impl App {
         };
         match modal {
             Modal::Help => {
-                if !matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?') | KeyCode::Char('q')) {
+                if !matches!(
+                    key.code,
+                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?') | KeyCode::Char('q')
+                ) {
                     self.modal = Some(Modal::Help);
                 }
                 Action::None
@@ -828,7 +821,8 @@ impl App {
                             self.modal = Some(Modal::Send(s));
                             return Action::None;
                         };
-                        let msg = (!s.message.trim().is_empty()).then(|| s.message.trim().to_string());
+                        let msg =
+                            (!s.message.trim().is_empty()).then(|| s.message.trim().to_string());
                         return Action::Send {
                             to: target,
                             paths: s.selected_paths,
@@ -953,7 +947,8 @@ impl App {
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
                         if !id_state.identities.is_empty() {
-                            id_state.cursor = (id_state.cursor + 1).min(id_state.identities.len() - 1);
+                            id_state.cursor =
+                                (id_state.cursor + 1).min(id_state.identities.len() - 1);
                         }
                     }
                     KeyCode::Char('c') => {
@@ -995,7 +990,12 @@ impl App {
         }
     }
 
-    pub fn apply_update_params(&self, peer: PeerId, verified: Option<bool>, auto_accept: Option<bool>) -> PeersUpdateParams {
+    pub fn apply_update_params(
+        &self,
+        peer: PeerId,
+        verified: Option<bool>,
+        auto_accept: Option<bool>,
+    ) -> PeersUpdateParams {
         PeersUpdateParams {
             peer,
             name: None,

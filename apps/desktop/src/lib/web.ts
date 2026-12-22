@@ -160,6 +160,12 @@ async function start(): Promise<Lib> {
         case 'warning':
           emit({ type: 'warning', id: null, peer: ev.peer ?? null, message: ev.message });
           break;
+        case 'codeUsed':
+          emit({ type: 'code_used', nameplate: ev.nameplate, peer: ev.peer });
+          break;
+        case 'codeDisabled':
+          emit({ type: 'code_burned', nameplate: ev.nameplate });
+          break;
       }
     });
     // Downloads cut short by a crash or reload pick up where they stopped.
@@ -380,6 +386,13 @@ export const webApi = {
   },
   addPeer: async (peer: string, _addresses: string[], name?: string | null) => remember(peer, name ?? null, false),
   removePeer: async (peer: string) => save(CONTACTS, contacts().filter((c) => c.peer !== peer)),
+  blockPeer: (_p: string, _b: boolean) => off(),
+  revokeCode: async (code: string) => {
+    if (lib) lib.client.revokeCode(code.split('-')[0]);
+  },
+  openPath: (_p: string) => off(),
+  revealPath: (_p: string) => off(),
+  restartApp: async () => location.reload(),
   peerSas: async (peer: string) => {
     const l = await start();
     return l.sas(l.identity.publicKey, l.peerBytes(peer));
@@ -470,6 +483,9 @@ export const webApi = {
   blipForgetContact: (_u: string) => off(),
   blipSend: (_u: string, _p: string[]) => off(),
   callExt: async (_method: string, _params?: Record<string, unknown>) => off(),
+  bluetoothStatus: () => off(),
+  bluetoothDevices: async (_scan?: boolean) => [],
+  bluetoothShare: (_p: string[]) => off(),
   relayList: async () => ({ relays: [], groups: [], starred: [] }),
   relayDiscover: async () => ({ discovered: [] }),
   relayStar: async () => off(),

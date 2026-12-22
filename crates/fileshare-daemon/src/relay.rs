@@ -243,7 +243,8 @@ impl RelayMethods {
                 "groups": limits.as_ref().map(|l| l.groups.clone()).unwrap_or_default(),
             });
             if limits.is_some() {
-                match tokio::time::timeout(std::time::Duration::from_secs(5), c.relay_usage()).await {
+                match tokio::time::timeout(std::time::Duration::from_secs(5), c.relay_usage()).await
+                {
                     Ok(Ok(u)) => entry["usage"] = serde_json::to_value(u)?,
                     Ok(Err(e)) => entry["error"] = json!(e.to_string()),
                     Err(_) => entry["error"] = json!("timed out"),
@@ -252,7 +253,9 @@ impl RelayMethods {
             servers.push(entry);
         }
         let serving = self.serving.as_ref().map(|s| s.snapshot());
-        Ok(json!({ "device": self.identity.peer_id(), "passes": passes, "servers": servers, "serving": serving }))
+        Ok(
+            json!({ "device": self.identity.peer_id(), "passes": passes, "servers": servers, "serving": serving }),
+        )
     }
 
     fn list(&self) -> Result<Value> {
@@ -408,7 +411,9 @@ impl RelayMethods {
     fn star(&self, url: String, starred: bool) -> Result<Value> {
         let trimmed = url.trim().to_string();
         if trimmed.is_empty() {
-            return Err(IpcError::InvalidParams("relay url must not be empty".into()));
+            return Err(IpcError::InvalidParams(
+                "relay url must not be empty".into(),
+            ));
         }
         let target_key = norm_relay_key(&trimmed);
         if let Some(pool) = &self.pool {
@@ -480,7 +485,9 @@ impl RelayMethods {
         let removed_cfg = self.update_cfg(|cfg| {
             let before = cfg.relay.use_relays.len();
             cfg.relay.use_relays.retain(|s| norm_relay_key(s) != key);
-            cfg.relay.starred_relays.retain(|s| norm_relay_key(s) != key);
+            cfg.relay
+                .starred_relays
+                .retain(|s| norm_relay_key(s) != key);
             Ok(cfg.relay.use_relays.len() != before)
         })?;
         let removed_pool = self.pool.as_ref().is_some_and(|p| p.remove(&url));
@@ -500,7 +507,9 @@ impl RelayMethods {
     fn issue(&self, p: IssueParams) -> Result<Value> {
         let days = p.days.unwrap_or(30);
         if days == 0 || days > 3_650 {
-            return Err(IpcError::InvalidParams("days must be between 1 and 3650".into()));
+            return Err(IpcError::InvalidParams(
+                "days must be between 1 and 3650".into(),
+            ));
         }
         let subject = if p.common { None } else { p.subject };
         let use_v2 = subject.is_none() || p.group.is_some();
@@ -555,7 +564,11 @@ impl RelayMethods {
         passes.push(pass.clone());
         self.save_passes(&passes)?;
         self.present(&passes).await;
-        Ok(serde_json::to_value(PassInfo::new(passes.len(), &pass, now))?)
+        Ok(serde_json::to_value(PassInfo::new(
+            passes.len(),
+            &pass,
+            now,
+        ))?)
     }
 
     async fn remove(&self, index: usize) -> Result<Value> {
@@ -566,7 +579,11 @@ impl RelayMethods {
         let removed = passes.remove(index - 1);
         self.save_passes(&passes)?;
         self.present(&passes).await;
-        Ok(serde_json::to_value(PassInfo::new(index, &removed, now_secs()))?)
+        Ok(serde_json::to_value(PassInfo::new(
+            index,
+            &removed,
+            now_secs(),
+        ))?)
     }
 }
 
@@ -591,11 +608,15 @@ impl MethodHandler for RelayMethods {
             }
             "relay.add" => match field("spec") {
                 Value::String(spec) => self.add_relay(spec).await,
-                _ => Err(IpcError::InvalidParams("expected {\"spec\": \"wss://...\"}".into())),
+                _ => Err(IpcError::InvalidParams(
+                    "expected {\"spec\": \"wss://...\"}".into(),
+                )),
             },
             "relay.remove" => match field("url") {
                 Value::String(url) => self.remove_relay(url).await,
-                _ => Err(IpcError::InvalidParams("expected {\"url\": \"...\"}".into())),
+                _ => Err(IpcError::InvalidParams(
+                    "expected {\"url\": \"...\"}".into(),
+                )),
             },
             "relay.pass.issue" => {
                 let p: IssueParams = serde_json::from_value(params.clone())
@@ -604,7 +625,9 @@ impl MethodHandler for RelayMethods {
             }
             "relay.pass.add" => match field("pass") {
                 Value::String(s) => self.add(&s).await,
-                _ => Err(IpcError::InvalidParams("expected {\"pass\": \"fsrp1.|fsrp2.…\"}".into())),
+                _ => Err(IpcError::InvalidParams(
+                    "expected {\"pass\": \"fsrp1.|fsrp2.…\"}".into(),
+                )),
             },
             "relay.pass.remove" => match field("index").as_u64() {
                 Some(i) => self.remove(i as usize).await,
@@ -678,7 +701,10 @@ mod tests {
             .call("relay.pass.add", json!({ "pass": v2_str }))
             .await
             .unwrap();
-        let st = holder_methods.call("relay.status", json!({})).await.unwrap();
+        let st = holder_methods
+            .call("relay.status", json!({}))
+            .await
+            .unwrap();
         assert_eq!(st["passes"].as_array().unwrap().len(), 2);
 
         // Star + groups persist and reflect in relay.list
@@ -690,7 +716,10 @@ mod tests {
             .await
             .unwrap();
         methods
-            .call("relay.groups.set", json!({ "groups": ["crew", "lab", "crew"] }))
+            .call(
+                "relay.groups.set",
+                json!({ "groups": ["crew", "lab", "crew"] }),
+            )
             .await
             .unwrap();
         let listed = methods.call("relay.list", json!({})).await.unwrap();

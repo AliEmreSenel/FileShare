@@ -16,6 +16,7 @@ pub const DEFAULT_STUN_SERVER: &str = "fs.myc.li:3478";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct DaemonConfig {
     pub node: NodeSection,
     pub ipc: IpcSection,
@@ -23,7 +24,18 @@ pub struct DaemonConfig {
     pub discovery: DiscoverySection,
     pub mailbox: MailboxSection,
     pub relay: RelaySection,
+    pub bluetooth: BluetoothSection,
     pub logging: LoggingSection,
+}
+
+/// File transfer with any device over Bluetooth (OBEX Object Push).
+/// Sending needs no switch; finding FileShare devices over Bluetooth LE is
+/// `discovery.bluetooth`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BluetoothSection {
+    /// Take files other devices send over Bluetooth, as offers to accept.
+    pub receive: bool,
 }
 
 /// Peer relays: using other people's relays, and serving as one.
@@ -76,7 +88,10 @@ impl Default for RelaySection {
     fn default() -> Self {
         let mut policy = toml::Table::new();
         policy.insert("access".into(), "pass".into());
-        policy.insert("trusted_issuers".into(), toml::Value::Array(vec!["self".into()]));
+        policy.insert(
+            "trusted_issuers".into(),
+            toml::Value::Array(vec!["self".into()]),
+        );
         policy.insert("global_bytes_per_sec".into(), toml::Value::Integer(4 << 20));
         Self {
             passes: Vec::new(),
@@ -113,20 +128,12 @@ pub struct MailboxSection {
 
 impl Default for MailboxSection {
     fn default() -> Self {
-        Self { enabled: false, max_bytes: 1024 * 1024, offline_after_secs: 30, poll_secs: 60, ttl_secs: 7 * 24 * 3600 }
-    }
-}
-
-impl Default for DaemonConfig {
-    fn default() -> Self {
         Self {
-            node: NodeSection::default(),
-            ipc: IpcSection::default(),
-            transports: TransportsSection::default(),
-            discovery: DiscoverySection::default(),
-            mailbox: MailboxSection::default(),
-            relay: RelaySection::default(),
-            logging: LoggingSection::default(),
+            enabled: false,
+            max_bytes: 1024 * 1024,
+            offline_after_secs: 30,
+            poll_secs: 60,
+            ttl_secs: 7 * 24 * 3600,
         }
     }
 }
@@ -155,12 +162,18 @@ pub struct NodeSection {
     /// Whether the network counts as metered: "auto" (ask the system),
     /// "always" or "never".
     pub metered: crate::metered::MeteredMode,
+    /// Show incoming offers as notifications with Accept and Decline
+    /// (Linux; elsewhere the app shows them).
+    pub notify_offers: bool,
+    /// Show the progress and results of transfers as notifications (Linux;
+    /// elsewhere the app shows the results).
+    pub notify_transfers: bool,
 }
 
 impl Default for NodeSection {
     fn default() -> Self {
         Self {
-            display_name: default_hostname(),
+            display_name: fileshare_ipc::hostname(),
             state_dir: None,
             download_dir: None,
             chunk_size: 256 * 1024,
@@ -175,6 +188,8 @@ impl Default for NodeSection {
             download_limit: None,
             pause_on_metered: true,
             metered: crate::metered::MeteredMode::Auto,
+            notify_offers: true,
+            notify_transfers: true,
         }
     }
 }
@@ -248,6 +263,9 @@ pub struct DiscoverySection {
     pub nostr_relays: Vec<String>,
     pub blip: bool,
     pub blip_level: BlipLevel,
+    /// Be visible to, and find, FileShare devices nearby over Bluetooth LE.
+    /// Anyone nearby can read the device's name and key, as on the LAN.
+    pub bluetooth: bool,
     /// Optional custom Blip API origin (defaults to production Blip origin).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blip_origin: Option<String>,
@@ -273,6 +291,7 @@ impl Default for DiscoverySection {
             nostr_relays: Vec::new(),
             blip: false,
             blip_level: BlipLevel::Off,
+            bluetooth: true,
             blip_origin: None,
             blip_ca_cert: None,
             backends: toml::Table::new(),
@@ -322,14 +341,6 @@ impl Default for LoggingSection {
             log_dir: None,
         }
     }
-}
-
-fn default_hostname() -> Option<String> {
-    std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
 }
 
 /// Default OS config file path (`<config_dir>/fileshare/daemon.toml`).
@@ -390,10 +401,10 @@ impl DaemonConfig {
         let (state_dir, download_dir) = self.resolve_dirs();
         let mut nc = NodeConfig::new(state_dir, download_dir);
         nc.display_name = self.node.display_name.clone();
-        nc.chunk_size = self
-            .node
-            .chunk_size
-            .clamp(fileshare_core::manifest::MIN_CHUNK_SIZE, fileshare_core::manifest::MAX_CHUNK_SIZE);
+        nc.chunk_size = self.node.chunk_size.clamp(
+            fileshare_core::manifest::MIN_CHUNK_SIZE,
+            fileshare_core::manifest::MAX_CHUNK_SIZE,
+        );
         nc.max_inflight = self.node.max_inflight.max(1);
         nc.keep_partial_on_cancel = self.node.keep_partial_on_cancel;
         nc.max_sessions_per_peer = self.node.max_sessions_per_peer.max(1);
@@ -423,7 +434,11 @@ pub struct DaemonConfigHandler {
 
 impl DaemonConfigHandler {
     pub fn new(cfg: Arc<RwLock<DaemonConfig>>, path: Option<PathBuf>) -> Self {
-        Self { cfg, path, node: None }
+        Self {
+            cfg,
+            path,
+            node: None,
+        }
     }
 
     /// Apply settings that can change while running to this node (and so
@@ -456,7 +471,9 @@ pub fn spawn_metered_watch(
     tokio::spawn(async move {
         loop {
             let mode = cfg.read().unwrap().node.metered;
-            let metered = tokio::task::spawn_blocking(move || crate::metered::is_metered(mode)).await.unwrap_or(false);
+            let metered = tokio::task::spawn_blocking(move || crate::metered::is_metered(mode))
+                .await
+                .unwrap_or(false);
             if metered != node.is_metered() {
                 tracing::info!(metered, "network metered state changed");
             }
@@ -493,7 +510,9 @@ impl ConfigHandler for DaemonConfigHandler {
 
         let parts: Vec<&str> = key.split('.').collect();
         if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
-            return Err(IpcError::InvalidParams(format!("invalid config key {key:?}")));
+            return Err(IpcError::InvalidParams(format!(
+                "invalid config key {key:?}"
+            )));
         }
 
         let mut target = &mut root;

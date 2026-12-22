@@ -161,10 +161,18 @@ impl SimRelayServer {
                         _ = handle_relay_client(srv_c, stream) => {}
                     }
                 });
-                srv.inner.lock().unwrap().active_conns.push(h.abort_handle());
+                srv.inner
+                    .lock()
+                    .unwrap()
+                    .active_conns
+                    .push(h.abort_handle());
             }
         });
-        self.inner.lock().unwrap().active_conns.push(handle.abort_handle());
+        self.inner
+            .lock()
+            .unwrap()
+            .active_conns
+            .push(handle.abort_handle());
         Ok(())
     }
 }
@@ -187,8 +195,8 @@ async fn handle_relay_client(srv: SimRelayServer, mut stream: SimTcpStream) {
                 return;
             }
             // Forward incoming dial notifications and periodic keepalives.
-            let ping_every = (srv.inner.lock().unwrap().tcp_cfg.idle_timeout / 4)
-                .max(Duration::from_secs(2));
+            let ping_every =
+                (srv.inner.lock().unwrap().tcp_cfg.idle_timeout / 4).max(Duration::from_secs(2));
             let mut ping = tokio::time::interval(ping_every);
             ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -244,11 +252,10 @@ async fn handle_relay_client(srv: SimRelayServer, mut stream: SimTcpStream) {
             }
 
             let accept_timeout = srv.inner.lock().unwrap().tcp_cfg.idle_timeout;
-            let Some(mut target_stream) =
-                tokio::time::timeout(accept_timeout, accept_rx)
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
+            let Some(mut target_stream) = tokio::time::timeout(accept_timeout, accept_rx)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
             else {
                 srv.inner.lock().unwrap().pending_dials.remove(&token);
                 let _ = stream.write_u8(CMD_ERR).await;
@@ -437,13 +444,9 @@ impl Transport for SimRelayTransport {
                     let tx_c = accept_tx.clone();
                     let tcp_cfg_c = tcp_cfg.clone();
                     tokio::spawn(async move {
-                        let Ok(mut data) = SimTcpStream::connect_with_config(
-                            net_c,
-                            host,
-                            relay_addr,
-                            tcp_cfg_c,
-                        )
-                        .await
+                        let Ok(mut data) =
+                            SimTcpStream::connect_with_config(net_c, host, relay_addr, tcp_cfg_c)
+                                .await
                         else {
                             return;
                         };

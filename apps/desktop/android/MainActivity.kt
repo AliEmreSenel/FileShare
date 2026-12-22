@@ -4,6 +4,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
 import android.system.Os
 import android.view.DragEvent
@@ -26,9 +28,35 @@ import kotlin.concurrent.thread
  * the page gets `fileshare-native-drag` events with the position and, on a
  * drop, copies of the files in `cache/fileshare-dropped/<drop>/` (Android
  * hands over content links, not paths). See `listenDragDrop` in the page.
+ *
+ * Starts [TransferService] so transfers go on off screen, holds the Wi-Fi
+ * multicast lock nearby discovery needs ([NetworkBridge.holdMulticast]), and
+ * lets [BleBridge] ask for the Bluetooth permissions from it.
  */
 class MainActivity : TauriActivity() {
     private fun shareInbox(): File = File(cacheDir, "share-inbox")
+
+    // While on screen, start the transfer service as soon as something
+    // moves: Android doesn't let the app start it once it's off screen.
+    private val handler = Handler(Looper.getMainLooper())
+    private val watchTransfers = object : Runnable {
+        override fun run() {
+            TransferService.startIfNeeded(this@MainActivity)
+            handler.postDelayed(this, 1000)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        handler.post(watchTransfers)
+    }
+
+    override fun onPause() {
+        // Still visible here, so starting it is allowed.
+        TransferService.startIfNeeded(this)
+        handler.removeCallbacks(watchTransfers)
+        super.onPause()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         shareInbox().mkdirs()
@@ -38,6 +66,8 @@ class MainActivity : TauriActivity() {
         }
         stageShare(intent)
         super.onCreate(savedInstanceState)
+        NetworkBridge.holdMulticast(this)
+        BleBridge.activity = java.lang.ref.WeakReference(this)
     }
 
     override fun onNewIntent(intent: Intent) {

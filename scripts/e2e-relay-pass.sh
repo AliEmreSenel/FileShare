@@ -18,6 +18,7 @@ tcp = false
 relay = true
 [discovery]
 lan = false
+bluetooth = false
 rendezvous = true
 rendezvous_servers = ["ws://127.0.0.1:$PORT/v2/ws"]
 T

@@ -587,10 +587,9 @@ impl MaliciousServerPeer {
             };
             observed.push(msg.clone());
             match (&attack, msg) {
-                (
-                    MaliciousAttack::SubstituteChunkHashes,
-                    Msg::GetHashes { id, file, .. },
-                ) if id == effective_tid => {
+                (MaliciousAttack::SubstituteChunkHashes, Msg::GetHashes { id, file, .. })
+                    if id == effective_tid =>
+                {
                     let bogus_hash = [0xAAu8; 32];
                     let _ = ch
                         .tx
@@ -642,7 +641,13 @@ impl MaliciousServerPeer {
                         }
                     }
                 }
-                (_, Msg::OfferReply { reply: OfferReply::Reject { .. }, .. }) => break,
+                (
+                    _,
+                    Msg::OfferReply {
+                        reply: OfferReply::Reject { .. },
+                        ..
+                    },
+                ) => break,
                 _ => {}
             }
         }

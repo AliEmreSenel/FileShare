@@ -13,23 +13,41 @@ pub struct TurnServer {
     pub password: String,
 }
 
-pub(crate) fn servers(config: &Config, limits: Option<Limits>, issued: &[TurnCredential]) -> Vec<RTCIceServer> {
+pub(crate) fn servers(
+    config: &Config,
+    limits: Option<Limits>,
+    issued: &[TurnCredential],
+) -> Vec<RTCIceServer> {
     let limits = limits.unwrap_or_default();
     let mut servers = Vec::new();
-    for entry in config.stun_servers.iter().chain(&limits.stun).take(MAX_SERVERS) {
+    for entry in config
+        .stun_servers
+        .iter()
+        .chain(&limits.stun)
+        .take(MAX_SERVERS)
+    {
         let url = normalize(entry, "stun");
         if url.starts_with("stun:") || url.starts_with("stuns:") {
-            add(&mut servers, RTCIceServer { urls: vec![url], ..Default::default() });
+            add(
+                &mut servers,
+                RTCIceServer {
+                    urls: vec![url],
+                    ..Default::default()
+                },
+            );
         }
     }
     for entry in config.turn_servers.iter().take(MAX_SERVERS) {
         let url = normalize(&entry.server, "turn");
         if url.starts_with("turn:") || url.starts_with("turns:") {
-            add(&mut servers, RTCIceServer {
-                urls: vec![url],
-                username: entry.username.clone(),
-                credential: entry.password.clone(),
-            });
+            add(
+                &mut servers,
+                RTCIceServer {
+                    urls: vec![url],
+                    username: entry.username.clone(),
+                    credential: entry.password.clone(),
+                },
+            );
         }
     }
     // Short-lived logins issued by the rendezvous server.
@@ -41,7 +59,14 @@ pub(crate) fn servers(config: &Config, limits: Option<Limits>, issued: &[TurnCre
             .filter(|u| u.starts_with("turn:") || u.starts_with("turns:"))
             .collect();
         if !urls.is_empty() {
-            add(&mut servers, RTCIceServer { urls, username: cred.username.clone(), credential: cred.password.clone() });
+            add(
+                &mut servers,
+                RTCIceServer {
+                    urls,
+                    username: cred.username.clone(),
+                    credential: cred.password.clone(),
+                },
+            );
         }
     }
     for entry in limits.turn.iter().take(MAX_SERVERS) {
@@ -74,7 +99,9 @@ fn normalize(entry: &str, scheme: &str) -> String {
 
 // Limits.turn currently carries strings. Encode credentials as percent-escaped URI userinfo.
 fn advertised_turn(entry: &str) -> Option<RTCIceServer> {
-    let (scheme @ ("turn" | "turns"), tail) = entry.split_once(':')? else { return None };
+    let (scheme @ ("turn" | "turns"), tail) = entry.split_once(':')? else {
+        return None;
+    };
     if tail.len() > 1024 {
         return None;
     }
@@ -87,7 +114,9 @@ fn advertised_turn(entry: &str) -> Option<RTCIceServer> {
     let decode = |value: &str| {
         // URL userinfo escapes literal '+' independently of form encoding.
         let escaped = value.replace('+', "%2B");
-        url::form_urlencoded::parse(escaped.as_bytes()).next().map(|(value, _)| value.into_owned())
+        url::form_urlencoded::parse(escaped.as_bytes())
+            .next()
+            .map(|(value, _)| value.into_owned())
     };
     Some(RTCIceServer {
         urls: vec![format!("{scheme}:{address}")],
@@ -103,7 +132,10 @@ mod tests {
     #[test]
     fn collects_config_and_limits_stun_and_turn() {
         let cfg = Config {
-            stun_servers: vec!["stun.example.com:3478".into(), "stuns:stun2.example.com:5349".into()],
+            stun_servers: vec![
+                "stun.example.com:3478".into(),
+                "stuns:stun2.example.com:5349".into(),
+            ],
             turn_servers: vec![TurnServer {
                 server: "turn.example.com:3478".into(),
                 username: "alice".into(),
@@ -112,7 +144,10 @@ mod tests {
             ..Config::default()
         };
         let limits = Limits {
-            stun: vec!["stun:stun.example.com:3478".into(), "stun:lim.example.com:3478".into()],
+            stun: vec![
+                "stun:stun.example.com:3478".into(),
+                "stun:lim.example.com:3478".into(),
+            ],
             turn: vec![
                 "turn:u%2B1:p%3A2@turn2.example.com:3478".into(),
                 "turns://bob:pw@turn3.example.com:5349".into(),

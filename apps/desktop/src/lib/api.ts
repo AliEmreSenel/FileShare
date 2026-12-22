@@ -10,7 +10,10 @@ import type {
   BlipLevel,
   BlipPerson,
   BlipStatus,
+  BluetoothDevice,
+  BluetoothStatus,
   CodeWithQr,
+  ConnectionState,
   ExternalAccountsResponse,
   GuiStatus,
   IdentitiesListResponse,
@@ -75,6 +78,14 @@ const tauriApi = {
   addPeer: (peer: string, addresses: string[], name?: string | null) =>
     invoke<void>('add_peer', { peer, addresses, name: name ?? null }),
   removePeer: (peer: string) => invoke<void>('remove_peer', { peer }),
+  blockPeer: (peer: string, blocked: boolean) => invoke<void>('block_peer', { peer, blocked }),
+  /** Withdraw a pairing code nobody used. */
+  revokeCode: (code: string) => invoke<void>('revoke_code', { code }),
+  /** Open a received file with its usual app. */
+  openPath: (path: string) => invoke<void>('open_path', { path }),
+  /** Show a received file in the file manager. */
+  revealPath: (path: string) => invoke<void>('reveal_path', { path }),
+  restartApp: () => invoke<void>('restart_app'),
   peerSas: (peer: string) => invoke<string>('peer_sas', { peer }),
   createCode: (ttlSecs?: number | null) =>
     invoke<CodeWithQr>('create_code', { ttlSecs: ttlSecs ?? null }),
@@ -102,6 +113,11 @@ const tauriApi = {
   blipSend: (userId: string, paths: string[]) =>
     invoke<string>('blip_send', { userId, paths }),
   callExt,
+  bluetoothStatus: () => callExt<BluetoothStatus>('bluetooth.status'),
+  /** Paired devices that take files; `scan` also looks for others (8 s). */
+  bluetoothDevices: (scan = false) => callExt<BluetoothDevice[]>('bluetooth.devices', { scan }),
+  /** Hand files to the system's Bluetooth sharing (Android). */
+  bluetoothShare: (paths: string[]) => callExt<null>('bluetooth.share', { paths }),
   relayList: () => callExt<RelayListResponse>('relay.list'),
   relayDiscover: () => callExt<{ discovered: RelayInfo[] }>('relay.discover'),
   relayStar: (url: string, starred: boolean) =>
@@ -167,6 +183,9 @@ export function baseName(path: string): string {
 
 export const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
 
+/** Android's file dialog can't pick a folder. */
+export const canPickFolder = !/Android/i.test(navigator.userAgent);
+
 const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
 
 export async function pickFilesOrFolders(directory: boolean): Promise<string[] | null> {
@@ -206,6 +225,12 @@ export async function pickDestinationFolder(defaultPath?: string): Promise<strin
 export function listenBackendEvents(cb: (ev: BackendEvent) => void): Promise<UnlistenFn> {
   if (isWeb) return Promise.resolve(webListen(cb) as unknown as UnlistenFn);
   return listen<BackendEvent>('fileshare://event', (event) => cb(event.payload));
+}
+
+/** The connection to `fileshared` was lost, came back, or is gone. */
+export function listenConnection(cb: (state: ConnectionState) => void): Promise<UnlistenFn> {
+  if (isWeb) return Promise.resolve(() => {});
+  return listen<ConnectionState>('fileshare://connection', (event) => cb(event.payload));
 }
 
 export function listenDeepLinks(cb: (uri: string) => void): Promise<UnlistenFn> {

@@ -5,6 +5,14 @@ import { sign, verify } from "./identity.js";
 import { ed25519, x25519 } from "./vendor.js";
 
 export const SUITE = "noise-xx-25519-aesgcm-sha256";
+
+/** The pairing code was tried and was wrong (it counts as a guess). */
+export class WrongCodeError extends Error {
+  constructor() {
+    super("Wrong pairing code");
+    this.wrongCode = true;
+  }
+}
 const IDENTITY_CONTEXT = utf8("fileshare v2 noise identity\0");
 const CONFIRM = utf8("fileshare v2 confirm");
 const EMPTY = new Uint8Array();
@@ -82,7 +90,7 @@ class Cipher {
 }
 
 class Symmetric {
-  static async create(psk) {
+  static async create(psk, prologue = EMPTY) {
     const name = utf8(`Noise_XX${psk ? "psk3" : ""}_25519_AESGCM_SHA256`);
     const hash = new Uint8Array(32);
     hash.set(name);
@@ -90,7 +98,7 @@ class Symmetric {
     state.chain = hash;
     state.hash = hash;
     state.psk = psk;
-    await state.mixHash(EMPTY); // empty Noise prologue
+    await state.mixHash(prologue);
     return state;
   }
 
@@ -140,23 +148,34 @@ async function getString(stream) {
   return text(await stream.read(length));
 }
 
+// flags: 1 = PAKE-bound (a code), 2 = the preamble is bound into the
+// handshake. Both sides then use `preamble ‖ reply` as the Noise
+// prologue, so rewriting the offered suites breaks the handshake.
+const FLAG_PAKE = 1;
+const FLAG_BOUND = 2;
+
 async function preamble(stream, initiator, code, claimCode) {
   if (initiator) {
-    await stream.write(concat(utf8("FSV2"), Uint8Array.of(1), putString(SUITE),
-      Uint8Array.of(code ? 1 : 0), putString(code?.nameplate ?? "")));
-    if (await getString(stream) !== SUITE) throw new Error("Peer does not support FileShare's browser cipher suite");
-    return code;
+    const sent = concat(utf8("FSV2"), Uint8Array.of(1), putString(SUITE),
+      Uint8Array.of(FLAG_BOUND | (code ? FLAG_PAKE : 0)), putString(code?.nameplate ?? ""));
+    await stream.write(sent);
+    const chosen = await getString(stream);
+    if (chosen !== SUITE) throw new Error("Peer does not support FileShare's browser cipher suite");
+    return { code, prologue: concat(sent, putString(chosen)) };
   }
   if (text(await stream.read(4)) !== "FSV2") throw new Error("Invalid FileShare preamble");
   const [count] = await stream.read(1);
   if (count < 1 || count > 16) throw new Error("Invalid suite count");
   let supportsSuite = false;
+  const offered = [];
   for (let i = 0; i < count; i++) {
-    if (await getString(stream) === SUITE) supportsSuite = true;
+    const suite = await getString(stream);
+    offered.push(putString(suite));
+    if (suite === SUITE) supportsSuite = true;
   }
   const [flags] = await stream.read(1);
   const nameplate = await getString(stream);
-  if (nameplate.length > 32 || (flags & ~1) !== 0 || !!(flags & 1) !== !!nameplate) {
+  if (nameplate.length > 32 || (flags & ~(FLAG_PAKE | FLAG_BOUND)) !== 0 || !!(flags & FLAG_PAKE) !== !!nameplate) {
     throw new Error("Invalid pairing preamble");
   }
   if (!supportsSuite) {
@@ -165,8 +184,13 @@ async function preamble(stream, initiator, code, claimCode) {
   }
   const selected = nameplate ? await claimCode?.(nameplate) : undefined;
   if (nameplate && selected?.nameplate !== nameplate) throw new Error("Pairing code has expired");
-  await stream.write(putString(SUITE));
-  return selected;
+  const reply = putString(SUITE);
+  await stream.write(reply);
+  // Older initiators don't bind the preamble: no prologue then.
+  const prologue = flags & FLAG_BOUND
+    ? concat(utf8("FSV2"), Uint8Array.of(count), ...offered, Uint8Array.of(flags), putString(nameplate), reply)
+    : EMPTY;
+  return { code: selected, prologue };
 }
 
 async function identityPayload(identity, ownPublic, hash) {
@@ -191,7 +215,7 @@ async function exactRecord(stream, length) {
 export async function authenticate(stream, identity, options) {
   try {
     return await deadline((async () => {
-      const code = await preamble(stream, options.initiator, options.code, options.claimCode);
+      const { code, prologue } = await preamble(stream, options.initiator, options.code, options.claimCode);
       let psk;
       if (code) {
         const spake = await beginSpake(code);
@@ -200,7 +224,7 @@ export async function authenticate(stream, identity, options) {
         if (!options.initiator) await writeRecord(stream, spake.message);
         psk = await spake.finish(remote);
       }
-      const session = await noiseXX(stream, identity, { ...options, psk });
+      const session = await noiseXX(stream, identity, { ...options, psk, prologue });
       return { ...session, nameplate: code?.nameplate };
     })(), 18_000, "FileShare handshake timed out");
   } catch (error) {
@@ -210,9 +234,9 @@ export async function authenticate(stream, identity, options) {
 }
 
 export async function noiseXX(stream, identity, {
-  initiator, expect, psk, staticKey = random(32), ephemeralKey = random(32),
+  initiator, expect, psk, prologue = EMPTY, staticKey = random(32), ephemeralKey = random(32),
 }) {
-  const state = await Symmetric.create(psk);
+  const state = await Symmetric.create(psk, prologue);
   const ownStatic = x25519.getPublicKey(staticKey);
   const ownE = x25519.getPublicKey(ephemeralKey);
   const dh = x25519.getSharedSecret;
@@ -251,7 +275,14 @@ export async function noiseXX(stream, identity, {
     const remoteStatic = await state.decrypt(third.subarray(0, 48));
     await state.mixKey(dh(ephemeralKey, remoteStatic));
     await state.mixPsk();
-    remote = await checkIdentity(await state.decrypt(third.subarray(48)), remoteStatic, transcript, expect);
+    let identityPayloadBytes;
+    try {
+      identityPayloadBytes = await state.decrypt(third.subarray(48));
+    } catch (error) {
+      // The payload is the first thing sealed with the code-derived key.
+      throw psk ? new WrongCodeError() : error;
+    }
+    remote = await checkIdentity(identityPayloadBytes, remoteStatic, transcript, expect);
   }
 
   // WebCrypto forbids an empty raw HKDF key. HMAC over an empty input
@@ -263,8 +294,14 @@ export async function noiseXX(stream, identity, {
   const forward = await Cipher.from(firstKey);
   const reverse = await Cipher.from(secondKey);
   if (initiator) {
-    const confirmation = await reverse.apply("decrypt", await exactRecord(stream, CONFIRM.length + 16));
-    if (!equal(confirmation, CONFIRM)) throw new Error("Noise key confirmation failed");
+    let confirmation;
+    try {
+      confirmation = await reverse.apply("decrypt", await exactRecord(stream, CONFIRM.length + 16));
+    } catch (error) {
+      // With a wrong code the holder hangs up instead of confirming.
+      throw psk ? new WrongCodeError() : error;
+    }
+    if (!equal(confirmation, CONFIRM)) throw psk ? new WrongCodeError() : new Error("Noise key confirmation failed");
   } else {
     await writeRecord(stream, await reverse.apply("encrypt", CONFIRM));
   }

@@ -86,7 +86,8 @@ pub fn register_plugins_with_config(
     // ---- Feature-gated plugin hooks ----------------------------------------
     let (b, quic) = register_nat_quic(builder, &cfg, identity);
     builder = b;
-    let (b, d, rendezvous, relay_pool) = register_rendezvous(builder, &cfg, identity, quic.as_ref());
+    let (b, d, rendezvous, relay_pool) =
+        register_rendezvous(builder, &cfg, identity, quic.as_ref());
     builder = b;
     for item in d {
         builder = builder.discovery(item.clone());
@@ -126,7 +127,11 @@ pub fn register_plugins_with_config(
 }
 
 /// Bind the QUIC transport (also the shared UDP socket used by ICE).
-fn register_nat_quic(builder: NodeBuilder, cfg: &DaemonConfig, _identity: &Identity) -> (NodeBuilder, Option<QuicHandle>) {
+fn register_nat_quic(
+    builder: NodeBuilder,
+    cfg: &DaemonConfig,
+    _identity: &Identity,
+) -> (NodeBuilder, Option<QuicHandle>) {
     if !cfg.transports.quic {
         return (builder, None);
     }
@@ -143,17 +148,19 @@ fn register_nat_quic(builder: NodeBuilder, cfg: &DaemonConfig, _identity: &Ident
             Ok(quic) => {
                 tracing::info!(%bind, "registered transport: quic");
                 let builder = builder.transport(Arc::new(quic.clone()) as Arc<dyn Transport>);
-                return (builder, Some(quic));
+                (builder, Some(quic))
             }
             Err(e) => {
                 tracing::warn!(%bind, "failed to bind QUIC transport: {e}");
-                return (builder, None);
+                (builder, None)
             }
         }
     }
     #[cfg(not(feature = "nat"))]
     {
-        tracing::warn!("transports.quic=true in config, but daemon was built without cargo feature `nat`");
+        tracing::warn!(
+            "transports.quic=true in config, but daemon was built without cargo feature `nat`"
+        );
         (builder, None)
     }
 }
@@ -170,12 +177,18 @@ struct RendezvousSignaling(fileshare_rendezvous::client::RendezvousClient);
 #[cfg(all(feature = "nat", feature = "rendezvous"))]
 #[async_trait::async_trait]
 impl fileshare_nat::Signaling for RendezvousSignaling {
-    async fn send(&self, to: fileshare_core::PeerId, msg: serde_json::Value) -> fileshare_core::Result<()> {
+    async fn send(
+        &self,
+        to: fileshare_core::PeerId,
+        msg: serde_json::Value,
+    ) -> fileshare_core::Result<()> {
         self.0.send_signal(to, msg).await
     }
     fn incoming(&self) -> fileshare_nat::ice::Signals {
         let stream = self.0.signals();
-        Box::pin(futures::stream::unfold(stream, |mut s| async move { s.recv().await.map(|item| (item, s)) }))
+        Box::pin(futures::stream::unfold(stream, |mut s| async move {
+            s.recv().await.map(|item| (item, s))
+        }))
     }
 }
 
@@ -191,18 +204,30 @@ fn ice_config(cfg: &DaemonConfig) -> fileshare_nat::IceConfig {
             }
         }
     };
-    let mut ice = fileshare_nat::IceConfig::default();
-    ice.stun_servers = cfg.transports.stun_servers.iter().filter_map(|s| resolve(s)).collect();
-    ice.turn_servers = cfg
-        .transports
-        .turn_servers
-        .iter()
-        .filter_map(|t| {
-            resolve(&t.server).map(|a| fileshare_nat::turn::TurnEndpoint::new(a, t.username.clone(), t.password.clone()))
-        })
-        .collect();
-    ice.allow_port_spray = cfg.transports.allow_port_spray;
-    ice
+    fileshare_nat::IceConfig {
+        stun_servers: cfg
+            .transports
+            .stun_servers
+            .iter()
+            .filter_map(|s| resolve(s))
+            .collect(),
+        turn_servers: cfg
+            .transports
+            .turn_servers
+            .iter()
+            .filter_map(|t| {
+                resolve(&t.server).map(|a| {
+                    fileshare_nat::turn::TurnEndpoint::new(
+                        a,
+                        t.username.clone(),
+                        t.password.clone(),
+                    )
+                })
+            })
+            .collect(),
+        allow_port_spray: cfg.transports.allow_port_spray,
+        ..Default::default()
+    }
 }
 
 /// Short-lived TURN logins issued by a rendezvous server.
@@ -217,9 +242,18 @@ impl fileshare_nat::TurnSource for RendezvousTurn {
         let mut out = Vec::new();
         for c in creds {
             for url in &c.urls {
-                let Some(authority) = turn_udp_authority(url) else { continue };
-                if let Ok(Some(addr)) = tokio::net::lookup_host(authority).await.map(|mut a| a.next()) {
-                    out.push(fileshare_nat::turn::TurnEndpoint::new(addr, c.username.clone(), c.password.clone()));
+                let Some(authority) = turn_udp_authority(url) else {
+                    continue;
+                };
+                if let Ok(Some(addr)) = tokio::net::lookup_host(authority)
+                    .await
+                    .map(|mut a| a.next())
+                {
+                    out.push(fileshare_nat::turn::TurnEndpoint::new(
+                        addr,
+                        c.username.clone(),
+                        c.password.clone(),
+                    ));
                 }
             }
         }
@@ -234,14 +268,27 @@ fn turn_udp_authority(url: &str) -> Option<String> {
     let rest = url.strip_prefix("turn:")?;
     let rest = rest.strip_prefix("//").unwrap_or(rest);
     let (host, query) = rest.split_once('?').unwrap_or((rest, ""));
-    if query.split('&').any(|kv| kv.eq_ignore_ascii_case("transport=tcp")) || host.is_empty() || host.contains('@') {
+    if query
+        .split('&')
+        .any(|kv| kv.eq_ignore_ascii_case("transport=tcp"))
+        || host.is_empty()
+        || host.contains('@')
+    {
         return None;
     }
     let has_port = match host.rsplit_once(':') {
-        Some((h, p)) => !(h.starts_with('[') && !h.ends_with(']')) && !p.contains(']') && p.parse::<u16>().is_ok(),
+        Some((h, p)) => {
+            !(h.starts_with('[') && !h.ends_with(']'))
+                && !p.contains(']')
+                && p.parse::<u16>().is_ok()
+        }
         None => false,
     };
-    Some(if has_port { host.to_string() } else { format!("{host}:3478") })
+    Some(if has_port {
+        host.to_string()
+    } else {
+        format!("{host}:3478")
+    })
 }
 
 /// `ws://host:port/v2/ws` -> `host:port`.
@@ -257,13 +304,23 @@ fn register_rendezvous(
     cfg: &DaemonConfig,
     identity: &Identity,
     quic: Option<&QuicHandle>,
-) -> (NodeBuilder, Vec<Arc<dyn Discovery>>, Vec<RendezvousHandle>, Option<RelayPoolHandle>) {
+) -> (
+    NodeBuilder,
+    Vec<Arc<dyn Discovery>>,
+    Vec<RendezvousHandle>,
+    Option<RelayPoolHandle>,
+) {
     let _ = quic;
     #[allow(unused_mut)]
     let mut clients: Vec<RendezvousHandle> = Vec::new();
     let discoveries: Vec<Arc<dyn Discovery>> = Vec::new();
     let peer_relays = !cfg.relay.use_relays.is_empty() || cfg.relay.find_relays;
-    if !cfg.discovery.rendezvous && !cfg.transports.relay && !cfg.mailbox.enabled && !cfg.transports.ice && !peer_relays {
+    if !cfg.discovery.rendezvous
+        && !cfg.transports.relay
+        && !cfg.mailbox.enabled
+        && !cfg.transports.ice
+        && !peer_relays
+    {
         return (builder, discoveries, clients, None);
     }
     #[cfg(feature = "rendezvous")]
@@ -274,7 +331,11 @@ fn register_rendezvous(
         template.passes = crate::relay::parse_passes(&cfg.relay.passes, identity);
         let pool = fileshare_rendezvous::pool::RelayPool::new(identity.clone(), template);
         for url in &cfg.discovery.rendezvous_servers {
-            let added = if cfg.transports.relay { pool.add_home(url, None) } else { pool.add_quiet(url, None) };
+            let added = if cfg.transports.relay {
+                pool.add_home(url, None)
+            } else {
+                pool.add_quiet(url, None)
+            };
             match added {
                 Ok(client) => {
                     if cfg.discovery.rendezvous {
@@ -294,10 +355,13 @@ fn register_rendezvous(
                                 ice_cfg,
                             ) {
                                 Ok(ice) => {
-                                    builder = builder.transport(Arc::new(ice) as Arc<dyn Transport>);
+                                    builder =
+                                        builder.transport(Arc::new(ice) as Arc<dyn Transport>);
                                     tracing::info!(%url, "registered transport: ice");
                                 }
-                                Err(e) => tracing::warn!(%url, "failed to start ICE transport: {e}"),
+                                Err(e) => {
+                                    tracing::warn!(%url, "failed to start ICE transport: {e}")
+                                }
                             }
                         } else {
                             tracing::warn!("transports.ice=true needs transports.quic=true");
@@ -380,11 +444,7 @@ fn discovery_backend_config(cfg: &DaemonConfig) -> fileshare_discovery::Discover
     feature = "discovery-kad",
     feature = "discovery-nostr"
 ))]
-fn build_one(
-    cfg: &DaemonConfig,
-    identity: &Identity,
-    keep: &str,
-) -> Vec<Arc<dyn Discovery>> {
+fn build_one(cfg: &DaemonConfig, identity: &Identity, keep: &str) -> Vec<Arc<dyn Discovery>> {
     let mut dc = discovery_backend_config(cfg);
     dc.lan.enabled &= keep == "lan";
     dc.mainline.enabled &= keep == "mainline";
@@ -410,9 +470,13 @@ macro_rules! discovery_hook {
             }
             #[cfg(not(feature = $feature))]
             {
-                tracing::warn!(
-                    concat!("discovery.", $key, "=true in config, but the daemon was built without cargo feature `", $feature, "`")
-                );
+                tracing::warn!(concat!(
+                    "discovery.",
+                    $key,
+                    "=true in config, but the daemon was built without cargo feature `",
+                    $feature,
+                    "`"
+                ));
                 Vec::new()
             }
         }
@@ -435,11 +499,11 @@ fn register_lan_discovery(
                 let handle = Arc::new(lan);
                 let disc: Arc<dyn Discovery> = handle.clone();
                 tracing::info!(backend = disc.name(), "registered discovery");
-                return (Some(handle), vec![disc]);
+                (Some(handle), vec![disc])
             }
             Err(e) => {
                 tracing::warn!("failed to start lan discovery: {e}");
-                return (None, Vec::new());
+                (None, Vec::new())
             }
         }
     }
@@ -452,7 +516,12 @@ fn register_lan_discovery(
     }
 }
 
-discovery_hook!(register_mainline_discovery, mainline, "discovery-mainline", "mainline");
+discovery_hook!(
+    register_mainline_discovery,
+    mainline,
+    "discovery-mainline",
+    "mainline"
+);
 discovery_hook!(register_kad_discovery, kad, "discovery-kad", "kad");
 discovery_hook!(register_nostr_discovery, nostr, "discovery-nostr", "nostr");
 
@@ -464,14 +533,23 @@ fn register_webrtc(builder: NodeBuilder, cfg: &DaemonConfig, _identity: &Identit
     {
         let config = fileshare_webrtc::Config {
             stun_servers: cfg.transports.stun_servers.clone(),
-            turn_servers: cfg.transports.turn_servers.iter().map(|server| fileshare_webrtc::TurnServer {
-                server: server.server.clone(),
-                username: server.username.clone(),
-                password: server.password.clone(),
-            }).collect(),
+            turn_servers: cfg
+                .transports
+                .turn_servers
+                .iter()
+                .map(|server| fileshare_webrtc::TurnServer {
+                    server: server.server.clone(),
+                    username: server.username.clone(),
+                    password: server.password.clone(),
+                })
+                .collect(),
             ..Default::default()
         };
-        match fileshare_webrtc::WebRtcTransport::start(&cfg.discovery.rendezvous_servers, _identity, config) {
+        match fileshare_webrtc::WebRtcTransport::start(
+            &cfg.discovery.rendezvous_servers,
+            _identity,
+            config,
+        ) {
             Ok(transport) => {
                 tracing::info!("registered transport: webrtc");
                 return builder.transport(Arc::new(transport));
@@ -488,18 +566,32 @@ fn register_webrtc(builder: NodeBuilder, cfg: &DaemonConfig, _identity: &Identit
     builder
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::turn_udp_authority;
 
     #[test]
     fn turn_urls_to_udp_authorities() {
-        assert_eq!(turn_udp_authority("turn:fs.example:3479").as_deref(), Some("fs.example:3479"));
-        assert_eq!(turn_udp_authority("turn:fs.example").as_deref(), Some("fs.example:3478"));
-        assert_eq!(turn_udp_authority("turn:fs.example:3478?transport=udp").as_deref(), Some("fs.example:3478"));
-        assert_eq!(turn_udp_authority("turn:[2001:db8::1]:3479").as_deref(), Some("[2001:db8::1]:3479"));
-        assert_eq!(turn_udp_authority("turn:[2001:db8::1]").as_deref(), Some("[2001:db8::1]:3478"));
+        assert_eq!(
+            turn_udp_authority("turn:fs.example:3479").as_deref(),
+            Some("fs.example:3479")
+        );
+        assert_eq!(
+            turn_udp_authority("turn:fs.example").as_deref(),
+            Some("fs.example:3478")
+        );
+        assert_eq!(
+            turn_udp_authority("turn:fs.example:3478?transport=udp").as_deref(),
+            Some("fs.example:3478")
+        );
+        assert_eq!(
+            turn_udp_authority("turn:[2001:db8::1]:3479").as_deref(),
+            Some("[2001:db8::1]:3479")
+        );
+        assert_eq!(
+            turn_udp_authority("turn:[2001:db8::1]").as_deref(),
+            Some("[2001:db8::1]:3478")
+        );
         assert_eq!(turn_udp_authority("turn:fs.example?transport=tcp"), None);
         assert_eq!(turn_udp_authority("turns:fs.example:5349"), None);
         assert_eq!(turn_udp_authority("stun:fs.example"), None);

@@ -1,18 +1,14 @@
 //! Tauri command layer and testable [`BackendService`] wrapping [`fileshare_ipc::Backend`].
 
-use crate::{
-    backend::BackendMode,
-    prefs::GuiPrefs,
-    qr_svg::render_qr_svg,
-};
+use crate::{backend::BackendMode, prefs::GuiPrefs, qr_svg::render_qr_svg};
 use fileshare_core::{
     discovery::PeerRecord,
     engine::TransferSummary,
     id::PeerId,
     manifest::{safe_join, TransferId},
     store::{PeerEntry, Status},
-    wire::Role,
     transport::Address,
+    wire::Role,
 };
 use fileshare_ipc::{Backend, PeersUpdateParams, StatusResult};
 use serde::{Deserialize, Serialize};
@@ -73,7 +69,9 @@ pub fn local_paths(paths: Vec<String>) -> Vec<PathBuf> {
         .filter(|p| !p.is_empty())
         .map(|p| {
             if p.starts_with("file://") {
-                if let Ok(path) = url::Url::parse(&p).and_then(|u| u.to_file_path().map_err(|_| url::ParseError::EmptyHost)) {
+                if let Ok(path) = url::Url::parse(&p)
+                    .and_then(|u| u.to_file_path().map_err(|_| url::ParseError::EmptyHost))
+                {
                     return path;
                 }
             }
@@ -135,14 +133,21 @@ impl BackendService {
     /// Pick files (or a folder) to send from where they are, on iOS. `Err`
     /// when this platform has no such picker: use the dialog plugin then.
     pub async fn pick_in_place(&self, directory: bool) -> Result<Option<Vec<String>>, String> {
-        let Some(grants) = crate::in_place::pick(directory).await? else { return Ok(None) };
+        let Some(grants) = crate::in_place::pick(directory).await? else {
+            return Ok(None);
+        };
         let dir = access_dir(&self.state_dir);
         for g in &grants {
             if let Err(e) = crate::in_place::save(&dir, g) {
                 tracing::warn!("cannot remember access to {}: {e}", g.path.display());
             }
         }
-        Ok(Some(grants.into_iter().map(|g| g.path.display().to_string()).collect()))
+        Ok(Some(
+            grants
+                .into_iter()
+                .map(|g| g.path.display().to_string())
+                .collect(),
+        ))
     }
 
     /// Files dragged onto the app on iOS or Android, as the shell hands them
@@ -154,7 +159,10 @@ impl BackendService {
         for item in items {
             let path = PathBuf::from(&item.path);
             if let Some(bookmark) = item.bookmark.filter(|b| !b.is_empty()) {
-                let grant = crate::in_place::Grant { path: path.clone(), bookmark };
+                let grant = crate::in_place::Grant {
+                    path: path.clone(),
+                    bookmark,
+                };
                 if let Err(e) = crate::in_place::save(&dir, &grant) {
                     tracing::warn!("cannot remember access to {}: {e}", path.display());
                 }
@@ -170,7 +178,10 @@ impl BackendService {
     /// Take the document picker's copies among `paths` into the app's own
     /// storage before iOS deletes them. Call right after picking.
     pub fn claim_picked(&self, paths: Vec<String>) -> Vec<String> {
-        self.claim(local_paths(paths)).into_iter().map(|p| p.display().to_string()).collect()
+        self.claim(local_paths(paths))
+            .into_iter()
+            .map(|p| p.display().to_string())
+            .collect()
     }
 
     fn claim(&self, paths: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -188,15 +199,25 @@ impl BackendService {
         if !root.is_dir() && !access.is_dir() {
             return;
         }
-        let Ok(all) = self.list_transfers().await else { return };
+        let Ok(all) = self.list_transfers().await else {
+            return;
+        };
         // A failed send keeps its files: it can be retried.
         let sources: Vec<PathBuf> = all
             .iter()
             .filter(|t| t.role == Role::Sender)
-            .filter(|t| !matches!(t.status, Status::Completed | Status::Cancelled { .. } | Status::Rejected { .. }))
+            .filter(|t| {
+                !matches!(
+                    t.status,
+                    Status::Completed | Status::Cancelled { .. } | Status::Rejected { .. }
+                )
+            })
             .flat_map(|t| t.files.iter().filter_map(|f| f.destination.clone()))
             .collect();
-        let batches = sources.iter().filter_map(|p| crate::picked::batch_of(p, &root)).collect();
+        let batches = sources
+            .iter()
+            .filter_map(|p| crate::picked::batch_of(p, &root))
+            .collect();
         crate::picked::prune(&root, &batches, crate::picked::UNUSED_MAX_AGE);
         let in_use = |p: &Path| sources.iter().any(|s| s.starts_with(p));
         crate::in_place::prune(&access, in_use, crate::in_place::UNUSED_MAX_AGE);
@@ -210,19 +231,52 @@ impl BackendService {
         self.mode
     }
 
+    /// On Linux a separate `fileshared` shows notifications itself.
+    fn daemon_notifies(&self) -> bool {
+        cfg!(target_os = "linux") && self.mode == BackendMode::Daemon
+    }
+
     pub fn should_notify_offer(&self) -> bool {
-        self.prefs.read().unwrap().notify_offers
+        !self.daemon_notifies() && self.prefs.read().unwrap().notify_offers
     }
 
     pub fn should_notify_completion(&self) -> bool {
-        self.prefs.read().unwrap().notify_completions
+        !self.daemon_notifies() && self.prefs.read().unwrap().notify_completions
     }
 
-    pub fn unhide_peer(&self, peer_id: &str) {
-        let mut prefs = self.prefs.write().unwrap();
-        if prefs.unhide_peer(peer_id) {
-            let _ = prefs.save(&self.prefs_path);
+    /// Older versions hid removed contacts and kept the mailbox switch in
+    /// the app's own preferences. Hand both to the daemon, once.
+    pub async fn migrate_gui_prefs(&self) {
+        // Turned off before the daemon showed notifications itself.
+        self.share_notify_switches(false).await;
+        let (hidden, mailbox) = {
+            let prefs = self.prefs.read().unwrap();
+            (prefs.hidden_peers.clone(), prefs.mailbox_opt_in)
+        };
+        if hidden.is_empty() && !mailbox {
+            return;
         }
+        for peer in &hidden {
+            if let Ok(id) = peer.parse::<PeerId>() {
+                if let Err(e) = self.backend.peers_remove(id).await {
+                    tracing::debug!(%peer, "removing a hidden contact: {e}");
+                }
+            }
+        }
+        if mailbox {
+            if let Err(e) = self
+                .backend
+                .config_set("mailbox.enabled".into(), serde_json::Value::Bool(true))
+                .await
+            {
+                tracing::warn!("could not turn on offline delivery: {e}");
+                return;
+            }
+        }
+        let mut prefs = self.prefs.write().unwrap();
+        prefs.hidden_peers.clear();
+        prefs.mailbox_opt_in = false;
+        let _ = prefs.save(&self.prefs_path);
     }
 
     pub fn push_deep_link(&self, uri: String) {
@@ -243,7 +297,10 @@ impl BackendService {
     }
 
     pub fn take_pending_shared_paths(&self) -> Vec<String> {
-        self.take_pending_share().into_iter().flat_map(|b| b.paths).collect()
+        self.take_pending_share()
+            .into_iter()
+            .flat_map(|b| b.paths)
+            .collect()
     }
 
     /// Set the directory phone share sheets copy shared items into.
@@ -262,7 +319,10 @@ impl BackendService {
         let mut out = Vec::new();
         let args = std::mem::take(&mut *self.pending_shared_paths.lock().unwrap());
         if !args.is_empty() {
-            out.push(crate::share::SharedBatch { paths: args, to: None });
+            out.push(crate::share::SharedBatch {
+                paths: args,
+                to: None,
+            });
         }
         if let Some(inbox) = self.share_inbox.read().unwrap().clone() {
             out.extend(crate::share::drain_inbox(&inbox, &self.share_staging_dir()));
@@ -282,7 +342,11 @@ impl BackendService {
     }
 
     async fn effective_download_dir(&self) -> PathBuf {
-        if let Ok(cfg) = self.backend.config_get(Some("node.download_dir".into())).await {
+        if let Ok(cfg) = self
+            .backend
+            .config_get(Some("node.download_dir".into()))
+            .await
+        {
             if let Some(s) = cfg.get("node.download_dir").and_then(|v| v.as_str()) {
                 if !s.is_empty() {
                     let p = PathBuf::from(s);
@@ -295,17 +359,29 @@ impl BackendService {
     }
 
     pub async fn list_transfers(&self) -> Result<Vec<TransferSummary>, String> {
-        self.backend.transfers_list().await.map_err(|e| e.to_string())
+        self.backend
+            .transfers_list()
+            .await
+            .map_err(|e| e.to_string())
     }
 
-    pub async fn transfer_map(&self, id: String) -> Result<fileshare_core::engine::TransferMap, String> {
+    pub async fn transfer_map(
+        &self,
+        id: String,
+    ) -> Result<fileshare_core::engine::TransferMap, String> {
         let tid = parse_transfer_id(&id)?;
-        self.backend.transfers_map(tid).await.map_err(|e| e.to_string())
+        self.backend
+            .transfers_map(tid)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     pub async fn get_transfer(&self, id: String) -> Result<TransferSummary, String> {
         let tid = parse_transfer_id(&id)?;
-        self.backend.transfers_get(tid).await.map_err(|e| e.to_string())
+        self.backend
+            .transfers_get(tid)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     pub async fn send_files(
@@ -331,10 +407,6 @@ impl BackendService {
         let msg = message
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
-
-        if let Ok(peer) = to.trim().parse::<PeerId>() {
-            self.unhide_peer(&peer.to_string());
-        }
 
         let id = self
             .backend
@@ -381,7 +453,10 @@ impl BackendService {
 
     pub async fn set_transfer_limit(&self, id: String, limit: Option<u64>) -> Result<(), String> {
         let tid = parse_transfer_id(&id)?;
-        self.backend.transfers_set_limit(tid, limit.filter(|&l| l > 0)).await.map_err(|e| e.to_string())
+        self.backend
+            .transfers_set_limit(tid, limit.filter(|&l| l > 0))
+            .await
+            .map_err(|e| e.to_string())
     }
 
     pub async fn set_file_priority(
@@ -391,16 +466,28 @@ impl BackendService {
         priority: fileshare_core::store::FilePriority,
     ) -> Result<(), String> {
         let tid = parse_transfer_id(&id)?;
-        self.backend.transfers_set_priority(tid, files, priority).await.map_err(|e| e.to_string())
+        self.backend
+            .transfers_set_priority(tid, files, priority)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     pub async fn allow_metered(&self, id: String, allow: bool) -> Result<(), String> {
         let tid = parse_transfer_id(&id)?;
-        self.backend.transfers_allow_metered(tid, allow).await.map_err(|e| e.to_string())
+        self.backend
+            .transfers_allow_metered(tid, allow)
+            .await
+            .map_err(|e| e.to_string())
     }
 
-    pub async fn activity(&self, seconds: usize) -> Result<fileshare_core::engine::activity::ActivitySnapshot, String> {
-        self.backend.activity(seconds).await.map_err(|e| e.to_string())
+    pub async fn activity(
+        &self,
+        seconds: usize,
+    ) -> Result<fileshare_core::engine::activity::ActivitySnapshot, String> {
+        self.backend
+            .activity(seconds)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     pub async fn retry_transfer(&self, id: String) -> Result<(), String> {
@@ -423,30 +510,29 @@ impl BackendService {
 
     pub async fn list_peers(&self) -> Result<Vec<PeerEntry>, String> {
         let peers = self.backend.peers_list().await.map_err(|e| e.to_string())?;
-        let visible: Vec<PeerEntry> = {
-            let prefs = self.prefs.read().unwrap();
-            peers
-                .into_iter()
-                .filter(|p| match p.peer {
-                    Some(id) => !prefs.is_hidden(&id.to_string()),
-                    None => true,
-                })
-                .collect()
-        };
         if let Some(inbox) = self.share_inbox.read().unwrap().clone() {
-            let mut recent: Vec<&PeerEntry> = visible.iter().filter(|p| p.peer.is_some()).collect();
+            let mut recent: Vec<&PeerEntry> = peers
+                .iter()
+                .filter(|p| p.peer.is_some() && !p.blocked)
+                .collect();
             recent.sort_by_key(|a| std::cmp::Reverse(a.last_seen));
             let targets: Vec<crate::share::ShareTarget> = recent
                 .into_iter()
                 .filter_map(|p| {
                     let id = p.peer?.to_string();
-                    let name = p.name.clone().unwrap_or_else(|| id.chars().take(8).collect());
-                    Some(crate::share::ShareTarget { key: format!("dev:{id}"), name })
+                    let name = p
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| id.chars().take(8).collect());
+                    Some(crate::share::ShareTarget {
+                        key: format!("dev:{id}"),
+                        name,
+                    })
                 })
                 .collect();
             crate::share::write_share_targets(&inbox, &targets);
         }
-        Ok(visible)
+        Ok(peers)
     }
 
     pub async fn list_nearby_peers(&self) -> Result<Vec<PeerRecord>, String> {
@@ -455,7 +541,6 @@ impl BackendService {
 
     pub async fn update_peer(&self, input: UpdatePeerInput) -> Result<(), String> {
         let peer = parse_peer_id(&input.peer)?;
-        self.unhide_peer(&peer.to_string());
         let dest_dir = input.dest_dir.map(|inner| {
             inner
                 .map(|s| s.trim().to_string())
@@ -491,35 +576,56 @@ impl BackendService {
             .map(Address::new)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
-        self.unhide_peer(&peer_id.to_string());
         self.backend
             .peers_add(peer_id, parsed_addrs, name)
             .await
             .map_err(|e| e.to_string())
     }
 
-    /// Remove a contact from the UI list and clear trust/auto-accept flags.
-    /// (Hard deletion from the daemon peer book awaits `peers.remove` in `fileshare-ipc`.)
+    /// Forget a contact, with its name, trust and settings. It shows up again
+    /// as a new device if it gets in touch; [`Self::block_peer`] stops that.
     pub async fn remove_peer(&self, peer: String) -> Result<(), String> {
         let peer_id = parse_peer_id(&peer)?;
-        let params = PeersUpdateParams {
-            peer: peer_id,
-            name: Some(String::new()),
-            verified: Some(false),
-            auto_accept: Some(false),
-            dest_dir: Some(None),
-            preferred_identity: Some(None),
-            limits: None,
-        };
         self.backend
-            .peers_update(params)
+            .peers_remove(peer_id)
             .await
-            .map_err(|e| e.to_string())?;
-        let mut prefs = self.prefs.write().unwrap();
-        if prefs.hide_peer(&peer_id.to_string()) {
-            prefs.save(&self.prefs_path)?;
+            .map_err(|e| e.to_string())
+    }
+
+    /// Block or unblock a device: a blocked one can't connect or send.
+    pub async fn block_peer(&self, peer: String, blocked: bool) -> Result<(), String> {
+        let peer_id = parse_peer_id(&peer)?;
+        self.backend
+            .peers_block(peer_id, blocked)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Withdraw a pairing code nobody used.
+    pub async fn revoke_code(&self, code: String) -> Result<(), String> {
+        self.backend
+            .code_revoke(code)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// A file this device received, or the folder holding one: the only
+    /// paths the page may open or show.
+    pub async fn received_path(&self, path: &str) -> Result<PathBuf, String> {
+        let path = PathBuf::from(path);
+        let all = self.list_transfers().await?;
+        let ours = all.iter().filter(|t| t.role == Role::Receiver).any(|t| {
+            t.files
+                .iter()
+                .any(|f| f.complete && f.destination.as_deref() == Some(path.as_path()))
+        });
+        if !ours {
+            return Err("FileShare only opens files it received.".into());
         }
-        Ok(())
+        if !path.exists() {
+            return Err(format!("{} was moved or deleted.", path.display()));
+        }
+        Ok(path)
     }
 
     pub async fn peer_sas(&self, peer: String) -> Result<String, String> {
@@ -549,7 +655,6 @@ impl BackendService {
             .await
             .map_err(|e| e.to_string())?;
         let s = peer.to_string();
-        self.unhide_peer(&s);
         Ok(s)
     }
 
@@ -566,7 +671,6 @@ impl BackendService {
             .await
             .map_err(|e| e.to_string())?;
         let s = peer.to_string();
-        self.unhide_peer(&s);
         Ok(s)
     }
 
@@ -599,68 +703,53 @@ impl BackendService {
                             .as_bool()
                             .ok_or_else(|| "notify_completions must be boolean".to_string())?;
                     }
-                    "mailbox_opt_in" => {
-                        prefs.mailbox_opt_in = value
-                            .as_bool()
-                            .ok_or_else(|| "mailbox_opt_in must be boolean".to_string())?;
-                    }
                     other => return Err(format!("unknown gui preference {other:?}")),
                 }
                 prefs.save(&self.prefs_path)?;
             }
+            self.share_notify_switches(true).await;
             return self.get_config().await;
         }
 
-        // Try backend first; if `discovery.mailbox` isn't supported by daemon yet, persist in GuiPrefs.
-        match self.backend.config_set(key.clone(), value.clone()).await {
-            Ok(mut updated) => {
-                if key == "node.download_dir" {
-                    if let Some(s) = value.as_str() {
-                        *self.download_dir.write().unwrap() = PathBuf::from(s);
-                    }
-                }
-                if key == "discovery.mailbox" {
-                    if let Some(b) = value.as_bool() {
-                        let mut prefs = self.prefs.write().unwrap();
-                        prefs.mailbox_opt_in = b;
-                        let _ = prefs.save(&self.prefs_path);
-                    }
-                }
-                self.merge_prefs_into_config(&mut updated);
-                Ok(updated)
+        let mut updated = self
+            .backend
+            .config_set(key.clone(), value.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+        if key == "node.download_dir" {
+            if let Some(s) = value.as_str() {
+                *self.download_dir.write().unwrap() = PathBuf::from(s);
             }
-            Err(err) if key == "discovery.mailbox" => {
-                let b = value
-                    .as_bool()
-                    .ok_or_else(|| format!("discovery.mailbox must be boolean ({err})"))?;
-                {
-                    let mut prefs = self.prefs.write().unwrap();
-                    prefs.mailbox_opt_in = b;
-                    prefs.save(&self.prefs_path)?;
-                }
-                self.get_config().await
+        }
+        self.merge_prefs_into_config(&mut updated);
+        Ok(updated)
+    }
+
+    /// Tell the daemon, which may show notifications itself, about the app's
+    /// switches; those that are on only if `all`.
+    async fn share_notify_switches(&self, all: bool) {
+        let switches = {
+            let prefs = self.prefs.read().unwrap();
+            [
+                ("node.notify_offers", prefs.notify_offers),
+                ("node.notify_transfers", prefs.notify_completions),
+            ]
+        };
+        for (key, on) in switches.into_iter().filter(|(_, on)| all || !on) {
+            if let Err(e) = self.backend.config_set(key.into(), on.into()).await {
+                tracing::debug!("the daemon doesn't know {key}: {e}");
             }
-            Err(err) => Err(err.to_string()),
         }
     }
 
     fn merge_prefs_into_config(&self, cfg: &mut serde_json::Value) {
         let prefs = self.prefs.read().unwrap();
         if let Some(root) = cfg.as_object_mut() {
-            let disc = root
-                .entry("discovery")
-                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-            if let Some(disc_obj) = disc.as_object_mut() {
-                disc_obj
-                    .entry("mailbox")
-                    .or_insert_with(|| serde_json::Value::Bool(prefs.mailbox_opt_in));
-            }
             root.insert(
                 "gui".to_string(),
                 serde_json::json!({
                     "notify_offers": prefs.notify_offers,
                     "notify_completions": prefs.notify_completions,
-                    "mailbox_opt_in": prefs.mailbox_opt_in,
                 }),
             );
         }
@@ -735,7 +824,10 @@ pub async fn send_files(
     message: Option<String>,
     from_identity: Option<String>,
 ) -> Result<String, String> {
-    state.0.send_files_as(to, paths, message, from_identity).await
+    state
+        .0
+        .send_files_as(to, paths, message, from_identity)
+        .await
 }
 
 #[tauri::command]
@@ -768,7 +860,11 @@ pub async fn resume_transfer(state: State<'_, AppState>, id: String) -> Result<(
 }
 
 #[tauri::command]
-pub async fn set_transfer_limit(state: State<'_, AppState>, id: String, limit: Option<u64>) -> Result<(), String> {
+pub async fn set_transfer_limit(
+    state: State<'_, AppState>,
+    id: String,
+    limit: Option<u64>,
+) -> Result<(), String> {
     state.0.set_transfer_limit(id, limit).await
 }
 
@@ -783,7 +879,11 @@ pub async fn set_file_priority(
 }
 
 #[tauri::command]
-pub async fn allow_metered(state: State<'_, AppState>, id: String, allow: bool) -> Result<(), String> {
+pub async fn allow_metered(
+    state: State<'_, AppState>,
+    id: String,
+    allow: bool,
+) -> Result<(), String> {
     state.0.allow_metered(id, allow).await
 }
 
@@ -843,6 +943,40 @@ pub async fn add_peer(
 #[tauri::command]
 pub async fn remove_peer(state: State<'_, AppState>, peer: String) -> Result<(), String> {
     state.0.remove_peer(peer).await
+}
+
+#[tauri::command]
+pub async fn block_peer(
+    state: State<'_, AppState>,
+    peer: String,
+    blocked: bool,
+) -> Result<(), String> {
+    state.0.block_peer(peer, blocked).await
+}
+
+#[tauri::command]
+pub async fn revoke_code(state: State<'_, AppState>, code: String) -> Result<(), String> {
+    state.0.revoke_code(code).await
+}
+
+/// Open a received file with its usual app.
+#[tauri::command]
+pub async fn open_path(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let path = state.0.received_path(&path).await?;
+    crate::reveal::open(&path)
+}
+
+/// Show a received file in the file manager.
+#[tauri::command]
+pub async fn reveal_path(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let path = state.0.received_path(&path).await?;
+    crate::reveal::reveal(&path)
+}
+
+/// Start the app again, which starts or reconnects to `fileshared`.
+#[tauri::command]
+pub fn restart_app(app: tauri::AppHandle) {
+    app.restart();
 }
 
 #[tauri::command]
@@ -912,7 +1046,10 @@ pub fn access_dir(state_dir: &Path) -> PathBuf {
 }
 
 #[tauri::command]
-pub async fn pick_in_place(state: State<'_, AppState>, directory: bool) -> Result<Option<Vec<String>>, String> {
+pub async fn pick_in_place(
+    state: State<'_, AppState>,
+    directory: bool,
+) -> Result<Option<Vec<String>>, String> {
     state.0.pick_in_place(directory).await
 }
 
@@ -926,7 +1063,10 @@ pub struct DroppedItem {
 }
 
 #[tauri::command]
-pub async fn take_dropped(state: State<'_, AppState>, items: Vec<DroppedItem>) -> Result<Vec<String>, String> {
+pub async fn take_dropped(
+    state: State<'_, AppState>,
+    items: Vec<DroppedItem>,
+) -> Result<Vec<String>, String> {
     let service = state.0.clone();
     tauri::async_runtime::spawn_blocking(move || service.take_dropped(items))
         .await
@@ -934,7 +1074,10 @@ pub async fn take_dropped(state: State<'_, AppState>, items: Vec<DroppedItem>) -
 }
 
 #[tauri::command]
-pub async fn claim_picked(state: State<'_, AppState>, paths: Vec<String>) -> Result<Vec<String>, String> {
+pub async fn claim_picked(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<Vec<String>, String> {
     let service = state.0.clone();
     tauri::async_runtime::spawn_blocking(move || service.claim_picked(paths))
         .await
@@ -956,18 +1099,20 @@ pub async fn take_pending_share(
 mod tests {
     #[test]
     fn own_blip_devices_are_listed_one_by_one_and_people_grouped() {
-        let device = |user: &str, id: &str, name: &str, is_self: bool, fs: Option<&str>| fileshare_ipc::BlipDeviceInfo {
-            user_id: user.into(),
-            device_id: id.into(),
-            handle: format!("blip:{user}"),
-            address: format!("blip://{user}/{id}"),
-            contact_name: if is_self { "Me".into() } else { "Alice".into() },
-            device_name: name.into(),
-            online: true,
-            pushable: true,
-            is_contact: !is_self,
-            fileshare_peer: fs.map(Into::into),
-            is_self,
+        let device = |user: &str, id: &str, name: &str, is_self: bool, fs: Option<&str>| {
+            fileshare_ipc::BlipDeviceInfo {
+                user_id: user.into(),
+                device_id: id.into(),
+                handle: format!("blip:{user}"),
+                address: format!("blip://{user}/{id}"),
+                contact_name: if is_self { "Me".into() } else { "Alice".into() },
+                device_name: name.into(),
+                online: true,
+                pushable: true,
+                is_contact: !is_self,
+                fileshare_peer: fs.map(Into::into),
+                is_self,
+            }
         };
         let people = super::group_blip_devices(vec![
             device("alice", "a1", "Alice Mac", false, None),
@@ -1006,14 +1151,13 @@ mod tests {
     }
 
     use super::*;
-    use crate::backend::EmbeddedConfigHandler;
-    use crate::backend::EmbeddedSettingsConfig;
     use fileshare_core::{
         engine::{Event, NodeBuilder, NodeConfig},
         store::Status,
         transport::MemNetwork,
         Identity,
     };
+    use fileshare_daemon::config::{DaemonConfig, DaemonConfigHandler};
     use fileshare_ipc::EmbeddedBackend;
     use std::time::Duration;
     use tokio::time::timeout;
@@ -1039,17 +1183,16 @@ mod tests {
             .await
             .unwrap();
 
-        let cfg_path = state_dir.join("embedded-config.toml");
-        let mut emb_cfg = EmbeddedSettingsConfig::default();
-        emb_cfg.node.display_name = Some(name.to_string());
-        emb_cfg.node.download_dir = Some(dl_dir.clone());
-        let handler = Arc::new(EmbeddedConfigHandler::new(
-            node.clone(),
-            emb_cfg,
-            cfg_path,
-            state_dir.clone(),
-            dl_dir.clone(),
-        ));
+        let mut daemon_cfg = DaemonConfig::default();
+        daemon_cfg.node.display_name = Some(name.to_string());
+        daemon_cfg.node.download_dir = Some(dl_dir.clone());
+        let handler = Arc::new(
+            DaemonConfigHandler::new(
+                Arc::new(RwLock::new(daemon_cfg)),
+                Some(state_dir.join("config.toml")),
+            )
+            .with_node(node.clone()),
+        );
 
         let backend: Arc<dyn Backend> = Arc::new(
             EmbeddedBackend::new(node.clone())
@@ -1074,21 +1217,33 @@ mod tests {
         let net = MemNetwork::new();
         let (alice_svc, _alice_node) = spawn_mem_service(&net, "alice", tmp.path()).await;
         let picker_tmp = tmp.path().join("ios-tmp");
-        let alice_svc = Arc::new(Arc::into_inner(alice_svc).unwrap().with_picker_tmp(picker_tmp.clone()));
+        let alice_svc = Arc::new(
+            Arc::into_inner(alice_svc)
+                .unwrap()
+                .with_picker_tmp(picker_tmp.clone()),
+        );
         let (bob_svc, _bob_node) = spawn_mem_service(&net, "bob", tmp.path()).await;
         let bob = bob_svc.get_status().await.unwrap().node.peer_id.to_string();
-        alice_svc.import_qr(bob_svc.my_qr().await.unwrap().uri).await.unwrap();
+        alice_svc
+            .import_qr(bob_svc.my_qr().await.unwrap().uri)
+            .await
+            .unwrap();
 
         let inbox = picker_tmp.join("io.fileshare.mobile-Inbox");
         std::fs::create_dir_all(&inbox).unwrap();
         std::fs::write(inbox.join("Mete video.mp4"), b"a picked video").unwrap();
         // The picker hands back a percent-encoded file URL.
-        let url = url::Url::from_file_path(inbox.join("Mete video.mp4")).unwrap().to_string();
+        let url = url::Url::from_file_path(inbox.join("Mete video.mp4"))
+            .unwrap()
+            .to_string();
         let picked = alice_svc.claim_picked(vec![url]);
         std::fs::remove_dir_all(&inbox).unwrap();
 
         let mut bob_events = bob_svc.backend().subscribe().await.unwrap();
-        let tx = alice_svc.send_files(bob.clone(), picked, None).await.unwrap();
+        let tx = alice_svc
+            .send_files(bob.clone(), picked, None)
+            .await
+            .unwrap();
         timeout(Duration::from_secs(5), async {
             loop {
                 if let Event::OfferReceived { transfer } = bob_events.recv().await.unwrap() {
@@ -1101,7 +1256,10 @@ mod tests {
         .await
         .expect("offer arrives");
         let dest = tmp.path().join("bob-got");
-        bob_svc.accept_transfer(tx.clone(), None, Some(dest.display().to_string())).await.unwrap();
+        bob_svc
+            .accept_transfer(tx.clone(), None, Some(dest.display().to_string()))
+            .await
+            .unwrap();
         timeout(Duration::from_secs(5), async {
             loop {
                 if let Event::TransferUpdated { transfer } = bob_events.recv().await.unwrap() {
@@ -1114,7 +1272,10 @@ mod tests {
         })
         .await
         .expect("transfer completes");
-        assert_eq!(std::fs::read(dest.join("Mete video.mp4")).unwrap(), b"a picked video");
+        assert_eq!(
+            std::fs::read(dest.join("Mete video.mp4")).unwrap(),
+            b"a picked video"
+        );
     }
 
     /// iOS/Android: a file dropped on the app is sent from where it is when
@@ -1128,20 +1289,34 @@ mod tests {
         let in_place = tmp.path().join("Files/film.mov");
         std::fs::create_dir_all(in_place.parent().unwrap()).unwrap();
         std::fs::write(&in_place, b"film").unwrap();
-        let copy = tmp.path().join("cache").join(crate::picked::DROP_DIR).join("d1/IMG_1.heic");
+        let copy = tmp
+            .path()
+            .join("cache")
+            .join(crate::picked::DROP_DIR)
+            .join("d1/IMG_1.heic");
         std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
         std::fs::write(&copy, b"photo").unwrap();
 
         let paths = svc.take_dropped(vec![
-            DroppedItem { path: in_place.display().to_string(), bookmark: Some("Ym9vaw==".into()) },
-            DroppedItem { path: copy.display().to_string(), bookmark: None },
+            DroppedItem {
+                path: in_place.display().to_string(),
+                bookmark: Some("Ym9vaw==".into()),
+            },
+            DroppedItem {
+                path: copy.display().to_string(),
+                bookmark: None,
+            },
         ]);
 
         assert_eq!(paths[0], in_place.display().to_string());
         let grants = crate::in_place::load_all(&access_dir(&svc.state_dir));
         assert_eq!(grants.len(), 1);
         assert_eq!(grants[0].1.path, in_place);
-        assert!(PathBuf::from(&paths[1]).starts_with(svc.picked_dir()), "{}", paths[1]);
+        assert!(
+            PathBuf::from(&paths[1]).starts_with(svc.picked_dir()),
+            "{}",
+            paths[1]
+        );
         assert_eq!(std::fs::read(&paths[1]).unwrap(), b"photo");
         assert!(!copy.exists());
     }
@@ -1168,8 +1343,14 @@ mod tests {
         assert_eq!(imported_peer, bob_status.node.peer_id.to_string());
 
         // SAS matches on both sides.
-        let sas_a = alice_svc.peer_sas(bob_status.node.peer_id.to_string()).await.unwrap();
-        let sas_b = bob_svc.peer_sas(alice_status.node.peer_id.to_string()).await.unwrap();
+        let sas_a = alice_svc
+            .peer_sas(bob_status.node.peer_id.to_string())
+            .await
+            .unwrap();
+        let sas_b = bob_svc
+            .peer_sas(alice_status.node.peer_id.to_string())
+            .await
+            .unwrap();
         assert_eq!(sas_a, sas_b);
         assert_eq!(sas_a.split_whitespace().count(), 5);
 
@@ -1186,10 +1367,7 @@ mod tests {
         let tx_id = alice_svc
             .send_files(
                 bob_status.node.peer_id.to_string(),
-                vec![
-                    file1.display().to_string(),
-                    file2.display().to_string(),
-                ],
+                vec![file1.display().to_string(), file2.display().to_string()],
                 Some("Review notes".to_string()),
             )
             .await
@@ -1255,7 +1433,7 @@ mod tests {
         );
         assert!(!custom_dest.join("skip.txt").exists());
 
-        // Contact management: rename, auto_accept, remove (hides locally + clears trust).
+        // Contact management: rename, auto_accept, remove.
         alice_svc
             .update_peer(UpdatePeerInput {
                 peer: bob_status.node.peer_id.to_string(),
@@ -1273,23 +1451,55 @@ mod tests {
         assert_eq!(peers[0].name.as_deref(), Some("Bob Laptop"));
         assert!(peers[0].auto_accept);
 
+        // Only files it received can be opened from the page.
+        let received = custom_dest.join("hello.txt").display().to_string();
+        assert_eq!(
+            bob_svc.received_path(&received).await.unwrap(),
+            custom_dest.join("hello.txt")
+        );
+        assert!(bob_svc.received_path("/etc/passwd").await.is_err());
+        assert!(
+            alice_svc.received_path(&received).await.is_err(),
+            "the sender didn't receive it"
+        );
+
         alice_svc
             .remove_peer(bob_status.node.peer_id.to_string())
             .await
             .unwrap();
+        assert!(
+            alice_node
+                .peers()
+                .iter()
+                .all(|p| p.peer != Some(bob_status.node.peer_id)),
+            "gone from the daemon too"
+        );
         assert!(alice_svc.list_peers().await.unwrap().is_empty());
+
+        // Blocking keeps a device listed, blocked and untrusted.
+        alice_svc
+            .block_peer(bob_status.node.peer_id.to_string(), true)
+            .await
+            .unwrap();
+        let peers = alice_svc.list_peers().await.unwrap();
+        assert!(
+            peers.len() == 1 && peers[0].blocked && !peers[0].verified && !peers[0].auto_accept
+        );
 
         // Settings update works in embedded mode and updates live Node.
         let updated_cfg = alice_svc
-            .set_config("node.display_name".into(), serde_json::json!("Alice Studio"))
+            .set_config(
+                "node.display_name".into(),
+                serde_json::json!("Alice Studio"),
+            )
             .await
             .unwrap();
         assert_eq!(updated_cfg["node"]["display_name"], "Alice Studio");
         let updated_cfg2 = alice_svc
-            .set_config("discovery.mailbox".into(), serde_json::json!(true))
+            .set_config("mailbox.enabled".into(), serde_json::json!(true))
             .await
             .unwrap();
-        assert_eq!(updated_cfg2["discovery"]["mailbox"], true);
+        assert_eq!(updated_cfg2["mailbox"]["enabled"], true);
 
         alice_node.shutdown();
         bob_node.shutdown();
@@ -1526,7 +1736,11 @@ impl BackendService {
         if q.len() < 2 {
             return Ok(Vec::new());
         }
-        let devices = self.backend.blip_search(q, Some(20)).await.map_err(|e| e.to_string())?;
+        let devices = self
+            .backend
+            .blip_search(q, Some(20))
+            .await
+            .map_err(|e| e.to_string())?;
         let saved = self.prefs.read().unwrap().blip_contacts.clone();
         let mut people = group_blip_devices(devices);
         for p in &mut people {
@@ -1542,11 +1756,16 @@ impl BackendService {
         }
         {
             let mut prefs = self.prefs.write().unwrap();
-            match prefs.blip_contacts.iter_mut().find(|c| c.user_id == user_id) {
+            match prefs
+                .blip_contacts
+                .iter_mut()
+                .find(|c| c.user_id == user_id)
+            {
                 Some(c) => c.name = name,
-                None => prefs
-                    .blip_contacts
-                    .push(crate::prefs::SavedBlipContact { user_id: user_id.clone(), name }),
+                None => prefs.blip_contacts.push(crate::prefs::SavedBlipContact {
+                    user_id: user_id.clone(),
+                    name,
+                }),
             }
             prefs.save(&self.prefs_path)?;
         }
@@ -1638,7 +1857,10 @@ pub async fn blip_people(state: State<'_, AppState>) -> Result<Vec<BlipPerson>, 
 }
 
 #[tauri::command]
-pub async fn blip_search(state: State<'_, AppState>, query: String) -> Result<Vec<BlipPerson>, String> {
+pub async fn blip_search(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<Vec<BlipPerson>, String> {
     state.0.blip_search(query).await
 }
 

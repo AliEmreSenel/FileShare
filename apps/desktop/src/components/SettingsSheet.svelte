@@ -1,16 +1,18 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import Sheet from './Sheet.svelte';
   import Avatar from './Avatar.svelte';
   import { api, baseName, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
-  import { formatLimit, LIMIT_PRESETS } from '../lib/format';
+  import { formatBytes, formatLimit, LIMIT_PRESETS } from '../lib/format';
   import type {
     AppConfig,
     BlipLevel,
     BlipStatus,
+    BluetoothStatus,
     ExternalAccountInfo,
     GuiStatus,
     IdentityInfo,
+    PeerEntry,
     QrPayload,
   } from '../lib/types';
 
@@ -31,6 +33,23 @@
   let newIdentityLabel = '';
   let extAccounts: ExternalAccountInfo[] = [];
   let addingAccount = false;
+  let blocked: PeerEntry[] = [];
+  /** The identity waiting for "Delete" to be confirmed. */
+  let deleting: string | null = null;
+
+  async function refreshBlocked() {
+    if (isWeb) return;
+    blocked = (await api.listPeers().catch(() => [])).filter((p) => p.blocked && p.peer);
+  }
+
+  async function unblock(peer: string) {
+    try {
+      await api.blockPeer(peer, false);
+      await refreshBlocked();
+    } catch (e) {
+      onNotify('error', String(e));
+    }
+  }
 
   async function refreshIdentities() {
     if (isWeb) return;
@@ -47,9 +66,23 @@
     extAccounts = res?.accounts ?? [];
   }
 
+  let bt: BluetoothStatus | null = null;
+  let btTimer: ReturnType<typeof setInterval> | null = null;
+
+  async function refreshBluetooth() {
+    if (isWeb) return;
+    bt = await api.bluetoothStatus().catch(() => null);
+  }
+
   onMount(async () => {
     cfg = await api.getConfig().catch(() => null);
-    await Promise.all([refreshIdentities(), refreshExtAccounts()]);
+    await Promise.all([refreshIdentities(), refreshExtAccounts(), refreshBlocked(), refreshBluetooth()]);
+    // Bluetooth follows the switches within a few seconds; show how it went.
+    if (bt) btTimer = setInterval(refreshBluetooth, 2000);
+  });
+
+  onDestroy(() => {
+    if (btTimer) clearInterval(btTimer);
   });
 
   async function set(key: string, value: unknown, needsRestart = false) {
@@ -194,6 +227,7 @@
   }
 
   async function deleteIdentity(slug: string) {
+    deleting = null;
     try {
       await api.identitiesDelete(slug);
       await refreshIdentities();
@@ -336,20 +370,31 @@
     <h3 class="group-title">Identities ({identities.length})</h3>
     <div class="group">
       {#each identities as id (id.slug)}
-        <div class="cell">
-          <span class="cell-main">
-            <span class="cell-title">{id.label} {id.is_default ? '· Default' : ''}</span>
-            <span class="cell-sub mono">{id.slug} · {id.fingerprint}</span>
-          </span>
-          {#if !id.is_default}
-            <button type="button" class="btn plain" onclick={() => setDefaultIdentity(id.slug)}>
-              Default
-            </button>
-            <button type="button" class="btn plain" onclick={() => deleteIdentity(id.slug)}>
-              Delete
-            </button>
-          {/if}
-        </div>
+        {#if deleting === id.slug}
+          <div class="cell confirm">
+            <span class="cell-main">
+              <span class="cell-title">Delete {id.label}?</span>
+              <span class="cell-sub">Its key is erased for good. Contacts who know you as {id.label} can't reach you as it again.</span>
+            </span>
+            <button type="button" class="btn" onclick={() => (deleting = null)}>Keep</button>
+            <button type="button" class="btn danger" onclick={() => deleteIdentity(id.slug)}>Delete</button>
+          </div>
+        {:else}
+          <div class="cell">
+            <span class="cell-main">
+              <span class="cell-title">{id.label} {id.is_default ? '· Default' : ''}</span>
+              <span class="cell-sub mono">{id.slug} · {id.fingerprint}</span>
+            </span>
+            {#if !id.is_default}
+              <button type="button" class="btn plain" onclick={() => setDefaultIdentity(id.slug)}>
+                Default
+              </button>
+              <button type="button" class="btn plain" onclick={() => (deleting = id.slug)}>
+                Delete
+              </button>
+            {/if}
+          </div>
+        {/if}
       {/each}
       <form class="cell form" onsubmit={createIdentity}>
         <input class="input" placeholder="New identity name (e.g. Work)" bind:value={newIdentityLabel} />
@@ -410,6 +455,27 @@
         </span>
       </label>
     {/if}
+    {#if cfg?.mailbox}
+      <label class="cell">
+        <span class="cell-main">
+          <span class="cell-title">Deliver to people who are offline</span>
+          <span class="cell-sub">
+            {cfg.discovery.rendezvous_servers.length === 0
+              ? 'Needs a FileShare server (Advanced → Servers).'
+              : `Files up to ${formatBytes(cfg.mailbox.max_bytes)} wait on your FileShare server, sealed so only they can open them, until their device picks them up.`}
+          </span>
+        </span>
+        <span class="switch">
+          <input
+            type="checkbox"
+            disabled={cfg.discovery.rendezvous_servers.length === 0 && !cfg.mailbox.enabled}
+            checked={cfg.mailbox.enabled}
+            onchange={(e) => set('mailbox.enabled', e.currentTarget.checked)}
+          />
+          <span></span>
+        </span>
+      </label>
+    {/if}
     {#if cfg?.gui}
       <label class="cell">
         <span class="cell-main"><span class="cell-title">Notify me of incoming files</span></span>
@@ -418,8 +484,80 @@
           <span></span>
         </span>
       </label>
+      <label class="cell">
+        <span class="cell-main"><span class="cell-title">Notify me about transfers</span></span>
+        <span class="switch">
+          <input type="checkbox" checked={cfg.gui.notify_completions} onchange={(e) => set('gui.notify_completions', e.currentTarget.checked)} />
+          <span></span>
+        </span>
+      </label>
     {/if}
   </div>
+
+  {#if bt && cfg && (bt.discovery || bt.files)}
+    <h3 class="group-title">Bluetooth</h3>
+    <div class="group">
+      {#if bt.discovery}
+        <label class="cell">
+          <span class="cell-main">
+            <span class="cell-title">Find FileShare devices over Bluetooth</span>
+            <span class="cell-sub">
+              {#if cfg.discovery.bluetooth && bt.discovery_problem}
+                <b>{bt.discovery_problem}</b>
+              {:else}
+                Finds them nearby even without Wi-Fi. Anyone nearby can see this device's name.
+              {/if}
+            </span>
+          </span>
+          <span class="switch">
+            <input
+              type="checkbox"
+              checked={Boolean(cfg.discovery.bluetooth)}
+              onchange={(e) => set('discovery.bluetooth', e.currentTarget.checked)}
+            />
+            <span></span>
+          </span>
+        </label>
+      {/if}
+      {#if bt.files && cfg.bluetooth}
+        <label class="cell">
+          <span class="cell-main">
+            <span class="cell-title">Take files sent over Bluetooth</span>
+            <span class="cell-sub">
+              {#if cfg.bluetooth.receive && bt.receive_problem}
+                <b>{bt.receive_problem}</b>
+              {:else}
+                Any phone or computer can "Send via Bluetooth" to this one. You're asked before anything is saved.
+              {/if}
+            </span>
+          </span>
+          <span class="switch">
+            <input
+              type="checkbox"
+              checked={cfg.bluetooth.receive}
+              onchange={(e) => set('bluetooth.receive', e.currentTarget.checked)}
+            />
+            <span></span>
+          </span>
+        </label>
+      {/if}
+    </div>
+  {/if}
+
+  {#if blocked.length > 0}
+    <h3 class="group-title">Blocked devices</h3>
+    <div class="group">
+      {#each blocked as p (p.peer)}
+        <div class="cell">
+          <span class="cell-main">
+            <span class="cell-title">{p.name?.trim() || `Device ${(p.peer ?? '').slice(0, 6)}`}</span>
+            <span class="cell-sub">Can't connect or send you anything</span>
+          </span>
+          <button type="button" class="btn plain" onclick={() => unblock(p.peer!)}>Unblock</button>
+        </div>
+      {/each}
+    </div>
+  {/if}
 
   {#if cfg?.node && cfg.node.pause_on_metered !== undefined}
     <h3 class="group-title">Network and speed</h3>
@@ -625,6 +763,10 @@
     border-radius: 12px;
     background: var(--accent-soft);
     font-size: 14px;
+  }
+
+  .confirm {
+    flex-wrap: wrap;
   }
 
   .form {

@@ -1,9 +1,8 @@
 //! Pure ratatui rendering for `fileshare-tui`.
 
 use crate::app::{
-    format_bytes, format_eta, format_speed, qr_lines, App, CodePairState, CodeTab,
-    DeviceRowKind, IdentitiesModalState, Modal, OfferModalState, Pane, RelaysModalState,
-    SendFlowState, SendStep,
+    format_bytes, format_eta, format_speed, qr_lines, App, CodePairState, CodeTab, DeviceRowKind,
+    IdentitiesModalState, Modal, OfferModalState, Pane, RelaysModalState, SendFlowState, SendStep,
 };
 use fileshare_core::{store::Status, wire::Role};
 use ratatui::{
@@ -59,14 +58,22 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
             } else {
                 st.discovery.join(",")
             },
-            if app.embedded_mode { "Embedded" } else { "Daemon IPC" },
+            if app.embedded_mode {
+                "Embedded"
+            } else {
+                "Daemon IPC"
+            },
         ),
         None => (
             "connecting...".into(),
             "----".into(),
             "—".into(),
             "—".into(),
-            if app.embedded_mode { "Embedded" } else { "Daemon IPC" },
+            if app.embedded_mode {
+                "Embedded"
+            } else {
+                "Daemon IPC"
+            },
         ),
     };
 
@@ -117,7 +124,12 @@ fn render_devices(frame: &mut Frame, app: &App, area: Rect) {
             .map(|(i, d)| {
                 let selected = i == app.device_idx;
                 let badge = if d.verified {
-                    Span::styled("✓ Verified", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+                    Span::styled(
+                        "✓ Verified",
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    )
                 } else {
                     Span::styled("? Unverified", Style::default().fg(Color::Yellow))
                 };
@@ -196,17 +208,20 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
                     Role::Sender => "↑ Send",
                     Role::Receiver => "↓ Recv",
                 };
-                let peer = t
-                    .peer_name
-                    .as_deref()
-                    .unwrap_or(&t.peer_fingerprint);
+                let peer = t.peer_name.as_deref().unwrap_or(&t.peer_fingerprint);
                 let pct = if t.bytes_total == 0 {
-                    if t.status == Status::Completed { 100.0 } else { 0.0 }
+                    if t.status == Status::Completed {
+                        100.0
+                    } else {
+                        0.0
+                    }
                 } else {
                     (t.bytes_done as f64 / t.bytes_total as f64) * 100.0
                 };
                 let stats = app.speeds.get(&t.id);
-                let speed = stats.map(|s| format_speed(s.bytes_per_sec)).unwrap_or_else(|| "—".into());
+                let speed = stats
+                    .map(|s| format_speed(s.bytes_per_sec))
+                    .unwrap_or_else(|| "—".into());
                 let eta = if t.status == Status::Active && !t.paused_local && !t.paused_remote {
                     let rem = t.bytes_total.saturating_sub(t.bytes_done);
                     format_eta(stats.and_then(|s| s.eta_secs(rem)))
@@ -214,15 +229,32 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
                     "—".into()
                 };
                 let path_str = format_path_summary(t);
-                let (mut st_label, st_color) = status_badge(&t.status, t.paused_local, t.paused_remote);
+                let (mut st_label, st_color) =
+                    status_badge(&t.status, t.paused_local, t.paused_remote);
                 if let Some(h) = t.preparing.as_ref().or(t.checking_progress.as_ref()) {
-                    let pct = if h.bytes_total == 0 { 100 } else { h.bytes_done * 100 / h.bytes_total };
-                    st_label = format!("{} {pct}%", if t.preparing.is_some() { "Hashing" } else { "Checking" });
+                    let pct = (h.bytes_done * 100)
+                        .checked_div(h.bytes_total)
+                        .unwrap_or(100);
+                    st_label = format!(
+                        "{} {pct}%",
+                        if t.preparing.is_some() {
+                            "Hashing"
+                        } else {
+                            "Checking"
+                        }
+                    );
                 }
                 if t.paused_remote && !t.paused_local && !t.status.is_terminal() {
                     match t.remote_pause {
-                        Some(fileshare_core::wire::PauseWhy::Metered) => st_label = "Peer waits for Wi-Fi".into(),
-                        Some(fileshare_core::wire::PauseWhy::CantSave) => st_label = "Peer can't save".into(),
+                        Some(fileshare_core::wire::PauseWhy::Metered) => {
+                            st_label = "Peer waits for Wi-Fi".into()
+                        }
+                        Some(fileshare_core::wire::PauseWhy::CantSave) => {
+                            st_label = "Peer can't save".into()
+                        }
+                        Some(fileshare_core::wire::PauseWhy::Failed) => {
+                            st_label = "Failed on peer".into()
+                        }
                         _ => {}
                     }
                 }
@@ -234,20 +266,21 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
                     ),
                     Span::styled(dir, Style::default().add_modifier(Modifier::BOLD)),
                     Span::raw(format!("  {peer}  ")),
-                    Span::styled(st_label, Style::default().fg(st_color).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        st_label,
+                        Style::default().fg(st_color).add_modifier(Modifier::BOLD),
+                    ),
                     Span::raw(format!("  [{path_str}]")),
                 ]);
                 let bar = ascii_bar(pct, 16);
-                let line2 = Line::from(vec![
-                    Span::raw(format!(
-                        "    [{bar}] {:>5.1}%  {}/{}  {}  ETA {}",
-                        pct,
-                        format_bytes(t.bytes_done),
-                        format_bytes(t.bytes_total),
-                        speed,
-                        eta
-                    )),
-                ]);
+                let line2 = Line::from(vec![Span::raw(format!(
+                    "    [{bar}] {:>5.1}%  {}/{}  {}  ETA {}",
+                    pct,
+                    format_bytes(t.bytes_done),
+                    format_bytes(t.bytes_total),
+                    speed,
+                    eta
+                ))]);
                 let mut item = ListItem::new(vec![line1, line2]);
                 if selected {
                     item = item.style(Style::default().bg(Color::Rgb(30, 38, 48)));
@@ -270,7 +303,11 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
         .title("Transfer Details");
     if let Some(t) = app.selected_transfer() {
         let ratio = if t.bytes_total == 0 {
-            if t.status == Status::Completed { 1.0 } else { 0.0 }
+            if t.status == Status::Completed {
+                1.0
+            } else {
+                0.0
+            }
         } else {
             (t.bytes_done as f64 / t.bytes_total as f64).clamp(0.0, 1.0)
         };
@@ -292,7 +329,11 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
             ));
         frame.render_widget(gauge, dchunks[0]);
 
-        let verified = if t.peer_verified { "Verified" } else { "Unverified" };
+        let verified = if t.peer_verified {
+            "Verified"
+        } else {
+            "Unverified"
+        };
         let dest = t
             .dest_dir
             .as_ref()
@@ -316,7 +357,8 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), dchunks[1]);
     } else {
         frame.render_widget(
-            Paragraph::new("Select a transfer to inspect progress, paths, and SAS.").block(detail_block),
+            Paragraph::new("Select a transfer to inspect progress, paths, and SAS.")
+                .block(detail_block),
             chunks[1],
         );
     }
@@ -365,9 +407,19 @@ fn render_offer_modal(frame: &mut Frame, m: &OfferModalState) {
         .split(inner);
 
     let verified_span = if m.transfer.peer_verified {
-        Span::styled("✓ VERIFIED CONTACT", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+        Span::styled(
+            "✓ VERIFIED CONTACT",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )
     } else {
-        Span::styled("⚠ UNVERIFIED — compare SAS words with sender!", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+        Span::styled(
+            "⚠ UNVERIFIED — compare SAS words with sender!",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
     };
 
     let info_lines = vec![
@@ -380,12 +432,20 @@ fn render_offer_modal(frame: &mut Frame, m: &OfferModalState) {
             Span::raw(format!("  ({})", m.transfer.peer)),
         ]),
         Line::from(vec![
-            Span::raw(format!("Fingerprint: {}    Status: ", m.transfer.peer_fingerprint)),
+            Span::raw(format!(
+                "Fingerprint: {}    Status: ",
+                m.transfer.peer_fingerprint
+            )),
             verified_span,
         ]),
         Line::from(vec![
             Span::raw("SAS words:   "),
-            Span::styled(&m.transfer.sas, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                &m.transfer.sas,
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ]),
         Line::from(format!(
             "Message:     {}",
@@ -485,7 +545,10 @@ fn render_send_modal(frame: &mut Frame, app: &App, s: &SendFlowState) {
         Span::styled(
             " 1. File Picker ",
             if s.step == SendStep::PickFiles {
-                Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(Color::Gray)
             },
@@ -494,7 +557,10 @@ fn render_send_modal(frame: &mut Frame, app: &App, s: &SendFlowState) {
         Span::styled(
             " 2. Peer Picker ",
             if s.step == SendStep::PickPeer {
-                Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(Color::Gray)
             },
@@ -569,7 +635,9 @@ fn render_send_modal(frame: &mut Frame, app: &App, s: &SendFlowState) {
 
     let devs = app.devices();
     let peer_items: Vec<ListItem> = if devs.is_empty() {
-        vec![ListItem::new("No contacts yet — press [i] below to enter Peer ID / handle / code")]
+        vec![ListItem::new(
+            "No contacts yet — press [i] below to enter Peer ID / handle / code",
+        )]
     } else {
         devs.iter()
             .enumerate()
@@ -581,7 +649,8 @@ fn render_send_modal(frame: &mut Frame, app: &App, s: &SendFlowState) {
                 };
                 let badge = if d.verified { "✓" } else { "?" };
                 let label = d.name.as_deref().unwrap_or("<unnamed>");
-                let mut item = ListItem::new(format!("{cursor}[{badge}] {label} ({})", d.fingerprint));
+                let mut item =
+                    ListItem::new(format!("{cursor}[{badge}] {label} ({})", d.fingerprint));
                 if i == s.peer_cursor && s.step == SendStep::PickPeer {
                     item = item.style(Style::default().bg(Color::Rgb(35, 42, 54)));
                 }
@@ -687,7 +756,9 @@ fn render_code_modal(frame: &mut Frame, c: &CodePairState) {
                     Span::raw("Transfer Code: "),
                     Span::styled(
                         c.generated_code.as_deref().unwrap_or("generating..."),
-                        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
                     ),
                 ]),
                 Line::from(format!(
@@ -705,16 +776,23 @@ fn render_code_modal(frame: &mut Frame, c: &CodePairState) {
         }
         CodeTab::PairInput => {
             let mut lines = vec![
-                Line::from("Enter a peer's transfer code (e.g. 4721-word-word-word) or fileshare:// URI:"),
+                Line::from(
+                    "Enter a peer's transfer code (e.g. 4721-word-word-word) or fileshare:// URI:",
+                ),
                 Line::from(""),
                 Line::from(Span::styled(
                     format!("> {}", c.pair_input),
-                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
                 )),
             ];
             if let Some(ref st) = c.status_line {
                 lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(st.as_str(), Style::default().fg(Color::Yellow))));
+                lines.push(Line::from(Span::styled(
+                    st.as_str(),
+                    Style::default().fg(Color::Yellow),
+                )));
             }
             frame.render_widget(Paragraph::new(lines), parts[1]);
         }
@@ -781,7 +859,11 @@ fn render_relays_modal(frame: &mut Frame, r: &RelaysModalState) {
 
     let items: Vec<ListItem> = if r.relays.is_empty() {
         vec![ListItem::new(Span::styled(
-            if r.loading { "Loading relays..." } else { "No relays found. Press [d] to discover." },
+            if r.loading {
+                "Loading relays..."
+            } else {
+                "No relays found. Press [d] to discover."
+            },
             Style::default().fg(Color::DarkGray),
         ))]
     } else {
@@ -816,8 +898,14 @@ fn render_relays_modal(frame: &mut Frame, r: &RelaysModalState) {
                 };
                 let url = rel["url"].as_str().unwrap_or("?");
                 let line = Line::from(vec![
-                    Span::styled(if selected { "▸ " } else { "  " }, Style::default().fg(Color::Cyan)),
-                    Span::styled(if starred { "★ " } else { "  " }, Style::default().fg(Color::Yellow)),
+                    Span::styled(
+                        if selected { "▸ " } else { "  " },
+                        Style::default().fg(Color::Cyan),
+                    ),
+                    Span::styled(
+                        if starred { "★ " } else { "  " },
+                        Style::default().fg(Color::Yellow),
+                    ),
                     Span::styled(url, Style::default().add_modifier(Modifier::BOLD)),
                     Span::raw("  "),
                     Span::styled(state_str, Style::default().fg(state_color)),
@@ -867,7 +955,9 @@ fn render_identities_modal(frame: &mut Frame, st: &IdentitiesModalState) {
         vec![
             Line::from(Span::styled(
                 format!("New identity label: {}_", st.input),
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
             )),
             Line::from("Press Enter to create or Esc to cancel."),
         ]
@@ -901,10 +991,15 @@ fn render_identities_modal(frame: &mut Frame, st: &IdentitiesModalState) {
                 let fp = id["fingerprint"].as_str().unwrap_or("");
                 let is_def = id["is_default"].as_bool().unwrap_or(false) || slug == st.default_slug;
                 let line = Line::from(vec![
-                    Span::styled(if selected { "▸ " } else { "  " }, Style::default().fg(Color::Cyan)),
+                    Span::styled(
+                        if selected { "▸ " } else { "  " },
+                        Style::default().fg(Color::Cyan),
+                    ),
                     Span::styled(
                         if is_def { "* " } else { "  " },
-                        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(label, Style::default().add_modifier(Modifier::BOLD)),
                     Span::raw(format!("  ({slug})  [{fp}]")),
@@ -948,14 +1043,20 @@ fn render_help_modal(frame: &mut Frame) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan))
         .title(" Help ");
-    frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: true }), area);
+    frame.render_widget(
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
+        area,
+    );
 }
 
 fn tab_span(label: &str, active: bool) -> Span<'_> {
     if active {
         Span::styled(
             label,
-            Style::default().fg(Color::Black).bg(Color::Magenta).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
         )
     } else {
         Span::styled(label, Style::default().fg(Color::Gray))

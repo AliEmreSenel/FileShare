@@ -93,7 +93,7 @@ impl Credentials {
             return None;
         }
         let authentic = bool::from(self.digest(&[flag]).ct_eq(packet.data.get(25..)?));
-        authentic.then(|| flag & 2 != 0)
+        authentic.then_some(flag & 2 != 0)
     }
 
     fn nomination(&self) -> [u8; 16] {
@@ -436,7 +436,7 @@ impl ProbeSchedule {
             if let Some(target) = spray_target {
                 let random_ports = random::<128>()?;
                 let mut selected = HashSet::new();
-                for bytes in random_ports.chunks_exact(2) {
+                for bytes in random_ports.as_chunks::<2>().0 {
                     let random = u16::from_be_bytes([bytes[0], bytes[1]]);
                     let port = ((u32::from(random) % (65536 - 1024)) + 1024) as u16;
                     if selected.insert(port) {

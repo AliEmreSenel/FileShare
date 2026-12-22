@@ -27,8 +27,12 @@ pub struct ChunkRange {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OfferReply {
     /// Accept the listed file indices (all others are skipped).
-    Accept { files: Vec<u32> },
-    Reject { reason: String },
+    Accept {
+        files: Vec<u32>,
+    },
+    Reject {
+        reason: String,
+    },
     /// The offer reached the receiver and awaits a human decision.
     Pending,
 }
@@ -37,10 +41,14 @@ pub enum OfferReply {
 pub enum Control {
     Pause,
     Resume,
-    Cancel { reason: String },
+    Cancel {
+        reason: String,
+    },
     /// `Pause` with the reason, so the other side can say why. Only sent to
     /// peers that list the `pause-why` feature (older ones can't decode it).
-    PauseFor { why: PauseWhy },
+    PauseFor {
+        why: PauseWhy,
+    },
 }
 
 /// Why one side holds a transfer, as shown on the other side.
@@ -53,6 +61,9 @@ pub enum PauseWhy {
     Metered,
     /// It can't save the files right now (disk full, folder not writable ...).
     CantSave,
+    /// It failed there and waits for its user to retry. Only sent to peers
+    /// that list the `pause-failed` feature.
+    Failed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,12 +83,35 @@ pub enum ErrorCode {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Msg {
-    Hello { version: u16, agent: String, features: Vec<String> },
-    Offer { manifest: SignedManifest },
-    OfferReply { id: TransferId, reply: OfferReply },
-    GetHashes { id: TransferId, file: u32, start: u64, count: u32 },
-    Hashes { id: TransferId, file: u32, start: u64, hashes: Vec<Hash> },
-    Request { id: TransferId, file: u32, ranges: Vec<ChunkRange> },
+    Hello {
+        version: u16,
+        agent: String,
+        features: Vec<String>,
+    },
+    Offer {
+        manifest: SignedManifest,
+    },
+    OfferReply {
+        id: TransferId,
+        reply: OfferReply,
+    },
+    GetHashes {
+        id: TransferId,
+        file: u32,
+        start: u64,
+        count: u32,
+    },
+    Hashes {
+        id: TransferId,
+        file: u32,
+        start: u64,
+        hashes: Vec<Hash>,
+    },
+    Request {
+        id: TransferId,
+        file: u32,
+        ranges: Vec<ChunkRange>,
+    },
     Chunk {
         id: TransferId,
         file: u32,
@@ -85,21 +119,45 @@ pub enum Msg {
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
     },
-    Control { id: TransferId, control: Control },
+    Control {
+        id: TransferId,
+        control: Control,
+    },
     /// "I still consider this transfer live." Sent for every unfinished
     /// transfer whenever a session to the peer comes up.
-    Resume { id: TransferId, role: Role, manifest_digest: Hash, paused: bool },
+    Resume {
+        id: TransferId,
+        role: Role,
+        manifest_digest: Hash,
+        paused: bool,
+    },
     /// Receiver has verified and finalised every accepted file.
-    Done { id: TransferId },
-    Error { id: Option<TransferId>, code: ErrorCode, message: String },
-    Ping { n: u64 },
-    Pong { n: u64 },
+    Done {
+        id: TransferId,
+    },
+    Error {
+        id: Option<TransferId>,
+        code: ErrorCode,
+        message: String,
+    },
+    Ping {
+        n: u64,
+    },
+    Pong {
+        n: u64,
+    },
     /// Sender can no longer serve one file (deleted, changed or unreadable).
     /// The receiver stops asking for it and finishes the others.
-    FileFailed { id: TransferId, file: u32, reason: String },
+    FileFailed {
+        id: TransferId,
+        file: u32,
+        reason: String,
+    },
     /// The sender's own display name. Sent only inside the encrypted
     /// session, so that names never appear in public discovery records.
-    Profile { name: Option<String> },
+    Profile {
+        name: Option<String>,
+    },
     /// A chunk compressed with zstd. Sent only to peers whose Hello lists
     /// "zstd", and only when it saves space; the receiver checks the hash of
     /// the decompressed bytes exactly as for `Chunk`.
@@ -113,11 +171,25 @@ pub enum Msg {
     /// Receiver: these chunks are verified and stored (sent in batches to
     /// peers whose Hello lists "have"). Lets the sender show what really
     /// arrived, not just what it sent.
-    Have { id: TransferId, file: u32, ranges: Vec<ChunkRange> },
+    Have {
+        id: TransferId,
+        file: u32,
+        ranges: Vec<ChunkRange>,
+    },
     /// Receiver (CDC v3): ask for `(len, hash)` chunk descriptors for a file.
-    GetChunkMap { id: TransferId, file: u32, start: u64, count: u32 },
+    GetChunkMap {
+        id: TransferId,
+        file: u32,
+        start: u64,
+        count: u32,
+    },
     /// Sender (CDC v3): reply with `(len, hash)` chunk descriptors.
-    ChunkMap { id: TransferId, file: u32, start: u64, chunks: Vec<(u32, Hash)> },
+    ChunkMap {
+        id: TransferId,
+        file: u32,
+        start: u64,
+        chunks: Vec<(u32, Hash)>,
+    },
 }
 
 impl Msg {
@@ -140,13 +212,17 @@ impl Msg {
 
     fn check_bounds(&self) -> Result<()> {
         match self {
-            Msg::Hello { agent, features, .. } if agent.len() > 256 || features.len() > 64 => {
+            Msg::Hello {
+                agent, features, ..
+            } if agent.len() > 256 || features.len() > 64 => {
                 Err(Error::malformed("hello too large"))
             }
             Msg::Hashes { hashes, .. } if hashes.len() > MAX_HASHES_PER_MSG as usize => {
                 Err(Error::malformed("too many hashes"))
             }
-            Msg::GetHashes { count, .. } | Msg::GetChunkMap { count, .. } if *count > MAX_HASHES_PER_MSG => {
+            Msg::GetHashes { count, .. } | Msg::GetChunkMap { count, .. }
+                if *count > MAX_HASHES_PER_MSG =>
+            {
                 Err(Error::malformed("too many hashes requested"))
             }
             Msg::ChunkMap { chunks, .. }
@@ -160,17 +236,22 @@ impl Msg {
             Msg::Request { ranges, .. } | Msg::Have { ranges, .. } if ranges.len() > MAX_RANGES => {
                 Err(Error::malformed("too many ranges"))
             }
-            Msg::Profile { name: Some(name) } if name.len() > 128 => Err(Error::malformed("name too long")),
-            Msg::Chunk { data, .. } | Msg::ChunkZ { data, .. } if data.len() > crate::manifest::MAX_CHUNK_SIZE as usize => {
+            Msg::Profile { name: Some(name) } if name.len() > 128 => {
+                Err(Error::malformed("name too long"))
+            }
+            Msg::Chunk { data, .. } | Msg::ChunkZ { data, .. }
+                if data.len() > crate::manifest::MAX_CHUNK_SIZE as usize =>
+            {
                 Err(Error::malformed("chunk too large"))
             }
             Msg::Error { message, .. }
-            | Msg::Control { control: Control::Cancel { reason: message }, .. }
-            | Msg::FileFailed { reason: message, .. }
-                if message.len() > 4096 =>
-            {
-                Err(Error::malformed("text too long"))
+            | Msg::Control {
+                control: Control::Cancel { reason: message },
+                ..
             }
+            | Msg::FileFailed {
+                reason: message, ..
+            } if message.len() > 4096 => Err(Error::malformed("text too long")),
             _ => Ok(()),
         }
     }
@@ -183,7 +264,12 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        let m = Msg::Chunk { id: TransferId([7; 16]), file: 3, index: 99, data: vec![1, 2, 3] };
+        let m = Msg::Chunk {
+            id: TransferId([7; 16]),
+            file: 3,
+            index: 99,
+            data: vec![1, 2, 3],
+        };
         assert_eq!(Msg::decode(&m.encode().unwrap()).unwrap(), m);
     }
 
@@ -194,10 +280,36 @@ mod tests {
         let enc = |c: Control| postcard::to_stdvec(&c).unwrap();
         assert_eq!(enc(Control::Pause), [0]);
         assert_eq!(enc(Control::Resume), [1]);
-        assert_eq!(enc(Control::Cancel { reason: String::new() })[0], 2);
-        assert_eq!(enc(Control::PauseFor { why: PauseWhy::User }), [3, 0]);
-        assert_eq!(enc(Control::PauseFor { why: PauseWhy::Metered }), [3, 1]);
-        assert_eq!(enc(Control::PauseFor { why: PauseWhy::CantSave }), [3, 2]);
+        assert_eq!(
+            enc(Control::Cancel {
+                reason: String::new()
+            })[0],
+            2
+        );
+        assert_eq!(
+            enc(Control::PauseFor {
+                why: PauseWhy::User
+            }),
+            [3, 0]
+        );
+        assert_eq!(
+            enc(Control::PauseFor {
+                why: PauseWhy::Metered
+            }),
+            [3, 1]
+        );
+        assert_eq!(
+            enc(Control::PauseFor {
+                why: PauseWhy::CantSave
+            }),
+            [3, 2]
+        );
+        assert_eq!(
+            enc(Control::PauseFor {
+                why: PauseWhy::Failed
+            }),
+            [3, 3]
+        );
     }
 
     proptest! {

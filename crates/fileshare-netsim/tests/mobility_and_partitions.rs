@@ -9,7 +9,9 @@ use common::{
     send_and_accept, spawn_custom_peer, wait_status, write_standard_tree, DEFAULT_CHUNK_SIZE,
 };
 use fileshare_core::{discovery::MemDiscovery, store::Status, transport::Address};
-use fileshare_netsim::{v4, v6, LinkProfile, LossModel, SimInterface, SimNet, SimQuicConfig, SimQuicTransport};
+use fileshare_netsim::{
+    v4, v6, LinkProfile, LossModel, SimInterface, SimNet, SimQuicConfig, SimQuicTransport,
+};
 use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
@@ -30,9 +32,13 @@ async fn address_change_mid_transfer_handover() {
     let (src_path, expected) = write_standard_tree(&a.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
 
     let id = send_and_accept(&a, &b, &src_path, Duration::from_secs(30)).await;
-    wait_status(&b.node, id, Duration::from_secs(60), "initial progress", |t| {
-        t.bytes_done > 150_000
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(60),
+        "initial progress",
+        |t| t.bytes_done > 150_000,
+    )
     .await;
 
     // Simulate Wi-Fi -> Cellular handover: renumber Alice's interface and rebind QUIC socket.
@@ -48,13 +54,21 @@ async fn address_change_mid_transfer_handover() {
     b.node.add_peer_address(a.node.peer_id(), new_addr);
     a.node.announce().await;
 
-    wait_status(&b.node, id, Duration::from_secs(180), "complete after handover", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(180),
+        "complete after handover",
+        |t| t.status == Status::Completed,
+    )
     .await;
-    wait_status(&a.node, id, Duration::from_secs(30), "sender complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &a.node,
+        id,
+        Duration::from_secs(30),
+        "sender complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
 
     assert_terminal_completed(&a.node, &b.node, id);
@@ -136,21 +150,33 @@ async fn multi_interface_ipv4_ipv6_failover() {
 
     let (src_path, expected) = write_standard_tree(&a.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
     let id = send_and_accept(&a, &b, &src_path, Duration::from_secs(30)).await;
-    wait_status(&b.node, id, Duration::from_secs(60), "initial progress", |t| {
-        t.bytes_done > 100_000
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(60),
+        "initial progress",
+        |t| t.bytes_done > 100_000,
+    )
     .await;
 
     // Bring down Bob's primary IPv4 interface; traffic must fail over to IPv6/alt interface!
     net.set_interface_up(hb, "eth0", false);
 
-    wait_status(&b.node, id, Duration::from_secs(240), "failover complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(240),
+        "failover complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
-    wait_status(&a.node, id, Duration::from_secs(30), "sender complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &a.node,
+        id,
+        Duration::from_secs(30),
+        "sender complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
 
     assert_terminal_completed(&a.node, &b.node, id);
@@ -186,13 +212,21 @@ async fn interface_flaps_mid_transfer() {
         tokio::time::sleep(Duration::from_millis(600)).await;
     }
 
-    wait_status(&b.node, id, Duration::from_secs(240), "complete after flaps", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(240),
+        "complete after flaps",
+        |t| t.status == Status::Completed,
+    )
     .await;
-    wait_status(&a.node, id, Duration::from_secs(30), "sender complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &a.node,
+        id,
+        Duration::from_secs(30),
+        "sender complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
 
     assert_terminal_completed(&a.node, &b.node, id);
@@ -220,9 +254,13 @@ async fn run_partition_duration_test(duration: Duration, seed: u64) {
     let (src_path, expected) = write_standard_tree(&a.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
     let id = send_and_accept(&a, &b, &src_path, Duration::from_secs(30)).await;
 
-    wait_status(&b.node, id, Duration::from_secs(60), "pre-partition progress", |t| {
-        t.bytes_done > 80_000
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(60),
+        "pre-partition progress",
+        |t| t.bytes_done > 80_000,
+    )
     .await;
 
     // Partition completely for `duration` of virtual time.
@@ -231,19 +269,35 @@ async fn run_partition_duration_test(duration: Duration, seed: u64) {
 
     let mid_b = b.node.transfer(&id).unwrap();
     let mid_a = a.node.transfer(&id).unwrap();
-    assert_eq!(mid_b.status, Status::Active, "receiver gave up during {duration:?} partition");
-    assert_eq!(mid_a.status, Status::Active, "sender gave up during {duration:?} partition");
+    assert_eq!(
+        mid_b.status,
+        Status::Active,
+        "receiver gave up during {duration:?} partition"
+    );
+    assert_eq!(
+        mid_a.status,
+        Status::Active,
+        "sender gave up during {duration:?} partition"
+    );
     assert!(net.stats().packets_dropped_partition > 0);
 
     // Heal and verify transfer resumes cleanly from persisted progress!
     net.heal(a.host, b.host);
-    wait_status(&b.node, id, Duration::from_secs(300), "post-heal complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &b.node,
+        id,
+        Duration::from_secs(300),
+        "post-heal complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
-    wait_status(&a.node, id, Duration::from_secs(120), "sender post-heal complete", |t| {
-        t.status == Status::Completed
-    })
+    wait_status(
+        &a.node,
+        id,
+        Duration::from_secs(120),
+        "sender post-heal complete",
+        |t| t.status == Status::Completed,
+    )
     .await;
 
     assert_terminal_completed(&a.node, &b.node, id);

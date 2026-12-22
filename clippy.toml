@@ -1,0 +1,8 @@
+# CI fails on any clippy warning. These limits are raised where the default
+# flags shapes that are fine here: tuples of handles returned once at
+# startup, rarely-built enums (UI modals, IPC messages), test helpers with
+# many knobs, and the error type tungstenite's handshake callback dictates.
+type-complexity-threshold = 400
+too-many-arguments-threshold = 9
+enum-variant-size-threshold = 512
+large-error-threshold = 160

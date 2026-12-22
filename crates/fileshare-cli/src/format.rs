@@ -80,23 +80,36 @@ pub fn status_label(status: &Status, paused_local: bool, paused_remote: bool) ->
 
 /// The status line, with why a transfer is not moving when it isn't.
 pub fn transfer_state(t: &TransferSummary) -> String {
-    let mut s = status_label(&t.status, t.paused_local, t.paused_remote && t.remote_pause.is_none());
+    let mut s = status_label(
+        &t.status,
+        t.paused_local,
+        t.paused_remote && t.remote_pause.is_none(),
+    );
     if t.status.is_terminal() {
         return s;
     }
     if t.paused_remote {
         if let Some(why) = t.remote_pause {
-            s.push_str(&format!(" [{}]", remote_pause_text(why, t.peer_name.as_deref())));
+            s.push_str(&format!(
+                " [{}]",
+                remote_pause_text(why, t.peer_name.as_deref())
+            ));
         }
     }
     if let Some(h) = &t.preparing {
-        s = format!("Preparing [reading and hashing the files before offering them: {}]", hashing_text(h));
+        s = format!(
+            "Preparing [reading and hashing the files before offering them: {}]",
+            hashing_text(h)
+        );
     }
     if t.waiting_for_unmetered {
         s.push_str(" [waiting for an unmetered network: `fsh use-metered` to continue anyway]");
     }
     if let Some(h) = &t.checking_progress {
-        s.push_str(&format!(" [checking data from before the restart: {}]", hashing_text(h)));
+        s.push_str(&format!(
+            " [checking data from before the restart: {}]",
+            hashing_text(h)
+        ));
     } else if t.checking {
         s.push_str(" [checking data from before the restart]");
     }
@@ -108,10 +121,18 @@ pub fn transfer_state(t: &TransferSummary) -> String {
 
 /// `42% of 1.2 GiB, file 2 of 5: name`
 pub fn hashing_text(h: &fileshare_core::engine::Hashing) -> String {
-    let pct = if h.bytes_total == 0 { 100.0 } else { h.bytes_done as f64 * 100.0 / h.bytes_total as f64 };
+    let pct = if h.bytes_total == 0 {
+        100.0
+    } else {
+        h.bytes_done as f64 * 100.0 / h.bytes_total as f64
+    };
     let mut s = format!("{pct:.0}% of {}", human_bytes(h.bytes_total));
     if h.files_total > 1 {
-        s.push_str(&format!(", file {} of {}", (h.files_done + 1).min(h.files_total), h.files_total));
+        s.push_str(&format!(
+            ", file {} of {}",
+            (h.files_done + 1).min(h.files_total),
+            h.files_total
+        ));
     }
     if let Some(c) = &h.current {
         s.push_str(&format!(": {c}"));
@@ -123,7 +144,11 @@ pub fn hashing_text(h: &fileshare_core::engine::Hashing) -> String {
 /// sparkline at most `width` wide.
 fn activity_row(label: &str, per_sec: &[u64], total: u64, width: usize) -> String {
     let now = per_sec.last().copied().unwrap_or(0);
-    let avg = if per_sec.is_empty() { 0 } else { per_sec.iter().sum::<u64>() / per_sec.len() as u64 };
+    let avg = if per_sec.is_empty() {
+        0
+    } else {
+        per_sec.iter().sum::<u64>() / per_sec.len() as u64
+    };
     let peak = per_sec.iter().copied().max().unwrap_or(0);
     format!(
         "{label:<11}{:>14}{:>14}{:>14}{:>12}  {}\n",
@@ -143,7 +168,10 @@ pub fn sparkline(values: &[u64], width: usize) -> String {
     }
     let cols = width.min(values.len());
     let per = values.len().div_ceil(cols);
-    let buckets: Vec<u64> = values.chunks(per).map(|c| c.iter().copied().max().unwrap_or(0)).collect();
+    let buckets: Vec<u64> = values
+        .chunks(per)
+        .map(|c| c.iter().copied().max().unwrap_or(0))
+        .collect();
     let max = buckets.iter().copied().max().unwrap_or(0);
     buckets
         .iter()
@@ -160,7 +188,9 @@ pub fn sparkline(values: &[u64], width: usize) -> String {
 /// The activity monitor as text.
 pub fn format_activity(s: &fileshare_core::engine::activity::ActivitySnapshot) -> String {
     let secs = s.per_second.len();
-    let pick = |f: fn(&fileshare_core::engine::activity::ActivitySample) -> u64| s.per_second.iter().map(f).collect::<Vec<u64>>();
+    let pick = |f: fn(&fileshare_core::engine::activity::ActivitySample) -> u64| {
+        s.per_second.iter().map(f).collect::<Vec<u64>>()
+    };
     let mut out = format!(
         "{:<11}{:>14}{:>14}{:>14}{:>12}  last {secs}s\n",
         "",
@@ -169,10 +199,30 @@ pub fn format_activity(s: &fileshare_core::engine::activity::ActivitySnapshot) -
         "peak",
         "total"
     );
-    out.push_str(&activity_row("Download", &pick(|v| v.net_in), s.totals.net_in, 60));
-    out.push_str(&activity_row("Upload", &pick(|v| v.net_out), s.totals.net_out, 60));
-    out.push_str(&activity_row("Disk write", &pick(|v| v.disk_write), s.totals.disk_write, 60));
-    out.push_str(&activity_row("Disk read", &pick(|v| v.disk_read), s.totals.disk_read, 60));
+    out.push_str(&activity_row(
+        "Download",
+        &pick(|v| v.net_in),
+        s.totals.net_in,
+        60,
+    ));
+    out.push_str(&activity_row(
+        "Upload",
+        &pick(|v| v.net_out),
+        s.totals.net_out,
+        60,
+    ));
+    out.push_str(&activity_row(
+        "Disk write",
+        &pick(|v| v.disk_write),
+        s.totals.disk_write,
+        60,
+    ));
+    out.push_str(&activity_row(
+        "Disk read",
+        &pick(|v| v.disk_read),
+        s.totals.disk_read,
+        60,
+    ));
     out
 }
 
@@ -182,10 +232,13 @@ pub fn remote_pause_text(why: fileshare_core::wire::PauseWhy, peer: Option<&str>
     let who = peer.unwrap_or("the other device");
     match why {
         PauseWhy::User => format!("paused on {who}"),
-        PauseWhy::Metered => format!("{who} is on a metered network (mobile data) and waits for Wi-Fi"),
+        PauseWhy::Metered => {
+            format!("{who} is on a metered network (mobile data) and waits for Wi-Fi")
+        }
         PauseWhy::CantSave => {
             format!("{who} can't save the files right now (disk full or folder not writable); it continues once they fix it")
         }
+        PauseWhy::Failed => format!("it failed on {who}; it continues if they retry it there"),
     }
 }
 
@@ -201,13 +254,21 @@ pub fn human_rate(limit: Option<u64>) -> String {
 /// (no limit). k/M/G are powers of 1000; KiB/MiB/GiB of 1024.
 pub fn parse_rate(s: &str) -> Result<Option<u64>, String> {
     let t = s.trim().to_ascii_lowercase();
-    let t = t.strip_suffix("/s").or_else(|| t.strip_suffix("ps")).unwrap_or(&t).trim();
+    let t = t
+        .strip_suffix("/s")
+        .or_else(|| t.strip_suffix("ps"))
+        .unwrap_or(&t)
+        .trim();
     if matches!(t, "off" | "none" | "unlimited" | "0" | "") {
         return Ok(None);
     }
-    let split = t.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(t.len());
+    let split = t
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(t.len());
     let (num, unit) = t.split_at(split);
-    let n: f64 = num.parse().map_err(|_| format!("not a speed: {s:?} (try 2MB/s, 500k or off)"))?;
+    let n: f64 = num
+        .parse()
+        .map_err(|_| format!("not a speed: {s:?} (try 2MB/s, 500k or off)"))?;
     let mult: f64 = match unit.trim() {
         "" | "b" => 1.0,
         "k" | "kb" => 1e3,
@@ -216,7 +277,11 @@ pub fn parse_rate(s: &str) -> Result<Option<u64>, String> {
         "mib" => 1024.0 * 1024.0,
         "g" | "gb" => 1e9,
         "gib" => 1024.0 * 1024.0 * 1024.0,
-        other => return Err(format!("unknown unit {other:?} in {s:?} (use k, MB, MiB ...)")),
+        other => {
+            return Err(format!(
+                "unknown unit {other:?} in {s:?} (use k, MB, MiB ...)"
+            ))
+        }
     };
     let bytes = (n * mult).round();
     if bytes < 1.0 {
@@ -225,8 +290,16 @@ pub fn parse_rate(s: &str) -> Result<Option<u64>, String> {
     Ok(Some(bytes as u64))
 }
 
-fn is_blip_transfer(t: &TransferSummary) -> bool {
-    t.peer_fingerprint.starts_with("blip://")
+/// The other network a transfer goes over, when it isn't FileShare's own:
+/// its name in output, and in a sentence.
+fn foreign_protocol(t: &TransferSummary) -> Option<(&'static str, &'static str)> {
+    if t.peer_fingerprint.starts_with("blip://") {
+        Some(("blip", "Blip"))
+    } else if t.peer_fingerprint.starts_with("bluetooth://") {
+        Some(("bluetooth", "Bluetooth"))
+    } else {
+        None
+    }
 }
 
 pub fn format_transfer_row(t: &TransferSummary) -> String {
@@ -247,10 +320,10 @@ pub fn format_transfer_row(t: &TransferSummary) -> String {
     } else {
         (t.bytes_done as f64 / t.bytes_total as f64) * 100.0
     };
-    let blip = is_blip_transfer(t);
+    let foreign = foreign_protocol(t);
     let paths = if t.paths.is_empty() {
-        if blip {
-            "blip".to_string()
+        if let Some((protocol, _)) = foreign {
+            protocol.to_string()
         } else if t.preparing.is_some() {
             "hashing".to_string()
         } else {
@@ -269,10 +342,9 @@ pub fn format_transfer_row(t: &TransferSummary) -> String {
             })
             .collect::<Vec<_>>()
             .join(",");
-        if blip {
-            format!("blip:{joined}")
-        } else {
-            joined
+        match foreign {
+            Some((protocol, _)) => format!("{protocol}:{joined}"),
+            None => joined,
         }
     };
     format!(
@@ -295,20 +367,23 @@ pub fn format_full_offer(
     dest_override: Option<&Path>,
 ) -> String {
     let mut out = String::new();
-    let blip = is_blip_transfer(t);
     let role = match t.role {
         Role::Sender => "Outbound Offer",
         Role::Receiver => "Incoming Offer",
     };
     out.push_str(&format!("=== {role}: {} ===\n", t.id));
-    if blip {
-        out.push_str("Protocol:    blip\n");
+    if let Some((protocol, name)) = foreign_protocol(t) {
+        out.push_str(&format!("Protocol:    {protocol}\n"));
         out.push_str(&format!(
             "Peer:        {}\n",
             t.peer_name.as_deref().unwrap_or("<unnamed>")
         ));
-        out.push_str(&format!("Blip Peer:   {}\n", t.peer_fingerprint));
-        out.push_str("SAS words:   <none (Blip transfer)>\n");
+        out.push_str(&format!(
+            "{:<12} {}\n",
+            format!("{name} Peer:"),
+            t.peer_fingerprint
+        ));
+        out.push_str(&format!("SAS words:   <none ({name} transfer)>\n"));
     } else {
         out.push_str(&format!(
             "Peer:        {} ({})\n",
@@ -363,7 +438,10 @@ pub fn format_full_offer(
         let mark = if is_selected { "[x]" } else { "[ ]" };
         let mut dest_str = resolved_destination(f, base_dest);
         if f.priority != fileshare_core::store::FilePriority::Normal {
-            dest_str.push_str(&format!("  (priority: {})", format!("{:?}", f.priority).to_lowercase()));
+            dest_str.push_str(&format!(
+                "  (priority: {})",
+                format!("{:?}", f.priority).to_lowercase()
+            ));
         }
         if let Some(why) = &f.failed {
             dest_str.push_str(&format!("\n      ! {why}"));
@@ -433,7 +511,11 @@ pub fn format_peers(peers: &[PeerEntry]) -> String {
             .peer
             .map(|id| id.fingerprint())
             .unwrap_or_else(|| "----".into());
-        let badge = if p.verified { "[verified]" } else { "[unverified]" };
+        let badge = if p.verified {
+            "[verified]"
+        } else {
+            "[unverified]"
+        };
         let auto = if p.auto_accept { " [auto-accept]" } else { "" };
         let name = p.name.as_deref().unwrap_or("<unnamed>");
         let addrs: Vec<&str> = p.addresses.iter().map(|a| a.as_str()).collect();
@@ -486,11 +568,93 @@ pub fn transfer_to_json(t: &TransferSummary) -> serde_json::Value {
     if let Some(obj) = v.as_object_mut() {
         obj.insert("id".into(), serde_json::Value::String(t.id.to_string()));
         obj.insert("peer".into(), serde_json::Value::String(t.peer.to_string()));
-        if is_blip_transfer(t) {
-            obj.insert("protocol".into(), serde_json::Value::String("blip".into()));
+        if let Some((protocol, _)) = foreign_protocol(t) {
+            obj.insert(
+                "protocol".into(),
+                serde_json::Value::String(protocol.into()),
+            );
         }
     }
     v
+}
+
+/// `bluetooth.status`, for people to read.
+pub fn format_bluetooth_status(v: &serde_json::Value) -> String {
+    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+    let yes = |k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
+    let state = |on: bool, problem: Option<String>| match (on, problem) {
+        (true, _) => "on".to_string(),
+        (false, Some(p)) => format!("off ({p})"),
+        (false, None) => "off".to_string(),
+    };
+    let mut out = String::new();
+    let adapter = v.get("adapter").filter(|a| !a.is_null());
+    out.push_str(&format!(
+        "Adapter:     {}\n",
+        match adapter {
+            Some(a) => format!(
+                "{} {}{}",
+                a.get("name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("<unnamed>"),
+                a.get("address").and_then(|x| x.as_str()).unwrap_or(""),
+                if a.get("powered").and_then(|x| x.as_bool()) == Some(true) {
+                    ""
+                } else {
+                    " (off)"
+                }
+            ),
+            None => "none".to_string(),
+        }
+    ));
+    if yes("files") {
+        out.push_str(&format!(
+            "Receiving:   {}\n",
+            state(yes("receiving"), text("receive_problem"))
+        ));
+    } else {
+        out.push_str("Files:       not over Bluetooth on this platform\n");
+    }
+    if yes("discovery") {
+        out.push_str(&format!(
+            "LE discovery: {}\n",
+            state(yes("discovering"), text("discovery_problem"))
+        ));
+    }
+    out
+}
+
+/// `bluetooth.devices`, one per line.
+pub fn format_bluetooth_devices(v: &serde_json::Value) -> String {
+    let list = v.as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        return "No devices that take files over Bluetooth found. --scan also looks for unpaired ones (make them visible first).\n".to_string();
+    }
+    let mut out = String::new();
+    for d in list {
+        let s = |k: &str| d.get(k).and_then(|x| x.as_str()).unwrap_or("");
+        let paired = d.get("paired").and_then(|x| x.as_bool()) == Some(true);
+        out.push_str(&format!(
+            "bluetooth://{}  {:24}  {}{}{}\n",
+            s("address"),
+            if s("name").is_empty() {
+                "<unnamed>"
+            } else {
+                s("name")
+            },
+            if s("kind").is_empty() {
+                "device"
+            } else {
+                s("kind")
+            },
+            if paired { ", paired" } else { "" },
+            match s("peer") {
+                "" => String::new(),
+                peer => format!(", runs FileShare (faster: --to {peer})"),
+            }
+        ));
+    }
+    out
 }
 
 pub fn format_blip_status(st: &BlipStatus) -> String {
@@ -625,19 +789,43 @@ mod activity_tests {
         let mut per_second = vec![ActivitySample::default(); 4];
         per_second[1].net_in = 4096;
         per_second[3].net_in = 2048;
-        let snap = ActivitySnapshot { per_second, totals: ActivitySample { net_in: 9999, ..Default::default() }, uptime_secs: 4 };
+        let snap = ActivitySnapshot {
+            per_second,
+            totals: ActivitySample {
+                net_in: 9999,
+                ..Default::default()
+            },
+            uptime_secs: 4,
+        };
         let text = format_activity(&snap);
         let down = text.lines().find(|l| l.starts_with("Download")).unwrap();
         // now 2 KiB/s, average 1.5 KiB/s, peak 4 KiB/s.
-        assert!(down.contains("2.00 KiB/s") && down.contains("1.50 KiB/s") && down.contains("4.00 KiB/s"), "{down}");
+        assert!(
+            down.contains("2.00 KiB/s")
+                && down.contains("1.50 KiB/s")
+                && down.contains("4.00 KiB/s"),
+            "{down}"
+        );
         assert!(text.contains("Disk write") && text.contains("last 4s"));
     }
 
     #[test]
     fn hashing_progress_reads_naturally() {
-        let h = Hashing { bytes_done: 50, bytes_total: 200, files_done: 1, files_total: 3, current: Some("b.mov".into()) };
+        let h = Hashing {
+            bytes_done: 50,
+            bytes_total: 200,
+            files_done: 1,
+            files_total: 3,
+            current: Some("b.mov".into()),
+        };
         assert_eq!(hashing_text(&h), "25% of 200 B, file 2 of 3: b.mov");
-        let one = Hashing { bytes_done: 0, bytes_total: 0, files_done: 0, files_total: 1, current: None };
+        let one = Hashing {
+            bytes_done: 0,
+            bytes_total: 0,
+            files_done: 0,
+            files_total: 1,
+            current: None,
+        };
         assert_eq!(hashing_text(&one), "100% of 0 B");
     }
 }

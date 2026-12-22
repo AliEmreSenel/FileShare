@@ -6,8 +6,8 @@ use url::Url;
 
 /// Format `fileshare://peer/<peer_id>?a=<addr>&a=...&n=<name>`.
 pub fn format_peer_qr(peer: &PeerId, addresses: &[Address], name: Option<&str>) -> String {
-    let mut url = Url::parse(&format!("fileshare://peer/{peer}"))
-        .expect("peer id is valid URL path");
+    let mut url =
+        Url::parse(&format!("fileshare://peer/{peer}")).expect("peer id is valid URL path");
     {
         let mut pairs = url.query_pairs_mut();
         for addr in addresses {
@@ -25,8 +25,7 @@ pub fn format_peer_qr(peer: &PeerId, addresses: &[Address], name: Option<&str>) 
 
 /// Format `fileshare://code/<code>?a=<addr>&a=...`.
 pub fn format_code_qr(code: &str, addresses: &[Address]) -> String {
-    let mut url = Url::parse(&format!("fileshare://code/{code}"))
-        .expect("code is valid URL path");
+    let mut url = Url::parse(&format!("fileshare://code/{code}")).expect("code is valid URL path");
     {
         let mut pairs = url.query_pairs_mut();
         for addr in addresses {
@@ -77,10 +76,8 @@ pub fn parse_qr_uri(uri: &str) -> Result<ParsedQr> {
                     addresses.push(addr);
                 }
             }
-            "n" => {
-                if !v.is_empty() {
-                    name = Some(v.into_owned());
-                }
+            "n" if !v.is_empty() => {
+                name = Some(v.into_owned());
             }
             _ => {}
         }

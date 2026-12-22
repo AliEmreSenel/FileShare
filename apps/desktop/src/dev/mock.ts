@@ -48,9 +48,11 @@ const data: Record<string, unknown> = {
   get_config: {
     node: { display_name: 'Ali’s iPhone', download_dir: null, chunk_size: 0, max_inflight: 0, keep_partial_on_cancel: false, max_sessions_per_peer: 1 },
     transports: { tcp: true, tcp_bind: '', quic: true, quic_bind: '', relay: true, webrtc: false, blip: true },
-    discovery: { lan: true, rendezvous: true, rendezvous_servers: ['wss://fs.myc.li'], mainline: true, kad: false, nostr: true, nostr_relays: [], blip: true, blip_level: 'full' },
+    discovery: { lan: true, rendezvous: true, rendezvous_servers: ['wss://fs.myc.li'], mainline: true, kad: false, nostr: true, nostr_relays: [], blip: true, blip_level: 'full', bluetooth: true },
+    bluetooth: { receive: false },
     relay: { serve: 'off' },
-    gui: { notify_offers: true, notify_completions: true, mailbox_opt_in: false },
+    mailbox: { enabled: false, max_bytes: 1048576 },
+    gui: { notify_offers: true, notify_completions: true },
   },
   create_code: { code: '42-orbit-maple', qr_uri: 'fileshare://x', qr_svg: '<svg viewBox="0 0 10 10"><rect width="10" height="10" fill="#000"/></svg>' },
   my_qr: { uri: 'fileshare://me', svg: '<svg viewBox="0 0 10 10"><rect width="10" height="10" fill="#000"/></svg>' },
@@ -68,6 +70,19 @@ let cb = 0;
   invoke: async (cmd: string, args?: { seconds?: number; paths?: string[] }) => {
     if (cmd.startsWith('plugin:event|')) return cb;
     if (cmd === 'claim_picked') return args?.paths ?? [];
+    if (cmd === 'call_ext') {
+      const method = (args as { method?: string } | undefined)?.method;
+      if (method === 'bluetooth.status') {
+        return {
+          adapter: { name: 'laptop', address: '00:1A:7D:DA:71:13', powered: true }, files: true, system_share: false,
+          receiving: false, receive_problem: null, discovery: true, discovering: true, discovery_problem: null,
+        };
+      }
+      if (method === 'bluetooth.devices') {
+        return empty ? [] : [{ address: '4C:57:CA:12:34:56', name: 'Galaxy S21', paired: true, kind: 'phone' }];
+      }
+      return null;
+    }
     if (cmd === 'get_activity') {
       // A download that ramps up, with bursts of disk writes behind it.
       const n = args?.seconds ?? 60;

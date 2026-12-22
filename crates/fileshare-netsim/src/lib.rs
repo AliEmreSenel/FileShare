@@ -26,9 +26,14 @@ pub mod rng;
 pub mod socket;
 
 pub use link::{LinkProfile, LossModel};
-pub use mitm::{MaliciousAttack, MaliciousServerPeer, MitmController, MitmStats, MitmStreamPolicy, MitmTransport};
+pub use mitm::{
+    MaliciousAttack, MaliciousServerPeer, MitmController, MitmStats, MitmStreamPolicy,
+    MitmTransport,
+};
 pub use nat::{FirewallPolicy, NatConfig, NatKind, NatRouter, PacketProto};
-pub use net::{v4, v6, HostId, NetStats, PacketMitmConfig, SimInterface, SimNet, SocketId, VpnTunnel};
+pub use net::{
+    v4, v6, HostId, NetStats, PacketMitmConfig, SimInterface, SimNet, SocketId, VpnTunnel,
+};
 pub use quic::{SimQuicConfig, SimQuicTransport, ALPN_FILESHARE_V2};
 pub use relay::{SimRelayServer, SimRelayTransport};
 pub use rng::SimRng;

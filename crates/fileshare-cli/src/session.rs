@@ -55,10 +55,7 @@ pub async fn connect_or_embedded(
 
     let identity = Identity::load_or_create(&state.join("identity.key"))?;
     let mut cfg = fileshare_core::engine::NodeConfig::new(state, download);
-    cfg.display_name = std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .ok()
-        .filter(|s| !s.trim().is_empty());
+    cfg.display_name = fileshare_ipc::hostname();
 
     let tcp: Arc<dyn Transport> = Arc::new(TcpTransport {
         bind: "0.0.0.0:0".parse().expect("valid bind addr"),

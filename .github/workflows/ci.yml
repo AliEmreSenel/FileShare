@@ -52,9 +52,108 @@ jobs:
         run: cargo test --workspace --locked --no-fail-fast
 
       - name: Workspace clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  web:
+    name: Browser client & web app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Browser client tests (vectors, transfers, pool)
+        working-directory: web
+        run: node --test test/*.test.mjs
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: The server's web app is built from the current UI
         run: |
-          cargo clippy --workspace --all-targets --locked
-          cargo clippy -p fileshare-desktop --no-deps --all-targets --locked -- -D warnings
+          (cd apps/desktop && (bun install --frozen-lockfile || bun install))
+          apps/desktop/scripts/build-web.sh
+          if [ -n "$(git status --porcelain -- crates/fileshare-server/static/app)" ]; then
+            git status --short -- crates/fileshare-server/static/app
+            echo "::error::crates/fileshare-server/static/app is out of date: run apps/desktop/scripts/build-web.sh and commit the result"
+            exit 1
+          fi
+
+  e2e:
+    name: End-to-end (real binaries)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build server, daemon and CLI
+        run: cargo build --locked -p fileshare-server -p fileshare-daemon -p fileshare-cli
+
+      - name: Relay, pause, server and receiver crashes
+        run: SIZE_MB=100 BIN=target/debug scripts/e2e-relay.sh
+
+      - name: Relay passes
+        run: BIN=target/debug scripts/e2e-relay-pass.sh
+
+      - name: Peer relays
+        run: BIN=target/debug scripts/e2e-peer-relay.sh
+
+  fuzz:
+    name: Fuzz (short run per target)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@nightly
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      # gen_corpus is the seed generator, not a fuzz target: run it once to
+      # write corpus/<target>/ from real encodings, then fuzz the rest.
+      - name: Generate seed corpora
+        working-directory: fuzz
+        run: cargo run --bin gen_corpus
+
+      - name: Run each target for 60 s
+        working-directory: fuzz
+        run: |
+          for t in $(cargo fuzz list | grep -vx gen_corpus); do
+            echo "::group::$t"
+            mkdir -p "corpus/$t"
+            cargo fuzz run "$t" "corpus/$t" -- -max_total_time=60 -rss_limit_mb=1024
+            echo "::endgroup::"
+          done
+
+      - name: Keep crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+
+  docker:
+    name: Docker image (server)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: fileshare-server:ci
 
   desktop-bundle:
     name: Desktop Bundle (${{ matrix.label }})

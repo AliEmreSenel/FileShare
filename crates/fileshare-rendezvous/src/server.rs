@@ -16,12 +16,7 @@ use axum::{
     http::{header::HOST, request::Parts, HeaderMap},
     routing::MethodRouter,
 };
-use fileshare_core::{
-    discovery::SignedPeerRecord,
-    id::PeerId,
-    store::now_secs,
-    Identity,
-};
+use fileshare_core::{discovery::SignedPeerRecord, id::PeerId, store::now_secs, Identity};
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use std::{
     collections::{HashMap, HashSet},
@@ -52,6 +47,12 @@ pub struct HubConfig {
     pub max_total_records: usize,
     pub max_total_mailbox_bytes: usize,
     pub max_nameplates_per_conn: usize,
+    /// Code lookups that find nothing, per source IP (IPv6 grouped by /64)
+    /// and window. Codes have a million possible nameplates: without this
+    /// limit anyone could sweep them all, learn every holder's addresses
+    /// and burn their codes. 0 = unlimited.
+    pub nameplate_misses_per_ip: u32,
+    pub nameplate_miss_window: Duration,
     /// Open WebSocket sessions across all clients, counted from the first
     /// byte (before authentication). 0 = unlimited.
     pub max_total_connections: usize,
@@ -76,7 +77,10 @@ pub struct TurnIssuer {
 
 impl std::fmt::Debug for TurnIssuer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TurnIssuer").field("urls", &self.urls).field("ttl", &self.ttl).finish_non_exhaustive()
+        f.debug_struct("TurnIssuer")
+            .field("urls", &self.urls)
+            .field("ttl", &self.ttl)
+            .finish_non_exhaustive()
     }
 }
 
@@ -85,10 +89,19 @@ impl TurnIssuer {
         use hmac::{Hmac, Mac};
         let expires = now.saturating_add(self.ttl.as_secs().max(60));
         let username = format!("{expires}:{peer}");
-        let mut mac = Hmac::<sha1::Sha1>::new_from_slice(&self.secret).expect("HMAC takes any key length");
+        let mut mac =
+            Hmac::<sha1::Sha1>::new_from_slice(&self.secret).expect("HMAC takes any key length");
         mac.update(username.as_bytes());
-        let password = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, mac.finalize().into_bytes());
-        TurnCredential { urls: self.urls.clone(), username, password, expires }
+        let password = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            mac.finalize().into_bytes(),
+        );
+        TurnCredential {
+            urls: self.urls.clone(),
+            username,
+            password,
+            expires,
+        }
     }
 }
 
@@ -103,6 +116,8 @@ impl Default for HubConfig {
             max_total_records: 100_000,
             max_total_mailbox_bytes: 256 * 1024 * 1024,
             max_nameplates_per_conn: 8,
+            nameplate_misses_per_ip: 20,
+            nameplate_miss_window: Duration::from_secs(600),
             max_total_connections: 10_000,
             max_connections_per_ip: 64,
             trust_proxy_headers: false,
@@ -217,9 +232,17 @@ impl RelayPolicyConfig {
         let require = match self.require.as_str() {
             "either" | "" => RelayRequire::Either,
             "both" => RelayRequire::Both,
-            other => return Err(format!("relay require must be \"either\" or \"both\", not {other:?}")),
+            other => {
+                return Err(format!(
+                    "relay require must be \"either\" or \"both\", not {other:?}"
+                ))
+            }
         };
-        let trusted_issuers = self.trusted_issuers.iter().map(|s| parse(s)).collect::<Result<_, _>>()?;
+        let trusted_issuers = self
+            .trusted_issuers
+            .iter()
+            .map(|s| parse(s))
+            .collect::<Result<_, _>>()?;
         let mut peers = HashMap::new();
         for (k, v) in &self.peers {
             peers.insert(
@@ -387,6 +410,8 @@ struct HubState {
     usage: HashMap<PeerId, Usage>,
     open_sessions: usize,
     sessions_per_ip: HashMap<IpAddr, usize>,
+    /// Failed code lookups per source IP: (window start, misses).
+    nameplate_misses: HashMap<IpAddr, (u64, u32)>,
 }
 
 /// What a connected peer may do on the relay, fixed at authentication.
@@ -429,7 +454,8 @@ impl Usage {
     }
 
     fn over(&self, g: &Grant) -> bool {
-        g.daily.is_some_and(|l| self.day_bytes >= l) || g.monthly.is_some_and(|l| self.month_bytes >= l)
+        g.daily.is_some_and(|l| self.day_bytes >= l)
+            || g.monthly.is_some_and(|l| self.month_bytes >= l)
     }
 }
 
@@ -481,6 +507,9 @@ impl HubState {
         self.total_mailbox_bytes = self.total_mailbox_bytes.saturating_sub(removed_bytes);
         let month = month_index(now);
         self.usage.retain(|_, u| u.month == month);
+        // Windows are at most an hour long (see `nameplate_lookup_allowed`).
+        self.nameplate_misses
+            .retain(|_, (start, _)| now.saturating_sub(*start) < 3600);
     }
 
     fn peer_channel_count(&self, peer: &PeerId) -> usize {
@@ -507,8 +536,10 @@ impl HubState {
 
     fn remove_relay_by_id(&mut self, relay_id: u64) -> Option<(u64, u32, u64, u32)> {
         let pair = self.relays.remove(&relay_id)?;
-        self.relay_index.remove(&(pair.opener_conn, pair.opener_chan));
-        self.relay_index.remove(&(pair.target_conn, pair.target_chan));
+        self.relay_index
+            .remove(&(pair.opener_conn, pair.opener_chan));
+        self.relay_index
+            .remove(&(pair.target_conn, pair.target_chan));
         Some((
             pair.opener_conn,
             pair.opener_chan,
@@ -597,6 +628,21 @@ impl Hub {
         })
     }
 
+    /// Whether `ip` may look up another code (see
+    /// [`HubConfig::nameplate_misses_per_ip`]).
+    fn nameplate_lookup_allowed(&self, st: &HubState, ip: &IpAddr, now: u64) -> bool {
+        let limit = self.config.nameplate_misses_per_ip;
+        // Unspecified addresses come from transports without peer info.
+        if limit == 0 || ip.is_unspecified() {
+            return true;
+        }
+        let window = self.config.nameplate_miss_window.as_secs().clamp(1, 3600);
+        match st.nameplate_misses.get(ip) {
+            Some((start, misses)) => now.saturating_sub(*start) >= window || *misses < limit,
+            None => true,
+        }
+    }
+
     fn take_session_slot(&self, addr: SocketAddr) -> Result<SessionSlot<'_>, &'static str> {
         let ip = ip_key(addr.ip());
         let mut st = self.state.lock().unwrap();
@@ -615,7 +661,10 @@ impl Hub {
         }
         st.open_sessions += 1;
         *st.sessions_per_ip.entry(ip).or_insert(0) += 1;
-        Ok(SessionSlot { state: &self.state, ip })
+        Ok(SessionSlot {
+            state: &self.state,
+            ip,
+        })
     }
 
     /// Work out what `peer` may do, from the policy and any passes it sent.
@@ -687,7 +736,13 @@ impl Hub {
         let Some(issuer) = self.config.turn.as_ref().filter(|t| !t.urls.is_empty()) else {
             return Vec::new();
         };
-        let allowed = self.state.lock().unwrap().grants.get(peer).is_some_and(|g| g.authorized_at(now));
+        let allowed = self
+            .state
+            .lock()
+            .unwrap()
+            .grants
+            .get(peer)
+            .is_some_and(|g| g.authorized_at(now));
         if allowed {
             vec![issuer.credential(peer, now)]
         } else {
@@ -716,7 +771,12 @@ impl Hub {
         let now = now_secs();
         let mut st = self.state.lock().unwrap();
         for r in records {
-            let mut u = Usage { day: r.day, day_bytes: r.day_bytes, month: r.month, month_bytes: r.month_bytes };
+            let mut u = Usage {
+                day: r.day,
+                day_bytes: r.day_bytes,
+                month: r.month,
+                month_bytes: r.month_bytes,
+            };
             u.roll(now);
             if u.day_bytes > 0 || u.month_bytes > 0 {
                 st.usage.insert(r.peer, u);
@@ -786,8 +846,7 @@ impl Hub {
         };
         if let Some(tx) = data_tx {
             if let Ok(json) = msg.encode_json() {
-                if let Err(mpsc::error::TrySendError::Full(out)) =
-                    tx.try_send(Outbound::Text(json))
+                if let Err(mpsc::error::TrySendError::Full(out)) = tx.try_send(Outbound::Text(json))
                 {
                     tokio::spawn(async move {
                         let _ = tx.send(out).await;
@@ -869,35 +928,36 @@ impl Hub {
             }
         };
 
-        let (authed_peer, passes) = match tokio::time::timeout(self.config.auth_timeout, auth_fut).await {
-            Ok(Ok(v)) => v,
-            Ok(Err(reason)) => {
-                if let Ok(err_json) = (ServerMsg::Error {
-                    id: None,
-                    code: "auth_failed".into(),
-                    message: reason,
-                })
-                .encode_json()
-                {
-                    let _ = stream.send(HubFrame::Text(err_json)).await;
+        let (authed_peer, passes) =
+            match tokio::time::timeout(self.config.auth_timeout, auth_fut).await {
+                Ok(Ok(v)) => v,
+                Ok(Err(reason)) => {
+                    if let Ok(err_json) = (ServerMsg::Error {
+                        id: None,
+                        code: "auth_failed".into(),
+                        message: reason,
+                    })
+                    .encode_json()
+                    {
+                        let _ = stream.send(HubFrame::Text(err_json)).await;
+                    }
+                    let _ = stream.close().await;
+                    return;
                 }
-                let _ = stream.close().await;
-                return;
-            }
-            Err(_) => {
-                if let Ok(err_json) = (ServerMsg::Error {
-                    id: None,
-                    code: "auth_timeout".into(),
-                    message: "authentication timed out".into(),
-                })
-                .encode_json()
-                {
-                    let _ = stream.send(HubFrame::Text(err_json)).await;
+                Err(_) => {
+                    if let Ok(err_json) = (ServerMsg::Error {
+                        id: None,
+                        code: "auth_timeout".into(),
+                        message: "authentication timed out".into(),
+                    })
+                    .encode_json()
+                    {
+                        let _ = stream.send(HubFrame::Text(err_json)).await;
+                    }
+                    let _ = stream.close().await;
+                    return;
                 }
-                let _ = stream.close().await;
-                return;
-            }
-        };
+            };
 
         let (ctl_tx, mut ctl_rx) = mpsc::channel::<Outbound>(OUTBOUND_CTL_CAP);
         let (data_tx, mut data_rx) = mpsc::channel::<Outbound>(OUTBOUND_DATA_CAP);
@@ -1230,11 +1290,37 @@ impl Hub {
                 let records = {
                     let mut st = self.state.lock().unwrap();
                     st.purge_expired(now);
-                    st.nameplates
+                    let ip = st.conns.get(&conn_id).map(|c| ip_key(c.addr.ip()));
+                    if let Some(ip) = ip.filter(|ip| !self.nameplate_lookup_allowed(&st, ip, now)) {
+                        drop(st);
+                        tracing::debug!(%ip, "code lookups rate-limited");
+                        self.send_ctl(
+                            conn_id,
+                            ServerMsg::Error {
+                                id: Some(id),
+                                code: "rate_limited".into(),
+                                message: "too many codes that don't exist were looked up from this address; try again in a few minutes".into(),
+                            },
+                        );
+                        return;
+                    }
+                    let found: Vec<B64Bytes> = st
+                        .nameplates
                         .get(&nameplate)
                         .and_then(|slot| st.records.get(&slot.peer))
                         .map(|r| vec![B64Bytes(r.wire.clone())])
-                        .unwrap_or_default()
+                        .unwrap_or_default();
+                    if found.is_empty() {
+                        if let Some(ip) = ip {
+                            let window = self.config.nameplate_miss_window.as_secs().clamp(1, 3600);
+                            let e = st.nameplate_misses.entry(ip).or_insert((now, 0));
+                            if now.saturating_sub(e.0) >= window {
+                                *e = (now, 0);
+                            }
+                            e.1 = e.1.saturating_add(1);
+                        }
+                    }
+                    found
                 };
                 self.send_ctl(conn_id, ServerMsg::Records { id, records });
             }
@@ -1326,7 +1412,11 @@ impl Hub {
                     hub.send_ctl(conn_id, ServerMsg::RelayClose { chan });
                     hub.send_ctl(
                         conn_id,
-                        ServerMsg::Error { id: None, code: code.into(), message: message.into() },
+                        ServerMsg::Error {
+                            id: None,
+                            code: code.into(),
+                            message: message.into(),
+                        },
                     );
                 };
                 let max_total = self.config.relay.max_total_channels;
@@ -1337,7 +1427,11 @@ impl Hub {
                 }
                 let Some(og) = st.grants.get(&peer).cloned() else {
                     drop(st);
-                    refuse(self, "relay_forbidden", "no relay grant for this connection");
+                    refuse(
+                        self,
+                        "relay_forbidden",
+                        "no relay grant for this connection",
+                    );
                     return;
                 };
                 if og.denied {
@@ -1359,10 +1453,7 @@ impl Hub {
                     );
                     return;
                 }
-                let target_conn = st
-                    .peer_conns
-                    .get(&to)
-                    .and_then(|v| v.last().copied());
+                let target_conn = st.peer_conns.get(&to).and_then(|v| v.last().copied());
                 let Some(target_conn) = target_conn else {
                     drop(st);
                     self.send_ctl(conn_id, ServerMsg::RelayClose { chan });
@@ -1475,32 +1566,39 @@ impl Hub {
                 let close_other = {
                     let mut st = self.state.lock().unwrap();
                     let rid = st.relay_index.get(&(conn_id, chan)).copied();
-                    rid.and_then(|id| st.remove_relay_by_id(id)).map(
-                        |(oc, ochan, tc, tchan)| {
+                    rid.and_then(|id| st.remove_relay_by_id(id))
+                        .map(|(oc, ochan, tc, tchan)| {
                             if oc == conn_id {
                                 (tc, tchan)
                             } else {
                                 (oc, ochan)
                             }
-                        },
-                    )
+                        })
                 };
                 if let Some((other_conn, other_chan)) = close_other {
-                    self.send_ordered_with_data(other_conn, ServerMsg::RelayClose { chan: other_chan });
+                    self.send_ordered_with_data(
+                        other_conn,
+                        ServerMsg::RelayClose { chan: other_chan },
+                    );
                 }
             }
             ClientMsg::Probe { id, port } => {
                 let (ctl_tx, ip) = {
                     let st = self.state.lock().unwrap();
-                    let Some(c) = st.conns.get(&conn_id) else { return };
+                    let Some(c) = st.conns.get(&conn_id) else {
+                        return;
+                    };
                     let v = (c.ctl_tx.clone(), c.addr.ip());
                     drop(st);
                     if port == 0 || !self.probing.lock().unwrap().insert(conn_id) {
-                        self.send_ctl(conn_id, ServerMsg::Error {
-                            id: Some(id),
-                            code: "busy".into(),
-                            message: "one probe at a time, to a non-zero port".into(),
-                        });
+                        self.send_ctl(
+                            conn_id,
+                            ServerMsg::Error {
+                                id: Some(id),
+                                code: "busy".into(),
+                                message: "one probe at a time, to a non-zero port".into(),
+                            },
+                        );
                         return;
                     }
                     v
@@ -1513,7 +1611,12 @@ impl Hub {
                         Err(e) => (format!("wss://{target}/v2/ws"), None, Some(e)),
                     };
                     probing.lock().unwrap().remove(&conn_id);
-                    let msg = ServerMsg::Probe { id, target: target_url, server, error };
+                    let msg = ServerMsg::Probe {
+                        id,
+                        target: target_url,
+                        server,
+                        error,
+                    };
                     if let Ok(json) = msg.encode_json() {
                         let _ = ctl_tx.send(Outbound::Text(json)).await;
                     }
@@ -1558,7 +1661,11 @@ impl Hub {
                     Some(usage) => self.send_ctl(conn_id, ServerMsg::RelayUsage { id, usage }),
                     None => self.send_ctl(
                         conn_id,
-                        ServerMsg::Error { id: Some(id), code: "not_found".into(), message: "no session".into() },
+                        ServerMsg::Error {
+                            id: Some(id),
+                            code: "not_found".into(),
+                            message: "no session".into(),
+                        },
                     ),
                 }
             }
@@ -1869,9 +1976,11 @@ impl Hub {
             return;
         };
 
-        let send_res =
-            tokio::time::timeout(RELAY_FORWARD_TIMEOUT, data_tx.send(Outbound::Binary(out_frame)))
-                .await;
+        let send_res = tokio::time::timeout(
+            RELAY_FORWARD_TIMEOUT,
+            data_tx.send(Outbound::Binary(out_frame)),
+        )
+        .await;
         if !matches!(send_res, Ok(Ok(()))) {
             let removed = self.state.lock().unwrap().remove_relay_by_id(rid);
             if let Some((oc, ochan, tc, tchan)) = removed {
@@ -1944,7 +2053,9 @@ where
     S: Clone + Send + Sync + 'static,
 {
     axum::routing::get(
-        move |ws: WebSocketUpgrade, MaybeConnectInfo(addr): MaybeConnectInfo, headers: HeaderMap| {
+        move |ws: WebSocketUpgrade,
+              MaybeConnectInfo(addr): MaybeConnectInfo,
+              headers: HeaderMap| {
             let hub = hub.clone();
             async move {
                 let host = headers

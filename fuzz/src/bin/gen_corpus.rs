@@ -257,6 +257,7 @@ fn main() {
             ClientMsg::Auth {
                 peer: sender.peer_id(),
                 sig: B64Bytes(vec![0x55; 64]),
+                passes: Vec::new(),
             },
         ),
         (

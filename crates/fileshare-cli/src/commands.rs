@@ -2,9 +2,10 @@
 
 use crate::{
     format::{
-        format_blip_devices, format_blip_status, format_full_offer, format_nearby, format_peers,
-        format_status, format_transfer_row, peer_entry_to_json, peer_record_to_json,
-        render_qr_unicode, status_to_json, transfer_to_json,
+        format_blip_devices, format_blip_status, format_bluetooth_devices, format_bluetooth_status,
+        format_full_offer, format_nearby, format_peers, format_status, format_transfer_row,
+        peer_entry_to_json, peer_record_to_json, render_qr_unicode, status_to_json,
+        transfer_to_json,
     },
     session::connect_or_embedded,
 };
@@ -208,6 +209,9 @@ pub enum Command {
     Blip(BlipCmd),
     /// Relay passes and relay usage.
     Relay(crate::relay::RelayCmd),
+    /// What Bluetooth does here, and devices that take files over it
+    /// (send with `fsh send FILE --to bluetooth://ADDRESS`).
+    Bluetooth(BluetoothCmd),
     /// Manage multiple local device identities (`fsh id list|create|rename|delete|default`).
     #[command(visible_alias = "identity")]
     Id(IdCmd),
@@ -345,6 +349,24 @@ pub enum ConfigSub {
 }
 
 #[derive(Debug, Args)]
+pub struct BluetoothCmd {
+    #[command(subcommand)]
+    pub sub: Option<BluetoothSub>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BluetoothSub {
+    /// The adapter, and whether receiving and LE discovery run.
+    Status,
+    /// Devices files can be sent to: paired ones, and with --scan any
+    /// others nearby (takes a few seconds).
+    Devices {
+        #[arg(long)]
+        scan: bool,
+    },
+}
+
+#[derive(Debug, Args)]
 pub struct BlipCmd {
     #[command(subcommand)]
     pub sub: BlipSub,
@@ -478,7 +500,16 @@ async fn execute(cli: Cli) -> Result<(), String> {
             }
         }
         Command::Receive { code, dir, ttl } => {
-            handle_receive(b.clone(), code, dir, ttl, cli.yes, cli.json, !session.embedded).await
+            handle_receive(
+                b.clone(),
+                code,
+                dir,
+                ttl,
+                cli.yes,
+                cli.json,
+                !session.embedded,
+            )
+            .await
         }
         Command::Accept { id, only, to } => {
             let tid = parse_transfer_id(&id)?;
@@ -492,7 +523,10 @@ async fn execute(cli: Cli) -> Result<(), String> {
             }
             if !cli.yes {
                 if cli.json {
-                    return Err("interactive confirmation required before accepting (re-run with --yes)".into());
+                    return Err(
+                        "interactive confirmation required before accepting (re-run with --yes)"
+                            .into(),
+                    );
                 }
                 if !prompt_confirm("Accept this transfer? [y/N] ")? {
                     println!("Aborted.");
@@ -518,12 +552,20 @@ async fn execute(cli: Cli) -> Result<(), String> {
         Command::Reject { id, reason } => {
             let tid = parse_transfer_id(&id)?;
             b.reject(tid, reason).await.map_err(|e| e.to_string())?;
-            print_ok(cli.json, &serde_json::json!({ "ok": true, "id": tid.to_string() }), &format!("Rejected {tid}."))
+            print_ok(
+                cli.json,
+                &serde_json::json!({ "ok": true, "id": tid.to_string() }),
+                &format!("Rejected {tid}."),
+            )
         }
         Command::Pause { id } => {
             let tid = parse_transfer_id(&id)?;
             b.pause(tid).await.map_err(|e| e.to_string())?;
-            print_ok(cli.json, &serde_json::json!({ "ok": true, "id": tid.to_string() }), &format!("Paused {tid}."))
+            print_ok(
+                cli.json,
+                &serde_json::json!({ "ok": true, "id": tid.to_string() }),
+                &format!("Paused {tid}."),
+            )
         }
         Command::Resume { id, no_wait } => {
             let tid = parse_transfer_id(&id)?;
@@ -559,44 +601,75 @@ async fn execute(cli: Cli) -> Result<(), String> {
         Command::Limit { id, rate } => {
             let tid = parse_transfer_id(&id)?;
             let limit = crate::format::parse_rate(&rate)?;
-            b.transfers_set_limit(tid, limit).await.map_err(|e| e.to_string())?;
+            b.transfers_set_limit(tid, limit)
+                .await
+                .map_err(|e| e.to_string())?;
             print_ok(
                 cli.json,
                 &serde_json::json!({ "ok": true, "id": tid.to_string(), "limit": limit }),
-                &format!("Speed limit for {tid}: {}.", crate::format::human_rate(limit)),
+                &format!(
+                    "Speed limit for {tid}: {}.",
+                    crate::format::human_rate(limit)
+                ),
             )
         }
-        Command::Priority { id, priority, files } => {
+        Command::Priority {
+            id,
+            priority,
+            files,
+        } => {
             let tid = parse_transfer_id(&id)?;
-            let prio: fileshare_core::store::FilePriority = serde_json::from_value(serde_json::json!(priority.to_lowercase()))
-                .map_err(|_| format!("unknown priority {priority:?}: use high, normal, low or skip"))?;
+            let prio: fileshare_core::store::FilePriority = serde_json::from_value(
+                serde_json::json!(priority.to_lowercase()),
+            )
+            .map_err(|_| format!("unknown priority {priority:?}: use high, normal, low or skip"))?;
             let t = b.transfers_get(tid).await.map_err(|e| e.to_string())?;
             let indices = pick_files(&t, &files)?;
-            b.transfers_set_priority(tid, indices.clone(), prio).await.map_err(|e| e.to_string())?;
+            b.transfers_set_priority(tid, indices.clone(), prio)
+                .await
+                .map_err(|e| e.to_string())?;
             print_ok(
                 cli.json,
                 &serde_json::json!({ "ok": true, "id": tid.to_string(), "files": indices, "priority": prio }),
-                &format!("Set {} file(s) of {tid} to {}.", indices.len(), priority.to_lowercase()),
+                &format!(
+                    "Set {} file(s) of {tid} to {}.",
+                    indices.len(),
+                    priority.to_lowercase()
+                ),
             )
         }
         Command::UseMetered { id, no } => {
             let tid = parse_transfer_id(&id)?;
-            b.transfers_allow_metered(tid, !no).await.map_err(|e| e.to_string())?;
+            b.transfers_allow_metered(tid, !no)
+                .await
+                .map_err(|e| e.to_string())?;
             let msg = if no {
                 format!("{tid} will wait for an unmetered network again.")
             } else {
                 format!("{tid} may now use metered networks (mobile data).")
             };
-            print_ok(cli.json, &serde_json::json!({ "ok": true, "id": tid.to_string(), "allow": !no }), &msg)
+            print_ok(
+                cli.json,
+                &serde_json::json!({ "ok": true, "id": tid.to_string(), "allow": !no }),
+                &msg,
+            )
         }
-        Command::Limits { up, down, pause_on_metered } => {
+        Command::Limits {
+            up,
+            down,
+            pause_on_metered,
+        } => {
             if let Some(up) = up {
                 let v = crate::format::parse_rate(&up)?;
-                b.config_set("node.upload_limit".into(), serde_json::json!(v)).await.map_err(|e| e.to_string())?;
+                b.config_set("node.upload_limit".into(), serde_json::json!(v))
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
             if let Some(down) = down {
                 let v = crate::format::parse_rate(&down)?;
-                b.config_set("node.download_limit".into(), serde_json::json!(v)).await.map_err(|e| e.to_string())?;
+                b.config_set("node.download_limit".into(), serde_json::json!(v))
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
             if let Some(p) = pause_on_metered {
                 let on = match p.to_lowercase().as_str() {
@@ -604,7 +677,9 @@ async fn execute(cli: Cli) -> Result<(), String> {
                     "off" | "no" | "false" => false,
                     _ => return Err(format!("--pause-on-metered takes on or off, not {p:?}")),
                 };
-                b.config_set("node.pause_on_metered".into(), serde_json::json!(on)).await.map_err(|e| e.to_string())?;
+                b.config_set("node.pause_on_metered".into(), serde_json::json!(on))
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
             let st = b.status().await.map_err(|e| e.to_string())?;
             print_ok(
@@ -615,7 +690,11 @@ async fn execute(cli: Cli) -> Result<(), String> {
                     crate::format::human_rate(st.limits.upload),
                     crate::format::human_rate(st.limits.download),
                     if st.metered { "metered" } else { "not metered" },
-                    if st.pause_on_metered { " (transfers wait on metered networks)" } else { "" },
+                    if st.pause_on_metered {
+                        " (transfers wait on metered networks)"
+                    } else {
+                        ""
+                    },
                 ),
             )
         }
@@ -701,12 +780,42 @@ async fn execute(cli: Cli) -> Result<(), String> {
         Command::Config(cmd) => handle_config(b.clone(), cmd, cli.json).await,
         Command::Blip(cmd) => handle_blip(b.clone(), cmd, cli.json).await,
         Command::Relay(cmd) => crate::relay::handle_relay(b.clone(), cmd, cli.json).await,
+        Command::Bluetooth(cmd) => handle_bluetooth(b.clone(), cmd, cli.json).await,
         Command::Id(cmd) => handle_id(b.clone(), cmd, cli.json).await,
         Command::Daemon(_) => unreachable!(),
     };
 
     session.finish().await;
     res
+}
+
+async fn handle_bluetooth(
+    b: Arc<dyn Backend>,
+    cmd: BluetoothCmd,
+    json: bool,
+) -> Result<(), String> {
+    let (method, params) = match cmd.sub.unwrap_or(BluetoothSub::Status) {
+        BluetoothSub::Status => ("bluetooth.status", serde_json::Value::Null),
+        BluetoothSub::Devices { scan } => {
+            ("bluetooth.devices", serde_json::json!({ "scan": scan }))
+        }
+    };
+    let v = b
+        .call_ext(method, params)
+        .await
+        .map_err(|e| e.to_string())?;
+    if json {
+        return print_json(&v);
+    }
+    print!(
+        "{}",
+        if method == "bluetooth.status" {
+            format_bluetooth_status(&v)
+        } else {
+            format_bluetooth_devices(&v)
+        }
+    );
+    Ok(())
 }
 
 async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<(), String> {
@@ -790,7 +899,11 @@ async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<
             };
             let preferred_identity = identity.map(|s| {
                 let t = s.trim().to_string();
-                if t.is_empty() { None } else { Some(t) }
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t)
+                }
             });
             b.peers_update(PeersUpdateParams {
                 peer: peer_id,
@@ -825,11 +938,26 @@ fn pick_files(t: &TransferSummary, wanted: &[String]) -> Result<Vec<u32>, String
                 continue;
             }
         }
-        let hits: Vec<u32> = t.files.iter().filter(|f| f.path.ends_with(w.as_str())).map(|f| f.index).collect();
+        let hits: Vec<u32> = t
+            .files
+            .iter()
+            .filter(|f| f.path.ends_with(w.as_str()))
+            .map(|f| f.index)
+            .collect();
         match hits.len() {
-            0 => return Err(format!("no file in {} matches {w:?} (see `fsh show {}`)", t.id, t.id)),
+            0 => {
+                return Err(format!(
+                    "no file in {} matches {w:?} (see `fsh show {}`)",
+                    t.id, t.id
+                ))
+            }
             1 => out.push(hits[0]),
-            n => return Err(format!("{w:?} matches {n} files; use the numbers from `fsh show {}`", t.id)),
+            n => {
+                return Err(format!(
+                    "{w:?} matches {n} files; use the numbers from `fsh show {}`",
+                    t.id
+                ))
+            }
         }
     }
     Ok(out)
@@ -954,7 +1082,10 @@ async fn handle_qr(b: Arc<dyn Backend>, cmd: QrCmd, json: bool) -> Result<(), St
             print_ok(
                 json,
                 &serde_json::json!({ "peer": peer.to_string() }),
-                &format!("Imported and verified peer {peer} ({}).", peer.fingerprint()),
+                &format!(
+                    "Imported and verified peer {peer} ({}).",
+                    peer.fingerprint()
+                ),
             )
         }
     }
@@ -975,9 +1106,12 @@ async fn handle_config(b: Arc<dyn Backend>, cmd: ConfigCmd, json: bool) -> Resul
             Ok(())
         }
         ConfigSub::Set { key, value } => {
-            let parsed_val: serde_json::Value = serde_json::from_str(&value)
-                .unwrap_or_else(|_| serde_json::Value::String(value));
-            let val = b.config_set(key, parsed_val).await.map_err(|e| e.to_string())?;
+            let parsed_val: serde_json::Value =
+                serde_json::from_str(&value).unwrap_or(serde_json::Value::String(value));
+            let val = b
+                .config_set(key, parsed_val)
+                .await
+                .map_err(|e| e.to_string())?;
             if json {
                 print_json(&val)?;
             } else {
@@ -1062,7 +1196,10 @@ async fn handle_blip(b: Arc<dyn Backend>, cmd: BlipCmd, json: bool) -> Result<()
             Ok(())
         }
         BlipSub::Search { query, limit } => {
-            let list = b.blip_search(query, limit).await.map_err(|e| e.to_string())?;
+            let list = b
+                .blip_search(query, limit)
+                .await
+                .map_err(|e| e.to_string())?;
             if json {
                 print_json(&list)?;
             } else {
@@ -1420,36 +1557,34 @@ async fn handle_daemon(
 ) -> Result<(), String> {
     let endpoint = resolve_endpoint(socket, state_dir);
     match cmd.sub {
-        DaemonSub::Status => {
-            match IpcBackend::connect(endpoint.clone()).await {
-                Ok(client) => {
-                    let st = client.status().await.map_err(|e| e.to_string())?;
-                    if json {
-                        print_json(&serde_json::json!({
-                            "running": true,
-                            "endpoint": endpoint.to_string(),
-                            "status": status_to_json(&st),
-                        }))?;
-                    } else {
-                        println!("Daemon is running at {endpoint}");
-                        print!("{}", format_status(&st));
-                    }
-                    Ok(())
+        DaemonSub::Status => match IpcBackend::connect(endpoint.clone()).await {
+            Ok(client) => {
+                let st = client.status().await.map_err(|e| e.to_string())?;
+                if json {
+                    print_json(&serde_json::json!({
+                        "running": true,
+                        "endpoint": endpoint.to_string(),
+                        "status": status_to_json(&st),
+                    }))?;
+                } else {
+                    println!("Daemon is running at {endpoint}");
+                    print!("{}", format_status(&st));
                 }
-                Err(e) if e.is_not_running() => {
-                    if json {
-                        print_json(&serde_json::json!({
-                            "running": false,
-                            "endpoint": endpoint.to_string(),
-                        }))?;
-                    } else {
-                        println!("Daemon is not running (endpoint: {endpoint}).");
-                    }
-                    Ok(())
-                }
-                Err(e) => Err(e.to_string()),
+                Ok(())
             }
-        }
+            Err(e) if e.is_not_running() => {
+                if json {
+                    print_json(&serde_json::json!({
+                        "running": false,
+                        "endpoint": endpoint.to_string(),
+                    }))?;
+                } else {
+                    println!("Daemon is not running (endpoint: {endpoint}).");
+                }
+                Ok(())
+            }
+            Err(e) => Err(e.to_string()),
+        },
         DaemonSub::Stop => {
             let client = IpcBackend::connect(endpoint.clone())
                 .await
@@ -1601,7 +1736,11 @@ fn transfer_pb_msg(t: &TransferSummary) -> String {
         return format!("{} [preparing: {}]", t.id, crate::format::hashing_text(h));
     }
     if let Some(h) = &t.checking_progress {
-        return format!("{} [checking saved data: {}]", t.id, crate::format::hashing_text(h));
+        return format!(
+            "{} [checking saved data: {}]",
+            t.id,
+            crate::format::hashing_text(h)
+        );
     }
     let path = t
         .paths
@@ -1649,10 +1788,7 @@ fn absolutize_path(p: PathBuf) -> Result<PathBuf, String> {
 fn resolve_abs_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     paths
         .iter()
-        .map(|p| {
-            std::fs::canonicalize(p)
-                .map_err(|e| format!("invalid path {}: {e}", p.display()))
-        })
+        .map(|p| std::fs::canonicalize(p).map_err(|e| format!("invalid path {}: {e}", p.display())))
         .collect()
 }
 
@@ -1708,11 +1844,7 @@ fn print_ok<T: serde::Serialize>(json: bool, val: &T, human: &str) -> Result<(),
 mod tests {
     use super::*;
     use fileshare_core::{
-        engine::FileSummary,
-        store::Status,
-        transport::LinkInfo,
-        wire::Role,
-        Identity,
+        engine::FileSummary, store::Status, transport::LinkInfo, wire::Role, Identity,
     };
 
     #[test]

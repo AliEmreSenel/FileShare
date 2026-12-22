@@ -87,8 +87,11 @@ impl AsyncUdpSocket for SimUdpSocket {
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
         if let Some(seg) = transmit.segment_size {
             for chunk in transmit.contents.chunks(seg.max(1)) {
-                self.net
-                    .send_packet(self.id, transmit.destination, Bytes::copy_from_slice(chunk))?;
+                self.net.send_packet(
+                    self.id,
+                    transmit.destination,
+                    Bytes::copy_from_slice(chunk),
+                )?;
             }
         } else {
             self.net.send_packet(
@@ -374,7 +377,8 @@ impl SimTcpStream {
         } else {
             IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
         };
-        let (sock_id, local_addr) = net.bind_socket(host, PacketProto::Tcp, SocketAddr::new(bind_ip, 0))?;
+        let (sock_id, local_addr) =
+            net.bind_socket(host, PacketProto::Tcp, SocketAddr::new(bind_ip, 0))?;
         let conn_id = net.fork_rng().next_u64().max(1);
         let shared = Arc::new(Mutex::new(TcpConnShared::new()));
         let tx_notify = Arc::new(Notify::new());
@@ -384,16 +388,11 @@ impl SimTcpStream {
         // Socket reader forwarding valid segments for `conn_id`.
         let net_r = net.clone();
         tokio::spawn(async move {
-            loop {
-                match recv_socket_packet(&net_r, sock_id).await {
-                    Ok(pkt) => {
-                        if let Some(seg) = TcpSeg::decode(&pkt.payload) {
-                            if seg.conn_id == conn_id && rx_tx.send((pkt.src, seg)).is_err() {
-                                break;
-                            }
-                        }
+            while let Ok(pkt) = recv_socket_packet(&net_r, sock_id).await {
+                if let Some(seg) = TcpSeg::decode(&pkt.payload) {
+                    if seg.conn_id == conn_id && rx_tx.send((pkt.src, seg)).is_err() {
+                        break;
                     }
-                    Err(_) => break,
                 }
             }
         });
@@ -402,7 +401,9 @@ impl SimTcpStream {
         let notify_c = tx_notify.clone();
         tokio::spawn(async move {
             run_tcp_connection(
-                TcpRole::Client { est_tx: Some(est_tx) },
+                TcpRole::Client {
+                    est_tx: Some(est_tx),
+                },
                 net,
                 sock_id,
                 true,
@@ -558,7 +559,8 @@ impl SimTcpListener {
 
         let net_d = net.clone();
         tokio::spawn(async move {
-            let mut conns: HashMap<u64, mpsc::UnboundedSender<(SocketAddr, TcpSeg)>> = HashMap::new();
+            let mut conns: HashMap<u64, mpsc::UnboundedSender<(SocketAddr, TcpSeg)>> =
+                HashMap::new();
             loop {
                 let pkt = tokio::select! {
                     _ = close_rx.changed() => break,

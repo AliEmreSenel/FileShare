@@ -26,6 +26,8 @@
   $: chosenBytes = chosen.reduce((a, f) => a + f.size, 0);
   $: info = transferStatus(offer);
   $: via = transferVia(offer, $linkedPeers);
+  /** Blip and Bluetooth transfers come whole and have no safety words. */
+  $: foreign = via === 'Blip' || via === 'Bluetooth';
   // Torrent-style ordering of what's still to come, for incoming transfers.
   $: canPrioritise = !isWeb && offer.role === 'Receiver' && offer.status === 'Active' && offer.files.length > 1;
   let priorityError = '';
@@ -39,6 +41,19 @@
   }
   $: words = splitSasWords(offer.sas);
 
+  // Received files: open them, or show them in the file manager.
+  $: canOpen = !isWeb && !isMobile && offer.role === 'Receiver';
+  $: firstSaved = offer.files.find((f) => f.complete && f.destination)?.destination ?? null;
+  let openError = '';
+  async function openFile(path: string, reveal = false) {
+    openError = '';
+    try {
+      await (reveal ? api.revealPath(path) : api.openPath(path));
+    } catch (e) {
+      openError = String(e);
+    }
+  }
+
   async function changeDest() {
     const picked = await pickDestinationFolder(destDir);
     if (picked) destDir = picked;
@@ -48,7 +63,7 @@
 <Sheet title={deciding ? `From ${name}` : offer.role === 'Receiver' ? `From ${name}` : `To ${name}`} {onClose}>
   <!-- Only worth asking before accepting something from someone we haven't
        verified; once files are moving it's too late to matter. -->
-  {#if deciding && !offer.peer_verified}
+  {#if deciding && !offer.peer_verified && !foreign}
     <div class="group sas">
       <button type="button" class="sas-head" onclick={() => (showWords = !showWords)} aria-expanded={showWords}>
         <Icon name="shield" size={18} />
@@ -94,7 +109,7 @@
           {/if}
         </span>
         <span class="muted size">{formatBytes(f.size)}</span>
-        {#if deciding && offer.files.length > 1}
+        {#if deciding && offer.files.length > 1 && !foreign}
           <input type="checkbox" bind:checked={selected[f.index]} />
         {:else if canPrioritise && f.accepted && !f.complete && !f.failed}
           <select
@@ -110,12 +125,20 @@
           </select>
         {:else if f.failed}
           <Icon name="alert" size={18} />
+        {:else if canOpen && f.complete && f.destination}
+          <button type="button" class="btn plain open" onclick={(e) => { e.preventDefault(); void openFile(f.destination!); }}>Open</button>
         {:else if f.complete}
           <Icon name="check" size={18} />
         {/if}
       </label>
     {/each}
   </div>
+  {#if canOpen && firstSaved}
+    <button type="button" class="btn plain reveal" onclick={() => openFile(firstSaved!, true)}>
+      <Icon name="folder" size={16} /> Show in folder
+    </button>
+  {/if}
+  {#if openError}<p class="hint bad">{openError}</p>{/if}
 
   {#if canPrioritise}
     <p class="hint">Files marked First finish before the rest, so you can open them sooner. Skipped files aren't downloaded.</p>
@@ -155,6 +178,16 @@
 </Sheet>
 
 <style>
+  .open {
+    min-height: 30px;
+    padding: 0 8px;
+  }
+
+  .reveal {
+    margin: 6px 0 0;
+    gap: 6px;
+  }
+
   .via {
     margin: 0 0 10px;
     font-size: 13px;

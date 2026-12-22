@@ -47,7 +47,11 @@ impl Signal {
 
     fn validate(&self) -> Result<()> {
         let id = self.id();
-        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+        if id.len() != 32
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
             return Err(Error::malformed("invalid WebRTC connection id"));
         }
         match self {
@@ -56,9 +60,15 @@ impl Signal {
                 if d.sdp.len() > MAX_SDP
                     || !d.sdp.starts_with("v=0\r\n")
                     || d.sdp.contains('\0')
-                    || !media.next().is_some_and(|line| line.starts_with("m=application "))
+                    || !media
+                        .next()
+                        .is_some_and(|line| line.starts_with("m=application "))
                     || media.next().is_some()
-                    || d.sdp.lines().filter(|line| line.starts_with("a=candidate:")).count() > MAX_CANDIDATES
+                    || d.sdp
+                        .lines()
+                        .filter(|line| line.starts_with("a=candidate:"))
+                        .count()
+                        > MAX_CANDIDATES
                 {
                     return Err(Error::malformed("invalid WebRTC data-channel SDP"));
                 }
@@ -69,7 +79,10 @@ impl Signal {
                     || c.ice.candidate.contains(['\r', '\n', '\0'])
                     || c.ice.sdp_mid.as_ref().is_some_and(|mid| mid.len() > 64)
                     || c.ice.sdp_mline_index.is_some_and(|index| index != 0)
-                    || c.ice.username_fragment.as_ref().is_some_and(|part| part.len() > 256)
+                    || c.ice
+                        .username_fragment
+                        .as_ref()
+                        .is_some_and(|part| part.len() > 256)
                     || c.ice.url.is_some()
                 {
                     return Err(Error::malformed("invalid WebRTC ICE candidate"));
@@ -93,7 +106,10 @@ impl Signal {
 
     pub fn encode(self) -> Result<Value> {
         self.validate()?;
-        let envelope = Envelope { protocol: PROTOCOL.into(), signal: self };
+        let envelope = Envelope {
+            protocol: PROTOCOL.into(),
+            signal: self,
+        };
         if serde_json::to_vec(&envelope).map_err(json_error)?.len() > MAX_SIGNAL {
             return Err(Error::malformed("WebRTC signal is too large"));
         }
@@ -113,7 +129,11 @@ mod tests {
     #[test]
     fn rejects_invalid_and_oversized_signals() {
         let id = "0123456789abcdef0123456789abcdef";
-        assert!(Signal::decode(json!({"protocol": "fileshare-ice/1", "signal": false})).unwrap().is_none());
+        assert!(
+            Signal::decode(json!({"protocol": "fileshare-ice/1", "signal": false}))
+                .unwrap()
+                .is_none()
+        );
         for body in [
             json!({"offer": {"id": id, "sdp": "invalid"}}),
             json!({"offer": {"id": "bad", "sdp": "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"}}),

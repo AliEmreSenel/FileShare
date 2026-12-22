@@ -1,8 +1,6 @@
 //! QUIC and TLS-pinned transports for the rendezvous hub (`fileshare-relay/2`).
 
-use crate::proto::{
-    HubFrame, HubTransportError, MAX_RELAY_FRAME_BYTES, MAX_TEXT_FRAME_BYTES,
-};
+use crate::proto::{HubFrame, HubTransportError, MAX_RELAY_FRAME_BYTES, MAX_TEXT_FRAME_BYTES};
 use crate::server::Hub;
 use fileshare_core::{id::PeerId, Error, Identity, Result};
 use futures::{channel::mpsc as fmpsc, Sink, Stream, StreamExt};
@@ -210,10 +208,13 @@ impl ServerCertVerifier for PeerCertVerifier {
                     .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
             }
             PeerTlsMode::Capture(slot) => {
-                if let Ok(v) = self
-                    .webpki
-                    .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
-                {
+                if let Ok(v) = self.webpki.verify_server_cert(
+                    end_entity,
+                    intermediates,
+                    server_name,
+                    ocsp,
+                    now,
+                ) {
                     *slot.lock().unwrap() = None;
                     return Ok(v);
                 }
@@ -379,7 +380,10 @@ where
             .map_err(|e| HubTransportError(e.to_string()))
     }
 
-    fn start_send(mut self: Pin<&mut Self>, item: HubFrame) -> std::result::Result<(), Self::Error> {
+    fn start_send(
+        mut self: Pin<&mut Self>,
+        item: HubFrame,
+    ) -> std::result::Result<(), Self::Error> {
         let msg = match item {
             HubFrame::Text(s) => WsMessage::Text(s.into()),
             HubFrame::Binary(b) => WsMessage::Binary(b.into()),
@@ -447,7 +451,9 @@ pub async fn serve_tls_ws_listener(
                 Duration::from_secs(10),
                 accept_hdr_async_with_config(
                     tls_stream,
-                    move |req: &WsRequest, resp: WsResponse| -> std::result::Result<WsResponse, ErrorResponse> {
+                    move |req: &WsRequest,
+                          resp: WsResponse|
+                          -> std::result::Result<WsResponse, ErrorResponse> {
                         if req.uri().path() != "/v2/ws" {
                             let mut err = ErrorResponse::new(Some("not found".into()));
                             *err.status_mut() = StatusCode::NOT_FOUND;
@@ -521,7 +527,9 @@ impl HubQuicStream {
                     FRAME_BINARY => MAX_RELAY_FRAME_BYTES,
                     other => {
                         let _ = in_tx
-                            .send(Err(HubTransportError(format!("unknown QUIC hub frame {other}"))))
+                            .send(Err(HubTransportError(format!(
+                                "unknown QUIC hub frame {other}"
+                            ))))
                             .await;
                         break;
                     }
@@ -604,7 +612,10 @@ impl Sink<HubFrame> for HubQuicStream {
             .map_err(|e| HubTransportError(e.to_string()))
     }
 
-    fn start_send(mut self: Pin<&mut Self>, item: HubFrame) -> std::result::Result<(), Self::Error> {
+    fn start_send(
+        mut self: Pin<&mut Self>,
+        item: HubFrame,
+    ) -> std::result::Result<(), Self::Error> {
         Pin::new(&mut self.out_tx)
             .start_send(item)
             .map_err(|e| HubTransportError(e.to_string()))
@@ -641,7 +652,11 @@ fn quic_transport_config() -> Arc<quinn::TransportConfig> {
 }
 
 /// Bind a QUIC server endpoint using the hub's Ed25519 identity certificate.
-pub fn bind_quic_server(bind: SocketAddr, identity: &Identity, sans: &[String]) -> Result<Endpoint> {
+pub fn bind_quic_server(
+    bind: SocketAddr,
+    identity: &Identity,
+    sans: &[String],
+) -> Result<Endpoint> {
     let tls = server_tls_config(identity, sans, Some(QUIC_ALPN))?;
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(
         QuicServerConfig::try_from((*tls).clone())
@@ -737,7 +752,11 @@ pub(crate) async fn connect_quic(
             cloned.alpn_protocols = vec![QUIC_ALPN.to_vec()];
             Arc::new(cloned)
         }
-        None => client_tls_config(expected_server, Some(captured_spki.clone()), Some(QUIC_ALPN))?,
+        None => client_tls_config(
+            expected_server,
+            Some(captured_spki.clone()),
+            Some(QUIC_ALPN),
+        )?,
     };
     let mut quic_cfg = quinn::ClientConfig::new(Arc::new(
         QuicClientConfig::try_from((*tls).clone())
@@ -761,7 +780,12 @@ pub(crate) async fn connect_quic(
     let conn = tokio::time::timeout(connect_timeout, connecting)
         .await
         .map_err(|_| Error::Timeout)?
-        .map_err(|e| Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, e)))?;
+        .map_err(|e| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                e,
+            ))
+        })?;
 
     let (mut send, recv) = tokio::time::timeout(connect_timeout, conn.open_bi())
         .await

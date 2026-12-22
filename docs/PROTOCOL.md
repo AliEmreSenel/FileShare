@@ -23,6 +23,16 @@ Every transport yields a reliable byte stream. The initiator sends:
 `nameplate`. The responder answers `u8 len | suite id`, where length 0 means
 no common suite.
 
+`flags & 2` (*bound*) means both sides use the cleartext exchange, the
+preamble bytes followed by the reply bytes exactly as sent, as the Noise
+prologue. A man in the middle who removes a suite from the offer, changes
+the reply or clears the flag then makes the handshake fail instead of
+silently downgrading it (the attack the ProVerif model in
+`formal/proverif/handshake_noise_xx.pv` found). Initiators always set it.
+Responders still accept an initiator without it, so older senders keep
+working, but an initiator that sets it needs a responder that knows it:
+devices from before the change can't be dialled by newer ones.
+
 ## Noise suites
 
 | id | Noise pattern |
@@ -46,6 +56,27 @@ verifier reads it before decrypting the message.
 group) with password = the code's secret words and identity =
 `"fileshare v2 pake/" ‖ nameplate`. Each sends one `u16be length | message`
 record, initiator first. The 32-byte output is the Noise `psk` at position 3.
+
+**Pairing codes.** A code is `nameplate-word-word…`: the nameplate is
+published (rendezvous server, LAN) so the other device can find the code's
+holder, and the rest is the SPAKE2 password. The holder lets **one** device
+pair with a code: after the first successful handshake the code is used,
+withdrawn from the server and the LAN, and any other device trying it is
+refused. The device that paired is marked verified on both sides.
+
+A failed handshake only counts as a guess when the code's key was actually
+tried, that is the code was wrong: the responder can't decrypt message 3,
+or the initiator can't verify the key confirmation. Both report it as an
+authentication error. Three wrong codes burn the code. The initiator dials
+all the holder's addresses at once but runs the handshakes one at a time,
+and stops at the first wrong-code failure, so one typo costs one try
+however many paths there are. Codes expire after 10 minutes by default.
+
+Rendezvous servers limit nameplate lookups that find nothing, per IP
+address (IPv6 per /64): 20 per 10 minutes by default
+(`rendezvous.nameplate_misses_per_ip`). Sweeping the million possible
+nameplates to find codes in use, their holders' addresses, and to burn
+them, would take years.
 
 **Key confirmation.** After the handshake, the responder sends one transport
 record (nonce 0) containing `"fileshare v2 confirm"`. The initiator must
@@ -117,7 +148,13 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
   *authenticated* session wins.
 * **Control.** Pause and resume are per side. A transfer moves only when
   neither side has paused it. Cancel is terminal for both sides, and the
-  receiver deletes its staging data.
+  receiver deletes its staging data. To peers that list `pause-why`, a
+  pause says why (`PauseWhy`): its user paused it, it waits for an
+  unmetered network, or it can't save files. To peers that also list
+  `pause-failed`, a side where the transfer *failed* says so with a pause
+  (`Failed`) rather than a cancel: the transfer stays alive on the other
+  side, and a retry on the failed side resumes both. Older peers get a
+  plain pause.
 * **Source changes.** The sender re-hashes every chunk it reads. If a
   source file was deleted, can't be read, or no longer matches what was
   offered, the sender gives up on that file alone and sends

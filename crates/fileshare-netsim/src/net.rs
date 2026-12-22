@@ -228,7 +228,9 @@ pub struct SimNet {
 
 impl std::fmt::Debug for SimNet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SimNet").field("seed", &self.seed()).finish()
+        f.debug_struct("SimNet")
+            .field("seed", &self.seed())
+            .finish()
     }
 }
 
@@ -403,7 +405,11 @@ impl SimNet {
     /// Bring a named interface up or down.
     pub fn set_interface_up(&self, host: HostId, iface_name: &str, up: bool) {
         let mut g = self.inner.lock().unwrap();
-        if let Some(iface) = g.hosts[host.0].interfaces.iter_mut().find(|i| i.name == iface_name) {
+        if let Some(iface) = g.hosts[host.0]
+            .interfaces
+            .iter_mut()
+            .find(|i| i.name == iface_name)
+        {
             iface.up = up;
         }
     }
@@ -411,7 +417,11 @@ impl SimNet {
     /// Set MTU on a named interface.
     pub fn set_interface_mtu(&self, host: HostId, iface_name: &str, mtu: usize) {
         let mut g = self.inner.lock().unwrap();
-        if let Some(iface) = g.hosts[host.0].interfaces.iter_mut().find(|i| i.name == iface_name) {
+        if let Some(iface) = g.hosts[host.0]
+            .interfaces
+            .iter_mut()
+            .find(|i| i.name == iface_name)
+        {
             iface.mtu = mtu;
         }
     }
@@ -419,7 +429,11 @@ impl SimNet {
     /// Attach or remove a VPN tunnel on a named interface.
     pub fn set_interface_vpn(&self, host: HostId, iface_name: &str, vpn: Option<VpnTunnel>) {
         let mut g = self.inner.lock().unwrap();
-        if let Some(iface) = g.hosts[host.0].interfaces.iter_mut().find(|i| i.name == iface_name) {
+        if let Some(iface) = g.hosts[host.0]
+            .interfaces
+            .iter_mut()
+            .find(|i| i.name == iface_name)
+        {
             iface.vpn = vpn;
         }
     }
@@ -447,7 +461,11 @@ impl SimNet {
                 list.push(host);
             }
         }
-        if let Some(iface) = g.hosts[host.0].interfaces.iter_mut().find(|i| i.name == iface_name) {
+        if let Some(iface) = g.hosts[host.0]
+            .interfaces
+            .iter_mut()
+            .find(|i| i.name == iface_name)
+        {
             iface.ips = new_ips;
         }
     }
@@ -470,7 +488,10 @@ impl SimNet {
         if let Some(&outer) = h.nat_chain.last() {
             Some(g.nats[outer.0].cfg.public_ip)
         } else {
-            h.interfaces.iter().find(|i| i.up).and_then(|i| i.ips.first().copied())
+            h.interfaces
+                .iter()
+                .find(|i| i.up)
+                .and_then(|i| i.ips.first().copied())
         }
     }
 
@@ -713,11 +734,7 @@ fn allocate_host_port(
     Err(std::io::Error::from(std::io::ErrorKind::AddrInUse))
 }
 
-fn resolve_egress_src(
-    host: &HostState,
-    bound: SocketAddr,
-    dst_ip: IpAddr,
-) -> Option<SocketAddr> {
+fn resolve_egress_src(host: &HostState, bound: SocketAddr, dst_ip: IpAddr) -> Option<SocketAddr> {
     if host.down {
         return None;
     }
@@ -743,10 +760,8 @@ fn resolve_egress_src(
     }
 }
 
-fn find_interface_for_ip<'a>(host: &'a HostState, ip: IpAddr) -> Option<&'a SimInterface> {
-    host.interfaces
-        .iter()
-        .find(|i| i.up && i.ips.contains(&ip))
+fn find_interface_for_ip(host: &HostState, ip: IpAddr) -> Option<&SimInterface> {
+    host.interfaces.iter().find(|i| i.up && i.ips.contains(&ip))
 }
 
 fn route_and_schedule(
@@ -829,7 +844,9 @@ fn route_and_schedule(
                     return false;
                 };
                 // Unwind inner NAT layers below `nat_id` if CGNAT hairpin.
-                let Some((h, final_dst)) = resolve_below_nat(g, layer_idx, nat_id, proto, wire_src, inner_dst, now) else {
+                let Some((h, final_dst)) =
+                    resolve_below_nat(g, layer_idx, nat_id, proto, wire_src, inner_dst, now)
+                else {
                     g.stats.packets_dropped_nat += 1;
                     return false;
                 };
@@ -890,7 +907,8 @@ fn route_and_schedule(
             return false;
         }
     }
-    let Some(dst_iface) = find_interface_for_ip(&g.hosts[dst_host.0], resolved_dst_addr.ip()) else {
+    let Some(dst_iface) = find_interface_for_ip(&g.hosts[dst_host.0], resolved_dst_addr.ip())
+    else {
         g.stats.packets_dropped_down += 1;
         return false;
     };
@@ -954,7 +972,11 @@ fn route_and_schedule(
             if mitm.cfg.drop_prob > 0.0 && rng.chance(mitm.cfg.drop_prob) {
                 drop_mitm = true;
             }
-            if !drop_mitm && mitm.cfg.flip_prob > 0.0 && !data.is_empty() && rng.chance(mitm.cfg.flip_prob) {
+            if !drop_mitm
+                && mitm.cfg.flip_prob > 0.0
+                && !data.is_empty()
+                && rng.chance(mitm.cfg.flip_prob)
+            {
                 let mut buf = data.to_vec();
                 rng.flip_bits(&mut buf, 2);
                 data = Bytes::from(buf);
@@ -976,7 +998,10 @@ fn route_and_schedule(
                     payload: data.clone(),
                 });
             }
-            if mitm.cfg.replay_prob > 0.0 && !mitm.captured.is_empty() && rng.chance(mitm.cfg.replay_prob) {
+            if mitm.cfg.replay_prob > 0.0
+                && !mitm.captured.is_empty()
+                && rng.chance(mitm.cfg.replay_prob)
+            {
                 let idx = rng.choose_index(mitm.captured.len());
                 replay_pkt = mitm.captured.get(idx).cloned();
             }
@@ -1098,7 +1123,8 @@ fn resolve_below_nat(
     let candidates = g.hosts_by_ip.get(&inner_dst.ip())?;
     for &hid in candidates {
         let h = &g.hosts[hid.0];
-        if h.nat_chain.contains(&hairpin_nat) && find_interface_for_ip(h, inner_dst.ip()).is_some() {
+        if h.nat_chain.contains(&hairpin_nat) && find_interface_for_ip(h, inner_dst.ip()).is_some()
+        {
             return Some((hid, inner_dst));
         }
     }
@@ -1123,11 +1149,10 @@ fn deliver_to_socket(g: &mut SimNetInner, ev: ScheduledEvent) {
             break;
         }
         if mb.local_addr.ip().is_unspecified() {
-            let matches_family = match (mb.local_addr.ip(), ev.dst_addr.ip()) {
-                (IpAddr::V4(_), IpAddr::V4(_)) => true,
-                (IpAddr::V6(_), _) => true,
-                _ => false,
-            };
+            let matches_family = matches!(
+                (mb.local_addr.ip(), ev.dst_addr.ip()),
+                (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), _)
+            );
             if matches_family {
                 wildcard = Some(sid);
             }

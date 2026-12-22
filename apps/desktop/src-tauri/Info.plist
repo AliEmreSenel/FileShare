@@ -19,5 +19,8 @@
 			</array>
 		</dict>
 	</array>
+	<!-- Finding FileShare devices over Bluetooth, when turned on in Settings. -->
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Find nearby FileShare devices over Bluetooth, even without Wi-Fi.</string>
 </dict>
 </plist>

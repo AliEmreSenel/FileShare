@@ -15,7 +15,10 @@ use axum::{
     Json, Router,
 };
 use fileshare_core::{
-    crypto::{noise::{NoiseXxAesGcm, SUITE_AESGCM}, PakeCode},
+    crypto::{
+        noise::{NoiseXxAesGcm, SUITE_AESGCM},
+        PakeCode,
+    },
     engine::{events::Event, AcceptOptions, NodeBuilder, NodeConfig, SendOptions},
     manifest::TransferId,
     store::Status,
@@ -34,13 +37,20 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::{sleep, timeout}};
+use tokio::{
+    net::TcpListener,
+    sync::mpsc,
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Must match `payload()` in web/test/browser_peer.mjs.
 fn browser_payload(seed: u32, size: u32) -> Vec<u8> {
-    (0..size).map(|i| (i.wrapping_mul(seed) >> 5) as u8).collect()
+    (0..size)
+        .map(|i| (i.wrapping_mul(seed) >> 5) as u8)
+        .collect()
 }
 
 fn chromium() -> Option<PathBuf> {
@@ -48,24 +58,37 @@ fn chromium() -> Option<PathBuf> {
         return Some(path.into());
     }
     let path = std::env::var_os("PATH")?;
-    let names = ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"];
+    let names = [
+        "chromium",
+        "chromium-browser",
+        "google-chrome",
+        "google-chrome-stable",
+    ];
     std::env::split_paths(&path)
         .flat_map(|dir| names.map(|name| dir.join(name)))
         .find(|candidate| candidate.is_file())
 }
 
-/// Kills the browser when the test ends, including on panic.
-struct Browser(Child);
+/// Kills the browser when the test ends, including on panic, and prints its
+/// log, which the test harness shows only for a failed test.
+struct Browser {
+    process: Child,
+    log: PathBuf,
+}
 
 impl Drop for Browser {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let exited = self.process.try_wait();
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        let log = std::fs::read_to_string(&self.log).unwrap_or_default();
+        eprintln!("Chromium (exited early: {exited:?}):\n{log}");
     }
 }
 
 fn launch(binary: &FsPath, profile: &FsPath, url: &str) -> Browser {
-    let child = Command::new(binary)
+    let log = profile.with_extension("log");
+    let process = Command::new(binary)
         .args([
             "--headless=new",
             // Ubuntu 24.04 runners block the user-namespace sandbox through
@@ -77,6 +100,7 @@ fn launch(binary: &FsPath, profile: &FsPath, url: &str) -> Browser {
             "--disable-background-networking",
             "--no-first-run",
             "--no-default-browser-check",
+            "--enable-logging=stderr",
             // Advertise real interface addresses instead of mDNS names, which
             // a native peer cannot resolve.
             "--disable-features=WebRtcHideLocalIpsWithMdns",
@@ -85,10 +109,10 @@ fn launch(binary: &FsPath, profile: &FsPath, url: &str) -> Browser {
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap())
         .spawn()
         .expect("failed to start Chromium");
-    Browser(child)
+    Browser { process, log }
 }
 
 async fn static_v2(Path(file): Path<String>) -> Response {
@@ -105,30 +129,49 @@ async fn static_v2(Path(file): Path<String>) -> Response {
         "words.js" => include_str!("../../fileshare-server/static/v2/words.js"),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], body).into_response()
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        body,
+    )
+        .into_response()
 }
 
 /// One origin serves the hub WebSocket, the test page, the v2 modules and a
 /// `/report` sink for the browser's progress events.
-async fn serve(hub: Arc<Hub>) -> (SocketAddr, mpsc::UnboundedReceiver<Value>, JoinHandle<std::io::Result<()>>) {
+async fn serve(
+    hub: Arc<Hub>,
+) -> (
+    SocketAddr,
+    mpsc::UnboundedReceiver<Value>,
+    JoinHandle<std::io::Result<()>>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = mpsc::unbounded_channel();
     let app = Router::new()
-        .route("/", get(|| async { Html(include_str!("../../../web/test/browser_peer.html")) }))
-        .route("/peer.mjs", get(|| async {
-            (
-                [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                include_str!("../../../web/test/browser_peer.mjs"),
-            )
-        }))
+        .route(
+            "/",
+            get(|| async { Html(include_str!("../../../web/test/browser_peer.html")) }),
+        )
+        .route(
+            "/peer.mjs",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../../../web/test/browser_peer.mjs"),
+                )
+            }),
+        )
         .route("/static/v2/{file}", get(static_v2))
-        .route("/report", post(move |Json(value): Json<Value>| {
-            let tx = tx.clone();
-            async move {
-                let _ = tx.send(value);
-            }
-        }))
+        .route(
+            "/report",
+            post(move |Json(value): Json<Value>| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(value);
+                }
+            }),
+        )
         .route("/v2/ws", axum_handler(hub));
     let task = tokio::spawn(async move { axum::serve(listener, app).await });
     (addr, rx, task)
@@ -153,8 +196,12 @@ fn webrtc_node(
     identity: Identity,
     client: &RendezvousClient,
 ) -> (WebRtcTransport, NodeConfig) {
-    let rtc = WebRtcTransport::new(identity.peer_id(), vec![client.clone()], Config::default()).unwrap();
-    let mut cfg = NodeConfig::new(tmp.join(format!("{name}-state")), tmp.join(format!("{name}-dl")));
+    let rtc =
+        WebRtcTransport::new(identity.peer_id(), vec![client.clone()], Config::default()).unwrap();
+    let mut cfg = NodeConfig::new(
+        tmp.join(format!("{name}-state")),
+        tmp.join(format!("{name}-dl")),
+    );
     cfg.tick = Duration::from_millis(50);
     cfg.reconnect_base = Duration::from_millis(50);
     cfg.max_inflight = 2;
@@ -166,7 +213,9 @@ fn webrtc_node(
 #[tokio::test]
 async fn browser_sends_files_to_native_over_webrtc() {
     let Some(binary) = chromium() else {
-        eprintln!("SKIP browser_sends_files_to_native_over_webrtc: no Chromium (set FILESHARE_CHROMIUM)");
+        eprintln!(
+            "SKIP browser_sends_files_to_native_over_webrtc: no Chromium (set FILESHARE_CHROMIUM)"
+        );
         return;
     };
     timeout(TEST_TIMEOUT, async {
@@ -176,7 +225,9 @@ async fn browser_sends_files_to_native_over_webrtc() {
         let tmp = tempfile::tempdir().unwrap();
 
         let rust_id = Identity::generate();
-        let client = RendezvousClient::connect(&url, rust_id.clone()).await.unwrap();
+        let client = RendezvousClient::connect(&url, rust_id.clone())
+            .await
+            .unwrap();
         let (rtc, cfg) = webrtc_node(tmp.path(), "rust", rust_id.clone(), &client);
         let addresses = rtc.addresses();
         assert!(!addresses.is_empty());
@@ -186,11 +237,19 @@ async fn browser_sends_files_to_native_over_webrtc() {
         for address in addresses {
             builder = builder.advertise(address);
         }
-        let node = builder.suite(Arc::new(NoiseXxAesGcm)).start().await.unwrap();
+        let node = builder
+            .suite(Arc::new(NoiseXxAesGcm))
+            .start()
+            .await
+            .unwrap();
         let mut events = node.subscribe();
         node.announce().await;
 
-        let code = node.create_code(Duration::from_secs(60)).await.unwrap().to_string();
+        let code = node
+            .create_code(Duration::from_secs(60))
+            .await
+            .unwrap()
+            .to_string();
         let _browser = launch(
             &binary,
             &tmp.path().join("chrome-send"),
@@ -214,12 +273,30 @@ async fn browser_sends_files_to_native_over_webrtc() {
 
         loop {
             let summary = node.transfer(&tid).unwrap();
-            assert!(!matches!(summary.status, Status::Failed { .. }), "native receive failed: {:?}", summary.status);
+            assert!(
+                !matches!(summary.status, Status::Failed { .. }),
+                "native receive failed: {:?}",
+                summary.status
+            );
             if summary.status == Status::Completed {
-                let big = summary.files.iter().find(|f| f.path == "bundle/big.bin").unwrap();
-                assert_eq!(std::fs::read(big.destination.as_ref().unwrap()).unwrap(), browser_payload(29, 150_000));
-                let note = summary.files.iter().find(|f| f.path == "bundle/nested/note.txt").unwrap();
-                assert_eq!(std::fs::read(note.destination.as_ref().unwrap()).unwrap(), b"hello from the browser");
+                let big = summary
+                    .files
+                    .iter()
+                    .find(|f| f.path == "bundle/big.bin")
+                    .unwrap();
+                assert_eq!(
+                    std::fs::read(big.destination.as_ref().unwrap()).unwrap(),
+                    browser_payload(29, 150_000)
+                );
+                let note = summary
+                    .files
+                    .iter()
+                    .find(|f| f.path == "bundle/nested/note.txt")
+                    .unwrap();
+                assert_eq!(
+                    std::fs::read(note.destination.as_ref().unwrap()).unwrap(),
+                    b"hello from the browser"
+                );
                 break;
             }
             sleep(Duration::from_millis(20)).await;
@@ -249,7 +326,9 @@ async fn browser_sends_files_to_native_over_webrtc() {
 #[tokio::test]
 async fn native_sends_folder_to_browser_over_webrtc() {
     let Some(binary) = chromium() else {
-        eprintln!("SKIP native_sends_folder_to_browser_over_webrtc: no Chromium (set FILESHARE_CHROMIUM)");
+        eprintln!(
+            "SKIP native_sends_folder_to_browser_over_webrtc: no Chromium (set FILESHARE_CHROMIUM)"
+        );
         return;
     };
     timeout(TEST_TIMEOUT, async {
@@ -259,7 +338,9 @@ async fn native_sends_folder_to_browser_over_webrtc() {
         let tmp = tempfile::tempdir().unwrap();
 
         let rust_id = Identity::generate();
-        let client = RendezvousClient::connect(&url, rust_id.clone()).await.unwrap();
+        let client = RendezvousClient::connect(&url, rust_id.clone())
+            .await
+            .unwrap();
         let (rtc, cfg) = webrtc_node(tmp.path(), "rust", rust_id.clone(), &client);
         let node = NodeBuilder::new(rust_id, cfg)
             .transport(Arc::new(rtc))
@@ -271,7 +352,11 @@ async fn native_sends_folder_to_browser_over_webrtc() {
         let mut events = node.subscribe();
         node.announce().await;
 
-        let _browser = launch(&binary, &tmp.path().join("chrome-recv"), &format!("http://{addr}/#mode=receive"));
+        let _browser = launch(
+            &binary,
+            &tmp.path().join("chrome-recv"),
+            &format!("http://{addr}/#mode=receive"),
+        );
         let ready = next_report(&mut reports, "ready").await;
         let browser_peer: PeerId = ready["peer"].as_str().unwrap().parse().unwrap();
         let code = PakeCode::parse(ready["code"].as_str().unwrap()).unwrap();
@@ -283,10 +368,14 @@ async fn native_sends_folder_to_browser_over_webrtc() {
         std::fs::write(folder.join("big.bin"), &big).unwrap();
         std::fs::write(folder.join("nested/note.txt"), b"hello from native rust").unwrap();
         let tid = node
-            .send(browser_peer, vec![folder], SendOptions {
-                message: Some("native to browser".into()),
-                chunk_size: Some(4096),
-            })
+            .send(
+                browser_peer,
+                vec![folder],
+                SendOptions {
+                    message: Some("native to browser".into()),
+                    chunk_size: Some(4096),
+                },
+            )
             .await
             .unwrap();
 
@@ -297,15 +386,25 @@ async fn native_sends_folder_to_browser_over_webrtc() {
         let completed = next_report(&mut reports, "completed").await;
         let files = completed["files"].as_array().unwrap();
         let received = |path: &str| -> Vec<u8> {
-            let entry = files.iter().find(|f| f["path"] == path).unwrap_or_else(|| panic!("missing {path}"));
+            let entry = files
+                .iter()
+                .find(|f| f["path"] == path)
+                .unwrap_or_else(|| panic!("missing {path}"));
             hex::decode(entry["hex"].as_str().unwrap()).unwrap()
         };
         assert_eq!(received("bundle/big.bin"), big);
-        assert_eq!(received("bundle/nested/note.txt"), b"hello from native rust");
+        assert_eq!(
+            received("bundle/nested/note.txt"),
+            b"hello from native rust"
+        );
 
         loop {
             let summary = node.transfer(&tid).unwrap();
-            assert!(!matches!(summary.status, Status::Failed { .. }), "native send failed: {:?}", summary.status);
+            assert!(
+                !matches!(summary.status, Status::Failed { .. }),
+                "native send failed: {:?}",
+                summary.status
+            );
             if summary.status == Status::Completed {
                 break;
             }
@@ -365,7 +464,11 @@ async fn browser_sends_to_native_through_the_relay_without_webrtc() {
         let (node, client) = relay_node(tmp.path(), &format!("ws://{addr}/v2/ws")).await;
         let mut events = node.subscribe();
 
-        let code = node.create_code(Duration::from_secs(60)).await.unwrap().to_string();
+        let code = node
+            .create_code(Duration::from_secs(60))
+            .await
+            .unwrap()
+            .to_string();
         let _browser = launch(
             &binary,
             &tmp.path().join("chrome-relay"),
@@ -380,10 +483,21 @@ async fn browser_sends_to_native_through_the_relay_without_webrtc() {
         node.accept(tid, AcceptOptions::default()).unwrap();
         loop {
             let summary = node.transfer(&tid).unwrap();
-            assert!(!matches!(summary.status, Status::Failed { .. }), "native receive failed: {:?}", summary.status);
+            assert!(
+                !matches!(summary.status, Status::Failed { .. }),
+                "native receive failed: {:?}",
+                summary.status
+            );
             if summary.status == Status::Completed {
-                let big = summary.files.iter().find(|f| f.path == "bundle/big.bin").unwrap();
-                assert_eq!(std::fs::read(big.destination.as_ref().unwrap()).unwrap(), browser_payload(29, 150_000));
+                let big = summary
+                    .files
+                    .iter()
+                    .find(|f| f.path == "bundle/big.bin")
+                    .unwrap();
+                assert_eq!(
+                    std::fs::read(big.destination.as_ref().unwrap()).unwrap(),
+                    browser_payload(29, 150_000)
+                );
                 break;
             }
             sleep(Duration::from_millis(20)).await;
@@ -393,7 +507,10 @@ async fn browser_sends_to_native_through_the_relay_without_webrtc() {
         let mut relayed = 0;
         while let Ok(event) = events.try_recv() {
             if let Event::SessionUp { info, .. } = event {
-                assert!(info.relayed, "without WebRTC the only path is the relay: {info:?}");
+                assert!(
+                    info.relayed,
+                    "without WebRTC the only path is the relay: {info:?}"
+                );
                 relayed += 1;
             }
         }
@@ -436,7 +553,14 @@ async fn browser_download_resumes_after_its_link_drops() {
         let big = browser_payload(53, 400_000);
         std::fs::write(&file, &big).unwrap();
         let tid = node
-            .send(browser_peer, vec![file], SendOptions { message: None, chunk_size: Some(4096) })
+            .send(
+                browser_peer,
+                vec![file],
+                SendOptions {
+                    message: None,
+                    chunk_size: Some(4096),
+                },
+            )
             .await
             .unwrap();
 
@@ -451,12 +575,19 @@ async fn browser_download_resumes_after_its_link_drops() {
             dropped_at.elapsed()
         );
         assert_eq!(completed["drops"], 1);
-        let got = completed["files"].as_array().unwrap()[0]["hex"].as_str().unwrap().to_string();
+        let got = completed["files"].as_array().unwrap()[0]["hex"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert_eq!(hex::decode(got).unwrap(), big);
 
         loop {
             let summary = node.transfer(&tid).unwrap();
-            assert!(!matches!(summary.status, Status::Failed { .. }), "native send failed: {:?}", summary.status);
+            assert!(
+                !matches!(summary.status, Status::Failed { .. }),
+                "native send failed: {:?}",
+                summary.status
+            );
             if summary.status == Status::Completed {
                 break;
             }
@@ -468,7 +599,10 @@ async fn browser_download_resumes_after_its_link_drops() {
                 ups += 1;
             }
         }
-        assert!(ups >= 2, "the transfer should have continued on a new session (saw {ups})");
+        assert!(
+            ups >= 2,
+            "the transfer should have continued on a new session (saw {ups})"
+        );
 
         node.shutdown();
         client.shutdown();

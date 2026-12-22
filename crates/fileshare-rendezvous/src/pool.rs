@@ -64,9 +64,16 @@ impl RelayTarget {
             _ => return Err(Error::malformed(format!("bad relay address {addr}"))),
         };
         if authority.is_empty() {
-            return Err(Error::malformed(format!("missing host in relay address {addr}")));
+            return Err(Error::malformed(format!(
+                "missing host in relay address {addr}"
+            )));
         }
-        Ok(Self { scheme: scheme.to_string(), authority: authority.to_string(), relay, peer })
+        Ok(Self {
+            scheme: scheme.to_string(),
+            authority: authority.to_string(),
+            relay,
+            peer,
+        })
     }
 
     pub fn key(&self) -> String {
@@ -215,11 +222,18 @@ impl RelayPool {
     }
 
     fn add(&self, url: &str, pinned: Option<PeerId>, listening: bool) -> Result<RendezvousClient> {
-        let client = RendezvousClient::start(self.config_for(url, pinned), self.inner.identity.clone())?;
+        let client =
+            RendezvousClient::start(self.config_for(url, pinned), self.inner.identity.clone())?;
         let key = target_key(&client);
         let old = self.inner.clients.lock().unwrap().insert(
             key.clone(),
-            Entry { client: client.clone(), home: true, listening, pinned, last_used: Instant::now() },
+            Entry {
+                client: client.clone(),
+                home: true,
+                listening,
+                pinned,
+                last_used: Instant::now(),
+            },
         );
         self.inner.health.lock().unwrap().entry(key).or_default();
         if let Some(old) = old {
@@ -286,7 +300,12 @@ impl RelayPool {
         let client_info: HashMap<String, (String, bool)> = {
             let map = self.inner.clients.lock().unwrap();
             map.iter()
-                .map(|(k, e)| (k.clone(), (e.client.url().to_string(), e.client.is_connected())))
+                .map(|(k, e)| {
+                    (
+                        k.clone(),
+                        (e.client.url().to_string(), e.client.is_connected()),
+                    )
+                })
                 .collect()
         };
         let health = self.inner.health.lock().unwrap();
@@ -298,7 +317,9 @@ impl RelayPool {
                 key: key.clone(),
                 url: url.clone(),
                 connected: *connected,
-                ewma_rtt_ms: h.ewma_rtt_ms.map(|v| v.round().clamp(0.0, u32::MAX as f64) as u32),
+                ewma_rtt_ms: h
+                    .ewma_rtt_ms
+                    .map(|v| v.round().clamp(0.0, u32::MAX as f64) as u32),
                 consecutive_failures: h.consecutive_failures,
                 quarantined: h.is_quarantined(now),
                 starred: h.starred,
@@ -314,7 +335,9 @@ impl RelayPool {
                 key: key.clone(),
                 url: key.clone(),
                 connected: false,
-                ewma_rtt_ms: h.ewma_rtt_ms.map(|v| v.round().clamp(0.0, u32::MAX as f64) as u32),
+                ewma_rtt_ms: h
+                    .ewma_rtt_ms
+                    .map(|v| v.round().clamp(0.0, u32::MAX as f64) as u32),
                 consecutive_failures: h.consecutive_failures,
                 quarantined: h.is_quarantined(now),
                 starred: h.starred,
@@ -326,13 +349,27 @@ impl RelayPool {
     }
 
     pub fn home_clients(&self) -> Vec<RendezvousClient> {
-        self.inner.clients.lock().unwrap().values().filter(|e| e.home).map(|e| e.client.clone()).collect()
+        self.inner
+            .clients
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|e| e.home)
+            .map(|e| e.client.clone())
+            .collect()
     }
 
     /// Replace the passes presented to every relay, now and on reconnect.
     pub async fn set_passes(&self, passes: Vec<SignedRelayPass>) {
         *self.inner.passes.lock().unwrap() = passes.clone();
-        let clients: Vec<_> = self.inner.clients.lock().unwrap().values().map(|e| e.client.clone()).collect();
+        let clients: Vec<_> = self
+            .inner
+            .clients
+            .lock()
+            .unwrap()
+            .values()
+            .map(|e| e.client.clone())
+            .collect();
         for c in clients {
             if let Err(e) = c.set_passes(passes.clone()).await {
                 tracing::debug!(url = c.url(), "presenting relay passes failed: {e}");
@@ -345,7 +382,10 @@ impl RelayPool {
         if let Some(e) = map.get_mut(&t.key()) {
             if let (Some(want), Some(have)) = (t.relay, e.client.server_peer_id()) {
                 if want != have {
-                    return Err(Error::Auth(format!("relay at {} is {have}, not {want}", t.authority)));
+                    return Err(Error::Auth(format!(
+                        "relay at {} is {have}, not {want}",
+                        t.authority
+                    )));
                 }
             }
             e.last_used = Instant::now();
@@ -361,15 +401,37 @@ impl RelayPool {
             keep
         });
         if map.values().filter(|e| !e.home).count() >= MAX_ON_DEMAND {
-            if let Some(k) = map.iter().filter(|(_, e)| !e.home).min_by_key(|(_, e)| e.last_used).map(|(k, _)| k.clone()) {
+            if let Some(k) = map
+                .iter()
+                .filter(|(_, e)| !e.home)
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+            {
                 if let Some(e) = map.remove(&k) {
                     e.client.shutdown();
                 }
             }
         }
-        let client = RendezvousClient::start(self.config_for(&t.ws_url(), t.relay), self.inner.identity.clone())?;
-        self.inner.health.lock().unwrap().entry(t.key()).or_default();
-        map.insert(t.key(), Entry { client: client.clone(), home: false, listening: false, pinned: t.relay, last_used: now });
+        let client = RendezvousClient::start(
+            self.config_for(&t.ws_url(), t.relay),
+            self.inner.identity.clone(),
+        )?;
+        self.inner
+            .health
+            .lock()
+            .unwrap()
+            .entry(t.key())
+            .or_default();
+        map.insert(
+            t.key(),
+            Entry {
+                client: client.clone(),
+                home: false,
+                listening: false,
+                pinned: t.relay,
+                last_used: now,
+            },
+        );
         Ok(client)
     }
 }
@@ -437,7 +499,12 @@ pub async fn describe_relay_pinned(
                     Some(Connector::Rustls(tls)),
                 )
                 .await
-                .map_err(|e| Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, e)))?;
+                .map_err(|e| {
+                    Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        e,
+                    ))
+                })?;
                 let mut adapter = TungsteniteHubAdapter(ws);
                 adapter
                     .next()
@@ -446,9 +513,12 @@ pub async fn describe_relay_pinned(
                     .map_err(|e| Error::Io(std::io::Error::other(e)))?
             }
             "ws" => {
-                let (mut ws, _) = tokio_tungstenite::connect_async(url)
-                    .await
-                    .map_err(|e| Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, e)))?;
+                let (mut ws, _) = tokio_tungstenite::connect_async(url).await.map_err(|e| {
+                    Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        e,
+                    ))
+                })?;
                 let msg = ws
                     .next()
                     .await
@@ -491,15 +561,21 @@ pub async fn describe_relay_pinned(
                 }
                 Ok((server, limits))
             }
-            ServerMsg::Error { code, message, .. } => Err(Error::Protocol(format!("{code}: {message}"))),
+            ServerMsg::Error { code, message, .. } => {
+                Err(Error::Protocol(format!("{code}: {message}")))
+            }
             _ => Err(Error::Protocol("expected a challenge".into())),
         }
     };
-    tokio::time::timeout(timeout, fut).await.map_err(|_| Error::Timeout)?
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| Error::Timeout)?
 }
 
 fn target_key(c: &RendezvousClient) -> String {
-    RelayTarget::parse(&c.relay_address()).map(|t| t.key()).unwrap_or_default()
+    RelayTarget::parse(&c.relay_address())
+        .map(|t| t.key())
+        .unwrap_or_default()
 }
 
 fn url_key(url: &str) -> Result<String> {
@@ -508,9 +584,15 @@ fn url_key(url: &str) -> Result<String> {
         "ws" => "relay+ws",
         "wss" => "relay+wss",
         "quic" => "relay+quic",
-        s => return Err(Error::malformed(format!("relay URL scheme must be ws, wss, or quic, not {s}"))),
+        s => {
+            return Err(Error::malformed(format!(
+                "relay URL scheme must be ws, wss, or quic, not {s}"
+            )))
+        }
     };
-    let host = u.host_str().ok_or_else(|| Error::malformed("relay URL without host"))?;
+    let host = u
+        .host_str()
+        .ok_or_else(|| Error::malformed("relay URL without host"))?;
     Ok(match u.port() {
         Some(p) => format!("{scheme}://{host}:{p}"),
         None => format!("{scheme}://{host}"),
@@ -543,7 +625,10 @@ impl Transport for RelayPool {
             .unwrap()
             .take()
             .ok_or_else(|| Error::Unsupported("relay pool is already listening".into()))?;
-        Ok(Box::new(PoolListener { rx, pool: self.clone() }))
+        Ok(Box::new(PoolListener {
+            rx,
+            pool: self.clone(),
+        }))
     }
 
     fn address_priority(&self, addr: &Address) -> i32 {
@@ -612,7 +697,10 @@ mod tests {
         let relay = Identity::generate().peer_id();
         let a = Address::new(format!("relay+wss://fs.example:443/{peer}")).unwrap();
         let t = RelayTarget::parse(&a).unwrap();
-        assert_eq!((t.authority.as_str(), t.relay, t.peer), ("fs.example:443", None, peer));
+        assert_eq!(
+            (t.authority.as_str(), t.relay, t.peer),
+            ("fs.example:443", None, peer)
+        );
         assert_eq!(t.ws_url(), "wss://fs.example:443/v2/ws");
         assert_eq!(t.to_address(), a);
 
@@ -624,14 +712,25 @@ mod tests {
 
         assert!(RelayTarget::parse(&Address::new("relay+ws://host/").unwrap()).is_err());
         assert!(RelayTarget::parse(&Address::new(format!("tcp://host/{peer}")).unwrap()).is_err());
-        assert!(RelayTarget::parse(&Address::new(format!("relay+ws://h/a/b/{peer}")).unwrap()).is_err());
-        assert_eq!(url_key("wss://fs.example/v2/ws").unwrap(), "relay+wss://fs.example");
+        assert!(
+            RelayTarget::parse(&Address::new(format!("relay+ws://h/a/b/{peer}")).unwrap()).is_err()
+        );
+        assert_eq!(
+            url_key("wss://fs.example/v2/ws").unwrap(),
+            "relay+wss://fs.example"
+        );
 
         let q = Address::new(format!("relay+quic://fs.example:4433/{relay}/{peer}")).unwrap();
         let qt = RelayTarget::parse(&q).unwrap();
-        assert_eq!((qt.scheme.as_str(), qt.relay, qt.peer), ("relay+quic", Some(relay), peer));
+        assert_eq!(
+            (qt.scheme.as_str(), qt.relay, qt.peer),
+            ("relay+quic", Some(relay), peer)
+        );
         assert_eq!(qt.ws_url(), "quic://fs.example:4433");
-        assert_eq!(url_key("quic://fs.example:4433").unwrap(), "relay+quic://fs.example:4433");
+        assert_eq!(
+            url_key("quic://fs.example:4433").unwrap(),
+            "relay+quic://fs.example:4433"
+        );
     }
 
     #[test]

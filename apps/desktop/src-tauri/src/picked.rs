@@ -31,8 +31,12 @@ pub const UNUSED_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 
 /// True for a copy the iOS document picker left in `<tmp>/<bundle>-Inbox/`.
 pub fn is_picker_copy(path: &Path, tmp: &Path) -> bool {
-    let Some(inbox) = path.parent() else { return false };
-    let named_inbox = inbox.file_name().is_some_and(|n| n.to_string_lossy().ends_with("-Inbox"));
+    let Some(inbox) = path.parent() else {
+        return false;
+    };
+    let named_inbox = inbox
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().ends_with("-Inbox"));
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     named_inbox && inbox.parent().is_some_and(|t| canon(t) == canon(tmp))
 }
@@ -61,7 +65,11 @@ pub fn claim_dropped(paths: Vec<PathBuf>, root: &Path) -> Vec<PathBuf> {
     claim_matching(paths, root, is_drop_copy)
 }
 
-fn claim_matching(paths: Vec<PathBuf>, root: &Path, is_copy: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+fn claim_matching(
+    paths: Vec<PathBuf>,
+    root: &Path,
+    is_copy: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
     if !paths.iter().any(|p| is_copy(p)) {
         return paths;
     }
@@ -81,8 +89,14 @@ fn claim_matching(paths: Vec<PathBuf>, root: &Path, is_copy: impl Fn(&Path) -> b
             let mut n = 1;
             while dest.exists() {
                 n += 1;
-                let stem = Path::new(name).file_stem().unwrap_or(name).to_string_lossy();
-                let ext = Path::new(name).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+                let stem = Path::new(name)
+                    .file_stem()
+                    .unwrap_or(name)
+                    .to_string_lossy();
+                let ext = Path::new(name)
+                    .extension()
+                    .map(|e| format!(".{}", e.to_string_lossy()))
+                    .unwrap_or_default();
                 dest = batch.join(format!("{stem} {n}{ext}"));
             }
             match std::fs::rename(&p, &dest) {
@@ -105,7 +119,9 @@ pub fn batch_of(path: &Path, root: &Path) -> Option<PathBuf> {
 /// Remove the batches under `root` that are not `in_use` and older than
 /// `max_age`.
 pub fn prune(root: &Path, in_use: &HashSet<PathBuf>, max_age: Duration) {
-    let Ok(rd) = std::fs::read_dir(root) else { return };
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
     let now = SystemTime::now();
     for e in rd.filter_map(|e| e.ok()) {
         let path = e.path();
@@ -149,7 +165,12 @@ mod tests {
         let inbox = tmp.join("io.example.app-Inbox");
         let root = keep.path().join("state/picked");
         std::fs::create_dir_all(&inbox).unwrap();
-        Dirs { tmp, inbox, root, _keep: keep }
+        Dirs {
+            tmp,
+            inbox,
+            root,
+            _keep: keep,
+        }
     }
 
     #[test]
@@ -187,7 +208,10 @@ mod tests {
 
         let out = claim(vec![picked.clone(), elsewhere.clone()], &d.tmp, &d.root);
 
-        assert!(!picked.exists(), "iOS may delete the inbox; the file must not stay there");
+        assert!(
+            !picked.exists(),
+            "iOS may delete the inbox; the file must not stay there"
+        );
         assert!(out[0].starts_with(&d.root), "{:?}", out[0]);
         assert_eq!(out[0].file_name().unwrap(), "Mete.mp4");
         assert_eq!(std::fs::read(&out[0]).unwrap(), b"video");
@@ -230,7 +254,10 @@ mod tests {
 
         let in_use: HashSet<PathBuf> = [used_batch.clone()].into();
         prune(&d.root, &in_use, UNUSED_MAX_AGE);
-        assert!(unused[0].exists(), "a fresh batch may still be in the send sheet");
+        assert!(
+            unused[0].exists(),
+            "a fresh batch may still be in the send sheet"
+        );
 
         prune(&d.root, &in_use, Duration::ZERO);
         assert!(!unused[0].exists());

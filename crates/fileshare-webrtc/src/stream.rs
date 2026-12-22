@@ -51,11 +51,15 @@ async fn send(mut read: impl AsyncRead + Unpin, channel: &dyn DataChannel) -> Re
                     sleep(Duration::from_millis(20)).await;
                 }
                 Ok::<_, Error>(())
-            }).await.map_err(|_| Error::Timeout)??;
+            })
+            .await
+            .map_err(|_| Error::Timeout)??;
             return Ok(());
         }
         timeout(STALL, channel.send(BytesMut::from(&buf[..n])))
-            .await.map_err(|_| Error::Timeout)?.map_err(rtc_error)?;
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(rtc_error)?;
     }
 }
 
@@ -66,9 +70,13 @@ async fn receive(mut write: impl AsyncWrite + Unpin, channel: &dyn DataChannel) 
                 if msg.is_string || msg.data.len() > PACKET || msg.data.is_empty() {
                     return Err(Error::malformed("invalid WebRTC stream packet"));
                 }
-                timeout(STALL, write.write_all(&msg.data)).await.map_err(|_| Error::Timeout)??;
+                timeout(STALL, write.write_all(&msg.data))
+                    .await
+                    .map_err(|_| Error::Timeout)??;
             }
-            DataChannelEvent::OnClosing | DataChannelEvent::OnClose | DataChannelEvent::OnError => break,
+            DataChannelEvent::OnClosing | DataChannelEvent::OnClose | DataChannelEvent::OnError => {
+                break
+            }
             _ => {}
         }
     }
