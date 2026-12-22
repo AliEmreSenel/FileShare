@@ -77,6 +77,13 @@ proptest = "1"
 [profile.release]
 lto = "thin"
 
+# quinn-proto has a debug_assert in its loss-recovery timer
+# (pto_time_and_space) that the netsim chaos tests occasionally trip under
+# heavy loss and reordering; the unwind then poisons quinn's locks and aborts
+# the test binary. Release builds never check it, so match them here.
+[profile.dev.package.quinn-proto]
+debug-assertions = false
+
 # Quick builds for installing on a test phone: optimised, but no LTO and
 # incremental, so a small change rebuilds in seconds instead of re-running
 # whole-program optimisation (scripts/ios-xtool.sh --fast).
