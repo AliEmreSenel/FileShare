@@ -177,17 +177,24 @@ async fn daemon_in_an_app_serves_relay_methods_and_ipc() {
     daemon.shutdown();
 }
 
-/// A plugin that says it sent whatever it's given, then dies when asked to.
+/// A plugin that says it sent whatever it's given, takes that back and says
+/// it again when asked to blink, and dies when asked anything else.
 #[cfg(unix)]
 const ECHO: &str = r#"#!/bin/sh
 summary='"role":"Sender","peer":"PEER","peer_name":"Me","peer_fingerprint":"echo://me","peer_verified":false,"sas":"","paused_local":false,"paused_remote":false,"message":null,"files":[],"bytes_total":1,"bytes_done":0,"dest_dir":null,"paths":[],"created_at":1'
+sent='{"id":"000102030405060708090a0b0c0d0e0f","status":"Active",'$summary'}'
+event() { echo '{"jsonrpc":"2.0","method":"event","params":{"type":'"$1"'}}'; }
 while read -r line; do
   id=$(echo "$line" | sed 's/^[^,]*,"id":\([0-9]*\).*/\1/')
   case "$line" in
     *plugin.view*) r='{"note":"'$(ls "$FILESHARE_PLUGIN_DATA" | wc -l | tr -d ' ')' runs","people":[{"to":"echo://me","name":"Me"}]}' ;;
+    *plugin.act*blink*)
+      event '"transfer_removed","id":"000102030405060708090a0b0c0d0e0f"'
+      event '"transfer_updated","transfer":'"$sent"
+      r=true ;;
     *plugin.act*) exit 3 ;;
     *plugin.configure*) touch "$FILESHARE_PLUGIN_DATA/$$"; r=true ;;
-    *'"send"'*) r='{"id":"000102030405060708090a0b0c0d0e0f","status":"Active",'$summary'}' ;;
+    *'"send"'*) r=$sent ;;
     *) r=true ;;
   esac
   echo '{"jsonrpc":"2.0","id":'$id',"result":'$r'}'
@@ -197,7 +204,7 @@ done
 #[cfg(unix)]
 #[tokio::test]
 async fn plugins_are_installed_run_restarted_and_removed() {
-    use fileshare_core::store::Status;
+    use fileshare_core::{engine::Event, store::Status};
     use serde_json::json;
 
     let dir = tempfile::tempdir().unwrap();
@@ -275,6 +282,20 @@ async fn plugins_are_installed_run_restarted_and_removed() {
     let id = send().await.unwrap();
     assert_eq!(b.transfers_get(id).await.unwrap().status, Status::Active);
 
+    // It can hide a transfer and show it again.
+    let mut events = b.subscribe().await.unwrap();
+    let mut told = async || loop {
+        let next = tokio::time::timeout(Duration::from_secs(10), events.recv()).await;
+        match next.expect("an event").unwrap() {
+            Event::TransferRemoved { id: gone } if gone == id => return "gone",
+            Event::TransferUpdated { transfer } if transfer.id == id => return "there",
+            _ => {}
+        }
+    };
+    let blink = || call("plugin.act", json!({"id": "echo", "action": "blink"}));
+    blink().await.unwrap();
+    assert_eq!((told().await, told().await), ("gone", "there"));
+
     // It dies: so does the transfer, and it's back a second later.
     let died = call("plugin.act", json!({"id": "echo", "action": "die"})).await;
     assert!(died.is_err());
@@ -282,7 +303,9 @@ async fn plugins_are_installed_run_restarted_and_removed() {
     let gone = b.transfers_get(id).await.unwrap().status;
     let reason = "Echo stopped.".to_string();
     assert_eq!(gone, Status::Failed { reason });
+    assert_eq!(told().await, "there");
     b.remove(id).await.unwrap();
+    assert_eq!(told().await, "gone");
     assert!(b.transfers_get(id).await.is_err());
 
     // Installing again replaces it.

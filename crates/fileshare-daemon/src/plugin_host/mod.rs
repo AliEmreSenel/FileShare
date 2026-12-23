@@ -59,7 +59,7 @@ struct Shared {
     cfg: Arc<RwLock<DaemonConfig>>,
     events: broadcast::Sender<Event>,
     /// Every transfer the plugins told of, with the plugin's id. `None` once
-    /// removed: word of it may still be on its way.
+    /// the user removed it: word of it may still be on its way.
     transfers: Mutex<Transfers>,
     shut: watch::Receiver<bool>,
 }
@@ -265,10 +265,12 @@ impl Shared {
                     summary.bytes_total = *bytes_total;
                 }
             }
-            Event::TransferRemoved { id } => match all.get_mut(id) {
-                Some(known) if known.is_some() => *known = None,
-                _ => return,
-            },
+            // The plugin may show it again later.
+            Event::TransferRemoved { id } => {
+                if all.remove(id).flatten().is_none() {
+                    return;
+                }
+            }
             Event::FileCompleted { .. } | Event::Warning { .. } => {}
             // Not for a plugin to say.
             _ => return,
@@ -515,7 +517,10 @@ impl TransferBridge for Plugins {
             Err(e) if !self.get(id).await?.status.is_terminal() => return Err(e),
             _ => {}
         }
-        self.shared.transfers.lock().unwrap().insert(id, None);
+        let was = self.shared.transfers.lock().unwrap().insert(id, None);
+        if was.flatten().is_some() {
+            let _ = self.shared.events.send(Event::TransferRemoved { id });
+        }
         Ok(())
     }
 }
