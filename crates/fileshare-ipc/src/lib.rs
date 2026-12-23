@@ -5,6 +5,7 @@ pub mod client;
 pub mod embedded;
 pub mod endpoint;
 pub mod error;
+pub mod ledger;
 pub mod protocol;
 pub mod qr;
 pub mod server;
@@ -16,6 +17,7 @@ pub use embedded::{
 };
 pub use endpoint::Endpoint;
 pub use error::{codes, IpcError, Result};
+pub use ledger::{Decision, Ledger};
 pub use protocol::*;
 pub use qr::{format_code_qr, format_peer_qr, parse_qr_uri, ParsedQr};
 pub use server::IpcServer;

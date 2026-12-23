@@ -9,6 +9,7 @@ license.workspace = true
 fileshare-core.workspace = true
 tokio.workspace = true
 async-trait.workspace = true
+blake3.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true

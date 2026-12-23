@@ -13,22 +13,22 @@ use crate::{
 };
 use async_trait::async_trait;
 use fileshare_core::{
-    engine::{Event, FileSummary, TransferSummary},
+    engine::{Event, TransferSummary},
     manifest::{collect_sources, validate_rel_path, TransferId},
-    store::{now_secs, FilePriority, Status},
-    wire::Role,
-    Identity, PeerId,
+    store::Status,
 };
-use fileshare_ipc::{IpcError, Result, TransferBridge};
+use fileshare_ipc::{
+    ledger::{self, cancelled},
+    Decision, IpcError, Ledger, Result, TransferBridge,
+};
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncWriteExt, BufReader, BufWriter},
-    sync::{broadcast, mpsc, oneshot, watch},
+    sync::{broadcast, mpsc, watch},
 };
 
 /// How long an incoming offer waits for an answer before it is declined.
@@ -36,7 +36,6 @@ use tokio::{
 const ANSWER_WITHIN: Duration = Duration::from_secs(100);
 /// Cap on an incoming object that doesn't say how large it is.
 const UNSIZED_LIMIT: u64 = 4 << 30;
-const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const SCHEME: &str = "bluetooth://";
 
 /// What the daemon's configuration says, read whenever it matters.
@@ -48,28 +47,12 @@ pub struct Settings {
     pub download_dir: PathBuf,
 }
 
-enum Decision {
-    Accept(Option<PathBuf>),
-    Reject,
-}
-
-struct Entry {
-    summary: TransferSummary,
-    /// An incoming offer still waiting for the user.
-    decide: Option<oneshot::Sender<Decision>>,
-    /// Stops the work in flight.
-    stop: Option<watch::Sender<bool>>,
-    /// Sender: where to and what, to try again.
-    resend: Option<(String, Vec<PathBuf>)>,
-}
-
 pub struct Opp {
     /// Ourselves, for work that outlives a call through `&self`.
     me: std::sync::Weak<Opp>,
     radio: Arc<dyn Radio>,
     settings: Box<dyn Fn() -> Settings + Send + Sync>,
-    transfers: Mutex<HashMap<TransferId, Entry>>,
-    events: broadcast::Sender<Event>,
+    ledger: Ledger,
     /// Why receiving is off although it should be on.
     problem: Mutex<Option<String>>,
     receiving: Mutex<bool>,
@@ -80,13 +63,11 @@ impl Opp {
         radio: Arc<dyn Radio>,
         settings: impl Fn() -> Settings + Send + Sync + 'static,
     ) -> Arc<Self> {
-        let (events, _) = broadcast::channel(1024);
         Arc::new_cyclic(|me| Self {
             me: me.clone(),
             radio,
             settings: Box::new(settings),
-            transfers: Mutex::new(HashMap::new()),
-            events,
+            ledger: Ledger::new(SCHEME),
             problem: Mutex::new(None),
             receiving: Mutex::new(false),
         })
@@ -146,49 +127,6 @@ impl Opp {
         *self.receiving.lock().unwrap() = false;
     }
 
-    fn emit(&self, ev: Event) {
-        let _ = self.events.send(ev);
-    }
-
-    /// Change a transfer and tell listeners.
-    fn update(&self, id: TransferId, f: impl FnOnce(&mut TransferSummary)) {
-        let summary = {
-            let mut map = self.transfers.lock().unwrap();
-            let Some(e) = map.get_mut(&id) else { return };
-            f(&mut e.summary);
-            e.summary.clone()
-        };
-        self.emit(Event::TransferUpdated { transfer: summary });
-    }
-
-    fn finish(&self, id: TransferId, status: Status) {
-        if let Some(e) = self.transfers.lock().unwrap().get_mut(&id) {
-            e.stop = None;
-            e.decide = None;
-        }
-        self.update(id, |s| s.status = status);
-    }
-
-    /// Progress, at most a few times a second (and always at the end).
-    fn progress(&self, id: TransferId, done: u64, last: &mut Instant, force: bool) {
-        if !force && last.elapsed() < PROGRESS_EVERY {
-            return;
-        }
-        *last = Instant::now();
-        let total = {
-            let mut map = self.transfers.lock().unwrap();
-            let Some(e) = map.get_mut(&id) else { return };
-            e.summary.bytes_done = done;
-            e.summary.bytes_total = e.summary.bytes_total.max(done);
-            e.summary.bytes_total
-        };
-        self.emit(Event::Progress {
-            id,
-            bytes_done: done,
-            bytes_total: total,
-        });
-    }
-
     // ---- receiving ----------------------------------------------------------
 
     async fn serve(self: Arc<Self>, incoming: crate::Incoming) {
@@ -208,7 +146,7 @@ impl Opp {
                 Ok(None) => break,
                 Err(e) => {
                     if let Some((id, ..)) = &session {
-                        self.finish(
+                        self.ledger.finish(
                             *id,
                             Status::Failed {
                                 reason: e.to_string(),
@@ -230,7 +168,10 @@ impl Opp {
                     (*id, dir.clone(), stop.clone(), index)
                 }
                 None => {
-                    let (id, rx) = self.offer(&address, name.as_deref(), &file_name, offer.length);
+                    let first = file(0, &file_name, offer.length.unwrap_or(0));
+                    let (id, rx) = self
+                        .ledger
+                        .offer(&address, name.as_deref(), None, vec![first]);
                     let answer = tokio::time::timeout(ANSWER_WITHIN, rx).await;
                     let dest = match answer {
                         Ok(Ok(Decision::Accept(dest))) => dest,
@@ -240,7 +181,7 @@ impl Opp {
                                 _ => "Declined",
                             };
                             let _ = server.refuse(obex::code::FORBIDDEN).await;
-                            self.finish(
+                            self.ledger.finish(
                                 id,
                                 Status::Rejected {
                                     reason: reason.into(),
@@ -251,14 +192,7 @@ impl Opp {
                         }
                     };
                     let dir = dest.unwrap_or_else(|| (self.settings)().download_dir);
-                    let (stop_tx, stop_rx) = watch::channel(false);
-                    if let Some(e) = self.transfers.lock().unwrap().get_mut(&id) {
-                        e.stop = Some(stop_tx);
-                    }
-                    self.update(id, |s| {
-                        s.status = Status::Active;
-                        s.dest_dir = Some(dir.clone());
-                    });
+                    let stop_rx = self.ledger.accepted(id, dir.clone());
                     session = Some((id, dir.clone(), stop_rx.clone()));
                     (id, dir, stop_rx, 0)
                 }
@@ -275,62 +209,28 @@ impl Opp {
             match saved {
                 Ok(path) => {
                     let _ = server.finish(true).await;
-                    self.emit(Event::FileCompleted { id, index, path });
+                    self.ledger.emit(Event::FileCompleted { id, index, path });
                 }
                 Err(reason) => {
                     let status = if *stop.borrow() {
-                        Status::Cancelled {
-                            by_local: true,
-                            reason: "cancelled by user".into(),
-                        }
+                        cancelled()
                     } else {
                         Status::Failed { reason }
                     };
-                    self.finish(id, status);
+                    self.ledger.finish(id, status);
                     return;
                 }
             }
         }
         if let Some((id, ..)) = session {
-            self.finish(id, Status::Completed);
+            self.ledger.finish(id, Status::Completed);
         }
-    }
-
-    /// A new incoming offer; the receiver resolves with the user's answer.
-    fn offer(
-        &self,
-        address: &str,
-        name: Option<&str>,
-        file_name: &str,
-        length: Option<u64>,
-    ) -> (TransferId, oneshot::Receiver<Decision>) {
-        let id = TransferId::random();
-        let (tx, rx) = oneshot::channel();
-        let summary = summary(
-            id,
-            Role::Receiver,
-            address,
-            name,
-            Status::AwaitingDecision,
-            vec![file(0, file_name, length.unwrap_or(0))],
-        );
-        self.transfers.lock().unwrap().insert(
-            id,
-            Entry {
-                summary: summary.clone(),
-                decide: Some(tx),
-                stop: None,
-                resend: None,
-            },
-        );
-        self.emit(Event::OfferReceived { transfer: summary });
-        (id, rx)
     }
 
     /// Another object in an accepted session: one more file.
     fn add_file(&self, id: TransferId, file_name: &str, length: Option<u64>) -> u32 {
         let mut index = 0;
-        self.update(id, |s| {
+        self.ledger.update(id, |s| {
             index = s.files.len() as u32;
             let mut f = file(index, file_name, length.unwrap_or(0));
             f.accepted = true;
@@ -362,24 +262,14 @@ impl Opp {
             .await
             .map_err(|e| format!("Can't save into {}: {e}", dir.display()))?;
         let mut out = BufWriter::new(out);
-        let base = self
-            .transfers
-            .lock()
-            .unwrap()
-            .get(&id)
-            .map(|e| {
-                e.summary
-                    .files
-                    .iter()
-                    .filter(|f| f.complete)
-                    .map(|f| f.size)
-                    .sum::<u64>()
-            })
-            .unwrap_or(0);
+        let base = self.ledger.get(id).map_or(0, |s| {
+            let complete = s.files.iter().filter(|f| f.complete);
+            complete.map(|f| f.size).sum::<u64>()
+        });
         let mut last = Instant::now();
         let got = server
             .receive(&mut out, limit, |n| {
-                self.progress(id, base + n, &mut last, false)
+                self.ledger.progress(id, base + n, &mut last, false)
             })
             .await;
         let result = async {
@@ -401,7 +291,7 @@ impl Opp {
                 return Err(e);
             }
         };
-        self.update(id, |s| {
+        self.ledger.update(id, |s| {
             if let Some(f) = s.files.get_mut(index as usize) {
                 s.bytes_total = s.bytes_total - f.size + size;
                 f.size = size;
@@ -410,7 +300,7 @@ impl Opp {
                 f.destination = Some(path.clone());
             }
         });
-        self.progress(id, base + size, &mut last, true);
+        self.ledger.progress(id, base + size, &mut last, true);
         Ok(path)
     }
 
@@ -432,47 +322,17 @@ impl Opp {
                 .map_err(|e| IpcError::Protocol(format!("{}: {e}", src.path.display())))?
                 .len();
             let mut f = file(i as u32, &base_name(&src.rel), size);
-            f.accepted = true;
             f.destination = Some(src.path.clone());
             files.push(f);
         }
-        let name = self.known_name(&address);
-        let summary = summary(
-            id,
-            Role::Sender,
-            &address,
-            name.as_deref(),
-            Status::Offered,
-            files,
-        );
-        let (stop_tx, stop_rx) = watch::channel(false);
-        self.transfers.lock().unwrap().insert(
-            id,
-            Entry {
-                summary: summary.clone(),
-                decide: None,
-                stop: Some(stop_tx),
-                resend: Some((address.clone(), paths)),
-            },
-        );
-        self.emit(Event::TransferUpdated { transfer: summary });
+        let name = self.ledger.known_name(&address);
+        let again = (address.clone(), paths);
+        let stop = self
+            .ledger
+            .sending(id, &address, name.as_deref(), files, again);
         let me = self.clone();
-        tokio::spawn(async move { me.push(id, address, sources, stop_rx).await });
+        tokio::spawn(async move { me.push(id, address, sources, stop).await });
         Ok(())
-    }
-
-    /// A device's name from an earlier listing, for the transfer list.
-    fn known_name(&self, address: &str) -> Option<String> {
-        self.transfers
-            .lock()
-            .unwrap()
-            .values()
-            .find(|e| {
-                e.summary
-                    .peer_fingerprint
-                    .eq_ignore_ascii_case(&format!("{SCHEME}{address}"))
-            })
-            .and_then(|e| e.summary.peer_name.clone())
     }
 
     async fn push(
@@ -496,19 +356,19 @@ impl Opp {
                 client
                     .put(&name, mime_for(&name), len, BufReader::new(f), |n| {
                         if n == 0 && index == 0 {
-                            self.update(id, |s| s.status = Status::Active);
+                            self.ledger.update(id, |s| s.status = Status::Active);
                         }
-                        self.progress(id, base + n, &mut last, false);
+                        self.ledger.progress(id, base + n, &mut last, false);
                     })
                     .await?;
                 base += len;
-                self.update(id, |s| {
+                self.ledger.update(id, |s| {
                     if let Some(f) = s.files.get_mut(index) {
                         f.bytes_done = len;
                         f.complete = true;
                     }
                 });
-                self.progress(id, base, &mut last, true);
+                self.ledger.progress(id, base, &mut last, true);
             }
             client.disconnect().await;
             Ok::<_, ObexError>(())
@@ -519,47 +379,19 @@ impl Opp {
                 Err(e) if e.declined() => Status::Rejected { reason: e.to_string() },
                 Err(e) => Status::Failed { reason: e.to_string() },
             },
-            _ = stop.changed() => Status::Cancelled {
-                by_local: true,
-                reason: "cancelled by user".into(),
-            },
+            _ = stop.changed() => cancelled(),
         };
-        self.finish(id, status);
+        self.ledger.finish(id, status);
     }
 
     /// Remember device names from a listing, so transfers to them show it.
     pub(crate) fn learn_names(&self, devices: &[Device]) {
-        let mut map = self.transfers.lock().unwrap();
-        for e in map.values_mut() {
-            if e.summary.peer_name.is_some() {
-                continue;
-            }
-            if let Some(d) = devices.iter().find(|d| {
-                e.summary
-                    .peer_fingerprint
-                    .eq_ignore_ascii_case(&format!("{SCHEME}{}", d.address))
-            }) {
-                e.summary.peer_name = d.name.clone();
-            }
-        }
-    }
-
-    fn entry_mut<T>(&self, id: TransferId, f: impl FnOnce(&mut Entry) -> Result<T>) -> Result<T> {
-        let mut map = self.transfers.lock().unwrap();
-        let e = map
-            .get_mut(&id)
-            .ok_or_else(|| IpcError::NotFound(format!("transfer {id} not found")))?;
-        f(e)
-    }
-
-    fn decide(&self, id: TransferId, d: Decision) -> Result<()> {
-        let tx = self.entry_mut(id, |e| {
-            e.decide.take().ok_or_else(|| {
-                IpcError::Protocol("This transfer isn't waiting for an answer.".into())
-            })
-        })?;
-        let _ = tx.send(d);
-        Ok(())
+        self.ledger.learn_names(|address| {
+            let d = devices
+                .iter()
+                .find(|d| d.address.eq_ignore_ascii_case(address))?;
+            d.name.clone()
+        });
     }
 }
 
@@ -574,25 +406,19 @@ impl TransferBridge for Opp {
     }
 
     fn owns(&self, id: TransferId) -> bool {
-        self.transfers.lock().unwrap().contains_key(&id)
+        self.ledger.owns(id)
     }
 
     fn subscribe(&self) -> broadcast::Receiver<Event> {
-        self.events.subscribe()
+        self.ledger.subscribe()
     }
 
     async fn list(&self) -> Result<Vec<TransferSummary>> {
-        Ok(self
-            .transfers
-            .lock()
-            .unwrap()
-            .values()
-            .map(|e| e.summary.clone())
-            .collect())
+        Ok(self.ledger.list())
     }
 
     async fn get(&self, id: TransferId) -> Result<TransferSummary> {
-        self.entry_mut(id, |e| Ok(e.summary.clone()))
+        self.ledger.get(id)
     }
 
     async fn send(&self, to: String, paths: Vec<PathBuf>) -> Result<TransferId> {
@@ -603,50 +429,23 @@ impl TransferBridge for Opp {
     }
 
     async fn accept(&self, id: TransferId, dest: Option<PathBuf>) -> Result<()> {
-        self.decide(id, Decision::Accept(dest))
+        self.ledger.decide(id, Decision::Accept(dest))
     }
 
     async fn reject(&self, id: TransferId) -> Result<()> {
-        self.decide(id, Decision::Reject)
+        self.ledger.decide(id, Decision::Reject)
     }
 
     async fn cancel(&self, id: TransferId) -> Result<()> {
-        let (decide, stop) = self.entry_mut(id, |e| Ok((e.decide.take(), e.stop.take())))?;
-        if let Some(tx) = decide {
-            let _ = tx.send(Decision::Reject);
-        }
-        match stop {
-            Some(stop) => {
-                let _ = stop.send(true);
-            }
-            None => self.update(id, |s| {
-                if matches!(s.status, Status::Offered | Status::AwaitingDecision) {
-                    s.status = Status::Cancelled {
-                        by_local: true,
-                        reason: "cancelled by user".into(),
-                    };
-                }
-            }),
-        }
-        Ok(())
+        self.ledger.cancel(id)
     }
 
     async fn remove(&self, id: TransferId) -> Result<()> {
-        self.cancel(id).await?;
-        self.transfers.lock().unwrap().remove(&id);
-        Ok(())
+        self.ledger.remove(id)
     }
 
     async fn retry(&self, id: TransferId) -> Result<()> {
-        let (address, paths) = self.entry_mut(id, |e| {
-            if e.stop.is_some() {
-                return Err(IpcError::Protocol("This transfer is still going.".into()));
-            }
-            e.resend
-                .clone()
-                .ok_or_else(|| IpcError::Protocol("Only the sender can try again.".into()))
-        })?;
-        self.transfers.lock().unwrap().remove(&id);
+        let (address, paths) = self.ledger.take_resend(id)?;
         self.me()?.start_send(id, address, paths)
     }
 }
@@ -680,68 +479,8 @@ pub fn parse_target(to: &str) -> Result<String> {
     Ok(address)
 }
 
-/// The key a Bluetooth device shows under in transfer lists. Clients read
-/// every summary's peer as an Ed25519 key, so it seeds one rather than
-/// being a bare hash; it authenticates nothing.
-pub fn display_peer(address: &str) -> PeerId {
-    Identity::from_seed(blake3::derive_key(
-        "FileShare Bluetooth device summary",
-        address.to_ascii_uppercase().as_bytes(),
-    ))
-    .peer_id()
-}
-
-fn summary(
-    id: TransferId,
-    role: Role,
-    address: &str,
-    name: Option<&str>,
-    status: Status,
-    files: Vec<FileSummary>,
-) -> TransferSummary {
-    TransferSummary {
-        id,
-        role,
-        peer: display_peer(address),
-        peer_name: name.map(str::to_string).filter(|n| !n.trim().is_empty()),
-        peer_fingerprint: format!("{SCHEME}{}", address.to_ascii_uppercase()),
-        peer_verified: false,
-        sas: String::new(),
-        status,
-        paused_local: false,
-        paused_remote: false,
-        remote_pause: None,
-        message: None,
-        bytes_total: files.iter().map(|f| f.size).sum(),
-        files,
-        bytes_done: 0,
-        dest_dir: None,
-        paths: Vec::new(),
-        created_at: now_secs(),
-        paused_reason: None,
-        waiting_for_unmetered: false,
-        allow_metered: false,
-        rate_limit: None,
-        checking: false,
-        checking_progress: None,
-        preparing: None,
-    }
-}
-
-fn file(index: u32, name: &str, size: u64) -> FileSummary {
-    FileSummary {
-        index,
-        path: name.to_string(),
-        size,
-        root: String::new(),
-        mime: mime_for(name).map(str::to_string),
-        accepted: false,
-        bytes_done: 0,
-        destination: None,
-        complete: false,
-        failed: None,
-        priority: FilePriority::default(),
-    }
+fn file(index: u32, name: &str, size: u64) -> fileshare_core::engine::FileSummary {
+    ledger::file(index, name, size, mime_for(name))
 }
 
 fn base_name(rel: &str) -> String {
@@ -1074,9 +813,5 @@ mod tests {
         assert!(parse_target("blip:someone").is_err());
         assert_eq!(mime_for("IMG_1.JPG"), Some("image/jpeg"));
         assert_eq!(mime_for("noext"), None);
-        assert_eq!(
-            display_peer("aa:bb:cc:dd:ee:ff"),
-            display_peer("AA:BB:CC:DD:EE:FF")
-        );
     }
 }
