@@ -1,38 +1,38 @@
-// Which way a transfer goes, as the app names it: FileShare, a plugin (the
-// other side runs something else), or FileShare over a plugin (both run
+// Which way a transfer goes, as the app names it: FileShare, a module (the
+// other side runs something else), or FileShare over a module (both run
 // FileShare and found each other through it).
 import { writable } from 'svelte/store';
-import type { Plugin, TransferSummary } from './types';
+import type { Module, TransferSummary } from './types';
 
-export const plugins = writable<Plugin[]>([]);
+export const modules = writable<Module[]>([]);
 
 type Address = Pick<TransferSummary, 'peer_fingerprint'>;
 
 /** Not with another FileShare: such transfers come whole and have no safety words. */
 export const isForeign = (t: Address) => t.peer_fingerprint.includes('://');
 
-/** A plugin's addresses start with its id. */
-const pluginOf = (t: Address, plugins: Plugin[]) =>
-  plugins.find((p) => t.peer_fingerprint.startsWith(`${p.id}://`));
+/** A module's addresses start with its id. */
+const moduleOf = (t: Address, modules: Module[]) =>
+  modules.find((p) => t.peer_fingerprint.startsWith(`${p.id}://`));
 
-export const canPause = (t: Address, plugins: Plugin[]) => !isForeign(t) || !!pluginOf(t, plugins)?.pauses;
+export const canPause = (t: Address, modules: Module[]) => !isForeign(t) || !!moduleOf(t, modules)?.pauses;
 
-/** The plugin through which a FileShare device is reached. */
-export const linkedBy = (peer: string, plugins: Plugin[]) =>
-  plugins.find((p) => p.view.people.some((d) => d.peers.includes(peer)));
+/** The module through which a FileShare device is reached. */
+export const linkedBy = (peer: string, modules: Module[]) =>
+  modules.find((p) => p.view.people.some((d) => d.peers.includes(peer)));
 
-const nameOf = (t: Address, plugins: Plugin[]) =>
-  pluginOf(t, plugins)?.name ?? t.peer_fingerprint.split('://')[0];
+const nameOf = (t: Address, modules: Module[]) =>
+  moduleOf(t, modules)?.name ?? t.peer_fingerprint.split('://')[0];
 
-export function transferVia(t: Pick<TransferSummary, 'peer' | 'peer_fingerprint'>, plugins: Plugin[]): string {
-  if (isForeign(t)) return nameOf(t, plugins);
-  const by = linkedBy(t.peer, plugins);
+export function transferVia(t: Pick<TransferSummary, 'peer' | 'peer_fingerprint'>, modules: Module[]): string {
+  if (isForeign(t)) return nameOf(t, modules);
+  const by = linkedBy(t.peer, modules);
   return by ? `FileShare over ${by.name}` : 'FileShare';
 }
 
 /** Who's on the other end of a transfer, for people to read. */
-export function peerLabel(t: Pick<TransferSummary, 'peer_name' | 'peer_fingerprint'>, plugins: Plugin[]): string {
+export function peerLabel(t: Pick<TransferSummary, 'peer_name' | 'peer_fingerprint'>, modules: Module[]): string {
   const name = t.peer_name?.trim();
   if (name) return name;
-  return isForeign(t) ? `${nameOf(t, plugins)} device` : `Device ${t.peer_fingerprint.slice(0, 6)}`;
+  return isForeign(t) ? `${nameOf(t, modules)} device` : `Device ${t.peer_fingerprint.slice(0, 6)}`;
 }

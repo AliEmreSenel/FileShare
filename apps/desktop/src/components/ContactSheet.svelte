@@ -3,7 +3,7 @@
   import Sheet from './Sheet.svelte';
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
-  import PluginActions from './PluginActions.svelte';
+  import ModuleActions from './ModuleActions.svelte';
   import { api, isWeb } from '../lib/api';
   import { formatLimit, LIMIT_PRESETS, splitSasWords } from '../lib/format';
   import type { IdentityInfo, Person, RateLimits } from '../lib/types';
@@ -21,8 +21,8 @@
   let preferredIdentity = person.peer?.preferred_identity ?? '';
 
   $: peerId = person.peer?.peer ?? null;
-  // A plugin's people are renamed by the plugin.
-  $: if (person.plugin) name = person.name;
+  // A module's people are renamed by the module.
+  $: if (person.module) name = person.name;
 
   onMount(async () => {
     if (peerId && !person.verified) {
@@ -86,8 +86,8 @@
     }
   }
 
-  $: detail = person.plugin
-    ? [person.plugin.of.name, person.plugin.detail].filter(Boolean).join(' · ')
+  $: detail = person.module
+    ? [person.module.of.name, person.module.detail].filter(Boolean).join(' · ')
     : person.online
       ? 'Connected now'
       : 'FileShare device';
@@ -188,10 +188,10 @@
     {/if}
   {/if}
 
-  {#if person.plugin}
-    {#if person.plugin.actions.length > 0}
+  {#if person.module}
+    {#if person.module.actions.length > 0}
       <div class="group" style="margin-top:16px">
-        <PluginActions plugin={person.plugin.of.id} actions={person.plugin.actions} {onChanged} {onNotify} />
+        <ModuleActions module={person.module.of.id} actions={person.module.actions} {onChanged} {onNotify} />
       </div>
     {/if}
   {:else}

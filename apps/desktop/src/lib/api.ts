@@ -7,8 +7,8 @@ import type {
   ActivitySnapshot,
   AppConfig,
   BackendEvent,
-  Plugin,
-  PluginOffer,
+  Module,
+  ModuleOffer,
   CodeWithQr,
   ConnectionState,
   GuiStatus,
@@ -97,14 +97,16 @@ const tauriApi = {
   takePendingSharedPaths: () => invoke<string[]>('take_pending_shared_paths'),
   takePendingShare: () => invoke<SharedBatch[]>('take_pending_share'),
   callExt,
-  pluginList: () => callExt<Plugin[]>('plugin.list'),
-  /** Get a plugin to look at; `pluginInstall` with its token installs it. */
-  pluginFetch: (from: string) => callExt<PluginOffer>('plugin.fetch', { from }),
-  pluginInstall: (token: number) => callExt<null>('plugin.install', { token }),
-  pluginRemove: (id: string) => callExt<null>('plugin.remove', { id }),
+  moduleList: () => callExt<Module[]>('module.list'),
+  /** Not in the App Store's version: Apple reviews what's in there. */
+  moduleCanAdd: () => callExt<boolean>('module.can_add'),
+  /** Get a module to look at; `moduleInstall` with its token installs it. */
+  moduleFetch: (from: string) => callExt<ModuleOffer>('module.fetch', { from }),
+  moduleInstall: (token: number) => callExt<null>('module.install', { token }),
+  moduleRemove: (id: string) => callExt<null>('module.remove', { id }),
   /** `on` for a switch, `text` for one that needs it. */
-  pluginAct: (id: string, action: string, how: { on?: boolean; text?: string } = {}) =>
-    callExt<null>('plugin.act', { id, action, ...how }),
+  moduleAct: (id: string, action: string, how: { on?: boolean; text?: string } = {}) =>
+    callExt<null>('module.act', { id, action, ...how }),
   relayList: () => callExt<RelayListResponse>('relay.list'),
   relayDiscover: () => callExt<{ discovered: RelayInfo[] }>('relay.discover'),
   relayStar: (url: string, starred: boolean) =>
@@ -158,7 +160,10 @@ export const canPickFolder = !/Android/i.test(navigator.userAgent);
 
 const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
 
-export async function pickFilesOrFolders(directory: boolean): Promise<string[] | null> {
+export async function pickFilesOrFolders(
+  directory: boolean,
+  title = directory ? 'Choose folder to send' : 'Choose files to send',
+): Promise<string[] | null> {
   if (isWeb) return webPickFiles(directory);
   if (isIOS) {
     // Opens files where they are instead of copying them into the app, so
@@ -172,7 +177,7 @@ export async function pickFilesOrFolders(directory: boolean): Promise<string[] |
   const result = await open({
     multiple: !directory,
     directory,
-    title: directory ? 'Choose folder to send' : 'Choose files to send',
+    title,
   });
   if (!result) return null;
   const paths = Array.isArray(result) ? result : [result];

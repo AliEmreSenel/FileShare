@@ -6,7 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-fileshare-core.workspace = true
+# Modules use this crate too, and have no network interfaces to list.
+fileshare-core = { path = "../fileshare-core", default-features = false, features = ["noise"] }
 tokio.workspace = true
 async-trait.workspace = true
 blake3.workspace = true

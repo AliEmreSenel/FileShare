@@ -1,14 +1,14 @@
 # Interoperability with AirDrop and Bluetooth file transfer
 
 Status, December 2026: FileShare itself has no AirDrop. On Linux it can be
-done, and is, by a plugin outside this project (`PLUGINS.md`). Bluetooth is
+done, and is, by a module outside this project (`MODULES.md`). Bluetooth is
 built (crate `fileshare-bluetooth`, see [What's built](#whats-built)). macOS is out of scope for AirDrop (it has AirDrop).
 
 ## Summary
 
 | | Linux | Windows | Android | iOS | Browser |
 | --- | --- | --- | --- | --- | --- |
-| **Send to AirDrop** | With a plugin: needs a Wi-Fi card that can inject frames, root once for setting up, and an AWDL implementation | Not possible (no frame injection; no Wi-Fi Aware API) | Only if AirDrop over Wi-Fi Aware gets documented; not for third-party apps today | Already there: the system share sheet | No |
+| **Send to AirDrop** | With a module: needs a Wi-Fi card that can inject frames, root once for setting up, and an AWDL implementation | Not possible (no frame injection; no Wi-Fi Aware API) | Only if AirDrop over Wi-Fi Aware gets documented; not for third-party apps today | Already there: the system share sheet | No |
 | **Receive from AirDrop** | Same as sending | Not possible | Same as sending | System only: AirDropped files land in Files or Photos, and the share extension sends them on | No |
 | **AirDrop over the internet** | Not possible: needs Apple accounts and Apple's servers | Not possible | Not possible | System only | No |
 | **Bluetooth OPP send** | **Built** (BlueZ profile API + our own OBEX) | **Built** (RFCOMM + our own OBEX) | **Built**: hands files to the system's Bluetooth share | Not possible (no OBEX; Classic Bluetooth needs MFi) | No (Web Bluetooth has no RFCOMM) |
@@ -18,7 +18,7 @@ built (crate `fileshare-bluetooth`, see [What's built](#whats-built)). macOS is 
 Bluetooth: built as above (Object Push on Linux and Windows, the system's
 share on Android, BLE discovery of FileShare devices everywhere but the
 browser). AirDrop: not in FileShare. The only open path (AWDL on Linux) needs
-the right Wi-Fi card and root for setting up, which is a plugin's business.
+the right Wi-Fi card and root for setting up, which is a module's business.
 Revisit when Apple's DMA obligations produce documented file-transfer
 interop (below).
 
@@ -224,8 +224,8 @@ after the last transfer.
   streams. Android 10+: `BluetoothSocket`, pumped by `BleBridge.kt`.
 * Windows: apps have no API for L2CAP channels, so it only finds devices.
 
-**In the apps**: a built-in plugin (`plugin.rs`, see `PLUGINS.md`), `fsh
-plugin list` and `fsh plugin use bluetooth look|receive|discover [on|off]`.
+**In the apps**: a built-in module (`module.rs`, see `MODULES.md`), `fsh
+module list` and `fsh module use bluetooth look|receive|discover [on|off]`.
 
 **Tested**: the OBEX codec, Object Push end to end over in-memory links
 (accepting, declining, retrying, no overwrites, cleanup), record trimming

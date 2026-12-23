@@ -1,27 +1,22 @@
-//! Installed plugins: getting a package, what's in it, and running it.
+//! Added modules: getting a package and what's in it.
 
-use super::{Plugins, Runs, Shared};
+use super::{wasm, Modules, Runs};
 use fileshare_ipc::{
-    plugin::{self, Manifest},
+    module::{Manifest, Need, INTERFACE},
     IpcError, Result,
 };
 use serde::Serialize;
 use std::{
     io::{self, Read},
     path::{Component, Path, PathBuf},
-    process::Stdio,
     time::Duration,
-};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader},
-    process::{Child, Command},
 };
 
 /// What a package may take up, unpacked.
 const MAX_PACKAGE: u64 = 500 * 1024 * 1024;
 /// Shorter than a client waits for an answer.
 const FETCH_WITHIN: Duration = Duration::from_secs(40);
-/// Addresses that mean something else. The built-in plugins' are FileShare's.
+/// Addresses that mean something else. The built-in modules' are FileShare's.
 const TAKEN: [&str; 5] = ["bluetooth", "fileshare", "file", "http", "https"];
 
 /// A fetched package waiting for the user's yes.
@@ -30,7 +25,7 @@ struct Waiting {
     manifest: Manifest,
 }
 
-/// Held while plugins come and go. Counts the packages fetched.
+/// Held while modules come and go. Counts the packages fetched.
 #[derive(Default)]
 pub struct Fetched(tokio::sync::Mutex<(u64, Option<Waiting>)>);
 
@@ -43,32 +38,30 @@ pub struct Offer {
     from: String,
     /// The version it would replace.
     installed: Option<String>,
+    /// What the user has to allow, if that one wasn't allowed it already.
+    asks: Vec<&'static str>,
 }
 
-impl Plugins {
-    pub(super) fn launch_installed(&self) {
-        let entries = std::fs::read_dir(&self.shared.dir).into_iter().flatten();
-        for path in entries.flatten().map(|e| e.path()) {
-            let id = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !valid_id(id) || !path.is_dir() {
-                continue;
-            }
-            match manifest(&path) {
-                Ok(m) if m.id == id && !self.is_built_in(id) => self.launch(m, Runs::Installed),
-                Ok(m) => {
-                    tracing::warn!(id, says = m.id, "ignoring a plugin with another one's name")
-                }
-                Err(e) => tracing::warn!(id, "ignoring a plugin: {e}"),
+impl Modules {
+    /// Start the modules that came with the app and those that were added.
+    pub(super) fn launch_added(&self) {
+        // One that was added when the app didn't have it yet gives way.
+        let all = packages(self.bundled.as_deref()).map(|(m, at)| (m, Runs::Bundled(at)));
+        let added = packages(Some(&self.shared.dir)).map(|(m, at)| (m, Runs::Added(at)));
+        for (m, runs) in all.chain(added.filter(|_| cfg!(not(feature = "app-store")))) {
+            if !self.is_built_in(&m.id) {
+                self.launch(m, runs);
             }
         }
     }
 
     fn is_built_in(&self, id: &str) -> bool {
         let all = self.all.lock().unwrap();
-        all.get(id).is_some_and(|p| matches!(p.runs, Runs::Here(_)))
+        let added = |p: &super::Running| matches!(p.runs, Runs::Added(_));
+        all.get(id).is_some_and(|p| !added(p))
     }
 
-    /// Stop a plugin and wait until it's gone. `false` if there's none.
+    /// Stop a module and wait until it's gone. `false` if there's none.
     async fn halt(&self, id: &str) -> bool {
         let Some(p) = self.all.lock().unwrap().remove(id) else {
             return false;
@@ -95,15 +88,20 @@ impl Plugins {
         }
         let installed = self.all.lock().unwrap();
         let current = installed.get(&manifest.id);
-        let current = current.map(|p| p.manifest.version.clone());
+        let (current, had) = current
+            .map(|p| (p.manifest.version.clone(), p.manifest.needs.clone()))
+            .unzip();
         fetched.0 += 1;
         let token = fetched.0;
         fetched.1 = Some(Waiting {
             token,
             manifest: manifest.clone(),
         });
+        let had = had.unwrap_or_default();
+        let new = manifest.needs.iter().filter(|n| !had.contains(n));
         Ok(Offer {
             token,
+            asks: new.map(|n| n.says()).collect(),
             manifest,
             from,
             installed: current,
@@ -114,7 +112,7 @@ impl Plugins {
         let mut fetched = self.fetched.0.lock().await;
         let new = fetched.1.take_if(|f| f.token == token);
         let gone =
-            || IpcError::InvalidParams("Another plugin was fetched since. Try again.".into());
+            || IpcError::InvalidParams("Another module was fetched since. Try again.".into());
         let manifest = new.ok_or_else(gone)?.manifest;
         self.halt(&manifest.id).await;
         let (dir, id) = (self.shared.dir.clone(), manifest.id.clone());
@@ -135,27 +133,52 @@ impl Plugins {
         let put = put.await;
         // Whichever is there now: the new one, or the old one again.
         if let Ok(m) = self::manifest(&self.shared.dir.join(&manifest.id)) {
-            tracing::info!(plugin = m.id, version = m.version, "starting plugin");
-            self.launch(m, Runs::Installed);
+            tracing::info!(module = m.id, version = m.version, "starting module");
+            let at = self.shared.dir.join(&m.id);
+            self.launch(m, Runs::Added(at));
         }
         put
     }
 
-    pub(super) async fn remove_plugin(&self, id: String) -> Result<()> {
+    pub(super) async fn remove_module(&self, id: String) -> Result<()> {
         let _busy = self.fetched.0.lock().await;
         if self.is_built_in(&id) || !self.halt(&id).await {
             return Err(IpcError::NotFound(format!(
-                "There's no plugin {id:?} to remove."
+                "There's no module {id:?} to remove."
             )));
         }
         self.shared.forget(&id);
         let dir = self.shared.dir.clone();
         blocking(move || {
+            wasm::forget(&dir, &id);
             clear(&data_dir(&dir, &id))?;
             clear(&dir.join(&id))
         })
         .await
     }
+}
+
+/// The packages in a folder, each in one with its module's name.
+fn packages(dir: Option<&Path>) -> impl Iterator<Item = (Manifest, PathBuf)> {
+    let entries = dir.and_then(|d| std::fs::read_dir(d).ok()).into_iter();
+    let paths = entries.flatten().flatten().map(|e| e.path());
+    paths.filter_map(|path| {
+        let id = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !valid_id(id) || !path.is_dir() {
+            return None;
+        }
+        match manifest(&path) {
+            Ok(m) if m.id == id => Some((m, path)),
+            Ok(m) => {
+                tracing::warn!(id, says = m.id, "ignoring a module with another one's name");
+                None
+            }
+            Err(e) => {
+                tracing::warn!(id, "ignoring a module: {e}");
+                None
+            }
+        }
+    })
 }
 
 async fn blocking<T: Send + 'static>(
@@ -174,46 +197,8 @@ fn clear(dir: &Path) -> std::result::Result<(), String> {
     }
 }
 
-fn data_dir(dir: &Path, id: &str) -> PathBuf {
+pub fn data_dir(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.data"))
-}
-
-/// Start an installed plugin's program, to talk to over its stdin and stdout.
-pub fn start(
-    shared: &Shared,
-    manifest: &Manifest,
-) -> Result<(impl AsyncRead + AsyncWrite + Unpin + Send, Child)> {
-    let id = &manifest.id;
-    let data = data_dir(&shared.dir, id);
-    std::fs::create_dir_all(&data)?;
-    let dir = shared.dir.join(id);
-    let mut command = Command::new(dir.join(&manifest.program));
-    command
-        .current_dir(&dir)
-        .env(plugin::DATA_DIR, &data)
-        .env(plugin::SOCKET, &shared.endpoint)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let mut child = command.spawn()?;
-    let piped = || io::Error::other("no pipe");
-    let stream = tokio::io::join(
-        child.stdout.take().ok_or_else(piped)?,
-        child.stdin.take().ok_or_else(piped)?,
-    );
-    if let Some(err) = child.stderr.take() {
-        let id = id.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(err).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                tracing::info!(plugin = id, "{line}");
-            }
-        });
-    }
-    Ok((stream, child))
 }
 
 fn valid_id(id: &str) -> bool {
@@ -221,22 +206,40 @@ fn valid_id(id: &str) -> bool {
     (2..=32).contains(&id.len()) && id.chars().all(ok) && id.starts_with(|c: char| c != '-')
 }
 
-/// A plugin's description of itself, checked.
+/// A module's description of itself, checked.
 fn manifest(dir: &Path) -> std::result::Result<Manifest, String> {
-    let at = dir.join("plugin.json");
-    let text = std::fs::read(&at).map_err(|_| "this isn't a FileShare plugin".to_string())?;
-    let m: Manifest = serde_json::from_slice(&text).map_err(|e| format!("plugin.json: {e}"))?;
+    #[derive(serde::Deserialize)]
+    struct Made {
+        interface: u32,
+    }
+    let at = dir.join("module.json");
+    let text = std::fs::read(&at).map_err(|_| "this isn't a FileShare module".to_string())?;
+    let bad = |e: serde_json::Error| format!("module.json: {e}");
+    // First, as a newer one may say things that mean nothing here.
+    let made: Made = serde_json::from_slice(&text).map_err(bad)?;
+    if made.interface > INTERFACE {
+        return Err("it needs a newer version of FileShare".into());
+    }
+    let m: Manifest = serde_json::from_slice(&text).map_err(bad)?;
     if !valid_id(&m.id) || TAKEN.contains(&m.id.as_str()) {
-        return Err(format!("plugin.json: {:?} can't be a plugin's id", m.id));
+        return Err(format!("module.json: {:?} can't be a module's id", m.id));
     }
     let shown = [&m.name, &m.version, &m.description];
     let shown = shown.into_iter().chain(&m.homepage);
     if m.name.trim().is_empty() || shown.flat_map(|s| s.chars()).any(char::is_control) {
-        return Err("plugin.json: its name or description can't be shown".into());
+        return Err("module.json: its name or description can't be shown".into());
     }
-    let inside = (m.program.components()).all(|c| matches!(c, Component::Normal(_)));
-    if !inside || !dir.join(&m.program).is_file() {
-        return Err(format!("its program {} is missing", m.program.display()));
+    if !dir.join(wasm::PROGRAM).is_file() {
+        return Err(format!("its program {} is missing", wasm::PROGRAM));
+    }
+    if let Some(service) = &m.service {
+        let normal = |c| matches!(c, Component::Normal(_));
+        if !service.setup.components().all(normal) || !dir.join(&service.setup).is_file() {
+            return Err(format!("its setup {} is missing", service.setup.display()));
+        }
+        if !m.needs.contains(&Need::Administrator) {
+            return Err("module.json: a service needs \"administrator\"".into());
+        }
     }
     Ok(m)
 }
@@ -265,9 +268,7 @@ fn source(from: &str) -> std::result::Result<Source, String> {
     if let Some((owner, name)) = project.split_once('/') {
         if named(owner) && named(name) {
             return Ok(Source::Url(format!(
-                "https://github.com/{owner}/{name}/releases/latest/download/{name}-{}-{}.tar.gz",
-                std::env::consts::OS,
-                std::env::consts::ARCH,
+                "https://github.com/{owner}/{name}/releases/latest/download/{name}.tar.gz"
             )));
         }
     }
@@ -294,9 +295,7 @@ fn open(from: &str) -> std::result::Result<(String, Box<dyn Read>), String> {
         .into();
     match agent.get(&url).call() {
         Ok(r) => Ok((url, Box::new(r.into_body().into_reader()))),
-        Err(ureq::Error::StatusCode(404)) => {
-            Err(format!("There's no package for this computer at {url}"))
-        }
+        Err(ureq::Error::StatusCode(404)) => Err(format!("There's no package at {url}")),
         Err(e) => Err(format!("Couldn't get {url}: {e}")),
     }
 }
@@ -346,7 +345,9 @@ mod tests {
         tar.into_inner().unwrap().finish().unwrap()
     }
 
-    const JSON: &str = r#"{"id":"echo","name":"Echo","version":"1","program":"bin/echo"}"#;
+    const JSON: &str = r#"{"id":"echo","name":"Echo","version":"1","interface":1}"#;
+    const ROOT: &str = r#"{"id":"echo","name":"Echo","version":"1","interface":1,
+        "needs":["administrator"],"service":{"setup":"bin/setup","socket":"/run/echo.sock"}}"#;
 
     #[test]
     fn packages_stay_in_their_folder() {
@@ -356,32 +357,42 @@ mod tests {
             std::fs::create_dir(&to).unwrap();
             to
         };
-        let good = package(&[("plugin.json", JSON), ("bin/echo", "x")]);
+        let good = package(&[
+            ("module.json", ROOT),
+            ("module.wasm", "x"),
+            ("bin/setup", "x"),
+        ]);
         let at = to("good");
         assert_eq!(unpack(&good[..], &at).unwrap().id, "echo");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = at.join("bin/echo").metadata().unwrap().permissions().mode();
-            assert_eq!(mode & 0o7111, 0o111, "runs, but not as someone else");
+            let mode = at.join("bin/setup").metadata().unwrap().permissions();
+            assert_eq!(mode.mode() & 0o7111, 0o111, "runs, but not as someone else");
         }
-        let out = package(&[("../out", "x"), ("plugin.json", JSON), ("bin/echo", "x")]);
+        let out = package(&[("../out", "x"), ("module.json", JSON), ("module.wasm", "x")]);
         assert!(unpack(&out[..], &to("bad")).is_err());
         assert!(!dir.path().join("out").exists());
 
-        let missing = package(&[("plugin.json", JSON)]);
+        let missing = package(&[("module.json", JSON)]);
         assert!(unpack(&missing[..], &to("missing")).is_err());
-        for (i, (was, is)) in [
-            (r#""echo""#, r#""bluetooth""#),
-            (r#""echo""#, r#""../x""#),
-            ("bin/echo", "/bin/sh"),
-            ("bin/echo", "../../bin/sh"),
+        for (i, (json, was, is)) in [
+            (JSON, r#""echo""#, r#""bluetooth""#),
+            (JSON, r#""echo""#, r#""../x""#),
+            (JSON, r#""interface":1"#, r#""interface":99"#),
+            (ROOT, "bin/setup", "/bin/sh"),
+            (ROOT, "bin/setup", "../../bin/sh"),
+            (ROOT, r#""administrator""#, ""),
         ]
         .iter()
         .enumerate()
         {
-            let json = JSON.replacen(was, is, 1);
-            let p = package(&[("plugin.json", &json), ("bin/echo", "x")]);
+            let json = json.replacen(was, is, 1);
+            let p = package(&[
+                ("module.json", &json),
+                ("module.wasm", "x"),
+                ("bin/setup", "x"),
+            ]);
             assert!(unpack(&p[..], &to(&i.to_string())).is_err(), "{json}");
         }
         assert!(unpack(&b"not a package"[..], &to("junk")).is_err());
@@ -389,11 +400,8 @@ mod tests {
 
     #[test]
     fn sources_are_projects_links_and_files() {
-        let latest = Source::Url(format!(
-            "https://github.com/me/thing/releases/latest/download/thing-{}-{}.tar.gz",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        ));
+        let latest = "https://github.com/me/thing/releases/latest/download/thing.tar.gz";
+        let latest = Source::Url(latest.into());
         assert_eq!(source("me/thing").unwrap(), latest);
         assert_eq!(source(" https://github.com/me/thing/ ").unwrap(), latest);
         let link = "https://example.org/a/b.tar.gz";

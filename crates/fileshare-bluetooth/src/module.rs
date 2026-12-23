@@ -8,7 +8,7 @@ use crate::{
 use async_trait::async_trait;
 use fileshare_core::transport::interface_signature;
 use fileshare_ipc::{
-    plugin::{Act, Action, Person, Plugin, PluginSettings, View},
+    module::{Act, Action, Guest, ModuleSettings, Person, View},
     IpcError, Result,
 };
 use std::time::{Duration, Instant};
@@ -102,9 +102,9 @@ impl Bluetooth {
 }
 
 #[async_trait]
-impl Plugin for Bluetooth {
+impl Guest for Bluetooth {
     // It reads the daemon's own configuration instead.
-    fn configure(&self, _: PluginSettings) {}
+    fn configure(&self, _: ModuleSettings) {}
 
     async fn view(&self) -> View {
         let mut view = View::default();

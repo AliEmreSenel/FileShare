@@ -2,7 +2,7 @@
 
 use crate::{
     format::{
-        format_full_offer, format_nearby, format_peers, format_plugin, format_status,
+        format_full_offer, format_module, format_nearby, format_peers, format_status,
         format_transfer_row, peer_entry_to_json, peer_record_to_json, render_qr_unicode,
         status_to_json, transfer_to_json,
     },
@@ -206,8 +206,8 @@ pub enum Command {
     Config(ConfigCmd),
     /// Relay passes and relay usage.
     Relay(crate::relay::RelayCmd),
-    /// Add other ways to send and receive: list, install, use or remove plugins.
-    Plugin(PluginCmd),
+    /// Add other ways to send and receive: list, install, use or remove modules.
+    Module(ModuleCmd),
     /// Manage multiple local device identities (`fsh id list|create|rename|delete|default`).
     #[command(visible_alias = "identity")]
     Id(IdCmd),
@@ -345,14 +345,14 @@ pub enum ConfigSub {
 }
 
 #[derive(Debug, Args)]
-pub struct PluginCmd {
+pub struct ModuleCmd {
     #[command(subcommand)]
-    pub sub: Option<PluginSub>,
+    pub sub: Option<ModuleSub>,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum PluginSub {
-    /// The plugins, built in and installed: whom they reach and what they do.
+pub enum ModuleSub {
+    /// The modules, built in and installed: whom they reach and what they do.
     List,
     /// Install or update one: a GitHub project (`owner/name`), an https://
     /// link to a package, or a package file.
@@ -362,9 +362,9 @@ pub enum PluginSub {
         #[arg(long, short)]
         yes: bool,
     },
-    /// Remove a plugin and its settings.
+    /// Remove a module and its settings.
     Remove { id: String },
-    /// Do one of the things a plugin offers, as `list` shows them.
+    /// Do one of the things a module offers, as `list` shows them.
     Use {
         id: String,
         action: String,
@@ -754,7 +754,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
         }
         Command::Config(cmd) => handle_config(b.clone(), cmd, cli.json).await,
         Command::Relay(cmd) => crate::relay::handle_relay(b.clone(), cmd, cli.json).await,
-        Command::Plugin(cmd) => handle_plugin(b.clone(), cmd, cli.json).await,
+        Command::Module(cmd) => handle_module(b.clone(), cmd, cli.json).await,
         Command::Id(cmd) => handle_id(b.clone(), cmd, cli.json).await,
         Command::Daemon(_) => unreachable!(),
     };
@@ -763,40 +763,40 @@ async fn execute(cli: Cli) -> Result<(), String> {
     res
 }
 
-/// What a plugin's action asks for, if it needs text.
-fn needs_text(plugins: &serde_json::Value, id: &str, action: &str) -> Option<String> {
+/// What a module's action asks for, if it needs text.
+fn needs_text(modules: &serde_json::Value, id: &str, action: &str) -> Option<String> {
     let named = |list: &serde_json::Value, id: &str| {
         let list = list.as_array()?;
         list.iter().find(|x| x["id"] == id).cloned()
     };
-    let action = named(&named(plugins, id)?["view"]["actions"], action)?;
+    let action = named(&named(modules, id)?["view"]["actions"], action)?;
     let hint = action["input"]["hint"].as_str()?;
     Some(if hint.is_empty() { "Text" } else { hint }.to_string())
 }
 
-async fn handle_plugin(b: Arc<dyn Backend>, cmd: PluginCmd, json: bool) -> Result<(), String> {
+async fn handle_module(b: Arc<dyn Backend>, cmd: ModuleCmd, json: bool) -> Result<(), String> {
     let call = |method: &'static str, params: serde_json::Value| {
         let b = b.clone();
         async move { b.call_ext(method, params).await.map_err(|e| e.to_string()) }
     };
     let nothing = serde_json::Value::Null;
-    match cmd.sub.unwrap_or(PluginSub::List) {
-        PluginSub::List => {
-            let v = call("plugin.list", nothing).await?;
+    match cmd.sub.unwrap_or(ModuleSub::List) {
+        ModuleSub::List => {
+            let v = call("module.list", nothing).await?;
             if json {
                 return print_json(&v);
             }
             match v.as_array().filter(|list| !list.is_empty()) {
-                Some(list) => list.iter().for_each(|p| print!("{}", format_plugin(p))),
-                None => println!("No plugins. Install one with `fsh plugin install OWNER/NAME`."),
+                Some(list) => list.iter().for_each(|p| print!("{}", format_module(p))),
+                None => println!("No modules. Install one with `fsh module install OWNER/NAME`."),
             }
         }
-        PluginSub::Install { from, yes } => {
+        ModuleSub::Install { from, yes } => {
             // The daemon runs elsewhere.
             let from = std::fs::canonicalize(&from)
                 .map(|p| p.display().to_string())
                 .unwrap_or(from);
-            let offer = call("plugin.fetch", serde_json::json!({ "from": from })).await?;
+            let offer = call("module.fetch", serde_json::json!({ "from": from })).await?;
             let text = |k: &str| offer[k].as_str().unwrap_or("");
             if !json {
                 println!("{} {}", text("name"), text("version"));
@@ -808,26 +808,36 @@ async fn handle_plugin(b: Arc<dyn Backend>, cmd: PluginCmd, json: bool) -> Resul
                 if let Some(old) = offer["installed"].as_str() {
                     println!("  Replaces version {old}.");
                 }
-                println!("  It's a program and can do whatever you can: only install it if you trust who made it.");
+                let asks = offer["asks"].as_array().into_iter().flatten();
+                let asks: Vec<_> = asks.filter_map(|a| a.as_str()).collect();
+                match (asks.is_empty(), offer["installed"].is_null()) {
+                    (false, true) => println!("  It wants to:"),
+                    (false, false) => println!("  This version also wants to:"),
+                    (true, true) => println!(
+                        "  It only gets the files you send with it, and saves what you receive."
+                    ),
+                    (true, false) => println!("  It may do no more than before."),
+                }
+                asks.iter().for_each(|a| println!("    - {a}"));
             }
             if !yes && !prompt_confirm("Install it? [y/N] ")? {
                 return Err("not installed".into());
             }
             let token = serde_json::json!({ "token": offer["token"] });
-            call("plugin.install", token).await?;
+            call("module.install", token).await?;
             if json {
                 return print_json(&offer);
             }
-            println!("Installed. `fsh plugin` shows what it does.");
+            println!("Installed. `fsh module` shows what it does.");
         }
-        PluginSub::Remove { id } => {
-            call("plugin.remove", serde_json::json!({ "id": id })).await?;
+        ModuleSub::Remove { id } => {
+            call("module.remove", serde_json::json!({ "id": id })).await?;
         }
-        PluginSub::Use { id, action, value } => {
+        ModuleSub::Use { id, action, value } => {
             let text = match value {
                 Some(v) => Some(v),
                 None => {
-                    let all = call("plugin.list", nothing.clone()).await?;
+                    let all = call("module.list", nothing.clone()).await?;
                     let hint = needs_text(&all, &id, &action);
                     hint.map(|h| prompt_line(&format!("{h}: "))).transpose()?
                 }
@@ -838,24 +848,24 @@ async fn handle_plugin(b: Arc<dyn Backend>, cmd: PluginCmd, json: bool) -> Resul
                 _ => None,
             };
             let act = serde_json::json!({ "id": id, "action": action, "on": on, "text": text });
-            call("plugin.act", act).await?;
-            // What takes a while shows in the plugin's view until it's done.
+            call("module.act", act).await?;
+            // What takes a while shows in the module's view until it's done.
             loop {
-                let all = call("plugin.list", serde_json::Value::Null).await?;
+                let all = call("module.list", serde_json::Value::Null).await?;
                 let all = all.as_array().cloned().unwrap_or_default();
-                let Some(plugin) = all.into_iter().find(|p| p["id"] == id.as_str()) else {
+                let Some(module) = all.into_iter().find(|p| p["id"] == id.as_str()) else {
                     return Ok(());
                 };
-                let actions = plugin["view"]["actions"].as_array();
+                let actions = module["view"]["actions"].as_array();
                 let busy = |a: &serde_json::Value| a["id"] == action.as_str() && a["busy"] == true;
                 if actions.is_some_and(|all| all.iter().any(busy)) {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     continue;
                 }
                 if json {
-                    return print_json(&plugin);
+                    return print_json(&module);
                 }
-                print!("{}", format_plugin(&plugin));
+                print!("{}", format_module(&module));
                 break;
             }
         }

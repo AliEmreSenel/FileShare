@@ -36,12 +36,12 @@ pub trait Backend: Send + Sync + 'static {
         None
     }
     async fn transfers_list(&self) -> Result<Vec<TransferSummary>>;
-    /// Whether a transfer can be paused at all: not every plugin's can.
+    /// Whether a transfer can be paused at all: not every module's can.
     fn pauses(&self, _id: TransferId) -> bool {
         true
     }
     async fn transfers_get(&self, id: TransferId) -> Result<TransferSummary>;
-    /// The transfer as one bar of chunk states (empty if unknown, e.g. a plugin's).
+    /// The transfer as one bar of chunk states (empty if unknown, e.g. a module's).
     async fn transfers_map(&self, _id: TransferId) -> Result<TransferMap> {
         Ok(TransferMap::default())
     }

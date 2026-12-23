@@ -7,9 +7,9 @@ pub mod identity;
 pub mod lock;
 pub mod metered;
 pub mod module;
+pub mod module_host;
 pub mod modules;
 pub mod notify;
-pub mod plugin_host;
 
 use crate::{
     config::{DaemonConfig, DaemonConfigHandler},
@@ -36,6 +36,8 @@ pub struct DaemonOptions {
     pub display_name: Option<String>,
     /// Also keep the device key in the system keychain (see [`identity`]).
     pub keychain: bool,
+    /// The folder of modules that come with the app (`docs/MODULES.md`).
+    pub bundled_modules: Option<PathBuf>,
 }
 
 /// Start the daemon and block until shutdown (SIGTERM, SIGINT, or IPC `shutdown`).
@@ -232,10 +234,10 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
     );
     let mut all = [modules::CONNECTIONS, modules::SERVICES].concat();
     all.extend(extra.iter().map(|m| &**m));
-    let plugins = plugin_host::Host {
-        endpoint: endpoint.to_string(),
+    let modules = module_host::Host {
+        bundled: opts.bundled_modules.clone(),
     };
-    all.push(&plugins);
+    all.push(&modules);
     let builder = NodeBuilder::new(identity, node_cfg);
     let (node, tasks) = setup.start(builder, &all).await?;
     tracing::info!(

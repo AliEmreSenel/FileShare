@@ -139,6 +139,7 @@ async fn daemon_in_an_app_serves_relay_methods_and_ipc() {
         tcp_bind: Some("127.0.0.1:0".into()),
         display_name: Some("InApp".into()),
         keychain: false,
+        bundled_modules: None,
     })
     .await
     .unwrap();
@@ -165,46 +166,26 @@ async fn daemon_in_an_app_serves_relay_methods_and_ipc() {
     assert!(listed.is_object(), "relay.list over IPC: {listed}");
     // Bluetooth is built in, whether or not this machine has any. It's off
     // here.
-    let plugins = client
-        .call_ext("plugin.list", serde_json::json!({}))
+    let modules = client
+        .call_ext("module.list", serde_json::json!({}))
         .await
         .unwrap();
-    let bt = &plugins[0];
-    assert_eq!(bt["id"], "bluetooth", "plugin.list: {plugins}");
+    let bt = &modules[0];
+    assert_eq!(bt["id"], "bluetooth", "module.list: {modules}");
     assert_eq!(bt["built_in"], true);
     let actions = bt["view"]["actions"].as_array().unwrap();
     assert!(actions.iter().all(|a| a["on"] != true), "{bt}");
     daemon.shutdown();
 }
 
-/// A plugin that says it sent whatever it's given, takes that back and says
-/// it again when asked to blink, and dies when asked anything else.
-#[cfg(unix)]
-const ECHO: &str = r#"#!/bin/sh
-summary='"role":"Sender","peer":"PEER","peer_name":"Me","peer_fingerprint":"echo://me","peer_verified":false,"sas":"","paused_local":false,"paused_remote":false,"message":null,"files":[],"bytes_total":1,"bytes_done":0,"dest_dir":null,"paths":[],"created_at":1'
-sent='{"id":"000102030405060708090a0b0c0d0e0f","status":"Active",'$summary'}'
-event() { echo '{"jsonrpc":"2.0","method":"event","params":{"type":'"$1"'}}'; }
-while read -r line; do
-  id=$(echo "$line" | sed 's/^[^,]*,"id":\([0-9]*\).*/\1/')
-  case "$line" in
-    *plugin.view*) r='{"note":"'$(ls "$FILESHARE_PLUGIN_DATA" | wc -l | tr -d ' ')' runs","people":[{"to":"echo://me","name":"Me"}]}' ;;
-    *plugin.act*blink*)
-      event '"transfer_removed","id":"000102030405060708090a0b0c0d0e0f"'
-      event '"transfer_updated","transfer":'"$sent"
-      r=true ;;
-    *plugin.act*) exit 3 ;;
-    *plugin.configure*) touch "$FILESHARE_PLUGIN_DATA/$$"; r=true ;;
-    *'"send"'*) r=$sent ;;
-    *) r=true ;;
-  esac
-  echo '{"jsonrpc":"2.0","id":'$id',"result":'$r'}'
-done
-"#;
+/// `crates/fileshare-module/examples/echo.rs`, as it was built when version 1
+/// of the interface for modules came out. It isn't built again: it stands for
+/// every module that's out there, which have to go on working.
+const ECHO: &[u8] = include_bytes!("modules/echo-1.wasm");
 
-#[cfg(unix)]
-#[tokio::test]
-async fn plugins_are_installed_run_restarted_and_removed() {
-    use fileshare_core::{engine::Event, store::Status};
+#[tokio::test(flavor = "multi_thread")]
+async fn modules_are_added_run_restarted_and_removed() {
+    use fileshare_core::store::Status;
     use serde_json::json;
 
     let dir = tempfile::tempdir().unwrap();
@@ -222,38 +203,38 @@ async fn plugins_are_installed_run_restarted_and_removed() {
         tcp_bind: Some("127.0.0.1:0".into()),
         display_name: Some("Laptop".into()),
         keychain: false,
+        bundled_modules: None,
     })
     .await
     .unwrap();
     let b = &daemon.backend;
-    let me = b.status().await.unwrap().peer_id.to_string();
 
     // The package.
     let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     let mut tar = tar::Builder::new(gz);
-    let manifest =
-        json!({"id": "echo", "name": "Echo", "version": "1.0", "program": "echo.sh"}).to_string();
-    let script = ECHO.replace("PEER", &me);
-    for (name, text) in [("plugin.json", &manifest), ("echo.sh", &script)] {
+    let manifest = json!({"id": "echo", "name": "Echo", "version": "1.0", "interface": 1,
+        "needs": ["internet", "fileshare"]})
+    .to_string();
+    for (name, data) in [("module.json", manifest.as_bytes()), ("module.wasm", ECHO)] {
         let mut h = tar::Header::new_gnu();
-        h.set_size(text.len() as u64);
-        h.set_mode(0o755);
-        tar.append_data(&mut h, name, text.as_bytes()).unwrap();
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        tar.append_data(&mut h, name, data).unwrap();
     }
     let package = dir.path().join("echo.tar.gz");
     std::fs::write(&package, tar.into_inner().unwrap().finish().unwrap()).unwrap();
 
     let call = |method: &'static str, params| b.call_ext(method, params);
-    // The installed ones.
+    // The added ones.
     let list = || async {
-        let mut all = call("plugin.list", json!({})).await.unwrap();
-        let installed = |p: &serde_json::Value| p["built_in"] == false;
-        all.as_array_mut().unwrap().retain(installed);
+        let mut all = call("module.list", json!({})).await.unwrap();
+        let added = |p: &serde_json::Value| p["built_in"] == false;
+        all.as_array_mut().unwrap().retain(added);
         all
     };
-    // Wait for the plugin to show `note`.
+    // Wait for the module to show `note`.
     let shows = |note: &'static str| async move {
-        for _ in 0..200 {
+        for _ in 0..1200 {
             let list = list().await;
             if list[0]["view"]["note"] == note {
                 return list;
@@ -262,70 +243,103 @@ async fn plugins_are_installed_run_restarted_and_removed() {
         }
         panic!("{:?}", list().await);
     };
-    let send = || b.send("echo://me".into(), vec!["/etc/hosts".into()], None);
+    let file = dir.path().join("a file.txt");
+    std::fs::write(&file, "hello").unwrap();
+    let send = || b.send("echo://me".into(), vec![file.clone()], None);
 
     let e = send().await.unwrap_err().to_string();
-    assert!(e.contains("plugin"), "{e}");
-    let offer = call("plugin.fetch", json!({ "from": package }))
+    assert!(e.contains("module"), "{e}");
+    let offer = call("module.fetch", json!({ "from": package }))
         .await
         .unwrap();
     assert_eq!(offer["name"], "Echo");
+    assert_eq!(offer["needs"], json!(["internet", "fileshare"]));
+    assert_eq!(offer["asks"].as_array().unwrap().len(), 2);
     assert_eq!(offer["installed"], json!(null));
     assert_eq!(list().await, json!([]));
 
-    call("plugin.install", json!({ "token": offer["token"] }))
+    call("module.install", json!({ "token": offer["token"] }))
         .await
         .unwrap();
-    let shown = shows("1 runs").await;
-    assert_eq!(shown[0]["view"]["people"][0]["name"], "Me");
+    shows("1 runs").await;
 
-    let id = send().await.unwrap();
-    assert_eq!(b.transfers_get(id).await.unwrap().status, Status::Active);
-
-    // It can hide a transfer and show it again.
-    let mut events = b.subscribe().await.unwrap();
-    let mut told = async || loop {
-        let next = tokio::time::timeout(Duration::from_secs(10), events.recv()).await;
-        match next.expect("an event").unwrap() {
-            Event::TransferRemoved { id: gone } if gone == id => return "gone",
-            Event::TransferUpdated { transfer } if transfer.id == id => return "there",
-            _ => {}
-        }
+    // It has the files it's told to send, the folder for received ones, and
+    // nothing else.
+    let act = |action: &'static str, text: String| {
+        call(
+            "module.act",
+            json!({"id": "echo", "action": action, "text": text}),
+        )
     };
-    let blink = || call("plugin.act", json!({"id": "echo", "action": "blink"}));
-    blink().await.unwrap();
-    assert_eq!((told().await, told().await), ("gone", "there"));
+    let path = |p: &std::path::Path| p.to_str().unwrap().to_string();
+    assert!(act("look", path(&file)).await.is_err());
+    let id = send().await.unwrap();
+    assert_eq!(b.transfers_get(id).await.unwrap().status, Status::Completed);
+    let copy = dir.path().join("downloads/a file.txt");
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), "hello");
+    act("look", path(&file)).await.unwrap();
+    for hidden in [&package, dir.path(), &dir.path().join("state")] {
+        assert!(act("look", path(hidden)).await.is_err(), "{hidden:?}");
+    }
 
-    // It dies: so does the transfer, and it's back a second later.
-    let died = call("plugin.act", json!({"id": "echo", "action": "die"})).await;
-    assert!(died.is_err());
+    // What it keeps is nobody else's business.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let data = std::fs::metadata(dir.path().join("state/modules/echo.data")).unwrap();
+        assert_eq!(data.permissions().mode() & 0o777, 0o700);
+    }
+
+    // It reaches no service of this computer, nor the local network, as it
+    // didn't ask for that.
+    let service = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = service.local_addr().unwrap().port();
+    for at in [format!("127.0.0.1:{port}"), "192.168.0.1:80".into()] {
+        let e = act("reach", at).await.unwrap_err().to_string();
+        assert!(e.to_lowercase().contains("permission"), "{e}");
+    }
+
+    // Of FileShare it has what sending takes.
+    act("ask", "status".into()).await.unwrap();
+    for no in ["config.get", "module.install", "module.sign"] {
+        let e = act("ask", no.into()).await.unwrap_err().to_string();
+        assert!(e.contains("not for modules"), "{e}");
+    }
+
+    // It ends: it's back a second later.
+    assert!(act("exit", String::new()).await.is_err());
     shows("2 runs").await;
-    let gone = b.transfers_get(id).await.unwrap().status;
-    let reason = "Echo stopped.".to_string();
-    assert_eq!(gone, Status::Failed { reason });
-    assert_eq!(told().await, "there");
     b.remove(id).await.unwrap();
-    assert_eq!(told().await, "gone");
     assert!(b.transfers_get(id).await.is_err());
 
-    // Installing again replaces it.
-    let offer = call("plugin.fetch", json!({ "from": package }))
+    // Installing again replaces it, and leaves its data.
+    let offer = call("module.fetch", json!({ "from": package }))
         .await
         .unwrap();
     assert_eq!(offer["installed"], "1.0");
-    call("plugin.install", json!({ "token": offer["token"] }))
+    assert_eq!(offer["asks"], json!([]));
+    call("module.install", json!({ "token": offer["token"] }))
         .await
         .unwrap();
     shows("3 runs").await;
 
-    call("plugin.remove", json!({"id": "echo"})).await.unwrap();
+    // One that's stuck can be removed too.
+    let stuck = act("hang", String::new());
+    let removed = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let removing = call("module.remove", json!({"id": "echo"}));
+        tokio::time::timeout(Duration::from_secs(15), removing).await
+    };
+    let (stuck, removed) = tokio::join!(stuck, removed);
+    assert!(stuck.is_err());
+    removed.expect("removed in time").unwrap();
     assert_eq!(list().await, json!([]));
-    let left = std::fs::read_dir(dir.path().join("state/plugins")).unwrap();
+    let left = std::fs::read_dir(dir.path().join("state/modules")).unwrap();
     assert_eq!(left.count(), 0);
     daemon.shutdown();
 }
 
-/// Two daemons joined by a plugin that connects FileShare devices.
+/// Two daemons joined by a module that connects FileShare devices.
 mod joined {
     use async_trait::async_trait;
     use fileshare_core::{
@@ -335,7 +349,7 @@ mod joined {
     };
     use fileshare_daemon::module::{BackendSlot, BuiltIn, Module, Setup};
     use fileshare_ipc::{
-        plugin::{hand_over, Act, Plugin, PluginSettings, View},
+        module::{hand_over, Act, Guest, ModuleSettings, View},
         Backend, IpcError, Result, TransferBridge,
     };
     use std::{path::PathBuf, sync::Arc};
@@ -354,12 +368,12 @@ mod joined {
     #[async_trait]
     impl Module for Joined {
         async fn register(&self, setup: &mut Setup) -> fileshare_core::Result<()> {
-            setup.plugin(BuiltIn {
+            setup.module(BuiltIn {
                 id: "tube",
                 name: "Tube",
                 description: "",
                 pauses: false,
-                plugin: Arc::new(self.0.clone()),
+                module: Arc::new(self.0.clone()),
             });
             Ok(())
         }
@@ -407,8 +421,8 @@ mod joined {
     }
 
     #[async_trait]
-    impl Plugin for Tube {
-        fn configure(&self, _: PluginSettings) {}
+    impl Guest for Tube {
+        fn configure(&self, _: ModuleSettings) {}
         async fn view(&self) -> View {
             View::default()
         }
@@ -436,9 +450,9 @@ mod joined {
 }
 
 #[tokio::test]
-async fn plugins_connect_fileshare_devices_and_sign_for_this_one() {
+async fn modules_connect_fileshare_devices_and_sign_for_this_one() {
     use fileshare_core::{store::Status, transport::Address};
-    use fileshare_ipc::plugin::{signed, Sign, SIGN};
+    use fileshare_ipc::module::{signed, Sign, SIGN};
     use joined::{Joined, Tube};
     use std::sync::Arc;
 
@@ -470,6 +484,7 @@ async fn plugins_connect_fileshare_devices_and_sign_for_this_one() {
             tcp_bind: None,
             display_name: Some(name.into()),
             keychain: false,
+            bundled_modules: None,
         };
         let daemon = fileshare_daemon::start_embedded_with(opts, vec![Arc::new(Joined(tube))])
             .await
@@ -483,7 +498,7 @@ async fn plugins_connect_fileshare_devices_and_sign_for_this_one() {
     };
 
     let peer = there.backend.status().await.unwrap().peer_id;
-    let address = Address::new("plugin://tube/there").unwrap();
+    let address = Address::new("module://tube/there").unwrap();
     (here.backend.peers_add(peer, vec![address], None))
         .await
         .unwrap();

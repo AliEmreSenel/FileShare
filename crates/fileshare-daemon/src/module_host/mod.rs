@@ -1,64 +1,68 @@
-//! Plugins (`docs/PLUGINS.md`): other kinds of transfers than FileShare's
-//! own. Some are built in ([`BuiltIn`]) and run in this process, the user
-//! installs others, which are programs, started and watched here; both are
-//! talked to in the same way. Nothing of an installed plugin runs before the
-//! user has seen what it is and said yes: `plugin.fetch` gets a package and
-//! tells what's in it, `plugin.install` takes it. Phones have only what's
-//! built in.
+//! The modules users see (`docs/MODULES.md`): other kinds of transfers than
+//! FileShare's own. Some are built in ([`BuiltIn`]), the user adds others,
+//! which are WebAssembly run here ([`wasm`]); both are talked to in the same
+//! way. Nothing of an added module runs before the user has seen what it is
+//! and what it wants to do, and said yes: `module.fetch` gets a package and
+//! tells what's in it, `module.install` takes it.
+//!
+//! App stores want everything an app can do to be in the app they look at.
+//! There (feature `app-store`) modules come with the app, and none are added.
 
 use crate::{
     config::DaemonConfig,
-    module::{Module, NodeSlot, Setup},
+    module::{BackendSlot, Module, NodeSlot, Setup},
 };
 use async_trait::async_trait;
 use fileshare_core::{
     engine::{Event, TransferSummary},
     manifest::TransferId,
     store::Status,
-    transport::AsyncLink,
     Identity,
 };
 use fileshare_ipc::{
     codes, methods,
-    plugin::{self, Manifest, Plugin, PluginLink, PluginSettings, View},
+    module::{self, doors, Guest, GuestLink, Manifest, ModuleSettings, Stream, View},
     AcceptParams, IpcError, MethodHandler, Result, SendParams, TransferBridge, TransferIdParams,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
-    io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 use tokio::{
-    process::Child,
-    sync::{broadcast, watch},
+    sync::{broadcast, oneshot, watch},
     task::JoinHandle,
     time::timeout,
 };
 
+mod desk;
+mod files;
 mod link;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod package;
+mod wasm;
 
-/// How long a plugin has to finish up when told to stop.
+use desk::Desk;
+
+/// How long a module has to finish up when told to stop.
 const STOP_WITHIN: Duration = Duration::from_secs(3);
-/// How often the configuration is compared with what a plugin was told.
+/// How long one has to start.
+const START_WITHIN: Duration = Duration::from_secs(30);
+/// How often the configuration is compared with what a module was told.
 const TICK: Duration = Duration::from_secs(2);
 const RESTART_AFTER: Duration = Duration::from_secs(1);
 const RESTART_AFTER_MAX: Duration = Duration::from_secs(300);
 
 type Transfers = HashMap<TransferId, Option<(String, TransferSummary)>>;
 
-/// What the running plugins share.
+/// What the running modules share.
 struct Shared {
     dir: PathBuf,
-    /// Where the daemon serves its clients, for plugins that use FileShare.
-    endpoint: String,
+    backend: BackendSlot,
     cfg: Arc<RwLock<DaemonConfig>>,
     events: broadcast::Sender<Event>,
-    /// Every transfer the plugins told of, with the plugin's id. `None` once
+    /// Every transfer the modules told of, with the module's id. `None` once
     /// the user removed it: word of it may still be on its way.
     transfers: Mutex<Transfers>,
     shut: watch::Receiver<bool>,
@@ -66,16 +70,43 @@ struct Shared {
 
 #[derive(Default)]
 struct Slot {
-    link: Option<Arc<PluginLink>>,
+    live: Option<Arc<Live>>,
     problem: Option<String>,
 }
 
-/// Where a plugin runs.
+/// A module that answers.
+struct Live {
+    link: GuestLink,
+    /// What an added one gets from us.
+    desk: Option<Arc<Desk>>,
+}
+
+impl Live {
+    /// Let it use something of the user's. Where that is, as it sees it.
+    fn give(&self, path: &Path, write: bool) -> Result<PathBuf> {
+        Ok(match &self.desk {
+            Some(desk) => desk.files.allow(path, write)?,
+            None => std::path::absolute(path)?,
+        })
+    }
+}
+
+impl std::ops::Deref for Live {
+    type Target = GuestLink;
+    fn deref(&self) -> &GuestLink {
+        &self.link
+    }
+}
+
+/// Where a module comes from.
 #[derive(Clone)]
 enum Runs {
-    Here(Arc<dyn Plugin>),
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    Installed,
+    /// Built in.
+    Here(Arc<dyn Guest>),
+    /// Its package came with the app.
+    Bundled(PathBuf),
+    /// The user added its package.
+    Added(PathBuf),
 }
 
 struct Running {
@@ -86,29 +117,30 @@ struct Running {
     task: JoinHandle<()>,
 }
 
-pub struct Plugins {
+pub struct Modules {
     shared: Arc<Shared>,
     identity: Identity,
     node: NodeSlot,
-    hall: link::Hall,
+    /// Packages that came with the app.
+    bundled: Option<PathBuf>,
     all: Mutex<BTreeMap<String, Running>>,
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fetched: package::Fetched,
 }
 
-/// The plugins, built in ([`Setup::plugin`]) and installed. Registered after
+/// The modules, built in ([`Setup::module`]) and installed. Registered after
 /// the modules that bring some.
 pub struct Host {
-    pub endpoint: String,
+    /// The folder with modules that came with the app, if any did.
+    pub bundled: Option<PathBuf>,
 }
 
 #[async_trait]
 impl Module for Host {
     async fn register(&self, setup: &mut Setup) -> fileshare_core::Result<()> {
-        let plugins = Arc::new(Plugins {
+        let modules = Arc::new(Modules {
             shared: Arc::new(Shared {
-                dir: setup.state_dir.join("plugins"),
-                endpoint: self.endpoint.clone(),
+                dir: setup.state_dir.join("modules"),
+                backend: setup.backend.clone(),
                 cfg: setup.config.clone(),
                 events: broadcast::channel(4096).0,
                 transfers: Mutex::default(),
@@ -116,15 +148,14 @@ impl Module for Host {
             }),
             identity: setup.identity.clone(),
             node: setup.node.clone(),
-            hall: Default::default(),
+            bundled: self.bundled.clone(),
             all: Mutex::default(),
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             fetched: Default::default(),
         });
-        setup.transport(link::ThroughPlugins(plugins.clone()));
-        setup.methods("plugin.", plugins.clone());
-        setup.bridges.push(plugins.clone());
-        let built_in = std::mem::take(&mut setup.plugins);
+        setup.transport(link::ThroughModules(modules.clone()));
+        setup.methods("module.", modules.clone());
+        setup.bridges.push(modules.clone());
+        let built_in = std::mem::take(&mut setup.modules);
         setup.run(|_, _| async move {
             for p in built_in {
                 let about = Manifest {
@@ -134,18 +165,19 @@ impl Module for Host {
                     description: p.description.into(),
                     homepage: None,
                     pauses: p.pauses,
-                    program: PathBuf::new(),
+                    interface: module::INTERFACE,
+                    needs: Vec::new(),
+                    service: None,
                 };
-                plugins.launch(about, Runs::Here(p.plugin));
+                modules.launch(about, Runs::Here(p.module));
             }
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            plugins.launch_installed();
+            modules.launch_added();
         });
         Ok(())
     }
 }
 
-impl Plugins {
+impl Modules {
     fn launch(&self, manifest: Manifest, runs: Runs) {
         let (stop, stopped) = watch::channel(false);
         let slot = Arc::<Mutex<Slot>>::default();
@@ -167,22 +199,22 @@ impl Plugins {
         self.all.lock().unwrap().insert(id, entry);
     }
 
-    fn link(&self, id: &str) -> Result<Arc<PluginLink>> {
+    fn link(&self, id: &str) -> Result<Arc<Live>> {
         let all = self.all.lock().unwrap();
         let p = all
             .get(id)
-            .ok_or_else(|| IpcError::NotFound(format!("There's no plugin {id:?}.")))?;
+            .ok_or_else(|| IpcError::NotFound(format!("There's no module {id:?}.")))?;
         let slot = p.slot.lock().unwrap();
-        slot.link.clone().ok_or_else(|| {
+        slot.live.clone().ok_or_else(|| {
             let starting = format!("{} is starting.", p.manifest.name);
             IpcError::Protocol(slot.problem.clone().unwrap_or(starting))
         })
     }
 
-    /// The plugin doing a transfer.
-    fn owner(&self, id: TransferId) -> Result<Arc<PluginLink>> {
-        let plugin = self.shared.known(id).map(|(plugin, _)| plugin);
-        self.link(&plugin.ok_or_else(|| not_found(id))?)
+    /// The module doing a transfer.
+    fn owner(&self, id: TransferId) -> Result<Arc<Live>> {
+        let module = self.shared.known(id).map(|(module, _)| module);
+        self.link(&module.ok_or_else(|| not_found(id))?)
     }
 
     async fn tell(&self, method: &str, id: TransferId) -> Result<()> {
@@ -195,11 +227,11 @@ impl Plugins {
     // ---- IPC ----------------------------------------------------------------
 
     async fn list(&self) -> Vec<Listed> {
-        let about = |p: &Running| (p.manifest.clone(), matches!(p.runs, Runs::Here(_)));
+        let about = |p: &Running| (p.manifest.clone(), !matches!(p.runs, Runs::Added(_)));
         let all: Vec<_> = self.all.lock().unwrap().values().map(about).collect();
         let views = all.into_iter().map(|(manifest, built_in)| async move {
             let view = match self.link(&manifest.id) {
-                Ok(link) => timeout(Duration::from_secs(5), link.call(plugin::VIEW, ()))
+                Ok(link) => timeout(Duration::from_secs(5), link.call(module::VIEW, ()))
                     .await
                     .unwrap_or(Err(IpcError::Timeout)),
                 Err(e) => Err(e),
@@ -228,9 +260,9 @@ fn not_found(id: TransferId) -> IpcError {
 // ---- running ----------------------------------------------------------------
 
 impl Shared {
-    fn settings(&self) -> PluginSettings {
+    fn settings(&self) -> ModuleSettings {
         let c = self.cfg.read().unwrap();
-        PluginSettings {
+        ModuleSettings {
             name: (c.node.display_name.clone())
                 .or_else(fileshare_ipc::hostname)
                 .unwrap_or_else(|| "FileShare".into()),
@@ -238,18 +270,39 @@ impl Shared {
         }
     }
 
+    /// The settings as an added module gets them, with leave to use them.
+    fn settings_for(&self, desk: Option<&Desk>) -> Result<ModuleSettings> {
+        let mut s = self.settings();
+        if let Some(desk) = desk {
+            std::fs::create_dir_all(&s.download_dir)?;
+            s.download_dir = desk.files.allow(&s.download_dir, true)?;
+        }
+        Ok(s)
+    }
+
     fn known(&self, id: TransferId) -> Option<(String, TransferSummary)> {
         self.transfers.lock().unwrap().get(&id)?.clone()
     }
 
-    /// Something happened to a transfer of `plugin`.
-    fn saw(&self, plugin: &str, ev: Event) {
+    /// Something happened to a transfer of `module`.
+    fn saw(&self, module: &str, mut ev: Event) {
+        // Added modules have a way of their own to write paths on Windows.
+        let outside = |p: &mut PathBuf| *p = files::outside(p);
+        match &mut ev {
+            Event::OfferReceived { transfer } | Event::TransferUpdated { transfer } => {
+                let files = transfer.files.iter_mut();
+                let kept = files.filter_map(|f| f.destination.as_mut());
+                kept.chain(&mut transfer.dest_dir).for_each(outside);
+            }
+            Event::FileCompleted { path, .. } => outside(path),
+            _ => {}
+        }
         let mut all = self.transfers.lock().unwrap();
         match &ev {
             Event::OfferReceived { transfer } | Event::TransferUpdated { transfer } => {
                 let known = all
                     .entry(transfer.id)
-                    .or_insert_with(|| Some((plugin.to_string(), transfer.clone())));
+                    .or_insert_with(|| Some((module.to_string(), transfer.clone())));
                 match known {
                     Some((_, summary)) => *summary = transfer.clone(),
                     None => return,
@@ -265,23 +318,23 @@ impl Shared {
                     summary.bytes_total = *bytes_total;
                 }
             }
-            // The plugin may show it again later.
+            // The module may show it again later.
             Event::TransferRemoved { id } => {
                 if all.remove(id).flatten().is_none() {
                     return;
                 }
             }
             Event::FileCompleted { .. } | Event::Warning { .. } => {}
-            // Not for a plugin to say.
+            // Not for a module to say.
             _ => return,
         }
         let _ = self.events.send(ev);
     }
 
-    /// The plugin stopped: so did its transfers.
-    fn fail(&self, plugin: &str, reason: &str) {
+    /// The module stopped: so did its transfers.
+    fn fail(&self, module: &str, reason: &str) {
         let mut all = self.transfers.lock().unwrap();
-        for (_, summary) in all.values_mut().flatten().filter(|(p, _)| p == plugin) {
+        for (_, summary) in all.values_mut().flatten().filter(|(p, _)| p == module) {
             if summary.status.is_terminal() {
                 continue;
             }
@@ -293,17 +346,17 @@ impl Shared {
         }
     }
 
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn forget(&self, plugin: &str) {
+    #[cfg(not(feature = "app-store"))]
+    fn forget(&self, module: &str) {
         for known in self.transfers.lock().unwrap().values_mut() {
-            if known.as_ref().is_some_and(|(p, _)| p == plugin) {
+            if known.as_ref().is_some_and(|(p, _)| p == module) {
                 *known = None;
             }
         }
     }
 }
 
-/// Run a plugin until told to stop, again whenever it ends.
+/// Run a module until told to stop, again whenever it ends.
 async fn keep_running(
     shared: Arc<Shared>,
     manifest: Manifest,
@@ -324,14 +377,14 @@ async fn keep_running(
     loop {
         let started = Instant::now();
         let ended = run_once(&shared, &manifest, &runs, &slot, stop.as_mut()).await;
-        slot.lock().unwrap().link = None;
+        slot.lock().unwrap().live = None;
         shared.fail(&manifest.id, &format!("{name} stopped."));
         let why = match ended {
             Ok(None) => return,
             Ok(Some(why)) => why,
             Err(e) => e.to_string(),
         };
-        tracing::warn!(plugin = manifest.id, "plugin stopped: {why}");
+        tracing::warn!(module = manifest.id, "module stopped: {why}");
         slot.lock().unwrap().problem =
             Some(format!("{name} stopped ({why}). It's started again soon."));
         if started.elapsed() > RESTART_AFTER_MAX {
@@ -345,15 +398,52 @@ async fn keep_running(
     }
 }
 
-/// How a plugin that closed the connection, or was asked to, ended.
-async fn ended(child: Option<Child>) -> String {
-    if let Some(mut child) = child {
-        match timeout(STOP_WITHIN, child.wait()).await {
-            Ok(Ok(status)) => return status.to_string(),
-            _ => drop(child.kill().await),
+/// How a module that closed the connection, or was asked to, ended.
+async fn ended(running: Option<wasm::Running>) -> String {
+    if let Some(mut running) = running {
+        if let Ok(how) = timeout(STOP_WITHIN, running.ended()).await {
+            return how;
         }
+        running.end();
+        return running.ended().await;
     }
     "it closed the connection".into()
+}
+
+/// Start an added module and wait for it to take FileShare's calls.
+async fn start(
+    shared: &Shared,
+    manifest: &Manifest,
+    package: &Path,
+) -> Result<(Stream, Arc<Desk>, wasm::Running)> {
+    let failed = |e: String| IpcError::Protocol(e);
+    let data = package::data_dir(&shared.dir, &manifest.id);
+    std::fs::create_dir_all(&data)?;
+    // A module may keep passwords there.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let (from, kept, id) = (package.to_owned(), shared.dir.clone(), manifest.id.clone());
+    let ready = tokio::task::spawn_blocking(move || wasm::prepare(&from, &kept, &id)).await;
+    let ready = ready.map_err(|e| failed(e.to_string()))?;
+    let ready = ready.map_err(|e| failed(format!("its program is broken: {e:#}")))?;
+    let (tx, calls) = oneshot::channel();
+    let desk = Arc::new(Desk {
+        manifest: manifest.clone(),
+        package: package.to_owned(),
+        files: Default::default(),
+        backend: shared.backend.clone(),
+        calls: Mutex::new(Some(tx)),
+        runtime: tokio::runtime::Handle::current(),
+    });
+    let mut running = wasm::start(ready, desk.clone(), data)?;
+    tokio::select! {
+        Ok(calls) = calls => Ok((calls, desk, running)),
+        how = running.ended() => Err(failed(how)),
+        () = tokio::time::sleep(START_WITHIN) => Err(failed("it doesn't answer".into())),
+    }
 }
 
 /// `None` when told to stop, else how it ended.
@@ -365,30 +455,34 @@ async fn run_once(
     mut stop: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
 ) -> Result<Option<String>> {
     let id = &manifest.id;
-    let (stream, child): (Box<dyn AsyncLink>, _) = match runs {
-        Runs::Here(plugin) => {
+    let (stream, desk, running): (Stream, _, _) = match runs {
+        Runs::Here(guest) => {
             let (ours, theirs) = tokio::io::duplex(64 * 1024);
-            tokio::spawn(plugin::serve(plugin.clone(), theirs));
-            (Box::new(ours), None)
+            tokio::spawn(module::serve(guest.clone(), theirs));
+            (Box::new(ours), None, None)
         }
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        Runs::Installed => {
-            let (stream, child) = package::start(shared, manifest)?;
-            (Box::new(stream), Some(child))
-        }
+        Runs::Bundled(package) | Runs::Added(package) => tokio::select! {
+            _ = stop.as_mut() => return Ok(None),
+            started = start(shared, manifest, package) => {
+                let (stream, desk, running) = started?;
+                (stream, Some(desk), Some(running))
+            }
+        },
     };
     let (tx, mut events) = broadcast::channel(4096);
     let mut told = shared.settings();
+    let first = shared.settings_for(desk.as_deref())?;
     let link = tokio::select! {
         _ = stop.as_mut() => return Ok(None),
-        link = PluginLink::open(stream, tx, &told) => match link {
-            Ok(link) => Arc::new(link),
-            Err(e) if child.is_none() => return Err(e),
-            Err(_) => return Ok(Some(ended(child).await)),
+        link = GuestLink::open(stream, tx, &first) => match link {
+            Ok(link) => link,
+            Err(e) if running.is_none() => return Err(e),
+            Err(_) => return Ok(Some(ended(running).await)),
         },
     };
+    let link = Arc::new(Live { link, desk });
     *slot.lock().unwrap() = Slot {
-        link: Some(link.clone()),
+        live: Some(link.clone()),
         problem: None,
     };
     let mut tick = tokio::time::interval(TICK);
@@ -399,7 +493,7 @@ async fn run_once(
             ev = events.recv() => match ev {
                 Ok(ev) => shared.saw(id, ev),
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!(plugin = id, "missed {n} events");
+                    tracing::warn!(module = id, "missed {n} events");
                 }
                 Err(broadcast::error::RecvError::Closed) => break false,
             },
@@ -408,23 +502,24 @@ async fn run_once(
             _ = tick.tick() => {
                 let now = shared.settings();
                 if now != told {
-                    link.call::<bool>(plugin::CONFIGURE, &now).await?;
+                    let settings = shared.settings_for(link.desk.as_deref())?;
+                    link.call::<bool>(module::CONFIGURE, settings).await?;
                     told = now;
                 }
             }
         }
     };
-    // Its stdin closes with the link, which is what tells it to finish.
-    slot.lock().unwrap().link = None;
+    // The stream closes with the link, which is what tells it to finish.
+    slot.lock().unwrap().live = None;
     drop(link);
-    let how = ended(child).await;
+    let how = ended(running).await;
     Ok((!stopped).then_some(how))
 }
 
 #[async_trait]
-impl TransferBridge for Plugins {
+impl TransferBridge for Modules {
     fn name(&self) -> &'static str {
-        "Plugin"
+        "Module"
     }
 
     fn handles(&self, to: &str) -> bool {
@@ -451,36 +546,39 @@ impl TransferBridge for Plugins {
     }
 
     async fn send(&self, to: String, paths: Vec<PathBuf>) -> Result<TransferId> {
-        let plugin = to.split_once("://").map(|(id, _)| id.to_ascii_lowercase());
-        let plugin = plugin.unwrap_or_default();
-        let link = self.link(&plugin)?;
-        // The plugin runs in a folder of its own.
-        let paths = paths.iter().map(std::path::absolute);
+        let module = to.split_once("://").map(|(id, _)| id.to_ascii_lowercase());
+        let module = module.unwrap_or_default();
+        let link = self.link(&module)?;
+        let paths = paths.iter().map(|p| link.give(p, false));
         let params = SendParams {
             to,
-            paths: paths.collect::<io::Result<_>>()?,
+            paths: paths.collect::<Result<_>>()?,
             message: None,
             from_identity: None,
         };
         let sent: TransferSummary = link.call(methods::SEND, params).await?;
         let id = sent.id;
-        if !sent.peer_fingerprint.starts_with(&format!("{plugin}://")) {
+        if !sent.peer_fingerprint.starts_with(&format!("{module}://")) {
             // It let FileShare itself send them.
             return Ok(id);
         }
         // Unless word of it was faster.
         let mut all = self.shared.transfers.lock().unwrap();
-        all.entry(id).or_insert_with(|| Some((plugin, sent)));
+        all.entry(id).or_insert_with(|| Some((module, sent)));
         Ok(id)
     }
 
     async fn accept(&self, id: TransferId, dest: Option<PathBuf>) -> Result<()> {
+        let link = self.owner(id)?;
+        let dest = dest.map(|d| {
+            std::fs::create_dir_all(&d)?;
+            link.give(&d, true)
+        });
         let params = AcceptParams {
             id,
             files: None,
-            dest_dir: dest,
+            dest_dir: dest.transpose()?,
         };
-        let link = self.owner(id)?;
         link.call::<bool>(methods::ACCEPT, params).await?;
         Ok(())
     }
@@ -488,7 +586,7 @@ impl TransferBridge for Plugins {
     fn pauses(&self, id: TransferId) -> bool {
         let known = self.shared.known(id);
         let all = self.all.lock().unwrap();
-        known.is_some_and(|(plugin, _)| all.get(&plugin).is_some_and(|p| p.manifest.pauses))
+        known.is_some_and(|(module, _)| all.get(&module).is_some_and(|p| p.manifest.pauses))
     }
 
     async fn pause(&self, id: TransferId) -> Result<()> {
@@ -525,7 +623,7 @@ impl TransferBridge for Plugins {
     }
 }
 
-/// A plugin and what it shows.
+/// A module and what it shows.
 #[derive(Serialize)]
 struct Listed {
     #[serde(flatten)]
@@ -540,34 +638,33 @@ fn params<T: DeserializeOwned>(v: serde_json::Value) -> Result<T> {
 }
 
 #[async_trait]
-impl MethodHandler for Plugins {
+impl MethodHandler for Modules {
     async fn call(&self, method: &str, p: serde_json::Value) -> Result<serde_json::Value> {
         #[derive(Deserialize)]
         struct Act {
             id: String,
             #[serde(flatten)]
-            act: plugin::Act,
+            act: module::Act,
         }
         match method {
-            "plugin.list" => Ok(serde_json::to_value(self.list().await)?),
-            plugin::ACT => {
+            "module.list" => Ok(serde_json::to_value(self.list().await)?),
+            module::ACT => {
                 let Act { id, act } = params(p)?;
-                self.link(&id)?.call::<bool>(plugin::ACT, act).await?;
+                self.link(&id)?.call::<bool>(module::ACT, act).await?;
                 Ok(serde_json::Value::Null)
             }
-            plugin::SIGN => {
-                let plugin::Sign { id, data } = params(p)?;
-                let sig = self.identity.sign(&plugin::signed(&id, &data));
+            module::SIGN => {
+                let module::Sign { id, data } = params(p)?;
+                let sig = self.identity.sign(&module::signed(&id, &data));
                 Ok(serde_json::to_value(sig.to_vec())?)
             }
-            plugin::LINK => {
-                let plugin::Incoming { id, from, relayed } = params(p)?;
+            module::LINK => {
+                let module::Incoming { id, from, relayed } = params(p)?;
                 let node = self.node.get().cloned();
                 let node = node.ok_or_else(|| IpcError::Protocol("still starting".into()))?;
-                let guest = self.hall.expect().await?;
-                let door = guest.door.clone();
+                let (door, arrival) = doors::expect();
                 tokio::spawn(async move {
-                    let link = match guest.arrive().await {
+                    let link = match arrival.come().await {
                         Ok(stream) => link::link(&id, &from, relayed, stream),
                         Err(e) => return tracing::debug!(id, "no connection from {from}: {e}"),
                     };
@@ -577,8 +674,9 @@ impl MethodHandler for Plugins {
                 });
                 Ok(serde_json::to_value(door)?)
             }
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            "plugin.fetch" => {
+            "module.can_add" => Ok((!cfg!(feature = "app-store")).into()),
+            #[cfg(not(feature = "app-store"))]
+            "module.fetch" => {
                 #[derive(Deserialize)]
                 struct Fetch {
                     from: String,
@@ -586,8 +684,8 @@ impl MethodHandler for Plugins {
                 let offer = self.fetch(params::<Fetch>(p)?.from).await?;
                 Ok(serde_json::to_value(offer)?)
             }
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            "plugin.install" => {
+            #[cfg(not(feature = "app-store"))]
+            "module.install" => {
                 #[derive(Deserialize)]
                 struct Install {
                     token: u64,
@@ -595,13 +693,13 @@ impl MethodHandler for Plugins {
                 self.install(params::<Install>(p)?.token).await?;
                 Ok(serde_json::Value::Null)
             }
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            "plugin.remove" => {
+            #[cfg(not(feature = "app-store"))]
+            "module.remove" => {
                 #[derive(Deserialize)]
                 struct Remove {
                     id: String,
                 }
-                self.remove_plugin(params::<Remove>(p)?.id).await?;
+                self.remove_module(params::<Remove>(p)?.id).await?;
                 Ok(serde_json::Value::Null)
             }
             other => Err(IpcError::Rpc {

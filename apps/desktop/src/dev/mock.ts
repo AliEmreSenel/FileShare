@@ -1,6 +1,6 @@
 // Development only: a fake backend so the UI renders in a plain browser
 // (`vite` dev server, screenshots). Never bundled into the app.
-import type { Plugin, PluginAction, PluginPerson } from '../lib/types';
+import type { Module, ModuleAction, ModulePerson } from '../lib/types';
 
 const now = Math.floor(Date.now() / 1000);
 const file = (index: number, path: string, size: number, done = 0) => ({
@@ -61,18 +61,18 @@ const data: Record<string, unknown> = {
   'plugin:dialog|open': ['/Users/ali/Pictures/Holiday/IMG_2041.jpg', 'file:///private/var/mobile/tmp/My%20Notes.txt'],
 };
 
-const action = (o: Partial<PluginAction>): PluginAction => ({
+const action = (o: Partial<ModuleAction>): ModuleAction => ({
   id: '', title: '', detail: '', busy: false, settings: false, on: null, input: null, ...o,
 });
-const person = (o: Partial<PluginPerson>): PluginPerson => ({
+const person = (o: Partial<ModulePerson>): ModulePerson => ({
   to: '', name: '', detail: '', online: false, contact: false, peers: [], actions: [], ...o,
 });
-const plugin = (o: Partial<Plugin>, view: Partial<Plugin['view']>): Plugin => ({
+const module = (o: Partial<Module>, view: Partial<Module['view']>): Module => ({
   id: '', name: '', version: '1.0.0', description: '', homepage: null, built_in: false, pauses: false, ...o,
   view: { problem: null, note: null, people: [], actions: [], ...view },
 });
-const plugins = [
-  plugin(
+const modules = [
+  module(
     { id: 'bluetooth', name: 'Bluetooth', description: 'Any phone or computer with "Send via Bluetooth".', built_in: true },
     {
       people: empty ? [] : [person({ to: 'bluetooth://4C:57:CA:12:34:56', name: 'Galaxy S21', detail: 'Phone · paired' })],
@@ -82,7 +82,7 @@ const plugins = [
       ],
     },
   ),
-  plugin(
+  module(
     { id: 'example', name: 'Example', description: 'Sends files to people on example.org.', pauses: true },
     {
       people: empty ? [] : [person({
@@ -110,16 +110,18 @@ let cb = 0;
     if (cmd === 'claim_picked') return args?.paths ?? [];
     if (cmd === 'call_ext') {
       const method = args?.method;
-      if (method === 'plugin.list') return plugins;
-      if (method === 'plugin.act') {
+      if (method === 'module.list') return modules;
+      if (method === 'module.can_add') return true;
+      if (method === 'module.act') {
         const { id, action, on } = args!.params!;
-        const all = plugins.find((p) => p.id === id)!.view.actions;
+        const all = modules.find((p) => p.id === id)!.view.actions;
         for (const a of all) if (a.id === action && on !== undefined) a.on = on;
       }
-      if (method === 'plugin.fetch') {
+      if (method === 'module.fetch') {
         return {
           token: 1, id: 'other', name: 'Other', version: '2.1.0', description: 'Sends files some other way.',
           homepage: 'https://github.com/someone/other', from: 'https://github.com/someone/other/releases/latest', installed: null,
+          asks: ['Connect to devices on your network', 'Use Bluetooth'],
         };
       }
       return null;

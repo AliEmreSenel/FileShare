@@ -25,6 +25,13 @@ pub fn write_at(f: &File, buf: &[u8], off: u64) -> io::Result<()> {
         }
         Ok(())
     }
+    #[cfg(not(any(unix, windows)))]
+    {
+        use io::{Seek, Write};
+        let mut f = f;
+        f.seek(io::SeekFrom::Start(off))?;
+        f.write_all(buf)
+    }
 }
 
 pub fn read_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
@@ -45,6 +52,13 @@ pub fn read_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
             done += n;
         }
         Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        use io::{Read, Seek};
+        let mut f = f;
+        f.seek(io::SeekFrom::Start(off))?;
+        f.read_exact(buf)
     }
 }
 
@@ -101,19 +115,18 @@ pub fn sync_dir(dir: &Path) {
 
 /// Out of disk space or over quota.
 pub fn is_storage_full(e: &io::Error) -> bool {
-    if e.kind() == io::ErrorKind::StorageFull || e.kind() == io::ErrorKind::QuotaExceeded {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        matches!(e.raw_os_error(), Some(28) | Some(122))
-    }
-    #[cfg(windows)]
-    {
-        matches!(e.raw_os_error(), Some(39) | Some(112))
-    }
-    #[cfg(not(any(unix, windows)))]
-    false
+    // Not every version of Rust or system maps these to the kinds.
+    const CODES: &[i32] = if cfg!(unix) {
+        &[28, 122]
+    } else if cfg!(windows) {
+        &[39, 112]
+    } else {
+        &[]
+    };
+    matches!(
+        e.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    ) || e.raw_os_error().is_some_and(|c| CODES.contains(&c))
 }
 
 /// Where iOS keeps an app's data container: `/<root>/<UUID>/…`.

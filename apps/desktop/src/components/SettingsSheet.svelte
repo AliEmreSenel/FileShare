@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import Sheet from './Sheet.svelte';
   import Avatar from './Avatar.svelte';
-  import PluginSettings from './PluginSettings.svelte';
+  import ModuleSettings from './ModuleSettings.svelte';
   import { api, baseName, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
   import { formatBytes, formatLimit, LIMIT_PRESETS } from '../lib/format';
   import type {
@@ -14,7 +14,7 @@
   } from '../lib/types';
 
   export let status: GuiStatus | null;
-  export let onPluginsChanged: () => Promise<void> = async () => {};
+  export let onModulesChanged: () => Promise<void> = async () => {};
   export let onStatusChanged: () => Promise<void>;
   export let onOpenRelays: () => void = () => {};
   export let onRunSetup: () => void = () => {};
@@ -300,7 +300,7 @@
   </div>
 
   {#if !isWeb}
-    <PluginSettings onChanged={onPluginsChanged} {onNotify} />
+    <ModuleSettings onChanged={onModulesChanged} {onNotify} />
   {/if}
 
   {#if blocked.length > 0}

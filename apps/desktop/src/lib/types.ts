@@ -226,8 +226,8 @@ export interface AppConfig {
   };
 }
 
-/** Another way to send and receive, and what it shows (`plugin.list`). */
-export interface Plugin {
+/** Another way to send and receive, and what it shows (`module.list`). */
+export interface Module {
   id: string;
   name: string;
   version: string;
@@ -241,12 +241,12 @@ export interface Plugin {
     /** Why it can't be used now. */
     problem: string | null;
     note: string | null;
-    people: PluginPerson[];
-    actions: PluginAction[];
+    people: ModulePerson[];
+    actions: ModuleAction[];
   };
 }
 
-export interface PluginPerson {
+export interface ModulePerson {
   /** The address to send to. */
   to: string;
   name: string;
@@ -256,11 +256,11 @@ export interface PluginPerson {
   contact: boolean;
   /** Their devices that run FileShare, which aren't listed again. */
   peers: string[];
-  actions: PluginAction[];
+  actions: ModuleAction[];
 }
 
 /** A switch (`on`), a line to type (`input`) or a button. */
-export interface PluginAction {
+export interface ModuleAction {
   id: string;
   title: string;
   detail: string;
@@ -271,24 +271,26 @@ export interface PluginAction {
   input: { hint: string; kind: 'text' | 'email' | 'code' } | null;
 }
 
-/** A fetched plugin, for the user to decide about (`plugin.fetch`). */
-export interface PluginOffer extends Omit<Plugin, 'view' | 'built_in'> {
+/** A fetched module, for the user to decide about (`module.fetch`). */
+export interface ModuleOffer extends Omit<Module, 'view' | 'built_in'> {
   token: number;
   from: string;
   /** The version it would replace. */
   installed: string | null;
+  /** What it wants to do that the installed version may not. */
+  asks: string[];
 }
 
 /** Anyone the user can send to, whatever network reaches them. */
 export interface Person {
   key: string;
-  kind: 'device' | 'nearby' | 'plugin';
+  kind: 'device' | 'nearby' | 'module';
   name: string;
   online: boolean;
   verified: boolean;
   peer?: PeerEntry;
   record?: PeerRecord;
-  plugin?: PluginPerson & { of: Plugin };
+  module?: ModulePerson & { of: Module };
 }
 
 export type BackendEvent =

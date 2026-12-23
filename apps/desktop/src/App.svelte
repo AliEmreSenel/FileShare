@@ -13,8 +13,8 @@
   import ToastStack from './components/ToastStack.svelte';
   import Onboarding from './components/Onboarding.svelte';
   import { ONBOARDED_KEY, shouldOnboard } from './lib/onboarding';
-  import PluginActions from './components/PluginActions.svelte';
-  import { linkedBy, plugins } from './lib/via';
+  import ModuleActions from './components/ModuleActions.svelte';
+  import { linkedBy, modules } from './lib/via';
   import {
     api,
     baseName,
@@ -36,7 +36,7 @@
     PeerEntry,
     PeerRecord,
     Person,
-    PluginAction,
+    ModuleAction,
     SpeedSample,
     ToastItem,
     TransferSummary,
@@ -45,7 +45,7 @@
   let status: GuiStatus | null = null;
   let peers: PeerEntry[] = [];
   let nearby: PeerRecord[] = [];
-  let pluginTimer: ReturnType<typeof setTimeout> | undefined;
+  let moduleTimer: ReturnType<typeof setTimeout> | undefined;
   let transfers: TransferSummary[] = [];
   let online = new Set<string>();
   let speeds: Record<string, SpeedSample> = {};
@@ -93,31 +93,31 @@
     return p.name?.trim() || p.handle || `Device ${(p.peer ?? '').slice(0, 6)}`;
   }
 
-  $: fromPlugins = $plugins.flatMap((of) =>
+  $: fromModules = $modules.flatMap((of) =>
     of.view.people.map<Person>((d) => ({
       key: d.to,
-      kind: 'plugin',
+      kind: 'module',
       name: d.name,
       online: d.online,
       verified: false,
-      plugin: { ...d, of },
+      module: { ...d, of },
     })),
   );
-  $: people = buildPeople(peers, nearby, fromPlugins, online);
+  $: people = buildPeople(peers, nearby, fromModules, online);
 
   function buildPeople(
     peers: PeerEntry[],
     nearby: PeerRecord[],
-    fromPlugins: Person[],
+    fromModules: Person[],
     online: Set<string>
   ): Person[] {
     const near = new Set(nearby.map((r) => r.peer));
-    const out = fromPlugins.filter((p) => p.plugin?.contact);
+    const out = fromModules.filter((p) => p.module?.contact);
     for (const p of peers) {
       const key = p.peer ?? p.handle;
       if (!key || p.blocked) continue;
-      // One that a plugin reaches shows once, as the plugin has it.
-      if (p.peer && linkedBy(p.peer, $plugins)) continue;
+      // One that a module reaches shows once, as the module has it.
+      if (p.peer && linkedBy(p.peer, $modules)) continue;
       out.push({
         key: `dev:${key}`,
         kind: 'device',
@@ -131,7 +131,7 @@
   }
 
   $: known = new Set(peers.map((p) => p.peer).filter(Boolean) as string[]);
-  $: newNearby = nearby.filter((r) => !known.has(r.peer) && r.peer !== status?.peer_id && !linkedBy(r.peer, $plugins));
+  $: newNearby = nearby.filter((r) => !known.has(r.peer) && r.peer !== status?.peer_id && !linkedBy(r.peer, $modules));
   $: nearbyPeople = newNearby.map<Person>((r) => ({
     key: `near:${r.peer}`,
     kind: 'nearby',
@@ -140,12 +140,12 @@
     verified: false,
     record: r,
   }));
-  /** What each plugin has under its own name. */
-  $: sections = $plugins
+  /** What each module has under its own name. */
+  $: sections = $modules
     .map(({ id, name, built_in, view }) => ({
       id,
       name,
-      people: fromPlugins.filter((p) => p.plugin?.of.id === id && !p.plugin.contact),
+      people: fromModules.filter((p) => p.module?.of.id === id && !p.module.contact),
       actions: view.actions.filter((a) => !a.settings),
       notes: [view.problem, view.note].filter((n): n is string => !!n),
       built_in,
@@ -154,10 +154,10 @@
     .filter((s) => s.people.length + s.actions.length > 0 || (!s.built_in && s.notes.length > 0));
 
   function about(p: Person): string {
-    if (p.plugin) {
-      const via = p.plugin.peers.length > 0 ? `FileShare over ${p.plugin.of.name}` : p.plugin.of.name;
-      const detail = p.plugin.detail;
-      return p.plugin.contact ? [detail, via].filter(Boolean).join(' · ') : detail;
+    if (p.module) {
+      const via = p.module.peers.length > 0 ? `FileShare over ${p.module.of.name}` : p.module.of.name;
+      const detail = p.module.detail;
+      return p.module.contact ? [detail, via].filter(Boolean).join(' · ') : detail;
     }
     if (p.kind === 'nearby') return 'Runs FileShare';
     return `${p.online ? 'Online' : 'Device'}${p.verified ? ' · verified' : ''}`;
@@ -171,7 +171,7 @@
     .filter((t) => !live.includes(t))
     .sort((a, b) => b.created_at - a.created_at)
     .slice(0, 8);
-  // Whom a plugin no longer has can't be shown.
+  // Whom a module no longer has can't be shown.
   $: if (sheet?.kind === 'contact') {
     const { key } = sheet.person;
     const now = everyone.find((p) => p.key === key);
@@ -264,13 +264,13 @@
     peers = await api.listPeers().catch(() => peers);
   }
 
-  async function loadPlugins() {
-    clearTimeout(pluginTimer);
-    $plugins = await api.pluginList().catch(() => $plugins);
+  async function loadModules() {
+    clearTimeout(moduleTimer);
+    $modules = await api.moduleList().catch(() => $modules);
     // Follow what one is busy with.
-    const busy = (all: PluginAction[]) => all.some((a) => a.busy);
-    if ($plugins.some(({ view: v }) => busy(v.actions) || v.people.some((p) => busy(p.actions)))) {
-      pluginTimer = setTimeout(loadPlugins, 1000);
+    const busy = (all: ModuleAction[]) => all.some((a) => a.busy);
+    if ($modules.some(({ view: v }) => busy(v.actions) || v.people.some((p) => busy(p.actions)))) {
+      moduleTimer = setTimeout(loadModules, 1000);
     }
   }
 
@@ -285,7 +285,7 @@
       notify('error', `FileShare is not running: ${String(e)}`);
     }
     nearby = await api.listNearbyPeers().catch(() => []);
-    await loadPlugins();
+    await loadModules();
   }
 
   // ---- actions ------------------------------------------------------------
@@ -301,8 +301,8 @@
 
   async function send(to: Person, paths: string[], message: string | null, fromId?: string | null) {
     try {
-      if (to.plugin) {
-        await api.sendFiles(to.plugin.to, paths, null, null);
+      if (to.module) {
+        await api.sendFiles(to.module.to, paths, null, null);
       } else if (to.kind === 'nearby' && to.record) {
         await api.addPeer(to.record.peer, to.record.addresses, to.record.name);
         await api.sendFiles(to.record.peer, paths, message, fromId);
@@ -448,18 +448,18 @@
       })
     );
 
-    // Every 2 s: who is nearby, and the plugins while their settings show.
-    // Every 8 s: the plugins otherwise.
+    // Every 2 s: who is nearby, and the modules while their settings show.
+    // Every 8 s: the modules otherwise.
     let ticks = 0;
     timer = setInterval(async () => {
       ticks += 1;
       nearby = await api.listNearbyPeers().catch(() => nearby);
-      if (sheet?.kind === 'settings' || ticks % 4 === 0) await loadPlugins();
+      if (sheet?.kind === 'settings' || ticks % 4 === 0) await loadModules();
     }, 2000);
   });
 
   onDestroy(() => {
-    clearTimeout(pluginTimer);
+    clearTimeout(moduleTimer);
     unsubs.forEach((u) => u());
     if (timer) clearInterval(timer);
   });
@@ -474,7 +474,7 @@
         <span class="cell-sub">{about(p)}</span>
       </span>
     </button>
-    {#if p.kind === 'device' || p.plugin?.contact || p.plugin?.actions.length}
+    {#if p.kind === 'device' || p.module?.contact || p.module?.actions.length}
       <button
         type="button"
         class="icon-btn"
@@ -557,10 +557,10 @@
 
         {#each sections as s (s.id)}
           <h3 class="group-title">{s.name}</h3>
-          <div class="group plugin">
+          <div class="group module">
             {#each s.people as p (p.key)}{@render row(p)}{/each}
             {#each s.notes as line}<p class="muted">{line}</p>{/each}
-            <PluginActions plugin={s.id} actions={s.actions} onChanged={loadPlugins} onNotify={notify} />
+            <ModuleActions module={s.id} actions={s.actions} onChanged={loadModules} onNotify={notify} />
           </div>
         {/each}
       </section>
@@ -648,7 +648,7 @@
 {:else if sheet?.kind === 'settings'}
   <SettingsSheet
     {status}
-    onPluginsChanged={loadPlugins}
+    onModulesChanged={loadModules}
     onStatusChanged={async () => {
       status = await api.getStatus().catch(() => status);
     }}
@@ -669,7 +669,7 @@
     person={sheet.person}
     onChanged={async () => {
       await loadPeers();
-      await loadPlugins();
+      await loadModules();
     }}
     onSend={(p) => {
       sheet = null;
@@ -840,7 +840,7 @@
     margin-top: 12px;
   }
 
-  .plugin p {
+  .module p {
     margin: 12px 16px;
     font-size: 14px;
   }

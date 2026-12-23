@@ -13,9 +13,9 @@
 
 pub mod ble;
 pub mod link;
+mod module;
 pub mod obex;
 pub mod opp;
-mod plugin;
 
 #[cfg(target_os = "android")]
 pub mod android;
@@ -107,4 +107,20 @@ pub fn beacon() -> Option<Arc<dyn ble::Beacon>> {
     return Some(Arc::new(android::AndroidBeacon));
     #[allow(unreachable_code)]
     None
+}
+
+/// Advertise `data` under `company`'s ID over Bluetooth LE, and nothing
+/// else, for as long as what's returned is kept.
+pub async fn advertise(
+    company: u16,
+    data: Vec<u8>,
+    interval_ms: u32,
+) -> std::io::Result<Listening> {
+    #[cfg(target_os = "linux")]
+    return linux::advertise(company, data, interval_ms).await;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (company, data, interval_ms);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }

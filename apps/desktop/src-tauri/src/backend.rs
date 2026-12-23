@@ -85,6 +85,7 @@ async fn start_in_app(
         tcp_bind: None,
         display_name: None,
         keychain: true,
+        bundled_modules: None,
     };
     match fileshare_daemon::start_embedded(opts).await {
         Ok(daemon) => {
@@ -140,6 +141,11 @@ pub async fn start_embedded_backend(
         tcp_bind: None,
         display_name: None,
         keychain: true,
+        // Next to the program, in an iPhone app.
+        bundled_modules: std::env::current_exe()
+            .ok()
+            .filter(|_| cfg!(target_os = "ios"))
+            .map(|p| p.with_file_name("modules")),
     };
     let daemon = fileshare_daemon::start_embedded_with(opts, crate::modules())
         .await

@@ -6,7 +6,7 @@ pub mod embedded;
 pub mod endpoint;
 pub mod error;
 pub mod ledger;
-pub mod plugin;
+pub mod module;
 pub mod protocol;
 pub mod qr;
 pub mod server;
@@ -21,6 +21,7 @@ pub use error::{codes, IpcError, Result};
 pub use ledger::{Decision, Ledger};
 pub use protocol::*;
 pub use qr::{format_code_qr, format_peer_qr, parse_qr_uri, ParsedQr};
+#[cfg(any(unix, windows))]
 pub use server::IpcServer;
 
 /// This computer's name, to go by until the user picks another. `None`

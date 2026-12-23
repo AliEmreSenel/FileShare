@@ -87,6 +87,7 @@ pub async fn cli_main(extra: Vec<Arc<dyn Module>>) {
         // A daemon on the default state dir is the user's device; one on a
         // chosen dir (tests, extra instances) keeps its own key file.
         keychain: args.state_dir.is_none(),
+        bundled_modules: None,
         state_dir: args.state_dir,
         download_dir: args.download_dir,
         socket: args.socket,

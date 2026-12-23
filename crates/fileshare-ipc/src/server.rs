@@ -1,8 +1,9 @@
 //! Local IPC JSON-RPC 2.0 server (Unix domain socket + Windows named pipe).
 
+#[cfg(any(unix, windows))]
+use crate::endpoint::Endpoint;
 use crate::{
     backend::{dispatch_inner, Backend},
-    endpoint::Endpoint,
     error::{codes, IpcError, Result},
     protocol::{methods, RpcId, RpcNotification, RpcRequest, RpcResponse},
 };
@@ -56,6 +57,7 @@ pub(crate) async fn read_line_limited<R: AsyncBufRead + Unpin>(
         .map_err(|_| IpcError::Protocol("non-UTF8 IPC frame".into()))
 }
 
+#[cfg(any(unix, windows))]
 pub struct IpcServer {
     endpoint: Endpoint,
     backend: Arc<dyn Backend>,
@@ -79,6 +81,7 @@ impl Drop for SocketCleanup {
     }
 }
 
+#[cfg(any(unix, windows))]
 impl IpcServer {
     pub async fn bind(endpoint: Endpoint, backend: Arc<dyn Backend>) -> Result<Self> {
         #[cfg(unix)]
@@ -269,7 +272,7 @@ fn check_peer_cred(stream: &tokio::net::UnixStream) -> bool {
     true
 }
 
-/// What a connection serves: a [`Backend`], or a plugin.
+/// What a connection serves: a [`Backend`], or a module.
 #[async_trait]
 pub(crate) trait Service: Send + Sync + 'static {
     async fn subscribe(&self) -> Result<broadcast::Receiver<Event>>;

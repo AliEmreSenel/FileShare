@@ -75,7 +75,7 @@ pub trait MethodHandler: Send + Sync + 'static {
 }
 
 /// Transfers with devices that don't speak FileShare (Bluetooth file
-/// transfer, plugins'), listed and controlled like FileShare's own.
+/// transfer, modules'), listed and controlled like FileShare's own.
 /// Each bridge owns its transfer ids; [`EmbeddedBackend`] routes by them,
 /// and `send` by target.
 #[async_trait]
@@ -498,7 +498,7 @@ impl Backend for EmbeddedBackend {
             .filter(|(id, _)| *id != "fileshare")
         {
             return Err(IpcError::Core(CoreError::Unsupported(format!(
-                "nothing here sends to {id}://. It may need a plugin"
+                "nothing here sends to {id}://. It may need a module"
             ))));
         }
         let peer = self.resolve_target(&to).await?;

@@ -238,7 +238,7 @@ fn daemon_status_when_not_running_and_accept_requires_yes_in_json() {
         .stderr(predicate::str::contains("error"));
 }
 
-/// Another kind of transfer, as the plugins' are, and a plugin that asks for
+/// Another kind of transfer, as the modules' are, and a module that asks for
 /// text.
 struct Mock(fileshare_ipc::Ledger, std::sync::Mutex<Vec<Value>>);
 
@@ -296,7 +296,7 @@ impl fileshare_ipc::TransferBridge for Mock {
 #[async_trait::async_trait]
 impl fileshare_ipc::MethodHandler for Mock {
     async fn call(&self, method: &str, params: Value) -> fileshare_ipc::Result<Value> {
-        if method == "plugin.act" {
+        if method == "module.act" {
             self.1.lock().unwrap().push(params);
             return Ok(Value::Null);
         }
@@ -306,7 +306,7 @@ impl fileshare_ipc::MethodHandler for Mock {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fsh_controls_a_plugin_and_its_transfers() {
+async fn fsh_controls_a_module_and_its_transfers() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = NodeConfig::new(dir.path().join("state"), dir.path().join("dl"));
     let node = NodeBuilder::new(Identity::generate(), cfg)
@@ -318,7 +318,7 @@ async fn fsh_controls_a_plugin_and_its_transfers() {
     let (incoming, _answer) = mock.0.offer("alice/phone", Some("Alice"), None, files);
     let backend = EmbeddedBackend::new(node)
         .with_transfer_bridge(mock.clone())
-        .with_method_handler("plugin.", mock.clone());
+        .with_method_handler("module.", mock.clone());
     let backend = Arc::new(backend);
     // A socket path on Unix, a pipe name on Windows (as `--socket` reads it).
     let sock_str = if cfg!(windows) {
@@ -348,7 +348,7 @@ async fn fsh_controls_a_plugin_and_its_transfers() {
         // What an action needs is asked for: a code isn't for the command line.
         Command::cargo_bin("fsh")
             .unwrap()
-            .args(["--socket", &sock_str, "plugin", "use", "mock", "code"])
+            .args(["--socket", &sock_str, "module", "use", "mock", "code"])
             .write_stdin("654321\n")
             .assert()
             .success()

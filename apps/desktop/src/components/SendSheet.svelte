@@ -78,7 +78,7 @@
             <Avatar name={p.name} seed={p.key} size={36} online={p.online} />
             <span class="cell-main">
               <span class="cell-title">{p.name}</span>
-              <span class="cell-sub">{p.plugin ? p.plugin.of.name : p.kind === 'nearby' ? 'Nearby' : p.online ? 'Online' : 'Device'}</span>
+              <span class="cell-sub">{p.module ? p.module.of.name : p.kind === 'nearby' ? 'Nearby' : p.online ? 'Online' : 'Device'}</span>
             </span>
           </button>
         {/each}
@@ -121,8 +121,8 @@
       {/if}
     </div>
 
-    <!-- Notes and identities are FileShare's: plugins have neither. -->
-    {#if !recipient.plugin}
+    <!-- Notes and identities are FileShare's: modules have neither. -->
+    {#if !recipient.module}
       {#if identities.length > 1}
         <div class="group" style="margin-top:16px">
           <label class="cell">

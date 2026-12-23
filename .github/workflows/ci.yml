@@ -28,7 +28,8 @@ jobs:
             librsvg2-dev \
             patchelf \
             libgtk-3-dev \
-            libayatana-appindicator3-dev
+            libayatana-appindicator3-dev \
+            clang llvm
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -45,6 +46,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: wasm32-wasip2
 
       - uses: Swatinem/rust-cache@v2
 
@@ -53,6 +55,9 @@ jobs:
 
       - name: Workspace clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: What modules are written with, as WebAssembly
+        run: cargo clippy -p fileshare-module --examples --target wasm32-wasip2 --locked -- -D warnings
 
   web:
     name: Browser client & web app

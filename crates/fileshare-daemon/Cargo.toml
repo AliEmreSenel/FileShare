@@ -20,6 +20,8 @@ discovery-nostr = ["dep:fileshare-discovery", "fileshare-discovery/nostr"]
 webrtc = ["dep:fileshare-webrtc"]
 # Object Push with any device, and finding FileShare devices over Bluetooth LE.
 bluetooth = ["dep:fileshare-bluetooth"]
+# For apps in app stores: modules come with the app, users can't add others.
+app-store = []
 
 [dependencies]
 rustls = { workspace = true }
@@ -43,16 +45,23 @@ tracing-subscriber.workspace = true
 tracing-appender.workspace = true
 fs2.workspace = true
 thiserror.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+flate2 = "1"
+ring = "0.17"
+socket2.workspace = true
+tar = { version = "0.4", default-features = false }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+wasmtime = { version = "52", default-features = false, features = ["runtime", "cranelift", "pulley", "component-model", "async", "std"] }
+wasmtime-wasi = { version = "52", default-features = false, features = ["p2"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 
-# Getting and unpacking plugins (src/plugin_host/package.rs); phones run none.
-[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-flate2 = "1"
-tar = { version = "0.4", default-features = false }
-ureq = { version = "3", default-features = false, features = ["rustls"] }
-
+# Getting and unpacking modules (src/module_host/package.rs); phones run none.
 # The device key in the system keychain (see src/identity.rs).
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }

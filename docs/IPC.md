@@ -94,23 +94,21 @@ reach them with `Backend::call_ext`, and unknown methods fall through to it.
 
 `usage` is the server's `relay_usage` answer (see `RENDEZVOUS.md`).
 
-## Plugins (`plugin.*`)
+## Modules (`module.*`)
 
 Ways to send and receive other than FileShare's own, Bluetooth among them
-(`PLUGINS.md`). Their transfers are in the ordinary methods and events:
-`send` to `<id>://...` goes through that plugin, what it receives arrives as
+(`MODULES.md`). Their transfers are in the ordinary methods and events:
+`send` to `<id>://...` goes through that module, what it receives arrives as
 `offer_received` (never auto-accepted), and `peer_fingerprint` is
 `<id>://...`. Accept, reject, cancel, retry (sender) and remove work, pause
-only where the plugin has `pauses`; speed limits and choosing files don't.
+only where the module has `pauses`; speed limits and choosing files don't.
 
 | method | params | result |
 | --- | --- | --- |
-| `plugin.list` | – | `[{id, name, version, description, homepage?, pauses, built_in, view}]`; `view` is what it shows now |
-| `plugin.act` | `{id, action, on?, text?}` | `null`; use one of its actions |
-| `plugin.fetch` | `{from}` | `{token, id, name, version, description, homepage?, from, installed?}`: gets a package, without running anything of it |
-| `plugin.install` | `{token}` | `null`; installs what was fetched, or replaces the version there is |
-| `plugin.remove` | `{id}` | `null`; removes it and its data |
-| `plugin.sign`, `plugin.link` | | for plugins, see `PLUGINS.md` |
-
-Phones have only what's built in, and no `plugin.fetch`, `plugin.install` or
-`plugin.remove`.
+| `module.list` | – | `[{id, name, version, description, homepage?, pauses, built_in, view}]`; `view` is what it shows now |
+| `module.act` | `{id, action, on?, text?}` | `null`; use one of its actions |
+| `module.fetch` | `{from}` | `{token, id, name, version, description, homepage?, needs, from, installed?, asks}`: gets a package, without running anything of it. `asks` is what the user has to allow it, as sentences |
+| `module.can_add` | – | `false` in the App Store's version, which has no `module.fetch`, `module.install` or `module.remove` |
+| `module.install` | `{token}` | `null`; installs what was fetched, or replaces the version there is |
+| `module.remove` | `{id}` | `null`; removes it and its data |
+| `module.sign`, `module.link` | | for modules, see `MODULES.md` |

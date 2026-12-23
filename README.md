@@ -47,9 +47,10 @@ What you get
   Relays can list themselves in a public directory on the mainline DHT, and
   devices behind NAT can find relays there that accept them
   (`find_relays = true`) or use specific ones (`use_relays`).
-- **Plugins.** Other ways to send and receive can be installed from
-  *Settings → Plugins* or with `fsh plugin install`, and show up next to
-  FileShare's own ([docs/PLUGINS.md](docs/PLUGINS.md)).
+- **Modules.** Other ways to send and receive can be added on computers and
+  phones, from *Settings → Modules* or with `fsh module install`. They run
+  inside FileShare, reach only what you allow them, and show up next to its
+  own ([docs/MODULES.md](docs/MODULES.md)).
 - **Extensible.** The core only knows the `Transport`, `SecureSuite`,
   `Discovery` and `StateStore` traits. Each backend is its own crate behind
   a cargo feature and a runtime toggle.
@@ -67,6 +68,7 @@ Layout
 | `crates/fileshare-bluetooth` | Bluetooth: Object Push file transfer with any device, BLE discovery of FileShare devices |
 | `crates/fileshare-webrtc` | WebRTC data-channel transport (in progress) |
 | `crates/fileshare-netsim` | Deterministic network simulator and chaos tests |
+| `crates/fileshare-module` | What added modules are written with |
 | `crates/fileshare-daemon` | `fileshared`, the background daemon that owns transfers |
 | `crates/fileshare-ipc` | JSON-RPC over a local socket or named pipe, shared by every UI |
 | `crates/fileshare-cli` | `fileshare` / `fsh` command line |

@@ -33,7 +33,8 @@ secure-channel suites and user interfaces.
 | `fileshare-bluetooth` | Bluetooth: file transfer with any device over OBEX Object Push (BlueZ on Linux, WinRT on Windows, the system's share on Android), and a BLE `Discovery` backend that finds FileShare devices (also iOS and macOS). See INTEROP-AIRDROP-BLUETOOTH.md. |
 | `fileshare-netsim` | Deterministic simulated network (loss, reordering, duplication, corruption, latency, NAT behaviours, address changes, partitions) and the chaos test suite. |
 | `fileshare-ipc` | Local IPC protocol between the daemon and UIs. |
-| `fileshare-daemon` | `fileshared`: puts the Node together from modules, runs plugins, owns config and transfers; serves IPC. See PLUGINS.md. |
+| `fileshare-module` | What added modules are written with. They're WebAssembly, run by the daemon inside its process. |
+| `fileshare-daemon` | `fileshared`: puts the Node together from built-in modules, runs added ones, owns config and transfers; serves IPC. See MODULES.md. |
 | `fileshare-cli` | `fileshare` and `fsh`: CLI over IPC, plus a one-shot embedded mode. |
 | `fileshare-tui` | Full-screen terminal UI over IPC. |
 | `fileshare-server` | Public server: the legacy web upload/download routes (unchanged), the v2 browser P2P page, rendezvous/relay, STUN/TURN, and the mailbox. One binary, each part toggled in config. |
@@ -51,15 +52,15 @@ secure-channel suites and user interfaces.
   must authenticate the remote's Ed25519 `PeerId` and support the PAKE
   parameter (or refuse it).
 * Every backend is a cargo feature and a runtime toggle in daemon config,
-  and joins the daemon as a `fileshare_daemon::module::Module`.
+  and joins the daemon as a built-in `fileshare_daemon::module::Module`.
 * Whatever moves files to something other than FileShare implements
-  `fileshare_ipc::plugin::Plugin`, built in or installed (PLUGINS.md). The
-  user interfaces know plugins, not any one of them.
+  `fileshare_ipc::module::Guest`, built in or added (MODULES.md). The
+  user interfaces know modules, not any one of them.
 
 ## Security invariants (see docs/PROTOCOL.md)
 
 1. Every session is end-to-end authenticated to a device key. Servers,
-   relays, DHTs and plugins never see plaintext or keys.
+   relays, DHTs and modules never see plaintext or keys.
 2. What the receiver gets is fixed by a manifest signed by the sender's
    device key. Every chunk is verified before it is written. A relay or
    server cannot substitute content or hashes.

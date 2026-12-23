@@ -12,7 +12,7 @@ use fileshare_core::{
     transport::{Address, Transport},
     Identity, Result,
 };
-use fileshare_ipc::{plugin::Plugin, Backend, MethodHandler, TransferBridge};
+use fileshare_ipc::{module::Guest, Backend, MethodHandler, TransferBridge};
 use std::{
     any::{Any, TypeId},
     collections::HashMap,
@@ -39,7 +39,7 @@ pub trait Module: Send + Sync {
 }
 
 /// A way to send files to, and take them from, something other than
-/// FileShare, run in this process like an installed plugin is in its own.
+/// FileShare, run in this process like an installed module is in its own.
 #[derive(Clone)]
 pub struct BuiltIn {
     /// Its transfers go to `<id>://...`.
@@ -48,7 +48,7 @@ pub struct BuiltIn {
     pub description: &'static str,
     /// Its transfers can be paused.
     pub pauses: bool,
-    pub plugin: Arc<dyn Plugin>,
+    pub module: Arc<dyn Guest>,
 }
 
 /// The daemon being put together.
@@ -70,7 +70,7 @@ pub struct Setup {
     shared: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
     pub(crate) methods: Vec<(String, Arc<dyn MethodHandler>)>,
     pub(crate) bridges: Vec<Arc<dyn TransferBridge>>,
-    pub(crate) plugins: Vec<BuiltIn>,
+    pub(crate) modules: Vec<BuiltIn>,
 }
 
 impl Setup {
@@ -96,7 +96,7 @@ impl Setup {
             shared: HashMap::new(),
             methods: Vec::new(),
             bridges: Vec::new(),
-            plugins: Vec::new(),
+            modules: Vec::new(),
         }
     }
 
@@ -127,8 +127,8 @@ impl Setup {
         self.methods.push((prefix.to_string(), handler));
     }
 
-    pub fn plugin(&mut self, plugin: BuiltIn) {
-        self.plugins.push(plugin);
+    pub fn module(&mut self, guest: BuiltIn) {
+        self.modules.push(guest);
     }
 
     /// Run `task` once the node is up. It must return soon after the flag

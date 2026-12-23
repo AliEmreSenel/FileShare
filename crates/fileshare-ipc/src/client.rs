@@ -60,7 +60,7 @@ impl Default for IpcClientConfig {
     }
 }
 
-/// One connection to the daemon (or the daemon's to a plugin).
+/// One connection to the daemon (or the daemon's to a module).
 pub(crate) struct Conn {
     out_tx: mpsc::Sender<String>,
     pending: Arc<PendingMap>,
@@ -78,6 +78,7 @@ impl Drop for Conn {
 }
 
 impl Conn {
+    #[cfg_attr(not(any(unix, windows)), allow(unused_variables))]
     async fn open(
         endpoint: &Endpoint,
         cfg: &IpcClientConfig,
@@ -282,6 +283,23 @@ impl IpcBackend {
     pub async fn connect_with_config(endpoint: Endpoint, cfg: IpcClientConfig) -> Result<Self> {
         let (events_tx, _) = broadcast::channel(4096);
         let conn = Conn::open(&endpoint, &cfg, &events_tx).await?;
+        Ok(Self::with(conn, endpoint, cfg, events_tx))
+    }
+
+    /// Talk to the daemon over a connection made elsewhere.
+    pub fn over(stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Self {
+        let (events_tx, _) = broadcast::channel(4096);
+        let conn = Conn::start(stream, events_tx.clone());
+        let nowhere = Endpoint::unix(PathBuf::new());
+        Self::with(conn, nowhere, IpcClientConfig::default(), events_tx)
+    }
+
+    fn with(
+        conn: Conn,
+        endpoint: Endpoint,
+        cfg: IpcClientConfig,
+        events_tx: broadcast::Sender<Event>,
+    ) -> Self {
         let reconnect = cfg.reconnect;
         let (up, _) = watch::channel(true);
         let shared = Arc::new(Shared {
@@ -294,11 +312,11 @@ impl IpcBackend {
             up,
         });
         let reconnector = reconnect.then(|| tokio::spawn(reconnect_loop(Arc::downgrade(&shared))));
-        Ok(Self {
+        Self {
             shared,
             subscribe_lock: tokio::sync::Mutex::new(()),
             reconnector,
-        })
+        }
     }
 
     pub fn endpoint(&self) -> &Endpoint {

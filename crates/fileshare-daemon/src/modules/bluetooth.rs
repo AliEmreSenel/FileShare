@@ -49,12 +49,12 @@ impl Module for Bluetooth {
         let bluetooth = opp::Bluetooth::new(radio, ble, settings, set);
         let running = bluetooth.clone();
         setup.run(move |_, shut| running.run(shut));
-        setup.plugin(BuiltIn {
+        setup.module(BuiltIn {
             id: "bluetooth",
             name: "Bluetooth",
             description: "Files to and from any phone or computer, with its \"Send via Bluetooth\"",
             pauses: false,
-            plugin: bluetooth,
+            module: bluetooth,
         });
         Ok(())
     }

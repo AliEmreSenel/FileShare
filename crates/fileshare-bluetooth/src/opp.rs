@@ -1,6 +1,6 @@
 //! Bluetooth file transfer with any device (OBEX Object Push), shown and
 //! controlled like FileShare's own transfers (a [`TransferBridge`]). What
-//! else the plugin shows and does is in `plugin.rs`.
+//! else the module shows and does is in `module.rs`.
 //!
 //! Sending: one OBEX session per transfer, one object per file. Receiving:
 //! the first object of a session is an offer the user accepts or declines;
@@ -10,8 +10,8 @@
 
 use crate::{
     ble::BleDiscovery,
+    module::Looked,
     obex::{self, Client, ObexError, Server},
-    plugin::Looked,
     Device, Radio,
 };
 use async_trait::async_trait;
@@ -433,7 +433,7 @@ impl TransferBridge for Bluetooth {
 
     async fn send(&self, to: String, paths: Vec<PathBuf>) -> Result<TransferId> {
         #[cfg(target_os = "android")]
-        if to == crate::plugin::SYSTEM_SHARE {
+        if to == crate::module::SYSTEM_SHARE {
             return self.share(paths).await;
         }
         let address = parse_target(&to)?;

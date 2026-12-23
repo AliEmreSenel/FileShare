@@ -1,17 +1,21 @@
 <script lang="ts">
-  import PluginActions from './PluginActions.svelte';
-  import { api, isMobile } from '../lib/api';
-  import type { PluginOffer } from '../lib/types';
-  import { plugins } from '../lib/via';
+  import ModuleActions from './ModuleActions.svelte';
+  import { onMount } from 'svelte';
+  import { api, pickFilesOrFolders } from '../lib/api';
+  import type { ModuleOffer } from '../lib/types';
+  import { modules } from '../lib/via';
 
   export let onChanged: () => Promise<void>;
   export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
 
+  let canAdd = false;
+  onMount(async () => (canAdd = await api.moduleCanAdd().catch(() => false)));
+
   let adding = false;
   let from = '';
   let busy = false;
-  let offer: PluginOffer | null = null;
-  /** The plugin waiting for "Remove" to be confirmed. */
+  let offer: ModuleOffer | null = null;
+  /** The module waiting for "Remove" to be confirmed. */
   let removing: string | null = null;
 
   async function run(what: () => Promise<unknown>) {
@@ -26,12 +30,18 @@
 
   const fetchIt = (e: SubmitEvent) => {
     e.preventDefault();
-    void run(async () => (offer = await api.pluginFetch(from.trim())));
+    void run(async () => (offer = await api.moduleFetch(from.trim())));
   };
 
-  const install = (o: PluginOffer) =>
+  const fetchFile = () =>
     run(async () => {
-      await api.pluginInstall(o.token);
+      const [path] = (await pickFilesOrFolders(false, 'Choose a module')) ?? [];
+      if (path) offer = await api.moduleFetch(path);
+    });
+
+  const install = (o: ModuleOffer) =>
+    run(async () => {
+      await api.moduleInstall(o.token);
       offer = null;
       adding = false;
       from = '';
@@ -41,14 +51,14 @@
 
   const remove = (id: string) =>
     run(async () => {
-      await api.pluginRemove(id);
+      await api.moduleRemove(id);
       removing = null;
       await onChanged();
     });
 </script>
 
-{#if $plugins.length > 0 || !isMobile}<h3 class="group-title">Plugins</h3>{/if}
-{#each $plugins as p (p.id)}
+{#if $modules.length > 0 || canAdd}<h3 class="group-title">Modules</h3>{/if}
+{#each $modules as p (p.id)}
   <div class="group">
     <div class="cell">
       <span class="cell-main">
@@ -64,12 +74,11 @@
         <button type="button" class="btn plain" onclick={() => (removing = p.id)}>Remove</button>
       {/if}
     </div>
-    <PluginActions plugin={p.id} actions={p.view.actions.filter((a) => a.settings)} {onChanged} {onNotify} />
+    <ModuleActions module={p.id} actions={p.view.actions.filter((a) => a.settings)} {onChanged} {onNotify} />
   </div>
 {/each}
 
-<!-- Phones run no other programs. -->
-{#if !isMobile}
+{#if canAdd}
   <div class="group">
     {#if offer}
       <div class="offer">
@@ -77,9 +86,14 @@
         {#if offer.installed}<span class="muted">replaces {offer.installed}</span>{/if}
         {#if offer.description}<p>{offer.description}</p>{/if}
         <p class="muted from">{offer.from}</p>
-        <p class="muted">
-          A plugin is a program and can do whatever you can on this computer. Only install it if you trust who made it.
-        </p>
+        {#if offer.asks.length > 0}
+          <p>{offer.installed ? 'This version also wants to:' : 'It wants to:'}</p>
+          <ul>
+            {#each offer.asks as ask (ask)}<li>{ask}</li>{/each}
+          </ul>
+        {:else}
+          <p>{offer.installed ? 'It may do no more than before.' : 'It only gets the files you send with it, and saves what you receive.'}</p>
+        {/if}
         <span class="buttons">
           <button type="button" class="btn" onclick={() => (offer = null)}>Cancel</button>
           <button type="button" class="btn primary" disabled={busy} onclick={() => offer && install(offer)}>
@@ -89,18 +103,19 @@
       </div>
     {:else if adding}
       <form class="offer" onsubmit={fetchIt}>
-        <label for="plugin-from">Where is it?</label>
+        <label for="module-from">Where is it?</label>
         <!-- svelte-ignore a11y_autofocus -->
-        <input id="plugin-from" class="input" placeholder="GitHub project or link" autocomplete="off" spellcheck="false" autofocus bind:value={from} />
+        <input id="module-from" class="input" placeholder="GitHub project or link" autocomplete="off" spellcheck="false" autofocus bind:value={from} />
         <span class="buttons">
           <button type="button" class="btn" onclick={() => (adding = false)}>Cancel</button>
+          <button type="button" class="btn" disabled={busy} onclick={fetchFile}>Choose a file</button>
           <button type="submit" class="btn primary" disabled={busy || !from.trim()}>{busy ? 'Getting it…' : 'Continue'}</button>
         </span>
       </form>
     {:else}
       <button type="button" class="cell tap" onclick={() => (adding = true)}>
         <span class="cell-main">
-          <span class="cell-title">Add a plugin</span>
+          <span class="cell-title">Add a module</span>
           <span class="cell-sub">Other ways to send and receive, made by others</span>
         </span>
       </button>
@@ -123,6 +138,12 @@
 
   .offer p {
     margin: 6px 0 0;
+    font-size: 14px;
+  }
+
+  .offer ul {
+    margin: 4px 0 0;
+    padding-left: 20px;
     font-size: 14px;
   }
 

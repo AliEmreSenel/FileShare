@@ -1,22 +1,22 @@
 <script lang="ts">
-  // What the user can do with a plugin, or with someone it reaches: switches,
+  // What the user can do with a module, or with someone it reaches: switches,
   // lines to type and buttons, as cells of a group.
   import Icon from './Icon.svelte';
   import { api } from '../lib/api';
-  import type { PluginAction } from '../lib/types';
+  import type { ModuleAction } from '../lib/types';
 
-  export let plugin: string;
-  export let actions: PluginAction[];
+  export let module: string;
+  export let actions: ModuleAction[];
   export let onChanged: () => Promise<void>;
   export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
 
   let busy = false;
   let typed: Record<string, string> = {};
 
-  async function act(a: PluginAction, how: { on?: boolean; text?: string } = {}) {
+  async function act(a: ModuleAction, how: { on?: boolean; text?: string } = {}) {
     busy = true;
     try {
-      await api.pluginAct(plugin, a.id, how);
+      await api.moduleAct(module, a.id, how);
       delete typed[a.id];
     } catch (e) {
       onNotify('error', String(e));
@@ -25,7 +25,7 @@
     busy = false;
   }
 
-  function submit(e: SubmitEvent, a: PluginAction) {
+  function submit(e: SubmitEvent, a: ModuleAction) {
     e.preventDefault();
     void act(a, { text: typed[a.id].trim() });
   }

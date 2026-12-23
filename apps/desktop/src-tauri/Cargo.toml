@@ -14,6 +14,8 @@ default = ["mobile-entry"]
 # Export `start_app` for the iOS/Android shell. Builds that wrap this crate
 # to add modules to the daemon turn it off and export their own.
 mobile-entry = []
+# For Apple's App Store: modules come with the app, and none can be added.
+app-store = ["fileshare-daemon/app-store"]
 # Serve the bundled frontend instead of the dev server.
 custom-protocol = ["tauri/custom-protocol"]
 

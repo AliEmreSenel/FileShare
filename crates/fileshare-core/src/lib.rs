@@ -6,7 +6,7 @@
 //!
 //! * [`transport::Transport`]: produces reliable, ordered byte streams
 //!   ([`transport::Link`]) to and from [`transport::Address`]es. QUIC, TCP,
-//!   WebSocket relays, WebRTC data channels, plugins and the in-memory
+//!   WebSocket relays, WebRTC data channels, modules and the in-memory
 //!   test transport all implement it.
 //! * [`crypto::SecureSuite`]: turns a raw link into an authenticated,
 //!   encrypted [`crypto::SecureChannel`] bound to a device

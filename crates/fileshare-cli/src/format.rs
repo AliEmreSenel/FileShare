@@ -296,7 +296,7 @@ fn foreign_protocol(t: &TransferSummary) -> Option<(&str, &str)> {
     let (scheme, _) = t.peer_fingerprint.split_once("://")?;
     Some(match scheme {
         "bluetooth" => (scheme, "Bluetooth"),
-        plugin => (plugin, plugin),
+        module => (module, module),
     })
 }
 
@@ -578,7 +578,7 @@ pub fn transfer_to_json(t: &TransferSummary) -> serde_json::Value {
     v
 }
 
-fn format_plugin_action(plugin: &str, a: &serde_json::Value) -> String {
+fn format_module_action(module: &str, a: &serde_json::Value) -> String {
     let text = |k: &str| a[k].as_str().unwrap_or("");
     let state = match (a["on"].as_bool(), a["busy"] == true) {
         (Some(true), _) => " (on)",
@@ -592,11 +592,11 @@ fn format_plugin_action(plugin: &str, a: &serde_json::Value) -> String {
         _ => "",
     };
     let title = format!("{}{state}", text("title"));
-    format!("{title:<28} fsh plugin use {plugin} {}{value}", text("id"))
+    format!("{title:<28} fsh module use {module} {}{value}", text("id"))
 }
 
-/// A plugin of `plugin.list`: what it is and what it shows.
-pub fn format_plugin(p: &serde_json::Value) -> String {
+/// A module of `module.list`: what it is and what it shows.
+pub fn format_module(p: &serde_json::Value) -> String {
     let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
     let list = |v: &serde_json::Value| v.as_array().cloned().unwrap_or_default();
     let id = text(&p["id"]);
@@ -617,11 +617,11 @@ pub fn format_plugin(p: &serde_json::Value) -> String {
             text(&who["to"])
         ));
         for a in list(&who["actions"]) {
-            out.push_str(&format!("    {}\n", format_plugin_action(&id, &a)));
+            out.push_str(&format!("    {}\n", format_module_action(&id, &a)));
         }
     }
     for a in list(&view["actions"]) {
-        out.push_str(&format!("  {}\n", format_plugin_action(&id, &a)));
+        out.push_str(&format!("  {}\n", format_module_action(&id, &a)));
     }
     out
 }

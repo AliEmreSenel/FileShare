@@ -10,6 +10,7 @@ members = [
     "crates/fileshare-bluetooth",
     "crates/fileshare-netsim",
     "crates/fileshare-ipc",
+    "crates/fileshare-module",
     "crates/fileshare-daemon",
     "crates/fileshare-cli",
     "crates/fileshare-tui",
@@ -93,3 +94,13 @@ inherits = "release"
 lto = false
 codegen-units = 64
 incremental = true
+
+# Preparing a module's program takes minutes with an unoptimised compiler.
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+[profile.dev.package.regalloc2]
+opt-level = 2
+[profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 2
+[profile.dev.package.wasmparser]
+opt-level = 2
