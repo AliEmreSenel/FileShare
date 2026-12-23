@@ -49,24 +49,23 @@ describe('shouldOnboard', () => {
 
 describe('onboardingSteps', () => {
   it('asks a computer everything', () => {
-    expect(onboardingSteps({ web: false, mobile: false, blip: true, notifications: true })).toEqual([
+    expect(onboardingSteps({ web: false, mobile: false, notifications: true })).toEqual([
       'welcome',
       'files',
       'connection',
-      'blip',
       'notifications',
       'people',
     ]);
   });
 
   it('skips the download folder on phones and the connection check in browsers', () => {
-    expect(onboardingSteps({ web: false, mobile: true, blip: false, notifications: true })).toEqual([
+    expect(onboardingSteps({ web: false, mobile: true, notifications: true })).toEqual([
       'welcome',
       'connection',
       'notifications',
       'people',
     ]);
-    expect(onboardingSteps({ web: true, mobile: false, blip: false, notifications: false })).toEqual([
+    expect(onboardingSteps({ web: true, mobile: false, notifications: false })).toEqual([
       'welcome',
       'people',
     ]);

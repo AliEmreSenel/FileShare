@@ -12,7 +12,8 @@
 use crate::{
     config::{DaemonConfig, RelayServe},
     identity::{delete_identity_keychain, load_identity_named},
-    plugins::register_plugins,
+    module::Setup,
+    modules,
 };
 use async_trait::async_trait;
 use fileshare_core::{
@@ -338,7 +339,7 @@ impl IdentityManager {
         let mut sec_cfg = self.cfg.read().unwrap().clone();
         let sec_state = self.state_dir.join("identities").join(slug).join("state");
         std::fs::create_dir_all(&sec_state)?;
-        sec_cfg.node.state_dir = Some(sec_state);
+        sec_cfg.node.state_dir = Some(sec_state.clone());
         sec_cfg.transports.tcp_bind = "0.0.0.0:0".to_string();
         sec_cfg.transports.quic = false;
         sec_cfg.transports.webrtc = false;
@@ -351,8 +352,14 @@ impl IdentityManager {
         // App-wide limits and the metered rule cover every identity.
         let builder = NodeBuilder::new(identity.clone(), sec_cfg.to_node_config())
             .policy(self.primary_node.policy());
-        let (builder, _) = register_plugins(builder, &sec_cfg, &identity)?;
-        let node = builder.start().await?;
+        let mut setup = Setup::new(
+            Arc::new(RwLock::new(sec_cfg)),
+            None,
+            identity,
+            sec_state,
+            self.shut.clone(),
+        );
+        let (node, _) = setup.start(builder, modules::CONNECTIONS).await?;
 
         let mut rx = node.subscribe();
         let tx = self.events.clone();

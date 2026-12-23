@@ -26,7 +26,7 @@ use std::{
 };
 
 /// Batches nothing uses are kept this long: the send sheet may still hold
-/// them, or a Blip send that lists no paths may be reading them.
+/// them, or a transfer that lists no paths may be reading them.
 pub const UNUSED_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 
 /// True for a copy the iOS document picker left in `<tmp>/<bundle>-Inbox/`.

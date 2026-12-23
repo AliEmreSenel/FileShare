@@ -1,7 +1,7 @@
 //! Discovery abstraction.
 //!
 //! Every discovery backend (our server, LAN mDNS, IPFS Kademlia, BitTorrent
-//! mainline DHT, Nostr, Blip accounts ...) publishes and resolves the same
+//! mainline DHT, Nostr ...) publishes and resolves the same
 //! self-signed [`PeerRecord`]. Records are signed by the device key, so a
 //! backend can only withhold or delay them, never forge addresses for a peer.
 //! (Addresses are hints anyway: connections are authenticated end to end.)
@@ -22,7 +22,7 @@ pub struct PeerRecord {
     pub expires_at: u64,
     /// Display name chosen by the device owner (untrusted, display only).
     pub name: Option<String>,
-    /// Optional account handle (`alice@fileshare.example`, `blip:alice`).
+    /// Optional account handle (`alice@fileshare.example`).
     pub handle: Option<String>,
     pub addresses: Vec<Address>,
 }
@@ -79,7 +79,7 @@ impl SignedPeerRecord {
 
 #[async_trait]
 pub trait Discovery: Send + Sync + 'static {
-    /// Stable identifier used in config (`server`, `lan`, `kad`, `mainline`, `nostr`, `blip`).
+    /// Stable identifier used in config (`server`, `lan`, `kad`, `mainline`, `nostr`).
     fn name(&self) -> &'static str;
 
     /// Announce our record (re-called periodically and on address changes).
@@ -88,7 +88,7 @@ pub trait Discovery: Send + Sync + 'static {
     /// Find records for a peer.
     async fn lookup(&self, peer: &PeerId) -> Result<Vec<SignedPeerRecord>>;
 
-    /// Resolve a human handle to device records (accounts, Blip users ...).
+    /// Resolve a human handle to device records (accounts ...).
     async fn resolve_handle(&self, _handle: &str) -> Result<Vec<SignedPeerRecord>> {
         Err(Error::Unsupported(format!(
             "{} cannot resolve handles",

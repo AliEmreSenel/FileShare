@@ -2,7 +2,6 @@
 
 use crate::{
     format::{
-        format_blip_devices, format_blip_status, format_bluetooth_devices, format_bluetooth_status,
         format_full_offer, format_nearby, format_peers, format_plugin, format_status,
         format_transfer_row, peer_entry_to_json, peer_record_to_json, render_qr_unicode,
         status_to_json, transfer_to_json,
@@ -17,7 +16,7 @@ use fileshare_core::{
     store::Status,
     transport::Address,
 };
-use fileshare_ipc::{Backend, BlipInteropLevel, Endpoint, IpcBackend, PeersUpdateParams};
+use fileshare_ipc::{Backend, Endpoint, IpcBackend, PeersUpdateParams};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use std::{
     collections::HashMap,
@@ -205,13 +204,8 @@ pub enum Command {
     Daemon(DaemonCmd),
     /// Inspect or modify daemon configuration.
     Config(ConfigCmd),
-    /// Manage Blip interoperability (account, contacts, level).
-    Blip(BlipCmd),
     /// Relay passes and relay usage.
     Relay(crate::relay::RelayCmd),
-    /// What Bluetooth does here, and devices that take files over it
-    /// (send with `fsh send FILE --to bluetooth://ADDRESS`).
-    Bluetooth(BluetoothCmd),
     /// Add other ways to send and receive: list, install, use or remove plugins.
     Plugin(PluginCmd),
     /// Manage multiple local device identities (`fsh id list|create|rename|delete|default`).
@@ -351,24 +345,6 @@ pub enum ConfigSub {
 }
 
 #[derive(Debug, Args)]
-pub struct BluetoothCmd {
-    #[command(subcommand)]
-    pub sub: Option<BluetoothSub>,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum BluetoothSub {
-    /// The adapter, and whether receiving and LE discovery run.
-    Status,
-    /// Devices files can be sent to: paired ones, and with --scan any
-    /// others nearby (takes a few seconds).
-    Devices {
-        #[arg(long)]
-        scan: bool,
-    },
-}
-
-#[derive(Debug, Args)]
 pub struct PluginCmd {
     #[command(subcommand)]
     pub sub: Option<PluginSub>,
@@ -376,7 +352,7 @@ pub struct PluginCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum PluginSub {
-    /// Installed plugins, whom they reach and what they can do.
+    /// The plugins, built in and installed: whom they reach and what they do.
     List,
     /// Install or update one: a GitHub project (`owner/name`), an https://
     /// link to a package, or a package file.
@@ -392,43 +368,10 @@ pub enum PluginSub {
     Use {
         id: String,
         action: String,
-        /// For a setting: what it should be.
-        #[arg(value_parser = ["on", "off"])]
-        state: Option<String>,
+        /// `on` or `off` for a switch, or the text it needs (asked for if
+        /// it's missing).
+        value: Option<String>,
     },
-}
-
-#[derive(Debug, Args)]
-pub struct BlipCmd {
-    #[command(subcommand)]
-    pub sub: BlipSub,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum BlipSub {
-    /// Show Blip account, connection, and interoperability level status.
-    Status,
-    /// Log into a Blip account (prompts interactively for the email code).
-    Login {
-        /// Account email address.
-        #[arg(long)]
-        email: Option<String>,
-        /// Device name registered on Blip.
-        #[arg(long)]
-        device_name: Option<String>,
-    },
-    /// Log out and forget stored Blip credentials.
-    Logout,
-    /// List Blip contacts and their devices.
-    Contacts,
-    /// Search Blip users and devices.
-    Search {
-        query: String,
-        #[arg(long)]
-        limit: Option<u32>,
-    },
-    /// Set Blip interoperability level (off, signaling, full).
-    Level { level: String },
 }
 
 pub async fn run(cli: Cli) -> Result<(), String> {
@@ -810,9 +753,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
             handle_watch(b.clone(), filter_id, cli.json).await
         }
         Command::Config(cmd) => handle_config(b.clone(), cmd, cli.json).await,
-        Command::Blip(cmd) => handle_blip(b.clone(), cmd, cli.json).await,
         Command::Relay(cmd) => crate::relay::handle_relay(b.clone(), cmd, cli.json).await,
-        Command::Bluetooth(cmd) => handle_bluetooth(b.clone(), cmd, cli.json).await,
         Command::Plugin(cmd) => handle_plugin(b.clone(), cmd, cli.json).await,
         Command::Id(cmd) => handle_id(b.clone(), cmd, cli.json).await,
         Command::Daemon(_) => unreachable!(),
@@ -822,33 +763,15 @@ async fn execute(cli: Cli) -> Result<(), String> {
     res
 }
 
-async fn handle_bluetooth(
-    b: Arc<dyn Backend>,
-    cmd: BluetoothCmd,
-    json: bool,
-) -> Result<(), String> {
-    let (method, params) = match cmd.sub.unwrap_or(BluetoothSub::Status) {
-        BluetoothSub::Status => ("bluetooth.status", serde_json::Value::Null),
-        BluetoothSub::Devices { scan } => {
-            ("bluetooth.devices", serde_json::json!({ "scan": scan }))
-        }
+/// What a plugin's action asks for, if it needs text.
+fn needs_text(plugins: &serde_json::Value, id: &str, action: &str) -> Option<String> {
+    let named = |list: &serde_json::Value, id: &str| {
+        let list = list.as_array()?;
+        list.iter().find(|x| x["id"] == id).cloned()
     };
-    let v = b
-        .call_ext(method, params)
-        .await
-        .map_err(|e| e.to_string())?;
-    if json {
-        return print_json(&v);
-    }
-    print!(
-        "{}",
-        if method == "bluetooth.status" {
-            format_bluetooth_status(&v)
-        } else {
-            format_bluetooth_devices(&v)
-        }
-    );
-    Ok(())
+    let action = named(&named(plugins, id)?["view"]["actions"], action)?;
+    let hint = action["input"]["hint"].as_str()?;
+    Some(if hint.is_empty() { "Text" } else { hint }.to_string())
 }
 
 async fn handle_plugin(b: Arc<dyn Backend>, cmd: PluginCmd, json: bool) -> Result<(), String> {
@@ -900,9 +823,21 @@ async fn handle_plugin(b: Arc<dyn Backend>, cmd: PluginCmd, json: bool) -> Resul
         PluginSub::Remove { id } => {
             call("plugin.remove", serde_json::json!({ "id": id })).await?;
         }
-        PluginSub::Use { id, action, state } => {
-            let on = state.map(|s| s == "on");
-            let act = serde_json::json!({ "id": id, "action": action, "on": on });
+        PluginSub::Use { id, action, value } => {
+            let text = match value {
+                Some(v) => Some(v),
+                None => {
+                    let all = call("plugin.list", nothing.clone()).await?;
+                    let hint = needs_text(&all, &id, &action);
+                    hint.map(|h| prompt_line(&format!("{h}: "))).transpose()?
+                }
+            };
+            let on = match text.as_deref() {
+                Some("on") => Some(true),
+                Some("off") => Some(false),
+                _ => None,
+            };
+            let act = serde_json::json!({ "id": id, "action": action, "on": on, "text": text });
             call("plugin.act", act).await?;
             // What takes a while shows in the plugin's view until it's done.
             loop {
@@ -1229,101 +1164,6 @@ async fn handle_config(b: Arc<dyn Backend>, cmd: ConfigCmd, json: bool) -> Resul
                     "{}",
                     serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
                 );
-            }
-            Ok(())
-        }
-    }
-}
-
-async fn handle_blip(b: Arc<dyn Backend>, cmd: BlipCmd, json: bool) -> Result<(), String> {
-    match cmd.sub {
-        BlipSub::Status => {
-            let st = b.blip_status().await.map_err(|e| e.to_string())?;
-            if json {
-                print_json(&st)?;
-            } else {
-                print!("{}", format_blip_status(&st));
-            }
-            Ok(())
-        }
-        BlipSub::Login { email, device_name } => {
-            let email = match email {
-                Some(e) if !e.trim().is_empty() => e.trim().to_string(),
-                _ if json => {
-                    return Err("missing --email for blip login in --json mode".into());
-                }
-                _ => {
-                    let entered = prompt_line("Blip email: ")?;
-                    if entered.is_empty() {
-                        return Err("email cannot be empty".into());
-                    }
-                    entered
-                }
-            };
-            let req = b
-                .blip_login_request_code(email.clone(), device_name)
-                .await
-                .map_err(|e| e.to_string())?;
-            if !json {
-                if let Some(exp) = req.expires_at {
-                    println!("Verification code sent to {email} (expires at unix {exp}).");
-                } else {
-                    println!("Verification code sent to {email}.");
-                }
-            }
-            let code = prompt_line(if json { "" } else { "Verification code: " })?;
-            if code.is_empty() {
-                return Err("verification code cannot be empty".into());
-            }
-            let res = b
-                .blip_login_complete(code)
-                .await
-                .map_err(|e| e.to_string())?;
-            print_ok(
-                json,
-                &res,
-                &format!(
-                    "Logged into Blip as {} (user={}, device={}).",
-                    res.email, res.user_id, res.device_id
-                ),
-            )
-        }
-        BlipSub::Logout => {
-            b.blip_logout().await.map_err(|e| e.to_string())?;
-            print_ok(
-                json,
-                &serde_json::json!({ "ok": true }),
-                "Logged out of Blip.",
-            )
-        }
-        BlipSub::Contacts => {
-            let list = b.blip_contacts().await.map_err(|e| e.to_string())?;
-            if json {
-                print_json(&list)?;
-            } else {
-                print!("{}", format_blip_devices(&list));
-            }
-            Ok(())
-        }
-        BlipSub::Search { query, limit } => {
-            let list = b
-                .blip_search(query, limit)
-                .await
-                .map_err(|e| e.to_string())?;
-            if json {
-                print_json(&list)?;
-            } else {
-                print!("{}", format_blip_devices(&list));
-            }
-            Ok(())
-        }
-        BlipSub::Level { level } => {
-            let parsed: BlipInteropLevel = level.parse()?;
-            let st = b.blip_set_level(parsed).await.map_err(|e| e.to_string())?;
-            if json {
-                print_json(&st)?;
-            } else {
-                println!("Blip interoperability level set to {}.", st.level);
             }
             Ok(())
         }

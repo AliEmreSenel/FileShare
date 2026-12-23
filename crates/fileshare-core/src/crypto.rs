@@ -3,7 +3,7 @@
 //! A [`SecureSuite`] turns a raw [`Link`] into an authenticated, encrypted
 //! [`SecureChannel`] whose remote end is a verified [`PeerId`]. Suites are
 //! negotiated with a small cleartext preamble so new ones (TLS 1.3 with raw
-//! public keys, post-quantum hybrids, Blip's native handshake ...) can be
+//! public keys, post-quantum hybrids ...) can be
 //! added without touching the engine.
 //!
 //! Preamble (initiator → responder):

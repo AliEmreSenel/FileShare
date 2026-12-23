@@ -226,6 +226,7 @@ impl Ledger {
     pub fn remove(&self, id: TransferId) -> Result<()> {
         self.cancel(id)?;
         self.transfers.lock().unwrap().remove(&id);
+        self.emit(Event::TransferRemoved { id });
         Ok(())
     }
 

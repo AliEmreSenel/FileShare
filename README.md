@@ -31,8 +31,6 @@ What you get
   - LAN (mDNS plus a multicast beacon).
   - BitTorrent mainline DHT, IPFS Kademlia, and Nostr.
   - Bluetooth LE, between FileShare devices nearby, even without Wi-Fi.
-  - Account bridges to other services, plugged in through daemon extensions
-    (`fileshare_daemon::extension`).
   - Transports: TCP, QUIC with STUN/ICE hole punching and TURN fallback,
     the WebSocket relay, and WebRTC (in progress).
 - **Bluetooth with anything.** Send files to any phone or computer that
@@ -49,6 +47,9 @@ What you get
   Relays can list themselves in a public directory on the mainline DHT, and
   devices behind NAT can find relays there that accept them
   (`find_relays = true`) or use specific ones (`use_relays`).
+- **Plugins.** Other ways to send and receive can be installed from
+  *Settings → Plugins* or with `fsh plugin install`, and show up next to
+  FileShare's own ([docs/PLUGINS.md](docs/PLUGINS.md)).
 - **Extensible.** The core only knows the `Transport`, `SecureSuite`,
   `Discovery` and `StateStore` traits. Each backend is its own crate behind
   a cargo feature and a runtime toggle.

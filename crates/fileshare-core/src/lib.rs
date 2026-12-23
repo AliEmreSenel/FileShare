@@ -6,13 +6,13 @@
 //!
 //! * [`transport::Transport`]: produces reliable, ordered byte streams
 //!   ([`transport::Link`]) to and from [`transport::Address`]es. QUIC, TCP,
-//!   WebSocket relays, WebRTC data channels, Blip relays and the in-memory
+//!   WebSocket relays, WebRTC data channels, plugins and the in-memory
 //!   test transport all implement it.
 //! * [`crypto::SecureSuite`]: turns a raw link into an authenticated,
 //!   encrypted [`crypto::SecureChannel`] bound to a device
 //!   [`id::PeerId`]. Noise XX (optionally PAKE-bound) ships in-tree.
 //! * [`discovery::Discovery`]: publishes and looks up signed
-//!   [`discovery::PeerRecord`]s (our server, LAN, DHTs, Nostr, Blip ...).
+//!   [`discovery::PeerRecord`]s (our server, LAN, DHTs, Nostr ...).
 //!
 //! On top of those, [`engine::Node`] runs the transfer protocol described in
 //! `docs/PROTOCOL.md`: signed manifests, a receiver-driven pull of

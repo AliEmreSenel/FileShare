@@ -175,8 +175,6 @@ export interface QrPayload {
   svg: string;
 }
 
-export type BlipLevel = 'off' | 'signaling' | 'full';
-
 export interface AppConfig {
   node: {
     display_name: string | null;
@@ -204,7 +202,6 @@ export interface AppConfig {
     quic_bind: string;
     relay: boolean;
     webrtc: boolean;
-    blip: boolean;
   };
   discovery: {
     lan: boolean;
@@ -214,14 +211,6 @@ export interface AppConfig {
     kad: boolean;
     nostr: boolean;
     nostr_relays: string[];
-    blip: boolean;
-    blip_level: BlipLevel;
-    /** Be found by and find FileShare devices over Bluetooth LE. */
-    bluetooth?: boolean;
-  };
-  bluetooth?: {
-    /** Take files sent with "Send via Bluetooth" (asks first). */
-    receive: boolean;
   };
   /** Offline delivery through the servers' mailboxes. */
   mailbox?: {
@@ -237,67 +226,17 @@ export interface AppConfig {
   };
 }
 
-export interface BlipStatus {
-  available: boolean;
-  enabled: boolean;
-  level: BlipLevel;
-  logged_in: boolean;
-  connected: boolean;
-  user_id?: string;
-  email?: string;
-  device_id?: string;
-  last_error?: string;
-}
-
-/** A Blip account, one entry per person. */
-export interface BlipPerson {
-  user_id: string;
-  name: string;
-  online: boolean;
-  devices: string[];
-  saved: boolean;
-  blip_contact: boolean;
-  /** Their devices that run FileShare: sends go with FileShare over Blip. */
-  fileshare_peers?: string[];
-  /** One of the user's own other devices, listed on its own. */
-  own?: boolean;
-  /** Where to send instead of `user_id` (an own device's Blip address). */
-  send_to?: string;
-}
-
-/** `bluetooth.status`: what Bluetooth can do here and is doing. */
-export interface BluetoothStatus {
-  adapter: { name: string | null; address: string | null; powered: boolean } | null;
-  /** Files can be sent to and taken from any device (Linux, Windows). */
-  files: boolean;
-  /** Files can be handed to the system's Bluetooth sharing (Android). */
-  system_share: boolean;
-  receiving: boolean;
-  receive_problem: string | null;
-  /** FileShare devices can be found over Bluetooth LE here. */
-  discovery: boolean;
-  discovering: boolean;
-  discovery_problem: string | null;
-}
-
-/** A device files can be sent to over Bluetooth (`bluetooth.devices`). */
-export interface BluetoothDevice {
-  address: string;
-  name: string | null;
-  paired: boolean;
-  /** 'phone', 'computer', ... */
-  kind: string | null;
-  /** It runs FileShare: sent to this peer, files go over Wi-Fi or the internet. */
-  peer?: string | null;
-}
-
-/** An installed plugin and what it shows (`plugin.list`). */
+/** Another way to send and receive, and what it shows (`plugin.list`). */
 export interface Plugin {
   id: string;
   name: string;
   version: string;
   description: string;
   homepage: string | null;
+  /** Part of FileShare: it can't be removed. */
+  built_in: boolean;
+  /** Its transfers can be paused. */
+  pauses: boolean;
   view: {
     /** Why it can't be used now. */
     problem: string | null;
@@ -312,19 +251,28 @@ export interface PluginPerson {
   to: string;
   name: string;
   detail: string;
+  online: boolean;
+  /** Listed with FileShare's own contacts. */
+  contact: boolean;
+  /** Their devices that run FileShare, which aren't listed again. */
+  peers: string[];
+  actions: PluginAction[];
 }
 
+/** A switch (`on`), a line to type (`input`) or a button. */
 export interface PluginAction {
   id: string;
   title: string;
   detail: string;
   busy: boolean;
-  /** A setting; `null` for a button. */
+  /** Shown in the settings. */
+  settings: boolean;
   on: boolean | null;
+  input: { hint: string; kind: 'text' | 'email' | 'code' } | null;
 }
 
 /** A fetched plugin, for the user to decide about (`plugin.fetch`). */
-export interface PluginOffer extends Omit<Plugin, 'view'> {
+export interface PluginOffer extends Omit<Plugin, 'view' | 'built_in'> {
   token: number;
   from: string;
   /** The version it would replace. */
@@ -334,21 +282,19 @@ export interface PluginOffer extends Omit<Plugin, 'view'> {
 /** Anyone the user can send to, whatever network reaches them. */
 export interface Person {
   key: string;
-  /** 'bluetooth' without `bluetooth`: the system's Bluetooth sharing. */
-  kind: 'device' | 'blip' | 'nearby' | 'bluetooth' | 'plugin';
+  kind: 'device' | 'nearby' | 'plugin';
   name: string;
   online: boolean;
   verified: boolean;
   peer?: PeerEntry;
-  blip?: BlipPerson;
   record?: PeerRecord;
-  bluetooth?: BluetoothDevice;
-  plugin?: PluginPerson & { plugin: string };
+  plugin?: PluginPerson & { of: Plugin };
 }
 
 export type BackendEvent =
   | { type: 'offer_received'; transfer: TransferSummary }
   | { type: 'transfer_updated'; transfer: TransferSummary }
+  | { type: 'transfer_removed'; id: string }
   | { type: 'progress'; id: string; bytes_done: number; bytes_total: number }
   | { type: 'file_completed'; id: string; index: number; path: string }
   | { type: 'session_up'; peer: string; info: LinkInfo; suite: string }
@@ -440,24 +386,6 @@ export interface IdentitiesListResponse {
   default: string;
   identities: IdentityInfo[];
 }
-
-export interface ExternalAccountInfo {
-  id: string;
-  email: string;
-  user_id: string;
-  device_id: string;
-  logged_in: boolean;
-  connected: boolean;
-  needs_reauth?: boolean;
-  is_default: boolean;
-}
-
-export interface ExternalAccountsResponse {
-  default?: string | null;
-  accounts: ExternalAccountInfo[];
-  preferred_accounts?: Record<string, string>;
-}
-
 
 /** Files shared with the app by the OS; `to` is a contact chosen in the share sheet. */
 export interface SharedBatch {

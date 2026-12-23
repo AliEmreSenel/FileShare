@@ -7,16 +7,10 @@ import type {
   ActivitySnapshot,
   AppConfig,
   BackendEvent,
-  BlipLevel,
-  BlipPerson,
-  BlipStatus,
-  BluetoothDevice,
-  BluetoothStatus,
   Plugin,
   PluginOffer,
   CodeWithQr,
   ConnectionState,
-  ExternalAccountsResponse,
   GuiStatus,
   IdentitiesListResponse,
   FilePriority,
@@ -102,31 +96,15 @@ const tauriApi = {
   takePendingDeepLinks: () => invoke<string[]>('take_pending_deep_links'),
   takePendingSharedPaths: () => invoke<string[]>('take_pending_shared_paths'),
   takePendingShare: () => invoke<SharedBatch[]>('take_pending_share'),
-  blipStatus: () => invoke<BlipStatus>('blip_status'),
-  blipRequestCode: (email: string) => invoke<void>('blip_request_code', { email }),
-  blipLogin: (code: string) => invoke<BlipStatus>('blip_login', { code }),
-  blipLogout: () => invoke<void>('blip_logout'),
-  blipSetLevel: (level: BlipLevel) => invoke<BlipStatus>('blip_set_level', { level }),
-  blipPeople: () => invoke<BlipPerson[]>('blip_people'),
-  blipSearch: (query: string) => invoke<BlipPerson[]>('blip_search', { query }),
-  blipSaveContact: (userId: string, name: string) =>
-    invoke<void>('blip_save_contact', { userId, name }),
-  blipForgetContact: (userId: string) => invoke<void>('blip_forget_contact', { userId }),
-  blipSend: (userId: string, paths: string[]) =>
-    invoke<string>('blip_send', { userId, paths }),
   callExt,
-  bluetoothStatus: () => callExt<BluetoothStatus>('bluetooth.status'),
-  /** Paired devices that take files; `scan` also looks for others (8 s). */
-  bluetoothDevices: (scan = false) => callExt<BluetoothDevice[]>('bluetooth.devices', { scan }),
-  /** Hand files to the system's Bluetooth sharing (Android). */
-  bluetoothShare: (paths: string[]) => callExt<null>('bluetooth.share', { paths }),
   pluginList: () => callExt<Plugin[]>('plugin.list'),
   /** Get a plugin to look at; `pluginInstall` with its token installs it. */
   pluginFetch: (from: string) => callExt<PluginOffer>('plugin.fetch', { from }),
   pluginInstall: (token: number) => callExt<null>('plugin.install', { token }),
   pluginRemove: (id: string) => callExt<null>('plugin.remove', { id }),
-  pluginAct: (id: string, action: string, on: boolean | null = null) =>
-    callExt<null>('plugin.act', { id, action, on }),
+  /** `on` for a switch, `text` for one that needs it. */
+  pluginAct: (id: string, action: string, how: { on?: boolean; text?: string } = {}) =>
+    callExt<null>('plugin.act', { id, action, ...how }),
   relayList: () => callExt<RelayListResponse>('relay.list'),
   relayDiscover: () => callExt<{ discovered: RelayInfo[] }>('relay.discover'),
   relayStar: (url: string, starred: boolean) =>
@@ -153,23 +131,6 @@ const tauriApi = {
   identitiesDelete: (slug: string) => callExt<{ deleted: string }>('identities.delete', { slug }),
   identitiesSetDefault: (slug: string) =>
     callExt<{ default: string }>('identities.set_default', { slug }),
-  externalAccountsList: () => callExt<ExternalAccountsResponse>('blip.accounts.list'),
-  externalAccountsSetDefault: (accountId: string) =>
-    callExt<{ default: string }>('blip.accounts.set_default', { account_id: accountId }),
-  externalAccountsRequestCode: (email: string) =>
-    callExt('blip.accounts.request_code', { email }),
-  externalAccountsLogin: (email: string, code: string) =>
-    callExt('blip.accounts.login', { email, code }),
-  externalAccountsLogout: (accountId: string) =>
-    callExt('blip.accounts.logout', { account_id: accountId }),
-  externalAccountsSend: (to: string, paths: string[], accountId?: string | null) =>
-    callExt<{ id: string }>('blip.accounts.send', {
-      to,
-      paths,
-      account_id: accountId ?? null,
-    }),
-  externalAccountsSetPreferred: (userId: string, accountId: string | null) =>
-    callExt('blip.accounts.set_preferred', { user_id: userId, account_id: accountId }),
 };
 
 /** Built for the browser (served by the FileShare server as a web app). */

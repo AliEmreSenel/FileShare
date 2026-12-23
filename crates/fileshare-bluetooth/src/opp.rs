@@ -1,5 +1,6 @@
 //! Bluetooth file transfer with any device (OBEX Object Push), shown and
-//! controlled like FileShare's own transfers (a [`TransferBridge`]).
+//! controlled like FileShare's own transfers (a [`TransferBridge`]). What
+//! else the plugin shows and does is in `plugin.rs`.
 //!
 //! Sending: one OBEX session per transfer, one object per file. Receiving:
 //! the first object of a session is an offer the user accepts or declines;
@@ -8,13 +9,15 @@
 //! never accepted without the user saying so.
 
 use crate::{
+    ble::BleDiscovery,
     obex::{self, Client, ObexError, Server},
+    plugin::Looked,
     Device, Radio,
 };
 use async_trait::async_trait;
 use fileshare_core::{
-    engine::{Event, TransferSummary},
-    manifest::{collect_sources, validate_rel_path, TransferId},
+    engine::{Event, FileSummary, TransferSummary},
+    manifest::{collect_sources, validate_rel_path, SourceFile, TransferId},
     store::Status,
 };
 use fileshare_ipc::{
@@ -36,45 +39,59 @@ use tokio::{
 const ANSWER_WITHIN: Duration = Duration::from_secs(100);
 /// Cap on an incoming object that doesn't say how large it is.
 const UNSIZED_LIMIT: u64 = 4 << 30;
-const SCHEME: &str = "bluetooth://";
+pub(crate) const SCHEME: &str = "bluetooth://";
 
 /// What the daemon's configuration says, read whenever it matters.
 #[derive(Clone, Debug)]
 pub struct Settings {
     /// Take files other devices send over Bluetooth (as offers).
     pub receive: bool,
+    /// Be visible to, and look for, FileShare devices over Bluetooth LE.
+    pub discover: bool,
     /// Where accepted files go unless the user picks another folder.
     pub download_dir: PathBuf,
 }
 
-pub struct Opp {
+/// What the user can switch in [`Settings`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Switch {
+    Receive,
+    Discover,
+}
+
+pub struct Bluetooth {
     /// Ourselves, for work that outlives a call through `&self`.
-    me: std::sync::Weak<Opp>,
-    radio: Arc<dyn Radio>,
-    settings: Box<dyn Fn() -> Settings + Send + Sync>,
-    ledger: Ledger,
+    me: std::sync::Weak<Bluetooth>,
+    pub(crate) radio: Option<Arc<dyn Radio>>,
+    pub(crate) ble: Option<Arc<BleDiscovery>>,
+    pub(crate) settings: Box<dyn Fn() -> Settings + Send + Sync>,
+    pub(crate) set: Box<dyn Fn(Switch, bool) -> Result<()> + Send + Sync>,
+    pub(crate) ledger: Ledger,
+    pub(crate) looked: Mutex<Looked>,
     /// Why receiving is off although it should be on.
     problem: Mutex<Option<String>>,
     receiving: Mutex<bool>,
 }
 
-impl Opp {
+impl Bluetooth {
+    /// `radio` and `ble` are what this platform has; `set` changes `settings`.
     pub fn new(
-        radio: Arc<dyn Radio>,
+        radio: Option<Arc<dyn Radio>>,
+        ble: Option<Arc<BleDiscovery>>,
         settings: impl Fn() -> Settings + Send + Sync + 'static,
+        set: impl Fn(Switch, bool) -> Result<()> + Send + Sync + 'static,
     ) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
             me: me.clone(),
             radio,
+            ble,
             settings: Box::new(settings),
+            set: Box::new(set),
             ledger: Ledger::new(SCHEME),
+            looked: Mutex::default(),
             problem: Mutex::new(None),
             receiving: Mutex::new(false),
         })
-    }
-
-    pub fn radio(&self) -> &Arc<dyn Radio> {
-        &self.radio
     }
 
     /// Whether incoming files are being taken, and if not although they
@@ -88,6 +105,7 @@ impl Opp {
 
     /// Take incoming connections while the settings say so, until `shut`.
     pub async fn run(self: Arc<Self>, mut shut: watch::Receiver<bool>) {
+        let Some(radio) = &self.radio else { return };
         let (tx, mut rx) = mpsc::channel(8);
         let mut listening = None;
         let mut tick = tokio::time::interval(Duration::from_secs(3));
@@ -101,7 +119,7 @@ impl Opp {
                 _ = tick.tick() => {
                     let want = (self.settings)().receive;
                     if want && listening.is_none() {
-                        match self.radio.listen(tx.clone()).await {
+                        match radio.listen(tx.clone()).await {
                             Ok(guard) => {
                                 listening = Some(guard);
                                 *self.problem.lock().unwrap() = None;
@@ -312,19 +330,7 @@ impl Opp {
         address: String,
         paths: Vec<PathBuf>,
     ) -> Result<()> {
-        let sources = collect_sources(&paths).map_err(|e| IpcError::Protocol(e.to_string()))?;
-        if sources.is_empty() {
-            return Err(IpcError::InvalidParams("nothing to send".into()));
-        }
-        let mut files = Vec::new();
-        for (i, src) in sources.iter().enumerate() {
-            let size = std::fs::metadata(&src.path)
-                .map_err(|e| IpcError::Protocol(format!("{}: {e}", src.path.display())))?
-                .len();
-            let mut f = file(i as u32, &base_name(&src.rel), size);
-            f.destination = Some(src.path.clone());
-            files.push(f);
-        }
+        let (sources, files) = listed(&paths)?;
         let name = self.ledger.known_name(&address);
         let again = (address.clone(), paths);
         let stop = self
@@ -339,11 +345,15 @@ impl Opp {
         self: Arc<Self>,
         id: TransferId,
         address: String,
-        sources: Vec<fileshare_core::manifest::SourceFile>,
+        sources: Vec<SourceFile>,
         mut stop: watch::Receiver<bool>,
     ) {
         let work = async {
-            let link = self.radio.connect(&address).await.map_err(|e| {
+            let radio = self.radio.as_ref().ok_or_else(|| {
+                let no = "Files can't be sent over Bluetooth from here.";
+                ObexError::Io(std::io::Error::other(no))
+            })?;
+            let link = radio.connect(&address).await.map_err(|e| {
                 ObexError::Io(std::io::Error::other(format!("Couldn't connect: {e}")))
             })?;
             let mut client = Client::connect(link).await?;
@@ -396,7 +406,7 @@ impl Opp {
 }
 
 #[async_trait]
-impl TransferBridge for Opp {
+impl TransferBridge for Bluetooth {
     fn name(&self) -> &'static str {
         "Bluetooth"
     }
@@ -422,6 +432,10 @@ impl TransferBridge for Opp {
     }
 
     async fn send(&self, to: String, paths: Vec<PathBuf>) -> Result<TransferId> {
+        #[cfg(target_os = "android")]
+        if to == crate::plugin::SYSTEM_SHARE {
+            return self.share(paths).await;
+        }
         let address = parse_target(&to)?;
         let id = TransferId::random();
         self.me()?.start_send(id, address, paths)?;
@@ -450,8 +464,8 @@ impl TransferBridge for Opp {
     }
 }
 
-impl Opp {
-    fn me(&self) -> Result<Arc<Self>> {
+impl Bluetooth {
+    pub(crate) fn me(&self) -> Result<Arc<Self>> {
         self.me
             .upgrade()
             .ok_or_else(|| IpcError::Protocol("Bluetooth is shutting down.".into()))
@@ -479,7 +493,25 @@ pub fn parse_target(to: &str) -> Result<String> {
     Ok(address)
 }
 
-fn file(index: u32, name: &str, size: u64) -> fileshare_core::engine::FileSummary {
+/// The files in `paths`, and how a transfer lists them.
+pub(crate) fn listed(paths: &[PathBuf]) -> Result<(Vec<SourceFile>, Vec<FileSummary>)> {
+    let sources = collect_sources(paths).map_err(|e| IpcError::Protocol(e.to_string()))?;
+    if sources.is_empty() {
+        return Err(IpcError::InvalidParams("nothing to send".into()));
+    }
+    let mut files = Vec::new();
+    for (i, src) in sources.iter().enumerate() {
+        let size = std::fs::metadata(&src.path)
+            .map_err(|e| IpcError::Protocol(format!("{}: {e}", src.path.display())))?
+            .len();
+        let mut f = file(i as u32, &base_name(&src.rel), size);
+        f.destination = Some(src.path.clone());
+        files.push(f);
+    }
+    Ok((sources, files))
+}
+
+fn file(index: u32, name: &str, size: u64) -> FileSummary {
     ledger::file(index, name, size, mime_for(name))
 }
 
@@ -617,21 +649,23 @@ mod tests {
         }
     }
 
-    fn device(name: &str, dir: &Path) -> (Arc<Opp>, Arc<MemRadio>) {
+    fn device(name: &str, dir: &Path) -> (Arc<Bluetooth>, Arc<MemRadio>) {
         let radio = Arc::new(MemRadio {
             me: name.into(),
             peer: Mutex::new(None),
         });
         let dir = dir.to_path_buf();
-        let opp = Opp::new(radio.clone(), move || Settings {
+        let settings = move || Settings {
             receive: true,
+            discover: false,
             download_dir: dir.clone(),
-        });
-        (opp, radio)
+        };
+        let bluetooth = Bluetooth::new(Some(radio.clone()), None, settings, |_, _| Ok(()));
+        (bluetooth, radio)
     }
 
     /// Join `a`'s outgoing connections to `b`'s listener, and serve `b`.
-    fn link(a: &MemRadio, b: &Arc<Opp>) -> watch::Sender<bool> {
+    fn link(a: &MemRadio, b: &Arc<Bluetooth>) -> watch::Sender<bool> {
         let (tx, mut rx) = mpsc::channel::<Incoming>(4);
         *a.peer.lock().unwrap() = Some(tx);
         let (shut, mut shut_rx) = watch::channel(false);
@@ -810,7 +844,7 @@ mod tests {
             "AA:BB:CC:DD:EE:0F"
         );
         assert!(parse_target("bluetooth://aa:bb").is_err());
-        assert!(parse_target("blip:someone").is_err());
+        assert!(parse_target("mail:someone").is_err());
         assert_eq!(mime_for("IMG_1.JPG"), Some("image/jpeg"));
         assert_eq!(mime_for("noext"), None);
     }

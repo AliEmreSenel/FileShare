@@ -61,7 +61,6 @@ fn name(t: &TransferSummary) -> Option<&str> {
 fn who(t: &TransferSummary) -> String {
     match name(t) {
         Some(name) => name.to_string(),
-        None if t.peer_fingerprint.starts_with("blip://") => "a Blip device".to_string(),
         None if t.peer_fingerprint.starts_with("bluetooth://") => "a Bluetooth device".to_string(),
         None if t.peer_fingerprint.contains("://") => "a device nearby".to_string(),
         None => format!(
@@ -259,6 +258,11 @@ mod linux {
                     Ok(Event::Progress { id, bytes_done, bytes_total }) => {
                         cards.moved(&id, bytes_done, bytes_total);
                     }
+                    Ok(Event::TransferRemoved { id }) => {
+                        if let Some(card) = cards.live.remove(&id).filter(|c| c.number != 0) {
+                            let _ = cards.server.close_notification(card.number).await;
+                        }
+                    }
                     Ok(_) => {}
                     Err(RecvError::Lagged(_)) => cards.catch_up(show()).await,
                     Err(RecvError::Closed) => break,
@@ -275,6 +279,7 @@ mod linux {
     /// An unfinished transfer and its notification.
     struct Card {
         transfer: TransferSummary,
+        pauses: bool,
         /// Its notification's number, 0 without one.
         number: u32,
         /// What that says.
@@ -347,7 +352,9 @@ mod linux {
                 return;
             }
             let now = Instant::now();
+            let pauses = self.backend.pauses(id);
             let card = self.live.entry(id).or_insert_with(|| Card {
+                pauses,
                 transfer: t.clone(),
                 number: 0,
                 says: None,
@@ -647,9 +654,7 @@ mod linux {
                 s
             });
             let mut buttons = vec![(CANCEL, "Cancel")];
-            // Neither Object Push nor plugins can pause.
-            let address = &t.peer_fingerprint;
-            if address.starts_with("blip://") || !address.contains("://") {
+            if self.pauses {
                 let pause = match t.paused_local || t.paused_reason.is_some() {
                     true => (RESUME, "Resume"),
                     false => (PAUSE, "Pause"),

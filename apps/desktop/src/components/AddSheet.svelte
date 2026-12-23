@@ -6,21 +6,19 @@
   import QrScanner from './QrScanner.svelte';
   import { api, isWeb, listenBackendEvents } from '../lib/api';
   import type { Scanned } from '../lib/qr';
-  import type { BackendEvent, BlipPerson, BlipStatus, CodeWithQr, PeerRecord } from '../lib/types';
+  import type { BackendEvent, CodeWithQr, PeerRecord } from '../lib/types';
 
-  export let blip: BlipStatus | null;
   export let nearby: PeerRecord[];
   export let contacts: string[] = [];
   export let self: string | null = null;
   $: others = nearby.filter((r) => r.peer !== self);
   export let onAdded: () => Promise<void>;
   export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
-  export let onOpenSettings: () => void;
   export let onClose: () => void;
   /** The page to open on. */
   export let start: 'menu' | 'mycode' | 'enter' | 'nearby' = 'menu';
 
-  let view: 'menu' | 'mycode' | 'enter' | 'scan' | 'nearby' | 'blip' = start === 'mycode' ? 'menu' : start;
+  let view: 'menu' | 'mycode' | 'enter' | 'scan' | 'nearby' = start === 'mycode' ? 'menu' : start;
   onMount(() => {
     if (start === 'mycode') void showCode();
   });
@@ -118,45 +116,11 @@
     }
   }
 
-  // Blip search
-  let query = '';
-  let results: BlipPerson[] = [];
-  let searching = false;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  function onQuery() {
-    if (timer) clearTimeout(timer);
-    timer = setTimeout(async () => {
-      if (query.trim().length < 2) {
-        results = [];
-        return;
-      }
-      searching = true;
-      try {
-        results = await api.blipSearch(query);
-      } catch (e) {
-        onNotify('error', String(e));
-      } finally {
-        searching = false;
-      }
-    }, 350);
-  }
   onDestroy(() => {
-    if (timer) clearTimeout(timer);
     if (nearbyTimer) clearInterval(nearbyTimer);
     stopEvents?.();
     dropCode();
   });
-
-  async function addBlip(p: BlipPerson) {
-    try {
-      await api.blipSaveContact(p.user_id, p.name);
-      results = results.map((r) => (r.user_id === p.user_id ? { ...r, saved: true } : r));
-      await onAdded();
-      onNotify('success', `${p.name} added.`);
-    } catch (e) {
-      onNotify('error', String(e));
-    }
-  }
 
   async function addNearby(r: PeerRecord) {
     try {
@@ -169,14 +133,12 @@
     }
   }
 
-  $: blipReady = !!blip?.available && blip.logged_in;
   $: title = {
     menu: 'Add someone',
     mycode: 'Your code',
     enter: 'Enter a code',
     scan: 'Scan their code',
     nearby: 'Nearby devices',
-    blip: 'Find on Blip',
   }[view];
 </script>
 
@@ -207,22 +169,6 @@
         </span>
         <Icon name="chevron" size={18} />
       </button>
-      {#if blip?.available}
-        <button
-          type="button"
-          class="cell"
-          onclick={() => (blipReady ? (view = 'blip') : onOpenSettings())}
-        >
-          <Icon name="search" />
-          <span class="cell-main">
-            <span class="cell-title">Find on Blip</span>
-            <span class="cell-sub">
-              {blipReady ? 'Search by name or email' : 'Sign in to your Blip account first'}
-            </span>
-          </span>
-          <Icon name="chevron" size={18} />
-        </button>
-      {/if}
     </div>
 
     <div class="group nearby-entry">
@@ -298,39 +244,6 @@
         {busy ? 'Adding…' : 'Add'}
       </button>
     </form>
-  {:else if view === 'blip'}
-    <!-- svelte-ignore a11y_autofocus -->
-    <input
-      class="input"
-      type="search"
-      placeholder="Name or email"
-      autocapitalize="off"
-      autofocus
-      bind:value={query}
-      oninput={onQuery}
-    />
-    {#if results.length > 0}
-      <div class="group results">
-        {#each results as p (p.user_id)}
-          <div class="cell">
-            <Avatar name={p.name} seed={p.user_id} size={36} online={p.online} />
-            <span class="cell-main">
-              <span class="cell-title">{p.name}</span>
-              <span class="cell-sub">{p.devices.join(', ')}</span>
-            </span>
-            {#if p.saved}
-              <span class="muted added"><Icon name="check" size={16} /> Added</span>
-            {:else}
-              <button type="button" class="btn" onclick={() => addBlip(p)}>Add</button>
-            {/if}
-          </div>
-        {/each}
-      </div>
-    {:else if searching}
-      <p class="hint">Searching…</p>
-    {:else if query.trim().length >= 2}
-      <p class="hint">Nobody found.</p>
-    {/if}
   {/if}
 </Sheet>
 
@@ -395,10 +308,6 @@
     font-size: 20px;
     text-align: center;
     min-height: 52px;
-  }
-
-  .results {
-    margin-top: 12px;
   }
 
   .nearby-entry {

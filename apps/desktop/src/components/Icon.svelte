@@ -20,7 +20,6 @@
     | 'alert'
     | 'camera'
     | 'wifi'
-    | 'bluetooth'
     | 'plug'
     | 'activity';
   export let size = 20;
@@ -69,8 +68,6 @@
   {:else if name === 'wifi'}
     <path d="M2.5 9a14 14 0 0 1 19 0M5.5 12.5a9.5 9.5 0 0 1 13 0M8.5 16a5 5 0 0 1 7 0" />
     <path d="M12 19.5v.01" />
-  {:else if name === 'bluetooth'}
-    <path d="m7 7 10 10-5 5V2l5 5L7 17" />
   {:else if name === 'plug'}
     <path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4" />
   {:else if name === 'alert'}

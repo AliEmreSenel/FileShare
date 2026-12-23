@@ -20,19 +20,17 @@ export function shouldOnboard(
   return true;
 }
 
-export type Step = 'welcome' | 'files' | 'connection' | 'blip' | 'notifications' | 'people';
+export type Step = 'welcome' | 'files' | 'connection' | 'notifications' | 'people';
 
 export function onboardingSteps(env: {
   web: boolean;
   mobile: boolean;
-  blip: boolean;
   notifications: boolean;
 }): Step[] {
   const steps: Step[] = ['welcome'];
   // Phones save where the system says; the browser saves to its downloads.
   if (!env.web && !env.mobile) steps.push('files');
   if (!env.web) steps.push('connection');
-  if (env.blip) steps.push('blip');
   if (env.notifications) steps.push('notifications');
   steps.push('people');
   return steps;

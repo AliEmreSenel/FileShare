@@ -1,20 +1,27 @@
-//! Plugins: programs of their own that add another kind of transfer to
-//! FileShare. The daemon starts one and talks to it over its stdin and
-//! stdout, in the protocol its own clients speak (`docs/PLUGINS.md`). This is
-//! both ends of that: [`serve`] for the plugin, [`PluginLink`] for the daemon.
+//! Plugins: other kinds of transfers than FileShare's own. The daemon talks
+//! to each over a stream (a program's stdin and stdout, for those the user
+//! installs) in the protocol its own clients speak (`docs/PLUGINS.md`). This
+//! is both ends of that: [`serve`] for the plugin, [`PluginLink`] for the
+//! daemon.
+//!
+//! A plugin that also uses FileShare itself is a client of the daemon like
+//! any other ([`SOCKET`]), and has two more things to ask it for: a signature
+//! with this device's key ([`SIGN`]), and to take a connection the plugin
+//! made as one between two FileShares ([`hand_over`]).
 
 use crate::{
     backend::parse_params,
     client::Conn,
     codes,
-    protocol::{methods, AcceptParams, RpcNotification, SendParams, TransferIdParams},
+    protocol::{methods, AcceptParams, SendParams, TransferIdParams},
     server::{serve_stream, Service},
-    IpcError, Result, RpcRequest, TransferBridge,
+    Backend, IpcError, Result, RpcRequest, TransferBridge,
 };
 use async_trait::async_trait;
-use fileshare_core::engine::Event;
+use fileshare_core::{engine::Event, transport::Link, Error as CoreError, PeerId};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
+    net::Ipv4Addr,
     path::PathBuf,
     sync::{
         atomic::{AtomicI64, Ordering},
@@ -23,7 +30,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
     sync::{broadcast, watch},
 };
 
@@ -35,8 +43,19 @@ pub const VIEW: &str = "plugin.view";
 /// The user used one of its [`Action`]s ([`Act`]).
 pub const ACT: &str = "plugin.act";
 
+/// Connect to `plugin://<id>/...`, for FileShare ([`Dial`] to [`Dialed`]).
+pub const DIAL: &str = "plugin.dial";
+/// Asked by a plugin: sign something with this device's key ([`Sign`]; the
+/// answer is what [`signed`] gives, signed).
+pub const SIGN: &str = "plugin.sign";
+/// Asked by a plugin: where to hand over a connection ([`Incoming`] to
+/// [`Door`]).
+pub const LINK: &str = "plugin.link";
+
 /// The environment variable with the folder a plugin may keep things in.
 pub const DATA_DIR: &str = "FILESHARE_PLUGIN_DATA";
+/// The environment variable with the daemon's own endpoint.
+pub const SOCKET: &str = "FILESHARE_SOCKET";
 
 /// `plugin.json`, at the top of a plugin's package.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +68,9 @@ pub struct Manifest {
     pub description: String,
     #[serde(default)]
     pub homepage: Option<String>,
+    /// Its transfers can be paused.
+    #[serde(default)]
+    pub pauses: bool,
     /// The program to run, relative to `plugin.json`.
     pub program: PathBuf,
 }
@@ -73,13 +95,21 @@ pub struct View {
     pub actions: Vec<Action>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Person {
     /// The `send` target, `<id>://...`.
     pub to: String,
     pub name: String,
-    #[serde(default)]
     pub detail: String,
+    pub online: bool,
+    /// The user knows them: listed with FileShare's own contacts instead of
+    /// under the plugin's name.
+    pub contact: bool,
+    /// Their devices that run FileShare, which aren't listed again.
+    pub peers: Vec<PeerId>,
+    /// What can be done about them, besides sending.
+    pub actions: Vec<Action>,
 }
 
 /// Something the user can do.
@@ -91,27 +121,124 @@ pub struct Action {
     pub detail: String,
     /// It's happening now; the view will change soon.
     pub busy: bool,
-    /// A setting, on or off. Without it, a button next to the people.
+    /// Shown in the settings, not next to the people.
+    pub settings: bool,
+    /// A switch, on or off.
     pub on: Option<bool>,
+    /// Needs a line of text. An action without this or `on` is a button.
+    pub input: Option<Input>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Input {
+    pub hint: String,
+    pub kind: InputKind,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InputKind {
+    #[default]
+    Text,
+    Email,
+    /// Digits, sent to the user some other way.
+    Code,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Act {
+    pub action: String,
+    /// What a switch should be.
+    pub on: Option<bool>,
+    /// What was typed.
+    pub text: Option<String>,
+}
+
+/// Where the daemon takes one connection: on this port of this machine, from
+/// whoever says `token` first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Door {
+    pub port: u16,
+    pub token: String,
+}
+
+impl Door {
+    async fn open(&self) -> std::io::Result<TcpStream> {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).await?;
+        stream.set_nodelay(true)?;
+        stream.write_all(self.token.as_bytes()).await?;
+        Ok(stream)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Act {
-    pub action: String,
-    /// What a setting should be.
-    #[serde(default)]
-    pub on: Option<bool>,
+pub struct Dial {
+    /// What follows `plugin://<id>/`.
+    pub to: String,
+    /// Where to bring the connection.
+    pub door: Door,
 }
 
-/// A plugin, as [`serve`] offers it to FileShare. Only the parts of
-/// [`TransferBridge`] that make sense for whole transfers are used: `send`,
-/// `get`, `accept`, `reject`, `cancel`, `retry`, `remove` and `subscribe`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dialed {
+    /// It goes through someone else's server.
+    pub relayed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Incoming {
+    /// The plugin's id.
+    pub id: String,
+    /// The other end, as in [`Dial::to`].
+    pub from: String,
+    pub relayed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sign {
+    /// The plugin's id.
+    pub id: String,
+    pub data: Vec<u8>,
+}
+
+/// What [`SIGN`] really signs, so that it can't pass for anything FileShare
+/// or another plugin signs.
+pub fn signed(id: &str, data: &[u8]) -> Vec<u8> {
+    [b"fileshare plugin\0", id.as_bytes(), b"\0", data].concat()
+}
+
+/// Let FileShare take a connection plugin `id` got from the FileShare at
+/// `from`, until it ends.
+pub async fn hand_over(fileshare: &dyn Backend, id: &str, from: &str, link: Link) -> Result<()> {
+    let incoming = Incoming {
+        id: id.into(),
+        from: from.into(),
+        relayed: link.info.relayed,
+    };
+    let door = fileshare.call_ext(LINK, serde_json::to_value(incoming)?);
+    let door: Door = serde_json::from_value(door.await?)?;
+    let (mut io, mut there) = (link.io, door.open().await?);
+    tokio::io::copy_bidirectional(&mut io, &mut there).await?;
+    Ok(())
+}
+
+/// A plugin, as [`serve`] offers it to FileShare. Of [`TransferBridge`],
+/// `owns` and `list` aren't used: FileShare keeps track of a plugin's
+/// transfers by its events.
 #[async_trait]
 pub trait Plugin: TransferBridge {
     fn configure(&self, settings: PluginSettings);
     async fn view(&self) -> View;
     /// Return soon: what takes longer shows as `busy` in the view.
-    async fn act(&self, action: &str, on: Option<bool>) -> Result<()>;
+    async fn act(&self, act: Act) -> Result<()>;
+    /// Connect to a FileShare device that can be reached through this
+    /// plugin (`plugin://<id>/<to>`).
+    async fn dial(&self, _to: &str) -> Result<Link> {
+        let why = format!("{} can't connect FileShare devices", self.name());
+        Err(CoreError::Unsupported(why).into())
+    }
 }
 
 /// Serve FileShare on stdin and stdout until it's done with us. Nothing else
@@ -138,18 +265,21 @@ impl Service for dyn Plugin {
         Ok(TransferBridge::subscribe(self))
     }
 
-    fn encode_event(&self, ev: Event) -> Option<String> {
-        serde_json::to_string(&RpcNotification::event(ev)).ok()
-    }
-
     async fn dispatch(&self, req: &RpcRequest) -> Result<serde_json::Value> {
         let id = || parse_params::<TransferIdParams>(&req.params).map(|p| p.id);
         match req.method.as_str() {
             CONFIGURE => self.configure(parse_params(&req.params)?),
             VIEW => return Ok(serde_json::to_value(self.view().await)?),
-            ACT => {
-                let p: Act = parse_params(&req.params)?;
-                self.act(&p.action, p.on).await?;
+            ACT => self.act(parse_params(&req.params)?).await?,
+            DIAL => {
+                let p: Dial = parse_params(&req.params)?;
+                let mut link = self.dial(&p.to).await?;
+                let mut there = p.door.open().await?;
+                let relayed = link.info.relayed;
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut link.io, &mut there).await;
+                });
+                return Ok(serde_json::to_value(Dialed { relayed })?);
             }
             methods::SEND => {
                 let p: SendParams = parse_params(&req.params)?;
@@ -162,6 +292,8 @@ impl Service for dyn Plugin {
             }
             methods::REJECT => self.reject(id()?).await?,
             methods::CANCEL => self.cancel(id()?).await?,
+            methods::PAUSE => self.pause(id()?).await?,
+            methods::RESUME => self.resume(id()?).await?,
             methods::RETRY => self.retry(id()?).await?,
             methods::REMOVE => self.remove(id()?).await?,
             other => {
@@ -224,6 +356,7 @@ mod tests {
     use super::*;
     use crate::{ledger, Ledger};
     use fileshare_core::{engine::TransferSummary, manifest::TransferId, store::Status};
+    use tokio::io::AsyncReadExt;
 
     /// Sends arrive at once.
     struct Echo(Ledger, std::sync::Mutex<Option<PluginSettings>>);
@@ -281,8 +414,21 @@ mod tests {
                 ..View::default()
             }
         }
-        async fn act(&self, action: &str, _on: Option<bool>) -> Result<()> {
-            Err(IpcError::InvalidParams(format!("no {action}")))
+        async fn act(&self, act: Act) -> Result<()> {
+            Err(IpcError::InvalidParams(format!("no {}", act.action)))
+        }
+        async fn dial(&self, to: &str) -> Result<Link> {
+            let (ours, mut theirs) = tokio::io::duplex(1024);
+            theirs.write_all(to.as_bytes()).await?;
+            Ok(Link {
+                io: Box::new(ours),
+                info: fileshare_core::transport::LinkInfo {
+                    transport: "echo".into(),
+                    remote: to.into(),
+                    relayed: true,
+                    via: None,
+                },
+            })
         }
     }
 
@@ -318,7 +464,7 @@ mod tests {
         // What goes wrong there reads the same here.
         let act = Act {
             action: "dance".into(),
-            on: None,
+            ..Act::default()
         };
         let e = link.call::<bool>(ACT, act).await.unwrap_err();
         assert_eq!(e.to_string(), "no dance");
@@ -328,6 +474,21 @@ mod tests {
             e.to_string(),
             "unsupported: Echo transfers don't support retrying"
         );
+
+        // A connection it makes for FileShare comes to the door.
+        let hall = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0));
+        let hall = hall.await.unwrap();
+        let door = Door {
+            port: hall.local_addr().unwrap().port(),
+            token: "sesame".into(),
+        };
+        let to = "someone".into();
+        let dialed: Dialed = link.call(DIAL, Dial { to, door }).await.unwrap();
+        assert!(dialed.relayed);
+        let mut said = String::new();
+        let (mut stream, _) = hall.accept().await.unwrap();
+        stream.read_to_string(&mut said).await.unwrap();
+        assert_eq!(said, "sesamesomeone");
 
         // The plugin stops when the daemon goes away.
         drop(link);

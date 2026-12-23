@@ -1,7 +1,7 @@
 //! Local IPC JSON-RPC 2.0 server (Unix domain socket + Windows named pipe).
 
 use crate::{
-    backend::{annotate_transfer_json, dispatch_inner, Backend},
+    backend::{dispatch_inner, Backend},
     endpoint::Endpoint,
     error::{codes, IpcError, Result},
     protocol::{methods, RpcId, RpcNotification, RpcRequest, RpcResponse},
@@ -273,7 +273,6 @@ fn check_peer_cred(stream: &tokio::net::UnixStream) -> bool {
 #[async_trait]
 pub(crate) trait Service: Send + Sync + 'static {
     async fn subscribe(&self) -> Result<broadcast::Receiver<Event>>;
-    fn encode_event(&self, ev: Event) -> Option<String>;
     async fn dispatch(&self, req: &RpcRequest) -> Result<serde_json::Value>;
 }
 
@@ -281,9 +280,6 @@ pub(crate) trait Service: Send + Sync + 'static {
 impl Service for dyn Backend {
     async fn subscribe(&self) -> Result<broadcast::Receiver<Event>> {
         Backend::subscribe(self).await
-    }
-    fn encode_event(&self, ev: Event) -> Option<String> {
-        encode_event_notification(ev, self)
     }
     async fn dispatch(&self, req: &RpcRequest) -> Result<serde_json::Value> {
         dispatch_inner(self, req).await
@@ -363,7 +359,6 @@ where
                     Ok(mut rx) => {
                         let tx = out_tx.clone();
                         let mut ev_shut = shutdown.clone();
-                        let ev_backend = backend.clone();
                         event_task = Some(tokio::spawn(async move {
                             loop {
                                 let ev = tokio::select! {
@@ -377,7 +372,8 @@ where
                                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                                     }
                                 };
-                                if let Some(json) = ev_backend.encode_event(ev) {
+                                if let Ok(json) = serde_json::to_string(&RpcNotification::event(ev))
+                                {
                                     if tx.try_send(json).is_err() {
                                         tracing::debug!(
                                             "IPC subscriber outbound queue full; dropping event"
@@ -440,39 +436,6 @@ where
     drop(out_tx);
     let _ = writer.await;
     Ok(())
-}
-
-fn encode_event_notification(ev: Event, backend: &dyn Backend) -> Option<String> {
-    let tid = match &ev {
-        Event::OfferReceived { transfer } | Event::TransferUpdated { transfer } => {
-            Some(transfer.id)
-        }
-        Event::Progress { id, .. } | Event::FileCompleted { id, .. } => Some(*id),
-        Event::Warning { id, .. } => *id,
-        Event::SessionUp { .. }
-        | Event::SessionDown { .. }
-        | Event::PeerUpdated { .. }
-        | Event::CodeUsed { .. }
-        | Event::CodeBurned { .. } => None,
-    };
-    let blip_meta = tid.and_then(|id| backend.blip_transfer_meta(id));
-    let notif = RpcNotification::event(ev);
-    let Some((user_id, device_id)) = blip_meta else {
-        return serde_json::to_string(&notif).ok();
-    };
-    let mut val = serde_json::to_value(&notif).ok()?;
-    if let Some(params) = val.get_mut("params").and_then(|v| v.as_object_mut()) {
-        params.insert("protocol".into(), serde_json::Value::String("blip".into()));
-        params.insert("blip_user_id".into(), serde_json::Value::String(user_id));
-        params.insert(
-            "blip_device_id".into(),
-            serde_json::Value::String(device_id),
-        );
-        if let (Some(id), Some(transfer)) = (tid, params.get_mut("transfer")) {
-            annotate_transfer_json(transfer, id, backend);
-        }
-    }
-    serde_json::to_string(&val).ok()
 }
 
 fn extract_partial_id(line: &str) -> Option<RpcId> {

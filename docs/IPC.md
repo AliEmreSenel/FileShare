@@ -42,7 +42,7 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | `shutdown` | – | `true` |
 
 Events (`params` of `"event"` notifications) are `offer_received`,
-`transfer_updated`, `progress`, `file_completed`, `session_up`,
+`transfer_updated`, `transfer_removed` (`{id}`), `progress`, `file_completed`, `session_up`,
 `session_down`, `peer_updated`, `warning`, `code_used` (`{nameplate, peer}`:
 someone paired with our code, which is now withdrawn) and `code_burned`
 (`{nameplate}`: three wrong tries disabled it).
@@ -78,13 +78,12 @@ socket.
 | `identities.rename` | `{slug, label}` | identity info |
 | `identities.delete` | `{slug}` | `{deleted}`; erases the key for good |
 | `identities.set_default` | `{slug}` | `{default}` (applies at the next start) |
-| `relay.list` / `relay.discover` / `relay.star` / `relay.add` / `relay.remove` / `relay.groups.set` | see `crates/fileshare-daemon/src/relay.rs` | relay directory management |
+| `relay.list` / `relay.discover` / `relay.star` / `relay.add` / `relay.remove` / `relay.groups.set` | see `crates/fileshare-daemon/src/modules/relay/` | relay directory management |
 
 ## Relay passes (`relay.*`)
 
-Extensions can serve extra methods under a prefix
-(`EmbeddedBackend::with_method_handler`). Clients reach them with
-`Backend::call_ext`, and unknown methods fall through to it.
+Modules can serve extra methods under a prefix (`Setup::methods`). Clients
+reach them with `Backend::call_ext`, and unknown methods fall through to it.
 
 | method | params | result |
 | --- | --- | --- |
@@ -95,52 +94,23 @@ Extensions can serve extra methods under a prefix
 
 `usage` is the server's `relay_usage` answer (see `RENDEZVOUS.md`).
 
-## Bluetooth (`bluetooth.*`)
+## Plugins (`plugin.*`)
 
-Served by `fileshared` built with the `bluetooth` feature (the default).
-Bluetooth transfers are bridged into the ordinary `transfer.*` methods and
-events, like Blip ones: `transfer.send` to `bluetooth://AA:BB:CC:DD:EE:FF`
-pushes files to that device, incoming pushes arrive as `OfferReceived`
-(never auto-accepted), and their `peer_fingerprint` is `bluetooth://` and
-the address. Accept, reject, cancel, retry (sender) and remove work;
-pause, speed limits and choosing files don't. Config: `bluetooth.receive`
-(off by default) and `discovery.bluetooth` (on); both apply within seconds.
+Ways to send and receive other than FileShare's own, Bluetooth among them
+(`PLUGINS.md`). Their transfers are in the ordinary methods and events:
+`send` to `<id>://...` goes through that plugin, what it receives arrives as
+`offer_received` (never auto-accepted), and `peer_fingerprint` is
+`<id>://...`. Accept, reject, cancel, retry (sender) and remove work, pause
+only where the plugin has `pauses`; speed limits and choosing files don't.
 
 | method | params | result |
 | --- | --- | --- |
-| `bluetooth.status` | – | `{adapter: {name, address, powered}?, files, system_share, receiving, receive_problem?, discovery, discovering, discovery_problem?}`. `files`: Object Push works here (Linux, Windows); `system_share`: `bluetooth.share` does (Android); `discovery`: BLE discovery does |
-| `bluetooth.devices` | `{scan?}` | `[{address, name?, paired, kind?}]`: paired devices that take files, plus, with `scan`, others found in 8 s. `kind` is `"phone"`, `"computer"`, … |
-| `bluetooth.share` | `{paths}` | `null`; hands the files to the system's Bluetooth sharing (Android only) |
+| `plugin.list` | – | `[{id, name, version, description, homepage?, pauses, built_in, view}]`; `view` is what it shows now |
+| `plugin.act` | `{id, action, on?, text?}` | `null`; use one of its actions |
+| `plugin.fetch` | `{from}` | `{token, id, name, version, description, homepage?, from, installed?}`: gets a package, without running anything of it |
+| `plugin.install` | `{token}` | `null`; installs what was fetched, or replaces the version there is |
+| `plugin.remove` | `{id}` | `null`; removes it and its data |
+| `plugin.sign`, `plugin.link` | | for plugins, see `PLUGINS.md` |
 
-## Blip interoperability (`blip.*`)
-
-When `fileshared` runs with a Blip bridge extension (built out of tree), Blip transfers are bridged
-into `subscribe` events, `transfers.list`, and `transfers.get` alongside native
-FileShare transfers. On the JSON wire, Blip transfer objects and transfer-scoped
-event notifications include `"protocol": "blip"` plus `"blip_user_id"` and
-`"blip_device_id"`. Because Blip transfers have no native FileShare device key
-or SAS, `peer_fingerprint` carries `blip://<user_id>/<device_id>` and `sas` is
-empty. The standard `send` (`to: "blip:<email-or-handle>"`), `accept`,
-`reject`, `pause`, `resume`, `cancel`, and `remove` methods also dispatch to
-Blip when given a Blip target or transfer ID.
-
-`level` values are `"off"`, `"signaling"` (account + LAN direct only, no Blip
-relays), and `"full"` (relays allowed). Level `"off"` permits zero Blip
-network connections.
-
-| method | params | result |
-| --- | --- | --- |
-| `blip.status` | – | `{available, enabled, level, logged_in, connected, user_id?, email?, device_id?, origin?, last_error?}` |
-| `blip.login.request_code` | `{email, device_name?}` | `{sent, expires_at?}` |
-| `blip.login.complete` | `{code}` | `{user_id, email, device_id}` |
-| `blip.logout` | – | `true` |
-| `blip.contacts` | – | `[{user_id, device_id, handle, address, contact_name, device_name, online, pushable, is_contact}]` |
-| `blip.search` | `{query, limit?}` | `[BlipDeviceInfo]` |
-| `blip.send` | `{to, paths: [abs path]}` | `{id}` |
-| `blip.accept` | `{id, dest?}` | `true` |
-| `blip.reject` | `{id}` | `true` |
-| `blip.pause` | `{id}` | `true` |
-| `blip.resume` | `{id}` | `true` |
-| `blip.cancel` | `{id}` | `true` |
-| `blip.transfers` | – | `[BlipTransferSummary]` (`TransferSummary` + `protocol: "blip"`, `blip_user_id`, `blip_device_id`) |
-| `blip.set_level` | `{level}` | `BlipStatus` |
+Phones have only what's built in, and no `plugin.fetch`, `plugin.install` or
+`plugin.remove`.

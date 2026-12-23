@@ -1,7 +1,7 @@
 //! Device identities.
 //!
 //! Every device owns an Ed25519 keypair. Its public key *is* its [`PeerId`];
-//! there is no separate registry. Accounts (on our server, Blip, ...) merely
+//! there is no separate registry. Accounts (on our server, ...) merely
 //! map human handles to sets of `PeerId`s.
 
 use crate::{Error, Result};

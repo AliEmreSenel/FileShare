@@ -11,7 +11,10 @@
 //! accept it (open, or trusting an issuer of one of our passes). Their
 //! addresses, pinned to their keys, go into our peer record.
 
-use crate::config::{DaemonConfig, RelayServe};
+use crate::{
+    config::{DaemonConfig, RelayServe},
+    modules::discovery::LanHandle,
+};
 use fileshare_core::{engine::Node, id::PeerId, store::now_secs, Identity};
 use fileshare_rendezvous::{
     client::RendezvousClient,
@@ -162,7 +165,7 @@ pub async fn start(
     cfg: Arc<RwLock<DaemonConfig>>,
     identity: Identity,
     pool: Option<RelayPool>,
-    lan: Option<crate::plugins::LanHandle>,
+    lan: Option<LanHandle>,
     shut: watch::Receiver<bool>,
 ) -> ServeStatus {
     let snapshot = cfg.read().unwrap().clone();
@@ -269,7 +272,7 @@ async fn advertise_loop(
     local: Option<SocketAddr>,
     policy_groups: Vec<String>,
     policy_access: RelayAccess,
-    lan: Option<crate::plugins::LanHandle>,
+    lan: Option<LanHandle>,
     status: ServeStatus,
     mut shut: watch::Receiver<bool>,
 ) {
@@ -403,7 +406,7 @@ pub async fn discover_once(
     cfg: &DaemonConfig,
     identity: &Identity,
     node: Option<&Node>,
-    lan: Option<&crate::plugins::LanHandle>,
+    lan: Option<&LanHandle>,
     status: &ServeStatus,
 ) -> Vec<DiscoveredRelay> {
     #[cfg(feature = "discovery-mainline")]
@@ -420,7 +423,7 @@ async fn discover_inner(
     cfg: &DaemonConfig,
     identity: &Identity,
     node: Option<&Node>,
-    lan: Option<&crate::plugins::LanHandle>,
+    lan: Option<&LanHandle>,
     #[cfg(feature = "discovery-mainline")] directory: Option<
         &fileshare_discovery::relay_directory::RelayDirectory,
     >,
@@ -595,130 +598,128 @@ async fn discover_inner(
 }
 
 /// Keep up to `relay.max_relays` relays from the directory that accept us.
-pub fn spawn_finder(
+pub async fn find(
     cfg: Arc<RwLock<DaemonConfig>>,
     identity: Identity,
     pool: RelayPool,
     node: Node,
-    lan: Option<crate::plugins::LanHandle>,
+    lan: Option<LanHandle>,
     status: ServeStatus,
     mut shut: watch::Receiver<bool>,
 ) {
     if !cfg.read().unwrap().relay.find_relays {
         return;
     }
-    tokio::spawn(async move {
-        #[cfg(feature = "discovery-mainline")]
-        let directory = fileshare_discovery::relay_directory::RelayDirectory::new()
-            .map_err(|e| tracing::warn!("relay directory unavailable: {e}"))
-            .ok();
-        let mut using: Vec<(String, fileshare_core::transport::Address)> = Vec::new();
-        let mut delay = Duration::from_secs(10);
-        loop {
-            tokio::select! {
-                _ = shut.changed() => return,
-                _ = tokio::time::sleep(delay) => {}
-            }
-            delay = FIND_EVERY;
-            let (cfg_snap, max, passes) = {
-                let c = cfg.read().unwrap().clone();
-                let p = crate::relay::parse_passes(&c.relay.passes, &identity);
-                let max = c.relay.max_relays;
-                (c, max, p)
-            };
-            // Drop relays that went away or stopped accepting us.
-            let mut changed = false;
-            let mut kept = Vec::new();
-            let mut seen_urls = HashSet::new();
-            for (url, addr) in using.drain(..) {
-                let ok = match pool.home_clients().into_iter().find(|c| c.url() == url) {
-                    Some(c) => matches!(c.relay_usage().await, Ok(u) if u.authorized),
-                    None => false,
-                };
-                if ok {
-                    seen_urls.insert(url.clone());
-                    kept.push((url, addr));
-                } else {
-                    pool.remove(&url);
-                    node.remove_advertised_address(&addr);
-                    changed = true;
-                }
-            }
-            using = kept;
-            if using.len() < max {
-                #[cfg(feature = "discovery-mainline")]
-                let found = discover_inner(
-                    &cfg_snap,
-                    &identity,
-                    Some(&node),
-                    lan.as_ref(),
-                    directory.as_ref(),
-                    &status,
-                )
-                .await;
-                #[cfg(not(feature = "discovery-mainline"))]
-                let found =
-                    discover_inner(&cfg_snap, &identity, Some(&node), lan.as_ref(), &status).await;
-
-                let now = now_secs();
-                for (entry, limits) in found {
-                    if using.len() >= max {
-                        break;
-                    }
-                    if seen_urls.contains(&entry.url) {
-                        continue;
-                    }
-                    let Some(key) = entry.peer_id else {
-                        continue;
-                    };
-                    let worth_trying = match limits.relay_access {
-                        RelayAccess::Open => true,
-                        RelayAccess::Pass => passes.iter().any(|p| {
-                            limits.pass_issuers.contains(&p.body.issuer)
-                                && p.body
-                                    .group
-                                    .as_ref()
-                                    .is_none_or(|g| limits.groups.contains(g))
-                                && now < p.body.not_after
-                        }),
-                        RelayAccess::Allowlist => true,
-                    };
-                    if !worth_trying {
-                        continue;
-                    }
-                    let Ok(client) = pool.add_home(&entry.url, Some(key)) else {
-                        continue;
-                    };
-                    let usage = tokio::time::timeout(Duration::from_secs(8), async {
-                        for _ in 0..16 {
-                            if client.limits().is_some() {
-                                return client.relay_usage().await.ok();
-                            }
-                            tokio::time::sleep(Duration::from_millis(500)).await;
-                        }
-                        None
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    if usage.is_some_and(|u| u.authorized) {
-                        let addr = pool.address_via(&client);
-                        node.add_advertised_address(addr.clone());
-                        tracing::info!(url = %entry.url, relay = %key, source = %entry.source, "using discovered relay");
-                        seen_urls.insert(entry.url.clone());
-                        using.push((entry.url, addr));
-                        changed = true;
-                    } else {
-                        pool.remove(&entry.url);
-                    }
-                }
-            }
-            if changed {
-                node.announce().await;
-            }
-            status.update(|s| s.using = using.iter().map(|(u, _)| u.clone()).collect());
+    #[cfg(feature = "discovery-mainline")]
+    let directory = fileshare_discovery::relay_directory::RelayDirectory::new()
+        .map_err(|e| tracing::warn!("relay directory unavailable: {e}"))
+        .ok();
+    let mut using: Vec<(String, fileshare_core::transport::Address)> = Vec::new();
+    let mut delay = Duration::from_secs(10);
+    loop {
+        tokio::select! {
+            _ = shut.changed() => return,
+            _ = tokio::time::sleep(delay) => {}
         }
-    });
+        delay = FIND_EVERY;
+        let (cfg_snap, max, passes) = {
+            let c = cfg.read().unwrap().clone();
+            let p = super::parse_passes(&c.relay.passes, &identity);
+            let max = c.relay.max_relays;
+            (c, max, p)
+        };
+        // Drop relays that went away or stopped accepting us.
+        let mut changed = false;
+        let mut kept = Vec::new();
+        let mut seen_urls = HashSet::new();
+        for (url, addr) in using.drain(..) {
+            let ok = match pool.home_clients().into_iter().find(|c| c.url() == url) {
+                Some(c) => matches!(c.relay_usage().await, Ok(u) if u.authorized),
+                None => false,
+            };
+            if ok {
+                seen_urls.insert(url.clone());
+                kept.push((url, addr));
+            } else {
+                pool.remove(&url);
+                node.remove_advertised_address(&addr);
+                changed = true;
+            }
+        }
+        using = kept;
+        if using.len() < max {
+            #[cfg(feature = "discovery-mainline")]
+            let found = discover_inner(
+                &cfg_snap,
+                &identity,
+                Some(&node),
+                lan.as_ref(),
+                directory.as_ref(),
+                &status,
+            )
+            .await;
+            #[cfg(not(feature = "discovery-mainline"))]
+            let found =
+                discover_inner(&cfg_snap, &identity, Some(&node), lan.as_ref(), &status).await;
+
+            let now = now_secs();
+            for (entry, limits) in found {
+                if using.len() >= max {
+                    break;
+                }
+                if seen_urls.contains(&entry.url) {
+                    continue;
+                }
+                let Some(key) = entry.peer_id else {
+                    continue;
+                };
+                let worth_trying = match limits.relay_access {
+                    RelayAccess::Open => true,
+                    RelayAccess::Pass => passes.iter().any(|p| {
+                        limits.pass_issuers.contains(&p.body.issuer)
+                            && p.body
+                                .group
+                                .as_ref()
+                                .is_none_or(|g| limits.groups.contains(g))
+                            && now < p.body.not_after
+                    }),
+                    RelayAccess::Allowlist => true,
+                };
+                if !worth_trying {
+                    continue;
+                }
+                let Ok(client) = pool.add_home(&entry.url, Some(key)) else {
+                    continue;
+                };
+                let usage = tokio::time::timeout(Duration::from_secs(8), async {
+                    for _ in 0..16 {
+                        if client.limits().is_some() {
+                            return client.relay_usage().await.ok();
+                        }
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                    None
+                })
+                .await
+                .ok()
+                .flatten();
+                if usage.is_some_and(|u| u.authorized) {
+                    let addr = pool.address_via(&client);
+                    node.add_advertised_address(addr.clone());
+                    tracing::info!(url = %entry.url, relay = %key, source = %entry.source, "using discovered relay");
+                    seen_urls.insert(entry.url.clone());
+                    using.push((entry.url, addr));
+                    changed = true;
+                } else {
+                    pool.remove(&entry.url);
+                }
+            }
+        }
+        if changed {
+            node.announce().await;
+        }
+        status.update(|s| s.using = using.iter().map(|(u, _)| u.clone()).collect());
+    }
 }
 
 #[cfg(test)]

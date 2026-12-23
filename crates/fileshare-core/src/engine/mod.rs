@@ -572,7 +572,7 @@ impl Node {
         set.nearby().await
     }
 
-    /// Resolve an account handle (our server, Blip, ...) to device records.
+    /// Resolve an account handle (our server, ...) to device records.
     pub async fn resolve_handle(&self, handle: &str) -> Vec<PeerRecord> {
         let set = self.inner.discovery.read().unwrap().clone();
         let recs = set.resolve_handle(handle).await;
@@ -4158,13 +4158,16 @@ impl Node {
                 ));
             }
             st.preparing.remove(&id);
+            self.emit(Event::TransferRemoved { id });
             return Ok(());
         }
         match st.transfers.get(&id) {
             Some(t) if t.rec.status.is_terminal() && !t.rec.notify_pending => {
                 st.transfers.remove(&id);
                 let _ = std::fs::remove_file(self.sealed_path(&id));
-                self.inner.store.delete_transfer(&id)
+                self.inner.store.delete_transfer(&id)?;
+                self.emit(Event::TransferRemoved { id });
+                Ok(())
             }
             Some(_) => Err(Error::Other(
                 "This transfer is still going: cancel it first, then remove it.".into(),

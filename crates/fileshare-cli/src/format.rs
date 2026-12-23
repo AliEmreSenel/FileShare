@@ -7,7 +7,7 @@ use fileshare_core::{
     store::{PeerEntry, Status},
     wire::Role,
 };
-use fileshare_ipc::{BlipDeviceInfo, BlipStatus, StatusResult};
+use fileshare_ipc::StatusResult;
 use qrcode::{render::unicode, QrCode};
 use std::path::Path;
 
@@ -295,7 +295,6 @@ pub fn parse_rate(s: &str) -> Result<Option<u64>, String> {
 fn foreign_protocol(t: &TransferSummary) -> Option<(&str, &str)> {
     let (scheme, _) = t.peer_fingerprint.split_once("://")?;
     Some(match scheme {
-        "blip" => (scheme, "Blip"),
         "bluetooth" => (scheme, "Bluetooth"),
         plugin => (plugin, plugin),
     })
@@ -579,50 +578,21 @@ pub fn transfer_to_json(t: &TransferSummary) -> serde_json::Value {
     v
 }
 
-/// `bluetooth.status`, for people to read.
-pub fn format_bluetooth_status(v: &serde_json::Value) -> String {
-    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
-    let yes = |k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
-    let state = |on: bool, problem: Option<String>| match (on, problem) {
-        (true, _) => "on".to_string(),
-        (false, Some(p)) => format!("off ({p})"),
-        (false, None) => "off".to_string(),
+fn format_plugin_action(plugin: &str, a: &serde_json::Value) -> String {
+    let text = |k: &str| a[k].as_str().unwrap_or("");
+    let state = match (a["on"].as_bool(), a["busy"] == true) {
+        (Some(true), _) => " (on)",
+        (Some(false), _) => " (off)",
+        (None, true) => " (now)",
+        (None, false) => "",
     };
-    let mut out = String::new();
-    let adapter = v.get("adapter").filter(|a| !a.is_null());
-    out.push_str(&format!(
-        "Adapter:     {}\n",
-        match adapter {
-            Some(a) => format!(
-                "{} {}{}",
-                a.get("name")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("<unnamed>"),
-                a.get("address").and_then(|x| x.as_str()).unwrap_or(""),
-                if a.get("powered").and_then(|x| x.as_bool()) == Some(true) {
-                    ""
-                } else {
-                    " (off)"
-                }
-            ),
-            None => "none".to_string(),
-        }
-    ));
-    if yes("files") {
-        out.push_str(&format!(
-            "Receiving:   {}\n",
-            state(yes("receiving"), text("receive_problem"))
-        ));
-    } else {
-        out.push_str("Files:       not over Bluetooth on this platform\n");
-    }
-    if yes("discovery") {
-        out.push_str(&format!(
-            "LE discovery: {}\n",
-            state(yes("discovering"), text("discovery_problem"))
-        ));
-    }
-    out
+    let value = match (a["on"].is_boolean(), a["input"].is_object()) {
+        (true, _) => " on|off",
+        (_, true) => " TEXT",
+        _ => "",
+    };
+    let title = format!("{}{state}", text("title"));
+    format!("{title:<28} fsh plugin use {plugin} {}{value}", text("id"))
 }
 
 /// A plugin of `plugin.list`: what it is and what it shows.
@@ -638,112 +608,20 @@ pub fn format_plugin(p: &serde_json::Value) -> String {
         }
     }
     for who in list(&view["people"]) {
-        let name = text(&who["name"]);
+        let name = match who["online"] == true {
+            true => format!("{} (online)", text(&who["name"])),
+            false => text(&who["name"]),
+        };
         out.push_str(&format!(
             "  {name:<28} fsh send FILE --to {:?}\n",
             text(&who["to"])
         ));
+        for a in list(&who["actions"]) {
+            out.push_str(&format!("    {}\n", format_plugin_action(&id, &a)));
+        }
     }
     for a in list(&view["actions"]) {
-        let state = match (a["on"].as_bool(), a["busy"] == true) {
-            (Some(true), _) => " (on)",
-            (Some(false), _) => " (off)",
-            (None, true) => " (now)",
-            (None, false) => "",
-        };
-        let title = format!("{}{state}", text(&a["title"]));
-        let switch = if a["on"].is_boolean() { " on|off" } else { "" };
-        out.push_str(&format!(
-            "  {title:<28} fsh plugin use {id} {}{switch}\n",
-            text(&a["id"])
-        ));
-    }
-    out
-}
-
-/// `bluetooth.devices`, one per line.
-pub fn format_bluetooth_devices(v: &serde_json::Value) -> String {
-    let list = v.as_array().cloned().unwrap_or_default();
-    if list.is_empty() {
-        return "No devices that take files over Bluetooth found. --scan also looks for unpaired ones (make them visible first).\n".to_string();
-    }
-    let mut out = String::new();
-    for d in list {
-        let s = |k: &str| d.get(k).and_then(|x| x.as_str()).unwrap_or("");
-        let paired = d.get("paired").and_then(|x| x.as_bool()) == Some(true);
-        out.push_str(&format!(
-            "bluetooth://{}  {:24}  {}{}{}\n",
-            s("address"),
-            if s("name").is_empty() {
-                "<unnamed>"
-            } else {
-                s("name")
-            },
-            if s("kind").is_empty() {
-                "device"
-            } else {
-                s("kind")
-            },
-            if paired { ", paired" } else { "" },
-            match s("peer") {
-                "" => String::new(),
-                peer => format!(", runs FileShare (faster: --to {peer})"),
-            }
-        ));
-    }
-    out
-}
-
-pub fn format_blip_status(st: &BlipStatus) -> String {
-    let mut out = String::new();
-    out.push_str(&format!(
-        "Available:   {}\n",
-        if st.available { "yes" } else { "no" }
-    ));
-    out.push_str(&format!("Level:       {}\n", st.level));
-    out.push_str(&format!(
-        "Logged in:   {}\n",
-        if st.logged_in { "yes" } else { "no" }
-    ));
-    out.push_str(&format!(
-        "Connected:   {}\n",
-        if st.connected { "yes" } else { "no" }
-    ));
-    if let Some(ref email) = st.email {
-        out.push_str(&format!("Email:       {email}\n"));
-    }
-    if let Some(ref uid) = st.user_id {
-        out.push_str(&format!("User ID:     {uid}\n"));
-    }
-    if let Some(ref did) = st.device_id {
-        out.push_str(&format!("Device ID:   {did}\n"));
-    }
-    if let Some(ref origin) = st.origin {
-        out.push_str(&format!("Origin:      {origin}\n"));
-    }
-    if let Some(ref err) = st.last_error {
-        out.push_str(&format!("Last error:  {err}\n"));
-    }
-    out
-}
-
-pub fn format_blip_devices(devices: &[BlipDeviceInfo]) -> String {
-    if devices.is_empty() {
-        return "No Blip devices found.\n".to_string();
-    }
-    let mut out = String::new();
-    for d in devices {
-        let name = if d.contact_name.is_empty() {
-            "<unnamed>"
-        } else {
-            &d.contact_name
-        };
-        let status = if d.online { "online" } else { "offline" };
-        let contact = if d.is_contact { " [contact]" } else { "" };
-        out.push_str(&format!(
-            "{name}  {}  [{status}]{contact}\n  device: {}  ({})\n",
-            d.handle, d.device_name, d.address
-        ));
+        out.push_str(&format!("  {}\n", format_plugin_action(&id, &a)));
     }
     out
 }

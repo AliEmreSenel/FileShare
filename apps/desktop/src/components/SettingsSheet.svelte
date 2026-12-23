@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onMount } from 'svelte';
   import Sheet from './Sheet.svelte';
   import Avatar from './Avatar.svelte';
   import PluginSettings from './PluginSettings.svelte';
@@ -7,23 +7,14 @@
   import { formatBytes, formatLimit, LIMIT_PRESETS } from '../lib/format';
   import type {
     AppConfig,
-    BlipLevel,
-    BlipStatus,
-    BluetoothStatus,
-    ExternalAccountInfo,
     GuiStatus,
     IdentityInfo,
     PeerEntry,
-    Plugin,
     QrPayload,
   } from '../lib/types';
 
   export let status: GuiStatus | null;
-  export let blip: BlipStatus | null;
-  /** `null` where there can't be any. */
-  export let plugins: Plugin[] | null = null;
   export let onPluginsChanged: () => Promise<void> = async () => {};
-  export let onBlipChanged: () => Promise<void>;
   export let onStatusChanged: () => Promise<void>;
   export let onOpenRelays: () => void = () => {};
   export let onRunSetup: () => void = () => {};
@@ -36,8 +27,6 @@
   let restartNeeded = false;
   let identities: IdentityInfo[] = [];
   let newIdentityLabel = '';
-  let extAccounts: ExternalAccountInfo[] = [];
-  let addingAccount = false;
   let blocked: PeerEntry[] = [];
   /** The identity waiting for "Delete" to be confirmed. */
   let deleting: string | null = null;
@@ -62,32 +51,9 @@
     identities = res?.identities ?? [];
   }
 
-  async function refreshExtAccounts() {
-    if (!blip?.available || isWeb) {
-      extAccounts = [];
-      return;
-    }
-    const res = await api.externalAccountsList().catch(() => null);
-    extAccounts = res?.accounts ?? [];
-  }
-
-  let bt: BluetoothStatus | null = null;
-  let btTimer: ReturnType<typeof setInterval> | null = null;
-
-  async function refreshBluetooth() {
-    if (isWeb) return;
-    bt = await api.bluetoothStatus().catch(() => null);
-  }
-
   onMount(async () => {
     cfg = await api.getConfig().catch(() => null);
-    await Promise.all([refreshIdentities(), refreshExtAccounts(), refreshBlocked(), refreshBluetooth()]);
-    // Bluetooth follows the switches within a few seconds; show how it went.
-    if (bt) btTimer = setInterval(refreshBluetooth, 2000);
-  });
-
-  onDestroy(() => {
-    if (btTimer) clearInterval(btTimer);
+    await Promise.all([refreshIdentities(), refreshBlocked()]);
   });
 
   async function set(key: string, value: unknown, needsRestart = false) {
@@ -124,85 +90,7 @@
     }
   }
 
-  // Blip sign-in
-  let email = '';
-  let code = '';
-  let codeSent = false;
   let busy = false;
-
-  async function requestCode(e: SubmitEvent) {
-    e.preventDefault();
-    busy = true;
-    try {
-      if (addingAccount && extAccounts.length > 0) {
-        await api.externalAccountsRequestCode(email);
-      } else {
-        await api.blipRequestCode(email);
-      }
-      codeSent = true;
-    } catch (err) {
-      onNotify('error', String(err));
-    } finally {
-      busy = false;
-    }
-  }
-
-  async function login(e: SubmitEvent) {
-    e.preventDefault();
-    busy = true;
-    try {
-      if (addingAccount && extAccounts.length > 0) {
-        await api.externalAccountsLogin(email, code);
-      } else {
-        await api.blipLogin(code);
-      }
-      code = '';
-      email = '';
-      codeSent = false;
-      addingAccount = false;
-      await onBlipChanged();
-      await refreshExtAccounts();
-      onNotify('success', 'Signed in to Blip.');
-    } catch (err) {
-      onNotify('error', String(err));
-    } finally {
-      busy = false;
-    }
-  }
-
-  async function logout(accountId?: string) {
-    try {
-      if (accountId && extAccounts.length > 1) {
-        await api.externalAccountsLogout(accountId);
-      } else {
-        await api.blipLogout();
-      }
-      await onBlipChanged();
-      await refreshExtAccounts();
-    } catch (e) {
-      onNotify('error', String(e));
-    }
-  }
-
-  async function setDefaultExtAccount(accountId: string) {
-    try {
-      await api.externalAccountsSetDefault(accountId);
-      await onBlipChanged();
-      await refreshExtAccounts();
-    } catch (e) {
-      onNotify('error', String(e));
-    }
-  }
-
-  async function setBlipLevel(level: BlipLevel) {
-    try {
-      blip = await api.blipSetLevel(level);
-      await onBlipChanged();
-      await refreshExtAccounts();
-    } catch (e) {
-      onNotify('error', String(e));
-    }
-  }
 
   async function createIdentity(e: SubmitEvent) {
     e.preventDefault();
@@ -281,94 +169,6 @@
 
   {#if restartNeeded}
     <p class="restart">Some changes apply the next time FileShare starts.</p>
-  {/if}
-
-  {#if blip?.available}
-    <h3 class="group-title">Blip interoperability</h3>
-    <div class="group">
-      <div class="cell">
-        <span class="cell-main">
-          <span class="cell-title">Interop mode</span>
-          <span class="cell-sub">LAN only uses direct Wi-Fi; Full also uses Blip relays</span>
-        </span>
-        <div class="segmented" role="group" aria-label="Blip interoperability level">
-          {#each [['off', 'Off'], ['signaling', 'LAN only'], ['full', 'Full']] as [lvl, lbl]}
-            <button
-              type="button"
-              class:active={blip.level === lvl}
-              onclick={() => setBlipLevel(lvl as BlipLevel)}
-            >
-              {lbl}
-            </button>
-          {/each}
-        </div>
-      </div>
-      {#if extAccounts.length > 0 && !addingAccount}
-        {#each extAccounts as acct (acct.id)}
-          <div class="cell">
-            <span class="cell-main">
-              <span class="cell-title">
-                {acct.email || acct.user_id}
-                {acct.is_default ? ' · Default' : ''}
-              </span>
-              <span class="cell-sub" class:error={acct.needs_reauth}>
-                {acct.needs_reauth
-                  ? 'Session expired — sign in again'
-                  : acct.connected
-                    ? 'Connected'
-                    : blip.level === 'off'
-                      ? 'Turned off'
-                      : 'Connecting…'}
-              </span>
-            </span>
-            {#if !acct.is_default}
-              <button type="button" class="btn plain" onclick={() => setDefaultExtAccount(acct.id)}>
-                Default
-              </button>
-            {/if}
-            <button type="button" class="btn" onclick={() => logout(acct.id)}>Sign out</button>
-          </div>
-        {/each}
-        <button type="button" class="cell" onclick={() => (addingAccount = true)}>
-          <span class="cell-main"><span class="cell-title">Add another account…</span></span>
-          <span class="btn plain">Add</span>
-        </button>
-      {:else if blip.logged_in && !addingAccount}
-        <div class="cell">
-          <span class="cell-main">
-            <span class="cell-title">{blip.email ?? 'Signed in'}</span>
-            <span class="cell-sub" class:error={!blip.connected && blip.last_error}>
-              {blip.level === 'off'
-                ? 'Turned off'
-                : blip.connected
-                  ? 'Connected'
-                  : blip.last_error
-                    ? `Can't reach Blip: ${blip.last_error}. Retrying…`
-                    : 'Connecting…'}
-            </span>
-          </span>
-          <button type="button" class="btn" onclick={() => logout()}>Sign out</button>
-        </div>
-      {:else if !codeSent}
-        <form class="cell form" onsubmit={requestCode}>
-          <input class="input" type="email" placeholder="Blip account email" autocapitalize="off" bind:value={email} />
-          <button type="submit" class="btn primary" disabled={busy || !email.includes('@')}>Next</button>
-          {#if addingAccount}
-            <button type="button" class="btn plain" onclick={() => (addingAccount = false)}>Cancel</button>
-          {/if}
-        </form>
-      {:else}
-        <form class="cell form" onsubmit={login}>
-          <input class="input" inputmode="numeric" autocomplete="one-time-code" placeholder="Code from the email" bind:value={code} />
-          <button type="submit" class="btn primary" disabled={busy || !code.trim()}>Sign in</button>
-        </form>
-      {/if}
-    </div>
-    <p class="group-note">
-      {blip.logged_in
-        ? 'Your Blip contacts appear in your list. Add more with + → Find on Blip.'
-        : 'Send to and receive from people who use Blip.'}
-    </p>
   {/if}
 
   {#if !isWeb && identities.length > 0}
@@ -499,58 +299,8 @@
     {/if}
   </div>
 
-  {#if bt && cfg && (bt.discovery || bt.files)}
-    <h3 class="group-title">Bluetooth</h3>
-    <div class="group">
-      {#if bt.discovery}
-        <label class="cell">
-          <span class="cell-main">
-            <span class="cell-title">Find FileShare devices over Bluetooth</span>
-            <span class="cell-sub">
-              {#if cfg.discovery.bluetooth && bt.discovery_problem}
-                <b>{bt.discovery_problem}</b>
-              {:else}
-                Finds them nearby even without Wi-Fi. Anyone nearby can see this device's name.
-              {/if}
-            </span>
-          </span>
-          <span class="switch">
-            <input
-              type="checkbox"
-              checked={Boolean(cfg.discovery.bluetooth)}
-              onchange={(e) => set('discovery.bluetooth', e.currentTarget.checked)}
-            />
-            <span></span>
-          </span>
-        </label>
-      {/if}
-      {#if bt.files && cfg.bluetooth}
-        <label class="cell">
-          <span class="cell-main">
-            <span class="cell-title">Take files sent over Bluetooth</span>
-            <span class="cell-sub">
-              {#if cfg.bluetooth.receive && bt.receive_problem}
-                <b>{bt.receive_problem}</b>
-              {:else}
-                Any phone or computer can "Send via Bluetooth" to this one. You're asked before anything is saved.
-              {/if}
-            </span>
-          </span>
-          <span class="switch">
-            <input
-              type="checkbox"
-              checked={cfg.bluetooth.receive}
-              onchange={(e) => set('bluetooth.receive', e.currentTarget.checked)}
-            />
-            <span></span>
-          </span>
-        </label>
-      {/if}
-    </div>
-  {/if}
-
-  {#if plugins}
-    <PluginSettings {plugins} onChanged={onPluginsChanged} {onNotify} />
+  {#if !isWeb}
+    <PluginSettings onChanged={onPluginsChanged} {onNotify} />
   {/if}
 
   {#if blocked.length > 0}
@@ -719,10 +469,6 @@
 </Sheet>
 
 <style>
-  .cell-sub.error {
-    color: var(--danger);
-  }
-
   .me {
     display: flex;
     flex-direction: column;
@@ -825,28 +571,5 @@
     text-align: center;
     font-size: 12px;
     margin: 20px 0 4px;
-  }
-
-  .segmented {
-    display: inline-flex;
-    background: var(--surface-2);
-    border-radius: 999px;
-    padding: 2px;
-    gap: 2px;
-  }
-
-  .segmented button {
-    border: none;
-    background: transparent;
-    padding: 5px 10px;
-    border-radius: 999px;
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--text-2);
-  }
-
-  .segmented button.active {
-    background: var(--accent);
-    color: var(--accent-ink);
   }
 </style>

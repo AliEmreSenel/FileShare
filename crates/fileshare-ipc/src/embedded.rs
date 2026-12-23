@@ -3,10 +3,7 @@
 use crate::{
     backend::Backend,
     error::{IpcError, Result},
-    protocol::{
-        BlipDeviceInfo, BlipInteropLevel, BlipLoginResult, BlipRequestCodeResult, BlipStatus,
-        BlipTransferSummary, CodeCreateResult, PeersUpdateParams, StatusResult,
-    },
+    protocol::{CodeCreateResult, PeersUpdateParams, StatusResult},
     qr::{format_code_qr, format_peer_qr, parse_qr_uri, ParsedQr},
 };
 use async_trait::async_trait;
@@ -70,43 +67,6 @@ impl ConfigHandler for DefaultConfigHandler {
     }
 }
 
-/// Hook for `blip.*` IPC methods and Blip event bridging on [`EmbeddedBackend`].
-#[async_trait]
-pub trait BlipHandler: Send + Sync + 'static {
-    fn subscribe(&self) -> broadcast::Receiver<Event>;
-    fn transfer_meta(&self, id: TransferId) -> Option<(String, String)>;
-    async fn transfers_list(&self) -> Result<Vec<BlipTransferSummary>>;
-    async fn transfer_get(&self, id: TransferId) -> Result<BlipTransferSummary>;
-    async fn status(&self) -> Result<BlipStatus>;
-    async fn login_request_code(
-        &self,
-        email: String,
-        device_name: Option<String>,
-    ) -> Result<BlipRequestCodeResult>;
-    async fn login_complete(&self, code: String) -> Result<BlipLoginResult>;
-    async fn logout(&self) -> Result<()>;
-    async fn contacts(&self) -> Result<Vec<BlipDeviceInfo>>;
-    /// Add or remove a Blip account as a contact on the Blip server.
-    async fn set_contact(&self, _user_id: String, _add: bool) -> Result<()> {
-        Err(IpcError::Protocol("Blip contacts are not supported".into()))
-    }
-    async fn search(&self, query: String, limit: Option<u32>) -> Result<Vec<BlipDeviceInfo>>;
-    async fn send(&self, to: String, paths: Vec<PathBuf>) -> Result<TransferId>;
-    async fn accept(&self, id: TransferId, dest: Option<PathBuf>) -> Result<()>;
-    async fn reject(&self, id: TransferId) -> Result<()>;
-    async fn pause(&self, id: TransferId) -> Result<()>;
-    async fn resume(&self, id: TransferId) -> Result<()>;
-    async fn cancel(&self, id: TransferId) -> Result<()>;
-    /// Try a failed Blip transfer again.
-    async fn retry(&self, _id: TransferId) -> Result<()> {
-        Err(IpcError::Protocol(
-            "retrying Blip transfers is not supported".into(),
-        ))
-    }
-    async fn remove(&self, id: TransferId) -> Result<()>;
-    async fn set_level(&self, level: BlipInteropLevel) -> Result<BlipStatus>;
-}
-
 /// Serves extra IPC methods under a prefix (see
 /// [`EmbeddedBackend::with_method_handler`]).
 #[async_trait]
@@ -114,15 +74,15 @@ pub trait MethodHandler: Send + Sync + 'static {
     async fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value>;
 }
 
-/// Transfers with devices that don't speak FileShare (Blip accounts,
-/// Bluetooth file transfer), listed and controlled like FileShare's own.
+/// Transfers with devices that don't speak FileShare (Bluetooth file
+/// transfer, plugins'), listed and controlled like FileShare's own.
 /// Each bridge owns its transfer ids; [`EmbeddedBackend`] routes by them,
 /// and `send` by target.
 #[async_trait]
 pub trait TransferBridge: Send + Sync + 'static {
-    /// What users call these transfers, for messages ("Blip", "Bluetooth").
+    /// What users call these transfers, for messages ("Bluetooth").
     fn name(&self) -> &'static str;
-    /// Whether a `send` target (`blip:...`, `bluetooth://...`) is ours.
+    /// Whether a `send` target (`bluetooth://...`) is ours.
     fn handles(&self, to: &str) -> bool;
     fn owns(&self, id: TransferId) -> bool;
     fn subscribe(&self) -> broadcast::Receiver<Event>;
@@ -133,6 +93,10 @@ pub trait TransferBridge: Send + Sync + 'static {
     async fn reject(&self, id: TransferId) -> Result<()>;
     async fn cancel(&self, id: TransferId) -> Result<()>;
     async fn remove(&self, id: TransferId) -> Result<()>;
+    /// Whether [`Self::pause`] works for this one.
+    fn pauses(&self, _id: TransferId) -> bool {
+        false
+    }
     async fn pause(&self, _id: TransferId) -> Result<()> {
         Err(not_for(self.name(), "pausing"))
     }
@@ -148,61 +112,6 @@ fn not_for(bridge: &str, what: &str) -> IpcError {
     IpcError::Core(CoreError::Unsupported(format!(
         "{bridge} transfers don't support {what}"
     )))
-}
-
-/// The Blip account bridge's transfers, as a [`TransferBridge`].
-struct BlipTransfers(Arc<dyn BlipHandler>);
-
-#[async_trait]
-impl TransferBridge for BlipTransfers {
-    fn name(&self) -> &'static str {
-        "Blip"
-    }
-    fn handles(&self, to: &str) -> bool {
-        to.to_ascii_lowercase().starts_with("blip:")
-    }
-    fn owns(&self, id: TransferId) -> bool {
-        self.0.transfer_meta(id).is_some()
-    }
-    fn subscribe(&self) -> broadcast::Receiver<Event> {
-        self.0.subscribe()
-    }
-    async fn list(&self) -> Result<Vec<TransferSummary>> {
-        Ok(self
-            .0
-            .transfers_list()
-            .await?
-            .into_iter()
-            .map(|b| b.summary)
-            .collect())
-    }
-    async fn get(&self, id: TransferId) -> Result<TransferSummary> {
-        self.0.transfer_get(id).await.map(|b| b.summary)
-    }
-    async fn send(&self, to: String, paths: Vec<PathBuf>) -> Result<TransferId> {
-        self.0.send(to, paths).await
-    }
-    async fn accept(&self, id: TransferId, dest: Option<PathBuf>) -> Result<()> {
-        self.0.accept(id, dest).await
-    }
-    async fn reject(&self, id: TransferId) -> Result<()> {
-        self.0.reject(id).await
-    }
-    async fn cancel(&self, id: TransferId) -> Result<()> {
-        self.0.cancel(id).await
-    }
-    async fn remove(&self, id: TransferId) -> Result<()> {
-        self.0.remove(id).await
-    }
-    async fn pause(&self, id: TransferId) -> Result<()> {
-        self.0.pause(id).await
-    }
-    async fn resume(&self, id: TransferId) -> Result<()> {
-        self.0.resume(id).await
-    }
-    async fn retry(&self, id: TransferId) -> Result<()> {
-        self.0.retry(id).await
-    }
 }
 
 /// Optional multi-identity router handling secondary identity sends, transfers, and events.
@@ -238,7 +147,6 @@ pub trait IdentityBackend: Send + Sync + 'static {
 pub struct EmbeddedBackend {
     node: Node,
     config_handler: Arc<dyn ConfigHandler>,
-    blip_handler: Option<Arc<dyn BlipHandler>>,
     bridges: Vec<Arc<dyn TransferBridge>>,
     identity_backend: Option<Arc<dyn IdentityBackend>>,
     method_handlers: Vec<(String, Arc<dyn MethodHandler>)>,
@@ -286,7 +194,6 @@ impl EmbeddedBackend {
         Self {
             node,
             config_handler,
-            blip_handler: None,
             bridges: Vec::new(),
             identity_backend: None,
             method_handlers: Vec::new(),
@@ -308,11 +215,6 @@ impl EmbeddedBackend {
     ) -> Self {
         self.method_handlers.push((prefix.into(), handler));
         self
-    }
-
-    pub fn with_blip_handler(mut self, handler: Arc<dyn BlipHandler>) -> Self {
-        self.blip_handler = Some(handler.clone());
-        self.with_transfer_bridge(Arc::new(BlipTransfers(handler)))
     }
 
     /// Show and control another kind of transfer (see [`TransferBridge`]).
@@ -384,14 +286,6 @@ impl EmbeddedBackend {
                 );
             }
         }
-    }
-
-    fn require_blip(&self) -> Result<&Arc<dyn BlipHandler>> {
-        self.blip_handler.as_ref().ok_or_else(|| {
-            IpcError::Core(CoreError::Unsupported(
-                "Blip interoperability is not enabled in this build".into(),
-            ))
-        })
     }
 
     /// Register discovery backends on the node (the node is the single
@@ -528,6 +422,9 @@ impl Backend for EmbeddedBackend {
         }
     }
 
+    fn pauses(&self, id: TransferId) -> bool {
+        self.bridge_of(id).is_none_or(|b| b.pauses(id))
+    }
     async fn transfers_list(&self) -> Result<Vec<TransferSummary>> {
         let mut list = self.node.transfers();
         if let Some(ref idb) = self.identity_backend {
@@ -595,17 +492,6 @@ impl Backend for EmbeddedBackend {
         let trimmed = to.trim();
         if let Some(bridge) = self.bridges.iter().find(|b| b.handles(trimmed)) {
             return bridge.send(trimmed.to_string(), paths).await;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        for (prefix, what) in [
-            ("blip:", "Blip interoperability"),
-            ("bluetooth://", "Bluetooth file transfer"),
-        ] {
-            if lower.starts_with(prefix) {
-                return Err(IpcError::Core(CoreError::Unsupported(format!(
-                    "{what} is not enabled here"
-                ))));
-            }
         }
         if let Some((id, _)) = trimmed
             .split_once("://")
@@ -986,89 +872,5 @@ impl Backend for EmbeddedBackend {
             hook();
         }
         Ok(())
-    }
-
-    fn blip_transfer_meta(&self, id: TransferId) -> Option<(String, String)> {
-        self.blip_handler.as_ref().and_then(|h| h.transfer_meta(id))
-    }
-
-    async fn blip_status(&self) -> Result<BlipStatus> {
-        match &self.blip_handler {
-            Some(h) => h.status().await,
-            None => Ok(BlipStatus {
-                available: false,
-                enabled: false,
-                level: BlipInteropLevel::Off,
-                logged_in: false,
-                connected: false,
-                user_id: None,
-                email: None,
-                device_id: None,
-                origin: None,
-                last_error: None,
-            }),
-        }
-    }
-
-    async fn blip_login_request_code(
-        &self,
-        email: String,
-        device_name: Option<String>,
-    ) -> Result<BlipRequestCodeResult> {
-        self.require_blip()?
-            .login_request_code(email, device_name)
-            .await
-    }
-
-    async fn blip_login_complete(&self, code: String) -> Result<BlipLoginResult> {
-        self.require_blip()?.login_complete(code).await
-    }
-
-    async fn blip_logout(&self) -> Result<()> {
-        self.require_blip()?.logout().await
-    }
-
-    async fn blip_contacts(&self) -> Result<Vec<BlipDeviceInfo>> {
-        self.require_blip()?.contacts().await
-    }
-
-    async fn blip_set_contact(&self, user_id: String, add: bool) -> Result<()> {
-        self.require_blip()?.set_contact(user_id, add).await
-    }
-
-    async fn blip_search(&self, query: String, limit: Option<u32>) -> Result<Vec<BlipDeviceInfo>> {
-        self.require_blip()?.search(query, limit).await
-    }
-
-    async fn blip_send(&self, to: String, paths: Vec<PathBuf>) -> Result<TransferId> {
-        self.require_blip()?.send(to, paths).await
-    }
-
-    async fn blip_accept(&self, id: TransferId, dest: Option<PathBuf>) -> Result<()> {
-        self.require_blip()?.accept(id, dest).await
-    }
-
-    async fn blip_reject(&self, id: TransferId) -> Result<()> {
-        self.require_blip()?.reject(id).await
-    }
-
-    async fn blip_pause(&self, id: TransferId) -> Result<()> {
-        self.require_blip()?.pause(id).await
-    }
-
-    async fn blip_resume(&self, id: TransferId) -> Result<()> {
-        self.require_blip()?.resume(id).await
-    }
-
-    async fn blip_cancel(&self, id: TransferId) -> Result<()> {
-        self.require_blip()?.cancel(id).await
-    }
-
-    async fn blip_transfers(&self) -> Result<Vec<BlipTransferSummary>> {
-        self.require_blip()?.transfers_list().await
-    }
-
-    async fn blip_set_level(&self, level: BlipInteropLevel) -> Result<BlipStatus> {
-        self.require_blip()?.set_level(level).await
     }
 }

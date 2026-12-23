@@ -4,7 +4,7 @@
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
   import { api, baseName, canPickFolder, isWeb, pickFilesOrFolders } from '../lib/api';
-  import type { ExternalAccountInfo, IdentityInfo, Person } from '../lib/types';
+  import type { IdentityInfo, Person } from '../lib/types';
 
   export let paths: string[];
   export let recipient: Person | null;
@@ -21,31 +21,16 @@
   let sending = false;
   let choosing = recipient === null;
   let identities: IdentityInfo[] = [];
-  let extAccounts: ExternalAccountInfo[] = [];
-  let preferredExtAccounts: Record<string, string> = {};
-  let defaultExtAccount = '';
   let fromId = '';
 
   onMount(async () => {
     if (isWeb) return;
-    const [idRes, extRes] = await Promise.all([
-      api.identitiesList().catch(() => null),
-      api.externalAccountsList().catch(() => null),
-    ]);
-    identities = idRes?.identities ?? [];
-    extAccounts = extRes?.accounts ?? [];
-    preferredExtAccounts = extRes?.preferred_accounts ?? {};
-    defaultExtAccount = extRes?.default ?? '';
+    identities = (await api.identitiesList().catch(() => null))?.identities ?? [];
     syncFromSelection(recipient);
   });
 
   function syncFromSelection(p: Person | null) {
-    if (!p) return;
-    if (p.kind === 'blip' && p.blip) {
-      fromId = preferredExtAccounts[p.blip.user_id] ?? defaultExtAccount ?? '';
-    } else {
-      fromId = p.peer?.preferred_identity ?? '';
-    }
+    if (p) fromId = p.peer?.preferred_identity ?? '';
   }
 
   async function addMore(folder = false) {
@@ -85,7 +70,7 @@
     onBack={recipient ? () => (choosing = false) : null}
   >
     {#if people.length === 0}
-      <p class="empty">Add someone first: their code, a link, or their Blip account.</p>
+      <p class="empty">Add someone first: with their code or a link.</p>
     {:else}
       <div class="group">
         {#each people as p (p.key)}
@@ -93,7 +78,7 @@
             <Avatar name={p.name} seed={p.key} size={36} online={p.online} />
             <span class="cell-main">
               <span class="cell-title">{p.name}</span>
-              <span class="cell-sub">{p.kind === 'blip' ? 'Blip' : p.kind === 'bluetooth' ? 'Bluetooth' : p.plugin ? p.plugin.plugin : p.kind === 'nearby' ? 'Nearby' : p.online ? 'Online' : 'Device'}</span>
+              <span class="cell-sub">{p.plugin ? p.plugin.of.name : p.kind === 'nearby' ? 'Nearby' : p.online ? 'Online' : 'Device'}</span>
             </span>
           </button>
         {/each}
@@ -136,8 +121,8 @@
       {/if}
     </div>
 
-    <!-- Notes and identities are FileShare's: the others have neither. -->
-    {#if recipient.kind === 'device' || recipient.kind === 'nearby'}
+    <!-- Notes and identities are FileShare's: plugins have neither. -->
+    {#if !recipient.plugin}
       {#if identities.length > 1}
         <div class="group" style="margin-top:16px">
           <label class="cell">
@@ -152,18 +137,6 @@
         </div>
       {/if}
       <input class="input note" placeholder="Add a note (optional)" maxlength="500" bind:value={message} />
-    {:else if recipient.kind === 'blip' && extAccounts.length > 1}
-      <div class="group" style="margin-top:16px">
-        <label class="cell">
-          <span class="cell-main"><span class="cell-title">Send from account</span></span>
-          <select class="input" style="width:auto" bind:value={fromId}>
-            <option value="">Default account</option>
-            {#each extAccounts as acct (acct.id)}
-              <option value={acct.id}>{acct.email || acct.user_id}</option>
-            {/each}
-          </select>
-        </label>
-      </div>
     {/if}
 
     <svelte:fragment slot="footer">
@@ -173,7 +146,7 @@
         disabled={sending || paths.length === 0}
         onclick={send}
       >
-        {sending ? 'Sending…' : recipient.kind === 'bluetooth' && !recipient.bluetooth ? 'Send via Bluetooth' : `Send to ${recipient.name}`}
+        {sending ? 'Sending…' : `Send to ${recipient.name}`}
       </button>
     </svelte:fragment>
   </Sheet>

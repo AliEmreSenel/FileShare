@@ -150,6 +150,10 @@ pub enum Event {
         index: u32,
         path: PathBuf,
     },
+    /// It's off the list.
+    TransferRemoved {
+        id: TransferId,
+    },
     SessionUp {
         peer: PeerId,
         info: LinkInfo,

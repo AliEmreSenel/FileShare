@@ -345,26 +345,27 @@ fn close_to_tray(app: &tauri::AppHandle) {
     });
 }
 
-/// Daemon extensions for the in-app daemon on phones (see [`run_with_extensions`]).
+/// What the daemon in the app has besides the built-in modules (see
+/// [`run_with`]).
 #[cfg(any(target_os = "ios", target_os = "android"))]
-static EXTENSIONS: std::sync::OnceLock<Vec<Arc<dyn fileshare_daemon::extension::DaemonExtension>>> =
+static MODULES: std::sync::OnceLock<Vec<Arc<dyn fileshare_daemon::module::Module>>> =
     std::sync::OnceLock::new();
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
-pub(crate) fn daemon_extensions() -> Vec<Arc<dyn fileshare_daemon::extension::DaemonExtension>> {
-    EXTENSIONS.get().cloned().unwrap_or_default()
+pub(crate) fn modules() -> Vec<Arc<dyn fileshare_daemon::module::Module>> {
+    MODULES.get().cloned().unwrap_or_default()
 }
 
-/// The daemon crate, for builds that add extensions.
+/// The daemon crate, for builds that add modules.
 #[cfg(any(target_os = "ios", target_os = "android"))]
 pub use fileshare_daemon;
 
-/// Run the app with extensions plugged into the in-app daemon. A build that
-/// adds extensions disables the `mobile-entry` feature and exports its own
-/// `start_app` calling this.
+/// Run the app with more modules in its daemon: phones can't install
+/// plugins, so one has to be built in. Such a build disables the
+/// `mobile-entry` feature and exports its own `start_app` calling this.
 #[cfg(any(target_os = "ios", target_os = "android"))]
-pub fn run_with_extensions(extensions: Vec<Arc<dyn fileshare_daemon::extension::DaemonExtension>>) {
-    let _ = EXTENSIONS.set(extensions);
+pub fn run_with(modules: Vec<Arc<dyn fileshare_daemon::module::Module>>) {
+    let _ = MODULES.set(modules);
     run();
 }
 
@@ -531,16 +532,6 @@ pub fn run() {
             commands::take_pending_deep_links,
             commands::take_pending_shared_paths,
             commands::take_pending_share,
-            commands::blip_status,
-            commands::blip_request_code,
-            commands::blip_login,
-            commands::blip_logout,
-            commands::blip_set_level,
-            commands::blip_people,
-            commands::blip_search,
-            commands::blip_save_contact,
-            commands::blip_forget_contact,
-            commands::blip_send,
             commands::call_ext,
         ])
         .build(tauri::generate_context!())

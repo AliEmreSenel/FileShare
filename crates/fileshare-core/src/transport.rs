@@ -2,7 +2,7 @@
 //!
 //! A transport yields reliable, ordered byte streams ([`Link`]s). Everything
 //! above (handshake, framing, transfer protocol, resume) is identical for
-//! every transport, so new ones (QUIC, WebRTC, relays, Bluetooth, Blip ...)
+//! every transport, so new ones (QUIC, WebRTC, relays, Bluetooth ...)
 //! plug in by implementing [`Transport`] and registering it on the node.
 
 use crate::{interface::Interface, Error, Result};
@@ -69,7 +69,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncLink for T {}
 pub struct LinkInfo {
     pub transport: String,
     pub remote: String,
-    /// True if bytes pass through a third party (relay, TURN, Blip relay).
+    /// True if bytes pass through a third party (relay, TURN).
     pub relayed: bool,
     /// The network interface of this machine that it uses, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]

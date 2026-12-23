@@ -47,7 +47,7 @@ thiserror.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 
-# Getting and unpacking plugins (src/plugins.rs); phones run none.
+# Getting and unpacking plugins (src/plugin_host/package.rs); phones run none.
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 flate2 = "1"
 tar = { version = "0.4", default-features = false }

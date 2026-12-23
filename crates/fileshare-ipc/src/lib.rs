@@ -14,7 +14,7 @@ pub mod server;
 pub use backend::{dispatch_rpc, Backend};
 pub use client::{IpcBackend, IpcClientConfig};
 pub use embedded::{
-    BlipHandler, ConfigHandler, EmbeddedBackend, IdentityBackend, MethodHandler, TransferBridge,
+    ConfigHandler, EmbeddedBackend, IdentityBackend, MethodHandler, TransferBridge,
 };
 pub use endpoint::Endpoint;
 pub use error::{codes, IpcError, Result};

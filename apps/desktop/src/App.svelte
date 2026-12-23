@@ -13,7 +13,8 @@
   import ToastStack from './components/ToastStack.svelte';
   import Onboarding from './components/Onboarding.svelte';
   import { ONBOARDED_KEY, shouldOnboard } from './lib/onboarding';
-  import { linkedOf, linkedPeers, personVia, pluginNames } from './lib/via';
+  import PluginActions from './components/PluginActions.svelte';
+  import { linkedBy, plugins } from './lib/via';
   import {
     api,
     baseName,
@@ -30,16 +31,11 @@
   } from './lib/api';
   import type {
     BackendEvent,
-    BlipPerson,
-    BlipStatus,
-    BluetoothDevice,
-    BluetoothStatus,
     ConnectionState,
     GuiStatus,
     PeerEntry,
     PeerRecord,
     Person,
-    Plugin,
     PluginAction,
     SpeedSample,
     ToastItem,
@@ -49,12 +45,6 @@
   let status: GuiStatus | null = null;
   let peers: PeerEntry[] = [];
   let nearby: PeerRecord[] = [];
-  let blip: BlipStatus | null = null;
-  let blipPeople: BlipPerson[] = [];
-  let bt: BluetoothStatus | null = null;
-  let btDevices: BluetoothDevice[] = [];
-  let btScanning = false;
-  let plugins: Plugin[] | null = null;
   let pluginTimer: ReturnType<typeof setTimeout> | undefined;
   let transfers: TransferSummary[] = [];
   let online = new Set<string>();
@@ -103,22 +93,31 @@
     return p.name?.trim() || p.handle || `Device ${(p.peer ?? '').slice(0, 6)}`;
   }
 
-  $: people = buildPeople(peers, nearby, blipPeople, online);
-  $: linkedPeers.set(linkedOf(blipPeople));
+  $: fromPlugins = $plugins.flatMap((of) =>
+    of.view.people.map<Person>((d) => ({
+      key: d.to,
+      kind: 'plugin',
+      name: d.name,
+      online: d.online,
+      verified: false,
+      plugin: { ...d, of },
+    })),
+  );
+  $: people = buildPeople(peers, nearby, fromPlugins, online);
 
   function buildPeople(
     peers: PeerEntry[],
     nearby: PeerRecord[],
-    blipPeople: BlipPerson[],
+    fromPlugins: Person[],
     online: Set<string>
   ): Person[] {
     const near = new Set(nearby.map((r) => r.peer));
-    const out: Person[] = [];
-    // A FileShare device met through Blip shows once, as its Blip person.
-    const linked = linkedOf(blipPeople);
+    const out = fromPlugins.filter((p) => p.plugin?.contact);
     for (const p of peers) {
       const key = p.peer ?? p.handle;
-      if (!key || p.blocked || (p.peer && linked.has(p.peer))) continue;
+      if (!key || p.blocked) continue;
+      // One that a plugin reaches shows once, as the plugin has it.
+      if (p.peer && linkedBy(p.peer, $plugins)) continue;
       out.push({
         key: `dev:${key}`,
         kind: 'device',
@@ -128,21 +127,11 @@
         peer: p,
       });
     }
-    for (const b of blipPeople) {
-      out.push({
-        key: `blip:${b.send_to ?? b.user_id}`,
-        kind: 'blip',
-        name: b.name,
-        online: b.online,
-        verified: false,
-        blip: b,
-      });
-    }
     return out.sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
   }
 
   $: known = new Set(peers.map((p) => p.peer).filter(Boolean) as string[]);
-  $: newNearby = nearby.filter((r) => !known.has(r.peer) && r.peer !== status?.peer_id);
+  $: newNearby = nearby.filter((r) => !known.has(r.peer) && r.peer !== status?.peer_id && !linkedBy(r.peer, $plugins));
   $: nearbyPeople = newNearby.map<Person>((r) => ({
     key: `near:${r.peer}`,
     kind: 'nearby',
@@ -151,35 +140,29 @@
     verified: false,
     record: r,
   }));
-  // Bluetooth: devices that take files (paired ones, and any found by
-  // looking), or on Android the system's own Bluetooth sharing. One that runs
-  // FileShare is under Nearby, where files take the faster network; without
-  // a network, Bluetooth is all there is.
-  $: btShown = !!bt && (bt.system_share || (bt.files && !!bt.adapter));
-  $: btPeople = [
-    ...btDevices.filter((d) => !d.peer || !navigator.onLine).map<Person>((d) => ({
-      key: `bt:${d.address}`,
-      kind: 'bluetooth',
-      name: d.name?.trim() || d.address,
-      online: false,
-      verified: false,
-      bluetooth: d,
-    })),
-    ...(bt?.system_share
-      ? [{ key: 'bt:system', kind: 'bluetooth', name: 'Send via Bluetooth', online: false, verified: false } as Person]
-      : []),
-  ];
-  $: pluginPeople = (plugins ?? []).flatMap((p) =>
-    p.view.people.map<Person>((d) => ({
-      key: d.to,
-      kind: 'plugin',
-      name: d.name,
-      online: false,
-      verified: false,
-      plugin: { ...d, plugin: p.name },
-    })),
-  );
-  $: everyone = [...people, ...nearbyPeople, ...pluginPeople, ...btPeople];
+  /** What each plugin has under its own name. */
+  $: sections = $plugins
+    .map(({ id, name, built_in, view }) => ({
+      id,
+      name,
+      people: fromPlugins.filter((p) => p.plugin?.of.id === id && !p.plugin.contact),
+      actions: view.actions.filter((a) => !a.settings),
+      notes: [view.problem, view.note].filter((n): n is string => !!n),
+      built_in,
+    }))
+    // One that came with FileShare only shows when it's of use.
+    .filter((s) => s.people.length + s.actions.length > 0 || (!s.built_in && s.notes.length > 0));
+
+  function about(p: Person): string {
+    if (p.plugin) {
+      const via = p.plugin.peers.length > 0 ? `FileShare over ${p.plugin.of.name}` : p.plugin.of.name;
+      const detail = p.plugin.detail;
+      return p.plugin.contact ? [detail, via].filter(Boolean).join(' · ') : detail;
+    }
+    if (p.kind === 'nearby') return 'Runs FileShare';
+    return `${p.online ? 'Online' : 'Device'}${p.verified ? ' · verified' : ''}`;
+  }
+  $: everyone = [...people, ...nearbyPeople, ...sections.flatMap((s) => s.people)];
 
   // ---- transfers ----------------------------------------------------------
 
@@ -188,6 +171,13 @@
     .filter((t) => !live.includes(t))
     .sort((a, b) => b.created_at - a.created_at)
     .slice(0, 8);
+  // Whom a plugin no longer has can't be shown.
+  $: if (sheet?.kind === 'contact') {
+    const { key } = sheet.person;
+    const now = everyone.find((p) => p.key === key);
+    if (!now) sheet = null;
+    else if (now !== sheet.person) sheet = { kind: 'contact', person: now };
+  }
   $: offerOpen = sheet?.kind === 'offer' ? transfers.find((t) => t.id === (sheet as { id: string }).id) : undefined;
 
   function upsert(t: TransferSummary) {
@@ -219,6 +209,9 @@
       case 'transfer_updated':
         upsert(ev.transfer);
         break;
+      case 'transfer_removed':
+        transfers = transfers.filter((t) => t.id !== ev.id);
+        break;
       case 'progress':
         transfers = transfers.map((t) =>
           t.id === ev.id ? { ...t, bytes_done: ev.bytes_done, bytes_total: ev.bytes_total } : t
@@ -238,7 +231,7 @@
         void loadPeers();
         void api.listTransfers().then((v) => (transfers = v)).catch(() => {});
         break;
-            case 'session_down': {
+      case 'session_down': {
         const next = new Set(online);
         next.delete(ev.peer);
         online = next;
@@ -271,42 +264,14 @@
     peers = await api.listPeers().catch(() => peers);
   }
 
-  async function loadBlip() {
-    blip = await api.blipStatus().catch(() => null);
-    blipPeople = blip?.logged_in ? await api.blipPeople().catch(() => []) : [];
-  }
-
-  async function loadBluetooth() {
-    if (isWeb || btScanning) return;
-    bt = await api.bluetoothStatus().catch(() => null);
-    btDevices = bt?.files && bt.adapter?.powered ? await api.bluetoothDevices().catch(() => btDevices) : [];
-  }
-
-  async function lookForBluetooth() {
-    btScanning = true;
-    try {
-      btDevices = await api.bluetoothDevices(true);
-      if (btDevices.length === 0) notify('info', 'No devices that take files over Bluetooth were found. Is the other one visible?');
-    } catch (e) {
-      notify('error', String(e));
-    } finally {
-      btScanning = false;
-    }
-  }
-
   async function loadPlugins() {
     clearTimeout(pluginTimer);
-    // Fails where there can't be any (phones).
-    plugins = isWeb ? null : await api.pluginList().catch(() => null);
-    if (!plugins) return;
-    pluginNames.set(Object.fromEntries(plugins.map((p) => [p.id, p.name])));
+    $plugins = await api.pluginList().catch(() => $plugins);
     // Follow what one is busy with.
-    if (plugins.some((p) => p.view.actions.some((a) => a.busy))) pluginTimer = setTimeout(loadPlugins, 1000);
-  }
-
-  async function pluginAct(p: Plugin, a: PluginAction) {
-    await act(() => api.pluginAct(p.id, a.id));
-    await loadPlugins();
+    const busy = (all: PluginAction[]) => all.some((a) => a.busy);
+    if ($plugins.some(({ view: v }) => busy(v.actions) || v.people.some((p) => busy(p.actions)))) {
+      pluginTimer = setTimeout(loadPlugins, 1000);
+    }
   }
 
   async function loadAll() {
@@ -320,7 +285,7 @@
       notify('error', `FileShare is not running: ${String(e)}`);
     }
     nearby = await api.listNearbyPeers().catch(() => []);
-    await Promise.all([loadBlip(), loadBluetooth(), loadPlugins()]);
+    await loadPlugins();
   }
 
   // ---- actions ------------------------------------------------------------
@@ -336,15 +301,7 @@
 
   async function send(to: Person, paths: string[], message: string | null, fromId?: string | null) {
     try {
-      if (to.kind === 'blip' && to.blip) {
-        // From the chosen account or not at all: falling back to another
-        // account would send as someone the user didn't pick.
-        if (fromId) await api.externalAccountsSend(to.blip.send_to ?? to.blip.user_id, paths, fromId);
-        else await api.blipSend(to.blip.send_to ?? to.blip.user_id, paths);
-      } else if (to.kind === 'bluetooth') {
-        if (to.bluetooth) await api.sendFiles(`bluetooth://${to.bluetooth.address}`, paths, null, null);
-        else await api.bluetoothShare(paths);
-      } else if (to.plugin) {
+      if (to.plugin) {
         await api.sendFiles(to.plugin.to, paths, null, null);
       } else if (to.kind === 'nearby' && to.record) {
         await api.addPeer(to.record.peer, to.record.addresses, to.record.name);
@@ -458,7 +415,7 @@
   onMount(async () => {
     await loadAll();
     try {
-      onboarding = !!status && shouldOnboard(localStorage, { contacts: peers.length + blipPeople.length, transfers: transfers.length });
+      onboarding = !!status && shouldOnboard(localStorage, { contacts: people.length, transfers: transfers.length });
     } catch {
       onboarding = false;
     }
@@ -491,19 +448,13 @@
       })
     );
 
-    // Every 2 s: who is nearby, and Blip status while it is still
-    // connecting. Every 8 s: the slower lists and the Blip status otherwise.
+    // Every 2 s: who is nearby, and the plugins while their settings show.
+    // Every 8 s: the plugins otherwise.
     let ticks = 0;
     timer = setInterval(async () => {
       ticks += 1;
-      const connecting = !!blip?.logged_in && !blip.connected && blip.level !== 'off';
-      if (connecting || ticks % 4 === 0) {
-        if (blip?.available) blip = await api.blipStatus().catch(() => blip);
-      }
       nearby = await api.listNearbyPeers().catch(() => nearby);
-      if (ticks % 4 !== 0) return;
-      if (blip?.logged_in) blipPeople = await api.blipPeople().catch(() => blipPeople);
-      await Promise.all([loadBluetooth(), loadPlugins()]);
+      if (sheet?.kind === 'settings' || ticks % 4 === 0) await loadPlugins();
     }, 2000);
   });
 
@@ -513,6 +464,28 @@
     if (timer) clearInterval(timer);
   });
 </script>
+
+{#snippet row(p: Person)}
+  <div class="person" class:over={dragOver === p.key} data-drop={p.key}>
+    <button type="button" class="cell tap" onclick={() => pickAndSend(p)}>
+      <Avatar name={p.name} seed={p.key} size={42} online={p.online} />
+      <span class="cell-main">
+        <span class="cell-title">{p.name}</span>
+        <span class="cell-sub">{about(p)}</span>
+      </span>
+    </button>
+    {#if p.kind === 'device' || p.plugin?.contact || p.plugin?.actions.length}
+      <button
+        type="button"
+        class="icon-btn"
+        aria-label="About {p.name}"
+        onclick={() => (sheet = { kind: 'contact', person: p })}
+      >
+        <Icon name="more" />
+      </button>
+    {/if}
+  </div>
+{/snippet}
 
 <div class="app" class:dragging>
   <header class="top">
@@ -574,114 +547,22 @@
           </div>
         {:else}
           {#if people.length > 0}
-            <div class="group">
-              {#each people as p (p.key)}
-                <div class="person" class:over={dragOver === p.key} data-drop={p.key}>
-                  <button type="button" class="cell tap" onclick={() => pickAndSend(p)}>
-                    <Avatar name={p.name} seed={p.key} size={42} online={p.online} />
-                    <span class="cell-main">
-                      <span class="cell-title">{p.name}</span>
-                      <span class="cell-sub">
-                        {p.kind === 'blip' && p.blip ? `${p.blip.own ? 'Your device · ' : ''}${personVia(p.blip)}` : p.online ? 'Online' : 'Device'}{p.verified ? ' · verified' : ''}
-                      </span>
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    class="icon-btn"
-                    aria-label="About {p.name}"
-                    onclick={() => (sheet = { kind: 'contact', person: p })}
-                  >
-                    <Icon name="more" />
-                  </button>
-                </div>
-              {/each}
-            </div>
+            <div class="group">{#each people as p (p.key)}{@render row(p)}{/each}</div>
           {/if}
-
           {#if nearbyPeople.length > 0}
             <h3 class="group-title">Nearby</h3>
-            <div class="group">
-              {#each nearbyPeople as p (p.key)}
-                <div class="person" class:over={dragOver === p.key} data-drop={p.key}>
-                  <button type="button" class="cell tap" onclick={() => pickAndSend(p)}>
-                    <Avatar name={p.name} seed={p.key} size={42} online />
-                    <span class="cell-main">
-                      <span class="cell-title">{p.name}</span>
-                      <span class="cell-sub">Runs FileShare</span>
-                    </span>
-                  </button>
-                </div>
-              {/each}
-            </div>
+            <div class="group">{#each nearbyPeople as p (p.key)}{@render row(p)}{/each}</div>
           {/if}
         {/if}
-        {#if nearbyPeople.length === 0 && (bt?.discovering || bt?.discovery_problem)}
-          <p class="nearby-note muted">
-            {bt.discovering ? 'Looking for devices nearby that have FileShare open…' : bt.discovery_problem}
-          </p>
-        {/if}
 
-        {#each plugins ?? [] as plugin (plugin.id)}
-          <h3 class="group-title">{plugin.name}</h3>
+        {#each sections as s (s.id)}
+          <h3 class="group-title">{s.name}</h3>
           <div class="group plugin">
-            {#each pluginPeople.filter((p) => plugin.view.people.some((d) => d.to === p.key)) as p (p.key)}
-              <div class="person" class:over={dragOver === p.key} data-drop={p.key}>
-                <button type="button" class="cell tap" onclick={() => pickAndSend(p)}>
-                  <Avatar name={p.name} seed={p.key} size={42} />
-                  <span class="cell-main">
-                    <span class="cell-title">{p.name}</span>
-                    <span class="cell-sub">{p.plugin?.detail}</span>
-                  </span>
-                </button>
-              </div>
-            {/each}
-            {#each [plugin.view.problem, plugin.view.note].filter(Boolean) as line}
-              <p class="muted">{line}</p>
-            {/each}
-            {#each plugin.view.actions.filter((a) => a.on === null) as a (a.id)}
-              <button type="button" class="cell tap" disabled={a.busy} onclick={() => pluginAct(plugin, a)}>
-                <span class="bt-icon"><Icon name="plug" size={20} /></span>
-                <span class="cell-main">
-                  <span class="cell-title">{a.title}</span>
-                  <span class="cell-sub">{a.detail}</span>
-                </span>
-              </button>
-            {/each}
+            {#each s.people as p (p.key)}{@render row(p)}{/each}
+            {#each s.notes as line}<p class="muted">{line}</p>{/each}
+            <PluginActions plugin={s.id} actions={s.actions} onChanged={loadPlugins} onNotify={notify} />
           </div>
         {/each}
-
-        {#if btShown}
-          <h3 class="group-title">Bluetooth</h3>
-          <div class="group">
-            {#each btPeople as p (p.key)}
-              <div class="person" class:over={dragOver === p.key} data-drop={p.key}>
-                <button type="button" class="cell tap" onclick={() => pickAndSend(p)}>
-                  <span class="bt-icon"><Icon name="bluetooth" size={22} /></span>
-                  <span class="cell-main">
-                    <span class="cell-title">{p.name}</span>
-                    <span class="cell-sub">
-                      {p.bluetooth
-                        ? `${p.bluetooth.kind === 'phone' ? 'Phone' : p.bluetooth.kind === 'computer' ? 'Computer' : 'Device'}${p.bluetooth.paired ? ' · paired' : ''}`
-                        : 'Pick a device nearby'}
-                    </span>
-                  </span>
-                </button>
-              </div>
-            {/each}
-            {#if bt?.files}
-              <button type="button" class="cell tap" disabled={btScanning || !bt.adapter?.powered} onclick={lookForBluetooth}>
-                <span class="bt-icon"><Icon name="search" size={20} /></span>
-                <span class="cell-main">
-                  <span class="cell-title">{btScanning ? 'Looking for devices…' : 'Look for devices'}</span>
-                  <span class="cell-sub">
-                    {bt.adapter?.powered ? 'Phones and computers nearby that take files over Bluetooth' : 'Bluetooth is off'}
-                  </span>
-                </span>
-              </button>
-            {/if}
-          </div>
-        {/if}
       </section>
 
       <section class="col-activity">
@@ -756,25 +637,17 @@
   />
 {:else if sheet?.kind === 'add'}
   <AddSheet
-    {blip}
     {nearby}
     contacts={peers.flatMap((p) => (p.peer ? [p.peer] : []))}
     self={status?.peer_id ?? null}
-    onAdded={async () => {
-      await loadPeers();
-      await loadBlip();
-    }}
+    onAdded={loadPeers}
     start={sheet.start ?? 'menu'}
     onNotify={notify}
-    onOpenSettings={() => (sheet = { kind: 'settings' })}
     onClose={() => (sheet = null)}
   />
 {:else if sheet?.kind === 'settings'}
   <SettingsSheet
     {status}
-    {blip}
-    onBlipChanged={loadBlip}
-    {plugins}
     onPluginsChanged={loadPlugins}
     onStatusChanged={async () => {
       status = await api.getStatus().catch(() => status);
@@ -796,7 +669,7 @@
     person={sheet.person}
     onChanged={async () => {
       await loadPeers();
-      await loadBlip();
+      await loadPlugins();
     }}
     onSend={(p) => {
       sheet = null;
@@ -836,11 +709,9 @@
 {#if onboarding}
   <Onboarding
     {status}
-    {blip}
     onStatusChanged={async () => {
       status = await api.getStatus().catch(() => status);
     }}
-    onBlipChanged={loadBlip}
     onNotify={notify}
     onFinish={finishOnboarding}
   />
@@ -941,17 +812,6 @@
     justify-content: space-between;
   }
 
-  .bt-icon {
-    display: grid;
-    place-items: center;
-    width: 42px;
-    height: 42px;
-    flex: none;
-    border-radius: 50%;
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-
   .empty {
     display: flex;
     flex-direction: column;
@@ -982,11 +842,6 @@
 
   .plugin p {
     margin: 12px 16px;
-    font-size: 14px;
-  }
-
-  .nearby-note {
-    margin: 14px 16px 0;
     font-size: 14px;
   }
 

@@ -163,13 +163,17 @@ async fn daemon_in_an_app_serves_relay_methods_and_ipc() {
         .await
         .unwrap();
     assert!(listed.is_object(), "relay.list over IPC: {listed}");
-    // Bluetooth answers whether or not this machine has any: off by default.
-    let bt = client
-        .call_ext("bluetooth.status", serde_json::json!({}))
+    // Bluetooth is built in, whether or not this machine has any. It's off
+    // here.
+    let plugins = client
+        .call_ext("plugin.list", serde_json::json!({}))
         .await
         .unwrap();
-    assert_eq!(bt["discovering"], false, "bluetooth.status: {bt}");
-    assert_eq!(bt["receiving"], false, "bluetooth.status: {bt}");
+    let bt = &plugins[0];
+    assert_eq!(bt["id"], "bluetooth", "plugin.list: {plugins}");
+    assert_eq!(bt["built_in"], true);
+    let actions = bt["view"]["actions"].as_array().unwrap();
+    assert!(actions.iter().all(|a| a["on"] != true), "{bt}");
     daemon.shutdown();
 }
 
@@ -233,16 +237,23 @@ async fn plugins_are_installed_run_restarted_and_removed() {
     std::fs::write(&package, tar.into_inner().unwrap().finish().unwrap()).unwrap();
 
     let call = |method: &'static str, params| b.call_ext(method, params);
+    // The installed ones.
+    let list = || async {
+        let mut all = call("plugin.list", json!({})).await.unwrap();
+        let installed = |p: &serde_json::Value| p["built_in"] == false;
+        all.as_array_mut().unwrap().retain(installed);
+        all
+    };
     // Wait for the plugin to show `note`.
     let shows = |note: &'static str| async move {
         for _ in 0..200 {
-            let list = call("plugin.list", json!({})).await.unwrap();
+            let list = list().await;
             if list[0]["view"]["note"] == note {
                 return list;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("{:?}", call("plugin.list", json!({})).await);
+        panic!("{:?}", list().await);
     };
     let send = || b.send("echo://me".into(), vec!["/etc/hosts".into()], None);
 
@@ -253,13 +264,13 @@ async fn plugins_are_installed_run_restarted_and_removed() {
         .unwrap();
     assert_eq!(offer["name"], "Echo");
     assert_eq!(offer["installed"], json!(null));
-    assert_eq!(call("plugin.list", json!({})).await.unwrap(), json!([]));
+    assert_eq!(list().await, json!([]));
 
     call("plugin.install", json!({ "token": offer["token"] }))
         .await
         .unwrap();
-    let list = shows("1 runs").await;
-    assert_eq!(list[0]["view"]["people"][0]["name"], "Me");
+    let shown = shows("1 runs").await;
+    assert_eq!(shown[0]["view"]["people"][0]["name"], "Me");
 
     let id = send().await.unwrap();
     assert_eq!(b.transfers_get(id).await.unwrap().status, Status::Active);
@@ -285,8 +296,205 @@ async fn plugins_are_installed_run_restarted_and_removed() {
     shows("3 runs").await;
 
     call("plugin.remove", json!({"id": "echo"})).await.unwrap();
-    assert_eq!(call("plugin.list", json!({})).await.unwrap(), json!([]));
+    assert_eq!(list().await, json!([]));
     let left = std::fs::read_dir(dir.path().join("state/plugins")).unwrap();
     assert_eq!(left.count(), 0);
     daemon.shutdown();
+}
+
+/// Two daemons joined by a plugin that connects FileShare devices.
+mod joined {
+    use async_trait::async_trait;
+    use fileshare_core::{
+        engine::{Event, TransferSummary},
+        manifest::TransferId,
+        transport::{Link, LinkInfo},
+    };
+    use fileshare_daemon::module::{BackendSlot, BuiltIn, Module, Setup};
+    use fileshare_ipc::{
+        plugin::{hand_over, Act, Plugin, PluginSettings, View},
+        Backend, IpcError, Result, TransferBridge,
+    };
+    use std::{path::PathBuf, sync::Arc};
+    use tokio::sync::broadcast;
+
+    /// Reaches the daemon at the other end, whatever address it's given.
+    #[derive(Clone)]
+    pub struct Tube {
+        pub here: BackendSlot,
+        pub there: BackendSlot,
+        pub events: broadcast::Sender<Event>,
+    }
+
+    pub struct Joined(pub Tube);
+
+    #[async_trait]
+    impl Module for Joined {
+        async fn register(&self, setup: &mut Setup) -> fileshare_core::Result<()> {
+            setup.plugin(BuiltIn {
+                id: "tube",
+                name: "Tube",
+                description: "",
+                pauses: false,
+                plugin: Arc::new(self.0.clone()),
+            });
+            Ok(())
+        }
+    }
+
+    fn none<T>() -> Result<T> {
+        Err(IpcError::Protocol("no transfers of its own".into()))
+    }
+
+    #[async_trait]
+    impl TransferBridge for Tube {
+        fn name(&self) -> &'static str {
+            "Tube"
+        }
+        fn handles(&self, _: &str) -> bool {
+            false
+        }
+        fn owns(&self, _: TransferId) -> bool {
+            false
+        }
+        fn subscribe(&self) -> broadcast::Receiver<Event> {
+            self.events.subscribe()
+        }
+        async fn list(&self) -> Result<Vec<TransferSummary>> {
+            none()
+        }
+        async fn get(&self, _: TransferId) -> Result<TransferSummary> {
+            none()
+        }
+        async fn send(&self, _: String, _: Vec<PathBuf>) -> Result<TransferId> {
+            none()
+        }
+        async fn accept(&self, _: TransferId, _: Option<PathBuf>) -> Result<()> {
+            none()
+        }
+        async fn reject(&self, _: TransferId) -> Result<()> {
+            none()
+        }
+        async fn cancel(&self, _: TransferId) -> Result<()> {
+            none()
+        }
+        async fn remove(&self, _: TransferId) -> Result<()> {
+            none()
+        }
+    }
+
+    #[async_trait]
+    impl Plugin for Tube {
+        fn configure(&self, _: PluginSettings) {}
+        async fn view(&self) -> View {
+            View::default()
+        }
+        async fn act(&self, _: Act) -> Result<()> {
+            none()
+        }
+        async fn dial(&self, to: &str) -> Result<Link> {
+            let (ours, theirs) = tokio::io::duplex(64 * 1024);
+            let info = LinkInfo {
+                transport: "tube".into(),
+                remote: to.into(),
+                relayed: false,
+                via: None,
+            };
+            let link = Link {
+                io: Box::new(theirs),
+                info: info.clone(),
+            };
+            let there: Arc<dyn Backend> = self.there.get().unwrap().upgrade().unwrap();
+            tokio::spawn(async move { hand_over(&*there, "tube", "someone", link).await });
+            let io = Box::new(ours);
+            Ok(Link { io, info })
+        }
+    }
+}
+
+#[tokio::test]
+async fn plugins_connect_fileshare_devices_and_sign_for_this_one() {
+    use fileshare_core::{store::Status, transport::Address};
+    use fileshare_ipc::plugin::{signed, Sign, SIGN};
+    use joined::{Joined, Tube};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let tube = Tube {
+        here: Default::default(),
+        there: Default::default(),
+        events: tokio::sync::broadcast::channel(4).0,
+    };
+    let back = Tube {
+        here: tube.there.clone(),
+        there: tube.here.clone(),
+        events: tube.events.clone(),
+    };
+    let mut daemons = Vec::new();
+    for (name, tube) in [("here", tube), ("there", back)] {
+        let home = dir.path().join(name);
+        std::fs::create_dir(&home).unwrap();
+        let cfg = home.join("daemon.toml");
+        let offline = "[discovery]\nrendezvous = false\nlan = false\nbluetooth = false\n\n\
+                       [transports]\nrelay = false\ntcp = false\nquic = false\n";
+        std::fs::write(&cfg, offline).unwrap();
+        let slot = tube.here.clone();
+        let opts = fileshare_daemon::DaemonOptions {
+            config_path: cfg,
+            state_dir: Some(home.join("state")),
+            download_dir: Some(home.join("downloads")),
+            socket: Some(home.join("s").to_str().unwrap().to_string()),
+            tcp_bind: None,
+            display_name: Some(name.into()),
+            keychain: false,
+        };
+        let daemon = fileshare_daemon::start_embedded_with(opts, vec![Arc::new(Joined(tube))])
+            .await
+            .unwrap();
+        let backend: Arc<dyn Backend> = daemon.backend.clone();
+        assert!(slot.set(Arc::downgrade(&backend)).is_ok());
+        daemons.push(daemon);
+    }
+    let [here, there] = &daemons[..] else {
+        unreachable!()
+    };
+
+    let peer = there.backend.status().await.unwrap().peer_id;
+    let address = Address::new("plugin://tube/there").unwrap();
+    (here.backend.peers_add(peer, vec![address], None))
+        .await
+        .unwrap();
+    let file = dir.path().join("hello.txt");
+    std::fs::write(&file, "hello").unwrap();
+    (here.backend.send(peer.to_string(), vec![file], None))
+        .await
+        .unwrap();
+    let mut sent = None;
+    for _ in 0..200 {
+        sent = there.backend.transfers_list().await.unwrap().pop();
+        match &sent {
+            Some(t) if t.status == Status::AwaitingDecision => {
+                there.backend.accept(t.id, None, None).await.unwrap()
+            }
+            Some(t) if t.status == Status::Completed => break,
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(sent.unwrap().status, Status::Completed);
+    let got = std::fs::read_to_string(dir.path().join("there/downloads/hello.txt"));
+    assert_eq!(got.unwrap(), "hello");
+
+    let ask = Sign {
+        id: "tube".into(),
+        data: b"me".to_vec(),
+    };
+    let sig = there
+        .backend
+        .call_ext(SIGN, serde_json::to_value(ask).unwrap());
+    let sig: Vec<u8> = serde_json::from_value(sig.await.unwrap()).unwrap();
+    let sig: [u8; 64] = sig.try_into().unwrap();
+    assert!(peer.verify(&signed("tube", b"me"), &sig).is_ok());
+    assert!(peer.verify(b"me", &sig).is_err());
+    daemons.iter().for_each(|d| d.shutdown());
 }

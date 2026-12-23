@@ -1,7 +1,7 @@
 //! Daemon TOML configuration and `config.get` / `config.set` IPC handler.
 
 use fileshare_core::{engine::NodeConfig, store::write_atomic};
-use fileshare_ipc::{BlipInteropLevel, ConfigHandler, IpcError, Result};
+use fileshare_ipc::{ConfigHandler, IpcError, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -218,7 +218,6 @@ pub struct TransportsSection {
     /// Opt-in high-port spraying against symmetric NATs.
     pub allow_port_spray: bool,
     pub webrtc: bool,
-    pub blip: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -246,7 +245,6 @@ impl Default for TransportsSection {
             turn_servers: Vec::new(),
             allow_port_spray: false,
             webrtc: false,
-            blip: false,
         }
     }
 }
@@ -261,17 +259,9 @@ pub struct DiscoverySection {
     pub kad: bool,
     pub nostr: bool,
     pub nostr_relays: Vec<String>,
-    pub blip: bool,
-    pub blip_level: BlipLevel,
     /// Be visible to, and find, FileShare devices nearby over Bluetooth LE.
     /// Anyone nearby can read the device's name and key, as on the LAN.
     pub bluetooth: bool,
-    /// Optional custom Blip API origin (defaults to production Blip origin).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blip_origin: Option<String>,
-    /// Optional PEM root certificate path for custom Blip API origins (tests).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blip_ca_cert: Option<PathBuf>,
     /// Per-backend tuning (`[discovery.backends.lan]`, `.mainline`, `.kad`,
     /// `.nostr`), passed through to the discovery crate. The booleans above
     /// decide which backends run.
@@ -289,40 +279,8 @@ impl Default for DiscoverySection {
             kad: false,
             nostr: false,
             nostr_relays: Vec::new(),
-            blip: false,
-            blip_level: BlipLevel::Off,
             bluetooth: true,
-            blip_origin: None,
-            blip_ca_cert: None,
             backends: toml::Table::new(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BlipLevel {
-    Off,
-    Signaling,
-    Full,
-}
-
-impl From<BlipLevel> for BlipInteropLevel {
-    fn from(v: BlipLevel) -> Self {
-        match v {
-            BlipLevel::Off => Self::Off,
-            BlipLevel::Signaling => Self::Signaling,
-            BlipLevel::Full => Self::Full,
-        }
-    }
-}
-
-impl From<BlipInteropLevel> for BlipLevel {
-    fn from(v: BlipInteropLevel) -> Self {
-        match v {
-            BlipInteropLevel::Off => Self::Off,
-            BlipInteropLevel::Signaling => Self::Signaling,
-            BlipInteropLevel::Full => Self::Full,
         }
     }
 }
