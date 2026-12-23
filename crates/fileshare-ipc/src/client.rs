@@ -63,12 +63,12 @@ impl Default for IpcClientConfig {
     }
 }
 
-/// One connection to the daemon.
-struct Conn {
+/// One connection to the daemon (or the daemon's to a plugin).
+pub(crate) struct Conn {
     out_tx: mpsc::Sender<String>,
     pending: Arc<PendingMap>,
     /// Becomes `true` when the connection is gone.
-    closed: watch::Receiver<bool>,
+    pub(crate) closed: watch::Receiver<bool>,
     reader_task: tokio::task::JoinHandle<()>,
     writer_task: tokio::task::JoinHandle<()>,
 }
@@ -127,7 +127,7 @@ impl Conn {
         }
     }
 
-    fn start<S>(stream: S, events_tx: broadcast::Sender<Event>) -> Self
+    pub(crate) fn start<S>(stream: S, events_tx: broadcast::Sender<Event>) -> Self
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -201,7 +201,7 @@ impl Conn {
         }
     }
 
-    async fn call_value(
+    pub(crate) async fn call_value(
         &self,
         id: RpcId,
         method: &str,
@@ -215,13 +215,22 @@ impl Conn {
             self.pending.lock().unwrap().remove(&id);
             return Err(IpcError::Closed);
         }
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(Ok(v))) => Ok(v),
-            Ok(Ok(Err(err))) => Err(IpcError::Rpc {
+        let mut closed = self.closed.clone();
+        let answer = async {
+            tokio::select! {
+                biased;
+                r = rx => r.ok(),
+                // Asked too late for the reader to drop the question.
+                _ = closed.wait_for(|c| *c) => None,
+            }
+        };
+        match tokio::time::timeout(timeout, answer).await {
+            Ok(Some(Ok(v))) => Ok(v),
+            Ok(Some(Err(err))) => Err(IpcError::Rpc {
                 code: err.code,
                 message: err.message,
             }),
-            Ok(Err(_)) => Err(IpcError::Closed),
+            Ok(None) => Err(IpcError::Closed),
             Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
                 Err(IpcError::Timeout)

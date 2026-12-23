@@ -93,7 +93,7 @@
             <Avatar name={p.name} seed={p.key} size={36} online={p.online} />
             <span class="cell-main">
               <span class="cell-title">{p.name}</span>
-              <span class="cell-sub">{p.kind === 'blip' ? 'Blip' : p.kind === 'bluetooth' ? 'Bluetooth' : p.kind === 'nearby' ? 'Nearby' : p.online ? 'Online' : 'Device'}</span>
+              <span class="cell-sub">{p.kind === 'blip' ? 'Blip' : p.kind === 'bluetooth' ? 'Bluetooth' : p.plugin ? p.plugin.plugin : p.kind === 'nearby' ? 'Nearby' : p.online ? 'Online' : 'Device'}</span>
             </span>
           </button>
         {/each}
@@ -136,7 +136,7 @@
       {/if}
     </div>
 
-    <!-- Notes and identities are FileShare's: Blip and Bluetooth have neither. -->
+    <!-- Notes and identities are FileShare's: the others have neither. -->
     {#if recipient.kind === 'device' || recipient.kind === 'nearby'}
       {#if identities.length > 1}
         <div class="group" style="margin-top:16px">

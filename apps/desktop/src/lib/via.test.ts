@@ -19,6 +19,9 @@ describe('via', () => {
     expect(transferVia({ peer: 'fs1', peer_fingerprint: 'ab12' }, linked)).toBe('FileShare over Blip');
     expect(transferVia({ peer: 'fs2', peer_fingerprint: 'cd34' }, linked)).toBe('FileShare');
     expect(transferVia({ peer: 'bt', peer_fingerprint: 'bluetooth://AA:BB:CC:DD:EE:FF' }, linked)).toBe('Bluetooth');
+    const mail = { peer: 'p', peer_fingerprint: 'mail://me@example.org' };
+    expect(transferVia(mail, linked, { mail: 'E-mail' })).toBe('E-mail');
+    expect(transferVia(mail, linked)).toBe('mail');
   });
 
   it('never shows a Blip address as a name', () => {

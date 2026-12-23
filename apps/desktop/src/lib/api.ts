@@ -12,6 +12,8 @@ import type {
   BlipStatus,
   BluetoothDevice,
   BluetoothStatus,
+  Plugin,
+  PluginOffer,
   CodeWithQr,
   ConnectionState,
   ExternalAccountsResponse,
@@ -118,6 +120,13 @@ const tauriApi = {
   bluetoothDevices: (scan = false) => callExt<BluetoothDevice[]>('bluetooth.devices', { scan }),
   /** Hand files to the system's Bluetooth sharing (Android). */
   bluetoothShare: (paths: string[]) => callExt<null>('bluetooth.share', { paths }),
+  pluginList: () => callExt<Plugin[]>('plugin.list'),
+  /** Get a plugin to look at; `pluginInstall` with its token installs it. */
+  pluginFetch: (from: string) => callExt<PluginOffer>('plugin.fetch', { from }),
+  pluginInstall: (token: number) => callExt<null>('plugin.install', { token }),
+  pluginRemove: (id: string) => callExt<null>('plugin.remove', { id }),
+  pluginAct: (id: string, action: string, on: boolean | null = null) =>
+    callExt<null>('plugin.act', { id, action, on }),
   relayList: () => callExt<RelayListResponse>('relay.list'),
   relayDiscover: () => callExt<{ discovered: RelayInfo[] }>('relay.discover'),
   relayStar: (url: string, starred: boolean) =>

@@ -81,6 +81,25 @@ let cb = 0;
       if (method === 'bluetooth.devices') {
         return empty ? [] : [{ address: '4C:57:CA:12:34:56', name: 'Galaxy S21', paired: true, kind: 'phone' }];
       }
+      if (method === 'plugin.list') {
+        return [{
+          id: 'example', name: 'Example', version: '1.0.0', description: 'Sends files to example devices.', homepage: null,
+          view: {
+            problem: null, note: null,
+            people: empty ? [] : [{ to: 'example://deniz', name: 'Deniz’s tablet', detail: 'Tablet nearby' }],
+            actions: [
+              { id: 'look', title: 'Look for devices', detail: 'Tablets and computers nearby', busy: false, on: null },
+              { id: 'always', title: 'Always receive', detail: 'You’re asked before anything is saved.', busy: false, on: true },
+            ],
+          },
+        }];
+      }
+      if (method === 'plugin.fetch') {
+        return {
+          token: 1, id: 'other', name: 'Other', version: '2.1.0', description: 'Sends files some other way.',
+          homepage: 'https://github.com/someone/other', from: 'https://github.com/someone/other/releases/latest', installed: null,
+        };
+      }
       return null;
     }
     if (cmd === 'get_activity') {

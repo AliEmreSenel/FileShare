@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from 'svelte';
   import Sheet from './Sheet.svelte';
   import Avatar from './Avatar.svelte';
+  import PluginSettings from './PluginSettings.svelte';
   import { api, baseName, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
   import { formatBytes, formatLimit, LIMIT_PRESETS } from '../lib/format';
   import type {
@@ -13,11 +14,15 @@
     GuiStatus,
     IdentityInfo,
     PeerEntry,
+    Plugin,
     QrPayload,
   } from '../lib/types';
 
   export let status: GuiStatus | null;
   export let blip: BlipStatus | null;
+  /** `null` where there can't be any. */
+  export let plugins: Plugin[] | null = null;
+  export let onPluginsChanged: () => Promise<void> = async () => {};
   export let onBlipChanged: () => Promise<void>;
   export let onStatusChanged: () => Promise<void>;
   export let onOpenRelays: () => void = () => {};
@@ -542,6 +547,10 @@
         </label>
       {/if}
     </div>
+  {/if}
+
+  {#if plugins}
+    <PluginSettings {plugins} onChanged={onPluginsChanged} {onNotify} />
   {/if}
 
   {#if blocked.length > 0}

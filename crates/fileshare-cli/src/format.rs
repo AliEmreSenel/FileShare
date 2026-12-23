@@ -292,14 +292,13 @@ pub fn parse_rate(s: &str) -> Result<Option<u64>, String> {
 
 /// The other network a transfer goes over, when it isn't FileShare's own:
 /// its name in output, and in a sentence.
-fn foreign_protocol(t: &TransferSummary) -> Option<(&'static str, &'static str)> {
-    if t.peer_fingerprint.starts_with("blip://") {
-        Some(("blip", "Blip"))
-    } else if t.peer_fingerprint.starts_with("bluetooth://") {
-        Some(("bluetooth", "Bluetooth"))
-    } else {
-        None
-    }
+fn foreign_protocol(t: &TransferSummary) -> Option<(&str, &str)> {
+    let (scheme, _) = t.peer_fingerprint.split_once("://")?;
+    Some(match scheme {
+        "blip" => (scheme, "Blip"),
+        "bluetooth" => (scheme, "Bluetooth"),
+        plugin => (plugin, plugin),
+    })
 }
 
 pub fn format_transfer_row(t: &TransferSummary) -> String {
@@ -621,6 +620,42 @@ pub fn format_bluetooth_status(v: &serde_json::Value) -> String {
         out.push_str(&format!(
             "LE discovery: {}\n",
             state(yes("discovering"), text("discovery_problem"))
+        ));
+    }
+    out
+}
+
+/// A plugin of `plugin.list`: what it is and what it shows.
+pub fn format_plugin(p: &serde_json::Value) -> String {
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+    let list = |v: &serde_json::Value| v.as_array().cloned().unwrap_or_default();
+    let id = text(&p["id"]);
+    let mut out = format!("{id}: {} {}\n", text(&p["name"]), text(&p["version"]));
+    let view = &p["view"];
+    for line in [&view["problem"], &view["note"]] {
+        if let Some(line) = line.as_str() {
+            out.push_str(&format!("  {line}\n"));
+        }
+    }
+    for who in list(&view["people"]) {
+        let name = text(&who["name"]);
+        out.push_str(&format!(
+            "  {name:<28} fsh send FILE --to {:?}\n",
+            text(&who["to"])
+        ));
+    }
+    for a in list(&view["actions"]) {
+        let state = match (a["on"].as_bool(), a["busy"] == true) {
+            (Some(true), _) => " (on)",
+            (Some(false), _) => " (off)",
+            (None, true) => " (now)",
+            (None, false) => "",
+        };
+        let title = format!("{}{state}", text(&a["title"]));
+        let switch = if a["on"].is_boolean() { " on|off" } else { "" };
+        out.push_str(&format!(
+            "  {title:<28} fsh plugin use {id} {}{switch}\n",
+            text(&a["id"])
         ));
     }
     out

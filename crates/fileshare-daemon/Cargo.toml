@@ -11,8 +11,8 @@ path = "src/main.rs"
 
 [features]
 default = ["rendezvous", "nat", "discovery-lan", "discovery-mainline", "discovery-kad", "discovery-nostr", "webrtc", "bluetooth"]
-rendezvous = ["dep:fileshare-rendezvous", "dep:async-trait", "dep:axum"]
-nat = ["dep:fileshare-nat", "fileshare-nat/port-mapping", "dep:futures", "dep:async-trait"]
+rendezvous = ["dep:fileshare-rendezvous", "dep:axum"]
+nat = ["dep:fileshare-nat", "fileshare-nat/port-mapping"]
 discovery-lan = ["dep:fileshare-discovery", "fileshare-discovery/lan"]
 discovery-mainline = ["dep:fileshare-discovery", "fileshare-discovery/mainline"]
 discovery-kad = ["dep:fileshare-discovery", "fileshare-discovery/kad"]
@@ -27,8 +27,8 @@ fileshare-webrtc = { path = "../fileshare-webrtc", optional = true }
 fileshare-rendezvous = { path = "../fileshare-rendezvous", optional = true }
 axum = { workspace = true, optional = true }
 fileshare-nat = { path = "../fileshare-nat", optional = true }
-futures = { workspace = true, optional = true }
-async-trait = { workspace = true, optional = true }
+futures.workspace = true
+async-trait.workspace = true
 fileshare-discovery = { path = "../fileshare-discovery", optional = true, default-features = false }
 fileshare-bluetooth = { path = "../fileshare-bluetooth", optional = true }
 fileshare-core.workspace = true
@@ -47,6 +47,12 @@ thiserror.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 
+# Getting and unpacking plugins (src/plugins.rs); phones run none.
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
 # The device key in the system keychain (see src/identity.rs).
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
@@ -60,7 +66,6 @@ keyring = { version = "3", default-features = false, features = ["async-secret-s
 # NetworkManager's metered verdict (src/metered.rs) and notifications
 # (src/notify.rs); same zbus as keyring.
 zbus = { version = "4", default-features = false, features = ["async-io"] }
-futures.workspace = true
 url.workspace = true
 
 # The device key is sealed by the Android Keystore (KeystoreBridge.kt in the app).

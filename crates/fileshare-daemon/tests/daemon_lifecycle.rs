@@ -172,3 +172,121 @@ async fn daemon_in_an_app_serves_relay_methods_and_ipc() {
     assert_eq!(bt["receiving"], false, "bluetooth.status: {bt}");
     daemon.shutdown();
 }
+
+/// A plugin that says it sent whatever it's given, then dies when asked to.
+#[cfg(unix)]
+const ECHO: &str = r#"#!/bin/sh
+summary='"role":"Sender","peer":"PEER","peer_name":"Me","peer_fingerprint":"echo://me","peer_verified":false,"sas":"","paused_local":false,"paused_remote":false,"message":null,"files":[],"bytes_total":1,"bytes_done":0,"dest_dir":null,"paths":[],"created_at":1'
+while read -r line; do
+  id=$(echo "$line" | sed 's/^[^,]*,"id":\([0-9]*\).*/\1/')
+  case "$line" in
+    *plugin.view*) r='{"note":"'$(ls "$FILESHARE_PLUGIN_DATA" | wc -l | tr -d ' ')' runs","people":[{"to":"echo://me","name":"Me"}]}' ;;
+    *plugin.act*) exit 3 ;;
+    *plugin.configure*) touch "$FILESHARE_PLUGIN_DATA/$$"; r=true ;;
+    *'"send"'*) r='{"id":"000102030405060708090a0b0c0d0e0f","status":"Active",'$summary'}' ;;
+    *) r=true ;;
+  esac
+  echo '{"jsonrpc":"2.0","id":'$id',"result":'$r'}'
+done
+"#;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugins_are_installed_run_restarted_and_removed() {
+    use fileshare_core::store::Status;
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("daemon.toml");
+    std::fs::write(
+        &cfg,
+        "[discovery]\nrendezvous = false\nlan = false\nbluetooth = false\n\n[transports]\nrelay = false\n",
+    )
+    .unwrap();
+    let daemon = fileshare_daemon::start_embedded(fileshare_daemon::DaemonOptions {
+        config_path: cfg,
+        state_dir: Some(dir.path().join("state")),
+        download_dir: Some(dir.path().join("downloads")),
+        socket: Some(dir.path().join("s").to_str().unwrap().to_string()),
+        tcp_bind: Some("127.0.0.1:0".into()),
+        display_name: Some("Laptop".into()),
+        keychain: false,
+    })
+    .await
+    .unwrap();
+    let b = &daemon.backend;
+    let me = b.status().await.unwrap().peer_id.to_string();
+
+    // The package.
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut tar = tar::Builder::new(gz);
+    let manifest =
+        json!({"id": "echo", "name": "Echo", "version": "1.0", "program": "echo.sh"}).to_string();
+    let script = ECHO.replace("PEER", &me);
+    for (name, text) in [("plugin.json", &manifest), ("echo.sh", &script)] {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(text.len() as u64);
+        h.set_mode(0o755);
+        tar.append_data(&mut h, name, text.as_bytes()).unwrap();
+    }
+    let package = dir.path().join("echo.tar.gz");
+    std::fs::write(&package, tar.into_inner().unwrap().finish().unwrap()).unwrap();
+
+    let call = |method: &'static str, params| b.call_ext(method, params);
+    // Wait for the plugin to show `note`.
+    let shows = |note: &'static str| async move {
+        for _ in 0..200 {
+            let list = call("plugin.list", json!({})).await.unwrap();
+            if list[0]["view"]["note"] == note {
+                return list;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{:?}", call("plugin.list", json!({})).await);
+    };
+    let send = || b.send("echo://me".into(), vec!["/etc/hosts".into()], None);
+
+    let e = send().await.unwrap_err().to_string();
+    assert!(e.contains("plugin"), "{e}");
+    let offer = call("plugin.fetch", json!({ "from": package }))
+        .await
+        .unwrap();
+    assert_eq!(offer["name"], "Echo");
+    assert_eq!(offer["installed"], json!(null));
+    assert_eq!(call("plugin.list", json!({})).await.unwrap(), json!([]));
+
+    call("plugin.install", json!({ "token": offer["token"] }))
+        .await
+        .unwrap();
+    let list = shows("1 runs").await;
+    assert_eq!(list[0]["view"]["people"][0]["name"], "Me");
+
+    let id = send().await.unwrap();
+    assert_eq!(b.transfers_get(id).await.unwrap().status, Status::Active);
+
+    // It dies: so does the transfer, and it's back a second later.
+    let died = call("plugin.act", json!({"id": "echo", "action": "die"})).await;
+    assert!(died.is_err());
+    shows("2 runs").await;
+    let gone = b.transfers_get(id).await.unwrap().status;
+    let reason = "Echo stopped.".to_string();
+    assert_eq!(gone, Status::Failed { reason });
+    b.remove(id).await.unwrap();
+    assert!(b.transfers_get(id).await.is_err());
+
+    // Installing again replaces it.
+    let offer = call("plugin.fetch", json!({ "from": package }))
+        .await
+        .unwrap();
+    assert_eq!(offer["installed"], "1.0");
+    call("plugin.install", json!({ "token": offer["token"] }))
+        .await
+        .unwrap();
+    shows("3 runs").await;
+
+    call("plugin.remove", json!({"id": "echo"})).await.unwrap();
+    assert_eq!(call("plugin.list", json!({})).await.unwrap(), json!([]));
+    let left = std::fs::read_dir(dir.path().join("state/plugins")).unwrap();
+    assert_eq!(left.count(), 0);
+    daemon.shutdown();
+}

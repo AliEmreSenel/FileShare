@@ -3,9 +3,9 @@
 use crate::{
     format::{
         format_blip_devices, format_blip_status, format_bluetooth_devices, format_bluetooth_status,
-        format_full_offer, format_nearby, format_peers, format_status, format_transfer_row,
-        peer_entry_to_json, peer_record_to_json, render_qr_unicode, status_to_json,
-        transfer_to_json,
+        format_full_offer, format_nearby, format_peers, format_plugin, format_status,
+        format_transfer_row, peer_entry_to_json, peer_record_to_json, render_qr_unicode,
+        status_to_json, transfer_to_json,
     },
     session::connect_or_embedded,
 };
@@ -212,6 +212,8 @@ pub enum Command {
     /// What Bluetooth does here, and devices that take files over it
     /// (send with `fsh send FILE --to bluetooth://ADDRESS`).
     Bluetooth(BluetoothCmd),
+    /// Add other ways to send and receive: list, install, use or remove plugins.
+    Plugin(PluginCmd),
     /// Manage multiple local device identities (`fsh id list|create|rename|delete|default`).
     #[command(visible_alias = "identity")]
     Id(IdCmd),
@@ -363,6 +365,36 @@ pub enum BluetoothSub {
     Devices {
         #[arg(long)]
         scan: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct PluginCmd {
+    #[command(subcommand)]
+    pub sub: Option<PluginSub>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PluginSub {
+    /// Installed plugins, whom they reach and what they can do.
+    List,
+    /// Install or update one: a GitHub project (`owner/name`), an https://
+    /// link to a package, or a package file.
+    Install {
+        from: String,
+        /// Don't ask first.
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Remove a plugin and its settings.
+    Remove { id: String },
+    /// Do one of the things a plugin offers, as `list` shows them.
+    Use {
+        id: String,
+        action: String,
+        /// For a setting: what it should be.
+        #[arg(value_parser = ["on", "off"])]
+        state: Option<String>,
     },
 }
 
@@ -781,6 +813,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
         Command::Blip(cmd) => handle_blip(b.clone(), cmd, cli.json).await,
         Command::Relay(cmd) => crate::relay::handle_relay(b.clone(), cmd, cli.json).await,
         Command::Bluetooth(cmd) => handle_bluetooth(b.clone(), cmd, cli.json).await,
+        Command::Plugin(cmd) => handle_plugin(b.clone(), cmd, cli.json).await,
         Command::Id(cmd) => handle_id(b.clone(), cmd, cli.json).await,
         Command::Daemon(_) => unreachable!(),
     };
@@ -815,6 +848,83 @@ async fn handle_bluetooth(
             format_bluetooth_devices(&v)
         }
     );
+    Ok(())
+}
+
+async fn handle_plugin(b: Arc<dyn Backend>, cmd: PluginCmd, json: bool) -> Result<(), String> {
+    let call = |method: &'static str, params: serde_json::Value| {
+        let b = b.clone();
+        async move { b.call_ext(method, params).await.map_err(|e| e.to_string()) }
+    };
+    let nothing = serde_json::Value::Null;
+    match cmd.sub.unwrap_or(PluginSub::List) {
+        PluginSub::List => {
+            let v = call("plugin.list", nothing).await?;
+            if json {
+                return print_json(&v);
+            }
+            match v.as_array().filter(|list| !list.is_empty()) {
+                Some(list) => list.iter().for_each(|p| print!("{}", format_plugin(p))),
+                None => println!("No plugins. Install one with `fsh plugin install OWNER/NAME`."),
+            }
+        }
+        PluginSub::Install { from, yes } => {
+            // The daemon runs elsewhere.
+            let from = std::fs::canonicalize(&from)
+                .map(|p| p.display().to_string())
+                .unwrap_or(from);
+            let offer = call("plugin.fetch", serde_json::json!({ "from": from })).await?;
+            let text = |k: &str| offer[k].as_str().unwrap_or("");
+            if !json {
+                println!("{} {}", text("name"), text("version"));
+                for line in ["description", "homepage", "from"].map(text) {
+                    if !line.is_empty() {
+                        println!("  {line}");
+                    }
+                }
+                if let Some(old) = offer["installed"].as_str() {
+                    println!("  Replaces version {old}.");
+                }
+                println!("  It's a program and can do whatever you can: only install it if you trust who made it.");
+            }
+            if !yes && !prompt_confirm("Install it? [y/N] ")? {
+                return Err("not installed".into());
+            }
+            let token = serde_json::json!({ "token": offer["token"] });
+            call("plugin.install", token).await?;
+            if json {
+                return print_json(&offer);
+            }
+            println!("Installed. `fsh plugin` shows what it does.");
+        }
+        PluginSub::Remove { id } => {
+            call("plugin.remove", serde_json::json!({ "id": id })).await?;
+        }
+        PluginSub::Use { id, action, state } => {
+            let on = state.map(|s| s == "on");
+            let act = serde_json::json!({ "id": id, "action": action, "on": on });
+            call("plugin.act", act).await?;
+            // What takes a while shows in the plugin's view until it's done.
+            loop {
+                let all = call("plugin.list", serde_json::Value::Null).await?;
+                let all = all.as_array().cloned().unwrap_or_default();
+                let Some(plugin) = all.into_iter().find(|p| p["id"] == id.as_str()) else {
+                    return Ok(());
+                };
+                let actions = plugin["view"]["actions"].as_array();
+                let busy = |a: &serde_json::Value| a["id"] == action.as_str() && a["busy"] == true;
+                if actions.is_some_and(|all| all.iter().any(busy)) {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    continue;
+                }
+                if json {
+                    return print_json(&plugin);
+                }
+                print!("{}", format_plugin(&plugin));
+                break;
+            }
+        }
+    }
     Ok(())
 }
 

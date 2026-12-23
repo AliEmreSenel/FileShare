@@ -607,6 +607,14 @@ impl Backend for EmbeddedBackend {
                 ))));
             }
         }
+        if let Some((id, _)) = trimmed
+            .split_once("://")
+            .filter(|(id, _)| *id != "fileshare")
+        {
+            return Err(IpcError::Core(CoreError::Unsupported(format!(
+                "nothing here sends to {id}://. It may need a plugin"
+            ))));
+        }
         let peer = self.resolve_target(&to).await?;
         let contact = self.node.peers().into_iter().find(|p| p.peer == Some(peer));
         let chosen_identity = from_identity

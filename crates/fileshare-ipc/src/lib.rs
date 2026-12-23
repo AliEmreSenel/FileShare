@@ -6,6 +6,7 @@ pub mod embedded;
 pub mod endpoint;
 pub mod error;
 pub mod ledger;
+pub mod plugin;
 pub mod protocol;
 pub mod qr;
 pub mod server;

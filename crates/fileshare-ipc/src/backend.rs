@@ -196,7 +196,7 @@ pub(crate) fn annotate_transfer_json(
     }
 }
 
-fn parse_params<T: serde::de::DeserializeOwned>(val: &serde_json::Value) -> Result<T> {
+pub(crate) fn parse_params<T: serde::de::DeserializeOwned>(val: &serde_json::Value) -> Result<T> {
     let normalized = if val.is_null() {
         serde_json::Value::Object(serde_json::Map::new())
     } else {
@@ -214,7 +214,10 @@ pub async fn dispatch_rpc(
     res.map_err(|e| e.to_rpc_code_and_message())
 }
 
-async fn dispatch_inner(backend: &dyn Backend, req: &RpcRequest) -> Result<serde_json::Value> {
+pub(crate) async fn dispatch_inner(
+    backend: &dyn Backend,
+    req: &RpcRequest,
+) -> Result<serde_json::Value> {
     match req.method.as_str() {
         methods::STATUS => {
             let r = backend.status().await?;

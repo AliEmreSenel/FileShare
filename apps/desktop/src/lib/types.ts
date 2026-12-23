@@ -291,11 +291,51 @@ export interface BluetoothDevice {
   peer?: string | null;
 }
 
+/** An installed plugin and what it shows (`plugin.list`). */
+export interface Plugin {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  homepage: string | null;
+  view: {
+    /** Why it can't be used now. */
+    problem: string | null;
+    note: string | null;
+    people: PluginPerson[];
+    actions: PluginAction[];
+  };
+}
+
+export interface PluginPerson {
+  /** The address to send to. */
+  to: string;
+  name: string;
+  detail: string;
+}
+
+export interface PluginAction {
+  id: string;
+  title: string;
+  detail: string;
+  busy: boolean;
+  /** A setting; `null` for a button. */
+  on: boolean | null;
+}
+
+/** A fetched plugin, for the user to decide about (`plugin.fetch`). */
+export interface PluginOffer extends Omit<Plugin, 'view'> {
+  token: number;
+  from: string;
+  /** The version it would replace. */
+  installed: string | null;
+}
+
 /** Anyone the user can send to, whatever network reaches them. */
 export interface Person {
   key: string;
   /** 'bluetooth' without `bluetooth`: the system's Bluetooth sharing. */
-  kind: 'device' | 'blip' | 'nearby' | 'bluetooth';
+  kind: 'device' | 'blip' | 'nearby' | 'bluetooth' | 'plugin';
   name: string;
   online: boolean;
   verified: boolean;
@@ -303,6 +343,7 @@ export interface Person {
   blip?: BlipPerson;
   record?: PeerRecord;
   bluetooth?: BluetoothDevice;
+  plugin?: PluginPerson & { plugin: string };
 }
 
 export type BackendEvent =

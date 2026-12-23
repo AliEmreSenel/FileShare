@@ -63,6 +63,7 @@ fn who(t: &TransferSummary) -> String {
         Some(name) => name.to_string(),
         None if t.peer_fingerprint.starts_with("blip://") => "a Blip device".to_string(),
         None if t.peer_fingerprint.starts_with("bluetooth://") => "a Bluetooth device".to_string(),
+        None if t.peer_fingerprint.contains("://") => "a device nearby".to_string(),
         None => format!(
             "device {}",
             t.peer_fingerprint.get(..6).unwrap_or(&t.peer_fingerprint)
@@ -646,8 +647,9 @@ mod linux {
                 s
             });
             let mut buttons = vec![(CANCEL, "Cancel")];
-            // Object Push can't pause.
-            if !t.peer_fingerprint.starts_with("bluetooth://") {
+            // Neither Object Push nor plugins can pause.
+            let address = &t.peer_fingerprint;
+            if address.starts_with("blip://") || !address.contains("://") {
                 let pause = match t.paused_local || t.paused_reason.is_some() {
                     true => (RESUME, "Resume"),
                     false => (PAUSE, "Pause"),

@@ -11,6 +11,8 @@ pub mod lock;
 pub mod mailbox;
 pub mod metered;
 pub mod notify;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod plugin_host;
 pub mod plugins;
 #[cfg(feature = "rendezvous")]
 pub mod relay;
@@ -374,6 +376,14 @@ async fn start(
     }
     for (prefix, handler) in extra_methods {
         embedded = embedded.with_method_handler(prefix, handler);
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let dir = state_dir.join("plugins");
+        let plugins = plugin_host::Plugins::start(dir, cfg_shared.clone(), shut_rx.clone());
+        embedded = embedded
+            .with_transfer_bridge(plugins.clone())
+            .with_method_handler("plugin.", plugins);
     }
     let ext_tasks: Vec<_> = runners
         .into_iter()

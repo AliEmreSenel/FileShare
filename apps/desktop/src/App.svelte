@@ -13,7 +13,7 @@
   import ToastStack from './components/ToastStack.svelte';
   import Onboarding from './components/Onboarding.svelte';
   import { ONBOARDED_KEY, shouldOnboard } from './lib/onboarding';
-  import { linkedOf, linkedPeers, personVia } from './lib/via';
+  import { linkedOf, linkedPeers, personVia, pluginNames } from './lib/via';
   import {
     api,
     baseName,
@@ -39,6 +39,8 @@
     PeerEntry,
     PeerRecord,
     Person,
+    Plugin,
+    PluginAction,
     SpeedSample,
     ToastItem,
     TransferSummary,
@@ -52,6 +54,8 @@
   let bt: BluetoothStatus | null = null;
   let btDevices: BluetoothDevice[] = [];
   let btScanning = false;
+  let plugins: Plugin[] | null = null;
+  let pluginTimer: ReturnType<typeof setTimeout> | undefined;
   let transfers: TransferSummary[] = [];
   let online = new Set<string>();
   let speeds: Record<string, SpeedSample> = {};
@@ -165,7 +169,17 @@
       ? [{ key: 'bt:system', kind: 'bluetooth', name: 'Send via Bluetooth', online: false, verified: false } as Person]
       : []),
   ];
-  $: everyone = [...people, ...nearbyPeople, ...btPeople];
+  $: pluginPeople = (plugins ?? []).flatMap((p) =>
+    p.view.people.map<Person>((d) => ({
+      key: d.to,
+      kind: 'plugin',
+      name: d.name,
+      online: false,
+      verified: false,
+      plugin: { ...d, plugin: p.name },
+    })),
+  );
+  $: everyone = [...people, ...nearbyPeople, ...pluginPeople, ...btPeople];
 
   // ---- transfers ----------------------------------------------------------
 
@@ -280,6 +294,21 @@
     }
   }
 
+  async function loadPlugins() {
+    clearTimeout(pluginTimer);
+    // Fails where there can't be any (phones).
+    plugins = isWeb ? null : await api.pluginList().catch(() => null);
+    if (!plugins) return;
+    pluginNames.set(Object.fromEntries(plugins.map((p) => [p.id, p.name])));
+    // Follow what one is busy with.
+    if (plugins.some((p) => p.view.actions.some((a) => a.busy))) pluginTimer = setTimeout(loadPlugins, 1000);
+  }
+
+  async function pluginAct(p: Plugin, a: PluginAction) {
+    await act(() => api.pluginAct(p.id, a.id));
+    await loadPlugins();
+  }
+
   async function loadAll() {
     try {
       [status, peers, transfers] = await Promise.all([
@@ -291,7 +320,7 @@
       notify('error', `FileShare is not running: ${String(e)}`);
     }
     nearby = await api.listNearbyPeers().catch(() => []);
-    await Promise.all([loadBlip(), loadBluetooth()]);
+    await Promise.all([loadBlip(), loadBluetooth(), loadPlugins()]);
   }
 
   // ---- actions ------------------------------------------------------------
@@ -315,6 +344,8 @@
       } else if (to.kind === 'bluetooth') {
         if (to.bluetooth) await api.sendFiles(`bluetooth://${to.bluetooth.address}`, paths, null, null);
         else await api.bluetoothShare(paths);
+      } else if (to.plugin) {
+        await api.sendFiles(to.plugin.to, paths, null, null);
       } else if (to.kind === 'nearby' && to.record) {
         await api.addPeer(to.record.peer, to.record.addresses, to.record.name);
         await api.sendFiles(to.record.peer, paths, message, fromId);
@@ -472,11 +503,12 @@
       nearby = await api.listNearbyPeers().catch(() => nearby);
       if (ticks % 4 !== 0) return;
       if (blip?.logged_in) blipPeople = await api.blipPeople().catch(() => blipPeople);
-      await loadBluetooth();
+      await Promise.all([loadBluetooth(), loadPlugins()]);
     }, 2000);
   });
 
   onDestroy(() => {
+    clearTimeout(pluginTimer);
     unsubs.forEach((u) => u());
     if (timer) clearInterval(timer);
   });
@@ -589,6 +621,35 @@
             {bt.discovering ? 'Looking for devices nearby that have FileShare open…' : bt.discovery_problem}
           </p>
         {/if}
+
+        {#each plugins ?? [] as plugin (plugin.id)}
+          <h3 class="group-title">{plugin.name}</h3>
+          <div class="group plugin">
+            {#each pluginPeople.filter((p) => plugin.view.people.some((d) => d.to === p.key)) as p (p.key)}
+              <div class="person" class:over={dragOver === p.key} data-drop={p.key}>
+                <button type="button" class="cell tap" onclick={() => pickAndSend(p)}>
+                  <Avatar name={p.name} seed={p.key} size={42} />
+                  <span class="cell-main">
+                    <span class="cell-title">{p.name}</span>
+                    <span class="cell-sub">{p.plugin?.detail}</span>
+                  </span>
+                </button>
+              </div>
+            {/each}
+            {#each [plugin.view.problem, plugin.view.note].filter(Boolean) as line}
+              <p class="muted">{line}</p>
+            {/each}
+            {#each plugin.view.actions.filter((a) => a.on === null) as a (a.id)}
+              <button type="button" class="cell tap" disabled={a.busy} onclick={() => pluginAct(plugin, a)}>
+                <span class="bt-icon"><Icon name="plug" size={20} /></span>
+                <span class="cell-main">
+                  <span class="cell-title">{a.title}</span>
+                  <span class="cell-sub">{a.detail}</span>
+                </span>
+              </button>
+            {/each}
+          </div>
+        {/each}
 
         {#if btShown}
           <h3 class="group-title">Bluetooth</h3>
@@ -713,6 +774,8 @@
     {status}
     {blip}
     onBlipChanged={loadBlip}
+    {plugins}
+    onPluginsChanged={loadPlugins}
     onStatusChanged={async () => {
       status = await api.getStatus().catch(() => status);
     }}
@@ -915,6 +978,11 @@
 
   .empty .btn {
     margin-top: 12px;
+  }
+
+  .plugin p {
+    margin: 12px 16px;
+    font-size: 14px;
   }
 
   .nearby-note {
