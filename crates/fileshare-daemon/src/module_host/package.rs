@@ -1,4 +1,5 @@
 //! Added modules: getting a package and what's in it.
+#![cfg_attr(feature = "app-store", allow(dead_code))]
 
 use super::{wasm, Modules, Runs};
 use fileshare_ipc::{

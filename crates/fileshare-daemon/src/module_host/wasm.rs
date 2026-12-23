@@ -162,6 +162,8 @@ pub fn start(ready: Component, desk: Arc<Desk>, data: PathBuf) -> io::Result<Run
                 () = ending.told.notified() => "it was stopped".into(),
             }
         });
+        // Its file can be deleted from here on: Windows keeps those in use.
+        drop(ready);
         let _ = tx.send(how);
     })?;
     Ok(Running { ended, end })

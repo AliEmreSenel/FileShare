@@ -346,7 +346,6 @@ impl Shared {
         }
     }
 
-    #[cfg(not(feature = "app-store"))]
     fn forget(&self, module: &str) {
         for known in self.transfers.lock().unwrap().values_mut() {
             if known.as_ref().is_some_and(|(p, _)| p == module) {
@@ -377,7 +376,6 @@ async fn keep_running(
     loop {
         let started = Instant::now();
         let ended = run_once(&shared, &manifest, &runs, &slot, stop.as_mut()).await;
-        slot.lock().unwrap().live = None;
         shared.fail(&manifest.id, &format!("{name} stopped."));
         let why = match ended {
             Ok(None) => return,
@@ -410,12 +408,14 @@ async fn ended(running: Option<wasm::Running>) -> String {
     "it closed the connection".into()
 }
 
-/// Start an added module and wait for it to take FileShare's calls.
+/// Start an added module and wait for it to take FileShare's calls. `None`
+/// when told to stop.
 async fn start(
     shared: &Shared,
     manifest: &Manifest,
     package: &Path,
-) -> Result<(Stream, Arc<Desk>, wasm::Running)> {
+    stop: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+) -> Result<Option<(Stream, Arc<Desk>, wasm::Running)>> {
     let failed = |e: String| IpcError::Protocol(e);
     let data = package::data_dir(&shared.dir, &manifest.id);
     std::fs::create_dir_all(&data)?;
@@ -439,14 +439,19 @@ async fn start(
         runtime: tokio::runtime::Handle::current(),
     });
     let mut running = wasm::start(ready, desk.clone(), data)?;
-    tokio::select! {
-        Ok(calls) = calls => Ok((calls, desk, running)),
-        how = running.ended() => Err(failed(how)),
+    let started = tokio::select! {
+        Ok(calls) = calls => return Ok(Some((calls, desk, running))),
+        how = running.ended() => return Err(failed(how)),
         () = tokio::time::sleep(START_WITHIN) => Err(failed("it doesn't answer".into())),
-    }
+        () = stop => Ok(None),
+    };
+    running.end();
+    running.ended().await;
+    started
 }
 
-/// `None` when told to stop, else how it ended.
+/// `None` when told to stop, else how it ended. It's gone by then, and its
+/// files are free.
 async fn run_once(
     shared: &Shared,
     manifest: &Manifest,
@@ -454,30 +459,46 @@ async fn run_once(
     slot: &Mutex<Slot>,
     mut stop: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
 ) -> Result<Option<String>> {
-    let id = &manifest.id;
     let (stream, desk, running): (Stream, _, _) = match runs {
         Runs::Here(guest) => {
             let (ours, theirs) = tokio::io::duplex(64 * 1024);
             tokio::spawn(module::serve(guest.clone(), theirs));
             (Box::new(ours), None, None)
         }
-        Runs::Bundled(package) | Runs::Added(package) => tokio::select! {
-            _ = stop.as_mut() => return Ok(None),
-            started = start(shared, manifest, package) => {
-                let (stream, desk, running) = started?;
-                (stream, Some(desk), Some(running))
+        Runs::Bundled(package) | Runs::Added(package) => {
+            match start(shared, manifest, package, stop.as_mut()).await? {
+                Some((stream, desk, running)) => (stream, Some(desk), Some(running)),
+                None => return Ok(None),
             }
-        },
+        }
     };
+    let stopped = attend(shared, &manifest.id, slot, stream, desk, stop).await;
+    // The stream closes with the link, which is what tells it to finish.
+    slot.lock().unwrap().live = None;
+    let how = ended(running).await;
+    Ok((!stopped?).then_some(how))
+}
+
+/// Talk to a module until it closes the stream, or until told to stop:
+/// `true` then.
+async fn attend(
+    shared: &Shared,
+    id: &str,
+    slot: &Mutex<Slot>,
+    stream: Stream,
+    desk: Option<Arc<Desk>>,
+    mut stop: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+) -> Result<bool> {
     let (tx, mut events) = broadcast::channel(4096);
     let mut told = shared.settings();
     let first = shared.settings_for(desk.as_deref())?;
     let link = tokio::select! {
-        _ = stop.as_mut() => return Ok(None),
+        _ = stop.as_mut() => return Ok(true),
         link = GuestLink::open(stream, tx, &first) => match link {
             Ok(link) => link,
-            Err(e) if running.is_none() => return Err(e),
-            Err(_) => return Ok(Some(ended(running).await)),
+            Err(e) if desk.is_none() => return Err(e),
+            // How it ended says more.
+            Err(_) => return Ok(false),
         },
     };
     let link = Arc::new(Live { link, desk });
@@ -486,7 +507,7 @@ async fn run_once(
         problem: None,
     };
     let mut tick = tokio::time::interval(TICK);
-    let stopped = loop {
+    loop {
         tokio::select! {
             // What it still said comes before its end.
             biased;
@@ -495,10 +516,10 @@ async fn run_once(
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     tracing::warn!(module = id, "missed {n} events");
                 }
-                Err(broadcast::error::RecvError::Closed) => break false,
+                Err(broadcast::error::RecvError::Closed) => return Ok(false),
             },
-            _ = stop.as_mut() => break true,
-            _ = link.closed() => break false,
+            _ = stop.as_mut() => return Ok(true),
+            _ = link.closed() => return Ok(false),
             _ = tick.tick() => {
                 let now = shared.settings();
                 if now != told {
@@ -508,12 +529,7 @@ async fn run_once(
                 }
             }
         }
-    };
-    // The stream closes with the link, which is what tells it to finish.
-    slot.lock().unwrap().live = None;
-    drop(link);
-    let how = ended(running).await;
-    Ok((!stopped).then_some(how))
+    }
 }
 
 #[async_trait]

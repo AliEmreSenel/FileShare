@@ -334,8 +334,21 @@ async fn modules_are_added_run_restarted_and_removed() {
     assert!(stuck.is_err());
     removed.expect("removed in time").unwrap();
     assert_eq!(list().await, json!([]));
-    let left = std::fs::read_dir(dir.path().join("state/modules")).unwrap();
-    assert_eq!(left.count(), 0);
+    let left = || {
+        let all = std::fs::read_dir(dir.path().join("state/modules")).unwrap();
+        all.map(|e| e.unwrap().file_name()).collect::<Vec<_>>()
+    };
+    assert!(left().is_empty(), "{:?}", left());
+
+    // So can one that's still starting.
+    let offer = call("module.fetch", json!({ "from": package }))
+        .await
+        .unwrap();
+    call("module.install", json!({ "token": offer["token"] }))
+        .await
+        .unwrap();
+    call("module.remove", json!({"id": "echo"})).await.unwrap();
+    assert!(left().is_empty(), "{:?}", left());
     daemon.shutdown();
 }
 

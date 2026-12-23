@@ -51,10 +51,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Workspace tests
-        run: cargo test --workspace --locked --no-fail-fast
+        shell: bash
+        run: cargo test --workspace --locked --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/tests.log"
+
+      # Again, as it's far up in the log.
+      - name: What failed
+        if: failure()
+        shell: bash
+        run: grep -aE -A8 "panicked at|\.\.\. FAILED" "$RUNNER_TEMP/tests.log" || true
 
       - name: Workspace clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: The version for the App Store
+        if: runner.os == 'Linux'
+        run: cargo clippy -p fileshare-daemon --features app-store --locked -- -D warnings
 
       - name: What modules are written with, as WebAssembly
         # The same everywhere, and Apple's clang can't make it.
