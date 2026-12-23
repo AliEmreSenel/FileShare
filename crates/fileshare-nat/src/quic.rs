@@ -11,6 +11,7 @@ use std::{
 
 use async_trait::async_trait;
 use fileshare_core::{
+    interface::{name_of, route_to, Interface},
     transport::{Address, Link, LinkInfo, Listener, Transport},
     Error, Result,
 };
@@ -82,18 +83,15 @@ impl Transport for QuicTransport {
     }
 
     async fn dial(&self, addr: &Address) -> Result<Link> {
-        let target = addr
-            .as_str()
-            .strip_prefix("quic://")
-            .and_then(|value| value.parse::<SocketAddr>().ok())
-            .filter(|target| target.port() != 0 && !target.ip().is_unspecified())
-            .ok_or_else(|| Error::malformed("expected quic://ip:port"))?;
-        let connection = self.path.connect(target, false).await?;
-        let (send, receive) = timeout(LINK_TIMEOUT, connection.open_bi())
-            .await
-            .map_err(|_| Error::Timeout)?
-            .map_err(link_error)?;
-        Ok(make_link(connection, send, receive, "quic", false, None))
+        self.path.dial(target(addr)?).await
+    }
+
+    async fn dial_from(&self, addr: &Address, from: &Interface) -> Result<Link> {
+        let target = target(addr)?;
+        let socket = from.socket(target, socket2::Type::DGRAM)?;
+        let socket = NativeSocket::new(socket, false)?;
+        let path = QuicPath::new(Arc::new(socket), false)?;
+        path.dial(target).await
     }
 
     async fn listen(&self) -> Result<Box<dyn Listener>> {
@@ -119,6 +117,14 @@ impl Transport for QuicTransport {
             _path: self.path.clone(),
         }))
     }
+}
+
+fn target(addr: &Address) -> Result<SocketAddr> {
+    addr.as_str()
+        .strip_prefix("quic://")
+        .and_then(|value| value.parse::<SocketAddr>().ok())
+        .filter(|target| target.port() != 0 && !target.ip().is_unspecified())
+        .ok_or_else(|| Error::malformed("expected quic://ip:port"))
 }
 
 struct QuicListener {
@@ -252,6 +258,23 @@ impl QuicPath {
         self.socket.prefer_source(target, ip)
     }
 
+    async fn dial(self: &Arc<Self>, target: SocketAddr) -> Result<Link> {
+        let connection = self.connect(target, false).await?;
+        let (send, receive) = timeout(LINK_TIMEOUT, connection.open_bi())
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(link_error)?;
+        let keep = Keep::Path(self.clone());
+        Ok(make_link(
+            connection,
+            send,
+            receive,
+            "quic",
+            false,
+            Some(keep),
+        ))
+    }
+
     pub async fn connect(&self, target: SocketAddr, ice: bool) -> Result<Connection> {
         let target = canonical(target);
         let local = self.hub.local_addr()?;
@@ -315,7 +338,7 @@ impl QuicPath {
             receive,
             "ice",
             remote_relayed || self.relayed,
-            source_hint,
+            source_hint.map(Keep::Source),
         ))
     }
 }
@@ -420,20 +443,24 @@ fn make_link(
     receive: RecvStream,
     transport: &str,
     relayed: bool,
-    source_hint: Option<SourceHint>,
+    keep: Option<Keep>,
 ) -> Link {
-    let remote = canonical(connection.remote_address()).to_string();
+    let remote = canonical(connection.remote_address());
+    // Only known for connections taken.
+    let local = connection.local_ip().or_else(|| route_to(remote));
+    let via = local.and_then(name_of);
     Link {
         io: Box::new(Bidi {
             send,
             receive,
             _connection: connection,
-            _source_hint: source_hint,
+            _keep: keep,
         }),
         info: LinkInfo {
             transport: transport.into(),
-            remote,
+            remote: remote.to_string(),
             relayed,
+            via,
         },
     }
 }
@@ -442,7 +469,13 @@ struct Bidi {
     send: SendStream,
     receive: RecvStream,
     _connection: Connection,
-    _source_hint: Option<SourceHint>,
+    _keep: Option<Keep>,
+}
+
+/// What a link needs for as long as it is open.
+enum Keep {
+    Source(#[allow(dead_code)] SourceHint),
+    Path(#[allow(dead_code)] Arc<QuicPath>),
 }
 
 impl AsyncRead for Bidi {

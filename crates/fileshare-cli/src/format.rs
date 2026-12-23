@@ -417,7 +417,9 @@ pub fn format_full_offer(
             .iter()
             .map(|p| {
                 let kind = if p.relayed { "relayed" } else { "direct" };
-                format!("{kind} via {} ({})", p.transport, p.remote)
+                let from = p.via.iter().map(|i| format!(" from {i}"));
+                let from: String = from.collect();
+                format!("{kind} via {}{from} ({})", p.transport, p.remote)
             })
             .collect();
         out.push_str(&format!("Paths:       {}\n", pdesc.join(", ")));

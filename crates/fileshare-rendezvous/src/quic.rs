@@ -2,7 +2,11 @@
 
 use crate::proto::{HubFrame, HubTransportError, MAX_RELAY_FRAME_BYTES, MAX_TEXT_FRAME_BYTES};
 use crate::server::Hub;
-use fileshare_core::{id::PeerId, Error, Identity, Result};
+use fileshare_core::{
+    id::PeerId,
+    interface::{route_to, Interface},
+    Error, Identity, Result,
+};
 use futures::{channel::mpsc as fmpsc, Sink, Stream, StreamExt};
 use quinn::{
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
@@ -718,6 +722,7 @@ async fn read_host_preamble(recv: &mut RecvStream) -> Result<String> {
 pub(crate) struct QuicConnectResult {
     pub stream: HubQuicStream,
     pub captured_spki: Arc<Mutex<Option<[u8; 32]>>>,
+    pub local_ip: Option<IpAddr>,
 }
 
 /// Connect to a QUIC rendezvous/relay server (`quic://host[:port]`).
@@ -727,6 +732,7 @@ pub(crate) async fn connect_quic(
     expected_server: Option<PeerId>,
     custom_tls: Option<Arc<rustls::ClientConfig>>,
     connect_timeout: Duration,
+    from: Option<&Interface>,
 ) -> Result<QuicConnectResult> {
     let port = url.port().unwrap_or(4433);
     let host_str = url
@@ -738,12 +744,16 @@ pub(crate) async fn connect_quic(
         .next()
         .ok_or_else(|| Error::NotFound(format!("cannot resolve {host_clean}:{port}")))?;
 
-    let bind_addr = if target.is_ipv6() {
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-    } else {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    let mut endpoint = match from {
+        Some(from) => Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            from.socket(target, socket2::Type::DGRAM)?.into(),
+            Arc::new(quinn::TokioRuntime),
+        )?,
+        None if target.is_ipv6() => Endpoint::client((Ipv6Addr::UNSPECIFIED, 0).into())?,
+        None => Endpoint::client((Ipv4Addr::UNSPECIFIED, 0).into())?,
     };
-    let mut endpoint = Endpoint::client(bind_addr)?;
 
     let captured_spki = Arc::new(Mutex::new(None));
     let tls = match custom_tls {
@@ -804,6 +814,7 @@ pub(crate) async fn connect_quic(
         .map_err(|e| Error::Io(std::io::Error::other(e)))?;
 
     Ok(QuicConnectResult {
+        local_ip: route_to(target),
         stream: HubQuicStream::new(send, recv, Some(conn), Some(endpoint)),
         captured_spki,
     })

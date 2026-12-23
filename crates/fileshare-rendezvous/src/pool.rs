@@ -19,6 +19,7 @@ use crate::{
 use async_trait::async_trait;
 use fileshare_core::{
     id::PeerId,
+    interface::Interface,
     transport::{Address, Link, Listener, Transport},
     Error, Identity, Result,
 };
@@ -242,6 +243,11 @@ impl RelayPool {
         if !listening {
             return Ok(client);
         }
+        self.accept_from(&client);
+        Ok(client)
+    }
+
+    fn accept_from(&self, client: &RendezvousClient) {
         let (c, tx) = (client.clone(), self.inner.inbound_tx.clone());
         tokio::spawn(async move {
             let Ok(mut l) = c.listen().await else { return };
@@ -251,7 +257,6 @@ impl RelayPool {
                 }
             }
         });
-        Ok(client)
     }
 
     /// Stop using the relay at `url`.
@@ -482,7 +487,8 @@ pub async fn describe_relay_pinned(
         let captured_spki: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(None));
         let first = match parsed.scheme() {
             "quic" => {
-                let mut res = connect_quic(&parsed, &authority, expected, None, timeout).await?;
+                let mut res =
+                    connect_quic(&parsed, &authority, expected, None, timeout, None).await?;
                 let first = res.stream.next().await.ok_or(Error::Closed)?;
                 *captured_spki.lock().unwrap() = *res.captured_spki.lock().unwrap();
                 first.map_err(|e| Error::Io(std::io::Error::other(e)))?
@@ -615,6 +621,28 @@ impl Transport for RelayPool {
         // The client only understands `<authority>/<peer>`.
         let plain = RelayTarget { relay: None, ..t };
         client.dial(&plain.to_address()).await
+    }
+
+    async fn dial_from(&self, addr: &Address, from: &Interface) -> Result<Link> {
+        let t = RelayTarget::parse(addr)?;
+        let mut config = self.config_for(&t.ws_url(), t.relay);
+        config.interface = Some(from.clone());
+        let identity = self.inner.identity.clone();
+        let client = RendezvousClient::connect_with_config(config, identity).await?;
+        // A relay hands new links to the device's latest connection.
+        let is_listening = {
+            let clients = self.inner.clients.lock().unwrap();
+            clients.get(&t.key()).is_some_and(|e| e.listening)
+        };
+        if is_listening {
+            self.accept_from(&client);
+        }
+        let plain = RelayTarget { relay: None, ..t };
+        let link = client.dial(&plain.to_address()).await;
+        if link.is_err() {
+            client.shutdown();
+        }
+        link
     }
 
     async fn listen(&self) -> Result<Box<dyn Listener>> {

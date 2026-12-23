@@ -95,6 +95,11 @@ impl NativeSocket {
         }
         socket.set_nonblocking(true)?;
         socket.bind(&addr.into())?;
+        Self::new(socket, dual_stack)
+    }
+
+    /// Use a bound, non-blocking UDP socket.
+    pub fn new(socket: Socket, dual_stack: bool) -> io::Result<Self> {
         let socket: std::net::UdpSocket = socket.into();
         let state = UdpSocketState::new((&socket).into())?;
         Ok(Self {

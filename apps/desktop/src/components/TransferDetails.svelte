@@ -6,7 +6,7 @@
   // but unconfirmed, copied from identical ones, or lost with a failed file.
   import { onDestroy } from 'svelte';
   import { api, baseName, isWeb } from '../lib/api';
-  import { formatBytes, formatEta, formatLimit, formatSpeed, hashingText, LIMIT_PRESETS } from '../lib/format';
+  import { formatBytes, formatEta, formatLimit, formatSpeed, hashingText, LIMIT_PRESETS, transportName } from '../lib/format';
   import type { TransferMap, TransferSummary } from '../lib/types';
 
   export let t: TransferSummary;
@@ -192,8 +192,8 @@
     {#each t.paths as p}
       <div class="cell">
         <span class="cell-main">
-          <span class="cell-title">{p.relayed ? 'Through a relay' : 'Direct'} · {p.transport}</span>
-          <span class="cell-sub mono">{p.remote}</span>
+          <span class="cell-title">{p.relayed ? 'Through a relay' : 'Direct'} · {transportName(p.transport)}</span>
+          <span class="cell-sub mono">{p.remote}{p.via ? ` via ${p.via}` : ''}</span>
         </span>
       </div>
     {/each}

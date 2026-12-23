@@ -1899,6 +1899,7 @@ mod tests {
                 transport: "tcp".into(),
                 remote: "tcp://127.0.0.1:7000".into(),
                 relayed: false,
+                via: None,
             }],
             created_at: 1,
             paused_reason: None,

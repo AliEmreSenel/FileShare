@@ -21,6 +21,7 @@ pub mod activity;
 pub mod events;
 mod fsio;
 mod limits;
+mod paths;
 pub use fsio::unique_path;
 pub use limits::SharedPolicy;
 
@@ -32,11 +33,13 @@ pub use events::{
 use self::activity::{meter, Io};
 
 use self::limits::{tightest, Bucket};
+use self::paths::{Kind, Lane, Speed};
 use crate::{
     cdc,
     crypto::{self, HandshakeParams, PakeCode, SecureChannel, SecureSuite},
     discovery::{Discovery, DiscoverySet, PeerRecord, SignedPeerRecord},
     id::PeerId,
+    interface::Interface,
     manifest::{self, FileEntry, Hash, Manifest, SignedManifest, TransferId},
     retry::Backoff,
     sealed,
@@ -52,11 +55,11 @@ use crate::{
     Error, Identity, Result, FEATURE_CDC, PROTOCOL_VERSION, PROTOCOL_VERSION_CDC,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{hash_map::Entry, HashMap, HashSet},
     fs::File,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU64, AtomicU8, Ordering},
         Arc, Mutex, RwLock,
     },
     time::Duration,
@@ -117,6 +120,9 @@ pub struct NodeConfig {
     /// transfers until an unmetered one is back, unless a transfer is
     /// allowed to use it.
     pub pause_on_metered: bool,
+    /// The network interfaces a transfer may use side by side. Called off
+    /// the async threads.
+    pub interfaces: fn() -> Vec<Interface>,
 }
 
 impl NodeConfig {
@@ -146,6 +152,7 @@ impl NodeConfig {
             probe_timeout: Duration::from_secs(4),
             limits: RateLimits::default(),
             pause_on_metered: false,
+            interfaces: crate::interface::interfaces,
         }
     }
 }
@@ -361,6 +368,8 @@ struct State {
     peers: HashMap<PeerId, PeerEntry>,
     dialing: HashSet<PeerId>,
     backoff: HashMap<PeerId, (Backoff, Instant)>,
+    /// When to try again for more paths to a connected device.
+    widen: HashMap<PeerId, (Backoff, Instant)>,
     next_sess: u64,
     /// Per-peer speed limit buckets.
     peer_up: HashMap<PeerId, Bucket>,
@@ -391,7 +400,10 @@ struct Sess {
     /// The latest answer to a network-change probe (see `PROBE_PING`).
     /// Starts at the session's birth: one opened after a probe began is
     /// on a working path.
-    probe_ack: Arc<std::sync::atomic::AtomicU64>,
+    probe_ack: Arc<AtomicU64>,
+    speed: Arc<Mutex<Speed>>,
+    /// When a transfer last needed this path.
+    used: Instant,
 }
 
 /// Pings sent when the network changes carry this bit plus when the probe
@@ -402,6 +414,80 @@ const PROBE_PING: u64 = 1 << 63;
 impl State {
     fn sessions(&self, p: &PeerId) -> &[Sess] {
         self.sessions.get(p).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+    /// Devices to look for more paths to: those with files on the move.
+    /// Also lets go of Bluetooth links no transfer needs any more, which
+    /// would only drain batteries.
+    fn more_paths(&mut self, me: PeerId, now: Instant, cfg: &NodeConfig) -> Vec<PeerId> {
+        let mut busy: HashMap<PeerId, bool> = HashMap::new();
+        for t in self.transfers.values() {
+            if !t.rec.status.is_terminal() {
+                let moving = t.rec.status == Status::Active && !t.local_paused();
+                *busy.entry(t.rec.peer).or_default() |= moving && !t.rec.paused_remote;
+            }
+        }
+        self.widen.retain(|p, _| busy.contains_key(p));
+        for (p, list) in &mut self.sessions {
+            for s in list {
+                if busy.contains_key(p) || Kind::of(&s.info) != Kind::Nearby {
+                    s.used = now;
+                } else if now.duration_since(s.used) > NEARBY_IDLE {
+                    let _ = s.close.send(true);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (p, _) in busy.into_iter().filter(|(_, moving)| *moving) {
+            let has = self.sessions(&p).len();
+            if !(1..cfg.max_sessions_per_peer).contains(&has) || self.dialing.contains(&p) {
+                continue;
+            }
+            // Both sides want this. One goes first, or there would be two of
+            // each path.
+            let first = if me < p { now } else { now + WIDEN_SECOND };
+            let (backoff, at) = self.widen.entry(p).or_insert_with(|| {
+                (
+                    Backoff::new(cfg.reconnect_base.max(WIDEN), cfg.reconnect_max),
+                    first,
+                )
+            });
+            if *at <= now {
+                *at = now + backoff.next_delay();
+                self.dialing.insert(p);
+                out.push(p);
+            }
+        }
+        out
+    }
+    /// How busy each session to `p` is. Chunks asked of one that went
+    /// silent, while another delivers, are up for asking again.
+    fn lanes(&mut self, p: &PeerId, sessions: &[Sess], now: Instant) -> Vec<Lane> {
+        let mut load: HashMap<u64, (usize, u64)> = HashMap::new();
+        let ours = || self.transfers.values().filter(|t| t.rec.peer == *p);
+        for c in ours().flat_map(|t| t.inflight.values()) {
+            let l = load.entry(c.sess).or_default();
+            l.0 += 1;
+            l.1 += c.len;
+        }
+        let mut lanes: Vec<Lane> = sessions
+            .iter()
+            .map(|s| {
+                let (chunks, queued) = load.get(&s.id).copied().unwrap_or_default();
+                Lane::new(s.id, &s.speed.lock().unwrap(), now, chunks, queued)
+            })
+            .collect();
+        if lanes.iter().all(|l| l.silent || l.benched) {
+            return lanes;
+        }
+        for (l, s) in lanes.iter_mut().zip(sessions).filter(|(l, _)| l.silent) {
+            let mut speed = s.speed.lock().unwrap();
+            speed.bench(now);
+            *l = Lane::new(s.id, &speed, now, 0, 0);
+            for t in self.transfers.values_mut().filter(|t| t.rec.peer == *p) {
+                t.inflight.retain(|_, c| c.sess != s.id);
+            }
+        }
+        lanes
     }
     fn send_peer(&self, p: &PeerId, m: Msg) -> bool {
         match self.sessions(p).first() {
@@ -807,7 +893,7 @@ impl Node {
                     let node = node.clone();
                     async move {
                         tokio::time::sleep(Duration::from_millis(delay)).await;
-                        node.dial_link(&a).await
+                        node.dial_link(&a, None).await
                     }
                 })
                 .collect();
@@ -1001,15 +1087,19 @@ impl Node {
     }
 
     /// Open a transport link to `addr`, without a handshake.
-    async fn dial_link(&self, addr: &Address) -> Result<Link> {
+    async fn dial_link(&self, addr: &Address, from: Option<&Interface>) -> Result<Link> {
         let started = Instant::now();
         let link_res = tokio::time::timeout(
             self.inner.cfg.dial_timeout,
-            self.inner.transports.dial(addr),
+            self.inner.transports.dial(addr, from),
         )
         .await
         .map_err(|_| Error::Timeout)
         .and_then(|r| r);
+        if from.is_some() {
+            // Says little about the address: not every network leads there.
+            return link_res;
+        }
         self.inner.transports.note_dial_outcome(
             addr,
             link_res.is_ok(),
@@ -1018,8 +1108,13 @@ impl Node {
         link_res
     }
 
-    async fn dial_one(&self, addr: &Address, p: &HandshakeParams) -> Result<SecureChannel> {
-        let link = self.dial_link(addr).await?;
+    async fn dial_one(
+        &self,
+        addr: &Address,
+        from: Option<&Interface>,
+        p: &HandshakeParams,
+    ) -> Result<SecureChannel> {
+        let link = self.dial_link(addr, from).await?;
         tokio::time::timeout(
             self.inner.cfg.handshake_timeout,
             crypto::connect(&self.inner.suites, link, &self.inner.identity, p),
@@ -1030,7 +1125,12 @@ impl Node {
 
     /// Dial all candidate addresses concurrently; first authenticated
     /// session wins (happy-eyeballs across IPs, transports and relays).
-    async fn dial_any(&self, addrs: &[Address], p: &HandshakeParams) -> Result<SecureChannel> {
+    async fn dial_any(
+        &self,
+        addrs: &[Address],
+        from: Option<&Interface>,
+        p: &HandshakeParams,
+    ) -> Result<SecureChannel> {
         use futures::stream::{FuturesUnordered, StreamExt};
         let mut futs = FuturesUnordered::new();
         for (a, delay_ms) in self.dial_plan(addrs) {
@@ -1041,7 +1141,7 @@ impl Node {
                 if delay_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 }
-                n.dial_one(&a, &p).await
+                n.dial_one(&a, from, &p).await
             });
         }
         let mut last = Error::NotFound("no dialable address".into());
@@ -1108,6 +1208,14 @@ impl Node {
         if self.is_blocked(&peer) {
             return Err(Error::Auth("this device is blocked".into()));
         }
+        let addrs = self.addresses_of(peer).await;
+        let ch = self.dial_peer(peer, &addrs, None).await?;
+        self.register_session(ch);
+        Ok(())
+    }
+
+    /// Every address known for `peer`, looked up again.
+    async fn addresses_of(&self, peer: PeerId) -> Vec<Address> {
         let mut addrs = {
             let st = self.inner.st.lock().unwrap();
             st.peers
@@ -1124,17 +1232,55 @@ impl Node {
             }
             self.add_peer_record(&r);
         }
-        let ch = self
-            .dial_any(
-                &addrs,
-                &HandshakeParams {
-                    expect: Some(peer),
-                    pake: None,
-                },
-            )
-            .await?;
-        self.register_session(ch);
-        Ok(())
+        addrs
+    }
+
+    /// Open the paths that are missing to a device that is connected already.
+    async fn add_paths(&self, peer: PeerId) {
+        let source = self.inner.cfg.interfaces;
+        let found = tokio::task::spawn_blocking(source).await;
+        let mut interfaces = found.unwrap_or_default();
+        if self.inner.policy.pause_on_metered() {
+            interfaces.retain(|i| !i.metered);
+        }
+        let wanted = |addrs: Option<&[Address]>| {
+            let st = self.inner.st.lock().unwrap();
+            let have: Vec<_> = st.sessions(&peer).iter().map(|s| s.info.clone()).collect();
+            let known = st.peers.get(&peer).map(|e| e.addresses.as_slice());
+            let addrs = addrs.or(known).unwrap_or_default();
+            paths::wanted(&have, addrs.iter(), &interfaces)
+        };
+        if wanted(None).is_empty() {
+            return;
+        }
+        let mut addrs = self.addresses_of(peer).await;
+        // The best relays first: there may not be room for all.
+        addrs.sort_by_key(|a| std::cmp::Reverse(self.inner.transports.address_priority(a)));
+        let wants = wanted(Some(&addrs));
+        let dials = wants.iter().map(|w| async {
+            let mut some = addrs.clone();
+            some.retain(|a| w.suits(a));
+            if let Ok(ch) = self.dial_peer(peer, &some, w.from()).await {
+                let max = self.inner.cfg.max_sessions_per_peer;
+                if self.inner.st.lock().unwrap().sessions(&peer).len() < max {
+                    self.register_session(ch);
+                }
+            }
+        });
+        futures::future::join_all(dials).await;
+    }
+
+    async fn dial_peer(
+        &self,
+        peer: PeerId,
+        addrs: &[Address],
+        from: Option<&Interface>,
+    ) -> Result<SecureChannel> {
+        let p = HandshakeParams {
+            expect: Some(peer),
+            pake: None,
+        };
+        self.dial_any(addrs, from, &p).await
     }
 
     fn is_shut_down(&self) -> bool {
@@ -1158,6 +1304,7 @@ impl Node {
             info,
             tx,
             rx,
+            received,
             ..
         } = ch;
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
@@ -1166,7 +1313,7 @@ impl Node {
         let (close_tx, close_rx) = watch::channel(false);
         let queued: Queued = Arc::default();
         let feats = Arc::new(AtomicU8::new(0));
-        let probe_ack = Arc::new(std::sync::atomic::AtomicU64::new(
+        let probe_ack = Arc::new(AtomicU64::new(
             PROBE_PING | self.inner.epoch.elapsed().as_millis() as u64,
         ));
         let sid;
@@ -1177,8 +1324,9 @@ impl Node {
             sid = st.next_sess;
             let list = st.sessions.entry(remote).or_default();
             if list.len() >= self.inner.cfg.max_sessions_per_peer {
-                let old = list.remove(0);
-                let _ = old.close.send(true);
+                if let Some(i) = (0..list.len()).min_by_key(|&i| list[i].id) {
+                    let _ = list.remove(i).close.send(true);
+                }
             }
             list.push(Sess {
                 id: sid,
@@ -1187,7 +1335,11 @@ impl Node {
                 close: close_tx,
                 feats: feats.clone(),
                 probe_ack: probe_ack.clone(),
+                speed: Arc::new(Mutex::new(Speed::new(received.clone()))),
+                used: Instant::now(),
             });
+            // Best kind first: control messages take the first.
+            list.sort_by_key(|s| Kind::of(&s.info));
             st.backoff.remove(&remote);
             if let Some(e) = st.peers.get_mut(&remote) {
                 e.last_seen = crate::store::now_secs();
@@ -1324,12 +1476,12 @@ impl Node {
             let reason = loop {
                 let frame = tokio::select! {
                     _ = rclose.changed() => break "closed locally".to_string(),
-                    r = tokio::time::timeout(idle, rx.recv()) => r,
+                    r = next_message(rx.as_mut(), &received, idle) => r,
                 };
                 let bytes = match frame {
-                    Err(_) => break "idle timeout".to_string(),
-                    Ok(Err(e)) => break e.to_string(),
-                    Ok(Ok(b)) => b,
+                    None => break "idle timeout".to_string(),
+                    Some(Err(e)) => break e.to_string(),
+                    Some(Ok(b)) => b,
                 };
                 meter().add(Io::NetIn, bytes.len());
                 let msg = match Msg::decode(&bytes) {
@@ -1382,9 +1534,19 @@ impl Node {
         }
         // Requests outstanding on the dead session are re-issued at once.
         for t in st.transfers.values_mut().filter(|t| t.rec.peer == peer) {
-            t.inflight.retain(|_, (_, s)| *s != sid);
+            t.inflight.retain(|_, c| c.sess != sid);
             t.hash_inflight.retain(|_, (_, s)| *s != sid);
         }
+        // What was said on it may be lost: say where we are on another.
+        if let Some(s) = st.sessions(&peer).first().cloned() {
+            for t in st.transfers.values_mut().filter(|t| t.rec.peer == peer) {
+                for m in t.on_session_up() {
+                    let _ = s.ctl.send(m);
+                }
+            }
+        }
+        // Look for a replacement soon.
+        st.widen.remove(&peer);
         drop(st);
         tracing::debug!("session {sid} to {peer:?} down: {reason}");
         self.emit(Event::SessionDown { peer, reason });
@@ -2086,6 +2248,15 @@ impl Node {
         wire: usize,
     ) {
         let r = self.with_transfer(&ctx.peer, &id, |st, id| {
+            if let Some(s) = st.sessions(&ctx.peer).iter().find(|s| s.id == ctx.sid) {
+                let mut speed = s.speed.lock().unwrap();
+                let asked = st
+                    .transfers
+                    .get(&id)
+                    .and_then(|t| t.inflight.get(&(file, index)));
+                let asked = asked.filter(|c| c.sess == ctx.sid).map(|c| c.at);
+                speed.arrived(Instant::now(), data.len() as u64, asked);
+            }
             let t = st.transfers.get_mut(&id).unwrap();
             t.wire_bytes += wire as u64;
             t.raw_bytes += data.len() as u64;
@@ -2408,6 +2579,7 @@ impl Node {
                 let peer_limit = st.peers.get(peer).and_then(|p| p.limits.download);
                 let now = Instant::now();
                 let st = &mut *st;
+                let mut lanes = st.lanes(peer, &sessions, now);
                 for id in ids {
                     let t = st.transfers.get_mut(&id).unwrap();
                     // Download limits pace what we ask for: the sender only
@@ -2420,7 +2592,7 @@ impl Node {
                     ]);
                     let budget = allowance.map(|a| if a > 0.0 { a.ceil() as u64 } else { 0 });
                     let mut requested = 0u64;
-                    for (si, m) in t.pump(&self.inner.cfg, &sessions, budget, &mut requested) {
+                    for (si, m) in t.pump(&self.inner.cfg, &mut lanes, budget, &mut requested) {
                         let _ = sessions[si].ctl.send(m);
                     }
                     if requested > 0 {
@@ -2430,6 +2602,11 @@ impl Node {
                     }
                     for out in t.copy_duplicates(&self.inner.cfg, self.inner.store.as_ref()) {
                         outcomes.push((id, out));
+                    }
+                }
+                for (l, s) in lanes.iter().zip(&sessions) {
+                    if l.was_idle && l.chunks > 0 {
+                        s.speed.lock().unwrap().asked(now);
                     }
                 }
                 outcomes
@@ -2481,7 +2658,10 @@ impl Node {
                     let st = self.inner.st.lock().unwrap();
                     for s in st.sessions.values().flatten() {
                         // A live path answers the probe's own Ping.
-                        if s.probe_ack.load(Ordering::Relaxed) < PROBE_PING | since_ms {
+                        // Bluetooth isn't on the network that changed.
+                        if Kind::of(&s.info) != Kind::Nearby
+                            && s.probe_ack.load(Ordering::Relaxed) < PROBE_PING | since_ms
+                        {
                             let _ = s.close.send(true);
                         }
                     }
@@ -2544,6 +2724,7 @@ impl Node {
         {
             let mut st = self.inner.st.lock().unwrap();
             st.backoff.clear();
+            st.widen.clear();
             let mut n = 0u64;
             for s in st.sessions.values().flatten() {
                 n += 1;
@@ -2580,12 +2761,16 @@ impl Node {
         }
         let now = Instant::now();
         let mut to_dial = Vec::new();
+        let to_widen;
         let mut peers_to_pump = HashSet::new();
         {
             let mut st = self.inner.st.lock().unwrap();
             let timeout = self.inner.cfg.request_timeout;
             let st = &mut *st;
             let node_limit = self.inner.policy.limits().download.is_some();
+            for s in st.sessions.values().flatten() {
+                s.speed.lock().unwrap().look(now);
+            }
             for t in st.transfers.values_mut() {
                 // A download held back by a speed limit asks for more as its
                 // allowance comes back.
@@ -2599,8 +2784,14 @@ impl Node {
                     peers_to_pump.insert(t.rec.peer);
                 }
                 let before = t.inflight.len() + t.hash_inflight.len();
-                t.inflight
-                    .retain(|_, (at, _)| now.duration_since(*at) < timeout);
+                let paths = st.sessions.get(&t.rec.peer).map_or(&[][..], |s| s);
+                t.inflight.retain(|_, c| {
+                    now < c.until
+                        || paths.iter().any(|s| {
+                            let speed = s.speed.lock().unwrap();
+                            s.id == c.sess && speed.is_coming(now, c.at, timeout)
+                        })
+                });
                 t.hash_inflight
                     .retain(|_, (at, _)| now.duration_since(*at) < timeout);
                 // Requests timed out, or an active download has nothing in
@@ -2611,7 +2802,10 @@ impl Node {
                     && !t.rec.paused_remote
                     && t.inflight.is_empty()
                     && t.hash_inflight.is_empty();
-                if idle || before != t.inflight.len() + t.hash_inflight.len() {
+                // Several paths: see whether one has gone silent.
+                let several = !t.inflight.is_empty()
+                    && st.sessions.get(&t.rec.peer).is_some_and(|s| s.len() > 1);
+                if idle || several || before != t.inflight.len() + t.hash_inflight.len() {
                     peers_to_pump.insert(t.rec.peer);
                 }
                 t.maybe_flush(false, self.inner.store.as_ref());
@@ -2668,6 +2862,7 @@ impl Node {
                     to_dial.push(p);
                 }
             }
+            to_widen = st.more_paths(self.peer_id(), now, &self.inner.cfg);
         }
         self.update_holds();
         for p in peers_to_pump {
@@ -2690,6 +2885,13 @@ impl Node {
                     entry.1 = Instant::now() + d;
                     tracing::debug!("reconnect to {p:?} failed ({e}); retry in {d:?}");
                 }
+            });
+        }
+        for p in to_widen {
+            let n = self.clone();
+            tokio::spawn(async move {
+                n.add_paths(p).await;
+                n.inner.st.lock().unwrap().dialing.remove(&p);
             });
         }
     }
@@ -4229,17 +4431,48 @@ impl Node {
     }
 }
 
+/// The next message on a session. None: not a byte came for `idle`.
+async fn next_message(
+    rx: &mut dyn crypto::FrameReceiver,
+    received: &AtomicU64,
+    idle: Duration,
+) -> Option<Result<Vec<u8>>> {
+    let mut message = rx.recv();
+    loop {
+        let before = received.load(Ordering::Relaxed);
+        match tokio::time::timeout(idle, &mut message).await {
+            Ok(m) => return Some(m),
+            Err(_) if received.load(Ordering::Relaxed) == before => return None,
+            Err(_) => {}
+        }
+    }
+}
+
+/// A chunk asked for: of which session, and when to ask again.
+struct InFlight {
+    at: Instant,
+    until: Instant,
+    sess: u64,
+    len: u64,
+}
+
 struct SessCtx {
     peer: PeerId,
-    #[allow(dead_code)]
     sid: u64,
     ctl: mpsc::UnboundedSender<Msg>,
     serve: mpsc::UnboundedSender<ServeReq>,
     queued: Queued,
     /// What the peer said it supports in its Hello (FEAT_* bits).
     feats: Arc<AtomicU8>,
-    probe_ack: Arc<std::sync::atomic::AtomicU64>,
+    probe_ack: Arc<AtomicU64>,
 }
+
+/// First try for more paths to a connected device, then less often.
+const WIDEN: Duration = Duration::from_secs(5);
+/// How much later the second of the two devices first tries.
+const WIDEN_SECOND: Duration = Duration::from_secs(4);
+/// How long a Bluetooth link stays after its last transfer.
+const NEARBY_IDLE: Duration = Duration::from_secs(30);
 
 const FEAT_ZSTD: u8 = 1;
 const FEAT_HAVE: u8 = 2;
@@ -4391,9 +4624,8 @@ struct Transfer {
     /// Receiver: chunks filled by copying, per file, and their bytes.
     deduped: Vec<Option<Bitmap>>,
     dedup_bytes: u64,
-    inflight: HashMap<(u32, u64), (Instant, u64)>,
+    inflight: HashMap<(u32, u64), InFlight>,
     hash_inflight: HashMap<u32, (Instant, u64)>,
-    rr: usize,
     last_progress: Option<Instant>,
     /// After a local pause or resume, when to repeat our pause state. A
     /// Pause and a later Resume can be reordered across two sessions, or the
@@ -4492,7 +4724,6 @@ impl Transfer {
             dedup_bytes: 0,
             inflight: HashMap::new(),
             hash_inflight: HashMap::new(),
-            rr: 0,
             pause_reassert: None,
             last_progress: None,
             bucket: Bucket::default(),
@@ -5053,14 +5284,14 @@ impl Transfer {
         Ok(())
     }
 
-    /// Decide what to request next. Returns (session index, message) pairs.
-    /// Ask for the next chunks, highest priority files first. `byte_budget`
+    /// Decide what to request next, highest priority files first, and from
+    /// which path. Returns (session index, message) pairs. `byte_budget`
     /// caps the bytes requested (speed limits); what was asked for is added
     /// to `requested`.
     fn pump(
         &mut self,
         cfg: &NodeConfig,
-        sessions: &[Sess],
+        lanes: &mut [Lane],
         byte_budget: Option<u64>,
         requested: &mut u64,
     ) -> Vec<(usize, Msg)> {
@@ -5068,14 +5299,14 @@ impl Transfer {
         if self.rec.status != Status::Active
             || self.local_paused()
             || self.rec.paused_remote
-            || sessions.is_empty()
+            || lanes.is_empty()
         {
             return out;
         }
         let id = self.rec.id;
         let is_cdc = self.is_cdc();
         let now = Instant::now();
-        let mut wanted: Vec<(u32, u64)> = Vec::new();
+        let mut wanted: Vec<(u32, u64, u64)> = Vec::new();
         let budget = cfg.max_inflight.saturating_sub(self.inflight.len());
         // Hashes already on their way: an identical chunk waits for that one
         // and is then copied locally (dedup) instead of fetched twice.
@@ -5115,10 +5346,9 @@ impl Transfer {
                 continue;
             };
             if rf.hashes.is_none() {
-                if !self.hash_inflight.contains_key(&f) {
-                    let si = self.rr % sessions.len();
-                    self.rr += 1;
-                    self.hash_inflight.insert(f, (now, sessions[si].id));
+                if let Entry::Vacant(asked) = self.hash_inflight.entry(f) {
+                    let si = lanes.iter().position(|l| !l.benched).unwrap_or(0);
+                    asked.insert((now, lanes[si].sess));
                     if is_cdc {
                         let start = rf.partial_chunks.len() as u64;
                         out.push((
@@ -5174,7 +5404,7 @@ impl Transfer {
                         fetch = !over(bytes);
                     }
                     if fetch {
-                        wanted.push((f, idx));
+                        wanted.push((f, idx, len));
                         bytes += len;
                     }
                 }
@@ -5184,28 +5414,76 @@ impl Transfer {
                 break;
             }
         }
-        *requested += bytes;
-        // Spread requests across sessions (multipath) in small batches.
-        for batch in wanted.chunks(8) {
-            let si = self.rr % sessions.len();
-            self.rr += 1;
-            let mut by_file: HashMap<u32, Vec<ChunkRange>> = HashMap::new();
-            for &(f, idx) in batch {
-                self.inflight.insert((f, idx), (now, sessions[si].id));
-                let ranges = by_file.entry(f).or_default();
-                match ranges.last_mut() {
-                    Some(r) if r.start + r.count as u64 == idx => r.count += 1,
-                    _ => ranges.push(ChunkRange {
-                        start: idx,
-                        count: 1,
-                    }),
+        // Hand them to the paths that have them here soonest.
+        let left = match lanes.len() {
+            1 => u64::MAX,
+            _ => self.bytes_total().saturating_sub(self.bytes_done()),
+        };
+        let mut asks: Vec<Vec<(u32, u64)>> = vec![Vec::new(); lanes.len()];
+        let all_asked = wanted.is_empty();
+        for (f, idx, len) in wanted {
+            let Some(si) = paths::pick(lanes, len, left) else {
+                break;
+            };
+            *requested += len;
+            self.ask(cfg, now, &mut lanes[si], (f, idx), len);
+            asks[si].push((f, idx));
+        }
+        // Nothing left to ask for: idle paths take over what a slower one
+        // would be last with.
+        if all_asked && lanes.len() > 1 {
+            let mut late: Vec<_> = self
+                .inflight
+                .iter()
+                .map(|(&key, c)| (key, c.sess, c.len, now.duration_since(c.at)))
+                .collect();
+            late.sort_unstable_by_key(|&(key, ..)| key);
+            for (key, sess, len, asked) in late {
+                let Some(on) = lanes.iter().position(|l| l.sess == sess) else {
+                    continue;
+                };
+                if let Some(si) = paths::rescuer(lanes, on, len, asked) {
+                    lanes[on].remove(len);
+                    self.ask(cfg, now, &mut lanes[si], key, len);
+                    asks[si].push(key);
                 }
             }
-            for (file, ranges) in by_file {
-                out.push((si, Msg::Request { id, file, ranges }));
+        }
+        for (si, chunks) in asks.iter().enumerate() {
+            for batch in chunks.chunks(8) {
+                let mut by_file: HashMap<u32, Vec<ChunkRange>> = HashMap::new();
+                for &(f, idx) in batch {
+                    let ranges = by_file.entry(f).or_default();
+                    match ranges.last_mut() {
+                        Some(r) if r.start + r.count as u64 == idx => r.count += 1,
+                        _ => ranges.push(ChunkRange {
+                            start: idx,
+                            count: 1,
+                        }),
+                    }
+                }
+                for (file, ranges) in by_file {
+                    out.push((si, Msg::Request { id, file, ranges }));
+                }
             }
         }
         out
+    }
+
+    /// Note that a chunk is asked of a path, and when to ask again: a slow
+    /// path gets the time it needs.
+    fn ask(&mut self, cfg: &NodeConfig, now: Instant, lane: &mut Lane, key: (u32, u64), len: u64) {
+        lane.add(len);
+        let expected = Duration::from_secs_f64(lane.finish(0).unwrap_or(0.0).min(600.0));
+        self.inflight.insert(
+            key,
+            InFlight {
+                at: now,
+                until: now + cfg.request_timeout.max(expected * 3),
+                sess: lane.sess,
+                len,
+            },
+        );
     }
 
     fn on_chunk(

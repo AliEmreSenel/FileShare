@@ -13,6 +13,8 @@ export interface LinkInfo {
   transport: string;
   remote: string;
   relayed: boolean;
+  /** This device's network interface, if known. */
+  via?: string;
 }
 
 export interface FileSummary {
