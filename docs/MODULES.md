@@ -96,8 +96,12 @@ one thread, with sockets, timers, tasks and files.
 
 ```sh
 rustup target add wasm32-wasip2
-RUSTFLAGS="--cfg tokio_unstable" cargo build --release --target wasm32-wasip2
+cargo build --release --target wasm32-wasip2
 ```
+
+This takes the settings in FileShare's `.cargo/config.toml`, which a module's
+own project needs too, and LLVM's `clang` and `llvm-ar` (Apple's `clang` can't
+make WebAssembly).
 
 What WebAssembly has no way to do, the module asks FileShare for with
 `open`, and gets a stream (`module::Open`): connections by a host's name,

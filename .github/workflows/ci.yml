@@ -57,6 +57,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: What modules are written with, as WebAssembly
+        # The same everywhere, and Apple's clang can't make it.
+        if: runner.os == 'Linux'
         run: cargo clippy -p fileshare-module --examples --target wasm32-wasip2 --locked -- -D warnings
 
   web:

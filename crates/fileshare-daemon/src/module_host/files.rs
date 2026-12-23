@@ -48,11 +48,17 @@ pub fn inside(path: &Path) -> io::Result<PathBuf> {
     std::path::absolute(path)
 }
 
-/// `C:\a\b` is `/C:/a/b` inside.
+/// `C:\a\b` is `/C:/a/b` inside, and `\\server\share` is `/UNC/server/share`.
 #[cfg(windows)]
 pub fn inside(path: &Path) -> io::Result<PathBuf> {
     let path = std::path::absolute(path)?;
     let path = path.to_str().ok_or(io::ErrorKind::InvalidFilename)?;
+    // `fs::canonicalize` writes `\\?\C:\a\b` and `\\?\UNC\server\share`.
+    let path = match (path.strip_prefix(r"\\?\"), path.strip_prefix(r"\\")) {
+        (Some(path), _) => path.to_string(),
+        (None, Some(share)) => format!(r"UNC\{share}"),
+        (None, None) => path.to_string(),
+    };
     Ok(format!("/{}", path.replace('\\', "/")).into())
 }
 
@@ -60,7 +66,11 @@ pub fn inside(path: &Path) -> io::Result<PathBuf> {
 pub fn outside(path: &Path) -> PathBuf {
     #[cfg(windows)]
     if let Some(path) = path.to_str().and_then(|p| p.strip_prefix('/')) {
-        return path.replace('/', "\\").into();
+        let path = path.replace('/', "\\");
+        return match path.strip_prefix(r"UNC\") {
+            Some(share) => format!(r"\\{share}").into(),
+            None => path.into(),
+        };
     }
     path.into()
 }
@@ -94,7 +104,8 @@ impl Allowed {
     /// Where `path`, from the top of the disk, really is: a folder, what in
     /// it, and whether it may be changed.
     fn find(&self, path: &str) -> Option<(PathBuf, String, bool)> {
-        let path = Path::new("/").join(path);
+        // Not `join`: on Windows `C:/a` would replace the `/`.
+        let path = PathBuf::from(format!("/{path}"));
         let plain = |c| matches!(c, Component::RootDir | Component::Normal(_));
         if !path.components().all(plain) {
             return None;
@@ -276,14 +287,31 @@ mod tests {
         files.allow(&at("inbox"), true).unwrap();
         let file = (root.clone(), "a.txt".into(), false);
         assert_eq!(find(&at("a.txt")), Some(file));
-        let sub = Path::new("sub").join("x");
-        let inbox = (at("inbox"), sub.to_str().unwrap().into(), true);
-        assert_eq!(find(&at("inbox").join(sub)), Some(inbox));
+        let inbox = (at("inbox"), "sub/x".into(), true);
+        assert_eq!(find(&at("inbox").join("sub").join("x")), Some(inbox));
         assert_eq!(find(&at("inbox")), Some((at("inbox"), ".".into(), true)));
         for no in ["", "b.txt", "a.txt/b", "inbox2"] {
             assert_eq!(find(&at(no)), None, "{no}");
         }
         let up = format!("{}/../a.txt", inside(&at("inbox")).unwrap().display());
         assert_eq!(files.find(&up[1..]), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_go_in_and_out() {
+        for (path, within) in [
+            (r"C:\a\b", "/C:/a/b"),
+            (r"\\server\share\a", "/UNC/server/share/a"),
+        ] {
+            assert_eq!(inside(Path::new(path)).unwrap(), Path::new(within));
+            assert_eq!(outside(Path::new(within)), Path::new(path));
+        }
+        for (path, within) in [
+            (r"\\?\C:\a", "/C:/a"),
+            (r"\\?\UNC\server\share", "/UNC/server/share"),
+        ] {
+            assert_eq!(inside(Path::new(path)).unwrap(), Path::new(within));
+        }
     }
 }
