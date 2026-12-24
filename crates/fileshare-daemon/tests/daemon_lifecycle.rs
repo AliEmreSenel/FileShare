@@ -186,7 +186,10 @@ async fn daemon_in_an_app_serves_relay_methods_and_ipc() {
         .call_ext("module.interface", serde_json::json!({}))
         .await
         .unwrap();
-    assert_eq!(interface["version"], fileshare_ipc::module::INTERFACE);
+    assert_eq!(
+        interface["version"],
+        fileshare_ipc::module::INTERFACE.to_string()
+    );
     let actions = bt["view"]["actions"].as_array().unwrap();
     assert!(actions.iter().all(|a| a["on"] != true), "{bt}");
     daemon.shutdown();
@@ -198,7 +201,7 @@ async fn daemon_in_an_app_serves_relay_methods_and_ipc() {
 mod echo;
 
 const ECHO_JSON: &str = r#"{"id": "echo", "type": "transfer", "name": "Echo", "version": "1.0",
-    "interface": 1, "capabilities": ["send", "connect", "discover", "methods"],
+    "interface": "1.0", "capabilities": ["send", "connect", "discover", "methods"],
     "needs": ["internet", "fileshare"]}"#;
 
 /// What a module does besides moving files, however it's run.
@@ -308,7 +311,8 @@ async fn a_module_can_be_compiled_in() {
 
 /// `crates/fileshare-module/examples/echo.rs`, as it was built when version 1
 /// of the interface for modules came out. It isn't built again: it stands for
-/// every module that's out there, which have to go on working.
+/// every module that's out there, which go on working while this FileShare
+/// runs version 1 (`module::OLDEST`).
 const ECHO: &[u8] = include_bytes!("modules/echo-1.wasm");
 
 fn echo_package(dir: &std::path::Path) -> std::path::PathBuf {

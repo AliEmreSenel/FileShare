@@ -40,7 +40,7 @@ async fn daemon(home: &Path, extra: Vec<Arc<dyn Module>>) -> EmbeddedDaemon {
 /// A package of the example module that says it's something else.
 fn package(dir: &Path, id: &str, says: Value) -> PathBuf {
     let mut about = json!({
-        "id": id, "type": "service", "name": id, "version": "1.0", "interface": 1,
+        "id": id, "type": "service", "name": id, "version": "1.0", "interface": "1.0",
     });
     let about_ = about.as_object_mut().unwrap();
     about_.extend(says.as_object().unwrap().clone());
@@ -229,8 +229,74 @@ async fn newer_versions_that_want_no_more_are_installed() {
     again.shutdown();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_module_for_another_version_of_the_interface_is_shown_and_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("a");
+    let kept = home.join("state/modules");
+    let new = |version: &str, interface: &str| {
+        let says = json!({
+            "version": version, "interface": interface, "capabilities": ["methods"],
+        });
+        package(dir.path(), "helpful", says)
+    };
+    let edit = |file: &Path, what: Value| {
+        let mut all: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        let all_ = all.as_object_mut().unwrap();
+        all_.extend(what.as_object().unwrap().clone());
+        std::fs::write(file, all.to_string()).unwrap();
+    };
+    let first = daemon(&home, Vec::new()).await;
+    let b = &*first.backend;
+    for (interface, why) in [("0.9", "has to be updated"), ("9.0", "newer version")] {
+        let fetched = json!({ "from": new("1.0", interface) });
+        let no = ask(b, "module.fetch", fetched).await.unwrap_err();
+        assert!(no.contains(why), "{no}");
+    }
+    install(b, &new("1.0", "1.0")).await;
+    let uses = json!({ "uses": [{ "id": "helpful", "version": "1.0" }] });
+    install(b, &package(dir.path(), "picky", uses)).await;
+    first.shutdown();
+    drop(first);
+
+    // As if FileShare was replaced by one that doesn't know that version, and
+    // the file were on the internet.
+    let odd = json!({ "interface": "9.0", "type": "magic", "homepage": "https://x.example" });
+    edit(&kept.join("helpful/module.json"), odd);
+    edit(
+        &kept.join("helpful.json"),
+        json!({ "from": new("1.1", "9.0") }),
+    );
+    let again = daemon(&home, Vec::new()).await;
+    let b = &*again.backend;
+    let m = listed(b, "helpful").await;
+    let problem = m["view"]["problem"].as_str().unwrap();
+    assert!(problem.contains("newer version of FileShare"), "{problem}");
+    assert_eq!(
+        (&m["version"], &m["homepage"]),
+        (&json!("1.0"), &json!("https://x.example"))
+    );
+    let update = json!({ "id": "helpful" });
+    ask(b, "module.update", update.clone()).await.unwrap_err();
+    new("1.1", "1.0");
+    ask(b, "module.update", update).await.unwrap();
+    call(b, "helpful", "who", "").await.unwrap();
+    let m = listed(b, "helpful").await;
+    assert_eq!(m["version"], "1.1");
+    assert_eq!(m["view"]["problem"], Value::Null);
+
+    // Another first number, and what needs it can't go on.
+    let offer = json!({ "from": new("2.0", "1.0") });
+    let offer = ask(b, "module.fetch", offer).await.unwrap();
+    let yes = json!({ "token": offer["token"] });
+    let why = ask(b, "module.install", yes).await.unwrap_err();
+    assert!(why.contains("picky can't use helpful 2.0"), "{why}");
+    assert_eq!(listed(b, "helpful").await["version"], "1.1");
+    again.shutdown();
+}
+
 const CHANGES: &str = r#"{"id": "echo", "type": "change", "name": "Echo", "version": "1.0",
-    "interface": 1, "capabilities": ["send", "prepare", "finish", "pack", "keep", "methods"],
+    "interface": "1.0", "capabilities": ["send", "prepare", "finish", "pack", "keep", "methods"],
     "needs": ["files"]}"#;
 
 #[tokio::test(flavor = "multi_thread")]

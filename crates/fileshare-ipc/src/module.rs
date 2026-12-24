@@ -42,9 +42,13 @@ use tokio::{
     sync::{broadcast, watch},
 };
 
-/// The newest version of all this that this FileShare knows. It runs modules
-/// made for any version up to it, so what's here only ever grows.
-pub const INTERFACE: u32 = 1;
+/// The version of all this. While the first number stays, things are only
+/// added, or marked as [`Function::deprecated`]. With a new one, anything may
+/// change or go, except for what tells versions apart: [`HELLO`], and `id`
+/// and `interface` in `module.json`.
+pub const INTERFACE: Version = Version(1, 0);
+/// The first number of the oldest version whose modules still run.
+pub const OLDEST: u32 = 1;
 /// Set for a module: see [`system`].
 pub const SYSTEM: &str = "FILESHARE_SYSTEM";
 /// The own folder of a module that's WebAssembly, as it sees it ([`data`]).
@@ -103,6 +107,45 @@ pub const LINK: &str = "module.link";
 /// Asked by a module: this device can be reached through it ([`Reachable`]).
 pub const REACHABLE: &str = "module.reachable";
 
+/// A version of the interface: `1.0` in JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Version(pub u32, pub u32);
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.0, self.1)
+    }
+}
+
+impl From<Version> for String {
+    fn from(v: Version) -> Self {
+        v.to_string()
+    }
+}
+
+impl TryFrom<String> for Version {
+    type Error = String;
+    fn try_from(s: String) -> std::result::Result<Self, String> {
+        let numbers = s.split_once('.');
+        let numbers = numbers.and_then(|(a, b)| Some(Self(a.parse().ok()?, b.parse().ok()?)));
+        numbers.ok_or_else(|| format!("{s:?} isn't a version like \"{INTERFACE}\""))
+    }
+}
+
+impl Version {
+    /// Why modules made for this version don't run here.
+    pub fn refused(self) -> Option<&'static str> {
+        if self > INTERFACE {
+            Some("it needs a newer version of FileShare")
+        } else if self.0 < OLDEST {
+            Some("it was made for an older FileShare, and has to be updated")
+        } else {
+            None
+        }
+    }
+}
+
 /// What a module is. For an added one it's `module.json`, at the top of its
 /// package; the program is `module.wasm` next to it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,8 +160,8 @@ pub struct Manifest {
     pub description: String,
     #[serde(default)]
     pub homepage: Option<String>,
-    /// The [`INTERFACE`] it was made for.
-    pub interface: u32,
+    /// The oldest [`INTERFACE`] that has all it can't do without.
+    pub interface: Version,
     /// FileShare asks no more of it than this takes.
     #[serde(default)]
     pub capabilities: Vec<Capability>,
@@ -143,7 +186,8 @@ pub struct Uses {
     /// an https:// link. A module that's part of FileShare has none.
     #[serde(default)]
     pub from: Option<String>,
-    /// The oldest version that will do.
+    /// The oldest version that will do. A later one does as well, as long as
+    /// it has the same first number.
     #[serde(default)]
     pub version: Option<String>,
     /// It works without, only less well.
@@ -151,17 +195,27 @@ pub struct Uses {
     pub optional: bool,
 }
 
+fn numbers(version: &str) -> Vec<u64> {
+    let parts = version.split(|c: char| !c.is_ascii_digit());
+    let mut all: Vec<u64> = parts.filter_map(|n| n.parse().ok()).collect();
+    while all.last() == Some(&0) {
+        all.pop();
+    }
+    all
+}
+
 /// Whether version `a` is older than `b`, going by their numbers.
 pub fn older(a: &str, b: &str) -> bool {
-    let numbers = |v: &str| {
-        let parts = v.split(|c: char| !c.is_ascii_digit());
-        let mut all: Vec<u64> = parts.filter_map(|n| n.parse().ok()).collect();
-        while all.last() == Some(&0) {
-            all.pop();
-        }
-        all
-    };
     numbers(a) < numbers(b)
+}
+
+impl Uses {
+    /// Whether this version of the module will do.
+    pub fn takes(&self, version: &str) -> bool {
+        let first = |v| numbers(v).first().copied().unwrap_or(0);
+        let wanted = self.version.as_deref();
+        wanted.is_none_or(|v| !older(version, v) && first(version) == first(v))
+    }
 }
 
 impl Manifest {
@@ -228,8 +282,11 @@ impl Manifest {
     /// Why this module can't be used, going by what its program answered to
     /// [`HELLO`]: that may be older or newer than this description of it.
     pub fn mismatch(&self, program: &Side) -> Option<String> {
-        if program.interface > INTERFACE {
-            return Some("it needs a newer FileShare".into());
+        let (made, says) = (program.interface, self.interface);
+        if made.0 != says.0 {
+            return Some(format!(
+                "its program is for version {made} of the interface, not {says}"
+            ));
         }
         let missing = FUNCTIONS.iter().find(|f| {
             f.of == Of::Module
@@ -416,7 +473,7 @@ pub struct Outside {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Side {
     /// The newest [`INTERFACE`] it knows.
-    pub interface: u32,
+    pub interface: Version,
     /// The [`FUNCTIONS`] it answers.
     pub functions: Vec<String>,
 }
@@ -469,7 +526,10 @@ pub struct Function {
     /// Only for modules that are allowed one of these; for all, without any.
     pub needs: &'static [Need],
     /// The version of the interface it came with.
-    pub since: u32,
+    pub since: Version,
+    /// What to use instead. It goes on working until the first number of the
+    /// version changes, and may be gone then.
+    pub deprecated: Option<&'static str>,
 }
 
 const fn function(
@@ -487,7 +547,8 @@ const fn function(
         says,
         capabilities: &[],
         needs: &[],
-        since: 1,
+        since: Version(1, 0),
+        deprecated: None,
     }
 }
 
@@ -498,6 +559,11 @@ impl Function {
     }
     const fn may(mut self, needs: &'static [Need]) -> Self {
         self.needs = needs;
+        self
+    }
+    /// Mark the Rust side of it `#[deprecated]` as well.
+    pub const fn deprecated(mut self, instead: &'static str) -> Self {
+        self.deprecated = Some(instead);
         self
     }
 }
@@ -1678,6 +1744,40 @@ mod tests {
     }
 
     #[test]
+    fn versions_with_another_first_number_are_different_things() {
+        let refused = |v: &str| Version::try_from(v.to_string()).unwrap().refused();
+        assert_eq!(refused(&INTERFACE.to_string()), None);
+        for newer in [
+            Version(INTERFACE.0, INTERFACE.1 + 1),
+            Version(INTERFACE.0 + 1, 0),
+        ] {
+            assert!(newer
+                .refused()
+                .unwrap()
+                .contains("newer version of FileShare"));
+        }
+        assert!(refused("0.9").unwrap().contains("has to be updated"));
+        assert!(Version(1, 10) > Version(1, 9));
+        for no in ["1", "", "1.x", "1.0.0"] {
+            assert!(Version::try_from(no.to_string()).is_err(), "{no}");
+        }
+
+        let takes = |wanted: &str, there: &str| {
+            let version = Some(wanted.to_string());
+            let (id, from, optional) = ("x".into(), None, false);
+            let uses = Uses {
+                id,
+                from,
+                version,
+                optional,
+            };
+            uses.takes(there)
+        };
+        assert!(takes("1.2", "1.2") && takes("1.2", "v1.10.3") && takes("1", "1.0"));
+        assert!(!takes("1.2", "1.1") && !takes("1.2", "2.0") && !takes("0.3", "1.0"));
+    }
+
+    #[test]
     fn either_side_may_be_newer() {
         let about = |can: &[Capability]| Manifest::built_in("x", Kind::Transfer, "X", "", can);
         let mut program = Side::of_module();
@@ -1688,8 +1788,10 @@ mod tests {
         assert_eq!(about(&[Capability::Send]).mismatch(&program), None);
         let why = about(&[Capability::Pause]).mismatch(&program).unwrap();
         assert!(why.contains("`pause`"), "{why}");
-        program.interface = INTERFACE + 1;
-        assert!(about(&[]).mismatch(&program).unwrap().contains("newer"));
+        program.interface.1 += 1;
+        assert_eq!(about(&[]).mismatch(&program), None);
+        program.interface = Version(INTERFACE.0 + 1, 0);
+        assert!(about(&[]).mismatch(&program).unwrap().contains("not 1.0"));
 
         // It's offered what it may use.
         let mut some = about(&[]);

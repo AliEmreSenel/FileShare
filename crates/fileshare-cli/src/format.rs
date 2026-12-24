@@ -651,13 +651,12 @@ pub fn format_module_details(m: &serde_json::Value, interface: &serde_json::Valu
     let mut rows = vec![("Type", vec![each("types")(m["type"].clone())])];
     let can = list(&m["capabilities"]);
     rows.push(("Can", can.into_iter().map(each("capabilities")).collect()));
-    let version = |v: &serde_json::Value| v.as_u64().unwrap_or(0);
     rows.push((
         "Interface",
         vec![format!(
             "version {}; this FileShare has version {}",
-            version(&m["interface"]),
-            version(&interface["version"])
+            text(&m["interface"]),
+            text(&interface["version"])
         )],
     ));
     let built_in = m["built_in"] == true;
@@ -722,7 +721,7 @@ pub fn format_module_details(m: &serde_json::Value, interface: &serde_json::Valu
 
 /// `module.interface`.
 pub fn format_interface(i: &serde_json::Value) -> String {
-    let mut out = format!("Interface for modules, version {}\n", i["version"]);
+    let mut out = format!("Interface for modules, version {}\n", text(&i["version"]));
     for (title, of) in [
         ("Types", "types"),
         ("Capabilities", "capabilities"),
@@ -756,6 +755,9 @@ pub fn format_interface(i: &serde_json::Value) -> String {
             out.push_str(&format!(
                 "  {name}: {params} -> {result}{only}\n      {says}\n"
             ));
+            if let Some(instead) = f["deprecated"].as_str() {
+                out.push_str(&format!("      Going away. Instead: {instead}\n"));
+            }
         }
     }
     out

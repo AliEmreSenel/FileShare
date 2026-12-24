@@ -114,6 +114,6 @@ only where the module can `pause`; speed limits and choosing files don't.
 | `module.fetch` | `{from}` | `{token, from, installed?, asks, with}` and what its `module.json` says: gets a package, without running anything of it. `asks` is what the user has to allow it, as sentences. `with` has the same for each module it needs that isn't there |
 | `module.can_add` | – | `false` in the App Store's version, which has no `module.fetch`, `module.install`, `module.update` or `module.remove` |
 | `module.install` | `{token}` | `null`; installs what was fetched, or replaces the versions there are |
-| `module.update` | `{id}` | `null`; looks for a newer version of one that came from the internet, and installs it if it wants no more. FileShare does this daily |
+| `module.update` | `{id}` | `null`; looks for a newer version of one that came from the internet, and installs it if it wants no more. FileShare does this daily, and hourly for one it can't run |
 | `module.remove` | `{id, leave_helper?}` | `{removed}`; removes it, its data and its helper. `false` if the helper is still being removed: the module goes after it |
 | `module.sign`, `module.link`, `module.reachable` | | for modules, see `MODULES.md` |

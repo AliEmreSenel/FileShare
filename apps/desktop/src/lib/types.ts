@@ -235,8 +235,8 @@ export interface Module {
   version: string;
   description: string;
   homepage?: string | null;
-  /** The version of the interface for modules it was made for. */
-  interface: number;
+  /** The version of the interface for modules that it needs, like `1.0`. */
+  interface: string;
   capabilities: ('send' | 'receive' | 'pause' | 'retry' | 'connect' | 'discover' | 'prepare' | 'finish' | 'pack' | 'keep' | 'methods')[];
   /** What it's allowed. */
   needs: string[];

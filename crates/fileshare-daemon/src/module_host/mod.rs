@@ -141,6 +141,16 @@ pub(crate) enum Runs {
     Added(PathBuf),
 }
 
+impl Runs {
+    /// Why this FileShare can't run it, if so.
+    fn unusable(&self) -> Option<String> {
+        match self {
+            Self::Here(_) | Self::Compiled(_) => None,
+            Self::Bundled(at) | Self::Added(at) => package::manifest(at).err(),
+        }
+    }
+}
+
 struct Running {
     manifest: Manifest,
     runs: Runs,
@@ -214,22 +224,29 @@ impl Modules {
         let choice = Choice::load(&self.shared.dir, &manifest.id);
         let allowed = choice.allows(&manifest);
         let chosen = Arc::new(RwLock::new(choice));
-        let run = keep_running(
-            self.shared.clone(),
-            allowed,
-            chosen.clone(),
-            runs.clone(),
-            slot.clone(),
-            stopped,
-        );
         let id = manifest.id.clone();
+        let task = if let Some(why) = runs.unusable() {
+            tracing::warn!(module = id, "can't be used: {why}");
+            let problem = format!("{} can't be used: {why}.", manifest.name);
+            slot.lock().unwrap().problem = Some(problem);
+            tokio::spawn(async {})
+        } else {
+            tokio::spawn(keep_running(
+                self.shared.clone(),
+                allowed,
+                chosen.clone(),
+                runs.clone(),
+                slot.clone(),
+                stopped,
+            ))
+        };
         let entry = Running {
             manifest,
             runs,
             chosen,
             slot,
             stop,
-            task: tokio::spawn(run),
+            task,
         };
         self.all.lock().unwrap().insert(id, entry);
     }

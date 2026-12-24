@@ -4,10 +4,10 @@
 use super::{wasm, Choice, Modules, Runs};
 use fileshare_core::engine::change::Does;
 use fileshare_ipc::{
-    module::{older, Manifest, Need, Uses, INTERFACE},
+    module::{older, Manifest, Need, Uses, Version, INTERFACE},
     IpcError, Result,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     io::{self, Read},
@@ -22,8 +22,10 @@ const MAX_PACKAGE: u64 = 500 * 1024 * 1024;
 const FETCH_WITHIN: Duration = Duration::from_secs(40);
 /// How often to look whether it's time to look for newer versions, and how
 /// often that is.
-const LOOK_EVERY: Duration = Duration::from_secs(20 * 60);
+const LOOK_EVERY: Duration = Duration::from_secs(5 * 60);
 const UPDATE_EVERY: u64 = 24 * 3600;
+/// The same for one that can't be used as it is.
+const REPAIR_EVERY: u64 = 3600;
 /// What isn't a module users can add: the built-in ones, also those this build
 /// doesn't have, and addresses that mean something else.
 const TAKEN: [&str; 19] = [
@@ -127,12 +129,12 @@ impl Modules {
         true
     }
 
-    /// The modules there are, for [`gather`].
+    /// The modules there are and can be used, for [`gather`].
     fn here(&self) -> HashMap<String, Here> {
         let quiet = self.built_in.iter().filter(|b| b.runs.is_none());
         let quiet = quiet.map(|b| (b.module.about(), true));
         let all = self.all.lock().unwrap();
-        let running = all.values();
+        let running = all.values().filter(|p| p.runs.unusable().is_none());
         let running = running.map(|p| (p.manifest.clone(), !matches!(p.runs, Runs::Added(_))));
         let all = quiet.chain(running).map(|(m, built_in)| {
             let version = m.version;
@@ -193,6 +195,7 @@ impl Modules {
     async fn put_in_place(&self, all: Vec<New>) -> Result<()> {
         for new in &all {
             self.idle(&new.manifest)?;
+            self.suits_others(&new.manifest, &all)?;
             if self.helper_is_busy(&new.manifest.id) {
                 let why = format!("{}'s helper is being set up.", new.manifest.name);
                 return Err(IpcError::Protocol(why));
@@ -225,13 +228,32 @@ impl Modules {
             let put = put.await;
             // Whichever is there now: the new one, or the old one again.
             let at = self.shared.dir.join(&id);
-            if let Ok(m) = self::manifest(&at) {
+            if let Some(m) = about(&at) {
                 tracing::info!(module = m.id, version = m.version, "starting module");
                 self.launch(m, Runs::Added(at));
             }
             put?;
         }
         Ok(())
+    }
+
+    /// Whether those that need this module can use this version of it: an
+    /// error says which can't. Those in `all` are replaced with it.
+    fn suits_others(&self, new: &Manifest, all: &[New]) -> Result<()> {
+        let there = self.all.lock().unwrap();
+        let stay = there.values().map(|p| &p.manifest);
+        let mut stay = stay.filter(|m| !all.iter().any(|n| n.manifest.id == m.id));
+        let breaks = |m: &&Manifest| {
+            let mut uses = m.uses.iter().filter(|u| !u.optional && u.id == new.id);
+            uses.any(|u| !u.takes(&new.version))
+        };
+        match stay.find(breaks) {
+            Some(by) => Err(IpcError::InvalidParams(format!(
+                "{} can't use {} {} yet. Update or remove that first.",
+                by.name, new.name, new.version
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// `false` if it's still there until its helper is gone: how that goes is
@@ -284,8 +306,8 @@ impl Modules {
         .await
     }
 
-    /// Look for newer versions of what was added from the internet, once a
-    /// day.
+    /// Look for newer versions of what was added from the internet: once a
+    /// day, or sooner if a module can't be used.
     pub(super) async fn keep_up_to_date(self: Arc<Self>) {
         let mut shut = self.shared.shut.clone();
         loop {
@@ -303,7 +325,11 @@ impl Modules {
                 let all = self.all.lock().unwrap();
                 let due = all.iter().filter(|(_, p)| {
                     let c = p.chosen.read().unwrap();
-                    c.from.is_some() && c.checked.saturating_add(UPDATE_EVERY) < now()
+                    let every = match p.runs.unusable() {
+                        Some(_) => REPAIR_EVERY,
+                        None => UPDATE_EVERY,
+                    };
+                    c.from.is_some() && c.checked.saturating_add(every) < now()
                 });
                 due.map(|(id, _)| id.clone()).collect()
             };
@@ -333,6 +359,13 @@ impl Modules {
             let why = format!("{} wasn't added from the internet.", manifest.name);
             IpcError::InvalidParams(why)
         })?;
+        // Also when nothing comes of it, so that it isn't fetched on and on.
+        let looked = {
+            let mut c = chosen.write().unwrap();
+            c.checked = now();
+            c.clone()
+        };
+        looked.save(&self.shared.dir, id)?;
         let here = self.here();
         let all = blocking(move || gather(&from, tag, &to, &here)).await?;
         let newer = all.first().map(|new| new.manifest.version.clone());
@@ -346,7 +379,6 @@ impl Modules {
         }
         let choice = {
             let mut c = chosen.write().unwrap();
-            c.checked = now();
             if let Some(new) = all.first() {
                 c.tag = new.tag.clone();
                 c.newer = newer;
@@ -380,14 +412,11 @@ fn gather(
                 "{by} needs the module {:?}, but {from} is {:?}.",
                 u.id, m.id
             )),
-            Some((
-                by,
-                Uses {
-                    version: Some(v), ..
-                },
-            )) if older(&m.version, v) => Err(format!(
-                "{by} needs {} {v}, but {from} is {}.",
-                m.name, m.version
+            Some((by, u)) if !u.takes(&m.version) => Err(format!(
+                "{by} needs {} {}, but {from} is {}.",
+                m.name,
+                u.version.as_deref().unwrap_or_default(),
+                m.version
             )),
             _ => Ok(()),
         };
@@ -412,11 +441,13 @@ fn gather(
         for u in manifest.uses.iter().filter(|u| !u.optional) {
             let by = &manifest.name;
             if let Some(h) = here.get(&u.id) {
-                if !u.version.as_ref().is_some_and(|v| older(&h.version, v)) {
-                    continue;
-                }
-                if h.built_in {
+                // Built-in ones have FileShare's version.
+                let old = |v: &String| older(&h.version, v);
+                if h.built_in && u.version.as_ref().is_some_and(old) {
                     return Err(format!("{by} needs a newer FileShare."));
+                }
+                if h.built_in || u.takes(&h.version) {
+                    continue;
                 }
             }
             // Next to a package that's a file, for trying them out.
@@ -437,27 +468,45 @@ fn gather(
     Ok(all)
 }
 
-/// The packages in a folder, each in one with its module's name.
+/// The packages in a folder, each in one with its module's name. Also those
+/// that can't be used, so that the user sees them and why.
 fn packages(dir: Option<&Path>) -> impl Iterator<Item = (Manifest, PathBuf)> {
     let entries = dir.and_then(|d| std::fs::read_dir(d).ok()).into_iter();
     let paths = entries.flatten().flatten().map(|e| e.path());
     paths.filter_map(|path| {
         let id = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if !valid_id(id) || !path.is_dir() {
+        if !valid_id(id) || TAKEN.contains(&id) || !path.is_dir() {
             return None;
         }
-        match manifest(&path) {
-            Ok(m) if m.id == id => Some((m, path)),
-            Ok(m) => {
-                tracing::warn!(id, says = m.id, "ignoring a module with another one's name");
-                None
-            }
-            Err(e) => {
-                tracing::warn!(id, "ignoring a module: {e}");
-                None
-            }
+        let m = about(&path)?;
+        if m.id != id {
+            tracing::warn!(id, says = m.id, "ignoring a module with another one's name");
+            return None;
         }
+        Some((m, path))
     })
+}
+
+/// What a package says it is, or what can be understood of that if it's for
+/// another version of FileShare.
+fn about(package: &Path) -> Option<Manifest> {
+    let text = std::fs::read(package.join("module.json")).ok()?;
+    if let Ok(m) = serde_json::from_slice(&text) {
+        return Some(m);
+    }
+    let said: serde_json::Map<_, _> = serde_json::from_slice(&text).ok()?;
+    let id = said.get("id")?;
+    let mut about = serde_json::json!({
+        "id": id, "name": id, "type": "service", "version": "", "interface": INTERFACE,
+    });
+    for (what, is) in said {
+        let mut more = about.clone();
+        more[what] = is;
+        if Manifest::deserialize(&more).is_ok() {
+            about = more;
+        }
+    }
+    serde_json::from_value(about).ok()
 }
 
 async fn blocking<T: Send + 'static>(
@@ -486,18 +535,18 @@ fn valid_id(id: &str) -> bool {
 }
 
 /// A module's description of itself, checked.
-fn manifest(dir: &Path) -> std::result::Result<Manifest, String> {
-    #[derive(serde::Deserialize)]
+pub(super) fn manifest(dir: &Path) -> std::result::Result<Manifest, String> {
+    #[derive(Deserialize)]
     struct Made {
-        interface: u32,
+        interface: Version,
     }
     let at = dir.join("module.json");
     let text = std::fs::read(&at).map_err(|_| "this isn't a FileShare module".to_string())?;
     let bad = |e: serde_json::Error| format!("module.json: {e}");
     // First, as a newer one may say things that mean nothing here.
     let made: Made = serde_json::from_slice(&text).map_err(bad)?;
-    if made.interface > INTERFACE {
-        return Err("it needs a newer version of FileShare".into());
+    if let Some(why) = made.interface.refused() {
+        return Err(why.into());
     }
     let m: Manifest = serde_json::from_slice(&text).map_err(bad)?;
     if !valid_id(&m.id) || TAKEN.contains(&m.id.as_str()) {
@@ -658,8 +707,8 @@ mod tests {
     }
 
     const JSON: &str =
-        r#"{"id":"echo","type":"transfer","name":"Echo","version":"1","interface":1}"#;
-    const ROOT: &str = r#"{"id":"echo","type":"service","name":"Echo","version":"1","interface":1,
+        r#"{"id":"echo","type":"transfer","name":"Echo","version":"1","interface":"1.0"}"#;
+    const ROOT: &str = r#"{"id":"echo","type":"service","name":"Echo","version":"1","interface":"1.0",
         "needs":["administrator"],"service":{"setup":"bin/setup","socket":"/run/echo.sock"}}"#;
 
     #[test]
@@ -693,7 +742,8 @@ mod tests {
             (JSON, r#""echo""#, r#""bluetooth""#),
             (JSON, r#""echo""#, r#""../x""#),
             (JSON, r#""transfer""#, r#""magic""#),
-            (JSON, r#""interface":1"#, r#""interface":99"#),
+            (JSON, r#""1.0""#, r#""99.0""#),
+            (JSON, r#""1.0""#, r#""0.9""#),
             (ROOT, "bin/setup", "/bin/sh"),
             (ROOT, "bin/setup", "../../bin/sh"),
             (ROOT, r#""administrator""#, ""),

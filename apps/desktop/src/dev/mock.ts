@@ -68,7 +68,7 @@ const person = (o: Partial<ModulePerson>): ModulePerson => ({
   to: '', name: '', detail: '', online: false, contact: false, peers: [], actions: [], ...o,
 });
 const module = (o: Partial<Module>, view: Partial<Module['view']>): Module => ({
-  id: '', type: 'transfer', name: '', version: '1.0.0', description: '', interface: 1, capabilities: ['send', 'receive'], needs: [],
+  id: '', type: 'transfer', name: '', version: '1.0.0', description: '', interface: '1.0', capabilities: ['send', 'receive'], needs: [],
   built_in: false, on: true, uses: [], helper: null,
   ...(o.built_in ? {} : { trusted: false, folders: [], always: true, from: null, newer: null }), ...o,
   view: { problem: null, note: null, people: [], actions: [], ...view },

@@ -8,7 +8,7 @@ const mail: Module = {
   version: '1',
   description: '',
   type: 'transfer',
-  interface: 1,
+  interface: '1.0',
   capabilities: ['send', 'pause'],
   needs: [],
   uses: [],

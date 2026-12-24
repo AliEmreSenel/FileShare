@@ -117,7 +117,7 @@ with the program `module.wasm` and `module.json` at the top:
 
 ```json
 {
-  "interface": 1,
+  "interface": "1.0",
   "id": "example",
   "type": "transfer",
   "name": "Example",
@@ -152,20 +152,46 @@ unless it has `disk` or `programs`, which nothing holds back.
 
 ### Versions
 
-`interface` is the version of all this the module was made for. FileShare
-runs modules made for any version up to its own (`module::INTERFACE`), so
-what's described here only grows. One made for a later version can't be
-added: it needs a newer FileShare.
+`interface` is the oldest version of all this that has what the module can't
+do without. It has two numbers:
+
+- **The second goes up** when something is added. Modules made for `1.0` run
+  in a FileShare that has `1.4`, unchanged.
+- **The first goes up** when something changes or goes. A module made for `1.4`
+  isn't one for `2.0` until its author made it one.
+
+What is to go is *deprecated* first, wherever that's possible: `fsh module
+interface` and the tables below say what to use instead, and building a module
+in Rust warns of it. It goes on working as long as the first number stays.
+
+A FileShare that has `2.0` may still run modules made for `1.x`, next to those
+made for `2.x`. `module::OLDEST` says how far back that goes. How long is
+decided each time, by what it takes to keep it up and who still needs it.
+
+One that this FileShare can't run isn't added. If it's there already, as
+FileShare was replaced by a newer or older one, it stays in the list, which
+says what has to be updated, FileShare or the module. FileShare looks for a
+version it can run every hour, and never replaces one that works with one that
+doesn't.
+
+What tells versions apart is the only thing that stays the same forever:
+`id` and `interface` in `module.json`, and `module.hello`.
 
 The first thing the two say to each other is `module.hello`: which version of
 the interface each knows, and which functions it has. FileShare lists only
 what this module may ask for. If the program lacks a function that its
 version and its `capabilities` promise, FileShare doesn't use it and says
-why. A module that wants something newer than the FileShare it's in looks for
-it in `Guest::hello`, and does without. So either side can be updated first.
+why. A module that could use something newer than its `interface` looks for it
+in `Guest::hello`, and does without if it isn't there. So either side can be
+updated first.
 
 `crates/fileshare-daemon/tests/modules/echo-1.wasm` is a module from version
-1 that the tests go on running. Never rebuild it; add one for version 2.
+1.0. The tests run it for as long as FileShare runs version 1: never rebuild
+it. Version 2 gets one of its own.
+
+A module's own `version` works the same way for modules that
+[use it](#working-together): a new first number says that they have to be
+updated too.
 
 ### A part outside FileShare
 
@@ -184,11 +210,12 @@ can be a service that comes with the module:
 The user sees this *helper* in a box of its own: what it `says` it does and
 changes, the script, whether it's set up, and buttons to set it up, do that
 again or remove it. `setup.sh UID` installs it for that user or replaces an
-older one, `setup.sh --remove` undoes all of that. FileShare runs it as root when the user says so, or when they use
-something in the module that asks for it (`Open::Setup`), and the system asks
-for the password each time. A line it prints that starts with `NOTE:` is shown
-to the user. Removing the module removes its helper first. The module reaches
-the socket with `Open::Service`. Linux with systemd only.
+older one, `setup.sh --remove` undoes all of that. FileShare runs it as root
+when the user says so, or when they use something in the module that asks for it
+(`Open::Setup`), and the system asks for the password each time. A line it
+prints that starts with `NOTE:` is shown to the user. Removing the module
+removes its helper first. The module reaches the socket with `Open::Service`.
+Linux with systemd only.
 
 ### Working together
 
@@ -203,7 +230,9 @@ version that will do:
 ```
 
 They're added with it, all in one question to the user, and can't be removed
-while it needs them. `optional` ones are used if they're there. `from` is what
+while it needs them. A later version than `version` does as well, if its first
+number is the same: for `1.2`, any later `1.x`. A `2.0` is only installed once
+no module needs `1.x`. `optional` ones are used if they're there. `from` is what
 one would type for `fsh module install`; next to a package that's a file, one
 named `<id>.tar.gz` is taken first. The built-in ones can be named too,
 without `from`.
