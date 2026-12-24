@@ -207,7 +207,7 @@ impl Speed {
     fn so_far(&self, now: Instant) -> Option<f64> {
         let took = now.duration_since(self.since?);
         let bytes = self.received.load(Relaxed) - self.received_since;
-        (took >= SAMPLE && bytes >= PIECE).then(|| bytes as f64 / took.as_secs_f64())
+        (took >= SAMPLE && bytes >= PIECE).then_some(bytes as f64 / took.as_secs_f64())
     }
 
     /// A chunk asked for at `asked` is here.
