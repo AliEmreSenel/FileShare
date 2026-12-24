@@ -1,7 +1,8 @@
 # What's proven
 
-Four kinds of proof, each for what it's good at. The checks run all but the
-last for every change (`formal/check.sh`).
+Four kinds of proof, each for what it's good at. `formal/check.sh` runs all but
+the last, and so do the checks for every version. A short part of it, and the
+tests listed here, go with every change.
 
 ## The code itself: Kani
 

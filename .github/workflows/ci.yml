@@ -1,9 +1,19 @@
 name: CI
 
+# Changes are tested on Linux, which finds nearly everything. The rest takes a
+# while, so it runs for versions (tags) and when started by hand:
+# gh workflow run CI --ref BRANCH
 on:
   push:
     branches: [master, main]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+
+# Only the newest of a branch counts.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -15,7 +25,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON((github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
+          && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -100,6 +111,7 @@ jobs:
 
   e2e:
     name: End-to-end (real binaries)
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -125,6 +137,7 @@ jobs:
 
   fuzz:
     name: Fuzz (short run per target)
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -163,6 +176,7 @@ jobs:
 
   proofs:
     name: Proofs (${{ matrix.prover }})
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -195,6 +209,7 @@ jobs:
 
   docker:
     name: Docker image (server)
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -210,6 +225,7 @@ jobs:
 
   desktop-bundle:
     name: Desktop Bundle (${{ matrix.label }})
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     needs: rust-check
     runs-on: ${{ matrix.os }}
     strategy:
@@ -275,6 +291,7 @@ jobs:
 
   android-build:
     name: Android APK / AAB
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     needs: rust-check
     runs-on: ubuntu-latest
     steps:
@@ -320,6 +337,7 @@ jobs:
 
   ios-macos-build:
     name: iOS Build (macOS Runner)
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     needs: rust-check
     runs-on: macos-latest
     steps:
@@ -364,7 +382,7 @@ jobs:
 
   ios-linux-xtool:
     name: iOS Build on Linux (xtool — requires Darwin SDK)
-    if: vars.ENABLE_XTOOL_IOS == 'true'
+    if: vars.ENABLE_XTOOL_IOS == 'true' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
     needs: rust-check
     runs-on: ubuntu-latest
     steps:
