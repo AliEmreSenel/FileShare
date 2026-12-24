@@ -5436,7 +5436,8 @@ impl Transfer {
         let mut bytes = 0u64;
         let over = |bytes: u64| byte_budget.is_some_and(|b| bytes >= b);
         for f in order {
-            if self.rec.failed.contains_key(&f) {
+            // Nobody here was asked yet for the chunks of those to `seek`.
+            if self.rec.failed.contains_key(&f) || self.seek.contains(&f) {
                 continue;
             }
             let fi = f as usize;

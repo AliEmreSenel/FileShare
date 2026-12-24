@@ -159,20 +159,18 @@ impl Allowed {
 
 /// Where a path is for a module that has the whole disk.
 fn whole_disk(path: &Path) -> Option<(PathBuf, String, bool)> {
-    let rest = path.strip_prefix("/").ok()?;
-    #[cfg(not(windows))]
-    let (top, rest) = (PathBuf::from("/"), rest);
-    #[cfg(windows)]
-    let (top, rest) = {
-        let drive = rest.components().next()?;
-        let top = format!("{}\\", drive.as_os_str().to_str()?);
-        (PathBuf::from(top), rest.strip_prefix(drive).ok()?)
+    let mut path = outside(path);
+    if !path.has_root() {
+        // `C:` alone would be the current folder there.
+        path.push(std::path::MAIN_SEPARATOR_STR);
+    }
+    let top = path.ancestors().last().filter(|top| top.is_absolute())?;
+    let rest = path.strip_prefix(top).ok()?.to_str()?;
+    let rest = match rest {
+        "" => ".".into(),
+        rest => rest.replace(std::path::MAIN_SEPARATOR, "/"),
     };
-    let rest = match rest.to_str()? {
-        "" => ".",
-        rest => rest,
-    };
-    Some((top, rest.into(), true))
+    Some((top.into(), rest, true))
 }
 
 type Handle = Resource<Descriptor>;
@@ -357,7 +355,9 @@ mod tests {
             assert_eq!(real("inbox/link"), None);
         }
         files.allow_everything();
-        assert_eq!(real("secret"), Some(at("secret")));
+        let real = real("secret").map(|p| fs::canonicalize(p).unwrap());
+        assert_eq!(real, Some(at("secret")));
+        assert_eq!(whole_disk(Path::new("/")).is_some(), cfg!(unix));
     }
 
     #[cfg(windows)]
@@ -375,6 +375,15 @@ mod tests {
             (r"\\?\UNC\server\share", "/UNC/server/share"),
         ] {
             assert_eq!(inside(Path::new(path)).unwrap(), Path::new(within));
+        }
+        // To a module that has the whole disk.
+        for (path, top, rest) in [
+            ("/C:/a/b", r"C:\", "a/b"),
+            ("/C:", r"C:\", "."),
+            ("/UNC/server/share/a", r"\\server\share\", "a"),
+        ] {
+            let found = whole_disk(Path::new(path));
+            assert_eq!(found, Some((top.into(), rest.into(), true)));
         }
     }
 }
