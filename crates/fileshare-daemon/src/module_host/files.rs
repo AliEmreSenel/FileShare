@@ -149,7 +149,8 @@ impl Allowed {
             rest => dir.join(rest),
         };
         // Not through a link either.
-        match fs::canonicalize(&real)?.starts_with(&dir) {
+        let there = fs::canonicalize(&real)?;
+        match self.everything.load(Ordering::Relaxed) || there.starts_with(&dir) {
             true => Ok(real),
             false => Err(no()),
         }

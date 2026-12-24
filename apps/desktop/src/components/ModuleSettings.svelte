@@ -1,8 +1,8 @@
 <script lang="ts">
   import ModuleActions from './ModuleActions.svelte';
   import { onMount } from 'svelte';
-  import { api, pickFilesOrFolders } from '../lib/api';
-  import type { Module, ModuleOffer, ModuleWords } from '../lib/types';
+  import { api, canPickFolder, pickDestinationFolder, pickFilesOrFolders } from '../lib/api';
+  import type { Module, ModuleOffer, ModuleOffered, ModuleWords } from '../lib/types';
   import { modules } from '../lib/via';
 
   export let onChanged: () => Promise<void>;
@@ -28,7 +28,8 @@
     const all: [string, string][] = [
       ['Type', say('types', [m.type])],
       ['Can', say('capabilities', m.capabilities)],
-      ['Allowed', say('needs', m.needs) || (m.built_in ? '' : 'Only the files you send with it')],
+      ['Allowed', m.trusted ? 'Everything' : say('needs', m.needs) || (m.built_in ? '' : 'Only the files you send with it')],
+      ['Works with', m.uses.map((u) => u.id).join(', ')],
       ['Version', `${m.version}, for interface ${m.interface}`],
       ['From', m.homepage ?? ''],
     ];
@@ -41,6 +42,10 @@
   let offer: ModuleOffer | null = null;
   /** The module waiting for "Remove" to be confirmed. */
   let removing: string | null = null;
+  /** The one waiting for "Trust fully" to be confirmed. */
+  let trusting: string | null = null;
+
+  const changes = (m: Module) => m.capabilities.some((c) => ['prepare', 'finish', 'pack'].includes(c));
 
   async function run(what: () => Promise<unknown>) {
     busy = true;
@@ -75,10 +80,34 @@
 
   const remove = (id: string) =>
     run(async () => {
-      await api.moduleRemove(id);
+      const { removed } = await api.moduleRemove(id);
       removing = null;
       await onChanged();
+      if (!removed) onNotify('info', 'Its helper goes first. Your computer asks for your password.');
     });
+
+  const choose = (m: Module, what: { trusted?: boolean; folders?: string[]; always?: boolean }) =>
+    run(async () => {
+      await api.moduleChoose(m.id, what);
+      trusting = null;
+      await onChanged();
+    });
+
+  const addFolder = (m: Module) =>
+    run(async () => {
+      const folder = await pickDestinationFolder();
+      if (!folder) return;
+      await api.moduleChoose(m.id, { folders: [...new Set([...(m.folders ?? []), folder])] });
+      await onChanged();
+    });
+
+  const setHelper = (m: Module, on: boolean) =>
+    run(async () => {
+      await api.moduleHelper(m.id, on);
+      await onChanged();
+    });
+
+  const lookAtNewer = (m: Module) => run(async () => (offer = await api.moduleFetch(m.from ?? '')));
 </script>
 
 {#snippet about(m: Module)}
@@ -88,6 +117,24 @@
       {#each facts(m, words) as [what, is] (what)}<dt>{what}</dt><dd>{is}</dd>{/each}
     </dl>
   </details>
+{/snippet}
+
+{#snippet asks(o: ModuleOffered)}
+  <b>{o.name} {o.version}</b>
+  {#if o.installed}<span class="muted">replaces {o.installed}</span>{/if}
+  {#if o.description}<p>{o.description}</p>{/if}
+  <p class="muted from">{o.from}</p>
+  {#if o.asks.length > 0}
+    <p>{o.installed ? 'This version also wants to:' : 'It wants to:'}</p>
+    <ul>
+      {#each o.asks as ask (ask)}<li>{ask}</li>{/each}
+    </ul>
+  {:else}
+    <p>{o.installed ? 'It may do no more than before.' : 'It wants nothing but what it’s used with.'}</p>
+  {/if}
+  {#if o.service?.says}
+    <p><b>Its helper runs outside FileShare, as administrator.</b> It’s set up only when you say so. {o.service.says}</p>
+  {/if}
 {/snippet}
 
 {#if $modules.length > 0 || canAdd}<h3 class="group-title">Modules</h3>{/if}
@@ -109,7 +156,91 @@
       {/if}
     </div>
     <ModuleActions module={p.id} actions={p.view.actions.filter((a) => a.settings)} {onChanged} {onNotify} />
+    {#if p.newer}
+      <button type="button" class="cell tap" disabled={busy} onclick={() => lookAtNewer(p)}>
+        <span class="cell-main">
+          <span class="cell-title">Version {p.newer}</span>
+          <span class="cell-sub">It wants to do more than this one. See what.</span>
+        </span>
+      </button>
+    {/if}
+    {#if p.always !== undefined && changes(p)}
+      <label class="cell">
+        <span class="cell-main">
+          <span class="cell-title">Use it for everything</span>
+          <span class="cell-sub">When off, you pick it when you send.</span>
+        </span>
+        <span class="switch">
+          <input type="checkbox" checked={p.always} disabled={busy} onchange={(e) => choose(p, { always: e.currentTarget.checked })} />
+          <span></span>
+        </span>
+      </label>
+    {/if}
+    {#if p.needs.includes('folders')}
+      {#each p.folders ?? [] as folder (folder)}
+        <div class="cell">
+          <span class="cell-main"><span class="cell-title from">{folder}</span></span>
+          <button type="button" class="btn plain" disabled={busy} aria-label="Take {folder} away from {p.name}" onclick={() => choose(p, { folders: p.folders?.filter((f) => f !== folder) })}>Remove</button>
+        </div>
+      {/each}
+      {#if canPickFolder}
+        <button type="button" class="cell tap" disabled={busy} onclick={() => addFolder(p)}>
+          <span class="cell-main">
+            <span class="cell-title">Choose a folder</span>
+            <span class="cell-sub">It can see and change what’s in it.</span>
+          </span>
+        </button>
+      {/if}
+    {/if}
+    {#if p.trusted !== undefined && !p.built_in}
+      {#if trusting === p.id}
+        <div class="offer line">
+          <b>Trust {p.name} fully?</b>
+          <p>It can then see and change all your files, run programs and use your network. So can newer versions of it, without asking you.</p>
+          <span class="buttons">
+            <button type="button" class="btn" onclick={() => (trusting = null)}>Cancel</button>
+            <button type="button" class="btn danger" disabled={busy} onclick={() => choose(p, { trusted: true })}>Trust</button>
+          </span>
+        </div>
+      {:else}
+        <label class="cell">
+          <span class="cell-main">
+            <span class="cell-title">Trust fully</span>
+            <span class="cell-sub">{p.trusted ? 'It may do anything you can on this device.' : 'It may do only what it asked for.'}</span>
+          </span>
+          <span class="switch">
+            <input type="checkbox" checked={p.trusted} disabled={busy} onchange={(e) => {
+              if (!e.currentTarget.checked) return choose(p, { trusted: false });
+              e.currentTarget.checked = false;
+              trusting = p.id;
+            }} />
+            <span></span>
+          </span>
+        </label>
+      {/if}
+    {/if}
   </div>
+  {#if p.helper}
+    <div class="group offer helper">
+      <b>{p.name}’s helper</b>
+      <span class="muted">{p.helper.installed ? 'set up' : 'not set up'}</span>
+      <p><b>It runs outside FileShare, as administrator.</b> {p.helper.says}</p>
+      <p class="muted from">Set up and removed by {p.helper.script}</p>
+      {#if p.helper.busy}
+        <p>Your computer asks for your password.</p>
+      {:else if p.helper.note}
+        <p><b>{p.helper.note}</b></p>
+      {/if}
+      <span class="buttons">
+        {#if p.helper.installed}
+          <button type="button" class="btn" disabled={busy || p.helper.busy} onclick={() => setHelper(p, false)}>Remove helper</button>
+        {/if}
+        <button type="button" class="btn" disabled={busy || p.helper.busy} onclick={() => setHelper(p, true)}>
+          {p.helper.installed ? 'Set up again' : 'Set up helper'}
+        </button>
+      </span>
+    </div>
+  {/if}
 {/each}
 
 {#if parts.length > 0}
@@ -118,7 +249,7 @@
       <summary class="cell tap">
         <span class="cell-main">
           <span class="cell-title">Built in</span>
-          <span class="cell-sub">How this device finds and connects to others: {parts.filter((m) => m.on).length} of {parts.length} on</span>
+          <span class="cell-sub">What FileShare does by itself: {parts.filter((m) => m.on).length} of {parts.length} on</span>
         </span>
       </summary>
       {#each parts as m (m.id)}
@@ -139,18 +270,11 @@
   <div class="group">
     {#if offer}
       <div class="offer">
-        <b>{offer.name} {offer.version}</b>
-        {#if offer.installed}<span class="muted">replaces {offer.installed}</span>{/if}
-        {#if offer.description}<p>{offer.description}</p>{/if}
-        <p class="muted from">{offer.from}</p>
-        {#if offer.asks.length > 0}
-          <p>{offer.installed ? 'This version also wants to:' : 'It wants to:'}</p>
-          <ul>
-            {#each offer.asks as ask (ask)}<li>{ask}</li>{/each}
-          </ul>
-        {:else}
-          <p>{offer.installed ? 'It may do no more than before.' : 'It only gets the files you send with it, and saves what you receive.'}</p>
-        {/if}
+        {@render asks(offer)}
+        {#each offer.with as other (other.id)}
+          <p class="with">It needs this one too:</p>
+          {@render asks(other)}
+        {/each}
         <span class="buttons">
           <button type="button" class="btn" onclick={() => (offer = null)}>Cancel</button>
           <button type="button" class="btn primary" disabled={busy} onclick={() => offer && install(offer)}>
@@ -181,6 +305,10 @@
 {/if}
 
 <style>
+  .cell-sub {
+    white-space: normal;
+  }
+
   .group + .group {
     margin-top: 12px;
   }
@@ -227,6 +355,19 @@
 
   .from {
     overflow-wrap: anywhere;
+  }
+
+  .offer .with {
+    margin-top: 16px;
+    color: var(--text-2);
+  }
+
+  .helper {
+    border: 1px solid var(--warn);
+  }
+
+  .offer.line {
+    border-top: 1px solid var(--line);
   }
 
   .buttons {

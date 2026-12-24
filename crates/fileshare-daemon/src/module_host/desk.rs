@@ -29,8 +29,8 @@ const CONNECT_WITHIN: Duration = Duration::from_secs(10);
 pub struct Desk {
     /// With what it's allowed.
     pub manifest: Manifest,
-    /// The folder of its package.
-    pub package: PathBuf,
+    /// The folder of its package; none if it's compiled in.
+    pub package: Option<PathBuf>,
     /// Its own folder.
     pub data: PathBuf,
     pub modules: Weak<Modules>,
@@ -180,7 +180,8 @@ impl Desk {
             Open::Setup => {
                 or_no!(self.needs(Need::Administrator));
                 yes(&mut stream).await.map_err(gone)?;
-                let why = helper::run(&self.manifest, &self.package, true, &mut stream).await;
+                let package = self.package.as_deref().unwrap_or("".as_ref());
+                let why = helper::run(&self.manifest, package, true, &mut stream).await;
                 let mut last = or_no!(serde_json::to_vec(&why.map_err(gone)?));
                 last.push(b'\n');
                 stream.write_all(&last).await.map_err(gone)?;
@@ -219,10 +220,13 @@ impl Desk {
     fn may_send(&self, mut p: SendParams) -> fileshare_ipc::Result<SendParams> {
         let mut changed = false;
         for path in &mut p.paths {
-            *path = self.files.real(path).map_err(|e| {
-                let why = format!("{}: {}: {e}", self.manifest.name, path.display());
-                fileshare_ipc::IpcError::Protocol(why)
-            })?;
+            // Nothing holds back what's compiled in.
+            if self.package.is_some() {
+                *path = self.files.real(path).map_err(|e| {
+                    let why = format!("{}: {}: {e}", self.manifest.name, path.display());
+                    fileshare_ipc::IpcError::Protocol(why)
+                })?;
+            }
             changed |= path.iter().any(|part| part == MADE);
         }
         if let Some(modules) = self.modules.upgrade().filter(|_| changed) {

@@ -192,7 +192,7 @@ impl Modules {
     /// That's called with `fetched` held.
     async fn put_in_place(&self, all: Vec<New>) -> Result<()> {
         for new in &all {
-            self.shared.idle(&new.manifest)?;
+            self.idle(&new.manifest)?;
             if self.helper_is_busy(&new.manifest.id) {
                 let why = format!("{}'s helper is being set up.", new.manifest.name);
                 return Err(IpcError::Protocol(why));

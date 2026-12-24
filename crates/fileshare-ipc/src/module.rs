@@ -514,7 +514,7 @@ pub const FUNCTIONS: &[Function] = {
     #[rustfmt::skip]
     const ALL: &[Function] = &[
         function(Module, HELLO, "{interface, functions}", "{interface, functions}", "What each can do for the other. The first call"),
-        function(Module, CONFIGURE, "{name, download_dir}", TRUE, "This device's name and folder. The second call, and again when they change"),
+        function(Module, CONFIGURE, "{name, download_dir, folders}", TRUE, "This device's name and folder. The second call, and again when they change"),
         function(Module, methods::SUBSCRIBE, "–", TRUE, "From here on, tell what happens to transfers, as `event` notifications"),
         function(Module, VIEW, "–", "View", "What to show in FileShare's apps now: people, buttons, switches"),
         function(Module, ACT, "{action, on?, text?}", TRUE, "The user used a button or switch, or typed something. Answered soon: what takes longer shows as `busy`"),
@@ -559,14 +559,14 @@ pub const FUNCTIONS: &[Function] = {
         function(Fileshare, SIGN, "{id, data}", "signature", "Sign `\"fileshare module\\0\" id \"\\0\" data` with this device's key").may(FILESHARE),
         function(Fileshare, LINK, "{id, from, relayed}", "door", "Where to hand over a connection from another FileShare device").can(&[Capability::Connect]),
         function(Fileshare, REACHABLE, "{id, at}", TRUE, "This device can be reached at `module://<id>/<at>`, for each of the list `at`: tell others. Replaces what was said before").can(&[Capability::Connect]),
-        function(Fileshare, CALL, "{id, method, params}", "anything", "Call a method of the module `id`. If that's starting, it waits").may(&[Need::Modules]),
+        function(Fileshare, CALL, "{id, method, params}", "anything", "Call a method of the module `id`, one it names or any if it's allowed. If that's starting, it waits").may(&[Need::Modules]),
         function(Open, "calls", "–", "stream", "The stream for the calls above. The module ends when it does"),
         function(Open, "door", "door", "stream", "One end of a connection between two FileShare devices"),
         function(Open, "connect", "{host, port, segment?}", "stream", "TCP to a host by its name or address").may(NETWORK),
         function(Open, "addresses", "–", "[address]", "The addresses others may find this device at").may(&[Need::LocalNetwork]),
         function(Open, "multicast", "{group, port, interface}", "stream of datagrams", "UDP to and from a multicast group").may(&[Need::LocalNetwork]),
         function(Open, "advertise", "{company, data, interval_ms}", "stream", "A Bluetooth LE advertisement, for as long as the stream is open").may(&[Need::Bluetooth]),
-        function(Open, "module", "{id, method, params}", "stream", "A stream to the module `id`").may(&[Need::Modules]),
+        function(Open, "module", "{id, method, params}", "stream", "A stream to the module `id`, one it names or any if it's allowed").may(&[Need::Modules]),
         function(Open, "run", "{program, args}", "stream of output", "Run a program of the user's, in the module's own folder").may(&[Need::Programs]),
         function(Open, "fileshare", "–", "stream", "The stream for calls to FileShare"),
         function(Open, "setup", "–", "stream of text", "Run the package's setup script as administrator, once the user gave their password").may(&[Need::Administrator]),
@@ -590,7 +590,7 @@ pub fn interface() -> serde_json::Value {
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModuleSettings {
     /// What this computer goes by.
     pub name: String,
@@ -1191,12 +1191,12 @@ pub mod chunks {
     }
 
     fn unlist(data: &[u8]) -> Vec<(u64, u32, Hash)> {
-        let entry = |e: &[u8]| {
+        let entry = |e: &[u8; ENTRY]| {
             let at = u64::from_be_bytes(e[..8].try_into().unwrap());
             let len = u32::from_be_bytes(e[8..12].try_into().unwrap());
             (at, len, e[12..].try_into().unwrap())
         };
-        data.chunks_exact(ENTRY).map(entry).collect()
+        data.as_chunks().0.iter().map(entry).collect()
     }
 
     /// The module's side.
@@ -1207,8 +1207,7 @@ pub mod chunks {
                 ChunkCall::Pack(piece) => changer.pack(&piece, &data).await,
                 ChunkCall::Unpack(piece) => changer.unpack(&piece, &data).await.map(Some),
                 ChunkCall::Find => {
-                    let hashes = data.chunks_exact(32).map(|h| h.try_into().unwrap());
-                    let found = changer.find(&hashes.collect::<Vec<Hash>>()).await;
+                    let found = changer.find(data.as_chunks().0).await;
                     found.map(|all| Some(all.into_iter().map(u8::from).collect()))
                 }
                 ChunkCall::Read => match data[..].try_into() {
@@ -1619,6 +1618,9 @@ mod tests {
         fn discovery(&self) -> Option<&dyn Discovery> {
             Some(self)
         }
+        fn changer(&self) -> Option<Arc<dyn Changer>> {
+            Some(Arc::new(fileshare_core::engine::change::Zstd))
+        }
         async fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
             Ok(serde_json::json!([method, params]))
         }
@@ -1657,11 +1659,13 @@ mod tests {
                     Err(IpcError::Rpc { code, .. }) if code == codes::METHOD_NOT_FOUND);
                 assert!(!unknown, "{} isn't answered", f.name);
             }
-            if f.of == Of::Open {
-                let plain = serde_json::from_value::<Open>(f.name.into());
-                let unknown = |e: &serde_json::Error| e.to_string().contains("unknown variant");
-                assert!(!plain.as_ref().is_err_and(unknown), "{plain:?}");
-            }
+            let unknown = |e: serde_json::Error| e.to_string().contains("unknown variant");
+            let known = match f.of {
+                Of::Open => serde_json::from_value::<Open>(f.name.into()).err(),
+                Of::Chunks => serde_json::from_value::<ChunkCall>(f.name.into()).err(),
+                _ => None,
+            };
+            assert!(!known.is_some_and(unknown), "{} isn't known", f.name);
         }
         let named = |v: serde_json::Value| format!("| `{}` |", v.as_str().unwrap());
         let kinds = Kind::ALL.map(|k| serde_json::json!(k));

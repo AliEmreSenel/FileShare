@@ -1,14 +1,15 @@
 # Modules
 
 FileShare is built from modules with one job each, so that a way to connect,
-to find devices or to move files can be added, turned off or left out
-without touching the others.
+to find devices, to move files or to change them on their way can be added,
+turned off or left out without touching the others.
 
 Some are **built in**: compiled into FileShare. Others are
 **added** by the user, on computers and phones. An added module is a
 WebAssembly program that FileShare runs inside its own process, so one file
 works on every system. It can reach only what the user allowed it. The same
-code can be [compiled in](#compiling-one-in) instead.
+code can be [compiled in](#compiling-one-in) instead. Modules can use each
+other, and come [together](#working-together).
 
 Each says what it is in the same way, its `Manifest`: an id, a type, what it
 can do, its version, and the version of the interface it was made for.
@@ -19,6 +20,7 @@ can do, its version, and the version of the interface it was made for.
 | `transfer` | Moves files to and from something that isn't FileShare |
 | `transport` | Connects FileShare devices |
 | `discovery` | Finds FileShare devices |
+| `change` | Changes files that are sent or received, or spares sending them |
 | `service` | Works in the background, for this device or for others |
 
 | Capability | |
@@ -29,7 +31,11 @@ can do, its version, and the version of the interface it was made for.
 | `retry` | Send again what failed |
 | `connect` | Connect FileShare devices |
 | `discover` | Find FileShare devices |
-| `methods` | Has methods of its own |
+| `prepare` | Change files before they're sent |
+| `finish` | Change files that arrived |
+| `pack` | Change files on their way to a device that has it too |
+| `keep` | Keep parts of files, so that they aren't sent again |
+| `methods` | Answer calls to methods of its own |
 
 A module can have any of these, whatever its type. FileShare asks no more of
 it than they take, and shows no button for the rest.
@@ -55,6 +61,8 @@ The built-in ones are in `crates/fileshare-daemon/src/modules/`, listed in
 | `mainline` | BitTorrent DHT | discovery | discover | `discovery.mainline` | no |
 | `kad` | IPFS DHT | discovery | discover | `discovery.kad` | no |
 | `nostr` | Nostr | discovery | discover | `discovery.nostr` | no |
+| `zstd` | Compression | change | pack | `node.compress` | yes |
+| `dedup` | Parts you have, copied instead of sent again | change | keep | `node.dedup` | yes |
 | `mailbox` | Mailbox | service | send, receive | `mailbox.enabled` | no |
 | `relay` | Peer relay | service | connect | `relay.serve`, `relay.find_relays` | no |
 
@@ -75,12 +83,27 @@ fsh module show ID                 # its type, version, permissions, functions
 fsh module interface               # every function, type and permission
 fsh module use ID ACTION [VALUE]   # on or off, or a line of text
 fsh module call ID METHOD [JSON]   # one of its own methods
+fsh module folders ID [FOLDER...]  # which it may use
+fsh module trust ID on|off         # let it do anything
+fsh module always ID on|off        # change all files, or only when picked
+fsh module helper ID on|off        # set up or remove its part outside FileShare
+fsh module update [ID]             # look for a newer version now
 fsh module remove ID
 fsh send FILE --to ID://...
+fsh send FILE --to SOMEONE --with ID --without ID
 ```
 
 FileShare shows what a module wants to do and asks before anything in it
-runs. A newer version is asked about only if it wants more.
+runs, once for the module and those it needs.
+
+**Trust fully** is one switch for all permissions, for a module whose maker
+you trust as you'd trust any program you install. What newer versions want is
+allowed then too.
+
+**Newer versions** of modules that came from the internet are looked for once
+a day, unless the network is metered or `modules.update` is off. One that
+wants no more than the one that's here is installed; else the module's
+settings say so. A module that's transferring files isn't replaced.
 
 **A module's transfers are encrypted only as well as the other side
 allows.** Something that isn't FileShare has none of FileShare's own
@@ -114,14 +137,18 @@ with the program `module.wasm` and `module.json` at the top:
 | `internet` | connect to public addresses |
 | `local-network` | connect to private ones, listen, and use multicast |
 | `bluetooth` | advertise over Bluetooth LE |
-| `fileshare` | see FileShare's devices and transfers, add devices, and send |
-| `modules` | call the methods of the user's other modules |
+| `fileshare` | see FileShare's devices and transfers, add devices, and send files it has |
+| `modules` | use all of the user's other modules, not only those it [names](#working-together) |
+| `files` | see and change what FileShare sends and receives. Whatever changes files needs this |
+| `folders` | use the folders the user picks for it (`folders` in `module.configure`) |
+| `disk` | use all of the user's files |
+| `programs` | run programs of the user's, and reach this computer's own services |
 | `administrator` | have a part that runs outside FileShare, below |
 
 Without any, it has the files it's asked to send (to read), the folder for
 received files, and `/data`, a folder of its own that's erased with it. It
-never reaches this computer's own services, other files, or FileShare's
-settings and keys.
+reaches no other files, no programs, and never FileShare's settings and keys,
+unless it has `disk` or `programs`, which nothing holds back.
 
 ### Versions
 
@@ -147,17 +174,47 @@ can be a service that comes with the module:
 
 ```json
 "needs": ["administrator"],
-"service": { "setup": "setup.sh", "socket": "/run/example.sock" }
+"service": {
+  "says": "Runs a service that talks to your Wi-Fi card.",
+  "setup": "setup.sh",
+  "socket": "/run/example.sock"
+}
 ```
 
-`setup.sh` installs it. FileShare runs that as root when the module asks
-(`Open::Setup`), after the system has asked the user for their password. The
-module reaches the socket with `Open::Service`. Linux with systemd only.
+The user sees this *helper* in a box of its own: what it `says` it does and
+changes, the script, whether it's set up, and buttons to set it up, do that
+again or remove it. `setup.sh UID` installs it for that user or replaces an
+older one, `setup.sh --remove` undoes all of that. FileShare runs it as root when the user says so, or when they use
+something in the module that asks for it (`Open::Setup`), and the system asks
+for the password each time. A line it prints that starts with `NOTE:` is shown
+to the user. Removing the module removes its helper first. The module reaches
+the socket with `Open::Service`. Linux with systemd only.
+
+### Working together
+
+A module names those it works with, where they come from, and the oldest
+version that will do:
+
+```json
+"uses": [
+  { "id": "photos", "from": "someone/photos", "version": "1.2" },
+  { "id": "maps", "optional": true }
+]
+```
+
+They're added with it, all in one question to the user, and can't be removed
+while it needs them. `optional` ones are used if they're there. `from` is what
+one would type for `fsh module install`; next to a package that's a file, one
+named `<id>.tar.gz` is taken first. The built-in ones can be named too,
+without `from`.
+
+A module may call the methods of those it names, and open streams to them
+([below](#methods-of-its-own)).
 
 ## Writing one
 
 `crates/fileshare-module` is all a module needs, and
-`crates/fileshare-module/examples/echo.rs` is a complete one. It implements
+`crates/fileshare-module/examples/echo.rs` does a little of everything. It implements
 `Guest` and hands it to `run`. Otherwise it's an ordinary tokio program with
 one thread, with sockets, timers, tasks and files.
 
@@ -199,7 +256,7 @@ FileShare calls the module:
 | Function | Params | Result | Only if it can | |
 | --- | --- | --- | --- | --- |
 | `module.hello` | `{interface, functions}` | `{interface, functions}` |  | What each can do for the other. The first call |
-| `module.configure` | `{name, download_dir}` | `true` |  | This device's name and folder. The second call, and again when they change |
+| `module.configure` | `{name, download_dir, folders}` | `true` |  | This device's name and folder. The second call, and again when they change |
 | `subscribe` | – | `true` |  | From here on, tell what happens to transfers, as `event` notifications |
 | `module.view` | – | `View` |  | What to show in FileShare's apps now: people, buttons, switches |
 | `module.act` | `{action, on?, text?}` | `true` |  | The user used a button or switch, or typed something. Answered soon: what takes longer shows as `busy` |
@@ -220,9 +277,24 @@ FileShare calls the module:
 | `discovery.nameplate.publish` | `{nameplate, record}` | `true` | `discover` | Let others find this device by one |
 | `discovery.nameplate.lookup` | `{nameplate}` | `[record]` | `discover` | Find a device by one |
 | `discovery.nameplate.release` | `{nameplate}` | `true` | `discover` | It was used, or isn't anymore |
-| `module.call` | `{method, params}` | `anything` | `methods` | One of its own methods, for a program or module that knows it |
+| `files.prepare` | `{about, files, out}` | `[{name, path}]` | `prepare` | Change files before they're sent: which to send instead of `files`, each a `{name, path}`. New ones go into the folder `out` |
+| `files.finish` | `{about, files, out}` | `[path]` | `finish` | Files arrived, and are the module's to change. For each, the one there should be now: the same, or one in the folder `out` that takes its place. What else is in `out` is put next to them |
+| `chunks.open` | `door` | `{says, order}` | `pack` or `keep` | Take the calls for chunks at `door`. What the same module on other devices is told, and when its turn is: FileShare's compression is 0, what encrypts comes later |
+| `chunks.begin` | `About` | true or false | `pack` | Whether to change the chunks of a transfer. `about.theirs` is what the module says on the other device, or `null` if it isn't there. An error ends the transfer |
+| `module.call` | `{method, params, from?}` | `anything` | `methods` | One of its own methods, for a program or the module `from` |
+| `module.stream` | `{method, params, from, door}` | `true` | `methods` | The same, but with a stream: the other end is at `door` |
 
-The module ends when that stream does. If it ends before, it's started again
+With a chunk, on the stream from `chunks.open`:
+
+| Function | With | Answer | Only if it can | |
+| --- | --- | --- | --- | --- |
+| `chunk.pack` | Piece; the chunk | the new one, or none | `pack` | Change a chunk that's being sent |
+| `chunk.unpack` | Piece; the changed chunk | the chunk | `pack` | Undo it. FileShare checks the result |
+| `chunk.find` | hashes of chunks | a byte for each, 1 or 0 | `keep` | Which of these it has |
+| `chunk.read` | a chunk's hash | the chunk, or none | `keep` | Instead of having it sent |
+| `chunk.stored` | `{path}`; for each chunk its place, length and hash | none | `keep` | A file arrived |
+
+The module ends when the stream `calls` does. If it ends before, it's started again
 after a second, then after up to 5 minutes. What it writes to stderr goes to
 FileShare's log.
 
@@ -240,6 +312,8 @@ A module opens these streams:
 | `addresses` | – | `[address]` | `local-network` | The addresses others may find this device at |
 | `multicast` | `{group, port, interface}` | stream of datagrams | `local-network` | UDP to and from a multicast group |
 | `advertise` | `{company, data, interval_ms}` | `stream` | `bluetooth` | A Bluetooth LE advertisement, for as long as the stream is open |
+| `module` | `{id, method, params}` | `stream` | `modules` | A stream to the module `id`, one it names or any if it's allowed |
+| `run` | `{program, args}` | stream of output | `programs` | Run a program of the user's, in the module's own folder |
 | `fileshare` | – | `stream` |  | The stream for calls to FileShare |
 | `setup` | – | stream of text | `administrator` | Run the package's setup script as administrator, once the user gave their password |
 | `service` | – | `stream` | `administrator` | The socket of the service that script set up |
@@ -261,7 +335,7 @@ On the one called `fileshare` it calls FileShare:
 | `module.sign` | `{id, data}` | `signature` | `fileshare` | Sign `"fileshare module\0" id "\0" data` with this device's key |
 | `module.link` | `{id, from, relayed}` | `door` | (if it can `connect`) | Where to hand over a connection from another FileShare device |
 | `module.reachable` | `{id, at}` | `true` | (if it can `connect`) | This device can be reached at `module://<id>/<at>`, for each of the list `at`: tell others. Replaces what was said before |
-| `module.call` | `{id, method, params}` | `anything` | `modules` | Call a method of the module `id` |
+| `module.call` | `{id, method, params}` | `anything` | `modules` | Call a method of the module `id`, one it names or any if it's allowed. If that's starting, it waits |
 
 And these are functions in its program (`wit/module.wit`):
 
@@ -321,13 +395,60 @@ implement, `core::discovery::Discovery`, returned by `Guest::discovery`. What
 it passes on are signed records that FileShare checks, so it can neither make
 one up nor change one.
 
+### Changing files
+
+A module can take part in what FileShare sends and receives at three points.
+In Rust that's one trait, `core::engine::change::Changer`, returned by
+`Guest::changer`; FileShare's own compression is one too.
+
+- **Before sending** (`prepare`): it gets the files and an empty folder, and
+  says which files to send instead: the same, or new ones it wrote into that
+  folder. The user's own files stay as they are. FileShare deletes the new
+  ones after the transfer.
+- **On the way** (`pack`): it gets each chunk before it's sent, and the same
+  module on the other device undoes it. FileShare checks what comes out
+  against the signed list of files, so a mistake ends the transfer rather
+  than damaging a file. Modules take turns by their `order`: FileShare's
+  compression is 0, and what encrypts comes after it.
+- **After receiving** (`finish`): it may change the files that arrived, or
+  put others in their place.
+
+And with `keep` it can hold on to chunks of files, and be asked for them
+instead of the other device.
+
+*Before sending* and *after receiving* also work for what other modules send
+and receive. The other two are between FileShare devices.
+
+Before the first chunk the module is asked whether it changes this transfer's
+(`chunks.begin`), and told what the same module says on the other device, or
+that it isn't there. **What happens then is the module's decision**: leave
+the files alone, or end the transfer with a reason. Whether it's used at all
+is the user's: for everything, or only when picked for a transfer.
+
+The calls for chunks don't fit JSON. The module opens the `door` it's given
+with `chunks.open`, and FileShare writes there: four bytes (big-endian) with
+the length of a JSON value, that value, four bytes with the length of the
+data, and the data. The value is `{"chunk.pack": {id, file, index, name}}`,
+say, or `"chunk.find"`. The answer has the same form, with `"data"`, `"none"`
+or `{"error": why}`.
+
+### Running programs
+
+With `programs`, the stream `run` starts one of the user's programs in the
+module's own folder. What the module writes is the program's input. What
+comes back is a byte (1 output, 2 errors, 3 the end), four bytes (big-endian)
+with a length, and as much data; at the end that's the exit code, or nothing
+if it was killed. In Rust, `run_program` does it all.
+
 ### Methods of its own
 
 With `methods`, a module has functions this interface knows nothing of, with
 any JSON as params and result. Programs call them over IPC (`module.call`,
-`IPC.md`), people with `fsh module call`, and other modules if the user
-allowed them `modules`. So a module can be there for others: to show them
-something, or to do a part of their work.
+`IPC.md`), people with `fsh module call`, and modules that name this one, or
+that the user allowed `modules`. It's told which module calls (`from`). For
+more than a question and an answer, a module opens a stream to the other
+(`Open::Module`, `Guest::stream`). So a module can be there for others: to
+show them something, or to do a part of their work.
 
 ### Compiling one in
 

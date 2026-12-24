@@ -230,19 +230,33 @@ export interface AppConfig {
  * (`module.list`, docs/MODULES.md). */
 export interface Module {
   id: string;
-  type: 'transfer' | 'transport' | 'discovery' | 'service';
+  type: 'transfer' | 'transport' | 'discovery' | 'change' | 'service';
   name: string;
   version: string;
   description: string;
   homepage?: string | null;
   /** The version of the interface for modules it was made for. */
   interface: number;
-  capabilities: ('send' | 'receive' | 'pause' | 'retry' | 'connect' | 'discover' | 'methods')[];
+  capabilities: ('send' | 'receive' | 'pause' | 'retry' | 'connect' | 'discover' | 'prepare' | 'finish' | 'pack' | 'keep' | 'methods')[];
   /** What it's allowed. */
   needs: string[];
+  /** The modules it works with. */
+  uses: { id: string; optional: boolean }[];
   /** Part of FileShare: it can't be removed. */
   built_in: boolean;
   on: boolean;
+  /** It may do whatever a module can. This and what follows is the user's
+   * choice, and not there for FileShare's own parts. */
+  trusted?: boolean;
+  /** Which it may use. */
+  folders?: string[];
+  /** One that changes files does so with all of them, not only when picked. */
+  always?: boolean;
+  /** Where it came from, if that's on the internet. */
+  from?: string | null;
+  /** A version that wants more than this one. */
+  newer?: string | null;
+  helper: ModuleHelper | null;
   view: {
     /** Why it can't be used now. */
     problem: string | null;
@@ -250,6 +264,19 @@ export interface Module {
     people: ModulePerson[];
     actions: ModuleAction[];
   };
+}
+
+/** The part of a module that runs outside FileShare, as administrator. */
+export interface ModuleHelper {
+  /** What it does and changes on the computer. */
+  says: string;
+  /** What sets it up. */
+  script: string;
+  installed: boolean;
+  /** It's being set up or removed: that waits for the user's password. */
+  busy: boolean;
+  /** How that went, if there's something to say. */
+  note: string | null;
 }
 
 export interface ModulePerson {
@@ -278,9 +305,15 @@ export interface ModuleAction {
 }
 
 /** A fetched module, for the user to decide about (`module.fetch`). */
-export interface ModuleOffer extends Omit<Module, 'view' | 'built_in' | 'on'> {
+export interface ModuleOffer extends ModuleOffered {
   token: number;
+  /** Others it needs, which come with it. */
+  with: ModuleOffered[];
+}
+
+export interface ModuleOffered extends Pick<Module, 'id' | 'name' | 'version' | 'description'> {
   from: string;
+  service?: { says: string } | null;
   /** The version it would replace. */
   installed: string | null;
   /** What it wants to do that the installed version may not. */

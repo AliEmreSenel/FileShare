@@ -21,7 +21,7 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | `transfers.set_priority` | `{id, files: [u32], priority}` | `true`; `"high"`, `"normal"`, `"low"` or `"skip"` |
 | `transfers.allow_metered` | `{id, allow}` | `true`; lets one transfer use a metered network |
 | `activity.get` | `{seconds?}` | `ActivitySnapshot` (network and disk rates) |
-| `send` | `{to: peer id or handle or code, paths: [abs path], message?, from_identity?}` | `{id}` |
+| `send` | `{to: peer id or handle or code, paths: [abs path], message?, from_identity?, modules?: [id]}` | `{id}`; `modules` are those that may change what's sent, instead of the ones that always do |
 | `accept` | `{id, files?: [u32], dest_dir?}` | `true` |
 | `reject` | `{id, reason?}` | `true` |
 | `pause` / `resume` / `retry` | `{id}` | `true` |
@@ -105,12 +105,15 @@ only where the module can `pause`; speed limits and choosing files don't.
 
 | method | params | result |
 | --- | --- | --- |
-| `module.list` | – | `[{id, type, name, version, description, homepage?, interface, capabilities, needs, built_in, on, view}]`: all there are, by type; `view` is what it shows now |
+| `module.list` | – | `[{id, type, name, version, description, homepage?, interface, capabilities, needs, uses, service?, built_in, on, view, helper, trusted, folders, always, from, newer}]`: all there are, by type. `view` is what it shows now. `helper` is its part outside FileShare: `null`, or `{says, script, installed, busy, note}`. What follows that is what the user chose, which FileShare's own parts don't have; `from` is the link it came from, and `newer` a version there that wants more than this one |
 | `module.interface` | – | `{version, types, capabilities, needs, functions}`: the interface between FileShare and its modules |
 | `module.act` | `{id, action, on?, text?}` | `null`; use one of its actions |
-| `module.call` | `{id, method, params?}` | whatever the module's own method answers |
-| `module.fetch` | `{from}` | `{token, from, installed?, asks}` and what `module.list` has of it, but `view`: gets a package, without running anything of it. `asks` is what the user has to allow it, as sentences |
-| `module.can_add` | – | `false` in the App Store's version, which has no `module.fetch`, `module.install` or `module.remove` |
-| `module.install` | `{token}` | `null`; installs what was fetched, or replaces the version there is |
-| `module.remove` | `{id}` | `null`; removes it and its data |
+| `module.call` | `{id, method, params?}` | whatever the module's own method answers. If it's starting, this waits |
+| `module.choose` | `{id, trusted?, folders?: [abs path], always?}` | `null`; what the user lets it do: anything at all, use these folders, change all files and not only when picked. The first two restart it |
+| `module.helper` | `{id, on}` | `null` at once; sets its helper up or removes it. That waits for the user's password: see `helper` in `module.list` |
+| `module.fetch` | `{from}` | `{token, from, installed?, asks, with}` and what its `module.json` says: gets a package, without running anything of it. `asks` is what the user has to allow it, as sentences. `with` has the same for each module it needs that isn't there |
+| `module.can_add` | – | `false` in the App Store's version, which has no `module.fetch`, `module.install`, `module.update` or `module.remove` |
+| `module.install` | `{token}` | `null`; installs what was fetched, or replaces the versions there are |
+| `module.update` | `{id}` | `null`; looks for a newer version of one that came from the internet, and installs it if it wants no more. FileShare does this daily |
+| `module.remove` | `{id, leave_helper?}` | `{removed}`; removes it, its data and its helper. `false` if the helper is still being removed: the module goes after it |
 | `module.sign`, `module.link`, `module.reachable` | | for modules, see `MODULES.md` |

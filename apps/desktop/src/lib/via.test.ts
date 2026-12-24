@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { canPause, peerLabel, transferVia } from './via';
+import { canPause, changers, peerLabel, transferVia } from './via';
 import type { Module } from './types';
 
 const mail: Module = {
@@ -11,8 +11,11 @@ const mail: Module = {
   interface: 1,
   capabilities: ['send', 'pause'],
   needs: [],
+  uses: [],
   built_in: false,
   on: true,
+  always: true,
+  helper: null,
   view: {
     problem: null,
     note: null,
@@ -36,6 +39,15 @@ describe('via', () => {
     expect(peerLabel({ peer_name: null, peer_fingerprint: 'fax://12' }, modules)).toBe('Fax device');
     expect(peerLabel({ peer_name: 'My Phone', peer_fingerprint: 'fax://12' }, modules)).toBe('My Phone');
     expect(peerLabel({ peer_name: '', peer_fingerprint: 'AB12CD34' }, modules)).toBe('Device AB12CD');
+  });
+
+  it('knows which modules change what is sent', () => {
+    const can = (id: string, ...capabilities: Module['capabilities']): Module => ({ ...mail, id, capabilities });
+    const own = { ...can('zstd', 'pack'), always: undefined };
+    const all = [mail, can('photos', 'prepare'), can('secret', 'pack'), can('sort', 'finish'), own];
+    const ids = (toModule: boolean) => changers(all, toModule).map((m) => m.id);
+    expect(ids(false)).toEqual(['photos', 'secret']);
+    expect(ids(true)).toEqual(['photos']);
   });
 
   it('pauses what can be paused', () => {

@@ -69,7 +69,8 @@ const person = (o: Partial<ModulePerson>): ModulePerson => ({
 });
 const module = (o: Partial<Module>, view: Partial<Module['view']>): Module => ({
   id: '', type: 'transfer', name: '', version: '1.0.0', description: '', interface: 1, capabilities: ['send', 'receive'], needs: [],
-  built_in: false, on: true, ...o,
+  built_in: false, on: true, uses: [], helper: null,
+  ...(o.built_in ? {} : { trusted: false, folders: [], always: true, from: null, newer: null }), ...o,
   view: { problem: null, note: null, people: [], actions: [], ...view },
 });
 const modules = [
@@ -100,6 +101,13 @@ const modules = [
       ],
     },
   ),
+  module({
+    id: 'metadata', type: 'change', name: 'Private photos', description: 'Takes out where and when your photos were taken.',
+    capabilities: ['prepare'], needs: ['files', 'folders'], folders: ['/Users/ali/Pictures'], uses: [{ id: 'photos', optional: false }],
+    from: 'https://github.com/someone/metadata', newer: '1.2.0',
+    helper: { says: 'Reads raw photos with a program of its own.', script: '/home/ali/.local/share/fileshare/modules/metadata/setup.sh', installed: true, busy: false, note: null },
+  }, {}),
+  module({ id: 'zstd', type: 'change', name: 'Compression', description: 'Sends less of files that get smaller by it, with zstd.', capabilities: ['pack'], built_in: true }, {}),
   module({ id: 'tcp', type: 'transport', name: 'TCP', description: 'Direct connections.', capabilities: ['connect'], built_in: true }, {}),
   module({ id: 'nostr', type: 'discovery', name: 'Nostr', description: 'Finds devices through Nostr relays.', capabilities: ['discover'], built_in: true, on: false }, {}),
 ];
@@ -122,12 +130,16 @@ let cb = 0;
             says('transfer', "Moves files to and from something that isn't FileShare"),
             says('transport', 'Connects FileShare devices'),
             says('discovery', 'Finds FileShare devices'),
+            says('change', 'Changes files that are sent or received, or spares sending them'),
           ],
           capabilities: [
             says('send', 'Send files'), says('receive', 'Receive files'), says('pause', 'Pause transfers and go on later'),
             says('connect', 'Connect FileShare devices'), says('discover', 'Find FileShare devices'),
           ],
-          needs: [says('internet', 'Connect to the internet')],
+          needs: [
+            says('internet', 'Connect to the internet'), says('files', 'See and change the files you send and receive'),
+            says('folders', 'Use the folders you choose for it'),
+          ],
         };
       }
       if (method === 'module.act') {
@@ -135,11 +147,23 @@ let cb = 0;
         const all = modules.find((p) => p.id === id)!.view.actions;
         for (const a of all) if (a.id === action && on !== undefined) a.on = on;
       }
+      if (method === 'module.choose') {
+        const { id, ...what } = args!.params!;
+        Object.assign(modules.find((p) => p.id === id)!, what);
+      }
+      if (method === 'module.helper') {
+        modules.find((p) => p.id === args!.params!.id)!.helper!.installed = args!.params!.on;
+      }
+      if (method === 'module.remove') return { removed: true };
       if (method === 'module.fetch') {
         return {
           token: 1, id: 'other', name: 'Other', version: '2.1.0', description: 'Sends files some other way.',
           homepage: 'https://github.com/someone/other', from: 'https://github.com/someone/other/releases/latest', installed: null,
           asks: ['Connect to devices on your network', 'Use Bluetooth'],
+          with: [{
+            id: 'photos', name: 'Photos', version: '1.0.0', description: 'Reads photos for other modules.',
+            from: 'https://github.com/someone/photos', installed: null, asks: [],
+          }],
         };
       }
       return null;

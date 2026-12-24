@@ -10,7 +10,7 @@ use fileshare_core::{
     transport::Address,
     wire::Role,
 };
-use fileshare_ipc::{Backend, PeersUpdateParams, StatusResult};
+use fileshare_ipc::{Backend, PeersUpdateParams, SendParams, StatusResult};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -390,7 +390,7 @@ impl BackendService {
         paths: Vec<String>,
         message: Option<String>,
     ) -> Result<String, String> {
-        self.send_files_as(to, paths, message, None).await
+        self.send_files_as(to, paths, message, None, None).await
     }
 
     pub async fn send_files_as(
@@ -399,20 +399,25 @@ impl BackendService {
         paths: Vec<String>,
         message: Option<String>,
         from_identity: Option<String>,
+        modules: Option<Vec<String>>,
     ) -> Result<String, String> {
-        let cleaned_paths = self.claim(local_paths(paths));
-        if cleaned_paths.is_empty() {
+        let paths = self.claim(local_paths(paths));
+        if paths.is_empty() {
             return Err("Select at least one file or folder to send.".to_string());
         }
-        let msg = message
+        let message = message
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
 
-        let id = self
-            .backend
-            .send_as(to, cleaned_paths, msg, from_identity)
-            .await
-            .map_err(|e| e.to_string())?;
+        let what = SendParams {
+            to,
+            paths,
+            message,
+            from_identity,
+            modules,
+        };
+        let id = self.backend.send_as(what).await;
+        let id = id.map_err(|e| e.to_string())?;
         Ok(id.to_string())
     }
 
@@ -823,10 +828,11 @@ pub async fn send_files(
     paths: Vec<String>,
     message: Option<String>,
     from_identity: Option<String>,
+    modules: Option<Vec<String>>,
 ) -> Result<String, String> {
     state
         .0
-        .send_files_as(to, paths, message, from_identity)
+        .send_files_as(to, paths, message, from_identity, modules)
         .await
 }
 

@@ -310,6 +310,11 @@ async fn modules_change_files_between_devices() {
     let (_, map) = arrived(None).await;
     assert_eq!((map.raw_bytes, map.dedup_bytes), (0, map.total_bytes));
 
+    // It isn't stopped meanwhile.
+    let trust = json!({ "id": "echo", "trusted": true });
+    let why = ask(a, "module.choose", trust).await.unwrap_err();
+    assert!(why.contains("busy with files"), "{why}");
+
     // Only when picked.
     let choose = json!({ "id": "echo", "always": false });
     ask(a, "module.choose", choose).await.unwrap();
@@ -324,6 +329,15 @@ async fn modules_change_files_between_devices() {
         let got = home("here").join("downloads/hello.txt");
         assert_eq!(std::fs::read_to_string(&got).unwrap(), text);
     }
+
+    let made = home("here").join("downloads/.fileshare-made-for-modules");
+    for _ in 0..100 {
+        if !made.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!made.exists());
 
     // FileShare's own are modules too, and are told apart.
     let zstd = listed(a, "zstd").await;

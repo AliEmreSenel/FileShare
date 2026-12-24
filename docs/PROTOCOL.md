@@ -92,7 +92,7 @@ per direction, and any AEAD failure closes the session.
 
 Messages are postcard-encoded `wire::Msg`: Hello, Offer, OfferReply,
 GetHashes, Hashes, Request, Chunk, Control, Resume, Done, Error, Ping,
-Pong, FileFailed, Profile, ChunkZ and Have. Decoders enforce size bounds,
+Pong, FileFailed, Profile, ChunkZ, Have, GetChunkMap, ChunkMap and Packed. Decoders enforce size bounds,
 and any decode error closes the session.
 
 `Hello.features` says what else a peer understands. A sender sends
@@ -105,6 +105,16 @@ and checks the hash of the result exactly as for `Chunk`. A receiver sends
 `Have { id, file, ranges }` (batched, about twice a second) for chunks it
 has verified and stored, to peers that list `have`. That lets the sender
 show what really arrived rather than what it sent.
+
+Modules can change chunks too (`MODULES.md`). A device lists each such module
+it has as `pack:<id>=<text>`, where the text is up to the module, 200 bytes at
+most, and sends another Hello when they change. The sender's module decides
+by it whether to change a transfer's chunks, leave them or end the transfer.
+A changed chunk goes as `Packed { id, file, index, by, data }`, with the
+modules in `by` in the order they changed it, `zstd` among them. It's sent only
+to peers that list all of these. The receiver has the same modules undo it in
+reverse, each result at most 64 KiB larger than the largest chunk, then checks
+the hash as for `Chunk`. So a module can stop a transfer, but not alter it.
 
 `Profile { name }` follows `Hello` on every session, and is sent again when
 the name changes. It is the only way a device name travels between

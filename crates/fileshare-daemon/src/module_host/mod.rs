@@ -1,9 +1,10 @@
 //! The modules users see (`docs/MODULES.md`): other kinds of transfers than
 //! FileShare's own. Some are built in ([`BuiltIn`]), the user adds others,
 //! which are WebAssembly run here ([`wasm`]), or compiled in
-//! ([`crate::module::Compiled`]); all are talked to in the same way. Nothing of an added module runs before the user has seen what it is
-//! and what it wants to do, and said yes: `module.fetch` gets a package and
-//! tells what's in it, `module.install` takes it.
+//! ([`crate::module::Compiled`]); all are talked to in the same way. Nothing
+//! of an added module runs before the user has seen what it is and what it
+//! wants to do, and said yes: `module.fetch` gets a package and tells what's
+//! in it, `module.install` takes it.
 //!
 //! App stores want everything an app can do to be in the app they look at.
 //! There (feature `app-store`) modules come with the app, and none are added.
@@ -62,6 +63,8 @@ use desk::Desk;
 const STOP_WITHIN: Duration = Duration::from_secs(3);
 /// How long one has to start, and those that call it wait for it.
 const START_WITHIN: Duration = Duration::from_secs(30);
+/// Chunks of a transfer may be this far apart.
+const STILL_USED: Duration = Duration::from_secs(10);
 /// How often the configuration is compared with what a module was told.
 const TICK: Duration = Duration::from_secs(2);
 const RESTART_AFTER: Duration = Duration::from_secs(1);
@@ -98,6 +101,14 @@ struct Live {
     link: GuestLink,
     /// Of one that has only the files it's given.
     desk: Option<Arc<Desk>>,
+    uses: Mutex<Uses>,
+}
+
+/// How it's used for transfers that aren't its own.
+#[derive(Default)]
+struct Uses {
+    now: usize,
+    last: Option<Instant>,
 }
 
 impl Live {
@@ -249,6 +260,23 @@ impl Modules {
         }
     }
 
+    /// Whether a module may be stopped now: an error says why not.
+    fn idle(&self, module: &Manifest) -> Result<()> {
+        let of_others = self.link(&module.id).is_ok_and(|live| {
+            let uses = live.uses.lock().unwrap();
+            uses.now > 0 || uses.last.is_some_and(|t| t.elapsed() < STILL_USED)
+        });
+        let all = self.shared.transfers.lock().unwrap();
+        let mut its = all.values().flatten().filter(|(m, _)| *m == module.id);
+        let runs =
+            |t: &TransferSummary| !t.status.is_terminal() && t.status != Status::AwaitingDecision;
+        if of_others || its.any(|(_, t)| runs(t)) {
+            let why = "is busy with files. Try again when that's done.";
+            return Err(IpcError::Protocol(format!("{} {why}", module.name)));
+        }
+        Ok(())
+    }
+
     /// What's running under this id.
     fn running(&self, id: &str) -> Result<(Manifest, Runs)> {
         let all = self.all.lock().unwrap();
@@ -287,7 +315,7 @@ impl Modules {
         let same = |a: &Choice, b: &Choice| (a.trusted, &a.folders) == (b.trusted, &b.folders);
         let restart = !same(&before, &now);
         if restart {
-            self.shared.idle(&manifest)?;
+            self.idle(&manifest)?;
         }
         now.save(&self.shared.dir, id)?;
         *chosen.write().unwrap() = now;
@@ -406,19 +434,6 @@ impl Shared {
             s.folders = folders.filter_map(std::io::Result::ok).collect();
         }
         Ok(s)
-    }
-
-    /// Whether a module may be stopped now: an error says why not.
-    fn idle(&self, module: &Manifest) -> Result<()> {
-        let all = self.transfers.lock().unwrap();
-        let mut its = all.values().flatten().filter(|(m, _)| *m == module.id);
-        let runs =
-            |t: &TransferSummary| !t.status.is_terminal() && t.status != Status::AwaitingDecision;
-        if its.any(|(_, t)| runs(t)) {
-            let why = "is transferring files. Try again when that's done.";
-            return Err(IpcError::Protocol(format!("{} {why}", module.name)));
-        }
-        Ok(())
     }
 
     /// Tell others that this device can be reached there through `module`.
@@ -642,7 +657,7 @@ async fn start(
     let (tx, calls) = oneshot::channel();
     let desk = Arc::new(Desk {
         manifest: manifest.clone(),
-        package: what.map(Path::to_owned).unwrap_or_default(),
+        package: what.map(Path::to_owned).ok(),
         data: data.clone(),
         modules: shared.host.clone(),
         files: Default::default(),
@@ -659,11 +674,7 @@ async fn start(
             let ready = ready.map_err(|e| failed(format!("its program is broken: {e:#}")))?;
             wasm::start(ready, desk.clone(), data)?
         }
-        Err(main) => {
-            // Nothing holds it back.
-            desk.files.allow_everything();
-            running::compiled(main, desk.clone(), data)?
-        }
+        Err(main) => running::compiled(main, desk.clone(), data)?,
     };
     let started = tokio::select! {
         Ok(calls) = calls => return Ok(Some((calls, desk, running))),
@@ -735,7 +746,11 @@ async fn attend(
             Err(e) => return Err(e),
         },
     };
-    let link = Arc::new(Live { link, desk });
+    let link = Arc::new(Live {
+        link,
+        desk,
+        uses: Mutex::default(),
+    });
     let does = manifest.changes();
     let _part = Changing::start(shared, id, does, link.clone(), chosen.clone()).await?;
     *slot.lock().unwrap() = Slot {

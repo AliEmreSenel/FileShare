@@ -8,7 +8,7 @@ use crate::{
     },
     session::connect_or_embedded,
 };
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use fileshare_core::{
     engine::{Event, TransferSummary},
     id::PeerId,
@@ -16,7 +16,7 @@ use fileshare_core::{
     store::Status,
     transport::Address,
 };
-use fileshare_ipc::{Backend, Endpoint, IpcBackend, PeersUpdateParams};
+use fileshare_ipc::{Backend, Endpoint, IpcBackend, PeersUpdateParams, SendParams};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use std::{
     collections::HashMap,
@@ -78,6 +78,12 @@ pub enum Command {
         /// Local identity slug to send from (default: contact's preferred or active default).
         #[arg(long)]
         from: Option<String>,
+        /// Have this module change what's sent, besides those that always do.
+        #[arg(long, value_name = "MODULE")]
+        with: Vec<String>,
+        /// Don't have this module change what's sent.
+        #[arg(long, value_name = "MODULE")]
+        without: Vec<String>,
         /// Queue the offer and return immediately instead of waiting for completion.
         #[arg(long)]
         no_wait: bool,
@@ -369,8 +375,34 @@ pub enum ModuleSub {
         #[arg(long, short)]
         yes: bool,
     },
-    /// Remove a module and its settings.
-    Remove { id: String },
+    /// Look for a newer version of one that came from the internet, or of
+    /// all. It's installed if it wants no more than the one that's here.
+    Update { id: Option<String> },
+    /// Remove a module, its settings and its helper.
+    Remove {
+        id: String,
+        /// Leave its helper on this computer.
+        #[arg(long)]
+        leave_helper: bool,
+    },
+    /// Let a module do whatever a module can, also what newer versions of it
+    /// want, or only what it was allowed.
+    Trust {
+        id: String,
+        on: Switch,
+        /// Don't ask first.
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Which folders a module may use, if it asks for any. This replaces the
+    /// ones it had.
+    Folders { id: String, folders: Vec<PathBuf> },
+    /// Whether a module that changes files does so with all you send and
+    /// receive, or only when it's picked (`fsh send --with`).
+    Always { id: String, on: Switch },
+    /// Set up a module's helper, the part of it that runs outside FileShare
+    /// as administrator, or remove it.
+    Helper { id: String, on: Switch },
     /// Do one of the things a module offers, as `list` shows them.
     Use {
         id: String,
@@ -386,6 +418,12 @@ pub enum ModuleSub {
         /// What it takes, as JSON.
         params: Option<serde_json::Value>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Switch {
+    On,
+    Off,
 }
 
 pub async fn run(cli: Cli) -> Result<(), String> {
@@ -464,13 +502,18 @@ async fn execute(cli: Cli) -> Result<(), String> {
             to,
             message,
             from,
+            with,
+            without,
             no_wait,
         } => {
-            let abs_paths = resolve_abs_paths(&paths)?;
-            let tid = b
-                .send_as(to, abs_paths, message, from)
-                .await
-                .map_err(|e| e.to_string())?;
+            let p = SendParams {
+                to,
+                paths: resolve_abs_paths(&paths)?,
+                message,
+                from_identity: from,
+                modules: picked(&*b, with, without).await?,
+            };
+            let tid = b.send_as(p).await.map_err(|e| e.to_string())?;
             let wait_for_done = !no_wait;
             if !wait_for_done && session.embedded {
                 // Without a daemon nothing runs after we exit: hash the
@@ -788,6 +831,90 @@ fn needs_text(modules: &serde_json::Value, id: &str, action: &str) -> Option<Str
     Some(if hint.is_empty() { "Text" } else { hint }.to_string())
 }
 
+/// The modules that change what's sent: those that always do, with and
+/// without some.
+async fn picked(
+    b: &dyn Backend,
+    with: Vec<String>,
+    without: Vec<String>,
+) -> Result<Option<Vec<String>>, String> {
+    if with.is_empty() && without.is_empty() {
+        return Ok(None);
+    }
+    let all = b.call_ext("module.list", serde_json::Value::Null).await;
+    let all = all.map_err(|e| e.to_string())?;
+    let changes = |m: &&serde_json::Value| {
+        let can = m["capabilities"].as_array().into_iter().flatten();
+        let mut can = can.filter_map(|c| c.as_str());
+        !m["always"].is_null() && can.any(|c| ["prepare", "pack"].contains(&c))
+    };
+    let all = all.as_array().into_iter().flatten().filter(changes);
+    let all: Vec<_> = all
+        .filter_map(|m| Some((m["id"].as_str()?, m["always"] == true)))
+        .collect();
+    if let Some(no) = with
+        .iter()
+        .chain(&without)
+        .find(|id| !all.iter().any(|m| m.0 == **id))
+    {
+        return Err(format!(
+            "There's no module {no:?} that changes what's sent."
+        ));
+    }
+    let picked = |(id, always): &(&str, bool)| {
+        let named = |list: &[String]| list.iter().any(|x| x == id);
+        (*always || named(&with)) && !named(&without)
+    };
+    let picked = all.iter().filter(|m| picked(m));
+    Ok(Some(picked.map(|(id, _)| id.to_string()).collect()))
+}
+
+/// Wait until a module's helper is set up, or gone with the module.
+async fn helper_done(b: &dyn Backend, id: &str) -> Result<(), String> {
+    println!("Your computer asks for your password.");
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let all = b.call_ext("module.list", serde_json::Value::Null).await;
+        let all = all.map_err(|e| e.to_string())?;
+        let module = all.as_array().into_iter().flatten().find(|m| m["id"] == id);
+        let Some(helper) = module.map(|m| &m["helper"]) else {
+            return Ok(());
+        };
+        if helper["busy"] != true {
+            return match helper["note"].as_str() {
+                Some(note) => Err(note.to_string()),
+                None => Ok(()),
+            };
+        }
+    }
+}
+
+/// What the user is asked before a package is installed.
+fn print_offer(offer: &serde_json::Value) {
+    let text = |k: &str| offer[k].as_str().unwrap_or("");
+    println!("{} {}", text("name"), text("version"));
+    for line in ["description", "homepage", "from"].map(text) {
+        if !line.is_empty() {
+            println!("  {line}");
+        }
+    }
+    if let Some(old) = offer["installed"].as_str() {
+        println!("  Replaces version {old}.");
+    }
+    let asks = offer["asks"].as_array().into_iter().flatten();
+    let asks: Vec<_> = asks.filter_map(|a| a.as_str()).collect();
+    match (asks.is_empty(), offer["installed"].is_null()) {
+        (false, true) => println!("  It wants to:"),
+        (false, false) => println!("  This version also wants to:"),
+        (true, true) => println!("  It wants nothing but what it's used with."),
+        (true, false) => println!("  It may do no more than before."),
+    }
+    asks.iter().for_each(|a| println!("    - {a}"));
+    if let Some(helper) = offer["service"]["says"].as_str().filter(|s| !s.is_empty()) {
+        println!("  Its helper, set up only when you say so: {helper}");
+    }
+}
+
 async fn handle_module(b: Arc<dyn Backend>, cmd: ModuleCmd, json: bool) -> Result<(), String> {
     let call = |method: &'static str, params: serde_json::Value| {
         let b = b.clone();
@@ -829,28 +956,13 @@ async fn handle_module(b: Arc<dyn Backend>, cmd: ModuleCmd, json: bool) -> Resul
                 .map(|p| p.display().to_string())
                 .unwrap_or(from);
             let offer = call("module.fetch", serde_json::json!({ "from": from })).await?;
-            let text = |k: &str| offer[k].as_str().unwrap_or("");
             if !json {
-                println!("{} {}", text("name"), text("version"));
-                for line in ["description", "homepage", "from"].map(text) {
-                    if !line.is_empty() {
-                        println!("  {line}");
-                    }
+                print_offer(&offer);
+                let with = offer["with"].as_array().into_iter().flatten();
+                for other in with {
+                    print!("It needs this one too: ");
+                    print_offer(other);
                 }
-                if let Some(old) = offer["installed"].as_str() {
-                    println!("  Replaces version {old}.");
-                }
-                let asks = offer["asks"].as_array().into_iter().flatten();
-                let asks: Vec<_> = asks.filter_map(|a| a.as_str()).collect();
-                match (asks.is_empty(), offer["installed"].is_null()) {
-                    (false, true) => println!("  It wants to:"),
-                    (false, false) => println!("  This version also wants to:"),
-                    (true, true) => println!(
-                        "  It only gets the files you send with it, and saves what you receive."
-                    ),
-                    (true, false) => println!("  It may do no more than before."),
-                }
-                asks.iter().for_each(|a| println!("    - {a}"));
             }
             if !yes && !prompt_confirm("Install it? [y/N] ")? {
                 return Err("not installed".into());
@@ -862,8 +974,54 @@ async fn handle_module(b: Arc<dyn Backend>, cmd: ModuleCmd, json: bool) -> Resul
             }
             println!("Installed. `fsh module` shows what it does.");
         }
-        ModuleSub::Remove { id } => {
-            call("module.remove", serde_json::json!({ "id": id })).await?;
+        ModuleSub::Update { id } => {
+            let all = call("module.list", nothing).await?;
+            let all = all.as_array().into_iter().flatten();
+            let named = |m: &&serde_json::Value| match &id {
+                Some(id) => m["id"] == **id,
+                None => m["from"].is_string(),
+            };
+            for m in all.filter(named) {
+                call("module.update", serde_json::json!({ "id": m["id"] })).await?;
+            }
+            let all = call("module.list", serde_json::Value::Null).await?;
+            if json {
+                return print_json(&all);
+            }
+            print!("{}", format_modules(&all));
+        }
+        ModuleSub::Remove { id, leave_helper } => {
+            let what = serde_json::json!({ "id": id, "leave_helper": leave_helper });
+            if call("module.remove", what).await?["removed"] == false {
+                helper_done(&*b, &id).await?;
+            }
+        }
+        ModuleSub::Trust { id, on, yes } => {
+            let on = on == Switch::On;
+            let ask = "It can then see and change all your files, run programs and use your \
+                       network, and so can newer versions of it. Trust it fully? [y/N] ";
+            if on && !yes && !prompt_confirm(ask)? {
+                return Err("not trusted".into());
+            }
+            let what = serde_json::json!({ "id": id, "trusted": on });
+            call("module.choose", what).await?;
+        }
+        ModuleSub::Folders { id, folders } => {
+            let folders = match folders.is_empty() {
+                true => Vec::new(),
+                false => resolve_abs_paths(&folders)?,
+            };
+            let what = serde_json::json!({ "id": id, "folders": folders });
+            call("module.choose", what).await?;
+        }
+        ModuleSub::Always { id, on } => {
+            let what = serde_json::json!({ "id": id, "always": on == Switch::On });
+            call("module.choose", what).await?;
+        }
+        ModuleSub::Helper { id, on } => {
+            let what = serde_json::json!({ "id": id, "on": on == Switch::On });
+            call("module.helper", what).await?;
+            helper_done(&*b, &id).await?;
         }
         ModuleSub::Use { id, action, value } => {
             let text = match value {

@@ -626,6 +626,16 @@ pub fn format_modules(all: &serde_json::Value) -> String {
     out
 }
 
+/// Whether a module takes part in, or may use, a function.
+fn in_use(m: &serde_json::Value, f: &serde_json::Value, limited: bool) -> bool {
+    let any = |of: &str| {
+        let has = list(&m[of]);
+        let wants = list(&f[of]);
+        wants.is_empty() || wants.iter().any(|w| has.contains(w))
+    };
+    any("capabilities") && (!limited || any("needs"))
+}
+
 /// A module of `module.list` with all that's known of it, going by
 /// `module.interface`.
 pub fn format_module_details(m: &serde_json::Value, interface: &serde_json::Value) -> String {
@@ -658,19 +668,37 @@ pub fn format_module_details(m: &serde_json::Value, interface: &serde_json::Valu
     });
     let needs = list(&m["needs"]);
     let limited = !built_in || !needs.is_empty();
-    if limited {
+    if m["trusted"] == true {
+        rows.push(("Allowed", vec!["everything, as you trust it fully".into()]));
+    } else if limited {
         rows.push(("Allowed", needs.into_iter().map(each("needs")).collect()));
     }
+    let limited = limited && m["trusted"] != true;
+    rows.push(("Folders", list(&m["folders"]).iter().map(text).collect()));
+    let uses = list(&m["uses"])
+        .into_iter()
+        .map(|u| match u["optional"] == true {
+            true => format!("{}, if it's there", text(&u["id"])),
+            false => text(&u["id"]),
+        });
+    rows.push(("Works with", uses.collect()));
+    if m["always"] == false {
+        rows.push(("Used", vec!["only when picked".into()]));
+    }
+    if m["helper"].is_object() {
+        let there = match m["helper"]["installed"] == true {
+            true => "set up",
+            false => "not set up",
+        };
+        let more = ["says", "script", "note"].map(|k| text(&m["helper"][k]));
+        rows.push(("Helper", [vec![there.into()], more.into()].concat()));
+    }
     if is_used(m) {
-        let has = |of: &str, v: &serde_json::Value| list(&m[of]).contains(v);
         let of = |who: &'static str| {
             let functions = list(&interface["functions"]).into_iter();
-            let functions = functions.filter(move |f| (f["of"] == "module") == (who == "module"));
-            let its = functions.filter(|f| {
-                let needs = list(&f["needs"]);
-                (f["capability"].is_null() || has("capabilities", &f["capability"]))
-                    && (!limited || needs.is_empty() || needs.iter().any(|n| has("needs", n)))
-            });
+            let its_own = |f: &serde_json::Value| f["of"] == "module" || f["of"] == "chunks";
+            let functions = functions.filter(move |f| its_own(f) == (who == "module"));
+            let its = functions.filter(|f| in_use(m, f, limited));
             let names: Vec<_> = its.map(|f| text(&f["name"])).collect();
             vec![names.join(", ")]
         };
@@ -711,6 +739,7 @@ pub fn format_interface(i: &serde_json::Value) -> String {
     }
     for (title, of) in [
         ("FileShare asks a module", "module"),
+        ("FileShare has a module do with chunks", "chunks"),
         ("A module asks FileShare", "fileshare"),
         ("A module opens", "open"),
         ("A module calls", "crypto"),
@@ -719,9 +748,9 @@ pub fn format_interface(i: &serde_json::Value) -> String {
         for f in list(&i["functions"]).iter().filter(|f| f["of"] == of) {
             let [name, params, result, says] =
                 ["name", "params", "result", "says"].map(|k| text(&f[k]));
-            let only = match (f["capability"].as_str(), comma(&f["needs"])) {
-                (Some(can), _) => format!(" [can {can}]"),
-                (None, needs) if !needs.is_empty() => format!(" [allowed {needs}]"),
+            let only = match [&f["capabilities"], &f["needs"]].map(comma) {
+                [can, _] if !can.is_empty() => format!(" [can {can}]"),
+                [_, needs] if !needs.is_empty() => format!(" [allowed {needs}]"),
                 _ => String::new(),
             };
             out.push_str(&format!(
@@ -737,6 +766,12 @@ pub fn format_module(p: &serde_json::Value) -> String {
     let id = text(&p["id"]);
     let [name, version, kind] = ["name", "version", "type"].map(|k| text(&p[k]));
     let mut out = format!("{id}: {name} {version}, {kind}\n");
+    if let Some(newer) = p["newer"].as_str() {
+        let from = text(&p["from"]);
+        out.push_str(&format!(
+            "  Version {newer} wants more: fsh module install {from}\n"
+        ));
+    }
     let view = &p["view"];
     for line in [&view["problem"], &view["note"]] {
         if let Some(line) = line.as_str() {

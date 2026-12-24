@@ -269,7 +269,7 @@
     $modules = await api.moduleList().catch(() => $modules);
     // Follow what one is busy with.
     const busy = (all: ModuleAction[]) => all.some((a) => a.busy);
-    if ($modules.some(({ view: v }) => busy(v.actions) || v.people.some((p) => busy(p.actions)))) {
+    if ($modules.some(({ view: v, helper }) => helper?.busy || busy(v.actions) || v.people.some((p) => busy(p.actions)))) {
       moduleTimer = setTimeout(loadModules, 1000);
     }
   }
@@ -299,16 +299,16 @@
     }
   }
 
-  async function send(to: Person, paths: string[], message: string | null, fromId?: string | null) {
+  async function send(to: Person, paths: string[], message: string | null, fromId?: string | null, picked?: string[] | null) {
     try {
       if (to.module) {
-        await api.sendFiles(to.module.to, paths, null, null);
+        await api.sendFiles(to.module.to, paths, null, null, picked);
       } else if (to.kind === 'nearby' && to.record) {
         await api.addPeer(to.record.peer, to.record.addresses, to.record.name);
-        await api.sendFiles(to.record.peer, paths, message, fromId);
+        await api.sendFiles(to.record.peer, paths, message, fromId, picked);
         await loadPeers();
       } else if (to.peer) {
-        await api.sendFiles(to.peer.peer ?? to.peer.handle ?? '', paths, message, fromId);
+        await api.sendFiles(to.peer.peer ?? to.peer.handle ?? '', paths, message, fromId, picked);
       }
       sheet = null;
       transfers = await api.listTransfers();

@@ -36,3 +36,12 @@ export function peerLabel(t: Pick<TransferSummary, 'peer_name' | 'peer_fingerpri
   if (name) return name;
   return isForeign(t) ? `${nameOf(t, modules)} device` : `Device ${t.peer_fingerprint.slice(0, 6)}`;
 }
+
+/** The modules that change what's sent to someone, besides FileShare's own.
+ * What only happens on the way takes FileShare at the other end. */
+export const changers = (all: Module[], toModule: boolean) =>
+  all.filter(
+    (m) =>
+      m.always !== undefined &&
+      (m.capabilities.includes('prepare') || (!toModule && m.capabilities.includes('pack'))),
+  );

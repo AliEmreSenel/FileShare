@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::AsyncWrite;
 
 /// How it went, or goes.
 #[derive(Clone, Default)]
@@ -113,7 +113,7 @@ pub async fn run(
     out: &mut (impl AsyncWrite + Unpin),
 ) -> io::Result<Option<String>> {
     use std::process::Stdio;
-    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let service = about.service.as_ref();
     let service = service.ok_or(io::ErrorKind::NotFound)?;
     let script = package.join(&service.setup);

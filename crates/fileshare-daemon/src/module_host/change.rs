@@ -18,7 +18,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{sync::Mutex, time::timeout};
 
@@ -37,6 +37,24 @@ pub struct Changing {
     opened: Opened,
     /// Not there if the last call went wrong halfway.
     chunks: Mutex<Option<Stream>>,
+}
+
+/// The module has something to do for a transfer for as long as this is there.
+struct InUse<'a>(&'a Live);
+
+impl<'a> InUse<'a> {
+    fn new(live: &'a Live) -> Self {
+        live.uses.lock().unwrap().now += 1;
+        Self(live)
+    }
+}
+
+impl Drop for InUse<'_> {
+    fn drop(&mut self) {
+        let mut uses = self.0.uses.lock().unwrap();
+        uses.now -= 1;
+        uses.last = Some(Instant::now());
+    }
 }
 
 /// It takes part for as long as this is there.
@@ -76,6 +94,7 @@ impl Changing {
     }
 
     async fn ask(&self, call: ChunkCall, data: &[u8]) -> Result<Option<Vec<u8>>> {
+        let _busy = InUse::new(&self.live);
         let mut held = self.chunks.lock().await;
         let mut stream = match held.take() {
             Some(stream) => stream,
@@ -95,6 +114,7 @@ impl Changing {
         method: &str,
         params: impl Serialize,
     ) -> Result<R> {
+        let _busy = InUse::new(&self.live);
         let mut waiting = Waiting(Some((self.live.clone(), id)));
         let done = self.live.call_within(FILES_WITHIN, method, params).await;
         waiting.0 = None;
@@ -224,6 +244,8 @@ pub struct Made(PathBuf);
 impl Drop for Made {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+        // The one they're all in, after the last.
+        let _ = self.0.parent().map(std::fs::remove_dir);
     }
 }
 

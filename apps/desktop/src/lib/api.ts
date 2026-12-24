@@ -37,12 +37,14 @@ const tauriApi = {
   listTransfers: () => invoke<TransferSummary[]>('list_transfers'),
   getTransfer: (id: string) => invoke<TransferSummary>('get_transfer', { id }),
   transferMap: (id: string) => invoke<TransferMap>('transfer_map', { id }),
-  sendFiles: (to: string, paths: string[], message?: string | null, fromIdentity?: string | null) =>
+  /** `modules` are those that may change what's sent; `null` for the ones that always do. */
+  sendFiles: (to: string, paths: string[], message?: string | null, fromIdentity?: string | null, modules?: string[] | null) =>
     invoke<string>('send_files', {
       to,
       paths,
       message: message ?? null,
       fromIdentity: fromIdentity ?? null,
+      modules: modules ?? null,
     }),
   acceptTransfer: (id: string, files: number[] | null, destDir: string | null) =>
     invoke<void>('accept_transfer', { id, files, destDir }),
@@ -105,7 +107,12 @@ const tauriApi = {
   /** Get a module to look at; `moduleInstall` with its token installs it. */
   moduleFetch: (from: string) => callExt<ModuleOffer>('module.fetch', { from }),
   moduleInstall: (token: number) => callExt<null>('module.install', { token }),
-  moduleRemove: (id: string) => callExt<null>('module.remove', { id }),
+  /** If it isn't gone yet, its helper goes first, which takes the user's password. */
+  moduleRemove: (id: string) => callExt<{ removed: boolean }>('module.remove', { id }),
+  moduleChoose: (id: string, what: { trusted?: boolean; folders?: string[]; always?: boolean }) =>
+    callExt<null>('module.choose', { id, ...what }),
+  /** How it goes is in the module's `helper`. */
+  moduleHelper: (id: string, on: boolean) => callExt<null>('module.helper', { id, on }),
   /** `on` for a switch, `text` for one that needs it. */
   moduleAct: (id: string, action: string, how: { on?: boolean; text?: string } = {}) =>
     callExt<null>('module.act', { id, action, ...how }),

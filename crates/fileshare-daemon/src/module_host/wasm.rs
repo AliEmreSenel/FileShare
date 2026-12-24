@@ -139,6 +139,7 @@ async fn run(
         }
     };
     let allowed = desk.manifest.needs.clone();
+    let package = desk.package.as_deref().expect("it comes from a package");
     let ctx = WasiCtx::builder()
         .stderr(Log(desk.manifest.id.clone()))
         .env(SYSTEM, std::env::consts::OS)
@@ -146,7 +147,7 @@ async fn run(
         .allow_blocking_current_thread(true)
         .preopened_dir(data, DATA, FsPerms::ReadWrite)?
         // Stands for the whole disk: see `files`.
-        .preopened_dir(&desk.package, "/", FsPerms::ReadOnly)?
+        .preopened_dir(package, "/", FsPerms::ReadOnly)?
         .allow_tcp(true)
         .allow_udp(true)
         .socket_addr_check(move |addr, how| {

@@ -4,7 +4,8 @@
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
   import { api, baseName, canPickFolder, isWeb, pickFilesOrFolders } from '../lib/api';
-  import type { IdentityInfo, Person } from '../lib/types';
+  import type { IdentityInfo, Module, Person } from '../lib/types';
+  import { changers, modules } from '../lib/via';
 
   export let paths: string[];
   export let recipient: Person | null;
@@ -13,7 +14,8 @@
     to: Person,
     paths: string[],
     message: string | null,
-    fromId?: string | null
+    fromId?: string | null,
+    modules?: string[] | null
   ) => Promise<void>;
   export let onClose: () => void;
 
@@ -22,6 +24,10 @@
   let choosing = recipient === null;
   let identities: IdentityInfo[] = [];
   let fromId = '';
+  /** Which modules change these files, where that's not as it always is. */
+  let picked: Record<string, boolean> = {};
+  $: changing = changers($modules, !!recipient?.module);
+  const uses = (m: Module, picked: Record<string, boolean>) => picked[m.id] ?? !!m.always;
 
   onMount(async () => {
     if (isWeb) return;
@@ -52,7 +58,8 @@
     if (!recipient || paths.length === 0) return;
     sending = true;
     try {
-      await onSend(recipient, paths, message.trim() || null, fromId || null);
+      const chosen = Object.keys(picked).length > 0 ? changing.filter((m) => uses(m, picked)).map((m) => m.id) : null;
+      await onSend(recipient, paths, message.trim() || null, fromId || null, chosen);
     } finally {
       sending = false;
     }
@@ -139,6 +146,24 @@
       <input class="input note" placeholder="Add a note (optional)" maxlength="500" bind:value={message} />
     {/if}
 
+    {#if changing.length > 0}
+      <h3 class="group-title">Before it’s sent</h3>
+      <div class="group">
+        {#each changing as m (m.id)}
+          <label class="cell">
+            <span class="cell-main">
+              <span class="cell-title">{m.name}</span>
+              <span class="cell-sub what">{#if m.view.problem}<b>{m.view.problem}</b>{:else}{m.description}{/if}</span>
+            </span>
+            <span class="switch">
+              <input type="checkbox" checked={uses(m, picked)} onchange={(e) => (picked[m.id] = e.currentTarget.checked)} />
+              <span></span>
+            </span>
+          </label>
+        {/each}
+      </div>
+    {/if}
+
     <svelte:fragment slot="footer">
       <button
         type="button"
@@ -153,6 +178,10 @@
 {/if}
 
 <style>
+  .what {
+    white-space: normal;
+  }
+
   .files {
     max-height: 40vh;
     overflow-y: auto;
