@@ -255,6 +255,16 @@ impl Manifest {
         self.needs.contains(&Need::Modules) || self.uses.iter().any(|u| u.id == id)
     }
 
+    /// Whether it may ask for `method` in the name of the module `id`, or of
+    /// it: only its own to sign, to connect and to be reached.
+    fn may_name(&self, method: &str, id: Option<&str>) -> bool {
+        match method {
+            SIGN | LINK | REACHABLE => id == Some(&self.id),
+            CALL => self.may_call(id.unwrap_or_default()),
+            _ => true,
+        }
+    }
+
     /// What it does to files that FileShare sends and receives.
     pub fn changes(&self) -> Does {
         Does {
@@ -1506,17 +1516,13 @@ impl Service for Limited {
     async fn dispatch(&self, req: &RpcRequest) -> Result<serde_json::Value> {
         let method = req.method.as_str();
         self.check(method)?;
-        // In its own name only.
         let id = req.params.get("id").and_then(|id| id.as_str());
-        if [SIGN, LINK, REACHABLE].contains(&method) && id != Some(&*self.about.id) {
-            return Err(IpcError::InvalidParams("that's another module's id".into()));
+        if !self.about.may_name(method, id) {
+            let (name, id) = (&self.about.name, id.unwrap_or_default());
+            let why = format!("{name} may not use {method:?} with the module {id:?}");
+            return Err(IpcError::Protocol(why));
         }
         if method == CALL {
-            let id = id.unwrap_or_default();
-            if !self.about.may_call(id) {
-                let why = format!("{} may not use the module {id:?}", self.about.name);
-                return Err(IpcError::Protocol(why));
-            }
             let mut req = req.clone();
             req.params["from"] = self.about.id.clone().into();
             return dispatch_inner(&*self.backend, &req).await;
@@ -1601,6 +1607,9 @@ impl GuestLink {
         let _ = self.conn.closed.clone().wait_for(|gone| *gone).await;
     }
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {

@@ -360,6 +360,44 @@ mod tests {
         assert_eq!(whole_disk(Path::new("/")).is_some(), cfg!(unix));
     }
 
+    /// Every path of up to 5 parts, from the folder with what's allowed.
+    #[test]
+    fn no_path_leaves_what_was_allowed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let (inbox, file) = (root.join("inbox"), root.join("a.txt"));
+        fs::create_dir(&inbox).unwrap();
+        fs::write(&file, "a").unwrap();
+        let files = Allowed::default();
+        files.allow(&file, false).unwrap();
+        files.allow(&inbox, true).unwrap();
+        let top = inside(&root).unwrap();
+        let mut found = (0, 0);
+        let mut paths = vec![top.to_str().unwrap()[1..].to_string()];
+        for _ in 0..5 {
+            let parts = ["inbox", "a.txt", "x", "..", ".", "", r"..\..", "/", "C:"];
+            let longer = |p: &String| parts.map(|part| format!("{p}/{part}"));
+            paths = paths.iter().flat_map(longer).collect();
+            for path in &paths {
+                let Some((dir, rest, write)) = files.find(path) else {
+                    continue;
+                };
+                let rest = Path::new(&rest);
+                let plain = |c| matches!(c, Component::CurDir | Component::Normal(_));
+                assert!(rest.components().all(plain), "{path:?}: {rest:?}");
+                match write {
+                    true => assert_eq!(dir, inbox, "{path:?}"),
+                    false => assert_eq!(dir.join(rest), file, "{path:?}"),
+                }
+                match write {
+                    true => found.0 += 1,
+                    false => found.1 += 1,
+                }
+            }
+        }
+        assert!(found.0 > 100 && found.1 > 1, "{found:?}");
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_paths_go_in_and_out() {

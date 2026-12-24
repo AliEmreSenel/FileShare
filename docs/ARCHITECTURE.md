@@ -39,7 +39,7 @@ secure-channel suites and user interfaces.
 | `fileshare-tui` | Full-screen terminal UI over IPC. |
 | `fileshare-server` | Public server: the legacy web upload/download routes (unchanged), the v2 browser P2P page, rendezvous/relay, STUN/TURN, and the mailbox. One binary, each part toggled in config. |
 | `apps/desktop` | Tauri 2 GUI for desktop and mobile. |
-| `formal/` | ProVerif models of the handshake, code pairing and signed manifests (see its README). There are no Tamarin models or Kani proofs. |
+| `formal/` | What's proven, and how (see its README): Kani proofs of the code, and Tamarin and ProVerif models of the protocol. |
 
 ## Extension rules
 
@@ -84,10 +84,9 @@ Added modules are part of what the user trusts, as far as the user let them
 * With `disk`, `programs` or `administrator`, or trusted fully, it can do
   whatever the user can, and none of the above holds against it.
 
-The models in `formal/proverif` cover the handshake, pairing, and files between
-two FileShare devices. Whatever carries a connection is their attacker, so
-that includes modules that connect devices. They don't cover modules that
-change files, or what modules are allowed to do; tests do.
+Much of this is proven (`formal/README.md`). On models of the protocol: 1 and
+2, when the network and every module are hostile. On the code itself: that
+modules can't do or sign more than they're allowed. Tests cover the rest.
 
 ## Phones in the background
 

@@ -588,6 +588,48 @@ pub fn build_cdc_manifest_with(
     Ok((m, all_chunks))
 }
 
+/// What's proven of the above: see `formal/README.md`.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// The chunks of a file follow each other without a gap, none is empty or
+    /// too long, and the last one ends where the file does.
+    fn chunks_are_all_of_the_file(size: u64, chunk_size: u32) {
+        let index: u64 = kani::any();
+        let count = chunk_count(size, chunk_size);
+        assert_eq!(count == 0, size == 0);
+        kani::assume(index < count);
+        let len = chunk_len(size, chunk_size, index);
+        assert!(len > 0 && len <= chunk_size);
+        let end = index * chunk_size as u64 + len as u64;
+        if index + 1 == count {
+            assert_eq!(end, size);
+        } else {
+            assert_eq!(len, chunk_size);
+            assert!(end < size);
+        }
+    }
+
+    /// Of a file of any size, in the chunks FileShare makes.
+    #[kani::proof]
+    fn chunks_fit_any_file() {
+        chunks_are_all_of_the_file(kani::any(), DEFAULT_CHUNK_SIZE);
+        chunks_are_all_of_the_file(kani::any(), MIN_CHUNK_SIZE);
+        chunks_are_all_of_the_file(kani::any(), MAX_CHUNK_SIZE);
+    }
+
+    /// In chunks of any size that's accepted, which is hard to prove: of files
+    /// of up to 64 KiB.
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    fn any_chunks_fit_small_files() {
+        let (size, chunk_size): (u16, u32) = kani::any();
+        kani::assume((MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&chunk_size));
+        chunks_are_all_of_the_file(size as u64, chunk_size);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -615,6 +657,32 @@ mod tests {
         for p in ["a", "a/b/c.txt", "日本/ファイル.txt", ".hidden", "a b/c"] {
             validate_rel_path(p).unwrap();
         }
+    }
+
+    /// Every name of up to 6 characters, of all kinds that the check tells
+    /// apart: an accepted one is in the folder, wherever this runs.
+    #[test]
+    fn no_accepted_name_leaves_its_folder() {
+        let base = Path::new("base");
+        let mut accepted = 0;
+        let mut names = vec![String::new()];
+        for _ in 0..6 {
+            let longer =
+                |n: &String| ['a', 'é', '.', '/', '\\', ':', ' ', '\0'].map(|c| format!("{n}{c}"));
+            names = names.iter().flat_map(longer).collect();
+            for name in &names {
+                let Ok(path) = safe_join(base, name) else {
+                    continue;
+                };
+                accepted += 1;
+                let inside = path.strip_prefix(base).unwrap();
+                let parts: Vec<_> = inside.components().collect();
+                assert_eq!(parts.len(), name.split('/').count(), "{name:?}");
+                let plain = |c| matches!(c, &std::path::Component::Normal(_));
+                assert!(parts.iter().all(plain), "{name:?}");
+            }
+        }
+        assert!(accepted > 1000, "{accepted}");
     }
 
     #[test]
