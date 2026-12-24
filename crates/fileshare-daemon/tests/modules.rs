@@ -296,7 +296,7 @@ async fn a_module_for_another_version_of_the_interface_is_shown_and_replaced() {
 }
 
 const CHANGES: &str = r#"{"id": "echo", "type": "change", "name": "Echo", "version": "1.0",
-    "interface": "1.0", "capabilities": ["send", "prepare", "finish", "pack", "keep", "methods"],
+    "interface": "1.0", "capabilities": ["send", "receive", "prepare", "finish", "pack", "keep", "methods"],
     "needs": ["files"]}"#;
 
 #[tokio::test(flavor = "multi_thread")]

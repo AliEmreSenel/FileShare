@@ -16,10 +16,17 @@ tries every input there is, within the limits given here.
 | Only modules made for a version of the interface that this FileShare has all of run. | All versions | same |
 | The chunks of a file follow each other without a gap, and end where it does. | Files of any size, in the chunk size FileShare uses and the smallest and largest allowed. In chunks of any size: files of up to 64 KiB | `fileshare-core`, `manifest.rs` |
 
-Text is hard for Kani, so names and paths have ordinary tests that go through
-every short one, made of all the kinds of characters or parts that matter:
-`no_accepted_name_leaves_its_folder` (`manifest.rs`) and
-`no_path_leaves_what_was_allowed` (`module_host/files.rs`, for modules).
+Kani is slow at text and at anything with many steps. There, ordinary tests go
+through all short cases, made of every kind of part that matters. Each says what
+should be so, whatever the code does:
+
+| Tested | Where |
+| --- | --- |
+| A module can do what the user was told when they allowed it, and no more: every function, for every set of permissions. | `fileshare-ipc`, `module.rs` |
+| Nothing is saved after a no, what has ended stays ended, trying again starts anew, and strangers can't fill the list. For transfers of all modules, in every order of six events. | `fileshare-ipc`, `ledger.rs` |
+| No name leads out of its folder. | `fileshare-core`, `manifest.rs` |
+| No path of a module's leads out of the folders it was given. | `fileshare-daemon`, `module_host/files.rs` |
+| The permission for the internet leads to nothing at home, whatever addresses things there have, and without it nobody outside hears of anything. | `fileshare-daemon`, `module_host/wasm.rs` and `desk.rs` |
 
 ## The protocol: Tamarin
 
@@ -59,4 +66,6 @@ a pairing code. The checks don't run them.
 * What modules do to whole files before they're signed and after they're
   checked, and anything one with `disk`, `programs`, `administrator` or full
   trust does. The user trusts them with it.
+* What a module that can `receive` reads in the folder for received files. The
+  user is told when they add it.
 * That it always finishes: a module can always make a transfer fail.

@@ -2247,7 +2247,7 @@ impl Node {
     fn on_profile(&self, ctx: &SessCtx, name: Option<String>) {
         let Some(name) = name.map(|n| {
             n.chars()
-                .filter(|c| !c.is_control())
+                .filter(|c| !crate::manifest::hidden(*c))
                 .take(64)
                 .collect::<String>()
         }) else {

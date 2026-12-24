@@ -341,6 +341,12 @@ pub(crate) fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<us
     Ok(n)
 }
 
+/// Not seen itself, but in what's around it: some characters make a name look
+/// like another one, `gpj.exe` like `exe.jpg`.
+pub fn hidden(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 /// Reject anything that could escape the destination directory or misbehave
 /// on any supported OS. Applied to every received path.
 pub fn validate_rel_path(p: &str) -> Result<()> {
@@ -360,19 +366,25 @@ pub fn validate_rel_path(p: &str) -> Result<()> {
         }
         if comp
             .chars()
-            .any(|c| c.is_control() || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+            .any(|c| hidden(c) || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
         {
             return bad("reserved character");
         }
         if comp.ends_with(' ') || comp.ends_with('.') {
             return bad("trailing dot or space");
         }
-        let stem = comp.split('.').next().unwrap_or("").to_ascii_uppercase();
-        const RESERVED: [&str; 22] = [
-            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-        ];
-        if RESERVED.contains(&stem.as_str()) {
+        // Windows has devices by these names, whatever follows them.
+        let stem = comp.split('.').next().unwrap_or("").trim_end();
+        let stem = stem.to_ascii_uppercase();
+        let numbered = stem.strip_prefix("COM").or(stem.strip_prefix("LPT"));
+        let numbered = numbered.is_some_and(|n| {
+            let mut n = n.chars();
+            matches!(
+                (n.next(), n.next()),
+                (Some('1'..='9' | '¹' | '²' | '³'), None)
+            )
+        });
+        if numbered || ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&&*stem) {
             return bad("reserved device name");
         }
     }
@@ -651,10 +663,21 @@ mod tests {
             "x\0y",
             "a/ ",
             "a\nb",
+            "a\u{202e}gpj.exe",
+            "Nul .txt",
+            "lpt³",
         ] {
             assert!(validate_rel_path(p).is_err(), "{p:?} accepted");
         }
-        for p in ["a", "a/b/c.txt", "日本/ファイル.txt", ".hidden", "a b/c"] {
+        for p in [
+            "a",
+            "a/b/c.txt",
+            "日本/ファイル.txt",
+            ".hidden",
+            "a b/c",
+            "com/lpt10",
+            "console",
+        ] {
             validate_rel_path(p).unwrap();
         }
     }

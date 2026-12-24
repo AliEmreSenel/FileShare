@@ -4,7 +4,7 @@
 use super::{wasm, Choice, Modules, Runs};
 use fileshare_core::engine::change::Does;
 use fileshare_ipc::{
-    module::{older, Manifest, Need, Uses, Version, INTERFACE},
+    module::{older, Capability, Manifest, Need, Uses, Version, INTERFACE},
     IpcError, Result,
 };
 use serde::{Deserialize, Serialize};
@@ -149,16 +149,16 @@ impl Modules {
         let current = all.get(&new.manifest.id);
         let had = current.map(|p| {
             let trusted = p.chosen.read().unwrap().trusted;
-            (p.manifest.needs.clone(), trusted)
+            (asks(&p.manifest), trusted)
         });
         let (had, trusted) = had.unwrap_or_default();
-        let asks = new.manifest.needs.iter();
-        let asks = asks.filter(|n| !trusted && !had.contains(n));
+        let mut asks = asks(&new.manifest);
+        asks.retain(|a| !trusted && !had.contains(a));
         Offered {
             manifest: new.manifest.clone(),
             from: new.from.clone(),
             installed: current.map(|p| p.manifest.version.clone()),
-            asks: asks.map(|n| n.says()).collect(),
+            asks,
         }
     }
 
@@ -393,6 +393,17 @@ fn now() -> u64 {
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     now.map_or(0, |d| d.as_secs())
 }
+
+/// What a module gets to do, as the user is asked.
+fn asks(m: &Manifest) -> Vec<&'static str> {
+    let receives = m.can(Capability::Receive).then_some(RECEIVES);
+    receives
+        .into_iter()
+        .chain(m.needs.iter().map(|n| n.says()))
+        .collect()
+}
+
+const RECEIVES: &str = "See and change what's in your folder for received files";
 
 /// Get a package, which comes first, and those of the modules it needs that
 /// aren't `here`. None if it's still the one `tag` is of.

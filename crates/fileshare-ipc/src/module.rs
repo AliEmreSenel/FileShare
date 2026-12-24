@@ -590,7 +590,7 @@ pub const FUNCTIONS: &[Function] = {
     #[rustfmt::skip]
     const ALL: &[Function] = &[
         function(Module, HELLO, "{interface, functions}", "{interface, functions}", "What each can do for the other. The first call"),
-        function(Module, CONFIGURE, "{name, download_dir, folders}", TRUE, "This device's name and folder. The second call, and again when they change"),
+        function(Module, CONFIGURE, "{name, download_dir, folders}", TRUE, "This device's name, and the folder for received files if it can `receive`. The second call, and again when they change"),
         function(Module, methods::SUBSCRIBE, "–", TRUE, "From here on, tell what happens to transfers, as `event` notifications"),
         function(Module, VIEW, "–", "View", "What to show in FileShare's apps now: people, buttons, switches"),
         function(Module, ACT, "{action, on?, text?}", TRUE, "The user used a button or switch, or typed something. Answered soon: what takes longer shows as `busy`"),
@@ -638,7 +638,7 @@ pub const FUNCTIONS: &[Function] = {
         function(Fileshare, CALL, "{id, method, params}", "anything", "Call a method of the module `id`, one it names or any if it's allowed. If that's starting, it waits").may(&[Need::Modules]),
         function(Open, "calls", "–", "stream", "The stream for the calls above. The module ends when it does"),
         function(Open, "door", "door", "stream", "One end of a connection between two FileShare devices"),
-        function(Open, "connect", "{host, port, segment?}", "stream", "TCP to a host by its name or address").may(NETWORK),
+        function(Open, "connect", "{host, port, segment?}", "stream", "TCP to a host by its name or address. With `local-network` alone: names that end in `.local`").may(NETWORK),
         function(Open, "addresses", "–", "[address]", "The addresses others may find this device at").may(&[Need::LocalNetwork]),
         function(Open, "multicast", "{group, port, interface}", "stream of datagrams", "UDP to and from a multicast group").may(&[Need::LocalNetwork]),
         function(Open, "advertise", "{company, data, interval_ms}", "stream", "A Bluetooth LE advertisement, for as long as the stream is open").may(&[Need::Bluetooth]),
@@ -670,7 +670,8 @@ pub fn interface() -> serde_json::Value {
 pub struct ModuleSettings {
     /// What this computer goes by.
     pub name: String,
-    /// Where accepted files go unless the user picks another folder.
+    /// Where accepted files go unless the user picks another folder. Empty for
+    /// a module that can't [`Capability::Receive`].
     pub download_dir: PathBuf,
     /// The folders the user picked for the module ([`Need::Folders`]).
     #[serde(default)]
@@ -764,7 +765,9 @@ pub enum Open {
     /// One end of a connection between two FileShares.
     Door(Door),
     /// TCP to a host by its name, whichever of its addresses answers, or by
-    /// its address (`fe80::1%3` for one on the third interface).
+    /// its address (`fe80::1%3` for one on the third interface). Names other
+    /// than those that end in `.local` take [`Need::Internet`]: asking for one
+    /// tells the internet about it.
     Connect {
         host: String,
         port: u16,
@@ -804,6 +807,27 @@ pub enum Open {
         data: Vec<u8>,
         interval_ms: u32,
     },
+}
+
+impl Open {
+    /// What it is in the list of [`FUNCTIONS`], which says who may.
+    pub fn function(&self) -> &'static Function {
+        let name = match self {
+            Self::Calls => "calls",
+            Self::Fileshare => "fileshare",
+            Self::Door(_) => "door",
+            Self::Connect { .. } => "connect",
+            Self::Addresses => "addresses",
+            Self::Module { .. } => "module",
+            Self::Run { .. } => "run",
+            Self::Service => "service",
+            Self::Setup => "setup",
+            Self::Multicast { .. } => "multicast",
+            Self::Advertise { .. } => "advertise",
+        };
+        let mut all = FUNCTIONS.iter().filter(|f| f.of == Of::Open);
+        all.find(|f| f.name == name).expect("it's listed")
+    }
 }
 
 pub type Stream = Box<dyn AsyncLink>;
@@ -1711,6 +1735,63 @@ mod tests {
                     via: None,
                 },
             })
+        }
+    }
+
+    /// Ideally a module can do what the user was told when they allowed it, and
+    /// no more. So for all sets of permissions: this is what each stands for.
+    #[test]
+    fn a_module_can_do_what_the_user_was_told_and_no_more() {
+        let told = |need: Need| -> &[&str] {
+            match need {
+                Need::Internet => &["connect"],
+                Need::LocalNetwork => &["connect", "addresses", "multicast"],
+                Need::Bluetooth => &["advertise"],
+                Need::Fileshare => &[
+                    "status",
+                    "subscribe",
+                    "peers.list",
+                    "peers.add",
+                    "send",
+                    "transfers.list",
+                    "transfers.get",
+                    "cancel",
+                    "remove",
+                    "retry",
+                    "module.sign",
+                ],
+                Need::Modules => &["module.call", "module"],
+                Need::Programs => &["run"],
+                Need::Administrator => &["setup", "service"],
+                // Which files it has is up to `module_host::files`.
+                Need::Files | Need::Folders | Need::Disk => &[],
+            }
+        };
+        // Nobody has to be asked for these: they lead to FileShare, which
+        // checks what comes, or nowhere.
+        let harmless = [
+            "calls",
+            "door",
+            "fileshare",
+            "module.link",
+            "module.reachable",
+            "key.make",
+            "key.seal",
+            "key.open",
+        ];
+        let mut m = Manifest::built_in("x", Kind::Service, "X", "", &Capability::ALL);
+        for set in 0..1 << Need::ALL.len() {
+            let has = |i: &usize| set >> i & 1 == 1;
+            let needs = (0..Need::ALL.len()).filter(has).map(|i| Need::ALL[i]);
+            m.needs = needs.collect();
+            for f in FUNCTIONS
+                .iter()
+                .filter(|f| !matches!(f.of, Of::Module | Of::Chunks))
+            {
+                let ideally = harmless.contains(&f.name)
+                    || m.needs.iter().any(|need| told(*need).contains(&f.name));
+                assert_eq!(m.may_use(f), ideally, "{} with {:?}", f.name, m.needs);
+            }
         }
     }
 

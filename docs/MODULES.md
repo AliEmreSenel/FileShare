@@ -134,8 +134,8 @@ with the program `module.wasm` and `module.json` at the top:
 
 | In `needs` | It may |
 | --- | --- |
-| `internet` | connect to public addresses |
-| `local-network` | connect to private ones, listen, and use multicast |
+| `internet` | connect to public addresses, but not those of this device and others on its networks |
+| `local-network` | connect to devices on the same networks and to private addresses, listen, and use multicast |
 | `bluetooth` | advertise over Bluetooth LE |
 | `fileshare` | see FileShare's devices and transfers, add devices, and send files it has |
 | `modules` | use all of the user's other modules, not only those it [names](#working-together) |
@@ -145,8 +145,9 @@ with the program `module.wasm` and `module.json` at the top:
 | `programs` | run programs of the user's, and reach this computer's own services |
 | `administrator` | have a part that runs outside FileShare, below |
 
-Without any, it has the files it's asked to send (to read), the folder for
-received files, and `/data`, a folder of its own that's erased with it. It
+Without any, it has the files it's asked to send (to read), `/data`, a folder of
+its own that's erased with it, and if it can `receive`, the folder for received
+files, which the user is told as well. It
 reaches no other files, no programs, and never FileShare's settings and keys,
 unless it has `disk` or `programs`, which nothing holds back.
 
@@ -285,7 +286,7 @@ FileShare calls the module:
 | Function | Params | Result | Only if it can | |
 | --- | --- | --- | --- | --- |
 | `module.hello` | `{interface, functions}` | `{interface, functions}` |  | What each can do for the other. The first call |
-| `module.configure` | `{name, download_dir, folders}` | `true` |  | This device's name and folder. The second call, and again when they change |
+| `module.configure` | `{name, download_dir, folders}` | `true` |  | This device's name, and the folder for received files if it can `receive`. The second call, and again when they change |
 | `subscribe` | – | `true` |  | From here on, tell what happens to transfers, as `event` notifications |
 | `module.view` | – | `View` |  | What to show in FileShare's apps now: people, buttons, switches |
 | `module.act` | `{action, on?, text?}` | `true` |  | The user used a button or switch, or typed something. Answered soon: what takes longer shows as `busy` |
@@ -337,7 +338,7 @@ A module opens these streams:
 | --- | --- | --- | --- | --- |
 | `calls` | – | `stream` |  | The stream for the calls above. The module ends when it does |
 | `door` | `door` | `stream` |  | One end of a connection between two FileShare devices |
-| `connect` | `{host, port, segment?}` | `stream` | `internet` or `local-network` | TCP to a host by its name or address |
+| `connect` | `{host, port, segment?}` | `stream` | `internet` or `local-network` | TCP to a host by its name or address. With `local-network` alone: names that end in `.local` |
 | `addresses` | – | `[address]` | `local-network` | The addresses others may find this device at |
 | `multicast` | `{group, port, interface}` | stream of datagrams | `local-network` | UDP to and from a multicast group |
 | `advertise` | `{company, data, interval_ms}` | `stream` | `bluetooth` | A Bluetooth LE advertisement, for as long as the stream is open |

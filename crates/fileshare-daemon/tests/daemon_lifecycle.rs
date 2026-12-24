@@ -201,7 +201,7 @@ async fn daemon_in_an_app_serves_relay_methods_and_ipc() {
 mod echo;
 
 const ECHO_JSON: &str = r#"{"id": "echo", "type": "transfer", "name": "Echo", "version": "1.0",
-    "interface": "1.0", "capabilities": ["send", "connect", "discover", "methods"],
+    "interface": "1.0", "capabilities": ["send", "receive", "connect", "discover", "methods"],
     "needs": ["internet", "fileshare"]}"#;
 
 /// What a module does besides moving files, however it's run.
@@ -387,7 +387,7 @@ async fn modules_are_added_run_restarted_and_removed() {
         .unwrap();
     assert_eq!(offer["name"], "Echo");
     assert_eq!(offer["needs"], json!(["internet", "fileshare"]));
-    assert_eq!(offer["asks"].as_array().unwrap().len(), 2);
+    assert_eq!(offer["asks"].as_array().unwrap().len(), 3);
     assert_eq!(offer["installed"], json!(null));
     assert_eq!(list().await, json!([]));
 

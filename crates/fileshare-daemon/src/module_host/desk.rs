@@ -77,16 +77,6 @@ impl Desk {
         });
     }
 
-    fn needs(&self, need: Need) -> io::Result<()> {
-        match self.manifest.needs.contains(&need) {
-            true => Ok(()),
-            false => Err(no(format!(
-                "{} isn't allowed to do that.",
-                self.manifest.name
-            ))),
-        }
-    }
-
     /// The stream comes back if the module still has to be told what went
     /// wrong.
     async fn give(
@@ -103,6 +93,10 @@ impl Desk {
             };
         }
         let gone = |e: io::Error| (e, None);
+        if !self.manifest.may_use(what.function()) {
+            let why = format!("{} isn't allowed to do that.", self.manifest.name);
+            return Err((no(why), Some(stream)));
+        }
         match what {
             Open::Calls => {
                 let waiting = self.calls.lock().unwrap().take();
@@ -140,7 +134,6 @@ impl Desk {
                 let _ = copy_bidirectional(&mut stream, &mut there).await;
             }
             Open::Addresses => {
-                or_no!(self.needs(Need::LocalNetwork));
                 let any = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
                 let all = fileshare_core::transport::tcp::expand_unspecified(any);
                 let all = all.iter().map(SocketAddr::ip);
@@ -163,7 +156,6 @@ impl Desk {
                 let _ = copy_bidirectional(&mut stream, &mut there).await;
             }
             Open::Run { program, args } => {
-                or_no!(self.needs(Need::Programs));
                 let mut program = tokio::process::Command::new(program);
                 let program = program.args(args).current_dir(&self.data);
                 let program = program.stdin(Stdio::piped()).stdout(Stdio::piped());
@@ -178,7 +170,6 @@ impl Desk {
                 let _ = copy_bidirectional(&mut stream, &mut there).await;
             }
             Open::Setup => {
-                or_no!(self.needs(Need::Administrator));
                 yes(&mut stream).await.map_err(gone)?;
                 let package = self.package.as_deref().unwrap_or("".as_ref());
                 let why = helper::run(&self.manifest, package, true, &mut stream).await;
@@ -191,7 +182,6 @@ impl Desk {
                 port,
                 interface,
             } => {
-                or_no!(self.needs(Need::LocalNetwork));
                 let socket = or_no!(multicast(group, port, interface));
                 yes(&mut stream).await.map_err(gone)?;
                 let to = match group {
@@ -207,7 +197,6 @@ impl Desk {
                 data,
                 interval_ms,
             } => {
-                or_no!(self.needs(Need::Bluetooth));
                 let _advert = or_no!(advertise(company, data, interval_ms).await);
                 yes(&mut stream).await.map_err(gone)?;
                 let _ = stream.read_u8().await;
@@ -241,6 +230,9 @@ impl Desk {
 
     async fn connect(&self, host: &str, port: u16, segment: Option<u16>) -> io::Result<TcpStream> {
         let mut last = no(format!("{} may not connect to {host}.", self.manifest.name));
+        if !self.manifest.needs.contains(&Need::Internet) && !stays_here(host) {
+            return Err(last);
+        }
         for addr in tokio::net::lookup_host((host, port)).await? {
             if !may_reach(&self.manifest.needs, addr.ip()) {
                 continue;
@@ -267,7 +259,6 @@ impl Desk {
 
     #[cfg(unix)]
     async fn service(&self) -> io::Result<tokio::net::UnixStream> {
-        self.needs(Need::Administrator)?;
         let name = &self.manifest.name;
         let service = self.manifest.service.as_ref();
         let service = service.ok_or_else(|| no(format!("{name} has no service.")))?;
@@ -287,6 +278,12 @@ impl Desk {
     async fn service(&self) -> io::Result<TcpStream> {
         Err(io::ErrorKind::Unsupported.into())
     }
+}
+
+/// Whether looking up `host` tells nobody outside about it.
+fn stays_here(host: &str) -> bool {
+    let address = host.split('%').next().unwrap_or(host);
+    address.parse::<IpAddr>().is_ok() || host.to_ascii_lowercase().ends_with(".local")
 }
 
 /// Pass on what a program says, and what it's told. It ends when the module
@@ -454,5 +451,66 @@ async fn datagrams(
     tokio::select! {
         done = send => done,
         done = receive => done,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fileshare_ipc::module::Kind;
+
+    /// Ideally one that may not reach the internet tells it nothing, not even
+    /// what it looks for.
+    #[tokio::test]
+    async fn what_isnt_allowed_isnt_looked_up() {
+        let ask = async |needs: &[Need], host: &str| {
+            let mut manifest = Manifest::built_in("x", Kind::Service, "X", "", &[]);
+            manifest.needs = needs.into();
+            let desk = Arc::new(Desk {
+                manifest,
+                package: None,
+                data: PathBuf::new(),
+                modules: Weak::new(),
+                files: Allowed::default(),
+                backend: BackendSlot::default(),
+                calls: Mutex::new(None),
+                runtime: tokio::runtime::Handle::current(),
+            });
+            let (mut ours, theirs) = tokio::io::duplex(1024);
+            desk.attend(Box::new(theirs));
+            let what = Open::Connect {
+                host: host.into(),
+                port: 9,
+                segment: None,
+            };
+            let mut line = serde_json::to_vec(&what).unwrap();
+            line.push(b'\n');
+            ours.write_all(&line).await.unwrap();
+            let mut why = String::new();
+            ours.read_to_string(&mut why).await.unwrap();
+            why
+        };
+        // A lookup of this fails with something else.
+        let secret = "my-secret.example.invalid";
+        for needs in [&[][..], &[Need::Programs], &[Need::Modules, Need::Disk]] {
+            for host in [secret, "x.local", "1.1.1.1", "192.0.2.1"] {
+                let why = ask(needs, host).await;
+                assert!(why.contains("isn't allowed"), "{needs:?} {host}: {why}");
+            }
+        }
+        for host in [
+            secret,
+            "1.1.1.1",
+            "a.local.example.invalid",
+            "1.1.1.1.invalid",
+        ] {
+            let why = ask(&[Need::LocalNetwork], host).await;
+            assert!(why.contains("may not connect"), "{host}: {why}");
+        }
+        let why = ask(&[Need::Internet], secret).await;
+        assert!(
+            !why.contains("may not") && !why.contains("allowed"),
+            "{why}"
+        );
     }
 }

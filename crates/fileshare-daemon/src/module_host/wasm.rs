@@ -19,6 +19,7 @@ use std::{
     pin::Pin,
     sync::{atomic::Ordering, Arc, Mutex, OnceLock},
     task::{Context, Poll, Waker},
+    time::{Duration, Instant},
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use wasmtime::{
@@ -54,6 +55,7 @@ use wit::fileshare::module::crypto;
 
 /// The module's program, in its package.
 pub const PROGRAM: &str = "module.wasm";
+const NETWORKS_FOR: Duration = Duration::from_secs(2);
 /// More than any module needs; a phone would run out before it.
 const MEMORY: usize = 1 << 30;
 
@@ -191,23 +193,58 @@ fn may(needs: &[Need], addr: SocketAddr, how: SocketAddrUse) -> bool {
     }
 }
 
-/// This computer's own services are nobody's business, but for those who may
-/// run its programs.
 pub fn may_reach(needs: &[Need], ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        ip if ip.is_loopback() || ip.is_unspecified() => needs.contains(&Need::Programs),
-        IpAddr::V4(v4) => needs.contains(
-            match v4.is_private() || v4.is_link_local() || v4.is_multicast() || v4.is_broadcast() {
-                true => &Need::LocalNetwork,
-                false => &Need::Internet,
-            },
-        ),
-        IpAddr::V6(v6) => needs.contains(
-            match v6.is_unique_local() || v6.is_unicast_link_local() || v6.is_multicast() {
-                true => &Need::LocalNetwork,
-                false => &Need::Internet,
-            },
-        ),
+    needs.contains(&takes(ip, &networks()))
+}
+
+/// What a module has to be allowed to reach `ip`, on a device in these
+/// `networks`.
+fn takes(ip: IpAddr, networks: &[(IpAddr, u8)]) -> Need {
+    let ip = ip.to_canonical();
+    // This device's own services are nobody's business, but for those who may
+    // run its programs.
+    if ip.is_loopback() || ip.is_unspecified() || networks.iter().any(|(own, _)| *own == ip) {
+        return Need::Programs;
+    }
+    let private = match ip {
+        IpAddr::V4(v4) => {
+            // And what providers and VPNs number their own devices with.
+            let shared = v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64;
+            let near = v4.is_link_local() || v4.is_multicast() || v4.is_broadcast();
+            v4.is_private() || shared || near
+        }
+        IpAddr::V6(v6) => v6.is_unique_local() || v6.is_unicast_link_local() || v6.is_multicast(),
+    };
+    // Those next to this one can have public addresses. Firewalls only keep
+    // out who's elsewhere.
+    match private || networks.iter().any(|(own, bits)| together(*own, ip, *bits)) {
+        true => Need::LocalNetwork,
+        false => Need::Internet,
+    }
+}
+
+/// Whether the first `bits` of the two are the same.
+fn together(a: IpAddr, b: IpAddr, bits: u8) -> bool {
+    let same = match (a, b) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => (a.to_bits() ^ b.to_bits()).leading_zeros(),
+        (IpAddr::V6(a), IpAddr::V6(b)) => (a.to_bits() ^ b.to_bits()).leading_zeros(),
+        _ => return false,
+    };
+    // Some tunnels claim to be everything.
+    bits > 0 && same >= bits.into()
+}
+
+/// Asked for each datagram, so it's looked up only now and then.
+fn networks() -> Arc<[(IpAddr, u8)]> {
+    static LAST: Mutex<Option<(Instant, Arc<[(IpAddr, u8)]>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    match &*last {
+        Some((at, all)) if at.elapsed() < NETWORKS_FOR => all.clone(),
+        _ => {
+            let all: Arc<[_]> = fileshare_core::transport::tcp::networks().into();
+            *last = Some((Instant::now(), all.clone()));
+            all
+        }
     }
 }
 
@@ -545,5 +582,71 @@ impl AsyncWrite for Lines {
 
     fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ideally the internet alone leads to nothing at home: not to this device,
+    /// and to none next to it, whatever addresses they have.
+    #[test]
+    fn the_internet_is_what_isnt_here() {
+        let networks = [
+            ("192.168.1.7", 24),
+            ("fe80::7", 64),
+            // Public ones: most homes with IPv6 have them.
+            ("2a02:ff0:12:3400::7", 64),
+            ("203.0.113.70", 28),
+            // One that claims to be everything.
+            ("198.51.100.1", 0),
+        ];
+        let networks = networks.map(|(ip, bits)| (ip.parse().unwrap(), bits));
+        let all = |need, those: &[&str]| {
+            for ip in those {
+                assert_eq!(takes(ip.parse().unwrap(), &networks), need, "{ip}");
+            }
+        };
+        let this_device = [
+            "127.0.0.1",
+            "127.8.8.8",
+            "::1",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "::",
+            "192.168.1.7",
+            "::ffff:192.168.1.7",
+            "2a02:ff0:12:3400::7",
+            "203.0.113.70",
+        ];
+        all(Need::Programs, &this_device);
+        let nearby = [
+            "192.168.1.1",
+            "::ffff:192.168.1.1",
+            "10.1.2.3",
+            "172.31.255.255",
+            "169.254.1.1",
+            "100.64.0.1",
+            "100.127.255.255",
+            "224.0.0.251",
+            "255.255.255.255",
+            "fe80::1",
+            "fd00::1",
+            "ff02::fb",
+            "2a02:ff0:12:3400:ffff::1",
+            "203.0.113.65",
+        ];
+        all(Need::LocalNetwork, &nearby);
+        let elsewhere = [
+            "1.1.1.1",
+            "172.32.0.1",
+            "100.63.255.255",
+            "100.128.0.0",
+            "203.0.113.80",
+            "2a02:ff0:12:3401::7",
+            "2606:4700::1111",
+        ];
+        all(Need::Internet, &elsewhere);
     }
 }

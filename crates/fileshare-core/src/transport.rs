@@ -279,6 +279,17 @@ pub mod tcp {
             .collect()
     }
 
+    /// The networks this device is on: its address in each, and how many bits
+    /// of it all there share.
+    pub fn networks() -> Vec<(std::net::IpAddr, u8)> {
+        let all = if_addrs::get_if_addrs().unwrap_or_default();
+        let network = |i: if_addrs::Interface| match i.addr {
+            if_addrs::IfAddr::V4(a) => (a.ip.into(), a.prefixlen),
+            if_addrs::IfAddr::V6(a) => (a.ip.into(), a.prefixlen),
+        };
+        all.into_iter().map(network).collect()
+    }
+
     /// Turn a wildcard bind address (`0.0.0.0:p`, `[::]:p`) into one
     /// dialable address per local interface. Loopback goes last.
     pub fn expand_unspecified(local: std::net::SocketAddr) -> Vec<std::net::SocketAddr> {

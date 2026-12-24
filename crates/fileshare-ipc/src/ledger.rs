@@ -20,6 +20,9 @@ use std::{
 use tokio::sync::{broadcast, oneshot, watch};
 
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+/// Offers that ended without being taken: only the latest stay on the list, as
+/// anyone nearby can make them.
+const UNTAKEN: usize = 20;
 
 /// The user's answer to an incoming offer.
 #[derive(Debug)]
@@ -113,26 +116,46 @@ impl Ledger {
         let status = Status::AwaitingDecision;
         let mut summary = self.summary(id, Role::Receiver, address, name, status, files);
         summary.message = message;
+        self.forget_untaken();
         self.insert(&summary, Some(tx), None, None);
         self.emit(Event::OfferReceived { transfer: summary });
         (id, rx)
     }
 
-    /// The user accepted offer `id` into `dir`: it runs until the returned
-    /// watch changes.
-    pub fn accepted(&self, id: TransferId, dir: PathBuf) -> watch::Receiver<bool> {
-        let (tx, rx) = watch::channel(false);
-        if let Some(e) = self.transfers.lock().unwrap().get_mut(&id) {
-            e.stop = Some(tx);
+    fn forget_untaken(&self) {
+        let mut map = self.transfers.lock().unwrap();
+        let ended = map
+            .values()
+            .map(|e| &e.summary)
+            .filter(|s| s.role == Role::Receiver && s.status.is_terminal() && s.dest_dir.is_none());
+        let mut ended: Vec<_> = ended.map(|s| (s.created_at, s.id)).collect();
+        ended.sort_by_key(|(at, _)| *at);
+        for (_, id) in ended.iter().rev().skip(UNTAKEN - 1) {
+            map.remove(id);
+            self.emit(Event::TransferRemoved { id: *id });
         }
-        self.update(id, |s| {
+    }
+
+    /// The user accepted offer `id` into `dir`: it runs until the returned
+    /// watch changes. `None` when they have changed their mind since.
+    pub fn accepted(&self, id: TransferId, dir: PathBuf) -> Option<watch::Receiver<bool>> {
+        let (tx, rx) = watch::channel(false);
+        let started = self.entry(id, |e| {
+            let s = &mut e.summary;
+            if s.status != Status::AwaitingDecision {
+                return Err(IpcError::Protocol("This transfer has ended.".into()));
+            }
             s.status = Status::Active;
             for f in &mut s.files {
                 f.accepted = true;
             }
             s.dest_dir = Some(dir);
+            e.stop = Some(tx);
+            Ok(s.clone())
         });
-        rx
+        let transfer = started.ok()?;
+        self.emit(Event::TransferUpdated { transfer });
+        Some(rx)
     }
 
     /// A new outgoing transfer, waiting for the other side. It runs until
@@ -166,12 +189,21 @@ impl Ledger {
         }
     }
 
+    /// The work is over. What the user ended before stays as they did.
     pub fn finish(&self, id: TransferId, status: Status) {
         if let Some(e) = self.transfers.lock().unwrap().get_mut(&id) {
             e.stop = None;
             e.decide = None;
         }
-        self.update(id, |s| s.status = status);
+        self.end(id, status);
+    }
+
+    fn end(&self, id: TransferId, status: Status) {
+        self.update(id, |s| {
+            if !s.status.is_terminal() {
+                s.status = status;
+            }
+        });
     }
 
     /// Progress, at most a few times a second (and always with `force`).
@@ -206,19 +238,18 @@ impl Ledger {
     }
 
     pub fn cancel(&self, id: TransferId) -> Result<()> {
-        let (decide, stop) = self.entry(id, |e| Ok((e.decide.take(), e.stop.take())))?;
-        if let Some(tx) = decide {
-            let _ = tx.send(Decision::Reject);
-        }
-        match stop {
-            Some(stop) => {
-                let _ = stop.send(true);
+        let working = self.entry(id, |e| {
+            if let Some(tx) = e.decide.take() {
+                let _ = tx.send(Decision::Reject);
             }
-            None => self.update(id, |s| {
-                if matches!(s.status, Status::Offered | Status::AwaitingDecision) {
-                    s.status = cancelled();
-                }
-            }),
+            if let Some(stop) = &e.stop {
+                stop.send_replace(true);
+            }
+            Ok(e.stop.is_some())
+        })?;
+        // Work that is stopped says itself when it's over, and how.
+        if !working {
+            self.end(id, cancelled());
         }
         Ok(())
     }
@@ -233,7 +264,7 @@ impl Ledger {
     /// Take a finished outgoing transfer off the list, to send it again.
     pub fn take_resend(&self, id: TransferId) -> Result<(String, Vec<PathBuf>)> {
         let again = self.entry(id, |e| {
-            if e.stop.is_some() {
+            if !e.summary.status.is_terminal() {
                 return Err(IpcError::Protocol("This transfer is still going.".into()));
             }
             e.resend
@@ -337,5 +368,196 @@ pub fn file(index: u32, name: &str, size: u64, mime: Option<&str>) -> FileSummar
         complete: false,
         failed: None,
         priority: FilePriority::default(),
+    }
+}
+
+/// Every order in which people and the work can do things, up to six of them,
+/// against what the list ideally guarantees.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STEPS: u32 = 6;
+
+    fn stories<T: Copy>(things: &[T]) -> impl Iterator<Item = Vec<T>> + '_ {
+        let n = things.len();
+        let nth = move |story: usize| (0..STEPS).map(move |i| things[story / n.pow(i) % n]);
+        (0..n.pow(STEPS)).map(move |story| nth(story).collect())
+    }
+
+    /// Nothing is saved unless the last word was yes, and what has ended stays
+    /// as it ended.
+    #[test]
+    fn a_no_always_wins() {
+        #[derive(Clone, Copy, Debug)]
+        enum Do {
+            Accept,
+            Reject,
+            Cancel,
+            Remove,
+            /// The module takes its next step.
+            Work,
+            /// It has waited long enough.
+            GiveUp,
+        }
+        enum Work {
+            Asking(oneshot::Receiver<Decision>),
+            Saving(watch::Receiver<bool>),
+            Over { saved: bool },
+        }
+        use Do::*;
+        let ledger = Ledger::new("test://");
+        for story in stories(&[Accept, Reject, Cancel, Remove, Work, GiveUp]) {
+            let (id, answer) = ledger.offer("a", None, None, vec![file(0, "f", 1, None)]);
+            let (mut work, mut yes) = (Work::Asking(answer), None);
+            let (mut removed, mut ended) = (false, None);
+            for step in &story {
+                let over = matches!(work, Work::Over { .. });
+                let no = || Status::Rejected {
+                    reason: "no".into(),
+                };
+                match step {
+                    Accept => {
+                        if ledger.decide(id, Decision::Accept(None)).is_ok() {
+                            assert!(yes.is_none() && !over, "asked again in {story:?}");
+                            yes = Some(true);
+                        }
+                    }
+                    Reject if ledger.decide(id, Decision::Reject).is_ok() => yes = Some(false),
+                    Cancel if ledger.cancel(id).is_ok() && !over => yes = Some(false),
+                    Remove if ledger.remove(id).is_ok() => {
+                        removed = true;
+                        yes = if over { yes } else { Some(false) };
+                    }
+                    Reject | Cancel | Remove => {}
+                    Work => {
+                        work = match work {
+                            Work::Asking(mut answer) => match answer.try_recv() {
+                                Ok(Decision::Accept(_)) => match ledger.accepted(id, "d".into()) {
+                                    Some(stop) => Work::Saving(stop),
+                                    None => {
+                                        ledger.finish(id, no());
+                                        Work::Over { saved: false }
+                                    }
+                                },
+                                Err(oneshot::error::TryRecvError::Empty) => Work::Asking(answer),
+                                _ => {
+                                    ledger.finish(id, no());
+                                    Work::Over { saved: false }
+                                }
+                            },
+                            Work::Saving(stop) => {
+                                let saved = stop.has_changed().is_ok_and(|stopped| !stopped);
+                                assert!(!saved || yes == Some(true), "saved after a no: {story:?}");
+                                let status = if saved {
+                                    Status::Completed
+                                } else {
+                                    cancelled()
+                                };
+                                ledger.finish(id, status);
+                                Work::Over { saved }
+                            }
+                            over => over,
+                        }
+                    }
+                    GiveUp => {
+                        if let Work::Asking(answer) = &mut work {
+                            if yes.is_none() {
+                                drop(answer.try_recv());
+                                ledger.finish(id, no());
+                                work = Work::Over { saved: false };
+                            }
+                        }
+                    }
+                }
+                let status = ledger.get(id).map(|s| s.status);
+                assert_eq!(status.is_err(), removed);
+                let Ok(status) = status else { continue };
+                if let Some(ended) = &ended {
+                    assert_eq!(&status, ended, "it came back in {story:?}");
+                }
+                if let Work::Over { saved } = work {
+                    assert!(status.is_terminal(), "{status:?} in {story:?}");
+                    assert_eq!(status == Status::Completed, saved, "{story:?}");
+                }
+                ended = status.is_terminal().then_some(status);
+            }
+            let _ = ledger.remove(id);
+        }
+    }
+
+    /// Trying again starts anew: what became of an earlier attempt doesn't
+    /// change it, and it can be stopped.
+    #[test]
+    fn each_attempt_stands_alone() {
+        #[derive(Clone, Copy, Debug)]
+        enum Do {
+            Cancel,
+            Again,
+            /// An earlier attempt, or the latest, gets to its end.
+            Earlier,
+            Latest,
+        }
+        let ledger = Ledger::new("test://");
+        for story in stories(&[Do::Cancel, Do::Again, Do::Earlier, Do::Latest]) {
+            let id = TransferId::random();
+            let start = |(to, paths): (String, Vec<PathBuf>)| {
+                let again = (to.clone(), paths);
+                ledger.sending(id, &to, None, vec![file(0, "f", 1, None)], again)
+            };
+            let mut earlier = Vec::new();
+            let mut latest = Some(start(("a".into(), Vec::new())));
+            let mut cancelled_it = false;
+            for step in &story {
+                match step {
+                    Do::Cancel => {
+                        ledger.cancel(id).unwrap();
+                        cancelled_it = true;
+                    }
+                    Do::Again => {
+                        if let Ok(again) = ledger.take_resend(id) {
+                            earlier.extend(latest.replace(start(again)));
+                            cancelled_it = false;
+                        }
+                    }
+                    Do::Earlier => {
+                        if earlier.pop().is_some() {
+                            ledger.finish(id, cancelled());
+                        }
+                    }
+                    Do::Latest => {
+                        if latest.take().is_some() {
+                            ledger.finish(id, Status::Completed);
+                        }
+                    }
+                }
+                let going = !ledger.get(id).unwrap().status.is_terminal();
+                assert_eq!(going, latest.is_some(), "{story:?}");
+                if let Some(stop) = &latest {
+                    let stopped = stop.has_changed().unwrap_or(true);
+                    assert_eq!(stopped, cancelled_it, "{story:?}");
+                }
+            }
+            let _ = ledger.remove(id);
+        }
+    }
+
+    /// Anyone nearby can offer things. The list stays short all the same, and
+    /// keeps what was taken.
+    #[test]
+    fn strangers_cant_fill_the_list() {
+        let ledger = Ledger::new("test://");
+        let offer = || ledger.offer("a", None, None, vec![file(0, "f", 1, None)]).0;
+        let taken = offer();
+        let _stop = ledger.accepted(taken, "d".into());
+        ledger.finish(taken, Status::Completed);
+        let waiting = offer();
+        for _ in 0..1000 {
+            let id = offer();
+            ledger.finish(id, cancelled());
+            assert!(ledger.owns(id));
+        }
+        assert!(ledger.owns(taken) && ledger.owns(waiting));
+        assert!(ledger.list().len() < 100);
     }
 }

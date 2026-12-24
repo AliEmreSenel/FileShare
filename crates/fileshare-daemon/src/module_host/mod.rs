@@ -447,8 +447,14 @@ impl Shared {
             if about.needs.contains(&Need::Disk) {
                 desk.files.allow_everything();
             }
-            std::fs::create_dir_all(&s.download_dir)?;
-            s.download_dir = desk.files.allow(&s.download_dir, true)?;
+            s.download_dir = match about.can(Capability::Receive) {
+                true => {
+                    std::fs::create_dir_all(&s.download_dir)?;
+                    desk.files.allow(&s.download_dir, true)?
+                }
+                // The others have no business there.
+                false => PathBuf::new(),
+            };
             // One may be on a disk that isn't there now.
             let folders = s.folders.iter().map(|f| desk.files.allow(f, true));
             s.folders = folders.filter_map(std::io::Result::ok).collect();

@@ -17,7 +17,7 @@ use crate::{
 use async_trait::async_trait;
 use fileshare_core::{
     engine::{Event, FileSummary, TransferSummary},
-    manifest::{collect_sources, validate_rel_path, SourceFile, TransferId},
+    manifest::{collect_sources, hidden, validate_rel_path, SourceFile, TransferId},
     store::Status,
 };
 use fileshare_ipc::{
@@ -191,13 +191,22 @@ impl Bluetooth {
                         .ledger
                         .offer(&address, name.as_deref(), None, vec![first]);
                     let answer = tokio::time::timeout(ANSWER_WITHIN, rx).await;
-                    let dest = match answer {
-                        Ok(Ok(Decision::Accept(dest))) => dest,
-                        other => {
-                            let reason = match other {
-                                Err(_) => "Not answered in time",
-                                _ => "Declined",
-                            };
+                    let mut reason = "Declined";
+                    let accepted = match answer {
+                        Ok(Ok(Decision::Accept(dest))) => {
+                            let dir = dest.unwrap_or_else(|| (self.settings)().download_dir);
+                            let stop = self.ledger.accepted(id, dir.clone());
+                            stop.map(|stop| (dir, stop))
+                        }
+                        Ok(_) => None,
+                        Err(_) => {
+                            reason = "Not answered in time";
+                            None
+                        }
+                    };
+                    let (dir, stop) = match accepted {
+                        Some(accepted) => accepted,
+                        None => {
                             let _ = server.refuse(obex::code::FORBIDDEN).await;
                             self.ledger.finish(
                                 id,
@@ -209,10 +218,8 @@ impl Bluetooth {
                             continue;
                         }
                     };
-                    let dir = dest.unwrap_or_else(|| (self.settings)().download_dir);
-                    let stop_rx = self.ledger.accepted(id, dir.clone());
-                    session = Some((id, dir.clone(), stop_rx.clone()));
-                    (id, dir, stop_rx, 0)
+                    session = Some((id, dir.clone(), stop.clone()));
+                    (id, dir, stop, 0)
                 }
             };
             let limit = offer.length.unwrap_or(UNSIZED_LIMIT);
@@ -526,7 +533,7 @@ fn safe_name(name: &str, mime: Option<&str>) -> String {
     let cleaned: String = last
         .chars()
         .map(|c| {
-            if c.is_control() || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') {
+            if hidden(c) || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') {
                 '_'
             } else {
                 c
