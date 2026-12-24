@@ -622,10 +622,10 @@ async fn all_sources_gone_fails_and_retry_recovers() {
         matches!(t.status, Status::Failed { .. })
     })
     .await;
-    // The user puts the files back and retries on both ends.
+    // The user puts the files back. Nothing was wrong at the other end, so
+    // nobody has to do anything there.
     std::fs::rename(&backup, &file).unwrap();
     a.node.retry(id).unwrap();
-    b.node.retry(id).unwrap();
     wait(&b.node, id, 30, "completion after retry", |t| {
         t.status == Status::Completed
     })

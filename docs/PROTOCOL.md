@@ -161,10 +161,17 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
   `<dest>/.fileshare-<id>/<file>.part`. The bitmap is persisted only after
   `fsync` of the data. Completed files are renamed to a unique path.
 * **Resume.** On every new session, each side sends `Resume` for each live
-  transfer. It also re-sends an `Offer` that hasn't been answered, re-sends
-  `Accept` for active transfers, re-sends `Done` for completed transfers, and
-  sends any `Cancel` or `Reject` it still owes. Unknown transfer ids are
-  answered with `Cancel`, so stale peers stop retrying.
+  transfer. It also re-sends an `Offer` that hasn't been answered, and
+  re-sends `Accept` for active transfers. Unknown transfer ids are answered
+  with `Cancel`, so stale peers stop retrying.
+* **Endings.** A transfer that has ended here is owed to the other side until
+  it's sure to have heard: on every session, after `Hello`, comes `Done`,
+  `Cancel` or `Reject`, followed by a `Ping`, until its `Pong` arrives. A
+  receiver says `Accept` and, to peers that list `have`, `Have` for every
+  file before its `Done`, so a sender that missed them knows what arrived.
+  What the user removes disappears from their list at once, but is kept until
+  then. An offer for something that ended while the two were connected is
+  ignored: it was overtaken on a slower session.
 * **Reconnection.** Reconnection is automatic for any non-terminal transfer
   that the local side hasn't paused. Capped exponential backoff with jitter
   retries forever. Every known address is dialled concurrently, and the first
@@ -176,8 +183,8 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
   unmetered network, or it can't save files. To peers that also list
   `pause-failed`, a side where the transfer *failed* says so with a pause
   (`Failed`) rather than a cancel: the transfer stays alive on the other
-  side, and a retry on the failed side resumes both. Older peers get a
-  plain pause.
+  side, and a retry on the failed side resumes both. A failed transfer still
+  hears the other side's cancels and pauses. Older peers get a plain pause.
 * **Source changes.** The sender re-hashes every chunk it reads. If a
   source file was deleted, can't be read, or no longer matches what was
   offered, the sender gives up on that file alone and sends
@@ -186,7 +193,8 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
   finishes the others. Nothing unverified is ever written to the
   destination. The transfer ends `Completed` if any file arrived, or
   `Failed` if none could (partial data is then kept, so a retry after the
-  file is restored resumes).
+  file is restored resumes). A retry at the sender is enough: the receiver
+  goes on when it hears of it.
 * **Dedup.** The receiver knows every chunk's hash before it asks for
   it. A chunk identical to one it already stored (in any file of the
   transfer) is copied locally from disk, re-checked against its hash, and

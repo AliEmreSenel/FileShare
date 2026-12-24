@@ -726,7 +726,7 @@ impl Node {
                         .and_then(|d| node.found(&id, f, i, &d));
                     node.let_go(&id, f, [i]);
                     if let Some(out) = out {
-                        node.apply_outcome(&peer, id, out);
+                        node.apply_outcome(id, out);
                     }
                 }
                 node.pump_peer(&peer);

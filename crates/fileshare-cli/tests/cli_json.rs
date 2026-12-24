@@ -196,9 +196,13 @@ fn fileshare_and_fsh_one_shot_json_commands() {
     let cancelled_val: Value = serde_json::from_slice(&show_cancelled).unwrap();
     assert!(cancelled_val["status"].get("Cancelled").is_some());
 
-    // `rm` refuses while the peer hasn't been notified of cancellation (`notify_pending`).
+    // Also while the other device doesn't know of it yet.
     cli_cmd("fileshare", &state, &dl, &sock)
         .args(["rm", tid, "--json"])
+        .assert()
+        .success();
+    cli_cmd("fsh", &state, &dl, &sock)
+        .args(["show", tid, "--json"])
         .assert()
         .failure();
 }

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Prove what README.md says is proven: `check.sh kani`, `check.sh tamarin`.
+# Prove what README.md says is proven: `check.sh kani`, `check.sh tamarin`,
+# `check.sh engine`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -10,6 +11,13 @@ kani() {
   for crate in fileshare-ipc fileshare-core; do
     cargo kani -p "$crate" --lib "${flags[@]}"
   done
+}
+
+engine() {
+  # Optimised, as these go through hundreds of thousands of states, but with
+  # all of its own checks.
+  cargo test --config profile.dev.package.fileshare-core.opt-level=2 \
+    -p fileshare-core --lib engine::ideal -- --ignored --nocapture --test-threads=1
 }
 
 # What came of the lemmas in <model>, with these [option]s.

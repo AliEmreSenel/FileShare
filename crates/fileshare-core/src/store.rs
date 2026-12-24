@@ -162,6 +162,11 @@ impl Status {
                 | Status::Failed { .. }
         )
     }
+
+    /// Over for good. One that failed can still be retried.
+    pub fn is_final(&self) -> bool {
+        self.is_terminal() && !matches!(self, Status::Failed { .. })
+    }
 }
 
 /// Persisted per-transfer record (everything except bitmaps and hashes).
@@ -188,8 +193,11 @@ pub struct TransferRecord {
     /// up the rest of the transfer.
     #[serde(default)]
     pub failed: std::collections::BTreeMap<u32, String>,
-    /// We owe the peer a Cancel/Reject notification.
+    /// It ended here, and the peer may not know how yet.
     pub notify_pending: bool,
+    /// The user took it off the list. It's kept until the peer knows.
+    #[serde(default)]
+    pub removed: bool,
     pub created_at: u64,
     pub updated_at: u64,
     /// Why the transfer paused itself (disk full, folder gone ...), shown

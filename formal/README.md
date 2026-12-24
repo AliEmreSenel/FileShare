@@ -1,7 +1,7 @@
 # What's proven
 
-Three kinds of proof, each for what it's good at. The checks run the first two
-for every change (`formal/check.sh`).
+Four kinds of proof, each for what it's good at. The checks run all but the
+last for every change (`formal/check.sh`).
 
 ## The code itself: Kani
 
@@ -32,6 +32,43 @@ should be so, whatever the code does:
 | No name leads out of its folder. | `fileshare-core`, `manifest.rs` |
 | No path of a module's leads out of the folders it was given. | `fileshare-daemon`, `module_host/files.rs` |
 | The permission for the internet leads to nothing at home, whatever addresses things there have, and without it nobody outside hears of anything. | `fileshare-daemon`, `module_host/wasm.rs` and `desk.rs` |
+
+## The transfer engine: every state of two devices
+
+`fileshare-core`, `engine/ideal.rs` connects two real nodes and goes through
+every state they can get into. It delivers each message or loses it with the
+connection, lets time pass, presses the buttons on both sides, and turns
+devices off before and after everything they save, also while they start again.
+What should be so is said without looking at how the engine does it.
+
+In every state:
+
+* Nothing arrives without a yes, after a no, twice, or other than it was sent.
+* A no stays a no, and what the user took off the list stays off.
+* Nobody takes a transfer for completed that isn't.
+
+And once nobody does anything any more, and the devices have said what they
+wanted to:
+
+* Everything the user said yes to is there, unless one of the two said no,
+  paused it, or its files are gone. It never just stands still.
+* Both agree on how it ended, which files are there, and who paused it.
+* No parts of files are left lying around.
+
+| Goes through | States |
+| --- | --- |
+| Accept, decline, cancel, remove, on both sides, with crashes | 4,595 |
+| Pause and resume on both sides, metered networks, with crashes | 48,612 |
+| Files that disappear and come back, retry, with crashes | 25,669 |
+| Two files, of which some can fail or not be wanted | 14,038 |
+| A file of two chunks and a full disk | 17,746 |
+| An empty file | 869 |
+| The same over two connections at once, where one's messages overtake the other's | 174,600 |
+
+Limits: one transfer of one or two files. Users do something only while no more
+than two messages of either side are on their way, or one with two connections.
+A test also goes through a transfer that comes through the mailbox, with a
+crash at every write.
 
 ## The protocol: Tamarin
 
@@ -73,4 +110,6 @@ a pairing code. The checks don't run them.
   trust does. The user trusts them with it.
 * What a module that can `receive` reads in the folder for received files. The
   user is told when they add it.
-* That it always finishes: a module can always make a transfer fail.
+* That it always finishes with modules: one can always make a transfer fail.
+* More than one transfer at a time, relays, dedup and compression are only
+  tested, not gone through in every order.

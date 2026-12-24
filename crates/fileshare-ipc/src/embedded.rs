@@ -1051,10 +1051,10 @@ mod tests {
                 let ended = node.transfer(&id).map(|t| t.status.is_terminal());
                 assert_eq!(ended, has(n).then_some(ideal == Some(n)), "{who} {n}");
             }
-            // One of a node stays until the other device knows it ended.
             let _ = b.remove(id).await;
             for (n, node) in nodes.iter().enumerate() {
-                assert_eq!(node.transfer(&id).is_some(), has(n), "{who} {n}");
+                let stays = has(n) && ideal != Some(n);
+                assert_eq!(node.transfer(&id).is_some(), stays, "{who} {n}");
                 node.shutdown();
             }
             for (n, fake) in fakes.iter().enumerate() {
