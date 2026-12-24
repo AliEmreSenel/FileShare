@@ -111,9 +111,9 @@ only where the module can `pause`; speed limits and choosing files don't.
 | `module.call` | `{id, method, params?}` | whatever the module's own method answers. If it's starting, this waits |
 | `module.choose` | `{id, trusted?, folders?: [abs path], always?}` | `null`; what the user lets it do: anything at all, use these folders, change all files and not only when picked. The first two restart it |
 | `module.helper` | `{id, on}` | `null` at once; sets its helper up or removes it. That waits for the user's password: see `helper` in `module.list` |
-| `module.fetch` | `{from}` | `{token, from, installed?, asks, with}` and what its `module.json` says: gets a package, without running anything of it. `asks` is what the user has to allow it, as sentences. `with` has the same for each module it needs that isn't there |
+| `module.fetch` | `{from}` | `{token, from, installed?, asks, with}` and what its `module.json` says: gets a package, without running anything of it. `asks` is what the user has to allow it, as sentences: what it wants, unless they allowed it before for one from the same place, and that it takes the place of another. `with` has the same for each module it needs that isn't there |
 | `module.can_add` | – | `false` in the App Store's version, which has no `module.fetch`, `module.install`, `module.update` or `module.remove` |
-| `module.install` | `{token}` | `null`; installs what was fetched, or replaces the versions there are |
+| `module.install` | `{token}` | `null`; installs what was fetched, or replaces the versions there are. An error if what the user was shown isn't true any more |
 | `module.update` | `{id}` | `null`; looks for a newer version of one that came from the internet, and installs it if it wants no more. FileShare does this daily, and hourly for one it can't run |
 | `module.remove` | `{id, leave_helper?}` | `{removed}`; removes it, its data and its helper. `false` if the helper is still being removed: the module goes after it |
 | `module.sign`, `module.link`, `module.reachable` | | for modules, see `MODULES.md` |

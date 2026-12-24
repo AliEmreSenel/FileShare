@@ -446,12 +446,14 @@ async fn modules_are_added_run_restarted_and_removed() {
     b.remove(id).await.unwrap();
     assert!(b.transfers_get(id).await.is_err());
 
-    // Installing again replaces it, and leaves its data.
+    // Installing again replaces it, and leaves its data. A file says nothing
+    // of who made it, so all is asked again.
     let offer = call("module.fetch", json!({ "from": package }))
         .await
         .unwrap();
     assert_eq!(offer["installed"], "1.0");
-    assert_eq!(offer["asks"], json!([]));
+    let asks = offer["asks"].as_array().unwrap();
+    assert!(asks.last().unwrap().as_str().unwrap().contains("stored"));
     call("module.install", json!({ "token": offer["token"] }))
         .await
         .unwrap();
@@ -472,7 +474,9 @@ async fn modules_are_added_run_restarted_and_removed() {
     assert!(!listen.iter().any(|a| a.as_str().starts_with("module:")));
     let left = || {
         let all = std::fs::read_dir(dir.path().join("state/modules")).unwrap();
-        all.map(|e| e.unwrap().file_name()).collect::<Vec<_>>()
+        let all = all.map(|e| e.unwrap().file_name());
+        // Which says that there are none.
+        all.filter(|n| n != "modules.json").collect::<Vec<_>>()
     };
     assert!(left().is_empty(), "{:?}", left());
 

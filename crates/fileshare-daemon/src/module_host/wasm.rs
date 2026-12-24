@@ -9,6 +9,7 @@ use super::{
     running::{self, End, Running},
 };
 use bytes::Bytes;
+use fileshare_core::store::write_atomic;
 use fileshare_ipc::module::{Need, BUFFER, DATA, FILESHARE, SYSTEM};
 use ring::aead::{self, LessSafeKey};
 use std::{
@@ -86,9 +87,8 @@ pub fn prepare(package: &Path, kept: &Path, id: &str) -> wasmtime::Result<Compon
     }
     let ready = Component::new(engine(), &code)?;
     forget(kept, id);
-    let new = kept.join(format!("{id}.new"));
-    fs::write(&new, ready.serialize()?)?;
-    fs::rename(new, at)?;
+    // All of it or nothing, as it's run as it is.
+    write_atomic(&at, &ready.serialize()?)?;
     Ok(ready)
 }
 

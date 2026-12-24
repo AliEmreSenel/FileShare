@@ -105,6 +105,14 @@ a day, unless the network is metered or `modules.update` is off. One that
 wants no more than the one that's here is installed; else the module's
 settings say so. A module that's transferring files isn't replaced.
 
+**What you allowed counts for that maker's module.** Permissions, trust and
+folders belong to a module from one place. If one with the same id comes from
+another place, or from a file, which doesn't say who made it, you're asked for
+everything again, and told that it can use what the first one has stored.
+
+**All or nothing.** If FileShare ends while modules are installed, updated or
+removed, all of that is done when it starts again, or none of it.
+
 **A module's transfers are encrypted only as well as the other side
 allows.** Something that isn't FileShare has none of FileShare's own
 guarantees (`PROTOCOL.md`). That's why such transfers have no safety words

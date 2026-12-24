@@ -103,7 +103,10 @@ async fn modules_come_with_those_they_need_and_work_together() {
 
     // One question for both.
     let offer = install(b, &package(dir.path(), "social", uses("1.0"))).await;
-    assert_eq!(offer["asks"], json!([]));
+    assert_eq!(
+        offer["asks"],
+        json!(["Use the module “shy”", "Use the module “zstd”"])
+    );
     let with = offer["with"].as_array().unwrap();
     assert_eq!((with.len(), &with[0]["id"]), (1, &json!("shy")));
     assert_eq!(with[0]["asks"].as_array().unwrap().len(), 1);
@@ -184,67 +187,14 @@ async fn a_module_has_the_folders_programs_and_trust_the_user_gives_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn newer_versions_that_want_no_more_are_installed() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("a");
-    let first = daemon(&home, Vec::new()).await;
-    let new = |version: &str, needs: Value| {
-        let says = json!({ "version": version, "needs": needs, "capabilities": ["methods"] });
-        package(dir.path(), "helpful", says)
-    };
-    install(&*first.backend, &new("1.0", json!(["folders"]))).await;
-    let update = json!({ "id": "helpful" });
-    let why = ask(&*first.backend, "module.update", update.clone()).await;
-    assert!(why.unwrap_err().contains("wasn't added from the internet"));
-    first.shutdown();
-    drop(first);
-
-    // As if this file were on the internet.
-    let kept = home.join("state/modules/helpful.json");
-    let text = std::fs::read_to_string(&kept).unwrap();
-    let mut choice: Value = serde_json::from_str(&text).unwrap();
-    choice["from"] = json!(new("1.0.1", json!([])));
-    std::fs::write(&kept, choice.to_string()).unwrap();
-    let again = daemon(&home, Vec::new()).await;
-    let b = &*again.backend;
-    let now = async || {
-        ask(b, "module.update", update.clone()).await.unwrap();
-        let m = listed(b, "helpful").await;
-        (m["version"].clone(), m["newer"].clone())
-    };
-    assert_eq!(now().await, (json!("1.0.1"), Value::Null));
-    new("1.1", json!(["internet"]));
-    choice["from"] = json!(dir.path().join("helpful.tar.gz"));
-    again.shutdown();
-    drop(again);
-    std::fs::write(&kept, choice.to_string()).unwrap();
-    let again = daemon(&home, Vec::new()).await;
-    let b = &*again.backend;
-    ask(b, "module.update", update.clone()).await.unwrap();
-    let m = listed(b, "helpful").await;
-    assert_eq!(
-        (&m["version"], &m["newer"]),
-        (&json!("1.0.1"), &json!("1.1"))
-    );
-    again.shutdown();
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_module_for_another_version_of_the_interface_is_shown_and_replaced() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("a");
-    let kept = home.join("state/modules");
     let new = |version: &str, interface: &str| {
         let says = json!({
             "version": version, "interface": interface, "capabilities": ["methods"],
         });
         package(dir.path(), "helpful", says)
-    };
-    let edit = |file: &Path, what: Value| {
-        let mut all: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
-        let all_ = all.as_object_mut().unwrap();
-        all_.extend(what.as_object().unwrap().clone());
-        std::fs::write(file, all.to_string()).unwrap();
     };
     let first = daemon(&home, Vec::new()).await;
     let b = &*first.backend;
@@ -259,14 +209,13 @@ async fn a_module_for_another_version_of_the_interface_is_shown_and_replaced() {
     first.shutdown();
     drop(first);
 
-    // As if FileShare was replaced by one that doesn't know that version, and
-    // the file were on the internet.
-    let odd = json!({ "interface": "9.0", "type": "magic", "homepage": "https://x.example" });
-    edit(&kept.join("helpful/module.json"), odd);
-    edit(
-        &kept.join("helpful.json"),
-        json!({ "from": new("1.1", "9.0") }),
-    );
+    // As if FileShare was replaced by one that doesn't know that version.
+    let about = home.join("state/modules/helpful.1/module.json");
+    let mut odd: Value = serde_json::from_slice(&std::fs::read(&about).unwrap()).unwrap();
+    odd["interface"] = json!("9.0");
+    odd["type"] = json!("magic");
+    odd["homepage"] = json!("https://x.example");
+    std::fs::write(&about, odd.to_string()).unwrap();
     let again = daemon(&home, Vec::new()).await;
     let b = &*again.backend;
     let m = listed(b, "helpful").await;
@@ -277,9 +226,9 @@ async fn a_module_for_another_version_of_the_interface_is_shown_and_replaced() {
         (&json!("1.0"), &json!("https://x.example"))
     );
     let update = json!({ "id": "helpful" });
-    ask(b, "module.update", update.clone()).await.unwrap_err();
-    new("1.1", "1.0");
-    ask(b, "module.update", update).await.unwrap();
+    let why = ask(b, "module.update", update).await.unwrap_err();
+    assert!(why.contains("wasn't added from the internet"), "{why}");
+    install(b, &new("1.1", "1.0")).await;
     call(b, "helpful", "who", "").await.unwrap();
     let m = listed(b, "helpful").await;
     assert_eq!(m["version"], "1.1");

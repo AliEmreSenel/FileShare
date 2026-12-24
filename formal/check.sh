@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Prove what README.md says is proven: `check.sh kani`, `check.sh tamarin`,
-# `check.sh engine`.
+# Prove what README.md says is proven: `check.sh kani`, `tamarin`, `engine` or
+# `modules`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -18,6 +18,11 @@ engine() {
   # all of its own checks.
   cargo test --config profile.dev.package.fileshare-core.opt-level=2 \
     -p fileshare-core --lib engine::ideal -- --ignored --nocapture --test-threads=1
+}
+
+modules() {
+  cargo test -p fileshare-daemon --lib module_host::ideal -- \
+    --ignored --nocapture --test-threads=1
 }
 
 # What came of the lemmas in <model>, with these [option]s.

@@ -55,8 +55,11 @@ mod package;
 mod running;
 mod wasm;
 
+#[cfg(test)]
+mod ideal;
+
 use change::{Changing, Made};
-use choice::{Choice, Chosen};
+use choice::{Choice, Chosen, Place};
 use desk::Desk;
 
 /// How long a module has to finish up when told to stop.
@@ -74,7 +77,7 @@ type Transfers = HashMap<TransferId, (String, Option<TransferSummary>)>;
 
 /// What the running modules share.
 struct Shared {
-    dir: PathBuf,
+    place: Place,
     backend: BackendSlot,
     cfg: Arc<RwLock<DaemonConfig>>,
     events: broadcast::Sender<Event>,
@@ -155,6 +158,8 @@ struct Running {
     manifest: Manifest,
     runs: Runs,
     chosen: Chosen,
+    /// The same with what it's allowed. None if it can't be used.
+    gets: Option<Manifest>,
     slot: Arc<Mutex<Slot>>,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
@@ -182,7 +187,7 @@ pub(crate) fn host(setup: &mut Setup, bundled: Option<PathBuf>) {
         shared: Arc::new(Shared {
             host: host.clone(),
             changers: setup.changers.clone(),
-            dir: setup.state_dir.join("modules"),
+            place: Place::new(setup.state_dir.join("modules")),
             backend: setup.backend.clone(),
             cfg: setup.config.clone(),
             events: broadcast::channel(4096).0,
@@ -221,16 +226,18 @@ impl Modules {
     fn launch(&self, manifest: Manifest, runs: Runs) {
         let (stop, stopped) = watch::channel(false);
         let slot = Arc::<Mutex<Slot>>::default();
-        let choice = Choice::load(&self.shared.dir, &manifest.id);
-        let allowed = choice.allows(&manifest);
+        let (choice, mut why) = match self.shared.place.of(&manifest.id) {
+            Ok(choice) => (choice, runs.unusable()),
+            Err(e) => (Choice::default(), Some(e.to_string())),
+        };
+        // Whatever let it get here.
+        if matches!(runs, Runs::Added(_)) && !choice.asks(&manifest).is_empty() {
+            why = why.or(Some("it wants more than you allowed. Add it again".into()));
+        }
+        let gets = why.is_none().then(|| choice.allows(&manifest));
         let chosen = Arc::new(RwLock::new(choice));
         let id = manifest.id.clone();
-        let task = if let Some(why) = runs.unusable() {
-            tracing::warn!(module = id, "can't be used: {why}");
-            let problem = format!("{} can't be used: {why}.", manifest.name);
-            slot.lock().unwrap().problem = Some(problem);
-            tokio::spawn(async {})
-        } else {
+        let task = if let Some(allowed) = gets.clone() {
             tokio::spawn(keep_running(
                 self.shared.clone(),
                 allowed,
@@ -239,11 +246,18 @@ impl Modules {
                 slot.clone(),
                 stopped,
             ))
+        } else {
+            let why = why.unwrap_or_default();
+            tracing::warn!(module = id, "can't be used: {why}");
+            let problem = format!("{} can't be used: {why}.", manifest.name);
+            slot.lock().unwrap().problem = Some(problem);
+            tokio::spawn(async {})
         };
         let entry = Running {
             manifest,
             runs,
             chosen,
+            gets,
             slot,
             stop,
             task,
@@ -323,13 +337,30 @@ impl Modules {
         }
     }
 
+    /// Note something for a module. That's called with `fetched` held.
+    fn chose(&self, id: &str, choose: impl FnOnce(&mut Choice)) -> Result<Choice> {
+        let mut now = Choice::default();
+        self.shared.place.change(|all| {
+            let trusted = |all: &mut choice::All| all.get(id).is_some_and(|k| k.choice.trusted);
+            let before = trusted(all);
+            choose(&mut all.entry(id.into()).or_default().choice);
+            if trusted(all) != before {
+                choice::look_again(all);
+            }
+            now = all[id].choice.clone();
+        })?;
+        if let Some(p) = self.all.lock().unwrap().get(id) {
+            *p.chosen.write().unwrap() = now.clone();
+        }
+        Ok(now)
+    }
+
     /// Change what the user chose for a module.
     async fn choose(&self, id: &str, choose: impl FnOnce(&mut Choice)) -> Result<()> {
         // Not while it's being replaced.
         let _busy = self.fetched.lock().await;
         let (manifest, runs) = self.running(id)?;
-        let chosen = self.all.lock().unwrap()[id].chosen.clone();
-        let before = chosen.read().unwrap().clone();
+        let before = self.shared.place.of(id)?;
         let mut now = before.clone();
         choose(&mut now);
         let same = |a: &Choice, b: &Choice| (a.trusted, &a.folders) == (b.trusted, &b.folders);
@@ -337,8 +368,7 @@ impl Modules {
         if restart {
             self.idle(&manifest)?;
         }
-        now.save(&self.shared.dir, id)?;
-        *chosen.write().unwrap() = now;
+        self.chose(id, |c| *c = now)?;
         if restart {
             self.halt(id).await;
             self.launch(manifest, runs);
@@ -705,7 +735,7 @@ async fn start(
     stop: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
 ) -> Result<Option<(Stream, Arc<Desk>, running::Running)>> {
     let failed = |e: String| IpcError::Protocol(e);
-    let data = package::data_dir(&shared.dir, &manifest.id);
+    let data = shared.place.data(&manifest.id);
     std::fs::create_dir_all(&data)?;
     // A module may keep passwords there.
     #[cfg(unix)]
@@ -726,7 +756,7 @@ async fn start(
     });
     let mut running = match what {
         Ok(package) => {
-            let (from, kept) = (package.to_owned(), shared.dir.clone());
+            let (from, kept) = (package.to_owned(), shared.place.dir.clone());
             let id = manifest.id.clone();
             let ready = tokio::task::spawn_blocking(move || wasm::prepare(&from, &kept, &id));
             let ready = ready.await.map_err(|e| failed(e.to_string()))?;
@@ -1147,7 +1177,7 @@ mod tests {
         let friend = Identity::generate().peer_id();
         let events = broadcast::channel(16).0;
         let shared = Arc::new(Shared {
-            dir: PathBuf::new(),
+            place: Default::default(),
             backend: Default::default(),
             cfg: Default::default(),
             events: events.clone(),

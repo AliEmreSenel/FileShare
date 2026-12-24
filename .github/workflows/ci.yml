@@ -181,7 +181,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        prover: [kani, tamarin, engine]
+        prover: [kani, tamarin, engine, modules]
     steps:
       - uses: actions/checkout@v4
 

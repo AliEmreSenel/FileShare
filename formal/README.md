@@ -71,6 +71,37 @@ than two messages of either side are on their way, or one with two connections.
 A test also goes through a transfer that comes through the mailbox, with a
 crash at every write.
 
+## Modules that come and go: every state
+
+`fileshare-daemon`, `module_host/ideal.rs` does the same with the part that
+installs, updates and removes modules. It publishes versions, does what the
+user can do, and has the power go out before every single step on the disk,
+again while FileShare starts, or has one of these steps fail. In every state:
+
+* A module can do only what the user said yes to, for that module from that
+  place, or everything if they trust it. What another one has stored it gets
+  only if they knew.
+* What the user says yes to is what they were shown, and it's done all at once
+  or not at all, for all modules it needs.
+* Nothing changes by itself, except to a newer version from the same place
+  that wants nothing more. If there's one that can be installed, it is, or the
+  user knows of it.
+* What a module needs is there, in a version that will do.
+* After a removal nothing is left of a module: no files, and no permission if
+  it comes again.
+* FileShare knows of modules exactly what's on the disk.
+
+| Goes through | States |
+| --- | --- |
+| One module in three versions, and one from somebody else that says it's the same; trust | 7,100 |
+| Two, of which one needs newer versions of the other, that want more; or older ones | 9,100 |
+| Two, of which one comes to need the other, which is also there from somebody else | 3,400 |
+
+Limits: at most one step fails until FileShare starts again, though the power
+can go out any time, and in the last row the steps don't fail one by one before
+something else happens. One thing is done at a time, as in FileShare. The
+modules' programs don't run in it.
+
 ## The protocol: Tamarin
 
 [Tamarin](https://tamarin-prover.com) proves it for any number of devices and

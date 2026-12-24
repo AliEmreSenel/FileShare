@@ -1,10 +1,13 @@
 //! Added modules: getting a package and what's in it.
 #![cfg_attr(feature = "app-store", allow(dead_code))]
 
-use super::{wasm, Choice, Modules, Runs};
+use super::{
+    choice::{look_again, sync, Kept, Place},
+    wasm, Choice, Modules, Runs,
+};
 use fileshare_core::engine::change::Does;
 use fileshare_ipc::{
-    module::{older, Capability, Manifest, Need, Uses, Version, INTERFACE},
+    module::{older, Manifest, Need, Uses, Version, INTERFACE},
     IpcError, Result,
 };
 use serde::{Deserialize, Serialize};
@@ -16,8 +19,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-/// What a package may take up, unpacked.
-const MAX_PACKAGE: u64 = 500 * 1024 * 1024;
+/// What a module and all it needs may take up, unpacked.
+const MAX_UNPACKED: u64 = 500 * 1024 * 1024;
 /// For a module and all it needs. Shorter than a client waits for an answer.
 const FETCH_WITHIN: Duration = Duration::from_secs(40);
 /// How often to look whether it's time to look for newer versions, and how
@@ -51,7 +54,8 @@ const TAKEN: [&str; 19] = [
 ];
 
 /// A package that was fetched, unpacked.
-struct New {
+#[derive(Clone)]
+pub struct New {
     manifest: Manifest,
     at: PathBuf,
     /// What was typed for it, or its file.
@@ -62,16 +66,33 @@ struct New {
 }
 
 /// Those that wait for the user's yes: the one asked for, and those it needs.
-struct Waiting {
+#[derive(Clone)]
+pub struct Waiting {
     token: u64,
-    all: Vec<New>,
+    /// With what the user was shown of it.
+    all: Vec<(New, Offered)>,
+}
+
+#[cfg(test)]
+impl Waiting {
+    /// What the user sees.
+    pub fn offered(&self) -> impl Iterator<Item = &Offered> {
+        self.all.iter().map(|(_, offered)| offered)
+    }
+
+    /// Its packages are in this folder now.
+    pub fn is_in(&mut self, dir: &Path) {
+        for (new, _) in &mut self.all {
+            new.at = dir.join(new.at.file_name().unwrap());
+        }
+    }
 }
 
 /// Held while modules come and go. Counts the packages fetched.
 pub type Fetched = tokio::sync::Mutex<Counted>;
 
 #[derive(Default)]
-pub struct Counted(u64, Option<Waiting>);
+pub struct Counted(pub u64, pub Option<Waiting>);
 
 /// Fetched packages, for the user to decide about.
 #[derive(Serialize)]
@@ -83,16 +104,20 @@ pub struct Offer {
     with: Vec<Offered>,
 }
 
-#[derive(Serialize)]
-struct Offered {
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Offered {
     #[serde(flatten)]
-    manifest: Manifest,
-    from: String,
+    pub manifest: Manifest,
+    pub from: String,
     /// The version it would replace.
-    installed: Option<String>,
+    pub installed: Option<String>,
     /// What the user has to allow, if that one wasn't allowed it already.
-    asks: Vec<&'static str>,
+    pub asks: Vec<String>,
 }
+
+/// If it isn't known to come from where the one that's there does.
+const TAKES_OVER: &str = "Take the place of the one you have, and use what that has stored. \
+                          It may be from someone else";
 
 /// A module that's there.
 struct Here {
@@ -100,17 +125,62 @@ struct Here {
     built_in: bool,
 }
 
+impl Here {
+    fn will_do(&self, for_: &Uses) -> bool {
+        match (&for_.version, self.built_in) {
+            // These have FileShare's version.
+            (Some(v), true) => !older(&self.version, v),
+            _ => self.built_in || for_.takes(&self.version),
+        }
+    }
+}
+
+/// What it needs and can't use as it is, or isn't here.
+fn lacks<'a>(
+    module: &'a Manifest,
+    here: &'a HashMap<String, Here>,
+) -> impl Iterator<Item = &'a Uses> {
+    let needs = module.uses.iter().filter(|u| !u.optional);
+    needs.filter(|u| !here.get(&u.id).is_some_and(|h| h.will_do(u)))
+}
+
 impl Modules {
     /// Start the modules that came with the app and those that were added.
     pub(super) fn launch_added(&self) {
-        // One that was added when the app didn't have it yet gives way.
-        let all = packages(self.bundled.as_deref()).map(|(m, at)| (m, Runs::Bundled(at)));
-        let added = packages(Some(&self.shared.dir)).map(|(m, at)| (m, Runs::Added(at)));
-        for (m, runs) in all.chain(added.filter(|_| cfg!(not(feature = "app-store")))) {
+        for (m, at) in packages(self.bundled.as_deref()) {
             if !self.is_built_in(&m.id) {
-                self.launch(m, runs);
+                self.launch(m, Runs::Bundled(at));
             }
         }
+        if cfg!(feature = "app-store") {
+            return;
+        }
+        if let Err(e) = self.launch_kept() {
+            tracing::error!("the modules that were added: {e}");
+        }
+    }
+
+    fn launch_kept(&self) -> Result<()> {
+        let place = &self.shared.place;
+        let tidied = |did: Result<()>| {
+            did.unwrap_or_else(|e| tracing::warn!("leftovers of modules: {e}"));
+        };
+        tidied(place.start());
+        let all = place.all()?.into_iter().filter(|(_, k)| !k.gone);
+        let added = all.filter_map(|(id, k)| Some((id, place.dir.join(k.package?))));
+        for (id, at) in added.collect::<Vec<_>>() {
+            if self.is_built_in(&id) {
+                // It was added when the app didn't have it yet, and gives way.
+                place.change(|all| _ = all.insert(id, Kept::default()))?;
+                continue;
+            }
+            match about(&at).filter(|m| m.id == id) {
+                Some(m) => self.launch(m, Runs::Added(at)),
+                None => tracing::warn!(id, "its package is gone or broken"),
+            }
+        }
+        tidied(place.tidy());
+        Ok(())
     }
 
     fn is_built_in(&self, id: &str) -> bool {
@@ -134,7 +204,7 @@ impl Modules {
         let quiet = self.built_in.iter().filter(|b| b.runs.is_none());
         let quiet = quiet.map(|b| (b.module.about(), true));
         let all = self.all.lock().unwrap();
-        let running = all.values().filter(|p| p.runs.unusable().is_none());
+        let running = all.values().filter(|p| p.gets.is_some());
         let running = running.map(|p| (p.manifest.clone(), !matches!(p.runs, Runs::Added(_))));
         let all = quiet.chain(running).map(|(m, built_in)| {
             let version = m.version;
@@ -144,30 +214,30 @@ impl Modules {
     }
 
     /// What installing this means.
-    fn offered(&self, new: &New) -> Offered {
-        let all = self.all.lock().unwrap();
-        let current = all.get(&new.manifest.id);
-        let had = current.map(|p| {
-            let trusted = p.chosen.read().unwrap().trusted;
-            (asks(&p.manifest), trusted)
-        });
-        let (had, trusted) = had.unwrap_or_default();
-        let mut asks = asks(&new.manifest);
-        asks.retain(|a| !trusted && !had.contains(a));
-        Offered {
+    fn offered(&self, new: &New) -> Result<Offered> {
+        let id = &new.manifest.id;
+        let place = &self.shared.place;
+        let had = place.of(id)?.for_one_from(&new.link);
+        let running = self.running(id).ok();
+        let mut asks = had.asks(&new.manifest);
+        if had.from.is_none() && (running.is_some() || place.data(id).exists()) {
+            asks.push(TAKES_OVER.into());
+        }
+        Ok(Offered {
             manifest: new.manifest.clone(),
             from: new.from.clone(),
-            installed: current.map(|p| p.manifest.version.clone()),
+            installed: running.map(|(m, _)| m.version),
             asks,
-        }
+        })
     }
 
     pub(super) async fn fetch(&self, from: String) -> Result<Offer> {
         let mut fetched = self.fetched.lock().await;
         fetched.1 = None;
-        let (to, here) = (self.shared.dir.join(".new"), self.here());
-        let all = blocking(move || gather(&from, None, &to, &here)).await?;
-        let mut offered = all.iter().map(|new| self.offered(new));
+        let all = self.gather(from, None, ".new").await?;
+        let with_offer = |new: New| Ok((new.clone(), self.offered(&new)?));
+        let all: Vec<_> = all.into_iter().map(with_offer).collect::<Result<_>>()?;
+        let mut offered = all.iter().map(|(_, offered)| offered.clone());
         let module = offered.next().ok_or(IpcError::Closed)?;
         let with = offered.collect();
         fetched.0 += 1;
@@ -180,61 +250,109 @@ impl Modules {
         })
     }
 
+    /// See [`gather`]. They're put into the folder `to` of [`Place`].
+    async fn gather(&self, from: String, tag: Option<String>, to: &str) -> Result<Vec<New>> {
+        let (place, to, here) = (self.shared.place.clone(), to.to_string(), self.here());
+        blocking(move || {
+            // One that's gone must be before it can come again: it would have
+            // what the first one was allowed, and what that has stored.
+            place.tidy()?;
+            place.clear(&to)?;
+            let got = gather(&from, tag, &place, &place.dir.join(&to), &here);
+            if got.is_err() {
+                place.clear(&to)?;
+            }
+            got.map_err(IpcError::Protocol)
+        })
+        .await
+    }
+
+    /// The user said yes to what they were shown.
     pub(super) async fn install(&self, token: u64) -> Result<()> {
         let mut fetched = self.fetched.lock().await;
         let new = fetched.1.take_if(|f| f.token == token);
-        let gone =
-            || IpcError::InvalidParams("Another module was fetched since. Try again.".into());
-        let put = self.put_in_place(new.ok_or_else(gone)?.all).await;
-        let _ = clear(&self.shared.dir.join(".new"));
+        let again = |what| IpcError::InvalidParams(format!("{what} since. Try again."));
+        let new = new.ok_or_else(|| again("Another module was fetched"))?.all;
+        let mut put = Ok(());
+        for (new, shown) in &new {
+            if self.offered(new)? != *shown {
+                put = Err(again("Your modules have changed"));
+            }
+        }
+        if put.is_ok() {
+            put = self
+                .put_in_place(new.into_iter().map(|n| n.0).collect())
+                .await;
+        }
+        let _ = self.shared.place.clear(".new");
         put
     }
 
-    /// Install packages, or replace what's there, those others need first.
-    /// That's called with `fetched` held.
+    /// Install packages, or replace what's there, those others need first: all
+    /// of them or none. That's called with `fetched` held.
     async fn put_in_place(&self, all: Vec<New>) -> Result<()> {
-        for new in &all {
-            self.idle(&new.manifest)?;
-            self.suits_others(&new.manifest, &all)?;
-            if self.helper_is_busy(&new.manifest.id) {
-                let why = format!("{}'s helper is being set up.", new.manifest.name);
+        let mut here = self.here();
+        here.extend(all.iter().map(|new| {
+            let version = new.manifest.version.clone();
+            let built_in = false;
+            (new.manifest.id.clone(), Here { version, built_in })
+        }));
+        for New { manifest, .. } in &all {
+            self.idle(manifest)?;
+            self.suits_others(manifest, &all)?;
+            if let Some(u) = lacks(manifest, &here).next() {
+                let why = format!("{} needs the module {:?}.", manifest.name, u.id);
+                return Err(IpcError::InvalidParams(why));
+            }
+            if self.helper_is_busy(&manifest.id) {
+                let why = format!("{}'s helper is being set up.", manifest.name);
                 return Err(IpcError::Protocol(why));
             }
         }
-        for new in all.into_iter().rev() {
-            let id = new.manifest.id;
-            self.halt(&id).await;
-            let mut choice = Choice::load(&self.shared.dir, &id);
-            choice.from = new.link;
-            choice.tag = new.tag;
-            choice.checked = now();
-            choice.newer = None;
-            choice.save(&self.shared.dir, &id)?;
-            let (dir, name) = (self.shared.dir.clone(), id.clone());
-            let put = blocking(move || {
-                let (old, at) = (dir.join(".old"), dir.join(&name));
-                clear(&old)?;
-                if at.exists() {
-                    std::fs::rename(&at, &old).map_err(|e| e.to_string())?;
-                }
-                if let Err(e) = std::fs::rename(&new.at, &at) {
-                    let _ = std::fs::rename(&old, &at);
-                    return Err(e.to_string());
-                }
-                // The new one is in place; leftovers go the next time.
-                let _ = clear(&old);
-                Ok(())
-            });
-            let put = put.await;
-            // Whichever is there now: the new one, or the old one again.
-            let at = self.shared.dir.join(&id);
-            if let Some(m) = about(&at) {
-                tracing::info!(module = m.id, version = m.version, "starting module");
-                self.launch(m, Runs::Added(at));
+        let place = self.shared.place.clone();
+        let put = blocking(move || {
+            let mut put = Vec::new();
+            for new in all.into_iter().rev() {
+                put.push((place.put(&new.manifest.id, &new.at)?, new));
             }
-            put?;
+            place.change(|kept| {
+                for (name, new) in &put {
+                    let kept = kept.entry(new.manifest.id.clone()).or_default();
+                    let mut choice = std::mem::take(&mut kept.choice).for_one_from(&new.link);
+                    choice.allow(&new.manifest);
+                    *kept = Kept {
+                        package: Some(name.clone()),
+                        gone: false,
+                        choice: Choice {
+                            from: new.link.clone(),
+                            tag: new.tag.clone(),
+                            checked: now(),
+                            newer: None,
+                            ..choice
+                        },
+                    };
+                }
+                look_again(kept);
+            })?;
+            Ok(put)
+        });
+        let put = put.await;
+        for (name, New { manifest, .. }) in put.iter().flatten() {
+            self.halt(&manifest.id).await;
+            tracing::info!(
+                module = manifest.id,
+                version = manifest.version,
+                "starting module"
+            );
+            let at = self.shared.place.dir.join(name);
+            self.launch(manifest.clone(), Runs::Added(at));
         }
-        Ok(())
+        // The old ones, or the new ones if that didn't work.
+        let place = self.shared.place.clone();
+        if let Err(e) = blocking(move || place.tidy()).await {
+            tracing::warn!("leftovers of modules: {e}");
+        }
+        put.map(drop)
     }
 
     /// Whether those that need this module can use this version of it: an
@@ -259,12 +377,7 @@ impl Modules {
     /// `false` if it's still there until its helper is gone: how that goes is
     /// in the list of modules.
     pub(super) async fn remove_module(&self, id: &str, leave_helper: bool) -> Result<bool> {
-        let (about, runs) = self.running(id)?;
-        if !matches!(runs, Runs::Added(_)) {
-            let why = format!("{} is part of FileShare.", about.name);
-            return Err(IpcError::InvalidParams(why));
-        }
-        self.unneeded(&about)?;
+        let about = self.unneeded(id)?;
         let service = about.service.as_ref();
         if !leave_helper && service.is_some_and(|s| s.socket.exists()) {
             self.set_helper(id, false, true)?;
@@ -274,36 +387,37 @@ impl Modules {
         Ok(true)
     }
 
-    /// Whether no other module needs this one: an error says which does.
-    fn unneeded(&self, about: &Manifest) -> Result<()> {
+    /// A module that was added and that no other one needs: an error says why
+    /// it can't be removed.
+    fn unneeded(&self, id: &str) -> Result<Manifest> {
+        let (about, runs) = self.running(id)?;
+        if !matches!(runs, Runs::Added(_)) {
+            let why = format!("{} is part of FileShare.", about.name);
+            return Err(IpcError::InvalidParams(why));
+        }
         let all = self.all.lock().unwrap();
-        let needs = |m: &Manifest| m.uses.iter().any(|u| u.id == about.id && !u.optional);
+        let needs = |m: &Manifest| m.uses.iter().any(|u| u.id == id && !u.optional);
         let by = all.values().map(|p| &p.manifest).find(|m| needs(m));
         match by {
             Some(by) => Err(IpcError::InvalidParams(format!(
                 "{} needs {}. Remove that first.",
                 by.name, about.name
             ))),
-            None => Ok(()),
+            None => Ok(about),
         }
     }
 
     pub(super) async fn take_out(&self, id: &str) -> Result<()> {
         let _busy = self.fetched.lock().await;
-        if self.is_built_in(id) || !self.halt(id).await {
-            return Err(IpcError::NotFound(format!(
-                "There's no module {id:?} to remove."
-            )));
-        }
+        self.unneeded(id)?;
+        let place = self.shared.place.clone();
+        place.change(|all| {
+            all.entry(id.into()).or_default().gone = true;
+            look_again(all);
+        })?;
+        self.halt(id).await;
         self.shared.forget(id);
-        let (dir, id) = (self.shared.dir.clone(), id.to_string());
-        blocking(move || {
-            wasm::forget(&dir, &id);
-            Choice::forget(&dir, &id);
-            clear(&data_dir(&dir, &id))?;
-            clear(&dir.join(&id))
-        })
-        .await
+        blocking(move || place.tidy()).await
     }
 
     /// Look for newer versions of what was added from the internet: once a
@@ -345,47 +459,42 @@ impl Modules {
     /// than this one, and so the user has to be asked.
     pub(super) async fn update(&self, id: &str) -> Result<()> {
         let _fetched = self.fetched.lock().await;
-        let to = self.shared.dir.join(".update");
-        let updated = self.update_with(id, to.clone()).await;
-        let _ = clear(&to);
+        let updated = self.update_with(id).await;
+        let _ = self.shared.place.clear(".update");
         updated
     }
 
-    async fn update_with(&self, id: &str, to: PathBuf) -> Result<()> {
+    async fn update_with(&self, id: &str) -> Result<()> {
         let (manifest, _) = self.running(id)?;
-        let chosen = self.all.lock().unwrap()[id].chosen.clone();
-        let Choice { from, tag, .. } = chosen.read().unwrap().clone();
+        // Also when nothing comes of it, so that it isn't fetched on and on.
+        let Choice { from, tag, .. } = self.chose(id, |c| c.checked = now())?;
         let from = from.ok_or_else(|| {
             let why = format!("{} wasn't added from the internet.", manifest.name);
             IpcError::InvalidParams(why)
         })?;
-        // Also when nothing comes of it, so that it isn't fetched on and on.
-        let looked = {
-            let mut c = chosen.write().unwrap();
-            c.checked = now();
-            c.clone()
+        let all = self.gather(from, tag, ".update").await?;
+        let Some(new) = all.first() else {
+            return Ok(());
         };
-        looked.save(&self.shared.dir, id)?;
-        let here = self.here();
-        let all = blocking(move || gather(&from, tag, &to, &here)).await?;
-        let newer = all.first().map(|new| new.manifest.version.clone());
-        let newer = newer.filter(|v| older(&manifest.version, v));
-        let asks = |new: &New| {
-            let offered = self.offered(new);
-            offered.installed.is_none() || !offered.asks.is_empty()
-        };
-        if newer.is_some() && !all.iter().any(asks) {
-            return self.put_in_place(all).await;
+        let (tag, version) = (new.tag.clone(), new.manifest.version.clone());
+        let newer = older(&manifest.version, &version).then_some(version);
+        let mut by_itself = newer.is_some();
+        for new in &all {
+            let offered = self.offered(new)?;
+            let newer = offered.installed;
+            let newer = newer.is_some_and(|v| older(&v, &new.manifest.version));
+            by_itself &= newer && offered.asks.is_empty();
         }
-        let choice = {
-            let mut c = chosen.write().unwrap();
-            if let Some(new) = all.first() {
-                c.tag = new.tag.clone();
-                c.newer = newer;
-            }
-            c.clone()
-        };
-        choice.save(&self.shared.dir, id)
+        if !by_itself {
+            self.chose(id, |c| (c.tag, c.newer) = (tag, newer))?;
+            return Ok(());
+        }
+        let put = self.put_in_place(all).await;
+        if put.is_err() {
+            // It's tried again, but the user should know.
+            self.chose(id, |c| c.newer = newer)?;
+        }
+        put
     }
 }
 
@@ -394,27 +503,18 @@ fn now() -> u64 {
     now.map_or(0, |d| d.as_secs())
 }
 
-/// What a module gets to do, as the user is asked.
-fn asks(m: &Manifest) -> Vec<&'static str> {
-    let receives = m.can(Capability::Receive).then_some(RECEIVES);
-    receives
-        .into_iter()
-        .chain(m.needs.iter().map(|n| n.says()))
-        .collect()
-}
-
-const RECEIVES: &str = "See and change what's in your folder for received files";
-
 /// Get a package, which comes first, and those of the modules it needs that
 /// aren't `here`. None if it's still the one `tag` is of.
 fn gather(
     from: &str,
     mut tag: Option<String>,
+    place: &Place,
     to: &Path,
     here: &HashMap<String, Here>,
 ) -> std::result::Result<Vec<New>, String> {
     let until = Instant::now() + FETCH_WITHIN;
-    clear(to)?;
+    let mut left = MAX_UNPACKED;
+    let bad = |e: io::Error| format!("The package can't be unpacked: {e}");
     let mut all: Vec<New> = Vec::new();
     let mut todo: Vec<(String, Option<(String, Uses)>)> = vec![(from.into(), None)];
     while let Some((from, wanted)) = todo.pop() {
@@ -436,12 +536,13 @@ fn gather(
             will_do(&there.manifest)?;
             continue;
         }
-        let Some(got) = open(&from, tag.take(), until)? else {
+        let Some(got) = place.open(&from, tag.take(), until)? else {
             return Ok(all);
         };
         let at = to.join(all.len().to_string());
-        std::fs::create_dir_all(&at).map_err(|e| e.to_string())?;
-        let manifest = unpack(got.package, &at)?;
+        std::fs::create_dir_all(&at).map_err(bad)?;
+        let manifest = unpack(got.package, &at, &mut left)?;
+        sync(&at).map_err(bad)?;
         will_do(&manifest)?;
         if here.get(&manifest.id).is_some_and(|h| h.built_in) {
             return Err(format!(
@@ -449,17 +550,10 @@ fn gather(
                 manifest.name
             ));
         }
-        for u in manifest.uses.iter().filter(|u| !u.optional) {
+        for u in lacks(&manifest, here) {
             let by = &manifest.name;
-            if let Some(h) = here.get(&u.id) {
-                // Built-in ones have FileShare's version.
-                let old = |v: &String| older(&h.version, v);
-                if h.built_in && u.version.as_ref().is_some_and(old) {
-                    return Err(format!("{by} needs a newer FileShare."));
-                }
-                if h.built_in || u.takes(&h.version) {
-                    continue;
-                }
+            if here.get(&u.id).is_some_and(|h| h.built_in) {
+                return Err(format!("{by} needs a newer FileShare."));
             }
             // Next to a package that's a file, for trying them out.
             let beside = Path::new(&got.from).with_file_name(format!("{}.tar.gz", u.id));
@@ -521,23 +615,10 @@ fn about(package: &Path) -> Option<Manifest> {
 }
 
 async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> std::result::Result<T, String> + Send + 'static,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let done = tokio::task::spawn_blocking(work).await;
     done.map_err(|e| IpcError::Protocol(e.to_string()))?
-        .map_err(IpcError::Protocol)
-}
-
-/// Remove a folder that may not be there.
-fn clear(dir: &Path) -> std::result::Result<(), String> {
-    match std::fs::remove_dir_all(dir) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(format!("{}: {e}", dir.display())),
-        _ => Ok(()),
-    }
-}
-
-pub fn data_dir(dir: &Path, id: &str) -> PathBuf {
-    dir.join(format!("{id}.data"))
 }
 
 fn valid_id(id: &str) -> bool {
@@ -623,16 +704,16 @@ fn source(from: &str) -> std::result::Result<Source, String> {
     Err("Give a GitHub project (owner/name), an https:// link or a package's full path.".into())
 }
 
-struct Got {
+pub struct Got {
     /// Where it really comes from.
-    from: String,
-    link: Option<String>,
-    tag: Option<String>,
-    package: Box<dyn Read>,
+    pub from: String,
+    pub link: Option<String>,
+    pub tag: Option<String>,
+    pub package: Box<dyn Read>,
 }
 
 /// The package. None if it's still the one `tag` is of.
-fn open(
+pub fn open(
     from: &str,
     tag: Option<String>,
     until: Instant,
@@ -673,28 +754,34 @@ fn open(
 }
 
 /// Unpack a `.tar.gz` into the empty folder `to`: files and folders only,
-/// and none outside it.
-fn unpack(package: impl Read, to: &Path) -> std::result::Result<Manifest, String> {
+/// none outside it, and no more than what's `left`.
+fn unpack(package: impl Read, to: &Path, left: &mut u64) -> std::result::Result<Manifest, String> {
     let bad = |e: io::Error| format!("The package can't be read: {e}");
-    let mut left = MAX_PACKAGE;
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(package));
-    for entry in archive.entries().map_err(bad)? {
-        let mut entry = entry.map_err(bad)?;
-        let kind = entry.header().entry_type();
-        if kind.is_pax_global_extensions() {
-            continue;
-        }
-        let path = entry.path().map_err(bad)?.display().to_string();
-        if !kind.is_file() && !kind.is_dir() {
-            return Err(format!("The package has a link or device in it: {path}"));
-        }
-        left = left
-            .checked_sub(entry.size())
-            .ok_or("The package is too big.")?;
-        if !entry.unpack_in(to).map_err(bad)? {
-            return Err(format!("The package reaches outside its folder: {path}"));
-        }
+    // Everything counts, also what's only about the files.
+    let mut all = flate2::read::GzDecoder::new(package).take(*left);
+    let mut files = tar::Archive::new(&mut all);
+    let unpacked = files.entries().map_err(bad).and_then(|mut entries| {
+        entries.try_for_each(|entry| {
+            let mut entry = entry.map_err(bad)?;
+            let kind = entry.header().entry_type();
+            if kind.is_pax_global_extensions() {
+                return Ok(());
+            }
+            let path = entry.path().map_err(bad)?.display().to_string();
+            if !kind.is_file() && !kind.is_dir() {
+                return Err(format!("The package has a link or device in it: {path}"));
+            }
+            match entry.unpack_in(to).map_err(bad)? {
+                true => Ok(()),
+                false => Err(format!("The package reaches outside its folder: {path}")),
+            }
+        })
+    });
+    *left = all.limit();
+    if *left == 0 {
+        return Err("The package is too big.".into());
     }
+    unpacked?;
     manifest(to)
 }
 
@@ -736,7 +823,12 @@ mod tests {
             ("bin/setup", "x"),
         ]);
         let at = to("good");
-        assert_eq!(unpack(&good[..], &at).unwrap().id, "echo");
+        assert_eq!(
+            unpack(&good[..], &at, &mut MAX_UNPACKED.clone())
+                .unwrap()
+                .id,
+            "echo"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -744,11 +836,11 @@ mod tests {
             assert_eq!(mode.mode() & 0o7111, 0o111, "runs, but not as someone else");
         }
         let out = package(&[("../out", "x"), ("module.json", JSON), ("module.wasm", "x")]);
-        assert!(unpack(&out[..], &to("bad")).is_err());
+        assert!(unpack(&out[..], &to("bad"), &mut MAX_UNPACKED.clone()).is_err());
         assert!(!dir.path().join("out").exists());
 
         let missing = package(&[("module.json", JSON)]);
-        assert!(unpack(&missing[..], &to("missing")).is_err());
+        assert!(unpack(&missing[..], &to("missing"), &mut MAX_UNPACKED.clone()).is_err());
         for (i, (json, was, is)) in [
             (JSON, r#""echo""#, r#""bluetooth""#),
             (JSON, r#""echo""#, r#""../x""#),
@@ -768,9 +860,17 @@ mod tests {
                 ("module.wasm", "x"),
                 ("bin/setup", "x"),
             ]);
-            assert!(unpack(&p[..], &to(&i.to_string())).is_err(), "{json}");
+            assert!(
+                unpack(&p[..], &to(&i.to_string()), &mut MAX_UNPACKED.clone()).is_err(),
+                "{json}"
+            );
         }
-        assert!(unpack(&b"not a package"[..], &to("junk")).is_err());
+        assert!(unpack(
+            &b"not a package"[..],
+            &to("junk"),
+            &mut MAX_UNPACKED.clone()
+        )
+        .is_err());
     }
 
     #[test]
