@@ -1,9 +1,14 @@
 //! Positional file I/O and destination helpers.
 
+use crate::{
+    manifest::{shorten, MAX_COMPONENT_BYTES},
+    Result,
+};
 use std::{
     fs::File,
     io,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 pub fn write_at(f: &File, buf: &[u8], off: u64) -> io::Result<()> {
@@ -63,25 +68,33 @@ pub fn read_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
 }
 
 /// `path`, or `name (1).ext`, `name (2).ext` ... — the first that doesn't exist.
-/// Received files never overwrite anything.
+/// To put something there, use [`place`]: someone else may get there first.
 pub fn unique_path(path: &Path) -> PathBuf {
-    if !path.exists() {
+    // Links that lead nowhere are something too.
+    let free = |p: &Path| std::fs::symlink_metadata(p).is_err();
+    if free(path) {
         return path.to_path_buf();
     }
-    let parent = path.parent().unwrap_or(Path::new(""));
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
-    let ext = path.extension().and_then(|s| s.to_str());
-    for i in 1.. {
-        let name = match ext {
-            Some(e) => format!("{stem} ({i}).{e}"),
-            None => format!("{stem} ({i})"),
-        };
-        let p = parent.join(name);
-        if !p.exists() {
-            return p;
-        }
-    }
-    unreachable!()
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let nth = |i: u64| path.with_file_name(shorten(name, &format!(" ({i})"), MAX_COMPONENT_BYTES));
+    (1..).map(nth).find(|p| free(p)).unwrap()
+}
+
+/// Move the file `from` to `path`, or the first name like it that's free:
+/// received files never overwrite anything. `before` hears where it goes, and
+/// can still stop it.
+pub fn place(
+    from: &Path,
+    path: &Path,
+    before: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
+    /// Two transfers can finish files of the same name at the same time.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let to = unique_path(path);
+    before(&to)?;
+    std::fs::rename(from, &to)?;
+    Ok(to)
 }
 
 /// Apply advisory metadata. Never sets setuid/setgid/sticky, never makes a
@@ -169,6 +182,49 @@ pub fn relocated(path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// However many put files of the same name in the same place at once, all
+    /// of them are there afterwards, next to what was there before.
+    #[test]
+    fn what_was_received_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (from, to) = (tmp.path().join("from"), tmp.path().join("to"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        // The last has no room for a number, and its dot starts no extension.
+        let longest = format!("{}.txt", "\u{e7}".repeat(125) + "x");
+        let names = [
+            "a.txt",
+            ".hidden",
+            "none",
+            &longest,
+            &format!("a.{}", "b".repeat(253)),
+        ];
+        assert_eq!((longest.len(), names[4].len()), (255, 255));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("nowhere", to.join("a.txt")).unwrap();
+        std::thread::scope(|s| {
+            for who in 0..8 {
+                let (from, to) = (&from, &to);
+                s.spawn(move || {
+                    for (i, name) in names.iter().enumerate() {
+                        let (mine, text) =
+                            (from.join(format!("{who}-{i}")), format!("{who} {name}"));
+                        std::fs::write(&mine, &text).unwrap();
+                        let at = place(&mine, &to.join(name), |_| Ok(())).unwrap();
+                        assert_eq!(std::fs::read_to_string(&at).unwrap(), text);
+                    }
+                });
+            }
+        });
+        let all = std::fs::read_dir(&to).unwrap().map(|f| f.unwrap().path());
+        let mut texts: Vec<_> = all.flat_map(std::fs::read_to_string).collect();
+        texts.sort();
+        texts.dedup();
+        assert_eq!(texts.len(), 8 * names.len());
+        #[cfg(unix)]
+        assert!(to.join("a.txt").is_symlink());
+    }
 
     #[test]
     fn paths_follow_the_app_into_its_new_ios_container() {

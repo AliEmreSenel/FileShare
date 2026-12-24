@@ -6,7 +6,7 @@ use crate::{
     Device,
 };
 use async_trait::async_trait;
-use fileshare_core::transport::interface_signature;
+use fileshare_core::{manifest::shown_name, transport::interface_signature};
 use fileshare_ipc::{
     module::{Act, Action, Guest, ModuleSettings, Person, View},
     IpcError, Result,
@@ -57,7 +57,7 @@ impl Bluetooth {
         let person = |d: Device| Person {
             to: format!("{}{}", crate::opp::SCHEME, d.address),
             detail: detail(&d),
-            name: (d.name.filter(|n| !n.trim().is_empty())).unwrap_or(d.address),
+            name: (d.name.and_then(|n| shown_name(&n))).unwrap_or(d.address),
             ..Person::default()
         };
         devices.retain(|d| !network || !known(d));

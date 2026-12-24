@@ -164,9 +164,10 @@ offer flow.
 * Receiving (`[bluetooth] receive = true`): the first object of a
   connection becomes an offer like any other, never auto-accepted; once
   accepted, the rest of that connection joins it. Unanswered offers are
-  declined after 100 s. Files are staged next to their destination, synced,
-  then renamed to a name that doesn't exist yet (`a (1).txt`); nothing is
-  overwritten. Objects without a length are capped at 4 GiB.
+  declined after 100 s, and end when the sender leaves. Files are staged next
+  to their destination, synced, then renamed to a name that doesn't exist yet
+  (`a (1).txt`); nothing is overwritten. An object that isn't as long as the
+  sender said fails, and those without a length are capped at 4 GiB.
 * Linux: BlueZ over D-Bus (`zbus`): `ProfileManager1.RegisterProfile` for
   the OPP client and server roles, `Device1.ConnectProfile` to connect, and
   the socket BlueZ hands to `Profile1.NewConnection`. If `obexd` already

@@ -5,13 +5,15 @@
 use super::Modules;
 use async_trait::async_trait;
 use fileshare_core::{
-    discovery::{Discovery, SignedPeerRecord},
+    discovery::{first_answers, Discovery, SignedPeerRecord},
     transport::{Address, Link, LinkInfo, Transport, LAST_RESORT},
     Error, PeerId, Result,
 };
 use fileshare_ipc::module::{self, doors, Capability, Find, Stream};
+use futures::future::join_all;
 use serde::de::DeserializeOwned;
-use std::sync::Arc;
+use std::{future::Future, sync::Arc, time::Duration};
+use tokio::time::timeout;
 
 pub const SCHEME: &str = "module";
 
@@ -58,36 +60,50 @@ impl Transport for ThroughModules {
     }
 }
 
+/// How long modules have to answer. The other ways to find devices, and to be
+/// found, don't wait for one that doesn't.
+const WITHIN: Duration = Duration::from_secs(20);
+/// What's nearby they know already.
+const NEARBY_WITHIN: Duration = Duration::from_secs(2);
+
 impl ThroughModules {
-    /// Ask all that find devices. Not finding any isn't a failure, and what
-    /// goes wrong in one is its own business.
-    async fn ask<T: DeserializeOwned>(&self, method: &str, what: Find) -> Vec<T> {
+    /// Ask all that find devices. What goes wrong in one is its own business.
+    fn ask<'a, T: DeserializeOwned + 'a>(
+        &'a self,
+        method: &'static str,
+        what: Find,
+        within: Duration,
+    ) -> impl Iterator<Item = impl Future<Output = Result<T>> + 'a> + 'a {
         let ids = self.0.those_that_can(Capability::Discover);
-        let asked = ids.into_iter().map(|id| {
+        ids.into_iter().map(move |id| {
             let what = what.clone();
             async move {
                 let answer = async { self.0.link(&id)?.call(method, what).await };
-                let answer = answer.await;
-                if let Err(e) = &answer {
-                    tracing::debug!(module = id, "{method}: {e}");
-                }
-                answer.ok()
+                let answer = match timeout(within, answer).await {
+                    Ok(answer) => answer.map_err(|e| Error::Other(e.to_string())),
+                    Err(_) => Err(Error::Other("no answer".into())),
+                };
+                answer.inspect_err(|e| tracing::debug!(module = id, "{method}: {e}"))
             }
-        });
-        let all = futures::future::join_all(asked).await;
-        all.into_iter().flatten().collect()
+        })
     }
 
-    async fn find(&self, method: &str, what: Find) -> Result<Vec<SignedPeerRecord>> {
-        let found: Vec<Vec<_>> = self.ask(method, what).await;
-        Ok(found.concat())
+    /// Not finding any isn't a failure.
+    async fn find(&self, method: &'static str, what: Find) -> Result<Vec<SignedPeerRecord>> {
+        let only = what.peer;
+        let within = match method {
+            module::NEARBY => NEARBY_WITHIN,
+            _ => WITHIN,
+        };
+        Ok(first_answers(self.ask(method, what, within), only).await)
     }
 
     /// `true` if any did it.
-    async fn tell(&self, method: &str, what: Find) -> Result<()> {
-        match self.ask::<bool>(method, what).await.is_empty() {
-            true => Err(Error::Unsupported("no module does that".into())),
-            false => Ok(()),
+    async fn tell(&self, method: &'static str, what: Find) -> Result<()> {
+        let told = join_all(self.ask::<bool>(method, what, WITHIN)).await;
+        match told.iter().any(|told| told.is_ok()) {
+            false => Err(Error::Unsupported("no module does that".into())),
+            true => Ok(()),
         }
     }
 }
@@ -103,7 +119,7 @@ impl Discovery for ThroughModules {
             record,
             ..Find::default()
         };
-        self.ask::<bool>(module::PUBLISH, what).await;
+        let _ = self.tell(module::PUBLISH, what).await;
         Ok(())
     }
     async fn lookup(&self, peer: &PeerId) -> Result<Vec<SignedPeerRecord>> {
@@ -125,9 +141,9 @@ impl Discovery for ThroughModules {
             record: Some(record.clone()),
             ..Find::default()
         };
-        let claimed = self.ask(module::CLAIM_NAMEPLATE, what).await;
+        let claimed = join_all(self.ask(module::CLAIM_NAMEPLATE, what, WITHIN)).await;
         let none = || Error::Unsupported("no module allocates nameplates".into());
-        claimed.into_iter().next().ok_or_else(none)
+        claimed.into_iter().flatten().next().ok_or_else(none)
     }
     async fn publish_nameplate(&self, nameplate: &str, record: &SignedPeerRecord) -> Result<()> {
         let what = Find {

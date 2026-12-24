@@ -23,7 +23,7 @@ pub mod events;
 mod fsio;
 mod limits;
 mod paths;
-pub use fsio::unique_path;
+pub use fsio::{place, unique_path};
 pub use limits::SharedPolicy;
 
 pub use events::{
@@ -2245,18 +2245,9 @@ impl Node {
     /// The peer's own name, from inside the authenticated session. It never
     /// replaces a nickname the user gave them.
     fn on_profile(&self, ctx: &SessCtx, name: Option<String>) {
-        let Some(name) = name.map(|n| {
-            n.chars()
-                .filter(|c| !crate::manifest::hidden(*c))
-                .take(64)
-                .collect::<String>()
-        }) else {
+        let Some(name) = name.and_then(|n| manifest::shown_name(&n)) else {
             return;
         };
-        let name = name.trim().to_string();
-        if name.is_empty() {
-            return;
-        }
         let changed = {
             let mut st = self.inner.st.lock().unwrap();
             match st.peers.get_mut(&ctx.peer) {
@@ -5758,23 +5749,21 @@ impl Transfer {
                 // staging file is never mistaken for a partial one.
                 rf.dirty = 0;
                 let _ = store.save_bitmap(&self.rec.id, f, &rf.bitmap);
-                let target = fsio::unique_path(&manifest::safe_join(&dest, &entry.path)?);
+                let target = manifest::safe_join(&dest, &entry.path)?;
                 if let Some(p) = target.parent() {
                     std::fs::create_dir_all(p)?;
                 }
                 // Record where the file goes before moving it: a crash in
                 // between then finishes the move on restart (see
                 // `init_receiver`) instead of fetching the file again.
-                self.rec.finished[fi] = Some(target.clone());
-                if let Err(e) = store.save_transfer(&self.rec) {
-                    self.rec.finished[fi] = None;
-                    return Err(e);
-                }
-                if let Err(e) = std::fs::rename(&part, &target) {
+                let placed = fsio::place(&part, &target, |target| {
+                    self.rec.finished[fi] = Some(target.to_path_buf());
+                    store.save_transfer(&self.rec)
+                });
+                let target = placed.inspect_err(|_| {
                     self.rec.finished[fi] = None;
                     let _ = store.save_transfer(&self.rec);
-                    return Err(e.into());
-                }
+                })?;
                 if let Some(p) = target.parent() {
                     fsio::sync_dir(p);
                 }

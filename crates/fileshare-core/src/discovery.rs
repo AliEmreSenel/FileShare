@@ -58,7 +58,7 @@ impl SignedPeerRecord {
         if self.bytes.len() > MAX_RECORD_BYTES {
             return Err(Error::malformed("peer record too large"));
         }
-        let r: PeerRecord = postcard::from_bytes(&self.bytes)?;
+        let mut r: PeerRecord = postcard::from_bytes(&self.bytes)?;
         let sig: [u8; 64] = self
             .sig
             .as_slice()
@@ -73,6 +73,7 @@ impl SignedPeerRecord {
         if r.addresses.len() > 64 || r.name.as_ref().is_some_and(|n| n.len() > 128) {
             return Err(Error::malformed("peer record fields too large"));
         }
+        r.name = r.name.and_then(|n| crate::manifest::shown_name(&n));
         Ok(r)
     }
 }
@@ -177,12 +178,12 @@ impl DiscoverySet {
     /// with addresses from older records (address lists are hints).
     pub async fn lookup(&self, peer: &PeerId) -> Vec<PeerRecord> {
         let futs = self.backends.iter().map(|b| b.lookup(peer));
-        merge(first_answers(futs).await, Some(*peer))
+        merge(first_answers(futs, Some(*peer)).await, Some(*peer))
     }
 
     pub async fn lookup_nameplate(&self, nameplate: &str) -> Vec<PeerRecord> {
         let futs = self.backends.iter().map(|b| b.lookup_nameplate(nameplate));
-        merge(first_answers(futs).await, None)
+        merge(first_answers(futs, None).await, None)
     }
 
     pub async fn release_nameplate(&self, nameplate: &str) {
@@ -213,11 +214,14 @@ impl DiscoverySet {
     }
 }
 
-/// Run lookups on all backends at once. Fast ones (LAN, the rendezvous
-/// server) usually answer in milliseconds while DHTs take many seconds, so
-/// once anything is found we give the rest only a short grace period
-/// instead of waiting for the slowest.
-async fn first_answers<F>(futs: impl Iterator<Item = F>) -> Vec<SignedPeerRecord>
+/// Run lookups at once, for `only` this device if given. Fast ones (LAN, the
+/// rendezvous server) usually answer in milliseconds while DHTs take many
+/// seconds, so once anything is found we give the rest only a short grace
+/// period instead of waiting for the slowest.
+pub async fn first_answers<F>(
+    futs: impl Iterator<Item = F>,
+    only: Option<PeerId>,
+) -> Vec<SignedPeerRecord>
 where
     F: std::future::Future<Output = Result<Vec<SignedPeerRecord>>>,
 {
@@ -235,7 +239,11 @@ where
             },
         };
         let Some(res) = next else { break };
-        if let Ok(recs) = res {
+        if let Ok(mut recs) = res {
+            // One that answers with something else has found nothing.
+            let now = crate::store::now_secs();
+            let right = |r: PeerRecord| only.is_none_or(|p| p == r.peer);
+            recs.retain(|r| r.verify(now).is_ok_and(right));
             if !recs.is_empty() && deadline.is_none() {
                 deadline = Some(tokio::time::Instant::now() + GRACE);
             }
@@ -329,5 +337,111 @@ impl Discovery for MemDiscovery {
     }
     async fn release_nameplate(&self, nameplate: &str) {
         self.inner.lock().unwrap().1.remove(nameplate);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::now_secs;
+    use std::time::Duration;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Way {
+        Finds,
+        FindsLate,
+        /// Its record, changed.
+        Forges,
+        FindsAnother,
+        FindsAnOldOne,
+        FindsNothing,
+        Fails,
+        NeverAnswers,
+    }
+
+    struct Backend(Way, SignedPeerRecord);
+
+    #[async_trait]
+    impl Discovery for Backend {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        async fn publish(&self, _: &SignedPeerRecord) -> Result<()> {
+            Ok(())
+        }
+        async fn lookup(&self, _: &PeerId) -> Result<Vec<SignedPeerRecord>> {
+            match self.0 {
+                Way::FindsNothing => return Ok(Vec::new()),
+                Way::Fails => return Err(Error::Closed),
+                Way::NeverAnswers => std::future::pending().await,
+                Way::FindsLate => tokio::time::sleep(Duration::from_secs(10)).await,
+                _ => {}
+            }
+            Ok(vec![self.1.clone()])
+        }
+    }
+
+    /// If any way to find a device finds it, it's found, whatever the others
+    /// say, or don't. And nothing else ever passes for it.
+    #[tokio::test(start_paused = true)]
+    async fn nobody_keeps_a_device_from_being_found() {
+        use Way::*;
+        let (id, another) = (Identity::generate(), Identity::generate());
+        let signed = |id: &Identity, expires_at| {
+            let record = PeerRecord {
+                peer: id.peer_id(),
+                seq: 1,
+                expires_at,
+                name: Some("exe\u{202e}gpj".into()),
+                handle: None,
+                addresses: Vec::new(),
+            };
+            record.sign(id).unwrap()
+        };
+        let good = signed(&id, now_secs() + 600);
+        let mut forged = good.clone();
+        *forged.bytes.last_mut().unwrap() ^= 1;
+        let others = signed(&another, now_secs() + 600);
+        let old = signed(&id, 1);
+        let backend = |way| {
+            let record = match way {
+                Forges => &forged,
+                FindsAnother => &others,
+                FindsAnOldOne => &old,
+                _ => &good,
+            };
+            Arc::new(Backend(way, record.clone())) as Arc<dyn Discovery>
+        };
+        let ways = [
+            Finds,
+            FindsLate,
+            Forges,
+            FindsAnother,
+            FindsAnOldOne,
+            FindsNothing,
+            Fails,
+            NeverAnswers,
+        ];
+        for case in 0..ways.len().pow(3) {
+            let three = [case % 8, case / 8 % 8, case / 64];
+            // Their order makes no difference.
+            if !three.is_sorted() {
+                continue;
+            }
+            let three = three.map(|i| ways[i]);
+            let backends = three.map(backend).to_vec();
+            let should = three.contains(&Finds) || three.contains(&FindsLate);
+            // Giving up is up to each of them.
+            if !should && three.contains(&NeverAnswers) {
+                continue;
+            }
+            let peer = id.peer_id();
+            let set = DiscoverySet { backends };
+            let found = tokio::time::timeout(Duration::from_secs(12), set.lookup(&peer));
+            let found = found.await.unwrap_or_else(|_| panic!("{three:?} hangs"));
+            assert_eq!(found.len(), usize::from(should), "{three:?}");
+            assert!(found.iter().all(|r| r.peer == peer), "{three:?}");
+            assert!(found.iter().all(|r| r.name.as_deref() == Some("exegpj")));
+        }
     }
 }

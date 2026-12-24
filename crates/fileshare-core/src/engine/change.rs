@@ -6,7 +6,7 @@
 //! None of this can damage a file: what arrives is checked against the signed
 //! manifest after everything was undone.
 
-use super::{meter, unique_path, ChunkOutcome, Io, Node, SessCtx, FEAT_KNOWN};
+use super::{meter, place, ChunkOutcome, Io, Node, SessCtx, FEAT_KNOWN};
 use crate::{
     id::PeerId,
     manifest::{
@@ -824,8 +824,7 @@ fn put(new: Vec<PathBuf>, files: &mut [PathBuf], out: &Path, dir: &Path) -> Resu
             std::fs::rename(&new, &*old)?;
             continue;
         }
-        let to = unique_path(&old.with_file_name(name));
-        std::fs::rename(&new, &to)?;
+        let to = place(&new, &old.with_file_name(name), |_| Ok(()))?;
         // Unless the module moved it.
         if old.exists() {
             std::fs::remove_file(&*old)?;
@@ -833,7 +832,7 @@ fn put(new: Vec<PathBuf>, files: &mut [PathBuf], out: &Path, dir: &Path) -> Resu
         *old = to;
     }
     for left in std::fs::read_dir(out)?.flatten() {
-        std::fs::rename(left.path(), unique_path(&dir.join(left.file_name())))?;
+        place(&left.path(), &dir.join(left.file_name()), |_| Ok(()))?;
     }
     Ok(())
 }

@@ -6,7 +6,7 @@
 use crate::{IpcError, Result};
 use fileshare_core::{
     engine::{Event, FileSummary, TransferSummary},
-    manifest::TransferId,
+    manifest::{shown_name, TransferId},
     store::{now_secs, FilePriority, Status},
     wire::Role,
     Identity, PeerId,
@@ -290,7 +290,7 @@ impl Ledger {
             let s = &mut e.summary;
             if s.peer_name.is_none() {
                 let address = s.peer_fingerprint.strip_prefix(self.scheme);
-                s.peer_name = address.and_then(&name_of);
+                s.peer_name = address.and_then(&name_of).and_then(|n| shown_name(&n));
             }
         }
     }
@@ -309,7 +309,7 @@ impl Ledger {
             id,
             role,
             peer: display_peer(&address),
-            peer_name: name.map(str::to_string).filter(|n| !n.trim().is_empty()),
+            peer_name: name.and_then(shown_name),
             peer_fingerprint: address,
             peer_verified: false,
             sas: String::new(),

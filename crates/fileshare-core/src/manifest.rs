@@ -347,6 +347,26 @@ pub fn hidden(c: char) -> bool {
     c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+/// What someone else calls their device, fit to show.
+pub fn shown_name(name: &str) -> Option<String> {
+    let name: String = name.chars().filter(|c| !hidden(*c)).take(64).collect();
+    Some(name.trim().to_string()).filter(|n| !n.is_empty())
+}
+
+/// A file's name with `mark` before its extension, and as much of the start as
+/// fits into `max` bytes.
+pub fn shorten(name: &str, mark: &str, max: usize) -> String {
+    let dot = name.rfind('.').filter(|at| *at > 0);
+    // Whatever comes after the last dot of a long name needn't be one.
+    let at = dot.filter(|at| name.len() - at <= 32).unwrap_or(name.len());
+    let (stem, ext) = name.split_at(at);
+    let mut end = stem.len().min(max.saturating_sub(mark.len() + ext.len()));
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{mark}{ext}", &stem[..end])
+}
+
 /// Reject anything that could escape the destination directory or misbehave
 /// on any supported OS. Applied to every received path.
 pub fn validate_rel_path(p: &str) -> Result<()> {

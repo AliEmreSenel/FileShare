@@ -26,6 +26,9 @@ should be so, whatever the code does:
 | Nothing is saved after a no, what has ended stays ended, trying again starts anew, and strangers can't fill the list. For transfers of all modules, in every order of six events. | `fileshare-ipc`, `ledger.rs` |
 | The user's answer reaches the transfer they were shown, and only that one, though senders can choose the same number for several: for all ways it can be in use by FileShare, another identity and two modules. | `fileshare-ipc`, `embedded.rs` |
 | A module speaks only for its own transfers, and what it says can't pass for a device the user knows: all that two modules can say about the same number, in any order. | `fileshare-daemon`, `module_host/mod.rs` |
+| What comes over Bluetooth is saved only after a yes, each file whole and as it was sent. A no, or that the user has had enough, counts at once, and both sides hear how it ended: in every order of five things the two can do. | `fileshare-bluetooth`, `opp.rs` |
+| A device is found if any way to find devices finds it, whatever the others answer, and nothing else passes for it: any three ways, each doing one of eight things. | `fileshare-core`, `discovery.rs` |
+| What's received never overwrites anything, however much arrives at once and whatever it's called. | `fileshare-core`, `engine/fsio.rs` |
 | No name leads out of its folder. | `fileshare-core`, `manifest.rs` |
 | No path of a module's leads out of the folders it was given. | `fileshare-daemon`, `module_host/files.rs` |
 | The permission for the internet leads to nothing at home, whatever addresses things there have, and without it nobody outside hears of anything. | `fileshare-daemon`, `module_host/wasm.rs` and `desk.rs` |

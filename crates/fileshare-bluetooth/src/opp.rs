@@ -16,7 +16,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use fileshare_core::{
-    engine::{Event, FileSummary, TransferSummary},
+    engine::{place, Event, FileSummary, TransferSummary},
     manifest::{collect_sources, hidden, validate_rel_path, SourceFile, TransferId},
     store::Status,
 };
@@ -25,12 +25,12 @@ use fileshare_ipc::{
     Decision, IpcError, Ledger, Result, TransferBridge,
 };
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncWriteExt, BufReader, BufWriter},
+    io::{BufReader, BufWriter},
     sync::{broadcast, mpsc, watch},
 };
 
@@ -57,6 +57,24 @@ pub struct Settings {
 pub enum Switch {
     Receive,
     Discover,
+}
+
+/// What a sender has for us, once the user has said yes.
+struct Session {
+    id: TransferId,
+    dir: PathBuf,
+    /// Changes when the user has had enough.
+    stop: watch::Receiver<bool>,
+}
+
+/// Resolves when the user stops the session, if there is one.
+async fn stopped(session: &mut Option<Session>) {
+    match session {
+        Some(s) => {
+            let _ = s.stop.wait_for(|stop| *stop).await;
+        }
+        None => std::future::pending().await,
+    }
 }
 
 pub struct Bluetooth {
@@ -148,116 +166,115 @@ impl Bluetooth {
     // ---- receiving ----------------------------------------------------------
 
     async fn serve(self: Arc<Self>, incoming: crate::Incoming) {
-        let crate::Incoming {
-            address,
-            name,
-            link,
-        } = incoming;
-        tracing::info!(%address, "Bluetooth file transfer connection");
-        let mut server = Server::new(link);
-        // The session's transfer, once its first object was answered.
-        let mut session: Option<(TransferId, PathBuf, watch::Receiver<bool>)> = None;
+        tracing::info!(address = %incoming.address, "Bluetooth file transfer connection");
+        let mut server = Server::new(incoming.link);
+        let (address, name) = (incoming.address, incoming.name);
+        let mut session = None;
+        let end = self
+            .take(&address, name.as_deref(), &mut server, &mut session)
+            .await;
+        let Some(Session { id, stop, .. }) = session else {
+            return;
+        };
+        let (status, code) = match end {
+            Ok(()) => return self.ledger.finish(id, Status::Completed),
+            Err(_) if *stop.borrow() => (cancelled(), obex::code::FORBIDDEN),
+            Err(reason) => (Status::Failed { reason }, obex::code::INTERNAL_ERROR),
+        };
+        self.ledger.finish(id, status);
+        // Tell the sender, if they still listen.
+        let _ = tokio::time::timeout(Duration::from_secs(5), server.refuse(code)).await;
+    }
+
+    /// Take what the sender has until they're done. `session` is set once the
+    /// user has accepted it.
+    async fn take(
+        &self,
+        address: &str,
+        name: Option<&str>,
+        server: &mut Server<crate::BoxLink>,
+        session: &mut Option<Session>,
+    ) -> std::result::Result<(), String> {
         let mut declined = false;
         loop {
-            let offer = match server.next().await {
-                Ok(Some(o)) => o,
-                Ok(None) => break,
-                Err(e) => {
-                    if let Some((id, ..)) = &session {
-                        self.ledger.finish(
-                            *id,
-                            Status::Failed {
-                                reason: e.to_string(),
-                            },
-                        );
-                        return;
-                    }
-                    break;
-                }
+            let offer = tokio::select! {
+                biased;
+                _ = stopped(session) => return Err("Cancelled".into()),
+                offer = server.next() => offer.map_err(|e| e.to_string())?,
             };
+            let Some(offer) = offer else { return Ok(()) };
             if declined {
                 let _ = server.refuse(obex::code::FORBIDDEN).await;
                 continue;
             }
             let file_name = safe_name(&offer.name, offer.mime.as_deref());
-            let (id, dir, mut stop, index) = match &session {
-                Some((id, dir, stop)) => {
-                    let index = self.add_file(*id, &file_name, offer.length);
-                    (*id, dir.clone(), stop.clone(), index)
-                }
+            let first = file(0, &file_name, offer.length.unwrap_or(0));
+            let index = match session {
+                Some(s) => self.add_file(s.id, first),
                 None => {
-                    let first = file(0, &file_name, offer.length.unwrap_or(0));
-                    let (id, rx) = self
-                        .ledger
-                        .offer(&address, name.as_deref(), None, vec![first]);
-                    let answer = tokio::time::timeout(ANSWER_WITHIN, rx).await;
-                    let mut reason = "Declined";
-                    let accepted = match answer {
-                        Ok(Ok(Decision::Accept(dest))) => {
-                            let dir = dest.unwrap_or_else(|| (self.settings)().download_dir);
-                            let stop = self.ledger.accepted(id, dir.clone());
-                            stop.map(|stop| (dir, stop))
-                        }
-                        Ok(_) => None,
-                        Err(_) => {
-                            reason = "Not answered in time";
-                            None
-                        }
-                    };
-                    let (dir, stop) = match accepted {
-                        Some(accepted) => accepted,
-                        None => {
-                            let _ = server.refuse(obex::code::FORBIDDEN).await;
-                            self.ledger.finish(
-                                id,
-                                Status::Rejected {
-                                    reason: reason.into(),
-                                },
-                            );
-                            declined = true;
-                            continue;
-                        }
-                    };
-                    session = Some((id, dir.clone(), stop.clone()));
-                    (id, dir, stop, 0)
+                    *session = self.ask(address, name, server, first).await?;
+                    declined = session.is_none();
+                    0
                 }
             };
-            let limit = offer.length.unwrap_or(UNSIZED_LIMIT);
-            let staging = dir.join(format!(".fileshare-{}-{index}.part", &id.to_string()[..8]));
-            let saved = tokio::select! {
-                r = self.save(id, index, &mut server, &staging, &file_name, limit) => r,
-                _ = stop.changed() => {
-                    let _ = tokio::fs::remove_file(&staging).await;
-                    Err("Cancelled".to_string())
-                }
-            };
-            match saved {
-                Ok(path) => {
-                    let _ = server.finish(true).await;
-                    self.ledger.emit(Event::FileCompleted { id, index, path });
-                }
-                Err(reason) => {
-                    let status = if *stop.borrow() {
-                        cancelled()
-                    } else {
-                        Status::Failed { reason }
-                    };
-                    self.ledger.finish(id, status);
-                    return;
-                }
+            if let Some(session) = session {
+                let path = self.save(session, index, server, &file_name).await?;
+                let _ = server.finish(true).await;
+                let id = session.id;
+                self.ledger.emit(Event::FileCompleted { id, index, path });
             }
-        }
-        if let Some((id, ..)) = session {
-            self.ledger.finish(id, Status::Completed);
         }
     }
 
+    /// Ask the user about a session's first file. Unless they accept it, the
+    /// transfer is over when this returns, and so is the connection if the
+    /// sender took it back.
+    async fn ask(
+        &self,
+        address: &str,
+        name: Option<&str>,
+        server: &mut Server<crate::BoxLink>,
+        first: FileSummary,
+    ) -> std::result::Result<Option<Session>, String> {
+        let (id, answer) = self.ledger.offer(address, name, None, vec![first]);
+        let rejected = |reason: &str| Status::Rejected {
+            reason: reason.into(),
+        };
+        let no = tokio::select! {
+            biased;
+            answer = tokio::time::timeout(ANSWER_WITHIN, answer) => match answer {
+                Ok(Ok(Decision::Accept(dest))) => {
+                    let dir = dest.unwrap_or_else(|| (self.settings)().download_dir);
+                    if let Some(stop) = self.ledger.accepted(id, dir.clone()) {
+                        return Ok(Some(Session { id, dir, stop }));
+                    }
+                    cancelled()
+                }
+                Ok(_) => rejected("Declined"),
+                Err(_) => rejected("Not answered in time"),
+            },
+            _ = server.withdrawn() => {
+                let reason = "taken back".to_string();
+                let status = Status::Cancelled {
+                    by_local: false,
+                    reason: reason.clone(),
+                };
+                self.ledger.finish(id, status);
+                let _ = server.refuse(obex::code::FORBIDDEN).await;
+                return Err(reason);
+            }
+        };
+        self.ledger.finish(id, no);
+        let _ = server.refuse(obex::code::FORBIDDEN).await;
+        Ok(None)
+    }
+
     /// Another object in an accepted session: one more file.
-    fn add_file(&self, id: TransferId, file_name: &str, length: Option<u64>) -> u32 {
+    fn add_file(&self, id: TransferId, mut f: FileSummary) -> u32 {
         let mut index = 0;
         self.ledger.update(id, |s| {
             index = s.files.len() as u32;
-            let mut f = file(index, file_name, length.unwrap_or(0));
+            f.index = index;
             f.accepted = true;
             s.bytes_total += f.size;
             s.files.push(f);
@@ -265,65 +282,65 @@ impl Bluetooth {
         index
     }
 
-    /// Receive the pending object through `staging`, then move it next to
-    /// it as `file_name`, never overwriting anything.
+    /// Receive the pending object into a file of its own, then give it its
+    /// name, never overwriting anything.
     async fn save(
         &self,
-        id: TransferId,
+        session: &mut Session,
         index: u32,
         server: &mut Server<crate::BoxLink>,
-        staging: &Path,
         file_name: &str,
-        limit: u64,
     ) -> std::result::Result<PathBuf, String> {
-        let dir = staging.parent().unwrap_or(Path::new("."));
-        tokio::fs::create_dir_all(dir)
+        let (id, dir) = (session.id, session.dir.clone());
+        tokio::fs::create_dir_all(&dir)
             .await
             .map_err(|e| format!("Can't create {}: {e}", dir.display()))?;
+        let staging = dir.join(format!(".fileshare-{}-{index}.part", &id.to_string()[..8]));
         let out = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(staging)
+            .open(&staging)
             .await
             .map_err(|e| format!("Can't save into {}: {e}", dir.display()))?;
         let mut out = BufWriter::new(out);
-        let base = self.ledger.get(id).map_or(0, |s| {
-            let complete = s.files.iter().filter(|f| f.complete);
-            complete.map(|f| f.size).sum::<u64>()
-        });
+        let base = self.ledger.get(id).map_or(0, |s| s.bytes_done);
         let mut last = Instant::now();
-        let got = server
-            .receive(&mut out, limit, |n| {
-                self.ledger.progress(id, base + n, &mut last, false)
-            })
-            .await;
+        let progress = |n| self.ledger.progress(id, base + n, &mut last, false);
         let result = async {
-            let size = got.map_err(|e| e.to_string())?;
-            out.flush().await.map_err(|e| e.to_string())?;
+            let size = tokio::select! {
+                biased;
+                _ = session.stop.wait_for(|stop| *stop) => return Err("Cancelled".to_string()),
+                got = server.receive(&mut out, UNSIZED_LIMIT, progress) => {
+                    got.map_err(|e| e.to_string())?
+                }
+            };
             out.get_ref().sync_all().await.map_err(|e| e.to_string())?;
             drop(out);
-            let path = fileshare_core::engine::unique_path(&dir.join(file_name));
-            tokio::fs::rename(staging, &path)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok::<_, String>((path, size))
+            if *session.stop.borrow() {
+                return Err("Cancelled".into());
+            }
+            let (from, to) = (staging.clone(), dir.join(file_name));
+            let placed = tokio::task::spawn_blocking(move || place(&from, &to, |_| Ok(())));
+            let path = placed.await.map_err(|e| e.to_string())?;
+            Ok::<_, String>((path.map_err(|e| e.to_string())?, size))
         }
         .await;
         let (path, size) = match result {
             Ok(v) => v,
             Err(e) => {
-                let _ = tokio::fs::remove_file(staging).await;
+                let _ = tokio::fs::remove_file(&staging).await;
                 return Err(e);
             }
         };
         self.ledger.update(id, |s| {
             if let Some(f) = s.files.get_mut(index as usize) {
-                s.bytes_total = s.bytes_total - f.size + size;
                 f.size = size;
                 f.bytes_done = size;
                 f.complete = true;
                 f.destination = Some(path.clone());
             }
+            // Senders needn't say beforehand how much there is.
+            s.bytes_total = s.files.iter().map(|f| f.size).sum();
         });
         self.ledger.progress(id, base + size, &mut last, true);
         Ok(path)
@@ -614,6 +631,7 @@ fn extension_for(mime: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use crate::{BoxLink, Incoming, Listening};
+    use std::path::Path;
 
     /// Two devices joined by in-memory links: what one connects to, the
     /// other's listener takes.
@@ -833,6 +851,310 @@ mod tests {
             matches!(e, Event::OfferReceived { .. })
         })
         .await;
+    }
+
+    /// What can happen while a device sends us files.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Do {
+        /// The start of a file: its name, without or with how long it is.
+        Name,
+        Sized,
+        /// One more byte, and the last one. Without a name the file has none.
+        More,
+        Last,
+        Abort,
+        Bye,
+        /// Something else a device can ask for.
+        Other,
+        /// The connection ends.
+        Close,
+        Yes,
+        No,
+        Cancel,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum End {
+        Completed,
+        Failed,
+        Declined,
+        Cancelled,
+        TakenBack,
+    }
+
+    /// What should be so: only what the user said yes to is saved, each file
+    /// as it was sent, whole. A no, or that they've had enough, counts at
+    /// once. Both sides hear how it ends.
+    #[derive(Clone, Default)]
+    struct Ideal {
+        /// The user's last word, once they were asked.
+        asked: bool,
+        said: Option<bool>,
+        /// The file on its way, and how long it is if they said.
+        file: Option<(Vec<u8>, Option<usize>)>,
+        whole: bool,
+        saved: Vec<Vec<u8>>,
+        end: Option<End>,
+        /// The connection is over.
+        closed: bool,
+        bytes: u8,
+    }
+
+    /// The answer a sender gets: go on, no, or none yet.
+    #[derive(Debug, PartialEq)]
+    enum Hears {
+        Fine,
+        No,
+        Nothing,
+    }
+
+    impl Ideal {
+        fn waiting(&self) -> bool {
+            self.asked && self.said.is_none() && self.end.is_none()
+        }
+
+        fn possible(&self) -> Vec<Do> {
+            use Do::*;
+            if self.waiting() {
+                return vec![Yes, No, Cancel, Abort, Close];
+            }
+            let mut all = vec![Name, Sized, More, Last, Abort, Bye, Other, Close];
+            if self.said == Some(true) {
+                all.push(Cancel);
+            }
+            all
+        }
+
+        fn over(&mut self, end: End) {
+            self.closed = true;
+            self.file = None;
+            if self.said == Some(true) {
+                self.end = Some(end);
+            }
+        }
+
+        /// Whether there's a file to go on with, or it has just been saved.
+        fn go_on(&mut self) -> Hears {
+            let (data, len) = self.file.clone().unwrap();
+            let n = data.len();
+            if len.is_some_and(|len| n > len || (self.whole && n != len)) {
+                self.over(End::Failed);
+                return Hears::No;
+            }
+            if self.whole {
+                self.saved.push(data);
+                (self.file, self.whole) = (None, false);
+            }
+            Hears::Fine
+        }
+
+        fn step(&mut self, step: Do) -> Hears {
+            use Do::*;
+            match step {
+                Yes => {
+                    self.said = Some(true);
+                    self.go_on()
+                }
+                No | Cancel if self.waiting() => {
+                    self.said = Some(false);
+                    self.file = None;
+                    self.end = Some(if step == No {
+                        End::Declined
+                    } else {
+                        End::Cancelled
+                    });
+                    Hears::No
+                }
+                No => unreachable!(),
+                Cancel => {
+                    self.over(End::Cancelled);
+                    Hears::No
+                }
+                Abort | Close if self.waiting() => {
+                    self.end = Some(End::TakenBack);
+                    self.said = Some(false);
+                    self.file = None;
+                    self.closed = true;
+                    Hears::No
+                }
+                Name | Sized | More | Last => {
+                    let had = self.file.is_some();
+                    let (data, len) = self.file.get_or_insert_default();
+                    if step == Sized {
+                        *len = Some(2);
+                    }
+                    if matches!(step, More | Last) {
+                        self.bytes += 1;
+                        data.push(self.bytes);
+                    }
+                    self.whole = step == Last;
+                    match self.said {
+                        Some(true) => {}
+                        Some(false) => {
+                            self.file = None;
+                            return Hears::No;
+                        }
+                        None => {
+                            assert!(!had);
+                            self.asked = true;
+                            return Hears::Nothing;
+                        }
+                    }
+                    // Said late, a length counts with the next byte.
+                    match step {
+                        Name | Sized => Hears::Fine,
+                        _ => self.go_on(),
+                    }
+                }
+                Abort | Other if self.file.is_none() => match step {
+                    Abort => Hears::Fine,
+                    _ => Hears::No,
+                },
+                Abort | Other | Bye | Close => {
+                    let half = self.file.is_some();
+                    self.over(if half { End::Failed } else { End::Completed });
+                    match step {
+                        Other => Hears::No,
+                        _ => Hears::Fine,
+                    }
+                }
+            }
+        }
+    }
+
+    fn stories(so_far: Vec<Do>, ideal: Ideal, left: usize, all: &mut Vec<Vec<Do>>) {
+        if left == 0 || ideal.closed {
+            return all.push(so_far);
+        }
+        for step in ideal.possible() {
+            let (mut story, mut ideal) = (so_far.clone(), ideal.clone());
+            story.push(step);
+            ideal.step(step);
+            stories(story, ideal, left - 1, all);
+        }
+    }
+
+    /// Every order of five things that can happen, and then the connection
+    /// ends.
+    #[test]
+    fn only_what_the_user_took_is_saved_and_whole() {
+        let mut all = Vec::new();
+        stories(Vec::new(), Ideal::default(), 5, &mut all);
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        std::thread::scope(|s| {
+            for some in all.chunks(all.len().div_ceil(threads)) {
+                s.spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread();
+                    let rt = { rt }.enable_all().build().unwrap();
+                    let tmp = tempfile::tempdir().unwrap();
+                    for (i, story) in some.iter().enumerate() {
+                        let inbox = tmp.path().join(i.to_string());
+                        rt.block_on(async {
+                            let told = tell(story, &inbox);
+                            let told = tokio::time::timeout(Duration::from_secs(20), told).await;
+                            told.unwrap_or_else(|_| panic!("{story:?} hangs"));
+                        });
+                        let _ = std::fs::remove_dir_all(&inbox);
+                    }
+                });
+            }
+        });
+    }
+
+    async fn tell(story: &[Do], inbox: &Path) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (bob, _) = device("Bob", inbox);
+        let mut events = bob.subscribe();
+        let (sender, link) = tokio::io::duplex(1024);
+        let serving = tokio::spawn(bob.clone().serve(Incoming {
+            address: "11:22:33:44:55:66".into(),
+            name: None,
+            link: Box::new(link),
+        }));
+        let (mut sender, mut ideal, mut id) = (Some(sender), Ideal::default(), None);
+        for step in story {
+            let before = ideal.clone();
+            let hears = ideal.step(*step);
+            let byte = ideal.bytes;
+            let packet: &[u8] = match step {
+                Do::Name => &[0x02, 0, 10, 0x01, 0, 7, 0, b'a', 0, 0],
+                Do::Sized => &[0x02, 0, 15, 0x01, 0, 7, 0, b'a', 0, 0, 0xc3, 0, 0, 0, 2],
+                Do::More => &[0x02, 0, 7, 0x48, 0, 4, byte],
+                Do::Last => &[0x82, 0, 7, 0x49, 0, 4, byte],
+                Do::Abort => &[0xff, 0, 3],
+                Do::Bye => &[0x81, 0, 3],
+                Do::Other => &[0x03, 0, 3],
+                Do::Close => {
+                    sender = None;
+                    break;
+                }
+                Do::Yes => {
+                    bob.accept(id.unwrap(), None).await.unwrap();
+                    &[]
+                }
+                Do::No => {
+                    bob.reject(id.unwrap()).await.unwrap();
+                    &[]
+                }
+                Do::Cancel => {
+                    bob.cancel(id.unwrap()).await.unwrap();
+                    &[]
+                }
+            };
+            let link = sender.as_mut().unwrap();
+            link.write_all(packet).await.unwrap();
+            if hears == Hears::Nothing {
+                match wait_for(&mut events, |e| matches!(e, Event::OfferReceived { .. })).await {
+                    Event::OfferReceived { transfer } => id = Some(transfer.id),
+                    _ => unreachable!(),
+                }
+                assert!(!before.asked, "{story:?}: asked again");
+                continue;
+            }
+            let mut answer = [0; 3];
+            link.read_exact(&mut answer)
+                .await
+                .unwrap_or_else(|e| panic!("{story:?}: {step:?}: {e}"));
+            let fine = matches!(answer[0], obex::code::CONTINUE | obex::code::SUCCESS);
+            assert_eq!(answer[1..], [0, 3]);
+            assert_eq!(fine, hears == Hears::Fine, "{story:?}: {step:?}");
+        }
+        // What's over ends without the sender doing anything.
+        if !ideal.closed {
+            ideal.step(Do::Close);
+            sender = None;
+        }
+        serving.await.unwrap();
+        drop(sender);
+
+        let list = bob.list().await.unwrap();
+        assert_eq!(list.len(), usize::from(ideal.asked), "{story:?}");
+        let saved = std::fs::read_dir(inbox).into_iter().flatten();
+        let mut saved: Vec<_> = saved
+            .map(|f| std::fs::read(f.unwrap().path()).unwrap())
+            .collect();
+        saved.sort();
+        assert_eq!(saved, ideal.saved, "{story:?}");
+        let Some(t) = list.first() else { return };
+        let end = match &t.status {
+            Status::Completed => End::Completed,
+            Status::Failed { .. } => End::Failed,
+            Status::Rejected { .. } => End::Declined,
+            Status::Cancelled { by_local: true, .. } => End::Cancelled,
+            Status::Cancelled { .. } => End::TakenBack,
+            other => panic!("{story:?}: still {other:?}"),
+        };
+        assert_eq!(Some(end), ideal.end, "{story:?}: {:?}", t.status);
+        let shown = t.files.iter().filter(|f| f.complete);
+        let shown: Vec<_> = shown
+            .map(|f| std::fs::read(f.destination.as_ref().unwrap()).unwrap())
+            .collect();
+        assert_eq!(shown, ideal.saved, "{story:?}");
+        if end == End::Completed {
+            let sizes: u64 = t.files.iter().map(|f| f.size).sum();
+            assert_eq!((t.bytes_done, t.bytes_total), (sizes, sizes), "{story:?}");
+            assert_eq!(t.files.len(), shown.len(), "{story:?}");
+        }
     }
 
     #[test]
