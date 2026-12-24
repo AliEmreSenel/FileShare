@@ -184,3 +184,19 @@ pub enum Event {
         nameplate: String,
     },
 }
+
+impl Event {
+    /// The transfer it's about.
+    pub fn transfer(&self) -> Option<TransferId> {
+        match self {
+            Self::OfferReceived { transfer } | Self::TransferUpdated { transfer } => {
+                Some(transfer.id)
+            }
+            Self::Progress { id, .. }
+            | Self::FileCompleted { id, .. }
+            | Self::TransferRemoved { id } => Some(*id),
+            Self::Warning { id, .. } => *id,
+            _ => None,
+        }
+    }
+}

@@ -24,6 +24,8 @@ should be so, whatever the code does:
 | --- | --- |
 | A module can do what the user was told when they allowed it, and no more: every function, for every set of permissions. | `fileshare-ipc`, `module.rs` |
 | Nothing is saved after a no, what has ended stays ended, trying again starts anew, and strangers can't fill the list. For transfers of all modules, in every order of six events. | `fileshare-ipc`, `ledger.rs` |
+| The user's answer reaches the transfer they were shown, and only that one, though senders can choose the same number for several: for all ways it can be in use by FileShare, another identity and two modules. | `fileshare-ipc`, `embedded.rs` |
+| A module speaks only for its own transfers, and what it says can't pass for a device the user knows: all that two modules can say about the same number, in any order. | `fileshare-daemon`, `module_host/mod.rs` |
 | No name leads out of its folder. | `fileshare-core`, `manifest.rs` |
 | No path of a module's leads out of the folders it was given. | `fileshare-daemon`, `module_host/files.rs` |
 | The permission for the internet leads to nothing at home, whatever addresses things there have, and without it nobody outside hears of anything. | `fileshare-daemon`, `module_host/wasm.rs` and `desk.rs` |

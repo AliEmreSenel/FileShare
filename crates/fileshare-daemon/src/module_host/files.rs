@@ -125,6 +125,10 @@ impl Allowed {
         let here = path.ancestors().filter_map(|at| {
             let e = all.get(at)?;
             let rest = path.strip_prefix(at).ok()?;
+            // By itself, `C:` is a disk again on Windows.
+            if !rest.components().all(|c| matches!(c, Component::Normal(_))) {
+                return None;
+            }
             let rest = match &e.file {
                 None if rest.as_os_str().is_empty() => ".",
                 None => rest.to_str()?,

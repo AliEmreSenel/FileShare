@@ -295,18 +295,6 @@ impl Ledger {
         }
     }
 
-    /// The key a device shows under in transfer lists. Clients read every
-    /// summary's peer as an Ed25519 key, so its address seeds one rather
-    /// than being a bare hash; it authenticates nothing.
-    pub fn display_peer(&self, address: &str) -> PeerId {
-        let address = format!("{}{address}", self.scheme);
-        Identity::from_seed(blake3::derive_key(
-            "FileShare foreign device summary",
-            address.as_bytes(),
-        ))
-        .peer_id()
-    }
-
     fn summary(
         &self,
         id: TransferId,
@@ -316,12 +304,13 @@ impl Ledger {
         status: Status,
         files: Vec<FileSummary>,
     ) -> TransferSummary {
+        let address = format!("{}{address}", self.scheme);
         TransferSummary {
             id,
             role,
-            peer: self.display_peer(address),
+            peer: display_peer(&address),
             peer_name: name.map(str::to_string).filter(|n| !n.trim().is_empty()),
-            peer_fingerprint: format!("{}{address}", self.scheme),
+            peer_fingerprint: address,
             peer_verified: false,
             sas: String::new(),
             status,
@@ -344,6 +333,18 @@ impl Ledger {
             preparing: None,
         }
     }
+}
+
+/// The key a device that isn't FileShare's shows under in transfer lists, by
+/// its whole address. Clients read every summary's peer as an Ed25519 key, so
+/// the address seeds one rather than being a bare hash; it authenticates
+/// nothing.
+pub fn display_peer(address: &str) -> PeerId {
+    Identity::from_seed(blake3::derive_key(
+        "FileShare foreign device summary",
+        address.as_bytes(),
+    ))
+    .peer_id()
 }
 
 /// The status of a transfer its user stopped.

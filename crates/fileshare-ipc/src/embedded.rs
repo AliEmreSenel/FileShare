@@ -123,9 +123,6 @@ fn not_for(bridge: &str, what: &str) -> IpcError {
 pub trait IdentityBackend: Send + Sync + 'static {
     fn subscribe(&self) -> broadcast::Receiver<Event>;
     fn transfers_list(&self) -> Vec<TransferSummary>;
-    fn transfer_get(&self, id: TransferId) -> Option<TransferSummary>;
-    fn transfer_map(&self, id: TransferId) -> Option<TransferMap>;
-    fn owns_transfer(&self, id: TransferId) -> bool;
     async fn send_as(
         &self,
         from_identity: Option<&str>,
@@ -134,17 +131,8 @@ pub trait IdentityBackend: Send + Sync + 'static {
         paths: Vec<PathBuf>,
         opts: SendOptions,
     ) -> Option<Result<TransferId>>;
-    fn accept(&self, id: TransferId, opts: AcceptOptions) -> Option<Result<()>>;
-    fn reject(&self, id: TransferId, reason: String) -> Option<Result<()>>;
-    fn pause(&self, id: TransferId) -> Option<Result<()>>;
-    fn resume(&self, id: TransferId) -> Option<Result<()>>;
-    fn retry(&self, id: TransferId) -> Option<Result<()>>;
-    fn cancel(&self, id: TransferId, reason: String) -> Option<Result<()>>;
-    fn remove(&self, id: TransferId) -> Option<Result<()>>;
     /// The node holding transfer `id`, if it is one of these identities'.
-    fn owner_node(&self, _id: TransferId) -> Option<Node> {
-        None
-    }
+    fn owner_node(&self, id: TransferId) -> Option<Node>;
 }
 
 /// [`Backend`] backed directly by an in-process [`Node`].
@@ -170,24 +158,36 @@ impl Drop for EmbeddedBackend {
     }
 }
 
+/// See [`EmbeddedBackend::holder`].
+enum Holder<'a> {
+    Node(Node),
+    Bridge(&'a Arc<dyn TransferBridge>),
+}
+
 impl EmbeddedBackend {
-    /// The node holding transfer `id`: one of the extra identities', or ours.
-    fn owner(&self, id: TransferId) -> Node {
-        self.identity_backend
-            .as_ref()
-            .and_then(|idb| idb.owner_node(id))
-            .unwrap_or_else(|| self.node.clone())
+    /// Who holds transfer `id`. Its number may have been the sender's choice,
+    /// so another transfer elsewhere can have the same. Whose is shown and
+    /// whose the user's answer reaches must then be the same one, so
+    /// everything asks in this order: ourselves, our other identities, the
+    /// bridges.
+    fn holder(&self, id: TransferId) -> Holder<'_> {
+        if self.node.transfer(&id).is_none() {
+            let others = self.identity_backend.as_ref();
+            if let Some(node) = others.and_then(|idb| idb.owner_node(id)) {
+                return Holder::Node(node);
+            }
+            if let Some(bridge) = self.bridges.iter().find(|b| b.owns(id)) {
+                return Holder::Bridge(bridge);
+            }
+        }
+        Holder::Node(self.node.clone())
     }
 
-    /// The bridge holding transfer `id`, if it isn't FileShare's own.
-    fn bridge_of(&self, id: TransferId) -> Option<&Arc<dyn TransferBridge>> {
-        self.bridges.iter().find(|b| b.owns(id))
-    }
-
-    fn not_bridged(&self, id: TransferId, what: &str) -> Result<()> {
-        match self.bridge_of(id) {
-            Some(b) => Err(not_for(b.name(), what)),
-            None => Ok(()),
+    /// The node holding `id`, for what bridges don't do.
+    fn node_of(&self, id: TransferId, what: &str) -> Result<Node> {
+        match self.holder(id) {
+            Holder::Node(node) => Ok(node),
+            Holder::Bridge(b) => Err(not_for(b.name(), what)),
         }
     }
 
@@ -239,12 +239,15 @@ impl EmbeddedBackend {
         mut rx: broadcast::Receiver<Event>,
         tx: broadcast::Sender<Event>,
         mut stop: watch::Receiver<bool>,
+        // Of another transfer, which is the one shown (see `holder`).
+        hidden: impl Fn(TransferId) -> bool + Send + 'static,
     ) {
         handle.spawn(async move {
             loop {
                 tokio::select! {
                     _ = stop.changed() => break,
                     res = rx.recv() => match res {
+                        Ok(ev) if ev.transfer().is_some_and(&hidden) => {}
                         Ok(ev) => { let _ = tx.send(ev); }
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(broadcast::error::RecvError::Closed) => break,
@@ -267,17 +270,26 @@ impl EmbeddedBackend {
                 self.node.subscribe(),
                 self.merged_events.clone(),
                 self.bridge_stop_tx.subscribe(),
+                |_| false,
             );
         }
         let started = self
             .bridges_forwarded
             .swap(self.bridges.len(), Ordering::AcqRel);
-        for bridge in self.bridges.iter().skip(started) {
+        for (i, bridge) in self.bridges.iter().enumerate().skip(started) {
+            let node = self.node.clone();
+            let others = self.identity_backend.clone();
+            let before = self.bridges[..i].to_vec();
             Self::spawn_forwarder(
                 &handle,
                 bridge.subscribe(),
                 self.merged_events.clone(),
                 self.bridge_stop_tx.subscribe(),
+                move |id| {
+                    node.transfer(&id).is_some()
+                        || others.as_ref().is_some_and(|o| o.owner_node(id).is_some())
+                        || before.iter().any(|b| b.owns(id))
+                },
             );
         }
         if let Some(ref idb) = self.identity_backend {
@@ -287,6 +299,10 @@ impl EmbeddedBackend {
                     idb.subscribe(),
                     self.merged_events.clone(),
                     self.bridge_stop_tx.subscribe(),
+                    {
+                        let node = self.node.clone();
+                        move |id| node.transfer(&id).is_some()
+                    },
                 );
             }
         }
@@ -427,7 +443,10 @@ impl Backend for EmbeddedBackend {
     }
 
     fn pauses(&self, id: TransferId) -> bool {
-        self.bridge_of(id).is_none_or(|b| b.pauses(id))
+        match self.holder(id) {
+            Holder::Node(_) => true,
+            Holder::Bridge(b) => b.pauses(id),
+        }
     }
     async fn transfers_list(&self) -> Result<Vec<TransferSummary>> {
         let mut list = self.node.transfers();
@@ -451,27 +470,19 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn transfers_map(&self, id: TransferId) -> Result<TransferMap> {
-        if let Some(ref idb) = self.identity_backend {
-            if let Some(m) = idb.transfer_map(id) {
-                return Ok(m);
-            }
-        }
-        Ok(self.node.transfer_map(&id).unwrap_or_default())
+        Ok(match self.holder(id) {
+            Holder::Node(node) => node.transfer_map(&id).unwrap_or_default(),
+            Holder::Bridge(_) => TransferMap::default(),
+        })
     }
 
     async fn transfers_get(&self, id: TransferId) -> Result<TransferSummary> {
-        if let Some(t) = self.node.transfer(&id) {
-            return Ok(t);
+        match self.holder(id) {
+            Holder::Node(node) => node
+                .transfer(&id)
+                .ok_or_else(|| IpcError::NotFound(format!("transfer {id} not found"))),
+            Holder::Bridge(bridge) => bridge.get(id).await,
         }
-        if let Some(ref idb) = self.identity_backend {
-            if let Some(t) = idb.transfer_get(id) {
-                return Ok(t);
-            }
-        }
-        if let Some(bridge) = self.bridge_of(id) {
-            return bridge.get(id).await;
-        }
-        Err(IpcError::NotFound(format!("transfer {id} not found")))
     }
 
     async fn send(
@@ -558,115 +569,68 @@ impl Backend for EmbeddedBackend {
         files: Option<Vec<u32>>,
         dest_dir: Option<PathBuf>,
     ) -> Result<()> {
-        if let Some(ref idb) = self.identity_backend {
-            if let Some(res) = idb.accept(
-                id,
-                AcceptOptions {
-                    files: files.clone(),
-                    dest_dir: dest_dir.clone(),
-                },
-            ) {
-                return res;
+        let bridge = match self.holder(id) {
+            Holder::Node(node) => return Ok(node.accept(id, AcceptOptions { files, dest_dir })?),
+            Holder::Bridge(bridge) => bridge,
+        };
+        // Every file, as the app's offer sheet sends it, is no choice.
+        if let Some(files) = files.filter(|f| !f.is_empty()) {
+            let every: std::collections::BTreeSet<u32> = bridge
+                .get(id)
+                .await?
+                .files
+                .iter()
+                .map(|f| f.index)
+                .collect();
+            if files.into_iter().collect::<std::collections::BTreeSet<_>>() != every {
+                return Err(not_for(bridge.name(), "choosing files"));
             }
         }
-        if let Some(bridge) = self.bridge_of(id) {
-            // Every file, as the app's offer sheet sends it, is no choice.
-            if let Some(files) = files.filter(|f| !f.is_empty()) {
-                let every: std::collections::BTreeSet<u32> = bridge
-                    .get(id)
-                    .await?
-                    .files
-                    .iter()
-                    .map(|f| f.index)
-                    .collect();
-                if files.into_iter().collect::<std::collections::BTreeSet<_>>() != every {
-                    return Err(not_for(bridge.name(), "choosing files"));
-                }
-            }
-            return bridge.accept(id, dest_dir).await;
-        }
-        self.node.accept(id, AcceptOptions { files, dest_dir })?;
-        Ok(())
+        bridge.accept(id, dest_dir).await
     }
 
     async fn reject(&self, id: TransferId, reason: Option<String>) -> Result<()> {
-        let msg = reason.unwrap_or_else(|| "rejected by user".into());
-        if let Some(ref idb) = self.identity_backend {
-            if let Some(res) = idb.reject(id, msg.clone()) {
-                return res;
-            }
+        let why = reason.unwrap_or_else(|| "rejected by user".into());
+        match self.holder(id) {
+            Holder::Node(node) => Ok(node.reject(id, why)?),
+            Holder::Bridge(bridge) => bridge.reject(id).await,
         }
-        if let Some(bridge) = self.bridge_of(id) {
-            return bridge.reject(id).await;
-        }
-        self.node.reject(id, msg)?;
-        Ok(())
     }
 
     async fn pause(&self, id: TransferId) -> Result<()> {
-        if let Some(ref idb) = self.identity_backend {
-            if let Some(res) = idb.pause(id) {
-                return res;
-            }
+        match self.holder(id) {
+            Holder::Node(node) => Ok(node.pause(id)?),
+            Holder::Bridge(bridge) => bridge.pause(id).await,
         }
-        if let Some(bridge) = self.bridge_of(id) {
-            return bridge.pause(id).await;
-        }
-        self.node.pause(id)?;
-        Ok(())
     }
 
     async fn resume(&self, id: TransferId) -> Result<()> {
-        if let Some(ref idb) = self.identity_backend {
-            if let Some(res) = idb.resume(id) {
-                return res;
-            }
+        match self.holder(id) {
+            Holder::Node(node) => Ok(node.resume(id)?),
+            Holder::Bridge(bridge) => bridge.resume(id).await,
         }
-        if let Some(bridge) = self.bridge_of(id) {
-            return bridge.resume(id).await;
-        }
-        self.node.resume(id)?;
-        Ok(())
     }
 
     async fn retry(&self, id: TransferId) -> Result<()> {
-        if let Some(ref idb) = self.identity_backend {
-            if let Some(res) = idb.retry(id) {
-                return res;
-            }
+        match self.holder(id) {
+            Holder::Node(node) => Ok(node.retry(id)?),
+            Holder::Bridge(bridge) => bridge.retry(id).await,
         }
-        if let Some(bridge) = self.bridge_of(id) {
-            return bridge.retry(id).await;
-        }
-        self.node.retry(id)?;
-        Ok(())
     }
 
     async fn cancel(&self, id: TransferId, reason: Option<String>) -> Result<()> {
-        let msg = reason.unwrap_or_else(|| "cancelled by user".into());
-        if let Some(ref idb) = self.identity_backend {
-            if let Some(res) = idb.cancel(id, msg.clone()) {
-                return res;
-            }
+        let why = reason.unwrap_or_else(|| "cancelled by user".into());
+        match self.holder(id) {
+            Holder::Node(node) => Ok(node.cancel(id, why)?),
+            Holder::Bridge(bridge) => bridge.cancel(id).await,
         }
-        if let Some(bridge) = self.bridge_of(id) {
-            return bridge.cancel(id).await;
-        }
-        self.node.cancel(id, msg)?;
-        Ok(())
     }
 
     async fn remove(&self, id: TransferId) -> Result<()> {
-        if let Some(ref idb) = self.identity_backend {
-            if let Some(res) = idb.remove(id) {
-                return res;
-            }
+        match self.holder(id) {
+            Holder::Node(node) => Ok(node.remove(id)?),
+            Holder::Bridge(bridge) => bridge.remove(id).await,
         }
-        if let Some(bridge) = self.bridge_of(id) {
-            return bridge.remove(id).await;
-        }
-        self.node.remove(id)?;
-        Ok(())
     }
 
     async fn peers_list(&self) -> Result<Vec<PeerEntry>> {
@@ -751,8 +715,9 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn transfers_set_limit(&self, id: TransferId, limit: Option<u64>) -> Result<()> {
-        self.not_bridged(id, "speed limits")?;
-        Ok(self.owner(id).set_transfer_rate_limit(id, limit)?)
+        Ok(self
+            .node_of(id, "speed limits")?
+            .set_transfer_rate_limit(id, limit)?)
     }
 
     async fn transfers_set_priority(
@@ -761,13 +726,15 @@ impl Backend for EmbeddedBackend {
         files: Vec<u32>,
         priority: fileshare_core::store::FilePriority,
     ) -> Result<()> {
-        self.not_bridged(id, "file priorities")?;
-        Ok(self.owner(id).set_file_priority(id, &files, priority)?)
+        Ok(self
+            .node_of(id, "file priorities")?
+            .set_file_priority(id, &files, priority)?)
     }
 
     async fn transfers_allow_metered(&self, id: TransferId, allow: bool) -> Result<()> {
-        self.not_bridged(id, "mobile data settings")?;
-        Ok(self.owner(id).set_allow_metered(id, allow)?)
+        Ok(self
+            .node_of(id, "mobile data settings")?
+            .set_allow_metered(id, allow)?)
     }
 
     async fn peers_add(
@@ -885,5 +852,230 @@ impl Backend for EmbeddedBackend {
             hook();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fileshare_core::{
+        engine::{NodeBuilder, NodeConfig},
+        Identity,
+    };
+    use std::{path::Path, sync::Mutex};
+
+    async fn node(dir: &Path) -> Node {
+        let cfg = NodeConfig::new(dir.join("state"), dir.join("downloads"));
+        let node = NodeBuilder::new(Identity::from_seed([7; 32]), cfg);
+        node.start().await.unwrap()
+    }
+
+    struct Other(Option<Node>, broadcast::Sender<Event>);
+
+    #[async_trait]
+    impl IdentityBackend for Other {
+        fn subscribe(&self) -> broadcast::Receiver<Event> {
+            self.1.subscribe()
+        }
+        fn transfers_list(&self) -> Vec<TransferSummary> {
+            self.0.iter().flat_map(Node::transfers).collect()
+        }
+        async fn send_as(
+            &self,
+            _: Option<&str>,
+            _: PeerId,
+            _: Option<PeerEntry>,
+            _: Vec<PathBuf>,
+            _: SendOptions,
+        ) -> Option<Result<TransferId>> {
+            None
+        }
+        fn owner_node(&self, id: TransferId) -> Option<Node> {
+            self.0.clone().filter(|n| n.transfer(&id).is_some())
+        }
+    }
+
+    /// Has at most one transfer, and notes what it's told to do.
+    struct Fake(
+        Option<TransferSummary>,
+        broadcast::Sender<Event>,
+        Mutex<Vec<&'static str>>,
+    );
+
+    impl Fake {
+        fn told(&self, what: &'static str) -> Result<()> {
+            self.2.lock().unwrap().push(what);
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl TransferBridge for Fake {
+        fn name(&self) -> &'static str {
+            "Fake"
+        }
+        fn handles(&self, _: &str) -> bool {
+            false
+        }
+        fn owns(&self, id: TransferId) -> bool {
+            self.0.as_ref().is_some_and(|t| t.id == id)
+        }
+        fn subscribe(&self) -> broadcast::Receiver<Event> {
+            self.1.subscribe()
+        }
+        async fn list(&self) -> Result<Vec<TransferSummary>> {
+            Ok(self.0.iter().cloned().collect())
+        }
+        async fn get(&self, _: TransferId) -> Result<TransferSummary> {
+            Ok(self.0.clone().unwrap())
+        }
+        async fn send(&self, _: String, _: Vec<PathBuf>) -> Result<TransferId> {
+            Err(IpcError::Closed)
+        }
+        async fn accept(&self, _: TransferId, _: Option<PathBuf>) -> Result<()> {
+            self.told("accept")
+        }
+        async fn reject(&self, _: TransferId) -> Result<()> {
+            self.told("reject")
+        }
+        async fn cancel(&self, _: TransferId) -> Result<()> {
+            self.told("cancel")
+        }
+        async fn remove(&self, _: TransferId) -> Result<()> {
+            self.told("remove")
+        }
+        async fn pause(&self, _: TransferId) -> Result<()> {
+            self.told("pause")
+        }
+        async fn resume(&self, _: TransferId) -> Result<()> {
+            self.told("resume")
+        }
+        async fn retry(&self, _: TransferId) -> Result<()> {
+            self.told("retry")
+        }
+    }
+
+    /// Ideally the user's answer reaches the transfer they were looking at,
+    /// and only that one. Its number is no proof: the sender may choose it. So
+    /// for every way the same number can be in use, by us, another identity
+    /// and two kinds of modules: one is shown, in the list, by itself and in
+    /// what's told as it happens, and all the user does is done to that one.
+    #[tokio::test]
+    async fn the_answer_reaches_the_one_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        // The same transfer twice: a copy of a node's state.
+        let first = node(&dir.path().join("first")).await;
+        let friend = Identity::generate().peer_id();
+        let id = first
+            .start_send(friend, vec![file], SendOptions::default())
+            .await
+            .unwrap();
+        while first.transfer_map(&id).is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let shown = first.transfer(&id).unwrap();
+        first.shutdown();
+
+        for who in 0..16 {
+            let has = |n: usize| who & (1 << n) != 0;
+            let dir = dir.path().join(who.to_string());
+            let mut nodes = Vec::new();
+            for (n, name) in ["ours", "another"].into_iter().enumerate() {
+                let home = dir.join(name);
+                std::fs::create_dir_all(&home).unwrap();
+                if has(n) {
+                    let from = dir.parent().unwrap().join("first/state");
+                    copy(&from, &home.join("state"));
+                }
+                nodes.push(node(&home).await);
+            }
+            let says = |by: &str| TransferSummary {
+                message: Some(by.into()),
+                ..shown.clone()
+            };
+            let fakes = [(2, "one"), (3, "two")].map(|(n, by)| {
+                let its = has(n).then(|| says(by));
+                Arc::new(Fake(its, broadcast::channel(16).0, Mutex::default()))
+            });
+            let others = Arc::new(Other(Some(nodes[1].clone()), broadcast::channel(16).0));
+            let b = EmbeddedBackend::new(nodes[0].clone())
+                .with_identity_backend(others.clone())
+                .with_transfer_bridge(fakes[0].clone())
+                .with_transfer_bridge(fakes[1].clone());
+            let mut heard = b.subscribe().await.unwrap();
+
+            let ideal = (0..4).find(|n| has(*n));
+            let list = b.transfers_list().await.unwrap();
+            assert_eq!(list.len(), usize::from(ideal.is_some()), "{who}");
+            let by = list.first().map(|t| t.message.clone());
+            let one = b.transfers_get(id).await.ok().map(|t| t.message);
+            assert_eq!(one, by, "{who}");
+
+            // Each tells of its own, then of something else: only what's
+            // shown comes through.
+            for (n, tx) in [&others.1, &fakes[0].1, &fakes[1].1]
+                .into_iter()
+                .enumerate()
+            {
+                let other = TransferId::random();
+                for id in has(n + 1).then_some(id).into_iter().chain([other]) {
+                    let _ = tx.send(Event::Progress {
+                        id,
+                        bytes_done: n as u64 + 1,
+                        bytes_total: 9,
+                    });
+                }
+            }
+            let (mut came, mut rest) = (Vec::new(), 3);
+            while rest > 0 {
+                match heard.recv().await.unwrap() {
+                    Event::Progress {
+                        id: i, bytes_done, ..
+                    } if i == id => came.push(bytes_done),
+                    Event::Progress { .. } => rest -= 1,
+                    _ => {}
+                }
+            }
+            let told = ideal.filter(|n| *n > 0).map(|n| n as u64);
+            assert_eq!(came, Vec::from_iter(told), "{who}");
+
+            let _ = b.pause(id).await;
+            let _ = b.resume(id).await;
+            let _ = b.accept(id, None, None).await;
+            let _ = b.reject(id, None).await;
+            let _ = b.retry(id).await;
+            let _ = b.cancel(id, None).await;
+            for (n, node) in nodes.iter().enumerate() {
+                let ended = node.transfer(&id).map(|t| t.status.is_terminal());
+                assert_eq!(ended, has(n).then_some(ideal == Some(n)), "{who} {n}");
+            }
+            // One of a node stays until the other device knows it ended.
+            let _ = b.remove(id).await;
+            for (n, node) in nodes.iter().enumerate() {
+                assert_eq!(node.transfer(&id).is_some(), has(n), "{who} {n}");
+                node.shutdown();
+            }
+            for (n, fake) in fakes.iter().enumerate() {
+                let all = "pause resume accept reject retry cancel remove";
+                let told = fake.2.lock().unwrap().join(" ");
+                let ideal = if ideal == Some(n + 2) { all } else { "" };
+                assert_eq!(told, ideal, "{who} {n}");
+            }
+        }
+    }
+
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let to = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy(&e.path(), &to);
+            } else {
+                std::fs::copy(e.path(), to).unwrap();
+            }
+        }
     }
 }

@@ -330,7 +330,11 @@ FileShare's log.
 
 FileShare keeps the list of a module's transfers from its events
 (`offer_received`, `transfer_updated`, `progress`, `transfer_removed`). Each
-has `peer_fingerprint` `<id>://...`.
+has `peer_fingerprint` `<id>://...`. What a module says of other transfers is
+ignored, and FileShare never shows one of a module's as if it came from a device
+the user has checked. Make up a new `id` for each transfer, received ones
+included: with one the sender chose, two offers could share it, and FileShare
+would show only one of them.
 
 A module opens these streams:
 

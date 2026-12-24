@@ -18,7 +18,7 @@ use crate::{
 use async_trait::async_trait;
 use fileshare_core::{
     discovery::PeerRecord,
-    engine::{AcceptOptions, Event, Node, NodeBuilder, SendOptions, TransferMap, TransferSummary},
+    engine::{Event, Node, NodeBuilder, SendOptions, TransferSummary},
     id::PeerId,
     manifest::TransferId,
     store::{now_secs, write_atomic, PeerEntry},
@@ -585,18 +585,6 @@ impl IdentityBackend for IdentityManager {
         out
     }
 
-    fn transfer_get(&self, id: TransferId) -> Option<TransferSummary> {
-        self.find_owner(&id).and_then(|n| n.transfer(&id))
-    }
-
-    fn transfer_map(&self, id: TransferId) -> Option<TransferMap> {
-        self.find_owner(&id).and_then(|n| n.transfer_map(&id))
-    }
-
-    fn owns_transfer(&self, id: TransferId) -> bool {
-        self.find_owner(&id).is_some()
-    }
-
     async fn send_as(
         &self,
         from_identity: Option<&str>,
@@ -624,43 +612,8 @@ impl IdentityBackend for IdentityManager {
         )
     }
 
-    fn accept(&self, id: TransferId, opts: AcceptOptions) -> Option<Result<()>> {
-        self.find_owner(&id)
-            .map(|n| n.accept(id, opts).map_err(IpcError::from))
-    }
-
-    fn reject(&self, id: TransferId, reason: String) -> Option<Result<()>> {
-        self.find_owner(&id)
-            .map(|n| n.reject(id, reason).map_err(IpcError::from))
-    }
-
     fn owner_node(&self, id: TransferId) -> Option<Node> {
         self.find_owner(&id)
-    }
-
-    fn pause(&self, id: TransferId) -> Option<Result<()>> {
-        self.find_owner(&id)
-            .map(|n| n.pause(id).map_err(IpcError::from))
-    }
-
-    fn resume(&self, id: TransferId) -> Option<Result<()>> {
-        self.find_owner(&id)
-            .map(|n| n.resume(id).map_err(IpcError::from))
-    }
-
-    fn retry(&self, id: TransferId) -> Option<Result<()>> {
-        self.find_owner(&id)
-            .map(|n| n.retry(id).map_err(IpcError::from))
-    }
-
-    fn cancel(&self, id: TransferId, reason: String) -> Option<Result<()>> {
-        self.find_owner(&id)
-            .map(|n| n.cancel(id, reason).map_err(IpcError::from))
-    }
-
-    fn remove(&self, id: TransferId) -> Option<Result<()>> {
-        self.find_owner(&id)
-            .map(|n| n.remove(id).map_err(IpcError::from))
     }
 }
 
@@ -833,9 +786,9 @@ mod tests {
             .unwrap();
 
         assert!(primary.transfer(&tid).is_none());
-        assert!(mgr.owns_transfer(tid));
+        let holder = mgr.owner_node(tid).unwrap();
         assert_eq!(mgr.transfers_list().len(), 1);
-        mgr.cancel(tid, "test cleanup".into()).unwrap().unwrap();
+        holder.cancel(tid, "test cleanup").unwrap();
 
         // Reload from disk preserves both identities cleanly.
         let (reloaded, _, _) = load_default_identity_for_daemon(&state, false).unwrap();

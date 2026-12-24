@@ -19,14 +19,14 @@ use fileshare_core::{
         change::{About, Changers, Named},
         Event, TransferSummary,
     },
-    manifest::TransferId,
+    manifest::{hidden, TransferId},
     store::Status,
     transport::Address,
     wire::Role,
     Identity,
 };
 use fileshare_ipc::{
-    codes, methods,
+    codes, ledger, methods,
     module::{
         self, doors, Capability, Guest, GuestLink, Manifest, ModuleSettings, Need, Stream, View,
     },
@@ -70,7 +70,7 @@ const TICK: Duration = Duration::from_secs(2);
 const RESTART_AFTER: Duration = Duration::from_secs(1);
 const RESTART_AFTER_MAX: Duration = Duration::from_secs(300);
 
-type Transfers = HashMap<TransferId, Option<(String, TransferSummary)>>;
+type Transfers = HashMap<TransferId, (String, Option<TransferSummary>)>;
 
 /// What the running modules share.
 struct Shared {
@@ -78,8 +78,8 @@ struct Shared {
     backend: BackendSlot,
     cfg: Arc<RwLock<DaemonConfig>>,
     events: broadcast::Sender<Event>,
-    /// Every transfer the modules told of, with the module's id. `None` once
-    /// the user removed it: word of it may still be on its way.
+    /// Every transfer the modules told of, with the module's id. No summary
+    /// once the user removed it: word of it may still be on its way.
     transfers: Mutex<Transfers>,
     node: NodeSlot,
     /// Where this device can be reached through each.
@@ -287,10 +287,10 @@ impl Modules {
             uses.now > 0 || uses.last.is_some_and(|t| t.elapsed() < STILL_USED)
         });
         let all = self.shared.transfers.lock().unwrap();
-        let mut its = all.values().flatten().filter(|(m, _)| *m == module.id);
+        let mut its = all.values().filter(|(m, _)| *m == module.id);
         let runs =
             |t: &TransferSummary| !t.status.is_terminal() && t.status != Status::AwaitingDecision;
-        if of_others || its.any(|(_, t)| runs(t)) {
+        if of_others || its.any(|(_, t)| t.as_ref().is_some_and(runs)) {
             let why = "is busy with files. Try again when that's done.";
             return Err(IpcError::Protocol(format!("{} {why}", module.name)));
         }
@@ -483,7 +483,8 @@ impl Shared {
     }
 
     fn known(&self, id: TransferId) -> Option<(String, TransferSummary)> {
-        self.transfers.lock().unwrap().get(&id)?.clone()
+        let (module, summary) = self.transfers.lock().unwrap().get(&id)?.clone();
+        Some((module, summary?))
     }
 
     /// Files came in through a module: others may change them now.
@@ -522,7 +523,7 @@ impl Shared {
                 return;
             }
             let mut known = me.transfers.lock().unwrap();
-            if let Some(Some((_, t))) = known.get_mut(&t.id) {
+            if let Some((_, Some(t))) = known.get_mut(&t.id) {
                 for ((i, ..), at) in all.iter().zip(now) {
                     t.files[*i].destination = Some(at);
                 }
@@ -546,14 +547,21 @@ impl Shared {
             _ => {}
         }
         let mut all = self.transfers.lock().unwrap();
-        match &ev {
+        match &mut ev {
             Event::OfferReceived { transfer } | Event::TransferUpdated { transfer } => {
+                if !all_its_own(module, transfer) {
+                    tracing::warn!(module, id = %transfer.id, "told of a transfer that isn't its own");
+                    return;
+                }
                 let known = all
                     .entry(transfer.id)
-                    .or_insert_with(|| Some((module.to_string(), transfer.clone())));
-                let Some((_, summary)) = known else {
+                    .or_insert_with(|| (module.to_string(), Some(transfer.clone())));
+                let (of, Some(summary)) = known else {
                     return;
                 };
+                if of != module {
+                    return;
+                }
                 let before = std::mem::replace(summary, transfer.clone());
                 if (transfer.role, &transfer.status) == (Role::Receiver, &Status::Completed)
                     && before.status != Status::Completed
@@ -561,25 +569,36 @@ impl Shared {
                     self.received(transfer.clone());
                 }
             }
-            Event::Progress {
-                id,
-                bytes_done,
-                bytes_total,
-            } => {
-                if let Some(Some((_, summary))) = all.get_mut(id) {
-                    summary.bytes_done = *bytes_done;
-                    summary.bytes_total = *bytes_total;
+            Event::Warning { id: None, .. } => {}
+            ev => {
+                // Of its own transfers; the rest isn't for a module to say.
+                let its = ev.transfer().and_then(|id| all.get_mut(&id));
+                let Some((_, summary)) = its.filter(|(of, _)| of == module) else {
+                    return;
+                };
+                let shown = summary.is_some();
+                match (ev, summary) {
+                    // The module may show it again later.
+                    (Event::TransferRemoved { id }, _) => {
+                        all.remove(id);
+                    }
+                    (
+                        Event::Progress {
+                            bytes_done,
+                            bytes_total,
+                            ..
+                        },
+                        Some(summary),
+                    ) => {
+                        summary.bytes_done = *bytes_done;
+                        summary.bytes_total = *bytes_total;
+                    }
+                    _ => {}
                 }
-            }
-            // The module may show it again later.
-            Event::TransferRemoved { id } => {
-                if all.remove(id).flatten().is_none() {
+                if !shown {
                     return;
                 }
             }
-            Event::FileCompleted { .. } | Event::Warning { .. } => {}
-            // Not for a module to say.
-            _ => return,
         }
         let _ = self.events.send(ev);
     }
@@ -587,7 +606,8 @@ impl Shared {
     /// The module stopped: so did its transfers.
     fn fail(&self, module: &str, reason: &str) {
         let mut all = self.transfers.lock().unwrap();
-        for (_, summary) in all.values_mut().flatten().filter(|(p, _)| p == module) {
+        let its = all.values_mut().filter(|(p, _)| p == module);
+        for summary in its.filter_map(|(_, s)| s.as_mut()) {
             if summary.status.is_terminal() {
                 continue;
             }
@@ -600,12 +620,25 @@ impl Shared {
     }
 
     fn forget(&self, module: &str) {
-        for known in self.transfers.lock().unwrap().values_mut() {
-            if known.as_ref().is_some_and(|(p, _)| p == module) {
-                *known = None;
-            }
-        }
+        let mut all = self.transfers.lock().unwrap();
+        let its = all.values_mut().filter(|(p, _)| p == module);
+        its.for_each(|(_, summary)| *summary = None);
     }
+}
+
+/// Make what a module says of a transfer fit to show: the user must be able
+/// to tell that it's the module's and not one with a FileShare device they
+/// know, and names must look like what they are. `false` if it isn't the
+/// module's own.
+fn all_its_own(module: &str, t: &mut TransferSummary) -> bool {
+    t.peer = ledger::display_peer(&t.peer_fingerprint);
+    t.peer_verified = false;
+    let names = t.files.iter_mut().map(|f| &mut f.path);
+    let names = names
+        .chain(&mut t.peer_name)
+        .chain([&mut t.peer_fingerprint]);
+    names.for_each(|n| n.retain(|c| !hidden(c)));
+    t.peer_fingerprint.starts_with(&format!("{module}://"))
 }
 
 /// Run a module until told to stop, again whenever it ends. `manifest` has
@@ -836,7 +869,7 @@ impl TransferBridge for Modules {
 
     async fn list(&self) -> Result<Vec<TransferSummary>> {
         let all = self.shared.transfers.lock().unwrap();
-        Ok(all.values().flatten().map(|(_, s)| s.clone()).collect())
+        Ok(all.values().filter_map(|(_, s)| s.clone()).collect())
     }
 
     async fn get(&self, id: TransferId) -> Result<TransferSummary> {
@@ -867,19 +900,19 @@ impl TransferBridge for Modules {
             paths: paths.collect::<Result<_>>()?,
             ..SendParams::default()
         };
-        let sent: TransferSummary = link.call(methods::SEND, params).await?;
+        let mut sent: TransferSummary = link.call(methods::SEND, params).await?;
         let id = sent.id;
         let backend = self.shared.backend.get().and_then(Weak::upgrade);
         if let (Some(made), Some(backend)) = (made, backend) {
             Made::delete_after(made, id, backend);
         }
-        if !sent.peer_fingerprint.starts_with(&format!("{module}://")) {
+        if !all_its_own(&module, &mut sent) {
             // It let FileShare itself send them.
             return Ok(id);
         }
         // Unless word of it was faster.
         let mut all = self.shared.transfers.lock().unwrap();
-        all.entry(id).or_insert_with(|| Some((module, sent)));
+        all.entry(id).or_insert_with(|| (module, Some(sent)));
         Ok(id)
     }
 
@@ -933,8 +966,8 @@ impl TransferBridge for Modules {
             Err(e) if !self.get(id).await?.status.is_terminal() => return Err(e),
             _ => {}
         }
-        let was = self.shared.transfers.lock().unwrap().insert(id, None);
-        if was.flatten().is_some() {
+        let mut all = self.shared.transfers.lock().unwrap();
+        if all.get_mut(&id).and_then(|(_, s)| s.take()).is_some() {
             let _ = self.shared.events.send(Event::TransferRemoved { id });
         }
         Ok(())
@@ -1096,6 +1129,131 @@ impl MethodHandler for Modules {
                 code: codes::METHOD_NOT_FOUND,
                 message: format!("unknown method {other:?}"),
             }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ideally each module speaks for its own transfers only, and what it says
+    /// is marked as the module's. So for all that two modules can say of the
+    /// same number, in any order, and with the user taking it off the list:
+    /// it stays with the one that told of it first, what the other says
+    /// changes nothing, and none of it looks like a device the user knows.
+    #[tokio::test]
+    async fn modules_speak_only_of_their_own_transfers() {
+        let friend = Identity::generate().peer_id();
+        let events = broadcast::channel(16).0;
+        let shared = Arc::new(Shared {
+            dir: PathBuf::new(),
+            backend: Default::default(),
+            cfg: Default::default(),
+            events: events.clone(),
+            transfers: Default::default(),
+            node: Default::default(),
+            reachable: Default::default(),
+            changers: Default::default(),
+            host: Weak::new(),
+            shut: watch::channel(false).1,
+        });
+        let known = ledger::Ledger::new("x://");
+        let files = vec![ledger::file(0, "a\u{202e}gpj.exe", 9, None)];
+        let (id, _decide) = known.offer("me", Some("A\u{202e}nn"), None, files);
+        let offer = known.get(id).unwrap();
+        let from = |address: &str, status| TransferSummary {
+            peer: friend,
+            peer_fingerprint: address.into(),
+            peer_verified: true,
+            status,
+            ..offer.clone()
+        };
+        let says = [
+            Event::OfferReceived {
+                transfer: from("a://me", Status::AwaitingDecision),
+            },
+            Event::OfferReceived {
+                transfer: from("b://me", Status::AwaitingDecision),
+            },
+            Event::TransferUpdated {
+                transfer: from("a://me", Status::Completed),
+            },
+            Event::TransferUpdated {
+                transfer: from("b://me", Status::Active),
+            },
+            Event::OfferReceived {
+                transfer: from(&friend.fingerprint(), Status::AwaitingDecision),
+            },
+            Event::Progress {
+                id,
+                bytes_done: 5,
+                bytes_total: 6,
+            },
+            Event::FileCompleted {
+                id,
+                index: 0,
+                path: "/x".into(),
+            },
+            Event::Warning {
+                id: Some(id),
+                peer: None,
+                message: "?".into(),
+            },
+            Event::TransferRemoved { id },
+            Event::SessionUp {
+                peer: friend,
+                info: fileshare_core::transport::LinkInfo {
+                    transport: "tcp".into(),
+                    remote: "x".into(),
+                    relayed: false,
+                    via: None,
+                },
+                suite: String::new(),
+            },
+        ];
+        // One more: the user takes it off the list.
+        let all = says.len() * 2 + 1;
+        let mut heard = events.subscribe();
+        // Each story also after the first module's offer, which is step 0.
+        for story in 0..all.pow(3) * 2 {
+            shared.transfers.lock().unwrap().clear();
+            let mut owner: Option<&str> = None;
+            let mut off = false;
+            let steps = (0..3).map(|n| story / all.pow(n) % all);
+            let offered = (story >= all.pow(3)).then_some(0);
+            for step in offered.into_iter().chain(steps) {
+                let before = shared.known(id).map(|(_, t)| format!("{t:?}"));
+                let Some(said) = says.get(step / 2) else {
+                    let mut all = shared.transfers.lock().unwrap();
+                    off |= all.get_mut(&id).and_then(|(_, t)| t.take()).is_some();
+                    continue;
+                };
+                let module = ["a", "b"][step % 2];
+                shared.saw(module, said.clone());
+                let now = shared.known(id);
+                let told = std::iter::from_fn(|| heard.try_recv().ok()).count();
+                if owner.is_some_and(|o| o != module) {
+                    let now = now.map(|(_, t)| format!("{t:?}"));
+                    assert_eq!((now, told), (before, 0), "{story}");
+                    continue;
+                }
+                match (said, &now) {
+                    (Event::TransferRemoved { .. }, now) => {
+                        assert!(now.is_none(), "{story}");
+                        (owner, off) = (None, false);
+                    }
+                    (_, Some(_)) => owner = Some(module),
+                    _ => {}
+                }
+                assert!(told == 0 || owner.is_some() || before.is_some(), "{story}");
+                let Some((of, t)) = now else { continue };
+                assert!(!off && Some(&*of) == owner, "{story}");
+                assert!(t.peer_fingerprint.starts_with(&format!("{of}://")));
+                assert!(t.peer != friend && !t.peer_verified, "{story}");
+                let names = [t.files[0].path.as_str(), t.peer_name.as_deref().unwrap()];
+                assert_eq!(names, ["agpj.exe", "Ann"]);
+            }
         }
     }
 }

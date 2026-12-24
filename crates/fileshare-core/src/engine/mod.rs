@@ -4254,6 +4254,10 @@ impl Node {
                 self.emit(Event::TransferRemoved { id });
                 Ok(())
             }
+            Some(t) if t.rec.status.is_terminal() => Err(Error::Other(
+                "The other device doesn't know yet that this ended. It can be removed once it does."
+                    .into(),
+            )),
             Some(_) => Err(Error::Other(
                 "This transfer is still going: cancel it first, then remove it.".into(),
             )),
