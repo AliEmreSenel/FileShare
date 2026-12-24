@@ -6,6 +6,7 @@
 //! next session.
 
 use crate::{
+    engine::change::MAX_PACKED,
     manifest::{Hash, SignedManifest, TransferId},
     Error, Result,
 };
@@ -190,6 +191,17 @@ pub enum Msg {
         start: u64,
         chunks: Vec<(u32, Hash)>,
     },
+    /// A chunk that modules changed, in the order of `by`. Sent only to peers
+    /// whose Hello lists each as `pack:<name>=...`. The receiver has the same
+    /// modules undo it, and checks the hash of what comes out as for `Chunk`.
+    Packed {
+        id: TransferId,
+        file: u32,
+        index: u64,
+        by: Vec<String>,
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
 }
 
 impl Msg {
@@ -243,6 +255,11 @@ impl Msg {
                 if data.len() > crate::manifest::MAX_CHUNK_SIZE as usize =>
             {
                 Err(Error::malformed("chunk too large"))
+            }
+            Msg::Packed { data, by, .. }
+                if data.len() > MAX_PACKED || by.is_empty() || by.len() > 32 =>
+            {
+                Err(Error::malformed("changed chunk too large"))
             }
             Msg::Error { message, .. }
             | Msg::Control {

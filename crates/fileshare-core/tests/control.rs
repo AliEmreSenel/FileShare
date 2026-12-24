@@ -38,8 +38,6 @@ fn cfg(dir: &Path) -> NodeConfig {
     c.tick = Duration::from_millis(25);
     c.flush_every = 8;
     c.probe_timeout = Duration::from_millis(800);
-    // Random test data doesn't compress; skip trying.
-    c.compress = false;
     c
 }
 
@@ -51,6 +49,8 @@ async fn start(
     seed: [u8; 32],
 ) -> Node {
     NodeBuilder::new(Identity::from_seed(seed), cfg(dir))
+        // Random test data doesn't compress; skip trying.
+        .changers(Arc::default())
         .transport(Arc::new(net.transport(name)))
         .discovery(Arc::new(disc.clone()))
         .start()

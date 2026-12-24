@@ -207,6 +207,12 @@ pub struct TransferRecord {
     /// Receiver: per-file download priority (files not listed are Normal).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub priority: std::collections::BTreeMap<u32, FilePriority>,
+    /// Sender: the modules that change its chunks on their way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modules: Vec<String>,
+    /// Sender: the folder of files that modules made for this transfer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made: Option<PathBuf>,
 }
 
 /// Bytes per second each way; `None` means no limit.
@@ -302,6 +308,10 @@ pub struct PendingSend {
     pub message: Option<String>,
     pub chunk_size: Option<u32>,
     pub created_at: u64,
+    /// The modules that change what's sent. `None`, from an older version:
+    /// those that always do.
+    #[serde(default)]
+    pub modules: Option<Vec<String>>,
 }
 
 /// Directory-backed store: `<root>/transfers/<id>/...`, `<root>/peers.json`.

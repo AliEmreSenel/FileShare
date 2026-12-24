@@ -224,10 +224,11 @@ async fn sending_in_chunks(
     let node = |name: &'static str, dir: &Path| {
         let mut c = NodeConfig::new(dir.join(name), dir.join("got"));
         c.chunk_size = chunk_size;
-        c.compress = false;
         c.dedup = false;
         c.interfaces = ethernet_and_wifi;
-        let mut node = NodeBuilder::new(Identity::generate(), c).discovery(Arc::new(disc.clone()));
+        let mut node = NodeBuilder::new(Identity::generate(), c)
+            .changers(Arc::default())
+            .discovery(Arc::new(disc.clone()));
         for (scheme, nets) in plugs {
             node = node.transport(Arc::new(Plug {
                 scheme,

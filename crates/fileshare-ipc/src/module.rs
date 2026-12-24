@@ -241,7 +241,7 @@ impl Capability {
             Self::Retry => "Send again what failed",
             Self::Connect => "Connect FileShare devices",
             Self::Discover => "Find FileShare devices",
-            Self::Methods => "Answer programs and modules that know its own methods",
+            Self::Methods => "Answer calls to methods of its own",
         }
     }
 }

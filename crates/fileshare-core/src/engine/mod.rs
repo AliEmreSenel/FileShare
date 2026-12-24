@@ -18,6 +18,7 @@
 //!   honoured by both ends and remembered across reconnects.
 
 pub mod activity;
+pub mod change;
 pub mod events;
 mod fsio;
 mod limits;
@@ -31,6 +32,7 @@ pub use events::{
 };
 
 use self::activity::{meter, Io};
+use self::change::{About, Changer, Changers, Piece, Zstd, MAX_PACKED, ZSTD};
 
 use self::limits::{tightest, Bucket};
 use self::paths::{Kind, Lane, Speed};
@@ -106,8 +108,6 @@ pub struct NodeConfig {
     pub keep_partial_on_cancel: bool,
     pub max_sessions_per_peer: usize,
     pub max_pending_offers_per_peer: usize,
-    /// Compress chunks (zstd) for peers that support it, when it helps.
-    pub compress: bool,
     /// Deduplicate identical chunks locally on receive.
     pub dedup: bool,
     /// Chunking strategy (`fixed` v2 or `cdc` v3 when peer supports it).
@@ -146,7 +146,6 @@ impl NodeConfig {
             keep_partial_on_cancel: false,
             max_sessions_per_peer: 4,
             max_pending_offers_per_peer: 16,
-            compress: true,
             dedup: true,
             chunking: ChunkingMode::Fixed,
             probe_timeout: Duration::from_secs(4),
@@ -161,6 +160,9 @@ impl NodeConfig {
 pub struct SendOptions {
     pub message: Option<String>,
     pub chunk_size: Option<u32>,
+    /// The modules that may change what's sent; `None` for those that always
+    /// do.
+    pub modules: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -184,11 +186,15 @@ pub struct NodeBuilder {
     store: Option<Arc<dyn StateStore>>,
     extra_addresses: Vec<Address>,
     policy: Option<Arc<SharedPolicy>>,
+    changers: Arc<Changers>,
 }
 
 impl NodeBuilder {
     pub fn new(identity: Identity, cfg: NodeConfig) -> Self {
+        let changers = Changers::default();
+        changers.add(Arc::new(Zstd));
         Self {
+            changers: Arc::new(changers),
             identity,
             cfg,
             transports: TransportSet::default(),
@@ -215,8 +221,16 @@ impl NodeBuilder {
         self.store = Some(s);
         self
     }
-    /// Addresses to advertise in addition to listener addresses (public
-    /// mappings, relay addresses ...).
+    /// These change what's sent and received, instead of FileShare's
+    /// compression.
+    pub fn changers(mut self, c: Arc<Changers>) -> Self {
+        self.changers = c;
+        self
+    }
+    pub fn dedup(mut self, on: bool) -> Self {
+        self.cfg.dedup = on;
+        self
+    }
     /// Follow these app-wide rules (speed limits, metered network) instead
     /// of new ones from the config, e.g. to share them with another node.
     pub fn policy(mut self, p: Arc<SharedPolicy>) -> Self {
@@ -224,6 +238,8 @@ impl NodeBuilder {
         self
     }
 
+    /// An address to advertise in addition to listener addresses (public
+    /// mappings, relay addresses ...).
     pub fn advertise(mut self, a: Address) -> Self {
         self.extra_addresses.push(a);
         self
@@ -278,6 +294,7 @@ impl NodeBuilder {
             }),
             identity: self.identity,
             cfg: self.cfg,
+            changers: self.changers,
             transports: self.transports,
             suites: self.suites,
             discovery: RwLock::new(self.discovery),
@@ -300,6 +317,7 @@ impl NodeBuilder {
             }
         }
         node.spawn_ticker();
+        node.watch_changers();
         node.spawn_recheck();
         node.resume_pending_sends();
         Ok(node)
@@ -319,6 +337,7 @@ pub struct Node {
 struct Inner {
     identity: Identity,
     cfg: NodeConfig,
+    changers: Arc<Changers>,
     transports: TransportSet,
     suites: Vec<Arc<dyn SecureSuite>>,
     discovery: RwLock<DiscoverySet>,
@@ -396,7 +415,7 @@ struct Sess {
     ctl: mpsc::UnboundedSender<Msg>,
     info: LinkInfo,
     close: watch::Sender<bool>,
-    feats: Arc<AtomicU8>,
+    feats: Arc<Feats>,
     /// The latest answer to a network-change probe (see `PROBE_PING`).
     /// Starts at the session's birth: one opened after a probe began is
     /// on a working path.
@@ -502,7 +521,7 @@ impl State {
         };
         let control = match why {
             None => Control::Resume,
-            Some(why) => pause_control(why, s.feats.load(Ordering::Relaxed)),
+            Some(why) => pause_control(why, s.feats.all()),
         };
         s.ctl.send(Msg::Control { id, control }).is_ok()
     }
@@ -1312,7 +1331,7 @@ impl Node {
         let (serve_tx, serve_rx) = mpsc::unbounded_channel::<ServeReq>();
         let (close_tx, close_rx) = watch::channel(false);
         let queued: Queued = Arc::default();
-        let feats = Arc::new(AtomicU8::new(0));
+        let feats = Arc::<Feats>::default();
         let probe_ack = Arc::new(AtomicU64::new(
             PROBE_PING | self.inner.epoch.elapsed().as_millis() as u64,
         ));
@@ -1375,28 +1394,7 @@ impl Node {
             info: info.clone(),
             suite: suite.to_string(),
         });
-        let _ = ctl_tx.send(Msg::Hello {
-            version: PROTOCOL_VERSION,
-            agent: self.inner.cfg.agent.clone(),
-            features: {
-                let mut f: Vec<String> = [
-                    "resume",
-                    "pause",
-                    "pause-why",
-                    "pause-failed",
-                    "file-failed",
-                    "profile",
-                    "have",
-                    FEATURE_CDC,
-                ]
-                .map(String::from)
-                .to_vec();
-                if self.inner.cfg.compress {
-                    f.push("zstd".into());
-                }
-                f
-            },
-        });
+        let _ = ctl_tx.send(self.hello());
         let _ = ctl_tx.send(Msg::Profile {
             name: self.display_name(),
         });
@@ -1435,12 +1433,8 @@ impl Node {
             let mut serve_rx = serve_rx;
             while let Some(req) = serve_rx.recv().await {
                 q2.lock().unwrap().remove(&(req.id, req.file, req.index));
-                match node.read_chunk(remote, &req, f2.load(Ordering::Relaxed)) {
-                    Ok(Some(msg)) => {
-                        let wire = match &msg {
-                            Msg::Chunk { data, .. } | Msg::ChunkZ { data, .. } => data.len() as u64,
-                            _ => 0,
-                        };
+                match node.serve(remote, &req, &f2).await {
+                    Ok(Some((msg, wire))) => {
                         let wait = node.upload_wait(remote, &req.id, wire);
                         if !wait.is_zero() {
                             tokio::time::sleep(wait).await;
@@ -1491,7 +1485,17 @@ impl Node {
                 if node.is_shut_down() {
                     break "shut down".to_string();
                 }
-                if let Err(e) = node.on_msg(&ctx, msg) {
+                // One at a time: a slow module slows down who sends.
+                if let Msg::Packed {
+                    id,
+                    file,
+                    index,
+                    by,
+                    data,
+                } = msg
+                {
+                    node.on_packed(&ctx, id, file, index, by, data).await;
+                } else if let Err(e) = node.on_msg(&ctx, msg) {
                     break format!("protocol error: {e}");
                 }
             };
@@ -1565,10 +1569,7 @@ impl Node {
                         "peer speaks protocol {version}"
                     )));
                 }
-                let mut bits = 0;
-                if self.inner.cfg.compress && features.iter().any(|f| f == "zstd") {
-                    bits |= FEAT_ZSTD;
-                }
+                let mut bits = FEAT_KNOWN;
                 if features.iter().any(|f| f == "have") {
                     bits |= FEAT_HAVE;
                 }
@@ -1581,7 +1582,10 @@ impl Node {
                 if features.iter().any(|f| f == "pause-failed") {
                     bits |= FEAT_PAUSE_FAILED;
                 }
-                ctx.feats.store(bits, Ordering::Relaxed);
+                let there = features.iter().filter_map(|f| change::feature(f));
+                *ctx.feats.changers.lock().unwrap() = there.collect();
+                ctx.feats.bits.store(bits, Ordering::Relaxed);
+                self.agree_anew(ctx.peer);
                 if bits & FEAT_PAUSE_WHY != 0 {
                     // The resume handshake only says "paused"; now say why.
                     let st = self.inner.st.lock().unwrap();
@@ -1636,19 +1640,18 @@ impl Node {
                 file,
                 index,
                 data,
-            } => {
-                // Bounded: a chunk never decompresses past the largest chunk size.
-                match zstd::bulk::decompress(&data, crate::manifest::MAX_CHUNK_SIZE as usize) {
-                    Ok(raw) => self.on_chunk(ctx, id, file, index, raw, data.len()),
-                    Err(e) => self.emit(Event::Warning {
-                        id: Some(id),
-                        peer: Some(ctx.peer),
-                        message: format!(
-                            "chunk {index} of file {file} did not decompress ({e}); asking again"
-                        ),
-                    }),
-                }
-            }
+            } => match Zstd::unpack_now(&data) {
+                Ok(raw) => self.on_chunk(ctx, id, file, index, raw, data.len()),
+                Err(e) => self.emit(Event::Warning {
+                    id: Some(id),
+                    peer: Some(ctx.peer),
+                    message: format!(
+                        "chunk {index} of file {file} did not decompress ({e}); asking again"
+                    ),
+                }),
+            },
+            // Taken care of by the reader.
+            Msg::Packed { .. } => {}
             Msg::Control { id, control } => self.on_control(ctx, id, control),
             Msg::Resume {
                 id,
@@ -1714,7 +1717,7 @@ impl Node {
                 let _ = ctx.ctl.send(r);
             }
             if matches!(t.rec.status, Status::Failed { .. }) {
-                let control = pause_control(PauseWhy::Failed, ctx.feats.load(Ordering::Relaxed));
+                let control = pause_control(PauseWhy::Failed, ctx.feats.all());
                 let _ = ctx.ctl.send(Msg::Control {
                     id: t.rec.id,
                     control,
@@ -1766,6 +1769,8 @@ impl Node {
             rate_limit: None,
             allow_metered: false,
             priority: Default::default(),
+            modules: Vec::new(),
+            made: None,
         };
         self.inner.store.save_manifest(&rec.id, &signed)?;
         self.inner.store.save_transfer(&rec)?;
@@ -1867,7 +1872,10 @@ impl Node {
         });
         match r {
             Some(Err(e)) => self.on_metadata_error(&id, file, e),
-            Some(Ok(())) => self.pump_peer(&ctx.peer),
+            Some(Ok(())) => {
+                self.seek(&id);
+                self.pump_peer(&ctx.peer)
+            }
             None => {}
         }
     }
@@ -1922,7 +1930,10 @@ impl Node {
         });
         match r {
             Some(Err(e)) => self.on_metadata_error(&id, file, e),
-            Some(Ok(())) => self.pump_peer(&ctx.peer),
+            Some(Ok(())) => {
+                self.seek(&id);
+                self.pump_peer(&ctx.peer)
+            }
             None => {}
         }
     }
@@ -1976,16 +1987,93 @@ impl Node {
         }
     }
 
+    /// A chunk that was asked for, as it goes out, and its size on the wire.
+    async fn serve(
+        &self,
+        peer: PeerId,
+        req: &ServeReq,
+        feats: &Feats,
+    ) -> std::result::Result<Option<(Msg, u64)>, Msg> {
+        let ServeReq { id, file, index } = *req;
+        let Some((mut data, name, worth)) = self.read_chunk(peer, req, feats)? else {
+            return Ok(None);
+        };
+        let raw = data.len();
+        let changed = async {
+            let (piece, mut by, mut helped) = (
+                Piece {
+                    id,
+                    file,
+                    index,
+                    name,
+                },
+                Vec::new(),
+                None,
+            );
+            for c in self.chain(&id).await? {
+                if c.optional() && !worth {
+                    continue;
+                }
+                let new = c.pack(&piece, &data).await;
+                let new = new.map_err(|e| Error::Other(format!("{}: {e}", c.name())))?;
+                if c.optional() {
+                    helped = Some(new.is_some());
+                }
+                if let Some(new) = new {
+                    data = new;
+                    by.push(c.name().to_string());
+                }
+            }
+            Ok::<_, Error>((by, helped))
+        };
+        let (by, helped) = match changed.await {
+            Ok(done) => done,
+            Err(e) => {
+                self.fail(&id, e.to_string());
+                return Ok(None);
+            }
+        };
+        let wire = data.len();
+        self.note_sent(&id, file, index, raw, wire, helped);
+        let msg = match &by[..] {
+            [] => Msg::Chunk {
+                id,
+                file,
+                index,
+                data,
+            },
+            [zstd] if zstd == ZSTD => Msg::ChunkZ {
+                id,
+                file,
+                index,
+                data,
+            },
+            _ if data.len() > MAX_PACKED => {
+                self.fail(&id, format!("{} made a chunk too large.", by.join(", ")));
+                return Ok(None);
+            }
+            _ => Msg::Packed {
+                id,
+                file,
+                index,
+                by,
+                data,
+            },
+        };
+        Ok(Some((msg, wire as u64)))
+    }
+
     /// Runs on the per-session server task (not under the lock while reading).
     /// A file that can no longer be served (gone, changed, unreadable) is
-    /// failed on its own; the rest of the transfer carries on.
+    /// failed on its own; the rest of the transfer carries on. Also its name,
+    /// and whether trying to make it smaller is worth it.
     fn read_chunk(
         &self,
         peer: PeerId,
         req: &ServeReq,
-        feats: u8,
-    ) -> std::result::Result<Option<Msg>, Msg> {
-        let (path, off, len, expect, try_zstd) = {
+        feats: &Feats,
+    ) -> std::result::Result<Option<(Vec<u8>, String, bool)>, Msg> {
+        let (path, off, len, expect, offered, worth) = {
             let mut st = self.inner.st.lock().unwrap();
             let Some(t) = st.transfers.get_mut(&req.id) else {
                 return Ok(None);
@@ -2012,11 +2100,12 @@ impl Node {
             else {
                 return Ok(None);
             };
-            let try_zstd = feats & FEAT_ZSTD != 0 && t.worth_compressing(f);
+            let offered = t.manifest.files[f].path.clone();
+            let worth = t.worth_compressing(f);
             // Known before the first Have: counting what was sent until then
             // would jump ahead by all that's buffered on the way, and back.
-            t.peer_acks |= feats & FEAT_HAVE != 0;
-            (t.rec.sources[f].clone(), off, len, expect, try_zstd)
+            t.peer_acks |= feats.has(FEAT_HAVE);
+            (t.rec.sources[f].clone(), off, len, expect, offered, worth)
         };
         let name = path
             .file_name()
@@ -2040,36 +2129,7 @@ impl Node {
             },
         };
         match problem {
-            None => {
-                let raw = buf.len();
-                let (msg, won) = match try_zstd.then(|| zstd::bulk::compress(&buf, 3)) {
-                    // Keep it only if it saves a meaningful amount.
-                    Some(Ok(z)) if z.len() + z.len() / 16 < raw => (
-                        Msg::ChunkZ {
-                            id: req.id,
-                            file: req.file,
-                            index: req.index,
-                            data: z,
-                        },
-                        Some(true),
-                    ),
-                    tried => (
-                        Msg::Chunk {
-                            id: req.id,
-                            file: req.file,
-                            index: req.index,
-                            data: buf,
-                        },
-                        tried.map(|_| false),
-                    ),
-                };
-                let wire = match &msg {
-                    Msg::ChunkZ { data, .. } | Msg::Chunk { data, .. } => data.len(),
-                    _ => raw,
-                };
-                self.note_sent(&req.id, req.file, req.index, raw, wire, won);
-                Ok(Some(msg))
-            }
+            None => Ok(Some((buf, offered, worth))),
             Some(reason) => {
                 self.fail_file(&req.id, req.file, reason.clone());
                 Err(Msg::FileFailed {
@@ -2314,6 +2374,7 @@ impl Node {
             self.pause_with_reason(id, reason);
         }
         for (index, path) in out.files_completed {
+            self.stored(&id, index, &path);
             self.emit(Event::FileCompleted { id, index, path });
         }
         if out.progress {
@@ -2438,8 +2499,7 @@ impl Node {
                 // Not a cancel: it can be retried here. Hold it there until
                 // it is (a cancel would end it for good, retry or not).
                 Status::Failed { .. } => {
-                    let control =
-                        pause_control(PauseWhy::Failed, ctx.feats.load(Ordering::Relaxed));
+                    let control = pause_control(PauseWhy::Failed, ctx.feats.all());
                     return Some(Msg::Control { id, control });
                 }
                 _ => {}
@@ -2484,6 +2544,7 @@ impl Node {
                 && matches!(t.rec.status, Status::Active | Status::Offered)
             {
                 t.rec.status = Status::Completed;
+                t.forget_made();
                 t.touch(self.inner.store.as_ref());
                 true
             } else {
@@ -2826,10 +2887,7 @@ impl Node {
                     continue;
                 }
                 let batch = std::mem::take(&mut t.unreported);
-                let Some(s) = sessions
-                    .iter()
-                    .find(|s| s.feats.load(Ordering::Relaxed) & FEAT_HAVE != 0)
-                else {
+                let Some(s) = sessions.iter().find(|s| s.feats.has(FEAT_HAVE)) else {
                     continue;
                 };
                 for m in have_messages(t.rec.id, batch) {
@@ -2951,6 +3009,7 @@ impl Node {
             message: opts.message,
             chunk_size: opts.chunk_size,
             created_at: crate::store::now_secs(),
+            modules: Some(opts.modules.unwrap_or_else(|| self.inner.changers.usual())),
         }
     }
 
@@ -3066,6 +3125,13 @@ impl Node {
 
     /// Hash the files of a registered send and turn it into an offer.
     async fn prepare(&self, tid: TransferId) -> Result<()> {
+        let modules = match self.change_first(tid).await {
+            Ok(m) => m,
+            Err(e) => {
+                self.prep_failed(&tid, &e);
+                return Err(e);
+            }
+        };
         let (pending, sources, progress, use_cdc) = {
             let st = self.inner.st.lock().unwrap();
             let p = st
@@ -3074,10 +3140,7 @@ impl Node {
                 .ok_or_else(|| Error::NotFound(format!("transfer {tid}")))?;
             let use_cdc = self.inner.cfg.chunking == ChunkingMode::Cdc && {
                 let ss = st.sessions(&p.pending.peer);
-                ss.is_empty()
-                    || ss
-                        .iter()
-                        .any(|s| s.feats.load(Ordering::Relaxed) & FEAT_CDC != 0)
+                ss.is_empty() || ss.iter().any(|s| s.feats.has(FEAT_CDC))
             };
             (
                 p.pending.clone(),
@@ -3117,6 +3180,14 @@ impl Node {
             }
         };
         m.transfer_id = tid;
+        // Better now than once it was accepted there.
+        if self.knows(&peer) {
+            let about = About::of(&m, Role::Sender, peer);
+            if let Err(e) = self.agree(about, &modules).await {
+                self.prep_failed(&tid, &e);
+                return Err(e);
+            }
+        }
         let signed = m.sign(&self.inner.identity)?;
         let rec = TransferRecord {
             id: tid,
@@ -3144,6 +3215,8 @@ impl Node {
             rate_limit: None,
             allow_metered: false,
             priority: Default::default(),
+            modules,
+            made: Some(self.made(&tid)).filter(|d| d.exists()),
         };
         let store = self.inner.store.as_ref();
         {
@@ -3243,6 +3316,7 @@ impl Node {
             };
             // Under the lock: whoever sees it failed finds nothing to resume.
             let _ = self.inner.store.delete_pending_send(id);
+            let _ = std::fs::remove_dir_all(self.made(id));
             reason
         };
         self.emit(Event::Warning {
@@ -3266,6 +3340,7 @@ impl Node {
                 reason: "Cancelled while its files were being prepared.".into(),
             };
             let _ = self.inner.store.delete_pending_send(id);
+            let _ = std::fs::remove_dir_all(self.made(id));
         }
         true
     }
@@ -3404,6 +3479,12 @@ impl Node {
                     "Only offers still waiting for an answer can be left in the mailbox.".into(),
                 ));
             }
+            if !t.rec.modules.is_empty() {
+                return Err(Error::Unsupported(format!(
+                    "{} changes this transfer on its way, which the mailbox has no way to do",
+                    t.rec.modules.join(", ")
+                )));
+            }
             (
                 t.rec.peer,
                 t.signed.clone(),
@@ -3536,6 +3617,8 @@ impl Node {
             rate_limit: None,
             allow_metered: false,
             priority: Default::default(),
+            modules: Vec::new(),
+            made: None,
         };
         store.save_manifest(&id, &p.manifest)?;
         store.save_transfer(&rec)?;
@@ -4158,12 +4241,13 @@ impl Node {
                 ));
             }
             st.preparing.remove(&id);
+            let _ = std::fs::remove_dir_all(self.made(&id));
             self.emit(Event::TransferRemoved { id });
             return Ok(());
         }
         match st.transfers.get(&id) {
             Some(t) if t.rec.status.is_terminal() && !t.rec.notify_pending => {
-                st.transfers.remove(&id);
+                st.transfers.remove(&id).unwrap().forget_made();
                 let _ = std::fs::remove_file(self.sealed_path(&id));
                 self.inner.store.delete_transfer(&id)?;
                 self.emit(Event::TransferRemoved { id });
@@ -4466,8 +4550,24 @@ struct SessCtx {
     serve: mpsc::UnboundedSender<ServeReq>,
     queued: Queued,
     /// What the peer said it supports in its Hello (FEAT_* bits).
-    feats: Arc<AtomicU8>,
+    feats: Arc<Feats>,
     probe_ack: Arc<AtomicU64>,
+}
+
+#[derive(Default)]
+struct Feats {
+    bits: AtomicU8,
+    /// Its modules that change chunks, and what each says.
+    changers: Mutex<HashMap<String, String>>,
+}
+
+impl Feats {
+    fn all(&self) -> u8 {
+        self.bits.load(Ordering::Relaxed)
+    }
+    fn has(&self, bit: u8) -> bool {
+        self.bits.load(Ordering::Relaxed) & bit != 0
+    }
 }
 
 /// First try for more paths to a connected device, then less often.
@@ -4477,7 +4577,8 @@ const WIDEN_SECOND: Duration = Duration::from_secs(4);
 /// How long a Bluetooth link stays after its last transfer.
 const NEARBY_IDLE: Duration = Duration::from_secs(30);
 
-const FEAT_ZSTD: u8 = 1;
+/// Its Hello came.
+const FEAT_KNOWN: u8 = 1;
 const FEAT_HAVE: u8 = 2;
 const FEAT_CDC: u8 = 4;
 const FEAT_PAUSE_WHY: u8 = 8;
@@ -4561,19 +4662,6 @@ fn have_messages(id: TransferId, mut batch: Vec<(u32, u64)>) -> Vec<Msg> {
     out
 }
 
-/// Formats that are already compressed: not worth trying zstd on.
-fn precompressed(path: &str) -> bool {
-    const EXT: &[&str] = &[
-        "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif", "jxl", "mp4", "m4v", "mov",
-        "mkv", "webm", "avi", "mp3", "m4a", "aac", "ogg", "oga", "opus", "flac", "zip", "gz",
-        "tgz", "bz2", "xz", "txz", "zst", "7z", "rar", "jar", "apk", "aab", "ipa", "dmg", "br",
-        "lz4", "lzma", "docx", "xlsx", "pptx", "odt", "ods", "odp", "epub", "woff", "woff2", "pkg",
-        "deb", "rpm", "cab", "msi",
-    ];
-    path.rsplit_once('.')
-        .is_some_and(|(_, e)| EXT.iter().any(|x| e.eq_ignore_ascii_case(x)))
-}
-
 struct ServeReq {
     id: TransferId,
     file: u32,
@@ -4611,6 +4699,15 @@ struct Transfer {
     sent: Vec<Option<Bitmap>>,
     /// Sender: how compression has been going, per file.
     zstats: Vec<ZStats>,
+    /// Sender: what changes its chunks, once that's agreed on.
+    chain: Option<Vec<Arc<dyn Changer>>>,
+    /// Receiver: the changers that were told of it.
+    begun: HashSet<String>,
+    /// Receiver: files whose hashes came. Someone here may have their chunks.
+    seek: Vec<u32>,
+    /// Receiver: chunks someone here has, being read. All of a file's until
+    /// it's known which.
+    kept: HashSet<(u32, u64)>,
     /// Bytes of chunk data on the wire, and the same chunks uncompressed.
     wire_bytes: u64,
     raw_bytes: u64,
@@ -4650,7 +4747,6 @@ struct Transfer {
 /// (already compressed, encrypted, random) is only probed now and then.
 #[derive(Default)]
 struct ZStats {
-    skip: bool,
     misses: u8,
     tries: u64,
 }
@@ -4698,14 +4794,6 @@ fn describe_write_error(e: &Error, file: &str, dir: &Path, doing: &str) -> Strin
 impl Transfer {
     fn new(rec: TransferRecord, manifest: Manifest, signed: SignedManifest) -> Self {
         let n = manifest.files.len();
-        let zstats = manifest
-            .files
-            .iter()
-            .map(|f| ZStats {
-                skip: precompressed(&f.path),
-                ..Default::default()
-            })
-            .collect();
         Self {
             digest: signed.digest(),
             rec,
@@ -4715,7 +4803,11 @@ impl Transfer {
             chunk_maps: vec![None; n],
             files: (0..n).map(|_| None).collect(),
             sent: (0..n).map(|_| None).collect(),
-            zstats,
+            zstats: (0..n).map(|_| ZStats::default()).collect(),
+            chain: None,
+            begun: HashSet::new(),
+            seek: Vec::new(),
+            kept: HashSet::new(),
             wire_bytes: 0,
             raw_bytes: 0,
             acked: (0..n).map(|_| None).collect(),
@@ -5189,6 +5281,7 @@ impl Transfer {
             }
             store.save_hashes(&id, file, &list)?;
             rf.hashes = Some(list);
+            self.seek.push(file);
             if let Some(hs) = rf.hashes.as_ref() {
                 for i in 0..hs.len() as u64 {
                     if rf.bitmap.get(i) {
@@ -5283,6 +5376,7 @@ impl Transfer {
             rf.bitmap = bitmap;
             rf.hashes = Some(hashes);
             rf.chunk_map = Some(layout);
+            self.seek.push(file);
         }
         Ok(())
     }
@@ -5385,7 +5479,7 @@ impl Transfer {
                 if wanted.len() >= budget || over(bytes) {
                     break;
                 }
-                if !self.inflight.contains_key(&(f, idx)) {
+                if !self.inflight.contains_key(&(f, idx)) && !self.kept.contains(&(f, idx)) {
                     let h = rf
                         .hashes
                         .as_ref()
@@ -5765,7 +5859,15 @@ impl Transfer {
         Some(true)
     }
 
+    /// Delete the files that modules made for it: it's over.
+    fn forget_made(&mut self) {
+        if let Some(made) = self.rec.made.take() {
+            let _ = std::fs::remove_dir_all(made);
+        }
+    }
+
     fn cleanup(&mut self, keep_partial: bool) {
+        self.forget_made();
         self.inflight.clear();
         self.hash_inflight.clear();
         for rf in self.files.iter_mut().flatten() {
@@ -5813,13 +5915,9 @@ impl Transfer {
                 self.have_at.remove(&h);
                 continue;
             };
-            let count = self.file_chunk_count(f as usize).unwrap_or(0);
             match self.on_chunk(f, idx, &data, cfg, store) {
                 Ok(o) => {
-                    self.deduped[f as usize]
-                        .get_or_insert_with(|| Bitmap::new(count))
-                        .set(idx);
-                    self.dedup_bytes += data.len() as u64;
+                    self.copied(f, idx, data.len());
                     out.push(o);
                 }
                 Err(_) => {
@@ -5828,6 +5926,15 @@ impl Transfer {
             }
         }
         out
+    }
+
+    /// This chunk didn't have to be sent.
+    fn copied(&mut self, f: u32, idx: u64, len: usize) {
+        let count = self.file_chunk_count(f as usize).unwrap_or(0);
+        self.deduped[f as usize]
+            .get_or_insert_with(|| Bitmap::new(count))
+            .set(idx);
+        self.dedup_bytes += len as u64;
     }
 
     /// A verified chunk we stored earlier, read back from its staging file
@@ -5942,7 +6049,6 @@ impl Transfer {
 
     fn worth_compressing(&self, f: usize) -> bool {
         match self.zstats.get(f) {
-            Some(z) if z.skip => false,
             Some(z) if z.misses >= 4 => z.tries % 32 == 0,
             Some(_) => true,
             None => false,
