@@ -190,10 +190,11 @@ fn may(needs: &[Need], addr: SocketAddr, how: SocketAddrUse) -> bool {
     }
 }
 
-/// This computer's own services are nobody's business.
+/// This computer's own services are nobody's business, but for those who may
+/// run its programs.
 pub fn may_reach(needs: &[Need], ip: IpAddr) -> bool {
     match ip.to_canonical() {
-        ip if ip.is_loopback() || ip.is_unspecified() => false,
+        ip if ip.is_loopback() || ip.is_unspecified() => needs.contains(&Need::Programs),
         IpAddr::V4(v4) => needs.contains(
             match v4.is_private() || v4.is_link_local() || v4.is_multicast() || v4.is_broadcast() {
                 true => &Need::LocalNetwork,

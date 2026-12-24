@@ -359,6 +359,8 @@ impl IdentityManager {
             sec_state,
             self.shut.clone(),
         );
+        // What there's one of per device.
+        setup.changers = self.primary_node.changers().clone();
         setup.add(modules::connections()).await?;
         let (node, _) = setup.start(builder).await?;
 
@@ -707,6 +709,8 @@ impl MethodHandler for IdentityManager {
                     paths: Vec<PathBuf>,
                     #[serde(default)]
                     message: Option<String>,
+                    #[serde(default)]
+                    modules: Option<Vec<String>>,
                 }
                 let p: Params = serde_json::from_value(params)
                     .map_err(|e| IpcError::InvalidParams(e.to_string()))?;
@@ -736,6 +740,7 @@ impl MethodHandler for IdentityManager {
                 let opts = SendOptions {
                     message: p.message,
                     chunk_size: None,
+                    modules: p.modules,
                 };
                 let tid = match self
                     .send_as(

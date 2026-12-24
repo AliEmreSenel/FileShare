@@ -374,6 +374,7 @@ async fn native_sends_folder_to_browser_over_webrtc() {
                 SendOptions {
                     message: Some("native to browser".into()),
                     chunk_size: Some(4096),
+                    ..Default::default()
                 },
             )
             .await
@@ -559,6 +560,7 @@ async fn browser_download_resumes_after_its_link_drops() {
                 SendOptions {
                     message: None,
                     chunk_size: Some(4096),
+                    ..Default::default()
                 },
             )
             .await

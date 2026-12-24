@@ -2374,7 +2374,6 @@ impl Node {
             self.pause_with_reason(id, reason);
         }
         for (index, path) in out.files_completed {
-            self.stored(&id, index, &path);
             self.emit(Event::FileCompleted { id, index, path });
         }
         if out.progress {
@@ -2389,6 +2388,7 @@ impl Node {
         if out.transfer_completed {
             self.send_all(peer, Msg::Done { id });
             self.emit_update(&id);
+            self.received(&id);
         }
     }
 
@@ -3726,6 +3726,7 @@ impl Node {
         if completed {
             let _ = std::fs::remove_file(&path);
             self.send_all(&peer, Msg::Done { id: *id });
+            self.received(id);
         }
     }
 

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 #[cfg(feature = "bluetooth")]
 mod bluetooth;
+mod changes;
 mod discovery;
 #[cfg(all(feature = "nat", feature = "rendezvous"))]
 mod ice;
@@ -48,6 +49,8 @@ pub fn connections() -> Vec<Arc<dyn Module>> {
 /// What there's one of per device.
 pub fn services() -> Vec<Arc<dyn Module>> {
     vec![
+        Arc::new(changes::Compression),
+        Arc::new(changes::Dedup),
         #[cfg(feature = "rendezvous")]
         Arc::new(mailbox::Mailbox),
         #[cfg(feature = "rendezvous")]

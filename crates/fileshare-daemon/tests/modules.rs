@@ -1,0 +1,339 @@
+//! What modules do for each other and to files, and what they may do.
+//! `daemon_lifecycle.rs` has how they come, go and move files.
+
+use fileshare_core::store::Status;
+use fileshare_daemon::{module::Compiled, module::Module, EmbeddedDaemon};
+use fileshare_ipc::{Backend, SendParams};
+use serde_json::{json, Value};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+#[path = "../../fileshare-module/examples/echo.rs"]
+#[allow(dead_code)]
+mod echo;
+
+const PROGRAM: &[u8] = include_bytes!("modules/echo-1.wasm");
+
+async fn daemon(home: &Path, extra: Vec<Arc<dyn Module>>) -> EmbeddedDaemon {
+    std::fs::create_dir_all(home).unwrap();
+    let cfg = home.join("daemon.toml");
+    let offline = "[discovery]\nrendezvous = false\nlan = false\nbluetooth = false\n\n\
+                   [transports]\nrelay = false\n";
+    std::fs::write(&cfg, offline).unwrap();
+    let opts = fileshare_daemon::DaemonOptions {
+        config_path: cfg,
+        state_dir: Some(home.join("state")),
+        download_dir: Some(home.join("downloads")),
+        socket: Some(home.join("s").to_str().unwrap().to_string()),
+        tcp_bind: Some("127.0.0.1:0".into()),
+        display_name: None,
+        keychain: false,
+        bundled_modules: None,
+    };
+    let started = fileshare_daemon::start_embedded_with(opts, extra).await;
+    started.unwrap()
+}
+
+/// A package of the example module that says it's something else.
+fn package(dir: &Path, id: &str, says: Value) -> PathBuf {
+    let mut about = json!({
+        "id": id, "type": "service", "name": id, "version": "1.0", "interface": 1,
+    });
+    let about_ = about.as_object_mut().unwrap();
+    about_.extend(says.as_object().unwrap().clone());
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut tar = tar::Builder::new(gz);
+    let about = about.to_string();
+    for (name, data) in [("module.json", about.as_bytes()), ("module.wasm", PROGRAM)] {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        tar.append_data(&mut h, name, data).unwrap();
+    }
+    let package = dir.join(format!("{id}.tar.gz"));
+    std::fs::write(&package, tar.into_inner().unwrap().finish().unwrap()).unwrap();
+    package
+}
+
+async fn ask(b: &dyn Backend, method: &str, params: Value) -> Result<Value, String> {
+    b.call_ext(method, params).await.map_err(|e| e.to_string())
+}
+
+async fn install(b: &dyn Backend, package: &Path) -> Value {
+    let offer = ask(b, "module.fetch", json!({ "from": package })).await;
+    let offer = offer.unwrap();
+    let yes = json!({ "token": offer["token"] });
+    ask(b, "module.install", yes).await.unwrap();
+    offer
+}
+
+/// Waits for the module to start.
+async fn call(b: &dyn Backend, id: &str, method: &str, params: &str) -> Result<Value, String> {
+    let what = json!({ "id": id, "method": method, "params": params });
+    ask(b, "module.call", what).await
+}
+
+async fn listed(b: &dyn Backend, id: &str) -> Value {
+    let all = ask(b, "module.list", json!({})).await.unwrap();
+    let mut all = all.as_array().unwrap().iter();
+    all.find(|m| m["id"] == id).cloned().unwrap_or(Value::Null)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modules_come_with_those_they_need_and_work_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = daemon(&dir.path().join("a"), Vec::new()).await;
+    let b = &*daemon.backend;
+    let methods = json!({ "capabilities": ["methods"], "needs": ["internet"] });
+    package(dir.path(), "shy", methods);
+    let uses = |version: &str| {
+        let shy = json!({ "id": "shy", "from": "someone/shy", "version": version });
+        json!({ "capabilities": ["methods"], "uses": [shy, { "id": "zstd" }] })
+    };
+    let fetch = |package: PathBuf| ask(b, "module.fetch", json!({ "from": package }));
+    let picky = fetch(package(dir.path(), "picky", uses("1.1"))).await;
+    let why = picky.unwrap_err();
+    assert!(why.contains("picky needs shy 1.1"), "{why}");
+    let alone = package(dir.path(), "alone", json!({ "uses": [{ "id": "nobody" }] }));
+    let why = fetch(alone).await.unwrap_err();
+    assert!(why.contains("alone needs the module \"nobody\""), "{why}");
+
+    // One question for both.
+    let offer = install(b, &package(dir.path(), "social", uses("1.0"))).await;
+    assert_eq!(offer["asks"], json!([]));
+    let with = offer["with"].as_array().unwrap();
+    assert_eq!((with.len(), &with[0]["id"]), (1, &json!("shy")));
+    assert_eq!(with[0]["asks"].as_array().unwrap().len(), 1);
+
+    // They call each other, and talk over a stream.
+    let met = call(b, "social", "meet", "shy").await.unwrap();
+    assert_eq!(met, json!(["social", "HELLO"]));
+    let why = call(b, "shy", "meet", "social").await.unwrap_err();
+    assert!(why.contains("not for this module"), "{why}");
+    let why = call(b, "social", "meet", "tcp").await.unwrap_err();
+    assert!(why.contains("may not use"), "{why}");
+
+    // One that's needed stays.
+    let remove = |id: &str| ask(b, "module.remove", json!({ "id": id }));
+    let why = remove("shy").await.unwrap_err();
+    assert!(why.contains("social needs shy"), "{why}");
+    for id in ["social", "shy"] {
+        assert_eq!(remove(id).await.unwrap(), json!({ "removed": true }));
+        assert_eq!(listed(b, id).await, Value::Null);
+    }
+    daemon.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_module_has_the_folders_programs_and_trust_the_user_gives_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = daemon(&dir.path().join("a"), Vec::new()).await;
+    let b = &*daemon.backend;
+    let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+    for d in [&one, &two] {
+        std::fs::create_dir(d).unwrap();
+        std::fs::write(d.join("file"), "x").unwrap();
+    }
+    let look = |at: &Path| {
+        let look = json!({ "id": "helpful", "action": "look", "text": at.join("file") });
+        ask(b, "module.act", look)
+    };
+    // Whether it runs programs, which waits for it to start.
+    let runs = async || match cfg!(windows) {
+        true => call(b, "helpful", "run", "whoami").await.map(drop),
+        false => (call(b, "helpful", "run", "cat").await).map(|out| assert_eq!(out, "hello")),
+    };
+    let choose = |what: Value| {
+        let mut p = json!({ "id": "helpful" });
+        let p_ = p.as_object_mut().unwrap();
+        p_.extend(what.as_object().unwrap().clone());
+        ask(b, "module.choose", p)
+    };
+
+    let can = json!({ "capabilities": ["methods"], "needs": ["folders"] });
+    install(b, &package(dir.path(), "helpful", can)).await;
+    let why = runs().await.unwrap_err();
+    assert!(why.contains("isn't allowed"), "{why}");
+    assert!(look(&one).await.is_err());
+
+    choose(json!({ "folders": [one] })).await.unwrap();
+    runs().await.unwrap_err();
+    look(&one).await.unwrap();
+    assert!(look(&two).await.is_err());
+    assert!(choose(json!({ "folders": [one.join("file")] }))
+        .await
+        .is_err());
+
+    // One switch for everything, and back.
+    choose(json!({ "trusted": true })).await.unwrap();
+    runs().await.unwrap();
+    look(&two).await.unwrap();
+    let now = listed(b, "helpful").await;
+    assert_eq!(
+        (&now["trusted"], &now["folders"]),
+        (&json!(true), &json!([one]))
+    );
+    assert_eq!(now["needs"], json!(["folders"]));
+    choose(json!({ "trusted": false })).await.unwrap();
+    runs().await.unwrap_err();
+    assert!(look(&two).await.is_err());
+    daemon.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn newer_versions_that_want_no_more_are_installed() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("a");
+    let first = daemon(&home, Vec::new()).await;
+    let new = |version: &str, needs: Value| {
+        let says = json!({ "version": version, "needs": needs, "capabilities": ["methods"] });
+        package(dir.path(), "helpful", says)
+    };
+    install(&*first.backend, &new("1.0", json!(["folders"]))).await;
+    let update = json!({ "id": "helpful" });
+    let why = ask(&*first.backend, "module.update", update.clone()).await;
+    assert!(why.unwrap_err().contains("wasn't added from the internet"));
+    first.shutdown();
+    drop(first);
+
+    // As if this file were on the internet.
+    let kept = home.join("state/modules/helpful.json");
+    let text = std::fs::read_to_string(&kept).unwrap();
+    let mut choice: Value = serde_json::from_str(&text).unwrap();
+    choice["from"] = json!(new("1.0.1", json!([])));
+    std::fs::write(&kept, choice.to_string()).unwrap();
+    let again = daemon(&home, Vec::new()).await;
+    let b = &*again.backend;
+    let now = async || {
+        ask(b, "module.update", update.clone()).await.unwrap();
+        let m = listed(b, "helpful").await;
+        (m["version"].clone(), m["newer"].clone())
+    };
+    assert_eq!(now().await, (json!("1.0.1"), Value::Null));
+    new("1.1", json!(["internet"]));
+    choice["from"] = json!(dir.path().join("helpful.tar.gz"));
+    again.shutdown();
+    drop(again);
+    std::fs::write(&kept, choice.to_string()).unwrap();
+    let again = daemon(&home, Vec::new()).await;
+    let b = &*again.backend;
+    ask(b, "module.update", update.clone()).await.unwrap();
+    let m = listed(b, "helpful").await;
+    assert_eq!(
+        (&m["version"], &m["newer"]),
+        (&json!("1.0.1"), &json!("1.1"))
+    );
+    again.shutdown();
+}
+
+const CHANGES: &str = r#"{"id": "echo", "type": "change", "name": "Echo", "version": "1.0",
+    "interface": 1, "capabilities": ["send", "prepare", "finish", "pack", "keep", "methods"],
+    "needs": ["files"]}"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modules_change_files_between_devices() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = |name: &str| dir.path().join(name);
+    // Added on one, compiled in on the other.
+    let here = daemon(&home("here"), Vec::new()).await;
+    let compiled = Compiled {
+        about: CHANGES,
+        main: || Box::pin(echo::echo()),
+    };
+    let there = daemon(&home("there"), vec![Arc::new(compiled)]).await;
+    let (a, b) = (&*here.backend, &*there.backend);
+    install(
+        a,
+        &package(dir.path(), "echo", serde_json::from_str(CHANGES).unwrap()),
+    )
+    .await;
+    for d in [a, b] {
+        call(d, "echo", "who", "").await.unwrap();
+    }
+    let you = b.status().await.unwrap();
+    a.peers_add(you.peer_id, you.listen, None).await.unwrap();
+
+    let files = dir.path().join("files");
+    std::fs::create_dir(&files).unwrap();
+    let noise: Vec<u8> = (0..600_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    std::fs::write(files.join("noise.bin"), &noise).unwrap();
+    std::fs::write(files.join("hello.txt"), "hello").unwrap();
+
+    let send = async |to: &str, what: PathBuf, modules: Option<&[&str]>| {
+        let p = SendParams {
+            to: to.into(),
+            paths: vec![what],
+            modules: modules.map(|m| m.iter().map(|m| m.to_string()).collect()),
+            ..SendParams::default()
+        };
+        a.send_as(p).await.unwrap()
+    };
+    let arrived = async |modules: Option<&[&str]>| {
+        let id = send(&you.peer_id.to_string(), files.clone(), modules).await;
+        for _ in 0..400 {
+            let t = b.transfers_get(id).await.ok();
+            match t.as_ref().map(|t| &t.status) {
+                Some(Status::AwaitingDecision) => b.accept(id, None, None).await.unwrap(),
+                Some(Status::Completed) => break,
+                _ => {}
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let t = b.transfers_get(id).await.unwrap();
+        assert_eq!(t.status, Status::Completed);
+        let at = |name: &str| {
+            let f = t.files.iter().find(|f| f.path.ends_with(name)).unwrap();
+            f.destination.clone().unwrap()
+        };
+        assert_eq!(std::fs::read(at("noise.bin")).unwrap(), noise);
+        // It's changed right after it arrived.
+        let mut text = String::new();
+        for _ in 0..100 {
+            text = std::fs::read_to_string(at("hello.txt")).unwrap();
+            if text.ends_with("received") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        (text, b.transfers_map(id).await.unwrap())
+    };
+
+    let (text, map) = arrived(None).await;
+    assert_eq!(text, "hello, sent, received");
+    assert!(map.raw_bytes >= noise.len() as u64);
+    // Now they have it.
+    let (_, map) = arrived(None).await;
+    assert_eq!((map.raw_bytes, map.dedup_bytes), (0, map.total_bytes));
+
+    // Only when picked.
+    let choose = json!({ "id": "echo", "always": false });
+    ask(a, "module.choose", choose).await.unwrap();
+    assert_eq!(arrived(None).await.0, "hello, received");
+    assert_eq!(arrived(Some(&["echo"])).await.0, "hello, sent, received");
+
+    // What another kind of module sends as well.
+    for (modules, text) in [(&["echo"][..], "hello, sent"), (&[], "hello")] {
+        let id = send("echo://me", files.join("hello.txt"), Some(modules)).await;
+        let t = a.transfers_get(id).await.unwrap();
+        assert_eq!(t.status, Status::Completed, "{t:?}");
+        let got = home("here").join("downloads/hello.txt");
+        assert_eq!(std::fs::read_to_string(&got).unwrap(), text);
+    }
+
+    // FileShare's own are modules too, and are told apart.
+    let zstd = listed(a, "zstd").await;
+    assert_eq!(
+        (&zstd["type"], &zstd["on"]),
+        (&json!("change"), &json!(true))
+    );
+    let off = a.config_set("node.compress".into(), json!(false)).await;
+    off.unwrap();
+    assert_eq!(listed(a, "zstd").await["on"], json!(false));
+    here.shutdown();
+    there.shutdown();
+}

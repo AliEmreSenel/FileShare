@@ -1,26 +1,34 @@
 //! Added modules: getting a package and what's in it.
 #![cfg_attr(feature = "app-store", allow(dead_code))]
 
-use super::{wasm, Modules, Runs};
+use super::{wasm, Choice, Modules, Runs};
+use fileshare_core::engine::change::Does;
 use fileshare_ipc::{
-    module::{Manifest, Need, INTERFACE},
+    module::{older, Manifest, Need, Uses, INTERFACE},
     IpcError, Result,
 };
 use serde::Serialize;
 use std::{
+    collections::HashMap,
     io::{self, Read},
     path::{Component, Path, PathBuf},
-    time::Duration,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
 };
 
 /// What a package may take up, unpacked.
 const MAX_PACKAGE: u64 = 500 * 1024 * 1024;
-/// Shorter than a client waits for an answer.
+/// For a module and all it needs. Shorter than a client waits for an answer.
 const FETCH_WITHIN: Duration = Duration::from_secs(40);
+/// How often to look whether it's time to look for newer versions, and how
+/// often that is.
+const LOOK_EVERY: Duration = Duration::from_secs(20 * 60);
+const UPDATE_EVERY: u64 = 24 * 3600;
 /// What isn't a module users can add: the built-in ones, also those this build
 /// doesn't have, and addresses that mean something else.
-const TAKEN: [&str; 17] = [
+const TAKEN: [&str; 19] = [
     "bluetooth",
+    "dedup",
     "file",
     "fileshare",
     "http",
@@ -37,22 +45,44 @@ const TAKEN: [&str; 17] = [
     "rendezvous",
     "tcp",
     "webrtc",
+    "zstd",
 ];
 
-/// A fetched package waiting for the user's yes.
+/// A package that was fetched, unpacked.
+struct New {
+    manifest: Manifest,
+    at: PathBuf,
+    /// What was typed for it, or its file.
+    from: String,
+    /// See [`Choice`].
+    link: Option<String>,
+    tag: Option<String>,
+}
+
+/// Those that wait for the user's yes: the one asked for, and those it needs.
 struct Waiting {
     token: u64,
-    manifest: Manifest,
+    all: Vec<New>,
 }
 
 /// Held while modules come and go. Counts the packages fetched.
-#[derive(Default)]
-pub struct Fetched(tokio::sync::Mutex<(u64, Option<Waiting>)>);
+pub type Fetched = tokio::sync::Mutex<Counted>;
 
-/// A fetched package, for the user to decide about.
+#[derive(Default)]
+pub struct Counted(u64, Option<Waiting>);
+
+/// Fetched packages, for the user to decide about.
 #[derive(Serialize)]
 pub struct Offer {
     token: u64,
+    #[serde(flatten)]
+    module: Offered,
+    /// What it needs that isn't there, or is too old. It's installed with it.
+    with: Vec<Offered>,
+}
+
+#[derive(Serialize)]
+struct Offered {
     #[serde(flatten)]
     manifest: Manifest,
     from: String,
@@ -60,6 +90,12 @@ pub struct Offer {
     installed: Option<String>,
     /// What the user has to allow, if that one wasn't allowed it already.
     asks: Vec<&'static str>,
+}
+
+/// A module that's there.
+struct Here {
+    version: String,
+    built_in: bool,
 }
 
 impl Modules {
@@ -82,7 +118,7 @@ impl Modules {
     }
 
     /// Stop a module and wait until it's gone. `false` if there's none.
-    async fn halt(&self, id: &str) -> bool {
+    pub(super) async fn halt(&self, id: &str) -> bool {
         let Some(p) = self.all.lock().unwrap().remove(id) else {
             return false;
         };
@@ -91,91 +127,314 @@ impl Modules {
         true
     }
 
-    pub(super) async fn fetch(&self, from: String) -> Result<Offer> {
-        let mut fetched = self.fetched.0.lock().await;
-        fetched.1 = None;
-        let to = self.shared.dir.join(".new");
-        let (manifest, from) = blocking(move || {
-            let (from, package) = open(&from)?;
-            clear(&to)?;
-            std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
-            Ok((unpack(package, &to)?, from))
-        })
-        .await?;
-        if self.is_built_in(&manifest.id) {
-            let why = format!("{} is built into FileShare already.", manifest.name);
-            return Err(IpcError::InvalidParams(why));
+    /// The modules there are, for [`gather`].
+    fn here(&self) -> HashMap<String, Here> {
+        let quiet = self.built_in.iter().filter(|b| b.runs.is_none());
+        let quiet = quiet.map(|b| (b.module.about(), true));
+        let all = self.all.lock().unwrap();
+        let running = all.values();
+        let running = running.map(|p| (p.manifest.clone(), !matches!(p.runs, Runs::Added(_))));
+        let all = quiet.chain(running).map(|(m, built_in)| {
+            let version = m.version;
+            (m.id, Here { version, built_in })
+        });
+        all.collect()
+    }
+
+    /// What installing this means.
+    fn offered(&self, new: &New) -> Offered {
+        let all = self.all.lock().unwrap();
+        let current = all.get(&new.manifest.id);
+        let had = current.map(|p| {
+            let trusted = p.chosen.read().unwrap().trusted;
+            (p.manifest.needs.clone(), trusted)
+        });
+        let (had, trusted) = had.unwrap_or_default();
+        let asks = new.manifest.needs.iter();
+        let asks = asks.filter(|n| !trusted && !had.contains(n));
+        Offered {
+            manifest: new.manifest.clone(),
+            from: new.from.clone(),
+            installed: current.map(|p| p.manifest.version.clone()),
+            asks: asks.map(|n| n.says()).collect(),
         }
-        let installed = self.all.lock().unwrap();
-        let current = installed.get(&manifest.id);
-        let (current, had) = current
-            .map(|p| (p.manifest.version.clone(), p.manifest.needs.clone()))
-            .unzip();
+    }
+
+    pub(super) async fn fetch(&self, from: String) -> Result<Offer> {
+        let mut fetched = self.fetched.lock().await;
+        fetched.1 = None;
+        let (to, here) = (self.shared.dir.join(".new"), self.here());
+        let all = blocking(move || gather(&from, None, &to, &here)).await?;
+        let mut offered = all.iter().map(|new| self.offered(new));
+        let module = offered.next().ok_or(IpcError::Closed)?;
+        let with = offered.collect();
         fetched.0 += 1;
         let token = fetched.0;
-        fetched.1 = Some(Waiting {
-            token,
-            manifest: manifest.clone(),
-        });
-        let had = had.unwrap_or_default();
-        let new = manifest.needs.iter().filter(|n| !had.contains(n));
+        fetched.1 = Some(Waiting { token, all });
         Ok(Offer {
             token,
-            asks: new.map(|n| n.says()).collect(),
-            manifest,
-            from,
-            installed: current,
+            module,
+            with,
         })
     }
 
     pub(super) async fn install(&self, token: u64) -> Result<()> {
-        let mut fetched = self.fetched.0.lock().await;
+        let mut fetched = self.fetched.lock().await;
         let new = fetched.1.take_if(|f| f.token == token);
         let gone =
             || IpcError::InvalidParams("Another module was fetched since. Try again.".into());
-        let manifest = new.ok_or_else(gone)?.manifest;
-        self.halt(&manifest.id).await;
-        let (dir, id) = (self.shared.dir.clone(), manifest.id.clone());
-        let put = blocking(move || {
-            let (old, at) = (dir.join(".old"), dir.join(&id));
-            clear(&old)?;
-            if at.exists() {
-                std::fs::rename(&at, &old).map_err(|e| e.to_string())?;
-            }
-            if let Err(e) = std::fs::rename(dir.join(".new"), &at) {
-                let _ = std::fs::rename(&old, &at);
-                return Err(e.to_string());
-            }
-            // The new one is in place; leftovers go the next time.
-            let _ = clear(&old);
-            Ok(())
-        });
-        let put = put.await;
-        // Whichever is there now: the new one, or the old one again.
-        if let Ok(m) = self::manifest(&self.shared.dir.join(&manifest.id)) {
-            tracing::info!(module = m.id, version = m.version, "starting module");
-            let at = self.shared.dir.join(&m.id);
-            self.launch(m, Runs::Added(at));
-        }
+        let put = self.put_in_place(new.ok_or_else(gone)?.all).await;
+        let _ = clear(&self.shared.dir.join(".new"));
         put
     }
 
-    pub(super) async fn remove_module(&self, id: String) -> Result<()> {
-        let _busy = self.fetched.0.lock().await;
-        if self.is_built_in(&id) || !self.halt(&id).await {
+    /// Install packages, or replace what's there, those others need first.
+    /// That's called with `fetched` held.
+    async fn put_in_place(&self, all: Vec<New>) -> Result<()> {
+        for new in &all {
+            self.shared.idle(&new.manifest)?;
+            if self.helper_is_busy(&new.manifest.id) {
+                let why = format!("{}'s helper is being set up.", new.manifest.name);
+                return Err(IpcError::Protocol(why));
+            }
+        }
+        for new in all.into_iter().rev() {
+            let id = new.manifest.id;
+            self.halt(&id).await;
+            let mut choice = Choice::load(&self.shared.dir, &id);
+            choice.from = new.link;
+            choice.tag = new.tag;
+            choice.checked = now();
+            choice.newer = None;
+            choice.save(&self.shared.dir, &id)?;
+            let (dir, name) = (self.shared.dir.clone(), id.clone());
+            let put = blocking(move || {
+                let (old, at) = (dir.join(".old"), dir.join(&name));
+                clear(&old)?;
+                if at.exists() {
+                    std::fs::rename(&at, &old).map_err(|e| e.to_string())?;
+                }
+                if let Err(e) = std::fs::rename(&new.at, &at) {
+                    let _ = std::fs::rename(&old, &at);
+                    return Err(e.to_string());
+                }
+                // The new one is in place; leftovers go the next time.
+                let _ = clear(&old);
+                Ok(())
+            });
+            let put = put.await;
+            // Whichever is there now: the new one, or the old one again.
+            let at = self.shared.dir.join(&id);
+            if let Ok(m) = self::manifest(&at) {
+                tracing::info!(module = m.id, version = m.version, "starting module");
+                self.launch(m, Runs::Added(at));
+            }
+            put?;
+        }
+        Ok(())
+    }
+
+    /// `false` if it's still there until its helper is gone: how that goes is
+    /// in the list of modules.
+    pub(super) async fn remove_module(&self, id: &str, leave_helper: bool) -> Result<bool> {
+        let (about, runs) = self.running(id)?;
+        if !matches!(runs, Runs::Added(_)) {
+            let why = format!("{} is part of FileShare.", about.name);
+            return Err(IpcError::InvalidParams(why));
+        }
+        self.unneeded(&about)?;
+        let service = about.service.as_ref();
+        if !leave_helper && service.is_some_and(|s| s.socket.exists()) {
+            self.set_helper(id, false, true)?;
+            return Ok(false);
+        }
+        self.take_out(id).await?;
+        Ok(true)
+    }
+
+    /// Whether no other module needs this one: an error says which does.
+    fn unneeded(&self, about: &Manifest) -> Result<()> {
+        let all = self.all.lock().unwrap();
+        let needs = |m: &Manifest| m.uses.iter().any(|u| u.id == about.id && !u.optional);
+        let by = all.values().map(|p| &p.manifest).find(|m| needs(m));
+        match by {
+            Some(by) => Err(IpcError::InvalidParams(format!(
+                "{} needs {}. Remove that first.",
+                by.name, about.name
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    pub(super) async fn take_out(&self, id: &str) -> Result<()> {
+        let _busy = self.fetched.lock().await;
+        if self.is_built_in(id) || !self.halt(id).await {
             return Err(IpcError::NotFound(format!(
                 "There's no module {id:?} to remove."
             )));
         }
-        self.shared.forget(&id);
-        let dir = self.shared.dir.clone();
+        self.shared.forget(id);
+        let (dir, id) = (self.shared.dir.clone(), id.to_string());
         blocking(move || {
             wasm::forget(&dir, &id);
+            Choice::forget(&dir, &id);
             clear(&data_dir(&dir, &id))?;
             clear(&dir.join(&id))
         })
         .await
     }
+
+    /// Look for newer versions of what was added from the internet, once a
+    /// day.
+    pub(super) async fn keep_up_to_date(self: Arc<Self>) {
+        let mut shut = self.shared.shut.clone();
+        loop {
+            tokio::select! {
+                _ = shut.wait_for(|s| *s) => return,
+                () = tokio::time::sleep(LOOK_EVERY) => {}
+            }
+            let node = self.shared.node.get();
+            if !self.shared.cfg.read().unwrap().modules.update
+                || node.is_none_or(|n| n.is_metered())
+            {
+                continue;
+            }
+            let due: Vec<String> = {
+                let all = self.all.lock().unwrap();
+                let due = all.iter().filter(|(_, p)| {
+                    let c = p.chosen.read().unwrap();
+                    c.from.is_some() && c.checked.saturating_add(UPDATE_EVERY) < now()
+                });
+                due.map(|(id, _)| id.clone()).collect()
+            };
+            for id in due {
+                if let Err(e) = self.update(&id).await {
+                    tracing::info!(module = id, "looking for a newer version: {e}");
+                }
+            }
+        }
+    }
+
+    /// Install a newer version if there is one, or note it if it wants more
+    /// than this one, and so the user has to be asked.
+    pub(super) async fn update(&self, id: &str) -> Result<()> {
+        let _fetched = self.fetched.lock().await;
+        let to = self.shared.dir.join(".update");
+        let updated = self.update_with(id, to.clone()).await;
+        let _ = clear(&to);
+        updated
+    }
+
+    async fn update_with(&self, id: &str, to: PathBuf) -> Result<()> {
+        let (manifest, _) = self.running(id)?;
+        let chosen = self.all.lock().unwrap()[id].chosen.clone();
+        let Choice { from, tag, .. } = chosen.read().unwrap().clone();
+        let from = from.ok_or_else(|| {
+            let why = format!("{} wasn't added from the internet.", manifest.name);
+            IpcError::InvalidParams(why)
+        })?;
+        let here = self.here();
+        let all = blocking(move || gather(&from, tag, &to, &here)).await?;
+        let newer = all.first().map(|new| new.manifest.version.clone());
+        let newer = newer.filter(|v| older(&manifest.version, v));
+        let asks = |new: &New| {
+            let offered = self.offered(new);
+            offered.installed.is_none() || !offered.asks.is_empty()
+        };
+        if newer.is_some() && !all.iter().any(asks) {
+            return self.put_in_place(all).await;
+        }
+        let choice = {
+            let mut c = chosen.write().unwrap();
+            c.checked = now();
+            if let Some(new) = all.first() {
+                c.tag = new.tag.clone();
+                c.newer = newer;
+            }
+            c.clone()
+        };
+        choice.save(&self.shared.dir, id)
+    }
+}
+
+fn now() -> u64 {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    now.map_or(0, |d| d.as_secs())
+}
+
+/// Get a package, which comes first, and those of the modules it needs that
+/// aren't `here`. None if it's still the one `tag` is of.
+fn gather(
+    from: &str,
+    mut tag: Option<String>,
+    to: &Path,
+    here: &HashMap<String, Here>,
+) -> std::result::Result<Vec<New>, String> {
+    let until = Instant::now() + FETCH_WITHIN;
+    clear(to)?;
+    let mut all: Vec<New> = Vec::new();
+    let mut todo: Vec<(String, Option<(String, Uses)>)> = vec![(from.into(), None)];
+    while let Some((from, wanted)) = todo.pop() {
+        let will_do = |m: &Manifest| match &wanted {
+            Some((by, u)) if m.id != u.id => Err(format!(
+                "{by} needs the module {:?}, but {from} is {:?}.",
+                u.id, m.id
+            )),
+            Some((
+                by,
+                Uses {
+                    version: Some(v), ..
+                },
+            )) if older(&m.version, v) => Err(format!(
+                "{by} needs {} {v}, but {from} is {}.",
+                m.name, m.version
+            )),
+            _ => Ok(()),
+        };
+        let id = wanted.as_ref().map(|(_, u)| &u.id);
+        if let Some(there) = all.iter().find(|new| Some(&new.manifest.id) == id) {
+            will_do(&there.manifest)?;
+            continue;
+        }
+        let Some(got) = open(&from, tag.take(), until)? else {
+            return Ok(all);
+        };
+        let at = to.join(all.len().to_string());
+        std::fs::create_dir_all(&at).map_err(|e| e.to_string())?;
+        let manifest = unpack(got.package, &at)?;
+        will_do(&manifest)?;
+        if here.get(&manifest.id).is_some_and(|h| h.built_in) {
+            return Err(format!(
+                "{} is built into FileShare already.",
+                manifest.name
+            ));
+        }
+        for u in manifest.uses.iter().filter(|u| !u.optional) {
+            let by = &manifest.name;
+            if let Some(h) = here.get(&u.id) {
+                if !u.version.as_ref().is_some_and(|v| older(&h.version, v)) {
+                    continue;
+                }
+                if h.built_in {
+                    return Err(format!("{by} needs a newer FileShare."));
+                }
+            }
+            // Next to a package that's a file, for trying them out.
+            let beside = Path::new(&got.from).with_file_name(format!("{}.tar.gz", u.id));
+            let beside = beside.is_file().then(|| beside.display().to_string());
+            let from = beside.filter(|_| got.link.is_none()).or(u.from.clone());
+            let missing = || format!("{by} needs the module {:?}, which isn't here.", u.id);
+            todo.push((from.ok_or_else(missing)?, Some((by.clone(), u.clone()))));
+        }
+        all.push(New {
+            manifest,
+            at,
+            from: got.from,
+            link: got.link,
+            tag: got.tag,
+        });
+    }
+    Ok(all)
 }
 
 /// The packages in a folder, each in one with its module's name.
@@ -261,6 +520,12 @@ fn manifest(dir: &Path) -> std::result::Result<Manifest, String> {
             return Err("module.json: a service needs \"administrator\"".into());
         }
     }
+    if m.changes() != Does::default() && !m.needs.contains(&Need::Files) {
+        return Err("module.json: one that changes files needs \"files\"".into());
+    }
+    if let Some(u) = m.uses.iter().find(|u| u.id == m.id || !valid_id(&u.id)) {
+        return Err(format!("module.json: it can't use {:?}", u.id));
+    }
     Ok(m)
 }
 
@@ -298,23 +563,50 @@ fn source(from: &str) -> std::result::Result<Source, String> {
     Err("Give a GitHub project (owner/name), an https:// link or a package's full path.".into())
 }
 
-/// The package, and where it really comes from.
-fn open(from: &str) -> std::result::Result<(String, Box<dyn Read>), String> {
+struct Got {
+    /// Where it really comes from.
+    from: String,
+    link: Option<String>,
+    tag: Option<String>,
+    package: Box<dyn Read>,
+}
+
+/// The package. None if it's still the one `tag` is of.
+fn open(
+    from: &str,
+    tag: Option<String>,
+    until: Instant,
+) -> std::result::Result<Option<Got>, String> {
     let url = match source(from)? {
         Source::File(path) => {
-            let shown = path.display().to_string();
-            let file = std::fs::File::open(&path).map_err(|e| format!("{shown}: {e}"))?;
-            return Ok((shown, Box::new(io::BufReader::new(file))));
+            let from = path.display().to_string();
+            let file = std::fs::File::open(&path).map_err(|e| format!("{from}: {e}"))?;
+            return Ok(Some(Got {
+                from,
+                link: None,
+                tag: None,
+                package: Box::new(io::BufReader::new(file)),
+            }));
         }
         Source::Url(url) => url,
     };
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(true)
-        .timeout_global(Some(FETCH_WITHIN))
+        .timeout_global(Some(until.saturating_duration_since(Instant::now())))
         .build()
         .into();
-    match agent.get(&url).call() {
-        Ok(r) => Ok((url, Box::new(r.into_body().into_reader()))),
+    let mut ask = agent.get(&url);
+    if let Some(tag) = tag {
+        ask = ask.header("If-None-Match", tag);
+    }
+    match ask.call() {
+        Ok(r) if r.status() == 304 => Ok(None),
+        Ok(r) => Ok(Some(Got {
+            from: url.clone(),
+            link: Some(url),
+            tag: (r.headers().get("ETag")).and_then(|t| Some(t.to_str().ok()?.to_string())),
+            package: Box::new(r.into_body().into_reader()),
+        })),
         Err(ureq::Error::StatusCode(404)) => Err(format!("There's no package at {url}")),
         Err(e) => Err(format!("Couldn't get {url}: {e}")),
     }

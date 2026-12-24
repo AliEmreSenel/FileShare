@@ -18,7 +18,11 @@ use crate::{
 use async_trait::async_trait;
 use fileshare_core::{
     discovery::{Discovery, SignedPeerRecord},
-    engine::Event,
+    engine::{
+        change::{About, Changer, Does, Piece},
+        Event,
+    },
+    manifest::{Hash, SourceFile},
     transport::{AsyncLink, Link},
     Error as CoreError, PeerId,
 };
@@ -69,6 +73,16 @@ pub const DIAL: &str = "module.dial";
 /// One of the module's own methods ([`Call`]): asked by FileShare, for a
 /// program that knows it, and by other modules.
 pub const CALL: &str = "module.call";
+/// Another module wants a stream to this one ([`Streamed`]).
+pub const STREAM: &str = "module.stream";
+
+/// For those that change files ([`Changer`]).
+pub const PREPARE: &str = "files.prepare";
+pub const FINISH: &str = "files.finish";
+/// Which transfers it changes on their way ([`About`]).
+pub const BEGIN: &str = "chunks.begin";
+/// Where to take FileShare's [`ChunkCall`]s ([`Door`] to [`Opened`]).
+pub const CHUNKS: &str = "chunks.open";
 
 /// For those that find devices ([`Discovery`]).
 pub const PUBLISH: &str = "discovery.publish";
@@ -115,6 +129,39 @@ pub struct Manifest {
     /// A part of it that runs outside FileShare, as administrator.
     #[serde(default)]
     pub service: Option<Outside>,
+    /// The modules it works with: they're added together, and it may call
+    /// them.
+    #[serde(default)]
+    pub uses: Vec<Uses>,
+}
+
+/// A module that another needs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Uses {
+    pub id: String,
+    /// Where to get it, unless it's there: a GitHub project (`owner/name`) or
+    /// an https:// link. A module that's part of FileShare has none.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// The oldest version that will do.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// It works without, only less well.
+    #[serde(default)]
+    pub optional: bool,
+}
+
+/// Whether version `a` is older than `b`, going by their numbers.
+pub fn older(a: &str, b: &str) -> bool {
+    let numbers = |v: &str| {
+        let parts = v.split(|c: char| !c.is_ascii_digit());
+        let mut all: Vec<u64> = parts.filter_map(|n| n.parse().ok()).collect();
+        while all.last() == Some(&0) {
+            all.pop();
+        }
+        all
+    };
+    numbers(a) < numbers(b)
 }
 
 impl Manifest {
@@ -137,6 +184,7 @@ impl Manifest {
             capabilities: capabilities.into(),
             needs: Vec::new(),
             service: None,
+            uses: Vec::new(),
         }
     }
 
@@ -144,11 +192,32 @@ impl Manifest {
         self.capabilities.contains(&what)
     }
 
+    fn takes_part(&self, f: &Function) -> bool {
+        f.capabilities.is_empty() || f.capabilities.iter().any(|c| self.can(*c))
+    }
+
+    /// Whether it may call the module `id`.
+    pub fn may_call(&self, id: &str) -> bool {
+        self.needs.contains(&Need::Modules) || self.uses.iter().any(|u| u.id == id)
+    }
+
+    /// What it does to files that FileShare sends and receives.
+    pub fn changes(&self) -> Does {
+        Does {
+            before: self.can(Capability::Prepare),
+            after: self.can(Capability::Finish),
+            pack: self.can(Capability::Pack),
+            keep: self.can(Capability::Keep),
+        }
+    }
+
     /// Whether this module may use one of FileShare's functions.
     pub fn may_use(&self, f: &Function) -> bool {
         f.of != Of::Module
-            && f.capability.is_none_or(|c| self.can(c))
-            && (f.needs.is_empty() || f.needs.iter().any(|need| self.needs.contains(need)))
+            && self.takes_part(f)
+            && (f.needs.is_empty()
+                || f.needs.iter().any(|need| self.needs.contains(need))
+                || (f.needs == [Need::Modules] && !self.uses.is_empty()))
     }
 
     /// What FileShare offers this module.
@@ -165,7 +234,7 @@ impl Manifest {
         let missing = FUNCTIONS.iter().find(|f| {
             f.of == Of::Module
                 && f.since <= self.interface
-                && f.capability.is_none_or(|c| self.can(c))
+                && self.takes_part(f)
                 && !program.functions.iter().any(|have| have == f.name)
         })?;
         Some(format!("its program has no `{}`", missing.name))
@@ -182,15 +251,18 @@ pub enum Kind {
     Transport,
     /// Finds FileShare devices.
     Discovery,
+    /// Changes files that FileShare sends or receives, or spares sending them.
+    Change,
     /// Works in the background, for this device or for others.
     Service,
 }
 
 impl Kind {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Transfer,
         Self::Transport,
         Self::Discovery,
+        Self::Change,
         Self::Service,
     ];
 
@@ -199,6 +271,7 @@ impl Kind {
             Self::Transfer => "Moves files to and from something that isn't FileShare",
             Self::Transport => "Connects FileShare devices",
             Self::Discovery => "Finds FileShare devices",
+            Self::Change => "Changes files that are sent or received, or spares sending them",
             Self::Service => "Works in the background, for this device or for others",
         }
     }
@@ -218,18 +291,30 @@ pub enum Capability {
     Connect,
     /// Find FileShare devices.
     Discover,
+    /// Change files before they're sent.
+    Prepare,
+    /// Change files that arrived.
+    Finish,
+    /// Change chunks of files on their way to a device that has it too.
+    Pack,
+    /// Keep chunks of files, so that they needn't be sent again.
+    Keep,
     /// Has methods of its own, for programs and modules that know them.
     Methods,
 }
 
 impl Capability {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 11] = [
         Self::Send,
         Self::Receive,
         Self::Pause,
         Self::Retry,
         Self::Connect,
         Self::Discover,
+        Self::Prepare,
+        Self::Finish,
+        Self::Pack,
+        Self::Keep,
         Self::Methods,
     ];
 
@@ -241,6 +326,10 @@ impl Capability {
             Self::Retry => "Send again what failed",
             Self::Connect => "Connect FileShare devices",
             Self::Discover => "Find FileShare devices",
+            Self::Prepare => "Change files before they're sent",
+            Self::Finish => "Change files that arrived",
+            Self::Pack => "Change files on their way to a device that has it too",
+            Self::Keep => "Keep parts of files, so that they aren't sent again",
             Self::Methods => "Answer calls to methods of its own",
         }
     }
@@ -258,19 +347,33 @@ pub enum Need {
     /// See and add devices FileShare knows, see its transfers and send with
     /// it.
     Fileshare,
-    /// Call the methods of other modules.
+    /// Call the methods of any other module, not only those it
+    /// [`uses`](Manifest::uses).
     Modules,
+    /// See and change what FileShare sends and receives. Whatever changes
+    /// files needs this.
+    Files,
+    /// Use the folders the user picks for it.
+    Folders,
+    /// Use all of the user's files.
+    Disk,
+    /// Run programs, which can do whatever the user can.
+    Programs,
     /// Set up and use [`Manifest::service`].
     Administrator,
 }
 
 impl Need {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 10] = [
         Self::Internet,
         Self::LocalNetwork,
         Self::Bluetooth,
         Self::Fileshare,
         Self::Modules,
+        Self::Files,
+        Self::Folders,
+        Self::Disk,
+        Self::Programs,
         Self::Administrator,
     ];
 
@@ -281,7 +384,11 @@ impl Need {
             Need::LocalNetwork => "Connect to devices on your network",
             Need::Bluetooth => "Use Bluetooth",
             Need::Fileshare => "See your devices and transfers, and send to your devices",
-            Need::Modules => "Use your other modules",
+            Need::Modules => "Use all your other modules",
+            Need::Files => "See and change the files you send and receive",
+            Need::Folders => "Use the folders you choose for it",
+            Need::Disk => "See and change all your files",
+            Need::Programs => "Run other programs. They can do anything you can on this device",
             Need::Administrator => {
                 "Set up a program that runs as administrator, once you give your password. \
                  It can do anything on this computer"
@@ -292,8 +399,13 @@ impl Need {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outside {
+    /// What it's there for and what it changes on the computer, for the user
+    /// to read before it's set up.
+    #[serde(default)]
+    pub says: String,
     /// The script in the package that installs it. It's run as root by
-    /// `/bin/sh`, with the ID of the user who'll use it.
+    /// `/bin/sh`, with the ID of the user who'll use it, or with `--remove`
+    /// to undo all it did.
     pub setup: PathBuf,
     /// The Unix socket it listens on.
     pub socket: PathBuf,
@@ -337,6 +449,9 @@ pub enum Of {
     Fileshare,
     /// FileShare: a stream a module [`open`]s.
     Open,
+    /// The module: a [`ChunkCall`] by FileShare, on the stream it gets with
+    /// [`CHUNKS`].
+    Chunks,
     /// FileShare: a function in the module's program (`wit/module.wit`).
     Crypto,
 }
@@ -349,8 +464,8 @@ pub struct Function {
     pub params: &'static str,
     pub result: &'static str,
     pub says: &'static str,
-    /// Only for modules that can do this; for all, without one.
-    pub capability: Option<Capability>,
+    /// Only for modules that can do one of these; for all, without any.
+    pub capabilities: &'static [Capability],
     /// Only for modules that are allowed one of these; for all, without any.
     pub needs: &'static [Need],
     /// The version of the interface it came with.
@@ -370,15 +485,15 @@ const fn function(
         params,
         result,
         says,
-        capability: None,
+        capabilities: &[],
         needs: &[],
         since: 1,
     }
 }
 
 impl Function {
-    const fn can(mut self, what: Capability) -> Self {
-        self.capability = Some(what);
+    const fn can(mut self, any: &'static [Capability]) -> Self {
+        self.capabilities = any;
         self
     }
     const fn may(mut self, needs: &'static [Need]) -> Self {
@@ -389,7 +504,9 @@ impl Function {
 
 /// All of the interface. What isn't here, neither side answers.
 pub const FUNCTIONS: &[Function] = {
-    use Of::{Crypto, Fileshare, Module, Open};
+    use Of::{Chunks, Crypto, Fileshare, Module, Open};
+    const PACK: &[Capability] = &[Capability::Pack];
+    const KEEP: &[Capability] = &[Capability::Keep];
     const ID: &str = "{id}";
     const TRUE: &str = "true";
     const NETWORK: &[Need] = &[Need::Internet, Need::LocalNetwork];
@@ -403,22 +520,32 @@ pub const FUNCTIONS: &[Function] = {
         function(Module, ACT, "{action, on?, text?}", TRUE, "The user used a button or switch, or typed something. Answered soon: what takes longer shows as `busy`"),
         function(Module, methods::CANCEL, ID, TRUE, "Stop a transfer"),
         function(Module, methods::REMOVE, ID, TRUE, "Forget a transfer that's over"),
-        function(Module, methods::SEND, "{to, paths}", "TransferSummary", "Send files to `<id>://...`").can(Capability::Send),
-        function(Module, methods::ACCEPT, "{id, dest_dir?}", TRUE, "Take what's offered").can(Capability::Receive),
-        function(Module, methods::REJECT, ID, TRUE, "Turn down what's offered").can(Capability::Receive),
-        function(Module, methods::PAUSE, ID, TRUE, "Pause a transfer").can(Capability::Pause),
-        function(Module, methods::RESUME, ID, TRUE, "Go on with a paused transfer").can(Capability::Pause),
-        function(Module, methods::RETRY, ID, TRUE, "Send again what failed").can(Capability::Retry),
-        function(Module, DIAL, "{to, door}", "{relayed}", "Connect to the FileShare device at `module://<id>/<to>`, and bring the connection to `door`").can(Capability::Connect),
-        function(Module, PUBLISH, "{record}", TRUE, "Let others find this device: its signed ID and addresses. Again every so often, and when they change").can(Capability::Discover),
-        function(Module, LOOKUP, "{peer}", "[record]", "Find a device by its ID").can(Capability::Discover),
-        function(Module, NEARBY, "–", "[record]", "The devices nearby").can(Capability::Discover),
-        function(Module, HANDLE, "{handle}", "[record]", "Find someone's devices by a name, an account's say").can(Capability::Discover),
-        function(Module, CLAIM_NAMEPLATE, "{record}", "nameplate", "Choose the public half of a pairing code, and let others find this device by it").can(Capability::Discover),
-        function(Module, PUBLISH_NAMEPLATE, "{nameplate, record}", TRUE, "Let others find this device by one").can(Capability::Discover),
-        function(Module, LOOKUP_NAMEPLATE, "{nameplate}", "[record]", "Find a device by one").can(Capability::Discover),
-        function(Module, RELEASE_NAMEPLATE, "{nameplate}", TRUE, "It was used, or isn't anymore").can(Capability::Discover),
-        function(Module, CALL, "{method, params}", "anything", "One of its own methods, for a program or module that knows it").can(Capability::Methods),
+        function(Module, methods::SEND, "{to, paths}", "TransferSummary", "Send files to `<id>://...`").can(&[Capability::Send]),
+        function(Module, methods::ACCEPT, "{id, dest_dir?}", TRUE, "Take what's offered").can(&[Capability::Receive]),
+        function(Module, methods::REJECT, ID, TRUE, "Turn down what's offered").can(&[Capability::Receive]),
+        function(Module, methods::PAUSE, ID, TRUE, "Pause a transfer").can(&[Capability::Pause]),
+        function(Module, methods::RESUME, ID, TRUE, "Go on with a paused transfer").can(&[Capability::Pause]),
+        function(Module, methods::RETRY, ID, TRUE, "Send again what failed").can(&[Capability::Retry]),
+        function(Module, DIAL, "{to, door}", "{relayed}", "Connect to the FileShare device at `module://<id>/<to>`, and bring the connection to `door`").can(&[Capability::Connect]),
+        function(Module, PUBLISH, "{record}", TRUE, "Let others find this device: its signed ID and addresses. Again every so often, and when they change").can(&[Capability::Discover]),
+        function(Module, LOOKUP, "{peer}", "[record]", "Find a device by its ID").can(&[Capability::Discover]),
+        function(Module, NEARBY, "–", "[record]", "The devices nearby").can(&[Capability::Discover]),
+        function(Module, HANDLE, "{handle}", "[record]", "Find someone's devices by a name, an account's say").can(&[Capability::Discover]),
+        function(Module, CLAIM_NAMEPLATE, "{record}", "nameplate", "Choose the public half of a pairing code, and let others find this device by it").can(&[Capability::Discover]),
+        function(Module, PUBLISH_NAMEPLATE, "{nameplate, record}", TRUE, "Let others find this device by one").can(&[Capability::Discover]),
+        function(Module, LOOKUP_NAMEPLATE, "{nameplate}", "[record]", "Find a device by one").can(&[Capability::Discover]),
+        function(Module, RELEASE_NAMEPLATE, "{nameplate}", TRUE, "It was used, or isn't anymore").can(&[Capability::Discover]),
+        function(Module, PREPARE, "{about, files, out}", "[{name, path}]", "Change files before they're sent: which to send instead of `files`, each a `{name, path}`. New ones go into the folder `out`").can(&[Capability::Prepare]),
+        function(Module, FINISH, "{about, files, out}", "[path]", "Files arrived, and are the module's to change. For each, the one there should be now: the same, or one in the folder `out` that takes its place. What else is in `out` is put next to them").can(&[Capability::Finish]),
+        function(Module, CHUNKS, "door", "{says, order}", "Take the calls for chunks at `door`. What the same module on other devices is told, and when its turn is: FileShare's compression is 0, what encrypts comes later").can(&[Capability::Pack, Capability::Keep]),
+        function(Module, BEGIN, "About", "true or false", "Whether to change the chunks of a transfer. `about.theirs` is what the module says on the other device, or `null` if it isn't there. An error ends the transfer").can(PACK),
+        function(Chunks, "chunk.pack", "Piece; the chunk", "the new one, or none", "Change a chunk that's being sent").can(PACK),
+        function(Chunks, "chunk.unpack", "Piece; the changed chunk", "the chunk", "Undo it. FileShare checks the result").can(PACK),
+        function(Chunks, "chunk.find", "hashes of chunks", "a byte for each, 1 or 0", "Which of these it has").can(KEEP),
+        function(Chunks, "chunk.read", "a chunk's hash", "the chunk, or none", "Instead of having it sent").can(KEEP),
+        function(Chunks, "chunk.stored", "{path}; for each chunk its place, length and hash", "none", "A file arrived").can(KEEP),
+        function(Module, CALL, "{method, params, from?}", "anything", "One of its own methods, for a program or the module `from`").can(&[Capability::Methods]),
+        function(Module, STREAM, "{method, params, from, door}", TRUE, "The same, but with a stream: the other end is at `door`").can(&[Capability::Methods]),
         function(Fileshare, methods::STATUS, "–", "Status", "This device: its name, ID, version").may(FILESHARE),
         function(Fileshare, methods::SUBSCRIBE, "–", TRUE, "From here on, hear of FileShare's transfers and devices, as `event` notifications").may(FILESHARE),
         function(Fileshare, methods::PEERS_LIST, "–", "[PeerEntry]", "The devices FileShare knows").may(FILESHARE),
@@ -430,15 +557,17 @@ pub const FUNCTIONS: &[Function] = {
         function(Fileshare, methods::REMOVE, ID, TRUE, "Forget one that's over").may(FILESHARE),
         function(Fileshare, methods::RETRY, ID, TRUE, "Send one again").may(FILESHARE),
         function(Fileshare, SIGN, "{id, data}", "signature", "Sign `\"fileshare module\\0\" id \"\\0\" data` with this device's key").may(FILESHARE),
-        function(Fileshare, LINK, "{id, from, relayed}", "door", "Where to hand over a connection from another FileShare device").can(Capability::Connect),
-        function(Fileshare, REACHABLE, "{id, at}", TRUE, "This device can be reached at `module://<id>/<at>`, for each of the list `at`: tell others. Replaces what was said before").can(Capability::Connect),
-        function(Fileshare, CALL, "{id, method, params}", "anything", "Call a method of the module `id`").may(&[Need::Modules]),
+        function(Fileshare, LINK, "{id, from, relayed}", "door", "Where to hand over a connection from another FileShare device").can(&[Capability::Connect]),
+        function(Fileshare, REACHABLE, "{id, at}", TRUE, "This device can be reached at `module://<id>/<at>`, for each of the list `at`: tell others. Replaces what was said before").can(&[Capability::Connect]),
+        function(Fileshare, CALL, "{id, method, params}", "anything", "Call a method of the module `id`. If that's starting, it waits").may(&[Need::Modules]),
         function(Open, "calls", "–", "stream", "The stream for the calls above. The module ends when it does"),
         function(Open, "door", "door", "stream", "One end of a connection between two FileShare devices"),
         function(Open, "connect", "{host, port, segment?}", "stream", "TCP to a host by its name or address").may(NETWORK),
         function(Open, "addresses", "–", "[address]", "The addresses others may find this device at").may(&[Need::LocalNetwork]),
         function(Open, "multicast", "{group, port, interface}", "stream of datagrams", "UDP to and from a multicast group").may(&[Need::LocalNetwork]),
         function(Open, "advertise", "{company, data, interval_ms}", "stream", "A Bluetooth LE advertisement, for as long as the stream is open").may(&[Need::Bluetooth]),
+        function(Open, "module", "{id, method, params}", "stream", "A stream to the module `id`").may(&[Need::Modules]),
+        function(Open, "run", "{program, args}", "stream of output", "Run a program of the user's, in the module's own folder").may(&[Need::Programs]),
         function(Open, "fileshare", "–", "stream", "The stream for calls to FileShare"),
         function(Open, "setup", "–", "stream of text", "Run the package's setup script as administrator, once the user gave their password").may(&[Need::Administrator]),
         function(Open, "service", "–", "stream", "The socket of the service that script set up").may(&[Need::Administrator]),
@@ -467,6 +596,9 @@ pub struct ModuleSettings {
     pub name: String,
     /// Where accepted files go unless the user picks another folder.
     pub download_dir: PathBuf,
+    /// The folders the user picked for the module ([`Need::Folders`]).
+    #[serde(default)]
+    pub folders: Vec<PathBuf>,
 }
 
 /// What a module shows in FileShare's apps.
@@ -567,6 +699,15 @@ pub enum Open {
     /// The addresses other devices may find this one at: a line with a list
     /// of them ([`Need::LocalNetwork`]).
     Addresses,
+    /// Another module's [`Streamed`].
+    Module {
+        id: String,
+        #[serde(flatten)]
+        call: Call,
+    },
+    /// Run a program. What's written to the stream is its input; what comes
+    /// back is [`ProgramSays`], one after the other ([`run_program`]).
+    Run { program: String, args: Vec<String> },
     /// The module's [`Manifest::service`].
     Service,
     /// Run [`Outside::setup`], once the user has given their password. What
@@ -789,11 +930,21 @@ pub struct Reachable {
     pub at: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Call {
     pub method: String,
     #[serde(default)]
     pub params: serde_json::Value,
+    /// The module that calls; none for a program or the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Streamed {
+    #[serde(flatten)]
+    pub call: Call,
+    pub door: Door,
 }
 
 /// What the calls for finding devices have; each uses some of it.
@@ -860,6 +1011,19 @@ pub trait Guest: TransferBridge {
     async fn call(&self, method: &str, _params: serde_json::Value) -> Result<serde_json::Value> {
         Err(unknown(method))
     }
+    /// The same, for those who care which module calls.
+    async fn call_from(&self, call: Call) -> Result<serde_json::Value> {
+        self.call(&call.method, call.params).await
+    }
+    /// Another module opened a stream to this one.
+    async fn stream(&self, call: Call, _stream: Stream) -> Result<()> {
+        Err(unknown(&call.method))
+    }
+    /// Changes the files FileShare sends and receives, as its own compression
+    /// does. Which of its functions are used goes by what the module can do.
+    fn changer(&self) -> Option<Arc<dyn Changer>> {
+        None
+    }
 }
 
 fn unknown(method: &str) -> IpcError {
@@ -898,6 +1062,266 @@ async fn find(d: &dyn Discovery, method: &str, p: Find) -> Result<serde_json::Va
         other => return Err(unknown(other)),
     };
     Ok(serde_json::to_value(found)?)
+}
+
+/// A file and what it's called when it's sent, its folders included.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Named {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+impl From<SourceFile> for Named {
+    fn from(f: SourceFile) -> Self {
+        Self {
+            name: f.rel,
+            path: f.path,
+        }
+    }
+}
+
+impl From<Named> for SourceFile {
+    fn from(f: Named) -> Self {
+        Self {
+            rel: f.name,
+            path: f.path,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Prepare {
+    pub about: About,
+    pub files: Vec<Named>,
+    pub out: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Finish {
+    pub about: About,
+    pub files: Vec<PathBuf>,
+    pub out: PathBuf,
+}
+
+/// See [`Changer::says`] and [`Changer::order`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Opened {
+    pub says: String,
+    pub order: i32,
+}
+
+async fn change(
+    changer: Arc<dyn Changer>,
+    method: &str,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    Ok(match method {
+        PREPARE => {
+            let p: Prepare = parse_params(params)?;
+            let files = p.files.into_iter().map(SourceFile::from).collect();
+            let new = changer.before(&p.about, files, &p.out).await?;
+            serde_json::to_value(new.into_iter().map(Named::from).collect::<Vec<_>>())?
+        }
+        FINISH => {
+            let p: Finish = parse_params(params)?;
+            serde_json::to_value(changer.after(&p.about, p.files, &p.out).await?)?
+        }
+        BEGIN => changer.begin(&parse_params(params)?).await?.into(),
+        _ => {
+            let door = parse_params(params)?;
+            let opened = Opened {
+                says: changer.says(),
+                order: changer.order(),
+            };
+            let stream = open(&Open::Door(door)).await?;
+            tokio::spawn(async move {
+                if let Err(e) = chunks::serve(stream, changer).await {
+                    tracing::debug!("no more chunks: {e}");
+                }
+            });
+            serde_json::to_value(opened)?
+        }
+    })
+}
+
+/// The calls for chunks, which are too much for JSON. FileShare writes a
+/// [`ChunkCall`] and bytes, the module a [`ChunkAnswer`] and bytes, and so on.
+/// Each of the two is its length (four bytes, big-endian), then as many bytes;
+/// the call and the answer are JSON.
+pub mod chunks {
+    use super::*;
+
+    /// More than the hashes of the largest file FileShare can send at once.
+    const MAX: usize = 256 << 20;
+    /// A place, a length and a hash.
+    const ENTRY: usize = 8 + 4 + 32;
+
+    pub async fn write(stream: &mut Stream, head: &impl Serialize, data: &[u8]) -> io::Result<()> {
+        for part in [&serde_json::to_vec(head)?[..], data] {
+            stream.write_all(&(part.len() as u32).to_be_bytes()).await?;
+            stream.write_all(part).await?;
+        }
+        stream.flush().await
+    }
+
+    pub async fn read<T: DeserializeOwned>(stream: &mut Stream) -> io::Result<(T, Vec<u8>)> {
+        let mut parts = [Vec::new(), Vec::new()];
+        for part in &mut parts {
+            let len = stream.read_u32().await? as usize;
+            if len > MAX {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            part.resize(len, 0);
+            stream.read_exact(part).await?;
+        }
+        let [head, data] = parts;
+        Ok((serde_json::from_slice(&head)?, data))
+    }
+
+    /// The data of [`ChunkCall::Stored`].
+    pub fn list(all: &[(u64, u32, Hash)]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(all.len() * ENTRY);
+        for (at, len, hash) in all {
+            out.extend(at.to_be_bytes());
+            out.extend(len.to_be_bytes());
+            out.extend(hash);
+        }
+        out
+    }
+
+    fn unlist(data: &[u8]) -> Vec<(u64, u32, Hash)> {
+        let entry = |e: &[u8]| {
+            let at = u64::from_be_bytes(e[..8].try_into().unwrap());
+            let len = u32::from_be_bytes(e[8..12].try_into().unwrap());
+            (at, len, e[12..].try_into().unwrap())
+        };
+        data.chunks_exact(ENTRY).map(entry).collect()
+    }
+
+    /// The module's side.
+    pub(super) async fn serve(mut stream: Stream, changer: Arc<dyn Changer>) -> io::Result<()> {
+        loop {
+            let (call, data) = read::<ChunkCall>(&mut stream).await?;
+            let answer = match call {
+                ChunkCall::Pack(piece) => changer.pack(&piece, &data).await,
+                ChunkCall::Unpack(piece) => changer.unpack(&piece, &data).await.map(Some),
+                ChunkCall::Find => {
+                    let hashes = data.chunks_exact(32).map(|h| h.try_into().unwrap());
+                    let found = changer.find(&hashes.collect::<Vec<Hash>>()).await;
+                    found.map(|all| Some(all.into_iter().map(u8::from).collect()))
+                }
+                ChunkCall::Read => match data[..].try_into() {
+                    Ok(hash) => changer.read(&hash).await,
+                    Err(_) => Err(CoreError::malformed("not a hash")),
+                },
+                ChunkCall::Stored { path } => {
+                    let stored = changer.stored(&path, &unlist(&data)).await;
+                    stored.map(|()| None)
+                }
+            };
+            match answer {
+                Ok(Some(data)) => write(&mut stream, &ChunkAnswer::Data, &data).await?,
+                Ok(None) => write(&mut stream, &ChunkAnswer::None, &[]).await?,
+                Err(e) => write(&mut stream, &ChunkAnswer::Error(e.to_string()), &[]).await?,
+            }
+        }
+    }
+
+    /// FileShare's side.
+    pub async fn ask(
+        stream: &mut Stream,
+        call: &ChunkCall,
+        data: &[u8],
+    ) -> io::Result<std::result::Result<Option<Vec<u8>>, String>> {
+        write(stream, call, data).await?;
+        let (answer, data) = read(stream).await?;
+        Ok(match answer {
+            ChunkAnswer::Data => Ok(Some(data)),
+            ChunkAnswer::None => Ok(None),
+            ChunkAnswer::Error(why) => Err(why),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChunkCall {
+    #[serde(rename = "chunk.pack")]
+    Pack(Piece),
+    #[serde(rename = "chunk.unpack")]
+    Unpack(Piece),
+    #[serde(rename = "chunk.find")]
+    Find,
+    #[serde(rename = "chunk.read")]
+    Read,
+    #[serde(rename = "chunk.stored")]
+    Stored { path: PathBuf },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChunkAnswer {
+    /// It's what follows.
+    Data,
+    None,
+    Error(String),
+}
+
+/// What a program says: one of these bytes, how long it is (four bytes,
+/// big-endian), and that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ProgramSays {
+    Out = 1,
+    Err = 2,
+    /// The last: its exit code (four bytes, big-endian), or nothing if it was
+    /// killed.
+    Exit = 3,
+}
+
+/// Run a program of the user's with `input`, and wait for it. It starts in the
+/// module's own folder; the files the module has are where they are for it
+/// too.
+pub async fn run_program(program: &str, args: &[&str], input: &[u8]) -> io::Result<ProgramRan> {
+    let what = Open::Run {
+        program: program.into(),
+        args: args.iter().map(|a| a.to_string()).collect(),
+    };
+    let (mut from, mut to) = tokio::io::split(open(&what).await?);
+    let feed = async {
+        // It may not want all of it.
+        let _ = to.write_all(input).await;
+        let _ = to.shutdown().await;
+        std::future::pending::<()>().await
+    };
+    let listen = async {
+        let mut ran = ProgramRan::default();
+        loop {
+            let kind = from.read_u8().await?;
+            let mut said = vec![0; from.read_u32().await? as usize];
+            from.read_exact(&mut said).await?;
+            match kind {
+                k if k == ProgramSays::Out as u8 => ran.out.extend(said),
+                k if k == ProgramSays::Err as u8 => ran.err.extend(said),
+                _ => {
+                    ran.code = said[..].try_into().ok().map(i32::from_be_bytes);
+                    return Ok(ran);
+                }
+            }
+        }
+    };
+    tokio::select! {
+        ran = listen => ran,
+        () = feed => unreachable!(),
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProgramRan {
+    /// None if it was killed.
+    pub code: Option<i32>,
+    pub out: Vec<u8>,
+    pub err: Vec<u8>,
 }
 
 /// Answer FileShare until it's done with us.
@@ -950,9 +1374,14 @@ impl Service for dyn Guest {
             methods::RESUME => self.resume(id()?).await?,
             methods::RETRY => self.retry(id()?).await?,
             methods::REMOVE => self.remove(id()?).await?,
-            CALL => {
-                let Call { method, params } = parse_params(&req.params)?;
-                return self.call(&method, params).await;
+            CALL => return self.call_from(parse_params(&req.params)?).await,
+            STREAM => {
+                let Streamed { call, door } = parse_params(&req.params)?;
+                self.stream(call, open(&Open::Door(door)).await?).await?;
+            }
+            method @ (PREPARE | FINISH | BEGIN | CHUNKS) => {
+                let changer = self.changer().ok_or_else(|| unknown(method))?;
+                return change(changer, method, &req.params).await;
             }
             other => {
                 let finds = self.discovery().filter(|_| other.starts_with("discovery."));
@@ -964,19 +1393,29 @@ impl Service for dyn Guest {
     }
 }
 
+/// Whether a module may send this, with where its files really are.
+pub type MaySend = Box<dyn Fn(SendParams) -> Result<SendParams> + Send + Sync>;
+
 /// FileShare's end of [`Open::Fileshare`], for the module `about`.
 pub async fn serve_fileshare(
     stream: Stream,
     about: Manifest,
     backend: Arc<dyn Backend>,
+    may_send: MaySend,
 ) -> Result<()> {
     let (_never, shutdown) = watch::channel(false);
-    serve_stream(stream, Arc::new(Limited { about, backend }), shutdown).await
+    let limited = Limited {
+        about,
+        backend,
+        may_send,
+    };
+    serve_stream(stream, Arc::new(limited), shutdown).await
 }
 
 struct Limited {
     about: Manifest,
     backend: Arc<dyn Backend>,
+    may_send: MaySend,
 }
 
 impl Limited {
@@ -1006,6 +1445,22 @@ impl Service for Limited {
         let id = req.params.get("id").and_then(|id| id.as_str());
         if [SIGN, LINK, REACHABLE].contains(&method) && id != Some(&*self.about.id) {
             return Err(IpcError::InvalidParams("that's another module's id".into()));
+        }
+        if method == CALL {
+            let id = id.unwrap_or_default();
+            if !self.about.may_call(id) {
+                let why = format!("{} may not use the module {id:?}", self.about.name);
+                return Err(IpcError::Protocol(why));
+            }
+            let mut req = req.clone();
+            req.params["from"] = self.about.id.clone().into();
+            return dispatch_inner(&*self.backend, &req).await;
+        }
+        if method == methods::SEND {
+            let mut req = req.clone();
+            let what = (self.may_send)(parse_params(&req.params)?)?;
+            req.params = serde_json::to_value(what)?;
+            return dispatch_inner(&*self.backend, &req).await;
         }
         dispatch_inner(&*self.backend, req).await
     }
@@ -1049,16 +1504,29 @@ impl GuestLink {
         method: &str,
         params: impl Serialize,
     ) -> Result<R> {
+        self.call_within(Duration::from_secs(30), method, params)
+            .await
+    }
+
+    /// [`Self::call`] for what may take longer.
+    pub async fn call_within<R: DeserializeOwned>(
+        &self,
+        within: Duration,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<R> {
         let asks = |f: &&Function| f.of == Of::Module && f.name == method;
-        let takes = FUNCTIONS.iter().find(asks).and_then(|f| f.capability);
-        if let Some(what) = takes.filter(|c| !self.about.can(*c)) {
+        let f = FUNCTIONS.iter().find(asks);
+        if let Some(what) = f
+            .filter(|f| !self.about.takes_part(f))
+            .and_then(|f| f.capabilities.first())
+        {
             let (first, rest) = what.says().split_at(1);
             let why = format!("{} can't {}{rest}.", self.about.name, first.to_lowercase());
             return Err(IpcError::Protocol(why));
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let params = serde_json::to_value(params)?;
-        let within = Duration::from_secs(30);
         let answer = self.conn.call_value(id.into(), method, params, within);
         Ok(serde_json::from_value(answer.await?)?)
     }
@@ -1236,6 +1704,7 @@ mod tests {
         let settings = ModuleSettings {
             name: "Laptop".into(),
             download_dir: "/tmp".into(),
+            folders: Vec::new(),
         };
         let can = [Capability::Send, Capability::Connect];
         let about = Manifest::built_in("echo", Kind::Transfer, "Echo", "", &can);
@@ -1247,8 +1716,7 @@ mod tests {
         let send = SendParams {
             to: "echo://me".into(),
             paths: vec!["/a.txt".into()],
-            message: None,
-            from_identity: None,
+            ..SendParams::default()
         };
         let sent: TransferSummary = link.call(methods::SEND, send).await.unwrap();
         assert_eq!(sent.peer_fingerprint, "echo://me");

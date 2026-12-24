@@ -6,7 +6,7 @@
 //! None of this can damage a file: what arrives is checked against the signed
 //! manifest after everything was undone.
 
-use super::{meter, ChunkOutcome, Io, Node, SessCtx, FEAT_KNOWN};
+use super::{meter, unique_path, ChunkOutcome, Io, Node, SessCtx, FEAT_KNOWN};
 use crate::{
     id::PeerId,
     manifest::{
@@ -39,8 +39,8 @@ const FOUND_WITHIN: Duration = Duration::from_secs(10);
 pub struct About {
     pub id: TransferId,
     pub role: Role,
-    /// The other device.
-    pub peer: PeerId,
+    /// The other device; none if it's something else, that a module sends to.
+    pub peer: Option<PeerId>,
     pub files: Vec<Named>,
     /// What this changer [`says`](Changer::says) over there; `None` if that
     /// device doesn't have it.
@@ -56,7 +56,7 @@ impl About {
         Self {
             id: m.transfer_id,
             role,
-            peer,
+            peer: Some(peer),
             files: m.files.iter().map(named).collect(),
             theirs: None,
         }
@@ -83,6 +83,7 @@ pub struct Piece {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Does {
     pub before: bool,
+    pub after: bool,
     pub pack: bool,
     pub keep: bool,
 }
@@ -126,6 +127,18 @@ pub trait Changer: Send + Sync {
         not_mine()
     }
 
+    /// Files arrived, and are the module's to change. For each, the one there
+    /// should be now: the same, or one (or a folder) in the folder `out` that
+    /// takes its place. What else is in `out` is put next to them.
+    async fn after(
+        &self,
+        _about: &About,
+        _files: Vec<PathBuf>,
+        _out: &Path,
+    ) -> Result<Vec<PathBuf>> {
+        not_mine()
+    }
+
     /// Whether to change the chunks of this transfer: asked of the sender
     /// before the first, and told to the receiver. An error ends it, and says
     /// why: when the other device lacks what can't be done without, say.
@@ -147,8 +160,8 @@ pub trait Changer: Send + Sync {
     async fn read(&self, _chunk: &Hash) -> Result<Option<Vec<u8>>> {
         not_mine()
     }
-    /// A file arrived whole, made of these chunks: where each begins, how
-    /// long it is, and its hash.
+    /// A file arrived, made of these chunks: where each begins, how long it
+    /// is, and its hash. It may be moved or changed after this returns.
     async fn stored(&self, _file: &Path, _chunks: &[(u64, u32, Hash)]) -> Result<()> {
         not_mine()
     }
@@ -199,8 +212,27 @@ impl Changers {
         self.changed.subscribe()
     }
 
+    /// Files arrived: have those that want to change them do so. Where each is
+    /// now, and what went wrong; the files stay as they are then.
+    pub async fn after(
+        &self,
+        about: &About,
+        mut files: Vec<PathBuf>,
+    ) -> (Vec<PathBuf>, Vec<String>) {
+        let mut problems = Vec::new();
+        for c in self.all() {
+            if !c.does().after || !c.always() {
+                continue;
+            }
+            if let Err(e) = after(&*c, about, &mut files).await {
+                problems.push(of(&*c)(e).to_string());
+            }
+        }
+        (files, problems)
+    }
+
     /// The names of those that change what's sent without choosing.
-    pub(super) fn usual(&self) -> Vec<String> {
+    pub fn usual(&self) -> Vec<String> {
         let all = self.all();
         let usual = all.iter().filter(|c| c.always() && !c.optional());
         usual.map(|c| c.name().to_string()).collect()
@@ -387,7 +419,7 @@ impl Node {
         mut about: About,
         names: &[String],
     ) -> Result<Vec<Arc<dyn Changer>>> {
-        let theirs = self.theirs(&about.peer);
+        let theirs = about.peer.map(|p| self.theirs(&p)).unwrap_or_default();
         let mut all = self.inner.changers.all();
         all.retain(|c| c.optional() && c.does().pack);
         for name in names {
@@ -551,17 +583,11 @@ impl Node {
             if !c.does().before {
                 continue;
             }
-            let out = made.join(&name);
-            std::fs::create_dir_all(&out)?;
-            let named = |s: &SourceFile| Named {
-                name: s.rel.clone(),
-                size: std::fs::metadata(&s.path).map_or(0, |m| m.len()),
-            };
-            let about = About {
+            let mut about = About {
                 id,
                 role: Role::Sender,
-                peer: pending.peer,
-                files: sources.iter().map(named).collect(),
+                peer: Some(pending.peer),
+                files: Vec::new(),
                 theirs: self.theirs(&pending.peer).remove(&name),
             };
             let cancelled = async {
@@ -570,16 +596,14 @@ impl Node {
                 }
             };
             let new = tokio::select! {
-                new = c.before(&about, sources.clone(), &out) => new.map_err(of(&*c))?,
+                new = before(&*c, &mut about, sources, &made) => new?,
                 () = cancelled => {
                     let _ = std::fs::remove_dir_all(&made);
                     return Err(Error::Cancelled("cancelled while preparing".into()));
                 }
             };
-            check(&new, &sources, &out).map_err(of(&*c))?;
             changed = true;
             sources = new;
-            let _ = std::fs::remove_dir(&out);
         }
         let _ = std::fs::remove_dir(&made);
         if let Some(p) = self.inner.st.lock().unwrap().preparing.get_mut(&id) {
@@ -596,6 +620,54 @@ impl Node {
             self.emit_update(&id);
         }
         Ok(packs)
+    }
+
+    /// All files of a transfer arrived: changers may have them now.
+    pub(super) fn received(&self, id: &TransferId) {
+        let (about, files) = {
+            let st = self.inner.st.lock().unwrap();
+            let Some(t) = st.transfers.get(id) else {
+                return;
+            };
+            let finished = t.rec.finished.iter().enumerate();
+            let files = finished.filter_map(|(i, p)| Some((i, p.clone()?)));
+            let (at, files): (Vec<usize>, Vec<PathBuf>) = files.unzip();
+            let mut about = About::of(&t.manifest, Role::Receiver, t.rec.peer);
+            about.files = at.iter().map(|&i| about.files[i].clone()).collect();
+            (about, (at, files))
+        };
+        let (node, (at, files)) = (self.clone(), files);
+        let mut keepers = self.inner.changers.all();
+        keepers.retain(|c| c.does().keep);
+        tokio::spawn(async move {
+            // As they were sent, before anything changes them.
+            for (&i, path) in at.iter().zip(&files) {
+                for k in &keepers {
+                    let chunks = node.chunks(&about.id, i as u32);
+                    if let Err(e) = k.stored(path, &chunks).await {
+                        tracing::warn!("{}: {e}", k.name());
+                    }
+                }
+            }
+            let (now, problems) = node.inner.changers.after(&about, files.clone()).await;
+            for message in problems {
+                node.emit(super::Event::Warning {
+                    id: Some(about.id),
+                    peer: about.peer,
+                    message,
+                });
+            }
+            if now == files {
+                return;
+            }
+            if let Some(t) = node.inner.st.lock().unwrap().transfers.get_mut(&about.id) {
+                for (i, path) in at.into_iter().zip(now) {
+                    t.rec.finished[i] = Some(path);
+                }
+                t.touch(node.inner.store.as_ref());
+            }
+            node.emit_update(&about.id);
+        });
     }
 
     /// Files whose chunks just became known: those someone here has needn't
@@ -682,38 +754,88 @@ impl Node {
         Some(out)
     }
 
-    /// Tell who keeps chunks of a file that arrived.
-    pub(super) fn stored(&self, id: &TransferId, file: u32, path: &Path) {
-        let mut keepers = self.inner.changers.all();
-        keepers.retain(|c| c.does().keep);
-        if keepers.is_empty() {
-            return;
-        }
-        let chunks = {
-            let st = self.inner.st.lock().unwrap();
-            let Some(t) = st.transfers.get(id) else {
-                return;
-            };
-            let hashes = t
-                .files
-                .get(file as usize)
-                .and_then(|f| f.as_ref()?.hashes.as_ref());
-            let all = hashes.into_iter().flatten().enumerate();
-            let place = |(i, h): (usize, &Hash)| {
-                let (at, len) = t.chunk_span(file as usize, i as u64)?;
-                Some((at, len, *h))
-            };
-            all.filter_map(place).collect::<Vec<_>>()
+    /// The chunks a file was made of.
+    fn chunks(&self, id: &TransferId, file: u32) -> Vec<(u64, u32, Hash)> {
+        let st = self.inner.st.lock().unwrap();
+        let Some(t) = st.transfers.get(id) else {
+            return Vec::new();
         };
-        let path = path.to_owned();
-        tokio::spawn(async move {
-            for k in keepers {
-                if let Err(e) = k.stored(&path, &chunks).await {
-                    tracing::warn!("{}: {e}", k.name());
-                }
-            }
-        });
+        let known = t.files.get(file as usize).and_then(|f| f.as_ref());
+        let hashes = known.and_then(|f| f.hashes.as_ref());
+        let place = |(i, h): (usize, &Hash)| {
+            let (at, len) = t.chunk_span(file as usize, i as u64)?;
+            Some((at, len, *h))
+        };
+        let all = hashes.into_iter().flatten().enumerate();
+        all.filter_map(place).collect()
     }
+}
+
+/// Have a changer change files that will be sent. What it makes goes into a
+/// folder in `made`.
+pub async fn before(
+    c: &dyn Changer,
+    about: &mut About,
+    sources: Vec<SourceFile>,
+    made: &Path,
+) -> Result<Vec<SourceFile>> {
+    let out = made.join(c.name());
+    std::fs::create_dir_all(&out)?;
+    let named = |s: &SourceFile| Named {
+        name: s.rel.clone(),
+        size: std::fs::metadata(&s.path).map_or(0, |m| m.len()),
+    };
+    about.files = sources.iter().map(named).collect();
+    let new = c.before(about, sources.clone(), &out).await;
+    let new = new.map_err(of(c))?;
+    check(&new, &sources, &out).map_err(of(c))?;
+    // If it made nothing.
+    let _ = std::fs::remove_dir(&out);
+    Ok(new)
+}
+
+/// Have a changer change files that arrived.
+async fn after(c: &dyn Changer, about: &About, files: &mut [PathBuf]) -> Result<()> {
+    let Some(dir) = files.first().and_then(|f| f.parent()) else {
+        return Ok(());
+    };
+    let dir = dir.to_path_buf();
+    let out = dir.join(format!(".fileshare-made-{}-{}", about.id, c.name()));
+    std::fs::create_dir_all(&out)?;
+    let new = c.after(about, files.to_vec(), &out).await;
+    let done = new.and_then(|new| put(new, files, &out, &dir));
+    let _ = std::fs::remove_dir_all(&out);
+    done
+}
+
+/// Put what's in `out` in its place.
+fn put(new: Vec<PathBuf>, files: &mut [PathBuf], out: &Path, dir: &Path) -> Result<()> {
+    let real = std::fs::canonicalize(out)?;
+    let made = |f: &Path| std::fs::canonicalize(f).is_ok_and(|f| f != real && f.starts_with(&real));
+    let known = |(new, old): (&PathBuf, &PathBuf)| (new == old && old.exists()) || made(new);
+    if new.len() != files.len() || !new.iter().zip(&*files).all(known) {
+        return Err(Error::Other("it lost track of the files".into()));
+    }
+    for (new, old) in new.into_iter().zip(files) {
+        let Some(name) = new.file_name().filter(|_| new != *old) else {
+            continue;
+        };
+        if old.file_name() == Some(name) && !new.is_dir() {
+            std::fs::rename(&new, &*old)?;
+            continue;
+        }
+        let to = unique_path(&old.with_file_name(name));
+        std::fs::rename(&new, &to)?;
+        // Unless the module moved it.
+        if old.exists() {
+            std::fs::remove_file(&*old)?;
+        }
+        *old = to;
+    }
+    for left in std::fs::read_dir(out)?.flatten() {
+        std::fs::rename(left.path(), unique_path(&dir.join(left.file_name())))?;
+    }
+    Ok(())
 }
 
 /// A module may only have files sent that it was given, or made.

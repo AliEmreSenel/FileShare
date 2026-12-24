@@ -1042,6 +1042,7 @@ impl Changer for Mask {
     fn does(&self) -> Does {
         Does {
             before: true,
+            after: true,
             pack: true,
             keep: true,
         }
@@ -1069,6 +1070,19 @@ impl Changer for Mask {
             files[0].path = path.clone();
         }
         Ok(files)
+    }
+    async fn after(
+        &self,
+        _: &About,
+        files: Vec<PathBuf>,
+        out: &Path,
+    ) -> fileshare_core::Result<Vec<PathBuf>> {
+        std::fs::write(out.join("note.txt"), "besides")?;
+        let moved = files.into_iter().map(|f| {
+            let to = out.join(format!("got {}", f.file_name().unwrap().to_str().unwrap()));
+            std::fs::rename(f, &to).map(|()| to)
+        });
+        Ok(moved.collect::<std::io::Result<_>>()?)
     }
     async fn begin(&self, about: &About) -> fileshare_core::Result<bool> {
         match about.theirs.as_deref() {
@@ -1134,10 +1148,19 @@ async fn modules_change_files_before_and_on_the_way_and_spare_chunks() {
     for n in [&b.node, &a.node] {
         wait(n, id, 30, "complete", |t| t.status == Status::Completed).await;
     }
-    let got = std::fs::read_to_string(b.dir.join("downloads/changed/a.txt")).unwrap();
+    let text = b.dir.join("downloads/changed/got a.txt");
+    let t = wait(&b.node, id, 10, "moved", |t| {
+        t.files[0].destination.as_ref() == Some(&text)
+    });
+    t.await;
+    let got = std::fs::read_to_string(text).unwrap();
     assert!(got.starts_with("hello ") && got.ends_with("sent with mask\n"));
-    let picture = b.dir.join("downloads/changed/b.jpg");
+    let picture = b.dir.join("downloads/changed/got b.jpg");
     assert_eq!(std::fs::read(&picture).unwrap(), noise);
+    let there_now = std::fs::read_dir(b.dir.join("downloads/changed")).unwrap();
+    let mut there_now: Vec<_> = there_now.map(|f| f.unwrap().file_name()).collect();
+    there_now.sort();
+    assert_eq!(there_now, ["got a.txt", "got b.jpg", "note.txt"]);
     assert!(mask.packed.load(Ordering::Relaxed) > 0);
     // The sender's own file is as it was, and the changed one is gone.
     let own = std::fs::read_to_string(dir.join("a.txt")).unwrap();

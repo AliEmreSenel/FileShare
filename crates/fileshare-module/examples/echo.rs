@@ -1,7 +1,9 @@
-//! A small module: "sends" files by copying them into the folder for
-//! received ones, connects FileShare devices to themselves, finds the one it
-//! runs on, and has methods of its own. FileShare's tests run it, as
-//! WebAssembly (`crates/fileshare-daemon/tests/modules`) and compiled in.
+//! A small module that does a little of everything. It "sends" files by
+//! copying them into the folder for received ones, connects FileShare devices
+//! to themselves, finds the one it runs on, signs texts that are sent and
+//! received, scrambles them on their way, and has methods of its own.
+//! FileShare's tests run it, as WebAssembly
+//! (`crates/fileshare-daemon/tests/modules`) and compiled in.
 
 use fileshare_module::{
     blocking, data,
@@ -10,19 +12,26 @@ use fileshare_module::{
         module::REACHABLE,
         Backend, IpcError, Result, TransferBridge,
     },
-    run, Act, Action, Guest, ModuleSettings, View,
+    open, run, run_program, Act, Action, Call, Guest, ModuleSettings, Open, Stream, View,
 };
 use std::{
-    path::PathBuf,
+    collections::HashMap,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
-use tokio::sync::watch;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::watch,
+};
 
 // What a module needs of FileShare's own types.
 use fileshare_module::core::{
     discovery::{Discovery, SignedPeerRecord},
-    engine::{Event, TransferSummary},
-    manifest::TransferId,
+    engine::{
+        change::{About, Changer, Does, Piece},
+        Event, TransferSummary,
+    },
+    manifest::{Hash, SourceFile, TransferId},
     store::Status,
     transport::{Link, LinkInfo},
     PeerId,
@@ -35,6 +44,7 @@ struct Echo {
     runs: usize,
     fileshare: OnceLock<Arc<dyn Backend>>,
     published: Published,
+    signs: Arc<Signs>,
 }
 
 /// What this device let others know of itself.
@@ -57,6 +67,81 @@ impl Discovery for Published {
     }
     async fn nearby(&self) -> Found {
         Ok(self.0.lock().unwrap().iter().cloned().collect())
+    }
+}
+
+/// Changes files between FileShare devices.
+#[derive(Default)]
+struct Signs {
+    /// Chunks it has seen, which aren't sent again.
+    kept: Mutex<HashMap<Hash, Vec<u8>>>,
+}
+
+type Done<T> = fileshare_module::core::Result<T>;
+
+fn scrambled(data: &[u8]) -> Vec<u8> {
+    data.iter().map(|b| b ^ 0x55).collect()
+}
+
+#[async_trait::async_trait]
+impl Changer for Signs {
+    fn name(&self) -> &str {
+        "echo"
+    }
+    // What `module.json` says counts.
+    fn does(&self) -> Does {
+        Does::default()
+    }
+    fn says(&self) -> String {
+        "0x55".into()
+    }
+    fn order(&self) -> i32 {
+        10
+    }
+    async fn before(&self, _: &About, files: Vec<SourceFile>, out: &Path) -> Done<Vec<SourceFile>> {
+        let sign = |mut f: SourceFile| {
+            if f.rel.ends_with(".txt") {
+                let text = std::fs::read_to_string(&f.path)?;
+                f.path = out.join(f.rel.replace('/', "-"));
+                std::fs::write(&f.path, text + ", sent")?;
+            }
+            Ok(f)
+        };
+        files.into_iter().map(sign).collect()
+    }
+    async fn after(&self, _: &About, files: Vec<PathBuf>, _: &Path) -> Done<Vec<PathBuf>> {
+        for f in files
+            .iter()
+            .filter(|f| f.extension() == Some("txt".as_ref()))
+        {
+            let text = std::fs::read_to_string(f)?;
+            std::fs::write(f, text + ", received")?;
+        }
+        Ok(files)
+    }
+    async fn begin(&self, about: &About) -> Done<bool> {
+        Ok(about.theirs.as_deref() == Some("0x55"))
+    }
+    async fn pack(&self, _: &Piece, data: &[u8]) -> Done<Option<Vec<u8>>> {
+        Ok(Some(scrambled(data)))
+    }
+    async fn unpack(&self, _: &Piece, data: &[u8]) -> Done<Vec<u8>> {
+        Ok(scrambled(data))
+    }
+    async fn find(&self, chunks: &[Hash]) -> Done<Vec<bool>> {
+        let kept = self.kept.lock().unwrap();
+        Ok(chunks.iter().map(|c| kept.contains_key(c)).collect())
+    }
+    async fn read(&self, chunk: &Hash) -> Done<Option<Vec<u8>>> {
+        Ok(self.kept.lock().unwrap().get(chunk).cloned())
+    }
+    async fn stored(&self, file: &Path, chunks: &[(u64, u32, Hash)]) -> Done<()> {
+        let data = std::fs::read(file)?;
+        let mut kept = self.kept.lock().unwrap();
+        for &(at, len, hash) in chunks {
+            kept.insert(hash, data[at as usize..][..len as usize].to_vec());
+        }
+        Ok(())
     }
 }
 
@@ -186,11 +271,53 @@ impl Guest for Echo {
         Some(&self.published)
     }
 
-    async fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
-        match method {
-            "seal" => Ok(serde_json::to_value(sealed(params.as_str().unwrap_or("")))?),
+    async fn call_from(&self, call: Call) -> Result<serde_json::Value> {
+        let text = call.params.as_str().unwrap_or("");
+        match call.method.as_str() {
+            "seal" => Ok(serde_json::to_value(sealed(text))?),
+            "who" => Ok(call.from.into()),
+            "run" => {
+                let ran = run_program(text, &[], b"hello").await?;
+                Ok(String::from_utf8_lossy(&ran.out).into())
+            }
+            // Of another module: who it says we are, and what it says when
+            // we talk to it.
+            "meet" => {
+                let fileshare = self.fileshare.get().ok_or(IpcError::Closed)?;
+                let ask = serde_json::json!({ "id": text, "method": "who" });
+                let who = fileshare.call_ext("module.call", ask).await?;
+                let talk = Open::Module {
+                    id: text.into(),
+                    call: Call {
+                        method: "shout".into(),
+                        params: serde_json::Value::Null,
+                        from: None,
+                    },
+                };
+                let mut there = open(&talk).await?;
+                there.write_all(b"hello").await?;
+                there.shutdown().await?;
+                let mut said = String::new();
+                there.read_to_string(&mut said).await?;
+                Ok(serde_json::json!([who, said]))
+            }
             other => Err(IpcError::InvalidParams(format!("no {other}"))),
         }
+    }
+
+    async fn stream(&self, call: Call, mut stream: Stream) -> Result<()> {
+        if call.method != "shout" {
+            return Err(IpcError::InvalidParams(format!("no {}", call.method)));
+        }
+        let mut heard = String::new();
+        stream.read_to_string(&mut heard).await?;
+        stream.write_all(heard.to_uppercase().as_bytes()).await?;
+        stream.shutdown().await?;
+        Ok(())
+    }
+
+    fn changer(&self) -> Option<Arc<dyn Changer>> {
+        Some(self.signs.clone())
     }
 
     /// The other end says what it was called, then repeats what it hears.
@@ -220,10 +347,10 @@ impl Guest for Echo {
 
 async fn work(echo: Arc<Echo>, mut stop: watch::Receiver<bool>) {
     let known = async {
-        let fileshare = fileshare_module::fileshare().await?;
+        let fileshare = Arc::new(fileshare_module::fileshare().await?);
+        let _ = echo.fileshare.set(fileshare.clone());
         let at = serde_json::json!({ "id": "echo", "at": ["me"] });
         fileshare.call_ext(REACHABLE, at).await?;
-        let _ = echo.fileshare.set(Arc::new(fileshare));
         Ok::<_, IpcError>(())
     };
     tokio::select! {
@@ -253,6 +380,7 @@ pub async fn echo() -> Result<()> {
         runs,
         fileshare: OnceLock::new(),
         published: Published::default(),
+        signs: Arc::default(),
     };
     run(Arc::new(echo), work).await
 }

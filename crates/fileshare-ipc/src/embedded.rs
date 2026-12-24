@@ -3,7 +3,7 @@
 use crate::{
     backend::Backend,
     error::{IpcError, Result},
-    protocol::{CodeCreateResult, PeersUpdateParams, StatusResult},
+    protocol::{CodeCreateResult, PeersUpdateParams, SendParams, StatusResult},
     qr::{format_code_qr, format_peer_qr, parse_qr_uri, ParsedQr},
 };
 use async_trait::async_trait;
@@ -89,6 +89,10 @@ pub trait TransferBridge: Send + Sync + 'static {
     async fn list(&self) -> Result<Vec<TransferSummary>>;
     async fn get(&self, id: TransferId) -> Result<TransferSummary>;
     async fn send(&self, to: String, paths: Vec<PathBuf>) -> Result<TransferId>;
+    /// [`Self::send`] with what else the user chose.
+    async fn send_as(&self, p: SendParams) -> Result<TransferId> {
+        self.send(p.to, p.paths).await
+    }
     async fn accept(&self, id: TransferId, dest: Option<PathBuf>) -> Result<()>;
     async fn reject(&self, id: TransferId) -> Result<()>;
     async fn cancel(&self, id: TransferId) -> Result<()>;
@@ -476,23 +480,31 @@ impl Backend for EmbeddedBackend {
         paths: Vec<PathBuf>,
         message: Option<String>,
     ) -> Result<TransferId> {
-        self.send_as(to, paths, message, None).await
+        let p = SendParams {
+            to,
+            paths,
+            message,
+            ..SendParams::default()
+        };
+        self.send_as(p).await
     }
 
-    async fn send_as(
-        &self,
-        to: String,
-        paths: Vec<PathBuf>,
-        message: Option<String>,
-        from_identity: Option<String>,
-    ) -> Result<TransferId> {
-        if paths.is_empty() {
+    async fn send_as(&self, mut p: SendParams) -> Result<TransferId> {
+        if p.paths.is_empty() {
             return Err(IpcError::InvalidParams("paths cannot be empty".into()));
         }
-        let trimmed = to.trim();
-        if let Some(bridge) = self.bridges.iter().find(|b| b.handles(trimmed)) {
-            return bridge.send(trimmed.to_string(), paths).await;
+        p.to = p.to.trim().into();
+        if let Some(bridge) = self.bridges.iter().find(|b| b.handles(&p.to)) {
+            return bridge.send_as(p).await;
         }
+        let SendParams {
+            to,
+            paths,
+            message,
+            from_identity,
+            modules,
+        } = p;
+        let trimmed = to.as_str();
         if let Some((id, _)) = trimmed
             .split_once("://")
             .filter(|(id, _)| *id != "fileshare")
@@ -512,6 +524,7 @@ impl Backend for EmbeddedBackend {
         let opts = SendOptions {
             message,
             chunk_size: None,
+            modules,
         };
         if let Some(ref idb) = self.identity_backend {
             if let Some(res) = idb

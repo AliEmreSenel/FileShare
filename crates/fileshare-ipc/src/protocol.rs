@@ -229,7 +229,7 @@ pub struct TransferIdParams {
     pub id: TransferId,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendParams {
     pub to: String,
     pub paths: Vec<PathBuf>,
@@ -237,6 +237,10 @@ pub struct SendParams {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_identity: Option<String>,
+    /// The modules that may change what's sent, by their ids. Without this,
+    /// those that always do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modules: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

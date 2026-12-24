@@ -6,9 +6,13 @@
 
 use super::wasm::State;
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Component, Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
 };
 use wasmtime::{
     component::{Linker, Resource},
@@ -30,11 +34,14 @@ use wasmtime_wasi::{
 };
 
 #[derive(Default)]
-pub struct Allowed(Mutex<Vec<Entry>>);
+pub struct Allowed {
+    /// By the path that's shown to the module.
+    all: Mutex<HashMap<PathBuf, Entry>>,
+    /// It has the whole disk.
+    everything: AtomicBool,
+}
 
 struct Entry {
-    /// As it's shown to the module.
-    at: PathBuf,
     /// The folder it's in, or that it is.
     dir: PathBuf,
     /// Only this in `dir`.
@@ -90,15 +97,16 @@ impl Allowed {
                 (parent.to_path_buf(), Some(name))
             }
         };
-        let mut all = self.0.lock().unwrap();
-        all.retain(|e| e.at != at || (e.write && !write));
-        all.push(Entry {
-            at: at.clone(),
-            dir,
-            file,
-            write,
-        });
+        let mut all = self.all.lock().unwrap();
+        let had = all.get(&at).is_some_and(|e| e.write && !write);
+        if !had {
+            all.insert(at.clone(), Entry { dir, file, write });
+        }
         Ok(at)
+    }
+
+    pub fn allow_everything(&self) {
+        self.everything.store(true, Ordering::Relaxed);
     }
 
     /// Where `path`, from the top of the disk, really is: a folder, what in
@@ -110,9 +118,13 @@ impl Allowed {
         if !path.components().all(plain) {
             return None;
         }
-        let all = self.0.lock().unwrap();
-        let here = all.iter().filter_map(|e| {
-            let rest = path.strip_prefix(&e.at).ok()?;
+        if self.everything.load(Ordering::Relaxed) {
+            return whole_disk(&path);
+        }
+        let all = self.all.lock().unwrap();
+        let here = path.ancestors().filter_map(|at| {
+            let e = all.get(at)?;
+            let rest = path.strip_prefix(at).ok()?;
             let rest = match &e.file {
                 None if rest.as_os_str().is_empty() => ".",
                 None => rest.to_str()?,
@@ -121,9 +133,45 @@ impl Allowed {
             };
             Some((e, rest.to_string()))
         });
-        let best = here.max_by_key(|(e, _)| (e.write, e.at.as_os_str().len()));
-        best.map(|(e, rest)| (e.dir.clone(), rest, e.write))
+        // The closest of those it may change, or else of all.
+        let here: Vec<_> = here.collect();
+        let best = here.iter().find(|(e, _)| e.write).or(here.first())?;
+        Some((best.0.dir.clone(), best.1.clone(), best.0.write))
     }
+
+    /// What a path of the module's stands for, if it may use it.
+    pub fn real(&self, path: &Path) -> io::Result<PathBuf> {
+        let no = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let inside = path.to_str().and_then(|p| p.strip_prefix('/'));
+        let (dir, rest, _) = inside.and_then(|p| self.find(p)).ok_or_else(no)?;
+        let real = match rest.as_str() {
+            "." => dir.clone(),
+            rest => dir.join(rest),
+        };
+        // Not through a link either.
+        match fs::canonicalize(&real)?.starts_with(&dir) {
+            true => Ok(real),
+            false => Err(no()),
+        }
+    }
+}
+
+/// Where a path is for a module that has the whole disk.
+fn whole_disk(path: &Path) -> Option<(PathBuf, String, bool)> {
+    let rest = path.strip_prefix("/").ok()?;
+    #[cfg(not(windows))]
+    let (top, rest) = (PathBuf::from("/"), rest);
+    #[cfg(windows)]
+    let (top, rest) = {
+        let drive = rest.components().next()?;
+        let top = format!("{}\\", drive.as_os_str().to_str()?);
+        (PathBuf::from(top), rest.strip_prefix(drive).ok()?)
+    };
+    let rest = match rest.to_str()? {
+        "" => ".",
+        rest => rest,
+    };
+    Some((top, rest.into(), true))
 }
 
 type Handle = Resource<Descriptor>;
@@ -295,6 +343,20 @@ mod tests {
         }
         let up = format!("{}/../a.txt", inside(&at("inbox")).unwrap().display());
         assert_eq!(files.find(&up[1..]), None);
+
+        // What it may have FileShare send.
+        fs::write(at("secret"), "s").unwrap();
+        let real = |p: &str| files.real(&inside(&at(p)).unwrap()).ok();
+        assert_eq!(real("a.txt"), Some(at("a.txt")));
+        assert_eq!(real("inbox/sub"), Some(at("inbox").join("sub")));
+        assert_eq!(real("secret"), None);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(at("secret"), at("inbox/link")).unwrap();
+            assert_eq!(real("inbox/link"), None);
+        }
+        files.allow_everything();
+        assert_eq!(real("secret"), Some(at("secret")));
     }
 
     #[cfg(windows)]

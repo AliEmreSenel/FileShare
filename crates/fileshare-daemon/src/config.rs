@@ -1,6 +1,12 @@
 //! Daemon TOML configuration and `config.get` / `config.set` IPC handler.
 
-use fileshare_core::{engine::NodeConfig, store::write_atomic};
+use fileshare_core::{
+    engine::{
+        change::{Zstd, ZSTD},
+        NodeConfig,
+    },
+    store::write_atomic,
+};
 use fileshare_ipc::{ConfigHandler, IpcError, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -25,6 +31,7 @@ pub struct DaemonConfig {
     pub mailbox: MailboxSection,
     pub relay: RelaySection,
     pub bluetooth: BluetoothSection,
+    pub modules: ModulesSection,
     pub logging: LoggingSection,
 }
 
@@ -36,6 +43,21 @@ pub struct DaemonConfig {
 pub struct BluetoothSection {
     /// Take files other devices send over Bluetooth, as offers to accept.
     pub receive: bool,
+}
+
+/// Added modules.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModulesSection {
+    /// Look for newer versions once a day. Those that want nothing more than
+    /// the ones they replace are installed.
+    pub update: bool,
+}
+
+impl Default for ModulesSection {
+    fn default() -> Self {
+        Self { update: true }
+    }
 }
 
 /// Peer relays: using other people's relays, and serving as one.
@@ -366,7 +388,6 @@ impl DaemonConfig {
         nc.max_inflight = self.node.max_inflight.max(1);
         nc.keep_partial_on_cancel = self.node.keep_partial_on_cancel;
         nc.max_sessions_per_peer = self.node.max_sessions_per_peer.max(1);
-        nc.compress = self.node.compress;
         nc.dedup = self.node.dedup;
         nc.chunking = self.node.chunking;
         nc.request_timeout = Duration::from_secs(20);
@@ -414,6 +435,12 @@ impl DaemonConfigHandler {
 
 /// Push the settings a running node can take without a restart.
 pub fn apply_live(cfg: &DaemonConfig, node: &fileshare_core::engine::Node) {
+    let changers = node.changers();
+    match (cfg.node.compress, changers.get(ZSTD).is_some()) {
+        (true, false) => changers.add(Arc::new(Zstd)),
+        (false, true) => changers.remove(ZSTD),
+        _ => {}
+    }
     node.set_rate_limits(cfg.rate_limits());
     node.set_pause_on_metered(cfg.pause_on_metered());
     match cfg.node.metered {

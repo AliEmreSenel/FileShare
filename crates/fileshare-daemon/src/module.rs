@@ -9,7 +9,7 @@ use crate::{config::DaemonConfig, module_host::Runs};
 use async_trait::async_trait;
 use fileshare_core::{
     discovery::{Discovery, DiscoverySet},
-    engine::{Node, NodeBuilder},
+    engine::{change::Changers, Node, NodeBuilder},
     transport::{Address, Transport},
     Identity, Result,
 };
@@ -96,6 +96,9 @@ pub struct Setup {
     pub backend: BackendSlot,
     /// Becomes `true` when the daemon stops.
     pub shut: watch::Receiver<bool>,
+    /// What changes files that are sent and received. More can be added, and
+    /// removed, at any time.
+    pub changers: Arc<Changers>,
     transports: Vec<Arc<dyn Transport>>,
     discoveries: Vec<Arc<dyn Discovery>>,
     addresses: Vec<Address>,
@@ -122,6 +125,7 @@ impl Setup {
             node: NodeSlot::default(),
             backend: BackendSlot::default(),
             shut,
+            changers: Arc::default(),
             transports: Vec::new(),
             discoveries: Vec::new(),
             addresses: Vec::new(),
@@ -225,7 +229,7 @@ impl Setup {
         for a in self.addresses.drain(..) {
             builder = builder.advertise(a);
         }
-        let node = builder.start().await?;
+        let node = builder.changers(self.changers.clone()).start().await?;
         let _ = self.node.set(node.clone());
         let tasks = self.runners.drain(..);
         let tasks = tasks

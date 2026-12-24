@@ -14,22 +14,28 @@ use crate::{
 };
 use async_trait::async_trait;
 use fileshare_core::{
-    engine::{Event, TransferSummary},
+    engine::{
+        change::{About, Changers, Named},
+        Event, TransferSummary,
+    },
     manifest::TransferId,
     store::Status,
     transport::Address,
+    wire::Role,
     Identity,
 };
 use fileshare_ipc::{
     codes, methods,
-    module::{self, doors, Capability, Guest, GuestLink, Manifest, ModuleSettings, Stream, View},
+    module::{
+        self, doors, Capability, Guest, GuestLink, Manifest, ModuleSettings, Need, Stream, View,
+    },
     AcceptParams, IpcError, MethodHandler, Result, SendParams, TransferBridge, TransferIdParams,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, RwLock, Weak},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -38,18 +44,23 @@ use tokio::{
     time::timeout,
 };
 
+mod change;
+mod choice;
 mod desk;
 mod files;
+mod helper;
 mod link;
 mod package;
 mod running;
 mod wasm;
 
+use change::{Changing, Made};
+use choice::{Choice, Chosen};
 use desk::Desk;
 
 /// How long a module has to finish up when told to stop.
 const STOP_WITHIN: Duration = Duration::from_secs(3);
-/// How long one has to start.
+/// How long one has to start, and those that call it wait for it.
 const START_WITHIN: Duration = Duration::from_secs(30);
 /// How often the configuration is compared with what a module was told.
 const TICK: Duration = Duration::from_secs(2);
@@ -70,6 +81,9 @@ struct Shared {
     node: NodeSlot,
     /// Where this device can be reached through each.
     reachable: Mutex<HashMap<String, Vec<Address>>>,
+    /// Where those that change files take part.
+    changers: Arc<Changers>,
+    host: Weak<Modules>,
     shut: watch::Receiver<bool>,
 }
 
@@ -119,6 +133,7 @@ pub(crate) enum Runs {
 struct Running {
     manifest: Manifest,
     runs: Runs,
+    chosen: Chosen,
     slot: Arc<Mutex<Slot>>,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
@@ -133,13 +148,19 @@ pub struct Modules {
     /// Those that run, by their id.
     all: Mutex<BTreeMap<String, Running>>,
     fetched: package::Fetched,
+    helped: Mutex<HashMap<String, helper::Helped>>,
 }
 
 /// Take care of the modules: those built in, which are registered by now, the
 /// ones in the folder `bundled`, which came with the app, and added ones.
 pub(crate) fn host(setup: &mut Setup, bundled: Option<PathBuf>) {
-    let modules = Arc::new(Modules {
+    // Of transfers that were cut short.
+    let made = setup.config().resolve_dirs().1.join(change::MADE);
+    let _ = std::fs::remove_dir_all(made);
+    let modules = Arc::new_cyclic(|host| Modules {
         shared: Arc::new(Shared {
+            host: host.clone(),
+            changers: setup.changers.clone(),
             dir: setup.state_dir.join("modules"),
             backend: setup.backend.clone(),
             cfg: setup.config.clone(),
@@ -154,6 +175,7 @@ pub(crate) fn host(setup: &mut Setup, bundled: Option<PathBuf>) {
         bundled,
         all: Mutex::default(),
         fetched: Default::default(),
+        helped: Mutex::default(),
     });
     setup.transport(link::ThroughModules(modules.clone()));
     setup.discovery(Arc::new(link::ThroughModules(modules.clone())));
@@ -166,6 +188,8 @@ pub(crate) fn host(setup: &mut Setup, bundled: Option<PathBuf>) {
             }
         }
         modules.launch_added();
+        #[cfg(not(feature = "app-store"))]
+        modules.keep_up_to_date().await;
     });
 }
 
@@ -173,9 +197,13 @@ impl Modules {
     fn launch(&self, manifest: Manifest, runs: Runs) {
         let (stop, stopped) = watch::channel(false);
         let slot = Arc::<Mutex<Slot>>::default();
+        let choice = Choice::load(&self.shared.dir, &manifest.id);
+        let allowed = choice.allows(&manifest);
+        let chosen = Arc::new(RwLock::new(choice));
         let run = keep_running(
             self.shared.clone(),
-            manifest.clone(),
+            allowed,
+            chosen.clone(),
             runs.clone(),
             slot.clone(),
             stopped,
@@ -184,6 +212,7 @@ impl Modules {
         let entry = Running {
             manifest,
             runs,
+            chosen,
             slot,
             stop,
             task: tokio::spawn(run),
@@ -201,6 +230,72 @@ impl Modules {
             let starting = format!("{} is starting.", p.manifest.name);
             IpcError::Protocol(slot.problem.clone().unwrap_or(starting))
         })
+    }
+
+    /// The same, for those who can wait for it to start.
+    async fn ready(&self, id: &str) -> Result<Arc<Live>> {
+        let until = Instant::now() + START_WITHIN;
+        loop {
+            let link = self.link(id);
+            let starting = {
+                let all = self.all.lock().unwrap();
+                all.get(id)
+                    .is_some_and(|p| p.slot.lock().unwrap().problem.is_none())
+            };
+            if link.is_ok() || !starting || Instant::now() > until {
+                return link;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// What's running under this id.
+    fn running(&self, id: &str) -> Result<(Manifest, Runs)> {
+        let all = self.all.lock().unwrap();
+        let p = all.get(id);
+        p.map(|p| (p.manifest.clone(), p.runs.clone()))
+            .ok_or_else(|| IpcError::NotFound(format!("There's no module {id:?}.")))
+    }
+
+    /// A stream to the module `id`, for the one called `from`.
+    async fn stream(&self, id: &str, from: &str, mut call: module::Call) -> Result<Stream> {
+        let link = self.ready(id).await?;
+        call.from = Some(from.into());
+        let (door, arrival) = doors::expect();
+        let asked = link.call::<bool>(module::STREAM, module::Streamed { call, door });
+        let arrival = arrival.come();
+        tokio::pin!(asked, arrival);
+        // It may do its work before it answers.
+        tokio::select! {
+            there = &mut arrival => Ok(there?),
+            answer = &mut asked => {
+                answer?;
+                Ok(arrival.await?)
+            }
+        }
+    }
+
+    /// Change what the user chose for a module.
+    async fn choose(&self, id: &str, choose: impl FnOnce(&mut Choice)) -> Result<()> {
+        // Not while it's being replaced.
+        let _busy = self.fetched.lock().await;
+        let (manifest, runs) = self.running(id)?;
+        let chosen = self.all.lock().unwrap()[id].chosen.clone();
+        let before = chosen.read().unwrap().clone();
+        let mut now = before.clone();
+        choose(&mut now);
+        let same = |a: &Choice, b: &Choice| (a.trusted, &a.folders) == (b.trusted, &b.folders);
+        let restart = !same(&before, &now);
+        if restart {
+            self.shared.idle(&manifest)?;
+        }
+        now.save(&self.shared.dir, id)?;
+        *chosen.write().unwrap() = now;
+        if restart {
+            self.halt(id).await;
+            self.launch(manifest, runs);
+        }
+        Ok(())
     }
 
     fn those_that_can(&self, what: Capability) -> Vec<String> {
@@ -225,29 +320,36 @@ impl Modules {
     // ---- IPC ----------------------------------------------------------------
 
     async fn list(&self) -> Vec<Listed> {
-        let about = |p: &Running| (p.manifest.clone(), !matches!(p.runs, Runs::Added(_)));
+        let about = |p: &Running| {
+            let choice = p.chosen.read().unwrap().clone();
+            (p.manifest.clone(), p.runs.clone(), choice)
+        };
         let running: Vec<_> = self.all.lock().unwrap().values().map(about).collect();
-        let views = running.into_iter().map(|(manifest, built_in)| async move {
-            let view = match self.link(&manifest.id) {
-                Ok(link) => timeout(Duration::from_secs(5), link.call(module::VIEW, ()))
-                    .await
-                    .unwrap_or(Err(IpcError::Timeout)),
-                Err(e) => Err(e),
-            };
-            let view = view.unwrap_or_else(|e| View {
-                problem: Some(match e {
-                    IpcError::Timeout => format!("{} isn't answering.", manifest.name),
-                    e => e.to_string(),
-                }),
-                ..View::default()
+        let views = running
+            .into_iter()
+            .map(|(manifest, runs, choice)| async move {
+                let view = match self.link(&manifest.id) {
+                    Ok(link) => timeout(Duration::from_secs(5), link.call(module::VIEW, ()))
+                        .await
+                        .unwrap_or(Err(IpcError::Timeout)),
+                    Err(e) => Err(e),
+                };
+                let view = view.unwrap_or_else(|e| View {
+                    problem: Some(match e {
+                        IpcError::Timeout => format!("{} isn't answering.", manifest.name),
+                        e => e.to_string(),
+                    }),
+                    ..View::default()
+                });
+                Listed {
+                    helper: self.helper(&manifest, &runs),
+                    manifest,
+                    built_in: !matches!(runs, Runs::Added(_)),
+                    on: true,
+                    choice: Some(choice),
+                    view,
+                }
             });
-            Listed {
-                manifest,
-                built_in,
-                on: true,
-                view,
-            }
-        });
         let mut all = futures::future::join_all(views).await;
         let cfg = self.shared.cfg.read().unwrap();
         let quiet = self.built_in.iter().filter(|b| b.runs.is_none());
@@ -255,6 +357,8 @@ impl Modules {
             manifest: b.module.about(),
             built_in: true,
             on: b.module.on(&cfg),
+            choice: None,
+            helper: None,
             view: View::default(),
         }));
         all.sort_by_key(|m| m.manifest.kind);
@@ -276,17 +380,45 @@ impl Shared {
                 .or_else(fileshare_ipc::hostname)
                 .unwrap_or_else(|| "FileShare".into()),
             download_dir: c.resolve_dirs().1,
+            folders: Vec::new(),
         }
     }
 
-    /// The settings as an added module gets them, with leave to use them.
-    fn settings_for(&self, desk: Option<&Desk>) -> Result<ModuleSettings> {
+    /// The settings as a module gets them, with leave to use them.
+    fn settings_for(
+        &self,
+        about: &Manifest,
+        chosen: &Chosen,
+        desk: Option<&Desk>,
+    ) -> Result<ModuleSettings> {
         let mut s = self.settings();
+        if about.needs.contains(&Need::Folders) {
+            s.folders = chosen.read().unwrap().folders.clone();
+        }
         if let Some(desk) = desk {
+            if about.needs.contains(&Need::Disk) {
+                desk.files.allow_everything();
+            }
             std::fs::create_dir_all(&s.download_dir)?;
             s.download_dir = desk.files.allow(&s.download_dir, true)?;
+            // One may be on a disk that isn't there now.
+            let folders = s.folders.iter().map(|f| desk.files.allow(f, true));
+            s.folders = folders.filter_map(std::io::Result::ok).collect();
         }
         Ok(s)
+    }
+
+    /// Whether a module may be stopped now: an error says why not.
+    fn idle(&self, module: &Manifest) -> Result<()> {
+        let all = self.transfers.lock().unwrap();
+        let mut its = all.values().flatten().filter(|(m, _)| *m == module.id);
+        let runs =
+            |t: &TransferSummary| !t.status.is_terminal() && t.status != Status::AwaitingDecision;
+        if its.any(|(_, t)| runs(t)) {
+            let why = "is transferring files. Try again when that's done.";
+            return Err(IpcError::Protocol(format!("{} {why}", module.name)));
+        }
+        Ok(())
     }
 
     /// Tell others that this device can be reached there through `module`.
@@ -313,8 +445,54 @@ impl Shared {
         self.transfers.lock().unwrap().get(&id)?.clone()
     }
 
+    /// Files came in through a module: others may change them now.
+    fn received(self: &Arc<Self>, t: TransferSummary) {
+        let all = self.changers.all();
+        if !all.iter().any(|c| c.does().after && c.always()) {
+            return;
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            let there = |(i, f): (usize, &fileshare_core::engine::FileSummary)| {
+                let named = Named {
+                    name: f.path.clone(),
+                    size: f.size,
+                };
+                Some((i, named, f.destination.clone()?))
+            };
+            let all: Vec<_> = t.files.iter().enumerate().filter_map(there).collect();
+            let files: Vec<PathBuf> = all.iter().map(|(_, _, at)| at.clone()).collect();
+            let about = About {
+                id: t.id,
+                role: Role::Receiver,
+                peer: None,
+                files: all.iter().map(|(_, named, _)| named.clone()).collect(),
+                theirs: None,
+            };
+            let (now, problems) = me.changers.after(&about, files.clone()).await;
+            for message in problems {
+                let _ = me.events.send(Event::Warning {
+                    id: Some(t.id),
+                    peer: None,
+                    message,
+                });
+            }
+            if now == files {
+                return;
+            }
+            let mut known = me.transfers.lock().unwrap();
+            if let Some(Some((_, t))) = known.get_mut(&t.id) {
+                for ((i, ..), at) in all.iter().zip(now) {
+                    t.files[*i].destination = Some(at);
+                }
+                let transfer = t.clone();
+                let _ = me.events.send(Event::TransferUpdated { transfer });
+            }
+        });
+    }
+
     /// Something happened to a transfer of `module`.
-    fn saw(&self, module: &str, mut ev: Event) {
+    fn saw(self: &Arc<Self>, module: &str, mut ev: Event) {
         // Added modules have a way of their own to write paths on Windows.
         let outside = |p: &mut PathBuf| *p = files::outside(p);
         match &mut ev {
@@ -332,9 +510,14 @@ impl Shared {
                 let known = all
                     .entry(transfer.id)
                     .or_insert_with(|| Some((module.to_string(), transfer.clone())));
-                match known {
-                    Some((_, summary)) => *summary = transfer.clone(),
-                    None => return,
+                let Some((_, summary)) = known else {
+                    return;
+                };
+                let before = std::mem::replace(summary, transfer.clone());
+                if (transfer.role, &transfer.status) == (Role::Receiver, &Status::Completed)
+                    && before.status != Status::Completed
+                {
+                    self.received(transfer.clone());
                 }
             }
             Event::Progress {
@@ -384,10 +567,12 @@ impl Shared {
     }
 }
 
-/// Run a module until told to stop, again whenever it ends.
+/// Run a module until told to stop, again whenever it ends. `manifest` has
+/// what it's allowed.
 async fn keep_running(
     shared: Arc<Shared>,
     manifest: Manifest,
+    chosen: Chosen,
     runs: Runs,
     slot: Arc<Mutex<Slot>>,
     mut stop: watch::Receiver<bool>,
@@ -404,7 +589,7 @@ async fn keep_running(
     let mut again = RESTART_AFTER;
     loop {
         let started = Instant::now();
-        let ended = run_once(&shared, &manifest, &runs, &slot, stop.as_mut()).await;
+        let ended = run_once(&shared, &manifest, &chosen, &runs, &slot, stop.as_mut()).await;
         shared.fail(&manifest.id, &format!("{name} stopped."));
         let why = match ended {
             Ok(None) => return,
@@ -458,6 +643,8 @@ async fn start(
     let desk = Arc::new(Desk {
         manifest: manifest.clone(),
         package: what.map(Path::to_owned).unwrap_or_default(),
+        data: data.clone(),
+        modules: shared.host.clone(),
         files: Default::default(),
         backend: shared.backend.clone(),
         calls: Mutex::new(Some(tx)),
@@ -472,7 +659,11 @@ async fn start(
             let ready = ready.map_err(|e| failed(format!("its program is broken: {e:#}")))?;
             wasm::start(ready, desk.clone(), data)?
         }
-        Err(main) => running::compiled(main, desk.clone(), data)?,
+        Err(main) => {
+            // Nothing holds it back.
+            desk.files.allow_everything();
+            running::compiled(main, desk.clone(), data)?
+        }
     };
     let started = tokio::select! {
         Ok(calls) = calls => return Ok(Some((calls, desk, running))),
@@ -488,8 +679,9 @@ async fn start(
 /// `None` when told to stop, else how it ended. It's gone by then, and its
 /// files are free.
 async fn run_once(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     manifest: &Manifest,
+    chosen: &Chosen,
     runs: &Runs,
     slot: &Mutex<Slot>,
     mut stop: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
@@ -511,7 +703,7 @@ async fn run_once(
             }
         }
     };
-    let stopped = attend(shared, manifest, slot, stream, desk, stop).await;
+    let stopped = attend(shared, manifest, chosen, slot, stream, desk, stop).await;
     // The stream closes with the link, which is what tells it to finish.
     slot.lock().unwrap().live = None;
     shared.reachable(&manifest.id, Vec::new());
@@ -522,8 +714,9 @@ async fn run_once(
 /// Talk to a module until it closes the stream, or until told to stop:
 /// `true` then.
 async fn attend(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     manifest: &Manifest,
+    chosen: &Chosen,
     slot: &Mutex<Slot>,
     stream: Stream,
     desk: Option<Arc<Desk>>,
@@ -532,7 +725,7 @@ async fn attend(
     let id = &manifest.id;
     let (tx, mut events) = broadcast::channel(4096);
     let mut told = shared.settings();
-    let first = shared.settings_for(desk.as_deref())?;
+    let first = shared.settings_for(manifest, chosen, desk.as_deref())?;
     let link = tokio::select! {
         _ = stop.as_mut() => return Ok(true),
         link = GuestLink::open(stream, tx, manifest, &first) => match link {
@@ -543,6 +736,8 @@ async fn attend(
         },
     };
     let link = Arc::new(Live { link, desk });
+    let does = manifest.changes();
+    let _part = Changing::start(shared, id, does, link.clone(), chosen.clone()).await?;
     *slot.lock().unwrap() = Slot {
         live: Some(link.clone()),
         problem: None,
@@ -570,7 +765,7 @@ async fn attend(
             _ = tick.tick() => {
                 let now = shared.settings();
                 if now != told {
-                    let settings = shared.settings_for(link.desk.as_deref())?;
+                    let settings = shared.settings_for(manifest, chosen, link.desk.as_deref())?;
                     link.call::<bool>(module::CONFIGURE, settings).await?;
                     told = now;
                 }
@@ -609,18 +804,34 @@ impl TransferBridge for Modules {
     }
 
     async fn send(&self, to: String, paths: Vec<PathBuf>) -> Result<TransferId> {
-        let module = to.split_once("://").map(|(id, _)| id.to_ascii_lowercase());
+        let p = SendParams {
+            to,
+            paths,
+            ..SendParams::default()
+        };
+        self.send_as(p).await
+    }
+
+    async fn send_as(&self, p: SendParams) -> Result<TransferId> {
+        let module = p.to.split_once("://");
+        let module = module.map(|(id, _)| id.to_ascii_lowercase());
         let module = module.unwrap_or_default();
+        self.link(&module)?;
+        let downloads = self.shared.settings().download_dir;
+        let (paths, made) = change::change_first(&self.shared.changers, &p, &downloads).await?;
         let link = self.link(&module)?;
         let paths = paths.iter().map(|p| link.give(p, false));
         let params = SendParams {
-            to,
+            to: p.to,
             paths: paths.collect::<Result<_>>()?,
-            message: None,
-            from_identity: None,
+            ..SendParams::default()
         };
         let sent: TransferSummary = link.call(methods::SEND, params).await?;
         let id = sent.id;
+        let backend = self.shared.backend.get().and_then(Weak::upgrade);
+        if let (Some(made), Some(backend)) = (made, backend) {
+            Made::delete_after(made, id, backend);
+        }
         if !sent.peer_fingerprint.starts_with(&format!("{module}://")) {
             // It let FileShare itself send them.
             return Ok(id);
@@ -699,6 +910,12 @@ struct Listed {
     /// As the configuration has it. Some take that up only when FileShare
     /// starts.
     on: bool,
+    /// What the user chose; none for a built-in one that isn't like the
+    /// added ones.
+    #[serde(flatten)]
+    choice: Option<Choice>,
+    /// Its part outside FileShare.
+    helper: Option<helper::Helper>,
     view: View,
 }
 
@@ -731,7 +948,39 @@ impl MethodHandler for Modules {
                     call: module::Call,
                 }
                 let Call { id, call } = params(p)?;
-                self.link(&id)?.call(module::CALL, call).await
+                self.ready(&id).await?.call(module::CALL, call).await
+            }
+            "module.choose" => {
+                #[derive(Deserialize)]
+                struct Choose {
+                    id: String,
+                    trusted: Option<bool>,
+                    folders: Option<Vec<PathBuf>>,
+                    always: Option<bool>,
+                }
+                let new: Choose = params(p)?;
+                if new.folders.iter().flatten().any(|f| !f.is_dir()) {
+                    return Err(IpcError::InvalidParams("That isn't a folder.".into()));
+                }
+                let choose = |c: &mut Choice| {
+                    c.trusted = new.trusted.unwrap_or(c.trusted);
+                    c.always = new.always.unwrap_or(c.always);
+                    if let Some(folders) = new.folders {
+                        c.folders = folders;
+                    }
+                };
+                self.choose(&new.id, choose).await?;
+                Ok(serde_json::Value::Null)
+            }
+            "module.helper" => {
+                #[derive(Deserialize)]
+                struct Helper {
+                    id: String,
+                    on: bool,
+                }
+                let Helper { id, on } = params(p)?;
+                self.set_helper(&id, on, false)?;
+                Ok(serde_json::Value::Null)
             }
             module::REACHABLE => {
                 let module::Reachable { id, at } = params(p)?;
@@ -781,13 +1030,26 @@ impl MethodHandler for Modules {
                 Ok(serde_json::Value::Null)
             }
             #[cfg(not(feature = "app-store"))]
+            "module.update" => {
+                #[derive(Deserialize)]
+                struct Update {
+                    id: String,
+                }
+                self.update(&params::<Update>(p)?.id).await?;
+                Ok(serde_json::Value::Null)
+            }
+            #[cfg(not(feature = "app-store"))]
             "module.remove" => {
                 #[derive(Deserialize)]
                 struct Remove {
                     id: String,
+                    /// Leave its helper on this computer.
+                    #[serde(default)]
+                    leave_helper: bool,
                 }
-                self.remove_module(params::<Remove>(p)?.id).await?;
-                Ok(serde_json::Value::Null)
+                let Remove { id, leave_helper } = params(p)?;
+                let gone = self.remove_module(&id, leave_helper).await?;
+                Ok(serde_json::json!({ "removed": gone }))
             }
             other => Err(IpcError::Rpc {
                 code: codes::METHOD_NOT_FOUND,

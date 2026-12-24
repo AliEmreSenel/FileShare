@@ -1,17 +1,23 @@
 //! What a module asks FileShare for ([`Open`]), and whether it gets it.
 
-use super::{files::Allowed, wasm::may_reach};
+use super::{change::MADE, files::Allowed, helper, wasm::may_reach, Modules};
 use crate::module::BackendSlot;
-use fileshare_ipc::module::{doors, read_line, serve_fileshare, Manifest, Need, Open, Stream};
+use fileshare_ipc::{
+    module::{
+        doors, read_line, serve_fileshare, Manifest, Need, Open, ProgramSays, Stream, BUFFER,
+    },
+    SendParams,
+};
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    process::Stdio,
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::{
-    io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt},
+    io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpSocket, TcpStream, UdpSocket},
     sync::oneshot,
     time::timeout,
@@ -21,9 +27,13 @@ use tokio::{
 const CONNECT_WITHIN: Duration = Duration::from_secs(10);
 
 pub struct Desk {
+    /// With what it's allowed.
     pub manifest: Manifest,
     /// The folder of its package.
     pub package: PathBuf,
+    /// Its own folder.
+    pub data: PathBuf,
+    pub modules: Weak<Modules>,
     pub files: Allowed,
     pub backend: BackendSlot,
     /// Who waits for the stream for FileShare's calls.
@@ -80,7 +90,7 @@ impl Desk {
     /// The stream comes back if the module still has to be told what went
     /// wrong.
     async fn give(
-        &self,
+        self: &Arc<Self>,
         what: Open,
         mut stream: Stream,
     ) -> Result<(), (io::Error, Option<Stream>)> {
@@ -110,7 +120,10 @@ impl Desk {
                 };
                 let backend = or_no!(backend.ok_or_else(|| no("FileShare is closing.")));
                 yes(&mut stream).await.map_err(gone)?;
-                let served = serve_fileshare(stream, self.manifest.clone(), backend).await;
+                let me = self.clone();
+                let may_send = Box::new(move |p| me.may_send(p));
+                let served = serve_fileshare(stream, self.manifest.clone(), backend, may_send);
+                let served = served.await;
                 served.map_err(|e| (io::Error::other(e), None))?;
             }
             Open::Door(door) => {
@@ -137,6 +150,28 @@ impl Desk {
                 yes(&mut stream).await.map_err(gone)?;
                 stream.write_all(&line).await.map_err(gone)?;
             }
+            Open::Module { id, call } => {
+                if !self.manifest.may_call(&id) {
+                    let why = format!("{} may not use the module {id:?}.", self.manifest.name);
+                    return Err((no(why), Some(stream)));
+                }
+                let modules = self.modules.upgrade();
+                let modules = or_no!(modules.ok_or_else(|| no("FileShare is closing.")));
+                let there = modules.stream(&id, &self.manifest.id, call).await;
+                let mut there = or_no!(there.map_err(|e| no(e.to_string())));
+                yes(&mut stream).await.map_err(gone)?;
+                let _ = copy_bidirectional(&mut stream, &mut there).await;
+            }
+            Open::Run { program, args } => {
+                or_no!(self.needs(Need::Programs));
+                let mut program = tokio::process::Command::new(program);
+                let program = program.args(args).current_dir(&self.data);
+                let program = program.stdin(Stdio::piped()).stdout(Stdio::piped());
+                let program = program.stderr(Stdio::piped()).kill_on_drop(true);
+                let running = or_no!(program.spawn());
+                yes(&mut stream).await.map_err(gone)?;
+                attend_program(stream, running).await.map_err(gone)?;
+            }
             Open::Service => {
                 let mut there = or_no!(self.service().await);
                 yes(&mut stream).await.map_err(gone)?;
@@ -145,7 +180,10 @@ impl Desk {
             Open::Setup => {
                 or_no!(self.needs(Need::Administrator));
                 yes(&mut stream).await.map_err(gone)?;
-                self.set_up(stream).await.map_err(gone)?;
+                let why = helper::run(&self.manifest, &self.package, true, &mut stream).await;
+                let mut last = or_no!(serde_json::to_vec(&why.map_err(gone)?));
+                last.push(b'\n');
+                stream.write_all(&last).await.map_err(gone)?;
             }
             Open::Multicast {
                 group,
@@ -175,6 +213,26 @@ impl Desk {
             }
         }
         Ok(())
+    }
+
+    /// It may have FileShare send what it has itself.
+    fn may_send(&self, mut p: SendParams) -> fileshare_ipc::Result<SendParams> {
+        let mut changed = false;
+        for path in &mut p.paths {
+            *path = self.files.real(path).map_err(|e| {
+                let why = format!("{}: {}: {e}", self.manifest.name, path.display());
+                fileshare_ipc::IpcError::Protocol(why)
+            })?;
+            changed |= path.iter().any(|part| part == MADE);
+        }
+        if let Some(modules) = self.modules.upgrade().filter(|_| changed) {
+            // They did before the module got it.
+            let changers = &modules.shared.changers;
+            let mut left = p.modules.unwrap_or_else(|| changers.usual());
+            left.retain(|name| changers.get(name).is_none_or(|c| !c.does().before));
+            p.modules = Some(left);
+        }
+        Ok(p)
     }
 
     async fn connect(&self, host: &str, port: u16, segment: Option<u16>) -> io::Result<TcpStream> {
@@ -225,65 +283,81 @@ impl Desk {
     async fn service(&self) -> io::Result<TcpStream> {
         Err(io::ErrorKind::Unsupported.into())
     }
+}
 
-    /// Run the module's setup script as root, once the user has given their
-    /// password.
-    #[cfg(target_os = "linux")]
-    async fn set_up(&self, mut stream: Stream) -> io::Result<()> {
-        use tokio::io::{AsyncBufReadExt, BufReader};
-        let service = self.manifest.service.as_ref();
-        let service = service.ok_or(io::ErrorKind::NotFound)?;
-        let script = self.package.join(&service.setup);
-        if !script.is_file() {
-            let why = format!(
-                "This FileShare came without {}'s setup.",
-                self.manifest.name
-            );
-            let mut last = serde_json::to_vec(&why)?;
-            last.push(b'\n');
-            return stream.write_all(&last).await;
+/// Pass on what a program says, and what it's told. It ends when the module
+/// doesn't care anymore.
+async fn attend_program(stream: Stream, mut program: tokio::process::Child) -> io::Result<()> {
+    let (mut from_module, to_module) = tokio::io::split(stream);
+    let to = Says(tokio::sync::Mutex::new(to_module));
+    let input = program.stdin.take();
+    let (out, err) = (program.stdout.take(), program.stderr.take());
+    let feed = async {
+        if let Some(mut input) = input {
+            let _ = tokio::io::copy(&mut from_module, &mut input).await;
         }
-        // SAFETY: it can't fail.
-        let user = unsafe { libc::getuid() };
-        // systemd asks for the password itself. `pkexec` can't from here:
-        // FileShare's service may not gain privileges.
-        let run = tokio::process::Command::new("systemd-run")
-            .args(["--quiet", "--wait", "--pipe", "--collect", "/bin/sh"])
-            .arg(&script)
-            .arg(user.to_string())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn();
-        let by_hand = format!("Run this in a terminal: sudo sh '{}'", script.display());
-        let why = match run {
-            Ok(mut run) => {
-                let out = run.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
-                let mut lines = BufReader::new(out).lines();
-                while let Some(line) = lines.next_line().await? {
-                    stream.write_all(format!("{line}\n").as_bytes()).await?;
-                }
-                let out = run.wait_with_output().await?;
-                let said = String::from_utf8_lossy(&out.stderr);
-                (!out.status.success()).then(|| {
-                    tracing::warn!(module = self.manifest.id, "{}: {said}", script.display());
-                    let why = said.trim().lines().last().unwrap_or("it didn't work");
-                    format!("{} wasn't set up: {why}. {by_hand}", self.manifest.name)
-                })
-            }
-            Err(_) => Some(by_hand),
+        std::future::pending::<()>().await
+    };
+    let listen = async {
+        let said = async { tokio::try_join!(to.pass(out, false), to.pass(err, true)) };
+        let mut said = std::pin::pin!(said);
+        let how = tokio::select! {
+            said = &mut said => said.map(|_| None)?,
+            how = program.wait() => Some(how?),
         };
-        let mut last = serde_json::to_vec(&why)?;
-        last.push(b'\n');
-        stream.write_all(&last).await
+        let how = match how {
+            None => program.wait().await?,
+            Some(how) => {
+                // Something it started may hold on to its output.
+                if let Ok(said) = timeout(Duration::from_secs(1), said).await {
+                    said?;
+                }
+                how
+            }
+        };
+        let code = how.code().map(i32::to_be_bytes);
+        let code = code.as_ref().map_or(&[][..], |c| c);
+        to.say(ProgramSays::Exit, code).await
+    };
+    // A program that's silent shows only this way that nobody listens.
+    let still_there = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            to.say(ProgramSays::Out, &[]).await?;
+        }
+    };
+    tokio::select! {
+        done = listen => done,
+        done = still_there => done,
+        () = feed => Ok(()),
+    }
+}
+
+struct Says(tokio::sync::Mutex<tokio::io::WriteHalf<Stream>>);
+
+impl Says {
+    async fn say(&self, what: ProgramSays, data: &[u8]) -> io::Result<()> {
+        let mut to = self.0.lock().await;
+        to.write_u8(what as u8).await?;
+        to.write_u32(data.len() as u32).await?;
+        to.write_all(data).await
     }
 
-    #[cfg(not(target_os = "linux"))]
-    async fn set_up(&self, mut stream: Stream) -> io::Result<()> {
-        stream
-            .write_all(b"\"It can't be set up on this system.\"\n")
-            .await
+    async fn pass(&self, from: Option<impl AsyncRead + Unpin>, err: bool) -> io::Result<()> {
+        let what = match err {
+            true => ProgramSays::Err,
+            false => ProgramSays::Out,
+        };
+        let mut buf = vec![0; BUFFER / 4];
+        let Some(mut from) = from else {
+            return Ok(());
+        };
+        loop {
+            match from.read(&mut buf).await? {
+                0 => return Ok(()),
+                n => self.say(what, &buf[..n]).await?,
+            }
+        }
     }
 }
 
