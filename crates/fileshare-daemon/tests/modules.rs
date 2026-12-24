@@ -390,7 +390,15 @@ async fn modules_change_files_between_devices() {
     // What another kind of module sends as well.
     for (modules, text) in [(&["echo"][..], "hello, sent"), (&[], "hello")] {
         let id = send("echo://me", files.join("hello.txt"), Some(modules)).await;
-        let t = a.transfers_get(id).await.unwrap();
+        // What it said before the answer may come after it.
+        let mut t = a.transfers_get(id).await.unwrap();
+        for _ in 0..100 {
+            if t.status.is_terminal() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            t = a.transfers_get(id).await.unwrap();
+        }
         assert_eq!(t.status, Status::Completed, "{t:?}");
         let got = home("here").join("downloads/hello.txt");
         assert_eq!(std::fs::read_to_string(&got).unwrap(), text);
