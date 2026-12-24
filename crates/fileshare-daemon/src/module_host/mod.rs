@@ -192,15 +192,18 @@ pub(crate) fn host(setup: &mut Setup, bundled: Option<PathBuf>) {
     setup.discovery(Arc::new(link::ThroughModules(modules.clone())));
     setup.methods("module.", modules.clone());
     setup.bridges.push(modules.clone());
-    setup.run(|_, _| async move {
+    setup.run(move |_, _| {
+        // Whoever asks as soon as FileShare is up finds them all.
         for b in &modules.built_in {
             if let Some(runs) = &b.runs {
                 modules.launch(b.module.about(), runs.clone());
             }
         }
         modules.launch_added();
-        #[cfg(not(feature = "app-store"))]
-        modules.keep_up_to_date().await;
+        async move {
+            #[cfg(not(feature = "app-store"))]
+            modules.keep_up_to_date().await;
+        }
     });
 }
 
