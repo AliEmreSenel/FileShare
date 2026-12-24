@@ -68,7 +68,8 @@ const person = (o: Partial<ModulePerson>): ModulePerson => ({
   to: '', name: '', detail: '', online: false, contact: false, peers: [], actions: [], ...o,
 });
 const module = (o: Partial<Module>, view: Partial<Module['view']>): Module => ({
-  id: '', name: '', version: '1.0.0', description: '', homepage: null, built_in: false, pauses: false, ...o,
+  id: '', type: 'transfer', name: '', version: '1.0.0', description: '', interface: 1, capabilities: ['send', 'receive'], needs: [],
+  built_in: false, on: true, ...o,
   view: { problem: null, note: null, people: [], actions: [], ...view },
 });
 const modules = [
@@ -83,7 +84,7 @@ const modules = [
     },
   ),
   module(
-    { id: 'example', name: 'Example', description: 'Sends files to people on example.org.', pauses: true },
+    { id: 'example', name: 'Example', description: 'Sends files to people on example.org.', capabilities: ['send', 'receive', 'pause'], needs: ['internet'] },
     {
       people: empty ? [] : [person({
         to: 'example://deniz', name: 'Deniz', detail: 'Tablet', online: true, contact: true,
@@ -99,7 +100,10 @@ const modules = [
       ],
     },
   ),
+  module({ id: 'tcp', type: 'transport', name: 'TCP', description: 'Direct connections.', capabilities: ['connect'], built_in: true }, {}),
+  module({ id: 'nostr', type: 'discovery', name: 'Nostr', description: 'Finds devices through Nostr relays.', capabilities: ['discover'], built_in: true, on: false }, {}),
 ];
+const says = (name: string, says: string) => ({ name, says });
 
 let cb = 0;
 (window as any).__TAURI_INTERNALS__ = {
@@ -112,6 +116,20 @@ let cb = 0;
       const method = args?.method;
       if (method === 'module.list') return modules;
       if (method === 'module.can_add') return true;
+      if (method === 'module.interface') {
+        return {
+          types: [
+            says('transfer', "Moves files to and from something that isn't FileShare"),
+            says('transport', 'Connects FileShare devices'),
+            says('discovery', 'Finds FileShare devices'),
+          ],
+          capabilities: [
+            says('send', 'Send files'), says('receive', 'Receive files'), says('pause', 'Pause transfers and go on later'),
+            says('connect', 'Connect FileShare devices'), says('discover', 'Find FileShare devices'),
+          ],
+          needs: [says('internet', 'Connect to the internet')],
+        };
+      }
       if (method === 'module.act') {
         const { id, action, on } = args!.params!;
         const all = modules.find((p) => p.id === id)!.view.actions;

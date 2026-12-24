@@ -5,6 +5,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use fileshare_core::Result;
+use fileshare_ipc::module::{Capability, Kind, Manifest};
 use fileshare_nat::{IceTransport, QuicTransport};
 use fileshare_rendezvous::client::RendezvousClient;
 use std::sync::Arc;
@@ -15,11 +16,20 @@ pub struct Ice;
 
 #[async_trait]
 impl Module for Ice {
+    fn about(&self) -> Manifest {
+        Manifest::built_in(
+            "ice",
+            Kind::Transport,
+            "ICE",
+            "Direct connections through home routers, agreed on through the rendezvous servers. Needs QUIC.",
+            &[Capability::Connect],
+        )
+    }
+    fn on(&self, cfg: &DaemonConfig) -> bool {
+        cfg.transports.ice
+    }
     async fn register(&self, setup: &mut Setup) -> Result<()> {
         let cfg = setup.config();
-        if !cfg.transports.ice {
-            return Ok(());
-        }
         let Some(quic) = setup.shared::<QuicTransport>() else {
             tracing::warn!("transports.ice=true needs transports.quic=true");
             return Ok(());

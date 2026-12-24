@@ -2,14 +2,38 @@
   import ModuleActions from './ModuleActions.svelte';
   import { onMount } from 'svelte';
   import { api, pickFilesOrFolders } from '../lib/api';
-  import type { ModuleOffer } from '../lib/types';
+  import type { Module, ModuleOffer, ModuleWords } from '../lib/types';
   import { modules } from '../lib/via';
 
   export let onChanged: () => Promise<void>;
   export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
 
   let canAdd = false;
-  onMount(async () => (canAdd = await api.moduleCanAdd().catch(() => false)));
+  let words: ModuleWords = { types: [], capabilities: [], needs: [] };
+  onMount(async () => {
+    canAdd = await api.moduleCanAdd().catch(() => false);
+    words = await api.moduleWords().catch(() => words);
+  });
+
+  /** Nothing to set here: what FileShare connects and finds devices with. */
+  const quiet = ({ built_in, view: v }: Module) =>
+    built_in && !v.problem && !v.note && v.people.length + v.actions.length === 0;
+  $: shown = $modules.filter((m) => !quiet(m));
+  $: parts = $modules.filter(quiet);
+
+  /** What it is and may do, in words. */
+  function facts(m: Module, words: ModuleWords): [string, string][] {
+    const say = (of: keyof ModuleWords, names: string[]) =>
+      names.map((n) => words[of].find((w) => w.name === n)?.says ?? n).join(' · ');
+    const all: [string, string][] = [
+      ['Type', say('types', [m.type])],
+      ['Can', say('capabilities', m.capabilities)],
+      ['Allowed', say('needs', m.needs) || (m.built_in ? '' : 'Only the files you send with it')],
+      ['Version', `${m.version}, for interface ${m.interface}`],
+      ['From', m.homepage ?? ''],
+    ];
+    return all.filter(([, what]) => what);
+  }
 
   let adding = false;
   let from = '';
@@ -57,15 +81,25 @@
     });
 </script>
 
+{#snippet about(m: Module)}
+  <details>
+    <summary class="cell-sub">Details</summary>
+    <dl>
+      {#each facts(m, words) as [what, is] (what)}<dt>{what}</dt><dd>{is}</dd>{/each}
+    </dl>
+  </details>
+{/snippet}
+
 {#if $modules.length > 0 || canAdd}<h3 class="group-title">Modules</h3>{/if}
-{#each $modules as p (p.id)}
+{#each shown as p (p.id)}
   <div class="group">
     <div class="cell">
       <span class="cell-main">
         <span class="cell-title">{removing === p.id ? `Remove ${p.name}?` : p.name}</span>
         <span class="cell-sub">
-          {#if p.view.problem}<b>{p.view.problem}</b>{:else}{p.description}{/if}{p.built_in ? '' : ` · ${p.version}`}
+          {#if p.view.problem}<b>{p.view.problem}</b>{:else}{p.description}{/if}
         </span>
+        {@render about(p)}
       </span>
       {#if removing === p.id}
         <button type="button" class="btn" onclick={() => (removing = null)}>Keep</button>
@@ -77,6 +111,29 @@
     <ModuleActions module={p.id} actions={p.view.actions.filter((a) => a.settings)} {onChanged} {onNotify} />
   </div>
 {/each}
+
+{#if parts.length > 0}
+  <div class="group">
+    <details class="parts">
+      <summary class="cell tap">
+        <span class="cell-main">
+          <span class="cell-title">Built in</span>
+          <span class="cell-sub">How this device finds and connects to others: {parts.filter((m) => m.on).length} of {parts.length} on</span>
+        </span>
+      </summary>
+      {#each parts as m (m.id)}
+        <div class="cell">
+          <span class="cell-main">
+            <span class="cell-title">{m.name}</span>
+            <span class="cell-sub">{m.description}</span>
+            {@render about(m)}
+          </span>
+          <span class="cell-sub">{m.on ? 'On' : 'Off'}</span>
+        </div>
+      {/each}
+    </details>
+  </div>
+{/if}
 
 {#if canAdd}
   <div class="group">
@@ -145,6 +202,27 @@
     margin: 4px 0 0;
     padding-left: 20px;
     font-size: 14px;
+  }
+
+  summary {
+    cursor: pointer;
+  }
+
+  dl {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 4px 12px;
+    margin: 6px 0 0;
+    font-size: 13px;
+  }
+
+  dt {
+    color: var(--text-2);
+  }
+
+  dd {
+    margin: 0;
+    overflow-wrap: anywhere;
   }
 
   .from {

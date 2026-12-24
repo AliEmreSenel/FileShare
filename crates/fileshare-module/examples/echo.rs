@@ -1,28 +1,31 @@
 //! A small module: "sends" files by copying them into the folder for
-//! received ones, and connects FileShare devices to themselves. FileShare's
-//! tests run it (`crates/fileshare-daemon/tests/modules`).
+//! received ones, connects FileShare devices to themselves, finds the one it
+//! runs on, and has methods of its own. FileShare's tests run it, as
+//! WebAssembly (`crates/fileshare-daemon/tests/modules`) and compiled in.
 
 use fileshare_module::{
-    blocking,
+    blocking, data,
     ipc::{
         ledger::{self, Ledger},
+        module::REACHABLE,
         Backend, IpcError, Result, TransferBridge,
     },
-    run, Act, Action, Guest, ModuleSettings, View, DATA,
+    run, Act, Action, Guest, ModuleSettings, View,
 };
 use std::{
-    path::{Path, PathBuf},
-    process::ExitCode,
+    path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
 };
 use tokio::sync::watch;
 
 // What a module needs of FileShare's own types.
 use fileshare_module::core::{
+    discovery::{Discovery, SignedPeerRecord},
     engine::{Event, TransferSummary},
     manifest::TransferId,
     store::Status,
     transport::{Link, LinkInfo},
+    PeerId,
 };
 
 struct Echo {
@@ -31,6 +34,41 @@ struct Echo {
     /// How often it was started, by its own count.
     runs: usize,
     fileshare: OnceLock<Arc<dyn Backend>>,
+    published: Published,
+}
+
+/// What this device let others know of itself.
+#[derive(Default)]
+struct Published(Mutex<Option<SignedPeerRecord>>);
+
+type Found = fileshare_module::core::Result<Vec<SignedPeerRecord>>;
+
+#[async_trait::async_trait]
+impl Discovery for Published {
+    fn name(&self) -> &'static str {
+        "echo"
+    }
+    async fn publish(&self, record: &SignedPeerRecord) -> fileshare_module::core::Result<()> {
+        *self.0.lock().unwrap() = Some(record.clone());
+        Ok(())
+    }
+    async fn lookup(&self, _: &PeerId) -> Found {
+        self.nearby().await
+    }
+    async fn nearby(&self) -> Found {
+        Ok(self.0.lock().unwrap().iter().cloned().collect())
+    }
+}
+
+/// Encryption of the module's own, in the module.
+fn sealed(text: &str) -> Option<Vec<u8>> {
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+    let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &[7; 32]).ok()?);
+    let nonce = || Nonce::assume_unique_for_key([1; 12]);
+    let mut data = text.as_bytes().to_vec();
+    key.seal_in_place_append_tag(nonce(), Aad::empty(), &mut data)
+        .ok()?;
+    Some(data)
 }
 
 fn copy(paths: Vec<PathBuf>, to: PathBuf) -> std::io::Result<u64> {
@@ -144,6 +182,17 @@ impl Guest for Echo {
         }
     }
 
+    fn discovery(&self) -> Option<&dyn Discovery> {
+        Some(&self.published)
+    }
+
+    async fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+        match method {
+            "seal" => Ok(serde_json::to_value(sealed(params.as_str().unwrap_or("")))?),
+            other => Err(IpcError::InvalidParams(format!("no {other}"))),
+        }
+    }
+
     /// The other end says what it was called, then repeats what it hears.
     async fn dial(&self, to: &str) -> Result<Link> {
         let (ours, theirs) = tokio::io::duplex(1 << 16);
@@ -170,10 +219,16 @@ impl Guest for Echo {
 }
 
 async fn work(echo: Arc<Echo>, mut stop: watch::Receiver<bool>) {
+    let known = async {
+        let fileshare = fileshare_module::fileshare().await?;
+        let at = serde_json::json!({ "id": "echo", "at": ["me"] });
+        fileshare.call_ext(REACHABLE, at).await?;
+        let _ = echo.fileshare.set(Arc::new(fileshare));
+        Ok::<_, IpcError>(())
+    };
     tokio::select! {
-        fileshare = fileshare_module::fileshare() => match fileshare {
-            Ok(fileshare) => drop(echo.fileshare.set(Arc::new(fileshare))),
-            Err(e) => eprintln!("no FileShare: {e}"),
+        known = known => if let Err(e) = known {
+            eprintln!("no FileShare: {e}");
         },
         _ = stop.wait_for(|s| *s) => return,
     }
@@ -181,8 +236,12 @@ async fn work(echo: Arc<Echo>, mut stop: watch::Receiver<bool>) {
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
-    let count = Path::new(DATA).join("runs");
+async fn main() -> Result<()> {
+    echo().await
+}
+
+pub async fn echo() -> Result<()> {
+    let count = data().join("runs");
     let before = std::fs::read_to_string(&count).unwrap_or_default();
     let runs = before.parse().unwrap_or(0) + 1;
     if let Err(e) = std::fs::write(&count, runs.to_string()) {
@@ -193,6 +252,7 @@ async fn main() -> ExitCode {
         settings: Mutex::default(),
         runs,
         fileshare: OnceLock::new(),
+        published: Published::default(),
     };
     run(Arc::new(echo), work).await
 }

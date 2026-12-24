@@ -170,11 +170,139 @@ async fn daemon_in_an_app_serves_relay_methods_and_ipc() {
         .call_ext("module.list", serde_json::json!({}))
         .await
         .unwrap();
-    let bt = &modules[0];
-    assert_eq!(bt["id"], "bluetooth", "module.list: {modules}");
+    let named = |id: &str| {
+        let mut all = modules.as_array().unwrap().iter();
+        let found = all.find(|m| m["id"] == id);
+        found.unwrap_or_else(|| panic!("no {id}: {modules}"))
+    };
+    let bt = named("bluetooth");
     assert_eq!(bt["built_in"], true);
+    // So is all that connects and finds devices, on or not.
+    for (id, kind, on) in [("tcp", "transport", true), ("lan", "discovery", false)] {
+        let m = named(id);
+        assert_eq!((&m["type"], &m["on"]), (&kind.into(), &on.into()), "{m}");
+    }
+    let interface = client
+        .call_ext("module.interface", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(interface["version"], fileshare_ipc::module::INTERFACE);
     let actions = bt["view"]["actions"].as_array().unwrap();
     assert!(actions.iter().all(|a| a["on"] != true), "{bt}");
+    daemon.shutdown();
+}
+
+/// The same module's code, for compiling it in.
+#[path = "../../fileshare-module/examples/echo.rs"]
+#[allow(dead_code)]
+mod echo;
+
+const ECHO_JSON: &str = r#"{"id": "echo", "type": "transfer", "name": "Echo", "version": "1.0",
+    "interface": 1, "capabilities": ["send", "connect", "discover", "methods"],
+    "needs": ["internet", "fileshare"]}"#;
+
+/// What a module does besides moving files, however it's run.
+async fn it_extends_fileshare(b: &dyn Backend) {
+    use serde_json::json;
+    let me = b.status().await.unwrap().peer_id;
+    let mut has = (false, false);
+    for _ in 0..200 {
+        // It tells where this device can be reached through it, and finds
+        // the one device it was told of.
+        let listen = b.status().await.unwrap().listen;
+        let found = b.peers_nearby().await.unwrap();
+        has = (
+            listen.iter().any(|a| a.as_str() == "module://echo/me"),
+            found.iter().any(|r| r.peer == me),
+        );
+        if has == (true, true) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(has, (true, true));
+    // Its own methods, one of which encrypts by itself.
+    let call = |method: &str| json!({"id": "echo", "method": method, "params": "hello"});
+    let sealed = b.call_ext("module.call", call("seal")).await.unwrap();
+    let mut sealed: Vec<u8> = serde_json::from_value(sealed).unwrap();
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+    let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &[7; 32]).unwrap());
+    let nonce = Nonce::assume_unique_for_key([1; 12]);
+    let text = key.open_in_place(nonce, Aad::empty(), &mut sealed).unwrap();
+    assert_eq!(text, b"hello");
+    assert!(b.call_ext("module.call", call("dance")).await.is_err());
+}
+
+/// Word of the end may come after the answer to `send`.
+async fn completes(b: &dyn Backend, id: fileshare_core::manifest::TransferId) {
+    use fileshare_core::store::Status;
+    let mut status = Status::Offered;
+    for _ in 0..200 {
+        status = b.transfers_get(id).await.unwrap().status;
+        if status.is_terminal() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(status, Status::Completed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_module_can_be_compiled_in() {
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("daemon.toml");
+    std::fs::write(
+        &cfg,
+        "[discovery]\nrendezvous = false\nlan = false\nbluetooth = false\n\n[transports]\nrelay = false\n",
+    )
+    .unwrap();
+    let opts = fileshare_daemon::DaemonOptions {
+        config_path: cfg,
+        state_dir: Some(dir.path().join("state")),
+        download_dir: Some(dir.path().join("downloads")),
+        socket: Some(dir.path().join("s").to_str().unwrap().to_string()),
+        tcp_bind: Some("127.0.0.1:0".into()),
+        display_name: Some("Laptop".into()),
+        keychain: false,
+        bundled_modules: None,
+    };
+    let compiled = fileshare_daemon::module::Compiled {
+        about: ECHO_JSON,
+        main: || Box::pin(echo::echo()),
+    };
+    let daemon = fileshare_daemon::start_embedded_with(opts, vec![Arc::new(compiled)])
+        .await
+        .unwrap();
+    let b = &*daemon.backend;
+    it_extends_fileshare(b).await;
+
+    let all = b.call_ext("module.list", json!({})).await.unwrap();
+    let all = all.as_array().unwrap();
+    let echo = all.iter().find(|m| m["id"] == "echo").unwrap();
+    assert_eq!(echo["view"]["note"], "1 runs", "{echo}");
+    assert_eq!(echo["built_in"], true);
+    assert!(dir.path().join("state/modules/echo.data/runs").is_file());
+
+    let file = dir.path().join("a file.txt");
+    std::fs::write(&file, "hello").unwrap();
+    std::fs::create_dir_all(dir.path().join("downloads")).unwrap();
+    let id = b.send("echo://me".into(), vec![file], None).await.unwrap();
+    completes(b, id).await;
+    let copy = dir.path().join("downloads/a file.txt");
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), "hello");
+
+    // It may ask no more than an added one, and is there to stay.
+    let ask = |what: &str| json!({"id": "echo", "action": "ask", "text": what});
+    b.call_ext("module.act", ask("status")).await.unwrap();
+    assert!(b.call_ext("module.act", ask("config.get")).await.is_err());
+    let remove = b.call_ext("module.remove", json!({"id": "echo"}));
+    assert!(remove.await.is_err());
+    let from = json!({ "from": echo_package(dir.path()) });
+    let e = b.call_ext("module.fetch", from).await.unwrap_err();
+    assert!(e.to_string().contains("built into"), "{e}");
     daemon.shutdown();
 }
 
@@ -183,9 +311,23 @@ async fn daemon_in_an_app_serves_relay_methods_and_ipc() {
 /// every module that's out there, which have to go on working.
 const ECHO: &[u8] = include_bytes!("modules/echo-1.wasm");
 
+fn echo_package(dir: &std::path::Path) -> std::path::PathBuf {
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut tar = tar::Builder::new(gz);
+    let about = ECHO_JSON.as_bytes();
+    for (name, data) in [("module.json", about), ("module.wasm", ECHO)] {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        tar.append_data(&mut h, name, data).unwrap();
+    }
+    let package = dir.join("echo.tar.gz");
+    std::fs::write(&package, tar.into_inner().unwrap().finish().unwrap()).unwrap();
+    package
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn modules_are_added_run_restarted_and_removed() {
-    use fileshare_core::store::Status;
     use serde_json::json;
 
     let dir = tempfile::tempdir().unwrap();
@@ -209,20 +351,7 @@ async fn modules_are_added_run_restarted_and_removed() {
     .unwrap();
     let b = &daemon.backend;
 
-    // The package.
-    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    let mut tar = tar::Builder::new(gz);
-    let manifest = json!({"id": "echo", "name": "Echo", "version": "1.0", "interface": 1,
-        "needs": ["internet", "fileshare"]})
-    .to_string();
-    for (name, data) in [("module.json", manifest.as_bytes()), ("module.wasm", ECHO)] {
-        let mut h = tar::Header::new_gnu();
-        h.set_size(data.len() as u64);
-        h.set_mode(0o644);
-        tar.append_data(&mut h, name, data).unwrap();
-    }
-    let package = dir.path().join("echo.tar.gz");
-    std::fs::write(&package, tar.into_inner().unwrap().finish().unwrap()).unwrap();
+    let package = echo_package(dir.path());
 
     let call = |method: &'static str, params| b.call_ext(method, params);
     // The added ones.
@@ -262,6 +391,7 @@ async fn modules_are_added_run_restarted_and_removed() {
         .await
         .unwrap();
     shows("1 runs").await;
+    it_extends_fileshare(&**b).await;
 
     // It has the files it's told to send, the folder for received ones, and
     // nothing else.
@@ -274,7 +404,7 @@ async fn modules_are_added_run_restarted_and_removed() {
     let path = |p: &std::path::Path| p.to_str().unwrap().to_string();
     assert!(act("look", path(&file)).await.is_err());
     let id = send().await.unwrap();
-    assert_eq!(b.transfers_get(id).await.unwrap().status, Status::Completed);
+    completes(&**b, id).await;
     let copy = dir.path().join("downloads/a file.txt");
     assert_eq!(std::fs::read_to_string(copy).unwrap(), "hello");
     act("look", path(&file)).await.unwrap();
@@ -301,9 +431,9 @@ async fn modules_are_added_run_restarted_and_removed() {
 
     // Of FileShare it has what sending takes.
     act("ask", "status".into()).await.unwrap();
-    for no in ["config.get", "module.install", "module.sign"] {
+    for no in ["config.get", "module.install", "module.call"] {
         let e = act("ask", no.into()).await.unwrap_err().to_string();
-        assert!(e.contains("not for modules"), "{e}");
+        assert!(e.contains("not for this module"), "{e}");
     }
 
     // It ends: it's back a second later.
@@ -334,6 +464,8 @@ async fn modules_are_added_run_restarted_and_removed() {
     assert!(stuck.is_err());
     removed.expect("removed in time").unwrap();
     assert_eq!(list().await, json!([]));
+    let listen = b.status().await.unwrap().listen;
+    assert!(!listen.iter().any(|a| a.as_str().starts_with("module:")));
     let left = || {
         let all = std::fs::read_dir(dir.path().join("state/modules")).unwrap();
         all.map(|e| e.unwrap().file_name()).collect::<Vec<_>>()
@@ -360,9 +492,9 @@ mod joined {
         manifest::TransferId,
         transport::{Link, LinkInfo},
     };
-    use fileshare_daemon::module::{BackendSlot, BuiltIn, Module, Setup};
+    use fileshare_daemon::module::{BackendSlot, Module, Setup};
     use fileshare_ipc::{
-        module::{hand_over, Act, Guest, ModuleSettings, View},
+        module::{hand_over, Act, Capability, Guest, Kind, Manifest, ModuleSettings, View},
         Backend, IpcError, Result, TransferBridge,
     };
     use std::{path::PathBuf, sync::Arc};
@@ -380,14 +512,12 @@ mod joined {
 
     #[async_trait]
     impl Module for Joined {
+        fn about(&self) -> Manifest {
+            let can = [Capability::Connect];
+            Manifest::built_in("tube", Kind::Transport, "Tube", "", &can)
+        }
         async fn register(&self, setup: &mut Setup) -> fileshare_core::Result<()> {
-            setup.module(BuiltIn {
-                id: "tube",
-                name: "Tube",
-                description: "",
-                pauses: false,
-                module: Arc::new(self.0.clone()),
-            });
+            setup.guest(Arc::new(self.0.clone()));
             Ok(())
         }
     }

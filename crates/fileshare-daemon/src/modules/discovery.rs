@@ -28,6 +28,7 @@ mod built {
     use async_trait::async_trait;
     use fileshare_core::Result;
     use fileshare_discovery::DiscoveryConfig;
+    use fileshare_ipc::module::{Capability, Kind, Manifest};
 
     /// The local network (`discovery.lan`). Shares its [`super::LanHandle`],
     /// which peer relays announce themselves on.
@@ -37,12 +38,20 @@ mod built {
     #[cfg(feature = "discovery-lan")]
     #[async_trait]
     impl Module for Lan {
+        fn about(&self) -> Manifest {
+            Manifest::built_in(
+                "lan",
+                Kind::Discovery,
+                "Local network",
+                "Finds devices on the same network.",
+                &[Capability::Discover],
+            )
+        }
+        fn on(&self, cfg: &DaemonConfig) -> bool {
+            cfg.discovery.lan
+        }
         async fn register(&self, setup: &mut Setup) -> Result<()> {
-            let cfg = setup.config();
-            if !cfg.discovery.lan {
-                return Ok(());
-            }
-            let tuning = discovery_backend_config(&cfg).lan;
+            let tuning = discovery_backend_config(&setup.config()).lan;
             match fileshare_discovery::LanDiscovery::new(tuning, &setup.identity) {
                 Ok(lan) => {
                     let lan = std::sync::Arc::new(lan);
@@ -70,6 +79,31 @@ mod built {
     ))]
     #[async_trait]
     impl Module for Backend {
+        fn about(&self) -> Manifest {
+            let (name, description) = match self.0 {
+                "mainline" => (
+                    "BitTorrent DHT",
+                    "Finds devices on the internet without a server, among BitTorrent's users.",
+                ),
+                "kad" => (
+                    "IPFS DHT",
+                    "Finds devices on the internet without a server, among IPFS's users.",
+                ),
+                _ => (
+                    "Nostr",
+                    "Finds devices on the internet through public Nostr relays.",
+                ),
+            };
+            let can = [Capability::Discover];
+            Manifest::built_in(self.0, Kind::Discovery, name, description, &can)
+        }
+        fn on(&self, cfg: &DaemonConfig) -> bool {
+            match self.0 {
+                "mainline" => cfg.discovery.mainline,
+                "kad" => cfg.discovery.kad,
+                _ => cfg.discovery.nostr,
+            }
+        }
         async fn register(&self, setup: &mut Setup) -> Result<()> {
             let mut dc = discovery_backend_config(&setup.config());
             dc.lan.enabled = false;

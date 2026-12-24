@@ -17,8 +17,27 @@ use std::{
 const MAX_PACKAGE: u64 = 500 * 1024 * 1024;
 /// Shorter than a client waits for an answer.
 const FETCH_WITHIN: Duration = Duration::from_secs(40);
-/// Addresses that mean something else. The built-in modules' are FileShare's.
-const TAKEN: [&str; 5] = ["bluetooth", "fileshare", "file", "http", "https"];
+/// What isn't a module users can add: the built-in ones, also those this build
+/// doesn't have, and addresses that mean something else.
+const TAKEN: [&str; 17] = [
+    "bluetooth",
+    "file",
+    "fileshare",
+    "http",
+    "https",
+    "ice",
+    "kad",
+    "lan",
+    "mailbox",
+    "mainline",
+    "module",
+    "nostr",
+    "quic",
+    "relay",
+    "rendezvous",
+    "tcp",
+    "webrtc",
+];
 
 /// A fetched package waiting for the user's yes.
 struct Waiting {
@@ -346,8 +365,9 @@ mod tests {
         tar.into_inner().unwrap().finish().unwrap()
     }
 
-    const JSON: &str = r#"{"id":"echo","name":"Echo","version":"1","interface":1}"#;
-    const ROOT: &str = r#"{"id":"echo","name":"Echo","version":"1","interface":1,
+    const JSON: &str =
+        r#"{"id":"echo","type":"transfer","name":"Echo","version":"1","interface":1}"#;
+    const ROOT: &str = r#"{"id":"echo","type":"service","name":"Echo","version":"1","interface":1,
         "needs":["administrator"],"service":{"setup":"bin/setup","socket":"/run/echo.sock"}}"#;
 
     #[test]
@@ -380,6 +400,7 @@ mod tests {
         for (i, (json, was, is)) in [
             (JSON, r#""echo""#, r#""bluetooth""#),
             (JSON, r#""echo""#, r#""../x""#),
+            (JSON, r#""transfer""#, r#""magic""#),
             (JSON, r#""interface":1"#, r#""interface":99"#),
             (ROOT, "bin/setup", "/bin/sh"),
             (ROOT, "bin/setup", "../../bin/sh"),
@@ -397,6 +418,15 @@ mod tests {
             assert!(unpack(&p[..], &to(&i.to_string())).is_err(), "{json}");
         }
         assert!(unpack(&b"not a package"[..], &to("junk")).is_err());
+    }
+
+    #[test]
+    fn built_in_modules_keep_their_names() {
+        for m in [crate::modules::connections(), crate::modules::services()].concat() {
+            let about = m.about();
+            assert!(TAKEN.contains(&&*about.id), "{} can be taken", about.id);
+            assert!(!about.name.is_empty() && !about.description.is_empty());
+        }
     }
 
     #[test]

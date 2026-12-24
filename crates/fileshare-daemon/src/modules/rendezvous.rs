@@ -1,7 +1,11 @@
 use super::relay;
-use crate::module::{Module, Setup};
+use crate::{
+    config::DaemonConfig,
+    module::{Module, Setup},
+};
 use async_trait::async_trait;
 use fileshare_core::Result;
+use fileshare_ipc::module::{Capability, Kind, Manifest};
 use fileshare_rendezvous::{
     client::{ClientConfig, RendezvousClient},
     pool::RelayPool,
@@ -19,17 +23,25 @@ pub struct Rendezvous;
 
 #[async_trait]
 impl Module for Rendezvous {
+    fn about(&self) -> Manifest {
+        Manifest::built_in(
+            "rendezvous",
+            Kind::Discovery,
+            "Rendezvous servers",
+            "Finds devices on the internet through servers, which also relay what can't connect directly.",
+            &[Capability::Discover, Capability::Connect],
+        )
+    }
+    fn on(&self, cfg: &DaemonConfig) -> bool {
+        cfg.discovery.rendezvous
+            || cfg.transports.relay
+            || cfg.mailbox.enabled
+            || cfg.transports.ice
+            || !cfg.relay.use_relays.is_empty()
+            || cfg.relay.find_relays
+    }
     async fn register(&self, setup: &mut Setup) -> Result<()> {
         let cfg = setup.config();
-        let peer_relays = !cfg.relay.use_relays.is_empty() || cfg.relay.find_relays;
-        if !cfg.discovery.rendezvous
-            && !cfg.transports.relay
-            && !cfg.mailbox.enabled
-            && !cfg.transports.ice
-            && !peer_relays
-        {
-            return Ok(());
-        }
         let mut template = ClientConfig::new("");
         template.passes = relay::parse_passes(&cfg.relay.passes, &setup.identity);
         let pool = RelayPool::new(setup.identity.clone(), template);
@@ -67,7 +79,7 @@ impl Module for Rendezvous {
                 Err(e) => tracing::warn!(spec, "invalid relay.use_relays entry: {e}"),
             }
         }
-        if cfg.transports.relay || peer_relays {
+        if cfg.transports.relay || !cfg.relay.use_relays.is_empty() || cfg.relay.find_relays {
             setup.transport(pool.clone());
         }
         for url in &cfg.relay.starred_relays {

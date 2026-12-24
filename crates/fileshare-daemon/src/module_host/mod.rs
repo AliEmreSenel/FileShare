@@ -1,7 +1,7 @@
 //! The modules users see (`docs/MODULES.md`): other kinds of transfers than
 //! FileShare's own. Some are built in ([`BuiltIn`]), the user adds others,
-//! which are WebAssembly run here ([`wasm`]); both are talked to in the same
-//! way. Nothing of an added module runs before the user has seen what it is
+//! which are WebAssembly run here ([`wasm`]), or compiled in
+//! ([`crate::module::Compiled`]); all are talked to in the same way. Nothing of an added module runs before the user has seen what it is
 //! and what it wants to do, and said yes: `module.fetch` gets a package and
 //! tells what's in it, `module.install` takes it.
 //!
@@ -10,18 +10,19 @@
 
 use crate::{
     config::DaemonConfig,
-    module::{BackendSlot, Module, NodeSlot, Setup},
+    module::{BackendSlot, BuiltIn, Main, NodeSlot, Setup},
 };
 use async_trait::async_trait;
 use fileshare_core::{
     engine::{Event, TransferSummary},
     manifest::TransferId,
     store::Status,
+    transport::Address,
     Identity,
 };
 use fileshare_ipc::{
     codes, methods,
-    module::{self, doors, Guest, GuestLink, Manifest, ModuleSettings, Stream, View},
+    module::{self, doors, Capability, Guest, GuestLink, Manifest, ModuleSettings, Stream, View},
     AcceptParams, IpcError, MethodHandler, Result, SendParams, TransferBridge, TransferIdParams,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -41,6 +42,7 @@ mod desk;
 mod files;
 mod link;
 mod package;
+mod running;
 mod wasm;
 
 use desk::Desk;
@@ -65,6 +67,9 @@ struct Shared {
     /// Every transfer the modules told of, with the module's id. `None` once
     /// the user removed it: word of it may still be on its way.
     transfers: Mutex<Transfers>,
+    node: NodeSlot,
+    /// Where this device can be reached through each.
+    reachable: Mutex<HashMap<String, Vec<Address>>>,
     shut: watch::Receiver<bool>,
 }
 
@@ -77,7 +82,7 @@ struct Slot {
 /// A module that answers.
 struct Live {
     link: GuestLink,
-    /// What an added one gets from us.
+    /// Of one that has only the files it's given.
     desk: Option<Arc<Desk>>,
 }
 
@@ -100,9 +105,11 @@ impl std::ops::Deref for Live {
 
 /// Where a module comes from.
 #[derive(Clone)]
-enum Runs {
+pub(crate) enum Runs {
     /// Built in.
     Here(Arc<dyn Guest>),
+    /// Like one the user could add, but compiled in.
+    Compiled(fn() -> Main),
     /// Its package came with the app.
     Bundled(PathBuf),
     /// The user added its package.
@@ -120,61 +127,46 @@ struct Running {
 pub struct Modules {
     shared: Arc<Shared>,
     identity: Identity,
-    node: NodeSlot,
+    built_in: Vec<BuiltIn>,
     /// Packages that came with the app.
     bundled: Option<PathBuf>,
+    /// Those that run, by their id.
     all: Mutex<BTreeMap<String, Running>>,
     fetched: package::Fetched,
 }
 
-/// The modules, built in ([`Setup::module`]) and installed. Registered after
-/// the modules that bring some.
-pub struct Host {
-    /// The folder with modules that came with the app, if any did.
-    pub bundled: Option<PathBuf>,
-}
-
-#[async_trait]
-impl Module for Host {
-    async fn register(&self, setup: &mut Setup) -> fileshare_core::Result<()> {
-        let modules = Arc::new(Modules {
-            shared: Arc::new(Shared {
-                dir: setup.state_dir.join("modules"),
-                backend: setup.backend.clone(),
-                cfg: setup.config.clone(),
-                events: broadcast::channel(4096).0,
-                transfers: Mutex::default(),
-                shut: setup.shut.clone(),
-            }),
-            identity: setup.identity.clone(),
+/// Take care of the modules: those built in, which are registered by now, the
+/// ones in the folder `bundled`, which came with the app, and added ones.
+pub(crate) fn host(setup: &mut Setup, bundled: Option<PathBuf>) {
+    let modules = Arc::new(Modules {
+        shared: Arc::new(Shared {
+            dir: setup.state_dir.join("modules"),
+            backend: setup.backend.clone(),
+            cfg: setup.config.clone(),
+            events: broadcast::channel(4096).0,
+            transfers: Mutex::default(),
             node: setup.node.clone(),
-            bundled: self.bundled.clone(),
-            all: Mutex::default(),
-            fetched: Default::default(),
-        });
-        setup.transport(link::ThroughModules(modules.clone()));
-        setup.methods("module.", modules.clone());
-        setup.bridges.push(modules.clone());
-        let built_in = std::mem::take(&mut setup.modules);
-        setup.run(|_, _| async move {
-            for p in built_in {
-                let about = Manifest {
-                    id: p.id.into(),
-                    name: p.name.into(),
-                    version: env!("CARGO_PKG_VERSION").into(),
-                    description: p.description.into(),
-                    homepage: None,
-                    pauses: p.pauses,
-                    interface: module::INTERFACE,
-                    needs: Vec::new(),
-                    service: None,
-                };
-                modules.launch(about, Runs::Here(p.module));
+            reachable: Mutex::default(),
+            shut: setup.shut.clone(),
+        }),
+        identity: setup.identity.clone(),
+        built_in: std::mem::take(&mut setup.modules),
+        bundled,
+        all: Mutex::default(),
+        fetched: Default::default(),
+    });
+    setup.transport(link::ThroughModules(modules.clone()));
+    setup.discovery(Arc::new(link::ThroughModules(modules.clone())));
+    setup.methods("module.", modules.clone());
+    setup.bridges.push(modules.clone());
+    setup.run(|_, _| async move {
+        for b in &modules.built_in {
+            if let Some(runs) = &b.runs {
+                modules.launch(b.module.about(), runs.clone());
             }
-            modules.launch_added();
-        });
-        Ok(())
-    }
+        }
+        modules.launch_added();
+    });
 }
 
 impl Modules {
@@ -211,6 +203,12 @@ impl Modules {
         })
     }
 
+    fn those_that_can(&self, what: Capability) -> Vec<String> {
+        let all = self.all.lock().unwrap();
+        let can = all.iter().filter(|(_, p)| p.manifest.can(what));
+        can.map(|(id, _)| id.clone()).collect()
+    }
+
     /// The module doing a transfer.
     fn owner(&self, id: TransferId) -> Result<Arc<Live>> {
         let module = self.shared.known(id).map(|(module, _)| module);
@@ -228,8 +226,8 @@ impl Modules {
 
     async fn list(&self) -> Vec<Listed> {
         let about = |p: &Running| (p.manifest.clone(), !matches!(p.runs, Runs::Added(_)));
-        let all: Vec<_> = self.all.lock().unwrap().values().map(about).collect();
-        let views = all.into_iter().map(|(manifest, built_in)| async move {
+        let running: Vec<_> = self.all.lock().unwrap().values().map(about).collect();
+        let views = running.into_iter().map(|(manifest, built_in)| async move {
             let view = match self.link(&manifest.id) {
                 Ok(link) => timeout(Duration::from_secs(5), link.call(module::VIEW, ()))
                     .await
@@ -246,10 +244,21 @@ impl Modules {
             Listed {
                 manifest,
                 built_in,
+                on: true,
                 view,
             }
         });
-        futures::future::join_all(views).await
+        let mut all = futures::future::join_all(views).await;
+        let cfg = self.shared.cfg.read().unwrap();
+        let quiet = self.built_in.iter().filter(|b| b.runs.is_none());
+        all.extend(quiet.map(|b| Listed {
+            manifest: b.module.about(),
+            built_in: true,
+            on: b.module.on(&cfg),
+            view: View::default(),
+        }));
+        all.sort_by_key(|m| m.manifest.kind);
+        all
     }
 }
 
@@ -278,6 +287,26 @@ impl Shared {
             s.download_dir = desk.files.allow(&s.download_dir, true)?;
         }
         Ok(s)
+    }
+
+    /// Tell others that this device can be reached there through `module`.
+    fn reachable(&self, module: &str, at: Vec<Address>) {
+        let Some(node) = self.node.get().cloned() else {
+            return;
+        };
+        let mut all = self.reachable.lock().unwrap();
+        let before = all.insert(module.to_string(), at.clone());
+        let before = before.unwrap_or_default();
+        if before == at {
+            return;
+        }
+        for a in &before {
+            node.remove_advertised_address(a);
+        }
+        for a in at {
+            node.add_advertised_address(a);
+        }
+        tokio::spawn(async move { node.announce().await });
     }
 
     fn known(&self, id: TransferId) -> Option<(String, TransferSummary)> {
@@ -397,7 +426,7 @@ async fn keep_running(
 }
 
 /// How a module that closed the connection, or was asked to, ended.
-async fn ended(running: Option<wasm::Running>) -> String {
+async fn ended(running: Option<running::Running>) -> String {
     if let Some(mut running) = running {
         if let Ok(how) = timeout(STOP_WITHIN, running.ended()).await {
             return how;
@@ -408,14 +437,14 @@ async fn ended(running: Option<wasm::Running>) -> String {
     "it closed the connection".into()
 }
 
-/// Start an added module and wait for it to take FileShare's calls. `None`
-/// when told to stop.
+/// Start a module that's a program of its own, from its package or compiled
+/// in, and wait for it to take FileShare's calls. `None` when told to stop.
 async fn start(
     shared: &Shared,
     manifest: &Manifest,
-    package: &Path,
+    what: std::result::Result<&Path, fn() -> Main>,
     stop: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
-) -> Result<Option<(Stream, Arc<Desk>, wasm::Running)>> {
+) -> Result<Option<(Stream, Arc<Desk>, running::Running)>> {
     let failed = |e: String| IpcError::Protocol(e);
     let data = package::data_dir(&shared.dir, &manifest.id);
     std::fs::create_dir_all(&data)?;
@@ -425,20 +454,26 @@ async fn start(
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700))?;
     }
-    let (from, kept, id) = (package.to_owned(), shared.dir.clone(), manifest.id.clone());
-    let ready = tokio::task::spawn_blocking(move || wasm::prepare(&from, &kept, &id)).await;
-    let ready = ready.map_err(|e| failed(e.to_string()))?;
-    let ready = ready.map_err(|e| failed(format!("its program is broken: {e:#}")))?;
     let (tx, calls) = oneshot::channel();
     let desk = Arc::new(Desk {
         manifest: manifest.clone(),
-        package: package.to_owned(),
+        package: what.map(Path::to_owned).unwrap_or_default(),
         files: Default::default(),
         backend: shared.backend.clone(),
         calls: Mutex::new(Some(tx)),
         runtime: tokio::runtime::Handle::current(),
     });
-    let mut running = wasm::start(ready, desk.clone(), data)?;
+    let mut running = match what {
+        Ok(package) => {
+            let (from, kept) = (package.to_owned(), shared.dir.clone());
+            let id = manifest.id.clone();
+            let ready = tokio::task::spawn_blocking(move || wasm::prepare(&from, &kept, &id));
+            let ready = ready.await.map_err(|e| failed(e.to_string()))?;
+            let ready = ready.map_err(|e| failed(format!("its program is broken: {e:#}")))?;
+            wasm::start(ready, desk.clone(), data)?
+        }
+        Err(main) => running::compiled(main, desk.clone(), data)?,
+    };
     let started = tokio::select! {
         Ok(calls) = calls => return Ok(Some((calls, desk, running))),
         how = running.ended() => return Err(failed(how)),
@@ -465,16 +500,21 @@ async fn run_once(
             tokio::spawn(module::serve(guest.clone(), theirs));
             (Box::new(ours), None, None)
         }
+        Runs::Compiled(main) => match start(shared, manifest, Err(*main), stop.as_mut()).await? {
+            Some((stream, _, running)) => (stream, None, Some(running)),
+            None => return Ok(None),
+        },
         Runs::Bundled(package) | Runs::Added(package) => {
-            match start(shared, manifest, package, stop.as_mut()).await? {
+            match start(shared, manifest, Ok(package), stop.as_mut()).await? {
                 Some((stream, desk, running)) => (stream, Some(desk), Some(running)),
                 None => return Ok(None),
             }
         }
     };
-    let stopped = attend(shared, &manifest.id, slot, stream, desk, stop).await;
+    let stopped = attend(shared, manifest, slot, stream, desk, stop).await;
     // The stream closes with the link, which is what tells it to finish.
     slot.lock().unwrap().live = None;
+    shared.reachable(&manifest.id, Vec::new());
     let how = ended(running).await;
     Ok((!stopped?).then_some(how))
 }
@@ -483,22 +523,23 @@ async fn run_once(
 /// `true` then.
 async fn attend(
     shared: &Shared,
-    id: &str,
+    manifest: &Manifest,
     slot: &Mutex<Slot>,
     stream: Stream,
     desk: Option<Arc<Desk>>,
     mut stop: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
 ) -> Result<bool> {
+    let id = &manifest.id;
     let (tx, mut events) = broadcast::channel(4096);
     let mut told = shared.settings();
     let first = shared.settings_for(desk.as_deref())?;
     let link = tokio::select! {
         _ = stop.as_mut() => return Ok(true),
-        link = GuestLink::open(stream, tx, &first) => match link {
+        link = GuestLink::open(stream, tx, manifest, &first) => match link {
             Ok(link) => link,
-            Err(e) if desk.is_none() => return Err(e),
             // How it ended says more.
-            Err(_) => return Ok(false),
+            Err(IpcError::Closed) => return Ok(false),
+            Err(e) => return Err(e),
         },
     };
     let link = Arc::new(Live { link, desk });
@@ -506,6 +547,12 @@ async fn attend(
         live: Some(link.clone()),
         problem: None,
     };
+    if manifest.can(Capability::Discover) {
+        // It missed what was announced before.
+        if let Some(node) = shared.node.get().cloned() {
+            tokio::spawn(async move { node.announce().await });
+        }
+    }
     let mut tick = tokio::time::interval(TICK);
     loop {
         tokio::select! {
@@ -602,7 +649,10 @@ impl TransferBridge for Modules {
     fn pauses(&self, id: TransferId) -> bool {
         let known = self.shared.known(id);
         let all = self.all.lock().unwrap();
-        known.is_some_and(|(module, _)| all.get(&module).is_some_and(|p| p.manifest.pauses))
+        known.is_some_and(|(module, _)| {
+            all.get(&module)
+                .is_some_and(|p| p.manifest.can(Capability::Pause))
+        })
     }
 
     async fn pause(&self, id: TransferId) -> Result<()> {
@@ -646,6 +696,9 @@ struct Listed {
     manifest: Manifest,
     /// Part of FileShare: it can't be removed.
     built_in: bool,
+    /// As the configuration has it. Some take that up only when FileShare
+    /// starts.
+    on: bool,
     view: View,
 }
 
@@ -664,10 +717,28 @@ impl MethodHandler for Modules {
         }
         match method {
             "module.list" => Ok(serde_json::to_value(self.list().await)?),
+            "module.interface" => Ok(module::interface()),
             module::ACT => {
                 let Act { id, act } = params(p)?;
                 self.link(&id)?.call::<bool>(module::ACT, act).await?;
                 Ok(serde_json::Value::Null)
+            }
+            module::CALL => {
+                #[derive(Deserialize)]
+                struct Call {
+                    id: String,
+                    #[serde(flatten)]
+                    call: module::Call,
+                }
+                let Call { id, call } = params(p)?;
+                self.link(&id)?.call(module::CALL, call).await
+            }
+            module::REACHABLE => {
+                let module::Reachable { id, at } = params(p)?;
+                let at = at.iter().map(|to| link::address(&id, to));
+                let at = at.collect::<fileshare_core::Result<_>>()?;
+                self.shared.reachable(&id, at);
+                Ok(true.into())
             }
             module::SIGN => {
                 let module::Sign { id, data } = params(p)?;
@@ -676,7 +747,7 @@ impl MethodHandler for Modules {
             }
             module::LINK => {
                 let module::Incoming { id, from, relayed } = params(p)?;
-                let node = self.node.get().cloned();
+                let node = self.shared.node.get().cloned();
                 let node = node.ok_or_else(|| IpcError::Protocol("still starting".into()))?;
                 let (door, arrival) = doors::expect();
                 tokio::spawn(async move {

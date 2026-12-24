@@ -101,14 +101,16 @@ Ways to send and receive other than FileShare's own, Bluetooth among them
 `send` to `<id>://...` goes through that module, what it receives arrives as
 `offer_received` (never auto-accepted), and `peer_fingerprint` is
 `<id>://...`. Accept, reject, cancel, retry (sender) and remove work, pause
-only where the module has `pauses`; speed limits and choosing files don't.
+only where the module can `pause`; speed limits and choosing files don't.
 
 | method | params | result |
 | --- | --- | --- |
-| `module.list` | – | `[{id, name, version, description, homepage?, pauses, built_in, view}]`; `view` is what it shows now |
+| `module.list` | – | `[{id, type, name, version, description, homepage?, interface, capabilities, needs, built_in, on, view}]`: all there are, by type; `view` is what it shows now |
+| `module.interface` | – | `{version, types, capabilities, needs, functions}`: the interface between FileShare and its modules |
 | `module.act` | `{id, action, on?, text?}` | `null`; use one of its actions |
-| `module.fetch` | `{from}` | `{token, id, name, version, description, homepage?, needs, from, installed?, asks}`: gets a package, without running anything of it. `asks` is what the user has to allow it, as sentences |
+| `module.call` | `{id, method, params?}` | whatever the module's own method answers |
+| `module.fetch` | `{from}` | `{token, from, installed?, asks}` and what `module.list` has of it, but `view`: gets a package, without running anything of it. `asks` is what the user has to allow it, as sentences |
 | `module.can_add` | – | `false` in the App Store's version, which has no `module.fetch`, `module.install` or `module.remove` |
 | `module.install` | `{token}` | `null`; installs what was fetched, or replaces the version there is |
 | `module.remove` | `{id}` | `null`; removes it and its data |
-| `module.sign`, `module.link` | | for modules, see `MODULES.md` |
+| `module.sign`, `module.link`, `module.reachable` | | for modules, see `MODULES.md` |

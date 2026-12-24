@@ -15,7 +15,7 @@ export const isForeign = (t: Address) => t.peer_fingerprint.includes('://');
 const moduleOf = (t: Address, modules: Module[]) =>
   modules.find((p) => t.peer_fingerprint.startsWith(`${p.id}://`));
 
-export const canPause = (t: Address, modules: Module[]) => !isForeign(t) || !!moduleOf(t, modules)?.pauses;
+export const canPause = (t: Address, modules: Module[]) => !isForeign(t) || !!moduleOf(t, modules)?.capabilities.includes('pause');
 
 /** The module through which a FileShare device is reached. */
 export const linkedBy = (peer: string, modules: Module[]) =>

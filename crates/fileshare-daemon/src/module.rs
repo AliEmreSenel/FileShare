@@ -1,10 +1,11 @@
 //! What the daemon is made of. Each way to reach other devices, to find
 //! them and to move files to other apps is a [`Module`] that adds itself to
-//! the daemon while it starts. The built-in ones are in [`crate::modules`];
+//! the daemon while it starts, if it's on. The built-in ones are in
+//! [`crate::modules`];
 //! a program with more of its own hands them to [`crate::run_daemon_with`]
 //! or [`crate::start_embedded_with`].
 
-use crate::config::DaemonConfig;
+use crate::{config::DaemonConfig, module_host::Runs};
 use async_trait::async_trait;
 use fileshare_core::{
     discovery::{Discovery, DiscoverySet},
@@ -12,7 +13,10 @@ use fileshare_core::{
     transport::{Address, Transport},
     Identity, Result,
 };
-use fileshare_ipc::{module::Guest, Backend, MethodHandler, TransferBridge};
+use fileshare_ipc::{
+    module::{Guest, Manifest},
+    Backend, MethodHandler, TransferBridge,
+};
 use std::{
     any::{Any, TypeId},
     collections::HashMap,
@@ -33,22 +37,51 @@ type Runner = Box<dyn FnOnce(Node, watch::Receiver<bool>) -> Task + Send>;
 
 #[async_trait]
 pub trait Module: Send + Sync {
-    /// Add to `setup` what this module does, as far as the configuration
-    /// wants it. An error keeps the daemon from starting.
+    /// What it is, as added modules say in their `module.json`
+    /// ([`Manifest::built_in`]).
+    fn about(&self) -> Manifest;
+    /// Whether the configuration has it on.
+    fn on(&self, _: &DaemonConfig) -> bool {
+        true
+    }
+    /// It notices being turned on and off, so it's registered either way.
+    /// Others are only if they're on when the daemon starts.
+    fn follows(&self) -> bool {
+        false
+    }
+    /// Add to `setup` what this module does. An error keeps the daemon from
+    /// starting.
     async fn register(&self, setup: &mut Setup) -> Result<()>;
 }
 
-/// A way to send files to, and take them from, something other than
-/// FileShare, run in this process like an installed module is in its own.
+/// A module like those users add, compiled in instead: the same code, native
+/// and with nothing to unpack. It's run, asked and limited in the same way.
+pub struct Compiled {
+    /// Its `module.json`.
+    pub about: &'static str,
+    /// What its `main` does.
+    pub main: fn() -> Main,
+}
+
+pub type Main = Pin<Box<dyn Future<Output = fileshare_ipc::Result<()>>>>;
+
+#[async_trait]
+impl Module for Compiled {
+    fn about(&self) -> Manifest {
+        serde_json::from_str(self.about).expect("a module.json")
+    }
+    async fn register(&self, setup: &mut Setup) -> Result<()> {
+        setup.runs(Runs::Compiled(self.main));
+        Ok(())
+    }
+}
+
+/// A module that's part of this program.
 #[derive(Clone)]
-pub struct BuiltIn {
-    /// Its transfers go to `<id>://...`.
-    pub id: &'static str,
-    pub name: &'static str,
-    pub description: &'static str,
-    /// Its transfers can be paused.
-    pub pauses: bool,
-    pub module: Arc<dyn Guest>,
+pub(crate) struct BuiltIn {
+    pub module: Arc<dyn Module>,
+    /// How it's run, if it's one like users add, or a [`Guest`].
+    pub runs: Option<Runs>,
 }
 
 /// The daemon being put together.
@@ -127,8 +160,15 @@ impl Setup {
         self.methods.push((prefix.to_string(), handler));
     }
 
-    pub fn module(&mut self, guest: BuiltIn) {
-        self.modules.push(guest);
+    /// The module being registered moves files to and from something that
+    /// isn't FileShare, or has something to show.
+    pub fn guest(&mut self, guest: Arc<dyn Guest>) {
+        self.runs(Runs::Here(guest));
+    }
+
+    fn runs(&mut self, runs: Runs) {
+        let me = self.modules.last_mut().expect("called while registering");
+        me.runs = Some(runs);
     }
 
     /// Run `task` once the node is up. It must return soon after the flag
@@ -151,20 +191,30 @@ impl Setup {
         self.shared.get(&TypeId::of::<T>())?.downcast_ref().cloned()
     }
 
-    /// Register `modules` and start the node with what they added.
+    /// Register `modules`, those that are on.
+    pub(crate) async fn add(&mut self, modules: Vec<Arc<dyn Module>>) -> Result<()> {
+        for module in modules {
+            self.modules.push(BuiltIn {
+                module: module.clone(),
+                runs: None,
+            });
+            if module.follows() || module.on(&self.config()) {
+                module.register(self).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Start the node with what the modules added.
     pub(crate) async fn start(
         &mut self,
         mut builder: NodeBuilder,
-        modules: &[&dyn Module],
     ) -> Result<(Node, Vec<JoinHandle<()>>)> {
         for raw in self.config().node.advertise_addresses {
             match Address::new(raw.clone()) {
                 Ok(a) => self.advertise(a),
                 Err(e) => tracing::warn!(address = %raw, "ignoring invalid advertise address: {e}"),
             }
-        }
-        for m in modules {
-            m.register(self).await?;
         }
         for t in self.transports.drain(..) {
             builder = builder.transport(t);

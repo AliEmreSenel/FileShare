@@ -11,12 +11,13 @@ fileshare-core = { path = "../fileshare-core", default-features = false }
 fileshare-ipc.workspace = true
 rustls.workspace = true
 tokio = { version = "1", features = ["rt", "time", "sync", "net"] }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 
 [target.'cfg(target_os = "wasi")'.dependencies]
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 wit-bindgen = "0.64"
 
 [dev-dependencies]
 async-trait.workspace = true
+ring = "0.17"
 serde_json.workspace = true
 tokio = { version = "1", features = ["macros", "io-util"] }

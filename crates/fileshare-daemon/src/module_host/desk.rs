@@ -101,7 +101,6 @@ impl Desk {
                 let _ = waiting.send(stream);
             }
             Open::Fileshare => {
-                or_no!(self.needs(Need::Fileshare));
                 // Modules start before FileShare is up.
                 let backend = loop {
                     match self.backend.get() {
@@ -111,7 +110,7 @@ impl Desk {
                 };
                 let backend = or_no!(backend.ok_or_else(|| no("FileShare is closing.")));
                 yes(&mut stream).await.map_err(gone)?;
-                let served = serve_fileshare(stream, &self.manifest.id, backend).await;
+                let served = serve_fileshare(stream, self.manifest.clone(), backend).await;
                 served.map_err(|e| (io::Error::other(e), None))?;
             }
             Open::Door(door) => {
@@ -235,6 +234,15 @@ impl Desk {
         let service = self.manifest.service.as_ref();
         let service = service.ok_or(io::ErrorKind::NotFound)?;
         let script = self.package.join(&service.setup);
+        if !script.is_file() {
+            let why = format!(
+                "This FileShare came without {}'s setup.",
+                self.manifest.name
+            );
+            let mut last = serde_json::to_vec(&why)?;
+            last.push(b'\n');
+            return stream.write_all(&last).await;
+        }
         // SAFETY: it can't fail.
         let user = unsafe { libc::getuid() };
         // systemd asks for the password itself. `pkexec` can't from here:

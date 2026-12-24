@@ -7,9 +7,12 @@ const mail: Module = {
   name: 'E-mail',
   version: '1',
   description: '',
-  homepage: null,
+  type: 'transfer',
+  interface: 1,
+  capabilities: ['send', 'pause'],
+  needs: [],
   built_in: false,
-  pauses: true,
+  on: true,
   view: {
     problem: null,
     note: null,
@@ -19,7 +22,7 @@ const mail: Module = {
     actions: [],
   },
 };
-const modules = [mail, { ...mail, id: 'fax', name: 'Fax', pauses: false, view: { ...mail.view, people: [] } }];
+const modules: Module[] = [mail, { ...mail, id: 'fax', name: 'Fax', capabilities: [], view: { ...mail.view, people: [] } }];
 
 describe('via', () => {
   it('names the way a transfer goes', () => {

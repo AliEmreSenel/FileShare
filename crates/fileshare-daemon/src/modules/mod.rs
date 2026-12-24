@@ -2,6 +2,7 @@
 //! configuration.
 
 use crate::{config::DaemonConfig, module::Module};
+use std::sync::Arc;
 
 #[cfg(feature = "bluetooth")]
 mod bluetooth;
@@ -22,35 +23,39 @@ mod webrtc;
 
 /// Reaching and finding other devices, for every identity. Some use what an
 /// earlier one shares.
-pub const CONNECTIONS: &[&dyn Module] = &[
-    &tcp::Tcp,
-    #[cfg(feature = "nat")]
-    &quic::Quic,
-    #[cfg(feature = "rendezvous")]
-    &rendezvous::Rendezvous,
-    #[cfg(all(feature = "nat", feature = "rendezvous"))]
-    &ice::Ice,
-    #[cfg(feature = "discovery-lan")]
-    &discovery::Lan,
-    #[cfg(feature = "discovery-mainline")]
-    &discovery::Backend("mainline"),
-    #[cfg(feature = "discovery-kad")]
-    &discovery::Backend("kad"),
-    #[cfg(feature = "discovery-nostr")]
-    &discovery::Backend("nostr"),
-    #[cfg(feature = "webrtc")]
-    &webrtc::WebRtc,
-];
+pub fn connections() -> Vec<Arc<dyn Module>> {
+    vec![
+        Arc::new(tcp::Tcp),
+        #[cfg(feature = "nat")]
+        Arc::new(quic::Quic),
+        #[cfg(feature = "rendezvous")]
+        Arc::new(rendezvous::Rendezvous),
+        #[cfg(all(feature = "nat", feature = "rendezvous"))]
+        Arc::new(ice::Ice),
+        #[cfg(feature = "discovery-lan")]
+        Arc::new(discovery::Lan),
+        #[cfg(feature = "discovery-mainline")]
+        Arc::new(discovery::Backend("mainline")),
+        #[cfg(feature = "discovery-kad")]
+        Arc::new(discovery::Backend("kad")),
+        #[cfg(feature = "discovery-nostr")]
+        Arc::new(discovery::Backend("nostr")),
+        #[cfg(feature = "webrtc")]
+        Arc::new(webrtc::WebRtc),
+    ]
+}
 
 /// What there's one of per device.
-pub const SERVICES: &[&dyn Module] = &[
-    #[cfg(feature = "rendezvous")]
-    &mailbox::Mailbox,
-    #[cfg(feature = "rendezvous")]
-    &relay::Relay,
-    #[cfg(feature = "bluetooth")]
-    &bluetooth::Bluetooth,
-];
+pub fn services() -> Vec<Arc<dyn Module>> {
+    vec![
+        #[cfg(feature = "rendezvous")]
+        Arc::new(mailbox::Mailbox),
+        #[cfg(feature = "rendezvous")]
+        Arc::new(relay::Relay),
+        #[cfg(feature = "bluetooth")]
+        Arc::new(bluetooth::Bluetooth),
+    ]
+}
 
 /// Warn of what the configuration has on and this build doesn't have.
 pub fn warn_of_missing(cfg: &DaemonConfig) {

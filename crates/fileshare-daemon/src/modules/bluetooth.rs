@@ -1,6 +1,6 @@
 use crate::{
     config::DaemonConfigHandler,
-    module::{BuiltIn, Module, Setup},
+    module::{Module, Setup},
 };
 use async_trait::async_trait;
 use fileshare_bluetooth::{
@@ -8,7 +8,10 @@ use fileshare_bluetooth::{
     opp::{self, Settings, Switch},
 };
 use fileshare_core::Result;
-use fileshare_ipc::ConfigHandler;
+use fileshare_ipc::{
+    module::{Capability, Kind, Manifest},
+    ConfigHandler,
+};
 
 /// File transfer with any device over Object Push, and finding and reaching
 /// FileShare devices over Bluetooth LE (crate `fileshare-bluetooth`). Both
@@ -18,6 +21,15 @@ pub struct Bluetooth;
 
 #[async_trait]
 impl Module for Bluetooth {
+    fn about(&self) -> Manifest {
+        Manifest::built_in(
+            "bluetooth",
+            Kind::Transfer,
+            "Bluetooth",
+            "Files to and from any phone or computer, with its \"Send via Bluetooth\". Finds and connects FileShare devices too.",
+            &[Capability::Send, Capability::Receive, Capability::Retry, Capability::Connect, Capability::Discover],
+        )
+    }
     async fn register(&self, setup: &mut Setup) -> Result<()> {
         let ble = fileshare_bluetooth::beacon();
         let ble = ble.map(|b| BleDiscovery::new(setup.identity.clone(), b));
@@ -49,13 +61,7 @@ impl Module for Bluetooth {
         let bluetooth = opp::Bluetooth::new(radio, ble, settings, set);
         let running = bluetooth.clone();
         setup.run(move |_, shut| running.run(shut));
-        setup.module(BuiltIn {
-            id: "bluetooth",
-            name: "Bluetooth",
-            description: "Files to and from any phone or computer, with its \"Send via Bluetooth\"",
-            pauses: false,
-            module: bluetooth,
-        });
+        setup.guest(bluetooth);
         Ok(())
     }
 }

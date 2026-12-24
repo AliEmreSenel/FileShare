@@ -9,6 +9,7 @@ import type {
   BackendEvent,
   Module,
   ModuleOffer,
+  ModuleWords,
   CodeWithQr,
   ConnectionState,
   GuiStatus,
@@ -98,6 +99,7 @@ const tauriApi = {
   takePendingShare: () => invoke<SharedBatch[]>('take_pending_share'),
   callExt,
   moduleList: () => callExt<Module[]>('module.list'),
+  moduleWords: () => callExt<ModuleWords>('module.interface'),
   /** Not in the App Store's version: Apple reviews what's in there. */
   moduleCanAdd: () => callExt<boolean>('module.can_add'),
   /** Get a module to look at; `moduleInstall` with its token installs it. */

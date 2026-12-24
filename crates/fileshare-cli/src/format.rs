@@ -595,12 +595,148 @@ fn format_module_action(module: &str, a: &serde_json::Value) -> String {
     format!("{title:<28} fsh module use {module} {}{value}", text("id"))
 }
 
+fn text(v: &serde_json::Value) -> String {
+    v.as_str().unwrap_or("").to_string()
+}
+
+fn list(v: &serde_json::Value) -> Vec<serde_json::Value> {
+    v.as_array().cloned().unwrap_or_default()
+}
+
+fn comma(v: &serde_json::Value) -> String {
+    list(v).iter().map(text).collect::<Vec<_>>().join(", ")
+}
+
+/// It moves files or has something to show; the others just work.
+fn is_used(module: &serde_json::Value) -> bool {
+    module["type"] == "transfer" || module["built_in"] != true
+}
+
+/// `module.list`.
+pub fn format_modules(all: &serde_json::Value) -> String {
+    let (used, quiet): (Vec<_>, Vec<_>) = list(all).into_iter().partition(is_used);
+    let mut out: String = used.iter().map(format_module).collect();
+    out.push_str("Part of FileShare:\n");
+    for m in quiet {
+        let state = if m["on"] == true { "on" } else { "off" };
+        let [id, name, kind] = ["id", "name", "type"].map(|k| text(&m[k]));
+        out.push_str(&format!("  {id:<12} {name:<20} {kind:<10} {state}\n"));
+    }
+    out.push_str("`fsh module show ID` has the details.\n");
+    out
+}
+
+/// A module of `module.list` with all that's known of it, going by
+/// `module.interface`.
+pub fn format_module_details(m: &serde_json::Value, interface: &serde_json::Value) -> String {
+    let says = |of: &str, name: &serde_json::Value| {
+        let all = list(&interface[of]);
+        let found = all.iter().find(|x| x["name"] == *name);
+        found.map(|x| text(&x["says"])).unwrap_or_default()
+    };
+    let each = |of: &'static str| {
+        let named = |v: &serde_json::Value| format!("{}: {}", text(v), says(of, v));
+        move |v| named(&v)
+    };
+    let mut rows = vec![("Type", vec![each("types")(m["type"].clone())])];
+    let can = list(&m["capabilities"]);
+    rows.push(("Can", can.into_iter().map(each("capabilities")).collect()));
+    let version = |v: &serde_json::Value| v.as_u64().unwrap_or(0);
+    rows.push((
+        "Interface",
+        vec![format!(
+            "version {}; this FileShare has version {}",
+            version(&m["interface"]),
+            version(&interface["version"])
+        )],
+    ));
+    let built_in = m["built_in"] == true;
+    rows.push(match (built_in, m["on"] == true) {
+        (true, true) => ("From", vec!["part of FileShare, on".into()]),
+        (true, false) => ("From", vec!["part of FileShare, off".into()]),
+        (false, _) => ("From", vec!["added".into(), text(&m["homepage"])]),
+    });
+    let needs = list(&m["needs"]);
+    let limited = !built_in || !needs.is_empty();
+    if limited {
+        rows.push(("Allowed", needs.into_iter().map(each("needs")).collect()));
+    }
+    if is_used(m) {
+        let has = |of: &str, v: &serde_json::Value| list(&m[of]).contains(v);
+        let of = |who: &'static str| {
+            let functions = list(&interface["functions"]).into_iter();
+            let functions = functions.filter(move |f| (f["of"] == "module") == (who == "module"));
+            let its = functions.filter(|f| {
+                let needs = list(&f["needs"]);
+                (f["capability"].is_null() || has("capabilities", &f["capability"]))
+                    && (!limited || needs.is_empty() || needs.iter().any(|n| has("needs", n)))
+            });
+            let names: Vec<_> = its.map(|f| text(&f["name"])).collect();
+            vec![names.join(", ")]
+        };
+        rows.push(("Answers", of("module")));
+        if limited {
+            rows.push(("May ask for", of("fileshare")));
+        }
+    }
+    let [id, name, version, description] =
+        ["id", "name", "version", "description"].map(|k| text(&m[k]));
+    let mut out = format!("{id}: {name} {version}\n  {description}\n");
+    for (title, lines) in rows {
+        let mut title = title;
+        for line in lines.iter().filter(|l| !l.is_empty()) {
+            out.push_str(&format!("  {title:<12} {line}\n"));
+            title = "";
+        }
+    }
+    out
+}
+
+/// `module.interface`.
+pub fn format_interface(i: &serde_json::Value) -> String {
+    let mut out = format!("Interface for modules, version {}\n", i["version"]);
+    for (title, of) in [
+        ("Types", "types"),
+        ("Capabilities", "capabilities"),
+        ("Permissions", "needs"),
+    ] {
+        out.push_str(&format!("\n{title}\n"));
+        for x in list(&i[of]) {
+            out.push_str(&format!(
+                "  {:<18} {}\n",
+                text(&x["name"]),
+                text(&x["says"])
+            ));
+        }
+    }
+    for (title, of) in [
+        ("FileShare asks a module", "module"),
+        ("A module asks FileShare", "fileshare"),
+        ("A module opens", "open"),
+        ("A module calls", "crypto"),
+    ] {
+        out.push_str(&format!("\n{title}\n"));
+        for f in list(&i["functions"]).iter().filter(|f| f["of"] == of) {
+            let [name, params, result, says] =
+                ["name", "params", "result", "says"].map(|k| text(&f[k]));
+            let only = match (f["capability"].as_str(), comma(&f["needs"])) {
+                (Some(can), _) => format!(" [can {can}]"),
+                (None, needs) if !needs.is_empty() => format!(" [allowed {needs}]"),
+                _ => String::new(),
+            };
+            out.push_str(&format!(
+                "  {name}: {params} -> {result}{only}\n      {says}\n"
+            ));
+        }
+    }
+    out
+}
+
 /// A module of `module.list`: what it is and what it shows.
 pub fn format_module(p: &serde_json::Value) -> String {
-    let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
-    let list = |v: &serde_json::Value| v.as_array().cloned().unwrap_or_default();
     let id = text(&p["id"]);
-    let mut out = format!("{id}: {} {}\n", text(&p["name"]), text(&p["version"]));
+    let [name, version, kind] = ["name", "version", "type"].map(|k| text(&p[k]));
+    let mut out = format!("{id}: {name} {version}, {kind}\n");
     let view = &p["view"];
     for line in [&view["problem"], &view["note"]] {
         if let Some(line) = line.as_str() {

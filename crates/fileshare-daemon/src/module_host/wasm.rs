@@ -3,7 +3,11 @@
 //! here: a clock, random numbers, the network addresses and folders they're
 //! allowed ([`super::files`]), and streams to FileShare ([`super::desk`]).
 
-use super::{desk::Desk, files};
+use super::{
+    desk::Desk,
+    files,
+    running::{self, End, Running},
+};
 use bytes::Bytes;
 use fileshare_ipc::module::{Need, BUFFER, DATA, FILESHARE, SYSTEM};
 use ring::aead::{self, LessSafeKey};
@@ -13,16 +17,10 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
-    },
+    sync::{atomic::Ordering, Arc, Mutex, OnceLock},
     task::{Context, Poll, Waker},
 };
-use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf},
-    sync::{oneshot, Notify},
-};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use wasmtime::{
     bail,
     component::{Component, HasSelf, Linker, Resource, ResourceTable, ResourceType},
@@ -106,67 +104,24 @@ pub fn forget(kept: &Path, id: &str) {
     }
 }
 
-/// A module that's running.
-pub struct Running {
-    ended: oneshot::Receiver<String>,
-    end: Arc<End>,
-}
-
-#[derive(Default)]
-struct End {
-    now: AtomicBool,
-    told: Notify,
-}
-
-impl Running {
-    /// How it ended, once it does.
-    pub async fn ended(&mut self) -> String {
-        let how = (&mut self.ended).await;
-        how.unwrap_or_else(|_| "it crashed".into())
-    }
-
-    /// End it, whatever it's doing.
-    pub fn end(&self) {
-        self.end.now.store(true, Ordering::Relaxed);
-        self.end.told.notify_one();
-        engine().increment_epoch();
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        self.end();
-    }
+/// Have running modules notice that they're told to end.
+pub fn interrupt() {
+    engine().increment_epoch();
 }
 
 pub fn start(ready: Component, desk: Arc<Desk>, data: PathBuf) -> io::Result<Running> {
-    let end = Arc::<End>::default();
-    let (tx, ended) = oneshot::channel();
-    let ending = end.clone();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let name = format!("module-{}", desk.manifest.id);
-    std::thread::Builder::new().name(name).spawn(move || {
-        let how = runtime.block_on(async {
-            tokio::select! {
-                how = run(&ready, desk, &data, ending.clone()) => match how {
-                    Ok(Ok(())) => "it ended".into(),
-                    Ok(Err(())) => "it failed".into(),
-                    Err(e) => match e.downcast_ref::<wasmtime_wasi::I32Exit>() {
-                        Some(exit) => format!("exit code {}", exit.0),
-                        // The rest is where it was in its code.
-                        None => format!("it crashed: {}", e.root_cause()),
-                    },
-                },
-                () = ending.told.notified() => "it was stopped".into(),
-            }
-        });
-        // Its file can be deleted from here on: Windows keeps those in use.
-        drop(ready);
-        let _ = tx.send(how);
-    })?;
-    Ok(Running { ended, end })
+    let id = desk.manifest.id.clone();
+    running::start(&id, None, move |end| async move {
+        match run(&ready, desk, &data, end).await {
+            Ok(Ok(())) => "it ended".into(),
+            Ok(Err(())) => "it failed".into(),
+            Err(e) => match e.downcast_ref::<wasmtime_wasi::I32Exit>() {
+                Some(exit) => format!("exit code {}", exit.0),
+                // The rest is where it was in its code.
+                None => format!("it crashed: {}", e.root_cause()),
+            },
+        }
+    })
 }
 
 async fn run(

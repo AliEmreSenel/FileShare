@@ -13,12 +13,15 @@ mod serve;
 
 use super::discovery::LanHandle;
 use crate::{
-    config::DaemonConfig,
+    config::{DaemonConfig, RelayServe},
     module::{Module, NodeSlot, Setup},
 };
 use async_trait::async_trait;
 use fileshare_core::{id::PeerId, store::now_secs, Identity};
-use fileshare_ipc::{IpcError, MethodHandler, Result};
+use fileshare_ipc::{
+    module::{Capability, Kind, Manifest},
+    IpcError, MethodHandler, Result,
+};
 use fileshare_rendezvous::{
     client::RendezvousClient,
     pass::{RelayPassBody, SignedRelayPass, MAX_GROUP_LEN},
@@ -39,6 +42,21 @@ pub struct Relay;
 
 #[async_trait]
 impl Module for Relay {
+    fn about(&self) -> Manifest {
+        Manifest::built_in(
+            "relay",
+            Kind::Service,
+            "Peer relay",
+            "Relays for others what can't connect directly, and finds others who do.",
+            &[Capability::Connect],
+        )
+    }
+    fn on(&self, cfg: &DaemonConfig) -> bool {
+        cfg.relay.serve != RelayServe::Off || cfg.relay.find_relays
+    }
+    fn follows(&self) -> bool {
+        true
+    }
     async fn register(&self, setup: &mut Setup) -> fileshare_core::Result<()> {
         let (cfg, identity) = (setup.config.clone(), setup.identity.clone());
         let pool = setup.shared::<RelayPool>();

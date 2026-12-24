@@ -1,15 +1,23 @@
-//! TLS whose records FileShare encrypts. The handshake happens in the
-//! module, with *ring*.
+//! TLS for modules. The handshake happens in the module, with *ring*. Who
+//! encrypts what follows is up to the module: FileShare, which is much faster
+//! where modules are interpreted ([`provider`]), or the module itself
+//! ([`own_provider`]), as with any encryption it brings along.
 
 use rustls::crypto::CryptoProvider;
 use std::sync::{Arc, OnceLock};
 
-/// For `rustls::{Client,Server}Config::builder_with_provider`.
+/// For `rustls::{Client,Server}Config::builder_with_provider`: the module does
+/// all of it.
+pub fn own_provider() -> CryptoProvider {
+    #[allow(deprecated)]
+    rustls::crypto::ring::default_provider()
+}
+
+/// The same, with FileShare encrypting.
 pub fn provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
     let make = || {
-        #[allow(deprecated)]
-        let ring = rustls::crypto::ring::default_provider();
+        let ring = own_provider();
         #[cfg(target_os = "wasi")]
         let ring = outside::provider(ring);
         Arc::new(ring)

@@ -59,6 +59,7 @@ wasmtime-wasi = { version = "52", default-features = false, features = ["p2"] }
 libc.workspace = true
 
 [dev-dependencies]
+fileshare-module = { path = "../fileshare-module" }
 tempfile.workspace = true
 
 # Getting and unpacking modules (src/module_host/package.rs); phones run none.

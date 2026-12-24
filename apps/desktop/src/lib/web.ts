@@ -472,6 +472,7 @@ export const webApi = {
   takePendingShare: takeWebShares,
   callExt: async (_method: string, _params?: Record<string, unknown>) => off(),
   moduleList: async () => [],
+  moduleWords: async () => ({ types: [], capabilities: [], needs: [] }),
   moduleCanAdd: async () => false,
   moduleFetch: (_from: string) => off(),
   moduleInstall: (_token: number) => off(),

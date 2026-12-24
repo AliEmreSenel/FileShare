@@ -359,7 +359,8 @@ impl IdentityManager {
             sec_state,
             self.shut.clone(),
         );
-        let (node, _) = setup.start(builder, modules::CONNECTIONS).await?;
+        setup.add(modules::connections()).await?;
+        let (node, _) = setup.start(builder).await?;
 
         let mut rx = node.subscribe();
         let tx = self.events.clone();

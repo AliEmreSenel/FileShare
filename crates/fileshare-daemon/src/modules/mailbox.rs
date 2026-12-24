@@ -22,6 +22,7 @@ use fileshare_core::{
     wire::Role,
     Error, Result,
 };
+use fileshare_ipc::module::{Capability, Kind, Manifest};
 use fileshare_rendezvous::client::RendezvousClient;
 use std::{
     collections::HashSet,
@@ -35,6 +36,21 @@ pub struct Mailbox;
 
 #[async_trait]
 impl Module for Mailbox {
+    fn about(&self) -> Manifest {
+        Manifest::built_in(
+            "mailbox",
+            Kind::Service,
+            "Mailbox",
+            "Leaves small files, encrypted, on the rendezvous servers for devices that are offline.",
+            &[Capability::Send, Capability::Receive],
+        )
+    }
+    fn on(&self, cfg: &DaemonConfig) -> bool {
+        cfg.mailbox.enabled
+    }
+    fn follows(&self) -> bool {
+        true
+    }
     async fn register(&self, setup: &mut Setup) -> Result<()> {
         let Servers(servers) = setup.shared().unwrap_or_default();
         let clients = servers.into_iter().map(|(_, c)| c).collect();

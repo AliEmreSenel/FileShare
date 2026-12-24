@@ -232,14 +232,12 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
         state_dir.clone(),
         shut_rx.clone(),
     );
-    let mut all = [modules::CONNECTIONS, modules::SERVICES].concat();
-    all.extend(extra.iter().map(|m| &**m));
-    let modules = module_host::Host {
-        bundled: opts.bundled_modules.clone(),
-    };
-    all.push(&modules);
+    setup.add(modules::connections()).await?;
+    setup.add(modules::services()).await?;
+    setup.add(extra).await?;
+    module_host::host(&mut setup, opts.bundled_modules.clone());
     let builder = NodeBuilder::new(identity, node_cfg);
-    let (node, tasks) = setup.start(builder, &all).await?;
+    let (node, tasks) = setup.start(builder).await?;
     tracing::info!(
         peer_id = %node.peer_id(),
         fingerprint = %node.peer_id().fingerprint(),

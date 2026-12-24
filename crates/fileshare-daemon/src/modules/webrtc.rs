@@ -1,6 +1,10 @@
-use crate::module::{Module, Setup};
+use crate::{
+    config::DaemonConfig,
+    module::{Module, Setup},
+};
 use async_trait::async_trait;
 use fileshare_core::Result;
+use fileshare_ipc::module::{Capability, Kind, Manifest};
 use fileshare_webrtc::{Config, TurnServer, WebRtcTransport};
 
 /// WebRTC data channels (`transports.webrtc`), which browsers speak too.
@@ -8,11 +12,20 @@ pub struct WebRtc;
 
 #[async_trait]
 impl Module for WebRtc {
+    fn about(&self) -> Manifest {
+        Manifest::built_in(
+            "webrtc",
+            Kind::Transport,
+            "WebRTC",
+            "Connections that web browsers can make too.",
+            &[Capability::Connect],
+        )
+    }
+    fn on(&self, cfg: &DaemonConfig) -> bool {
+        cfg.transports.webrtc
+    }
     async fn register(&self, setup: &mut Setup) -> Result<()> {
         let cfg = setup.config();
-        if !cfg.transports.webrtc {
-            return Ok(());
-        }
         let turn = cfg.transports.turn_servers.into_iter();
         let config = Config {
             stun_servers: cfg.transports.stun_servers,

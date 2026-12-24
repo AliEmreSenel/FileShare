@@ -226,17 +226,23 @@ export interface AppConfig {
   };
 }
 
-/** Another way to send and receive, and what it shows (`module.list`). */
+/** One of the modules FileShare is made of, or an added one, and what it shows
+ * (`module.list`, docs/MODULES.md). */
 export interface Module {
   id: string;
+  type: 'transfer' | 'transport' | 'discovery' | 'service';
   name: string;
   version: string;
   description: string;
-  homepage: string | null;
+  homepage?: string | null;
+  /** The version of the interface for modules it was made for. */
+  interface: number;
+  capabilities: ('send' | 'receive' | 'pause' | 'retry' | 'connect' | 'discover' | 'methods')[];
+  /** What it's allowed. */
+  needs: string[];
   /** Part of FileShare: it can't be removed. */
   built_in: boolean;
-  /** Its transfers can be paused. */
-  pauses: boolean;
+  on: boolean;
   view: {
     /** Why it can't be used now. */
     problem: string | null;
@@ -272,7 +278,7 @@ export interface ModuleAction {
 }
 
 /** A fetched module, for the user to decide about (`module.fetch`). */
-export interface ModuleOffer extends Omit<Module, 'view' | 'built_in'> {
+export interface ModuleOffer extends Omit<Module, 'view' | 'built_in' | 'on'> {
   token: number;
   from: string;
   /** The version it would replace. */
@@ -280,6 +286,9 @@ export interface ModuleOffer extends Omit<Module, 'view' | 'built_in'> {
   /** What it wants to do that the installed version may not. */
   asks: string[];
 }
+
+/** What the names in a `Module` mean (`module.interface`). */
+export type ModuleWords = Record<'types' | 'capabilities' | 'needs', { name: string; says: string }[]>;
 
 /** Anyone the user can send to, whatever network reaches them. */
 export interface Person {

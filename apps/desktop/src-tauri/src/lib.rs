@@ -360,8 +360,8 @@ pub(crate) fn modules() -> Vec<Arc<dyn fileshare_daemon::module::Module>> {
 #[cfg(any(target_os = "ios", target_os = "android"))]
 pub use fileshare_daemon;
 
-/// Run the app with more modules in its daemon: phones can't install
-/// modules, so one has to be built in. Such a build disables the
+/// Run the app with more modules compiled in (`docs/MODULES.md`): what's
+/// native is faster, and an app store may want it so. Such a build disables the
 /// `mobile-entry` feature and exports its own `start_app` calling this.
 #[cfg(any(target_os = "ios", target_os = "android"))]
 pub fn run_with(modules: Vec<Arc<dyn fileshare_daemon::module::Module>>) {

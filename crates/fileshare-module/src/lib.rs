@@ -1,16 +1,17 @@
 //! For writing FileShare modules (`docs/MODULES.md`). A module implements
-//! [`Guest`] and has a `main` that hands it to [`run`]. It's built for
-//! `wasm32-wasip2` with `--cfg tokio_unstable`, and is otherwise an ordinary
-//! tokio program with one thread: it has sockets, timers, tasks, files where
-//! FileShare allows them, and [`open`] for the rest.
+//! [`Guest`] and hands it to [`run`]. It's an ordinary tokio program with one
+//! thread: it has sockets, timers, tasks, files where FileShare allows them,
+//! and [`open`] for the rest.
 //!
-//! It can be built for the computer as well, which is handy for its tests.
+//! Its `main` is for `wasm32-wasip2` (with `--cfg tokio_unstable`). The same
+//! code can be compiled into FileShare instead: then FileShare calls what
+//! `main` does (`fileshare_daemon::module::Compiled`).
 
 pub use fileshare_core as core;
 pub use fileshare_ipc::{self as ipc, module::*};
 
-use fileshare_ipc::IpcBackend;
-use std::{future::Future, io, process::ExitCode, sync::Arc};
+use fileshare_ipc::{IpcBackend, Result};
+use std::{future::Future, io, sync::Arc};
 use tokio::sync::watch;
 
 pub mod tls;
@@ -25,11 +26,12 @@ mod wit {
 pub async fn run<G: Guest, F>(
     guest: Arc<G>,
     work: impl FnOnce(Arc<G>, watch::Receiver<bool>) -> F,
-) -> ExitCode
+) -> Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
     // FileShare's log has the time and all already.
+    #[cfg(target_os = "wasi")]
     let _ = tracing_subscriber::fmt()
         .with_writer(io::stderr)
         .with_ansi(false)
@@ -44,17 +46,11 @@ where
     };
     let _ = stop.send(true);
     let _ = working.await;
-    match served {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("lost FileShare: {e}");
-            ExitCode::FAILURE
-        }
-    }
+    served
 }
 
-/// FileShare itself, for modules with [`Need::Fileshare`]. It answers once
-/// it's up, which may be after its modules are.
+/// FileShare itself, for what the module may ask of it. It answers once it's
+/// up, which may be after its modules are.
 pub async fn fileshare() -> io::Result<IpcBackend> {
     Ok(IpcBackend::over(open(&Open::Fileshare).await?))
 }

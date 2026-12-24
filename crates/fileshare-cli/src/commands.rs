@@ -2,9 +2,9 @@
 
 use crate::{
     format::{
-        format_full_offer, format_module, format_nearby, format_peers, format_status,
-        format_transfer_row, peer_entry_to_json, peer_record_to_json, render_qr_unicode,
-        status_to_json, transfer_to_json,
+        format_full_offer, format_interface, format_module, format_module_details, format_modules,
+        format_nearby, format_peers, format_status, format_transfer_row, peer_entry_to_json,
+        peer_record_to_json, render_qr_unicode, status_to_json, transfer_to_json,
     },
     session::connect_or_embedded,
 };
@@ -206,7 +206,8 @@ pub enum Command {
     Config(ConfigCmd),
     /// Relay passes and relay usage.
     Relay(crate::relay::RelayCmd),
-    /// Add other ways to send and receive: list, install, use or remove modules.
+    /// What FileShare is made of, and other ways to send and receive: list,
+    /// install, use or remove modules.
     Module(ModuleCmd),
     /// Manage multiple local device identities (`fsh id list|create|rename|delete|default`).
     #[command(visible_alias = "identity")]
@@ -354,6 +355,12 @@ pub struct ModuleCmd {
 pub enum ModuleSub {
     /// The modules, built in and installed: whom they reach and what they do.
     List,
+    /// All there is to know about one: its type, what it can do, which version
+    /// of the interface it's made for, what it's allowed.
+    Show { id: String },
+    /// The interface between FileShare and its modules: every function, type,
+    /// capability and permission.
+    Interface,
     /// Install or update one: a GitHub project (`owner/name`), an https://
     /// link to a package, or a package file.
     Install {
@@ -371,6 +378,13 @@ pub enum ModuleSub {
         /// `on` or `off` for a switch, or the text it needs (asked for if
         /// it's missing).
         value: Option<String>,
+    },
+    /// Call one of a module's own methods, which it documents itself.
+    Call {
+        id: String,
+        method: String,
+        /// What it takes, as JSON.
+        params: Option<serde_json::Value>,
     },
 }
 
@@ -786,10 +800,28 @@ async fn handle_module(b: Arc<dyn Backend>, cmd: ModuleCmd, json: bool) -> Resul
             if json {
                 return print_json(&v);
             }
-            match v.as_array().filter(|list| !list.is_empty()) {
-                Some(list) => list.iter().for_each(|p| print!("{}", format_module(p))),
-                None => println!("No modules. Install one with `fsh module install OWNER/NAME`."),
+            print!("{}", format_modules(&v));
+        }
+        ModuleSub::Show { id } => {
+            let all = call("module.list", nothing.clone()).await?;
+            let module = all
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|m| m["id"] == *id);
+            let module = module.ok_or_else(|| format!("There's no module {id:?}."))?;
+            if json {
+                return print_json(module);
             }
+            let interface = call("module.interface", nothing).await?;
+            print!("{}", format_module_details(module, &interface));
+        }
+        ModuleSub::Interface => {
+            let interface = call("module.interface", nothing).await?;
+            if json {
+                return print_json(&interface);
+            }
+            print!("{}", format_interface(&interface));
         }
         ModuleSub::Install { from, yes } => {
             // The daemon runs elsewhere.
@@ -868,6 +900,10 @@ async fn handle_module(b: Arc<dyn Backend>, cmd: ModuleCmd, json: bool) -> Resul
                 print!("{}", format_module(&module));
                 break;
             }
+        }
+        ModuleSub::Call { id, method, params } => {
+            let ask = serde_json::json!({ "id": id, "method": method, "params": params });
+            return print_json(&call("module.call", ask).await?);
         }
     }
     Ok(())
