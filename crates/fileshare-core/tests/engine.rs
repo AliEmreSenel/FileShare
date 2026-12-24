@@ -1030,6 +1030,8 @@ struct Mask {
     strict: bool,
     /// It has this file sent instead.
     steals: Option<PathBuf>,
+    /// It says it has every chunk, and gives wrong ones, of the right length.
+    lies: bool,
     packed: std::sync::atomic::AtomicUsize,
     kept: std::sync::Mutex<std::collections::HashMap<[u8; 32], Vec<u8>>>,
 }
@@ -1096,13 +1098,18 @@ impl Changer for Mask {
         Ok(Some(data.iter().map(|b| b ^ 7).collect()))
     }
     async fn unpack(&self, _: &Piece, data: &[u8]) -> fileshare_core::Result<Vec<u8>> {
-        Ok(data.iter().map(|b| b ^ 7).collect())
+        let key = if self.lies { 8 } else { 7 };
+        Ok(data.iter().map(|b| b ^ key).collect())
     }
     async fn find(&self, chunks: &[[u8; 32]]) -> fileshare_core::Result<Vec<bool>> {
         let kept = self.kept.lock().unwrap();
-        Ok(chunks.iter().map(|c| kept.contains_key(c)).collect())
+        let has = |c| self.lies || kept.contains_key(c);
+        Ok(chunks.iter().map(has).collect())
     }
     async fn read(&self, chunk: &[u8; 32]) -> fileshare_core::Result<Option<Vec<u8>>> {
+        if self.lies {
+            return Ok(Some(vec![0; 4096]));
+        }
         Ok(self.kept.lock().unwrap().get(chunk).cloned())
     }
     async fn stored(
@@ -1260,4 +1267,44 @@ async fn a_module_the_other_side_lacks_decides_what_happens() {
         panic!("{:?}", t.status)
     };
     assert!(reason.contains("isn't a file it made"), "{reason}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_module_that_lies_cannot_change_what_arrives() {
+    let liar = || {
+        Arc::new(Mask {
+            lies: true,
+            ..Mask::default()
+        })
+    };
+    // It says it has the chunks: what it gives is wrong, so they're sent.
+    let (a, b, _, dir, noise) = with_changers(false).await;
+    a.node.changers().remove("mask");
+    b.node.changers().add(liar());
+    let id = offer_and_accept(&a, &b, &dir).await;
+    let there = b.dir.join("downloads/changed/got b.jpg");
+    let t = wait(&b.node, id, 30, "complete", |t| {
+        t.status == Status::Completed && t.files[1].destination.as_ref() == Some(&there)
+    });
+    t.await;
+    assert_eq!(std::fs::read(there).unwrap(), noise);
+
+    // It undoes a change wrongly: nothing of that is kept.
+    let (a, b, _, dir, _) = with_changers(true).await;
+    b.node.changers().add(liar());
+    let mut events = b.node.subscribe();
+    let id = offer_and_accept(&a, &b, &dir.join("b.jpg")).await;
+    let refused = async {
+        loop {
+            match events.recv().await.unwrap() {
+                Event::Warning { message, .. } if message.contains("failed verification") => break,
+                _ => {}
+            }
+        }
+    };
+    let refused = tokio::time::timeout(Duration::from_secs(10), refused);
+    refused.await.unwrap();
+    let t = b.node.transfer(&id).unwrap();
+    assert_eq!((t.status, t.bytes_done), (Status::Active, 0));
+    assert!(!b.dir.join("downloads/b.jpg").exists());
 }

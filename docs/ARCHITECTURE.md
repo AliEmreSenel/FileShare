@@ -60,7 +60,8 @@ secure-channel suites and user interfaces.
 ## Security invariants (see docs/PROTOCOL.md)
 
 1. Every session is end-to-end authenticated to a device key. Servers,
-   relays, DHTs and modules never see plaintext or keys.
+   relays, DHTs, and modules that connect or find devices never see
+   plaintext or keys.
 2. What the receiver gets is fixed by a manifest signed by the sender's
    device key. Every chunk is verified before it is written. A relay or
    server cannot substitute content or hashes.
@@ -70,6 +71,23 @@ secure-channel suites and user interfaces.
    case-collisions) and files never overwrite existing ones.
 5. Nothing is accepted without consent, except from peers the user marked
    verified and auto-accept.
+
+Added modules are part of what the user trusts, as far as the user let them
+(MODULES.md):
+
+* One that's allowed `files` sees what is sent and received, and may change
+  whole files before the sender signs them and after the receiver checked
+  them. Between those two, a wrong chunk from it fails the check of 2.
+* One that moves files to something other than FileShare sees those files.
+  How they're protected on the way is up to it.
+* What it signs with the device key can't pass for anything FileShare signs.
+* With `disk`, `programs` or `administrator`, or trusted fully, it can do
+  whatever the user can, and none of the above holds against it.
+
+The models in `formal/proverif` cover the handshake, pairing, and files between
+two FileShare devices. Whatever carries a connection is their attacker, so
+that includes modules that connect devices. They don't cover modules that
+change files, or what modules are allowed to do; tests do.
 
 ## Phones in the background
 
