@@ -18,15 +18,16 @@ use fileshare_core::{
     wire::Role,
 };
 use fileshare_ipc::{
-    error::codes, lock::endpoint_of, Backend, Endpoint, IpcBackend, IpcError, PeersUpdateParams,
-    SendParams,
+    error::codes,
+    lock::{endpoint_of, InstanceLock},
+    Backend, Endpoint, IpcBackend, IpcError, PeersUpdateParams, SendParams,
 };
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use std::{
     collections::{HashMap, HashSet},
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{ExitCode, Stdio},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -36,7 +37,9 @@ use tokio::sync::broadcast::error::RecvError;
 #[command(
     name = "fileshare",
     version,
-    about = "FileShare v2 encrypted peer-to-peer file transfer CLI"
+    about = "FileShare v2 encrypted peer-to-peer file transfer CLI",
+    after_help = "Ends with 0 if what you asked for is done, 130 if you stopped it, 3 if the service \
+                  isn't running (`daemon status`), and 1 otherwise."
 )]
 pub struct Cli {
     /// Emit machine-readable JSON on stdout.
@@ -431,7 +434,37 @@ pub enum Switch {
     Off,
 }
 
-pub async fn run(cli: Cli) -> Result<(), String> {
+/// Why it isn't done, and what to end with.
+struct Undone {
+    code: u8,
+    /// Nothing, if that has been said.
+    why: String,
+}
+
+impl<S: Into<String>> From<S> for Undone {
+    fn from(why: S) -> Self {
+        let why = why.into();
+        Self { code: 1, why }
+    }
+}
+
+/// The user changed their mind.
+const DECLINED: Undone = Undone {
+    code: 1,
+    why: String::new(),
+};
+/// Ctrl-C, as the shell has it.
+const STOPPED: Undone = Undone {
+    code: 130,
+    why: String::new(),
+};
+/// As `systemctl status` has it.
+const NOT_RUNNING: Undone = Undone {
+    code: 3,
+    why: String::new(),
+};
+
+pub async fn run(cli: Cli) -> ExitCode {
     // `fsh ls | head` ends quietly once nobody reads on.
     #[cfg(unix)]
     // SAFETY: restores the default action; no handler of ours is involved.
@@ -440,19 +473,20 @@ pub async fn run(cli: Cli) -> Result<(), String> {
     }
     let json_mode = cli.json;
     match execute(cli).await {
-        Ok(()) => Ok(()),
-        Err(msg) => {
-            if json_mode {
-                eprintln!("{}", serde_json::json!({ "error": msg }));
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Undone { code, why }) => {
+            if why.is_empty() {
+            } else if json_mode {
+                eprintln!("{}", serde_json::json!({ "error": why }));
             } else {
-                eprintln!("error: {msg}");
+                eprintln!("error: {why}");
             }
-            Err(msg)
+            code.into()
         }
     }
 }
 
-async fn execute(cli: Cli) -> Result<(), String> {
+async fn execute(cli: Cli) -> Result<(), Undone> {
     if let Command::Daemon(d) = cli.command {
         return handle_daemon(
             d,
@@ -573,7 +607,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 }
                 if !prompt_confirm("Accept this transfer? [y/N] ")? {
                     println!("Aborted.");
-                    return Ok(());
+                    return Err(DECLINED);
                 }
             }
 
@@ -718,7 +752,9 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 let on = match p.to_lowercase().as_str() {
                     "on" | "yes" | "true" => true,
                     "off" | "no" | "false" => false,
-                    _ => return Err(format!("--pause-on-metered takes on or off, not {p:?}")),
+                    _ => {
+                        return Err(format!("--pause-on-metered takes on or off, not {p:?}").into())
+                    }
                 };
                 b.config_set("node.pause_on_metered".into(), serde_json::json!(on))
                     .await
@@ -821,7 +857,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
             handle_watch(b.clone(), filter_id, cli.json).await
         }
         Command::Config(cmd) => handle_config(b.clone(), cmd, cli.json).await,
-        Command::Relay(cmd) => crate::relay::handle_relay(b.clone(), cmd, cli.json).await,
+        Command::Relay(cmd) => Ok(crate::relay::handle_relay(b.clone(), cmd, cli.json).await?),
         Command::Module(cmd) => handle_module(b.clone(), cmd, cli.json).await,
         Command::Id(cmd) => handle_id(b.clone(), cmd, cli.json).await,
         Command::Daemon(_) => unreachable!(),
@@ -881,7 +917,7 @@ async fn picked(
 }
 
 /// Wait until a module's helper is set up, or gone with the module.
-async fn helper_done(b: &dyn Backend, id: &str) -> Result<(), String> {
+async fn helper_done(b: &dyn Backend, id: &str) -> Result<(), Undone> {
     println!("Your computer asks for your password.");
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -893,7 +929,7 @@ async fn helper_done(b: &dyn Backend, id: &str) -> Result<(), String> {
         };
         if helper["busy"] != true {
             return match helper["note"].as_str() {
-                Some(note) => Err(note.to_string()),
+                Some(note) => Err(note.to_string().into()),
                 None => Ok(()),
             };
         }
@@ -926,7 +962,7 @@ fn print_offer(offer: &serde_json::Value) {
     }
 }
 
-async fn handle_module(b: Arc<dyn Backend>, cmd: ModuleCmd, json: bool) -> Result<(), String> {
+async fn handle_module(b: Arc<dyn Backend>, cmd: ModuleCmd, json: bool) -> Result<(), Undone> {
     let call = |method: &'static str, params: serde_json::Value| {
         let b = b.clone();
         async move { b.call_ext(method, params).await.map_err(|e| e.to_string()) }
@@ -1078,7 +1114,7 @@ async fn handle_module(b: Arc<dyn Backend>, cmd: ModuleCmd, json: bool) -> Resul
     Ok(())
 }
 
-async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<(), String> {
+async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<(), Undone> {
     match cmd.sub.unwrap_or(PeersSub::List) {
         PeersSub::List => {
             let list = b.peers_list().await.map_err(|e| e.to_string())?;
@@ -1223,7 +1259,7 @@ fn pick_files(t: &TransferSummary, wanted: &[String]) -> Result<Vec<u32>, String
     Ok(out)
 }
 
-async fn handle_id(b: Arc<dyn Backend>, cmd: IdCmd, json: bool) -> Result<(), String> {
+async fn handle_id(b: Arc<dyn Backend>, cmd: IdCmd, json: bool) -> Result<(), Undone> {
     match cmd.sub.unwrap_or(IdSub::List) {
         IdSub::List => {
             let res = b
@@ -1298,7 +1334,7 @@ async fn handle_id(b: Arc<dyn Backend>, cmd: IdCmd, json: bool) -> Result<(), St
     }
 }
 
-async fn handle_code(b: Arc<dyn Backend>, cmd: CodeCmd, json: bool) -> Result<(), String> {
+async fn handle_code(b: Arc<dyn Backend>, cmd: CodeCmd, json: bool) -> Result<(), Undone> {
     match cmd.sub.unwrap_or(CodeSub::Create { ttl: None }) {
         CodeSub::Create { ttl } => {
             let res = b.code_create(ttl).await.map_err(|e| e.to_string())?;
@@ -1324,7 +1360,7 @@ async fn handle_code(b: Arc<dyn Backend>, cmd: CodeCmd, json: bool) -> Result<()
     }
 }
 
-async fn handle_qr(b: Arc<dyn Backend>, cmd: QrCmd, json: bool) -> Result<(), String> {
+async fn handle_qr(b: Arc<dyn Backend>, cmd: QrCmd, json: bool) -> Result<(), Undone> {
     match cmd.sub.unwrap_or(QrSub::Mine) {
         QrSub::Mine => {
             let uri = b.qr_mine().await.map_err(|e| e.to_string())?;
@@ -1351,7 +1387,7 @@ async fn handle_qr(b: Arc<dyn Backend>, cmd: QrCmd, json: bool) -> Result<(), St
     }
 }
 
-async fn handle_config(b: Arc<dyn Backend>, cmd: ConfigCmd, json: bool) -> Result<(), String> {
+async fn handle_config(b: Arc<dyn Backend>, cmd: ConfigCmd, json: bool) -> Result<(), Undone> {
     match cmd.sub {
         ConfigSub::Get { key } => {
             let val = b.config_get(key).await.map_err(|e| e.to_string())?;
@@ -1393,7 +1429,7 @@ async fn handle_receive(
     yes: bool,
     json: bool,
     detach: bool,
-) -> Result<(), String> {
+) -> Result<(), Undone> {
     let mut ev_rx = b.subscribe().await.map_err(|e| e.to_string())?;
     let mut code = None;
     if with_code {
@@ -1453,7 +1489,7 @@ async fn handle_receive(
                 if !json {
                     println!("\nInterrupted.");
                 }
-                return Ok(());
+                return Err(STOPPED);
             }
             // Something may have come while the service was restarted.
             _ = back => known = list().await.unwrap_or_default(),
@@ -1492,7 +1528,7 @@ async fn handle_receive(
         if !json {
             println!("Rejected {}.", offer.id);
         }
-        return Ok(());
+        return Err(DECLINED);
     }
 
     b.accept(offer.id, None, abs_dest)
@@ -1512,7 +1548,7 @@ async fn wait_one_shot_transfer(
     id: TransferId,
     json: bool,
     detach: bool,
-) -> Result<(), String> {
+) -> Result<(), Undone> {
     let mut ev_rx = b.subscribe().await.map_err(|e| e.to_string())?;
     let pb = if !json {
         let initial = b.transfers_get(id).await.map_err(|e| e.to_string())?;
@@ -1538,7 +1574,7 @@ async fn wait_one_shot_transfer(
                     if !json {
                         println!("Transfer {id} continues in the background (`fsh watch` to follow).");
                     }
-                    return Ok(());
+                    return Err(STOPPED);
                 }
                 let _ = b.pause(id).await;
                 if let Some(ref pb) = pb {
@@ -1551,7 +1587,7 @@ async fn wait_one_shot_transfer(
                 } else {
                     println!("Transfer {id} paused; progress saved for next resume.");
                 }
-                return Ok(());
+                return Err(STOPPED);
             }
             _ = poll.tick() => match b.transfers_get(id).await {
                 Ok(t) => {
@@ -1559,13 +1595,13 @@ async fn wait_one_shot_transfer(
                     t
                 }
                 Err(e) if e.to_rpc_code_and_message().0 == codes::NOT_FOUND => {
-                    return Err(format!("{id} isn't there any more: it was removed."));
+                    return Err(format!("{id} isn't there any more: it was removed.").into());
                 }
                 // The service may be restarting.
                 Err(e) => {
                     let since = *lost.get_or_insert_with(Instant::now);
                     if since.elapsed() > GIVE_UP {
-                        return Err(e.to_string());
+                        return Err(e.to_string().into());
                     }
                     continue;
                 }
@@ -1580,7 +1616,7 @@ async fn wait_one_shot_transfer(
                 }
                 Ok(Event::TransferUpdated { transfer }) if transfer.id == id => transfer,
                 Ok(_) | Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => return Err(IpcError::Closed.to_string()),
+                Err(RecvError::Closed) => return Err(IpcError::Closed.to_string().into()),
             }
         };
         if let Some(ref pb) = pb {
@@ -1601,9 +1637,9 @@ async fn wait_one_shot_transfer(
             println!("\n{}", format_transfer_row(&t));
         }
         return match t.status {
-            Status::Failed { reason } => Err(format!("transfer failed: {reason}")),
-            Status::Rejected { reason } => Err(format!("transfer rejected: {reason}")),
-            Status::Cancelled { reason, .. } => Err(format!("transfer cancelled: {reason}")),
+            Status::Failed { reason } => Err(format!("transfer failed: {reason}").into()),
+            Status::Rejected { reason } => Err(format!("transfer rejected: {reason}").into()),
+            Status::Cancelled { reason, .. } => Err(format!("transfer cancelled: {reason}").into()),
             _ => Ok(()),
         };
     }
@@ -1613,7 +1649,7 @@ async fn handle_watch(
     b: Arc<dyn Backend>,
     filter_id: Option<TransferId>,
     json: bool,
-) -> Result<(), String> {
+) -> Result<(), Undone> {
     let mut ev_rx = b.subscribe().await.map_err(|e| e.to_string())?;
     if json {
         loop {
@@ -1723,7 +1759,7 @@ async fn handle_daemon(
     socket: Option<&str>,
     state_dir: Option<&Path>,
     download_dir: Option<&Path>,
-) -> Result<(), String> {
+) -> Result<(), Undone> {
     let endpoint = resolve_endpoint(socket, state_dir);
     match cmd.sub {
         DaemonSub::Status => match IpcBackend::connect(endpoint.clone()).await {
@@ -1750,15 +1786,27 @@ async fn handle_daemon(
                 } else {
                     println!("Daemon is not running (endpoint: {endpoint}).");
                 }
-                Ok(())
+                Err(NOT_RUNNING)
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(e.to_string().into()),
         },
         DaemonSub::Stop => {
             let client = IpcBackend::connect(endpoint.clone())
                 .await
                 .map_err(|e| format!("cannot connect to daemon at {endpoint}: {e}"))?;
             client.shutdown().await.map_err(|e| e.to_string())?;
+            // It still has to save and to let go of the folder, for another to start.
+            let folder = match state_dir {
+                Some(dir) => dir.to_path_buf(),
+                None => fileshare_core::engine::default_dirs("fileshare").0,
+            };
+            let since = Instant::now();
+            while let Err(e) = InstanceLock::acquire(&folder) {
+                if since.elapsed() > Duration::from_secs(15) {
+                    return Err(format!("it was told to stop, but is still running: {e}").into());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             print_ok(
                 json,
                 &serde_json::json!({ "stopped": true, "endpoint": endpoint.to_string() }),
@@ -1794,7 +1842,7 @@ async fn handle_daemon(
                     .status()
                     .map_err(|e| format!("failed to launch {bin:?}: {e}"))?;
                 if !status.success() {
-                    return Err(format!("fileshared exited with status {status}"));
+                    return Err(format!("fileshared exited with status {status}").into());
                 }
                 return Ok(());
             }
@@ -1803,7 +1851,7 @@ async fn handle_daemon(
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            let child = proc_cmd
+            let mut child = proc_cmd
                 .spawn()
                 .map_err(|e| format!("failed to start {bin:?}: {e}"))?;
 
@@ -1817,12 +1865,19 @@ async fn handle_daemon(
                         &format!("Started fileshared (pid {}) at {endpoint}.", child.id()),
                     );
                 }
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Err(format!(
+                        "fileshared ended at once ({status}). `fsh daemon start --foreground` says why."
+                    )
+                    .into());
+                }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             Err(format!(
                 "launched fileshared (pid {}), but IPC did not become ready at {endpoint}",
                 child.id()
-            ))
+            )
+            .into())
         }
     }
 }
@@ -1861,7 +1916,7 @@ fn progress_style() -> ProgressStyle {
 
 /// Wait until a send's files are hashed (its offer is saved), showing
 /// progress.
-async fn wait_prepared(b: Arc<dyn Backend>, id: TransferId, json: bool) -> Result<(), String> {
+async fn wait_prepared(b: Arc<dyn Backend>, id: TransferId, json: bool) -> Result<(), Undone> {
     let mut pb: Option<ProgressBar> = None;
     loop {
         let t = b.transfers_get(id).await.map_err(|e| e.to_string())?;
@@ -1870,8 +1925,8 @@ async fn wait_prepared(b: Arc<dyn Backend>, id: TransferId, json: bool) -> Resul
                 pb.finish_and_clear();
             }
             return match &t.status {
-                Status::Failed { reason } => Err(reason.clone()),
-                Status::Cancelled { reason, .. } => Err(format!("cancelled: {reason}")),
+                Status::Failed { reason } => Err(reason.clone().into()),
+                Status::Cancelled { reason, .. } => Err(format!("cancelled: {reason}").into()),
                 _ => Ok(()),
             };
         };
@@ -1991,7 +2046,7 @@ fn prompt_confirm(prompt: &str) -> Result<bool, String> {
     Ok(matches!(ans.as_str(), "y" | "yes"))
 }
 
-fn print_json<T: serde::Serialize>(val: &T) -> Result<(), String> {
+fn print_json<T: serde::Serialize>(val: &T) -> Result<(), Undone> {
     println!(
         "{}",
         serde_json::to_string_pretty(val).map_err(|e| e.to_string())?
@@ -1999,7 +2054,7 @@ fn print_json<T: serde::Serialize>(val: &T) -> Result<(), String> {
     Ok(())
 }
 
-fn print_ok<T: serde::Serialize>(json: bool, val: &T, human: &str) -> Result<(), String> {
+fn print_ok<T: serde::Serialize>(json: bool, val: &T, human: &str) -> Result<(), Undone> {
     if json {
         print_json(val)
     } else {

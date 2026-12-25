@@ -170,7 +170,7 @@ impl EmbeddedBackend {
         if *peer != self.node.peer_id() {
             return Ok(());
         }
-        self.node.remove_peer(peer);
+        self.node.remove_peer(peer)?;
         Err(IpcError::InvalidParams(
             "That's this device itself: use the code on the other one.".into(),
         ))
@@ -369,26 +369,9 @@ impl EmbeddedBackend {
             return self.qr_import(trimmed.to_string()).await;
         }
 
-        // 3. Known peer book by exact handle or unique display name.
-        let peers = self.node.peers();
-        if let Some(p) = peers
-            .iter()
-            .find(|p| p.handle.as_deref() == Some(trimmed))
-            .and_then(|p| p.peer)
-        {
-            return Ok(p);
-        }
-        let name_matches: Vec<PeerId> = peers
-            .iter()
-            .filter(|p| p.name.as_deref() == Some(trimmed))
-            .filter_map(|p| p.peer)
-            .collect();
-        if name_matches.len() == 1 {
-            return Ok(name_matches[0]);
-        } else if name_matches.len() > 1 {
-            return Err(IpcError::InvalidParams(format!(
-                "multiple peers share name {trimmed:?}; specify peer id"
-            )));
+        // 3. Someone the user knows.
+        if let Some(peer) = known_as(&self.node.peers(), trimmed)? {
+            return Ok(peer);
         }
 
         // 4. Handle resolution via discovery if it looks like a handle (`@` or `:`).
@@ -649,7 +632,7 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn peers_remove(&self, peer: PeerId) -> Result<()> {
-        if !self.node.remove_peer(&peer) {
+        if !self.node.remove_peer(&peer)? {
             return Err(IpcError::NotFound(format!(
                 "no contact {}",
                 peer.fingerprint()
@@ -659,8 +642,7 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn peers_block(&self, peer: PeerId, blocked: bool) -> Result<()> {
-        self.node.block_peer(peer, blocked);
-        Ok(())
+        Ok(self.node.block_peer(peer, blocked)?)
     }
 
     async fn code_revoke(&self, code: String) -> Result<()> {
@@ -713,14 +695,14 @@ impl Backend for EmbeddedBackend {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
             }
-        });
+        })?;
         if let Some(limits) = limits {
             let clean = |l: Option<u64>| l.filter(|&l| l > 0);
             let limits = fileshare_core::store::RateLimits {
                 upload: clean(limits.upload),
                 download: clean(limits.download),
             };
-            self.node.set_peer_rate_limits(peer, limits);
+            self.node.set_peer_rate_limits(peer, limits)?;
         }
         Ok(())
     }
@@ -817,7 +799,7 @@ impl Backend for EmbeddedBackend {
                 });
                 self.node.set_peer(peer, |e| {
                     e.verified = true;
-                });
+                })?;
                 Ok(peer)
             }
             ParsedQr::Code { code, addresses } => {
@@ -860,6 +842,29 @@ impl Backend for EmbeddedBackend {
     }
 }
 
+/// Who of these the user means by a handle or a name. Strangers call
+/// themselves what they like, so it's never one of them.
+pub fn known_as(peers: &[PeerEntry], called: &str) -> Result<Option<PeerId>> {
+    let known = |by: fn(&PeerEntry) -> Option<&str>| {
+        let known = peers.iter().filter(|p| !p.is_stranger());
+        let mut known: Vec<_> = known.filter(|p| by(p) == Some(called)).collect();
+        if known.iter().any(|p| p.verified) {
+            known.retain(|p| p.verified);
+        }
+        known
+    };
+    let mut known = match known(|p| p.handle.as_deref()) {
+        by_handle if by_handle.is_empty() => known(|p| p.name.as_deref()),
+        by_handle => by_handle,
+    };
+    match (known.pop(), known.is_empty()) {
+        (Some(_), false) => Err(IpcError::InvalidParams(format!(
+            "multiple peers share name {called:?}; specify peer id"
+        ))),
+        (one, _) => Ok(one.and_then(|p| p.peer)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -868,6 +873,34 @@ mod tests {
         Identity,
     };
     use std::{path::Path, sync::Mutex};
+
+    /// Anyone nearby can call themselves Ann, before or after I know one.
+    #[test]
+    fn a_name_is_never_a_strangers() {
+        let peer = || Identity::generate().peer_id();
+        let ann = |peer, verified, last_seen| PeerEntry {
+            peer: Some(peer),
+            name: Some("Ann".into()),
+            handle: Some("ann".into()),
+            verified,
+            last_seen,
+            ..PeerEntry::default()
+        };
+        let (stranger, mine, added) = (peer(), peer(), peer());
+        let mut peers = vec![ann(stranger, false, 1)];
+        assert_eq!(known_as(&peers, "Ann").unwrap(), None);
+        assert_eq!(known_as(&peers, "ann").unwrap(), None);
+        // Added by hand, and never seen yet.
+        peers.push(ann(added, false, 0));
+        assert_eq!(known_as(&peers, "Ann").unwrap(), Some(added));
+        peers.push(ann(mine, true, 1));
+        for called in ["Ann", "ann"] {
+            assert_eq!(known_as(&peers, called).unwrap(), Some(mine));
+        }
+        peers.push(ann(peer(), true, 1));
+        assert!(known_as(&peers, "Ann").is_err());
+        assert_eq!(known_as(&peers, "Bob").unwrap(), None);
+    }
 
     async fn node(dir: &Path) -> Node {
         let cfg = NodeConfig::new(dir.join("state"), dir.join("downloads"));

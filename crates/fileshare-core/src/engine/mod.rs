@@ -454,6 +454,8 @@ struct State {
     over: HashMap<PeerId, VecDeque<TransferId>>,
     sessions: HashMap<PeerId, Vec<Sess>>,
     peers: HashMap<PeerId, PeerEntry>,
+    /// They couldn't be saved the last time.
+    unsaved_peers: bool,
     dialing: HashSet<PeerId>,
     backoff: HashMap<PeerId, (Backoff, Instant)>,
     /// When to try again for more paths to a connected device.
@@ -960,7 +962,7 @@ impl Node {
         e.addresses.splice(0..0, rec.addresses.iter().cloned());
         e.addresses.truncate(32);
         if before != (e.name.clone(), e.addresses.clone()) {
-            self.save_peers(&st);
+            let _ = self.save_peers(&mut st);
         }
     }
 
@@ -986,8 +988,9 @@ impl Node {
             .collect()
     }
 
-    /// Update the user's trust settings for a peer.
-    pub fn set_peer(&self, peer: PeerId, f: impl FnOnce(&mut PeerEntry)) {
+    /// Update the user's trust settings for a peer. An error means that they
+    /// count, but aren't saved yet.
+    pub fn set_peer(&self, peer: PeerId, f: impl FnOnce(&mut PeerEntry)) -> Result<()> {
         let mut st = self.inner.st.lock().unwrap();
         let e = st.peers.entry(peer).or_insert_with(|| PeerEntry {
             peer: Some(peer),
@@ -995,30 +998,28 @@ impl Node {
         });
         f(e);
         e.peer = Some(peer);
-        self.save_peers(&st);
+        self.save_peers(&mut st)
     }
 
     /// Forget a contact: its name, addresses, trust and settings. Its
     /// transfers stay in the history. If it connects again it shows up as a
     /// new, unverified device; use [`Self::block_peer`] to keep it out.
-    pub fn remove_peer(&self, peer: &PeerId) -> bool {
+    pub fn remove_peer(&self, peer: &PeerId) -> Result<bool> {
         let mut st = self.inner.st.lock().unwrap();
-        let had = st.peers.remove(peer).is_some();
-        if had {
-            self.save_peers(&st);
+        if st.peers.remove(peer).is_none() {
+            return Ok(false);
         }
+        let saved = self.save_peers(&mut st);
         drop(st);
-        if had {
-            self.emit(Event::PeerUpdated { peer: *peer });
-        }
-        had
+        self.emit(Event::PeerUpdated { peer: *peer });
+        saved.map(|()| true)
     }
 
     /// Block (or unblock) a device: no sessions with it, so no offers, and
     /// no mailbox deliveries. Blocking drops its trust and auto-accept and
     /// closes its sessions.
-    pub fn block_peer(&self, peer: PeerId, blocked: bool) {
-        self.set_peer(peer, |e| {
+    pub fn block_peer(&self, peer: PeerId, blocked: bool) -> Result<()> {
+        let saved = self.set_peer(peer, |e| {
             e.blocked = blocked;
             if blocked {
                 e.verified = false;
@@ -1032,6 +1033,7 @@ impl Node {
             }
         }
         self.emit(Event::PeerUpdated { peer });
+        saved
     }
 
     fn is_blocked(&self, peer: &PeerId) -> bool {
@@ -1044,11 +1046,20 @@ impl Node {
             .is_some_and(|p| p.blocked)
     }
 
-    fn save_peers(&self, st: &State) {
+    /// If that fails, it's tried again from time to time.
+    fn save_peers(&self, st: &mut State) -> Result<()> {
         let v: Vec<_> = st.peers.values().cloned().collect();
-        if let Err(e) = self.inner.store.save_peers(&v) {
-            tracing::warn!("saving peers: {e}");
-        }
+        let saved = self.inner.store.save_peers(&v);
+        let first = !st.unsaved_peers;
+        st.unsaved_peers = saved.is_err();
+        saved.map_err(|e| {
+            if first {
+                tracing::warn!("saving peers: {e}");
+            }
+            Error::Other(format!(
+                "That's so for now, but couldn't be saved yet, and would be undone by a restart: {e}"
+            ))
+        })
     }
 
     pub fn is_connected(&self, peer: &PeerId) -> bool {
@@ -1219,7 +1230,7 @@ impl Node {
         dialer.abort();
         let ch = res?;
         let peer = ch.remote;
-        self.set_peer(peer, |e| e.verified = true);
+        let _ = self.set_peer(peer, |e| e.verified = true);
         self.register_session(ch);
         Ok(peer)
     }
@@ -1309,7 +1320,7 @@ impl Node {
                         _ => return Err(Error::Auth(format!("code {np} was already used"))),
                     }
                 }
-                self.set_peer(peer, |e| e.verified = true);
+                let _ = self.set_peer(peer, |e| e.verified = true);
                 self.register_session(ch);
                 self.emit(Event::CodeUsed {
                     nameplate: np.clone(),
@@ -2623,7 +2634,7 @@ impl Node {
             match st.peers.get_mut(&ctx.peer) {
                 Some(e) if !e.nickname && e.name.as_deref() != Some(name.as_str()) => {
                     e.name = Some(name);
-                    self.save_peers(&st);
+                    let _ = self.save_peers(&mut st);
                     true
                 }
                 _ => false,
@@ -3274,6 +3285,9 @@ impl Node {
         let mut more = Vec::new();
         {
             let mut st = self.inner.st.lock().unwrap();
+            if st.unsaved_peers {
+                let _ = self.save_peers(&mut st);
+            }
             let timeout = self.inner.cfg.request_timeout;
             let st = &mut *st;
             let node_limit = self.inner.policy.limits().download.is_some();
@@ -4308,9 +4322,10 @@ impl Node {
     }
 
     /// Limits for one device; see [`PeerEntry::limits`].
-    pub fn set_peer_rate_limits(&self, peer: PeerId, limits: RateLimits) {
-        self.set_peer(peer, |e| e.limits = limits);
+    pub fn set_peer_rate_limits(&self, peer: PeerId, limits: RateLimits) -> Result<()> {
+        let saved = self.set_peer(peer, |e| e.limits = limits);
         self.pump_peer(&peer);
+        saved
     }
 
     /// One transfer's own limit (upload if we send, download if we receive).

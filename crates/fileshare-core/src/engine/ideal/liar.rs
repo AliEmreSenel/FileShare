@@ -1176,7 +1176,7 @@ fn a_crowd_of_strangers() {
         Crowd::Insists,
     ] {
         let d = Device::new(&me, false, tmp.path().into(), Saved::default());
-        d.node.set_peer(friend.peer_id(), |p| p.verified = true);
+        let _ = d.node.set_peer(friend.peer_id(), |p| p.verified = true);
         d.node
             .add_peer_address(added, Address::new("mem://x").unwrap());
         let mut last = (0, 0);

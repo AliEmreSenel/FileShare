@@ -5,7 +5,7 @@ use fileshare_core::{
     discovery::MemDiscovery,
     engine::{AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions, TransferSummary},
     manifest::TransferId,
-    store::{FilePriority, RateLimits, Status},
+    store::{FilePriority, PeerEntry, RateLimits, Status},
     transport::MemNetwork,
     wire::PauseWhy,
     Identity,
@@ -245,7 +245,7 @@ async fn the_smallest_of_node_device_and_transfer_limits_wins() {
         upload: None,
         download: Some(2_000_000),
     });
-    b.node.set_peer_rate_limits(
+    let _ = b.node.set_peer_rate_limits(
         a.node.peer_id(),
         RateLimits {
             upload: None,
@@ -716,6 +716,32 @@ async fn a_folder_can_be_on_another_disk() {
     wait(&b.node, id, 10, "complete", done).await;
     check_received(&b, &files);
     assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 2);
+}
+
+/// What can't be saved about a device is said, counts all the same, and is
+/// saved once that works again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocking_with_a_full_disk() {
+    let (_n, _d, a, b, ..) = setup(&[]).await;
+    let at = b.dir.join("state/peers.json");
+    let _ = std::fs::remove_file(&at);
+    std::fs::create_dir(&at).unwrap();
+    let them = a.node.peer_id();
+    assert!(b.node.block_peer(them, true).is_err());
+    let blocked = |all: &[PeerEntry]| all.iter().any(|p| p.peer == Some(them) && p.blocked);
+    assert!(blocked(&b.node.peers()));
+    std::fs::remove_dir(&at).unwrap();
+    let since = std::time::Instant::now();
+    loop {
+        let saved = std::fs::read(&at).unwrap_or_default();
+        if serde_json::from_slice(&saved).is_ok_and(|all: Vec<PeerEntry>| blocked(&all)) {
+            break;
+        }
+        assert!(since.elapsed().as_secs() < 10, "it's never saved");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    b.node.block_peer(them, false).unwrap();
+    assert!(b.node.remove_peer(&them).unwrap());
 }
 
 // -- Several at once --------------------------------------------------------

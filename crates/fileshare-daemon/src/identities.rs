@@ -24,7 +24,7 @@ use fileshare_core::{
     store::{now_secs, write_atomic, FsStore, PeerEntry, StateStore},
     Identity,
 };
-use fileshare_ipc::{IdentityBackend, IpcError, MethodHandler, Result};
+use fileshare_ipc::{embedded::known_as, IdentityBackend, IpcError, MethodHandler, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -470,7 +470,7 @@ impl IdentityManager {
                     addresses: c.addresses,
                 });
             }
-            target_node.set_peer(peer, |e| {
+            let _ = target_node.set_peer(peer, |e| {
                 e.verified |= c.verified;
                 if e.name.is_none() {
                     e.name = c.name;
@@ -766,17 +766,9 @@ impl MethodHandler for IdentityManager {
                 let peer_id = if let Ok(id) = p.to.trim().parse::<PeerId>() {
                     id
                 } else {
-                    self.primary_node
-                        .peers()
-                        .into_iter()
-                        .find(|e| {
-                            e.handle.as_deref() == Some(p.to.trim())
-                                || e.name.as_deref() == Some(p.to.trim())
-                        })
-                        .and_then(|e| e.peer)
-                        .ok_or_else(|| {
-                            IpcError::NotFound(format!("unknown target peer {:?}", p.to))
-                        })?
+                    known_as(&self.primary_node.peers(), p.to.trim())?.ok_or_else(|| {
+                        IpcError::NotFound(format!("unknown target peer {:?}", p.to))
+                    })?
                 };
                 let contact = self
                     .primary_node

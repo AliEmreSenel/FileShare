@@ -239,7 +239,7 @@ fn daemon_status_when_not_running_and_accept_requires_yes_in_json() {
             "--json",
         ])
         .assert()
-        .success()
+        .code(3)
         .get_output()
         .stdout
         .clone();
@@ -627,6 +627,88 @@ async fn fsh_finds_the_one_that_runs() {
     stop.send(true).unwrap();
     service.await.unwrap();
     assert!(!fsh(&["status"]).await.status.success());
+    let runs = fsh(&["daemon", "status"]).await;
+    assert_eq!(runs.status.code(), Some(3));
     drop(lock);
     assert!(fsh(&["status"]).await.status.success());
+}
+
+/// A script goes on after `fsh` as if it's done only if it is.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fsh_ends_with_0_only_if_its_done() {
+    use tokio::io::AsyncWriteExt;
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (me, friend) = (node(dir, "me").await, node(dir, "friend").await);
+    let socket = socket(dir);
+    let _service = serve(&me, &socket).await;
+    let file = dir.join("file");
+    std::fs::write(&file, "file").unwrap();
+
+    for at in me.listen_addresses() {
+        friend.add_peer_address(me.peer_id(), at);
+    }
+    let sent = friend.send(me.peer_id(), vec![file.clone()], SendOptions::default());
+    let id = sent.await.unwrap();
+    until("no offer", || me.transfer(&id).is_some()).await;
+    for ask in [&["accept", &id.to_string()][..], &["receive"]] {
+        let mut asks = tokio::process::Command::new(env!("CARGO_BIN_EXE_fsh"));
+        asks.args(["--socket", &socket]).args(ask);
+        asks.stdin(std::process::Stdio::piped());
+        let mut asks = asks.spawn().unwrap();
+        asks.stdin.take().unwrap().write_all(b"n\n").await.unwrap();
+        assert_eq!(asks.wait().await.unwrap().code(), Some(1), "{ask:?}");
+    }
+    assert!(matches!(
+        me.transfer(&id).unwrap().status,
+        Status::Rejected { .. }
+    ));
+
+    let to = friend.peer_id().to_string();
+    let sends = fsh(
+        &socket,
+        &["send", "--to", &to, "--json", file.to_str().unwrap()],
+    );
+    let sending = || me.transfers().iter().any(|t| t.status == Status::Offered);
+    until("nothing is sent", sending).await;
+    // By now it follows it.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // SAFETY: it's a child of ours, and nobody waited for it yet.
+    unsafe { libc::kill(sends.id().unwrap() as i32, libc::SIGINT) };
+    let ends = sends.wait_with_output().await.unwrap();
+    assert_eq!(ends.status.code(), Some(130), "{ends:?}");
+    // And it goes on.
+    assert!(sending());
+}
+
+/// Stopping it takes until it has stopped, so it can be started right after.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_and_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("me");
+    let me = node(dir.path(), "me").await;
+    let socket = socket(dir.path());
+    for _ in 0..3 {
+        let lock = InstanceLock::acquire(&state).unwrap();
+        let (stop, stopped) = watch::channel(false);
+        let ends = stop.clone();
+        let backend = EmbeddedBackend::new(me.clone());
+        let backend = backend.with_shutdown_hook(move || ends.send(true).unwrap());
+        let server = IpcServer::bind(Endpoint::from_user_arg(&socket), Arc::new(backend));
+        let server = server.await.unwrap();
+        lock.listens_at(&Endpoint::from_user_arg(&socket));
+        let service = tokio::spawn(async move {
+            server.serve(stopped).await.unwrap();
+            // It has something to save yet.
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            drop(lock);
+        });
+        let state = state.to_str().unwrap();
+        let stops = fsh(&socket, &["--state-dir", state, "daemon", "stop"]);
+        let stops = stops.wait_with_output().await.unwrap();
+        assert!(stops.status.success(), "{stops:?}");
+        assert!(service.is_finished() || InstanceLock::acquire(Path::new(state)).is_ok());
+    }
 }

@@ -505,7 +505,7 @@ async fn trusted_contact_auto_accepts_into_its_folder() {
     let (_net, _d, a, b, src, files) = setup().await;
     let folder = b.dir.join("from-a");
     let ap = a.node.peer_id();
-    b.node.set_peer(ap, |p| {
+    let _ = b.node.set_peer(ap, |p| {
         p.verified = true;
         p.auto_accept = true;
         p.dest_dir = Some(folder.clone());
@@ -756,7 +756,7 @@ async fn names_travel_only_inside_the_session() {
         t.peer_name.as_deref() == Some("Alice")
     })
     .await;
-    b.node.set_peer(a.node.peer_id(), |e| {
+    let _ = b.node.set_peer(a.node.peer_id(), |e| {
         e.name = Some("Mum".into());
         e.nickname = true;
     });
