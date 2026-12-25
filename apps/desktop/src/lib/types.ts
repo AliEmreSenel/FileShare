@@ -349,8 +349,9 @@ export type BackendEvent =
   | { type: 'code_burned'; nameplate: string };
 
 /** The app's connection to `fileshared`: lost (reconnecting), back, or
- * gone for good (it stopped and could not be started again). */
-export type ConnectionState = 'lost' | 'back' | 'unavailable';
+ * gone for good (it stopped and could not be started again). A browser has it
+ * in one tab at a time: maybe elsewhere. */
+export type ConnectionState = 'lost' | 'back' | 'unavailable' | 'elsewhere';
 
 
 export interface SpeedSample {

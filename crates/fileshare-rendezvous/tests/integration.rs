@@ -813,8 +813,10 @@ async fn record_published_while_offline_reaches_the_server_on_first_connect() {
     }
     .sign(&id)
     .unwrap();
-    // The node publishes once at startup, before the server is up.
+    // The node publishes once at startup, before the server is up. So may a
+    // code be.
     assert!(client.publish(&rec).await.is_err());
+    assert!(client.publish_nameplate("4242", &rec).await.is_err());
 
     let server = ServerGuard::start_on_addr(addr, HubConfig::default()).await;
     let other = RendezvousClient::connect(server.ws_url(), Identity::generate())
@@ -822,14 +824,14 @@ async fn record_published_while_offline_reaches_the_server_on_first_connect() {
         .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        if let Ok(found) = other.lookup(&id.peer_id()).await {
-            if !found.is_empty() {
-                break;
-            }
+        let found = other.lookup(&id.peer_id()).await.unwrap();
+        let by_code = other.lookup_nameplate("4242").await.unwrap_or_default();
+        if !found.is_empty() && !by_code.is_empty() {
+            break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "record never reached the server"
+            "they never reached the server: {found:?} {by_code:?}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

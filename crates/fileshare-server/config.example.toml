@@ -10,20 +10,8 @@ http_bind = "0.0.0.0:8080"
 # another name are refused. Also advertised as "stun:<public_host>:3478".
 # public_host = "files.example.com"
 
-# Base directory for SQLite DB, uploaded files, and the server's Ed25519 identity.
+# Where the server keeps its Ed25519 identity and what the relay was used for.
 data_dir = "data"
-
-[legacy]
-# Enable the legacy encrypted upload/download web routes (/, /u, /f/{token}, /d/{token}).
-enabled = true
-# Override default "<data_dir>/files" upload storage path.
-# upload_dir = "data/files"
-# Override default "sqlite://<data_dir>/db.sqlite?mode=rwc".
-# db_url = "sqlite://data/db.sqlite?mode=rwc"
-# Maximum legacy upload size in bytes (default: 100 MiB).
-max_upload_size = 104857600
-# Interval in seconds for physically deleting expired or consumed uploads.
-cleanup_interval_secs = 300
 
 [rendezvous]
 # Enable the v2 rendezvous/signalling/relay/mailbox WebSocket endpoint at /v2/ws.

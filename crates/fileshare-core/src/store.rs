@@ -38,10 +38,16 @@ pub fn now_millis() -> u64 {
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
+    // A browser has a single program, without a number.
+    let me = if cfg!(target_os = "wasi") {
+        0
+    } else {
+        std::process::id()
+    };
     let tmp = dir.join(format!(
         ".{}.tmp{}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("f"),
-        std::process::id()
+        me
     ));
     {
         let mut f = std::fs::File::create(&tmp)?;

@@ -12,6 +12,11 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+/// Where a file can't be read or written at an offset in one go, nobody else
+/// may move it in between.
+#[cfg(not(any(unix, windows)))]
+static SEEKING: Mutex<()> = Mutex::new(());
+
 pub fn write_at(f: &File, buf: &[u8], off: u64) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -34,6 +39,7 @@ pub fn write_at(f: &File, buf: &[u8], off: u64) -> io::Result<()> {
     #[cfg(not(any(unix, windows)))]
     {
         use io::{Seek, Write};
+        let _turn = SEEKING.lock().unwrap_or_else(|e| e.into_inner());
         let mut f = f;
         f.seek(io::SeekFrom::Start(off))?;
         f.write_all(buf)
@@ -62,6 +68,7 @@ pub fn read_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
     #[cfg(not(any(unix, windows)))]
     {
         use io::{Read, Seek};
+        let _turn = SEEKING.lock().unwrap_or_else(|e| e.into_inner());
         let mut f = f;
         f.seek(io::SeekFrom::Start(off))?;
         f.read_exact(buf)

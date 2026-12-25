@@ -18,6 +18,7 @@ mod quic;
 pub mod relay;
 #[cfg(feature = "rendezvous")]
 mod rendezvous;
+#[cfg(not(target_os = "wasi"))]
 mod tcp;
 #[cfg(feature = "webrtc")]
 mod webrtc;
@@ -26,6 +27,7 @@ mod webrtc;
 /// earlier one shares.
 pub fn connections() -> Vec<Arc<dyn Module>> {
     vec![
+        #[cfg(not(target_os = "wasi"))]
         Arc::new(tcp::Tcp),
         #[cfg(feature = "nat")]
         Arc::new(quic::Quic),

@@ -4,7 +4,8 @@
 #[cfg(feature = "discovery-lan")]
 pub type LanHandle = std::sync::Arc<fileshare_discovery::LanDiscovery>;
 #[cfg(all(feature = "rendezvous", not(feature = "discovery-lan")))]
-pub type LanHandle = ();
+#[derive(Clone)]
+pub struct LanHandle;
 
 #[cfg(any(
     feature = "discovery-lan",

@@ -1,9 +1,8 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { isPermissionGranted, requestPermission } from '@tauri-apps/plugin-notification';
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
-  import { api, baseName, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
+  import { api, askToNotify, baseName, canNotify, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
   import { onboardingSteps, serverState, type ServerState, type Step } from '../lib/onboarding';
   import type { GuiStatus, RelayInfo } from '../lib/types';
 
@@ -18,7 +17,7 @@
   $: step = steps[index];
 
   onMount(async () => {
-    const notifications = !isWeb && !(await isPermissionGranted().catch(() => true));
+    const notifications = !(await canNotify().catch(() => true));
     steps = onboardingSteps({
       web: isWeb,
       mobile: isMobile,
@@ -93,7 +92,7 @@
   });
 
   async function allowNotifications() {
-    await requestPermission().catch(() => 'denied');
+    await askToNotify().catch(() => {});
     next();
   }
 </script>

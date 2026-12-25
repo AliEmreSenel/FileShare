@@ -838,7 +838,7 @@ impl Open {
 pub type Stream = Box<dyn AsyncLink>;
 
 /// Ask FileShare for something, from inside a module.
-#[cfg(target_os = "wasi")]
+#[cfg(target_env = "p2")]
 pub async fn open(what: &Open) -> io::Result<Stream> {
     let mut stream = tokio::net::TcpStream::connect(FILESHARE).await?;
     ask(&mut stream, what).await?;
@@ -847,7 +847,7 @@ pub async fn open(what: &Open) -> io::Result<Stream> {
 
 /// The module's own folder, to keep things in.
 pub fn data() -> PathBuf {
-    #[cfg(not(target_os = "wasi"))]
+    #[cfg(not(target_env = "p2"))]
     if let Some(around) = around() {
         return around.data;
     }
@@ -856,7 +856,7 @@ pub fn data() -> PathBuf {
 
 /// What a module that's compiled in has around it. Each runs on threads of
 /// its own, and that's how [`open`] knows who asks.
-#[cfg(not(target_os = "wasi"))]
+#[cfg(not(target_env = "p2"))]
 #[derive(Clone)]
 pub struct Around {
     /// Takes the other ends of the streams it opens.
@@ -864,12 +864,12 @@ pub struct Around {
     pub data: PathBuf,
 }
 
-#[cfg(not(target_os = "wasi"))]
+#[cfg(not(target_env = "p2"))]
 thread_local! {
     static AROUND: std::cell::RefCell<Option<Around>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(not(target_os = "wasi"))]
+#[cfg(not(target_env = "p2"))]
 impl Around {
     /// This thread is the module's from here on.
     pub fn enter(self) {
@@ -877,7 +877,7 @@ impl Around {
     }
 }
 
-#[cfg(not(target_os = "wasi"))]
+#[cfg(not(target_env = "p2"))]
 fn around() -> Option<Around> {
     AROUND.with_borrow(Clone::clone)
 }
@@ -896,7 +896,7 @@ pub fn system() -> String {
 
 /// Ask FileShare for something, from inside a module. Outside one, as in its
 /// tests, there are only doors and connections.
-#[cfg(not(target_os = "wasi"))]
+#[cfg(not(target_env = "p2"))]
 pub async fn open(what: &Open) -> io::Result<Stream> {
     if let Some(around) = around() {
         let (mut ours, theirs) = tokio::io::duplex(BUFFER);
@@ -910,6 +910,7 @@ pub async fn open(what: &Open) -> io::Result<Stream> {
             doors::enter(door, Box::new(theirs))?;
             Ok(Box::new(ours))
         }
+        #[cfg(not(target_os = "wasi"))]
         Open::Connect { host, port, .. } => {
             let stream = tokio::net::TcpStream::connect((host.as_str(), *port)).await?;
             stream.set_nodelay(true)?;
@@ -947,9 +948,9 @@ pub async fn read_line(stream: &mut (impl AsyncLink + ?Sized)) -> io::Result<Vec
 pub async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> io::Result<T> {
-    #[cfg(target_os = "wasi")]
+    #[cfg(target_env = "p2")]
     return Ok(work());
-    #[cfg(not(target_os = "wasi"))]
+    #[cfg(not(target_env = "p2"))]
     tokio::task::spawn_blocking(work)
         .await
         .map_err(io::Error::other)
@@ -960,7 +961,7 @@ pub async fn blocking<T: Send + 'static>(
 pub struct Door(String);
 
 /// The connections FileShare expects from modules.
-#[cfg(not(target_os = "wasi"))]
+#[cfg(not(target_env = "p2"))]
 pub mod doors {
     use super::{Door, Stream};
     use fileshare_core::manifest::TransferId;

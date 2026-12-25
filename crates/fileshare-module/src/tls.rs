@@ -18,14 +18,14 @@ pub fn provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
     let make = || {
         let ring = own_provider();
-        #[cfg(target_os = "wasi")]
+        #[cfg(target_env = "p2")]
         let ring = outside::provider(ring);
         Arc::new(ring)
     };
     PROVIDER.get_or_init(make).clone()
 }
 
-#[cfg(target_os = "wasi")]
+#[cfg(target_env = "p2")]
 mod outside {
     use crate::wit::fileshare::module::crypto::{Cipher, Key};
     use rustls::{

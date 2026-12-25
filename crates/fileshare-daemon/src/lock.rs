@@ -1,5 +1,7 @@
-//! Single-instance advisory lock file (`<state_dir>/daemon.lock`).
+//! Single-instance advisory lock file (`<state_dir>/daemon.lock`). In a browser
+//! the page sees to that, as another tab has the same files.
 
+#[cfg(not(target_os = "wasi"))]
 use fs2::FileExt;
 use std::{
     fs::{File, OpenOptions},
@@ -22,9 +24,11 @@ impl InstanceLock {
             .create(true)
             .truncate(false)
             .open(&path)?;
+        #[cfg(not(target_os = "wasi"))]
         file.try_lock_exclusive()?;
         file.set_len(0)?;
         file.seek(SeekFrom::Start(0))?;
+        #[cfg(not(target_os = "wasi"))]
         writeln!(file, "{}", std::process::id())?;
         file.flush()?;
         Ok(Self { file, path })
@@ -33,6 +37,7 @@ impl InstanceLock {
 
 impl Drop for InstanceLock {
     fn drop(&mut self) {
+        #[cfg(not(target_os = "wasi"))]
         let _ = self.file.unlock();
         let _ = std::fs::remove_file(&self.path);
     }

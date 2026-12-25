@@ -1,0 +1,51 @@
+// What the app's page needs from what it runs in: the desktop and phone apps
+// (tauri.ts), or a browser (../web/page.ts). `$host` is the one it's built for.
+import type { BackendEvent, ConnectionState, SharedBatch } from './types';
+
+export type Unlisten = () => void;
+
+/** In CSS pixels. */
+type Position = { x: number; y: number };
+export type DragDrop =
+  | { type: 'enter'; paths: string[]; position: Position }
+  | { type: 'over'; position: Position }
+  | { type: 'drop'; paths: string[]; position: Position }
+  | { type: 'leave' };
+
+export interface Host {
+  /** Ask FileShare: a method of `App` in crates/fileshare-app. Fails with a
+   * text. */
+  call<T>(name: string, args?: Record<string, unknown>): Promise<T>;
+  isMac: boolean;
+  /** A phone or tablet. */
+  isMobile: boolean;
+  canPickFolder: boolean;
+  /** Paths to send, or null if the user picked nothing. */
+  pickFilesOrFolders(directory: boolean, title?: string): Promise<string[] | null>;
+  /** Null as well where files can't be saved just anywhere. */
+  pickDestinationFolder(defaultPath?: string): Promise<string | null>;
+  /** Open a received file with its usual app; a browser saves it again. */
+  openPath(path: string): Promise<void>;
+  /** Show a received file in the file manager. */
+  revealPath(path: string): Promise<void>;
+  /** Start again, or here instead of in another tab. */
+  restart(): Promise<void>;
+  /** `fileshare://` links the app was opened with. */
+  takeLinks(): Promise<string[]>;
+  /** What other apps shared with this one. */
+  takeShared(): Promise<SharedBatch[]>;
+  listenBackendEvents(cb: (ev: BackendEvent) => void): Promise<Unlisten>;
+  /** FileShare itself was lost, came back, or is gone. */
+  listenConnection(cb: (state: ConnectionState) => void): Promise<Unlisten>;
+  listenDeepLinks(cb: (uri: string) => void): Promise<Unlisten>;
+  /** Files shared with the app while it runs (Open with, share sheet, Send to). */
+  listenShared(cb: () => void): Promise<Unlisten>;
+  listenTraySend(cb: () => void): Promise<Unlisten>;
+  /** A tap on an incoming-offer notification: the offer's transfer ID. */
+  listenOpenOffer(cb: (id: string) => void): Promise<Unlisten>;
+  listenDragDrop(cb: (p: DragDrop) => void): Promise<Unlisten>;
+  /** Whether notifications show. */
+  canNotify(): Promise<boolean>;
+  /** Ask the user to let them. */
+  askToNotify(): Promise<void>;
+}

@@ -1,3 +1,5 @@
+import { readFileSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 
@@ -15,6 +17,11 @@ const pwa: Plugin = {
     { tag: 'meta', attrs: { name: 'mobile-web-app-capable', content: 'yes' }, injectTo: 'head' },
     { tag: 'meta', attrs: { name: 'apple-mobile-web-app-status-bar-style', content: 'black-translucent' }, injectTo: 'head' },
   ],
+  // The service worker forgets the files of other versions.
+  writeBundle: ({ dir }) => {
+    const worker = `${dir}/sw.js`;
+    writeFileSync(worker, readFileSync(worker, 'utf8').replace('VERSION', `${Date.now()}`));
+  },
 };
 
 export default defineConfig(({ mode }) => {
@@ -24,11 +31,20 @@ export default defineConfig(({ mode }) => {
     plugins: web ? [svelte(), pwa] : [svelte()],
     clearScreen: false,
     publicDir: web ? 'web-public' : 'public',
-    build: web ? { outDir: 'dist-web', emptyOutDir: true } : undefined,
+    resolve: {
+      alias: { $host: fileURLToPath(new URL(web ? 'src/web/page.ts' : 'src/lib/tauri.ts', import.meta.url)) },
+    },
+    build: web ? { outDir: 'dist-web', emptyOutDir: true, target: 'es2022' } : undefined,
+    worker: { format: 'es' },
     server: {
       port: 1420,
       strictPort: true,
       host: host || false,
+      // Threads need these. The server sends them as well (fileshare-server).
+      headers: web
+        ? { 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp' }
+        : undefined,
+      proxy: web ? { '/v2': { target: 'http://localhost:8080', ws: true } } : undefined,
       hmr: host
         ? {
             protocol: 'ws',

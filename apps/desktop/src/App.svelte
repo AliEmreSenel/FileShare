@@ -426,6 +426,8 @@
   }
 
   onMount(async () => {
+    // First: a browser may have it in another tab.
+    unsubs.push(await listenConnection(onConnection));
     await loadAll();
     try {
       onboarding = !!status && shouldOnboard(localStorage, { contacts: people.length, transfers: transfers.length });
@@ -436,7 +438,6 @@
     await openShared();
 
     unsubs.push(await listenBackendEvents(onEvent));
-    unsubs.push(await listenConnection(onConnection));
     unsubs.push(await listenDeepLinks((uri) => void handleLink(uri)));
     unsubs.push(await listenShared(() => void openShared()));
     unsubs.push(await listenTraySend(() => void pickAndSend(null)));
@@ -514,11 +515,9 @@
       <path d="M19 23v-9.5M15 17l4-4 4 4" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
     </svg>
     <h1 data-tauri-drag-region>FileShare</h1>
-    {#if !isWeb}
-      <button type="button" class="icon-btn" aria-label="Activity" title="Network and disk activity" onclick={() => (sheet = { kind: 'activity' })}>
-        <Icon name="activity" size={21} />
-      </button>
-    {/if}
+    <button type="button" class="icon-btn" aria-label="Activity" title="Network and disk activity" onclick={() => (sheet = { kind: 'activity' })}>
+      <Icon name="activity" size={21} />
+    </button>
     <button type="button" class="icon-btn" aria-label="Settings" onclick={() => (sheet = { kind: 'settings' })}>
       <Icon name="gear" size={21} />
     </button>
@@ -533,6 +532,12 @@
     <div class="conn" role="status">
       {#if connection === 'lost'}
         <span>Lost the connection to FileShare's background service. Reconnecting…</span>
+      {:else if connection === 'elsewhere'}
+        <span>FileShare is open in another tab. Files you're sending from there stop if you use it here.</span>
+        <button type="button" class="btn" onclick={() => void api.restartApp()}>Use it here</button>
+      {:else if isWeb}
+        <span>FileShare stopped.</span>
+        <button type="button" class="btn" onclick={() => void api.restartApp()}>Reload</button>
       {:else}
         <span>FileShare's background service stopped and couldn't be started again.</span>
         <button type="button" class="btn" onclick={() => void api.restartApp()}>Restart FileShare</button>

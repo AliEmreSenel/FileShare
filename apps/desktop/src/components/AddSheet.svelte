@@ -4,7 +4,7 @@
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
   import QrScanner from './QrScanner.svelte';
-  import { api, isWeb, listenBackendEvents } from '../lib/api';
+  import { api, listenBackendEvents } from '../lib/api';
   import type { Scanned } from '../lib/qr';
   import type { BackendEvent, CodeWithQr, PeerRecord } from '../lib/types';
 
@@ -44,7 +44,7 @@
     try {
       // A link with address hints pairs through them; a bare code through
       // the rendezvous server.
-      if (s.kind === 'code' && (!s.uri || isWeb)) await api.pairCode(s.code);
+      if (s.kind === 'code' && !s.uri) await api.pairCode(s.code);
       else await api.importQr(s.uri!);
       onNotify('success', 'Contact added.');
       await onAdded();

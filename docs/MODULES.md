@@ -55,7 +55,7 @@ The built-in ones are in `crates/fileshare-daemon/src/modules/`, listed in
 | `tcp` | TCP | transport | connect | `transports.tcp` | yes |
 | `quic` | QUIC | transport | connect | `transports.quic` | no |
 | `ice` | ICE, through home routers; needs QUIC | transport | connect | `transports.ice` | no |
-| `webrtc` | WebRTC, for browsers | transport | connect | `transports.webrtc` | no |
+| `webrtc` | WebRTC, for browsers | transport | connect | `transports.webrtc` | yes |
 | `rendezvous` | Rendezvous servers, and relays | discovery | discover, connect | `discovery.rendezvous`, `transports.relay` | yes |
 | `lan` | Local network | discovery | discover | `discovery.lan` | yes |
 | `mainline` | BitTorrent DHT | discovery | discover | `discovery.mainline` | no |

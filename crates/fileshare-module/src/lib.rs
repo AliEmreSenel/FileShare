@@ -16,7 +16,7 @@ use tokio::sync::watch;
 
 pub mod tls;
 
-#[cfg(target_os = "wasi")]
+#[cfg(target_env = "p2")]
 mod wit {
     wit_bindgen::generate!({ path: "wit", generate_all });
 }
@@ -31,7 +31,7 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     // FileShare's log has the time and all already.
-    #[cfg(target_os = "wasi")]
+    #[cfg(target_env = "p2")]
     let _ = tracing_subscriber::fmt()
         .with_writer(io::stderr)
         .with_ansi(false)

@@ -1,7 +1,6 @@
 use fileshare_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use webrtc::peer_connection::RTCIceCandidateInit;
 
 const PROTOCOL: &str = "fileshare-webrtc/1";
 const MAX_SIGNAL: usize = 16 * 1024;
@@ -34,7 +33,18 @@ pub(crate) struct Description {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Candidate {
     pub id: String,
-    pub ice: RTCIceCandidateInit,
+    pub ice: Ice,
+}
+
+/// A way to reach the other side, as browsers write it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ice {
+    pub candidate: String,
+    pub sdp_mid: Option<String>,
+    #[serde(rename = "sdpMLineIndex")]
+    pub sdp_mline_index: Option<u16>,
+    pub username_fragment: Option<String>,
 }
 
 impl Signal {
@@ -83,7 +93,6 @@ impl Signal {
                         .username_fragment
                         .as_ref()
                         .is_some_and(|part| part.len() > 256)
-                    || c.ice.url.is_some()
                 {
                     return Err(Error::malformed("invalid WebRTC ICE candidate"));
                 }

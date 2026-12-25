@@ -10,7 +10,8 @@
     "isolatedModules": true,
     "moduleDetection": "force",
     "strict": true,
-    "types": ["vitest/globals"]
+    "types": ["vitest/globals"],
+    "paths": { "$host": ["./src/lib/tauri.ts"] }
   },
   "include": ["src/**/*.ts", "src/**/*.js", "src/**/*.svelte"]
 }

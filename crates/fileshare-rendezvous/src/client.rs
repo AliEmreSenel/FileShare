@@ -5,19 +5,19 @@
 //! backoff, and implements both [`fileshare_core::discovery::Discovery`] and
 //! [`fileshare_core::transport::Transport`].
 
+use crate::open::{open, BoxHubStream, Opened, To};
 use crate::pass::{SignedRelayPass, MAX_PASSES_PER_AUTH};
 use crate::proto::{
     auth_signing_input, decode_relay_frame, encode_relay_frame, key_login_signing_input, B64Bytes,
-    ClientMsg, HubFrame, HubTransportError, Limits, MailboxEntry, RelayUsage, ServerMsg,
-    TurnCredential, LOGIN_BY_KEY, MAX_RELAY_PAYLOAD_BYTES, MAX_TEXT_FRAME_BYTES,
+    ClientMsg, HubFrame, Limits, MailboxEntry, RelayUsage, ServerMsg, TurnCredential, LOGIN_BY_KEY,
+    MAX_RELAY_PAYLOAD_BYTES, MAX_TEXT_FRAME_BYTES,
 };
-use crate::quic::{client_tls_config, connect_quic, TungsteniteHubAdapter};
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use fileshare_core::{
     discovery::{Discovery, SignedPeerRecord},
     id::PeerId,
-    interface::{self, Interface},
+    interface::Interface,
     retry::Backoff,
     store::now_secs,
     transport::{Address, Link, LinkInfo, Listener, Transport},
@@ -30,27 +30,19 @@ use std::{
     str::FromStr,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-        Arc, Mutex, Once,
+        Arc, Mutex,
     },
     task::{Context, Poll},
     time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
-use tokio_tungstenite::{
-    client_async_tls_with_config,
-    tungstenite::{client::IntoClientRequest, http::header::HOST, protocol::WebSocketConfig},
-    Connector,
-};
 use url::Url;
 
-static INIT_CRYPTO: Once = Once::new();
-
-#[allow(deprecated)]
 fn ensure_crypto_provider() {
-    INIT_CRYPTO.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
+    #[cfg(not(target_os = "wasi"))]
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 const DEFAULT_OUTBOUND_QUEUE: usize = 256;
@@ -68,7 +60,6 @@ pub struct ClientConfig {
     pub request_timeout: Duration,
     pub reconnect_base: Duration,
     pub reconnect_max: Duration,
-    pub tls_config: Option<Arc<rustls::ClientConfig>>,
     /// Relay passes to present when the server trusts their issuer.
     pub passes: Vec<SignedRelayPass>,
     /// Refuse the server unless its challenge carries this identity. Used for
@@ -87,7 +78,6 @@ impl ClientConfig {
             request_timeout: Duration::from_secs(15),
             reconnect_base: Duration::from_millis(250),
             reconnect_max: Duration::from_secs(30),
-            tls_config: None,
             passes: Vec::new(),
             expected_server: None,
             interface: None,
@@ -144,26 +134,6 @@ enum ConnState {
     Disconnected,
     Connected(u64),
 }
-
-trait HubBiStream:
-    Stream<Item = std::result::Result<HubFrame, HubTransportError>>
-    + Sink<HubFrame, Error = HubTransportError>
-    + Unpin
-    + Send
-    + 'static
-{
-}
-
-impl<T> HubBiStream for T where
-    T: Stream<Item = std::result::Result<HubFrame, HubTransportError>>
-        + Sink<HubFrame, Error = HubTransportError>
-        + Unpin
-        + Send
-        + 'static
-{
-}
-
-type BoxHubStream = Pin<Box<dyn HubBiStream>>;
 
 struct SessionSenders {
     ctl_tx: mpsc::Sender<HubFrame>,
@@ -672,86 +642,20 @@ impl RendezvousClient {
     }
 
     async fn open_and_auth_session(&self) -> Result<AuthedSession> {
-        let local_ip;
-        let (mut stream, host, captured_spki): (
-            BoxHubStream,
-            String,
-            Option<Arc<Mutex<Option<[u8; 32]>>>>,
-        ) = if self.inner.ws_url.scheme() == "quic" {
-            let res = connect_quic(
-                &self.inner.ws_url,
-                &self.inner.authority,
-                self.inner.cfg.expected_server,
-                self.inner.cfg.tls_config.clone(),
-                self.inner.cfg.connect_timeout,
-                self.inner.cfg.interface.as_ref(),
-            )
-            .await?;
-            local_ip = res.local_ip;
-            (
-                Box::pin(res.stream),
-                self.inner.authority.clone(),
-                Some(res.captured_spki),
-            )
-        } else {
-            let mut req = self
-                .inner
-                .ws_url
-                .as_str()
-                .into_client_request()
-                .map_err(|e| Error::malformed(format!("invalid websocket URL: {e}")))?;
-
-            let host = req
-                .headers()
-                .get(HOST)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or(&self.inner.authority)
-                .to_string();
-
-            // Ensure Host header matches what we sign.
-            if !req.headers().contains_key(HOST) {
-                if let Ok(hv) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&host) {
-                    req.headers_mut().insert(HOST, hv);
-                }
-            }
-
-            let mut ws_cfg = WebSocketConfig::default();
-            ws_cfg.max_message_size = Some(MAX_TEXT_FRAME_BYTES);
-            ws_cfg.max_frame_size = Some(MAX_TEXT_FRAME_BYTES);
-
-            let connector = if let Some(c) = self.inner.cfg.tls_config.as_ref() {
-                Some(Connector::Rustls(c.clone()))
-            } else if self.inner.ws_url.scheme() == "wss"
-                && self.inner.cfg.expected_server.is_some()
-            {
-                Some(Connector::Rustls(client_tls_config(
-                    self.inner.cfg.expected_server,
-                    None,
-                    None,
-                )?))
-            } else {
-                None
-            };
-
-            let url = &self.inner.ws_url;
-            let to = format!(
-                "{}:{}",
-                url.host_str().unwrap_or_default(),
-                url.port_or_known_default().unwrap_or(443)
-            );
-            let (ws, ip) = tokio::time::timeout(self.inner.cfg.connect_timeout, async {
-                let tcp = interface::connect(to, self.inner.cfg.interface.as_ref()).await?;
-                let ip = tcp.local_addr()?.ip();
-                let ws = client_async_tls_with_config(req, tcp, Some(ws_cfg), connector).await;
-                let refused = |e| std::io::Error::new(std::io::ErrorKind::ConnectionRefused, e);
-                Ok::<_, std::io::Error>((ws.map_err(refused)?.0, ip))
-            })
-            .await
-            .map_err(|_| Error::Timeout)??;
-            local_ip = Some(ip);
-
-            (Box::pin(TungsteniteHubAdapter::new(ws)), host, None)
-        };
+        let cfg = &self.inner.cfg;
+        let Opened {
+            mut stream,
+            key,
+            via,
+        } = open(To {
+            url: &self.inner.ws_url,
+            authority: &self.inner.authority,
+            expected: cfg.expected_server,
+            any_key: false,
+            timeout: cfg.connect_timeout,
+            from: cfg.interface.as_ref(),
+        })
+        .await?;
 
         // 1. Read challenge
         let challenge =
@@ -794,14 +698,12 @@ impl RendezvousClient {
                 )));
             }
         }
-        if let Some(slot) = captured_spki {
-            if let Some(pk) = *slot.lock().unwrap() {
-                key_known = true;
-                if pk != server_peer.0 {
-                    return Err(Error::Auth(format!(
-                        "server TLS key does not match challenge identity {server_peer}"
-                    )));
-                }
+        if let Some(key) = key {
+            key_known = true;
+            if key != server_peer.0 {
+                return Err(Error::Auth(format!(
+                    "server TLS key does not match challenge identity {server_peer}"
+                )));
             }
         }
         // Present only the passes this server can check, so a relay learns
@@ -812,7 +714,7 @@ impl RendezvousClient {
         let input = if key_known && login >= LOGIN_BY_KEY {
             key_login_signing_input(&nonce, &server_peer)
         } else {
-            auth_signing_input(&nonce, &host)
+            auth_signing_input(&nonce, &self.inner.authority)
         };
         let sig = self.inner.identity.sign(&input);
         let auth_json = ClientMsg::Auth {
@@ -850,10 +752,7 @@ impl RendezvousClient {
 
         Ok(AuthedSession {
             stream,
-            via: match &self.inner.cfg.interface {
-                Some(i) => Some(i.name.clone()),
-                None => local_ip.and_then(interface::name_of),
-            },
+            via,
             server_peer,
             limits,
             observed,
@@ -1315,34 +1214,30 @@ impl Discovery for RendezvousClient {
     }
 
     async fn publish_nameplate(&self, nameplate: &str, record: &SignedPeerRecord) -> Result<()> {
+        // Whenever a session comes up, it claims these: without one now, the
+        // nameplate is there as soon as the server is.
+        let mine = |keep: bool| {
+            let mut st = self.inner.state.lock().unwrap();
+            st.active_nameplates.retain(|n| n != nameplate);
+            if keep {
+                st.active_nameplates.push(nameplate.to_string());
+            }
+        };
+        mine(true);
         self.publish(record).await?;
         let id = self.next_req_id();
-        let np_opt = (!nameplate.is_empty()).then(|| nameplate.to_string());
+        let nameplate = Some(nameplate.to_string());
         let resp = self
-            .request(
-                id,
-                ClientMsg::ClaimNameplate {
-                    id,
-                    nameplate: np_opt,
-                },
-            )
+            .request(id, ClientMsg::ClaimNameplate { id, nameplate })
             .await?;
-        match resp {
-            ServerMsg::Nameplate {
-                nameplate: assigned,
-                ..
-            } => {
-                let mut st = self.inner.state.lock().unwrap();
-                if !st.active_nameplates.contains(&assigned) {
-                    st.active_nameplates.push(assigned);
-                }
-                Ok(())
-            }
-            ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
-            _ => Err(Error::Protocol(
-                "unexpected response to claim_nameplate".into(),
-            )),
+        if let ServerMsg::Nameplate { .. } = resp {
+            return Ok(());
         }
+        mine(false);
+        Err(match resp {
+            ServerMsg::Error { code, message, .. } => map_server_err(&code, &message),
+            _ => Error::Protocol("unexpected response to claim_nameplate".into()),
+        })
     }
 
     async fn release_nameplate(&self, nameplate: &str) {

@@ -33,7 +33,6 @@
   let deleting: string | null = null;
 
   async function refreshBlocked() {
-    if (isWeb) return;
     blocked = (await api.listPeers().catch(() => [])).filter((p) => p.blocked && p.peer);
   }
 
@@ -47,7 +46,6 @@
   }
 
   async function refreshIdentities() {
-    if (isWeb) return;
     const res = await api.identitiesList().catch(() => null);
     identities = res?.identities ?? [];
   }
@@ -160,7 +158,7 @@
     <p class="restart">Some changes apply the next time FileShare starts.</p>
   {/if}
 
-  {#if !isWeb && identities.length > 0}
+  {#if identities.length > 0}
     <h3 class="group-title">Identities ({identities.length})</h3>
     <div class="group">
       {#each identities as id (id.slug)}
@@ -208,31 +206,13 @@
         <span class="btn plain">Change</span>
       </button>
     {/if}
-    {#if isWeb && cfg?.discovery}
-      <div class="cell column">
-        <span class="cell-title">Servers</span>
-        <span class="cell-sub">FileShare servers to use, in order of preference. Codes you create live on the first one that answers.</span>
-        <input
-          class="input mono"
-          placeholder="fs.example.org, other.example.net"
-          value={cfg.discovery.rendezvous_servers.join(', ')}
-          onchange={(e) =>
-            set(
-              'discovery.rendezvous_servers',
-              e.currentTarget.value.split(',').map((s) => s.trim()).filter(Boolean)
-            )}
-        />
-      </div>
-    {/if}
-    {#if !isWeb}
-      <button type="button" class="cell" onclick={onOpenRelays}>
-        <span class="cell-main">
-          <span class="cell-title">Relays & passes</span>
-          <span class="cell-sub">Discover relays, manage groups, star preferred relays, and issue passes</span>
-        </span>
-        <span class="btn plain">Open</span>
-      </button>
-    {/if}
+    <button type="button" class="cell" onclick={onOpenRelays}>
+      <span class="cell-main">
+        <span class="cell-title">Relays & passes</span>
+        <span class="cell-sub">Discover relays, manage groups, star preferred relays, and issue passes</span>
+      </span>
+      <span class="btn plain">Open</span>
+    </button>
     {#if cfg?.relay}
       <label class="cell">
         <span class="cell-main">
@@ -288,9 +268,7 @@
     {/if}
   </div>
 
-  {#if !isWeb}
-    <ModuleSettings onChanged={onModulesChanged} {onNotify} />
-  {/if}
+  <ModuleSettings onChanged={onModulesChanged} {onNotify} />
 
   {#if blocked.length > 0}
     <h3 class="group-title">Blocked devices</h3>

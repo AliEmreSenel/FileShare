@@ -2,17 +2,28 @@
 //! stream and authenticates the device key independently of rendezvous and DTLS.
 
 mod ice;
+#[cfg(not(target_os = "wasi"))]
+mod native;
+pub mod peer;
 mod signal;
 mod stream;
 
-pub use ice::TurnServer;
+pub use ice::{IceServer, TurnServer};
+pub use signal::Ice;
+pub use stream::BUFFER;
+
+#[cfg(not(target_os = "wasi"))]
+use native::make;
+#[cfg(target_os = "wasi")]
+use peer::make;
 
 use async_trait::async_trait;
 use fileshare_core::{
-    transport::{Address, Link, LinkInfo, Listener, Transport},
-    Error, Identity, PeerId, Result,
+    transport::{Address, Link, LinkInfo, Listener, Transport, LAST_RESORT},
+    Error, PeerId, Result,
 };
-use fileshare_rendezvous::client::{ClientConfig, RendezvousClient};
+use fileshare_rendezvous::client::RendezvousClient;
+use peer::Peer;
 use signal::{Description, Signal, MAX_CANDIDATES};
 use std::{
     collections::{hash_map::Entry, HashMap},
@@ -21,23 +32,14 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, OwnedSemaphorePermit, Semaphore},
     task::AbortHandle,
     time::timeout,
 };
-use webrtc::{
-    data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit},
-    peer_connection::{
-        PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
-        RTCIceCandidateType, RTCIceGatheringState, RTCPeerConnectionState, RTCSessionDescription,
-    },
-    runtime::TokioRuntime,
-};
-
 const SCHEME: &str = "webrtc";
-const LABEL: &str = "fileshare-v2";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
-const GATHER_TIMEOUT: Duration = Duration::from_millis(2400);
+/// How long to look for ways to reach us before saying which there are.
+pub const GATHER_TIMEOUT: Duration = Duration::from_millis(2400);
 const MAX_LINKS: usize = 32;
 const MAX_INCOMING: usize = 16;
 
@@ -108,20 +110,7 @@ impl Drop for Route {
 pub struct WebRtcTransport(Arc<Inner>);
 
 impl WebRtcTransport {
-    /// Start signalling on the supplied rendezvous endpoints under one identity.
-    /// Must be called from a Tokio runtime.
-    pub fn start(urls: &[String], identity: &Identity, config: Config) -> Result<Self> {
-        let mut clients = Vec::new();
-        for url in urls {
-            match RendezvousClient::start(ClientConfig::new(url.clone()), identity.clone()) {
-                Ok(client) => clients.push(client),
-                Err(err) => tracing::warn!(%err, "invalid WebRTC rendezvous endpoint"),
-            }
-        }
-        Self::new(identity.peer_id(), clients, config)
-    }
-
-    /// Reuse existing rendezvous connections authenticated as `me`.
+    /// Signal over these connections, logged in as `me`.
     /// Must be called from a Tokio runtime.
     pub fn new(me: PeerId, clients: Vec<RendezvousClient>, config: Config) -> Result<Self> {
         let mut servers: Vec<Rendezvous> = Vec::new();
@@ -248,44 +237,18 @@ impl Inner {
         offer: Option<Description>,
     ) -> Result<Link> {
         let server = &self.servers[route.key.server];
-        let (gather_tx, gather_rx) = watch::channel(false);
-        let (stop_tx, stop_rx) = watch::channel(false);
         let issued = server.client.turn_credentials().await.unwrap_or_default();
-        let config = RTCConfigurationBuilder::new()
-            .with_ice_servers(ice::servers(&self.config, server.client.limits(), &issued))
-            .build();
-        let handler = Arc::new(Events { gather_tx, stop_tx });
-        // Whatever happens below, a connection that doesn't make it must be
-        // closed: otherwise its driver lives on, keeps its TURN allocation
-        // refreshed, and repeated dials to an offline peer exhaust the TURN
-        // server's per-user quota.
-        let made: std::sync::Mutex<Option<Arc<dyn PeerConnection>>> = std::sync::Mutex::new(None);
-        let attempt = timeout(CONNECT_TIMEOUT, async {
-            let pc = Arc::new(PeerConnectionBuilder::new()
-                .with_configuration(config)
-                .with_handler(handler)
-                .with_runtime(Arc::new(TokioRuntime))
-                .with_udp_addrs(self.config.bind.clone())
-                .with_data_channel_send_buffer_limit(stream::BUFFER)
-                .build().await.map_err(rtc_error)?) as Arc<dyn PeerConnection>;
-            *made.lock().unwrap() = Some(pc.clone());
-            let channel = pc.create_data_channel(
-                LABEL,
-                Some(RTCDataChannelInit { negotiated: Some(0), ..Default::default() }),
-            ).await.map_err(rtc_error)?;
-            let relayed = tokio::select! {
-                result = negotiate(&*pc, &*channel, server, &route.key, signals, offer, gather_rx) => result?,
-                _ = stopped(stop_rx.clone()) => return Err(Error::Closed),
-            };
-            Ok::<_, Error>((pc, channel, relayed))
-        }).await.map_err(|_| Error::Timeout).and_then(|r| r);
-        let (pc, channel, relayed) = match attempt {
-            Ok(v) => v,
+        let ways = ice::servers(&self.config, server.client.limits(), &issued);
+        let peer = make(&self.config, ways).await?;
+        let attempt = negotiate(&*peer, server, &route.key, signals, offer);
+        let attempt = timeout(CONNECT_TIMEOUT, attempt).await;
+        let relayed = match attempt.map_err(|_| Error::Timeout).and_then(|r| r) {
+            Ok(relayed) => relayed,
             Err(err) => {
-                let pc = made.lock().unwrap().take();
-                if let Some(pc) = pc {
-                    let _ = timeout(Duration::from_secs(2), pc.close()).await;
-                }
+                // Otherwise its driver lives on, keeps its TURN allocation
+                // refreshed, and repeated dials to an offline peer exhaust the
+                // TURN server's per-user quota.
+                let _ = timeout(Duration::from_secs(2), peer.close()).await;
                 return Err(err);
             }
         };
@@ -295,39 +258,23 @@ impl Inner {
             relayed,
             via: None,
         };
-        let io = stream::attach(pc, channel, stop_rx, permit);
         Ok(Link {
-            io: Box::new(io),
+            io: Box::new(stream::attach(peer, permit)),
             info,
         })
     }
 }
 
+/// Whether the connection that came about goes through a relay.
 async fn negotiate(
-    pc: &dyn PeerConnection,
-    channel: &dyn DataChannel,
+    peer: &dyn Peer,
     server: &Rendezvous,
     key: &Key,
     mut signals: mpsc::Receiver<Signal>,
     offer: Option<Description>,
-    mut gathered: watch::Receiver<bool>,
 ) -> Result<bool> {
     let outbound = offer.is_none();
-    let local = if let Some(offer) = offer {
-        pc.set_remote_description(RTCSessionDescription::offer(offer.sdp).map_err(rtc_error)?)
-            .await
-            .map_err(rtc_error)?;
-        pc.create_answer(None).await.map_err(rtc_error)?
-    } else {
-        pc.create_offer(None).await.map_err(rtc_error)?
-    };
-    pc.set_local_description(local).await.map_err(rtc_error)?;
-    let _ = timeout(GATHER_TIMEOUT, gathered.wait_for(|done| *done)).await;
-    let sdp = pc
-        .local_description()
-        .await
-        .ok_or_else(|| Error::protocol("missing local SDP"))?
-        .sdp;
+    let sdp = peer.describe(offer.map(|offer| offer.sdp)).await?;
     let description = Description {
         id: key.id.clone(),
         sdp,
@@ -345,21 +292,22 @@ async fn negotiate(
     let mut have_remote = !outbound;
     let mut candidates = Vec::new();
     let mut candidate_count = 0;
+    let opened = peer.opened();
+    tokio::pin!(opened);
     loop {
         tokio::select! {
             signal = signals.recv() => match signal {
                 Some(Signal::Answer(answer)) if !have_remote => {
-                    let sdp = RTCSessionDescription::answer(answer.sdp).map_err(rtc_error)?;
-                    pc.set_remote_description(sdp).await.map_err(rtc_error)?;
+                    peer.answered(answer.sdp).await?;
                     have_remote = true;
                     for candidate in candidates.drain(..) {
-                        pc.add_ice_candidate(candidate).await.map_err(rtc_error)?;
+                        peer.candidate(candidate).await?;
                     }
                 }
                 Some(Signal::Candidate(candidate)) if candidate_count < MAX_CANDIDATES => {
                     candidate_count += 1;
                     if have_remote {
-                        pc.add_ice_candidate(candidate.ice).await.map_err(rtc_error)?;
+                        peer.candidate(candidate.ice).await?;
                     } else {
                         candidates.push(candidate.ice);
                     }
@@ -367,69 +315,9 @@ async fn negotiate(
                 Some(_) => {}
                 None => return Err(Error::Closed),
             },
-            event = channel.poll() => match event {
-                Some(DataChannelEvent::OnOpen) => break,
-                Some(DataChannelEvent::OnClosing | DataChannelEvent::OnClose | DataChannelEvent::OnError) | None => {
-                    return Err(Error::Closed);
-                }
-                Some(DataChannelEvent::OnMessage(_)) => {
-                    return Err(Error::protocol("data-channel message before open"));
-                }
-                Some(_) => {}
-            }
+            relayed = &mut opened => return relayed,
         }
     }
-    let sctp = pc
-        .sctp()
-        .await
-        .ok_or_else(|| Error::protocol("missing SCTP transport"))?;
-    let pair = sctp
-        .transport()
-        .ice_transport()
-        .get_selected_candidate_pair()
-        .await
-        .map_err(rtc_error)?
-        .ok_or_else(|| Error::protocol("WebRTC opened without a selected ICE pair"))?;
-    Ok([pair.local(), pair.remote()]
-        .iter()
-        .any(|candidate| candidate.typ == RTCIceCandidateType::Relay))
-}
-
-struct Events {
-    gather_tx: watch::Sender<bool>,
-    stop_tx: watch::Sender<bool>,
-}
-
-#[async_trait]
-impl PeerConnectionEventHandler for Events {
-    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
-        if state == RTCIceGatheringState::Complete {
-            self.gather_tx.send_replace(true);
-        }
-    }
-
-    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
-        if matches!(
-            state,
-            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
-        ) {
-            self.stop_tx.send_replace(true);
-        }
-    }
-
-    async fn on_data_channel(&self, _: Arc<dyn DataChannel>) {
-        // The only channel is negotiated out of band. An in-band channel
-        // would create another queue outside the link's receive flow control.
-        self.stop_tx.send_replace(true);
-    }
-}
-
-async fn stopped(mut receiver: watch::Receiver<bool>) {
-    let _ = receiver.wait_for(|stop| *stop).await;
-}
-
-fn rtc_error(err: webrtc::error::Error) -> Error {
-    Error::protocol(format!("WebRTC: {err}"))
 }
 
 #[async_trait]
@@ -476,6 +364,13 @@ impl Transport for WebRtcTransport {
             id: hex::encode(id),
         })?;
         self.0.connect(permit, route, rx, None).await
+    }
+
+    /// A dial takes messages through a server and several sockets, so not
+    /// where a plain one gets there. Next to a relay, the engine adds this
+    /// path by itself.
+    fn address_priority(&self, _: &Address) -> i32 {
+        LAST_RESORT
     }
 
     async fn listen(&self) -> Result<Box<dyn Listener>> {

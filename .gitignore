@@ -2,3 +2,4 @@ data
 target
 db.sqlite
 .env
+crates/fileshare-server/static/app

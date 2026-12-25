@@ -4,6 +4,8 @@ data
 db.sqlite
 **/node_modules
 apps/desktop/dist
+apps/desktop/dist-web
+crates/fileshare-server/static/app
 apps/desktop/ios/.build
 apps/desktop/ios/Vendor
 apps/desktop/ios/RustLib

@@ -10,15 +10,14 @@ pub mod in_place;
 mod ios_log;
 pub mod offer_notice;
 pub mod picked;
-pub mod prefs;
-pub mod qr_svg;
 mod reveal;
 pub mod share;
 
 use crate::{
-    backend::{connect_backend, BackendMode},
+    backend::connect_backend,
     commands::{AppState, BackendService},
 };
+use fileshare_app::BackendMode;
 use fileshare_core::{engine::Event, store::Status};
 use std::{path::PathBuf, sync::Arc};
 use tauri::{Emitter, Manager};
@@ -495,47 +494,15 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            commands::get_status,
-            commands::list_transfers,
-            commands::get_transfer,
-            commands::transfer_map,
-            commands::send_files,
-            commands::claim_picked,
-            commands::take_dropped,
-            commands::pick_in_place,
-            commands::accept_transfer,
-            commands::reject_transfer,
-            commands::pause_transfer,
-            commands::set_transfer_limit,
-            commands::set_file_priority,
-            commands::allow_metered,
-            commands::get_activity,
-            commands::resume_transfer,
-            commands::retry_transfer,
-            commands::cancel_transfer,
-            commands::remove_transfer,
-            commands::list_peers,
-            commands::list_nearby_peers,
-            commands::update_peer,
-            commands::add_peer,
-            commands::remove_peer,
-            commands::block_peer,
-            commands::revoke_code,
-            commands::reveal_path,
+            commands::call,
             commands::open_path,
+            commands::reveal_path,
             commands::restart_app,
-            commands::peer_sas,
-            commands::create_code,
-            commands::pair_code,
-            commands::my_qr,
-            commands::import_qr,
-            commands::get_config,
-            commands::set_config,
-            commands::preview_offer_paths,
             commands::take_pending_deep_links,
-            commands::take_pending_shared_paths,
             commands::take_pending_share,
-            commands::call_ext,
+            commands::pick_in_place,
+            commands::take_dropped,
+            commands::claim_picked,
         ])
         .build(tauri::generate_context!())
         .expect("error while building FileShare")

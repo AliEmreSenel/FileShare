@@ -4,17 +4,24 @@ One container serves the web app, the rendezvous/relay/mailbox WebSocket
 (`/v2/ws`), STUN (UDP 3478) and TURN (UDP 3479 plus a relay port range).
 A TLS reverse proxy on the host terminates HTTPS for the domain.
 
-The web app is at `/`: the same app as on phones and desktops, running in
-the browser. People can install it (Add to Home Screen, or the install
+The web app is at `/`: the same app and the same engine as on phones and
+desktops, running in the browser. People can install it (Add to Home Screen, or the install
 button in Chrome and Edge), and a link like `https://<host>/#code=<code>`
 opens it ready to pair (the code is in the `#` part, which browsers never
-send to the server). Downloads in the web app are written chunk by chunk to
-the browser's private storage, so large files don't fill memory and a
-crash or reload resumes them. The device key lives in the browser and
-cannot be exported (scripts can't steal it either): clearing the site's
-data makes it a new device that has to be paired again. It needs HTTPS: browsers only give secure pages
-the crypto it uses. The old upload page, when legacy uploads are on, is at
-`/upload`; old `/f/<token>` links keep working.
+send to the server). What comes in is written to the browser's private
+storage as it arrives, so large files don't fill memory and go on after a
+crash or reload. The device's key and contacts are kept there as well:
+clearing the site's data makes it a new device that has to be paired again.
+
+What it can't do is what browsers have no way to: Bluetooth, finding devices
+on the local network, connecting to them without the server's help, and
+receiving while the page is closed. It runs in one tab at a time, and what's
+being sent from it has to be picked again after a reload.
+
+It needs HTTPS (or `localhost`): browsers have threads and private storage
+only on secure pages. A proxy has to leave the
+`Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy` headers as
+they are, for the threads.
 
 ## Run it
 
@@ -27,9 +34,10 @@ docker compose up -d --build
 docker compose logs -f          # "issuing TURN logins to clients", "listening"
 ```
 
-Moving from the old version: stop it and reuse its `data/` directory.
-`data/server_identity.key` keeps the server's identity; the database and
-uploads are kept as they are.
+Moving from an older version: stop it and reuse its `data/` directory.
+`data/server_identity.key` keeps the server's identity. The upload pages of
+the first version are gone, and so are links to files uploaded there; their
+database and files stay in `data/` until you delete them.
 
 Firewall: open UDP 3478, 3479 and 49160–49200 to the internet. TCP 8080
 stays local to the proxy.
@@ -56,7 +64,6 @@ server {
     listen 443 ssl http2;
     server_name fs.example.org;
     # ssl_certificate ... ; ssl_certificate_key ... ;
-    client_max_body_size 100m;          # legacy uploads (legacy.max_upload_size)
 
     location / {
         proxy_pass http://127.0.0.1:8080;

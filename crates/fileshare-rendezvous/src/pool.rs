@@ -12,9 +12,9 @@
 
 use crate::{
     client::{ClientConfig, RendezvousClient},
+    open::{open, To},
     pass::SignedRelayPass,
     proto::{HubFrame, Limits, ServerMsg, MAX_TEXT_FRAME_BYTES},
-    quic::{client_tls_config, connect_quic, TungsteniteHubAdapter},
 };
 use async_trait::async_trait;
 use fileshare_core::{
@@ -23,7 +23,7 @@ use fileshare_core::{
     transport::{Address, Link, Listener, Transport},
     Error, Identity, Result,
 };
-use futures::StreamExt;
+use futures::{SinkExt, StreamExt};
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -32,7 +32,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
-use tokio_tungstenite::{tungstenite::client::IntoClientRequest, Connector};
 
 /// On-demand relays kept at once; the least recently used is dropped.
 const MAX_ON_DEMAND: usize = 16;
@@ -483,65 +482,26 @@ pub async fn describe_relay_pinned(
         None => host,
     };
 
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "ws" | "wss" | "quic") {
+        return Err(Error::malformed(format!(
+            "relay URL scheme must be ws, wss, or quic, not {scheme}"
+        )));
+    }
+
     let fut = async move {
-        let captured_spki: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(None));
-        let first = match parsed.scheme() {
-            "quic" => {
-                let mut res =
-                    connect_quic(&parsed, &authority, expected, None, timeout, None).await?;
-                let first = res.stream.next().await.ok_or(Error::Closed)?;
-                *captured_spki.lock().unwrap() = *res.captured_spki.lock().unwrap();
-                first.map_err(|e| Error::Io(std::io::Error::other(e)))?
-            }
-            "wss" => {
-                let req = url
-                    .into_client_request()
-                    .map_err(|e| Error::malformed(format!("invalid relay URL: {e}")))?;
-                let tls = client_tls_config(expected, Some(captured_spki.clone()), None)?;
-                let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
-                    req,
-                    None,
-                    false,
-                    Some(Connector::Rustls(tls)),
-                )
-                .await
-                .map_err(|e| {
-                    Error::Io(std::io::Error::new(
-                        std::io::ErrorKind::ConnectionRefused,
-                        e,
-                    ))
-                })?;
-                let mut adapter = TungsteniteHubAdapter::new(ws);
-                adapter
-                    .next()
-                    .await
-                    .ok_or(Error::Closed)?
-                    .map_err(|e| Error::Io(std::io::Error::other(e)))?
-            }
-            "ws" => {
-                let (mut ws, _) = tokio_tungstenite::connect_async(url).await.map_err(|e| {
-                    Error::Io(std::io::Error::new(
-                        std::io::ErrorKind::ConnectionRefused,
-                        e,
-                    ))
-                })?;
-                let msg = ws
-                    .next()
-                    .await
-                    .ok_or(Error::Closed)?
-                    .map_err(|e| Error::Io(std::io::Error::other(e)))?;
-                let _ = ws.close(None).await;
-                let text = msg
-                    .into_text()
-                    .map_err(|_| Error::Protocol("expected a text challenge".into()))?;
-                HubFrame::Text(text.to_string())
-            }
-            other => {
-                return Err(Error::malformed(format!(
-                    "relay URL scheme must be ws, wss, or quic, not {other}"
-                )));
-            }
-        };
+        let mut opened = open(To {
+            url: &parsed,
+            authority: &authority,
+            expected,
+            any_key: true,
+            timeout,
+            from: None,
+        })
+        .await?;
+        let first = opened.stream.next().await.ok_or(Error::Closed)?;
+        let first = first.map_err(|e| Error::Io(std::io::Error::other(e)))?;
+        let _ = opened.stream.close().await;
 
         let text = match first {
             HubFrame::Text(t) => t,
@@ -558,8 +518,8 @@ pub async fn describe_relay_pinned(
                         )));
                     }
                 }
-                if let Some(pk) = *captured_spki.lock().unwrap() {
-                    if pk != server.0 {
+                if let Some(key) = opened.key {
+                    if key != server.0 {
                         return Err(Error::Auth(format!(
                             "relay TLS key does not match challenge identity {server}"
                         )));

@@ -9,6 +9,8 @@
 //! * `relay.pass.issue`: sign a v1/v2 pass with this device's key.
 //! * `relay.pass.add` / `relay.pass.remove`: manage passes we present.
 
+mod find;
+#[cfg(not(target_os = "wasi"))]
 mod serve;
 
 use super::discovery::LanHandle;
@@ -61,11 +63,14 @@ impl Module for Relay {
         let (cfg, identity) = (setup.config.clone(), setup.identity.clone());
         let pool = setup.shared::<RelayPool>();
         let lan = setup.shared::<LanHandle>();
-        let status = serve::start(
+        let status = find::ServeStatus::default();
+        #[cfg(not(target_os = "wasi"))]
+        serve::start(
             cfg.clone(),
             identity.clone(),
             pool.clone(),
             lan.clone(),
+            status.clone(),
             setup.shut.clone(),
         )
         .await;
@@ -80,7 +85,7 @@ impl Module for Relay {
         };
         setup.methods("relay.", Arc::new(methods));
         if let Some(pool) = pool {
-            setup.run(move |node, shut| serve::find(cfg, identity, pool, node, lan, status, shut));
+            setup.run(move |node, shut| find::find(cfg, identity, pool, node, lan, status, shut));
         }
         Ok(())
     }
@@ -219,7 +224,7 @@ struct RelayMethods {
     path: Option<PathBuf>,
     identity: Identity,
     pool: Option<RelayPool>,
-    serving: Option<serve::ServeStatus>,
+    serving: Option<find::ServeStatus>,
     node: NodeSlot,
     lan: Option<LanHandle>,
 }
@@ -434,11 +439,10 @@ impl RelayMethods {
 
     async fn discover(&self) -> Result<Value> {
         let cfg = self.cfg.read().unwrap().clone();
-        let fallback_status = serve::ServeStatus::default();
+        let fallback_status = find::ServeStatus::default();
         let st = self.serving.as_ref().unwrap_or(&fallback_status);
         let discovered =
-            serve::discover_once(&cfg, &self.identity, self.node.get(), self.lan.as_ref(), st)
-                .await;
+            find::discover_once(&cfg, &self.identity, self.node.get(), self.lan.as_ref(), st).await;
         Ok(json!({ "discovered": discovered }))
     }
 

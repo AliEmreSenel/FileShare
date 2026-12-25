@@ -12,6 +12,8 @@ members = [
     "crates/fileshare-ipc",
     "crates/fileshare-module",
     "crates/fileshare-daemon",
+    "crates/fileshare-app",
+    "crates/fileshare-web",
     "crates/fileshare-cli",
     "crates/fileshare-tui",
     "apps/desktop/src-tauri",
@@ -25,7 +27,8 @@ license = "AGPL-3.0-or-later"
 [workspace.dependencies]
 fileshare-core = { path = "crates/fileshare-core" }
 zstd = { version = "0.13", default-features = false }
-tokio = { version = "1", features = ["full"] }
+# "full", but for parking_lot: its locks can't wait in a browser.
+tokio = { version = "1", features = ["fs", "io-util", "io-std", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 async-trait = "0.1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
