@@ -157,7 +157,7 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
   requests outstanding. Requests time out and are re-issued. Duplicates are
   ignored.
 * **Multipath.** A device can be reached over several sessions at once: one
-  directly over each network it is on (Ethernet, Wi-Fi), one through each of
+  directly over each network it is on (Ethernet, Wi-Fi, a VPN), one through each of
   the other device's relays while nothing direct works, and one over
   Bluetooth, up to `max_sessions_per_peer` (4). While files move, the paths
   that are missing are tried (at once, then every 5 to 60 s); each side sees
