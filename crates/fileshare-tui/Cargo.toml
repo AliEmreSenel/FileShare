@@ -10,6 +10,7 @@ name = "fileshare-tui"
 path = "src/main.rs"
 
 [dependencies]
+fileshare-cli = { path = "../fileshare-cli" }
 fileshare-core.workspace = true
 fileshare-ipc.workspace = true
 tokio.workspace = true

@@ -1,17 +1,23 @@
 use assert_cmd::Command;
 use fileshare_core::{
-    engine::{Event, NodeBuilder, NodeConfig, TransferSummary},
+    crypto::PakeCode,
+    engine::{AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions, TransferSummary},
     manifest::TransferId,
+    store::Status,
+    transport::tcp::TcpTransport,
     Identity,
 };
-use fileshare_ipc::{ledger, EmbeddedBackend, Endpoint, IpcServer, Ledger};
+use fileshare_ipc::{ledger, lock::InstanceLock, EmbeddedBackend, Endpoint, IpcServer, Ledger};
 use predicates::prelude::*;
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokio::sync::{broadcast, watch};
+use tokio::{
+    io::AsyncBufReadExt,
+    sync::{broadcast, watch},
+};
 
 fn cli_cmd(bin: &str, state: &Path, dl: &Path, sock: &Path) -> Command {
     let mut cmd = Command::cargo_bin(bin).unwrap();
@@ -450,4 +456,177 @@ async fn fsh_controls_a_module_and_its_transfers() {
     result.unwrap();
     let act = json!([{ "id": "mock", "action": "code", "on": null, "text": "654321" }]);
     assert_eq!(json!(*mock.1.lock().unwrap()), act);
+}
+
+/// A socket path on Unix, a pipe name on Windows (as `--socket` reads it).
+fn socket(dir: &Path) -> String {
+    let name = dir.file_name().unwrap().to_string_lossy();
+    match cfg!(windows) {
+        true => format!("fileshare-test-{}-{name}", std::process::id()),
+        false => dir.join("ipc.sock").to_str().unwrap().to_string(),
+    }
+}
+
+async fn node(dir: &Path, name: &str) -> Node {
+    let cfg = NodeConfig::new(dir.join(name), dir.join(name).join("got"));
+    let bind = "127.0.0.1:0".parse().unwrap();
+    NodeBuilder::new(Identity::generate(), cfg)
+        .transport(Arc::new(TcpTransport { bind }))
+        .start()
+        .await
+        .unwrap()
+}
+
+/// The service with this node. It ends when it's told to.
+async fn serve(node: &Node, socket: &str) -> (watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+    let (stop, stopped) = watch::channel(false);
+    let backend = Arc::new(EmbeddedBackend::new(node.clone()));
+    let server = IpcServer::bind(Endpoint::from_user_arg(socket), backend);
+    let server = server.await.unwrap();
+    (
+        stop,
+        tokio::spawn(async move { server.serve(stopped).await.unwrap() }),
+    )
+}
+
+fn fsh(socket: &str, args: &[&str]) -> tokio::process::Child {
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_fsh"))
+        .args(["--socket", socket])
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+/// Wait until it's so.
+async fn until(what: &str, so: impl Fn() -> bool) {
+    let start = std::time::Instant::now();
+    while !so() {
+        assert!(start.elapsed().as_secs() < 20, "{what}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// What's sent with a code is received, whatever others offer meanwhile. And
+/// nobody says no where there's nobody to ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fsh_receives_from_who_used_its_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (me, friend, other) = (
+        node(dir, "me").await,
+        node(dir, "friend").await,
+        node(dir, "other").await,
+    );
+    let socket = socket(dir);
+    let _service = serve(&me, &socket).await;
+    let here = me.listen_addresses();
+    let send = async |from: &Node, name: &str| {
+        let file = dir.join(name);
+        std::fs::write(&file, name).unwrap();
+        for at in &here {
+            from.add_peer_address(me.peer_id(), at.clone());
+        }
+        let sent = from.send(me.peer_id(), vec![file], SendOptions::default());
+        let id = sent.await.unwrap();
+        until("no offer", || me.transfer(&id).is_some()).await;
+        id
+    };
+    let not_mine = send(&other, "not-mine").await;
+
+    let got = dir.join("in");
+    let to = got.to_str().unwrap();
+    let mut fsh1 = fsh(
+        &socket,
+        &["receive", "--code", "--yes", "--json", "--dir", to],
+    );
+    let mut says = tokio::io::BufReader::new(fsh1.stdout.take().unwrap());
+    let mut first = String::new();
+    while !first.trim_end().ends_with('}') {
+        says.read_line(&mut first).await.unwrap();
+    }
+    let code: Value = serde_json::from_str(&first).unwrap();
+    let code = PakeCode::parse(code["code"].as_str().unwrap()).unwrap();
+    friend.pair_with_code(&code, &here).await.unwrap();
+    send(&friend, "mine").await;
+    let done = tokio::time::timeout(std::time::Duration::from_secs(20), fsh1.wait());
+    assert!(done.await.unwrap().unwrap().success());
+    assert_eq!(std::fs::read(got.join("mine")).unwrap(), b"mine");
+    let waits = || me.transfer(&not_mine).unwrap().status == Status::AwaitingDecision;
+    assert!(waits());
+
+    let asks = fsh(&socket, &["receive"]).wait_with_output().await.unwrap();
+    assert!(!asks.status.success());
+    assert!(waits());
+}
+
+/// The service can be updated while something is on its way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fsh_goes_on_after_a_restart_of_the_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (me, friend) = (node(dir, "me").await, node(dir, "friend").await);
+    let socket = socket(dir);
+    let (stop, service) = serve(&me, &socket).await;
+    let to = friend.peer_id().to_string();
+    let at = friend.listen_addresses()[0].to_string();
+    for args in [&["peers", "add", &to, &at][..]] {
+        let added = fsh(&socket, args).wait_with_output().await.unwrap();
+        assert!(added.status.success(), "{added:?}");
+    }
+    let file = dir.join("file");
+    std::fs::write(&file, "file").unwrap();
+    let send = || {
+        fsh(
+            &socket,
+            &["send", "--to", &to, "--json", file.to_str().unwrap()],
+        )
+    };
+    let (sent, removed) = (send(), send());
+    until("no offers", || friend.transfers().len() == 2).await;
+    stop.send(true).unwrap();
+    service.await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    let _service = serve(&me, &socket).await;
+    let ids: Vec<_> = friend.transfers().iter().map(|t| t.id).collect();
+    me.cancel(ids[0], "not this one").unwrap();
+    me.remove(ids[0]).unwrap();
+    friend.accept(ids[1], AcceptOptions::default()).unwrap();
+    let both = async { tokio::join!(sent.wait_with_output(), removed.wait_with_output()) };
+    let both = tokio::time::timeout(std::time::Duration::from_secs(20), both);
+    let (a, b) = both.await.unwrap();
+    let ends = [a.unwrap().status.success(), b.unwrap().status.success()];
+    assert_ne!(ends[0], ends[1]);
+}
+
+/// Where FileShare runs, `fsh` talks to it, wherever that listens. It never
+/// runs a second one on the same files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fsh_finds_the_one_that_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, dir) = (dir.path().join("me"), dir.path());
+    let lock = InstanceLock::acquire(&state).unwrap();
+    let me = node(dir, "me").await;
+    let socket = socket(dir);
+    let (stop, service) = serve(&me, &socket).await;
+    lock.listens_at(&Endpoint::from_user_arg(&socket));
+    let fsh = async |args: &[&str]| {
+        let mut fsh = tokio::process::Command::new(env!("CARGO_BIN_EXE_fsh"));
+        fsh.arg("--state-dir").arg(&state).args(args);
+        fsh.output().await.unwrap()
+    };
+    let says = fsh(&["status", "--json"]).await;
+    let says: Value = serde_json::from_slice(&says.stdout).unwrap();
+    assert_eq!(says["peer_id"], me.peer_id().to_string());
+    let second = fsh(&["--one-shot", "status"]).await;
+    assert!(!second.status.success(), "{second:?}");
+    // It doesn't answer, but it's still there.
+    stop.send(true).unwrap();
+    service.await.unwrap();
+    assert!(!fsh(&["status"]).await.status.success());
+    drop(lock);
+    assert!(fsh(&["status"]).await.status.success());
 }

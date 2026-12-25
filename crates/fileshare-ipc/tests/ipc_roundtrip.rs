@@ -554,7 +554,7 @@ async fn the_app_reconnects_when_the_daemon_restarts() {
         .unwrap()
         .unwrap();
 
-    let (second, _shut2, _srv2, _) =
+    let (second, shut2, srv2, _) =
         serve_node(&net, &disc, "Second", &dir.path().join("b"), endpoint).await;
     tokio::time::timeout(Duration::from_secs(10), up.wait_for(|u| *u))
         .await
@@ -579,4 +579,12 @@ async fn the_app_reconnects_when_the_daemon_restarts() {
         second.connection_state().is_none(),
         "plain clients don't reconnect"
     );
+
+    // For them it's the end.
+    let mut events = second.subscribe().await.unwrap();
+    shut2.send(true).unwrap();
+    srv2.await.unwrap();
+    let end = async { while events.recv().await.is_ok() {} };
+    let end = tokio::time::timeout(Duration::from_secs(2), end).await;
+    assert!(end.is_ok(), "they wait for more");
 }

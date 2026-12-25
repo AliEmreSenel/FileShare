@@ -6,6 +6,7 @@ pub mod embedded;
 pub mod endpoint;
 pub mod error;
 pub mod ledger;
+pub mod lock;
 pub mod module;
 pub mod protocol;
 pub mod qr;

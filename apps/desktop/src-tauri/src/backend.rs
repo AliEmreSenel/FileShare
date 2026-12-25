@@ -6,9 +6,7 @@
 #![cfg_attr(any(target_os = "ios", target_os = "android"), allow(unused))]
 
 use fileshare_app::BackendMode;
-use fileshare_ipc::{
-    endpoint::default_endpoint_with_state, Backend, Endpoint, IpcBackend, IpcClientConfig,
-};
+use fileshare_ipc::{lock::endpoint_of, Backend, IpcBackend, IpcClientConfig};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -25,8 +23,9 @@ fn app_ipc_config() -> IpcClientConfig {
 }
 
 /// Connect to `fileshared` the way the app stays connected to it.
-async fn connect_daemon(endpoint: &Endpoint) -> fileshare_ipc::Result<IpcBackend> {
-    IpcBackend::connect_with_config(endpoint.clone(), app_ipc_config()).await
+/// Where it is can change with each start.
+async fn connect_daemon(state_dir: &Path) -> fileshare_ipc::Result<IpcBackend> {
+    IpcBackend::connect_with_config(endpoint_of(state_dir), app_ipc_config()).await
 }
 
 pub struct ConnectedBackend {
@@ -44,8 +43,7 @@ pub async fn connect_backend(
 ) -> Result<ConnectedBackend, String> {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
-        let endpoint = default_endpoint_with_state(&state_dir);
-        if let Some(client) = connect_or_autostart(&endpoint).await {
+        if let Some(client) = connect_or_autostart(&state_dir).await {
             let resolved_dl = resolve_backend_download_dir(&client, &download_dir).await;
             return Ok(ConnectedBackend {
                 backend: Arc::new(client),
@@ -53,7 +51,7 @@ pub async fn connect_backend(
                 download_dir: resolved_dl,
             });
         }
-        start_in_app(&endpoint, download_dir).await
+        start_in_app(&state_dir, download_dir).await
     }
     #[cfg(any(target_os = "ios", target_os = "android"))]
     {
@@ -66,10 +64,7 @@ pub async fn connect_backend(
 /// config, relays and discovery, runs in the app and serves the usual IPC
 /// endpoint, so it behaves as if `fileshared` were running.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-async fn start_in_app(
-    endpoint: &Endpoint,
-    download_dir: PathBuf,
-) -> Result<ConnectedBackend, String> {
+async fn start_in_app(state_dir: &Path, download_dir: PathBuf) -> Result<ConnectedBackend, String> {
     let opts = fileshare_daemon::DaemonOptions {
         config_path: fileshare_daemon::config::default_config_path(),
         state_dir: None,
@@ -102,7 +97,7 @@ async fn start_in_app(
             tracing::warn!("could not start FileShare in the app: {e}");
             for _ in 0..50 {
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                if let Ok(client) = connect_daemon(endpoint).await {
+                if let Ok(client) = connect_daemon(state_dir).await {
                     let resolved_dl = resolve_backend_download_dir(&client, &download_dir).await;
                     return Ok(ConnectedBackend {
                         backend: Arc::new(client),
@@ -170,11 +165,11 @@ async fn resolve_backend_download_dir(backend: &dyn Backend, fallback: &Path) ->
 const AUTOSTART_WAIT: Duration = Duration::from_secs(20);
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-async fn connect_or_autostart(endpoint: &Endpoint) -> Option<IpcBackend> {
-    match connect_daemon(endpoint).await {
+async fn connect_or_autostart(state_dir: &Path) -> Option<IpcBackend> {
+    match connect_daemon(state_dir).await {
         Ok(client) => return Some(client),
         Err(e) if e.is_not_running() => {
-            tracing::info!("fileshared not running at {endpoint}; attempting auto-start");
+            tracing::info!("fileshared isn't running; attempting auto-start");
         }
         Err(e) => {
             tracing::warn!("IPC connect error ({e}); running FileShare in the app");
@@ -188,8 +183,8 @@ async fn connect_or_autostart(endpoint: &Endpoint) -> Option<IpcBackend> {
     while waited < AUTOSTART_WAIT {
         tokio::time::sleep(step).await;
         waited += step;
-        if let Ok(client) = connect_daemon(endpoint).await {
-            tracing::info!("connected to auto-started fileshared at {endpoint}");
+        if let Ok(client) = connect_daemon(state_dir).await {
+            tracing::info!("connected to auto-started fileshared");
             return Some(client);
         }
         if let Ok(Some(status)) = child.try_wait() {

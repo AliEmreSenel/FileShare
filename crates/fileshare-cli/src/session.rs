@@ -7,7 +7,8 @@ use fileshare_core::{
     Identity,
 };
 use fileshare_ipc::{
-    endpoint::default_endpoint_with_state, Backend, EmbeddedBackend, Endpoint, IpcBackend, IpcError,
+    lock::{endpoint_of, InstanceLock},
+    Backend, EmbeddedBackend, Endpoint, IpcBackend, IpcClientConfig, IpcError,
 };
 use std::{path::PathBuf, sync::Arc};
 
@@ -15,6 +16,8 @@ pub struct BackendSession {
     pub backend: Arc<dyn Backend>,
     pub embedded: bool,
     pub endpoint: Endpoint,
+    /// Of the folder, if it's embedded.
+    _lock: Option<InstanceLock>,
 }
 
 impl BackendSession {
@@ -36,16 +39,22 @@ pub async fn connect_or_embedded(
     let download = download_dir.unwrap_or(def_dl);
     let endpoint = match socket {
         Some(s) => Endpoint::from_user_arg(s),
-        None => default_endpoint_with_state(&state),
+        None => endpoint_of(&state),
     };
 
     if !force_one_shot {
-        match IpcBackend::connect(endpoint.clone()).await {
+        // What takes a while goes on after the service was restarted.
+        let config = IpcClientConfig {
+            reconnect: true,
+            ..Default::default()
+        };
+        match IpcBackend::connect_with_config(endpoint.clone(), config).await {
             Ok(client) => {
                 return Ok(BackendSession {
                     backend: Arc::new(client),
                     embedded: false,
                     endpoint,
+                    _lock: None,
                 });
             }
             // Told where it runs: never act as someone else instead.
@@ -59,6 +68,18 @@ pub async fn connect_or_embedded(
         }
     }
 
+    let lock = InstanceLock::acquire(&state).map_err(|e| {
+        IpcError::Protocol(match force_one_shot {
+            true => format!(
+                "FileShare is running with {}: use it without --one-shot, or another --state-dir.",
+                state.display()
+            ),
+            false => format!(
+                "FileShare is running with {}, but it doesn't answer at {endpoint} ({e}).",
+                state.display()
+            ),
+        })
+    })?;
     let identity = Identity::load_or_create(&state.join("identity.key"))?;
     let mut cfg = fileshare_core::engine::NodeConfig::new(state, download);
     cfg.display_name = fileshare_ipc::hostname();
@@ -76,5 +97,6 @@ pub async fn connect_or_embedded(
         backend,
         embedded: true,
         endpoint,
+        _lock: Some(lock),
     })
 }

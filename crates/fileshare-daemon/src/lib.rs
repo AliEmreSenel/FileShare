@@ -8,7 +8,6 @@ pub mod cli;
 pub mod config;
 pub mod identities;
 pub mod identity;
-pub mod lock;
 pub mod metered;
 pub mod module;
 #[cfg_attr(target_os = "wasi", path = "module_host/none.rs")]
@@ -18,11 +17,12 @@ pub mod notify;
 
 use crate::{
     config::{DaemonConfig, DaemonConfigHandler},
-    lock::InstanceLock,
     module::{Module, Setup},
 };
 use fileshare_core::engine::NodeBuilder;
-use fileshare_ipc::{endpoint::default_endpoint_with_state, Backend, EmbeddedBackend, Endpoint};
+use fileshare_ipc::{
+    endpoint::default_endpoint_with_state, lock::InstanceLock, Backend, EmbeddedBackend, Endpoint,
+};
 use std::{
     path::PathBuf,
     sync::{Arc, RwLock},
@@ -61,7 +61,8 @@ pub struct EmbeddedDaemon {
     pub node: fileshare_core::engine::Node,
     endpoint: Endpoint,
     shut_tx: watch::Sender<bool>,
-    _lock: InstanceLock,
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+    lock: InstanceLock,
 }
 
 impl EmbeddedDaemon {
@@ -82,6 +83,7 @@ impl EmbeddedDaemon {
     pub async fn serve_ipc(&self) -> Result<(), BoxError> {
         let server =
             fileshare_ipc::IpcServer::bind(self.endpoint.clone(), self.backend.clone()).await?;
+        self.lock.listens_at(&self.endpoint);
         tracing::info!(endpoint = %self.endpoint, "IPC server listening in the app");
         let shut_rx = self.shut_tx.subscribe();
         tokio::spawn(async move {
@@ -109,7 +111,7 @@ pub async fn start_embedded_with(
         node: started.node,
         endpoint: started.endpoint,
         shut_tx: started.shut_tx,
-        _lock: started.lock,
+        lock: started.lock,
     })
 }
 
@@ -138,10 +140,11 @@ pub async fn run_daemon_with(
         shut_rx,
         #[allow(unused_mut)]
         mut tasks,
-        lock: _lock,
+        lock,
         cfg,
     } = start(opts, extra).await?;
     let server = fileshare_ipc::IpcServer::bind(endpoint.clone(), backend.clone()).await?;
+    lock.listens_at(&endpoint);
     tracing::info!(%endpoint, "IPC server listening");
 
     #[cfg(target_os = "linux")]

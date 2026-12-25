@@ -1,4 +1,4 @@
-use fileshare_daemon::lock::InstanceLock;
+use fileshare_ipc::lock::InstanceLock;
 use fileshare_ipc::{Backend, Endpoint, IpcBackend};
 use std::{
     process::{Command, Stdio},

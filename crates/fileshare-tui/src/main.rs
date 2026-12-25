@@ -4,14 +4,8 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use fileshare_core::{
-    engine::NodeBuilder,
-    transport::{tcp::TcpTransport, Transport},
-    Identity,
-};
-use fileshare_ipc::{
-    endpoint::default_endpoint_with_state, Backend, EmbeddedBackend, Endpoint, IpcBackend,
-};
+use fileshare_cli::session::connect_or_embedded;
+use fileshare_ipc::Backend;
 use fileshare_tui::{
     app::{Action, App, Modal},
     ui::render,
@@ -36,44 +30,16 @@ struct Args {
     one_shot: bool,
 }
 
-async fn connect_backend(args: &Args) -> Result<(Arc<dyn Backend>, bool, PathBuf), String> {
-    let (def_state, def_dl) = fileshare_core::engine::default_dirs("fileshare");
-    let state = args.state_dir.clone().unwrap_or(def_state);
-    let download = args.download_dir.clone().unwrap_or(def_dl);
-    let endpoint = match args.socket.as_deref() {
-        Some(s) => Endpoint::from_user_arg(s),
-        None => default_endpoint_with_state(&state),
-    };
-
-    if !args.one_shot {
-        match IpcBackend::connect(endpoint).await {
-            Ok(client) => return Ok((Arc::new(client), false, download)),
-            Err(e) if e.is_not_running() => {}
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-
-    let identity =
-        Identity::load_or_create(&state.join("identity.key")).map_err(|e| e.to_string())?;
-    let mut cfg = fileshare_core::engine::NodeConfig::new(state, download.clone());
-    cfg.display_name = fileshare_ipc::hostname();
-    let tcp: Arc<dyn Transport> = Arc::new(TcpTransport {
-        bind: "0.0.0.0:0".parse().expect("valid bind addr"),
-    });
-    let node = NodeBuilder::new(identity, cfg)
-        .transport(tcp)
-        .start()
-        .await
-        .map_err(|e| e.to_string())?;
-    let backend = Arc::new(EmbeddedBackend::new(node).with_version(env!("CARGO_PKG_VERSION")));
-    Ok((backend, true, download))
-}
-
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
-    let (backend, embedded, download_dir) = match connect_backend(&args).await {
-        Ok(b) => b,
+    let downloads = args.download_dir.clone();
+    let default = || fileshare_core::engine::default_dirs("fileshare").1;
+    let download_dir = downloads.clone().unwrap_or_else(default);
+    let (socket, state) = (args.socket.as_deref(), args.state_dir.clone());
+    let session = connect_or_embedded(socket, state, downloads, args.one_shot).await;
+    let session = match session {
+        Ok(session) => session,
         Err(e) => {
             eprintln!("error: {e}");
             std::process::exit(1);
@@ -86,15 +52,19 @@ async fn main() {
     let term_backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(term_backend).expect("create terminal");
 
-    let run_res = run_loop(&mut terminal, backend.clone(), embedded, download_dir).await;
+    let run_res = run_loop(
+        &mut terminal,
+        session.backend.clone(),
+        session.embedded,
+        download_dir,
+    )
+    .await;
 
     let _ = disable_raw_mode();
     let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
     let _ = terminal.show_cursor();
 
-    if embedded {
-        let _ = backend.shutdown().await;
-    }
+    session.finish().await;
 
     if let Err(e) = run_res {
         eprintln!("error: {e}");

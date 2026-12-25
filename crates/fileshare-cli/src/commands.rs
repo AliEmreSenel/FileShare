@@ -15,17 +15,22 @@ use fileshare_core::{
     manifest::TransferId,
     store::Status,
     transport::Address,
+    wire::Role,
 };
-use fileshare_ipc::{Backend, Endpoint, IpcBackend, PeersUpdateParams, SendParams};
+use fileshare_ipc::{
+    error::codes, lock::endpoint_of, Backend, Endpoint, IpcBackend, IpcError, PeersUpdateParams,
+    SendParams,
+};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
+use tokio::sync::broadcast::error::RecvError;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -1390,6 +1395,7 @@ async fn handle_receive(
     detach: bool,
 ) -> Result<(), String> {
     let mut ev_rx = b.subscribe().await.map_err(|e| e.to_string())?;
+    let mut code = None;
     if with_code {
         let res = b.code_create(Some(ttl)).await.map_err(|e| e.to_string())?;
         if json {
@@ -1401,6 +1407,7 @@ async fn handle_receive(
                 println!("\n{art}");
             }
         }
+        code = Some(res.code);
     } else if !json {
         let st = b.status().await.map_err(|e| e.to_string())?;
         println!(
@@ -1411,50 +1418,62 @@ async fn handle_receive(
 
     let abs_dest = dir.map(absolutize_path).transpose()?;
 
-    // Check any already-pending offers first.
-    let existing = b.transfers_list().await.map_err(|e| e.to_string())?;
-    let mut pending: Option<TransferSummary> = existing
-        .into_iter()
-        .find(|t| t.status == Status::AwaitingDecision);
-
-    if pending.is_none() {
-        loop {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    if !json {
-                        println!("\nInterrupted.");
-                    }
-                    return Ok(());
+    // With a code it's for whoever used it, not for others who offer something.
+    let mut from = None;
+    let list = async || b.transfers_list().await.map_err(|e| e.to_string());
+    let mut known: Vec<TransferSummary> = list().await?;
+    let before: HashSet<TransferId> = known.iter().map(|t| t.id).collect();
+    let mut up = b.connection_state();
+    let offer = 'offer: loop {
+        for t in std::mem::take(&mut known) {
+            if t.role != Role::Receiver || code.is_some() && from != Some(t.peer) {
+                continue;
+            }
+            if t.status == Status::AwaitingDecision {
+                break 'offer t;
+            }
+            // Accepted by itself.
+            if t.status == Status::Completed && !before.contains(&t.id) {
+                if json {
+                    print_json(&transfer_to_json(&t))?;
+                } else {
+                    println!("Auto-accepted transfer {} completed.", t.id);
                 }
-                ev = ev_rx.recv() => {
-                    match ev {
-                        Ok(Event::OfferReceived { transfer }) => {
-                            pending = Some(transfer);
-                            break;
-                        }
-                        Ok(Event::TransferUpdated { transfer })
-                            if transfer.status == Status::Completed =>
-                        {
-                            // Auto-accepted transfer completed.
-                            if json {
-                                print_json(&transfer_to_json(&transfer))?;
-                            } else {
-                                println!("Auto-accepted transfer {} completed.", transfer.id);
-                            }
-                            return Ok(());
-                        }
-                        Ok(_) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            return Err("event stream closed".into());
-                        }
-                    }
-                }
+                return Ok(());
             }
         }
-    }
+        let back = async {
+            match &mut up {
+                Some(up) => up.changed().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                if !json {
+                    println!("\nInterrupted.");
+                }
+                return Ok(());
+            }
+            // Something may have come while the service was restarted.
+            _ = back => known = list().await.unwrap_or_default(),
+            ev = ev_rx.recv() => match ev {
+                Ok(Event::OfferReceived { transfer } | Event::TransferUpdated { transfer }) => {
+                    known = vec![transfer];
+                }
+                Ok(Event::CodeUsed { nameplate, peer })
+                    if code.as_ref().is_some_and(|c| c.starts_with(&nameplate)) =>
+                {
+                    from = Some(peer);
+                    known = list().await?;
+                }
+                Ok(_) => {}
+                Err(RecvError::Lagged(_)) => known = list().await?,
+                Err(RecvError::Closed) => return Err("event stream closed".into()),
+            }
+        }
+    };
 
-    let offer = pending.expect("offer set");
     if !json {
         print!("{}", format_full_offer(&offer, None, abs_dest.as_deref()));
     }
@@ -1482,6 +1501,9 @@ async fn handle_receive(
     wait_one_shot_transfer(b, offer.id, json, detach).await
 }
 
+/// How long to wait for a service that's gone.
+const GIVE_UP: Duration = Duration::from_secs(60);
+
 /// Follow a transfer until it reaches a terminal state. With a daemon
 /// (`detach`), Ctrl-C only stops watching and the transfer continues in the
 /// background; in one-shot mode Ctrl-C pauses it so progress is kept.
@@ -1505,8 +1527,9 @@ async fn wait_one_shot_transfer(
     };
 
     let mut poll = tokio::time::interval(Duration::from_millis(250));
+    let mut lost = None;
     loop {
-        tokio::select! {
+        let t = tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 if detach {
                     if let Some(ref pb) = pb {
@@ -1530,73 +1553,59 @@ async fn wait_one_shot_transfer(
                 }
                 return Ok(());
             }
-            _ = poll.tick() => {
-                if let Ok(t) = b.transfers_get(id).await {
+            _ = poll.tick() => match b.transfers_get(id).await {
+                Ok(t) => {
+                    lost = None;
+                    t
+                }
+                Err(e) if e.to_rpc_code_and_message().0 == codes::NOT_FOUND => {
+                    return Err(format!("{id} isn't there any more: it was removed."));
+                }
+                // The service may be restarting.
+                Err(e) => {
+                    let since = *lost.get_or_insert_with(Instant::now);
+                    if since.elapsed() > GIVE_UP {
+                        return Err(e.to_string());
+                    }
+                    continue;
+                }
+            },
+            ev = ev_rx.recv() => match ev {
+                Ok(Event::Progress { id: eid, bytes_done, bytes_total }) if eid == id => {
                     if let Some(ref pb) = pb {
-                        let (len, pos) = bar_position(&t);
-                        pb.set_length(len);
-                        pb.set_position(pos);
-                        pb.set_message(transfer_pb_msg(&t));
+                        pb.set_length(bytes_total.max(1));
+                        pb.set_position(bytes_done);
                     }
-                    if t.status.is_terminal() {
-                        if let Some(ref pb) = pb {
-                            pb.finish_with_message(transfer_pb_msg(&t));
-                        }
-                        if json {
-                            print_json(&transfer_to_json(&t))?;
-                        } else {
-                            println!("\n{}", format_transfer_row(&t));
-                        }
-                        return match t.status {
-                            Status::Completed => Ok(()),
-                            Status::Failed { reason } => Err(format!("transfer failed: {reason}")),
-                            Status::Rejected { reason } => Err(format!("transfer rejected: {reason}")),
-                            Status::Cancelled { reason, .. } => Err(format!("transfer cancelled: {reason}")),
-                            _ => Ok(()),
-                        };
-                    }
+                    continue;
                 }
+                Ok(Event::TransferUpdated { transfer }) if transfer.id == id => transfer,
+                Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return Err(IpcError::Closed.to_string()),
             }
-            ev = ev_rx.recv() => {
-                match ev {
-                    Ok(Event::Progress { id: eid, bytes_done, bytes_total }) if eid == id => {
-                        if let Some(ref pb) = pb {
-                            pb.set_length(bytes_total.max(1));
-                            pb.set_position(bytes_done);
-                        }
-                    }
-                    Ok(Event::TransferUpdated { transfer }) if transfer.id == id => {
-                        if let Some(ref pb) = pb {
-                            pb.set_length(transfer.bytes_total.max(1));
-                            pb.set_position(transfer.bytes_done);
-                            pb.set_message(transfer_pb_msg(&transfer));
-                        }
-                        if transfer.status.is_terminal() {
-                            if let Some(ref pb) = pb {
-                                pb.finish_with_message(transfer_pb_msg(&transfer));
-                            }
-                            if json {
-                                print_json(&transfer_to_json(&transfer))?;
-                            } else {
-                                println!("\n{}", format_transfer_row(&transfer));
-                            }
-                            return match transfer.status {
-                                Status::Completed => Ok(()),
-                                Status::Failed { reason } => Err(format!("transfer failed: {reason}")),
-                                Status::Rejected { reason } => Err(format!("transfer rejected: {reason}")),
-                                Status::Cancelled { reason, .. } => Err(format!("transfer cancelled: {reason}")),
-                                _ => Ok(()),
-                            };
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        return Err("IPC event stream closed".into());
-                    }
-                }
-            }
+        };
+        if let Some(ref pb) = pb {
+            let (len, pos) = bar_position(&t);
+            pb.set_length(len);
+            pb.set_position(pos);
+            pb.set_message(transfer_pb_msg(&t));
         }
+        if !t.status.is_terminal() {
+            continue;
+        }
+        if let Some(ref pb) = pb {
+            pb.finish_with_message(transfer_pb_msg(&t));
+        }
+        if json {
+            print_json(&transfer_to_json(&t))?;
+        } else {
+            println!("\n{}", format_transfer_row(&t));
+        }
+        return match t.status {
+            Status::Failed { reason } => Err(format!("transfer failed: {reason}")),
+            Status::Rejected { reason } => Err(format!("transfer rejected: {reason}")),
+            Status::Cancelled { reason, .. } => Err(format!("transfer cancelled: {reason}")),
+            _ => Ok(()),
+        };
     }
 }
 
@@ -1626,8 +1635,8 @@ async fn handle_watch(
                             }
                             print_json(&event)?;
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+                        Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => return Ok(()),
                     }
                 }
             }
@@ -1699,8 +1708,8 @@ async fn handle_watch(
                         let _ = mp.println(format!("warning: {message}"));
                     }
                     Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => break,
                 }
             }
         }
@@ -1835,12 +1844,10 @@ fn find_daemon_binary() -> PathBuf {
 }
 
 fn resolve_endpoint(socket: Option<&str>, state_dir: Option<&Path>) -> Endpoint {
-    if let Some(s) = socket {
-        Endpoint::from_user_arg(s)
-    } else if let Some(sd) = state_dir {
-        fileshare_ipc::endpoint::default_endpoint_with_state(sd)
-    } else {
-        Endpoint::default_local()
+    let default = || fileshare_core::engine::default_dirs("fileshare").0;
+    match socket {
+        Some(s) => Endpoint::from_user_arg(s),
+        None => endpoint_of(&state_dir.map_or_else(default, Path::to_path_buf)),
     }
 }
 
@@ -1978,7 +1985,7 @@ fn prompt_confirm(prompt: &str) -> Result<bool, String> {
         .read_line(&mut line)
         .map_err(|e| e.to_string())?;
     if n == 0 {
-        return Ok(false);
+        return Err("There's nobody to ask here: pass --yes, or use a terminal.".into());
     }
     let ans = line.trim().to_ascii_lowercase();
     Ok(matches!(ans.as_str(), "y" | "yes"))

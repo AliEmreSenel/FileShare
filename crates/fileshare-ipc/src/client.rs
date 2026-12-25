@@ -243,7 +243,9 @@ struct Shared {
     cfg: IpcClientConfig,
     next_id: AtomicU64,
     conn: Mutex<Option<Arc<Conn>>>,
-    events_tx: broadcast::Sender<Event>,
+    /// Whoever reads the events has the sender: once nobody does any more,
+    /// those who wait for some get to know.
+    events_tx: broadcast::WeakSender<Event>,
     subscribed: AtomicBool,
     /// `true` while connected.
     up: watch::Sender<bool>,
@@ -307,11 +309,12 @@ impl IpcBackend {
             cfg,
             next_id: AtomicU64::new(1),
             conn: Mutex::new(Some(Arc::new(conn))),
-            events_tx,
+            events_tx: events_tx.downgrade(),
             subscribed: AtomicBool::new(false),
             up,
         });
-        let reconnector = reconnect.then(|| tokio::spawn(reconnect_loop(Arc::downgrade(&shared))));
+        let reconnector =
+            reconnect.then(|| tokio::spawn(reconnect_loop(Arc::downgrade(&shared), events_tx)));
         Self {
             shared,
             subscribe_lock: tokio::sync::Mutex::new(()),
@@ -365,7 +368,7 @@ impl IpcBackend {
 }
 
 /// Reconnect whenever the connection is lost, until the client is dropped.
-async fn reconnect_loop(shared: std::sync::Weak<Shared>) {
+async fn reconnect_loop(shared: std::sync::Weak<Shared>, events_tx: broadcast::Sender<Event>) {
     loop {
         let Some(mut closed) = shared
             .upgrade()
@@ -386,7 +389,7 @@ async fn reconnect_loop(shared: std::sync::Weak<Shared>) {
         loop {
             tokio::time::sleep(delay).await;
             let Some(s) = shared.upgrade() else { return };
-            match Conn::open(&s.endpoint, &s.cfg, &s.events_tx).await {
+            match Conn::open(&s.endpoint, &s.cfg, &events_tx).await {
                 Ok(conn) => {
                     if s.subscribed.load(Ordering::Acquire) {
                         let sub = conn
@@ -431,7 +434,8 @@ impl Backend for IpcBackend {
                 self.shared.subscribed.store(true, Ordering::Release);
             }
         }
-        Ok(self.shared.events_tx.subscribe())
+        let events = self.shared.events_tx.upgrade();
+        Ok(events.ok_or(IpcError::Closed)?.subscribe())
     }
 
     fn connection_state(&self) -> Option<watch::Receiver<bool>> {
