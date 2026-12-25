@@ -52,6 +52,7 @@ crossterm = "0.28"
 indicatif = "0.17"
 qrcode = { version = "0.14", default-features = false }
 toml = "1.1"
+toml_edit = "0.25"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"
 url = "2.5"

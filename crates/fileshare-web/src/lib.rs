@@ -68,9 +68,10 @@ async fn up(around: Around) -> Result<(), Box<dyn std::error::Error + Send + Syn
     let (state, downloads) = (Path::new("/state"), PathBuf::from("/downloads"));
     let config_path = state.join("config.toml");
     if !config_path.exists() {
-        let mut config = DaemonConfig::default();
-        config.discovery.rendezvous_servers = vec![around.server];
-        config.save(&config_path)?;
+        DaemonConfig::change(&Default::default(), Some(&config_path), None, |config| {
+            config.discovery.rendezvous_servers = vec![around.server];
+            Ok(())
+        })?;
     }
     std::fs::create_dir_all(&downloads)?;
     let daemon = fileshare_daemon::start_embedded(DaemonOptions {

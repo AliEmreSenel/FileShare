@@ -359,6 +359,64 @@ fn fallback_config_base() -> PathBuf {
     }
 }
 
+/// Make `key` something it never is, so that it counts as changed.
+fn unset(table: &mut toml::Table, key: &str) {
+    let (key, rest) = key.split_once('.').unwrap_or((key, ""));
+    let none = toml::Value::Table(toml::Table::new());
+    match table.entry(key).or_insert(none.clone()) {
+        toml::Value::Table(section) if !rest.is_empty() => unset(section, rest),
+        // Of a whole section, what differs is known.
+        toml::Value::Table(_) => {}
+        value => *value = none,
+    }
+}
+
+fn save_changes(path: &Path, before: &toml::Table, after: &toml::Table) -> Result<()> {
+    // It may be a link to where someone keeps all of their settings.
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    let old = match std::fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        old => old?,
+    };
+    let mut file: toml_edit::DocumentMut = old
+        .parse()
+        .map_err(|e| IpcError::Protocol(format!("invalid config {}: {e}", path.display())))?;
+    put_changes(file.as_table_mut(), before, after);
+    let new = file.to_string();
+    if new != old {
+        write_atomic(&path, new.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn put_changes(file: &mut dyn toml_edit::TableLike, before: &toml::Table, after: &toml::Table) {
+    for key in before.keys().filter(|key| !after.contains_key(*key)) {
+        file.remove(key);
+    }
+    for (key, value) in after {
+        let was = before.get(key);
+        if was == Some(value) {
+            continue;
+        }
+        if let toml::Value::Table(now) = value {
+            let none = toml::Table::new();
+            let was = was.and_then(|was| was.as_table()).unwrap_or(&none);
+            let section = file.entry(key).or_insert(toml_edit::table());
+            if let Some(section) = section.as_table_like_mut() {
+                put_changes(section, was, now);
+                continue;
+            }
+        }
+        let new = value.to_string().parse::<toml_edit::Value>();
+        let mut new = new.expect("it's how a value is written");
+        // What's said about it behind it stays.
+        if let Some(old) = file.get(key).and_then(|old| old.as_value()) {
+            *new.decor_mut() = old.decor().clone();
+        }
+        file.insert(key, new.into());
+    }
+}
+
 impl DaemonConfig {
     pub fn load_or_default(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
@@ -369,10 +427,32 @@ impl DaemonConfig {
         }
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
-        let raw = toml::to_string_pretty(self)
-            .map_err(|e| IpcError::Protocol(format!("failed to serialize config: {e}")))?;
-        write_atomic(path, raw.as_bytes()).map_err(IpcError::from)
+    /// Change the settings, and the file they're from. Only what's changed is
+    /// written, and `key` in any case: the rest stays as it is there, edits
+    /// made meanwhile and what other versions know included. What FileShare
+    /// was started with (`--name`, say) and defaults never get in there.
+    pub fn change<R>(
+        shared: &RwLock<Self>,
+        path: Option<&Path>,
+        key: Option<&str>,
+        change: impl FnOnce(&mut Self) -> Result<R>,
+    ) -> Result<R> {
+        let mut now = shared.write().unwrap();
+        let mut new = now.clone();
+        let done = change(&mut new)?;
+        if let Some(path) = path {
+            let table = |c: &Self| {
+                toml::Table::try_from(c)
+                    .map_err(|e| IpcError::Protocol(format!("failed to serialize config: {e}")))
+            };
+            let mut before = table(&now)?;
+            if let Some(key) = key {
+                unset(&mut before, key);
+            }
+            save_changes(path, &before, &table(&new)?)?;
+        }
+        *now = new;
+        Ok(done)
     }
 
     pub fn resolve_dirs(&self) -> (PathBuf, PathBuf) {
@@ -500,42 +580,22 @@ impl ConfigHandler for DaemonConfigHandler {
     }
 
     fn set(&self, key: &str, value: serde_json::Value) -> Result<serde_json::Value> {
-        let mut guard = self.cfg.write().unwrap();
-        let mut root = serde_json::to_value(&*guard)?;
-
-        let parts: Vec<&str> = key.split('.').collect();
-        if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
-            return Err(IpcError::InvalidParams(format!(
-                "invalid config key {key:?}"
-            )));
-        }
-
-        let mut target = &mut root;
-        for part in &parts[..parts.len() - 1] {
-            target = target
-                .get_mut(*part)
-                .ok_or_else(|| IpcError::NotFound(format!("unknown config section {part:?}")))?;
-        }
-        let last = parts[parts.len() - 1];
-        let obj = target
-            .as_object_mut()
-            .ok_or_else(|| IpcError::InvalidParams(format!("cannot index into {key:?}")))?;
-        if !obj.contains_key(last) {
-            return Err(IpcError::NotFound(format!("unknown config key {key:?}")));
-        }
-        obj.insert(last.to_string(), value);
-
-        let updated: DaemonConfig = serde_json::from_value(root)
-            .map_err(|e| IpcError::InvalidParams(format!("invalid value for {key:?}: {e}")))?;
-
-        if let Some(ref p) = self.path {
-            updated.save(p)?;
-        }
-        *guard = updated;
+        let updated = DaemonConfig::change(&self.cfg, self.path.as_deref(), Some(key), |cfg| {
+            let mut root = serde_json::to_value(&*cfg)?;
+            let unknown = || IpcError::NotFound(format!("unknown config key {key:?}"));
+            let mut at = &mut root;
+            for part in key.split('.') {
+                at = at.get_mut(part).ok_or_else(unknown)?;
+            }
+            *at = value;
+            *cfg = serde_json::from_value(root)
+                .map_err(|e| IpcError::InvalidParams(format!("invalid value for {key:?}: {e}")))?;
+            Ok(cfg.clone())
+        })?;
         if let Some(node) = &self.node {
-            apply_live(&guard, node);
+            apply_live(&updated, node);
         }
-        Ok(serde_json::to_value(&*guard)?)
+        Ok(serde_json::to_value(updated)?)
     }
 }
 
@@ -568,5 +628,62 @@ mod tests {
         assert!(handler
             .set("node.nonexistent", serde_json::json!(123))
             .is_err());
+    }
+
+    /// Changing one setting changes that one.
+    #[test]
+    fn the_rest_of_the_file_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let (kept, path) = (dir.path().join("kept"), dir.path().join("daemon.toml"));
+        let before = "# mine
+[node]
+chunk_size = 65536 # small
+upload_limit = 7 # for now
+of_a_newer_version = [1, 2]
+
+[relay]
+serve = \"off\"
+";
+        std::fs::write(&kept, before).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&kept, &path).unwrap();
+        #[cfg(not(unix))]
+        std::fs::rename(&kept, &path).unwrap();
+        let mut cfg = DaemonConfig::load_or_default(&path).unwrap();
+        // As started with `--state-dir`.
+        cfg.node.state_dir = Some("/tmp/other".into());
+        let shared = Arc::new(RwLock::new(cfg));
+        let handler = DaemonConfigHandler::new(shared.clone(), Some(path.clone()));
+        let set = |key, value| handler.set(key, value).unwrap();
+        let file = || std::fs::read_to_string(&path).unwrap();
+
+        // Edited after that.
+        let edited = before.replace("65536", "131072");
+        std::fs::write(&path, &edited).unwrap();
+        set("node.upload_limit", 5.into());
+        let changed = edited.replace("7 #", "5 #");
+        assert_eq!(file(), changed);
+        assert!(!path.is_symlink() || !cfg!(unix) || kept.exists());
+        #[cfg(unix)]
+        assert!(path.is_symlink());
+
+        // As it is already here, but not there.
+        set("node.chunk_size", 65536.into());
+        assert_eq!(file(), changed.replace("131072", "65536"));
+        set("node.upload_limit", serde_json::Value::Null);
+        set("discovery.lan", false.into());
+        set("discovery.rendezvous_servers", serde_json::json!(["wss://a", "wss://b"]));
+        let end = "\n[discovery]\nlan = false\nrendezvous_servers = [\"wss://a\", \"wss://b\"]\n";
+        assert_eq!(file(), before.replace("upload_limit = 7 # for now\n", "") + end);
+        let mut read = DaemonConfig::load_or_default(&path).unwrap();
+        read.node.state_dir = Some("/tmp/other".into());
+        let all = |c: &DaemonConfig| toml::Table::try_from(c).unwrap();
+        assert_eq!(all(&read), all(&shared.read().unwrap()));
+
+        // A file nobody can read isn't replaced.
+        std::fs::write(&path, "[node").unwrap();
+        assert!(handler.set("discovery.lan", true.into()).is_err());
+        assert!(!shared.read().unwrap().discovery.lan);
+        assert_eq!(file(), "[node");
     }
 }

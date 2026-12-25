@@ -253,14 +253,7 @@ impl RelayMethods {
     where
         F: FnOnce(&mut DaemonConfig) -> std::result::Result<R, IpcError>,
     {
-        let mut guard = self.cfg.write().unwrap();
-        let mut updated = guard.clone();
-        let res = f(&mut updated)?;
-        if let Some(p) = &self.path {
-            updated.save(p)?;
-        }
-        *guard = updated;
-        Ok(res)
+        DaemonConfig::change(&self.cfg, self.path.as_deref(), None, f)
     }
 
     fn save_passes(&self, passes: &[SignedRelayPass]) -> Result<()> {
