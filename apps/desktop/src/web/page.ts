@@ -9,6 +9,7 @@ import type { PageRequest } from './files.worker';
 import program from './fileshare.wasm?url';
 import { decode, encode, In, Out, type Message } from './messages';
 import { apart, dropped, tops, type Picked } from './picked';
+import { handing, handOver, save, saveFile, thereNow, tidy } from './received';
 import { makePeer, type Peer } from './rtc';
 
 /** The server this page is from. */
@@ -44,7 +45,7 @@ function emit<K extends keyof Heard>(to: K, what: Heard[K]) {
 
 // ---- The program ------------------------------------------------------------
 
-/** A question to the program or the files, until it's answered. */
+/** A question to the program or its files, until it's answered. */
 interface Question {
   resolve(answer: unknown): void;
   reject(why: Error): void;
@@ -63,7 +64,7 @@ class Running {
   constructor(private onCrash: (why: string) => void) {
     const { port1, port2 } = new MessageChannel();
     this.files = port1;
-    port1.onmessage = ({ data }) => this.answer(data.answer)?.resolve(data.file);
+    port1.onmessage = ({ data }) => this.answer(data)?.resolve(null);
     this.started = new Promise((resolve, reject) =>
       this.questions.set(0, { resolve: resolve as () => void, reject }),
     );
@@ -87,9 +88,9 @@ class Running {
     return this.ask((id) => this.tell({ kind: In.Call, id, data: encode(JSON.stringify({ name, args })) }));
   }
 
-  /** Of the files: the ones the user picked, and the ones that came in. */
-  file(what: { add: Picked[]; at: string } | { get: string } | { remove: string }): Promise<File | null> {
-    return this.ask((answer) => this.files.postMessage({ ...what, answer } as PageRequest)) as Promise<File | null>;
+  /** Files that the user picked. */
+  add(files: Picked[], at: string) {
+    return this.ask((answer) => this.files.postMessage({ add: files, at, answer } satisfies PageRequest));
   }
 
   stop(why: string) {
@@ -202,7 +203,7 @@ async function run(): Promise<Running> {
   await onlyTab();
   const it = new Running((stopped) => emit('connection', { stopped }));
   await it.started;
-  void handOver(it);
+  void receivedBefore(it).catch(() => {});
   if (connection !== 'back') emit('connection', 'back');
   return it;
 }
@@ -251,7 +252,7 @@ async function pathsOf(files: Picked[]): Promise<string[]> {
   const paths: string[] = [];
   for (const together of apart(files)) {
     const at = `picked/${++picks}`;
-    await it.file({ add: together, at });
+    await it.add(together, at);
     paths.push(...tops(together).map((name) => `/${at}/${name}`));
   }
   return paths;
@@ -323,63 +324,31 @@ async function takeShared(): Promise<SharedBatch[]> {
   return files.length > 0 ? [{ paths: await pathsOf(files), to: null }] : [];
 }
 
-// What comes in is first written to FileShare's own storage, and handed to the
-// browser as a download once it's complete. The browser needs a while to copy
-// it, and doesn't say when it has.
-const KEPT = 'fileshare.saved';
-const COPIED_AFTER = 30 * 60_000;
-/** When each was handed over. */
-const saved = (): Record<string, number> => JSON.parse(localStorage.getItem(KEPT) ?? '{}');
-const keep = (all: Record<string, number>) => localStorage.setItem(KEPT, JSON.stringify(all));
-
-/** Save a file that came in to where the browser saves files. */
-async function save(path: string) {
-  const file = await (await running!).file({ get: path });
-  if (!file) throw 'FileShare no longer has it. Look in your downloads.';
-  const link = document.createElement('a');
-  link.href = URL.createObjectURL(file);
-  link.download = path.slice(path.lastIndexOf('/') + 1);
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
-  keep({ ...saved(), [path]: Date.now() });
-}
-
-/** Save what isn't yet, and make room for more. */
-async function handOver(it: Running) {
-  const all = (await it.call('list_transfers', {})) as TransferSummary[];
-  const known = saved();
-  for (const { role, files } of all) {
-    for (const f of files) {
-      if (role === 'Receiver' && f.complete && f.destination && !known[f.destination]) {
-        // Those from long ago are gone.
-        await save(f.destination).catch(() => {});
-      }
-    }
-  }
-  const sweep = async () => {
-    for (const [path, at] of Object.entries(saved())) {
-      if (Date.now() - at < COPIED_AFTER) continue;
-      await it.file({ remove: path });
-      const { [path]: _, ...others } = saved();
-      keep(others);
-    }
+/** What came in and isn't handed over yet, and what needs no room any more. */
+async function receivedBefore(it: Running) {
+  const list = async () => (await it.call('list_transfers', {})) as TransferSummary[];
+  const make = async () => {
+    // In this order: what's there is still to be listed otherwise.
+    const there = await thereNow();
+    await tidy(there, await list());
   };
-  await sweep();
-  setInterval(() => void sweep(), 5 * 60_000);
+  for (const t of await list()) await handOver(t);
+  await make();
+  setInterval(() => void make().catch(() => {}), 5 * 60_000);
 }
 
 // ---- Events -------------------------------------------------------------------
 
 /** Transfers that stop if the page is closed now. */
 const busy = new Set<string>();
-window.addEventListener('beforeunload', (e) => busy.size > 0 && e.preventDefault());
+window.addEventListener('beforeunload', (e) => busy.size + handing.size > 0 && e.preventDefault());
 
 function heard(event: BackendEvent) {
-  if (event.type === 'file_completed') void save(event.path).catch(() => {});
   if (event.type === 'transfer_updated') {
     const { id, status } = event.transfer;
     if (status === 'Active') busy.add(id);
     else busy.delete(id);
+    void handOver(event.transfer);
   }
   // There's something to lose now.
   if (event.type === 'session_up') void navigator.storage.persist();
@@ -414,7 +383,8 @@ export const host: Host = {
   canPickFolder: 'webkitdirectory' in HTMLInputElement.prototype,
   pickFilesOrFolders: pickFiles,
   pickDestinationFolder: async () => null,
-  openPath: async (path) => save(await call('received_path', { path })),
+  openPath: async (path) => saveFile(await call('received_path', { path })),
+  save,
   revealPath: async () => {},
   restart: async () => (connection === 'elsewhere' ? tabs.postMessage(null) : location.reload()),
   takeLinks: async () => takeLink(),

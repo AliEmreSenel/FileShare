@@ -42,6 +42,7 @@ tracing.workspace = true
 thiserror.workspace = true
 blake3.workspace = true
 bytes.workspace = true
+url.workspace = true
 
 # What a browser has no use for: sockets, running modules (src/module_host),
 # and being a program of its own.
@@ -80,7 +81,6 @@ windows = { version = "0.62", features = ["Networking_Connectivity", "Win32_Syst
 # NetworkManager's metered verdict (src/metered.rs) and notifications
 # (src/notify.rs).
 zbus = { version = "4", default-features = false, features = ["async-io"] }
-url.workspace = true
 
 # The device key is sealed by the Android Keystore (KeystoreBridge.kt in the app).
 [target.'cfg(target_os = "android")'.dependencies]

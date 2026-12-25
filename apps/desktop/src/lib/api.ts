@@ -83,6 +83,8 @@ export const api = {
   revokeCode: (code: string) => call<void>('revoke_code', { code }),
   /** Open a received file with its usual app. */
   openPath: host.openPath,
+  /** Only a browser: save all that came in with a transfer, again. */
+  save: host.save,
   /** Show a received file in the file manager. */
   revealPath: host.revealPath,
   restartApp: host.restart,

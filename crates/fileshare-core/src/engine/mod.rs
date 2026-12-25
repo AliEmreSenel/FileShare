@@ -120,6 +120,9 @@ pub struct NodeConfig {
     /// Flush bitmap after this many chunks (also on a timer).
     pub flush_every: u32,
     pub keep_partial_on_cancel: bool,
+    /// What comes in goes into a folder of its own, named by its id, unless
+    /// it's told where.
+    pub folder_each: bool,
     pub max_sessions_per_peer: usize,
     /// Of a device that the user doesn't know.
     pub max_pending_offers_per_peer: usize,
@@ -161,6 +164,7 @@ impl NodeConfig {
             tick: Duration::from_millis(500),
             flush_every: 64,
             keep_partial_on_cancel: false,
+            folder_each: false,
             max_sessions_per_peer: 4,
             max_pending_offers_per_peer: 16,
             dedup: true,
@@ -3883,12 +3887,7 @@ impl Node {
         let (id, peer) = {
             let mut st = self.inner.st.lock().unwrap();
             let id = self.now(id);
-            let default_dir = self.download_dir();
-            let peer_dir = st
-                .transfers
-                .get(&id)
-                .and_then(|t| st.peers.get(&t.rec.peer))
-                .and_then(|p| p.dest_dir.clone());
+            let dest = st.transfers.get(&id).map(|t| self.dest_of(&st, &t.rec));
             let t = st.transfers.get_mut(&id).ok_or_else(no_transfer)?;
             if t.rec.status != Status::AwaitingDecision {
                 return Err(Error::Other(
@@ -3911,8 +3910,7 @@ impl Node {
                 // Asked again, there's more than they first said.
                 *agreed = Some(agreed.map_or((p.files, p.bytes), |_| (u64::MAX, u64::MAX)));
             }
-            let dest = opts.dest_dir.or(t.rec.dest_dir.take()).or(peer_dir);
-            let dest = dest.unwrap_or(default_dir);
+            let dest = opts.dest_dir.or(dest).ok_or_else(no_transfer)?;
             t.take(files.clone(), dest, self.inner.store.as_ref());
             t.touch(self.inner.store.as_ref());
             // Held from the start on a metered network, before anything is
@@ -4809,6 +4807,19 @@ impl Node {
         }
     }
 
+    /// Where what comes in goes: where it was told to, or what's from this
+    /// device does, or everything.
+    fn dest_of(&self, st: &State, rec: &TransferRecord) -> PathBuf {
+        let peer = || st.peers.get(&rec.peer)?.dest_dir.clone();
+        rec.dest_dir.clone().or_else(peer).unwrap_or_else(|| {
+            let all = self.download_dir();
+            match self.inner.cfg.folder_each {
+                true => all.join(rec.id.to_string()),
+                false => all,
+            }
+        })
+    }
+
     fn summary_locked(&self, st: &State, id: &TransferId) -> Option<TransferSummary> {
         let Some(t) = st.transfers.get(id) else {
             return st.preparing.get(id).map(|p| self.prep_summary(st, id, p));
@@ -4817,12 +4828,7 @@ impl Node {
             return None;
         }
         let peer = st.peers.get(&t.rec.peer);
-        let dest = t
-            .rec
-            .dest_dir
-            .clone()
-            .or_else(|| peer.and_then(|p| p.dest_dir.clone()))
-            .unwrap_or_else(|| self.download_dir());
+        let dest = self.dest_of(st, &t.rec);
         let files = t
             .manifest
             .files

@@ -394,6 +394,8 @@
     }
   }
 
+  const onSave = api.save && ((t: TransferSummary) => act(() => api.save!(t)));
+
   async function removeTransfer(id: string) {
     await act(() => api.removeTransfer(id));
     transfers = transfers.filter((t) => t.id !== id);
@@ -590,6 +592,7 @@
               onCancel={(id) => act(() => api.cancelTransfer(id))}
               onRetry={(id) => act(() => api.retryTransfer(id))}
               onRemove={removeTransfer}
+              {onSave}
             />
           {/each}
         </div>
@@ -648,6 +651,7 @@
                 onCancel={(id) => act(() => api.cancelTransfer(id))}
                 onRetry={(id) => act(() => api.retryTransfer(id))}
                 onRemove={removeTransfer}
+                {onSave}
               />
             {/each}
           </div>
@@ -670,6 +674,7 @@
                 onCancel={(id) => act(() => api.cancelTransfer(id))}
                 onRetry={(id) => act(() => api.retryTransfer(id))}
                 onRemove={removeTransfer}
+                {onSave}
               />
             {/each}
           </div>

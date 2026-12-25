@@ -1,6 +1,6 @@
 // What the app's page needs from what it runs in: the desktop and phone apps
 // (tauri.ts), or a browser (../web/page.ts). `$host` is the one it's built for.
-import type { BackendEvent, ConnectionState, SharedBatch } from './types';
+import type { BackendEvent, ConnectionState, SharedBatch, TransferSummary } from './types';
 
 export type Unlisten = () => void;
 
@@ -26,6 +26,8 @@ export interface Host {
   pickDestinationFolder(defaultPath?: string): Promise<string | null>;
   /** Open a received file with its usual app; a browser saves it again. */
   openPath(path: string): Promise<void>;
+  /** A browser: save all that came in with this transfer, again. */
+  save?(t: TransferSummary): Promise<void>;
   /** Show a received file in the file manager. */
   revealPath(path: string): Promise<void>;
   /** Start again, or here instead of in another tab. */

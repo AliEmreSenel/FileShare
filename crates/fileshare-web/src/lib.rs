@@ -67,12 +67,15 @@ async fn up(around: Around) -> Result<(), Box<dyn std::error::Error + Send + Syn
     fileshare_webrtc::peer::make_with(peer::make);
     let (state, downloads) = (Path::new("/state"), PathBuf::from("/downloads"));
     let config_path = state.join("config.toml");
-    if !config_path.exists() {
-        DaemonConfig::change(&Default::default(), Some(&config_path), None, |config| {
+    let new = !config_path.exists();
+    DaemonConfig::change(&Default::default(), Some(&config_path), None, |config| {
+        if new {
             config.discovery.rendezvous_servers = vec![around.server];
-            Ok(())
-        })?;
-    }
+        }
+        // The page hands each over as a whole, and deletes it as a whole.
+        config.node.folder_each = true;
+        Ok(())
+    })?;
     std::fs::create_dir_all(&downloads)?;
     let daemon = fileshare_daemon::start_embedded(DaemonOptions {
         config_path,

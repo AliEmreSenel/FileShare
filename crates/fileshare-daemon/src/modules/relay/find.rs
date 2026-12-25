@@ -148,6 +148,8 @@ fn relays<'a>(
 ) -> impl Stream<Item = (DiscoveredRelay, Limits)> + 'a {
     #[cfg(not(feature = "discovery-lan"))]
     let _ = lan;
+    #[cfg(not(feature = "discovery-mainline"))]
+    let _ = cfg;
     let ways: Vec<BoxFuture<'a, Vec<Candidate>>> = vec![
         Box::pin(async move { node.map(of_contacts).unwrap_or_default() }),
         #[cfg(feature = "discovery-lan")]

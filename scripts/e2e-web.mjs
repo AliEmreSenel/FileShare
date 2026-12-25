@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { chromium, sleep, until } from './chromium.mjs';
@@ -18,6 +18,8 @@ const BIN = resolve(process.env.BIN ?? 'target/debug');
 const PORT = Number(process.env.PORT ?? 18081);
 const SIZE = Number(process.env.SIZE_MB ?? 60) * 1_000_000;
 const base = resolve(process.env.E2E_DIR ?? 'target/e2e-web');
+
+const unpack = (zip, to) => promisify(execFile)('python3', ['-m', 'zipfile', '-e', zip, to]);
 
 async function over(way) {
   const dir = join(base, way);
@@ -33,6 +35,7 @@ async function over(way) {
   const big = randomBytes(SIZE);
   writeFileSync(at('src/big.bin'), big);
   writeFileSync(at('src/folder/sub/hi.txt'), 'hello');
+  writeFileSync(at('src/folder/ağaç.txt'), 'there');
   writeFileSync(at('src/from the web.bin'), big.subarray(0, SIZE / 2));
 
   const running = [];
@@ -70,8 +73,11 @@ async function over(way) {
     const file = (name) => at('browser', name);
     const arrives = (name, seconds) =>
       until(`${name} to arrive`, () => existsSync(file(name)) && !existsSync(`${file(name)}.crdownload`), seconds);
-    await arrives('hi.txt');
-    assert.equal(readFileSync(file('hi.txt'), 'utf8'), 'hello');
+    // Several files are one download.
+    await arrives('folder.zip');
+    await unpack(file('folder.zip'), at('unpacked'));
+    assert.equal(readFileSync(at('unpacked/folder/sub/hi.txt'), 'utf8'), 'hello');
+    assert.equal(readFileSync(at('unpacked/folder/ağaç.txt'), 'utf8'), 'there');
     console.log(`${way}: paired, and a folder came in`);
 
     const me = JSON.parse(await fsh('--json', 'peers', 'list')).find((p) => p.name === 'Web browser');
@@ -92,6 +98,13 @@ async function over(way) {
     await arrives('big.bin', 30);
     assert.ok(readFileSync(file('big.bin')).equals(big), 'big.bin is the same');
     console.log(`${way}: a large file came in, with a reload at "${before}": ${((Date.now() - since) / 1000).toFixed(1)} s`);
+
+    // The browser may have asked, and the user said no: it's still here.
+    rmSync(file('big.bin'));
+    await page.click('Save');
+    await arrives('big.bin');
+    assert.ok(readFileSync(file('big.bin')).equals(big), 'big.bin is the same when saved again');
+    assert.deepEqual(readdirSync(at('browser')).filter((f) => /\.(bin|zip|txt)$/.test(f)).sort(), ['big.bin', 'folder.zip']);
 
     void fsh('receive', '--yes').catch(() => {});
     page.picks([at('src/from the web.bin')]);

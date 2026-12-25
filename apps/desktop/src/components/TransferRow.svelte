@@ -18,6 +18,8 @@
   export let onCancel: (id: string) => void;
   export let onRetry: (id: string) => void;
   export let onRemove: (id: string) => void;
+  /** Only in a browser, which may not have saved it. */
+  export let onSave: ((t: TransferSummary) => void) | null = null;
 
   $: name = peerLabel(t, $modules);
   $: info = transferStatus(t);
@@ -105,6 +107,9 @@
         <Icon name="close" size={18} />
       </button>
     {:else if info.isTerminal}
+      {#if onSave && incoming && t.status === 'Completed'}
+        <button type="button" class="btn plain" onclick={() => onSave(t)}>Save</button>
+      {/if}
       {#if t.status !== 'Completed' && !incoming}
         <button type="button" class="icon-btn" aria-label="Try again" onclick={() => onRetry(t.id)}>
           <Icon name="retry" size={18} />

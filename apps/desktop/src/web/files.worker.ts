@@ -10,12 +10,8 @@ export interface FilesStart {
   memory: WebAssembly.Memory;
 }
 
-/** From the page, besides the program's requests. */
-export type PageRequest =
-  | { add: Picked[]; at: string; answer: number }
-  /** Answered with a `File`, or null. */
-  | { get: string; answer: number }
-  | { remove: string; answer: number };
+/** From the page, besides the program's requests. Answered with its number. */
+export type PageRequest = { add: Picked[]; at: string; answer: number };
 
 const OK = 0;
 const BAD_FILE = 8;
@@ -111,7 +107,11 @@ self.onmessage = ({ data }: MessageEvent<FilesStart | { port: MessagePort }>) =>
   }
   const { port } = data;
   port.onmessage = ({ data }: MessageEvent<FileRequest | PageRequest>) =>
-    'call' in data ? run(() => serve(data)) : run(() => forPage(data, port));
+    run(() => {
+      if ('call' in data) return serve(data);
+      tree(picked, data.at, data.add);
+      port.postMessage(data.answer);
+    });
 };
 
 function serve({ call, args, answer }: FileRequest) {
@@ -141,18 +141,6 @@ function codeOf(e: unknown): number {
   const code = codes[(e as Error)?.name];
   if (!code) console.error('FileShare: storage failed', e);
   return code ?? IO;
-}
-
-async function forPage(asked: PageRequest, port: MessagePort) {
-  let answer: File | null = null;
-  try {
-    if ('add' in asked) tree(picked, asked.at, asked.add);
-    else if ('get' in asked) answer = await fileOf(clean(asked.get));
-    else await removeFile(clean(asked.remove));
-  } catch {
-    // Null says it.
-  }
-  port.postMessage({ answer: asked.answer, file: answer });
 }
 
 // ---- Paths ------------------------------------------------------------------
@@ -200,14 +188,6 @@ async function find(path: string): Promise<FileSystemHandle> {
     if ((e as Error).name !== 'TypeMismatchError') throw e;
     return dir.getDirectoryHandle(name);
   }
-}
-
-async function fileOf(path: string): Promise<File> {
-  const p = pickedAt(path);
-  if (p instanceof File) return p;
-  const handle = await find(path);
-  if (handle.kind !== 'file') throw new Failed(IS_FOLDER);
-  return (handle as FileSystemFileHandle).getFile();
 }
 
 /** A tab that was just closed may have its files open for a moment longer. */
