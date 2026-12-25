@@ -72,8 +72,8 @@ fn handle_incoming_urls(app: &tauri::AppHandle, service: &BackendService, urls: 
             shared = true;
             continue;
         }
-        service.push_deep_link(link.clone());
-        let _ = app.emit("fileshare://deep-link", link);
+        service.push_deep_link(link);
+        let _ = app.emit("fileshare://deep-link", ());
     }
     if shared {
         let _ = app.emit("fileshare://shared", ());

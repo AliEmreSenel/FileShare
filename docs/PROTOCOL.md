@@ -98,8 +98,8 @@ Both ends keep to the same bounds, and one that doesn't loses the session:
 * A message is at most 2 MiB. The list of files of a transfer goes in one, so
   a transfer has room for some 14,000 files with long names, up to 37,000 with
   short ones. The sender says so when there are more.
-* All files of a transfer have at most 2^27 chunks together (32 TiB in chunks
-  of the usual size).
+* All files of a transfer have at most 2^27 chunks together. Chunks are larger
+  from 4 TiB on, so that's 128 TiB.
 * Hashes and chunk maps come in lists of at most 16,384, `Request` and `Have`
   with at most 1,024 ranges.
 * A reason or error is at most 4,096 bytes, a device's name 128. The sender
@@ -153,9 +153,10 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
 ```
 
 * **Pull.** The receiver fetches each file's hash list (`GetHashes`, in pages)
-  and checks it against the root. It then keeps up to `max_inflight` chunk
-  requests outstanding. Requests time out and are re-issued. Duplicates are
-  ignored.
+  and checks it against the root. It then keeps requests outstanding for as
+  many bytes as `max_inflight` full chunks have, up to 512 chunks of small
+  files. The sender drops requests beyond 1024 per session. Requests time out
+  and are re-issued. Duplicates are ignored.
 * **Multipath.** A device can be reached over several sessions at once: one
   directly over each network it is on (Ethernet, Wi-Fi, a VPN), one through each of
   the other device's relays while nothing direct works, and one over
@@ -170,7 +171,10 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
   included, counts from the last bytes that came, not from the last message.
 * **Durability.** Chunk data is written to
   `<dest>/.fileshare-<id>/<file>.part`. The bitmap is persisted only after
-  `fsync` of the data. Completed files are renamed to a unique path.
+  `fsync` of the data. Completed files are renamed to a unique path, which is
+  noted before. The folders are synced once, before the transfer is called
+  completed and the staging folder goes: a file whose move was lost until then
+  is still in there.
 * **Resume.** On every new session, each side sends `Resume` for each live
   transfer. It also re-sends an `Offer` that hasn't been answered, and
   re-sends `Accept` for active transfers. Unknown transfer ids are answered
@@ -223,6 +227,8 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
     at most 64 offers of 16 MiB together, and 256 are remembered. A new one
     takes the place of one that wants nothing, or has withdrawn its offer.
     Nobody else is ever turned away because of them.
+  * Devices the user knows can have tens of thousands of offers waiting for an
+    answer: 256 MiB of lists, 4 KiB more counted for each.
 * **Network changes.** The node checks the machine's interfaces every
   two seconds (apps can also call `Node::network_changed` from OS
   callbacks). On a change it advertises its new addresses at once, resets

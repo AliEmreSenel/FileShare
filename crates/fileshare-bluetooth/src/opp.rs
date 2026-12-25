@@ -37,8 +37,6 @@ use tokio::{
 /// How long an incoming offer waits for an answer before it is declined.
 /// Senders give up after a minute or two.
 const ANSWER_WITHIN: Duration = Duration::from_secs(100);
-/// Cap on an incoming object that doesn't say how large it is.
-const UNSIZED_LIMIT: u64 = 4 << 30;
 pub(crate) const SCHEME: &str = "bluetooth://";
 
 /// What the daemon's configuration says, read whenever it matters.
@@ -310,7 +308,7 @@ impl Bluetooth {
             let size = tokio::select! {
                 biased;
                 _ = session.stop.wait_for(|stop| *stop) => return Err("Cancelled".to_string()),
-                got = server.receive(&mut out, UNSIZED_LIMIT, progress) => {
+                got = server.receive(&mut out, u64::MAX, progress) => {
                     got.map_err(|e| e.to_string())?
                 }
             };
@@ -320,7 +318,7 @@ impl Bluetooth {
                 return Err("Cancelled".into());
             }
             let (from, to) = (staging.clone(), dir.join(file_name));
-            let placed = tokio::task::spawn_blocking(move || place(&from, &to, |_| Ok(())));
+            let placed = tokio::task::spawn_blocking(move || place(&from, &to));
             let path = placed.await.map_err(|e| e.to_string())?;
             Ok::<_, String>((path.map_err(|e| e.to_string())?, size))
         }

@@ -8,7 +8,7 @@ use std::{
     fs::File,
     io,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, MutexGuard},
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -89,20 +89,43 @@ pub fn unique_path(path: &Path) -> PathBuf {
 }
 
 /// Move the file `from` to `path`, or the first name like it that's free:
-/// received files never overwrite anything. `before` hears where it goes, and
-/// can still stop it.
-pub fn place(
-    from: &Path,
-    path: &Path,
-    before: impl FnOnce(&Path) -> Result<()>,
-) -> Result<PathBuf> {
-    /// Two transfers can finish files of the same name at the same time.
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+/// received files never overwrite anything.
+pub fn place(from: &Path, path: &Path) -> Result<PathBuf> {
+    let _turn = placing();
     let to = unique_path(path);
-    before(&to)?;
     std::fs::rename(from, &to)?;
     Ok(to)
+}
+
+/// Two transfers can finish files of the same name at the same time: only who
+/// holds this may move something to a [`unique_path`].
+pub fn placing() -> MutexGuard<'static, ()> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Do `it` with each, many at once: the disk takes hardly longer to make many
+/// files durable than one.
+pub fn at_once<T: Sync, R: Send>(all: &[T], it: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    // A thread costs more than it saves in a browser. Tests that go through
+    // all there is need one order.
+    let alone = cfg!(any(test, target_os = "wasi")) || all.len() == 1;
+    let at_once = if alone { 1 } else { 64 };
+    let each = |some: &[T]| -> Vec<R> { some.iter().map(&it).collect() };
+    std::thread::scope(|s| {
+        let start = |some| {
+            let own = std::thread::Builder::new();
+            let own = (at_once > 1).then(|| own.spawn_scoped(s, move || each(some)));
+            (some, own.and_then(|t| t.ok()))
+        };
+        let parts = all.chunks(all.len().div_ceil(at_once).max(1));
+        let parts: Vec<_> = parts.map(start).collect();
+        let done = |(some, own): (&[T], Option<std::thread::ScopedJoinHandle<_>>)| {
+            own.and_then(|own| own.join().ok())
+                .unwrap_or_else(|| each(some))
+        };
+        parts.into_iter().flat_map(done).collect()
+    })
 }
 
 /// Apply advisory metadata. Never sets setuid/setgid/sticky, never makes a
@@ -219,7 +242,7 @@ mod tests {
                         let (mine, text) =
                             (from.join(format!("{who}-{i}")), format!("{who} {name}"));
                         std::fs::write(&mine, &text).unwrap();
-                        let at = place(&mine, &to.join(name), |_| Ok(())).unwrap();
+                        let at = place(&mine, &to.join(name)).unwrap();
                         assert_eq!(std::fs::read_to_string(&at).unwrap(), text);
                     }
                 });

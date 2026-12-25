@@ -7,7 +7,7 @@ use bytes::Bytes;
 use fileshare_core::{Error, Result};
 use fileshare_webrtc::{
     peer::{Peer, LABEL, PACKET},
-    Ice, IceServer, BUFFER, GATHER_TIMEOUT,
+    Ice, IceServer, BUFFER, GATHER,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -18,6 +18,7 @@ struct Page {
     /// Whether it's open, and then whether it goes through a relay.
     open: watch::Receiver<Option<bool>>,
     packets: Mutex<mpsc::UnboundedReceiver<Bytes>>,
+    found: Mutex<mpsc::UnboundedReceiver<Ice>>,
     /// One question at a time, answered in turn.
     answers: Mutex<mpsc::UnboundedReceiver<Bytes>>,
 }
@@ -26,17 +27,19 @@ pub fn make(servers: Vec<IceServer>) -> Result<Arc<dyn Peer>> {
     let about = json!({
         "servers": servers,
         "label": LABEL,
-        "gather": GATHER_TIMEOUT.as_millis() as u64,
+        "gather": GATHER.as_millis() as u64,
     });
     let wire = Wire::open(Out::MakePeer, about.to_string().as_bytes(), BUFFER);
     let (opened, open) = watch::channel(None);
     let (packet, packets) = mpsc::unbounded_channel();
+    let (find, found) = mpsc::unbounded_channel();
     let (answer, answers) = mpsc::unbounded_channel();
-    tokio::spawn(sort(wire.ear, opened, packet, answer));
+    tokio::spawn(sort(wire.ear, opened, packet, find, answer));
     Ok(Arc::new(Page {
         mouth: wire.mouth,
         open,
         packets: Mutex::new(packets),
+        found: Mutex::new(found),
         answers: Mutex::new(answers),
     }))
 }
@@ -46,6 +49,7 @@ async fn sort(
     mut ear: Ear,
     opened: watch::Sender<Option<bool>>,
     packet: mpsc::UnboundedSender<Bytes>,
+    find: mpsc::UnboundedSender<Ice>,
     answer: mpsc::UnboundedSender<Bytes>,
 ) {
     while let Some(heard) = ear.hear().await {
@@ -53,7 +57,7 @@ async fn sort(
             Heard::Opened(relayed) => opened.send(Some(relayed)).is_ok(),
             Heard::Binary(data) => packet.send(data).is_ok(),
             Heard::Answer(data) => answer.send(data).is_ok(),
-            Heard::Text(_) => false,
+            Heard::Text(ice) => serde_json::from_str(&ice).map_or(true, |i| find.send(i).is_ok()),
         };
         if !there {
             return;
@@ -82,6 +86,13 @@ impl Peer for Page {
         match self.ask(json!({ "describe": offer })).await? {
             Value::String(sdp) => Ok(sdp),
             _ => Err(Error::protocol("missing local SDP")),
+        }
+    }
+
+    async fn found(&self) -> Ice {
+        match self.found.lock().await.recv().await {
+            Some(ice) => ice,
+            None => std::future::pending().await,
         }
     }
 

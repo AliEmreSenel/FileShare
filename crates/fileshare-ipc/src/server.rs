@@ -15,7 +15,9 @@ use tokio::{
     sync::{broadcast, mpsc, watch, Semaphore},
 };
 
-pub const MAX_IPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// A list of transfers can have hundreds of thousands of files, and here only the
+/// user's own programs say anything.
+pub const MAX_IPC_LINE_BYTES: usize = 512 * 1024 * 1024;
 const MAX_CONCURRENT_REQUESTS_PER_CONN: usize = 64;
 const OUTBOUND_QUEUE_CAP: usize = 1024;
 

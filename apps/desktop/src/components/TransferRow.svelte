@@ -39,7 +39,7 @@
   function describeFiles(t: TransferSummary): string {
     const roots = [...new Set(t.files.map((f) => f.path.split(/[\\/]/)[0]))];
     const first = roots.length ? baseName(roots[0]) : 'files';
-    if (roots.length <= 1 && t.files.length === 1) return first;
+    if (t.files.length <= 1) return first;
     if (roots.length === 1) return `${first} (${t.files.length} files)`;
     return `${first} and ${roots.length - 1} more`;
   }

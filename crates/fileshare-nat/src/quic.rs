@@ -42,6 +42,7 @@ use crate::{
 pub const ALPN: &[u8] = b"fileshare/2";
 const DIRECT_NAME: &str = "direct.fileshare.invalid";
 const ICE_NAME: &str = "ice.fileshare.invalid";
+const WINDOW: u32 = 16 << 20;
 const LINK_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_PENDING: usize = 64;
 
@@ -215,6 +216,10 @@ impl QuicPath {
         settings
             .max_concurrent_bidi_streams(1u8.into())
             .max_concurrent_uni_streams(0u8.into())
+            // What's on its way is at most this: by default just enough for
+            // 100 Mbit/s when an answer takes 100 ms.
+            .stream_receive_window(WINDOW.into())
+            .send_window(WINDOW.into())
             .keep_alive_interval(Some(Duration::from_secs(10)))
             .max_idle_timeout(Some(
                 Duration::from_secs(30).try_into().map_err(link_error)?,

@@ -165,6 +165,17 @@ enum Holder<'a> {
 }
 
 impl EmbeddedBackend {
+    /// Its own code or card, say: a device is no contact of itself.
+    fn not_me(&self, peer: &PeerId) -> Result<()> {
+        if *peer != self.node.peer_id() {
+            return Ok(());
+        }
+        self.node.remove_peer(peer);
+        Err(IpcError::InvalidParams(
+            "That's this device itself: use the code on the other one.".into(),
+        ))
+    }
+
     /// Who holds transfer `id`. Its number may have been the sender's choice,
     /// so another transfer elsewhere can have the same. Whose is shown and
     /// whose the user's answer reaches must then be the same one, so
@@ -480,7 +491,7 @@ impl Backend for EmbeddedBackend {
         match self.holder(id) {
             Holder::Node(node) => node
                 .transfer(&id)
-                .ok_or_else(|| IpcError::NotFound(format!("transfer {id} not found"))),
+                .ok_or_else(|| IpcError::NotFound("This transfer isn't there any more.".into())),
             Holder::Bridge(bridge) => bridge.get(id).await,
         }
     }
@@ -743,6 +754,7 @@ impl Backend for EmbeddedBackend {
         addresses: Vec<Address>,
         name: Option<String>,
     ) -> Result<()> {
+        self.not_me(&peer)?;
         self.node.add_peer_record(&PeerRecord {
             peer,
             seq: 0,
@@ -776,6 +788,7 @@ impl Backend for EmbeddedBackend {
         }
         let parsed = PakeCode::parse(trimmed)?;
         let peer = self.node.pair_with_code(&parsed, &[]).await?;
+        self.not_me(&peer)?;
         Ok(peer)
     }
 
@@ -793,6 +806,7 @@ impl Backend for EmbeddedBackend {
                 addresses,
                 name,
             } => {
+                self.not_me(&peer)?;
                 self.node.add_peer_record(&PeerRecord {
                     peer,
                     seq: 0,
@@ -808,6 +822,7 @@ impl Backend for EmbeddedBackend {
             }
             ParsedQr::Code { code, addresses } => {
                 let peer = self.node.pair_with_code(&code, &addresses).await?;
+                self.not_me(&peer)?;
                 Ok(peer)
             }
         }

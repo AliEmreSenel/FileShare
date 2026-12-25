@@ -747,6 +747,40 @@ async fn relay_stream_eof_on_shutdown_and_transport_agnostic_hub() {
     srv.stop().await;
 }
 
+/// One whose disk is busy for a while slows the other down. That's all: it
+/// gets everything, and stays connected.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_device_gets_everything() {
+    let srv = ServerGuard::start(HubConfig::default()).await;
+    let mut clients = Vec::new();
+    for _ in 0..2 {
+        let mut cfg = ClientConfig::new(srv.ws_url());
+        // It asks whether the server is still there while it can't listen.
+        cfg.request_timeout = Duration::from_millis(1500);
+        let client = RendezvousClient::connect_with_config(cfg, Identity::generate());
+        clients.push(client.await.unwrap());
+    }
+    let mut listener = clients[1].listen().await.unwrap();
+    let there = clients[1].relay_address();
+    let mut from = clients[0].dial(&there).await.unwrap();
+    let mut to = listener.accept().await.unwrap();
+
+    // Far more than what fits in between.
+    let all: Vec<u8> = (0..24usize << 20).map(|i| (i / 1000) as u8).collect();
+    let sent = all.clone();
+    let sends = tokio::spawn(async move {
+        from.io.write_all(&sent).await.unwrap();
+        from.io.shutdown().await.unwrap();
+        from
+    });
+    let mut got = vec![0; 1 << 20];
+    to.io.read_exact(&mut got).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    to.io.read_to_end(&mut got).await.unwrap();
+    assert!(got == all, "{} of {} bytes came", got.len(), all.len());
+    sends.await.unwrap();
+}
+
 /// A daemon may start while the server is unreachable: `start` must not
 /// fail and must connect, publish and serve lookups once the server is up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -790,6 +824,65 @@ async fn start_while_server_offline_then_connects() {
     let np = Discovery::claim_nameplate(&client, &rec).await.unwrap();
     assert!(!np.is_empty());
     client.shutdown();
+    server.stop().await;
+}
+
+/// A scanned code opens the app or wakes the phone, so it's asked for before
+/// there's a connection, or over one that died while nobody looked.
+#[tokio::test]
+async fn a_code_is_found_before_connecting_and_after_the_connection_died() {
+    let server = ServerGuard::start(HubConfig::default()).await;
+    let record = |id: &Identity, client: &RendezvousClient| {
+        let record = PeerRecord {
+            peer: id.peer_id(),
+            seq: 1,
+            expires_at: fileshare_core::store::now_secs() + 600,
+            name: None,
+            handle: None,
+            addresses: vec![client.relay_address()],
+        };
+        record.sign(id).unwrap()
+    };
+    let id = Identity::generate();
+    let laptop = RendezvousClient::connect(server.ws_url(), id.clone())
+        .await
+        .unwrap();
+    laptop
+        .publish_nameplate("4242", &record(&id, &laptop))
+        .await
+        .unwrap();
+
+    // What the phone's first connection goes through ends up swallowing all.
+    let (hub, way) = (server.addr, TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let url = format!("ws://{}/v2/ws", way.local_addr().unwrap());
+    let (dead, _) = tokio::sync::watch::channel(false);
+    let mut died = dead.subscribe();
+    tokio::spawn(async move {
+        let (mut first, _) = way.accept().await.unwrap();
+        let mut to = tokio::net::TcpStream::connect(hub).await.unwrap();
+        tokio::select! {
+            _ = tokio::io::copy_bidirectional(&mut first, &mut to) => {}
+            _ = died.changed() => {}
+        }
+        let (mut second, _) = way.accept().await.unwrap();
+        let mut to = tokio::net::TcpStream::connect(hub).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut second, &mut to).await;
+        drop(first);
+    });
+    let id = Identity::generate();
+    let mut cfg = ClientConfig::new(url);
+    cfg.reconnect_base = Duration::from_secs(60);
+    cfg.reconnect_max = Duration::from_secs(60);
+    cfg.request_timeout = Duration::from_secs(3);
+    let phone = RendezvousClient::start(cfg, id.clone()).unwrap();
+    assert_eq!(phone.lookup_nameplate("4242").await.unwrap().len(), 1);
+
+    dead.send_replace(true);
+    // What the node does when it notices it slept.
+    let _ = phone.publish(&record(&id, &phone)).await;
+    assert_eq!(phone.lookup_nameplate("4242").await.unwrap().len(), 1);
+    phone.shutdown();
+    laptop.shutdown();
     server.stop().await;
 }
 

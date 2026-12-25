@@ -35,7 +35,6 @@ use std::{
 use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
 
 const IDENTITIES_FILE: &str = "identities.json";
-const MAX_IDENTITIES: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityRecord {
@@ -453,11 +452,6 @@ impl IdentityManager {
             ));
         }
         let mut g = self.file.lock().unwrap();
-        if g.identities.len() >= MAX_IDENTITIES {
-            return Err(IpcError::InvalidParams(format!(
-                "at most {MAX_IDENTITIES} identities allowed"
-            )));
-        }
         let slug = match slug {
             Some(s) => validate_slug(&s).map_err(IpcError::InvalidParams)?,
             None => slug_from_label(&label, &g.identities),

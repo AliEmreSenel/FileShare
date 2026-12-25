@@ -47,7 +47,7 @@ pub enum IpcError {
     #[error("invalid params: {0}")]
     InvalidParams(String),
 
-    #[error("not found: {0}")]
+    #[error("Not found: {0}")]
     NotFound(String),
 
     // What the user reads is the message; the code is for programs.
@@ -82,6 +82,10 @@ impl IpcError {
             IpcError::Json(e) => (codes::PARSE_ERROR, e.to_string()),
             IpcError::Io(e) => (codes::OTHER, e.to_string()),
             IpcError::AlreadyRunning(m) => (codes::OTHER, format!("already running: {m}")),
+            // The code says what kind it is.
+            IpcError::Core(c @ (CoreError::Malformed(m) | CoreError::NotFound(m))) => {
+                (core_error_code(c), m.clone())
+            }
             IpcError::Core(c) => (core_error_code(c), c.to_string()),
         }
     }

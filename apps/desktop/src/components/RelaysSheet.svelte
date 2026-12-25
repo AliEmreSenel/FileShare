@@ -44,7 +44,8 @@
     try {
       const res = await api.relayDiscover();
       await refresh();
-      onNotify('success', `Discovered ${res.discovered?.length ?? 0} relay(s).`);
+      const found = res.discovered?.length ?? 0;
+      onNotify('info', found ? `Found ${found} ${found === 1 ? 'relay' : 'relays'}.` : 'Found no other relays.');
     } catch (e) {
       onNotify('error', String(e));
     } finally {

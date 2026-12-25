@@ -668,6 +668,11 @@ fn quic_transport_config() -> Arc<quinn::TransportConfig> {
     let mut cfg = quinn::TransportConfig::default();
     cfg.max_concurrent_bidi_streams(2u8.into());
     cfg.max_concurrent_uni_streams(0u8.into());
+    // What's on its way is at most this: by default just enough for 100 Mbit/s
+    // when an answer takes 100 ms. A server keeps as much for each device.
+    const WINDOW: u32 = 4 << 20;
+    cfg.stream_receive_window(WINDOW.into());
+    cfg.send_window(WINDOW.into());
     cfg.keep_alive_interval(Some(Duration::from_secs(10)));
     if let Ok(idle) = Duration::from_secs(30).try_into() {
         cfg.max_idle_timeout(Some(idle));

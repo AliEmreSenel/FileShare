@@ -142,7 +142,7 @@
           </label>
         </div>
       {/if}
-      <input class="input note" placeholder="Add a note (optional)" maxlength="500" bind:value={message} />
+      <input class="input note" placeholder="Add a note (optional)" maxlength="1365" bind:value={message} />
     {/if}
 
     {#if changing.length > 0}

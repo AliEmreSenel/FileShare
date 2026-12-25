@@ -36,6 +36,13 @@ pub fn now_millis() -> u64 {
 
 /// Write via temp file + fsync + rename so readers never see a torn file.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    write(path, data, true)
+}
+
+/// Not `durable`, a crash may leave a torn file, or none: for what's checked
+/// when it's read and can be had again. Waiting for the disk takes longer than
+/// receiving a small file does.
+fn write(path: &Path, data: &[u8], durable: bool) -> Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     // A browser has a single program, without a number.
@@ -52,11 +59,13 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(data)?;
-        f.sync_all()?;
+        if durable {
+            f.sync_all()?;
+        }
     }
     std::fs::rename(&tmp, path)?;
     #[cfg(unix)]
-    if let Ok(d) = std::fs::File::open(dir) {
+    if let Some(d) = durable.then(|| std::fs::File::open(dir).ok()).flatten() {
         let _ = d.sync_all();
     }
     Ok(())
@@ -325,9 +334,18 @@ pub trait StateStore: Send + Sync + 'static {
     fn save_transfer(&self, rec: &TransferRecord) -> Result<()>;
     fn save_manifest(&self, id: &TransferId, m: &SignedManifest) -> Result<()>;
     fn load_all(&self) -> Result<Vec<(TransferRecord, SignedManifest)>>;
+    /// These may be gone after a crash; those of all files at once aren't.
     fn save_hashes(&self, id: &TransferId, file: u32, hashes: &[Hash]) -> Result<()>;
+    fn save_all_hashes(&self, id: &TransferId, files: &[Vec<Hash>]) -> Result<()> {
+        let mut all = (0..).zip(files);
+        all.try_for_each(|(file, hashes)| self.save_hashes(id, file, hashes))
+    }
     fn load_hashes(&self, id: &TransferId, file: u32) -> Result<Option<Vec<Hash>>>;
     fn save_chunk_map(&self, id: &TransferId, file: u32, chunks: &[(u32, Hash)]) -> Result<()>;
+    fn save_all_chunk_maps(&self, id: &TransferId, files: &[Vec<(u32, Hash)>]) -> Result<()> {
+        let mut all = (0..).zip(files);
+        all.try_for_each(|(file, chunks)| self.save_chunk_map(id, file, chunks))
+    }
     fn load_chunk_map(&self, id: &TransferId, file: u32) -> Result<Option<Vec<(u32, Hash)>>>;
     fn save_bitmap(&self, id: &TransferId, file: u32, bm: &Bitmap) -> Result<()>;
     fn load_bitmap(&self, id: &TransferId, file: u32, len: u64) -> Result<Option<Bitmap>>;
@@ -376,6 +394,55 @@ impl FsStore {
     fn dir(&self, id: &TransferId) -> PathBuf {
         self.root.join("transfers").join(id.to_string())
     }
+
+    /// `lists`, one for each file, in one: where each begins, and they.
+    fn save_lists(&self, at: &Path, lists: impl Iterator<Item = Vec<u8>>) -> Result<()> {
+        let (mut ends, mut all) = (Vec::new(), Vec::new());
+        for list in lists {
+            all.extend(list);
+            ends.extend((all.len() as u64).to_le_bytes());
+        }
+        let count = (ends.len() as u64 / 8).to_le_bytes();
+        write_atomic(at, &[&count[..], &ends, &all].concat())
+    }
+
+    /// The list of `file`, from its own file or that of all.
+    fn load_list(&self, own: &Path, all: &Path, file: u32) -> Result<Option<Vec<u8>>> {
+        use std::io::{Read, Seek, SeekFrom};
+        if let Some(list) = read_opt(own)? {
+            return Ok(Some(list));
+        }
+        let mut f = match std::fs::File::open(all) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            f => f?,
+        };
+        let mut number = |at: u64| -> std::io::Result<u64> {
+            let mut raw = [0; 8];
+            f.seek(SeekFrom::Start(at * 8))?;
+            f.read_exact(&mut raw)?;
+            Ok(u64::from_le_bytes(raw))
+        };
+        let (count, file) = (number(0)?, file as u64);
+        if file >= count {
+            return Ok(None);
+        }
+        let start = if file == 0 { 0 } else { number(file)? };
+        let len = number(file + 1)?.saturating_sub(start);
+        let mut list = Vec::new();
+        let lists = count.saturating_add(1).saturating_mul(8);
+        f.seek(SeekFrom::Start(lists.saturating_add(start)))?;
+        f.take(len).read_to_end(&mut list)?;
+        Ok(Some(list))
+    }
+}
+
+fn chunk_map_bytes(chunks: &[(u32, Hash)]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(chunks.len() * 36);
+    for (len, hash) in chunks {
+        raw.extend_from_slice(&len.to_le_bytes());
+        raw.extend_from_slice(hash);
+    }
+    raw
 }
 
 fn read_opt(p: &Path) -> Result<Option<Vec<u8>>> {
@@ -388,7 +455,7 @@ fn read_opt(p: &Path) -> Result<Option<Vec<u8>>> {
 
 impl StateStore for FsStore {
     fn save_transfer(&self, rec: &TransferRecord) -> Result<()> {
-        let j = serde_json::to_vec_pretty(rec).map_err(|e| Error::Other(e.to_string()))?;
+        let j = serde_json::to_vec(rec).map_err(|e| Error::Other(e.to_string()))?;
         write_atomic(&self.dir(&rec.id).join("record.json"), &j)
     }
     fn save_manifest(&self, id: &TransferId, m: &SignedManifest) -> Result<()> {
@@ -416,29 +483,36 @@ impl StateStore for FsStore {
         Ok(out)
     }
     fn save_hashes(&self, id: &TransferId, file: u32, hashes: &[Hash]) -> Result<()> {
-        write_atomic(
-            &self.dir(id).join(format!("hashes-{file}.bin")),
-            &hashes.concat(),
-        )
+        let at = self.dir(id).join(format!("hashes-{file}.bin"));
+        write(&at, &hashes.concat(), false)
+    }
+    fn save_all_hashes(&self, id: &TransferId, files: &[Vec<Hash>]) -> Result<()> {
+        let lists = files.iter().map(|hashes| hashes.concat());
+        self.save_lists(&self.dir(id).join("hashes.bin"), lists)
     }
     fn load_hashes(&self, id: &TransferId, file: u32) -> Result<Option<Vec<Hash>>> {
-        Ok(
-            read_opt(&self.dir(id).join(format!("hashes-{file}.bin")))?.and_then(|b| {
+        let dir = self.dir(id);
+        let own = dir.join(format!("hashes-{file}.bin"));
+        Ok(self
+            .load_list(&own, &dir.join("hashes.bin"), file)?
+            .and_then(|b| {
                 (b.len() % 32 == 0).then(|| b.chunks(32).map(|c| c.try_into().unwrap()).collect())
-            }),
-        )
+            }))
     }
     fn save_chunk_map(&self, id: &TransferId, file: u32, chunks: &[(u32, Hash)]) -> Result<()> {
-        let mut raw = Vec::with_capacity(chunks.len() * 36);
-        for (len, hash) in chunks {
-            raw.extend_from_slice(&len.to_le_bytes());
-            raw.extend_from_slice(hash);
-        }
-        write_atomic(&self.dir(id).join(format!("chunkmap-{file}.bin")), &raw)
+        let at = self.dir(id).join(format!("chunkmap-{file}.bin"));
+        write(&at, &chunk_map_bytes(chunks), false)
+    }
+    fn save_all_chunk_maps(&self, id: &TransferId, files: &[Vec<(u32, Hash)>]) -> Result<()> {
+        let lists = files.iter().map(|chunks| chunk_map_bytes(chunks));
+        self.save_lists(&self.dir(id).join("chunkmaps.bin"), lists)
     }
     fn load_chunk_map(&self, id: &TransferId, file: u32) -> Result<Option<Vec<(u32, Hash)>>> {
-        Ok(
-            read_opt(&self.dir(id).join(format!("chunkmap-{file}.bin")))?.and_then(|b| {
+        let dir = self.dir(id);
+        let own = dir.join(format!("chunkmap-{file}.bin"));
+        Ok(self
+            .load_list(&own, &dir.join("chunkmaps.bin"), file)?
+            .and_then(|b| {
                 if b.len() % 36 != 0 {
                     return None;
                 }
@@ -449,8 +523,7 @@ impl StateStore for FsStore {
                     out.push((len, hash));
                 }
                 Some(out)
-            }),
-        )
+            }))
     }
     fn save_bitmap(&self, id: &TransferId, file: u32, bm: &Bitmap) -> Result<()> {
         write_atomic(
@@ -627,6 +700,41 @@ mod tests {
                 std::fs::write(&at, bad).unwrap();
                 let read = store.load_peers().unwrap();
                 assert!(read.len() == 3 || std::fs::read(&kept).unwrap() == bad);
+            }
+        }
+    }
+
+    /// Each file gets its own list back, a list saved for one file goes
+    /// before those saved for all, and damage never brings us down.
+    #[test]
+    fn the_lists_of_all_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FsStore::open(tmp.path()).unwrap();
+        let id = TransferId([7; 16]);
+        let hashes = [vec![[1; 32], [2; 32]], vec![], vec![[3; 32]]];
+        let chunks = [vec![(5, [1; 32])], vec![], vec![(6, [2; 32]), (7, [3; 32])]];
+        assert!(store.load_hashes(&id, 0).unwrap().is_none());
+        store.save_all_hashes(&id, &hashes).unwrap();
+        store.save_all_chunk_maps(&id, &chunks).unwrap();
+        for file in 0..3 {
+            let at = file as usize;
+            assert_eq!(store.load_hashes(&id, file).unwrap().unwrap(), hashes[at]);
+            let read = store.load_chunk_map(&id, file).unwrap();
+            assert_eq!(read.unwrap(), chunks[at]);
+        }
+        assert!(store.load_hashes(&id, 3).unwrap().is_none());
+        store.save_hashes(&id, 1, &[[9; 32]]).unwrap();
+        assert_eq!(store.load_hashes(&id, 1).unwrap().unwrap(), [[9; 32]]);
+        assert_eq!(store.load_hashes(&id, 2).unwrap().unwrap(), hashes[2]);
+
+        let at = store.dir(&id).join("hashes.bin");
+        let whole = std::fs::read(&at).unwrap();
+        for i in 0..whole.len() {
+            let mut other = whole.clone();
+            other[i] ^= 0xff;
+            for bad in [&other, &whole[..i]] {
+                std::fs::write(&at, bad).unwrap();
+                (0..4).for_each(|file| drop(store.load_hashes(&id, file)));
             }
         }
     }

@@ -36,7 +36,8 @@ use std::{
     time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify};
+use tokio::time::Instant;
 use url::Url;
 
 fn ensure_crypto_provider() {
@@ -51,6 +52,8 @@ const DEFAULT_CHANNEL_IN_FRAMES: usize = 128;
 const DEFAULT_INBOUND_LINKS_CAP: usize = 64;
 const SIGNAL_BROADCAST_CAP: usize = 256;
 const RELAY_WRITE_CHUNK: usize = 32 * 1024;
+/// How long a channel may take nothing before it counts as dead.
+const STALL: Duration = Duration::from_secs(20);
 
 /// Configuration for [`RendezvousClient`].
 #[derive(Clone)]
@@ -138,6 +141,9 @@ enum ConnState {
 struct SessionSenders {
     ctl_tx: mpsc::Sender<HubFrame>,
     data_tx: mpsc::Sender<HubFrame>,
+    /// How much the server said, and to end the session if it no longer does.
+    heard: Arc<AtomicU64>,
+    gone: Arc<Notify>,
 }
 
 struct ChannelEntry {
@@ -181,6 +187,8 @@ struct Inner {
     conn_tx: watch::Sender<ConnState>,
     signals_tx: broadcast::Sender<(PeerId, serde_json::Value)>,
     shutdown: watch::Sender<bool>,
+    /// Someone needs the server: don't wait to try it again.
+    hurry: Notify,
 }
 
 /// Client handle to a v2 rendezvous/relay/mailbox server.
@@ -217,6 +225,7 @@ impl RendezvousClient {
             conn_tx,
             signals_tx,
             shutdown,
+            hurry: Notify::new(),
         });
 
         let client = Self { inner };
@@ -254,6 +263,7 @@ impl RendezvousClient {
             conn_tx,
             signals_tx,
             shutdown,
+            hurry: Notify::new(),
         });
         let client = Self { inner };
         let mgr = client.clone();
@@ -599,6 +609,28 @@ impl RendezvousClient {
         .map_err(|_| Error::Timeout)?
     }
 
+    /// Make sure the server is still there: a device that slept or changed
+    /// networks isn't told that its connection is gone. If the server says
+    /// nothing, connect anew; without a connection, try again right away.
+    fn check(&self) {
+        let session = self.inner.state.lock().unwrap().session.as_ref().map(|s| {
+            let heard = s.heard.load(Ordering::Relaxed);
+            (heard, s.heard.clone(), s.gone.clone())
+        });
+        let Some((before, heard, gone)) = session else {
+            return self.inner.hurry.notify_one();
+        };
+        let client = self.clone();
+        tokio::spawn(async move {
+            let wait = client.inner.cfg.request_timeout / 3;
+            let _ = tokio::time::timeout(wait, client.relay_usage()).await;
+            if heard.load(Ordering::Relaxed) == before {
+                tracing::info!(url = client.url(), "the server went silent; reconnecting");
+                gone.notify_one();
+            }
+        });
+    }
+
     async fn send_ctl(&self, msg: ClientMsg) -> Result<()> {
         let json = msg
             .encode_json()
@@ -763,12 +795,15 @@ impl RendezvousClient {
     fn spawn_session_tasks(&self, sess: AuthedSession, epoch: u64) -> tokio::task::JoinHandle<()> {
         let (ctl_tx, mut ctl_rx) = mpsc::channel::<HubFrame>(DEFAULT_OUTBOUND_QUEUE);
         let (data_tx, mut data_rx) = mpsc::channel::<HubFrame>(DEFAULT_OUTBOUND_QUEUE);
+        let (heard, gone) = (Arc::new(AtomicU64::new(0)), Arc::new(Notify::new()));
 
         {
             let mut st = self.inner.state.lock().unwrap();
             st.session = Some(SessionSenders {
                 ctl_tx: ctl_tx.clone(),
                 data_tx,
+                heard: heard.clone(),
+                gone: gone.clone(),
             });
             st.limits = Some(sess.limits);
             st.observed = Some(sess.observed);
@@ -834,8 +869,12 @@ impl RendezvousClient {
             loop {
                 let next = tokio::select! {
                     _ = shut_r.changed() => break,
+                    _ = gone.notified() => break,
                     m = source.next() => m,
                 };
+                if matches!(next, Some(Ok(HubFrame::Text(_) | HubFrame::Binary(_)))) {
+                    heard.fetch_add(1, Ordering::Relaxed);
+                }
                 match next {
                     Some(Ok(HubFrame::Text(text))) => {
                         match ServerMsg::decode_json(&text, MAX_TEXT_FRAME_BYTES) {
@@ -884,6 +923,7 @@ impl RendezvousClient {
                 let delay = backoff.next_delay();
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}
+                    _ = self.inner.hurry.notified() => {}
                     _ = shut.changed() => return,
                 }
                 match self.open_and_auth_session().await {
@@ -1113,32 +1153,42 @@ impl RendezvousClient {
         let Some(in_tx) = in_tx else {
             return;
         };
-        let data = Bytes::copy_from_slice(payload);
-        match in_tx.try_send(data) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(data)) => {
-                // Brief backpressure without stalling the whole WS forever if reader died.
-                if tokio::time::timeout(Duration::from_secs(2), in_tx.send(data))
-                    .await
-                    .is_err()
-                {
-                    let entry = self.inner.state.lock().unwrap().channels.remove(&chan);
-                    if let Some(e) = entry {
-                        e.closed.store(true, Ordering::Release);
-                        e.forwarder.abort();
-                    }
-                    let _ = self.send_ctl(ClientMsg::RelayClose { chan }).await;
-                }
+        if !self
+            .hand_over(&in_tx, Bytes::copy_from_slice(payload))
+            .await
+        {
+            let entry = self.inner.state.lock().unwrap().channels.remove(&chan);
+            if let Some(e) = entry {
+                e.closed.store(true, Ordering::Release);
+                e.forwarder.abort();
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                let entry = self.inner.state.lock().unwrap().channels.remove(&chan);
-                if let Some(e) = entry {
-                    e.closed.store(true, Ordering::Release);
-                    e.forwarder.abort();
-                }
-                let _ = self.send_ctl(ClientMsg::RelayClose { chan }).await;
+            let _ = self.send_ctl(ClientMsg::RelayClose { chan }).await;
+        }
+    }
+
+    /// Give a channel what came for it. One that has enough for the moment, as
+    /// its disk is slow for example, keeps the server waiting, and with it the
+    /// sender. Whether it took it.
+    async fn hand_over(&self, channel: &mpsc::Sender<Bytes>, data: Bytes) -> bool {
+        let mut data = match channel.try_send(data) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            Err(mpsc::error::TrySendError::Full(data)) => data,
+        };
+        let since = Instant::now();
+        while since.elapsed() < STALL && !*self.inner.shutdown.borrow() {
+            let brief = Duration::from_millis(500);
+            data = match channel.send_timeout(data, brief).await {
+                Ok(()) => return true,
+                Err(mpsc::error::SendTimeoutError::Closed(_)) => return false,
+                Err(mpsc::error::SendTimeoutError::Timeout(data)) => data,
+            };
+            // The server isn't silent: it's us who don't listen.
+            if let Some(session) = &self.inner.state.lock().unwrap().session {
+                session.heard.fetch_add(1, Ordering::Relaxed);
             }
         }
+        false
     }
 
     fn parse_relay_addr(&self, addr: &Address) -> Result<PeerId> {
@@ -1187,6 +1237,7 @@ impl Discovery for RendezvousClient {
         {
             self.inner.state.lock().unwrap().last_record = Some(bytes.clone());
         }
+        self.check();
         self.send_ctl(ClientMsg::Publish {
             record: B64Bytes(bytes),
         })
@@ -1255,16 +1306,22 @@ impl Discovery for RendezvousClient {
     }
 
     async fn lookup_nameplate(&self, nameplate: &str) -> Result<Vec<SignedPeerRecord>> {
-        let id = self.next_req_id();
-        let resp = self
-            .request(
-                id,
-                ClientMsg::LookupNameplate {
-                    id,
-                    nameplate: nameplate.to_string(),
-                },
-            )
-            .await?;
+        // A scanned code opens the app, or wakes it: it may be asked for before
+        // there's a connection, or as an old one turns out to be gone.
+        let ask = || async {
+            if !self.is_connected() {
+                self.inner.hurry.notify_one();
+                self.wait_connected(self.inner.cfg.request_timeout / 2)
+                    .await?;
+            }
+            let (id, nameplate) = (self.next_req_id(), nameplate.to_string());
+            self.request(id, ClientMsg::LookupNameplate { id, nameplate })
+                .await
+        };
+        let resp = match ask().await {
+            Err(Error::Closed) => ask().await?,
+            answer => answer?,
+        };
         match resp {
             ServerMsg::Records { records, .. } => Ok(records
                 .into_iter()

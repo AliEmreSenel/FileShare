@@ -70,6 +70,13 @@ fn fileshare_and_fsh_one_shot_json_commands() {
         st1["peer_id"].as_str().unwrap()
     )));
 
+    // Its own isn't someone to send to.
+    cli_cmd("fsh", &state, &dl, &sock)
+        .args(["qr", "import", uri])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("this device itself"));
+
     // Import another peer's QR URI.
     let remote = Identity::generate().peer_id();
     let remote_uri = format!("fileshare://peer/{remote}?a=tcp%3A%2F%2F127.0.0.1%3A9999&n=Bob");

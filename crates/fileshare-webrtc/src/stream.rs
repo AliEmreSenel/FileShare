@@ -4,19 +4,17 @@ use fileshare_core::{Error, Result};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream},
-    sync::OwnedSemaphorePermit,
     time::timeout,
 };
 
-/// How much is on its way at once.
+/// How much waits to be handed to the connection.
 pub const BUFFER: usize = 256 * 1024;
 const STALL: Duration = Duration::from_secs(20);
 
-pub(crate) fn attach(peer: Arc<dyn Peer>, permit: OwnedSemaphorePermit) -> DuplexStream {
+pub(crate) fn attach(peer: Arc<dyn Peer>) -> DuplexStream {
     let (link, bridge) = io::duplex(BUFFER);
     let (read, write) = io::split(bridge);
     tokio::spawn(async move {
-        let _permit = permit;
         let result = tokio::select! {
             result = send(read, &*peer) => result,
             result = receive(write, &*peer) => result,

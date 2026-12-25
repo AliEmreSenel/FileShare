@@ -133,7 +133,7 @@ export const host: Host = {
   takeShared: () => invoke('take_pending_share'),
   listenBackendEvents: (cb) => listen('fileshare://event', (event) => cb(event.payload as never)),
   listenConnection: (cb) => listen('fileshare://connection', (event) => cb(event.payload as never)),
-  listenDeepLinks: (cb) => listen('fileshare://deep-link', (event) => cb(event.payload as never)),
+  listenDeepLinks: (cb) => listen('fileshare://deep-link', () => cb()),
   listenShared,
   listenTraySend: (cb) => listen<void>('fileshare://tray-send', () => cb()),
   listenOpenOffer: (cb) => listen('fileshare://open-offer', (event) => cb(event.payload as never)),

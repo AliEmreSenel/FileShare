@@ -97,6 +97,8 @@ self.onmessage = ({ data }: MessageEvent<FilesStart | { port: MessagePort }>) =>
         // Of the version before this one.
         await all.removeEntry('fileshare-downloads', { recursive: true }).catch(() => {});
         root = await all.getDirectoryHandle('fileshare', { create: true });
+        // Not every browser that has files here can also write to them.
+        (await dataOf(await root.getFileHandle('.try', { create: true }))).close();
         (self as unknown as Worker).postMessage(null);
       } catch (e) {
         (self as unknown as Worker).postMessage(`This browser can't keep files here: ${e}`);

@@ -12,6 +12,7 @@ use crate::{id::PeerId, Error, Identity, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
+    ffi::OsStr,
     fmt,
     io::Read,
     path::{Path, PathBuf},
@@ -21,8 +22,8 @@ use std::{
 pub const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;
 pub const MIN_CHUNK_SIZE: u32 = 4 * 1024;
 pub const MAX_CHUNK_SIZE: u32 = 1024 * 1024;
-/// Most chunks of all files together: 32 TiB in chunks of the default size.
-/// Progress and hashes of all of them have to fit into memory.
+/// Most chunks of all files together: 128 TiB in the largest ones. Progress and
+/// hashes of all of them have to fit into memory.
 pub const MAX_CHUNKS: u64 = 1 << 27;
 pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_COMPONENT_BYTES: usize = 255;
@@ -236,7 +237,7 @@ impl SignedManifest {
 }
 
 fn too_many_files(n: usize) -> Error {
-    Error::Unsupported(format!(
+    Error::Other(format!(
         "{n} files are too many for one transfer: send them in parts, or pack them into an archive first"
     ))
 }
@@ -261,6 +262,16 @@ fn signing_input(bytes: &[u8]) -> Vec<u8> {
 
 pub fn chunk_count(size: u64, chunk_size: u32) -> u64 {
     size.div_ceil(chunk_size as u64)
+}
+
+/// The chunk size to send this much with: `usual`, or for terabytes a larger
+/// one, so that their hashes take less than a gigabyte.
+pub fn chunk_size_for(total: u64, usual: u32) -> u32 {
+    let mut size = usual;
+    while size < MAX_CHUNK_SIZE && total / size as u64 > MAX_CHUNKS / 8 {
+        size *= 2;
+    }
+    size.min(MAX_CHUNK_SIZE)
 }
 
 pub fn chunk_len(size: u64, chunk_size: u32, index: u64) -> u32 {
@@ -402,6 +413,36 @@ pub fn shorten(name: &str, mark: &str, max: usize) -> String {
     format!("{}{mark}{ext}", &stem[..end])
 }
 
+/// Not in the names some system can store.
+fn reserved(c: char) -> bool {
+    hidden(c) || matches!(c, '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+}
+
+/// The name a file or folder is sent under: its own, or one like it that every
+/// system can store and that nothing in `taken`, the ones next to it, has.
+fn sent_name(name: &OsStr, taken: &mut HashSet<String>) -> String {
+    let mut name = name.to_string_lossy().into_owned();
+    if validate_rel_path(&name).is_err() {
+        name = name.replace(reserved, "_");
+        name = shorten(&name, "", MAX_COMPONENT_BYTES - 1);
+        if name.ends_with([' ', '.']) {
+            name.pop();
+            name.push('_');
+        }
+        // A device's name on Windows.
+        if validate_rel_path(&name).is_err() {
+            name.insert(0, '_');
+        }
+    }
+    // Some systems don't tell upper from lower case.
+    let mut free = |n: &str| taken.insert(n.to_lowercase());
+    if free(&name) {
+        return name;
+    }
+    let nth = |i: u64| shorten(&name, &format!(" ({i})"), MAX_COMPONENT_BYTES);
+    (1..).map(nth).find(|n| free(n)).unwrap()
+}
+
 /// Reject anything that could escape the destination directory or misbehave
 /// on any supported OS. Applied to every received path.
 pub fn validate_rel_path(p: &str) -> Result<()> {
@@ -419,10 +460,7 @@ pub fn validate_rel_path(p: &str) -> Result<()> {
         if comp.len() > MAX_COMPONENT_BYTES {
             return bad("component too long");
         }
-        if comp
-            .chars()
-            .any(|c| hidden(c) || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
-        {
+        if comp.chars().any(reserved) {
             return bad("reserved character");
         }
         if comp.ends_with(' ') || comp.ends_with('.') {
@@ -465,44 +503,73 @@ pub struct SourceFile {
 
 /// Expand user-selected paths (files or directories) into source files with
 /// relative names. Directories keep their own name as the top component.
+/// Names no other system could store are changed, and so are those that two
+/// have (see [`sent_name`]).
 pub fn collect_sources(paths: &[PathBuf]) -> Result<Vec<SourceFile>> {
     let mut out = Vec::new();
+    let mut names = HashSet::new();
+    let mut picked = HashSet::new();
     for p in paths {
-        let meta = std::fs::metadata(p)?;
+        if !picked.insert(p) {
+            continue;
+        }
+        let meta = std::fs::metadata(p).map_err(|e| unreadable(p, e))?;
+        // A pipe would keep whoever opens it waiting, and a device never end.
+        if !meta.is_dir() && !meta.is_file() {
+            return Err(Error::Other(format!(
+                "{} isn't a file or a folder.",
+                p.display()
+            )));
+        }
         let name = p
             .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| Error::malformed(format!("unusable file name: {}", p.display())))?
-            .to_string();
+            .ok_or_else(|| Error::Other(format!("{} has no name to send.", p.display())))?;
+        let rel = sent_name(name, &mut names);
         if meta.is_dir() {
-            walk(p, &name, &mut out)?;
+            walk(p, &rel, &mut out)?;
         } else {
             out.push(SourceFile {
                 path: p.clone(),
-                rel: name,
+                rel,
             });
         }
     }
     Ok(out)
 }
 
+/// Why a file that was picked can't be sent.
+pub(crate) fn unreadable(path: &Path, e: std::io::Error) -> Error {
+    let path = path.display();
+    match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            Error::NotFound(format!("{path} (it was moved or deleted)"))
+        }
+        std::io::ErrorKind::PermissionDenied => {
+            Error::Other(format!("FileShare isn't allowed to read {path}."))
+        }
+        _ => Error::Other(format!("{path} can't be read: {e}")),
+    }
+}
+
 fn walk(dir: &Path, rel: &str, out: &mut Vec<SourceFile>) -> Result<()> {
-    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<std::io::Result<_>>()?;
+    let entries = std::fs::read_dir(dir).and_then(|all| all.collect::<std::io::Result<_>>());
+    let mut entries: Vec<_> = entries.map_err(|e| unreadable(dir, e))?;
     entries.sort_by_key(|e| e.file_name());
+    let mut names = HashSet::new();
     for e in entries {
         let ft = e.file_type()?;
-        let Some(name) = e.file_name().to_str().map(str::to_string) else {
-            continue; // non-UTF-8 names cannot be represented portably
-        };
-        let child = format!("{rel}/{name}");
+        if !ft.is_dir() && !ft.is_file() {
+            continue; // symlinks and specials are skipped deliberately
+        }
+        let child = format!("{rel}/{}", sent_name(&e.file_name(), &mut names));
         if ft.is_dir() {
             walk(&e.path(), &child, out)?;
-        } else if ft.is_file() {
+        } else {
             out.push(SourceFile {
                 path: e.path(),
                 rel: child,
             });
-        } // symlinks and specials are skipped deliberately
+        }
     }
     Ok(())
 }
@@ -702,6 +769,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_name_can_be_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |path: &str| {
+            let at = dir.path().join(path);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(&at, path).unwrap();
+            at
+        };
+        let (one, other) = (make("a/IMG_1.jpg"), make("b/IMG_1.jpg"));
+        make("c/album/IMG_1.jpg");
+        make("d/album/IMG_1.jpg");
+        let mut picked = vec![one.clone(), other, one];
+        picked.extend(["c/album", "d/album"].map(|p| dir.path().join(p)));
+        let names = |picked: &[PathBuf]| -> Vec<String> {
+            let all = collect_sources(picked).unwrap();
+            for f in &all {
+                validate_rel_path(&f.rel).unwrap();
+            }
+            all.into_iter().map(|f| f.rel).collect()
+        };
+        assert_eq!(
+            names(&picked),
+            [
+                "IMG_1.jpg",
+                "IMG_1 (1).jpg",
+                "album/IMG_1.jpg",
+                "album (1)/IMG_1.jpg"
+            ]
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::{ffi::OsStrExt, net::UnixListener};
+            for name in [
+                "12:30?.png",
+                "12_30_.png",
+                "CON.txt",
+                "back\\slash",
+                "dot.",
+                "line\nbreak",
+            ] {
+                make(&format!("odd/{name}"));
+            }
+            let odd = dir.path().join("odd");
+            std::fs::write(odd.join(OsStr::from_bytes(b"caf\xe9")), "").unwrap();
+            assert_eq!(
+                names(std::slice::from_ref(&odd)),
+                [
+                    "odd/12_30_.png",
+                    "odd/12_30_ (1).png",
+                    "odd/_CON.txt",
+                    "odd/back_slash",
+                    "odd/caf\u{fffd}",
+                    "odd/dot_",
+                    "odd/line_break",
+                ]
+            );
+            let socket = dir.path().join("socket");
+            let _it = UnixListener::bind(&socket).unwrap();
+            assert!(collect_sources(&[socket]).is_err());
+        }
+    }
+
+    #[test]
     fn rejects_traversal_and_reserved() {
         for p in [
             "",
@@ -858,9 +989,9 @@ mod tests {
                 rel: rel(n),
             };
             let checked = |n: usize| check_file_count(&(0..n).map(source).collect::<Vec<_>>());
-            // The most that can be signed.
-            let (mut fits, mut over) = (1, 100_000);
-            while over - fits > 1 {
+            // The most that can be signed, or almost.
+            let (mut fits, mut over) = (1, MAX_MANIFEST_BYTES / name);
+            while over - fits > fits / 500 {
                 let n = (fits + over) / 2;
                 match signed(n) {
                     Ok(_) => fits = n,
@@ -921,6 +1052,11 @@ mod tests {
 
     #[test]
     fn chunk_math() {
+        let most = MAX_CHUNKS * MAX_CHUNK_SIZE as u64;
+        for (total, size) in [(0, 1), (4 << 40, 1), (4 << 41, 2), (most, 4), (u64::MAX, 4)] {
+            let usual = DEFAULT_CHUNK_SIZE;
+            assert_eq!(chunk_size_for(total, usual), size * usual, "{total}");
+        }
         assert_eq!(chunk_count(0, 4096), 0);
         assert_eq!(chunk_count(1, 4096), 1);
         assert_eq!(chunk_count(4096, 4096), 1);

@@ -80,7 +80,7 @@ pub async fn cli_main(extra: Vec<Arc<dyn Module>>) {
         .clone()
         .unwrap_or_else(|| state_dir.join("logs"));
 
-    let _log_guard = init_logging(&log_dir, &pre_cfg.logging.level);
+    let log_guard = init_logging(&log_dir, &pre_cfg.logging.level);
 
     let opts = DaemonOptions {
         config_path,
@@ -95,8 +95,12 @@ pub async fn cli_main(extra: Vec<Arc<dyn Module>>) {
         display_name: args.name,
     };
 
-    if let Err(e) = run_daemon_with(opts, extra).await {
+    let ended = run_daemon_with(opts, extra).await;
+    if let Err(e) = &ended {
         tracing::error!("fileshared exited with error: {e}");
-        std::process::exit(1);
     }
+    drop(log_guard);
+    // Everything is saved. Returning would still wait for whoever reads a
+    // large file, or a network drive that doesn't answer.
+    std::process::exit(ended.is_err().into());
 }

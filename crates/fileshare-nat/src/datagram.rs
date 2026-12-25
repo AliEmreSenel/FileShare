@@ -28,6 +28,9 @@ use tokio_util::sync::PollSender;
 use crate::stun::codec::{looks_like_stun, TransactionId, DATA, HEADER};
 
 const QUEUE_SIZE: usize = 256;
+/// Packets come in bursts, and one without room is lost: QUIC then slows down,
+/// as if the network couldn't take more.
+const BURST: usize = 2048;
 const MAX_TRANSACTIONS: usize = 256;
 const SEND_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -94,6 +97,9 @@ impl NativeSocket {
             socket.set_only_v6(!dual_stack)?;
         }
         socket.set_nonblocking(true)?;
+        // As much of it as the system allows.
+        let _ = socket.set_recv_buffer_size(BURST * 2048);
+        let _ = socket.set_send_buffer_size(BURST * 2048);
         socket.bind(&addr.into())?;
         Self::new(socket, dual_stack)
     }
@@ -280,7 +286,7 @@ impl Drop for Hub {
 impl Hub {
     pub fn new(socket: Arc<dyn DatagramSocket>) -> (Arc<Self>, mpsc::Receiver<Packet>) {
         let routing = Arc::<Routing>::default();
-        let (quic, receiver) = mpsc::channel(QUEUE_SIZE);
+        let (quic, receiver) = mpsc::channel(BURST);
         let recv_task = tokio::spawn(receive(socket.clone(), routing.clone(), quic));
         (
             Arc::new(Self {

@@ -18,7 +18,7 @@ export function codeLink(url: URL): string | null {
 
 /**
  * Accepts our own links (`fileshare://code/…`, `fileshare://peer/…`), web
- * app links (`https://<server>/#code=…`) and a bare code.
+ * app links (`https://<server>/#code=…`) and a bare code, typed with spaces too.
  */
 export function parseScanned(raw: string): Scanned | null {
   let text = raw.trim();
@@ -30,11 +30,12 @@ export function parseScanned(raw: string): Scanned | null {
   if (text.startsWith('fileshare://code/')) {
     // The code is the path; address hints follow in the query.
     const path = text.slice('fileshare://code/'.length).split(/[?#]/)[0];
-    const code = decodeURIComponent(path).toLowerCase();
+    const code = path.toLowerCase();
     if (!CODE.test(code)) return null;
     return text.length > 'fileshare://code/'.length + path.length ? { kind: 'code', code, uri: text } : { kind: 'code', code };
   }
   if (text.startsWith('fileshare://peer/')) return { kind: 'card', uri: text };
-  const bare = text.toLowerCase();
+  // As people read it out, or type it.
+  const bare = text.toLowerCase().replace(/\s+/g, '-');
   return CODE.test(bare) ? { kind: 'code', code: bare } : null;
 }

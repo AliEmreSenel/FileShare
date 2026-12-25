@@ -283,7 +283,8 @@ impl Lane {
     }
 
     fn has_room(&self, len: u64) -> bool {
-        self.chunks < PROBE || self.finish(len).is_some_and(|t| t <= AHEAD)
+        self.chunks < PROBE
+            || self.chunks < super::MIN_SERVE_QUEUE && self.finish(len).is_some_and(|t| t <= AHEAD)
     }
 }
 

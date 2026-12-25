@@ -10,10 +10,15 @@ import {
   hashPrefix,
   initialsFor,
   splitSasWords,
-  summarizeTransferPaths, transferStatus, formatLimit } from './format';
+  summarizeTransferPaths, transferStatus, formatLimit, plain } from './format';
 import type { TransferSummary } from './types';
 
 describe('format helpers', () => {
+  it('says what went wrong without words for programmers', () => {
+    expect(plain('Error: invalid params: not a relay pass')).toBe('not a relay pass');
+    expect(plain('Nothing was sent: malformed message: no files. File error: gone')).toBe('Nothing was sent: no files. File error: gone');
+  });
+
   it('formats byte sizes across units', () => {
     expect(formatBytes(0)).toBe('0 B');
     expect(formatBytes(512)).toBe('512 B');

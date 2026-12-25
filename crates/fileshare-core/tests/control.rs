@@ -845,6 +845,40 @@ async fn a_send_still_being_prepared_starts_over_after_a_restart() {
     check_received(&b, &files);
 }
 
+/// What a send that starts over doesn't find any more is named, and can be
+/// sent once it's back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_that_are_gone_after_a_restart_are_named() {
+    let (net, disc, mut a, b, src, files) = setup(&[("one.bin", 3_000_000)]).await;
+    let sent = a
+        .node
+        .start_send(b.node.peer_id(), vec![src.clone()], SendOptions::default());
+    let id = sent.await.unwrap();
+    a.node.shutdown();
+    let away = src.with_file_name("away");
+    std::fs::rename(&src, &away).unwrap();
+    a.restart(&net, &disc).await;
+    let failed = |t: &TransferSummary| matches!(t.status, Status::Failed { .. });
+    let t = wait(&a.node, id, 30, "failed", failed).await;
+    let name = src.file_name().unwrap().to_str().unwrap();
+    assert_eq!(t.files[0].path, name);
+    let Status::Failed { reason } = t.status else {
+        unreachable!()
+    };
+    assert!(
+        reason.contains(name) && !reason.contains("os error"),
+        "{reason}"
+    );
+    std::fs::rename(&away, &src).unwrap();
+    a.node.retry(id).unwrap();
+    let asked = |t: &TransferSummary| t.status == Status::AwaitingDecision;
+    wait(&b.node, id, 30, "offered", asked).await;
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    let done = |t: &TransferSummary| t.status == Status::Completed;
+    wait(&b.node, id, 30, "complete", done).await;
+    check_received(&b, &files);
+}
+
 /// A file that can't be read while preparing fails the send with a reason
 /// that names it; retrying once it's readable sends it.
 #[cfg(unix)]
