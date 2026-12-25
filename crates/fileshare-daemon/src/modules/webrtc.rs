@@ -42,6 +42,10 @@ impl Module for WebRtc {
         // Not connections of its own: a server hands relayed links to a
         // device's latest one, where nobody would take them.
         let Servers(servers) = setup.shared().unwrap_or_default();
+        if servers.is_empty() {
+            tracing::debug!("no server to make WebRTC connections through");
+            return Ok(());
+        }
         let servers = servers.into_iter().map(|(_, client)| client).collect();
         match WebRtcTransport::new(setup.identity.peer_id(), servers, config) {
             Ok(webrtc) => setup.transport(webrtc),

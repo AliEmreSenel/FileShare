@@ -33,7 +33,7 @@ What you get
   - BitTorrent mainline DHT, IPFS Kademlia, and Nostr.
   - Bluetooth LE, between FileShare devices nearby, even without Wi-Fi.
   - Transports: TCP, QUIC with STUN/ICE hole punching and TURN fallback,
-    the WebSocket relay, and WebRTC (in progress).
+    the WebSocket relay, and WebRTC, which browsers have too.
 - **Bluetooth with anything.** Send files to any phone or computer that
   takes "Send via Bluetooth" (OBEX Object Push), and receive from them as
   ordinary offers, on Linux and Windows; Android hands files to the system's
@@ -110,6 +110,7 @@ tcp = true            # direct connections
 quic = true           # QUIC + NAT traversal
 ice = true            # hole punching signalled via the rendezvous server
 relay = true          # fall back to the server's relay
+webrtc = true         # direct connections with browsers
 
 [discovery]
 rendezvous = true

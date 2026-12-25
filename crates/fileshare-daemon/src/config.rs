@@ -239,6 +239,8 @@ pub struct TransportsSection {
     pub turn_servers: Vec<TurnServerEntry>,
     /// Opt-in high-port spraying against symmetric NATs.
     pub allow_port_spray: bool,
+    /// Direct connections with web browsers. They're made through the
+    /// rendezvous servers in use, and don't put any to use.
     pub webrtc: bool,
 }
 
@@ -266,7 +268,7 @@ impl Default for TransportsSection {
             ],
             turn_servers: Vec::new(),
             allow_port_spray: false,
-            webrtc: false,
+            webrtc: true,
         }
     }
 }

@@ -1,7 +1,7 @@
 // The web app against the real binaries: a server, one native device, and a
-// headless Chromium. They pair by code and send files both ways, over WebRTC
-// and then over the server's relay. Halfway through a file the page is
-// reloaded, and it goes on from there.
+// headless Chromium. They pair by code and send files both ways, over WebRTC,
+// over the server's relay, and with both on, as in a new installation. Halfway
+// through a file the page is reloaded, and it goes on from there.
 //
 //   apps/desktop/scripts/build-web.sh
 //   cargo build -p fileshare-server -p fileshare-daemon -p fileshare-cli
@@ -28,8 +28,7 @@ async function over(way) {
   const server = `127.0.0.1:${PORT}`;
   writeFileSync(at('server.toml'), `http_bind = "${server}"\ndata_dir = "${at('data')}"
 [stun]\nenabled = false\n[rendezvous.limits]\nrelay_bytes_per_sec = 200000000\n`);
-  writeFileSync(at('native/config.toml'), `[transports]\ntcp = false\nquic = false\nwebrtc = ${way === 'webrtc'}
-relay = ${way !== 'webrtc'}
+  writeFileSync(at('native/config.toml'), `[transports]\ntcp = false\nquic = false\n${{ webrtc: 'relay = false', 'relay-ws': 'webrtc = false', both: '' }[way]}
 [discovery]\nlan = false\nbluetooth = false\nrendezvous_servers = ["ws://${server}/v2/ws"]\n`);
   const big = randomBytes(SIZE);
   writeFileSync(at('src/big.bin'), big);
@@ -84,7 +83,10 @@ relay = ${way !== 'webrtc'}
       const t = await native(id);
       return t.bytes_done > SIZE / 3 && t;
     }, 60);
-    assert.deepEqual([...new Set(paths.map((p) => p.transport))], [way], JSON.stringify(paths));
+    const used = new Set(paths.map((p) => p.transport));
+    // With both, the relay connects first, and the direct one joins it.
+    if (way === 'both') assert.ok(used.has('webrtc'), JSON.stringify(paths));
+    else assert.deepEqual([...used], [way], JSON.stringify(paths));
     const before = (await native(id)).status;
     await page.reload();
     await arrives('big.bin', 30);
@@ -112,4 +114,4 @@ relay = ${way !== 'webrtc'}
   }
 }
 
-for (const way of process.argv.length > 2 ? process.argv.slice(2) : ['webrtc', 'relay-ws']) await over(way);
+for (const way of process.argv.length > 2 ? process.argv.slice(2) : ['webrtc', 'relay-ws', 'both']) await over(way);

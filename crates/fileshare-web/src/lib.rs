@@ -70,7 +70,6 @@ async fn up(around: Around) -> Result<(), Box<dyn std::error::Error + Send + Syn
     if !config_path.exists() {
         let mut config = DaemonConfig::default();
         config.discovery.rendezvous_servers = vec![around.server];
-        config.transports.webrtc = true;
         config.save(&config_path)?;
     }
     std::fs::create_dir_all(&downloads)?;

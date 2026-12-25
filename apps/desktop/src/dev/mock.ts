@@ -46,7 +46,7 @@ const data: Record<string, unknown> = {
   ],
   get_config: {
     node: { display_name: 'Ali’s iPhone', download_dir: null, chunk_size: 0, max_inflight: 0, keep_partial_on_cancel: false, max_sessions_per_peer: 1 },
-    transports: { tcp: true, tcp_bind: '', quic: true, quic_bind: '', relay: true, webrtc: false },
+    transports: { tcp: true, tcp_bind: '', quic: true, quic_bind: '', relay: true, webrtc: true },
     discovery: { lan: true, rendezvous: true, rendezvous_servers: ['wss://fs.myc.li'], mainline: true, kad: false, nostr: true, nostr_relays: [] },
     relay: { serve: 'off' },
     mailbox: { enabled: false, max_bytes: 1048576 },

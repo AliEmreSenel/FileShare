@@ -19,7 +19,7 @@ use peer::make;
 
 use async_trait::async_trait;
 use fileshare_core::{
-    transport::{Address, Link, LinkInfo, Listener, Transport},
+    transport::{Address, Link, LinkInfo, Listener, Transport, LAST_RESORT},
     Error, PeerId, Result,
 };
 use fileshare_rendezvous::client::RendezvousClient;
@@ -364,6 +364,13 @@ impl Transport for WebRtcTransport {
             id: hex::encode(id),
         })?;
         self.0.connect(permit, route, rx, None).await
+    }
+
+    /// A dial takes messages through a server and several sockets, so not
+    /// where a plain one gets there. Next to a relay, the engine adds this
+    /// path by itself.
+    fn address_priority(&self, _: &Address) -> i32 {
+        LAST_RESORT
     }
 
     async fn listen(&self) -> Result<Box<dyn Listener>> {

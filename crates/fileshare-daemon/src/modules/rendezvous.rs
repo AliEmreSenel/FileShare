@@ -37,7 +37,6 @@ impl Module for Rendezvous {
             || cfg.transports.relay
             || cfg.mailbox.enabled
             || cfg.transports.ice
-            || cfg.transports.webrtc
             || !cfg.relay.use_relays.is_empty()
             || cfg.relay.find_relays
     }

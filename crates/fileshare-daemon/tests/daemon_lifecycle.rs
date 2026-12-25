@@ -688,22 +688,16 @@ async fn modules_connect_fileshare_devices_and_sign_for_this_one() {
     daemons.iter().for_each(|d| d.shutdown());
 }
 
-/// A server hands relayed links to a device's latest connection, so all that
-/// goes through a server has to share one.
-#[tokio::test]
-async fn one_connection_per_server() {
+/// How many connections to its server a daemon opens, with these settings.
+async fn connections(settings: &str) -> usize {
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path().join("daemon.toml");
     let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = server.local_addr().unwrap();
-    std::fs::write(
-        &cfg,
-        format!(
-            "[discovery]\nlan = false\nbluetooth = false\nrendezvous_servers = [\"ws://{addr}/v2/ws\"]\n\n\
-             [transports]\nwebrtc = true\nstun_servers = []\n[mailbox]\nenabled = true\n"
-        ),
-    )
-    .unwrap();
+    let found = format!(
+        "[discovery]\nlan = false\nbluetooth = false\nrendezvous_servers = [\"ws://{addr}/v2/ws\"]\n"
+    );
+    std::fs::write(&cfg, found + settings).unwrap();
     let _daemon = fileshare_daemon::start_embedded(fileshare_daemon::DaemonOptions {
         config_path: cfg,
         state_dir: Some(dir.path().join("state")),
@@ -716,8 +710,26 @@ async fn one_connection_per_server() {
     })
     .await
     .unwrap();
-    // It doesn't answer, so nobody gives up and connects again either.
-    let _first = server.accept().await.unwrap();
-    let second = tokio::time::timeout(Duration::from_millis(700), server.accept()).await;
-    assert!(second.is_err(), "another connection to the same server");
+    // It doesn't answer, so nobody gives up and connects again.
+    let mut open = Vec::new();
+    while let Ok(next) = tokio::time::timeout(Duration::from_secs(2), server.accept()).await {
+        open.push(next.unwrap());
+    }
+    open.len()
+}
+
+/// A server hands relayed links to a device's latest connection, so all that
+/// goes through a server has to share one.
+#[tokio::test]
+async fn one_connection_per_server() {
+    let all = "[transports]\nstun_servers = []\n[mailbox]\nenabled = true\n";
+    assert_eq!(connections(all).await, 1);
+}
+
+/// WebRTC is on unless it's turned off, and doesn't bring servers back that
+/// are.
+#[tokio::test]
+async fn no_connection_to_a_server_not_in_use() {
+    let local = "rendezvous = false\n[transports]\nrelay = false\n";
+    assert_eq!(connections(local).await, 0);
 }
