@@ -53,6 +53,8 @@ type Open =
 
 let memory: WebAssembly.Memory;
 let root: FileSystemDirectoryHandle;
+/** Which file is about to take another's place, if one is. */
+let moving: FileSystemSyncAccessHandle;
 const picked: Folder = new Map();
 const stored = new Map<string, Stored>();
 const open = new Map<number, Open>([
@@ -98,7 +100,8 @@ self.onmessage = ({ data }: MessageEvent<FilesStart | { port: MessagePort }>) =>
         await all.removeEntry('fileshare-downloads', { recursive: true }).catch(() => {});
         root = await all.getDirectoryHandle('fileshare', { create: true });
         // Not every browser that has files here can also write to them.
-        (await dataOf(await root.getFileHandle('.try', { create: true }))).close();
+        moving = await dataOf(await root.getFileHandle('.moving', { create: true }));
+        await finishMove();
         (self as unknown as Worker).postMessage(null);
       } catch (e) {
         (self as unknown as Worker).postMessage(`This browser can't keep files here: ${e}`);
@@ -235,6 +238,61 @@ type Movable = FileSystemFileHandle & {
   move?(to: FileSystemDirectoryHandle, name: string): Promise<void>;
 };
 
+function note(move: [string, string] | null) {
+  moving.truncate(0);
+  if (move) moving.write(encoder.encode(JSON.stringify(move)), { at: 0 });
+  moving.flush();
+}
+
+/** What the last tab didn't get done. */
+async function finishMove() {
+  const noted = new Uint8Array(moving.getSize());
+  moving.read(noted, { at: 0 });
+  let move: [string, string] | null = null;
+  try {
+    move = JSON.parse(decoder.decode(noted));
+  } catch {
+    // It wasn't noted to the end, so nothing was done yet.
+  }
+  if (move) {
+    try {
+      await replace(...move);
+    } catch (e) {
+      // Or all of it was done.
+      if (codeOf(e) !== NOT_THERE) throw e;
+    }
+  }
+  note(null);
+}
+
+/** In steps, each of which can be the last: `from` is there until `to` is. */
+async function replace(from: string, to: string) {
+  const handle = (await find(from)) as Movable;
+  const [parent, name] = split(to);
+  const dir = await folder(parent);
+  if (handle.move) {
+    await dir.removeEntry(name).catch((e) => {
+      if (codeOf(e) !== NOT_THERE) throw e;
+    });
+    await handle.move(dir, name);
+    return;
+  }
+  const whole = await handle.getFile();
+  const target = await dataOf(await dir.getFileHandle(name, { create: true }));
+  try {
+    target.truncate(0);
+    const EACH = 4 << 20;
+    for (let at = 0; at < whole.size; at += EACH) {
+      target.write(new Uint8Array(reader.readAsArrayBuffer(whole.slice(at, at + EACH))), { at });
+    }
+    target.flush();
+  } finally {
+    target.close();
+  }
+  const [before, was] = split(from);
+  await (await folder(before)).removeEntry(was);
+}
+
 async function moveFile(from: string, to: string) {
   const handle = (await find(from)) as Movable;
   const [parent, name] = split(to);
@@ -249,18 +307,11 @@ async function moveFile(from: string, to: string) {
     if (!handle.move) throw new Error('not in this browser');
     await handle.move(dir, name);
   } catch {
-    // Some browsers don't move a file onto another, or not at all.
-    const whole = await handle.getFile();
-    const target = await dataOf(await dir.getFileHandle(name, { create: true }));
-    target.truncate(0);
-    const EACH = 4 << 20;
-    for (let at = 0; at < whole.size; at += EACH) {
-      target.write(new Uint8Array(reader.readAsArrayBuffer(whole.slice(at, at + EACH))), { at });
-    }
-    target.flush();
-    target.close();
-    const [before, was] = split(from);
-    await (await folder(before)).removeEntry(was);
+    // Some browsers don't move a file onto another, or not at all. If the tab
+    // is closed before it's done, the rest is done at the next start.
+    note([from, to]);
+    await replace(from, to);
+    note(null);
   }
   if (file) {
     stored.delete(from);

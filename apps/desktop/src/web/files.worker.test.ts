@@ -1,0 +1,204 @@
+import { expect, test, vi } from 'vitest';
+
+/** A tab that's closed does nothing any more. */
+class Closed extends Error {}
+/** How much it still changes before that. */
+let left = Infinity;
+function change(half: () => void, all: () => void) {
+  if (left <= 0) throw new Closed();
+  // Before it, in the middle of it, or after it.
+  if (--left === 0) throw new Closed();
+  half();
+  if (--left === 0) throw new Closed();
+  all();
+}
+
+class Failed extends Error {
+  constructor(readonly name: string) {
+    super(name);
+  }
+}
+
+const none = () => {};
+
+class FakeFile {
+  readonly kind = 'file';
+  data = new Uint8Array();
+  open = false;
+  constructor(
+    public dir: FakeFolder,
+    public name: string,
+  ) {}
+
+  getFile = async () => ({
+    size: this.data.length,
+    slice: (from: number, to: number) => this.data.slice(from, to),
+  });
+
+  createSyncAccessHandle = async () => {
+    if (this.open) throw new Failed('NoModificationAllowedError');
+    this.open = true;
+    return {
+      getSize: () => this.data.length,
+      read: (to: Uint8Array, { at }: { at: number }) => {
+        const part = this.data.subarray(at, at + to.length);
+        to.set(part);
+        return part.length;
+      },
+      write: (from: Uint8Array, { at }: { at: number }) => {
+        const all = from.slice();
+        const put = (part: Uint8Array) => {
+          const data = new Uint8Array(Math.max(this.data.length, at + part.length));
+          data.set(this.data);
+          data.set(part, at);
+          this.data = data;
+        };
+        change(
+          () => put(all.subarray(0, all.length / 2)),
+          () => put(all),
+        );
+        return all.length;
+      },
+      truncate: (size: number) => change(none, () => (this.data = this.data.slice(0, size))),
+      flush: none,
+      close: () => (this.open = false),
+    };
+  };
+
+  /** What browsers differ in: whether they do it, also if `name` is there. */
+  move?: (dir: FakeFolder, name: string) => Promise<void> = async (dir, name) => {
+    if (this.open || dir.has.get(name)?.open) throw new Failed('NoModificationAllowedError');
+    if (browser === 'moves elsewhere' && dir.has.has(name)) throw new Failed('UnknownError');
+    change(none, () => {
+      this.dir.has.delete(this.name);
+      dir.has.set(name, this);
+      [this.dir, this.name] = [dir, name];
+    });
+  };
+}
+
+class FakeFolder {
+  readonly kind = 'directory';
+  readonly open = false;
+  has = new Map<string, FakeFile | FakeFolder>();
+
+  private async get(name: string, kind: string, make: () => FakeFile | FakeFolder, create = false) {
+    if (!this.has.has(name) && create) change(none, () => this.has.set(name, make()));
+    const there = this.has.get(name);
+    if (!there) throw new Failed('NotFoundError');
+    if (there.kind !== kind) throw new Failed('TypeMismatchError');
+    return there;
+  }
+  getFileHandle(name: string, how?: { create: boolean }) {
+    const make = () => {
+      const file = new FakeFile(this, name);
+      if (browser === 'never moves') delete file.move;
+      return file;
+    };
+    return this.get(name, 'file', make, how?.create);
+  }
+  getDirectoryHandle(name: string, how?: { create: boolean }) {
+    return this.get(name, 'directory', () => new FakeFolder(), how?.create);
+  }
+  removeEntry = async (name: string) => {
+    if (!this.has.has(name)) throw new Failed('NotFoundError');
+    change(none, () => this.has.delete(name));
+  };
+}
+
+let browser: 'moves' | 'moves elsewhere' | 'never moves';
+let disk: FakeFolder;
+
+/** The program in a tab, with its files. */
+async function openTab() {
+  // The browser closes what the last one had open.
+  const closed = (dir: FakeFolder) => {
+    for (const it of dir.has.values()) it instanceof FakeFolder ? closed(it) : (it.open = false);
+  };
+  closed(disk);
+  vi.resetModules();
+  const said = vi.fn();
+  const worker: { onmessage?: (e: unknown) => void; postMessage: typeof said } = { postMessage: said };
+  vi.stubGlobal('self', worker);
+  vi.stubGlobal('navigator', { storage: { getDirectory: async () => disk } });
+  vi.stubGlobal('FileReaderSync', class {
+    readAsArrayBuffer = (part: Uint8Array) => part;
+  });
+  await import('./files.worker');
+
+  const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+  worker.onmessage!({ data: { memory } });
+  await vi.waitFor(() => expect(said).toHaveBeenCalled(), { interval: 0 });
+  expect(said).toHaveBeenLastCalledWith(null);
+  const port: { onmessage?: (e: unknown) => void } = {};
+  worker.onmessage!({ data: { port } });
+
+  const ask = async (call: string, ...args: (number | bigint)[]) => {
+    const answer = new Int32Array(new SharedArrayBuffer(8));
+    port.onmessage!({ data: { call, args, answer } });
+    await vi.waitFor(() => expect(answer[0]).toBe(1), { interval: 0 });
+    return answer[1];
+  };
+  const put = (at: number, text: string) => {
+    const bytes = new TextEncoder().encode(text);
+    new Uint8Array(memory.buffer).set(bytes, at);
+    return [at, bytes.length] as const;
+  };
+  const must = async (code: Promise<number>) => {
+    if ((await code) !== 0) throw new Failed('not saved');
+  };
+  /** As `write_atomic` does it. */
+  const save = async (name: string, text: string) => {
+    const [temporary, CREATE, EMPTY] = [`.${name}.tmp0`, 1, 8];
+    await must(ask('path_open', 3, 0, ...put(100, temporary), CREATE | EMPTY, 0n, 0n, 0, 0));
+    const fd = new DataView(memory.buffer).getUint32(0, true);
+    const [at, length] = put(300, text);
+    new DataView(memory.buffer).setUint32(8, at, true);
+    new DataView(memory.buffer).setUint32(12, length, true);
+    await must(ask('fd_write', fd, 8, 1, 0));
+    await must(ask('fd_sync', fd));
+    await must(ask('fd_close', fd));
+    await must(ask('path_rename', 3, ...put(100, temporary), 3, ...put(200, name)));
+  };
+  return { save };
+}
+
+const there = (name: string) => {
+  const file = (disk.has.get('fileshare') as FakeFolder).has.get(name) as FakeFile | undefined;
+  return file && new TextDecoder().decode(file.data);
+};
+
+// Settings, contacts and transfers are saved like this. In whichever moment the
+// tab is closed, and again while the next one starts, one of the two is there,
+// and it's the new one if the program was told so.
+test.each(['moves', 'moves elsewhere', 'never moves'] as const)(
+  "what's saved survives closing the tab, in a browser that %s",
+  async (which) => {
+    browser = which;
+    vi.spyOn(console, 'error').mockImplementation(none);
+    let [done, times] = [false, 0];
+    for (let first = 1; !done; first++) {
+      for (let second = 1; ; second++, times++) {
+        disk = new FakeFolder();
+        left = Infinity;
+        await (await openTab()).save('settings', 'the old ones');
+
+        const tab = await openTab();
+        left = first;
+        done = await tab.save('settings', 'new').then(() => true, () => false);
+
+        left = second;
+        const opens = await openTab().then(() => true, () => false);
+        left = Infinity;
+        if (!opens) await openTab();
+        const is = there('settings');
+        expect(done ? ['new'] : ['the old ones', 'new'], `${first} ${second}`).toContain(is);
+
+        await (await openTab()).save('settings', 'newer');
+        expect(there('settings')).toBe('newer');
+        if (opens) break;
+      }
+    }
+    expect(times).toBeGreaterThan(10);
+  },
+);
