@@ -62,7 +62,7 @@ fn who(t: &TransferSummary) -> String {
     match name(t) {
         Some(name) => name.to_string(),
         None if t.peer_fingerprint.starts_with("bluetooth://") => "a Bluetooth device".to_string(),
-        None if t.peer_fingerprint.contains("://") => "a device nearby".to_string(),
+        None if t.peer_fingerprint.contains("://") => "a device".to_string(),
         None => format!(
             "device {}",
             t.peer_fingerprint.get(..6).unwrap_or(&t.peer_fingerprint)

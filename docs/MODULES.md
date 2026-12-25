@@ -420,7 +420,9 @@ means something to the module only.
   FileShare tells others, as it does with its own addresses, until the module
   stops.
 - FileShare dials such an address with `module.dial`, when nothing better
-  connects. `{"door": door}` opens the module's end of the connection.
+  connects. With `"direct": true` in `module.json` (since 1.1), which says that
+  the module's connections go straight to the other device and not through
+  someone's server, it does so along with its own. `{"door": door}` opens the module's end of the connection.
 - The other side hands its end over with `module.link`.
 - One that finds out that someone it knows runs FileShare adds them with
   `peers.add` and that address.

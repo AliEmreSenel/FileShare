@@ -386,7 +386,10 @@ pub fn run() {
     #[cfg(not(target_os = "ios"))]
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
+    // For lib/api.ts. A browser's name says less, and not always the truth.
+    let os = format!("window.__FILESHARE_OS__ = {:?};", std::env::consts::OS);
     let mut builder = tauri::Builder::default()
+        .append_invoke_initialization_script(os)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_deep_link::init());

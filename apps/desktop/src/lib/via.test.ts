@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { canPause, changers, peerLabel, seedOf, transferVia } from './via';
-import type { Module } from './types';
+import { canPause, changers, peerLabel, seedOf, transferVia, waysToConnect } from './via';
+import type { AppConfig, Module } from './types';
 
 const mail: Module = {
   id: 'mail',
@@ -54,6 +54,17 @@ describe('via', () => {
     const ids = (toModule: boolean) => changers(all, toModule).map((m) => m.id);
     expect(ids(false)).toEqual(['photos', 'secret']);
     expect(ids(true)).toEqual(['photos']);
+  });
+
+  it('has a switch for every part that connects, and only those there are', () => {
+    const own = (id: string, type: Module['type']): Module => ({ ...mail, id, type, name: id.toUpperCase(), built_in: true });
+    const all = [own('lan', 'discovery'), own('ice', 'transport'), own('new', 'transport'), own('relay', 'service'), mail];
+    const cfg = { discovery: { lan: true, kad: true }, transports: { ice: false, relay: true, tcp_bind: '' } };
+    const groups = waysToConnect(all, cfg as unknown as AppConfig);
+    expect(groups.map((g) => g.map((s) => [s.key, s.on]))).toEqual([
+      [['discovery.lan', true]],
+      [['transports.ice', false], ['transports.relay', true]],
+    ]);
   });
 
   it('pauses what can be paused', () => {

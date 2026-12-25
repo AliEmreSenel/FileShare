@@ -77,7 +77,11 @@ impl ServeStatus {
     }
     pub fn record_discovered(&self, entry: DiscoveredRelay) {
         self.update(|s| {
-            if let Some(prev) = s.discovered.iter_mut().find(|d| d.url == entry.url) {
+            let key = entry.peer_id;
+            let same = |d: &&mut DiscoveredRelay| {
+                d.url == entry.url || (key.is_some() && d.peer_id == key)
+            };
+            if let Some(prev) = s.discovered.iter_mut().find(same) {
                 *prev = entry;
             } else {
                 s.discovered.push(entry);
@@ -123,40 +127,32 @@ fn access_label(a: RelayAccess) -> &'static str {
     }
 }
 
+/// Where others find this relay.
+#[cfg(any(feature = "discovery-nostr", feature = "discovery-lan"))]
 fn announce_urls(public_url: Option<&str>, listen: Option<SocketAddr>) -> Vec<String> {
-    let mut urls = Vec::new();
-    if let Some(u) = public_url {
-        let u = u.trim();
-        if u.starts_with("wss://") || u.starts_with("ws://") || u.starts_with("quic://") {
-            urls.push(u.to_string());
-        }
+    let public = public_url.map(str::trim).filter(|u| {
+        let schemes = ["wss://", "ws://", "quic://"];
+        schemes.iter().any(|s| u.starts_with(s))
+    });
+    if let Some(u) = public {
+        return vec![u.to_string()];
     }
-    if urls.is_empty() {
-        if let Some(addr) = listen {
-            let ip = if addr.ip().is_unspecified() {
-                std::net::UdpSocket::bind("0.0.0.0:0")
-                    .ok()
-                    .and_then(|s| {
-                        s.connect("192.0.2.1:80")
-                            .ok()
-                            .and_then(|_| s.local_addr().ok())
-                    })
-                    .map(|a| a.ip())
-                    .filter(|ip| !ip.is_unspecified())
-            } else {
-                Some(addr.ip())
-            };
-            if let Some(ip) = ip {
-                let host = if ip.is_ipv6() {
-                    format!("[{ip}]:{}", addr.port())
-                } else {
-                    format!("{ip}:{}", addr.port())
-                };
-                urls.push(format!("wss://{host}/v2/ws"));
-            }
+    let Some(addr) = listen else {
+        return Vec::new();
+    };
+    let ips = match addr.ip() {
+        // All of ours, the one the system prefers first.
+        ip if ip.is_unspecified() => {
+            let all = fileshare_core::interface::interfaces()
+                .into_iter()
+                .flat_map(|i| i.ips);
+            all.filter(|ip| ip.is_ipv4() || addr.is_ipv6()).collect()
         }
-    }
-    urls
+        ip => vec![ip],
+    };
+    let at = ips.into_iter().map(|ip| SocketAddr::new(ip, addr.port()));
+    let urls = at.map(|a| format!("wss://{a}/v2/ws"));
+    urls.take(fileshare_discovery::MAX_RELAY_URLS).collect()
 }
 
 /// Start serving per `relay.serve`. The status handle also reports
@@ -542,14 +538,20 @@ async fn discover_inner(
 
     let self_id = identity.peer_id();
     let list: Vec<Candidate> = candidates.into_values().collect();
-    let mut probed = Vec::new();
+    // One has several addresses: the one that answers first is the best.
+    let mut probed: Vec<(DiscoveredRelay, Limits)> = Vec::new();
+    let mut add = |entry: DiscoveredRelay, limits| {
+        if !probed.iter().any(|(p, _)| p.peer_id == entry.peer_id) {
+            status.record_discovered(entry.clone());
+            probed.push((entry, limits));
+        }
+    };
     let mut set: tokio::task::JoinSet<Option<(DiscoveredRelay, Limits)>> =
         tokio::task::JoinSet::new();
     for c in list {
         while set.len() >= 8 {
             if let Some(Ok(Some((entry, limits)))) = set.join_next().await {
-                status.record_discovered(entry.clone());
-                probed.push((entry, limits));
+                add(entry, limits);
             }
         }
         set.spawn(async move {
@@ -590,8 +592,7 @@ async fn discover_inner(
     }
     while let Some(res) = set.join_next().await {
         if let Ok(Some((entry, limits))) = res {
-            status.record_discovered(entry.clone());
-            probed.push((entry, limits));
+            add(entry, limits);
         }
     }
     probed
@@ -614,7 +615,7 @@ pub async fn find(
     let directory = fileshare_discovery::relay_directory::RelayDirectory::new()
         .map_err(|e| tracing::warn!("relay directory unavailable: {e}"))
         .ok();
-    let mut using: Vec<(String, fileshare_core::transport::Address)> = Vec::new();
+    let mut using: Vec<(String, PeerId, fileshare_core::transport::Address)> = Vec::new();
     let mut delay = Duration::from_secs(10);
     loop {
         tokio::select! {
@@ -631,15 +632,15 @@ pub async fn find(
         // Drop relays that went away or stopped accepting us.
         let mut changed = false;
         let mut kept = Vec::new();
-        let mut seen_urls = HashSet::new();
-        for (url, addr) in using.drain(..) {
+        let mut seen = HashSet::new();
+        for (url, key, addr) in using.drain(..) {
             let ok = match pool.home_clients().into_iter().find(|c| c.url() == url) {
                 Some(c) => matches!(c.relay_usage().await, Ok(u) if u.authorized),
                 None => false,
             };
             if ok {
-                seen_urls.insert(url.clone());
-                kept.push((url, addr));
+                seen.insert(key);
+                kept.push((url, key, addr));
             } else {
                 pool.remove(&url);
                 node.remove_advertised_address(&addr);
@@ -667,10 +668,7 @@ pub async fn find(
                 if using.len() >= max {
                     break;
                 }
-                if seen_urls.contains(&entry.url) {
-                    continue;
-                }
-                let Some(key) = entry.peer_id else {
+                let Some(key) = entry.peer_id.filter(|key| !seen.contains(key)) else {
                     continue;
                 };
                 let worth_trying = match limits.relay_access {
@@ -707,8 +705,8 @@ pub async fn find(
                     let addr = pool.address_via(&client);
                     node.add_advertised_address(addr.clone());
                     tracing::info!(url = %entry.url, relay = %key, source = %entry.source, "using discovered relay");
-                    seen_urls.insert(entry.url.clone());
-                    using.push((entry.url, addr));
+                    seen.insert(key);
+                    using.push((entry.url, key, addr));
                     changed = true;
                 } else {
                     pool.remove(&entry.url);
@@ -718,7 +716,7 @@ pub async fn find(
         if changed {
             node.announce().await;
         }
-        status.update(|s| s.using = using.iter().map(|(u, _)| u.clone()).collect());
+        status.update(|s| s.using = using.iter().map(|(u, ..)| u.clone()).collect());
     }
 }
 
@@ -727,6 +725,24 @@ mod tests {
     use super::*;
     use crate::config::RelayServe;
     use fileshare_rendezvous::client::{ClientConfig, RendezvousClient};
+
+    #[cfg(any(feature = "discovery-nostr", feature = "discovery-lan"))]
+    #[test]
+    fn says_every_address_it_answers_at() {
+        let at = |listen: &str| announce_urls(None, Some(listen.parse().unwrap()));
+        assert_eq!(at("[2001:db8::1]:7"), ["wss://[2001:db8::1]:7/v2/ws"]);
+        assert_eq!(at("127.0.0.1:7"), ["wss://127.0.0.1:7/v2/ws"]);
+        let named = announce_urls(Some(" wss://me.example/v2/ws "), None);
+        assert_eq!(named, ["wss://me.example/v2/ws"]);
+        let ours: Vec<_> = fileshare_core::interface::interfaces()
+            .into_iter()
+            .flat_map(|i| i.ips)
+            .collect();
+        let some = |all: usize| all.min(fileshare_discovery::MAX_RELAY_URLS);
+        assert_eq!(at("[::]:7").len(), some(ours.len()));
+        let v4 = ours.iter().filter(|ip| ip.is_ipv4());
+        assert_eq!(at("0.0.0.0:7").len(), some(v4.count()));
+    }
 
     #[tokio::test]
     async fn peer_relay_serves_tls_wss_and_enforces_pinning() {

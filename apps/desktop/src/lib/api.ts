@@ -162,12 +162,16 @@ export function baseName(path: string): string {
   }
 }
 
-export const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+/** The system the app runs on, as Rust calls it (src-tauri/src/lib.rs). */
+const os = (globalThis as { __FILESHARE_OS__?: string }).__FILESHARE_OS__;
+const isIOS = os === 'ios';
+export const isMac = os === 'macos';
+
+/** A phone or tablet. A browser only says how it's used. */
+export const isMobile = isWeb ? matchMedia('(pointer: coarse)').matches : isIOS || os === 'android';
 
 /** Android's file dialog can't pick a folder. */
-export const canPickFolder = !/Android/i.test(navigator.userAgent);
-
-const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+export const canPickFolder = isWeb ? 'webkitdirectory' in HTMLInputElement.prototype : os !== 'android';
 
 export async function pickFilesOrFolders(
   directory: boolean,

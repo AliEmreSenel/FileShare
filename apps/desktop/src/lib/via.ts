@@ -2,7 +2,7 @@
 // other side runs something else), or FileShare over a module (both run
 // FileShare and found each other through it).
 import { writable } from 'svelte/store';
-import type { Module, TransferSummary } from './types';
+import type { AppConfig, Module, TransferSummary } from './types';
 
 export const modules = writable<Module[]>([]);
 
@@ -52,3 +52,24 @@ export const changers = (all: Module[], toModule: boolean) =>
       m.always !== undefined &&
       (m.capabilities.includes('prepare') || (!toModule && m.capabilities.includes('pack'))),
   );
+
+export interface Switch {
+  /** The setting it changes. */
+  key: string;
+  on: boolean;
+  title: string;
+  detail: string;
+}
+
+/** The parts of this FileShare that find devices and connect to them, for the
+ * settings: those with a switch of their own. */
+export function waysToConnect(modules: Module[], cfg: Pick<AppConfig, 'discovery' | 'transports'>): Switch[][] {
+  const switches = (section: 'discovery' | 'transports', type: Module['type']): Switch[] => {
+    const all: Record<string, unknown> = { ...cfg[section] };
+    return modules
+      .filter((m) => m.built_in && m.type === type && typeof all[m.id] === 'boolean')
+      .map((m) => ({ key: `${section}.${m.id}`, on: all[m.id] === true, title: m.name, detail: m.description }));
+  };
+  const relay = { key: 'transports.relay', on: cfg.transports.relay, title: 'Relays', detail: 'When nothing else works.' };
+  return [switches('discovery', 'discovery'), [...switches('transports', 'transport'), relay]];
+}
