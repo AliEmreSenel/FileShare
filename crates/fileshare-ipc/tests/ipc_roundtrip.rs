@@ -564,7 +564,9 @@ async fn the_app_reconnects_when_the_daemon_restarts() {
 
     // Events from the new daemon reach the old subscription.
     let stranger = Identity::generate().peer_id();
-    second.peers_block(stranger, true).await.unwrap();
+    let trusts = serde_json::json!({ "peer": stranger, "verified": true });
+    let trusts = serde_json::from_value(trusts).unwrap();
+    second.peers_update(trusts).await.unwrap();
     let ev = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Ok(Event::PeerUpdated { peer }) = events.recv().await {

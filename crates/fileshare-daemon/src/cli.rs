@@ -47,8 +47,14 @@ fn init_logging(
 
     let stderr_layer = fmt::layer().with_writer(std::io::stderr).with_target(false);
 
-    if std::fs::create_dir_all(log_dir).is_ok() {
-        let appender = tracing_appender::rolling::daily(log_dir, "fileshared.log");
+    let appender = || {
+        tracing_appender::rolling::Builder::new()
+            .rotation(tracing_appender::rolling::Rotation::DAILY)
+            .filename_prefix("fileshared.log")
+            .max_log_files(14)
+            .build(log_dir)
+    };
+    if let (Ok(()), Ok(appender)) = (std::fs::create_dir_all(log_dir), appender()) {
         let (non_blocking, guard) = tracing_appender::non_blocking(appender);
         let file_layer = fmt::layer().with_ansi(false).with_writer(non_blocking);
         tracing_subscriber::registry()
@@ -89,7 +95,10 @@ pub async fn cli_main(extra: Vec<Arc<dyn Module>>) {
         keychain: args.state_dir.is_none(),
         bundled_modules: None,
         state_dir: args.state_dir,
-        download_dir: args.download_dir,
+        // It's saved in transfers, which go on from wherever that's started.
+        download_dir: args
+            .download_dir
+            .map(|dir| std::path::absolute(&dir).unwrap_or(dir)),
         socket: args.socket,
         tcp_bind: args.listen,
         display_name: args.name,

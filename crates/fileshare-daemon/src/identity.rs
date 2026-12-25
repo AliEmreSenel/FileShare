@@ -33,24 +33,14 @@ pub fn delete_identity_keychain(account: &str) {
     keychain::delete(account);
     #[cfg(target_os = "android")]
     android_keystore::delete(account);
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        windows,
-        target_os = "android"
-    )))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", windows, target_os = "android")))]
     let _ = account;
 }
 
 /// The key at `path`, made if there's none anywhere, given the copy that's
 /// `kept` elsewhere. It's to be kept there too, unless it's the same.
 #[cfg_attr(
-    not(any(
-        target_os = "macos",
-        target_os = "ios",
-        windows,
-        target_os = "android"
-    )),
+    not(any(target_os = "macos", target_os = "ios", windows, target_os = "android")),
     allow(dead_code)
 )]
 fn with_copy(path: &Path, kept: Option<[u8; 32]>) -> Result<Identity> {

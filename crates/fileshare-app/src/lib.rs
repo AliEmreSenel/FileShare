@@ -227,7 +227,12 @@ impl App {
     /// the app's own preferences. Hand both to the daemon, once.
     pub async fn migrate_gui_prefs(&self) {
         // Turned off before the daemon showed notifications itself.
-        self.share_notify_switches(false).await;
+        if !self.prefs.read().unwrap().notify_shared {
+            self.share_notify_switches(false).await;
+            let mut prefs = self.prefs.write().unwrap();
+            prefs.notify_shared = true;
+            let _ = prefs.save(&self.prefs_path);
+        }
         let (hidden, mailbox) = {
             let prefs = self.prefs.read().unwrap();
             (prefs.hidden_peers.clone(), prefs.mailbox_opt_in)

@@ -12,6 +12,7 @@ use fileshare_tui::{
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::broadcast::error::RecvError;
 
 #[derive(Debug, Parser)]
 #[command(name = "fileshare-tui", version, about = "FileShare v2 Terminal UI")]
@@ -133,6 +134,8 @@ async fn refresh_all(app: &mut App, b: &Arc<dyn Backend>) {
     }
 }
 
+type Then = Box<dyn FnOnce(&mut App) + Send>;
+
 async fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     b: Arc<dyn Backend>,
@@ -142,6 +145,11 @@ async fn run_loop(
     let mut app = App::new(embedded, download_dir);
     refresh_all(&mut app, &b).await;
     let mut ev_rx = b.subscribe().await.map_err(|e| e.to_string())?;
+    let mut up = b.connection_state();
+    // Something may have been missed.
+    let mut stale = false;
+    // What comes of the things that may take long: nothing waits for them.
+    let (done, mut results) = tokio::sync::mpsc::unbounded_channel::<Then>();
 
     let (key_tx, mut key_rx) = tokio::sync::mpsc::unbounded_channel();
     std::thread::spawn(move || loop {
@@ -162,14 +170,34 @@ async fn run_loop(
 
         let action = tokio::select! {
             _ = tick.tick() => {
-                if let Ok(transfers) = b.transfers_list().await {
-                    app.update_transfers(transfers);
+                app.tick();
+                if std::mem::take(&mut stale) {
+                    refresh_all(&mut app, &b).await;
                 }
                 Action::None
             }
+            Ok(()) = async {
+                match &mut up {
+                    Some(up) => up.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                stale = up.as_ref().is_some_and(|up| *up.borrow());
+                if !stale {
+                    app.set_toast("FileShare isn't running any more. Waiting for it…", true);
+                }
+                Action::None
+            }
+            Some(then) = results.recv() => {
+                then(&mut app);
+                stale = true;
+                Action::None
+            }
             ev = ev_rx.recv() => {
-                if let Ok(ev) = ev {
-                    app.on_event(ev);
+                match ev {
+                    Ok(ev) => app.on_event(ev),
+                    Err(RecvError::Lagged(_)) => stale = true,
+                    Err(RecvError::Closed) => return Err("FileShare has ended.".into()),
                 }
                 Action::None
             }
@@ -228,13 +256,16 @@ async fn run_loop(
                 }
                 refresh_all(&mut app, &b).await;
             }
-            Action::Send { to, paths, message } => match b.send(to, paths, message).await {
-                Ok(id) => {
-                    app.set_toast(format!("Offer sent: {id}"), false);
-                    refresh_all(&mut app, &b).await;
-                }
-                Err(e) => app.set_toast(format!("Send failed: {e}"), true),
-            },
+            Action::Send { to, paths, message } => {
+                let (b, done) = (b.clone(), done.clone());
+                tokio::spawn(async move {
+                    let sent = b.send(to, paths, message).await;
+                    let _ = done.send(Box::new(move |app| match sent {
+                        Ok(id) => app.set_toast(format!("Offer sent: {id}"), false),
+                        Err(e) => app.set_toast(format!("Send failed: {e}"), true),
+                    }));
+                });
+            }
             Action::ToggleVerify { peer, verified } => {
                 let params = app.apply_update_params(peer, Some(verified), None);
                 if let Err(e) = b.peers_update(params).await {
@@ -258,18 +289,25 @@ async fn run_loop(
                 }
                 Err(e) => app.set_toast(format!("Code creation failed: {e}"), true),
             },
-            Action::PairCode { code } => match b.code_pair(code).await {
-                Ok(peer) => {
-                    app.modal = None;
-                    app.set_toast(format!("Paired & verified {}", peer.fingerprint()), false);
-                    refresh_all(&mut app, &b).await;
-                }
-                Err(e) => {
-                    if let Some(Modal::CodePair(ref mut c)) = app.modal {
-                        c.status_line = Some(format!("Failed: {e}"));
-                    }
-                }
-            },
+            Action::PairCode { code } => {
+                let (b, done) = (b.clone(), done.clone());
+                tokio::spawn(async move {
+                    let paired = b.code_pair(code).await;
+                    let _ = done.send(Box::new(move |app| match (paired, &mut app.modal) {
+                        (Ok(peer), modal) => {
+                            if matches!(modal, Some(Modal::CodePair(_))) {
+                                *modal = None;
+                            }
+                            let who = peer.fingerprint();
+                            app.set_toast(format!("Paired & verified {who}"), false);
+                        }
+                        (Err(e), Some(Modal::CodePair(c))) => {
+                            c.status_line = Some(format!("Failed: {e}"));
+                        }
+                        (Err(e), _) => app.set_toast(format!("Pairing failed: {e}"), true),
+                    }));
+                });
+            }
             Action::LoadMyQr => match b.qr_mine().await {
                 Ok(uri) => {
                     if let Some(Modal::CodePair(ref mut c)) = app.modal {

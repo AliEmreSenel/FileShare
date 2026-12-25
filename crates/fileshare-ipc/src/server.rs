@@ -106,8 +106,12 @@ impl IpcServer {
                 )));
             }
             if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                // One that's there may be for others too.
+                if !parent.exists() {
+                    std::fs::create_dir_all(parent)?;
+                    let private = std::fs::Permissions::from_mode(0o700);
+                    let _ = std::fs::set_permissions(parent, private);
+                }
             }
             if path.exists() {
                 let alive = tokio::time::timeout(

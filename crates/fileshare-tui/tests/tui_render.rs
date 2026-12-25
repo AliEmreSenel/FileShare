@@ -1,4 +1,4 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use fileshare_core::{
     discovery::PeerRecord,
     engine::{FileSummary, TransferSummary},
@@ -371,4 +371,17 @@ fn renders_identities_modal_and_emits_actions() {
         Action::None
     );
     assert!(app.modal.is_none());
+}
+
+/// Windows tells of letting go of a key as well.
+#[test]
+fn letting_go_of_a_key_does_nothing() {
+    let mut app = App::new(false, PathBuf::from("/tmp"));
+    let mut key = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+    let before = app.focus;
+    app.handle_key(key);
+    assert_ne!(app.focus, before);
+    key.kind = KeyEventKind::Release;
+    app.handle_key(key);
+    assert_ne!(app.focus, before);
 }

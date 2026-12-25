@@ -1403,11 +1403,18 @@ async fn handle_config(b: Arc<dyn Backend>, cmd: ConfigCmd, json: bool) -> Resul
         }
         ConfigSub::Set { key, value } => {
             let parsed_val: serde_json::Value =
-                serde_json::from_str(&value).unwrap_or(serde_json::Value::String(value));
-            let val = b
-                .config_set(key, parsed_val)
-                .await
-                .map_err(|e| e.to_string())?;
+                serde_json::from_str(&value).unwrap_or_else(|_| value.clone().into());
+            // A name may look like a number.
+            let val = match b.config_set(key.clone(), parsed_val.clone()).await {
+                Err(e)
+                    if e.to_rpc_code_and_message().0 == codes::INVALID_PARAMS
+                        && !parsed_val.is_string() =>
+                {
+                    b.config_set(key, value.into()).await
+                }
+                val => val,
+            };
+            let val = val.map_err(|e| e.to_string())?;
             if json {
                 print_json(&val)?;
             } else {
@@ -1478,12 +1485,6 @@ async fn handle_receive(
                 return Ok(());
             }
         }
-        let back = async {
-            match &mut up {
-                Some(up) => up.changed().await,
-                None => std::future::pending().await,
-            }
-        };
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 if !json {
@@ -1492,7 +1493,7 @@ async fn handle_receive(
                 return Err(STOPPED);
             }
             // Something may have come while the service was restarted.
-            _ = back => known = list().await.unwrap_or_default(),
+            _ = connection_changes(&mut up) => known = list().await.unwrap_or_default(),
             ev = ev_rx.recv() => match ev {
                 Ok(Event::OfferReceived { transfer } | Event::TransferUpdated { transfer }) => {
                     known = vec![transfer];
@@ -1537,6 +1538,17 @@ async fn handle_receive(
     wait_one_shot_transfer(b, offer.id, json, detach).await
 }
 
+/// The service is gone, or back.
+async fn connection_changes(up: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    let changed = match up {
+        Some(up) => up.changed().await.is_ok(),
+        None => false,
+    };
+    if !changed {
+        std::future::pending().await
+    }
+}
+
 /// How long to wait for a service that's gone.
 const GIVE_UP: Duration = Duration::from_secs(60);
 
@@ -1549,6 +1561,7 @@ async fn wait_one_shot_transfer(
     json: bool,
     detach: bool,
 ) -> Result<(), Undone> {
+    let removed = || Undone::from(format!("{id} isn't there any more: it was removed."));
     let mut ev_rx = b.subscribe().await.map_err(|e| e.to_string())?;
     let pb = if !json {
         let initial = b.transfers_get(id).await.map_err(|e| e.to_string())?;
@@ -1563,6 +1576,9 @@ async fn wait_one_shot_transfer(
     };
 
     let mut poll = tokio::time::interval(Duration::from_millis(250));
+    // Events tell everything, unless some were missed.
+    let mut ask = true;
+    let mut up = b.connection_state();
     let mut lost = None;
     loop {
         let t = tokio::select! {
@@ -1589,13 +1605,17 @@ async fn wait_one_shot_transfer(
                 }
                 return Err(STOPPED);
             }
-            _ = poll.tick() => match b.transfers_get(id).await {
+            _ = connection_changes(&mut up) => {
+                ask = true;
+                continue;
+            }
+            _ = poll.tick(), if ask => match b.transfers_get(id).await {
                 Ok(t) => {
-                    lost = None;
+                    (lost, ask) = (None, false);
                     t
                 }
                 Err(e) if e.to_rpc_code_and_message().0 == codes::NOT_FOUND => {
-                    return Err(format!("{id} isn't there any more: it was removed.").into());
+                    return Err(removed());
                 }
                 // The service may be restarting.
                 Err(e) => {
@@ -1615,7 +1635,12 @@ async fn wait_one_shot_transfer(
                     continue;
                 }
                 Ok(Event::TransferUpdated { transfer }) if transfer.id == id => transfer,
-                Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                Ok(Event::TransferRemoved { id: gone }) if gone == id => return Err(removed()),
+                Ok(_) => continue,
+                Err(RecvError::Lagged(_)) => {
+                    ask = true;
+                    continue;
+                }
                 Err(RecvError::Closed) => return Err(IpcError::Closed.to_string().into()),
             }
         };

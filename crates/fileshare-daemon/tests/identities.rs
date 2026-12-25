@@ -4,7 +4,10 @@ use fileshare_core::{manifest::TransferId, Identity};
 use fileshare_daemon::{start_embedded, DaemonOptions, EmbeddedDaemon};
 use fileshare_ipc::Backend;
 use serde_json::json;
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 async fn start(dir: &Path) -> EmbeddedDaemon {
     let config = dir.join("config.toml");
@@ -64,16 +67,17 @@ async fn each_goes_on_with_its_own_transfers() {
     std::fs::write(&file, "something").unwrap();
     let ann = Identity::generate().peer_id();
     let send = async |daemon: &EmbeddedDaemon, by: &str| -> TransferId {
-        let of = json!({"from_identity": by, "to": ann, "paths": [&file]});
-        let id = call(daemon, "send", of).await["id"].take();
-        let id = serde_json::from_value(id).unwrap();
-        // It's on disk.
-        for _ in 0..100 {
-            let all = daemon.backend.transfers_list().await.unwrap();
-            if all.iter().any(|t| t.id == id) {
+        let what = json!({"from_identity": by, "to": ann, "paths": [&file]});
+        let what = serde_json::from_value(what).unwrap();
+        let id = daemon.backend.send_as(what).await.unwrap();
+        // Until it's read, only what was asked for is on disk.
+        for _ in 0..200 {
+            let dirs = ["", "identities/work/state"].map(|dir| state.join(dir));
+            let made = |dir: &PathBuf| dir.join("transfers").join(id.to_string()).exists();
+            if dirs.iter().any(made) {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         id
     };
@@ -119,12 +123,17 @@ async fn each_goes_on_with_its_own_transfers() {
     as_they_were();
 
     // With an identity go its transfers, and no others.
+    let as_me = json!({"peer": ann, "preferred_identity": "default"});
+    let as_me = serde_json::from_value(as_me).unwrap();
+    daemon.backend.peers_update(as_me).await.unwrap();
     call(&daemon, "set_default", json!({"slug": "work"})).await;
     stop(daemon);
     let daemon = start(tmp.path()).await;
     there(&daemon, &[mine, works, later]).await;
     call(&daemon, "delete", json!({"slug": "default"})).await;
     there(&daemon, &[works, later]).await;
+    let known = daemon.backend.peers_list().await.unwrap();
+    assert!(known.iter().all(|p| p.preferred_identity.is_none()));
     stop(daemon);
     assert_eq!(owner(&mine), (false, false));
     let daemon = start(tmp.path()).await;

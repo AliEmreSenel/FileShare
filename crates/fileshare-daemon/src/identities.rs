@@ -24,7 +24,7 @@ use fileshare_core::{
     store::{now_secs, write_atomic, FsStore, PeerEntry, StateStore},
     Identity,
 };
-use fileshare_ipc::{embedded::known_as, IdentityBackend, IpcError, MethodHandler, Result};
+use fileshare_ipc::{IdentityBackend, IpcError, MethodHandler, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -551,7 +551,7 @@ impl IdentityManager {
 
     fn create(&self, slug: Option<String>, label: String) -> Result<Value> {
         let label = label.trim().to_string();
-        if label.is_empty() || label.len() > 64 {
+        if label.is_empty() || label.chars().count() > 64 {
             return Err(IpcError::InvalidParams(
                 "identity label must be 1..=64 characters".into(),
             ));
@@ -591,7 +591,7 @@ impl IdentityManager {
 
     fn rename(&self, slug: String, label: String) -> Result<Value> {
         let label = label.trim().to_string();
-        if label.is_empty() || label.len() > 64 {
+        if label.is_empty() || label.chars().count() > 64 {
             return Err(IpcError::InvalidParams(
                 "identity label must be 1..=64 characters".into(),
             ));
@@ -648,6 +648,15 @@ impl IdentityManager {
             }
             if let Err(e) = self.clear(&slug) {
                 tracing::warn!(%slug, "some of this identity is still there: {e}");
+            }
+            // Nothing can be sent as this one any more.
+            for contact in self.primary_node.peers() {
+                let theirs = contact.preferred_identity.as_deref() == Some(slug.as_str());
+                if let Some(peer) = contact.peer.filter(|_| theirs) {
+                    let _ = self
+                        .primary_node
+                        .set_peer(peer, |c| c.preferred_identity = None);
+                }
             }
         }
         Ok(json!({ "deleted": slug }))
@@ -746,55 +755,6 @@ impl MethodHandler for IdentityManager {
                     "expected {\"slug\": \"...\"}".into(),
                 )),
             },
-            "identities.send" => {
-                #[derive(Deserialize)]
-                struct Params {
-                    #[serde(default)]
-                    from_identity: Option<String>,
-                    to: String,
-                    paths: Vec<PathBuf>,
-                    #[serde(default)]
-                    message: Option<String>,
-                    #[serde(default)]
-                    modules: Option<Vec<String>>,
-                }
-                let p: Params = serde_json::from_value(params)
-                    .map_err(|e| IpcError::InvalidParams(e.to_string()))?;
-                if p.paths.is_empty() {
-                    return Err(IpcError::InvalidParams("paths cannot be empty".into()));
-                }
-                let peer_id = if let Ok(id) = p.to.trim().parse::<PeerId>() {
-                    id
-                } else {
-                    known_as(&self.primary_node.peers(), p.to.trim())?.ok_or_else(|| {
-                        IpcError::NotFound(format!("unknown target peer {:?}", p.to))
-                    })?
-                };
-                let contact = self
-                    .primary_node
-                    .peers()
-                    .into_iter()
-                    .find(|c| c.peer == Some(peer_id));
-                let opts = SendOptions {
-                    message: p.message,
-                    chunk_size: None,
-                    modules: p.modules,
-                };
-                let tid = match self
-                    .send_as(
-                        p.from_identity.as_deref(),
-                        peer_id,
-                        contact,
-                        p.paths.clone(),
-                        opts.clone(),
-                    )
-                    .await
-                {
-                    Some(res) => res?,
-                    None => self.primary_node.start_send(peer_id, p.paths, opts).await?,
-                };
-                Ok(json!({ "id": tid }))
-            }
             other => Err(IpcError::NotFound(format!("unknown method {other:?}"))),
         }
     }

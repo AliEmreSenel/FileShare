@@ -4,7 +4,9 @@ UIs (GUI, TUI, CLI) talk to `fileshared` over a local socket:
 
 * Unix: `$XDG_RUNTIME_DIR/fileshare/daemon.sock`, falling back to
   `<state dir>/daemon.sock`, mode 0600.
-* Windows: the named pipe `\\.\pipe\fileshare-<username>`.
+* Windows: a named pipe with a random name.
+
+Where it is stands in `<state dir>/daemon.addr` while it runs.
 
 The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 `id`. Notifications from the daemon have no `id` and use the method

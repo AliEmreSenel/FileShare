@@ -19,6 +19,9 @@ pub struct GuiPrefs {
     pub notify_offers: bool,
     /// Show OS notification when a transfer finishes.
     pub notify_completions: bool,
+    /// The service knows of these two: it shows notifications itself.
+    #[serde(default)]
+    pub notify_shared: bool,
 }
 
 impl Default for GuiPrefs {
@@ -28,6 +31,7 @@ impl Default for GuiPrefs {
             mailbox_opt_in: false,
             notify_offers: true,
             notify_completions: true,
+            notify_shared: false,
         }
     }
 }

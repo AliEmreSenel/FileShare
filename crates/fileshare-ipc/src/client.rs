@@ -274,10 +274,6 @@ impl Drop for IpcBackend {
 }
 
 impl IpcBackend {
-    pub async fn connect_default() -> Result<Self> {
-        Self::connect(Endpoint::default_local()).await
-    }
-
     pub async fn connect(endpoint: Endpoint) -> Result<Self> {
         Self::connect_with_config(endpoint, IpcClientConfig::default()).await
     }

@@ -21,6 +21,7 @@ pub struct FileSummary {
     pub accepted: bool,
     pub bytes_done: u64,
     /// Receiver: where this file will be (or was) written.
+    #[serde(default, with = "crate::store::path::option")]
     pub destination: Option<PathBuf>,
     pub complete: bool,
     /// Why this file could not be sent, if it could not.
@@ -93,6 +94,7 @@ pub struct TransferSummary {
     pub parts: Option<PartsSummary>,
     pub bytes_total: u64,
     pub bytes_done: u64,
+    #[serde(default, with = "crate::store::path::option")]
     pub dest_dir: Option<PathBuf>,
     /// Paths currently carrying this transfer (direct/relayed, transport).
     pub paths: Vec<LinkInfo>,
@@ -183,6 +185,7 @@ pub enum Event {
     FileCompleted {
         id: TransferId,
         index: u32,
+        #[serde(with = "crate::store::path")]
         path: PathBuf,
     },
     /// It's off the list.

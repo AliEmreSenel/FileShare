@@ -5,7 +5,7 @@ use fileshare_core::{
     engine::{Event, TransferSummary},
     id::PeerId,
     manifest::TransferId,
-    store::{FilePriority, PeerEntry, RateLimits},
+    store::{path, FilePriority, PeerEntry, RateLimits},
     transport::Address,
 };
 use serde::{Deserialize, Deserializer, Serialize};
@@ -232,6 +232,7 @@ pub struct TransferIdParams {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendParams {
     pub to: String,
+    #[serde(with = "path::all")]
     pub paths: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
@@ -254,7 +255,11 @@ pub struct AcceptParams {
     pub id: TransferId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<u32>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "path::option"
+    )]
     pub dest_dir: Option<PathBuf>,
 }
 
@@ -312,6 +317,24 @@ where
     Deserialize::deserialize(de).map(Some)
 }
 
+/// Another one, or none any more. Its name may be no text.
+mod folder {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(
+        to: &Option<Option<PathBuf>>,
+        s: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        path::option::serialize(&to.clone().flatten(), s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<Option<Option<PathBuf>>, D::Error> {
+        path::option::deserialize(d).map(Some)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeersUpdateParams {
     #[serde(deserialize_with = "de_peer_id")]
@@ -322,11 +345,7 @@ pub struct PeersUpdateParams {
     pub verified: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_accept: Option<bool>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_double_option"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "folder")]
     pub dest_dir: Option<Option<PathBuf>>,
     #[serde(
         default,
@@ -419,3 +438,48 @@ pub struct ConfigSetParams {
 pub type TransfersListResult = Vec<TransferSummary>;
 pub type PeersListResult = Vec<PeerEntry>;
 pub type PeersNearbyResult = Vec<PeerRecord>;
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    /// The names of some files aren't text.
+    #[test]
+    fn a_name_that_isnt_text() {
+        fn same<T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(it: T) {
+            let there = serde_json::to_string(&it).unwrap();
+            assert_eq!(serde_json::from_str::<T>(&there).unwrap(), it);
+        }
+        let text = PathBuf::from("/a/b");
+        let odd = PathBuf::from(std::ffi::OsString::from_vec(b"/a/Caf\xe9".into()));
+        same(SendParams {
+            paths: vec![text.clone(), odd.clone()],
+            ..Default::default()
+        });
+        for dir in [None, Some(text), Some(odd)] {
+            same(AcceptParams {
+                id: TransferId([1; 16]),
+                files: None,
+                dest_dir: dir.clone(),
+            });
+            let update = |dest_dir| PeersUpdateParams {
+                peer: PeerId([1; 32]),
+                name: None,
+                verified: None,
+                auto_accept: None,
+                dest_dir,
+                preferred_identity: None,
+                limits: None,
+            };
+            same(update(Some(dir.clone())));
+            same(update(None));
+            serde_json::to_string(&Event::FileCompleted {
+                id: TransferId([1; 16]),
+                index: 0,
+                path: dir.unwrap_or_default(),
+            })
+            .unwrap();
+        }
+    }
+}

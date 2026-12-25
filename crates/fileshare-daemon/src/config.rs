@@ -672,9 +672,15 @@ serve = \"off\"
         assert_eq!(file(), changed.replace("131072", "65536"));
         set("node.upload_limit", serde_json::Value::Null);
         set("discovery.lan", false.into());
-        set("discovery.rendezvous_servers", serde_json::json!(["wss://a", "wss://b"]));
+        set(
+            "discovery.rendezvous_servers",
+            serde_json::json!(["wss://a", "wss://b"]),
+        );
         let end = "\n[discovery]\nlan = false\nrendezvous_servers = [\"wss://a\", \"wss://b\"]\n";
-        assert_eq!(file(), before.replace("upload_limit = 7 # for now\n", "") + end);
+        assert_eq!(
+            file(),
+            before.replace("upload_limit = 7 # for now\n", "") + end
+        );
         let mut read = DaemonConfig::load_or_default(&path).unwrap();
         read.node.state_dir = Some("/tmp/other".into());
         let all = |c: &DaemonConfig| toml::Table::try_from(c).unwrap();

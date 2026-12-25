@@ -1,6 +1,6 @@
 //! TUI application state, key handling, speed/ETA tracking, and backend actions.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use fileshare_core::{
     discovery::PeerRecord,
     engine::{Event, TransferSummary},
@@ -443,6 +443,15 @@ impl App {
         }
     }
 
+    /// Time passes: what stands still gets slower.
+    pub fn tick(&mut self) {
+        let now = Instant::now();
+        for t in &self.transfers {
+            let speed = self.speeds.entry(t.id).or_default();
+            speed.update(t.bytes_done, now);
+        }
+    }
+
     pub fn on_event(&mut self, ev: Event) {
         let now = Instant::now();
         match ev {
@@ -524,6 +533,10 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
+        // Windows tells of letting go as well.
+        if key.kind == KeyEventKind::Release {
+            return Action::None;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Action::Quit;
         }

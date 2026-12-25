@@ -62,13 +62,19 @@ fn write(path: &Path, data: &[u8], durable: bool) -> Result<()> {
         how.write(true).create(true).truncate(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
-        let mut f = how.open(&tmp)?;
-        f.write_all(data)?;
-        if durable {
-            f.sync_all()?;
+        let written = how.open(&tmp).and_then(|mut f| {
+            f.write_all(data)?;
+            if durable {
+                f.sync_all()?;
+            }
+            drop(f);
+            std::fs::rename(&tmp, path)
+        });
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
         }
     }
-    std::fs::rename(&tmp, path)?;
     #[cfg(unix)]
     if let Some(d) = durable.then(|| std::fs::File::open(dir).ok()).flatten() {
         let _ = d.sync_all();
@@ -104,13 +110,42 @@ pub mod path {
         })
     }
 
+    #[derive(Serialize, Deserialize)]
+    #[serde(transparent)]
+    pub struct One(#[serde(with = "self")] pub PathBuf);
+
+    /// One, or none.
+    pub mod option {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(path: &Option<PathBuf>, s: S) -> Result<S::Ok, S::Error> {
+            path.clone().map(One).serialize(s)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PathBuf>, D::Error> {
+            Ok(Option::<One>::deserialize(d)?.map(|p| p.0))
+        }
+    }
+
+    /// Each one, or none.
+    pub mod options {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(all: &[Option<PathBuf>], s: S) -> Result<S::Ok, S::Error> {
+            s.collect_seq(all.iter().map(|p| p.clone().map(One)))
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            d: D,
+        ) -> Result<Vec<Option<PathBuf>>, D::Error> {
+            let all = Vec::<Option<One>>::deserialize(d)?;
+            Ok(all.into_iter().map(|p| p.map(|p| p.0)).collect())
+        }
+    }
+
     /// Many of them.
     pub mod all {
         use super::*;
-
-        #[derive(Serialize, Deserialize)]
-        #[serde(transparent)]
-        struct One(#[serde(with = "super")] PathBuf);
 
         pub fn serialize<S: Serializer>(paths: &[PathBuf], s: S) -> Result<S::Ok, S::Error> {
             s.collect_seq(paths.iter().map(|p| One(p.clone())))
@@ -274,10 +309,12 @@ pub struct TransferRecord {
     #[serde(with = "path::all")]
     pub sources: Vec<PathBuf>,
     /// Receiver: directory files are placed under.
+    #[serde(default, with = "crate::store::path::option")]
     pub dest_dir: Option<PathBuf>,
     /// Receiver: accepted file indices.
     pub accepted: Vec<u32>,
     /// Receiver: final path of each finished file (index-aligned with manifest).
+    #[serde(with = "path::options")]
     pub finished: Vec<Option<PathBuf>>,
     /// Files that could not be sent, with the reason. They no longer hold
     /// up the rest of the transfer.
@@ -309,7 +346,11 @@ pub struct TransferRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modules: Vec<String>,
     /// Sender: the folder of files that modules made for this transfer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "path::option"
+    )]
     pub made: Option<PathBuf>,
     /// Of a transfer in parts: what came before this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -362,7 +403,7 @@ pub enum FilePriority {
     High,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PeerEntry {
     pub peer: Option<PeerId>,
     pub name: Option<String>,
@@ -376,6 +417,7 @@ pub struct PeerEntry {
     /// Offers from this peer are accepted without prompting.
     pub auto_accept: bool,
     /// Where auto-accepted files go (default: download dir).
+    #[serde(default, with = "crate::store::path::option")]
     pub dest_dir: Option<PathBuf>,
     /// Preferred local identity slug for outbound sends to this contact.
     #[serde(default, skip_serializing_if = "Option::is_none")]

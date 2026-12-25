@@ -963,6 +963,8 @@ impl Node {
         e.addresses.truncate(32);
         if before != (e.name.clone(), e.addresses.clone()) {
             let _ = self.save_peers(&mut st);
+            drop(st);
+            self.emit(Event::PeerUpdated { peer: rec.peer });
         }
     }
 
@@ -992,13 +994,21 @@ impl Node {
     /// count, but aren't saved yet.
     pub fn set_peer(&self, peer: PeerId, f: impl FnOnce(&mut PeerEntry)) -> Result<()> {
         let mut st = self.inner.st.lock().unwrap();
+        let new = !st.peers.contains_key(&peer);
         let e = st.peers.entry(peer).or_insert_with(|| PeerEntry {
             peer: Some(peer),
             ..Default::default()
         });
+        let before = e.clone();
         f(e);
         e.peer = Some(peer);
-        self.save_peers(&mut st)
+        if *e == before && !new && !st.unsaved_peers {
+            return Ok(());
+        }
+        let saved = self.save_peers(&mut st);
+        drop(st);
+        self.emit(Event::PeerUpdated { peer });
+        saved
     }
 
     /// Forget a contact: its name, addresses, trust and settings. Its
@@ -1032,7 +1042,6 @@ impl Node {
                 let _ = s.close.send(true);
             }
         }
-        self.emit(Event::PeerUpdated { peer });
         saved
     }
 

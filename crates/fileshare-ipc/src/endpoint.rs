@@ -20,18 +20,6 @@ impl Endpoint {
         Self::Pipe(name.into())
     }
 
-    /// Resolve the default local IPC endpoint per `docs/IPC.md`:
-    /// - Unix: `$XDG_RUNTIME_DIR/fileshare/daemon.sock`, falling back to `<state dir>/daemon.sock`
-    /// - Windows: `\\.\pipe\fileshare-<username>`
-    pub fn default_local() -> Self {
-        default_endpoint_with_state(&fileshare_core::engine::default_dirs("fileshare").0)
-    }
-
-    /// Resolve the default endpoint given an explicit state directory fallback.
-    pub fn default_endpoint_with_state(state_dir: &Path) -> Self {
-        default_endpoint_with_state(state_dir)
-    }
-
     pub fn from_user_arg(s: &str) -> Self {
         #[cfg(windows)]
         {
@@ -51,25 +39,17 @@ impl Endpoint {
 /// Longest Unix socket path accepted on every supported platform.
 pub const MAX_UNIX_SOCKET_PATH: usize = 100;
 
+/// Where the service listens, unless it's told where. Others find it by
+/// [`crate::lock::endpoint_of`].
+///
+/// - Unix: `$XDG_RUNTIME_DIR/fileshare/daemon.sock`, or `<state dir>/daemon.sock`
+/// - Windows: a pipe with a name nobody else can guess, and so not take
 pub fn default_endpoint_with_state(state_dir: &Path) -> Endpoint {
     #[cfg(windows)]
     {
         let _ = state_dir;
-        let user = std::env::var("USERNAME")
-            .ok()
-            .filter(|u| !u.trim().is_empty())
-            .unwrap_or_else(|| "user".to_string());
-        let sanitized: String = user
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        Endpoint::Pipe(format!(r"\\.\pipe\fileshare-{sanitized}"))
+        let name = fileshare_core::manifest::TransferId::random();
+        Endpoint::Pipe(format!(r"\\.\pipe\fileshare-{name}"))
     }
     #[cfg(not(windows))]
     {
