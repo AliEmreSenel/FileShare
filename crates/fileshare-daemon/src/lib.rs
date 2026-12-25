@@ -196,6 +196,8 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut cfg = DaemonConfig::load_or_default(&opts.config_path)?;
+    // Another folder is another device, with a key of its own.
+    let keychain = opts.keychain && (opts.state_dir.is_some() || cfg.node.state_dir.is_none());
     if let Some(s) = opts.state_dir {
         cfg.node.state_dir = Some(s);
     }
@@ -220,7 +222,7 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
     })?;
 
     let (id_catalog, primary_slug, identity) =
-        identities::load_default_identity_for_daemon(&state_dir, opts.keychain)?;
+        identities::load_default_identity_for_daemon(&state_dir, keychain)?;
     let mut node_cfg = cfg.to_node_config();
     node_cfg.state_dir = identities::transfers_of(&state_dir, &primary_slug);
     let store = FsStore::open(&node_cfg.state_dir)?.peers_in(&state_dir);

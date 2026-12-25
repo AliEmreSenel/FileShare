@@ -77,9 +77,8 @@ keyring = { version = "3", features = ["windows-native"] }
 windows = { version = "0.62", features = ["Networking_Connectivity", "Win32_System_Com"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-keyring = { version = "3", default-features = false, features = ["async-secret-service", "async-io", "crypto-rust"] }
 # NetworkManager's metered verdict (src/metered.rs) and notifications
-# (src/notify.rs); same zbus as keyring.
+# (src/notify.rs).
 zbus = { version = "4", default-features = false, features = ["async-io"] }
 url.workspace = true
 

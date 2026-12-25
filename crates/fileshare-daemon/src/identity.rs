@@ -1,11 +1,12 @@
 //! Where the device key lives. The key is the device's identity on every
 //! transport and to every contact, so losing it means re-adding everyone.
 //!
-//! It is always kept in `<state>/identity.key` (mode 0600). With
-//! [`crate::DaemonOptions::keychain`], it is also kept in the system keychain
-//! on macOS, iOS, Windows, and Linux (Secret Service with file fallback), and
-//! the keychain copy wins: on iOS it outlives deleting and reinstalling the app,
-//! which wipes the state directory.
+//! It is always kept in `<state>/identity.key` (mode 0600), next to the
+//! contacts who know it. With [`crate::DaemonOptions::keychain`], a copy is
+//! kept in the system keychain on macOS, iOS, Windows, and Android, for when
+//! the file is gone: on iOS it outlives deleting and reinstalling the app,
+//! which wipes the state directory. On Linux it would add nothing, and
+//! starting would wait for someone to unlock it.
 
 use fileshare_core::{Identity, Result};
 use std::path::Path;
@@ -15,7 +16,7 @@ pub fn load_identity(path: &Path, keychain: bool) -> Result<Identity> {
 }
 
 pub fn load_identity_named(path: &Path, account: &str, keychain: bool) -> Result<Identity> {
-    #[cfg(any(target_os = "macos", target_os = "ios", windows, target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", windows))]
     if keychain {
         return keychain::load(path, account);
     }
@@ -28,7 +29,7 @@ pub fn load_identity_named(path: &Path, account: &str, keychain: bool) -> Result
 }
 
 pub fn delete_identity_keychain(account: &str) {
-    #[cfg(any(target_os = "macos", target_os = "ios", windows, target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", windows))]
     keychain::delete(account);
     #[cfg(target_os = "android")]
     android_keystore::delete(account);
@@ -36,16 +37,43 @@ pub fn delete_identity_keychain(account: &str) {
         target_os = "macos",
         target_os = "ios",
         windows,
-        target_os = "linux",
         target_os = "android"
     )))]
     let _ = account;
 }
 
+/// The key at `path`, made if there's none anywhere, given the copy that's
+/// `kept` elsewhere. It's to be kept there too, unless it's the same.
+#[cfg_attr(
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        windows,
+        target_os = "android"
+    )),
+    allow(dead_code)
+)]
+fn with_copy(path: &Path, kept: Option<[u8; 32]>) -> Result<Identity> {
+    let here = std::fs::read(path);
+    match (&here, kept) {
+        // What's there can't be used.
+        (Ok(here), Some(kept)) if here.len() != kept.len() => {
+            let _ = std::fs::rename(path, path.with_extension("key.damaged"));
+        }
+        (Err(e), Some(_)) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Identity::load_or_create(path),
+    }
+    let id = Identity::from_seed(kept.expect("checked above"));
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    fileshare_core::store::write_atomic(path, &id.seed())?;
+    Ok(id)
+}
+
 /// Android: the seed is sealed with an AES key that never leaves the
-/// Android Keystore (`KeystoreBridge` in the app, called over JNI). As with
-/// the other keychains the sealed copy wins and the key file is restored
-/// from it. Without the bridge (tests, a host without it) only the file is used.
+/// Android Keystore (`KeystoreBridge` in the app, called over JNI). Without
+/// the bridge (tests, a host without it) only the file is used.
 #[cfg(target_os = "android")]
 mod android_keystore {
     use super::*;
@@ -134,13 +162,9 @@ mod android_keystore {
     }
 
     pub fn load(path: &Path, account: &str) -> Result<Identity> {
-        if let Some(seed) = unseal(account) {
-            let id = Identity::from_seed(seed);
-            super::restore_file(path, &id);
-            return Ok(id);
-        }
-        let id = Identity::load_or_create(path)?;
-        if !seal(account, &id.seed()) {
+        let kept = unseal(account);
+        let id = with_copy(path, kept)?;
+        if kept != Some(id.seed()) && !seal(account, &id.seed()) {
             tracing::warn!("Android Keystore unavailable; keeping the device key in a file only");
         }
         Ok(id)
@@ -160,7 +184,7 @@ mod android_keystore {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios", windows, target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "ios", windows))]
 mod keychain {
     use super::*;
 
@@ -176,24 +200,19 @@ mod keychain {
                 return Identity::load_or_create(path);
             }
         };
-        match entry.get_secret() {
-            Ok(secret) => match <[u8; 32]>::try_from(secret.as_slice()) {
-                Ok(seed) => {
-                    let id = Identity::from_seed(seed);
-                    super::restore_file(path, &id);
-                    return Ok(id);
-                }
-                Err(_) => tracing::warn!("ignoring a malformed device key in the system keychain"),
-            },
-            Err(keyring::Error::NoEntry) => {}
+        let kept = match entry.get_secret() {
+            Ok(secret) => <[u8; 32]>::try_from(secret.as_slice()).ok(),
+            Err(keyring::Error::NoEntry) => None,
             Err(e) => {
                 tracing::warn!("could not read the system keychain ({e}); using the key file");
                 return Identity::load_or_create(path);
             }
-        }
-        let id = Identity::load_or_create(path)?;
-        if let Err(e) = entry.set_secret(&id.seed()) {
-            tracing::warn!("could not save the device key to the system keychain: {e}");
+        };
+        let id = with_copy(path, kept)?;
+        if kept != Some(id.seed()) {
+            if let Err(e) = entry.set_secret(&id.seed()) {
+                tracing::warn!("could not save the device key to the system keychain: {e}");
+            }
         }
         Ok(id)
     }
@@ -205,53 +224,38 @@ mod keychain {
     }
 }
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    windows,
-    target_os = "linux",
-    target_os = "android"
-))]
-/// Make the file match the keychain (after a reinstall it is missing).
-pub(crate) fn restore_file(path: &Path, id: &Identity) {
-    if let Ok(bytes) = std::fs::read(path) {
-        if bytes.as_slice() == id.seed().as_slice() {
-            return;
-        }
-        let old = path.with_extension("key.replaced");
-        tracing::warn!(
-            "{} differs from the keychain key; moving it to {}",
-            path.display(),
-            old.display()
-        );
-        let _ = std::fs::rename(path, &old);
-    }
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Err(e) = fileshare_core::store::write_atomic(path, &id.seed()) {
-        tracing::warn!("could not write {}: {e}", path.display());
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Contacts know the key in the folder they're in. The copy is for when
+    /// there's none.
     #[test]
-    fn keychain_load_falls_back_gracefully_without_secret_service() {
+    fn the_key_next_to_the_contacts_counts() {
         let dir = tempfile::tempdir().unwrap();
-        let key_path = dir.path().join("identity.key");
-        let acct = format!(
-            "test-ephemeral-{}",
-            fileshare_core::manifest::TransferId::random()
-        );
-        let first = load_identity_named(&key_path, &acct, true).unwrap();
-        assert!(key_path.exists());
-        let second = load_identity_named(&key_path, &acct, true).unwrap();
-        assert_eq!(first.peer_id(), second.peer_id());
-        let direct = Identity::load_or_create(&key_path).unwrap();
-        assert_eq!(first.peer_id(), direct.peer_id());
-        delete_identity_keychain(&acct);
+        let path = dir.path().join("state/identity.key");
+        let [copy, other] = [(); 2].map(|_| Identity::generate().seed());
+        let file = || std::fs::read(&path).unwrap();
+        let key = |kept| {
+            let id = with_copy(&path, kept).unwrap();
+            assert_eq!(id.seed().as_slice(), file());
+            id.seed()
+        };
+        // A new device.
+        let mine = key(None);
+        assert_eq!([key(None), key(Some(mine))], [mine; 2]);
+        // The app was deleted, and is back.
+        std::fs::remove_dir_all(dir.path().join("state")).unwrap();
+        assert_eq!(key(Some(copy)), copy);
+        // The folder is of another device: a backup, say.
+        std::fs::write(&path, other).unwrap();
+        assert_eq!(key(Some(copy)), other);
+
+        std::fs::write(&path, "short").unwrap();
+        assert!(with_copy(&path, None).is_err());
+        assert_eq!(file(), b"short");
+        assert_eq!(key(Some(copy)), copy);
+        let damaged = path.with_extension("key.damaged");
+        assert_eq!(std::fs::read(damaged).unwrap(), b"short");
     }
 }
