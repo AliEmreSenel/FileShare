@@ -132,6 +132,7 @@ mod built {
             };
         dc.lan.enabled = cfg.discovery.lan;
         dc.mainline.enabled = cfg.discovery.mainline;
+        dc.mainline.known_nodes = Some(cfg.resolve_dirs().0.join("dht-nodes"));
         dc.kad.enabled = cfg.discovery.kad;
         dc.nostr.enabled = cfg.discovery.nostr;
         if !cfg.discovery.nostr_relays.is_empty() {

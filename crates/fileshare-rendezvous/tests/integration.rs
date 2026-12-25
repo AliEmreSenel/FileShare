@@ -1351,8 +1351,8 @@ async fn multi_relay_failover_switches_to_backup_hub() {
 
     // Repeated dial failures quarantine hub1 while hub2 stays healthy.
     let hub1_addr = Address::new(format!("relay+ws://{hub1_host}/{}", node_b.peer_id())).unwrap();
-    pool_a.note_dial_outcome(&hub1_addr, false, None);
-    pool_a.note_dial_outcome(&hub1_addr, false, None);
+    let (one, two) = tokio::join!(pool_a.dial(&hub1_addr), pool_a.dial(&hub1_addr));
+    assert!(one.is_err() && two.is_err());
     let after = pool_a.health_snapshot();
     let h1 = after.iter().find(|s| s.url == hub1_ws).unwrap();
     let h2 = after.iter().find(|s| s.url != hub1_ws).unwrap();

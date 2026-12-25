@@ -14,13 +14,40 @@ pub struct Interface {
     pub metered: bool,
 }
 
+/// Whether an address is one of the internet's: the same everywhere.
+pub fn public_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            let [a, b, _, _] = ip.octets();
+            a != 0
+                && a < 224
+                && !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_documentation()
+                && (a != 100 || !(64..=127).contains(&b))
+                && (a != 198 || !(18..=19).contains(&b))
+                && (a != 192 || b != 0 || ip.octets()[2] != 0)
+        }
+        IpAddr::V6(ip) => {
+            let bytes = ip.octets();
+            // The currently assigned IPv6 global-unicast block. Exclude
+            // documentation and transition prefixes.
+            bytes[0] & 0xe0 == 0x20
+                && bytes[..4] != [0x20, 1, 0x0d, 0xb8]
+                && bytes[..4] != [0x20, 1, 0, 0]
+                && bytes[..2] != [0x20, 2]
+        }
+    }
+}
+
 #[cfg(any(not(feature = "tcp"), target_os = "wasi"))]
 pub fn interfaces() -> Vec<Interface> {
     Vec::new()
 }
 
 #[cfg(all(feature = "tcp", not(target_os = "wasi")))]
-pub use with_sockets::{connect, interfaces, name_of, route_to};
+pub use with_sockets::{broadcasts, connect, interfaces, name_of, route_to};
 
 #[cfg(all(feature = "tcp", not(target_os = "wasi")))]
 mod with_sockets {
@@ -58,6 +85,17 @@ mod with_sockets {
         }
         found.sort_by_key(|i| !i.ips.iter().any(|ip| is_preferred(*ip)));
         found
+    }
+
+    /// Our addresses in the networks around, and the one for all in each.
+    pub fn broadcasts() -> Vec<(Ipv4Addr, Option<Ipv4Addr>)> {
+        let all = if_addrs::get_if_addrs().unwrap_or_default().into_iter();
+        let up = all.filter(|i| !matches!(i.oper_status, if_addrs::IfOperStatus::Down));
+        up.filter_map(|i| match i.addr {
+            if_addrs::IfAddr::V4(a) if !a.is_loopback() => Some((a.ip, a.broadcast)),
+            _ => None,
+        })
+        .collect()
     }
 
     /// The address of ours that the system would reach `to` from. Nothing

@@ -8,6 +8,10 @@
 
 use crate::{id::PeerId, transport::Address, Error, Identity, Result};
 use async_trait::async_trait;
+use futures::{
+    stream::{self, BoxStream, FuturesUnordered},
+    Stream, StreamExt,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
 
@@ -181,6 +185,12 @@ pub trait Discovery: Send + Sync + 'static {
         Ok(Vec::new())
     }
 
+    /// Devices as they come: each is there now, and wasn't a moment ago, or
+    /// has something new to say about itself.
+    fn appearing(&self) -> BoxStream<'static, PeerId> {
+        Box::pin(stream::pending())
+    }
+
     /// Whether records published here stay on the local network. Only such
     /// backends get our display name; everything that reaches a server or
     /// a public DHT carries just keys and addresses.
@@ -193,15 +203,28 @@ pub trait Discovery: Send + Sync + 'static {
 #[derive(Clone, Default)]
 pub struct DiscoverySet {
     backends: Vec<Arc<dyn Discovery>>,
+    turns: Vec<Arc<Turn>>,
+}
+
+/// One backend publishes one record after the other: after a change of
+/// networks there are a few, and what's said last has to be what's known.
+#[derive(Default)]
+struct Turn {
+    now: tokio::sync::Mutex<()>,
+    asked: std::sync::atomic::AtomicU64,
 }
 
 impl DiscoverySet {
     pub fn add(&mut self, d: Arc<dyn Discovery>) {
-        self.backends.retain(|b| b.name() != d.name());
+        self.remove(d.name());
         self.backends.push(d);
+        self.turns.push(Arc::default());
     }
     pub fn remove(&mut self, name: &str) {
-        self.backends.retain(|b| b.name() != name);
+        if let Some(at) = self.backends.iter().position(|b| b.name() == name) {
+            self.backends.remove(at);
+            self.turns.remove(at);
+        }
     }
     pub fn names(&self) -> Vec<&'static str> {
         self.backends.iter().map(|b| b.name()).collect()
@@ -210,16 +233,28 @@ impl DiscoverySet {
         &self.backends
     }
 
-    /// Publish `public` everywhere except on local-only backends, which get
-    /// `local` (the same record plus our display name).
+    /// Publish our `record` everywhere: the one for the local network
+    /// (`record(true)`), with our display name, on local-only backends. Each
+    /// asks for it as it gets to it, so that it's the latest.
     pub async fn publish(
         &self,
-        public: &SignedPeerRecord,
-        local: &SignedPeerRecord,
+        record: impl Fn(bool) -> Result<SignedPeerRecord>,
     ) -> Vec<(&'static str, Result<()>)> {
-        let futs = self.backends.iter().map(|b| async move {
-            let rec = if b.local_only() { local } else { public };
-            (b.name(), b.publish(rec).await)
+        use std::sync::atomic::Ordering::SeqCst;
+        let record = &record;
+        let all = self.backends.iter().zip(&self.turns);
+        let futs = all.map(|(b, turn)| async move {
+            let mine = turn.asked.fetch_add(1, SeqCst) + 1;
+            let _turn = turn.now.lock().await;
+            // Someone waits who says more.
+            if turn.asked.load(SeqCst) > mine {
+                return (b.name(), Ok(()));
+            }
+            let published = match record(b.local_only()) {
+                Ok(record) => b.publish(&record).await,
+                Err(e) => Err(e),
+            };
+            (b.name(), published)
         });
         futures::future::join_all(futs).await
     }
@@ -229,6 +264,19 @@ impl DiscoverySet {
     pub async fn lookup(&self, peer: &PeerId) -> Vec<PeerRecord> {
         let futs = self.backends.iter().map(|b| b.lookup(peer));
         merge(first_answers(futs, Some(*peer)).await, Some(*peer))
+    }
+
+    /// Every valid record of `peer` that a backend has, as they answer.
+    pub fn lookups(self, peer: PeerId) -> impl Stream<Item = PeerRecord> {
+        let backends = self.backends.into_iter();
+        let asked = backends.map(|b| async move { b.lookup(&peer).await });
+        let answers = asked.collect::<FuturesUnordered<_>>();
+        answers.flat_map(move |found| {
+            let now = crate::store::now_secs();
+            let records = found.unwrap_or_default().into_iter();
+            let valid = records.filter_map(move |r| r.verify(now).ok());
+            stream::iter(valid.filter(move |r| r.peer == peer))
+        })
     }
 
     pub async fn lookup_nameplate(&self, nameplate: &str) -> Vec<PeerRecord> {
@@ -275,9 +323,8 @@ pub async fn first_answers<F>(
 where
     F: std::future::Future<Output = Result<Vec<SignedPeerRecord>>>,
 {
-    use futures::StreamExt;
     const GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
-    let mut pending: futures::stream::FuturesUnordered<F> = futs.collect();
+    let mut pending: FuturesUnordered<F> = futs.collect();
     let mut found = Vec::new();
     let mut deadline: Option<tokio::time::Instant> = None;
     loop {
@@ -611,7 +658,10 @@ mod tests {
                 continue;
             }
             let peer = id.peer_id();
-            let set = DiscoverySet { backends };
+            let mut set = DiscoverySet::default();
+            for backend in backends {
+                set.backends.push(backend);
+            }
             let found = tokio::time::timeout(Duration::from_secs(12), set.lookup(&peer));
             let found = found.await.unwrap_or_else(|_| panic!("{three:?} hangs"));
             assert_eq!(found.len(), usize::from(should), "{three:?}");

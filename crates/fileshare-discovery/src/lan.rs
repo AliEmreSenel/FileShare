@@ -15,9 +15,10 @@ use fileshare_core::{
     store::now_secs,
     Error, Identity, PeerId, Result,
 };
+use futures::stream::{self, BoxStream};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket},
@@ -26,7 +27,10 @@ use std::{
 };
 use tokio::{
     net::UdpSocket,
-    sync::{watch, Notify},
+    sync::{
+        broadcast::{self, error::RecvError},
+        watch, Notify,
+    },
 };
 
 /// DNS-SD service type advertised on the local network.
@@ -290,10 +294,14 @@ impl Limiter {
 
 #[derive(Clone)]
 struct LanState {
+    /// Devices that weren't there a moment ago, or have a new record.
+    appearing: broadcast::Sender<PeerId>,
+    /// Those that mDNS has, which says when one is gone. It tells of each once.
+    listed: Heard<PeerId, ()>,
     local_record: Option<SignedPeerRecord>,
     local_nameplates: HashMap<String, (SignedPeerRecord, u64)>,
     local_relay: Option<(SignedRelayAnnouncement, u64)>,
-    peers: Heard<PeerId, (SignedPeerRecord, u64)>,
+    peers: Heard<PeerId, (SignedPeerRecord, PeerRecord)>,
     nameplates: Heard<String, SignedPeerRecord>,
     relays: Heard<PeerId, RelayAnnouncement>,
     limiter: Limiter,
@@ -302,6 +310,8 @@ struct LanState {
 impl LanState {
     fn new(min_interval: Duration) -> Self {
         Self {
+            appearing: broadcast::channel(64).0,
+            listed: Heard(HashMap::new()),
             local_record: None,
             local_nameplates: HashMap::new(),
             local_relay: None,
@@ -323,6 +333,22 @@ impl LanState {
         self.local_relay.take_if(|(_, until)| *until <= now);
     }
 
+    /// mDNS has a device, until it says otherwise.
+    fn list(&mut self, peer: PeerId, now: u64, max: usize) {
+        self.listed.add(peer, (), now, u64::MAX, max);
+        if let Some(known) = self.peers.0.get_mut(&peer) {
+            known.until = known.it.1.expires_at;
+        }
+    }
+
+    /// mDNS doesn't have it any more: it's there as long as it's heard.
+    fn unlist(&mut self, peer: &PeerId, ttl: u64) {
+        self.listed.0.remove(peer);
+        if let Some(known) = self.peers.0.get_mut(peer) {
+            known.until = known.until.min(known.at.saturating_add(ttl));
+        }
+    }
+
     /// Something verified was heard on the network, at `now`: whether it is
     /// news about another device, and what to answer.
     fn hear(
@@ -338,12 +364,18 @@ impl LanState {
         let answer = match heard {
             DecodedBeacon::Announce { signed, record } => {
                 let known = self.peers.0.get(&record.peer);
-                if record.peer == me || known.is_some_and(|e| e.it.1 > record.seq) {
+                if record.peer == me || known.is_some_and(|e| e.it.1.seq > record.seq) {
                     return (false, None);
                 }
-                let until = (record.expires_at).min(now.saturating_add(cfg.peer_ttl_secs));
+                if known.is_none_or(|e| e.it.1.seq < record.seq) {
+                    let _ = self.appearing.send(record.peer);
+                }
+                let until = match self.listed.0.contains_key(&record.peer) {
+                    true => record.expires_at,
+                    false => (record.expires_at).min(now.saturating_add(cfg.peer_ttl_secs)),
+                };
                 self.peers
-                    .add(record.peer, (signed, record.seq), now, until, max);
+                    .add(record.peer, (signed, record), now, until, max);
                 return (true, None);
             }
             DecodedBeacon::AnnounceNameplate {
@@ -485,9 +517,16 @@ impl LanDiscovery {
 
         #[cfg(any(target_os = "ios", feature = "dnssd"))]
         let bonjour = if config.enable_mdns {
-            let (st, nt, cfg) = (state.clone(), notify.clone(), config.clone());
+            let (st, nt) = (state.clone(), notify.clone());
+            // They're told of only as often.
+            let cfg = LanConfig {
+                peer_ttl_secs: (config.peer_ttl_secs)
+                    .max(crate::dnssd::Browser::REFRESH.as_secs() * 5 / 2),
+                ..config.clone()
+            };
             let found = move |pairs: Vec<(String, String)>| {
                 handle_txt(
+                    None,
                     pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())),
                     peer_id,
                     &cfg,
@@ -546,6 +585,12 @@ impl LanDiscovery {
                                                 &st,
                                                 &nt,
                                             );
+                                        }
+                                        Ok(ServiceEvent::ServiceRemoved(_, name)) => {
+                                            if let Some(peer) = instance(&name) {
+                                                let mut state = st.lock().unwrap();
+                                                state.unlist(&peer, cfg.peer_ttl_secs);
+                                            }
                                         }
                                         Ok(_) => {}
                                         Err(_) => break,
@@ -951,6 +996,19 @@ impl Discovery for LanDiscovery {
             .collect())
     }
 
+    fn appearing(&self) -> BoxStream<'static, PeerId> {
+        let appearing = self.state.lock().unwrap().appearing.subscribe();
+        Box::pin(stream::unfold(appearing, |mut appearing| async {
+            loop {
+                match appearing.recv().await {
+                    Ok(peer) => return Some((peer, appearing)),
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return None,
+                }
+            }
+        }))
+    }
+
     async fn nearby(&self) -> Result<Vec<SignedPeerRecord>> {
         let now = now_secs();
         let mut g = self.state.lock().unwrap();
@@ -967,11 +1025,18 @@ fn handle_mdns_resolved(
     notify: &Arc<Notify>,
 ) {
     let pairs = info.get_properties().iter().map(|p| (p.key(), p.val_str()));
-    handle_txt(pairs, self_id, cfg, state, notify);
+    let listed = instance(info.get_fullname());
+    handle_txt(listed, pairs, self_id, cfg, state, notify);
 }
 
-/// A peer's TXT record, found by mDNS or Bonjour.
+/// Which device says it's `fullname`, if it isn't a nameplate.
+fn instance(fullname: &str) -> Option<PeerId> {
+    fullname.split('.').next()?.parse().ok()
+}
+
+/// A peer's TXT record, found by mDNS, which has it as `listed`, or Bonjour.
 fn handle_txt<'a>(
+    listed: Option<PeerId>,
     pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
     self_id: PeerId,
     cfg: &LanConfig,
@@ -988,10 +1053,14 @@ fn handle_txt<'a>(
         signed: signed.clone(),
         record: record.clone(),
     });
+    let listed = listed.filter(|peer| *peer == record.peer && *peer != self_id);
     for heard in (named.into_iter()).chain([DecodedBeacon::Announce { signed, record }]) {
         if g.hear(heard, self_id, cfg, now, Instant::now()).0 {
             notify.notify_waiters();
         }
+    }
+    if let Some(peer) = listed {
+        g.list(peer, now, cfg.max_cached_peers);
     }
 }
 
@@ -1057,20 +1126,18 @@ fn bind_beacon_socket(
 
     if let Some(mcast) = multicast {
         let _ = sock.set_multicast_loop_v4(loopback);
-        if sock
-            .join_multicast_v4(&mcast, &Ipv4Addr::UNSPECIFIED)
-            .is_err()
-        {
-            if let Err(e) = sock.join_multicast_v4(&mcast, &Ipv4Addr::LOCALHOST) {
-                tracing::debug!("LAN join_multicast_v4 failed on both 0.0.0.0 and 127.0.0.1: {e}");
-            }
+        for (ip, _) in fileshare_core::interface::broadcasts() {
+            let _ = sock.join_multicast_v4(&mcast, &ip);
         }
+        let _ = sock.join_multicast_v4(&mcast, &Ipv4Addr::LOCALHOST);
     }
 
     let std_sock: StdUdpSocket = sock.into();
     Ok(UdpSocket::from_std(std_sock)?)
 }
 
+/// Send `pkt` on every network this device is on. The system would choose one,
+/// or none if it knows no way to the internet.
 async fn send_beacon(
     sock: &UdpSocket,
     pkt: &[u8],
@@ -1078,13 +1145,23 @@ async fn send_beacon(
     multicast: Option<Ipv4Addr>,
     broadcast: bool,
 ) {
-    if let Some(mcast) = multicast {
-        let target = SocketAddrV4::new(mcast, port);
-        let _ = sock.send_to(pkt, target).await;
+    let mut from = fileshare_core::interface::broadcasts();
+    if from.is_empty() {
+        from.push((Ipv4Addr::LOCALHOST, None));
     }
-    if broadcast {
-        let target = SocketAddrV4::new(Ipv4Addr::BROADCAST, port);
-        let _ = sock.send_to(pkt, target).await;
+    for (ip, all) in from {
+        if let Some(group) = multicast {
+            let sock = SockRef::from(sock);
+            // Again each time: this network may be new.
+            let _ = sock.join_multicast_v4(&group, &ip);
+            let to = SocketAddrV4::new(group, port).into();
+            if sock.set_multicast_if_v4(&ip).is_ok() {
+                let _ = sock.send_to(pkt, &to);
+            }
+        }
+        if let Some(all) = all.filter(|_| broadcast) {
+            let _ = sock.send_to(pkt, SocketAddrV4::new(all, port)).await;
+        }
     }
 }
 
@@ -1206,6 +1283,10 @@ mod tests {
     #[derive(Clone, Debug)]
     enum Act {
         Heard(DecodedBeacon),
+        /// The same by mDNS.
+        Listed(DecodedBeacon),
+        /// It isn't there any more, says mDNS.
+        Gone(PeerId),
         Wait(u64),
     }
 
@@ -1308,7 +1389,14 @@ mod tests {
             })
         };
         let long = START + 100_000;
+        let by_mdns = |act| match act {
+            Act::Heard(heard) => Act::Listed(heard),
+            act => act,
+        };
         let devices = vec![
+            by_mdns(device(1, 2, long)),
+            by_mdns(device(1, 1, START + 30)),
+            Act::Gone(ids[1].peer_id()),
             device(0, 9, long),
             device(1, 1, START + 30),
             device(1, 2, long),
@@ -1347,7 +1435,15 @@ mod tests {
             Act::Wait(40_000),
         ];
         let some = [&devices[1..2], &codes[1..2], &relays[1..2], &questions[..3]].concat();
-        let every_kind = [some, vec![Act::Wait(300), Act::Wait(61_000)]].concat();
+        let every_kind = [
+            some,
+            vec![
+                by_mdns(device(1, 2, long)),
+                Act::Wait(300),
+                Act::Wait(61_000),
+            ],
+        ]
+        .concat();
 
         // What we say of ourselves.
         let ours = record(0, 9, long).0;
@@ -1366,6 +1462,7 @@ mod tests {
             .insert("our-code".into(), (our_code.clone(), START + 50));
 
         let clock = Instant::now();
+        let mut appearing = start.appearing.subscribe();
         for (acts, steps) in [
             (devices, 5),
             (codes, 5),
@@ -1382,6 +1479,7 @@ mod tests {
                     // Decoding refuses what has expired.
                     let valid = match act {
                         Act::Heard(DecodedBeacon::Announce { record, .. })
+                        | Act::Listed(DecodedBeacon::Announce { record, .. })
                         | Act::Heard(DecodedBeacon::AnnounceNameplate { record, .. }) => {
                             record.expires_at >= now
                         }
@@ -1393,16 +1491,40 @@ mod tests {
                     if !valid {
                         continue;
                     }
+                    state.prune(now);
+                    let there = state.peers.clone();
+                    let at = clock + Duration::from_millis(ms);
                     let answer = match act {
                         Act::Wait(more) => {
                             ms += more;
                             None
                         }
-                        Act::Heard(heard) => {
-                            let at = clock + Duration::from_millis(ms);
-                            state.hear(heard.clone(), me, &cfg, now, at).1
+                        Act::Heard(heard) => state.hear(heard.clone(), me, &cfg, now, at).1,
+                        Act::Listed(heard) => {
+                            let DecodedBeacon::Announce { record, .. } = heard else {
+                                unreachable!()
+                            };
+                            let answer = state.hear(heard.clone(), me, &cfg, now, at).1;
+                            state.list(record.peer, now, ROOM);
+                            answer
+                        }
+                        Act::Gone(peer) => {
+                            state.unlist(peer, cfg.peer_ttl_secs);
+                            None
                         }
                     };
+                    // Those are told of that weren't there, or have news.
+                    let told = std::iter::from_fn(|| appearing.try_recv().ok());
+                    let new = match act {
+                        Act::Heard(DecodedBeacon::Announce { record, .. })
+                        | Act::Listed(DecodedBeacon::Announce { record, .. }) => {
+                            let before = there.0.get(&record.peer);
+                            let new = before.is_none_or(|e| e.it.1.seq < record.seq);
+                            (new && record.peer != me).then_some(record.peer)
+                        }
+                        _ => None,
+                    };
+                    assert!(told.eq(new), "{past:?} {act:?}");
                     let now = START + ms / 1000;
                     let answer_for = |act: &Act| match act {
                         Act::Heard(DecodedBeacon::QueryPeer { peer }) if *peer == me => {
@@ -1436,20 +1558,46 @@ mod tests {
                     let too_soon = answered.is_some_and(|last| ms - last < 500);
                     assert_eq!(answer, should.filter(|_| !too_soon), "{past:?} {act:?}");
 
-                    if matches!(act, Act::Heard(_)) {
+                    if !matches!(act, Act::Wait(_)) {
                         past.push((ms, act));
                     }
                     state.prune(now);
                     let heard = past.iter().filter_map(|(at, act)| match act {
-                        Act::Heard(heard) => Some((START + at / 1000, heard)),
-                        Act::Wait(_) => None,
+                        Act::Heard(heard) | Act::Listed(heard) => Some((START + at / 1000, heard)),
+                        Act::Gone(_) | Act::Wait(_) => None,
                     });
+                    // How long what a device said is of use: for a minute,
+                    // and while mDNS has it.
+                    let until = |said_at: u64, record: &PeerRecord| {
+                        let alone = record.expires_at.min(said_at + 60);
+                        let (mut until, mut has_it) = (0, false);
+                        for (at, act) in &past {
+                            let at = START + at / 1000;
+                            if at > said_at && at > until {
+                                break; // It was forgotten by then.
+                            }
+                            match act {
+                                Act::Listed(DecodedBeacon::Announce { record: by, .. })
+                                    if by.peer == record.peer =>
+                                {
+                                    has_it = true
+                                }
+                                Act::Gone(peer) if *peer == record.peer => has_it = false,
+                                _ => {}
+                            }
+                            until = match has_it {
+                                true => record.expires_at,
+                                false => alone,
+                            };
+                        }
+                        until
+                    };
                     let (mut of_devices, mut of_codes, mut of_relays) =
                         (Vec::new(), Vec::new(), Vec::new());
                     for (order, (at, heard)) in heard.enumerate() {
                         match heard {
                             DecodedBeacon::Announce { signed, record } if record.peer != me => {
-                                let until = record.expires_at.min(at + 60);
+                                let until = until(at, record);
                                 of_devices.push((record.peer, (at, record.seq, until, signed)));
                             }
                             DecodedBeacon::AnnounceNameplate {

@@ -8,15 +8,16 @@
 
 use crate::{
     config::MainlineConfig,
-    mainline::{join, joined},
+    mainline::{node, Node},
 };
 use fileshare_core::{Error, Result};
 use futures::StreamExt;
-use mainline::{async_dht::AsyncDht, Id};
+use mainline::Id;
 use sha1::{Digest, Sha1};
 use std::{
     collections::HashSet,
     net::{SocketAddr, SocketAddrV4},
+    sync::Arc,
     time::Duration,
 };
 
@@ -44,32 +45,19 @@ fn group_id(group: &str) -> Id {
 
 #[derive(Clone)]
 pub struct RelayDirectory {
-    dht: AsyncDht,
+    dht: Arc<Node>,
 }
 
 impl RelayDirectory {
-    /// A DHT client of its own (not a routing node).
-    pub fn new(config: &MainlineConfig) -> Result<Self> {
-        // The other one may have this port.
-        let config = MainlineConfig {
-            port: None,
-            ..config.clone()
-        };
-        Ok(Self {
-            dht: join(&config)?,
-        })
-    }
-
-    pub fn with_dht(dht: AsyncDht) -> Self {
-        Self { dht }
+    pub fn new(config: &MainlineConfig) -> Self {
+        Self { dht: node(config) }
     }
 
     /// Announce a relay listening on `port` at our public IPv4 address.
     /// Announcements expire after about 30 minutes; repeat them.
     pub async fn announce(&self, port: u16) -> Result<()> {
-        joined(&self.dht).await;
-        self.dht
-            .announce_peer(directory_id(), Some(port))
+        let dht = self.dht.joined().await?;
+        dht.announce_peer(directory_id(), Some(port))
             .await
             .map(|_| ())
             .map_err(|e| Error::Other(format!("relay directory announce: {e}")))
@@ -82,8 +70,8 @@ impl RelayDirectory {
 
     /// Announce a relay port under a specific operator `group` infohash.
     pub async fn announce_group(&self, group: &str, port: u16) -> Result<()> {
-        self.dht
-            .announce_peer(group_id(group), Some(port))
+        let dht = self.dht.joined().await?;
+        dht.announce_peer(group_id(group), Some(port))
             .await
             .map(|_| ())
             .map_err(|e| Error::Other(format!("relay group announce: {e}")))
@@ -95,9 +83,11 @@ impl RelayDirectory {
     }
 
     async fn find_by_id(&self, id: Id, limit: usize, wait: Duration) -> Vec<SocketAddr> {
-        joined(&self.dht).await;
+        let Ok(dht) = self.dht.joined().await else {
+            return Vec::new();
+        };
         let mut seen: HashSet<SocketAddrV4> = HashSet::new();
-        let mut stream = self.dht.get_peers(id);
+        let mut stream = dht.get_peers(id);
         let _ = tokio::time::timeout(wait, async {
             while let Some(batch) = stream.next().await {
                 seen.extend(batch);

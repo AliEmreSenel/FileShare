@@ -37,9 +37,9 @@ use mainline::{
     Dht, MutableItem, SigningKey,
 };
 use std::{
-    net::Ipv4Addr,
-    sync::{Arc, Mutex},
-    time::Duration,
+    net::{Ipv4Addr, SocketAddr},
+    sync::{Arc, Mutex, Weak},
+    time::{Duration, Instant},
 };
 use tokio::sync::watch;
 
@@ -51,6 +51,11 @@ pub const PEER_SALT: &[u8] = b"fileshare/v2/peer";
 pub const NAMEPLATE_KEY_CONTEXT: &str = "fileshare v2 mainline nameplate key";
 /// Maximum number of mutable items collected per DHT lookup stream.
 const MAX_DHT_ITEMS: usize = 32;
+/// Once there's an answer, how long the others get: some may have a newer
+/// record. All would take as long as the nodes that are gone and never answer.
+const GRACE: Duration = Duration::from_secs(1);
+/// How many nodes are remembered for the next start.
+const MAX_KNOWN_NODES: usize = 50;
 
 /// Derive the deterministic BEP-44 signing key for a nameplate.
 pub fn nameplate_signing_key(nameplate: &str) -> SigningKey {
@@ -87,14 +92,72 @@ pub fn compact_record_for_bep44(
     }
 }
 
-/// Join the DHT, as `config` says.
-pub(crate) fn join(config: &MainlineConfig) -> Result<AsyncDht> {
-    let mut builder = Dht::builder();
-    if config.bootstrap.is_empty() {
-        builder.no_bootstrap();
-    } else {
-        builder.bootstrap(&config.bootstrap);
+/// Our node of the DHT.
+pub(crate) struct Node {
+    config: MainlineConfig,
+    dht: tokio::sync::Mutex<Joined>,
+}
+
+#[derive(Default)]
+struct Joined {
+    dht: Option<AsyncDht>,
+    failed: Option<Instant>,
+}
+
+impl Node {
+    /// The DHT, which we join first if we haven't yet: a put or get before
+    /// that finds no nodes. Without a network it fails, and is tried again the
+    /// next time.
+    pub(crate) async fn joined(self: &Arc<Self>) -> Result<AsyncDht> {
+        let (node, asked) = (self.clone(), Instant::now());
+        // Goes on if whoever asked gives up, as others may want it too.
+        let join = tokio::spawn(async move {
+            let mut joined = node.dht.lock().await;
+            if let Some(dht) = &joined.dht {
+                return Ok(dht.clone());
+            }
+            if joined.failed.is_some_and(|at| at > asked) {
+                return Err(Error::Timeout);
+            }
+            let dht = node.join().await;
+            match &dht {
+                Ok(dht) => joined.dht = Some(dht.clone()),
+                Err(_) => joined.failed = Some(Instant::now()),
+            }
+            dht
+        });
+        join.await.map_err(|e| Error::Other(e.to_string()))?
     }
+
+    async fn join(&self) -> Result<AsyncDht> {
+        let config = self.config.clone();
+        // Looking up the names of the first nodes blocks.
+        let dht = tokio::task::spawn_blocking(move || start(&config))
+            .await
+            .map_err(|e| Error::Other(e.to_string()))??;
+        let first = self.config.bootstrap.is_empty();
+        let joined = tokio::time::timeout(Duration::from_secs(30), dht.bootstrapped()).await;
+        if !first && !joined.unwrap_or(false) {
+            return Err(Error::Other("couldn't join the BitTorrent DHT".into()));
+        }
+        if let Some(file) = &self.config.known_nodes {
+            let mut nodes = dht.to_bootstrap().await;
+            nodes.truncate(MAX_KNOWN_NODES);
+            if let Err(e) = tokio::fs::write(file, nodes.join("\n")).await {
+                tracing::debug!("can't save the DHT's nodes: {e}");
+            }
+        }
+        Ok(dht)
+    }
+}
+
+fn start(config: &MainlineConfig) -> Result<AsyncDht> {
+    let mut builder = Dht::builder();
+    let known = config.known_nodes.as_ref();
+    let known = known.and_then(|file| std::fs::read_to_string(file).ok());
+    let known = known.as_deref().unwrap_or_default().lines();
+    let known: Vec<SocketAddr> = known.filter_map(|node| node.parse().ok()).collect();
+    builder.bootstrap(&config.bootstrap).extra_bootstrap(&known);
     if let Some(ref addr_str) = config.bind_address {
         let ip: Ipv4Addr = addr_str
             .parse()
@@ -110,11 +173,36 @@ pub(crate) fn join(config: &MainlineConfig) -> Result<AsyncDht> {
     Ok(builder.build()?.as_async())
 }
 
+/// The node for `config`, one for all that need it.
+pub(crate) fn node(config: &MainlineConfig) -> Arc<Node> {
+    static NODES: Mutex<Vec<Weak<Node>>> = Mutex::new(Vec::new());
+    // What only the callers go by.
+    let config = MainlineConfig {
+        lookup_timeout_secs: 0,
+        publish_timeout_secs: 0,
+        refresh_interval_secs: 0,
+        enabled: true,
+        ..config.clone()
+    };
+    let mut nodes = NODES.lock().unwrap();
+    nodes.retain(|n| n.strong_count() > 0);
+    let known = nodes.iter().filter_map(Weak::upgrade);
+    if let Some(node) = known.into_iter().find(|n| n.config == config) {
+        return node;
+    }
+    let node = Arc::new(Node {
+        config,
+        dht: Default::default(),
+    });
+    nodes.push(Arc::downgrade(&node));
+    node
+}
+
 /// BitTorrent Mainline DHT discovery backend using BEP-44 mutable items.
 pub struct MainlineDiscovery {
     config: MainlineConfig,
     identity: Identity,
-    dht: AsyncDht,
+    dht: Arc<Node>,
     last_peer_seq: Mutex<i64>,
     latest_record: Arc<Mutex<Option<SignedPeerRecord>>>,
     shutdown_tx: watch::Sender<bool>,
@@ -123,7 +211,7 @@ pub struct MainlineDiscovery {
 impl MainlineDiscovery {
     /// Start a Mainline DHT node according to `config` for `identity`.
     pub fn new(config: MainlineConfig, identity: &Identity) -> Result<Self> {
-        let dht = join(&config)?;
+        let dht = node(&config);
         let latest_record = Arc::new(Mutex::new(None::<SignedPeerRecord>));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
@@ -172,11 +260,6 @@ impl MainlineDiscovery {
             latest_record,
             shutdown_tx,
         })
-    }
-
-    /// Access the underlying async Mainline DHT handle (useful for diagnostics/tests).
-    pub fn dht(&self) -> &AsyncDht {
-        &self.dht
     }
 
     fn lookup_timeout(&self) -> Duration {
@@ -270,21 +353,15 @@ impl Discovery for MainlineDiscovery {
     }
 }
 
-/// Wait (bounded) until the node has joined the DHT: a put or get issued
-/// right after start finds no nodes and fails.
-pub(crate) async fn joined(dht: &AsyncDht) {
-    let _ = tokio::time::timeout(Duration::from_secs(30), dht.bootstrapped()).await;
-}
-
 async fn put_mutable_with_retry(
-    dht: &AsyncDht,
+    dht: &Arc<Node>,
     signer: SigningKey,
     value: &[u8],
     seq: i64,
     salt: &[u8],
     timeout: Duration,
 ) -> Result<()> {
-    joined(dht).await;
+    let dht = dht.joined().await?;
     let pubkey = signer.verifying_key().to_bytes();
     let mut res = None;
     // The routing table can still be thin just after bootstrap.
@@ -330,16 +407,16 @@ async fn put_mutable_with_retry(
 }
 
 async fn get_mutable_records(
-    dht: &AsyncDht,
+    dht: &Arc<Node>,
     public_key: &[u8; 32],
     salt: &[u8],
     expected_peer: Option<&PeerId>,
     timeout: Duration,
 ) -> Result<Vec<SignedPeerRecord>> {
-    joined(dht).await;
+    let dht = dht.joined().await?;
     let mut stream = dht.get_mutable(public_key, Some(salt), None);
     let mut out = Vec::new();
-    let deadline = tokio::time::Instant::now() + timeout;
+    let mut deadline = tokio::time::Instant::now() + timeout;
     let now = now_secs();
 
     loop {
@@ -354,6 +431,9 @@ async fn get_mutable_records(
                 }
                 if let Ok((signed, _)) = decode_and_verify_record(item.value(), now, expected_peer)
                 {
+                    if out.is_empty() {
+                        deadline = deadline.min(tokio::time::Instant::now() + GRACE);
+                    }
                     if !out.contains(&signed) {
                         out.push(signed);
                     }

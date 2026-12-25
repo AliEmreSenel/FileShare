@@ -164,6 +164,10 @@ pub(super) struct Speed {
 }
 
 impl Speed {
+    pub fn received(&self) -> u64 {
+        self.received.load(Relaxed)
+    }
+
     pub fn new(received: Arc<AtomicU64>) -> Self {
         Self {
             received,

@@ -2,18 +2,26 @@
 //! lists relays in the DHT directory, reads each one's challenge, and keeps up
 //! to `max_relays` that accept it (open, or trusting an issuer of one of our
 //! passes). Their addresses, pinned to their keys, go into our peer record.
+//!
+//! One that no longer answers is only given up for another that does: it may
+//! be our own network that's gone.
 
 use crate::{config::DaemonConfig, modules::discovery::LanHandle};
-use fileshare_core::{
-    engine::Node, id::PeerId, retry::Backoff, store::now_secs, transport::Address, Identity,
-};
+use fileshare_core::{engine::Node, id::PeerId, retry::Backoff, store::now_secs, Identity};
 use fileshare_rendezvous::{
+    client::RendezvousClient,
+    pass::SignedRelayPass,
     pool::{describe_relay_pinned, RelayPool, RelayTarget},
     proto::{Limits, RelayAccess},
 };
+use futures::{
+    future::{self, BoxFuture},
+    stream::{self, FuturesUnordered},
+    Stream, StreamExt,
+};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::HashSet,
     sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
@@ -21,11 +29,11 @@ use tokio::{sync::watch, time::Instant};
 
 /// How often the relays in use are asked whether they still take us.
 const CHECK_EVERY: Duration = Duration::from_secs(60);
-/// How often one may not answer in a row: it may be our own network.
-const MAY_MISS: u8 = 3;
 /// While there are too few, more are looked for every so often: at first, and
 /// after a while.
-const FIND_AFTER: [Duration; 2] = [Duration::from_secs(60), Duration::from_secs(30 * 60)];
+const FIND_AFTER: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(30 * 60)];
+/// How long a relay may take to let us in.
+const LET_IN: Duration = Duration::from_secs(8);
 const MAX_DISCOVERED: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,11 +106,12 @@ pub(super) fn access_label(a: RelayAccess) -> &'static str {
 }
 
 struct Candidate {
-    primary: String,
+    url: String,
+    /// To try if nothing answers there.
     fallback: Option<String>,
     expected: Option<PeerId>,
     source: &'static str,
-    hinted_groups: Vec<String>,
+    groups: Vec<String>,
 }
 
 /// Discover candidate relays across Mainline DHT (global + subscribed groups),
@@ -115,212 +124,200 @@ pub async fn discover_once(
     lan: Option<&LanHandle>,
     status: &ServeStatus,
 ) -> Vec<DiscoveredRelay> {
-    #[cfg(feature = "discovery-mainline")]
-    let dir = directory(cfg);
-    #[cfg(feature = "discovery-mainline")]
-    let probed = discover_inner(cfg, identity, node, lan, dir.as_ref(), status).await;
-    #[cfg(not(feature = "discovery-mainline"))]
-    let probed = discover_inner(cfg, identity, node, lan, status).await;
-    let _ = probed;
+    let found = relays(cfg, identity, node, lan, status);
+    found.for_each(|_| std::future::ready(())).await;
     status.discovered()
 }
 
 #[cfg(feature = "discovery-mainline")]
 pub(super) fn directory(
     cfg: &DaemonConfig,
-) -> Option<fileshare_discovery::relay_directory::RelayDirectory> {
+) -> fileshare_discovery::relay_directory::RelayDirectory {
     let config = crate::modules::discovery::settings(cfg).mainline;
     fileshare_discovery::relay_directory::RelayDirectory::new(&config)
-        .map_err(|e| tracing::warn!("relay directory unavailable: {e}"))
-        .ok()
 }
 
-async fn discover_inner(
-    cfg: &DaemonConfig,
-    identity: &Identity,
-    node: Option<&Node>,
-    lan: Option<&LanHandle>,
-    #[cfg(feature = "discovery-mainline")] directory: Option<
-        &fileshare_discovery::relay_directory::RelayDirectory,
-    >,
-    status: &ServeStatus,
-) -> Vec<(DiscoveredRelay, Limits)> {
+/// All that can be found, as they're found and answer: the fast ways don't wait
+/// for the slow ones. Each relay once, at the address where it answers first.
+fn relays<'a>(
+    cfg: &'a DaemonConfig,
+    identity: &'a Identity,
+    node: Option<&'a Node>,
+    lan: Option<&'a LanHandle>,
+    status: &'a ServeStatus,
+) -> impl Stream<Item = (DiscoveredRelay, Limits)> + 'a {
     #[cfg(not(feature = "discovery-lan"))]
     let _ = lan;
-    #[cfg(not(any(feature = "discovery-mainline", feature = "discovery-nostr")))]
-    let _ = cfg;
-    let mut candidates: HashMap<String, Candidate> = HashMap::new();
-    let mut push = |primary: String,
-                    fallback: Option<String>,
-                    expected: Option<PeerId>,
-                    source: &'static str,
-                    groups: Vec<String>| {
-        candidates
-            .entry(primary.clone())
-            .and_modify(|c| {
-                for g in &groups {
-                    if !c.hinted_groups.contains(g) {
-                        c.hinted_groups.push(g.clone());
-                    }
-                }
-                if c.expected.is_none() {
-                    c.expected = expected;
-                }
-            })
-            .or_insert(Candidate {
-                primary,
-                fallback,
-                expected,
-                source,
-                hinted_groups: groups,
+    let ways: Vec<BoxFuture<'a, Vec<Candidate>>> = vec![
+        Box::pin(async move { node.map(of_contacts).unwrap_or_default() }),
+        #[cfg(feature = "discovery-lan")]
+        Box::pin(async move {
+            let Some(lan) = lan else { return Vec::new() };
+            let all = lan.discover_relays(Duration::from_millis(600)).await;
+            all.into_iter().flat_map(|a| announced(a, "lan")).collect()
+        }),
+        #[cfg(feature = "discovery-mainline")]
+        Box::pin(in_directory(cfg)),
+        #[cfg(feature = "discovery-nostr")]
+        Box::pin(on_nostr(cfg)),
+    ];
+    let (mut tried, mut known) = (HashSet::new(), HashSet::new());
+    let me = identity.peer_id();
+    ways.into_iter()
+        .collect::<FuturesUnordered<_>>()
+        .flat_map(stream::iter)
+        .filter(move |c| std::future::ready(tried.insert(c.url.clone())))
+        .map(probe)
+        .buffer_unordered(8)
+        .filter_map(move |answer| {
+            let new = answer.filter(|(entry, limits)| {
+                let other = entry.peer_id.filter(|key| *key != me);
+                limits.relay_bytes_per_sec > 0 && other.is_some_and(|key| known.insert(key))
             });
+            if let Some((entry, _)) = &new {
+                status.record_discovered(entry.clone());
+            }
+            std::future::ready(new)
+        })
+}
+
+/// BitTorrent's Mainline DHT: all relays, and those of the groups we follow.
+#[cfg(feature = "discovery-mainline")]
+async fn in_directory(cfg: &DaemonConfig) -> Vec<Candidate> {
+    let directory = directory(cfg);
+    let candidate = |at: std::net::SocketAddr, groups| Candidate {
+        url: format!("wss://{at}/v2/ws"),
+        fallback: Some(format!("ws://{at}/v2/ws")),
+        expected: None,
+        source: "dht",
+        groups,
     };
+    let all = directory.find(48, Duration::from_secs(10));
+    let of_groups = cfg.relay.relay_groups.iter().map(|group| {
+        let found = directory.find_group(group, 24, Duration::from_secs(6));
+        async move { (group.clone(), found.await) }
+    });
+    let (all, of_groups) = futures::join!(all, future::join_all(of_groups));
+    // Those of our groups first.
+    let of_groups = of_groups.into_iter().flat_map(|(group, found)| {
+        let candidate = move |at| candidate(at, vec![group.clone()]);
+        found.into_iter().map(candidate)
+    });
+    let all = all.into_iter().map(|at| candidate(at, Vec::new()));
+    of_groups.chain(all).collect()
+}
 
-    // 1. BitTorrent Mainline DHT global + subscribed groups.
-    #[cfg(feature = "discovery-mainline")]
-    if let Some(dir) = directory {
-        for ep in dir.find(48, Duration::from_secs(10)).await {
-            push(
-                format!("wss://{ep}/v2/ws"),
-                Some(format!("ws://{ep}/v2/ws")),
-                None,
-                "dht",
-                Vec::new(),
-            );
-        }
-        for g in &cfg.relay.relay_groups {
-            for ep in dir.find_group(g, 24, Duration::from_secs(6)).await {
-                push(
-                    format!("wss://{ep}/v2/ws"),
-                    Some(format!("ws://{ep}/v2/ws")),
-                    None,
-                    "dht",
-                    vec![g.clone()],
-                );
-            }
-        }
-    }
+/// Announcements on Nostr (`kind: 30079`): all, and those of our groups.
+#[cfg(feature = "discovery-nostr")]
+async fn on_nostr(cfg: &DaemonConfig) -> Vec<Candidate> {
+    let nostr = crate::modules::discovery::nostr_relays(cfg);
+    let groups = cfg
+        .relay
+        .relay_groups
+        .iter()
+        .map(|g| (Some(g.as_str()), 16));
+    let asked = groups.chain([(None, 32)]).map(|(group, most)| {
+        fileshare_discovery::nostr::query_relay_announcements(&nostr, group, most)
+    });
+    let found = future::join_all(asked).await.into_iter().flatten();
+    found.flat_map(|a| announced(a, "nostr")).collect()
+}
 
-    // 2. Nostr relay announcements (`kind: 30079`) global + subscribed groups.
-    #[cfg(feature = "discovery-nostr")]
-    {
-        let nostr = crate::modules::discovery::nostr_relays(cfg);
-        let all = fileshare_discovery::nostr::query_relay_announcements(&nostr, None, 32);
-        for ann in all.await {
-            for u in ann.urls {
-                push(u, None, Some(ann.peer), "nostr", ann.groups.clone());
-            }
-        }
-        for g in &cfg.relay.relay_groups {
-            let of = fileshare_discovery::nostr::query_relay_announcements(&nostr, Some(g), 16);
-            for ann in of.await {
-                let mut groups = ann.groups.clone();
-                if !groups.contains(g) {
-                    groups.push(g.clone());
-                }
-                for u in ann.urls {
-                    push(u, None, Some(ann.peer), "nostr", groups.clone());
-                }
-            }
-        }
-    }
+#[cfg(any(feature = "discovery-lan", feature = "discovery-nostr"))]
+fn announced(
+    a: fileshare_discovery::RelayAnnouncement,
+    source: &'static str,
+) -> impl Iterator<Item = Candidate> {
+    a.urls.into_iter().map(move |url| Candidate {
+        url,
+        fallback: None,
+        expected: Some(a.peer),
+        source,
+        groups: a.groups.clone(),
+    })
+}
 
-    // 3. LAN relay beacons.
-    #[cfg(feature = "discovery-lan")]
-    if let Some(lan_disc) = lan {
-        for ann in lan_disc.discover_relays(Duration::from_millis(600)).await {
-            for u in ann.urls {
-                push(u, None, Some(ann.peer), "lan", ann.groups.clone());
-            }
-        }
-    }
-
-    // 4. Verified contacts' advertised relay addresses.
-    if let Some(n) = node {
-        for peer in n.peers() {
-            if !peer.verified {
-                continue;
-            }
-            for addr in &peer.addresses {
-                if let Ok(t) = RelayTarget::parse(addr) {
-                    push(t.ws_url(), None, t.relay, "contact", Vec::new());
-                }
-            }
-        }
-    }
-
-    let self_id = identity.peer_id();
-    let list: Vec<Candidate> = candidates.into_values().collect();
-    // One has several addresses: the one that answers first is the best.
-    let mut probed: Vec<(DiscoveredRelay, Limits)> = Vec::new();
-    let mut add = |entry: DiscoveredRelay, limits| {
-        if !probed.iter().any(|(p, _)| p.peer_id == entry.peer_id) {
-            status.record_discovered(entry.clone());
-            probed.push((entry, limits));
-        }
+/// The relays that verified contacts can be reached through.
+fn of_contacts(node: &Node) -> Vec<Candidate> {
+    let verified = node.peers().into_iter().filter(|p| p.verified);
+    let targets = verified.flat_map(|p| p.addresses);
+    let targets = targets.filter_map(|a| RelayTarget::parse(&a).ok());
+    let candidate = |t: RelayTarget| Candidate {
+        url: t.ws_url(),
+        fallback: None,
+        expected: t.relay,
+        source: "contact",
+        groups: Vec::new(),
     };
-    let mut set: tokio::task::JoinSet<Option<(DiscoveredRelay, Limits)>> =
-        tokio::task::JoinSet::new();
-    for c in list {
-        while set.len() >= 8 {
-            if let Some(Ok(Some((entry, limits)))) = set.join_next().await {
-                add(entry, limits);
-            }
-        }
-        set.spawn(async move {
-            let (url, (key, limits)) =
-                match describe_relay_pinned(&c.primary, c.expected, Duration::from_secs(3)).await {
-                    Ok(res) => (c.primary, res),
-                    Err(_) => match c.fallback {
-                        Some(fb) => {
-                            match describe_relay_pinned(&fb, c.expected, Duration::from_secs(3))
-                                .await
-                            {
-                                Ok(res) => (fb, res),
-                                Err(_) => return None,
-                            }
-                        }
-                        None => return None,
-                    },
-                };
-            if key == self_id || limits.relay_bytes_per_sec == 0 {
-                return None;
-            }
-            let mut groups = limits.groups.clone();
-            for g in c.hinted_groups {
-                if !groups.contains(&g) {
-                    groups.push(g);
-                }
-            }
-            let entry = DiscoveredRelay {
-                url,
-                peer_id: Some(key),
-                groups,
-                access: access_label(limits.relay_access).to_string(),
-                source: c.source.to_string(),
-                last_seen: now_secs(),
-            };
-            Some((entry, limits))
-        });
+    targets.map(candidate).collect()
+}
+
+/// Ask a relay what it is.
+async fn probe(c: Candidate) -> Option<(DiscoveredRelay, Limits)> {
+    let urls = [Some(c.url), c.fallback];
+    for url in urls.into_iter().flatten() {
+        let asked = describe_relay_pinned(&url, c.expected, Duration::from_secs(3)).await;
+        let Ok((key, limits)) = asked else { continue };
+        let mut groups = limits.groups.clone();
+        groups.extend(c.groups);
+        let mut once = HashSet::new();
+        groups.retain(|g| once.insert(g.clone()));
+        let entry = DiscoveredRelay {
+            url,
+            peer_id: Some(key),
+            groups,
+            access: access_label(limits.relay_access).to_string(),
+            source: c.source.to_string(),
+            last_seen: now_secs(),
+        };
+        return Some((entry, limits));
     }
-    while let Some(res) = set.join_next().await {
-        if let Ok(Some((entry, limits))) = res {
-            add(entry, limits);
-        }
-    }
-    probed
+    None
 }
 
 /// A relay that was found, and that we can be reached through.
 struct InUse {
     url: String,
     key: PeerId,
-    address: Address,
-    /// How often it didn't answer in a row.
-    missed: u8,
+    client: RendezvousClient,
+    /// Only in our own network: of no use to anyone elsewhere.
+    near: bool,
+    /// Whether it took us when it was last asked. None if it didn't answer.
+    takes_us: Option<bool>,
 }
 
-/// Keep up to `relay.max_relays` relays from the directory that accept us.
+impl InUse {
+    async fn ask(&mut self) {
+        let client = &self.client;
+        let asked = async {
+            client.connected(LET_IN).await.ok()?;
+            client.relay_usage().await.ok()
+        };
+        let answer = tokio::time::timeout(LET_IN, asked).await.ok().flatten();
+        let right = client.server_peer_id() == Some(self.key);
+        self.takes_us = answer.map(|usage| usage.authorized && right);
+    }
+
+    fn works(&self) -> bool {
+        self.takes_us == Some(true)
+    }
+}
+
+/// Whether only this network leads there.
+fn is_near(url: &str) -> bool {
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => !fileshare_core::interface::public_ip(ip.into()),
+        Some(url::Host::Ipv6(ip)) => !fileshare_core::interface::public_ip(ip.into()),
+        Some(url::Host::Domain(name)) => name == "localhost" || name.ends_with(".local"),
+        None => false,
+    }
+}
+
+/// Keep up to `relay.max_relays` relays from the directory that accept us, and
+/// as many in our own network.
 pub async fn find(
     cfg: Arc<RwLock<DaemonConfig>>,
     identity: Identity,
@@ -333,12 +330,11 @@ pub async fn find(
     if !cfg.read().unwrap().relay.find_relays {
         return;
     }
-    #[cfg(feature = "discovery-mainline")]
-    let directory = directory(&cfg.read().unwrap().clone());
+    let mut networks = node.networks();
     let mut using: Vec<InUse> = Vec::new();
     let mut searches = Backoff::new(FIND_AFTER[0], FIND_AFTER[1]);
     // Give what else starts a moment.
-    let mut search_at = Instant::now() + Duration::from_secs(3);
+    let mut search_at = Instant::now() + Duration::from_secs(1);
     loop {
         let mut next = Instant::now() + CHECK_EVERY;
         // In the past if there were enough of them by then.
@@ -348,115 +344,100 @@ pub async fn find(
         tokio::select! {
             _ = shut.changed() => return,
             _ = tokio::time::sleep_until(next) => {}
+            Ok(()) = networks.changed() => searches.reset(),
         }
-        let (cfg_snap, max, passes) = {
-            let c = cfg.read().unwrap().clone();
-            let p = super::parse_passes(&c.relay.passes, &identity);
-            let max = c.relay.max_relays;
-            (c, max, p)
-        };
-        // Drop relays that went away or stopped accepting us.
-        let mut changed = false;
-        let mut kept = Vec::new();
-        for mut relay in using.drain(..) {
-            let clients = pool.home_clients();
-            let client = clients.into_iter().find(|c| c.url() == relay.url);
-            let usage = match client {
-                Some(c) => c.relay_usage().await.ok(),
-                None => None,
-            };
-            relay.missed = match usage {
-                Some(u) if u.authorized => 0,
-                Some(_) => MAY_MISS,
-                None => relay.missed + 1,
-            };
-            if relay.missed < MAY_MISS {
-                kept.push(relay);
-            } else {
-                pool.remove(&relay.url);
-                node.remove_advertised_address(&relay.address);
-                changed = true;
-            }
-        }
-        using = kept;
-        if changed {
+        let cfg = cfg.read().unwrap().clone();
+        let max = cfg.relay.max_relays;
+        let worked = using.iter().filter(|r| r.works()).count();
+        future::join_all(using.iter_mut().map(InUse::ask)).await;
+        // Those that no longer want us.
+        let (gone, left): (Vec<_>, Vec<_>) =
+            using.into_iter().partition(|r| r.takes_us == Some(false));
+        using = left;
+        let mut changed = drop_relays(gone, &pool, &node);
+        if using.iter().filter(|r| r.works()).count() < worked {
             searches.reset();
             search_at = Instant::now();
         }
-        if using.len() < max && Instant::now() >= search_at {
-            #[cfg(feature = "discovery-mainline")]
-            let found = discover_inner(
-                &cfg_snap,
-                &identity,
-                Some(&node),
-                lan.as_ref(),
-                directory.as_ref(),
-                &status,
-            )
-            .await;
-            #[cfg(not(feature = "discovery-mainline"))]
-            let found =
-                discover_inner(&cfg_snap, &identity, Some(&node), lan.as_ref(), &status).await;
-
-            let now = now_secs();
-            for (entry, limits) in found {
-                if using.len() >= max {
+        let too_few = |using: &[InUse], near| {
+            using.iter().filter(|r| r.works() && r.near == near).count() < max
+        };
+        if too_few(&using, false) && Instant::now() >= search_at {
+            let mut found =
+                std::pin::pin!(relays(&cfg, &identity, Some(&node), lan.as_ref(), &status));
+            let passes = super::parse_passes(&cfg.relay.passes, &identity);
+            while let Some((entry, limits)) = found.next().await {
+                if !too_few(&using, false) {
                     break;
                 }
-                let new = |key: &PeerId| !using.iter().any(|u| u.key == *key);
-                let Some(key) = entry.peer_id.filter(new) else {
-                    continue;
-                };
-                let worth_trying = match limits.relay_access {
-                    RelayAccess::Open => true,
-                    RelayAccess::Pass => passes.iter().any(|p| {
-                        limits.pass_issuers.contains(&p.body.issuer)
-                            && p.body
-                                .group
-                                .as_ref()
-                                .is_none_or(|g| limits.groups.contains(g))
-                            && now < p.body.not_after
-                    }),
-                    RelayAccess::Allowlist => true,
-                };
-                if !worth_trying {
+                let near = is_near(&entry.url);
+                let Some(key) = entry.peer_id else { continue };
+                // We may be there already: it's a server in the settings, or
+                // was found before.
+                if !too_few(&using, near)
+                    || !worth_trying(&limits, &passes)
+                    || pool.has_home(&entry.url, Some(key))
+                {
                     continue;
                 }
                 let Ok(client) = pool.add_home(&entry.url, Some(key)) else {
                     continue;
                 };
-                let usage = tokio::time::timeout(Duration::from_secs(8), async {
-                    for _ in 0..16 {
-                        if client.limits().is_some() {
-                            return client.relay_usage().await.ok();
-                        }
-                        tokio::time::sleep(Duration::from_millis(500)).await;
+                let mut relay = InUse {
+                    url: entry.url,
+                    key,
+                    client,
+                    near,
+                    takes_us: None,
+                };
+                relay.ask().await;
+                if !relay.works() {
+                    drop_relays(vec![relay], &pool, &node);
+                    continue;
+                }
+                node.add_advertised_address(pool.address_via(&relay.client));
+                tracing::info!(url = %relay.url, relay = %key, source = %entry.source, "using discovered relay");
+                using.push(relay);
+                changed = true;
+                // It takes the place of one that no longer answers.
+                let silent = |r: &InUse| r.near == near && r.takes_us.is_none();
+                if using.iter().filter(|r| r.near == near).count() > max {
+                    if let Some(at) = using.iter().position(silent) {
+                        drop_relays(vec![using.remove(at)], &pool, &node);
                     }
-                    None
-                })
-                .await
-                .ok()
-                .flatten();
-                if usage.is_some_and(|u| u.authorized) {
-                    let addr = pool.address_via(&client);
-                    node.add_advertised_address(addr.clone());
-                    tracing::info!(url = %entry.url, relay = %key, source = %entry.source, "using discovered relay");
-                    using.push(InUse {
-                        url: entry.url,
-                        key,
-                        address: addr,
-                        missed: 0,
-                    });
-                    changed = true;
-                } else {
-                    pool.remove(&entry.url);
                 }
             }
             search_at = Instant::now() + searches.next_delay();
         }
-        if changed {
-            node.announce().await;
-        }
         status.update(|s| s.using = using.iter().map(|u| u.url.clone()).collect());
+        if changed {
+            let node = node.clone();
+            tokio::spawn(async move { node.announce().await });
+        }
     }
+}
+
+/// Stop being reached through these. Whether there were any.
+fn drop_relays(relays: Vec<InUse>, pool: &RelayPool, node: &Node) -> bool {
+    let any = !relays.is_empty();
+    for relay in relays {
+        let address = pool.address_via(&relay.client);
+        // It may be used for something else too.
+        if pool.remove(&relay.url, Some(relay.key)) {
+            node.remove_advertised_address(&address);
+        }
+    }
+    any
+}
+
+/// Whether a relay may take us, by what it says about itself.
+fn worth_trying(limits: &Limits, passes: &[SignedRelayPass]) -> bool {
+    let now = now_secs();
+    let fits = |p: &SignedRelayPass| {
+        let group = p.body.group.as_ref();
+        limits.pass_issuers.contains(&p.body.issuer)
+            && group.is_none_or(|g| limits.groups.contains(g))
+            && now < p.body.not_after
+    };
+    limits.relay_access != RelayAccess::Pass || passes.iter().any(fits)
 }

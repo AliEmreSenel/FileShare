@@ -384,3 +384,32 @@ async fn a_transfer_goes_on_when_wifi_goes_silent() {
         .await;
     p.completes_within(60).await;
 }
+
+/// The networks change while a chunk is on its way that takes longer than the
+/// other device gets to answer, and the answer is behind it. A connection that
+/// works is kept, one that doesn't is given up at once.
+#[tokio::test(start_paused = true)]
+async fn a_change_of_networks_ends_what_no_longer_works() {
+    for works in [true, false] {
+        let line = Net::new(40_000);
+        let nets = vec![("eth", line.clone())];
+        let p = sending_in_chunks(&[("lan", nets)], 1_500_000, 512 * 1024).await;
+        p.until("a chunk", 30, |t| t.bytes_done > 0).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        line.set_speed(if works { 40_000 } else { 0 });
+        let [mut at_a, mut at_b] = [&p.a, &p.b].map(|node| {
+            node.network_changed();
+            node.subscribe()
+        });
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        for events in [&mut at_a, &mut at_b] {
+            let events = std::iter::from_fn(|| events.try_recv().ok());
+            let ended = events.filter(|e| matches!(e, Event::SessionDown { .. }));
+            assert_eq!(ended.count(), usize::from(!works));
+        }
+        if works {
+            p.completes_within(60).await;
+            assert!(line.carried() < 1_550_000, "{}", line.carried());
+        }
+    }
+}

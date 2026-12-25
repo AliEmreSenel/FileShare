@@ -596,6 +596,24 @@ impl RendezvousClient {
         1
     }
 
+    /// Wait until there's a connection. If there's none, it's tried at once.
+    pub async fn connected(&self, timeout: Duration) -> Result<()> {
+        if !self.is_connected() {
+            self.inner.hurry.notify_one();
+        }
+        self.wait_connected(timeout).await
+    }
+
+    /// Whether anything goes through it, or is about to.
+    pub(crate) fn is_busy(&self) -> bool {
+        let st = self.inner.state.lock().unwrap();
+        !st.channels.is_empty() || !st.pending_dials.is_empty()
+    }
+
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     async fn wait_connected(&self, timeout: Duration) -> Result<()> {
         let mut rx = self.inner.conn_tx.subscribe();
         if matches!(*rx.borrow(), ConnState::Connected(_)) {
@@ -624,7 +642,7 @@ impl RendezvousClient {
     /// Make sure the server is still there: a device that slept or changed
     /// networks isn't told that its connection is gone. If the server says
     /// nothing, connect anew; without a connection, try again right away.
-    fn check(&self) {
+    pub(crate) fn check(&self) {
         let session = self.inner.state.lock().unwrap().session.as_ref().map(|s| {
             let heard = s.heard.load(Ordering::Relaxed);
             (heard, s.heard.clone(), s.gone.clone())
@@ -1323,11 +1341,7 @@ impl Discovery for RendezvousClient {
         // A scanned code opens the app, or wakes it: it may be asked for before
         // there's a connection, or as an old one turns out to be gone.
         let ask = || async {
-            if !self.is_connected() {
-                self.inner.hurry.notify_one();
-                self.wait_connected(self.inner.cfg.request_timeout / 2)
-                    .await?;
-            }
+            self.connected(self.inner.cfg.request_timeout / 2).await?;
             let (id, nameplate) = (self.next_req_id(), nameplate.to_string());
             self.request(id, ClientMsg::LookupNameplate { id, nameplate })
                 .await
@@ -1365,7 +1379,7 @@ impl Transport for RendezvousClient {
 
     async fn dial(&self, addr: &Address) -> Result<Link> {
         let target_peer = self.parse_relay_addr(addr)?;
-        self.wait_connected(Duration::from_secs(3)).await?;
+        self.connected(Duration::from_secs(3)).await?;
 
         let chan = self.alloc_odd_chan();
         let (tx, rx) = oneshot::channel();
@@ -1387,19 +1401,12 @@ impl Transport for RendezvousClient {
         .encode_json()
         .map_err(|e| Error::malformed(e.to_string()))?;
 
-        if let Err(e) = self.queue(&ctl_tx, open_json).await {
-            self.inner.state.lock().unwrap().pending_dials.remove(&chan);
-            return Err(e);
-        }
-
+        let _waiting = Waiting(self, chan);
+        self.queue(&ctl_tx, open_json).await?;
         match tokio::time::timeout(self.inner.cfg.request_timeout, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(Error::Closed),
-            Err(_) => {
-                self.inner.state.lock().unwrap().pending_dials.remove(&chan);
-                let _ = self.send_ctl(ClientMsg::RelayClose { chan }).await;
-                Err(Error::Timeout)
-            }
+            Err(_) => Err(Error::Timeout),
         }
     }
 
@@ -1410,6 +1417,22 @@ impl Transport for RendezvousClient {
             rx,
             addr: self.relay_address(),
         }))
+    }
+}
+
+/// Someone waits for a channel to open. If they stop, as another way was
+/// faster for example, the relay is told.
+struct Waiting<'a>(&'a RendezvousClient, u32);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.inner.state.lock().unwrap();
+        let close = ClientMsg::RelayClose { chan: self.1 }.encode_json();
+        if st.pending_dials.remove(&self.1).is_some() {
+            if let (Some(session), Ok(close)) = (&st.session, close) {
+                let _ = session.ctl_tx.try_send(HubFrame::Text(close));
+            }
+        }
     }
 }
 

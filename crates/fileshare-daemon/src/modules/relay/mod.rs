@@ -19,7 +19,7 @@ use crate::{
     module::{Module, NodeSlot, Setup},
 };
 use async_trait::async_trait;
-use fileshare_core::{id::PeerId, store::now_secs, Identity};
+use fileshare_core::{engine::Node, id::PeerId, store::now_secs, Identity};
 use fileshare_ipc::{
     module::{Capability, Kind, Manifest},
     IpcError, MethodHandler, Result,
@@ -27,7 +27,7 @@ use fileshare_ipc::{
 use fileshare_rendezvous::{
     client::RendezvousClient,
     pass::{RelayPassBody, SignedRelayPass, MAX_GROUP_LEN},
-    pool::{RelayHealthSnapshot, RelayPool},
+    pool::{RelayHealthSnapshot, RelayPool, RelayTarget},
     proto::RelayAccess,
 };
 use serde::{Deserialize, Serialize};
@@ -65,15 +65,15 @@ impl Module for Relay {
         let lan = setup.shared::<LanHandle>();
         let status = find::ServeStatus::default();
         #[cfg(not(target_os = "wasi"))]
-        serve::start(
-            cfg.clone(),
-            identity.clone(),
-            pool.clone(),
-            lan.clone(),
-            status.clone(),
-            setup.shut.clone(),
-        )
-        .await;
+        let serving = {
+            let (cfg, shut) = (setup.config(), setup.shut.clone());
+            serve::start(&cfg, identity.clone(), status.clone(), shut).await
+        };
+        #[cfg(not(target_os = "wasi"))]
+        if let Some(serving) = serving {
+            let (pool, lan) = (pool.clone(), lan.clone());
+            setup.run(move |node, shut| serving.advertise(node.networks(), pool, lan, shut));
+        }
         let methods = RelayMethods {
             cfg: cfg.clone(),
             path: setup.config_path.clone(),
@@ -142,6 +142,14 @@ fn norm_relay_key(raw: &str) -> String {
         }
     }
     normalized.trim_end_matches("/v2/ws").to_string()
+}
+
+/// Take the entries for a relay out of `relay.use_relays`.
+fn take_relays(cfg: &mut DaemonConfig, key: &str) -> Vec<String> {
+    let all = std::mem::take(&mut cfg.relay.use_relays).into_iter();
+    let (taken, kept) = all.partition(|s| norm_relay_key(s) == key);
+    cfg.relay.use_relays = kept;
+    taken
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -501,45 +509,63 @@ impl RelayMethods {
             None => url.clone(),
         };
         let key = norm_relay_key(&url);
-        self.update_cfg(|cfg| {
-            cfg.relay.use_relays.retain(|s| norm_relay_key(s) != key);
+        let client = match &self.pool {
+            Some(pool) => Some(
+                pool.add_home(&url, pin)
+                    .map_err(|e| IpcError::InvalidParams(e.to_string()))?,
+            ),
+            None => None,
+        };
+        let before = self.update_cfg(|cfg| {
+            let before = take_relays(cfg, &key);
             cfg.relay.use_relays.push(normalized_spec.clone());
-            Ok(())
+            Ok(before)
         })?;
-        if let Some(pool) = &self.pool {
-            let client = pool
-                .add_home(&url, pin)
-                .map_err(|e| IpcError::InvalidParams(e.to_string()))?;
-            if let Some(node) = self.node.get() {
-                node.add_advertised_address(pool.address_via(&client));
-                node.announce().await;
-            }
+        self.forget_relays(before);
+        if let (Some(pool), Some(client), Some(node)) = (&self.pool, client, self.node.get()) {
+            // With the relay's old key, maybe.
+            self.unadvertise(node, &key);
+            node.add_advertised_address(pool.address_via(&client));
+            node.announce().await;
         }
         Ok(json!({ "spec": normalized_spec, "url": url, "peer_id": pin }))
+    }
+
+    /// We're no longer reached through this relay.
+    fn unadvertise(&self, node: &Node, key: &str) {
+        for addr in node.listen_addresses() {
+            if RelayTarget::parse(&addr).is_ok_and(|t| norm_relay_key(&t.ws_url()) == key) {
+                node.remove_advertised_address(&addr);
+            }
+        }
+    }
+
+    /// These are no longer in the settings.
+    fn forget_relays(&self, specs: Vec<String>) {
+        for (url, pin) in specs.iter().filter_map(|s| parse_relay_spec(s).ok()) {
+            if let Some(pool) = &self.pool {
+                pool.remove(&url, pin);
+            }
+        }
     }
 
     async fn remove_relay(&self, url: String) -> Result<Value> {
         let key = norm_relay_key(&url);
         let removed_cfg = self.update_cfg(|cfg| {
-            let before = cfg.relay.use_relays.len();
-            cfg.relay.use_relays.retain(|s| norm_relay_key(s) != key);
             cfg.relay
                 .starred_relays
                 .retain(|s| norm_relay_key(s) != key);
-            Ok(cfg.relay.use_relays.len() != before)
+            Ok(take_relays(cfg, &key))
         })?;
-        let removed_pool = self.pool.as_ref().is_some_and(|p| p.remove(&url));
-        if let Some(node) = self.node.get() {
-            for addr in node.listen_addresses() {
-                if let Ok(t) = fileshare_rendezvous::pool::RelayTarget::parse(&addr) {
-                    if norm_relay_key(&t.ws_url()) == key {
-                        node.remove_advertised_address(&addr);
-                    }
-                }
-            }
+        let removed = !removed_cfg.is_empty();
+        self.forget_relays(removed_cfg);
+        // It may also be a server in the settings, or one that was found.
+        let used = self.pool.as_ref().is_some_and(|p| p.has_home(&url, None));
+        if let Some(node) = self.node.get().filter(|_| !used) {
+            self.unadvertise(node, &key);
             node.announce().await;
         }
-        Ok(json!({ "removed": removed_cfg || removed_pool }))
+        Ok(json!({ "removed": removed }))
     }
 
     fn issue(&self, p: IssueParams) -> Result<Value> {

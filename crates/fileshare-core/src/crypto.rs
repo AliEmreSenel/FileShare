@@ -33,7 +33,7 @@ use std::{
     },
     task::{Context, Poll},
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 
 const MAGIC: &[u8; 4] = b"FSV2";
 const FLAG_PAKE: u8 = 1;
@@ -61,6 +61,9 @@ pub struct SecureChannel {
     /// How many bytes came so far. A message can take a slow link a minute;
     /// this shows that it's coming.
     pub received: Arc<AtomicU64>,
+    /// How often sending had to wait, and went on: whoever is there, or on the
+    /// way there, took something. A link that has died doesn't get so far.
+    pub taken: Arc<AtomicU64>,
 }
 
 /// Inputs to a handshake.
@@ -544,13 +547,14 @@ pub mod noise {
         let (tx_nonce, rx_nonce) = if initiator { (0, 1) } else { (1, 0) };
         let (r, w) = tokio::io::split(link.io);
         let received = Arc::<AtomicU64>::default();
+        let taken = Arc::<AtomicU64>::default();
         Ok(SecureChannel {
             remote,
             suite: flavor.id(),
             info: link.info,
             handshake_hash,
             tx: Box::new(NoiseTx {
-                io: w,
+                io: Waited(w, false, taken.clone()),
                 ts: ts.clone(),
                 nonce: tx_nonce,
                 buf: vec![0u8; MAX_NOISE],
@@ -562,11 +566,40 @@ pub mod noise {
                 buf: vec![0u8; MAX_NOISE],
             }),
             received,
+            taken,
         })
     }
 
+    /// Counts how often it had to wait to write, and could go on. Whether it
+    /// waits now comes second.
+    struct Waited(WriteHalf<Box<dyn AsyncLink>>, bool, Arc<AtomicU64>);
+
+    impl AsyncWrite for Waited {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let wrote = Pin::new(&mut self.0).poll_write(cx, data);
+            if self.1 && matches!(wrote, Poll::Ready(Ok(_))) {
+                self.2.fetch_add(1, Relaxed);
+            }
+            self.1 = wrote.is_pending();
+            wrote
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
     struct NoiseTx {
-        io: WriteHalf<Box<dyn AsyncLink>>,
+        io: Waited,
         ts: Arc<StatelessTransportState>,
         nonce: u64,
         buf: Vec<u8>,

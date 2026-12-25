@@ -971,6 +971,7 @@ fn connect(node: &Node, who: PeerId, first: Vec<Msg>, then: Option<Msg>, read: D
         tx: Box::new(Reads(read, heard.clone())),
         rx: Box::new(says),
         received: said.clone(),
+        taken: Arc::default(),
     });
     (said, heard)
 }

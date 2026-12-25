@@ -50,8 +50,8 @@ async fn status(b: &dyn Backend, id: TransferId) -> Option<Status> {
 #[tokio::test(flavor = "multi_thread")]
 async fn devices_and_relays_are_found_by_themselves() {
     let net = mainline::Testnet::builder(5).build().unwrap();
-    let dht = &net.bootstrap;
-    let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).try_init(); // TMP
+    // Each joins somewhere else, so that each has a node of its own.
+    let dht = |i: usize| &net.bootstrap[i..=i];
     let tmp = tempfile::tempdir().unwrap();
     let relay = "[transports]
         tcp = false
@@ -66,9 +66,9 @@ async fn devices_and_relays_are_found_by_themselves() {
         webrtc = false
         [relay]
         find_relays = true";
-    let relay = device(tmp.path(), "relay", dht, relay).await;
-    let from = device(tmp.path(), "from", dht, alone).await;
-    let to = device(tmp.path(), "to", dht, alone).await;
+    let relay = device(tmp.path(), "relay", dht(0), relay).await;
+    let from = device(tmp.path(), "from", dht(1), alone).await;
+    let to = device(tmp.path(), "to", dht(2), alone).await;
 
     let file = tmp.path().join("hello.txt");
     std::fs::write(&file, "without a server").unwrap();

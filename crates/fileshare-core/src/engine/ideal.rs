@@ -403,6 +403,7 @@ impl Device {
             close: watch::channel(false).0,
             feats,
             probe_ack: Arc::default(),
+            taken: Arc::default(),
             speed: Arc::default(),
             used: Instant::now(),
         };

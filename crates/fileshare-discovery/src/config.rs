@@ -2,7 +2,7 @@
 
 use fileshare_core::{discovery::Discovery, Identity};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 /// Default UDP port for the LAN multicast/broadcast beacon fallback.
 pub const DEFAULT_LAN_BEACON_PORT: u16 = 53317;
@@ -85,11 +85,16 @@ pub struct MainlineConfig {
     pub enabled: bool,
     /// Bootstrap `host:port` list. An empty list disables bootstrapping (useful for isolated tests).
     pub bootstrap: Vec<String>,
+    /// Where nodes are remembered, so that the next start doesn't depend on
+    /// the few in `bootstrap`.
+    #[serde(skip)]
+    pub known_nodes: Option<PathBuf>,
     /// Optional local IPv4 address to bind the DHT UDP socket to.
     pub bind_address: Option<String>,
     /// Optional explicit UDP port for the DHT node.
     pub port: Option<u16>,
-    /// Per-RPC UDP request timeout in seconds.
+    /// Per-RPC UDP request timeout in seconds. There are always nodes that are
+    /// gone, so every search takes at least this long to find nothing.
     pub request_timeout_secs: u64,
     /// Overall timeout for DHT `lookup` operations in seconds.
     pub lookup_timeout_secs: u64,
@@ -106,9 +111,10 @@ impl Default for MainlineConfig {
         Self {
             enabled: true,
             bootstrap: default_mainline_bootstrap(),
+            known_nodes: None,
             bind_address: None,
             port: None,
-            request_timeout_secs: 5,
+            request_timeout_secs: 2,
             lookup_timeout_secs: 15,
             publish_timeout_secs: 60,
             refresh_interval_secs: 900,

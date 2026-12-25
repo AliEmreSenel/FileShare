@@ -61,6 +61,10 @@ use crate::{
     },
     Error, Identity, Result, FEATURE_CDC, PROTOCOL_VERSION, PROTOCOL_VERSION_CDC,
 };
+use futures::{
+    stream::{self, FuturesUnordered},
+    Stream, StreamExt,
+};
 use std::{
     collections::{hash_map::Entry, BTreeMap, HashMap, HashSet, VecDeque},
     fs::File,
@@ -269,6 +273,9 @@ impl NodeBuilder {
         }
         node.spawn_ticker();
         node.watch_changers();
+        for d in node.inner.discovery.read().unwrap().backends() {
+            node.watch_for_devices(d);
+        }
         tokio::spawn(node.recheck());
         node.resume_pending_sends();
         Ok(node)
@@ -344,6 +351,7 @@ impl NodeBuilder {
             listen_addrs: Mutex::new(self.extra_addresses),
             listeners: Mutex::new(Vec::new()),
             net: Mutex::new(NetWatch::default()),
+            networks: watch::Sender::new(0),
             epoch: Instant::now(),
             codes: Mutex::new(HashMap::new()),
             shutdown,
@@ -379,6 +387,7 @@ struct Inner {
     listeners: Mutex<Vec<(Vec<Address>, Option<crate::transport::AddressSource>)>>,
     /// Network-change watch: last interface signature, pending probe.
     net: Mutex<NetWatch>,
+    networks: watch::Sender<u64>,
     epoch: Instant,
     codes: Mutex<HashMap<String, CodeSlot>>,
     shutdown: watch::Sender<bool>,
@@ -392,9 +401,19 @@ struct Inner {
 struct NetWatch {
     sig: Option<Vec<std::net::IpAddr>>,
     checked: Option<Instant>,
-    /// Sessions that haven't heard from their peer since this moment are
-    /// closed once the probe window is over.
-    probe: Option<(Instant, u64)>,
+    probe: Option<Probe>,
+}
+
+/// The network changed: sessions whose peer doesn't answer for `probe_timeout`
+/// are closed.
+struct Probe {
+    began: Instant,
+    since_ms: u64,
+    /// How much each session had carried halfway. The answer may still be on
+    /// its way behind a lot of data on a slow line, which works if more goes
+    /// through after that: what was in flight when the network changed doesn't
+    /// take so long.
+    halfway: Option<HashMap<u64, u64>>,
 }
 
 fn whole() -> Error {
@@ -485,14 +504,16 @@ struct Sess {
     /// Starts at the session's birth: one opened after a probe began is
     /// on a working path.
     probe_ack: Arc<AtomicU64>,
+    /// See [`SecureChannel::taken`].
+    taken: Arc<AtomicU64>,
     speed: Arc<Mutex<Speed>>,
     /// When a transfer last needed this path.
     used: Instant,
 }
 
 /// Pings sent when the network changes carry this bit plus when the probe
-/// began. Only the matching Pong proves the path still works: frames that
-/// were already in flight can still arrive after a path went dead.
+/// began. The matching Pong proves the path still works: frames that were
+/// already in flight can still arrive after a path went dead.
 const PROBE_PING: u64 = 1 << 63;
 
 /// Pings with this bit follow the word on how a transfer ended (see
@@ -811,7 +832,38 @@ impl Node {
         self.inner.discovery.read().unwrap().names()
     }
     pub fn add_discovery(&self, d: Arc<dyn Discovery>) {
+        self.watch_for_devices(&d);
         self.inner.discovery.write().unwrap().add(d);
+    }
+
+    fn watch_for_devices(&self, d: &Arc<dyn Discovery>) {
+        let mut appearing = d.appearing();
+        let node = self.clone();
+        let mut shutdown = self.inner.shutdown.subscribe();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.wait_for(|down| *down) => return,
+                    Some(peer) = appearing.next() => node.appeared(peer),
+                    else => return,
+                }
+            }
+        });
+    }
+
+    /// `peer` has just been seen: don't wait for the next try to reach it.
+    fn appeared(&self, peer: PeerId) {
+        let dialing = {
+            let mut st = self.inner.st.lock().unwrap();
+            st.backoff.remove(&peer);
+            st.dialing.contains(&peer)
+        };
+        // That one may have looked for it before it was there. The rest is
+        // for the next tick.
+        if dialing {
+            let node = self.clone();
+            tokio::spawn(async move { node.connect(peer).await });
+        }
     }
     pub fn remove_discovery(&self, name: &str) {
         self.inner.discovery.write().unwrap().remove(name);
@@ -877,12 +929,12 @@ impl Node {
 
     /// Publish our record on every enabled discovery backend.
     pub async fn announce(&self) -> Vec<(&'static str, Result<()>)> {
-        let (public, local) = match (self.signed_record(), self.signed_local_record()) {
-            (Ok(p), Ok(l)) => (p, l),
-            (Err(e), _) | (_, Err(e)) => return vec![("self", Err(e))],
-        };
         let set = self.inner.discovery.read().unwrap().clone();
-        set.publish(&public, &local).await
+        set.publish(|local| match local {
+            true => self.signed_local_record(),
+            false => self.signed_record(),
+        })
+        .await
     }
 
     /// Learn addresses for a peer (from a QR code, LAN, a contact card ...).
@@ -1111,7 +1163,6 @@ impl Node {
         let node = self.clone();
         let plan = self.dial_plan(&addrs);
         let dialer = tokio::spawn(async move {
-            use futures::stream::{FuturesUnordered, StreamExt};
             let mut futs: FuturesUnordered<_> = plan
                 .into_iter()
                 .map(|(a, delay)| {
@@ -1313,24 +1364,9 @@ impl Node {
 
     /// Open a transport link to `addr`, without a handshake.
     async fn dial_link(&self, addr: &Address, from: Option<&Interface>) -> Result<Link> {
-        let started = Instant::now();
-        let link_res = tokio::time::timeout(
-            self.inner.cfg.dial_timeout,
-            self.inner.transports.dial(addr, from),
-        )
-        .await
-        .map_err(|_| Error::Timeout)
-        .and_then(|r| r);
-        if from.is_some() {
-            // Says little about the address: not every network leads there.
-            return link_res;
-        }
-        self.inner.transports.note_dial_outcome(
-            addr,
-            link_res.is_ok(),
-            link_res.is_ok().then(|| started.elapsed()),
-        );
-        link_res
+        let dial = self.inner.transports.dial(addr, from);
+        let link = tokio::time::timeout(self.inner.cfg.dial_timeout, dial).await;
+        link.map_err(|_| Error::Timeout)?
     }
 
     async fn dial_one(
@@ -1348,40 +1384,41 @@ impl Node {
         .map_err(|_| Error::Timeout)?
     }
 
-    /// Dial all candidate addresses concurrently; first authenticated
-    /// session wins (happy-eyeballs across IPs, transports and relays).
+    /// Dial all addresses at once, those found later as they come; first
+    /// authenticated session wins (happy-eyeballs across IPs, transports and
+    /// relays).
     async fn dial_any(
         &self,
-        addrs: &[Address],
+        addrs: impl Stream<Item = Vec<Address>>,
         from: Option<&Interface>,
         p: &HandshakeParams,
     ) -> Result<SecureChannel> {
-        use futures::stream::{FuturesUnordered, StreamExt};
-        let mut futs = FuturesUnordered::new();
-        for (a, delay_ms) in self.dial_plan(addrs) {
-            let p = p.clone();
-            let n = self.clone();
-            futs.push(async move {
-                // Stagger slightly so preferred (direct / highest-priority relay) addresses win ties.
-                if delay_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                }
-                n.dial_one(&a, from, &p).await
-            });
-        }
+        let mut addrs = std::pin::pin!(addrs.fuse());
+        let mut tried = HashSet::new();
+        let mut dials = FuturesUnordered::new();
         let mut last = Error::NotFound("no dialable address".into());
-        while let Some(r) = futs.next().await {
-            match r {
-                Ok(ch) => return Ok(ch),
-                Err(e @ Error::Auth(_)) => last = e,
-                Err(e) => {
-                    if !matches!(last, Error::Auth(_)) {
-                        last = e
+        loop {
+            tokio::select! {
+                Some(mut found) = addrs.next() => {
+                    found.retain(|a| tried.insert(a.clone()));
+                    for (a, delay_ms) in self.dial_plan(&found) {
+                        dials.push(async move {
+                            // Stagger slightly so preferred (direct / highest-priority relay) addresses win ties.
+                            if delay_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            }
+                            self.dial_one(&a, from, p).await
+                        });
                     }
                 }
+                Some(dialed) = dials.next() => match dialed {
+                    Ok(ch) => return Ok(ch),
+                    Err(e) if matches!(e, Error::Auth(_)) || !matches!(last, Error::Auth(_)) => last = e,
+                    Err(_) => {}
+                },
+                else => return Err(last),
             }
         }
-        Err(last)
     }
 
     /// Which addresses to dial, and after how many milliseconds: direct
@@ -1392,7 +1429,7 @@ impl Node {
         let mut relays = Vec::new();
         let mut last_resort = Vec::new();
         for a in addrs {
-            if !seen.insert(a.clone()) || self.inner.transports.get(a.scheme()).is_none() {
+            if !seen.insert(a.clone()) || !self.inner.transports.knows(a) {
                 continue;
             }
             if self.inner.transports.address_priority(a) <= crate::transport::LAST_RESORT {
@@ -1433,31 +1470,33 @@ impl Node {
         if self.is_blocked(&peer) {
             return Err(Error::Auth("this device is blocked".into()));
         }
-        let addrs = self.addresses_of(peer).await;
-        let ch = self.dial_peer(peer, &addrs, None).await?;
+        let ch = self.dial_peer(peer, self.addresses_of(peer), None).await?;
         self.register_session(ch);
         Ok(())
     }
 
-    /// Every address known for `peer`, looked up again.
-    async fn addresses_of(&self, peer: PeerId) -> Vec<Address> {
-        let mut addrs = {
+    /// Every address of `peer`: those known, then those looked up as they're
+    /// found.
+    fn addresses_of(&self, peer: PeerId) -> impl Stream<Item = Vec<Address>> + '_ {
+        let known = {
             let st = self.inner.st.lock().unwrap();
-            st.peers
-                .get(&peer)
-                .map(|e| e.addresses.clone())
-                .unwrap_or_default()
+            let known = st.peers.get(&peer).map(|e| e.addresses.clone());
+            known.unwrap_or_default()
         };
         let set = self.inner.discovery.read().unwrap().clone();
-        for r in set.lookup(&peer).await {
-            for a in &r.addresses {
-                if !addrs.contains(a) {
-                    addrs.push(a.clone());
-                }
-            }
-            self.add_peer_record(&r);
+        let found = set.lookups(peer).map(|record| {
+            self.add_peer_record(&record);
+            record.addresses
+        });
+        stream::iter([known]).chain(found)
+    }
+
+    /// Learn what discovery says about `peer`.
+    async fn look_up(&self, peer: PeerId) {
+        let set = self.inner.discovery.read().unwrap().clone();
+        for record in set.lookup(&peer).await {
+            self.add_peer_record(&record);
         }
-        addrs
     }
 
     /// Open the paths that are missing to a device that is connected already.
@@ -1478,14 +1517,20 @@ impl Node {
         if wanted(None).is_empty() {
             return;
         }
-        let mut addrs = self.addresses_of(peer).await;
+        self.look_up(peer).await;
+        let known = {
+            let st = self.inner.st.lock().unwrap();
+            st.peers.get(&peer).map(|e| e.addresses.clone())
+        };
+        let mut addrs = known.unwrap_or_default();
         // The best relays first: there may not be room for all.
         addrs.sort_by_key(|a| std::cmp::Reverse(self.inner.transports.address_priority(a)));
         let wants = wanted(Some(&addrs));
         let dials = wants.iter().map(|w| async {
             let mut some = addrs.clone();
             some.retain(|a| w.suits(a));
-            if let Ok(ch) = self.dial_peer(peer, &some, w.from()).await {
+            let some = stream::iter([some]);
+            if let Ok(ch) = self.dial_peer(peer, some, w.from()).await {
                 let max = self.inner.cfg.max_sessions_per_peer;
                 if self.inner.st.lock().unwrap().sessions(&peer).len() < max {
                     self.register_session(ch);
@@ -1498,7 +1543,7 @@ impl Node {
     async fn dial_peer(
         &self,
         peer: PeerId,
-        addrs: &[Address],
+        addrs: impl Stream<Item = Vec<Address>>,
         from: Option<&Interface>,
     ) -> Result<SecureChannel> {
         let p = HandshakeParams {
@@ -1534,6 +1579,7 @@ impl Node {
             tx,
             rx,
             received,
+            taken,
             ..
         } = ch;
         let (ctl_tx, ctl_rx) = Ctl::new();
@@ -1568,11 +1614,13 @@ impl Node {
                 close: close_tx,
                 feats: feats.clone(),
                 probe_ack: probe_ack.clone(),
+                taken,
                 speed: Arc::new(Mutex::new(Speed::new(received.clone()))),
                 used: Instant::now(),
             });
-            // Best kind first: control messages take the first.
-            list.sort_by_key(|s| Kind::of(&s.info));
+            // Best kind first: control messages take the first. Of two alike
+            // the older one may be dead, and the other side have moved on.
+            list.sort_by_key(|s| (Kind::of(&s.info), std::cmp::Reverse(s.id)));
             st.backoff.remove(&remote);
             let e = st.remember(remote);
             e.last_seen = crate::store::now_secs();
@@ -1583,13 +1631,8 @@ impl Node {
             // fetch its signed record so we can show its name and redial it.
             let node = self.clone();
             tokio::spawn(async move {
-                let set = node.inner.discovery.read().unwrap().clone();
-                let fut = set.lookup(&remote);
-                if let Ok(recs) = tokio::time::timeout(Duration::from_secs(15), fut).await {
-                    for r in recs {
-                        node.add_peer_record(&r);
-                    }
-                }
+                let learn = node.look_up(remote);
+                let _ = tokio::time::timeout(Duration::from_secs(15), learn).await;
             });
         }
         self.emit(Event::SessionUp {
@@ -3032,16 +3075,25 @@ impl Node {
         let now = Instant::now();
         let changed = {
             let mut w = self.inner.net.lock().unwrap();
-            if let Some((at, since_ms)) = w.probe {
-                if now.duration_since(at) > self.inner.cfg.probe_timeout {
-                    w.probe = None;
-                    let st = self.inner.st.lock().unwrap();
+            if let Some(mut probe) = w.probe.take() {
+                let passed = now.duration_since(probe.began);
+                let timeout = self.inner.cfg.probe_timeout;
+                let st = self.inner.st.lock().unwrap();
+                let carried =
+                    |s: &Sess| s.speed.lock().unwrap().received() + s.taken.load(Ordering::Relaxed);
+                if passed > timeout / 2 && probe.halfway.is_none() {
+                    let all = st.sessions.values().flatten();
+                    probe.halfway = Some(all.map(|s| (s.id, carried(s))).collect());
+                }
+                if passed <= timeout {
+                    w.probe = Some(probe);
+                } else if let Some(halfway) = probe.halfway {
                     for s in st.sessions.values().flatten() {
-                        // A live path answers the probe's own Ping.
                         // Bluetooth isn't on the network that changed.
-                        if Kind::of(&s.info) != Kind::Nearby
-                            && s.probe_ack.load(Ordering::Relaxed) < PROBE_PING | since_ms
-                        {
+                        let works = Kind::of(&s.info) == Kind::Nearby
+                            || s.probe_ack.load(Ordering::Relaxed) >= PROBE_PING | probe.since_ms
+                            || halfway.get(&s.id).is_some_and(|then| carried(s) > *then);
+                        if !works {
                             let _ = s.close.send(true);
                         }
                     }
@@ -3056,13 +3108,10 @@ impl Node {
             let sig = crate::transport::interface_signature();
             let changed = w.sig.as_ref().is_some_and(|old| *old != sig);
             w.sig = Some(sig);
-            if changed {
-                w.probe = Some((now, self.inner.epoch.elapsed().as_millis() as u64));
-            }
             changed
         };
         if changed {
-            self.network_changed_inner(false);
+            self.network_changed();
         }
     }
 
@@ -3071,20 +3120,12 @@ impl Node {
     /// couple of seconds). Sessions that stay silent for `probe_timeout`
     /// are dropped and redialled.
     pub fn network_changed(&self) {
-        self.network_changed_inner(true);
-    }
-
-    fn network_changed_inner(&self, start_probe: bool) {
-        let probe = {
-            let mut w = self.inner.net.lock().unwrap();
-            if start_probe {
-                w.probe = Some((
-                    Instant::now(),
-                    self.inner.epoch.elapsed().as_millis() as u64,
-                ));
-            }
-            w.probe.map(|(_, since_ms)| PROBE_PING | since_ms)
-        };
+        let since_ms = self.inner.epoch.elapsed().as_millis() as u64;
+        self.inner.net.lock().unwrap().probe = Some(Probe {
+            began: Instant::now(),
+            since_ms,
+            halfway: None,
+        });
         tracing::info!("network changed; re-announcing and checking connections");
         {
             let mut ls = self.inner.listeners.lock().unwrap();
@@ -3105,16 +3146,22 @@ impl Node {
             let mut st = self.inner.st.lock().unwrap();
             st.backoff.clear();
             st.widen.clear();
-            let mut n = 0u64;
             for s in st.sessions.values().flatten() {
-                n += 1;
-                s.ctl.send(Msg::Ping {
-                    n: probe.unwrap_or(n),
-                });
+                let n = PROBE_PING | since_ms;
+                s.ctl.send(Msg::Ping { n });
             }
         }
+        for transport in self.inner.transports.all() {
+            transport.network_changed();
+        }
+        self.inner.networks.send_modify(|n| *n += 1);
         let node = self.clone();
         tokio::spawn(async move { node.announce().await });
+    }
+
+    /// Changes each time this device may be on another network, or has slept.
+    pub fn networks(&self) -> watch::Receiver<u64> {
+        self.inner.networks.subscribe()
     }
 
     fn tick(&self) {

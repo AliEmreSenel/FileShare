@@ -1,7 +1,8 @@
 //! End-to-end engine tests over the in-memory transport with fault injection.
 
+use async_trait::async_trait;
 use fileshare_core::{
-    discovery::MemDiscovery,
+    discovery::{Discovery, MemDiscovery, SignedPeerRecord},
     engine::{
         change::{About, Changer, Does, Piece},
         AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions, TransferSummary,
@@ -9,8 +10,9 @@ use fileshare_core::{
     manifest::{SourceFile, TransferId},
     store::{RateLimits, Status},
     transport::{Address, Faults, MemNetwork},
-    Error, Identity,
+    Error, Identity, PeerId, Result,
 };
+use futures::stream::{self, BoxStream};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -1429,4 +1431,78 @@ async fn more_files_than_an_offer_has_room_for() {
         node.remove(id).unwrap();
         assert!(node.transfers().is_empty());
     }
+}
+
+/// Finds devices once they're there, and searches without end until then.
+#[derive(Clone)]
+struct Search {
+    there: MemDiscovery,
+    appearing: tokio::sync::broadcast::Sender<PeerId>,
+}
+
+#[async_trait]
+impl Discovery for Search {
+    fn name(&self) -> &'static str {
+        "search"
+    }
+    async fn publish(&self, record: &SignedPeerRecord) -> Result<()> {
+        self.there.publish(record).await
+    }
+    async fn lookup(&self, peer: &PeerId) -> Result<Vec<SignedPeerRecord>> {
+        match self.there.lookup(peer).await? {
+            found if found.is_empty() => std::future::pending().await,
+            found => Ok(found),
+        }
+    }
+    fn appearing(&self) -> BoxStream<'static, PeerId> {
+        let appearing = self.appearing.subscribe();
+        Box::pin(stream::unfold(appearing, |mut appearing| async {
+            let peer = appearing.recv().await.ok()?;
+            Some((peer, appearing))
+        }))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_is_reached_as_soon_as_that_is_possible() {
+    let net = MemNetwork::new();
+    let nobody = MemDiscovery::default();
+    let search = Search {
+        there: MemDiscovery::default(),
+        appearing: tokio::sync::broadcast::channel(4).0,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let node = |name: &str| {
+        let mut c = cfg(&tmp.path().join(name));
+        (c.reconnect_base, c.reconnect_max) = (Duration::from_secs(60), Duration::from_secs(60));
+        NodeBuilder::new(Identity::generate(), c)
+            .transport(Arc::new(net.transport(name)))
+            .discovery(Arc::new(search.clone()))
+    };
+    let a = node("a").start().await.unwrap();
+
+    // Its address is known: no search is needed.
+    let b = peer(&net, &nobody, "b").await;
+    let address = Address::new("mem://b").unwrap();
+    a.add_peer_address(b.node.peer_id(), address);
+    let connected = a.connect(b.node.peer_id());
+    let connected = tokio::time::timeout(Duration::from_secs(5), connected).await;
+    connected.expect("known, and still searched for").unwrap();
+
+    // It isn't there yet: found once it comes, not when the search ends or
+    // the next try is due.
+    let seed = Identity::generate();
+    let file = tmp.path().join("file");
+    std::fs::write(&file, b"here").unwrap();
+    let to = seed.peer_id();
+    let id = a.send(to, vec![file], SendOptions::default()).await;
+    let id = id.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let c = start(&net, &search.there, "c", &tmp.path().join("c"), seed.seed()).await;
+    c.announce().await;
+    search.appearing.send(to).unwrap();
+    wait(&c, id, 10, "the offer", |t| {
+        t.status == Status::AwaitingDecision
+    })
+    .await;
 }

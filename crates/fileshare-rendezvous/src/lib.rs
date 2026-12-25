@@ -8,6 +8,7 @@
 //! * [`client`]: [`client::RendezvousClient`] implementing `Discovery`, `Transport`,
 //!   signalling and mailbox APIs.
 
+mod book;
 pub mod client;
 pub mod open;
 pub mod pass;

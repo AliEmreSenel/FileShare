@@ -106,30 +106,67 @@ async fn lan_two_instances_loopback_multicast_and_nameplate() {
 }
 
 #[cfg(feature = "mainline")]
+fn mainline_config() -> fileshare_discovery::MainlineConfig {
+    fileshare_discovery::MainlineConfig {
+        bind_address: Some("127.0.0.1".to_string()),
+        request_timeout_secs: 1,
+        lookup_timeout_secs: 5,
+        publish_timeout_secs: 5,
+        refresh_interval_secs: 0,
+        ..Default::default()
+    }
+}
+
+/// A device that starts before its network is up joins once it is, and the
+/// next start doesn't need the nodes everyone starts with.
+#[cfg(feature = "mainline")]
+#[tokio::test]
+async fn mainline_joins_once_there_is_a_network() {
+    use fileshare_discovery::MainlineDiscovery;
+
+    let dir = tempfile::tempdir().unwrap();
+    let port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .and_then(|s| s.local_addr())
+        .unwrap()
+        .port();
+    let mut cfg = mainline_config();
+    cfg.bootstrap = vec![format!("127.0.0.1:{port}")];
+    cfg.known_nodes = Some(dir.path().join("dht-nodes"));
+
+    let id = Identity::generate();
+    let record = signed_record(&id, "quic://127.0.0.1:4433", 3600);
+    let node = MainlineDiscovery::new(cfg.clone(), &id).unwrap();
+    assert!(node.publish(&record).await.is_err());
+    assert_eq!(node.lookup(&id.peer_id()).await.unwrap_or_default(), []);
+
+    let localhost = std::net::Ipv4Addr::LOCALHOST;
+    let mut first = mainline::Dht::builder();
+    first.no_bootstrap().bind_address(localhost).port(port);
+    let _first = first.server_mode().build().unwrap();
+    node.publish(&record).await.unwrap();
+
+    drop(node);
+    cfg.bootstrap = vec!["nowhere.invalid:1".into()];
+    let later = MainlineDiscovery::new(cfg, &id).unwrap();
+    assert_eq!(later.lookup(&id.peer_id()).await.unwrap(), [record]);
+}
+
+#[cfg(feature = "mainline")]
 #[tokio::test]
 async fn mainline_local_testnet_publish_lookup_and_nameplate() {
     use fileshare_discovery::{MainlineConfig, MainlineDiscovery};
 
+    // Each device joins at another node: they'd share one otherwise.
     let testnet = mainline::Testnet::builder(4).build().unwrap();
-    let cfg = MainlineConfig {
-        enabled: true,
-        bootstrap: testnet.bootstrap.clone(),
-        bind_address: Some("127.0.0.1".to_string()),
-        port: None,
-        request_timeout_secs: 2,
-        lookup_timeout_secs: 5,
-        publish_timeout_secs: 5,
-        refresh_interval_secs: 0,
+    let at = |i: usize| MainlineConfig {
+        bootstrap: vec![testnet.bootstrap[i].clone()],
+        ..mainline_config()
     };
 
     let id_a = Identity::generate();
     let id_b = Identity::generate();
-    let node_a = MainlineDiscovery::new(cfg.clone(), &id_a).unwrap();
-    let node_b = MainlineDiscovery::new(cfg, &id_b).unwrap();
-
-    // Give nodes a moment to bootstrap against the in-process testnet.
-    assert!(node_a.dht().bootstrapped().await);
-    assert!(node_b.dht().bootstrapped().await);
+    let node_a = MainlineDiscovery::new(at(0), &id_a).unwrap();
+    let node_b = MainlineDiscovery::new(at(1), &id_b).unwrap();
 
     let rec_a = signed_record(&id_a, "quic://127.0.0.1:4433", 3600);
     node_a.publish(&rec_a).await.unwrap();

@@ -14,7 +14,6 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
-    time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -180,51 +179,56 @@ pub trait Transport: Send + Sync + 'static {
     fn address_priority(&self, _addr: &Address) -> i32 {
         0
     }
-    /// Record dial success/failure and measured latency for `addr`.
-    fn note_dial_outcome(&self, _addr: &Address, _ok: bool, _rtt: Option<Duration>) {}
+    /// This device may be on another network now: make sure that what it keeps
+    /// open is still there.
+    fn network_changed(&self) {}
 }
 
-/// Registry dispatching dials by address scheme.
+/// All transports. An address is for those that know its scheme.
 #[derive(Default, Clone)]
 pub struct TransportSet {
-    by_scheme: HashMap<String, Arc<dyn Transport>>,
     all: Vec<Arc<dyn Transport>>,
 }
 
 impl TransportSet {
     pub fn add(&mut self, t: Arc<dyn Transport>) {
-        for s in t.schemes() {
-            self.by_scheme.insert(s.to_string(), t.clone());
-        }
         self.all.push(t);
     }
-    pub fn get(&self, scheme: &str) -> Option<&Arc<dyn Transport>> {
-        self.by_scheme.get(scheme)
+    pub fn knows(&self, addr: &Address) -> bool {
+        self.of(addr).next().is_some()
+    }
+    /// Those for an address, the latest first.
+    fn of<'a>(&'a self, addr: &'a Address) -> impl Iterator<Item = &'a Arc<dyn Transport>> {
+        let for_it = |t: &&Arc<dyn Transport>| t.schemes().contains(&addr.scheme());
+        self.all.iter().rev().filter(for_it)
     }
     pub fn all(&self) -> &[Arc<dyn Transport>] {
         &self.all
     }
     /// Dial `addr`, over interface `from` if there is one.
     pub async fn dial(&self, addr: &Address, from: Option<&Interface>) -> Result<Link> {
-        let t = self
-            .get(addr.scheme())
-            .ok_or_else(|| Error::Unsupported(format!("no transport for {}", addr.scheme())))?;
-        let Some(from) = from else {
-            return t.dial(addr).await;
-        };
-        let mut link = t.dial_from(addr, from).await?;
-        link.info.via = Some(from.name.clone());
-        Ok(link)
+        let mut result = Err(Error::Unsupported(format!(
+            "no transport for {}",
+            addr.scheme()
+        )));
+        for t in self.of(addr) {
+            result = match from {
+                None => t.dial(addr).await,
+                Some(from) => t.dial_from(addr, from).await.map(|mut link| {
+                    link.info.via = Some(from.name.clone());
+                    link
+                }),
+            };
+            // One may be for another server.
+            if !matches!(result, Err(Error::Unsupported(_))) {
+                break;
+            }
+        }
+        result
     }
     pub fn address_priority(&self, addr: &Address) -> i32 {
-        self.get(addr.scheme())
-            .map(|t| t.address_priority(addr))
-            .unwrap_or(i32::MIN / 2)
-    }
-    pub fn note_dial_outcome(&self, addr: &Address, ok: bool, rtt: Option<Duration>) {
-        if let Some(t) = self.get(addr.scheme()) {
-            t.note_dial_outcome(addr, ok, rtt);
-        }
+        let all = self.of(addr).map(|t| t.address_priority(addr));
+        all.max().unwrap_or(i32::MIN / 2)
     }
 }
 

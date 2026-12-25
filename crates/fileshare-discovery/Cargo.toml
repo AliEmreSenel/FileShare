@@ -43,5 +43,6 @@ hex = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 
 [dev-dependencies]
+tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
