@@ -1613,7 +1613,7 @@ impl Node {
             ..
         } = ch;
         let (ctl_tx, ctl_rx) = Ctl::new();
-        let (data_tx, data_rx) = mpsc::channel::<Msg>(8);
+        let (data_tx, data_rx) = mpsc::channel::<Msg>(2);
         let (serve_tx, serve_rx) = mpsc::unbounded_channel::<ServeReq>();
         let (close_tx, close_rx) = watch::channel(false);
         let queued: Queued = Arc::default();
@@ -1714,22 +1714,63 @@ impl Node {
         let f2 = feats.clone();
         let server = tokio::spawn(async move {
             let mut serve_rx = serve_rx;
-            while let Some(req) = serve_rx.recv().await {
-                q2.lock().unwrap().remove(&(req.id, req.file, req.index));
-                match node.serve(remote, &req, &f2).await {
-                    Ok(Some((msg, wire))) => {
-                        let wait = node.upload_wait(remote, &req.id, wire);
-                        if !wait.is_zero() {
-                            tokio::time::sleep(wait).await;
+            // For each transfer. They take turns.
+            type Asked = VecDeque<(TransferId, VecDeque<ServeReq>)>;
+            let mut asked = Asked::new();
+            let ask = |asked: &mut Asked, req: ServeReq| match asked
+                .iter_mut()
+                .find(|(id, _)| *id == req.id)
+            {
+                Some((_, reqs)) => reqs.push_back(req),
+                None => asked.push_back((req.id, VecDeque::from([req]))),
+            };
+            // Read, and waiting for a speed limit: one of a transfer at most,
+            // so that it holds up no other.
+            let mut held: Vec<(Instant, TransferId, Msg)> = Vec::new();
+            loop {
+                while let Ok(req) = serve_rx.try_recv() {
+                    ask(&mut asked, req);
+                }
+                let now = Instant::now();
+                for (at, id, _) in &mut held {
+                    // The limit may have been raised or lifted.
+                    *at = (*at).min(now + node.upload_wait(remote, id, 0));
+                }
+                if let Some(n) = held.iter().position(|h| h.0 <= now) {
+                    if data_tx.send(held.swap_remove(n).2).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                let may = asked
+                    .iter()
+                    .position(|(id, _)| held.iter().all(|h| h.1 != *id));
+                if let Some((id, mut reqs)) = may.and_then(|n| asked.remove(n)) {
+                    let Some(req) = reqs.pop_front() else {
+                        continue;
+                    };
+                    asked.push_back((id, reqs));
+                    q2.lock().unwrap().remove(&(req.id, req.file, req.index));
+                    match node.serve(remote, &req, &f2).await {
+                        Ok(Some((msg, wire))) => {
+                            let wait = node.upload_wait(remote, &req.id, wire);
+                            held.push((Instant::now() + wait, req.id, msg));
                         }
-                        if data_tx.send(msg).await.is_err() {
-                            break;
+                        Ok(None) => {}
+                        Err(msg) => {
+                            ctl2.send(msg);
                         }
                     }
-                    Ok(None) => {}
-                    Err(msg) => {
-                        ctl2.send(msg);
-                    }
+                    continue;
+                }
+                let first = held.iter().map(|h| h.0).min();
+                let look = first.map(|at| at.min(now + Duration::from_millis(500)));
+                tokio::select! {
+                    req = serve_rx.recv() => match req {
+                        Some(req) => ask(&mut asked, req),
+                        None => break,
+                    },
+                    _ = tokio::time::sleep_until(look.unwrap_or(now)), if look.is_some() => {}
                 }
             }
         });
@@ -3008,16 +3049,17 @@ impl Node {
                 if sessions.is_empty() {
                     return;
                 }
-                let ids: Vec<TransferId> = st
-                    .transfers
-                    .values()
-                    .filter(|t| {
-                        t.rec.peer == *peer
-                            && t.rec.role == Role::Receiver
-                            && t.rec.status == Status::Active
-                    })
-                    .map(|t| t.rec.id)
-                    .collect();
+                let going = st.transfers.values().filter(|t| {
+                    t.rec.peer == *peer
+                        && t.rec.role == Role::Receiver
+                        && t.rec.status == Status::Active
+                });
+                // They share the connections: the one with the least on the
+                // way asks first, or one could take all there is.
+                let coming = |t: &Transfer| t.inflight.values().map(|c| c.len).sum();
+                let mut ids: Vec<(u64, TransferId)> =
+                    going.map(|t| (coming(t), t.rec.id)).collect();
+                ids.sort_by_key(|(coming, _)| *coming);
                 let mut outcomes = Vec::new();
                 let limit = self.inner.policy.limits().download;
                 let mut app = self.inner.policy.buckets.lock().unwrap();
@@ -3028,7 +3070,7 @@ impl Node {
                 let asked = st.transfers.values().filter(|t| t.rec.peer == *peer);
                 let asked = asked.flat_map(|t| t.hash_inflight.values());
                 let mut room = MAX_ASKED.saturating_sub(asked.map(|(.., size)| size).sum());
-                for id in ids {
+                for (_, id) in ids {
                     let t = st.transfers.get_mut(&id).unwrap();
                     // Download limits pace what we ask for: the sender only
                     // sends what was requested.
@@ -4191,8 +4233,18 @@ impl Node {
             peer
         };
         self.emit_update(&id);
-        self.pump_peer(&peer);
+        match paused {
+            true => self.pump_peer(&peer),
+            false => self.go_on(&id, &peer),
+        }
         Ok(())
+    }
+
+    /// After whatever stopped a transfer: also finish what couldn't be, all of
+    /// which may be here already.
+    fn go_on(&self, id: &TransferId, peer: &PeerId) {
+        self.finish_ready(self.now(*id));
+        self.pump_peer(peer);
     }
 
     /// Pause on our side and tell the user why (shown until resumed).
@@ -4690,7 +4742,7 @@ impl Node {
             peer
         };
         self.emit_update(&id);
-        self.pump_peer(&peer);
+        self.go_on(&id, &peer);
         Ok(())
     }
 
@@ -6289,54 +6341,57 @@ impl Transfer {
             tracing::warn!("finalising {path}: {e}");
             out.pause = Some(describe_write_error(&e, path, &dest, "move it into"));
         };
-        // What was written of each, to be there for good before it's called
-        // finished.
-        let mut written: Vec<(u32, File)> = Vec::new();
-        for f in ready.collect::<Vec<_>>() {
-            let (fi, part) = (f as usize, self.part_path(f).unwrap());
-            let size = self.manifest.files[fi].size;
-            let count = self.file_chunk_count(fi).unwrap_or(0);
-            let rf = self.files[fi].as_mut().unwrap();
-            // Someone deleted or truncated the staging file under us: what
-            // is on disk no longer matches what we received, so fetch the
-            // file again rather than finalise garbage or stall.
-            let on_disk = std::fs::metadata(&part).map(|m| m.len()).ok();
-            if size > 0 && on_disk.is_none_or(|n| n < size) {
-                tracing::warn!(
-                    "staging file for {} vanished or shrank; downloading it again",
-                    self.manifest.files[fi].path
-                );
-                rf.handle = None;
-                rf.bitmap = Bitmap::new(count);
-                rf.dirty = 0;
-                let _ = store.save_bitmap(&self.rec.id, f, &rf.bitmap);
-                continue;
-            }
-            let file = (|| -> Result<File> {
-                let file = match (rf.handle.take(), on_disk) {
-                    (Some(file), _) => file,
-                    (None, Some(_)) => File::options().write(true).open(&part)?,
-                    (None, None) => {
-                        std::fs::create_dir_all(part.parent().unwrap())?;
-                        File::create(&part)?
-                    }
-                };
-                if on_disk.is_some_and(|n| n > size) {
-                    file.set_len(size)?; // stale, longer leftover
+        // What was written of each is there for good before it's called
+        // finished. Not all are open at once: some systems allow only 256.
+        let mut written = Vec::new();
+        for group in ready.collect::<Vec<_>>().chunks(FINISH_TOGETHER) {
+            let mut open: Vec<(u32, File)> = Vec::new();
+            for &f in group {
+                let (fi, part) = (f as usize, self.part_path(f).unwrap());
+                let size = self.manifest.files[fi].size;
+                let count = self.file_chunk_count(fi).unwrap_or(0);
+                let rf = self.files[fi].as_mut().unwrap();
+                // Someone deleted or truncated the staging file under us: what
+                // is on disk no longer matches what we received, so fetch the
+                // file again rather than finalise garbage or stall.
+                let on_disk = std::fs::metadata(&part).map(|m| m.len()).ok();
+                if size > 0 && on_disk.is_none_or(|n| n < size) {
+                    tracing::warn!(
+                        "staging file for {} vanished or shrank; downloading it again",
+                        self.manifest.files[fi].path
+                    );
+                    rf.handle = None;
+                    rf.bitmap = Bitmap::new(count);
+                    rf.dirty = 0;
+                    let _ = store.save_bitmap(&self.rec.id, f, &rf.bitmap);
+                    continue;
                 }
-                Ok(file)
-            })();
-            match file {
-                Ok(file) => written.push((f, file)),
-                Err(e) => failed(f, e),
+                let file = (|| -> Result<File> {
+                    let file = match (rf.handle.take(), on_disk) {
+                        (Some(file), _) => file,
+                        (None, Some(_)) => File::options().write(true).open(&part)?,
+                        (None, None) => {
+                            std::fs::create_dir_all(part.parent().unwrap())?;
+                            File::create(&part)?
+                        }
+                    };
+                    if on_disk.is_some_and(|n| n > size) {
+                        file.set_len(size)?; // stale, longer leftover
+                    }
+                    Ok(file)
+                })();
+                match file {
+                    Ok(file) => open.push((f, file)),
+                    Err(e) => failed(f, e),
+                }
             }
+            let synced = fsio::at_once(&open, |(_, file)| file.sync_all());
+            written.extend(open.into_iter().map(|(f, _)| f).zip(synced));
         }
-        let synced = fsio::at_once(&written, |(_, file)| file.sync_all());
-        let written: Vec<u32> = written.into_iter().map(|(f, _)| f).collect();
 
         let mut moves: Vec<(u32, PathBuf, PathBuf)> = Vec::new();
         let _turn = fsio::placing();
-        for (f, synced) in written.into_iter().zip(synced) {
+        for (f, synced) in written {
             let (fi, part) = (f as usize, self.part_path(f).unwrap());
             // Of one that took a while the full bitmap is stored before it
             // moves, so the staging file is never mistaken for a partial one.
@@ -6381,7 +6436,7 @@ impl Transfer {
                 // no difference. It gets one of its own next time.
                 self.rec.finished[f as usize] = None;
                 self.ready += 1;
-            } else if let Err(e) = std::fs::rename(&part, &target) {
+            } else if let Err(e) = fsio::rename(&part, &target) {
                 self.rec.finished[f as usize] = None;
                 failed(f, e.into());
             } else {

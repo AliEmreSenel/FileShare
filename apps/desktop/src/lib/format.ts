@@ -272,10 +272,16 @@ export function transferStatus(t: TransferSummary): StatusInfo {
         label: `${who} is waiting for Wi-Fi`,
         reason: `${who} is on mobile data or a metered network. It continues on Wi-Fi, or if they choose to use mobile data.`,
       },
-      cant_save: {
-        label: `${who} can't save files`,
-        reason: `${who} can't save the files right now (for example, their storage is full). It continues once they fix it and resume.`,
-      },
+      cant_save:
+        t.role === 'receiver'
+          ? {
+              label: `${who} can't send files`,
+              reason: `${who} can't read the files right now (for example, a drive isn't connected). It continues once they fix it and resume.`,
+            }
+          : {
+              label: `${who} can't save files`,
+              reason: `${who} can't save the files right now (for example, their storage is full). It continues once they fix it and resume.`,
+            },
       failed: {
         label: `Failed on ${whom}`,
         reason: `It failed on ${whom}'s side. It continues if they retry it there.`,

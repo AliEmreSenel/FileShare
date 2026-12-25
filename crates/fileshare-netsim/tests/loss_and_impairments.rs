@@ -9,7 +9,11 @@ use common::{
     replay_seed, send_and_accept, spawn_peer_with_config, wait_status, write_compact_tree,
     write_standard_tree, DEFAULT_CHUNK_SIZE,
 };
-use fileshare_core::{discovery::MemDiscovery, store::Status};
+use fileshare_core::{
+    discovery::MemDiscovery,
+    engine::{NodeConfig, TransferSummary},
+    store::Status,
+};
 use fileshare_netsim::{
     v4, LinkProfile, LossModel, SimInterface, SimNet, SimQuicConfig, SimRelayServer,
     SimRelayTransport, SimTcpConfig, VpnTunnel,
@@ -523,6 +527,42 @@ async fn bandwidth_throttled_and_congested_queue() {
 
     assert_terminal_completed(&a.node, &b.node, id);
     assert_received_tree_exact(&b.download_dir(), &expected);
+}
+
+/// Over a slow connection a large transfer leaves room for small ones from the
+/// same device, which are done as soon as they'd be alone.
+#[tokio::test(start_paused = true)]
+async fn a_large_transfer_shares_a_slow_connection() {
+    let net = SimNet::new(replay_seed(2007));
+    net.set_default_profile(LinkProfile {
+        latency: Duration::from_millis(20),
+        bandwidth_bps: Some(8_000_000),
+        max_queue_packets: Some(100),
+        ..Default::default()
+    });
+    let (ip_a, ip_b) = common::ipv4_pair();
+    let usual = |c: &mut NodeConfig| {
+        c.chunk_size = 256 * 1024;
+        c.max_inflight = 64;
+    };
+    let (a, b, _) = make_quic_pair(&net, ip_a, ip_b, SimQuicConfig::default(), usual).await;
+    let rng = net.fork_rng();
+    let send = async |name: &str, size: usize| {
+        let file = a.src_dir().join(name);
+        std::fs::write(&file, rng.random_bytes(size)).unwrap();
+        send_and_accept(&a, &b, &file, Duration::from_secs(60)).await
+    };
+    let large = send("large", 60 << 20).await;
+    let (soon, begun) = (Duration::from_secs(20), "the large one has begun");
+    wait_status(&b.node, large, soon, begun, |t| t.bytes_done > 4 << 20).await;
+    // Several, as it could be chance for one.
+    for n in 0..4 {
+        let small = send(&format!("small{n}"), 800_000).await;
+        let done = |t: &TransferSummary| t.status == Status::Completed;
+        wait_status(&b.node, small, Duration::from_secs(12), "a small one", done).await;
+    }
+    let large = b.node.transfer(&large).unwrap();
+    assert_eq!(large.status, Status::Active);
 }
 
 #[tokio::test(start_paused = true)]

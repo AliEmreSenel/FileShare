@@ -295,17 +295,13 @@ impl IdentityManager {
                 .collect()
         };
         for slug in slugs {
-            let tx_dir = self
-                .state_dir
-                .join("identities")
-                .join(&slug)
-                .join("state")
-                .join("transfers");
-            if let Ok(mut rd) = std::fs::read_dir(&tx_dir) {
-                if rd.next().is_some() {
-                    if let Err(e) = self.ensure_node(&slug).await {
-                        tracing::warn!(%slug, "failed to resume secondary identity node: {e}");
-                    }
+            let state = self.state_dir.join("identities").join(&slug).join("state");
+            // On their way, or still being made ready.
+            let some =
+                |dir| std::fs::read_dir(state.join(dir)).is_ok_and(|mut d| d.next().is_some());
+            if some("transfers") || some("sending") {
+                if let Err(e) = self.ensure_node(&slug).await {
+                    tracing::warn!(%slug, "failed to resume secondary identity node: {e}");
                 }
             }
         }

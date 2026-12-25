@@ -651,9 +651,17 @@ async fn repeated_receiver_crashes_at_random_points() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unwritable_folder_pauses_with_a_clear_reason() {
+    // Nothing can be written, or only not where it all goes in the end.
+    for folder in ["downloads", "downloads/set"] {
+        unwritable(folder).await;
+    }
+}
+
+#[cfg(unix)]
+async fn unwritable(folder: &str) {
     use std::os::unix::fs::PermissionsExt;
     let (_n, _d, a, b, src, files) = setup(&[("big.bin", 100_000)]).await;
-    let downloads = b.dir.join("downloads");
+    let downloads = b.dir.join(folder);
     std::fs::create_dir_all(&downloads).unwrap();
     std::fs::set_permissions(&downloads, std::fs::Permissions::from_mode(0o555)).unwrap();
     if std::fs::write(downloads.join("probe"), b"x").is_ok() {
@@ -688,6 +696,75 @@ async fn unwritable_folder_pauses_with_a_clear_reason() {
     .await;
     assert!(t.paused_reason.is_none());
     check_received(&b, &files);
+}
+
+/// Where a folder leads to another disk, files get there too.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_can_be_on_another_disk() {
+    use std::os::unix::fs::MetadataExt;
+    let (_n, _d, a, b, src, files) = setup(&[("a", 100_000), ("b", 0)]).await;
+    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let downloads = b.dir.join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    let disk = |p: &Path| std::fs::metadata(p).unwrap().dev();
+    assert_ne!(disk(&downloads), disk(other.path()), "one disk only");
+    std::os::unix::fs::symlink(other.path(), downloads.join("set")).unwrap();
+    let id = offer(&a, &b, &src).await;
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    let done = |t: &TransferSummary| t.status == Status::Completed;
+    wait(&b.node, id, 10, "complete", done).await;
+    check_received(&b, &files);
+    assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 2);
+}
+
+// -- Several at once --------------------------------------------------------
+
+async fn accepted(a: &Peer, b: &Peer, name: &str, size: usize) -> TransferId {
+    let file = a.dir.join(name);
+    std::fs::write(&file, noise(size, size as u64)).unwrap();
+    let id = offer(a, b, &file).await;
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    id
+}
+
+/// They share what there is: small ones don't wait for a large one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_transfer_holds_up_no_small_ones() {
+    let (_n, _d, a, b, ..) = setup(&[]).await;
+    b.node.set_rate_limits(RateLimits {
+        upload: None,
+        download: Some(1_000_000),
+    });
+    let large = accepted(&a, &b, "large", 20_000_000).await;
+    wait(&b.node, large, 10, "a start", |t| t.bytes_done > 1_000_000).await;
+    // Several, as it could be chance for one.
+    for n in 0..6 {
+        let small = accepted(&a, &b, &format!("small{n}"), 20_000 + n).await;
+        let done = |t: &TransferSummary| t.status == Status::Completed;
+        wait(&b.node, small, 2, "a small one", done).await;
+    }
+    let large = b.node.transfer(&large).unwrap();
+    assert_eq!(large.status, Status::Active);
+}
+
+/// A limit for one transfer slows down that one only, until it's lifted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_limit_for_one_transfer_is_for_that_one() {
+    let (_n, _d, a, b, ..) = setup(&[]).await;
+    let done = |t: &TransferSummary| t.status == Status::Completed;
+    let file = a.dir.join("limited");
+    std::fs::write(&file, noise(1_000_000, 1)).unwrap();
+    let slow = offer(&a, &b, &file).await;
+    // A minute for each chunk.
+    a.node.set_transfer_rate_limit(slow, Some(70)).unwrap();
+    b.node.accept(slow, AcceptOptions::default()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let fast = accepted(&a, &b, "fast", 1_000_001).await;
+    wait(&b.node, fast, 5, "the one without a limit", done).await;
+    assert_eq!(b.node.transfer(&slow).unwrap().bytes_done, 0);
+    a.node.set_transfer_rate_limit(slow, None).unwrap();
+    wait(&b.node, slow, 5, "the other one", done).await;
 }
 
 /// One side fails; the other reconnects before the user retries. The

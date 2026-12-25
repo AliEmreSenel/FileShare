@@ -93,8 +93,30 @@ pub fn unique_path(path: &Path) -> PathBuf {
 pub fn place(from: &Path, path: &Path) -> Result<PathBuf> {
     let _turn = placing();
     let to = unique_path(path);
-    std::fs::rename(from, &to)?;
+    rename(from, &to)?;
     Ok(to)
+}
+
+/// Move a file, also to another disk: a folder can be a link to one. It's not
+/// there under its name before all of it is.
+pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    match std::fs::rename(from, to) {
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
+        done => return done,
+    }
+    // The same one each time, so that nothing is left of one cut short.
+    let name = |p: &Path| p.file_name().unwrap_or_default().to_os_string();
+    let mut near = from.parent().map(name).unwrap_or_default();
+    near.push(name(from));
+    let near = to.with_file_name(near);
+    let moved = std::fs::copy(from, &near)
+        .and_then(|_| File::options().write(true).open(&near)?.sync_all())
+        .and_then(|()| std::fs::rename(&near, to));
+    if moved.is_err() {
+        let _ = std::fs::remove_file(&near);
+    }
+    moved?;
+    std::fs::remove_file(from)
 }
 
 /// Two transfers can finish files of the same name at the same time: only who
