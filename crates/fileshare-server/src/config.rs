@@ -11,7 +11,6 @@ pub struct ServerConfig {
     pub http_bind: SocketAddr,
     pub public_host: Option<String>,
     pub data_dir: PathBuf,
-    pub legacy: LegacyConfig,
     pub rendezvous: RendezvousConfig,
     pub stun: StunConfig,
     pub turn: TurnConfig,
@@ -23,32 +22,9 @@ impl Default for ServerConfig {
             http_bind: SocketAddr::from(([0, 0, 0, 0], 8080)),
             public_host: None,
             data_dir: PathBuf::from("data"),
-            legacy: LegacyConfig::default(),
             rendezvous: RendezvousConfig::default(),
             stun: StunConfig::default(),
             turn: TurnConfig::default(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
-pub struct LegacyConfig {
-    pub enabled: bool,
-    pub upload_dir: Option<PathBuf>,
-    pub db_url: Option<String>,
-    pub max_upload_size: usize,
-    pub cleanup_interval_secs: u64,
-}
-
-impl Default for LegacyConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            upload_dir: None,
-            db_url: None,
-            max_upload_size: 100 * 1024 * 1024,
-            cleanup_interval_secs: 300,
         }
     }
 }
@@ -196,20 +172,6 @@ impl Default for TurnConfig {
 }
 
 impl ServerConfig {
-    pub fn upload_dir(&self) -> PathBuf {
-        self.legacy
-            .upload_dir
-            .clone()
-            .unwrap_or_else(|| self.data_dir.join("files"))
-    }
-
-    pub fn db_url(&self) -> String {
-        self.legacy.db_url.clone().unwrap_or_else(|| {
-            let db_path = self.data_dir.join("db.sqlite");
-            format!("sqlite://{}?mode=rwc", db_path.display())
-        })
-    }
-
     pub fn identity_path(&self) -> PathBuf {
         self.rendezvous
             .identity_path
@@ -315,21 +277,6 @@ impl ServerConfig {
         }
         if let Some(v) = get("FILESHARE_DATA_DIR") {
             self.data_dir = PathBuf::from(v);
-        }
-        if let Some(v) = get("FILESHARE_LEGACY_ENABLED") {
-            self.legacy.enabled = parse_bool("FILESHARE_LEGACY_ENABLED", &v)?;
-        }
-        if let Some(v) = get("FILESHARE_UPLOAD_DIR") {
-            self.legacy.upload_dir = Some(PathBuf::from(v));
-        }
-        if let Some(v) = get("FILESHARE_DB_URL") {
-            self.legacy.db_url = Some(v);
-        }
-        if let Some(v) = get("FILESHARE_MAX_UPLOAD_SIZE") {
-            self.legacy.max_upload_size = parse_val("FILESHARE_MAX_UPLOAD_SIZE", &v)?;
-        }
-        if let Some(v) = get("FILESHARE_CLEANUP_INTERVAL_SECS") {
-            self.legacy.cleanup_interval_secs = parse_val("FILESHARE_CLEANUP_INTERVAL_SECS", &v)?;
         }
         if let Some(v) = get("FILESHARE_RENDEZVOUS_ENABLED") {
             self.rendezvous.enabled = parse_bool("FILESHARE_RENDEZVOUS_ENABLED", &v)?;

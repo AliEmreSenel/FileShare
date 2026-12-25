@@ -35,6 +35,7 @@ tokio-tungstenite.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]
+hex.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
