@@ -324,8 +324,14 @@ fn app_file(path: &str, cache: &'static str) -> Response {
             (header::CACHE_CONTROL, cache),
             (header::CONTENT_SECURITY_POLICY, APP_CSP),
             // A page with threads has to be on its own.
-            (HeaderName::from_static("cross-origin-opener-policy"), "same-origin"),
-            (HeaderName::from_static("cross-origin-embedder-policy"), "require-corp"),
+            (
+                HeaderName::from_static("cross-origin-opener-policy"),
+                "same-origin",
+            ),
+            (
+                HeaderName::from_static("cross-origin-embedder-policy"),
+                "require-corp",
+            ),
         ],
         file.contents(),
     )
@@ -334,7 +340,8 @@ fn app_file(path: &str, cache: &'static str) -> Response {
 
 async fn serve_app_index() -> Response {
     if WEB_APP.files().next().is_none() {
-        let why = "This server was built without the web app: see apps/desktop/scripts/build-web.sh.";
+        let why =
+            "This server was built without the web app: see apps/desktop/scripts/build-web.sh.";
         return (StatusCode::NOT_FOUND, why).into_response();
     }
     app_file("index.html", "no-cache")
@@ -549,7 +556,10 @@ bind = "0.0.0.0:3478"
     async fn the_web_app_may_have_threads() {
         let get = |path: &str| Request::builder().uri(path).body(Body::empty()).unwrap();
         let ask = |path| build_app(None).oneshot(get(path));
-        assert_eq!(ask("/upload").await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            ask("/upload").await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
         let page = ask("/").await.unwrap();
         if WEB_APP.files().next().is_none() {
             assert_eq!(page.status(), StatusCode::NOT_FOUND);
@@ -557,13 +567,19 @@ bind = "0.0.0.0:3478"
         }
         assert_eq!(page.status(), StatusCode::OK);
         assert_eq!(page.headers()["cross-origin-opener-policy"], "same-origin");
-        assert_eq!(page.headers()["cross-origin-embedder-policy"], "require-corp");
+        assert_eq!(
+            page.headers()["cross-origin-embedder-policy"],
+            "require-corp"
+        );
         for path in ["/manifest.webmanifest", "/sw.js", "/icon-192.png"] {
             assert_eq!(ask(path).await.unwrap().status(), StatusCode::OK, "{path}");
         }
         let program = WEB_APP.get_dir("assets").unwrap().files();
         let program = program.map(|f| f.path().to_str().unwrap());
-        let program = program.into_iter().find(|p| p.ends_with(".wasm.gz")).unwrap();
+        let program = program
+            .into_iter()
+            .find(|p| p.ends_with(".wasm.gz"))
+            .unwrap();
         let program = format!("/{}", program.strip_suffix(".gz").unwrap());
         let program = build_app(None).oneshot(get(&program)).await.unwrap();
         assert_eq!(program.headers()[header::CONTENT_TYPE], "application/wasm");
