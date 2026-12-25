@@ -4,12 +4,16 @@
 //! * [`server`]: transport-agnostic [`server::Hub`] and `axum` WebSocket handler.
 //! * [`pool`]: [`pool::RelayPool`], one relay transport over many relays.
 //! * [`pass`]: signed relay passes for relays that only serve some peers.
+//! * [`open`]: connecting to a server, which a browser does in its own way.
 //! * [`client`]: [`client::RendezvousClient`] implementing `Discovery`, `Transport`,
 //!   signalling and mailbox APIs.
 
 pub mod client;
+pub mod open;
 pub mod pass;
 pub mod pool;
 pub mod proto;
+#[cfg(not(target_os = "wasi"))]
 pub mod quic;
+#[cfg(not(target_os = "wasi"))]
 pub mod server;

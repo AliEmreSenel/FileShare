@@ -14,15 +14,15 @@ pub struct Interface {
     pub metered: bool,
 }
 
-#[cfg(not(feature = "tcp"))]
+#[cfg(any(not(feature = "tcp"), target_os = "wasi"))]
 pub fn interfaces() -> Vec<Interface> {
     Vec::new()
 }
 
-#[cfg(feature = "tcp")]
+#[cfg(all(feature = "tcp", not(target_os = "wasi")))]
 pub use with_sockets::{connect, interfaces, name_of, route_to};
 
-#[cfg(feature = "tcp")]
+#[cfg(all(feature = "tcp", not(target_os = "wasi")))]
 mod with_sockets {
     use super::*;
     use socket2::{Domain, Socket, Type};

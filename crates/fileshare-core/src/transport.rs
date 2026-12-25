@@ -131,7 +131,7 @@ pub trait Listener: Send {
 
 /// The machine's usable IP addresses, sorted: changes when an interface
 /// comes or goes (Ethernet unplugged, Wi-Fi joined, cellular handover).
-#[cfg(feature = "tcp")]
+#[cfg(all(feature = "tcp", not(target_os = "wasi")))]
 pub fn interface_signature() -> Vec<std::net::IpAddr> {
     let mut v: Vec<std::net::IpAddr> = if_addrs::get_if_addrs()
         .unwrap_or_default()
@@ -144,7 +144,7 @@ pub fn interface_signature() -> Vec<std::net::IpAddr> {
     v
 }
 
-#[cfg(not(feature = "tcp"))]
+#[cfg(any(not(feature = "tcp"), target_os = "wasi"))]
 pub fn interface_signature() -> Vec<std::net::IpAddr> {
     Vec::new()
 }
@@ -232,7 +232,7 @@ impl TransportSet {
 // TCP
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "tcp")]
+#[cfg(all(feature = "tcp", not(target_os = "wasi")))]
 pub mod tcp {
     use super::*;
     use crate::interface::{connect, name_of};

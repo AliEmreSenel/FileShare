@@ -8,28 +8,31 @@ license.workspace = true
 [dependencies]
 fileshare-core.workspace = true
 async-trait.workspace = true
-axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
 futures.workspace = true
 getrandom.workspace = true
-hmac = "0.12"
-sha1 = "0.10"
 postcard.workspace = true
 serde_bytes.workspace = true
-quinn.workspace = true
-socket2.workspace = true
-rcgen.workspace = true
-rustls.workspace = true
-tokio-rustls.workspace = true
-webpki-roots.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-tungstenite.workspace = true
 tracing.workspace = true
 url.workspace = true
+
+# A browser has connections of its own (src/open.rs), and is no server.
+[target.'cfg(not(target_os = "wasi"))'.dependencies]
+axum.workspace = true
+hmac = "0.12"
+quinn.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+sha1 = "0.10"
+socket2.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+webpki-roots.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

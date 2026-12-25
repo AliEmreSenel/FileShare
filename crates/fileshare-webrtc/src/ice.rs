@@ -1,7 +1,7 @@
 use crate::Config;
 use fileshare_rendezvous::proto::{Limits, TurnCredential};
+use serde::Serialize;
 use url::Url;
-use webrtc::peer_connection::RTCIceServer;
 
 const MAX_SERVERS: usize = 16;
 
@@ -13,11 +13,19 @@ pub struct TurnServer {
     pub password: String,
 }
 
+/// As browsers take it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct IceServer {
+    pub urls: Vec<String>,
+    pub username: String,
+    pub credential: String,
+}
+
 pub(crate) fn servers(
     config: &Config,
     limits: Option<Limits>,
     issued: &[TurnCredential],
-) -> Vec<RTCIceServer> {
+) -> Vec<IceServer> {
     let limits = limits.unwrap_or_default();
     let mut servers = Vec::new();
     for entry in config
@@ -30,7 +38,7 @@ pub(crate) fn servers(
         if url.starts_with("stun:") || url.starts_with("stuns:") {
             add(
                 &mut servers,
-                RTCIceServer {
+                IceServer {
                     urls: vec![url],
                     ..Default::default()
                 },
@@ -42,7 +50,7 @@ pub(crate) fn servers(
         if url.starts_with("turn:") || url.starts_with("turns:") {
             add(
                 &mut servers,
-                RTCIceServer {
+                IceServer {
                     urls: vec![url],
                     username: entry.username.clone(),
                     credential: entry.password.clone(),
@@ -61,7 +69,7 @@ pub(crate) fn servers(
         if !urls.is_empty() {
             add(
                 &mut servers,
-                RTCIceServer {
+                IceServer {
                     urls,
                     username: cred.username.clone(),
                     credential: cred.password.clone(),
@@ -77,11 +85,10 @@ pub(crate) fn servers(
     servers
 }
 
-fn add(servers: &mut Vec<RTCIceServer>, server: RTCIceServer) {
+fn add(servers: &mut Vec<IceServer>, server: IceServer) {
     if server.urls.iter().all(|url| url.len() <= 1024)
         && server.username.len() <= 256
         && server.credential.len() <= 256
-        && server.urls().is_ok()
         && !servers.contains(&server)
     {
         servers.push(server);
@@ -98,7 +105,7 @@ fn normalize(entry: &str, scheme: &str) -> String {
 }
 
 // Limits.turn currently carries strings. Encode credentials as percent-escaped URI userinfo.
-fn advertised_turn(entry: &str) -> Option<RTCIceServer> {
+fn advertised_turn(entry: &str) -> Option<IceServer> {
     let (scheme @ ("turn" | "turns"), tail) = entry.split_once(':')? else {
         return None;
     };
@@ -118,7 +125,7 @@ fn advertised_turn(entry: &str) -> Option<RTCIceServer> {
             .next()
             .map(|(value, _)| value.into_owned())
     };
-    Some(RTCIceServer {
+    Some(IceServer {
         urls: vec![format!("{scheme}:{address}")],
         username: decode(parsed.username())?,
         credential: decode(parsed.password()?)?,

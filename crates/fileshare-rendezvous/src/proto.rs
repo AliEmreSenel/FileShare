@@ -62,7 +62,7 @@ pub enum HubFrame {
 
 /// Notices that the other end of a WebSocket is gone. A device that drops off
 /// the network doesn't say so, and nothing else would tell.
-pub(crate) struct Pulse {
+pub struct Pulse {
     tick: tokio::time::Interval,
     unanswered: u8,
 }

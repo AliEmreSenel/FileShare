@@ -1,5 +1,9 @@
 //! `fileshared` daemon library & runtime orchestration.
 
+// It's never a program of its own there.
+#![cfg_attr(target_os = "wasi", allow(dead_code))]
+
+#[cfg(not(target_os = "wasi"))]
 pub mod cli;
 pub mod config;
 pub mod identities;
@@ -7,6 +11,7 @@ pub mod identity;
 pub mod lock;
 pub mod metered;
 pub mod module;
+#[cfg_attr(target_os = "wasi", path = "module_host/none.rs")]
 pub mod module_host;
 pub mod modules;
 pub mod notify;
@@ -17,9 +22,7 @@ use crate::{
     module::{Module, Setup},
 };
 use fileshare_core::engine::NodeBuilder;
-use fileshare_ipc::{
-    endpoint::default_endpoint_with_state, Backend, EmbeddedBackend, Endpoint, IpcServer,
-};
+use fileshare_ipc::{endpoint::default_endpoint_with_state, Backend, EmbeddedBackend, Endpoint};
 use std::{
     path::PathBuf,
     sync::{Arc, RwLock},
@@ -41,6 +44,7 @@ pub struct DaemonOptions {
 }
 
 /// Start the daemon and block until shutdown (SIGTERM, SIGINT, or IPC `shutdown`).
+#[cfg(any(unix, windows))]
 pub async fn run_daemon(
     opts: DaemonOptions,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -74,8 +78,10 @@ impl EmbeddedDaemon {
 
     /// Serve IPC on the endpoint `fileshared` would use, until shutdown, so
     /// the CLI and other app windows reach this daemon like a separate one.
+    #[cfg(any(unix, windows))]
     pub async fn serve_ipc(&self) -> Result<(), BoxError> {
-        let server = IpcServer::bind(self.endpoint.clone(), self.backend.clone()).await?;
+        let server =
+            fileshare_ipc::IpcServer::bind(self.endpoint.clone(), self.backend.clone()).await?;
         tracing::info!(endpoint = %self.endpoint, "IPC server listening in the app");
         let shut_rx = self.shut_tx.subscribe();
         tokio::spawn(async move {
@@ -119,6 +125,7 @@ struct Started {
 }
 
 /// [`run_daemon`] with more modules than the built-in ones.
+#[cfg(any(unix, windows))]
 pub async fn run_daemon_with(
     opts: DaemonOptions,
     extra: Vec<Arc<dyn Module>>,
@@ -134,7 +141,7 @@ pub async fn run_daemon_with(
         lock: _lock,
         cfg,
     } = start(opts, extra).await?;
-    let server = IpcServer::bind(endpoint.clone(), backend.clone()).await?;
+    let server = fileshare_ipc::IpcServer::bind(endpoint.clone(), backend.clone()).await?;
     tracing::info!(%endpoint, "IPC server listening");
 
     #[cfg(target_os = "linux")]
@@ -182,6 +189,7 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
     // Several dependencies enable both rustls backends (libp2p pulls in
     // aws-lc-rs), so rustls cannot pick a process default on its own. Choose
     // ring before any extension or backend opens a TLS connection.
+    #[cfg(not(target_os = "wasi"))]
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut cfg = DaemonConfig::load_or_default(&opts.config_path)?;
@@ -296,6 +304,7 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
     })
 }
 
+#[cfg(any(unix, windows))]
 async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {

@@ -1,12 +1,13 @@
 //! QUIC and TLS-pinned transports for the rendezvous hub (`fileshare-relay/2`).
 
+use crate::open::{Opened, To};
 use crate::proto::{
     HubFrame, HubTransportError, Pulse, MAX_RELAY_FRAME_BYTES, MAX_TEXT_FRAME_BYTES,
 };
 use crate::server::Hub;
 use fileshare_core::{
     id::PeerId,
-    interface::{route_to, Interface},
+    interface::{name_of, route_to},
     Error, Identity, Result,
 };
 use futures::{channel::mpsc as fmpsc, Sink, Stream, StreamExt};
@@ -22,7 +23,7 @@ use rustls::{
     CertificateError, DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -45,7 +46,6 @@ use tokio_tungstenite::{
     },
     WebSocketStream,
 };
-use url::Url;
 
 pub const QUIC_ALPN: &[u8] = b"fileshare-relay/2";
 const FRAME_TEXT: u8 = 0x01;
@@ -739,21 +739,9 @@ async fn read_host_preamble(recv: &mut RecvStream) -> Result<String> {
     String::from_utf8(buf).map_err(|_| Error::malformed("invalid UTF-8 QUIC relay host"))
 }
 
-pub(crate) struct QuicConnectResult {
-    pub stream: HubQuicStream,
-    pub captured_spki: Arc<Mutex<Option<[u8; 32]>>>,
-    pub local_ip: Option<IpAddr>,
-}
-
 /// Connect to a QUIC rendezvous/relay server (`quic://host[:port]`).
-pub(crate) async fn connect_quic(
-    url: &Url,
-    authority: &str,
-    expected_server: Option<PeerId>,
-    custom_tls: Option<Arc<rustls::ClientConfig>>,
-    connect_timeout: Duration,
-    from: Option<&Interface>,
-) -> Result<QuicConnectResult> {
+pub(crate) async fn connect_quic(to: To<'_>) -> Result<Opened> {
+    let To { url, authority, .. } = to;
     let port = url.port().unwrap_or(4433);
     let host_str = url
         .host_str()
@@ -764,7 +752,7 @@ pub(crate) async fn connect_quic(
         .next()
         .ok_or_else(|| Error::NotFound(format!("cannot resolve {host_clean}:{port}")))?;
 
-    let mut endpoint = match from {
+    let mut endpoint = match to.from {
         Some(from) => Endpoint::new(
             quinn::EndpointConfig::default(),
             None,
@@ -775,19 +763,8 @@ pub(crate) async fn connect_quic(
         None => Endpoint::client((Ipv4Addr::UNSPECIFIED, 0).into())?,
     };
 
-    let captured_spki = Arc::new(Mutex::new(None));
-    let tls = match custom_tls {
-        Some(c) => {
-            let mut cloned = (*c).clone();
-            cloned.alpn_protocols = vec![QUIC_ALPN.to_vec()];
-            Arc::new(cloned)
-        }
-        None => client_tls_config(
-            expected_server,
-            Some(captured_spki.clone()),
-            Some(QUIC_ALPN),
-        )?,
-    };
+    let key = Arc::new(Mutex::new(None));
+    let tls = client_tls_config(to.expected, Some(key.clone()), Some(QUIC_ALPN))?;
     let mut quic_cfg = quinn::ClientConfig::new(Arc::new(
         QuicClientConfig::try_from((*tls).clone())
             .map_err(|e| Error::Other(format!("quinn client config: {e}")))?,
@@ -807,7 +784,7 @@ pub(crate) async fn connect_quic(
     let connecting = endpoint
         .connect(target, &sni)
         .map_err(|e| Error::Io(std::io::Error::other(e)))?;
-    let conn = tokio::time::timeout(connect_timeout, connecting)
+    let conn = tokio::time::timeout(to.timeout, connecting)
         .await
         .map_err(|_| Error::Timeout)?
         .map_err(|e| {
@@ -817,7 +794,7 @@ pub(crate) async fn connect_quic(
             ))
         })?;
 
-    let (mut send, recv) = tokio::time::timeout(connect_timeout, conn.open_bi())
+    let (mut send, recv) = tokio::time::timeout(to.timeout, conn.open_bi())
         .await
         .map_err(|_| Error::Timeout)?
         .map_err(|e| Error::Io(std::io::Error::other(e)))?;
@@ -833,10 +810,14 @@ pub(crate) async fn connect_quic(
         .await
         .map_err(|e| Error::Io(std::io::Error::other(e)))?;
 
-    Ok(QuicConnectResult {
-        local_ip: route_to(target),
-        stream: HubQuicStream::new(send, recv, Some(conn), Some(endpoint)),
-        captured_spki,
+    let key = *key.lock().unwrap();
+    Ok(Opened {
+        stream: Box::pin(HubQuicStream::new(send, recv, Some(conn), Some(endpoint))),
+        key,
+        via: match to.from {
+            Some(from) => Some(from.name.clone()),
+            None => route_to(target).and_then(name_of),
+        },
     })
 }
 

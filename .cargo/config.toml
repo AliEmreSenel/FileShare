@@ -4,7 +4,14 @@
 [target.wasm32-wasip2]
 rustflags = ["--cfg", "tokio_unstable"]
 
+# FileShare in the browser (crates/fileshare-web), the same way.
+[target.wasm32-wasip1-threads]
+rustflags = ["--cfg", "tokio_unstable"]
+
 [env]
 CC_wasm32_wasip2 = "clang"
 CFLAGS_wasm32_wasip2 = "-nostdlibinc"
 AR_wasm32_wasip2 = "llvm-ar"
+CC_wasm32_wasip1_threads = "clang"
+CFLAGS_wasm32_wasip1_threads = "-nostdlibinc -matomics -mbulk-memory"
+AR_wasm32_wasip1_threads = "llvm-ar"

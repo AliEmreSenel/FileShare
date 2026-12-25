@@ -1,0 +1,226 @@
+//! Connections made by the `webrtc` crate.
+
+use crate::{
+    ice::IceServer,
+    peer::{Peer, LABEL, PACKET},
+    signal::Ice,
+    stream::BUFFER,
+    Config, GATHER_TIMEOUT,
+};
+use async_trait::async_trait;
+use bytes::{Bytes, BytesMut};
+use fileshare_core::{Error, Result};
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    sync::watch,
+    time::{sleep, timeout},
+};
+use webrtc::{
+    data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit},
+    peer_connection::{
+        PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
+        RTCIceCandidateInit, RTCIceCandidateType, RTCIceGatheringState, RTCIceServer,
+        RTCPeerConnectionState, RTCSessionDescription,
+    },
+    runtime::TokioRuntime,
+};
+
+struct Native {
+    pc: Arc<dyn PeerConnection>,
+    channel: Arc<dyn DataChannel>,
+    gathered: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
+}
+
+pub(crate) async fn make(config: &Config, servers: Vec<IceServer>) -> Result<Arc<dyn Peer>> {
+    let servers = servers.into_iter().map(|s| RTCIceServer {
+        urls: s.urls,
+        username: s.username,
+        credential: s.credential,
+    });
+    let (gather_tx, gathered) = watch::channel(false);
+    let (stop_tx, stop) = watch::channel(false);
+    let pc = PeerConnectionBuilder::new()
+        .with_configuration(
+            RTCConfigurationBuilder::new()
+                .with_ice_servers(servers.filter(|s| s.urls().is_ok()).collect())
+                .build(),
+        )
+        .with_handler(Arc::new(Events { gather_tx, stop_tx }))
+        .with_runtime(Arc::new(TokioRuntime))
+        .with_udp_addrs(config.bind.clone())
+        .with_data_channel_send_buffer_limit(BUFFER)
+        .build()
+        .await
+        .map_err(rtc_error)?;
+    let pc: Arc<dyn PeerConnection> = Arc::new(pc);
+    let agreed = RTCDataChannelInit {
+        negotiated: Some(0),
+        ..Default::default()
+    };
+    match pc.create_data_channel(LABEL, Some(agreed)).await {
+        Ok(channel) => Ok(Arc::new(Native {
+            pc,
+            channel,
+            gathered,
+            stop,
+        })),
+        Err(e) => {
+            let _ = pc.close().await;
+            Err(rtc_error(e))
+        }
+    }
+}
+
+impl Native {
+    async fn stopped(&self) {
+        let _ = self.stop.clone().wait_for(|stop| *stop).await;
+    }
+}
+
+#[async_trait]
+impl Peer for Native {
+    async fn describe(&self, offer: Option<String>) -> Result<String> {
+        let pc = &self.pc;
+        let local = if let Some(offer) = offer {
+            let offer = RTCSessionDescription::offer(offer).map_err(rtc_error)?;
+            pc.set_remote_description(offer).await.map_err(rtc_error)?;
+            pc.create_answer(None).await.map_err(rtc_error)?
+        } else {
+            pc.create_offer(None).await.map_err(rtc_error)?
+        };
+        pc.set_local_description(local).await.map_err(rtc_error)?;
+        let mut gathered = self.gathered.clone();
+        let _ = timeout(GATHER_TIMEOUT, gathered.wait_for(|done| *done)).await;
+        let local = pc.local_description().await;
+        Ok(local
+            .ok_or_else(|| Error::protocol("missing local SDP"))?
+            .sdp)
+    }
+
+    async fn answered(&self, answer: String) -> Result<()> {
+        let answer = RTCSessionDescription::answer(answer).map_err(rtc_error)?;
+        self.pc
+            .set_remote_description(answer)
+            .await
+            .map_err(rtc_error)
+    }
+
+    async fn candidate(&self, ice: Ice) -> Result<()> {
+        let ice = RTCIceCandidateInit {
+            candidate: ice.candidate,
+            sdp_mid: ice.sdp_mid,
+            sdp_mline_index: ice.sdp_mline_index,
+            username_fragment: ice.username_fragment,
+            url: None,
+        };
+        self.pc.add_ice_candidate(ice).await.map_err(rtc_error)
+    }
+
+    async fn opened(&self) -> Result<bool> {
+        loop {
+            let event = tokio::select! {
+                event = self.channel.poll() => event,
+                _ = self.stopped() => None,
+            };
+            match event {
+                Some(DataChannelEvent::OnOpen) => break,
+                Some(
+                    DataChannelEvent::OnClosing
+                    | DataChannelEvent::OnClose
+                    | DataChannelEvent::OnError,
+                )
+                | None => return Err(Error::Closed),
+                Some(DataChannelEvent::OnMessage(_)) => {
+                    return Err(Error::protocol("data-channel message before open"));
+                }
+                Some(_) => {}
+            }
+        }
+        let sctp = self.pc.sctp().await;
+        let pair = sctp
+            .ok_or_else(|| Error::protocol("missing SCTP transport"))?
+            .transport()
+            .ice_transport()
+            .get_selected_candidate_pair()
+            .await
+            .map_err(rtc_error)?
+            .ok_or_else(|| Error::protocol("WebRTC opened without a selected ICE pair"))?;
+        Ok([pair.local(), pair.remote()]
+            .iter()
+            .any(|candidate| candidate.typ == RTCIceCandidateType::Relay))
+    }
+
+    async fn send(&self, packet: Bytes) -> Result<()> {
+        let packet = BytesMut::from(packet);
+        self.channel.send(packet).await.map_err(rtc_error)
+    }
+
+    async fn flushed(&self) -> Result<()> {
+        while self.channel.outstanding_bytes().await.map_err(rtc_error)? != 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    }
+
+    async fn receive(&self) -> Result<Option<Bytes>> {
+        loop {
+            let event = tokio::select! {
+                event = self.channel.poll() => event,
+                _ = self.stopped() => None,
+            };
+            match event {
+                Some(DataChannelEvent::OnMessage(msg)) => {
+                    if msg.is_string || msg.data.len() > PACKET || msg.data.is_empty() {
+                        return Err(Error::malformed("invalid WebRTC stream packet"));
+                    }
+                    return Ok(Some(msg.data.freeze()));
+                }
+                Some(
+                    DataChannelEvent::OnClosing
+                    | DataChannelEvent::OnClose
+                    | DataChannelEvent::OnError,
+                )
+                | None => return Ok(None),
+                Some(_) => {}
+            }
+        }
+    }
+
+    async fn close(&self) {
+        let _ = self.pc.close().await;
+    }
+}
+
+struct Events {
+    gather_tx: watch::Sender<bool>,
+    stop_tx: watch::Sender<bool>,
+}
+
+#[async_trait]
+impl PeerConnectionEventHandler for Events {
+    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        if state == RTCIceGatheringState::Complete {
+            self.gather_tx.send_replace(true);
+        }
+    }
+
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        if matches!(
+            state,
+            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
+        ) {
+            self.stop_tx.send_replace(true);
+        }
+    }
+
+    async fn on_data_channel(&self, _: Arc<dyn DataChannel>) {
+        // The only channel is negotiated out of band. An in-band channel
+        // would create another queue outside the link's receive flow control.
+        self.stop_tx.send_replace(true);
+    }
+}
+
+fn rtc_error(err: webrtc::error::Error) -> Error {
+    Error::protocol(format!("WebRTC: {err}"))
+}

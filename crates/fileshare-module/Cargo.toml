@@ -12,7 +12,7 @@ fileshare-ipc.workspace = true
 rustls.workspace = true
 tokio = { version = "1", features = ["rt", "time", "sync", "net"] }
 
-[target.'cfg(target_os = "wasi")'.dependencies]
+[target.'cfg(target_env = "p2")'.dependencies]
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 wit-bindgen = "0.64"
 
