@@ -1,13 +1,16 @@
 <script lang="ts">
   import Avatar from './Avatar.svelte';
+  import Confetti from './Confetti.svelte';
   import Icon from './Icon.svelte';
   import { baseName } from '../lib/api';
   import { formatBytes, formatSpeed, hashingPct, transferStatus } from '../lib/format';
   import type { TransferSummary } from '../lib/types';
-  import { canPause, peerLabel, modules, transferVia } from '../lib/via';
+  import { canPause, peerLabel, modules, seedOf, transferVia } from '../lib/via';
 
   export let t: TransferSummary;
   export let speed = 0;
+  /** It just finished in front of you. */
+  export let celebrate = false;
   export let onOpen: (t: TransferSummary) => void;
   export let onAccept: (t: TransferSummary) => void;
   export let onDecline: (t: TransferSummary) => void;
@@ -27,6 +30,7 @@
   // Reading and hashing (before sending, or checking after a restart).
   $: hashing = t.preparing ?? (t.checking ? t.checking_progress : null) ?? null;
   $: pct = hashing ? hashingPct(hashing) : t.bytes_total > 0 ? Math.min(100, (t.bytes_done / t.bytes_total) * 100) : 0;
+  $: badge = (info.tone === 'danger' || someFailed ? 'failed' : t.status === 'Completed' ? 'done' : null) as 'done' | 'failed' | null;
   $: what = describeFiles(t);
   // Every value the line reads is passed in: `$:` only re-runs when a value
   // named here changes, not ones read inside the function.
@@ -71,11 +75,15 @@
 </script>
 
 <div class="row" class:attention={needsDecision}>
+  {#if celebrate}<Confetti />{/if}
   <button type="button" class="tap" onclick={() => onOpen(t)}>
-    <Avatar {name} seed={t.peer} size={40} />
+    <Avatar {name} seed={seedOf(t, $modules)} size={46} {badge} />
     <span class="main">
-      <span class="title">
+      <span class="head">
+        <span class="title">
         {#if needsDecision}{name}{:else}{incoming ? 'From' : 'To'} {name}{/if}<span class="via"> · {via}</span>
+        </span>
+        {#if active || t.preparing}<span class="pct">{Math.floor(pct)}%</span>{/if}
       </span>
       <span class="sub" class:bad={info.tone === 'danger' || someFailed}>{line}</span>
       {#if active || t.preparing}
@@ -122,12 +130,36 @@
   .row {
     display: flex;
     align-items: center;
+    position: relative;
     gap: 8px;
-    padding: 6px 10px 6px 0;
+    padding: 8px 12px 8px 0;
+    border-radius: var(--radius);
+    background: var(--surface);
+    box-shadow: var(--shadow);
   }
 
-  .row + :global(.row) {
-    border-top: 1px solid var(--line);
+  /* Someone is waiting for an answer: the one row that should pull the eye. */
+  .row.attention {
+    box-shadow: inset 0 0 0 2.5px var(--pop);
+  }
+
+  .head {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+  }
+
+  .head .title {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .pct {
+    font-family: var(--display);
+    font-weight: 700;
+    font-size: 17px;
+    font-variant-numeric: tabular-nums;
+    color: var(--accent);
   }
 
   .tap {
@@ -135,8 +167,8 @@
     min-width: 0;
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 6px 0 6px 16px;
+    gap: 14px;
+    padding: 6px 0 6px 15px;
     border: none;
     background: transparent;
     text-align: left;
@@ -157,7 +189,15 @@
     white-space: nowrap;
   }
 
+  /* An offer is a question: show all of it. */
+  .attention .sub {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-wrap: balance;
+  }
+
   .via {
+    margin-left: 0.3em;
     font-weight: 400;
     font-size: 12px;
     color: var(--text-2);
@@ -176,8 +216,8 @@
   }
 
   .bar {
-    margin-top: 5px;
-    height: 4px;
+    margin-top: 6px;
+    height: 9px;
     border-radius: 999px;
     background: var(--surface-2);
     overflow: hidden;
@@ -223,7 +263,7 @@
 
     .attention .actions {
       width: 100%;
-      padding-left: 68px;
+      padding-left: 75px;
     }
 
     .attention .actions .btn {

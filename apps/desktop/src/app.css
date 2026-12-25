@@ -1,54 +1,73 @@
+@import '@fontsource-variable/gabarito';
+
 :root {
   color-scheme: light dark;
 
-  --bg: #f4f4f6;
+  --bg: #e9eefa;
   --surface: #ffffff;
-  --surface-2: #ececf0;
-  --hover: rgba(0, 0, 0, 0.04);
-  --line: rgba(0, 0, 0, 0.08);
+  --surface-2: #e4eaf8;
+  --hover: rgba(24, 48, 140, 0.06);
+  --line: rgba(24, 48, 140, 0.11);
 
-  --text: #111114;
-  --text-2: #5d5d66;
-  --text-3: #8e8e96;
+  --text: #0c1433;
+  --text-2: #4a5579;
+  --text-3: #5f6a8f;
 
-  --accent: #3463f5;
+  --accent: #2446f5;
   --accent-ink: #ffffff;
-  --accent-soft: rgba(52, 99, 245, 0.12);
-  --ok: #1f9d55;
-  --warn: #c27c0e;
-  --danger: #d63a2f;
-  --danger-soft: rgba(214, 58, 47, 0.12);
+  --accent-soft: rgba(36, 70, 245, 0.11);
+  /* The brand pair: the drop tray, the logo, what waits for an answer. */
+  --stage: #2446f5;
+  --pop: #ffb61f;
+  --pop-ink: #2e1d00;
+  --ok: #0c8453;
+  --online: #19bf7b;
+  --warn: #b06a00;
+  --danger: #cf2f2a;
+  --danger-soft: rgba(207, 47, 42, 0.11);
 
-  --radius: 14px;
+  --radius: 20px;
+  --shadow: 0 1px 2px rgba(20, 40, 120, 0.05), 0 6px 20px rgba(20, 40, 120, 0.06);
   --font: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
+  --display: 'Gabarito Variable', var(--font);
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --spring: cubic-bezier(0.3, 1.6, 0.5, 1);
 
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --safe-left: env(safe-area-inset-left, 0px);
   --safe-right: env(safe-area-inset-right, 0px);
+  /* Room for the window buttons, where the page runs under the title bar. */
+  --titlebar: 0px;
+}
+
+:root.mac-titlebar {
+  --titlebar: 22px;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0f0f12;
-    --surface: #1b1b20;
-    --surface-2: #26262d;
-    --hover: rgba(255, 255, 255, 0.05);
-    --line: rgba(255, 255, 255, 0.08);
+    --bg: #0a1026;
+    --surface: #151d3d;
+    --surface-2: #232d55;
+    --hover: rgba(160, 180, 255, 0.08);
+    --line: rgba(160, 180, 255, 0.13);
 
-    --text: #f3f3f5;
-    --text-2: #a4a4ad;
-    --text-3: #72727b;
+    --text: #eef2ff;
+    --text-2: #adb8dc;
+    --text-3: #8f9bc4;
 
-    --accent: #6b8cff;
-    --accent-ink: #0b1026;
-    --accent-soft: rgba(107, 140, 255, 0.16);
-    --ok: #3cc47c;
-    --warn: #e3a043;
-    --danger: #f0675d;
-    --danger-soft: rgba(240, 103, 93, 0.16);
+    --accent: #8ba0ff;
+    --accent-ink: #0a1026;
+    --accent-soft: rgba(139, 160, 255, 0.17);
+    --stage: #2b49ea;
+    --ok: #42d497;
+    --online: #42d497;
+    --warn: #ffbe4d;
+    --danger: #ff8079;
+    --danger-soft: rgba(255, 128, 121, 0.16);
+    --shadow: none;
   }
 }
 
@@ -111,6 +130,12 @@ p {
   margin: 0;
 }
 
+h1,
+h2,
+h3 {
+  font-family: var(--display);
+}
+
 .mono {
   font-family: var(--mono);
 }
@@ -134,7 +159,7 @@ p {
   font-weight: 600;
   font-size: 15px;
   white-space: nowrap;
-  transition: filter 0.12s var(--ease), opacity 0.12s;
+  transition: filter 0.12s var(--ease), opacity 0.12s, transform 0.25s var(--spring);
 }
 
 .btn:hover:not(:disabled) {
@@ -142,7 +167,8 @@ p {
 }
 
 .btn:active:not(:disabled) {
-  filter: brightness(0.9);
+  filter: brightness(0.94);
+  transform: scale(0.96);
 }
 
 .btn:disabled {
@@ -190,11 +216,11 @@ p {
 
 .input {
   width: 100%;
-  min-height: 44px;
-  padding: 0 14px;
-  border-radius: 12px;
-  border: 1px solid var(--line);
-  background: var(--surface-2);
+  min-height: 46px;
+  padding: 0 16px;
+  border-radius: 14px;
+  border: 1.5px solid var(--line);
+  background: var(--surface);
   outline: none;
   font-size: 16px; /* keeps iOS from zooming in */
 }
@@ -207,16 +233,15 @@ p {
 .group {
   background: var(--surface);
   border-radius: var(--radius);
+  box-shadow: var(--shadow);
   overflow: hidden;
 }
 
 .group-title {
-  margin: 20px 16px 6px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-3);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+  margin: 26px 6px 10px;
+  font-size: 18px;
+  font-weight: 650;
+  color: var(--text);
 }
 
 .group-note {
@@ -229,8 +254,8 @@ p {
   display: flex;
   align-items: center;
   gap: 12px;
-  min-height: 48px;
-  padding: 8px 16px;
+  min-height: 54px;
+  padding: 9px 16px;
   width: 100%;
   border: none;
   background: transparent;
@@ -288,8 +313,8 @@ button.cell:hover {
   position: absolute;
   inset: 0;
   border-radius: 999px;
-  background: var(--surface-2);
-  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--text-3) 38%, var(--surface));
+  border: 1px solid transparent;
   transition: background 0.18s var(--ease);
   pointer-events: none;
 }
@@ -304,11 +329,11 @@ button.cell:hover {
   border-radius: 999px;
   background: #fff;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
-  transition: transform 0.18s var(--ease);
+  transition: transform 0.3s var(--spring);
 }
 
 .switch input:checked + span {
-  background: var(--ok);
+  background: var(--online);
 }
 
 .switch input:checked + span::after {

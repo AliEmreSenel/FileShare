@@ -7,6 +7,8 @@
 
   export let module: string;
   export let actions: ModuleAction[];
+  /** Small, on the stage's color: what `detail` says is in the tooltips. */
+  export let compact = false;
   export let onChanged: () => Promise<void>;
   export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
 
@@ -32,7 +34,34 @@
 </script>
 
 {#each actions as a (a.id)}
-  {#if a.input}
+  {#if compact && a.input}
+    <form class="chip field" title={a.detail || null} onsubmit={(e) => submit(e, a)}>
+      <input
+        type={a.input.kind === 'email' ? 'email' : 'text'}
+        inputmode={a.input.kind === 'code' ? 'numeric' : undefined}
+        autocomplete={a.input.kind === 'code' ? 'one-time-code' : undefined}
+        autocapitalize="off"
+        spellcheck="false"
+        placeholder={a.input.hint}
+        aria-label={a.input.hint}
+        bind:value={typed[a.id]}
+      />
+      <button type="submit" disabled={busy || a.busy || !typed[a.id]?.trim()}>{a.title}</button>
+    </form>
+  {:else if compact}
+    <button
+      type="button"
+      class="chip"
+      class:on={a.on}
+      title={a.detail || null}
+      aria-pressed={a.on ?? undefined}
+      disabled={busy || a.busy}
+      onclick={() => act(a, a.on === null ? {} : { on: !a.on })}
+    >
+      {#if a.on}<Icon name="check" size={14} />{/if}
+      {a.title}
+    </button>
+  {:else if a.input}
     <form class="cell" onsubmit={(e) => submit(e, a)}>
       <span class="cell-main">
         <span class="line">
@@ -94,5 +123,80 @@
     border-radius: 50%;
     background: var(--accent-soft);
     color: var(--accent);
+  }
+
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    min-height: 34px;
+    padding: 0 13px;
+    border: none;
+    border-radius: 99px;
+    background: rgba(255, 255, 255, 0.15);
+    color: #fff;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  button.chip:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.24);
+  }
+
+  .chip.on {
+    background: #fff;
+    color: var(--stage);
+  }
+
+  button.chip.on:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.88);
+  }
+
+  .chip:disabled {
+    cursor: default;
+    opacity: 0.7;
+  }
+
+  .field {
+    padding: 0 4px 0 13px;
+  }
+
+  .field:focus-within {
+    outline: 2px solid #fff;
+  }
+
+  .field input {
+    width: 106px;
+    min-width: 0;
+    border: none;
+    outline: none;
+    background: none;
+    color: inherit;
+    font: inherit;
+    font-weight: 400;
+  }
+
+  .field input::placeholder {
+    color: rgba(255, 255, 255, 0.8);
+  }
+
+  .field button {
+    flex: none;
+    min-height: 26px;
+    padding: 0 11px;
+    border: none;
+    border-radius: 99px;
+    background: rgba(255, 255, 255, 0.22);
+    color: inherit;
+    font: inherit;
+    font-weight: 600;
+  }
+
+  .field button:disabled {
+    cursor: default;
+    background: none;
+    color: rgba(255, 255, 255, 0.8);
   }
 </style>
