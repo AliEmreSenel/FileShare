@@ -726,7 +726,7 @@ async fn sealed_mailbox_transfer_while_offline() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn names_travel_only_inside_the_session() {
     let (_net, _d, a, b, src, _files) = setup().await;
-    a.node.set_display_name(Some("Alice's phone".into())).await;
+    a.node.set_display_name(Some("Alice's phone".into()));
     // What servers and DHTs get carries no name.
     let now = fileshare_core::store::now_secs();
     assert_eq!(
@@ -751,7 +751,7 @@ async fn names_travel_only_inside_the_session() {
     .await;
     assert_eq!(t.peer_name.as_deref(), Some("Alice's phone"));
     // A rename reaches connected peers; a nickname the user chose sticks.
-    a.node.set_display_name(Some("Alice".into())).await;
+    a.node.set_display_name(Some("Alice".into()));
     wait(&b.node, id, 10, "rename", |t| {
         t.peer_name.as_deref() == Some("Alice")
     })
@@ -760,7 +760,7 @@ async fn names_travel_only_inside_the_session() {
         e.name = Some("Mum".into());
         e.nickname = true;
     });
-    a.node.set_display_name(Some("Alice again".into())).await;
+    a.node.set_display_name(Some("Alice again".into()));
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         b.node.transfer(&id).unwrap().peer_name.as_deref(),

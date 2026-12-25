@@ -31,7 +31,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::broadcast::error::RecvError;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -1466,7 +1465,6 @@ async fn handle_receive(
     let list = async || b.transfers_list().await.map_err(|e| e.to_string());
     let mut known: Vec<TransferSummary> = list().await?;
     let before: HashSet<TransferId> = known.iter().map(|t| t.id).collect();
-    let mut up = b.connection_state();
     let offer = 'offer: loop {
         for t in std::mem::take(&mut known) {
             if t.role != Role::Receiver || code.is_some() && from != Some(t.peer) {
@@ -1492,21 +1490,20 @@ async fn handle_receive(
                 }
                 return Err(STOPPED);
             }
-            // Something may have come while the service was restarted.
-            _ = connection_changes(&mut up) => known = list().await.unwrap_or_default(),
-            ev = ev_rx.recv() => match ev {
-                Ok(Event::OfferReceived { transfer } | Event::TransferUpdated { transfer }) => {
+            ev = Event::next(&mut ev_rx) => match ev {
+                Some(Event::OfferReceived { transfer } | Event::TransferUpdated { transfer }) => {
                     known = vec![transfer];
                 }
-                Ok(Event::CodeUsed { nameplate, peer })
+                Some(Event::CodeUsed { nameplate, peer })
                     if code.as_ref().is_some_and(|c| c.starts_with(&nameplate)) =>
                 {
                     from = Some(peer);
                     known = list().await?;
                 }
-                Ok(_) => {}
-                Err(RecvError::Lagged(_)) => known = list().await?,
-                Err(RecvError::Closed) => return Err("event stream closed".into()),
+                // It may have come while the service was restarted.
+                Some(Event::Missed) => known = list().await?,
+                Some(_) => {}
+                None => return Err("event stream closed".into()),
             }
         }
     };
@@ -1626,22 +1623,22 @@ async fn wait_one_shot_transfer(
                     continue;
                 }
             },
-            ev = ev_rx.recv() => match ev {
-                Ok(Event::Progress { id: eid, bytes_done, bytes_total }) if eid == id => {
+            ev = Event::next(&mut ev_rx) => match ev {
+                Some(Event::Progress { id: eid, bytes_done, bytes_total }) if eid == id => {
                     if let Some(ref pb) = pb {
                         pb.set_length(bytes_total.max(1));
                         pb.set_position(bytes_done);
                     }
                     continue;
                 }
-                Ok(Event::TransferUpdated { transfer }) if transfer.id == id => transfer,
-                Ok(Event::TransferRemoved { id: gone }) if gone == id => return Err(removed()),
-                Ok(_) => continue,
-                Err(RecvError::Lagged(_)) => {
+                Some(Event::TransferUpdated { transfer }) if transfer.id == id => transfer,
+                Some(Event::TransferRemoved { id: gone, .. }) if gone == id => return Err(removed()),
+                Some(Event::Missed) => {
                     ask = true;
                     continue;
                 }
-                Err(RecvError::Closed) => return Err(IpcError::Closed.to_string().into()),
+                Some(_) => continue,
+                None => return Err(IpcError::Closed.to_string().into()),
             }
         };
         if let Some(ref pb) = pb {
@@ -1670,112 +1667,99 @@ async fn wait_one_shot_transfer(
     }
 }
 
+/// A line for each transfer, of those that are watched.
+struct Bars {
+    only: Option<TransferId>,
+    all: MultiProgress,
+    of: HashMap<TransferId, ProgressBar>,
+}
+
+impl Bars {
+    fn watched(&self, id: Option<TransferId>) -> bool {
+        self.only.is_none() || id == self.only
+    }
+
+    fn show(&mut self, t: &TransferSummary) {
+        let ended = t.status.is_terminal();
+        if !self.watched(Some(t.id)) || (ended && !self.of.contains_key(&t.id)) {
+            return;
+        }
+        let bar = self.of.entry(t.id).or_insert_with(|| {
+            let bar = self.all.add(ProgressBar::new(1));
+            bar.set_style(progress_style());
+            bar
+        });
+        let (len, pos) = bar_position(t);
+        bar.set_length(len);
+        bar.set_position(pos);
+        bar.set_message(transfer_pb_msg(t));
+        if ended {
+            bar.finish();
+        }
+    }
+}
+
 async fn handle_watch(
     b: Arc<dyn Backend>,
-    filter_id: Option<TransferId>,
+    only: Option<TransferId>,
     json: bool,
 ) -> Result<(), Undone> {
-    let mut ev_rx = b.subscribe().await.map_err(|e| e.to_string())?;
-    if json {
-        loop {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => return Ok(()),
-                ev = ev_rx.recv() => {
-                    match ev {
-                        Ok(event) => {
-                            if let Some(fid) = filter_id {
-                                let matches = match &event {
-                                    Event::OfferReceived { transfer } | Event::TransferUpdated { transfer } => transfer.id == fid,
-                                    Event::Progress { id, .. } | Event::FileCompleted { id, .. } => *id == fid,
-                                    Event::Warning { id, .. } => *id == Some(fid),
-                                    _ => false,
-                                };
-                                if !matches {
-                                    continue;
-                                }
-                            }
-                            print_json(&event)?;
-                        }
-                        Err(RecvError::Lagged(_)) => continue,
-                        Err(RecvError::Closed) => return Ok(()),
-                    }
-                }
-            }
+    let mut events = b.subscribe().await.map_err(|e| e.to_string())?;
+    let mut bars = Bars {
+        only,
+        all: MultiProgress::new(),
+        of: HashMap::new(),
+    };
+    if !json {
+        let all = b.transfers_list().await.map_err(|e| e.to_string())?;
+        all.iter().for_each(|t| bars.show(t));
+        if bars.of.is_empty() {
+            let _ = bars
+                .all
+                .println("Watching for transfer events (Ctrl-C to stop)...");
         }
     }
-
-    let mp = MultiProgress::new();
-    let mut bars: HashMap<TransferId, ProgressBar> = HashMap::new();
-    let initial = b.transfers_list().await.map_err(|e| e.to_string())?;
-    for t in initial {
-        if filter_id.is_some_and(|fid| fid != t.id) || t.status.is_terminal() {
+    loop {
+        let event = tokio::select! {
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            event = Event::next(&mut events) => event,
+        };
+        let Some(event) = event else { return Ok(()) };
+        if json {
+            if bars.watched(event.transfer()) || matches!(event, Event::Missed) {
+                print_json(&event)?;
+            }
             continue;
         }
-        let (len, pos) = bar_position(&t);
-        let pb = mp.add(ProgressBar::new(len));
-        pb.set_style(progress_style());
-        pb.set_position(pos);
-        pb.set_message(transfer_pb_msg(&t));
-        bars.insert(t.id, pb);
-    }
-
-    if bars.is_empty() {
-        let _ = mp.println("Watching for transfer events (Ctrl-C to stop)...");
-    }
-
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                for (_, pb) in bars {
-                    pb.finish();
-                }
-                return Ok(());
+        let known = bars.watched(event.transfer());
+        match event {
+            Event::Missed => {
+                let all = b.transfers_list().await.unwrap_or_default();
+                all.iter().for_each(|t| bars.show(t));
             }
-            ev = ev_rx.recv() => {
-                match ev {
-                    Ok(Event::OfferReceived { transfer }) | Ok(Event::TransferUpdated { transfer }) => {
-                        if filter_id.is_some_and(|fid| fid != transfer.id) {
-                            continue;
-                        }
-                        let pb = bars.entry(transfer.id).or_insert_with(|| {
-                            let pb = mp.add(ProgressBar::new(transfer.bytes_total.max(1)));
-                            pb.set_style(progress_style());
-                            pb
-                        });
-                        let (len, pos) = bar_position(&transfer);
-                        pb.set_length(len);
-                        pb.set_position(pos);
-                        pb.set_message(transfer_pb_msg(&transfer));
-                        if transfer.status.is_terminal() {
-                            pb.finish();
-                        }
-                    }
-                    Ok(Event::Progress { id, bytes_done, bytes_total }) => {
-                        if filter_id.is_some_and(|fid| fid != id) {
-                            continue;
-                        }
-                        if let Some(pb) = bars.get(&id) {
-                            pb.set_length(bytes_total.max(1));
-                            pb.set_position(bytes_done);
-                        }
-                    }
-                    Ok(Event::FileCompleted { id, path, .. }) => {
-                        if filter_id.is_some_and(|fid| fid != id) {
-                            continue;
-                        }
-                        let _ = mp.println(format!("completed: {}", path.display()));
-                    }
-                    Ok(Event::Warning { message, .. }) => {
-                        let _ = mp.println(format!("warning: {message}"));
-                    }
-                    Ok(_) => {}
-                    Err(RecvError::Lagged(_)) => {}
-                    Err(RecvError::Closed) => break,
+            _ if !known => {}
+            Event::OfferReceived { transfer } | Event::TransferUpdated { transfer } => {
+                bars.show(&transfer);
+            }
+            Event::Progress {
+                id,
+                bytes_done,
+                bytes_total,
+            } => {
+                if let Some(bar) = bars.of.get(&id) {
+                    bar.set_length(bytes_total.max(1));
+                    bar.set_position(bytes_done);
                 }
             }
+            Event::FileCompleted { path, .. } => {
+                let _ = bars.all.println(format!("completed: {}", path.display()));
+            }
+            Event::Warning { message, .. } => {
+                let _ = bars.all.println(format!("warning: {message}"));
+            }
+            _ => {}
         }
     }
-    Ok(())
 }
 
 async fn handle_daemon(
@@ -2100,6 +2084,7 @@ mod tests {
         let sender = Identity::generate().peer_id();
         let me = Identity::generate().peer_id();
         let t = TransferSummary {
+            as_of: 0,
             id: TransferId([0xAB; 16]),
             role: Role::Receiver,
             peer: sender,

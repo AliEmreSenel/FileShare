@@ -190,6 +190,9 @@ pub struct StatusResult {
     /// App-wide speed limits.
     #[serde(default)]
     pub limits: RateLimits,
+    /// Devices it's connected to.
+    #[serde(default)]
+    pub connected: Vec<PeerId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

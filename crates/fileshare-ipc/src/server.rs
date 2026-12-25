@@ -372,22 +372,17 @@ where
                             loop {
                                 let ev = tokio::select! {
                                     _ = ev_shut.changed() => break,
-                                    r = rx.recv() => match r {
-                                        Ok(ev) => ev,
-                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                            tracing::warn!("IPC subscriber lagged by {n} events");
-                                            continue;
-                                        }
-                                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                                    }
+                                    ev = Event::next(&mut rx) => ev,
                                 };
-                                if let Ok(json) = serde_json::to_string(&RpcNotification::event(ev))
-                                {
-                                    if tx.try_send(json).is_err() {
-                                        tracing::debug!(
-                                            "IPC subscriber outbound queue full; dropping event"
-                                        );
-                                    }
+                                let Some(ev) = ev else { break };
+                                let Ok(json) = serde_json::to_string(&RpcNotification::event(ev))
+                                else {
+                                    continue;
+                                };
+                                // While they don't read, the events wait; if
+                                // there are too many, they're told so.
+                                if tx.send(json).await.is_err() {
+                                    break;
                                 }
                             }
                         }));

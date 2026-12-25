@@ -17,6 +17,7 @@
   import Onboarding from './components/Onboarding.svelte';
   import { ONBOARDED_KEY, shouldOnboard } from './lib/onboarding';
   import ModuleActions from './components/ModuleActions.svelte';
+  import { again, Transfers } from './lib/live';
   import { linkedBy, modules } from './lib/via';
   import {
     api,
@@ -48,8 +49,8 @@
   let peers: PeerEntry[] = [];
   let nearby: PeerRecord[] = [];
   let moduleTimer: ReturnType<typeof setTimeout> | undefined;
+  const held = new Transfers(() => api.listTransfers());
   let transfers: TransferSummary[] = [];
-  let online = new Set<string>();
   let speeds: Record<string, SpeedSample> = {};
   /** Transfers that landed while you watched: their row celebrates once. */
   let landed = new Set<string>();
@@ -178,10 +179,8 @@
   // ---- transfers ----------------------------------------------------------
 
   $: live = transfers.filter((t) => t.status === 'AwaitingDecision' || t.status === 'Active' || t.status === 'Offered');
-  $: recent = transfers
-    .filter((t) => !live.includes(t))
-    .sort((a, b) => b.created_at - a.created_at)
-    .slice(0, 8);
+  $: over = transfers.filter((t) => !live.includes(t)).sort((a, b) => b.created_at - a.created_at);
+  $: recent = over.slice(0, 8);
   // Whom a module no longer has can't be shown.
   $: if (sheet?.kind === 'contact') {
     const { key } = sheet.person;
@@ -190,12 +189,23 @@
     else if (now !== sheet.person) sheet = { kind: 'contact', person: now };
   }
   $: offerOpen = sheet?.kind === 'offer' ? transfers.find((t) => t.id === (sheet as { id: string }).id) : undefined;
+  $: closeGone(transfers);
+  /** It was withdrawn, or taken off the list elsewhere. */
+  function closeGone(all: TransferSummary[]) {
+    if (sheet?.kind === 'offer' && !all.some((t) => t.id === (sheet as { id: string }).id)) sheet = null;
+  }
 
   function upsert(t: TransferSummary) {
-    const i = transfers.findIndex((x) => x.id === t.id);
-    if (i !== -1 && transfers[i].status === 'Active' && t.status === 'Completed') celebrate(t.id);
-    transfers = i === -1 ? [t, ...transfers] : transfers.map((x, j) => (j === i ? t : x));
+    const before = transfers.find((x) => x.id === t.id)?.status;
+    if (!held.put(t)) return;
+    transfers = held.all;
+    if (before === 'Active' && t.status === 'Completed') celebrate(t.id);
     sample(t.id, t.bytes_done);
+  }
+
+  async function loadTransfers() {
+    await held.load();
+    transfers = held.all;
   }
 
   // Which of its files are there by now. With many it takes a while to tell,
@@ -212,7 +222,8 @@
       looking.set(id, false);
       await new Promise((done) => setTimeout(done, took * 10));
       const began = performance.now();
-      await api.getTransfer(id).then(upsert).catch(() => {});
+      await api.getTransfer(id).then((t) => held.renew(t)).catch(() => {});
+      transfers = held.all;
       took = performance.now() - began;
     } while (looking.get(id));
     looking.delete(id);
@@ -245,18 +256,22 @@
     switch (ev.type) {
       case 'offer_received':
         upsert(ev.transfer);
+        // From someone new, maybe.
         void loadPeers();
         break;
       case 'transfer_updated':
         upsert(ev.transfer);
         break;
       case 'transfer_removed':
-        transfers = transfers.filter((t) => t.id !== ev.id);
+        held.remove(ev.id, ev.as_of);
+        transfers = held.all;
+        break;
+      case 'missed':
+        void loadAll();
         break;
       case 'progress':
-        transfers = transfers.map((t) =>
-          t.id === ev.id ? { ...t, bytes_done: ev.bytes_done, bytes_total: ev.bytes_total } : t
-        );
+        held.progress(ev.id, ev.bytes_done, ev.bytes_total);
+        transfers = held.all;
         sample(ev.id, ev.bytes_done);
         // Its files are shown, each with how much of it is there.
         if (offerOpen?.id === ev.id) void refresh(ev.id);
@@ -265,21 +280,18 @@
         void refresh(ev.id);
         break;
       case 'session_up':
-        online = new Set(online).add(ev.peer);
+        void loadStatus();
         // Someone new may have just been added (a code pairing on their side).
         if (!peers.some((p) => p.peer === ev.peer)) void loadPeers();
         break;
       case 'peer_updated':
         // They told us their name: refresh contacts and their transfers.
         void loadPeers();
-        void api.listTransfers().then((v) => (transfers = v)).catch(() => {});
+        void loadTransfers().catch(() => {});
         break;
-      case 'session_down': {
-        const next = new Set(online);
-        next.delete(ev.peer);
-        online = next;
+      case 'session_down':
+        void loadStatus();
         break;
-      }
       case 'warning':
         notify('info', plain(ev.message));
         if (ev.peer) void loadPeers();
@@ -294,7 +306,7 @@
     if (state === 'back') {
       connection = null;
       // Anything may have changed while it was away.
-      online = new Set();
+      held.restart();
       void loadAll();
     } else {
       connection = state;
@@ -303,11 +315,20 @@
 
   // ---- loading ------------------------------------------------------------
 
-  async function loadPeers() {
+  // What these find is from after the last time they were asked for, whatever
+  // happened meanwhile.
+  const loadStatus = again(async () => {
+    status = await api.getStatus().catch(() => status);
+  });
+  const loadPeers = again(async () => {
     peers = await api.listPeers().catch(() => peers);
-  }
+  });
+  const loadNearby = again(async () => {
+    nearby = await api.listNearbyPeers().catch(() => nearby);
+  });
+  $: online = new Set(status?.connected ?? []);
 
-  async function loadModules() {
+  const loadModules = again(async () => {
     clearTimeout(moduleTimer);
     $modules = await api.moduleList().catch(() => $modules);
     // Follow what one is busy with.
@@ -315,21 +336,17 @@
     if ($modules.some(({ view: v, helper }) => helper?.busy || busy(v.actions) || v.people.some((p) => busy(p.actions)))) {
       moduleTimer = setTimeout(loadModules, 1000);
     }
-  }
+  });
 
   async function loadAll() {
+    const rest = [loadStatus(), loadPeers(), loadNearby(), loadModules()];
     try {
-      [status, peers, transfers] = await Promise.all([
-        api.getStatus(),
-        api.listPeers(),
-        api.listTransfers(),
-      ]);
+      await loadTransfers();
     } catch (e) {
       // Unless the line at the top says it.
       if (!connection) notify('error', `FileShare is not running: ${String(e)}`);
     }
-    nearby = await api.listNearbyPeers().catch(() => []);
-    await loadModules();
+    await Promise.all(rest);
   }
 
   // ---- actions ------------------------------------------------------------
@@ -344,6 +361,7 @@
   }
 
   async function send(to: Person, paths: string[], message: string | null, fromId?: string | null, picked?: string[] | null) {
+    const from = sheet;
     try {
       if (to.module) {
         await api.sendFiles(to.module.to, paths, null, null, picked);
@@ -354,11 +372,13 @@
       } else if (to.peer) {
         await api.sendFiles(to.peer.peer ?? to.peer.handle ?? '', paths, message, fromId, picked);
       }
-      sheet = null;
-      transfers = await api.listTransfers();
     } catch (e) {
       notify('error', `Could not send: ${String(e)}`);
+      return;
     }
+    // Not one that was opened meanwhile.
+    if (sheet === from) sheet = null;
+    await loadTransfers().catch(() => {});
   }
 
   async function sendDropped(to: Person, paths: string[]) {
@@ -367,24 +387,25 @@
     await send(to, paths, null, null);
   }
 
-  async function accept(t: TransferSummary, files: number[] | null = null, dest: string | null = null) {
+  /** Offers being answered: a second press changes nothing. */
+  const answering = new Set<string>();
+  async function answer(id: string, how: () => Promise<unknown>, failed: string) {
+    if (answering.has(id)) return;
+    answering.add(id);
     try {
-      await api.acceptTransfer(t.id, files, dest);
-      if (sheet?.kind === 'offer') sheet = null;
+      await how();
+      if (sheet?.kind === 'offer' && sheet.id === id) sheet = null;
     } catch (e) {
-      notify('error', `Could not accept: ${String(e)}`);
+      notify('error', `${failed}: ${String(e)}`);
+    } finally {
+      answering.delete(id);
     }
+    await loadTransfers().catch(() => {});
   }
 
-  async function decline(id: string) {
-    try {
-      await api.rejectTransfer(id);
-      if (sheet?.kind === 'offer') sheet = null;
-      transfers = await api.listTransfers();
-    } catch (e) {
-      notify('error', String(e));
-    }
-  }
+  const accept = (t: TransferSummary, files: number[] | null = null, dest: string | null = null) =>
+    answer(t.id, () => api.acceptTransfer(t.id, files, dest), 'Could not accept');
+  const decline = (id: string) => answer(id, () => api.rejectTransfer(id), 'Could not decline');
 
   async function act(f: () => Promise<unknown>) {
     try {
@@ -396,19 +417,19 @@
 
   const onSave = api.save && ((t: TransferSummary) => act(() => api.save!(t)));
 
-  async function removeTransfer(id: string) {
-    await act(() => api.removeTransfer(id));
-    transfers = transfers.filter((t) => t.id !== id);
-  }
+  // An event says that it's gone.
+  const removeTransfer = (id: string) => act(() => api.removeTransfer(id));
 
+  /** Also those that aren't shown for being too many. */
   async function clearRecent() {
-    for (const t of recent) await api.removeTransfer(t.id).catch(() => {});
-    transfers = transfers.filter((t) => !recent.includes(t));
+    const all = over.map((t) => api.removeTransfer(t.id));
+    const failed = (await Promise.allSettled(all)).find((r) => r.status === 'rejected');
+    if (failed) notify('error', String(failed.reason));
   }
 
   /** Show an offer still waiting for an answer (from its notification). */
   async function openOffer(id: string) {
-    transfers = await api.listTransfers().catch(() => transfers);
+    await loadTransfers().catch(() => {});
     if (transfers.some((t) => t.id === id)) sheet = { kind: 'offer', id };
   }
 
@@ -456,8 +477,10 @@
   }
 
   onMount(async () => {
-    // First: a browser may have it in another tab.
+    // First: a browser may have it in another tab. And what happens while the
+    // rest is loaded counts as well.
     unsubs.push(await listenConnection(onConnection));
+    unsubs.push(await listenBackendEvents(onEvent));
     await loadAll();
     try {
       onboarding = !!status && shouldOnboard(localStorage, { contacts: people.length, transfers: transfers.length });
@@ -465,7 +488,6 @@
       onboarding = false;
     }
 
-    unsubs.push(await listenBackendEvents(onEvent));
     unsubs.push(await listenDeepLinks(openLinks));
     unsubs.push(await listenShared(openShared));
     // What came before anyone listened.
@@ -500,7 +522,7 @@
     let ticks = 0;
     timer = setInterval(async () => {
       ticks += 1;
-      nearby = await api.listNearbyPeers().catch(() => nearby);
+      await loadNearby();
       if (sheet?.kind === 'settings' || ticks % 4 === 0) await loadModules();
     }, 2000);
   });
@@ -725,7 +747,7 @@
     {status}
     onModulesChanged={loadModules}
     onStatusChanged={async () => {
-      status = await api.getStatus().catch(() => status);
+      await loadStatus();
     }}
     onOpenRelays={() => (sheet = { kind: 'relays' })}
     onRunSetup={() => {
@@ -754,19 +776,22 @@
     onClose={() => (sheet = null)}
   />
 {:else if sheet?.kind === 'offer' && offerOpen}
-  <OfferSheet
-    offer={offerOpen}
-    speed={speeds[offerOpen.id]?.bytesPerSec ?? 0}
-    defaultDownloadDir={status?.download_dir ?? ''}
-    onAccept={(id, files, dest) => accept(offerOpen!, files, dest)}
-    onReject={decline}
-    onVerifyPeer={async (peer) => {
-      await act(() => api.updatePeer({ peer, verified: true }));
-      await loadPeers();
-      transfers = await api.listTransfers().catch(() => transfers);
-    }}
-    onClose={() => (sheet = null)}
-  />
+  <!-- What's chosen in it is of this one. -->
+  {#key offerOpen.id}
+    <OfferSheet
+      offer={offerOpen}
+      speed={speeds[offerOpen.id]?.bytesPerSec ?? 0}
+      defaultDownloadDir={status?.download_dir ?? ''}
+      onAccept={(id, files, dest) => accept(offerOpen!, files, dest)}
+      onReject={decline}
+      onVerifyPeer={async (peer) => {
+        await act(() => api.updatePeer({ peer, verified: true }));
+        await loadPeers();
+        await loadTransfers().catch(() => {});
+      }}
+      onClose={() => (sheet = null)}
+    />
+  {/key}
 {/if}
 
 {#if dragging && shown.everyone.length > 0}
@@ -779,7 +804,7 @@
   <Onboarding
     {status}
     onStatusChanged={async () => {
-      status = await api.getStatus().catch(() => status);
+      await loadStatus();
     }}
     onNotify={notify}
     onFinish={finishOnboarding}

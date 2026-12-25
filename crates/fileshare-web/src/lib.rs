@@ -98,16 +98,10 @@ async fn up(around: Around) -> Result<(), Box<dyn std::error::Error + Send + Syn
     let mut events = app.backend().subscribe().await?;
     let app = APP.get_or_init(|| Arc::new(app));
     tokio::spawn(async move {
-        loop {
-            match events.recv().await {
-                Ok(event) => {
-                    tell_user(app, &event);
-                    let event = serde_json::to_vec(&event).unwrap_or_default();
-                    host::tell(Out::Event, 0, &event);
-                }
-                Err(RecvError::Lagged(n)) => tracing::warn!("missed {n} events"),
-                Err(RecvError::Closed) => return,
-            }
+        while let Some(event) = Event::next(&mut events).await {
+            tell_user(app, &event);
+            let event = serde_json::to_vec(&event).unwrap_or_default();
+            host::tell(Out::Event, 0, &event);
         }
     });
     // It's there as long as the page is.

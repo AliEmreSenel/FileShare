@@ -5,7 +5,7 @@
 
 use crate::{IpcError, Result};
 use fileshare_core::{
-    engine::{Event, FileSummary, TransferSummary},
+    engine::{events, Event, FileSummary, TransferSummary},
     manifest::{shown_name, TransferId},
     store::{now_secs, FilePriority, Status},
     wire::Role,
@@ -89,7 +89,8 @@ impl Ledger {
 
     fn insert(
         &self,
-        summary: &TransferSummary,
+        summary: TransferSummary,
+        told: impl FnOnce(TransferSummary) -> Event,
         decide: Option<oneshot::Sender<Decision>>,
         stop: Option<watch::Sender<bool>>,
         resend: Option<(String, Vec<PathBuf>)>,
@@ -100,7 +101,9 @@ impl Ledger {
             stop,
             resend,
         };
-        self.transfers.lock().unwrap().insert(summary.id, entry);
+        let mut map = self.transfers.lock().unwrap();
+        map.insert(summary.id, entry);
+        self.emit(told(summary));
     }
 
     /// A new incoming offer; the receiver resolves with the user's answer.
@@ -117,8 +120,8 @@ impl Ledger {
         let mut summary = self.summary(id, Role::Receiver, address, name, status, files);
         summary.message = message;
         self.forget_untaken();
-        self.insert(&summary, Some(tx), None, None);
-        self.emit(Event::OfferReceived { transfer: summary });
+        let offered = |transfer| Event::OfferReceived { transfer };
+        self.insert(summary, offered, Some(tx), None, None);
         (id, rx)
     }
 
@@ -132,7 +135,7 @@ impl Ledger {
         ended.sort_by_key(|(at, _)| *at);
         for (_, id) in ended.iter().rev().skip(UNTAKEN - 1) {
             map.remove(id);
-            self.emit(Event::TransferRemoved { id: *id });
+            self.emit(Event::removed(*id));
         }
     }
 
@@ -150,12 +153,14 @@ impl Ledger {
                 f.accepted = true;
             }
             s.dest_dir = Some(dir);
+            s.as_of = events::now();
             e.stop = Some(tx);
-            Ok(s.clone())
+            self.emit(Event::TransferUpdated {
+                transfer: s.clone(),
+            });
+            Ok(())
         });
-        let transfer = started.ok()?;
-        self.emit(Event::TransferUpdated { transfer });
-        Some(rx)
+        started.ok().map(|()| rx)
     }
 
     /// A new outgoing transfer, waiting for the other side. It runs until
@@ -173,20 +178,22 @@ impl Ledger {
         }
         let (tx, rx) = watch::channel(false);
         let summary = self.summary(id, Role::Sender, address, name, Status::Offered, files);
-        self.insert(&summary, None, Some(tx), Some(resend));
-        self.emit(Event::TransferUpdated { transfer: summary });
+        let made = |transfer| Event::TransferUpdated { transfer };
+        self.insert(summary, made, None, Some(tx), Some(resend));
         rx
     }
 
     /// Change a transfer and tell listeners.
     pub fn update(&self, id: TransferId, f: impl FnOnce(&mut TransferSummary)) {
-        let changed = self.entry(id, |e| {
+        let _ = self.entry(id, |e| {
             f(&mut e.summary);
-            Ok(e.summary.clone())
+            e.summary.as_of = events::now();
+            // While it can't change: what's told is in the order it was.
+            self.emit(Event::TransferUpdated {
+                transfer: e.summary.clone(),
+            });
+            Ok(())
         });
-        if let Ok(transfer) = changed {
-            self.emit(Event::TransferUpdated { transfer });
-        }
     }
 
     /// The work is over. What the user ended before stays as they did.
@@ -256,8 +263,9 @@ impl Ledger {
 
     pub fn remove(&self, id: TransferId) -> Result<()> {
         self.cancel(id)?;
-        self.transfers.lock().unwrap().remove(&id);
-        self.emit(Event::TransferRemoved { id });
+        let mut map = self.transfers.lock().unwrap();
+        map.remove(&id);
+        self.emit(Event::removed(id));
         Ok(())
     }
 
@@ -307,6 +315,7 @@ impl Ledger {
         let address = format!("{}{address}", self.scheme);
         TransferSummary {
             id,
+            as_of: events::now(),
             role,
             peer: display_peer(&address),
             peer_name: name.and_then(shown_name),

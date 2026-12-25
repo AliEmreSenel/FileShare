@@ -31,6 +31,7 @@ fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
 
 fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> TransferSummary {
     TransferSummary {
+        as_of: 0,
         id: TransferId([0x42; 16]),
         role: Role::Receiver,
         peer,
@@ -104,6 +105,7 @@ fn renders_dashboard_with_devices_transfers_speed_eta_and_paths() {
 
     let mut app = App::new(false, PathBuf::from("/tmp/dl"));
     app.status = Some(StatusResult {
+        connected: vec![],
         peer_id: me,
         fingerprint: me.fingerprint(),
         name: Some("MyDesktop".into()),

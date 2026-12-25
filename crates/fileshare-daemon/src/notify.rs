@@ -123,13 +123,13 @@ mod linux {
     use fileshare_ipc::Backend;
     use futures::StreamExt;
     use std::{
-        collections::HashMap,
+        collections::{HashMap, HashSet},
         path::{Path, PathBuf},
         sync::Arc,
         time::Duration,
     };
     use tokio::{
-        sync::{broadcast::error::RecvError, watch},
+        sync::watch,
         time::Instant,
     };
     use zbus::zvariant::Value;
@@ -251,21 +251,19 @@ mod linux {
                     }
                 }
                 _ = second.tick(), if cards.moving() => cards.progress(show()).await,
-                event = events.recv() => match event {
-                    Ok(Event::OfferReceived { transfer } | Event::TransferUpdated { transfer }) => {
+                event = Event::next(&mut events) => match event {
+                    Some(Event::OfferReceived { transfer } | Event::TransferUpdated { transfer }) => {
                         cards.update(transfer, show()).await;
                     }
-                    Ok(Event::Progress { id, bytes_done, bytes_total }) => {
+                    Some(Event::Progress { id, bytes_done, bytes_total }) => {
                         cards.moved(&id, bytes_done, bytes_total);
                     }
-                    Ok(Event::TransferRemoved { id }) => {
-                        if let Some(card) = cards.live.remove(&id).filter(|c| c.number != 0) {
-                            let _ = cards.server.close_notification(card.number).await;
-                        }
+                    Some(Event::TransferRemoved { id, .. }) => {
+                        cards.close(&id).await;
                     }
-                    Ok(_) => {}
-                    Err(RecvError::Lagged(_)) => cards.catch_up(show()).await,
-                    Err(RecvError::Closed) => break,
+                    Some(Event::Missed) => cards.catch_up(show()).await,
+                    Some(_) => {}
+                    None => break,
                 },
             }
         }
@@ -322,8 +320,22 @@ mod linux {
     impl Cards {
         /// Take in every transfer, at the start or after missing events.
         async fn catch_up(&mut self, on: Show) {
-            for t in self.backend.transfers_list().await.unwrap_or_default() {
+            let Ok(all) = self.backend.transfers_list().await else {
+                return;
+            };
+            let there: HashSet<_> = all.iter().map(|t| t.id).collect();
+            for t in all {
                 self.update(t, on).await;
+            }
+            let gone: Vec<_> = self.live.keys().filter(|id| !there.contains(id)).copied().collect();
+            for id in gone {
+                self.close(&id).await;
+            }
+        }
+
+        async fn close(&mut self, id: &TransferId) {
+            if let Some(card) = self.live.remove(id).filter(|c| c.number != 0) {
+                let _ = self.server.close_notification(card.number).await;
             }
         }
 

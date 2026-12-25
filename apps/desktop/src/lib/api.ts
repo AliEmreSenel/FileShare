@@ -155,19 +155,7 @@ export const api = {
 /** Built for the browser: a FileShare server's own page. */
 export const isWeb = import.meta.env.MODE === 'web';
 
-/** Last component of a path, for showing picked files by name. */
-export function baseName(path: string): string {
-  const trimmed = path.replace(/[\\/]+$/, '');
-  const i = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
-  const name = i >= 0 ? trimmed.slice(i + 1) : trimmed;
-  // iOS hands out file:// URLs with percent-encoding.
-  try {
-    return decodeURIComponent(name);
-  } catch {
-    return name;
-  }
-}
-
+export { baseName } from './format';
 export const {
   canNotify,
   askToNotify,

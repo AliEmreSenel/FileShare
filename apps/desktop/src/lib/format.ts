@@ -1,5 +1,20 @@
 import type { Hashing, LinkInfo, TransferStatus, TransferSummary } from './types';
 
+/** Last component of a path, for showing files by name. */
+export function baseName(path: string): string {
+  const trimmed = path.replace(/[\\/]+$/, '');
+  const i = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  const name = i >= 0 ? trimmed.slice(i + 1) : trimmed;
+  // Phones hand out URLs, in which `%20` is a space. In a name it's what it
+  // is: decoded, `%E2%80%AE` in one from someone else would turn it around.
+  if (!/^[a-z]{2,}:\/\//i.test(path)) return name;
+  try {
+    return decodeURIComponent(name);
+  } catch {
+    return name;
+  }
+}
+
 export type FileCategory =
   | 'image'
   | 'video'

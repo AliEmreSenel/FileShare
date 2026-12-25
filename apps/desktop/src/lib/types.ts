@@ -60,6 +60,8 @@ export interface TransferMap {
 }
 
 export interface TransferSummary {
+  /** When it was so: what's greater is later. */
+  as_of: number;
   id: string;
   role: Role;
   peer: string;
@@ -163,6 +165,8 @@ export interface PeerRecord {
 }
 
 export interface GuiStatus {
+  /** Devices it's connected to. */
+  connected: string[];
   peer_id: string;
   fingerprint: string;
   name: string | null;
@@ -352,7 +356,9 @@ export interface Person {
 export type BackendEvent =
   | { type: 'offer_received'; transfer: TransferSummary }
   | { type: 'transfer_updated'; transfer: TransferSummary }
-  | { type: 'transfer_removed'; id: string }
+  | { type: 'transfer_removed'; id: string; as_of: number }
+  /** Some events were lost: ask for everything again. */
+  | { type: 'missed' }
   | { type: 'progress'; id: string; bytes_done: number; bytes_total: number }
   | { type: 'file_completed'; id: string; index: number; path: string }
   | { type: 'session_up'; peer: string; info: LinkInfo; suite: string }

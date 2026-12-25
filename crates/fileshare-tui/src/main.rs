@@ -5,6 +5,7 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use fileshare_cli::session::connect_or_embedded;
+use fileshare_core::engine::Event;
 use fileshare_ipc::Backend;
 use fileshare_tui::{
     app::{Action, App, Modal},
@@ -12,7 +13,6 @@ use fileshare_tui::{
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
-use tokio::sync::broadcast::error::RecvError;
 
 #[derive(Debug, Parser)]
 #[command(name = "fileshare-tui", version, about = "FileShare v2 Terminal UI")]
@@ -182,8 +182,7 @@ async fn run_loop(
                     None => std::future::pending().await,
                 }
             } => {
-                stale = up.as_ref().is_some_and(|up| *up.borrow());
-                if !stale {
+                if up.as_ref().is_some_and(|up| !*up.borrow()) {
                     app.set_toast("FileShare isn't running any more. Waiting for it…", true);
                 }
                 Action::None
@@ -193,11 +192,11 @@ async fn run_loop(
                 stale = true;
                 Action::None
             }
-            ev = ev_rx.recv() => {
+            ev = Event::next(&mut ev_rx) => {
                 match ev {
-                    Ok(ev) => app.on_event(ev),
-                    Err(RecvError::Lagged(_)) => stale = true,
-                    Err(RecvError::Closed) => return Err("FileShare has ended.".into()),
+                    Some(Event::Missed) => stale = true,
+                    Some(ev) => app.on_event(ev),
+                    None => return Err("FileShare has ended.".into()),
                 }
                 Action::None
             }

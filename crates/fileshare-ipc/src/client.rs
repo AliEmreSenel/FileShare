@@ -404,6 +404,8 @@ async fn reconnect_loop(shared: std::sync::Weak<Shared>, events_tx: broadcast::S
                     }
                     *s.conn.lock().unwrap() = Some(Arc::new(conn));
                     s.up.send_replace(true);
+                    // Whatever happened meanwhile.
+                    let _ = events_tx.send(Event::Missed);
                     tracing::info!(endpoint = %s.endpoint, "reconnected to fileshared");
                     break;
                 }

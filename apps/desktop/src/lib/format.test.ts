@@ -10,7 +10,7 @@ import {
   hashPrefix,
   initialsFor,
   splitSasWords,
-  summarizeTransferPaths, transferStatus, formatLimit, plain, describeFiles, missingCount } from './format';
+  baseName, summarizeTransferPaths, transferStatus, formatLimit, plain, describeFiles, missingCount } from './format';
 import type { TransferSummary } from './types';
 
 describe('format helpers', () => {
@@ -178,5 +178,15 @@ describe('transferStatus', () => {
   it('formats limits', () => {
     expect(formatLimit(null)).toBe('No limit');
     expect(formatLimit(2_000_000)).toMatch(/\/s$/);
+  });
+});
+
+describe('baseName', () => {
+  it('shows a name from someone else as it is', () => {
+    expect(baseName('trip/holiday%E2%80%AEgpj.exe')).toBe('holiday%E2%80%AEgpj.exe');
+    expect(baseName('100%25.txt')).toBe('100%25.txt');
+    expect(baseName('file:///private/x/a%20b.txt')).toBe('a b.txt');
+    expect(baseName('C:\\Users\\ann\\a%20b.txt')).toBe('a%20b.txt');
+    expect(baseName('/home/ann/Downloads/')).toBe('Downloads');
   });
 });

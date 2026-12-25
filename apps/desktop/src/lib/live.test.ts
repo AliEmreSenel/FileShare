@@ -1,0 +1,131 @@
+// @ts-nocheck: there are no types for Node here, only for the page.
+import { expect, test } from 'vitest';
+import { again, Transfers } from './live';
+import type { TransferSummary } from './types';
+
+type Told = { put: TransferSummary } | { removed: string; at: number } | 'missed';
+type Answer = { all: TransferSummary[]; to: number } | { one: TransferSummary };
+
+/** FileShare and a page. Events arrive in the order they were told; what the
+ * page asked for whenever it does. */
+class Both {
+  private time = 0;
+  private is = new Map<string, TransferSummary>();
+  told: Told[] = [];
+  answers: Answer[] = [];
+  private asked: ((all: TransferSummary[]) => void)[] = [];
+  /** It asks once more after the answer. */
+  private more = false;
+  page = new Transfers(
+    () =>
+      new Promise((answer) => {
+        this.more = false;
+        const all = [...this.is.values()].map((t) => this.as(t.id, t.status as string));
+        this.answers.push({ all, to: this.asked.push(answer) - 1 });
+      }),
+  );
+
+  private as(id: string, status: string) {
+    return { id, status, as_of: ++this.time, created_at: 0 } as unknown as TransferSummary;
+  }
+
+  private load() {
+    this.more = this.answers.some((a) => 'all' in a);
+    void this.page.load();
+  }
+
+  /** What can arrive, and what else can happen. */
+  can(): [string[], string[]] {
+    const arrives = this.answers.map((_, i) => `answer ${i}`);
+    if (this.told.length) arrives.push('event');
+    const does = ['load'];
+    for (const id of ['a', 'b']) {
+      if (this.is.has(id)) does.push(`change ${id}`, `remove ${id}`, `ask ${id}`);
+      else does.push(`offer ${id}`);
+    }
+    // Who's too slow loses the oldest.
+    this.told.forEach((_, i) => does.push(`lose ${i + 1}`));
+    return [arrives, does];
+  }
+
+  async do(what: string) {
+    const [name, of] = what.split(' ');
+    if (name === 'offer' || name === 'change') {
+      const t = this.as(of, name === 'offer' ? 'new' : `${this.is.get(of)!.status}+`);
+      this.is.set(of, t);
+      this.told.push({ put: t });
+    } else if (name === 'remove') {
+      this.is.delete(of);
+      this.told.push({ removed: of, at: ++this.time });
+    } else if (name === 'ask') {
+      this.answers.push({ one: this.as(of, this.is.get(of)!.status as string) });
+    } else if (name === 'load') {
+      this.load();
+    } else if (name === 'lose') {
+      this.told.splice(0, +of, 'missed');
+    } else if (name === 'event') {
+      const event = this.told.shift()!;
+      if (event === 'missed') this.load();
+      else if ('put' in event) this.page.put(event.put);
+      else this.page.remove(event.removed, event.at);
+    } else {
+      const [answer] = this.answers.splice(+of, 1);
+      if ('one' in answer) this.page.renew(answer.one);
+      else this.asked[answer.to](answer.all);
+      // The page goes on.
+      for (let i = 0; i < 9; i++) await Promise.resolve();
+    }
+  }
+
+  private words = (all: Iterable<TransferSummary>) => [...all].map((t) => `${t.id} ${t.status}`).sort();
+  shows = () => this.words(this.page.all);
+  should = () => this.words(this.is.values());
+}
+
+test('whatever overtakes what, the page ends up showing what there is', async () => {
+  // Everything that can happen in so many steps; what's on its way arrives
+  // before, between and after them.
+  let ends = 0;
+  const seen = new Set<string>();
+  const walk = async (did: string[], steps: number) => {
+    const both = new Both();
+    for (const what of did) await both.do(what);
+    const state = JSON.stringify([steps, both], (_, v) => (v instanceof Map ? [...v] : v));
+    if (seen.has(state)) return;
+    seen.add(state);
+    const [arrives, does] = both.can();
+    if (arrives.length === 0) {
+      ends++;
+      expect(both.shows(), did.join(', ')).toEqual(both.should());
+    }
+    for (const what of arrives) await walk([...did, what], steps);
+    if (steps > 0) for (const what of does) await walk([...did, what], steps - 1);
+  };
+  await walk([], Number(process.env.STEPS ?? 5));
+  console.log(`${seen.size} states, ${ends} at rest`);
+  expect(ends).toBeGreaterThan(500);
+}, 600_000);
+
+test('what is asked for while it runs is done once more', async () => {
+  let is = 0;
+  let shown = -1;
+  const waiting: (() => void)[] = [];
+  const load = again(async () => {
+    const now = is;
+    await new Promise<void>((go) => waiting.push(go));
+    shown = now;
+  });
+  const calls = [load()];
+  is = 1;
+  calls.push(load());
+  is = 2;
+  calls.push(load());
+  waiting.shift()!();
+  await calls[0];
+  await Promise.resolve();
+  await Promise.resolve();
+  expect([shown, waiting.length]).toEqual([0, 1]);
+  waiting.shift()!();
+  await Promise.all(calls);
+  expect([shown, waiting.length]).toEqual([2, 0]);
+});

@@ -180,14 +180,30 @@ fn spawn_event_stream(
             }
         };
 
-        let mut active_count: usize = 0;
         // Offers whose notification may still be on screen.
         let mut notified = std::collections::HashSet::new();
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        let mut tray_says = String::new();
+        // What was there before this heard of anything.
+        let mut next = Some(Event::Missed);
         loop {
-            match rx.recv().await {
-                Ok(ev) => {
+            match next {
+                Some(ev) => {
                     background::observe(&ev);
                     match &ev {
+                        Event::Missed => match service.list_transfers().await {
+                            Ok(all) => {
+                                background::catch_up(&all);
+                                for t in &all {
+                                    if t.status != Status::AwaitingDecision
+                                        && notified.remove(&t.id)
+                                    {
+                                        offer_notice::clear(&app, &t.id);
+                                    }
+                                }
+                            }
+                            Err(e) => tracing::warn!("asking for the transfers: {e}"),
+                        },
                         Event::OfferReceived { transfer } => {
                             if service.should_notify_offer() {
                                 offer_notice::show(&app, transfer);
@@ -215,47 +231,41 @@ fn spawn_event_stream(
                                         app.notification().builder().title(title).body(body).show();
                                 }
                             }
-                            if let Ok(all) = service.list_transfers().await {
-                                active_count = all
-                                    .iter()
-                                    .filter(|t| {
-                                        matches!(
-                                            t.status,
-                                            Status::Active
-                                                | Status::Offered
-                                                | Status::AwaitingDecision
-                                        )
-                                    })
-                                    .count();
-                            }
+                        }
+                        Event::TransferRemoved { id, .. } if notified.remove(id) => {
+                            offer_notice::clear(&app, id);
                         }
                         _ => {}
                     }
 
                     #[cfg(not(any(target_os = "ios", target_os = "android")))]
                     if let Some(ref item) = tray_status {
+                        // It says other things while the service is away.
+                        if matches!(ev, Event::Missed) {
+                            tray_says.clear();
+                        }
                         let base = match service.mode() {
                             BackendMode::Daemon => "Daemon",
                             BackendMode::Embedded => "Embedded",
                         };
-                        let text = if active_count > 0 {
-                            format!("Status: {base} · {active_count} active")
-                        } else {
-                            format!("Status: {base} · Idle")
+                        let text = match background::open() {
+                            0 => format!("Status: {base} · Idle"),
+                            n => format!("Status: {base} · {n} active"),
                         };
-                        let _ = item.set_text(text);
+                        if text != tray_says {
+                            let _ = item.set_text(&text);
+                            tray_says = text;
+                        }
                     }
 
                     let _ = app.emit("fileshare://event", &ev);
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!("event stream lagged by {n} messages");
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                None => {
                     let _ = app.emit(CONNECTION_EVENT, Connection::Unavailable);
                     break;
                 }
             }
+            next = Event::next(&mut rx).await;
         }
     });
 }

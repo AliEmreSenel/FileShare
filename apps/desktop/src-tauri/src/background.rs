@@ -9,9 +9,13 @@
 //! The Android shell does the same over JNI (`BackgroundBridge` in
 //! android/TransferService.kt), running a foreground service meanwhile.
 
-use fileshare_core::{engine::Event, manifest::TransferId, store::Status};
+use fileshare_core::{
+    engine::{Event, TransferSummary},
+    manifest::TransferId,
+    store::Status,
+};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Mutex, OnceLock},
 };
 
@@ -25,22 +29,40 @@ pub struct Totals {
 #[derive(Default)]
 pub struct Tracker {
     active: HashMap<TransferId, (u64, u64)>,
+    /// Those that aren't over, moving or not.
+    open: HashSet<TransferId>,
 }
 
 impl Tracker {
+    /// Start over from what's so, after what was missed.
+    pub fn catch_up(&mut self, all: &[TransferSummary]) {
+        *self = Self::default();
+        all.iter().for_each(|t| self.update(t));
+    }
+
+    fn update(&mut self, t: &TransferSummary) {
+        match t.status.is_terminal() {
+            true => self.open.remove(&t.id),
+            false => self.open.insert(t.id),
+        };
+        let moving = !t.paused_local && !t.paused_remote && !t.waiting_for_unmetered;
+        if t.status == Status::Active && moving {
+            let e = self.active.entry(t.id).or_default();
+            e.0 = e.0.max(t.bytes_done);
+            e.1 = t.bytes_total;
+        } else {
+            self.active.remove(&t.id);
+        }
+    }
+
     pub fn observe(&mut self, ev: &Event) {
         match ev {
-            Event::TransferUpdated { transfer } => {
-                let moving = !transfer.paused_local
-                    && !transfer.paused_remote
-                    && !transfer.waiting_for_unmetered;
-                if transfer.status == Status::Active && moving {
-                    let e = self.active.entry(transfer.id).or_default();
-                    e.0 = e.0.max(transfer.bytes_done);
-                    e.1 = transfer.bytes_total;
-                } else {
-                    self.active.remove(&transfer.id);
-                }
+            Event::OfferReceived { transfer } | Event::TransferUpdated { transfer } => {
+                self.update(transfer);
+            }
+            Event::TransferRemoved { id, .. } => {
+                self.active.remove(id);
+                self.open.remove(id);
             }
             Event::Progress {
                 id,
@@ -75,6 +97,16 @@ fn tracker() -> &'static Mutex<Tracker> {
 /// Feed every backend event through here.
 pub fn observe(ev: &Event) {
     tracker().lock().unwrap().observe(ev);
+}
+
+pub fn catch_up(all: &[TransferSummary]) {
+    tracker().lock().unwrap().catch_up(all);
+}
+
+/// How many transfers aren't over.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub fn open() -> usize {
+    tracker().lock().unwrap().open.len()
 }
 
 pub fn totals() -> Totals {
@@ -161,11 +193,12 @@ pub unsafe extern "C" fn fileshare_set_unmetered(names: *const std::ffi::c_char)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fileshare_core::{engine::TransferSummary, wire::Role, PeerId};
+    use fileshare_core::{wire::Role, PeerId};
 
     fn summary(id: TransferId, status: Status, done: u64, total: u64) -> TransferSummary {
         TransferSummary {
             id,
+            as_of: 0,
             role: Role::Sender,
             peer: PeerId([7; 32]),
             peer_name: None,
@@ -236,6 +269,19 @@ mod tests {
             transfer: summary(a, Status::Completed, 100, 100),
         });
         assert_eq!(t.totals(), Totals::default());
+        // One that already ran before anything was heard of it.
+        t.catch_up(&[
+            summary(a, Status::Active, 10, 100),
+            summary(b, Status::Completed, 50, 50),
+        ]);
+        t.observe(&Event::Progress {
+            id: a,
+            bytes_done: 40,
+            bytes_total: 100,
+        });
+        assert_eq!((t.totals().active, t.totals().bytes_done), (1, 40));
+        t.observe(&Event::removed(a));
+        assert_eq!((t.totals().active, t.open.len()), (0, 0));
         assert_eq!(Totals::default().permille(), 0);
         assert_eq!(
             Totals {

@@ -530,6 +530,14 @@ pub fn apply_live(cfg: &DaemonConfig, node: &fileshare_core::engine::Node) {
         (false, true) => changers.remove(ZSTD),
         _ => {}
     }
+    let (_, downloads) = cfg.resolve_dirs();
+    if node.download_dir() != downloads {
+        node.set_download_dir(downloads);
+    }
+    let name = cfg.node.display_name.clone();
+    if node.display_name() != name {
+        node.set_display_name(name);
+    }
     node.set_rate_limits(cfg.rate_limits());
     node.set_pause_on_metered(cfg.pause_on_metered());
     match cfg.node.metered {
@@ -632,6 +640,38 @@ mod tests {
         assert!(handler
             .set("node.nonexistent", serde_json::json!(123))
             .is_err());
+    }
+
+    /// What the apps change without a word of a restart is so at once.
+    #[tokio::test]
+    async fn settings_that_apply_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let config = fileshare_core::engine::NodeConfig::new(at("state"), at("before"));
+        let identity = fileshare_core::Identity::from_seed([3; 32]);
+        let node = fileshare_core::engine::NodeBuilder::new(identity, config);
+        let node = node.start().await.unwrap();
+        let mut cfg = DaemonConfig::default();
+        cfg.node.state_dir = Some(at("state"));
+        let handler = DaemonConfigHandler::new(Arc::new(RwLock::new(cfg)), Some(at("d.toml")));
+        let handler = handler.with_node(node.clone());
+        let set = |key: &str, value| handler.set(key, value).unwrap();
+        set("node.display_name", "Ann's phone".into());
+        assert_eq!(node.display_name().as_deref(), Some("Ann's phone"));
+        set("node.download_dir", at("now").to_str().unwrap().into());
+        assert_eq!(node.download_dir(), at("now"));
+        for on in [false, true] {
+            set("node.compress", on.into());
+            assert_eq!(node.changers().get(ZSTD).is_some(), on);
+            set("node.pause_on_metered", on.into());
+            assert_eq!(node.pause_on_metered(), on);
+        }
+        set("node.metered", "always".into());
+        assert!(node.is_metered());
+        set("node.upload_limit", 5000.into());
+        set("node.download_limit", 6000.into());
+        let limits = node.rate_limits();
+        assert_eq!((limits.upload, limits.download), (Some(5000), Some(6000)));
     }
 
     /// Changing one setting changes that one.

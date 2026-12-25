@@ -153,12 +153,22 @@ impl App {
 
     /// Do what the apps do with what they're told.
     fn listen(&mut self, node: &Node) {
+        let mut last = 0;
         while let Ok(e) = self.told.try_recv() {
+            let as_of = match &e {
+                Event::OfferReceived { transfer } | Event::TransferUpdated { transfer } => {
+                    transfer.as_of
+                }
+                Event::TransferRemoved { as_of, .. } => *as_of,
+                _ => last,
+            };
+            assert!(as_of >= last, "told of something older after something newer");
+            last = as_of;
             match e {
                 Event::OfferReceived { transfer } | Event::TransferUpdated { transfer } => {
                     self.shows.insert(transfer.id, transfer);
                 }
-                Event::TransferRemoved { id } => _ = self.shows.remove(&id),
+                Event::TransferRemoved { id, .. } => _ = self.shows.remove(&id),
                 Event::Progress { id, .. } | Event::FileCompleted { id, .. } => {
                     if let (Some(t), true) = (node.transfer(&id), self.shows.contains_key(&id)) {
                         self.shows.insert(id, t);
@@ -174,6 +184,7 @@ impl App {
         let all = |all: Vec<TransferSummary>, late: bool| {
             let words = all.into_iter().map(|mut t| {
                 t.paths.clear();
+                t.as_of = 0;
                 if !late {
                     t.bytes_done = 0;
                     t.files.iter_mut().for_each(|f| f.bytes_done = 0);

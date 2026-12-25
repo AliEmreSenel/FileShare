@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use fileshare_core::{
     engine::{
         change::{About, Changers, Named},
-        Event, TransferSummary,
+        events, Event, TransferSummary,
     },
     manifest::{hidden, TransferId},
     store::Status,
@@ -563,6 +563,7 @@ impl Shared {
                 for ((i, ..), at) in all.iter().zip(now) {
                     t.files[*i].destination = Some(at);
                 }
+                t.as_of = events::now();
                 let transfer = t.clone();
                 let _ = me.events.send(Event::TransferUpdated { transfer });
             }
@@ -585,6 +586,8 @@ impl Shared {
         let mut all = self.transfers.lock().unwrap();
         match &mut ev {
             Event::OfferReceived { transfer } | Event::TransferUpdated { transfer } => {
+                // By this side's count: added modules have their own.
+                transfer.as_of = events::now();
                 if !all_its_own(module, transfer) {
                     tracing::warn!(module, id = %transfer.id, "told of a transfer that isn't its own");
                     return;
@@ -615,7 +618,8 @@ impl Shared {
                 let shown = summary.is_some();
                 match (ev, summary) {
                     // The module may show it again later.
-                    (Event::TransferRemoved { id }, _) => {
+                    (Event::TransferRemoved { id, as_of }, _) => {
+                        *as_of = events::now();
                         all.remove(id);
                     }
                     (
@@ -650,6 +654,7 @@ impl Shared {
             summary.status = Status::Failed {
                 reason: reason.to_string(),
             };
+            summary.as_of = events::now();
             let transfer = summary.clone();
             let _ = self.events.send(Event::TransferUpdated { transfer });
         }
@@ -863,12 +868,10 @@ async fn attend(
         tokio::select! {
             // What it still said comes before its end.
             biased;
-            ev = events.recv() => match ev {
-                Ok(ev) => shared.saw(id, ev),
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!(module = id, "missed {n} events");
-                }
-                Err(broadcast::error::RecvError::Closed) => return Ok(false),
+            ev = Event::next(&mut events) => match ev {
+                Some(Event::Missed) => tracing::warn!(module = id, "missed some events"),
+                Some(ev) => shared.saw(id, ev),
+                None => return Ok(false),
             },
             _ = stop.as_mut() => return Ok(true),
             _ = link.closed() => return Ok(false),
@@ -1004,7 +1007,7 @@ impl TransferBridge for Modules {
         }
         let mut all = self.shared.transfers.lock().unwrap();
         if all.get_mut(&id).and_then(|(_, s)| s.take()).is_some() {
-            let _ = self.shared.events.send(Event::TransferRemoved { id });
+            let _ = self.shared.events.send(Event::removed(id));
         }
         Ok(())
     }
@@ -1199,6 +1202,7 @@ mod tests {
         let (id, _decide) = known.offer("me", Some("A\u{202e}nn"), None, files);
         let offer = known.get(id).unwrap();
         let from = |address: &str, status| TransferSummary {
+            as_of: 0,
             peer: friend,
             peer_fingerprint: address.into(),
             peer_verified: true,
@@ -1236,7 +1240,7 @@ mod tests {
                 peer: None,
                 message: "?".into(),
             },
-            Event::TransferRemoved { id },
+            Event::removed(id),
             Event::SessionUp {
                 peer: friend,
                 info: fileshare_core::transport::LinkInfo {

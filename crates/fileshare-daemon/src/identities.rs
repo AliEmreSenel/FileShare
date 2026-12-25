@@ -442,10 +442,9 @@ impl IdentityManager {
             loop {
                 tokio::select! {
                     _ = shut.changed() => break,
-                    res = rx.recv() => match res {
-                        Ok(ev) => { let _ = tx.send(ev); }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => break,
+                    ev = Event::next(&mut rx) => match ev {
+                        Some(ev) => { let _ = tx.send(ev); }
+                        None => break,
                     }
                 }
             }
@@ -685,6 +684,11 @@ impl IdentityBackend for IdentityManager {
             out.extend(n.transfers());
         }
         out
+    }
+
+    fn connected(&self) -> Vec<PeerId> {
+        let all = self.snapshot_secondary_nodes();
+        all.iter().flat_map(Node::connected).collect()
     }
 
     async fn send_as(

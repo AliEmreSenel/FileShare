@@ -326,15 +326,24 @@ async function takeShared(): Promise<SharedBatch[]> {
 
 /** What came in and isn't handed over yet, and what needs no room any more. */
 async function receivedBefore(it: Running) {
-  const list = async () => (await it.call('list_transfers', {})) as TransferSummary[];
   const make = async () => {
     // In this order: what's there is still to be listed otherwise.
     const there = await thereNow();
-    await tidy(there, await list());
+    await tidy(there, await list(it));
   };
-  for (const t of await list()) await handOver(t);
+  await catchUp(it);
   await make();
   setInterval(() => void make().catch(() => {}), 5 * 60_000);
+}
+
+const list = async (it: Running) => (await it.call('list_transfers', {})) as TransferSummary[];
+
+/** Nothing was heard of what happened until now. */
+async function catchUp(it: Running) {
+  const all = await list(it);
+  busy.clear();
+  all.forEach(note);
+  for (const t of all) await handOver(t);
 }
 
 // ---- Events -------------------------------------------------------------------
@@ -343,13 +352,18 @@ async function receivedBefore(it: Running) {
 const busy = new Set<string>();
 window.addEventListener('beforeunload', (e) => busy.size + handing.size > 0 && e.preventDefault());
 
+function note({ id, status }: TransferSummary) {
+  if (status === 'Active') busy.add(id);
+  else busy.delete(id);
+}
+
 function heard(event: BackendEvent) {
   if (event.type === 'transfer_updated') {
-    const { id, status } = event.transfer;
-    if (status === 'Active') busy.add(id);
-    else busy.delete(id);
+    note(event.transfer);
     void handOver(event.transfer);
   }
+  if (event.type === 'transfer_removed') busy.delete(event.id);
+  if (event.type === 'missed') void running?.then(catchUp).catch(() => {});
   // There's something to lose now.
   if (event.type === 'session_up') void navigator.storage.persist();
   emit('event', event);

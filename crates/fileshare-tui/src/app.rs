@@ -515,8 +515,9 @@ impl App {
             Event::CodeUsed { peer, .. } => {
                 self.set_toast(format!("Paired with {}", peer.fingerprint()), false);
             }
-            Event::TransferRemoved { id } => self.transfers.retain(|t| t.id != id),
-            Event::PeerUpdated { .. } | Event::CodeBurned { .. } => {}
+            Event::TransferRemoved { id, .. } => self.transfers.retain(|t| t.id != id),
+            // Who runs this asks for all of it then.
+            Event::Missed | Event::PeerUpdated { .. } | Event::CodeBurned { .. } => {}
         }
     }
 

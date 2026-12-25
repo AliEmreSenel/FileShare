@@ -8,7 +8,11 @@ use crate::{
     wire::Role,
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
+use tokio::sync::broadcast;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FileSummary {
@@ -73,6 +77,10 @@ pub const MAP_FAILED: u8 = 8;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TransferSummary {
     pub id: TransferId,
+    /// When it was so: what's greater is later (`now`). An answer and an event
+    /// can overtake each other.
+    #[serde(default)]
+    pub as_of: u64,
     pub role: Role,
     pub peer: PeerId,
     pub peer_name: Option<String>,
@@ -191,6 +199,8 @@ pub enum Event {
     /// It's off the list.
     TransferRemoved {
         id: TransferId,
+        #[serde(default)]
+        as_of: u64,
     },
     SessionUp {
         peer: PeerId,
@@ -221,15 +231,38 @@ pub enum Event {
     CodeBurned {
         nameplate: String,
     },
+    /// Who hears this was too slow for some that came before: ask again for
+    /// all that's shown.
+    Missed,
+}
+
+/// Of this process: greater each time. To be asked while what it's about
+/// can't change.
+pub fn now() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 impl Event {
+    /// The next one. None once there are no more.
+    pub async fn next(events: &mut broadcast::Receiver<Event>) -> Option<Event> {
+        match events.recv().await {
+            Ok(event) => Some(event),
+            Err(broadcast::error::RecvError::Lagged(_)) => Some(Event::Missed),
+            Err(broadcast::error::RecvError::Closed) => None,
+        }
+    }
+
+    pub fn removed(id: TransferId) -> Self {
+        Self::TransferRemoved { id, as_of: now() }
+    }
+
     /// About which one, with another id for it.
     pub(super) fn of(mut self, shown: impl Fn(TransferId) -> TransferId) -> Self {
         match &mut self {
             Self::Progress { id, .. }
             | Self::FileCompleted { id, .. }
-            | Self::TransferRemoved { id }
+            | Self::TransferRemoved { id, .. }
             | Self::Warning { id: Some(id), .. } => *id = shown(*id),
             _ => {}
         }
@@ -244,7 +277,7 @@ impl Event {
             }
             Self::Progress { id, .. }
             | Self::FileCompleted { id, .. }
-            | Self::TransferRemoved { id } => Some(*id),
+            | Self::TransferRemoved { id, .. } => Some(*id),
             Self::Warning { id, .. } => *id,
             _ => None,
         }

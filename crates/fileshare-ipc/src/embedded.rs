@@ -123,6 +123,7 @@ fn not_for(bridge: &str, what: &str) -> IpcError {
 pub trait IdentityBackend: Send + Sync + 'static {
     fn subscribe(&self) -> broadcast::Receiver<Event>;
     fn transfers_list(&self) -> Vec<TransferSummary>;
+    fn connected(&self) -> Vec<PeerId>;
     async fn send_as(
         &self,
         from_identity: Option<&str>,
@@ -257,11 +258,10 @@ impl EmbeddedBackend {
             loop {
                 tokio::select! {
                     _ = stop.changed() => break,
-                    res = rx.recv() => match res {
-                        Ok(ev) if ev.transfer().is_some_and(&hidden) => {}
-                        Ok(ev) => { let _ = tx.send(ev); }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => break,
+                    ev = Event::next(&mut rx) => match ev {
+                        Some(ev) if ev.transfer().is_some_and(&hidden) => {}
+                        Some(ev) => { let _ = tx.send(ev); }
+                        None => break,
                     }
                 }
             }
@@ -424,6 +424,10 @@ impl Backend for EmbeddedBackend {
             metered: self.node.is_metered(),
             pause_on_metered: self.node.pause_on_metered(),
             limits: self.node.rate_limits(),
+            connected: match &self.identity_backend {
+                Some(others) => [self.node.connected(), others.connected()].concat(),
+                None => self.node.connected(),
+            },
         })
     }
 
@@ -912,6 +916,9 @@ mod tests {
 
     #[async_trait]
     impl IdentityBackend for Other {
+        fn connected(&self) -> Vec<PeerId> {
+            Vec::new()
+        }
         fn subscribe(&self) -> broadcast::Receiver<Event> {
             self.1.subscribe()
         }
@@ -1030,6 +1037,7 @@ mod tests {
                 nodes.push(node(&home).await);
             }
             let says = |by: &str| TransferSummary {
+                as_of: 0,
                 message: Some(by.into()),
                 ..shown.clone()
             };
@@ -1102,6 +1110,71 @@ mod tests {
                 assert_eq!(told, ideal, "{who} {n}");
             }
         }
+    }
+
+    /// Wherever on the way there was no more room for events, who hears them is
+    /// told so, and hears those that come after that.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn who_is_too_slow_for_the_events_is_told_so() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        let node = node(dir.path()).await;
+        let fake = Arc::new(Fake(None, broadcast::channel(16).0, Mutex::default()));
+        let b = EmbeddedBackend::new(node.clone()).with_transfer_bridge(fake.clone());
+        let at = dir.path().join("sock");
+        let endpoint = crate::Endpoint::unix(at.clone());
+        let server = crate::IpcServer::bind(endpoint.clone(), Arc::new(b)).await;
+        let (_stop, stopped) = watch::channel(false);
+        tokio::spawn(server.unwrap().serve(stopped));
+        let client = crate::IpcBackend::connect(endpoint).await.unwrap();
+        let mut heard = client.subscribe().await.unwrap();
+        // Another program, which doesn't read what it's told.
+        let other = tokio::net::UnixStream::connect(&at).await.unwrap();
+        let (from, mut to) = other.into_split();
+        let mut from = BufReader::new(from).lines();
+        let ask = r#"{"jsonrpc":"2.0","id":1,"method":"subscribe","params":{}}"#;
+        to.write_all(format!("{ask}\n").as_bytes()).await.unwrap();
+        assert!(from.next_line().await.unwrap().unwrap().contains("true"));
+
+        let id = TransferId::random();
+        let last = 40_000;
+        for n in 1..=last {
+            let _ = fake.1.send(Event::Progress {
+                id,
+                bytes_done: n,
+                bytes_total: last,
+            });
+            // As fast as the first on the way can take them.
+            if n % 16 == 0 {
+                tokio::time::sleep(std::time::Duration::from_micros(50)).await;
+            }
+        }
+        let mut raw = async || {
+            let line = from.next_line().await.unwrap().unwrap();
+            let said: serde_json::Value = serde_json::from_str(&line).unwrap();
+            serde_json::from_value::<Event>(said["params"].clone()).unwrap()
+        };
+        let mut slow = async || Event::next(&mut heard).await.unwrap();
+        for who in ["the other", "the client"] {
+            let (mut came, mut missed) = (0, false);
+            while came < last {
+                let event = match who {
+                    "the other" => raw().await,
+                    _ => slow().await,
+                };
+                match event {
+                    Event::Missed => missed = true,
+                    Event::Progress { bytes_done, .. } => {
+                        // No gap without a word.
+                        assert!(bytes_done == came + 1 || missed, "{who}: {came}");
+                        (came, missed) = (bytes_done, false);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        node.shutdown();
     }
 
     fn copy(from: &Path, to: &Path) {

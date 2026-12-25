@@ -73,7 +73,7 @@
   async function saveName() {
     const n = name.trim();
     if (n === (status?.name ?? '')) return;
-    await set('node.display_name', n || null, true);
+    await set('node.display_name', n || null);
     await onStatusChanged();
   }
 
@@ -356,7 +356,7 @@
             <input
               type="checkbox"
               checked={cfg.node?.compress ?? true}
-              onchange={(e) => set('node.compress', e.currentTarget.checked, true)}
+              onchange={(e) => set('node.compress', e.currentTarget.checked)}
             />
             <span></span>
           </span>

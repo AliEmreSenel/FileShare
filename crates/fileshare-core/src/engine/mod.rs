@@ -803,7 +803,7 @@ impl Node {
     }
 
     /// Change the advertised name; re-announces on all discovery backends.
-    pub async fn set_display_name(&self, name: Option<String>) {
+    pub fn set_display_name(&self, name: Option<String>) {
         *self.inner.display_name.write().unwrap() = name.map(|n| n.chars().take(64).collect());
         let profile = Msg::Profile {
             name: self.display_name(),
@@ -814,7 +814,8 @@ impl Node {
                 s.ctl.send(profile.clone());
             }
         }
-        self.announce().await;
+        let me = self.clone();
+        tokio::spawn(async move { me.announce().await });
     }
 
     /// Default directory for accepted transfers (per-peer and per-offer
@@ -1073,6 +1074,12 @@ impl Node {
                 "That's so for now, but couldn't be saved yet, and would be undone by a restart: {e}"
             ))
         })
+    }
+
+    pub fn connected(&self) -> Vec<PeerId> {
+        let st = self.inner.st.lock().unwrap();
+        let some = st.sessions.iter().filter(|(_, all)| !all.is_empty());
+        some.map(|(peer, _)| *peer).collect()
     }
 
     pub fn is_connected(&self, peer: &PeerId) -> bool {
@@ -2063,7 +2070,7 @@ impl Node {
                 return false;
             };
             all -= bytes;
-            self.emit(Event::TransferRemoved { id });
+            self.emit(Event::removed(id));
             if let Err(e) = self.forget(st, &id) {
                 tracing::warn!("forgetting transfer {id}: {e}");
             }
@@ -2176,7 +2183,9 @@ impl Node {
         let auto = peer_entry
             .as_ref()
             .is_some_and(|p| p.auto_accept && p.verified);
-        let summary = self.summary_locked(&st, &id);
+        if !auto {
+            self.emit_offer(&st, &id);
+        }
         drop(st);
         if auto {
             let dest = peer_entry.and_then(|p| p.dest_dir);
@@ -2193,9 +2202,6 @@ impl Node {
                 id,
                 reply: OfferReply::Pending,
             });
-            if let Some(s) = summary {
-                self.emit(Event::OfferReceived { transfer: s });
-            }
         }
         Ok(())
     }
@@ -4088,7 +4094,9 @@ impl Node {
         let auto = peer_entry
             .as_ref()
             .is_some_and(|p| p.auto_accept && p.verified);
-        let summary = self.summary_locked(&st, &id);
+        if !auto {
+            self.emit_offer(&st, &id);
+        }
         drop(st);
         if auto {
             let dest = peer_entry.and_then(|p| p.dest_dir);
@@ -4099,8 +4107,6 @@ impl Node {
                     dest_dir: dest,
                 },
             )?;
-        } else if let Some(s) = summary {
-            self.emit(Event::OfferReceived { transfer: s });
         }
         Ok(Some(id))
     }
@@ -4685,7 +4691,7 @@ impl Node {
             }
             st.preparing.remove(&id);
             let _ = std::fs::remove_dir_all(self.made(&id));
-            self.emit(Event::TransferRemoved { id });
+            self.emit(Event::removed(id));
             return Ok(());
         }
         let (shown, id) = (id, self.now(id));
@@ -4707,7 +4713,7 @@ impl Node {
         } else {
             self.forget(&mut st, &id)?;
         }
-        self.emit(Event::TransferRemoved { id: shown });
+        self.emit(Event::removed(shown));
         Ok(())
     }
 
@@ -4801,9 +4807,18 @@ impl Node {
         }
     }
 
+    fn emit_offer(&self, st: &State, id: &TransferId) {
+        if let Some(transfer) = self.summary_locked(st, id) {
+            self.emit(Event::OfferReceived { transfer });
+        }
+    }
+
+    /// While it can't change, so that what's told is in the order it was: a
+    /// transfer that's gone doesn't come back.
     fn emit_update(&self, id: &TransferId) {
-        if let Some(s) = self.transfer(id) {
-            self.emit(Event::TransferUpdated { transfer: s });
+        let st = self.inner.st.lock().unwrap();
+        if let Some(transfer) = self.summary_locked(&st, &self.now(*id)) {
+            self.emit(Event::TransferUpdated { transfer });
         }
     }
 
@@ -4864,6 +4879,7 @@ impl Node {
             .collect();
         Some(TransferSummary {
             id: t.shown(),
+            as_of: events::now(),
             role: t.rec.role,
             peer: t.rec.peer,
             peer_name: peer.and_then(|p| p.name.clone()),
@@ -4928,6 +4944,7 @@ impl Node {
             .min(p.files.len() as u32);
         TransferSummary {
             id: *id,
+            as_of: events::now(),
             role: Role::Sender,
             peer: peer_id,
             peer_name: peer.and_then(|p| p.name.clone()),
