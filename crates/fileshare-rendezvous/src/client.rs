@@ -1214,34 +1214,30 @@ impl Discovery for RendezvousClient {
     }
 
     async fn publish_nameplate(&self, nameplate: &str, record: &SignedPeerRecord) -> Result<()> {
+        // Whenever a session comes up, it claims these: without one now, the
+        // nameplate is there as soon as the server is.
+        let mine = |keep: bool| {
+            let mut st = self.inner.state.lock().unwrap();
+            st.active_nameplates.retain(|n| n != nameplate);
+            if keep {
+                st.active_nameplates.push(nameplate.to_string());
+            }
+        };
+        mine(true);
         self.publish(record).await?;
         let id = self.next_req_id();
-        let np_opt = (!nameplate.is_empty()).then(|| nameplate.to_string());
+        let nameplate = Some(nameplate.to_string());
         let resp = self
-            .request(
-                id,
-                ClientMsg::ClaimNameplate {
-                    id,
-                    nameplate: np_opt,
-                },
-            )
+            .request(id, ClientMsg::ClaimNameplate { id, nameplate })
             .await?;
-        match resp {
-            ServerMsg::Nameplate {
-                nameplate: assigned,
-                ..
-            } => {
-                let mut st = self.inner.state.lock().unwrap();
-                if !st.active_nameplates.contains(&assigned) {
-                    st.active_nameplates.push(assigned);
-                }
-                Ok(())
-            }
-            ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
-            _ => Err(Error::Protocol(
-                "unexpected response to claim_nameplate".into(),
-            )),
+        if let ServerMsg::Nameplate { .. } = resp {
+            return Ok(());
         }
+        mine(false);
+        Err(match resp {
+            ServerMsg::Error { code, message, .. } => map_server_err(&code, &message),
+            _ => Error::Protocol("unexpected response to claim_nameplate".into()),
+        })
     }
 
     async fn release_nameplate(&self, nameplate: &str) {
