@@ -37,7 +37,7 @@ services:
       # per-peer overrides): mount it and set FILESHARE_CONFIG.
       # FILESHARE_CONFIG: /app/config.toml
     volumes:
-      - ./data:/app/data          # server identity key, database, relay usage
+      - ./data:/app/data          # server identity key, relay usage
       # - ./config.toml:/app/config.toml:ro
     user: "1001:1001"
     read_only: true

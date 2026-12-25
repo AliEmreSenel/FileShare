@@ -184,14 +184,23 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 ## Web app
 
-The server embeds a browser build of the app (`crates/fileshare-server/static/app`).
-After changing the UI, rebuild it and commit the result:
+The web app is the same interface on the same engine, which
+`crates/fileshare-web` builds as WebAssembly (`wasm32-wasip1-threads`). What
+the engine asks of an operating system, `apps/desktop/src/web` answers: its
+threads are workers, its files are in the browser's private storage, and the
+page opens its connections (WebSocket and WebRTC).
 
 ```sh
+rustup target add wasm32-wasip1-threads   # once; needs clang and llvm too
 cd apps/desktop
-bun install            # once
-scripts/build-web.sh   # vite build --mode web, copied into the server crate
+bun install                               # once
+scripts/build-web.sh                      # into crates/fileshare-server/static/app
+cargo build --release -p fileshare-server # which embeds it
 ```
 
-`node_modules/.bin/vite` (no `--mode`) serves the UI on a fake backend in a
-plain browser, for working on layouts.
+A server built without that step works, and says at `/` that it has no web
+app. The Dockerfile does both.
+
+`node_modules/.bin/vite --mode web`, with a server on port 8080, serves the
+web app for working on it. Without `--mode` it's the interface on a fake
+backend, for working on layouts.

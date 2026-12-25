@@ -57,7 +57,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-          targets: wasm32-wasip2
+          targets: wasm32-wasip2,wasm32-wasip1-threads
 
       - uses: Swatinem/rust-cache@v2
 
@@ -83,31 +83,9 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo clippy -p fileshare-module --examples --target wasm32-wasip2 --locked -- -D warnings
 
-  web:
-    name: Browser client & web app
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Browser client tests (vectors, transfers, pool)
-        working-directory: web
-        run: node --test test/*.test.mjs
-
-      - uses: oven-sh/setup-bun@v2
-
-      - name: The server's web app is built from the current UI
-        run: |
-          (cd apps/desktop && (bun install --frozen-lockfile || bun install))
-          apps/desktop/scripts/build-web.sh
-          if [ -n "$(git status --porcelain -- crates/fileshare-server/static/app)" ]; then
-            git status --short -- crates/fileshare-server/static/app
-            echo "::error::crates/fileshare-server/static/app is out of date: run apps/desktop/scripts/build-web.sh and commit the result"
-            exit 1
-          fi
+      - name: The engine for browsers
+        if: runner.os == 'Linux'
+        run: cargo clippy -p fileshare-web --target wasm32-wasip1-threads --locked -- -D warnings
 
   e2e:
     name: End-to-end (real binaries)
@@ -117,11 +95,24 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1-threads
 
       - uses: Swatinem/rust-cache@v2
 
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Build the web app
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang llvm
+          (cd apps/desktop && bun install --frozen-lockfile)
+          apps/desktop/scripts/build-web.sh
+
       - name: Build server, daemon and CLI
         run: cargo build --locked -p fileshare-server -p fileshare-daemon -p fileshare-cli
+
+      - name: The web app, in a browser
+        run: CHROMIUM=google-chrome BIN=target/debug node scripts/e2e-web.mjs
 
       - name: Relay, pause, server and receiver crashes
         run: SIZE_MB=100 BIN=target/debug scripts/e2e-relay.sh
@@ -134,6 +125,15 @@ jobs:
 
       - name: E2E over two network interfaces
         run: sudo BIN=target/debug scripts/e2e-interfaces.sh
+
+  image:
+    name: Server image
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - run: docker build .
 
   fuzz:
     name: Fuzz (short run per target)

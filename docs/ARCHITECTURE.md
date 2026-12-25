@@ -15,7 +15,7 @@ secure-channel suites and user interfaces.
         .---------------------------+---------------------------------.
    SecureSuite (crypto)        Transport (links)                   Discovery
    noise-xx chachapoly         tcp, mem (core)                     mem (core)
-   noise-xx aesgcm (WebCrypto) quic + ICE/hole punching (nat)      rendezvous server
+   noise-xx aesgcm             quic + ICE/hole punching (nat)      rendezvous server
    + SPAKE2 code binding       relay over rendezvous (ws/quic)     LAN mDNS, mainline DHT,
    (future: TLS-RPK, PQ)       webrtc data channels (browsers)     IPFS Kademlia, Nostr,
                                Bluetooth LE (bluetooth)            Bluetooth LE
@@ -28,17 +28,19 @@ secure-channel suites and user interfaces.
 | `fileshare-core` | Identities, signed manifests, wire protocol, secure-suite/transport/discovery traits, durable store, resumable transfer engine. No network-specific code beyond TCP and in-memory test transports. |
 | `fileshare-rendezvous` | Rendezvous/relay protocol (docs/RENDEZVOUS.md): shared message types, the server hub (library), and the client: a `Discovery` backend, a relay `Transport`, and a signalling channel used for hole punching and WebRTC. |
 | `fileshare-nat` | NAT traversal: STUN codec, client and server, candidate gathering, UDP hole punching coordinated over rendezvous signalling, UPnP-IGD/NAT-PMP/PCP port mapping, TURN server, and the QUIC transport (`quic://`, `ice://`). |
-| `fileshare-webrtc` | WebRTC data-channel transport (str0m) so native nodes and browsers interoperate. |
+| `fileshare-webrtc` | WebRTC data channels, the direct connections browsers have: made by the `webrtc` crate, or by the browser itself. |
 | `fileshare-discovery` | Decentralised discovery backends behind cargo features: `lan` (mDNS + broadcast), `mainline` (BEP-44), `kad` (libp2p Kademlia, IPFS DHT), `nostr`. |
 | `fileshare-bluetooth` | Bluetooth: file transfer with any device over OBEX Object Push (BlueZ on Linux, WinRT on Windows, the system's share on Android), and a BLE `Discovery` backend that finds FileShare devices (also iOS and macOS). See INTEROP-AIRDROP-BLUETOOTH.md. |
 | `fileshare-netsim` | Deterministic simulated network (loss, reordering, duplication, corruption, latency, NAT behaviours, address changes, partitions) and the chaos test suite. |
 | `fileshare-ipc` | Local IPC protocol between the daemon and UIs. |
 | `fileshare-module` | What added modules are written with. They're WebAssembly, run by the daemon inside its process. |
 | `fileshare-daemon` | `fileshared`: puts the Node together from built-in modules, runs added ones, owns config and transfers; serves IPC. See MODULES.md. |
+| `fileshare-app` | What the desktop, phone and browser apps ask the engine, one function per question. |
+| `fileshare-web` | The daemon and `fileshare-app` as WebAssembly, for the web app. `apps/desktop/src/web` is the system it runs on. |
 | `fileshare-cli` | `fileshare` and `fsh`: CLI over IPC, plus a one-shot embedded mode. |
 | `fileshare-tui` | Full-screen terminal UI over IPC. |
-| `fileshare-server` | Public server: the legacy web upload/download routes (unchanged), the v2 browser P2P page, rendezvous/relay, STUN/TURN, and the mailbox. One binary, each part toggled in config. |
-| `apps/desktop` | Tauri 2 GUI for desktop and mobile. |
+| `fileshare-server` | Public server: the web app, rendezvous/relay, STUN/TURN, and the mailbox. One binary, each part toggled in config. |
+| `apps/desktop` | The GUI: Tauri 2 for desktop and mobile, and the web app. |
 | `formal/` | What's proven, and how (see its README): Kani proofs of the code, and Tamarin and ProVerif models of the protocol. |
 
 ## Extension rules

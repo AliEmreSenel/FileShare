@@ -4,14 +4,15 @@ FileShare
 Encrypted, resumable peer-to-peer file transfer for Linux, macOS, Windows,
 iOS, Android and the browser, plus a self-hostable server that matches and
 relays peers. Everything is written in Rust, apart from the GUI front end
-(Svelte in Tauri) and the browser client.
+(Svelte). The browser version is the same app, with the engine compiled to
+WebAssembly.
 
 What you get
 ------------
 
 - **End-to-end encryption, always.** Each session runs Noise XX, with
-  ChaCha20-Poly1305 natively or AES-GCM for browsers, and both sides prove
-  their Ed25519 device keys. Pairing codes (`123456-word-word-word`) add
+  ChaCha20-Poly1305 or AES-GCM, and both sides prove their Ed25519 device
+  keys. Pairing codes (`123456-word-word-word`) add
   SPAKE2, so a code can only be guessed online, and only three times before
   it burns. Servers, relays and DHTs only ever see ciphertext.
 - **You see exactly what you receive.** Before you accept, the offer shows
@@ -62,18 +63,20 @@ Layout
 | --- | --- |
 | `crates/fileshare-core` | Identities, manifests, crypto suites, transfer engine, state store |
 | `crates/fileshare-rendezvous` | `/v2/ws` rendezvous protocol, hub (server side) and client (discovery + relay transport) |
-| `crates/fileshare-server` | The server: legacy upload pages, rendezvous/relay/mailbox, STUN, TURN |
+| `crates/fileshare-server` | The server: web app, rendezvous/relay/mailbox, STUN, TURN |
 | `crates/fileshare-nat` | QUIC transport, ICE-style hole punching, STUN client, TURN client/server, port mapping |
 | `crates/fileshare-discovery` | LAN, mainline DHT, Kademlia and Nostr discovery |
 | `crates/fileshare-bluetooth` | Bluetooth: Object Push file transfer with any device, BLE discovery of FileShare devices |
-| `crates/fileshare-webrtc` | WebRTC data-channel transport (in progress) |
+| `crates/fileshare-webrtc` | WebRTC data channels, the direct connections browsers have |
 | `crates/fileshare-netsim` | Deterministic network simulator and chaos tests |
 | `crates/fileshare-module` | What added modules are written with |
 | `crates/fileshare-daemon` | `fileshared`, the background daemon that owns transfers |
 | `crates/fileshare-ipc` | JSON-RPC over a local socket or named pipe, shared by every UI |
+| `crates/fileshare-app` | What the desktop, phone and browser apps ask the engine |
+| `crates/fileshare-web` | The engine as WebAssembly, for the browser |
 | `crates/fileshare-cli` | `fileshare` / `fsh` command line |
 | `crates/fileshare-tui` | Terminal UI |
-| `apps/desktop` | Tauri 2 GUI (desktop, iOS, Android) |
+| `apps/desktop` | The GUI: Tauri 2 (desktop, iOS, Android) and the web app |
 | `docs/` | Architecture, wire protocol, rendezvous protocol, IPC, building |
 
 Quick start
@@ -141,32 +144,7 @@ scripts/e2e-relay.sh                   # real binaries: server + 2 daemons over 
                                        # pause, server crash and receiver crash mid-transfer
 scripts/e2e-relay-pass.sh              # relay passes: who may relay, and who pays
 scripts/e2e-peer-relay.sh              # a device serving as a relay for a peer behind NAT
+node scripts/e2e-web.mjs               # the web app in Chromium, with a daemon on the other end
 ```
 
 `docs/BUILDING.md` covers mobile and desktop builds.
-
-One-time upload API
--------------------
-
-The legacy upload pages (`/`, `/u`, `/f/{token}`, `/d/{token}`) still work.
-An upload can return a one-time download URL as JSON. The `download_url` is
-relative to the FileShare server that handled the request.
-
-```sh
-curl -H 'Accept: application/json' \
-  -F 'ttl=1' \
-  -F 'file=@./example.txt' \
-  'https://files.example.com/u?one_time=1'
-```
-
-```json
-{
-  "download_url": "/d/AbCdEf0123456789",
-  "expires_at": 1787690000
-}
-```
-
-The first successful request to `download_url` consumes a one-time link. It
-also shortens the stored expiry to ten minutes after that request when the
-original deadline is later. A background sweeper deletes expired and
-consumed files from disk.
