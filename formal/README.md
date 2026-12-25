@@ -102,6 +102,46 @@ can go out any time, and in the last row the steps don't fail one by one before
 something else happens. One thing is done at a time, as in FileShare. The
 modules' programs don't run in it.
 
+## The server: every state
+
+`fileshare-rendezvous`, `server/ideal.rs` does it with the server that devices
+find and reach each other through, and that relays between them. A device with
+two connections, another one, and a stranger do all they can, in every order.
+What they're told and what the server keeps is compared with what
+`docs/RENDEZVOUS.md` says. In every state:
+
+* What a device says about itself is what others find, for as long as it's true.
+  Nobody else can say it.
+* A code leads to the device that has it and to no other, until it gives it
+  back or is gone. It can always take it back after it lost its connection.
+  Nobody can look for codes that aren't there more often than they may.
+* What goes into a channel comes out at its other end, in order and before
+  that's told it's closed, and nowhere else. Nothing goes through before the
+  other one accepted it, or after it's closed.
+* Only who may relays, now and not once, and who should pay does, for every
+  byte and for no other.
+* Only who it's for reads or deletes what's in a mailbox. It says who it's
+  from, and it's gone when it should be.
+* Nothing is left of who's gone, and what's counted is what's there. No address
+  can use up what's there for all.
+
+| Goes through | States | Steps after they connected |
+| --- | --- | --- |
+| Channels, with quotas over the end of a day and a month | 133,000 | 6 |
+| Passes that end or are replaced, those of others, and what an operator allows | 48,900 | 6 |
+| Records and codes, also with hardly any room | 51,300 | 5 and 7 |
+| Mailboxes, also with hardly any room | 116,000 | 6 |
+
+A message is handled in one piece, so an order of messages is all there is to
+devices that do things at the same time. What isn't, and what doesn't fit, has
+tests of its own: data that has to wait, a device that doesn't read, or gets
+too much to read, and one that's gone without a word. Another shows every kind
+of login to every kind of server.
+
+Limits: anyone can make up any number of devices. From enough addresses they
+can still fill a mailbox, what the server has room for, or the channels another
+device may have.
+
 ## The protocol: Tamarin
 
 [Tamarin](https://tamarin-prover.com) proves it for any number of devices and
@@ -122,10 +162,15 @@ taken to be unbreakable.
 * What it stores is what was sent, whatever modules on either side do to
   chunks on their way, undo, or say they had already.
 
+`tamarin/login.spthy`, logging in at servers, of which the attacker runs some:
+
+* Who gets in is the device itself, once, and it meant this very server.
+  Whatever it signs for others is worth nothing here.
+
 `check.sh` also drops one rule at a time from the models and expects Tamarin to
 find the attack: modules' signatures without a start of their own, chunks that
-aren't checked, and a handshake that doesn't cover the offer of suites, as it
-was once.
+aren't checked, a server that believes what it's told that it's called, and a
+handshake that doesn't cover the offer of suites. The last two were so once.
 
 ## Pairing with a code: ProVerif
 

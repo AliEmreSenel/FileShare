@@ -11,15 +11,33 @@ The server is untrusted. It authenticates clients by device key only to
 stop impersonation of mailboxes and signalling. It never sees transfer
 plaintext, because everything relayed is a Noise session end to end.
 
+What a client asks is done in one piece, with everything others are told about
+it. A client gets every answer, or its connection ends. `formal/README.md`
+says what of this page is proven.
+
 ## Authentication
 
 ```
-S→C {"t":"challenge","nonce":"<b64 32>","server":"<server peer id>","limits":{...}}
-C→S {"t":"auth","peer":"<peer id>","sig":"<b64 sig over 'fileshare v2 rendezvous auth\0' ‖ nonce ‖ server host as sent in Host header>",
+S→C {"t":"challenge","nonce":"<b64 32>","server":"<server peer id>","limits":{...},"login":2}
+C→S {"t":"auth","peer":"<peer id>","sig":"<b64 sig>",
      "passes":["fsrp1.…"]}                       // optional, see "Relay access"
 S→C {"t":"welcome","observed":"<ip:port as seen by server>",
      "turn":[{"urls":["turn:host:3479"],"username":"<expiry>:<peer id>","password":"<b64>","expires":<unix>}]}
 ```
+
+The signature says which server is meant. Clients use servers of strangers too
+(see "Public directory"), and those could pass on a login to another server and
+be there in the client's place. It's over
+
+* `'fileshare v2 rendezvous login\0' ‖ nonce ‖ the server's 32-byte key`, if the
+  client knows that key from an address or the TLS certificate. Servers take it
+  only with their own key.
+* `'fileshare v2 rendezvous auth\0' ‖ nonce ‖ host as sent in the Host header`,
+  if it only knows the name, or the challenge has no `"login":2` (older
+  servers). Servers take it only with a name they know to be theirs
+  (`public_host`; `localhost` is anyone's). A server that has none configured
+  takes any name and can't tell. Peer relays have no name, so clients have to
+  know their key.
 
 `turn` is present when the server runs TURN with a shared secret and the
 peer may relay (see "TURN logins").
@@ -32,6 +50,9 @@ first byte, in total and per client IP (IPv6 per /64).
 A client that knows the server's key (a peer relay, whose address names it)
 must compare it with `server` in the challenge and refuse a mismatch. A peer id may have several concurrent connections
 (one per device process). Signals go to all of them.
+
+Over WebSockets both sides send a ping after 30 s in which nothing came, and
+take the other for gone when two in a row are followed by nothing.
 
 ## Discovery
 
@@ -46,6 +67,13 @@ S→C {"t":"records","id":9,"records":[...]}
 C→S {"t":"release_nameplate","nameplate":"482913"}
 ```
 
+A client that lost its connection claims its code again
+(`{"t":"claim_nameplate","id":8,"nameplate":"482913"}`), and gets it even if the
+server still has the old connection. Nobody else does.
+
+One client address (IPv6 per /64) can have at most a quarter of the records a
+server has room for.
+
 ## Signalling (hole punching, WebRTC SDP and candidates)
 
 ```
@@ -56,7 +84,7 @@ S→C {"t":"signal","from":"<authenticated peer id>","data":...}
 ## Relay channels (fallback when no direct path works)
 
 ```
-C→S {"t":"relay_open","to":"<peer id>","chan":<u32 chosen by opener, odd>}
+C→S {"t":"relay_open","to":"<peer id>","chan":<u32 chosen by opener, odd, a new one each time>}
 S→C (to target) {"t":"relay_incoming","from":"<peer>","chan":<server-assigned u32, even>}
 C→S (target)    {"t":"relay_accept","chan":<its chan>}   or {"t":"relay_close","chan":...}
 S→C (to opener) {"t":"relay_ready","chan":<opener chan>}
@@ -67,7 +95,8 @@ C↔S {"t":"relay_close","chan":...}
 The server applies per-peer bandwidth and concurrency limits (`limits` in the
 challenge), plus optional server-wide caps on relay bandwidth and channels.
 A refused `relay_open` gets `relay_close` followed by an error: `relay_limit`,
-`relay_forbidden`, `relay_quota`, `peer_offline` or `relay_disabled`. A relay channel is a plain byte stream, and the FileShare
+`relay_forbidden`, `relay_quota`, `peer_offline` or `relay_disabled`. When a
+channel closes, the other end first gets all that was sent on its way. A relay channel is a plain byte stream, and the FileShare
 preamble and Noise run inside it. Relayed links are reported to the user as
 `relayed: true`.
 
@@ -86,8 +115,9 @@ C→S {"t":"mailbox_delete","id":4,"mid":".."}
 ```
 
 Blobs are sealed to the recipient by the client. The server can't read them,
-and it enforces both size and count limits. The server operator can disable
-the mailbox, and clients must opt in to it.
+and it enforces both size and count limits. One client address (IPv6 per /64)
+can fill at most half of a mailbox, and a quarter of the storage for all. The
+server operator can disable the mailbox, and clients must opt in to it.
 
 ## Relay access and quotas
 
@@ -118,8 +148,11 @@ A relay channel opens when **either** endpoint is authorized (or, if the
 operator chooses, only when both are). Frames each side sends are charged to
 that side if it is authorized, else to the other side. So an authorized peer
 behind NAT stays reachable by anyone, and the traffic counts against its own
-rate and daily/monthly quotas (UTC days, calendar months). A channel whose
-payer runs out of quota is closed with `relay_quota`.
+rate and daily/monthly quotas (UTC days, calendar months). Who pays is decided
+for each frame. A channel whose payer runs out of quota is closed with
+`relay_quota`, and one that nobody may use any more, as the pass ended or was
+replaced, with `relay_forbidden`. The passes a peer presented last count, on
+whichever of its connections. A TURN login ends when the pass does.
 
 ```
 C→S {"t":"relay_usage","id":5}

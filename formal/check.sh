@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Prove what README.md says is proven: `check.sh kani`, `tamarin`, `engine` or
-# `modules`.
+# Prove what README.md says is proven: `check.sh kani`, `tamarin`, `engine`,
+# `modules` or `server`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -25,6 +25,11 @@ modules() {
     --ignored --nocapture --test-threads=1
 }
 
+server() {
+  cargo test --config profile.dev.package.fileshare-rendezvous.opt-level=2 \
+    -p fileshare-rendezvous --lib server::ideal -- --ignored --nocapture --test-threads=1
+}
+
 # What came of the lemmas in <model>, with these [option]s.
 prove() {
   local model=$1
@@ -35,7 +40,7 @@ prove() {
 
 tamarin() {
   local model out
-  for model in files handshake; do
+  for model in files login handshake; do
     echo "== $model"
     out=$(prove "$model" --prove)
     echo "$out"
@@ -44,6 +49,7 @@ tamarin() {
   echo "== with a rule missing, it has to find the attack"
   breaks files BARE_SIGNATURES only_what_was_offered_is_accepted falsified
   breaks files UNCHECKED_CHUNKS what_is_stored_was_sent falsified
+  breaks login ANY_NAME nobody_else_gets_in_by_name falsified
   breaks handshake UNBOUND_OFFER someone_in_between_makes_it_worse verified
 }
 

@@ -1,6 +1,8 @@
 //! QUIC and TLS-pinned transports for the rendezvous hub (`fileshare-relay/2`).
 
-use crate::proto::{HubFrame, HubTransportError, MAX_RELAY_FRAME_BYTES, MAX_TEXT_FRAME_BYTES};
+use crate::proto::{
+    HubFrame, HubTransportError, Pulse, MAX_RELAY_FRAME_BYTES, MAX_TEXT_FRAME_BYTES,
+};
 use crate::server::Hub;
 use fileshare_core::{
     id::PeerId,
@@ -327,7 +329,19 @@ pub fn client_tls_config(
 }
 
 /// Transport-agnostic WebSocket adapter implementing `Stream + Sink<HubFrame>`.
-pub struct TungsteniteHubAdapter<S>(pub WebSocketStream<S>);
+pub struct TungsteniteHubAdapter<S> {
+    ws: WebSocketStream<S>,
+    pulse: Pulse,
+}
+
+impl<S> TungsteniteHubAdapter<S> {
+    pub fn new(ws: WebSocketStream<S>) -> Self {
+        Self {
+            ws,
+            pulse: Pulse::default(),
+        }
+    }
+}
 
 impl<S> Stream for TungsteniteHubAdapter<S>
 where
@@ -337,8 +351,12 @@ where
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         loop {
-            match Pin::new(&mut self.0).poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
+            let next = Pin::new(&mut self.ws).poll_next(cx);
+            if next.is_ready() {
+                self.pulse.heard();
+            }
+            match next {
+                Poll::Pending => return self.pulse.poll(cx),
                 Poll::Ready(None) => return Poll::Ready(None),
                 Poll::Ready(Some(Err(e))) => {
                     return Poll::Ready(Some(Err(HubTransportError(e.to_string()))))
@@ -379,7 +397,7 @@ where
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<std::result::Result<(), Self::Error>> {
-        Pin::new(&mut self.0)
+        Pin::new(&mut self.ws)
             .poll_ready(cx)
             .map_err(|e| HubTransportError(e.to_string()))
     }
@@ -391,8 +409,9 @@ where
         let msg = match item {
             HubFrame::Text(s) => WsMessage::Text(s.into()),
             HubFrame::Binary(b) => WsMessage::Binary(b.into()),
+            HubFrame::Ping => WsMessage::Ping(Vec::new().into()),
         };
-        Pin::new(&mut self.0)
+        Pin::new(&mut self.ws)
             .start_send(msg)
             .map_err(|e| HubTransportError(e.to_string()))
     }
@@ -401,7 +420,7 @@ where
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<std::result::Result<(), Self::Error>> {
-        Pin::new(&mut self.0)
+        Pin::new(&mut self.ws)
             .poll_flush(cx)
             .map_err(|e| HubTransportError(e.to_string()))
     }
@@ -410,7 +429,7 @@ where
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<std::result::Result<(), Self::Error>> {
-        Pin::new(&mut self.0)
+        Pin::new(&mut self.ws)
             .poll_close(cx)
             .map_err(|e| HubTransportError(e.to_string()))
     }
@@ -480,7 +499,7 @@ pub async fn serve_tls_ws_listener(
                 return;
             };
             let host = captured_host.lock().unwrap().clone();
-            hub.serve_stream(TungsteniteHubAdapter(ws), peer_addr, host)
+            hub.serve_stream(TungsteniteHubAdapter::new(ws), peer_addr, host)
                 .await;
         });
     }
@@ -574,6 +593,7 @@ impl HubQuicStream {
                 let (kind, bytes): (u8, &[u8]) = match &frame {
                     HubFrame::Text(s) => (FRAME_TEXT, s.as_bytes()),
                     HubFrame::Binary(b) => (FRAME_BINARY, b.as_slice()),
+                    HubFrame::Ping => continue,
                 };
                 let mut hdr = [0u8; 5];
                 hdr[0] = kind;

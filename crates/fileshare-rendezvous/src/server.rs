@@ -3,9 +3,9 @@
 
 use crate::pass::SignedRelayPass;
 use crate::proto::{
-    auth_signing_input, decode_relay_frame, encode_relay_frame, B64Bytes, ClientMsg, Limits,
-    MailboxEntry, RelayAccess, RelayUsage, ServerMsg, TurnCredential, MAX_RELAY_FRAME_BYTES,
-    MAX_TEXT_FRAME_BYTES,
+    auth_signing_input, decode_relay_frame, encode_relay_frame, key_login_signing_input, B64Bytes,
+    ClientMsg, Limits, MailboxEntry, Pulse, RelayAccess, RelayUsage, ServerMsg, TurnCredential,
+    LOGIN_BY_KEY, MAX_RELAY_FRAME_BYTES, MAX_TEXT_FRAME_BYTES,
 };
 pub use crate::proto::{HubFrame, HubTransportError};
 use axum::{
@@ -13,10 +13,14 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         ConnectInfo, FromRequestParts,
     },
-    http::{header::HOST, request::Parts, HeaderMap},
+    http::{header::HOST, request::Parts, uri::Authority, HeaderMap},
     routing::MethodRouter,
 };
-use fileshare_core::{discovery::SignedPeerRecord, id::PeerId, store::now_secs, Identity};
+use fileshare_core::{
+    discovery::{PeerRecord, SignedPeerRecord},
+    id::PeerId,
+    Identity,
+};
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use std::{
     collections::{HashMap, HashSet},
@@ -29,9 +33,18 @@ use std::{
 };
 use tokio::sync::{mpsc, watch};
 
+#[cfg(test)]
+mod ideal;
+#[cfg(not(test))]
+use fileshare_core::store::now_secs;
+#[cfg(test)]
+use ideal::now_secs;
+
 const MAX_TTL_SECS: u64 = 30 * 86_400;
 const OUTBOUND_CTL_CAP: usize = 256;
 const OUTBOUND_DATA_CAP: usize = 256;
+/// What an item in a mailbox takes up besides what's in it.
+const MAILBOX_ITEM_BYTES: usize = 512;
 const RELAY_FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Configuration for [`Hub`].
@@ -40,6 +53,10 @@ pub struct HubConfig {
     /// Defaults advertised to clients. `relay_bytes_per_sec` and
     /// `relay_max_channels` are the per-peer defaults.
     pub limits: Limits,
+    /// The host names this server goes by. Devices that don't know its key
+    /// have to use one of them. With `*` they can use any, and then every other
+    /// server they use can log in here in their place.
+    pub names: Vec<String>,
     pub relay_enabled: bool,
     pub mailbox_enabled: bool,
     pub auth_timeout: Duration,
@@ -85,9 +102,11 @@ impl std::fmt::Debug for TurnIssuer {
 }
 
 impl TurnIssuer {
-    pub fn credential(&self, peer: &PeerId, now: u64) -> TurnCredential {
+    /// A login that ends by `until`, when what allows it does.
+    pub fn credential(&self, peer: &PeerId, now: u64, until: Option<u64>) -> TurnCredential {
         use hmac::{Hmac, Mac};
         let expires = now.saturating_add(self.ttl.as_secs().max(60));
+        let expires = until.map_or(expires, |until| expires.min(until));
         let username = format!("{expires}:{peer}");
         let mut mac =
             Hmac::<sha1::Sha1>::new_from_slice(&self.secret).expect("HMAC takes any key length");
@@ -109,6 +128,7 @@ impl Default for HubConfig {
     fn default() -> Self {
         Self {
             limits: Limits::default(),
+            names: Vec::new(),
             relay_enabled: true,
             mailbox_enabled: true,
             auth_timeout: Duration::from_secs(10),
@@ -294,24 +314,28 @@ pub struct UsageRecord {
     pub month_bytes: u64,
 }
 
-#[derive(Clone)]
-enum Outbound {
-    Text(String),
-    Binary(Vec<u8>),
-}
-
 struct ConnHandle {
     peer: PeerId,
     /// Client address (after trusted proxy headers).
     addr: SocketAddr,
-    ctl_tx: mpsc::Sender<Outbound>,
-    data_tx: mpsc::Sender<Outbound>,
+    ctl_tx: mpsc::Sender<HubFrame>,
+    data_tx: mpsc::Sender<HubFrame>,
     close_tx: watch::Sender<bool>,
     next_even_chan: u32,
 }
 
+impl ConnHandle {
+    /// Whether it can be told what others want of it. They get half of the
+    /// queue, so they can't keep it from the rest.
+    fn has_room(&self) -> bool {
+        self.ctl_tx.capacity() > OUTBOUND_CTL_CAP / 2
+    }
+}
+
 struct StoredRecord {
     wire: Vec<u8>,
+    /// The address it came from, as in [`ip_key`].
+    ip: IpAddr,
     seq: u64,
     expires_at: u64,
 }
@@ -336,16 +360,21 @@ struct RelayPair {
     target_chan: u32,
     target_peer: PeerId,
     state: RelayState,
-    /// Whose rate limit and quota pay for frames sent by each side.
-    opener_payer: PeerId,
-    target_payer: PeerId,
 }
 
 struct StoredMailboxItem {
     mid: String,
     from: PeerId,
+    /// The address it came from, as in [`ip_key`].
+    ip: IpAddr,
     blob: Vec<u8>,
     expires: u64,
+}
+
+impl StoredMailboxItem {
+    fn size(&self) -> usize {
+        self.blob.len() + MAILBOX_ITEM_BYTES
+    }
 }
 
 struct TokenBucket {
@@ -376,19 +405,17 @@ impl TokenBucket {
         }
     }
 
-    fn reserve(&mut self, bytes: usize) -> Result<Duration, ()> {
-        if self.rate <= 0.0 {
-            return Err(());
-        }
+    /// How long to wait before sending `bytes`.
+    fn reserve(&mut self, bytes: usize) -> Duration {
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_refill).as_secs_f64();
         self.last_refill = now;
         self.tokens = (self.tokens + elapsed * self.rate).min(self.burst);
         self.tokens -= bytes as f64;
         if self.tokens < 0.0 {
-            Ok(Duration::from_secs_f64((-self.tokens) / self.rate))
+            Duration::from_secs_f64((-self.tokens) / self.rate)
         } else {
-            Ok(Duration::ZERO)
+            Duration::ZERO
         }
     }
 }
@@ -428,7 +455,8 @@ struct Grant {
 
 impl Grant {
     fn authorized_at(&self, now: u64) -> bool {
-        !self.denied && self.authorized && self.pass_expires.is_none_or(|e| now < e)
+        let valid = self.pass_expires.is_none_or(|e| now < e);
+        !self.denied && self.authorized && valid && self.bytes_per_sec > 0
     }
 }
 
@@ -496,7 +524,7 @@ impl HubState {
         self.mailboxes.retain(|_, items| {
             items.retain(|it| {
                 if it.expires <= now {
-                    removed_bytes += it.blob.len();
+                    removed_bytes += it.size();
                     false
                 } else {
                     true
@@ -506,10 +534,26 @@ impl HubState {
         });
         self.total_mailbox_bytes = self.total_mailbox_bytes.saturating_sub(removed_bytes);
         let month = month_index(now);
-        self.usage.retain(|_, u| u.month == month);
+        self.usage
+            .retain(|_, u| u.month == month && u.month_bytes > 0);
         // Windows are at most an hour long (see `nameplate_lookup_allowed`).
         self.nameplate_misses
             .retain(|_, (start, _)| now.saturating_sub(*start) < 3600);
+    }
+
+    /// Whose rate limit and quota pay for what `from` relays to `to` at this
+    /// moment: its own if it may relay, else the other one's. None if they
+    /// may not.
+    fn payer(&self, from: PeerId, to: PeerId, require: RelayRequire, now: u64) -> Option<PeerId> {
+        let (a, b) = (self.grants.get(&from)?, self.grants.get(&to)?);
+        if a.denied || b.denied {
+            return None;
+        }
+        match (a.authorized_at(now), b.authorized_at(now), require) {
+            (true, true, _) | (true, false, RelayRequire::Either) => Some(from),
+            (false, true, RelayRequire::Either) => Some(to),
+            _ => None,
+        }
     }
 
     fn peer_channel_count(&self, peer: &PeerId) -> usize {
@@ -534,52 +578,116 @@ impl HubState {
         None
     }
 
-    fn remove_relay_by_id(&mut self, relay_id: u64) -> Option<(u64, u32, u64, u32)> {
-        let pair = self.relays.remove(&relay_id)?;
-        self.relay_index
-            .remove(&(pair.opener_conn, pair.opener_chan));
-        self.relay_index
-            .remove(&(pair.target_conn, pair.target_chan));
-        Some((
-            pair.opener_conn,
-            pair.opener_chan,
-            pair.target_conn,
-            pair.target_chan,
-        ))
+    /// Close a channel and tell both ends, except the one that closed it,
+    /// behind what's still on its way to them.
+    fn close_relay(&mut self, relay_id: u64, by: Option<u64>, why: Option<ServerMsg>) {
+        let Some(pair) = self.relays.remove(&relay_id) else {
+            return;
+        };
+        for (conn, chan) in [
+            (pair.opener_conn, pair.opener_chan),
+            (pair.target_conn, pair.target_chan),
+        ] {
+            self.relay_index.remove(&(conn, chan));
+            if by != Some(conn) {
+                let close = ServerMsg::RelayClose { chan };
+                self.send_with_data(conn, why.iter().cloned().chain([close]));
+            }
+        }
     }
 
-    fn disconnect_conn(&mut self, conn_id: u64) -> Vec<(u64, ServerMsg)> {
-        let mut notifications = Vec::new();
-        if let Some(conn) = self.conns.remove(&conn_id) {
-            let _ = conn.close_tx.send(true);
-            if let Some(list) = self.peer_conns.get_mut(&conn.peer) {
-                list.retain(|&id| id != conn_id);
-                if list.is_empty() {
-                    self.peer_conns.remove(&conn.peer);
-                    self.buckets.remove(&conn.peer);
-                    self.grants.remove(&conn.peer);
-                }
+    fn disconnect_conn(&mut self, conn_id: u64) {
+        let Some(conn) = self.conns.remove(&conn_id) else {
+            return;
+        };
+        let _ = conn.close_tx.send(true);
+        if let Some(list) = self.peer_conns.get_mut(&conn.peer) {
+            list.retain(|&id| id != conn_id);
+            if list.is_empty() {
+                self.peer_conns.remove(&conn.peer);
+                self.buckets.remove(&conn.peer);
+                self.grants.remove(&conn.peer);
             }
         }
         self.nameplates.retain(|_, slot| slot.conn_id != conn_id);
-        let affected_relays: Vec<u64> = self
-            .relays
-            .iter()
-            .filter_map(|(&id, p)| {
-                (p.opener_conn == conn_id || p.target_conn == conn_id).then_some(id)
-            })
-            .collect();
-        for rid in affected_relays {
-            if let Some((oc, ochan, tc, tchan)) = self.remove_relay_by_id(rid) {
-                if oc != conn_id {
-                    notifications.push((oc, ServerMsg::RelayClose { chan: ochan }));
-                }
-                if tc != conn_id {
-                    notifications.push((tc, ServerMsg::RelayClose { chan: tchan }));
-                }
+        let its = |p: &RelayPair| p.opener_conn == conn_id || p.target_conn == conn_id;
+        let relays = self.relays.iter().filter(|(_, p)| its(p));
+        for rid in relays.map(|(&rid, _)| rid).collect::<Vec<_>>() {
+            self.close_relay(rid, Some(conn_id), None);
+        }
+    }
+
+    /// Tell a connection something. It arrives or the connection ends: a
+    /// client would wait forever for an answer that was dropped.
+    fn send_ctl(&self, conn_id: u64, msg: ServerMsg) {
+        let conn = self.conns.get(&conn_id);
+        if let (Some(conn), Ok(json)) = (conn, msg.encode_json()) {
+            if conn.ctl_tx.try_send(HubFrame::Text(json)).is_err() {
+                conn.close_tx.send_replace(true);
             }
         }
-        notifications
+    }
+
+    /// Tell a connection something after the data that's on its way to it.
+    fn send_with_data(&self, conn_id: u64, msgs: impl Iterator<Item = ServerMsg>) {
+        let Some(conn) = self.conns.get(&conn_id) else {
+            return;
+        };
+        let msgs = msgs.filter_map(|m| m.encode_json().ok().map(HubFrame::Text));
+        let mut late = Vec::new();
+        for msg in msgs {
+            if !late.is_empty() {
+                late.push(msg);
+            } else if let Err(mpsc::error::TrySendError::Full(msg)) = conn.data_tx.try_send(msg) {
+                late.push(msg);
+            }
+        }
+        if !late.is_empty() {
+            let tx = conn.data_tx.clone();
+            tokio::spawn(async move {
+                for msg in late {
+                    let _ = tx.send(msg).await;
+                }
+            });
+        }
+    }
+
+    /// The newest connection's passes decide what a peer may do.
+    fn set_grant(&mut self, peer: PeerId, grant: Grant) {
+        let rate = grant.bytes_per_sec;
+        let new = || Arc::new(Mutex::new(TokenBucket::new(rate)));
+        let bucket = self.buckets.entry(peer).or_insert_with(new);
+        bucket.lock().unwrap().set_rate(rate);
+        self.grants.insert(peer, grant);
+    }
+
+    /// Whether `peer` has used up what it may relay in this period.
+    fn over(&mut self, peer: &PeerId, now: u64) -> bool {
+        let usage = self.usage.entry(*peer).or_default();
+        usage.roll(now);
+        self.grants.get(peer).is_some_and(|g| usage.over(g))
+    }
+
+    /// Where a connection comes from, as in [`ip_key`].
+    fn address(&self, conn_id: u64) -> Option<IpAddr> {
+        self.conns.get(&conn_id).map(|c| ip_key(c.addr.ip()))
+    }
+
+    fn record(&self, peer: &PeerId) -> Option<B64Bytes> {
+        let record = self.records.get(peer)?;
+        Some(B64Bytes(record.wire.clone()))
+    }
+
+    fn unused_nameplate(&self) -> Option<String> {
+        for _ in 0..64 {
+            let mut b = [0u8; 4];
+            getrandom::fill(&mut b).ok()?;
+            let candidate = format!("{:06}", u32::from_le_bytes(b) % 1_000_000);
+            if !self.nameplates.contains_key(&candidate) {
+                return Some(candidate);
+            }
+        }
+        None
     }
 }
 
@@ -636,11 +744,15 @@ impl Hub {
         if limit == 0 || ip.is_unspecified() {
             return true;
         }
-        let window = self.config.nameplate_miss_window.as_secs().clamp(1, 3600);
+        let window = self.nameplate_miss_window();
         match st.nameplate_misses.get(ip) {
             Some((start, misses)) => now.saturating_sub(*start) >= window || *misses < limit,
             None => true,
         }
+    }
+
+    fn nameplate_miss_window(&self) -> u64 {
+        self.config.nameplate_miss_window.as_secs().clamp(1, 3600)
     }
 
     fn take_session_slot(&self, addr: SocketAddr) -> Result<SessionSlot<'_>, &'static str> {
@@ -732,22 +844,13 @@ impl Hub {
 
     /// TURN logins for `peer`: issued when the hub has a TURN secret and the
     /// peer may open relay channels itself (TURN relays like the hub does).
-    fn turn_for(&self, peer: &PeerId, now: u64) -> Vec<TurnCredential> {
+    fn turn_for(&self, st: &HubState, peer: &PeerId, now: u64) -> Vec<TurnCredential> {
         let Some(issuer) = self.config.turn.as_ref().filter(|t| !t.urls.is_empty()) else {
             return Vec::new();
         };
-        let allowed = self
-            .state
-            .lock()
-            .unwrap()
-            .grants
-            .get(peer)
-            .is_some_and(|g| g.authorized_at(now));
-        if allowed {
-            vec![issuer.credential(peer, now)]
-        } else {
-            Vec::new()
-        }
+        let grant = st.grants.get(peer).filter(|g| g.authorized_at(now));
+        let login = grant.map(|g| issuer.credential(peer, now, g.pass_expires));
+        login.into_iter().collect()
     }
 
     /// Relay usage to persist across restarts.
@@ -827,35 +930,6 @@ impl Hub {
         }
     }
 
-    fn send_ctl(&self, conn_id: u64, msg: ServerMsg) {
-        let tx = {
-            let st = self.state.lock().unwrap();
-            st.conns.get(&conn_id).map(|c| c.ctl_tx.clone())
-        };
-        if let Some(tx) = tx {
-            if let Ok(json) = msg.encode_json() {
-                let _ = tx.try_send(Outbound::Text(json));
-            }
-        }
-    }
-
-    fn send_ordered_with_data(&self, conn_id: u64, msg: ServerMsg) {
-        let data_tx = {
-            let st = self.state.lock().unwrap();
-            st.conns.get(&conn_id).map(|c| c.data_tx.clone())
-        };
-        if let Some(tx) = data_tx {
-            if let Ok(json) = msg.encode_json() {
-                if let Err(mpsc::error::TrySendError::Full(out)) = tx.try_send(Outbound::Text(json))
-                {
-                    tokio::spawn(async move {
-                        let _ = tx.send(out).await;
-                    });
-                }
-            }
-        }
-    }
-
     /// Drive a single authenticated WebSocket-like stream to completion.
     pub async fn serve_stream<S>(&self, mut stream: S, peer_addr: SocketAddr, host: String)
     where
@@ -870,19 +944,7 @@ impl Hub {
         }
         let _slot = match self.take_session_slot(peer_addr) {
             Ok(slot) => slot,
-            Err(reason) => {
-                if let Ok(json) = (ServerMsg::Error {
-                    id: None,
-                    code: "too_many_connections".into(),
-                    message: reason.into(),
-                })
-                .encode_json()
-                {
-                    let _ = stream.send(HubFrame::Text(json)).await;
-                }
-                let _ = stream.close().await;
-                return;
-            }
+            Err(reason) => return turn_away(stream, "too_many_connections", reason).await,
         };
 
         let mut nonce = [0u8; 32];
@@ -894,6 +956,7 @@ impl Hub {
             nonce: B64Bytes(nonce.to_vec()),
             server: self.identity.peer_id(),
             limits: self.limits(),
+            login: LOGIN_BY_KEY,
         };
         let Ok(challenge_json) = challenge.encode_json() else {
             return;
@@ -909,121 +972,46 @@ impl Hub {
                         .map_err(|e| format!("bad auth message: {e}"))?;
                     match msg {
                         ClientMsg::Auth { peer, sig, passes } => {
-                            let sig_arr: [u8; 64] = sig
-                                .0
-                                .as_slice()
-                                .try_into()
-                                .map_err(|_| "auth signature must be 64 bytes".to_string())?;
-                            let input = auth_signing_input(&nonce, &host);
-                            peer.verify(&input, &sig_arr)
-                                .map_err(|_| "signature verification failed".to_string())?;
+                            self.check_login(&nonce, &host, &peer, &sig.0)?;
                             Ok((peer, passes))
                         }
                         _ => Err("expected auth message first".to_string()),
                     }
                 }
-                Some(Ok(HubFrame::Binary(_))) => Err("binary frame before auth".to_string()),
+                Some(Ok(_)) => Err("binary frame before auth".to_string()),
                 Some(Err(e)) => Err(e.to_string()),
                 None => Err("connection closed before auth".to_string()),
             }
         };
 
-        let (authed_peer, passes) =
-            match tokio::time::timeout(self.config.auth_timeout, auth_fut).await {
-                Ok(Ok(v)) => v,
-                Ok(Err(reason)) => {
-                    if let Ok(err_json) = (ServerMsg::Error {
-                        id: None,
-                        code: "auth_failed".into(),
-                        message: reason,
-                    })
-                    .encode_json()
-                    {
-                        let _ = stream.send(HubFrame::Text(err_json)).await;
-                    }
-                    let _ = stream.close().await;
-                    return;
-                }
-                Err(_) => {
-                    if let Ok(err_json) = (ServerMsg::Error {
-                        id: None,
-                        code: "auth_timeout".into(),
-                        message: "authentication timed out".into(),
-                    })
-                    .encode_json()
-                    {
-                        let _ = stream.send(HubFrame::Text(err_json)).await;
-                    }
-                    let _ = stream.close().await;
-                    return;
-                }
-            };
-
-        let (ctl_tx, mut ctl_rx) = mpsc::channel::<Outbound>(OUTBOUND_CTL_CAP);
-        let (data_tx, mut data_rx) = mpsc::channel::<Outbound>(OUTBOUND_DATA_CAP);
-        let (close_tx, mut close_rx) = watch::channel(false);
-
-        let grant = self.grant_for(&authed_peer, &passes, now_secs());
-        let max_conns = self
-            .config
-            .relay
-            .peers
-            .get(&authed_peer)
-            .and_then(|o| o.max_connections)
-            .unwrap_or(self.config.max_connections_per_peer);
-        let conn_id_opt: Option<u64> = {
-            let mut st = self.state.lock().unwrap();
-            let count = st
-                .peer_conns
-                .get(&authed_peer)
-                .map(|v| v.len())
-                .unwrap_or(0);
-            if count >= max_conns {
-                None
-            } else {
-                st.next_conn_id += 1;
-                let cid = st.next_conn_id;
-                st.conns.insert(
-                    cid,
-                    ConnHandle {
-                        peer: authed_peer,
-                        addr: peer_addr,
-                        ctl_tx,
-                        data_tx,
-                        close_tx,
-                        next_even_chan: 2,
-                    },
-                );
-                st.peer_conns.entry(authed_peer).or_default().push(cid);
-                // The newest connection's passes decide the peer's grant.
-                st.buckets
-                    .entry(authed_peer)
-                    .or_insert_with(|| Arc::new(Mutex::new(TokenBucket::new(grant.bytes_per_sec))))
-                    .lock()
-                    .unwrap()
-                    .set_rate(grant.bytes_per_sec);
-                st.grants.insert(authed_peer, grant);
-                Some(cid)
-            }
+        let (authed_peer, passes) = match tokio::time::timeout(self.config.auth_timeout, auth_fut)
+            .await
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err(reason)) => return turn_away(stream, "auth_failed", &reason).await,
+            Err(_) => return turn_away(stream, "auth_timeout", "authentication timed out").await,
         };
 
-        let Some(conn_id) = conn_id_opt else {
-            if let Ok(err_json) = (ServerMsg::Error {
-                id: None,
-                code: "too_many_connections".into(),
-                message: "per-peer connection limit exceeded".into(),
-            })
-            .encode_json()
-            {
-                let _ = stream.send(HubFrame::Text(err_json)).await;
-            }
-            let _ = stream.close().await;
-            return;
+        let (ctl_tx, mut ctl_rx) = mpsc::channel::<HubFrame>(OUTBOUND_CTL_CAP);
+        let (data_tx, mut data_rx) = mpsc::channel::<HubFrame>(OUTBOUND_DATA_CAP);
+        let (close_tx, mut close_rx) = watch::channel(false);
+
+        let handle = ConnHandle {
+            peer: authed_peer,
+            addr: peer_addr,
+            ctl_tx: ctl_tx.clone(),
+            data_tx,
+            close_tx,
+            next_even_chan: 2,
+        };
+        let Some(conn_id) = self.admit(handle, &passes) else {
+            let reason = "per-peer connection limit exceeded";
+            return turn_away(stream, "too_many_connections", reason).await;
         };
 
         let welcome = ServerMsg::Welcome {
             observed: peer_addr.to_string(),
-            turn: self.turn_for(&authed_peer, now_secs()),
+            turn: self.turn_for(&self.state.lock().unwrap(), &authed_peer, now_secs()),
         };
         if let Ok(welcome_json) = welcome.encode_json() {
             if stream.send(HubFrame::Text(welcome_json)).await.is_err() {
@@ -1044,11 +1032,7 @@ impl Hub {
                     m = ctl_rx.recv() => match m { Some(m) => m, None => break },
                     m = data_rx.recv() => match m { Some(m) => m, None => break },
                 };
-                let frame = match out {
-                    Outbound::Text(s) => HubFrame::Text(s),
-                    Outbound::Binary(b) => HubFrame::Binary(b),
-                };
-                if sink.send(frame).await.is_err() {
+                if sink.send(out).await.is_err() {
                     break;
                 }
             }
@@ -1067,20 +1051,17 @@ impl Hub {
                     match ClientMsg::decode_json(&text, MAX_TEXT_FRAME_BYTES) {
                         Ok(msg) => self.handle_client_msg(conn_id, authed_peer, msg),
                         Err(e) => {
-                            self.send_ctl(
-                                conn_id,
-                                ServerMsg::Error {
-                                    id: None,
-                                    code: "malformed".into(),
-                                    message: e.to_string(),
-                                },
-                            );
+                            let st = self.state.lock().unwrap();
+                            st.send_ctl(conn_id, refused(None, "malformed", &e.to_string()));
                         }
                     }
                 }
                 Some(Ok(HubFrame::Binary(frame))) => {
-                    self.handle_binary_frame(conn_id, authed_peer, &frame, &mut close_rx)
+                    self.handle_binary_frame(conn_id, &frame, &mut close_rx)
                         .await;
+                }
+                Some(Ok(HubFrame::Ping)) => {
+                    let _ = ctl_tx.try_send(HubFrame::Ping);
                 }
                 Some(Err(_)) | None => break,
             }
@@ -1090,521 +1071,273 @@ impl Hub {
         self.cleanup_conn(conn_id);
     }
 
-    fn cleanup_conn(&self, conn_id: u64) {
-        let notifications = self.state.lock().unwrap().disconnect_conn(conn_id);
-        for (target_conn, msg) in notifications {
-            self.send_ctl(target_conn, msg);
+    /// Whether `peer` signed a login for this server, and not one for another
+    /// that passes it on. `host` is what the client says it called this one.
+    fn check_login(
+        &self,
+        nonce: &[u8; 32],
+        host: &str,
+        peer: &PeerId,
+        sig: &[u8],
+    ) -> Result<(), String> {
+        let sig = sig.try_into();
+        let sig: [u8; 64] = sig.map_err(|_| "auth signature must be 64 bytes")?;
+        let by_key = key_login_signing_input(nonce, &self.server_id());
+        if peer.verify(&by_key, &sig).is_ok() {
+            return Ok(());
+        }
+        let by_name = auth_signing_input(nonce, host);
+        match peer.verify(&by_name, &sig) {
+            Ok(()) if self.is_called(host) => Ok(()),
+            Ok(()) => Err(format!(
+                "this server doesn't go by {host:?}, and a client that knows its key has to sign that"
+            )),
+            Err(_) => Err("signature verification failed".into()),
         }
     }
 
+    /// Whether `host` (and maybe a port) is a name of this server.
+    fn is_called(&self, host: &str) -> bool {
+        let Ok(host) = host.parse::<Authority>() else {
+            return false;
+        };
+        let host = host.host().trim_matches(['[', ']']);
+        let local = host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        let mut names = self.config.names.iter();
+        let named = names.any(|name| name == "*" || name.eq_ignore_ascii_case(host));
+        local || host == "localhost" || named
+    }
+
+    /// Take in a connection whose peer has proven who it is. None if that has
+    /// too many.
+    fn admit(&self, conn: ConnHandle, passes: &[SignedRelayPass]) -> Option<u64> {
+        let peer = conn.peer;
+        let grant = self.grant_for(&peer, passes, now_secs());
+        let own = self.config.relay.peers.get(&peer);
+        let max_conns = own
+            .and_then(|o| o.max_connections)
+            .unwrap_or(self.config.max_connections_per_peer);
+        let mut st = self.state.lock().unwrap();
+        if st.peer_conns.get(&peer).map_or(0, Vec::len) >= max_conns {
+            return None;
+        }
+        st.next_conn_id += 1;
+        let cid = st.next_conn_id;
+        st.conns.insert(cid, conn);
+        st.peer_conns.entry(peer).or_default().push(cid);
+        st.set_grant(peer, grant);
+        Some(cid)
+    }
+
+    fn cleanup_conn(&self, conn_id: u64) {
+        self.state.lock().unwrap().disconnect_conn(conn_id);
+    }
+
+    /// Do what a client asks. All of it, with what others are told about it,
+    /// happens at once: nobody sees a half of it, and what they're told comes
+    /// in the order it happened.
     fn handle_client_msg(&self, conn_id: u64, peer: PeerId, msg: ClientMsg) {
         let now = now_secs();
-        match msg {
-            ClientMsg::Auth { .. } => {
-                self.send_ctl(
-                    conn_id,
-                    ServerMsg::Error {
-                        id: None,
-                        code: "already_authenticated".into(),
-                        message: "connection is already authenticated".into(),
-                    },
-                );
-            }
+        let mut st;
+        let answer = match msg {
+            // Signatures are checked before that, so nobody waits for it.
             ClientMsg::Publish { record } => {
-                let signed: SignedPeerRecord = match postcard::from_bytes(&record.0) {
-                    Ok(r) => r,
-                    Err(_) => {
-                        self.send_ctl(
-                            conn_id,
-                            ServerMsg::Error {
-                                id: None,
-                                code: "malformed_record".into(),
-                                message: "invalid SignedPeerRecord postcard".into(),
-                            },
-                        );
-                        return;
-                    }
-                };
-                let parsed = match signed.verify(now) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        self.send_ctl(
-                            conn_id,
-                            ServerMsg::Error {
-                                id: None,
-                                code: "invalid_record".into(),
-                                message: e.to_string(),
-                            },
-                        );
-                        return;
-                    }
-                };
-                if parsed.peer != peer {
-                    self.send_ctl(
-                        conn_id,
-                        ServerMsg::Error {
-                            id: None,
-                            code: "forbidden".into(),
-                            message: "record peer does not match authenticated peer".into(),
-                        },
-                    );
-                    return;
-                }
-                let expires_at = parsed
-                    .expires_at
-                    .min(now.saturating_add(self.config.limits.record_ttl_secs));
-                let mut st = self.state.lock().unwrap();
-                st.purge_expired(now);
-                if !st.records.contains_key(&peer)
-                    && st.records.len() >= self.config.max_total_records
-                {
-                    drop(st);
-                    self.send_ctl(
-                        conn_id,
-                        ServerMsg::Error {
-                            id: None,
-                            code: "store_full".into(),
-                            message: "record store capacity reached".into(),
-                        },
-                    );
-                    return;
-                }
-                let replace = st
-                    .records
-                    .get(&peer)
-                    .is_none_or(|cur| parsed.seq >= cur.seq);
-                if replace {
-                    st.records.insert(
-                        peer,
-                        StoredRecord {
-                            wire: record.0,
-                            seq: parsed.seq,
-                            expires_at,
-                        },
-                    );
+                let checked = check_record(&record.0, &peer, now);
+                st = self.state.lock().unwrap();
+                match checked {
+                    Ok(parsed) => self.publish(&mut st, conn_id, record.0, parsed, now),
+                    Err((code, why)) => Some(refused(None, code, &why)),
                 }
             }
-            ClientMsg::Lookup { id, peer: target } => {
-                let records = {
-                    let mut st = self.state.lock().unwrap();
-                    st.purge_expired(now);
-                    st.records
-                        .get(&target)
-                        .map(|r| vec![B64Bytes(r.wire.clone())])
-                        .unwrap_or_default()
-                };
-                self.send_ctl(conn_id, ServerMsg::Records { id, records });
+            ClientMsg::Present { id, passes } => {
+                let grant = self.grant_for(&peer, &passes, now);
+                st = self.state.lock().unwrap();
+                st.set_grant(peer, grant);
+                self.answer(&mut st, conn_id, peer, ClientMsg::RelayUsage { id }, now)
+            }
+            msg => {
+                st = self.state.lock().unwrap();
+                self.answer(&mut st, conn_id, peer, msg, now)
+            }
+        };
+        if let Some(answer) = answer {
+            st.send_ctl(conn_id, answer);
+        }
+    }
+
+    fn publish(
+        &self,
+        st: &mut HubState,
+        conn_id: u64,
+        wire: Vec<u8>,
+        record: PeerRecord,
+        now: u64,
+    ) -> Option<ServerMsg> {
+        st.purge_expired(now);
+        let ip = st.address(conn_id)?;
+        let max = self.config.max_total_records;
+        if !st.records.contains_key(&record.peer) {
+            let its = st.records.values().filter(|r| r.ip == ip).count();
+            if st.records.len() >= max || beyond_share(ip, its + 1, max) {
+                let why = "record store capacity reached";
+                return Some(refused(None, "store_full", why));
+            }
+        }
+        let known = st.records.get(&record.peer);
+        if known.is_none_or(|known| record.seq >= known.seq) {
+            let ttl = self.config.limits.record_ttl_secs;
+            st.records.insert(
+                record.peer,
+                StoredRecord {
+                    wire,
+                    ip,
+                    seq: record.seq,
+                    expires_at: record.expires_at.min(now.saturating_add(ttl)),
+                },
+            );
+        }
+        None
+    }
+
+    fn answer(
+        &self,
+        st: &mut HubState,
+        conn_id: u64,
+        peer: PeerId,
+        msg: ClientMsg,
+        now: u64,
+    ) -> Option<ServerMsg> {
+        let limits = &self.config.limits;
+        match msg {
+            ClientMsg::Auth { .. } => Some(refused(
+                None,
+                "already_authenticated",
+                "connection is already authenticated",
+            )),
+            // See `handle_client_msg`.
+            ClientMsg::Publish { .. } | ClientMsg::Present { .. } => None,
+            ClientMsg::Lookup { id, peer } => {
+                st.purge_expired(now);
+                let records = st.record(&peer).into_iter().collect();
+                Some(ServerMsg::Records { id, records })
             }
             ClientMsg::ClaimNameplate { id, nameplate } => {
-                let mut st = self.state.lock().unwrap();
                 st.purge_expired(now);
-                let held_by_conn = st
-                    .nameplates
-                    .values()
-                    .filter(|s| s.conn_id == conn_id)
-                    .count();
-                let np = match nameplate {
-                    Some(req_np) => {
-                        if let Some(existing) = st.nameplates.get(&req_np) {
-                            if existing.conn_id != conn_id {
-                                drop(st);
-                                self.send_ctl(
-                                    conn_id,
-                                    ServerMsg::Error {
-                                        id: Some(id),
-                                        code: "nameplate_taken".into(),
-                                        message: "nameplate is already claimed".into(),
-                                    },
-                                );
-                                return;
-                            }
-                        } else if held_by_conn >= self.config.max_nameplates_per_conn {
-                            drop(st);
-                            self.send_ctl(
-                                conn_id,
-                                ServerMsg::Error {
-                                    id: Some(id),
-                                    code: "nameplate_limit".into(),
-                                    message: "too many nameplates claimed on connection".into(),
-                                },
-                            );
-                            return;
+                let slots = st.nameplates.values();
+                let held = slots.filter(|s| s.conn_id == conn_id).count();
+                let room = held < self.config.max_nameplates_per_conn;
+                let nameplate = match nameplate {
+                    // A device that lost its connection takes back what the
+                    // server still holds for the lost one.
+                    Some(n) => match st.nameplates.get(&n) {
+                        Some(slot) if slot.peer != peer => {
+                            let why = "nameplate is already claimed";
+                            return Some(refused(Some(id), "nameplate_taken", why));
                         }
-                        req_np
-                    }
-                    None => {
-                        if held_by_conn >= self.config.max_nameplates_per_conn {
-                            drop(st);
-                            self.send_ctl(
-                                conn_id,
-                                ServerMsg::Error {
-                                    id: Some(id),
-                                    code: "nameplate_limit".into(),
-                                    message: "too many nameplates claimed on connection".into(),
-                                },
-                            );
-                            return;
+                        Some(slot) if slot.conn_id == conn_id => Some(n),
+                        _ => room.then_some(n),
+                    },
+                    None if room => match st.unused_nameplate() {
+                        None => {
+                            let why = "unable to allocate nameplate";
+                            return Some(refused(Some(id), "nameplate_unavailable", why));
                         }
-                        let mut chosen = None;
-                        for _ in 0..64 {
-                            let mut b = [0u8; 4];
-                            if getrandom::fill(&mut b).is_err() {
-                                break;
-                            }
-                            let candidate = format!("{:06}", u32::from_le_bytes(b) % 1_000_000);
-                            if !st.nameplates.contains_key(&candidate) {
-                                chosen = Some(candidate);
-                                break;
-                            }
-                        }
-                        match chosen {
-                            Some(c) => c,
-                            None => {
-                                drop(st);
-                                self.send_ctl(
-                                    conn_id,
-                                    ServerMsg::Error {
-                                        id: Some(id),
-                                        code: "nameplate_unavailable".into(),
-                                        message: "unable to allocate nameplate".into(),
-                                    },
-                                );
-                                return;
-                            }
-                        }
-                    }
+                        some => some,
+                    },
+                    None => None,
                 };
-                let expires_at = now.saturating_add(self.config.limits.nameplate_ttl_secs);
+                let Some(nameplate) = nameplate else {
+                    let why = "too many nameplates claimed on connection";
+                    return Some(refused(Some(id), "nameplate_limit", why));
+                };
                 st.nameplates.insert(
-                    np.clone(),
+                    nameplate.clone(),
                     NameplateSlot {
                         conn_id,
                         peer,
-                        expires_at,
+                        expires_at: now.saturating_add(limits.nameplate_ttl_secs),
                     },
                 );
-                drop(st);
-                self.send_ctl(conn_id, ServerMsg::Nameplate { id, nameplate: np });
+                Some(ServerMsg::Nameplate { id, nameplate })
             }
             ClientMsg::LookupNameplate { id, nameplate } => {
-                let records = {
-                    let mut st = self.state.lock().unwrap();
-                    st.purge_expired(now);
-                    let ip = st.conns.get(&conn_id).map(|c| ip_key(c.addr.ip()));
-                    if let Some(ip) = ip.filter(|ip| !self.nameplate_lookup_allowed(&st, ip, now)) {
-                        drop(st);
-                        tracing::debug!(%ip, "code lookups rate-limited");
-                        self.send_ctl(
-                            conn_id,
-                            ServerMsg::Error {
-                                id: Some(id),
-                                code: "rate_limited".into(),
-                                message: "too many codes that don't exist were looked up from this address; try again in a few minutes".into(),
-                            },
-                        );
-                        return;
+                st.purge_expired(now);
+                let ip = st.address(conn_id)?;
+                if !self.nameplate_lookup_allowed(st, &ip, now) {
+                    tracing::debug!(%ip, "code lookups rate-limited");
+                    let why = "too many codes that don't exist were looked up from this address; try again in a few minutes";
+                    return Some(refused(Some(id), "rate_limited", why));
+                }
+                let slot = st.nameplates.get(&nameplate);
+                let record = slot.and_then(|slot| st.record(&slot.peer));
+                if record.is_none() {
+                    let window = self.nameplate_miss_window();
+                    let e = st.nameplate_misses.entry(ip).or_insert((now, 0));
+                    if now.saturating_sub(e.0) >= window {
+                        *e = (now, 0);
                     }
-                    let found: Vec<B64Bytes> = st
-                        .nameplates
-                        .get(&nameplate)
-                        .and_then(|slot| st.records.get(&slot.peer))
-                        .map(|r| vec![B64Bytes(r.wire.clone())])
-                        .unwrap_or_default();
-                    if found.is_empty() {
-                        if let Some(ip) = ip {
-                            let window = self.config.nameplate_miss_window.as_secs().clamp(1, 3600);
-                            let e = st.nameplate_misses.entry(ip).or_insert((now, 0));
-                            if now.saturating_sub(e.0) >= window {
-                                *e = (now, 0);
-                            }
-                            e.1 = e.1.saturating_add(1);
-                        }
-                    }
-                    found
-                };
-                self.send_ctl(conn_id, ServerMsg::Records { id, records });
+                    e.1 = e.1.saturating_add(1);
+                }
+                let records = record.into_iter().collect();
+                Some(ServerMsg::Records { id, records })
             }
             ClientMsg::ReleaseNameplate { nameplate } => {
-                let mut st = self.state.lock().unwrap();
-                if st
-                    .nameplates
-                    .get(&nameplate)
-                    .is_some_and(|slot| slot.conn_id == conn_id)
-                {
+                let slot = st.nameplates.get(&nameplate);
+                if slot.is_some_and(|slot| slot.conn_id == conn_id) {
                     st.nameplates.remove(&nameplate);
                 }
+                None
             }
             ClientMsg::Signal { to, data } => {
-                let data_len = match serde_json::to_vec(&data) {
-                    Ok(v) => v.len(),
-                    Err(_) => return,
-                };
-                if data_len > self.config.limits.max_signal_bytes {
-                    self.send_ctl(
-                        conn_id,
-                        ServerMsg::Error {
-                            id: None,
-                            code: "signal_too_large".into(),
-                            message: format!(
-                                "signal payload {data_len} exceeds limit {}",
-                                self.config.limits.max_signal_bytes
-                            ),
-                        },
-                    );
-                    return;
+                let len = serde_json::to_vec(&data).ok()?.len();
+                let max = limits.max_signal_bytes;
+                if len > max {
+                    let why = format!("signal payload {len} exceeds limit {max}");
+                    return Some(refused(None, "signal_too_large", &why));
                 }
-                let targets: Vec<mpsc::Sender<Outbound>> = {
-                    let st = self.state.lock().unwrap();
-                    st.peer_conns
-                        .get(&to)
-                        .map(|ids| {
-                            ids.iter()
-                                .filter_map(|cid| st.conns.get(cid).map(|c| c.ctl_tx.clone()))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                };
-                if let Ok(json) = (ServerMsg::Signal { from: peer, data }).encode_json() {
-                    for tx in targets {
-                        let _ = tx.try_send(Outbound::Text(json.clone()));
+                let json = ServerMsg::Signal { from: peer, data }.encode_json().ok()?;
+                for conn in st.peer_conns.get(&to).into_iter().flatten() {
+                    if let Some(conn) = st.conns.get(conn).filter(|c| c.has_room()) {
+                        let _ = conn.ctl_tx.try_send(HubFrame::Text(json.clone()));
                     }
                 }
+                None
             }
             ClientMsg::RelayOpen { to, chan } => {
-                if !self.config.relay_enabled || self.config.limits.relay_bytes_per_sec == 0 {
-                    self.send_ctl(conn_id, ServerMsg::RelayClose { chan });
-                    self.send_ctl(
-                        conn_id,
-                        ServerMsg::Error {
-                            id: None,
-                            code: "relay_disabled".into(),
-                            message: "relay is disabled on this server".into(),
-                        },
-                    );
-                    return;
-                }
-                if chan == 0 || chan % 2 == 0 {
-                    self.send_ctl(conn_id, ServerMsg::RelayClose { chan });
-                    self.send_ctl(
-                        conn_id,
-                        ServerMsg::Error {
-                            id: None,
-                            code: "invalid_channel".into(),
-                            message: "opener channel id must be odd".into(),
-                        },
-                    );
-                    return;
-                }
-                let mut st = self.state.lock().unwrap();
+                // The one in use stays as it is.
                 if st.relay_index.contains_key(&(conn_id, chan)) {
-                    drop(st);
-                    self.send_ctl(
-                        conn_id,
-                        ServerMsg::Error {
-                            id: None,
-                            code: "channel_in_use".into(),
-                            message: "channel id already in use".into(),
-                        },
-                    );
-                    return;
+                    let why = "channel id already in use";
+                    return Some(refused(None, "channel_in_use", why));
                 }
-                let refuse = |hub: &Self, code: &str, message: &str| {
-                    hub.send_ctl(conn_id, ServerMsg::RelayClose { chan });
-                    hub.send_ctl(
-                        conn_id,
-                        ServerMsg::Error {
-                            id: None,
-                            code: code.into(),
-                            message: message.into(),
-                        },
-                    );
-                };
-                let max_total = self.config.relay.max_total_channels;
-                if max_total > 0 && st.relays.len() >= max_total {
-                    drop(st);
-                    refuse(self, "relay_limit", "server relay channel limit reached");
-                    return;
-                }
-                let Some(og) = st.grants.get(&peer).cloned() else {
-                    drop(st);
-                    refuse(
-                        self,
-                        "relay_forbidden",
-                        "no relay grant for this connection",
-                    );
-                    return;
-                };
-                if og.denied {
-                    drop(st);
-                    refuse(self, "relay_forbidden", "this peer may not use the relay");
-                    return;
-                }
-                let max_chans = og.max_channels;
-                if st.peer_channel_count(&peer) >= max_chans {
-                    drop(st);
-                    self.send_ctl(conn_id, ServerMsg::RelayClose { chan });
-                    self.send_ctl(
-                        conn_id,
-                        ServerMsg::Error {
-                            id: None,
-                            code: "relay_limit".into(),
-                            message: "per-peer relay channel limit exceeded".into(),
-                        },
-                    );
-                    return;
-                }
-                let target_conn = st.peer_conns.get(&to).and_then(|v| v.last().copied());
-                let Some(target_conn) = target_conn else {
-                    drop(st);
-                    self.send_ctl(conn_id, ServerMsg::RelayClose { chan });
-                    self.send_ctl(
-                        conn_id,
-                        ServerMsg::Error {
-                            id: None,
-                            code: "peer_offline".into(),
-                            message: "target peer is not connected".into(),
-                        },
-                    );
-                    return;
-                };
-                let Some(tg) = st.grants.get(&to).cloned() else {
-                    drop(st);
-                    refuse(self, "peer_offline", "target peer is not connected");
-                    return;
-                };
-                let (o_ok, t_ok) = (og.authorized_at(now), tg.authorized_at(now));
-                let allowed = !tg.denied
-                    && match self.config.relay.require {
-                        RelayRequire::Either => o_ok || t_ok,
-                        RelayRequire::Both => o_ok && t_ok,
-                    };
-                if !allowed {
-                    drop(st);
-                    refuse(
-                        self,
-                        "relay_forbidden",
-                        "neither peer is authorized to use this relay",
-                    );
-                    return;
-                }
-                let opener_payer = if o_ok { peer } else { to };
-                let target_payer = if t_ok { to } else { peer };
-                for payer in [opener_payer, target_payer] {
-                    let g = if payer == peer { &og } else { &tg };
-                    let u = st.usage.entry(payer).or_default();
-                    u.roll(now);
-                    if u.over(g) {
-                        drop(st);
-                        refuse(self, "relay_quota", "relay quota exhausted for this period");
-                        return;
-                    }
-                }
-                if st.peer_channel_count(&to) >= tg.max_channels {
-                    drop(st);
-                    self.send_ctl(conn_id, ServerMsg::RelayClose { chan });
-                    self.send_ctl(
-                        conn_id,
-                        ServerMsg::Error {
-                            id: None,
-                            code: "relay_limit".into(),
-                            message: "target peer relay channel limit exceeded".into(),
-                        },
-                    );
-                    return;
-                }
-                let Some(target_chan) = st.alloc_even_chan(target_conn) else {
-                    drop(st);
-                    self.send_ctl(conn_id, ServerMsg::RelayClose { chan });
-                    return;
-                };
-                st.next_relay_id += 1;
-                let rid = st.next_relay_id;
-                st.relays.insert(
-                    rid,
-                    RelayPair {
-                        opener_conn: conn_id,
-                        opener_chan: chan,
-                        opener_peer: peer,
-                        target_conn,
-                        target_chan,
-                        target_peer: to,
-                        state: RelayState::Pending,
-                        opener_payer,
-                        target_payer,
-                    },
-                );
-                st.relay_index.insert((conn_id, chan), rid);
-                st.relay_index.insert((target_conn, target_chan), rid);
-                drop(st);
-                self.send_ctl(
-                    target_conn,
-                    ServerMsg::RelayIncoming {
-                        from: peer,
-                        chan: target_chan,
-                    },
-                );
+                let opened = self.open_relay(st, conn_id, peer, chan, to, now);
+                let (code, message) = opened.err()?;
+                st.send_ctl(conn_id, ServerMsg::RelayClose { chan });
+                Some(refused(None, code, message))
             }
             ClientMsg::RelayAccept { chan } => {
-                let notify = {
-                    let mut st = self.state.lock().unwrap();
-                    let rid = st.relay_index.get(&(conn_id, chan)).copied();
-                    rid.and_then(|id| {
-                        let pair = st.relays.get_mut(&id)?;
-                        if pair.target_conn == conn_id && pair.state == RelayState::Pending {
-                            pair.state = RelayState::Active;
-                            Some((pair.opener_conn, pair.opener_chan))
-                        } else {
-                            None
-                        }
-                    })
-                };
-                if let Some((opener_conn, opener_chan)) = notify {
-                    self.send_ctl(opener_conn, ServerMsg::RelayReady { chan: opener_chan });
+                let rid = *st.relay_index.get(&(conn_id, chan))?;
+                let pair = st.relays.get_mut(&rid)?;
+                if pair.target_conn != conn_id || pair.state != RelayState::Pending {
+                    return None;
                 }
+                pair.state = RelayState::Active;
+                let (opener, chan) = (pair.opener_conn, pair.opener_chan);
+                st.send_ctl(opener, ServerMsg::RelayReady { chan });
+                None
             }
             ClientMsg::RelayClose { chan } => {
-                let close_other = {
-                    let mut st = self.state.lock().unwrap();
-                    let rid = st.relay_index.get(&(conn_id, chan)).copied();
-                    rid.and_then(|id| st.remove_relay_by_id(id))
-                        .map(|(oc, ochan, tc, tchan)| {
-                            if oc == conn_id {
-                                (tc, tchan)
-                            } else {
-                                (oc, ochan)
-                            }
-                        })
-                };
-                if let Some((other_conn, other_chan)) = close_other {
-                    self.send_ordered_with_data(
-                        other_conn,
-                        ServerMsg::RelayClose { chan: other_chan },
-                    );
-                }
+                let rid = *st.relay_index.get(&(conn_id, chan))?;
+                st.close_relay(rid, Some(conn_id), None);
+                None
             }
             ClientMsg::Probe { id, port } => {
-                let (ctl_tx, ip) = {
-                    let st = self.state.lock().unwrap();
-                    let Some(c) = st.conns.get(&conn_id) else {
-                        return;
-                    };
-                    let v = (c.ctl_tx.clone(), c.addr.ip());
-                    drop(st);
-                    if port == 0 || !self.probing.lock().unwrap().insert(conn_id) {
-                        self.send_ctl(
-                            conn_id,
-                            ServerMsg::Error {
-                                id: Some(id),
-                                code: "busy".into(),
-                                message: "one probe at a time, to a non-zero port".into(),
-                            },
-                        );
-                        return;
-                    }
-                    v
-                };
-                let target = SocketAddr::new(ip, port);
-                let probing = self.probing.clone();
+                let conn = st.conns.get(&conn_id)?;
+                if port == 0 || !self.probing.lock().unwrap().insert(conn_id) {
+                    let why = "one probe at a time, to a non-zero port";
+                    return Some(refused(Some(id), "busy", why));
+                }
+                let target = SocketAddr::new(conn.addr.ip(), port);
+                let (ctl_tx, probing) = (conn.ctl_tx.clone(), self.probing.clone());
                 tokio::spawn(async move {
                     let (target_url, server, error) = match probe_hub(target).await {
                         Ok((u, p)) => (u, Some(p), None),
@@ -1618,351 +1351,262 @@ impl Hub {
                         error,
                     };
                     if let Ok(json) = msg.encode_json() {
-                        let _ = ctl_tx.send(Outbound::Text(json)).await;
+                        let _ = ctl_tx.send(HubFrame::Text(json)).await;
                     }
                 });
-            }
-            ClientMsg::Present { id, passes } => {
-                let grant = self.grant_for(&peer, &passes, now);
-                {
-                    let mut st = self.state.lock().unwrap();
-                    if let Some(b) = st.buckets.get(&peer) {
-                        b.lock().unwrap().set_rate(grant.bytes_per_sec);
-                    }
-                    st.grants.insert(peer, grant);
-                }
-                self.handle_client_msg(conn_id, peer, ClientMsg::RelayUsage { id });
+                None
             }
             ClientMsg::TurnCredentials { id } => {
-                let turn = self.turn_for(&peer, now);
-                self.send_ctl(conn_id, ServerMsg::TurnCredentials { id, turn });
+                let turn = self.turn_for(st, &peer, now);
+                Some(ServerMsg::TurnCredentials { id, turn })
             }
             ClientMsg::RelayUsage { id } => {
-                let usage = {
-                    let mut st = self.state.lock().unwrap();
-                    let g = st.grants.get(&peer).cloned();
-                    let u = {
-                        let u = st.usage.entry(peer).or_default();
-                        u.roll(now);
-                        *u
-                    };
-                    g.map(|g| RelayUsage {
-                        authorized: self.config.relay_enabled && g.authorized_at(now),
-                        bytes_per_sec: g.bytes_per_sec,
-                        max_channels: g.max_channels,
-                        day_bytes: u.day_bytes,
-                        day_limit: g.daily,
-                        month_bytes: u.month_bytes,
-                        month_limit: g.monthly,
-                        pass_expires: g.pass_expires,
-                    })
+                let u = st.usage.get_mut(&peer).map(|u| {
+                    u.roll(now);
+                    *u
+                });
+                let u = u.unwrap_or_default();
+                let g = st.grants.get(&peer)?;
+                let usage = RelayUsage {
+                    authorized: self.config.relay_enabled && g.authorized_at(now),
+                    bytes_per_sec: g.bytes_per_sec,
+                    max_channels: g.max_channels,
+                    day_bytes: u.day_bytes,
+                    day_limit: g.daily,
+                    month_bytes: u.month_bytes,
+                    month_limit: g.monthly,
+                    pass_expires: g.pass_expires,
                 };
-                match usage {
-                    Some(usage) => self.send_ctl(conn_id, ServerMsg::RelayUsage { id, usage }),
-                    None => self.send_ctl(
-                        conn_id,
-                        ServerMsg::Error {
-                            id: Some(id),
-                            code: "not_found".into(),
-                            message: "no session".into(),
-                        },
-                    ),
-                }
+                Some(ServerMsg::RelayUsage { id, usage })
+            }
+            ClientMsg::MailboxPut { id, .. }
+            | ClientMsg::MailboxList { id }
+            | ClientMsg::MailboxGet { id, .. }
+            | ClientMsg::MailboxDelete { id, .. }
+                if !self.config.mailbox_enabled =>
+            {
+                let why = "mailbox is disabled on this server";
+                Some(refused(Some(id), "mailbox_disabled", why))
             }
             ClientMsg::MailboxPut { id, to, blob, ttl } => {
-                if !self.config.mailbox_enabled {
-                    self.send_ctl(
-                        conn_id,
-                        ServerMsg::Error {
-                            id: Some(id),
-                            code: "mailbox_disabled".into(),
-                            message: "mailbox is disabled on this server".into(),
-                        },
+                let no = |code, why| Some(refused(Some(id), code, why));
+                if blob.0.len() > limits.mailbox_max_bytes {
+                    return no(
+                        "mailbox_too_large",
+                        "mailbox blob exceeds mailbox_max_bytes",
                     );
-                    return;
-                }
-                if blob.0.len() > self.config.limits.mailbox_max_bytes {
-                    self.send_ctl(
-                        conn_id,
-                        ServerMsg::Error {
-                            id: Some(id),
-                            code: "mailbox_too_large".into(),
-                            message: "mailbox blob exceeds mailbox_max_bytes".into(),
-                        },
-                    );
-                    return;
                 }
                 if ttl == 0 {
-                    self.send_ctl(
-                        conn_id,
-                        ServerMsg::Error {
-                            id: Some(id),
-                            code: "invalid_ttl".into(),
-                            message: "ttl must be positive".into(),
-                        },
-                    );
-                    return;
+                    return no("invalid_ttl", "ttl must be positive");
                 }
-                let mut st = self.state.lock().unwrap();
                 st.purge_expired(now);
-                let current_count = st.mailboxes.get(&to).map(|v| v.len()).unwrap_or(0);
-                if current_count >= self.config.limits.mailbox_max_items {
-                    drop(st);
-                    self.send_ctl(
-                        conn_id,
-                        ServerMsg::Error {
-                            id: Some(id),
-                            code: "mailbox_full".into(),
-                            message: "recipient mailbox item limit reached".into(),
-                        },
-                    );
-                    return;
-                }
-                if st.total_mailbox_bytes + blob.0.len() > self.config.max_total_mailbox_bytes {
-                    drop(st);
-                    self.send_ctl(
-                        conn_id,
-                        ServerMsg::Error {
-                            id: Some(id),
-                            code: "mailbox_storage_full".into(),
-                            message: "server mailbox storage limit reached".into(),
-                        },
-                    );
-                    return;
+                let ip = st.address(conn_id)?;
+                let known = !ip.is_unspecified();
+                let max = limits.mailbox_max_items;
+                let there = st.mailboxes.get(&to).map_or(&[][..], Vec::as_slice);
+                let its = there.iter().filter(|it| it.ip == ip).count();
+                // Nor may one address keep others from reaching someone.
+                if there.len() >= max || (known && its >= max.div_ceil(2)) {
+                    return no("mailbox_full", "recipient mailbox item limit reached");
                 }
                 let mut rand_id = [0u8; 16];
-                if getrandom::fill(&mut rand_id).is_err() {
-                    return;
-                }
-                let mid = hex_lower(&rand_id);
-                let expires = now.saturating_add(ttl.min(MAX_TTL_SECS));
-                st.total_mailbox_bytes += blob.0.len();
-                st.mailboxes.entry(to).or_default().push(StoredMailboxItem {
-                    mid,
+                getrandom::fill(&mut rand_id).ok()?;
+                let item = StoredMailboxItem {
+                    mid: hex_lower(&rand_id),
                     from: peer,
+                    ip,
                     blob: blob.0,
-                    expires,
-                });
-                drop(st);
-                self.send_ctl(conn_id, ServerMsg::Ok { id });
+                    expires: now.saturating_add(ttl.min(MAX_TTL_SECS)),
+                };
+                let max = self.config.max_total_mailbox_bytes;
+                let its = st.mailboxes.values().flatten().filter(|it| it.ip == ip);
+                let its: usize = its.map(StoredMailboxItem::size).sum();
+                if st.total_mailbox_bytes + item.size() > max
+                    || beyond_share(ip, its + item.size(), max)
+                {
+                    return no(
+                        "mailbox_storage_full",
+                        "server mailbox storage limit reached",
+                    );
+                }
+                st.total_mailbox_bytes += item.size();
+                st.mailboxes.entry(to).or_default().push(item);
+                Some(ServerMsg::Ok { id })
             }
             ClientMsg::MailboxList { id } => {
-                if !self.config.mailbox_enabled {
-                    self.send_ctl(
-                        conn_id,
-                        ServerMsg::Error {
-                            id: Some(id),
-                            code: "mailbox_disabled".into(),
-                            message: "mailbox is disabled on this server".into(),
-                        },
-                    );
-                    return;
-                }
-                let items = {
-                    let mut st = self.state.lock().unwrap();
-                    st.purge_expired(now);
-                    st.mailboxes
-                        .get(&peer)
-                        .map(|v| {
-                            v.iter()
-                                .map(|it| MailboxEntry {
-                                    mid: it.mid.clone(),
-                                    from: it.from,
-                                    size: it.blob.len(),
-                                    expires: it.expires,
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                };
-                self.send_ctl(conn_id, ServerMsg::Mailbox { id, items });
+                st.purge_expired(now);
+                let items = st.mailboxes.get(&peer).into_iter().flatten();
+                let items = items.map(|it| MailboxEntry {
+                    mid: it.mid.clone(),
+                    from: it.from,
+                    size: it.blob.len(),
+                    expires: it.expires,
+                });
+                let items = items.collect();
+                Some(ServerMsg::Mailbox { id, items })
             }
             ClientMsg::MailboxGet { id, mid } => {
-                if !self.config.mailbox_enabled {
-                    self.send_ctl(
-                        conn_id,
-                        ServerMsg::Error {
-                            id: Some(id),
-                            code: "mailbox_disabled".into(),
-                            message: "mailbox is disabled on this server".into(),
-                        },
-                    );
-                    return;
-                }
-                let found = {
-                    let mut st = self.state.lock().unwrap();
-                    st.purge_expired(now);
-                    st.mailboxes
-                        .get(&peer)
-                        .and_then(|v| v.iter().find(|it| it.mid == mid))
-                        .map(|it| (it.mid.clone(), it.from, it.blob.clone()))
-                };
-                match found {
-                    Some((mid, from, blob)) => {
-                        self.send_ctl(
-                            conn_id,
-                            ServerMsg::MailboxItem {
-                                id,
-                                mid,
-                                from,
-                                blob: B64Bytes(blob),
-                            },
-                        );
-                    }
-                    None => {
-                        self.send_ctl(
-                            conn_id,
-                            ServerMsg::Error {
-                                id: Some(id),
-                                code: "not_found".into(),
-                                message: "mailbox item not found".into(),
-                            },
-                        );
-                    }
-                }
+                st.purge_expired(now);
+                let mut items = st.mailboxes.get(&peer).into_iter().flatten();
+                Some(match items.find(|it| it.mid == mid) {
+                    Some(it) => ServerMsg::MailboxItem {
+                        id,
+                        mid,
+                        from: it.from,
+                        blob: B64Bytes(it.blob.clone()),
+                    },
+                    None => refused(Some(id), "not_found", "mailbox item not found"),
+                })
             }
             ClientMsg::MailboxDelete { id, mid } => {
-                if !self.config.mailbox_enabled {
-                    self.send_ctl(
-                        conn_id,
-                        ServerMsg::Error {
-                            id: Some(id),
-                            code: "mailbox_disabled".into(),
-                            message: "mailbox is disabled on this server".into(),
-                        },
-                    );
-                    return;
-                }
-                let removed = {
-                    let mut st = self.state.lock().unwrap();
-                    st.purge_expired(now);
-                    let removed_len = if let Some(items) = st.mailboxes.get_mut(&peer) {
-                        if let Some(pos) = items.iter().position(|it| it.mid == mid) {
-                            let item = items.remove(pos);
-                            let len = item.blob.len();
-                            if items.is_empty() {
-                                st.mailboxes.remove(&peer);
-                            }
-                            Some(len)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(len) = removed_len {
-                        st.total_mailbox_bytes = st.total_mailbox_bytes.saturating_sub(len);
-                        true
-                    } else {
-                        false
+                st.purge_expired(now);
+                let items = st.mailboxes.get_mut(&peer);
+                let removed = items.and_then(|items| {
+                    let at = items.iter().position(|it| it.mid == mid)?;
+                    Some(items.remove(at).size())
+                });
+                Some(match removed {
+                    Some(size) => {
+                        st.total_mailbox_bytes -= size;
+                        ServerMsg::Ok { id }
                     }
-                };
-                if removed {
-                    self.send_ctl(conn_id, ServerMsg::Ok { id });
-                } else {
-                    self.send_ctl(
-                        conn_id,
-                        ServerMsg::Error {
-                            id: Some(id),
-                            code: "not_found".into(),
-                            message: "mailbox item not found".into(),
-                        },
-                    );
-                }
+                    None => refused(Some(id), "not_found", "mailbox item not found"),
+                })
             }
         }
+    }
+
+    /// Open a channel from `peer` to `to`, which still has to accept it.
+    fn open_relay(
+        &self,
+        st: &mut HubState,
+        conn_id: u64,
+        peer: PeerId,
+        chan: u32,
+        to: PeerId,
+        now: u64,
+    ) -> Result<(), (&'static str, &'static str)> {
+        if !self.config.relay_enabled || self.config.limits.relay_bytes_per_sec == 0 {
+            return Err(("relay_disabled", "relay is disabled on this server"));
+        }
+        if chan % 2 == 0 {
+            return Err(("invalid_channel", "opener channel id must be odd"));
+        }
+        let max_total = self.config.relay.max_total_channels;
+        if max_total > 0 && st.relays.len() >= max_total {
+            return Err(("relay_limit", "server relay channel limit reached"));
+        }
+        // Nobody needs a relay to themselves.
+        let target = st.peer_conns.get(&to).filter(|_| to != peer);
+        let Some(&target_conn) = target.and_then(|conns| conns.last()) else {
+            return Err(("peer_offline", "target peer is not connected"));
+        };
+        let require = self.config.relay.require;
+        let payers = (
+            st.payer(peer, to, require, now),
+            st.payer(to, peer, require, now),
+        );
+        let (Some(for_opener), Some(for_target)) = payers else {
+            let why = "neither peer is authorized to use this relay";
+            return Err(("relay_forbidden", why));
+        };
+        if [for_opener, for_target].iter().any(|p| st.over(p, now)) {
+            return Err(("relay_quota", "relay quota exhausted for this period"));
+        }
+        let full = |who: &PeerId| {
+            let max = st.grants.get(who).map_or(0, |g| g.max_channels);
+            st.peer_channel_count(who) >= max
+        };
+        if full(&peer) {
+            return Err(("relay_limit", "per-peer relay channel limit exceeded"));
+        }
+        let reads = st.conns.get(&target_conn).is_some_and(ConnHandle::has_room);
+        if full(&to) || !reads {
+            return Err(("relay_limit", "target peer relay channel limit exceeded"));
+        }
+        let Some(target_chan) = st.alloc_even_chan(target_conn) else {
+            return Err(("relay_limit", "target peer has no channel number left"));
+        };
+        st.next_relay_id += 1;
+        let rid = st.next_relay_id;
+        st.relays.insert(
+            rid,
+            RelayPair {
+                opener_conn: conn_id,
+                opener_chan: chan,
+                opener_peer: peer,
+                target_conn,
+                target_chan,
+                target_peer: to,
+                state: RelayState::Pending,
+            },
+        );
+        st.relay_index.insert((conn_id, chan), rid);
+        st.relay_index.insert((target_conn, target_chan), rid);
+        let incoming = ServerMsg::RelayIncoming {
+            from: peer,
+            chan: target_chan,
+        };
+        st.send_ctl(target_conn, incoming);
+        Ok(())
     }
 
     async fn handle_binary_frame(
         &self,
         conn_id: u64,
-        _peer: PeerId,
         frame: &[u8],
         close_rx: &mut watch::Receiver<bool>,
     ) {
-        if !self.config.relay_enabled {
-            return;
-        }
         let Ok((chan, payload)) = decode_relay_frame(frame) else {
             return;
         };
 
-        let lookup = {
-            let st = self.state.lock().unwrap();
-            let rid = match st.relay_index.get(&(conn_id, chan)).copied() {
-                Some(r) => r,
-                None => return,
-            };
-            let pair = match st.relays.get(&rid) {
-                Some(p) if p.state == RelayState::Active => p,
-                _ => return,
-            };
-            let (other_conn, other_chan, payer) = if pair.opener_conn == conn_id {
-                (pair.target_conn, pair.target_chan, pair.opener_payer)
-            } else {
-                (pair.opener_conn, pair.opener_chan, pair.target_payer)
-            };
-            let data_tx = st.conns.get(&other_conn).map(|c| c.data_tx.clone());
-            let bucket = st.buckets.get(&payer).cloned();
-            (rid, other_conn, other_chan, data_tx, bucket, payer)
-        };
-
-        let (rid, other_conn, other_chan, Some(data_tx), Some(bucket), payer) = lookup else {
-            return;
-        };
-
-        // Charge the payer's quota first; a channel over quota is closed.
-        let over_quota = {
+        let (rid, other_chan, data_tx, bucket) = {
             let now = now_secs();
             let mut st = self.state.lock().unwrap();
-            match st.grants.get(&payer).cloned() {
-                Some(g) => {
-                    let u = st.usage.entry(payer).or_default();
-                    u.roll(now);
-                    if u.over(&g) {
-                        true
-                    } else {
-                        u.day_bytes += payload.len() as u64;
-                        u.month_bytes += payload.len() as u64;
-                        false
-                    }
-                }
-                None => true,
+            let Some(&rid) = st.relay_index.get(&(conn_id, chan)) else {
+                return;
+            };
+            let Some(pair) = st.relays.get(&rid) else {
+                return;
+            };
+            if pair.state != RelayState::Active {
+                return;
             }
+            let opener = (pair.opener_peer, pair.opener_conn, pair.opener_chan);
+            let target = (pair.target_peer, pair.target_conn, pair.target_chan);
+            let (from, (to, other_conn, other_chan)) = if pair.opener_conn == conn_id {
+                (opener.0, target)
+            } else {
+                (target.0, opener)
+            };
+            // A channel that nobody pays for any more is closed.
+            let Some(payer) = st.payer(from, to, self.config.relay.require, now) else {
+                let why = "neither peer is authorized to use this relay any more";
+                let why = refused(None, "relay_forbidden", why);
+                return st.close_relay(rid, None, Some(why));
+            };
+            if st.over(&payer, now) {
+                let why = "relay quota exhausted for this period";
+                let why = refused(None, "relay_quota", why);
+                return st.close_relay(rid, None, Some(why));
+            }
+            let other = st.conns.get(&other_conn).map(|c| c.data_tx.clone());
+            let bucket = st.buckets.get(&payer).cloned();
+            let (Some(data_tx), Some(bucket)) = (other, bucket) else {
+                return;
+            };
+            // `over` has begun its period.
+            let u = st.usage.entry(payer).or_default();
+            u.day_bytes += payload.len() as u64;
+            u.month_bytes += payload.len() as u64;
+            (rid, other_chan, data_tx, bucket)
         };
-        if over_quota {
-            if self.state.lock().unwrap().remove_relay_by_id(rid).is_some() {
-                // Ordered behind data already queued, so nothing in flight is lost.
-                for (c, ch) in [(conn_id, chan), (other_conn, other_chan)] {
-                    self.send_ordered_with_data(
-                        c,
-                        ServerMsg::Error {
-                            id: None,
-                            code: "relay_quota".into(),
-                            message: "relay quota exhausted for this period".into(),
-                        },
-                    );
-                    self.send_ordered_with_data(c, ServerMsg::RelayClose { chan: ch });
-                }
-            }
-            return;
+
+        let mut wait = bucket.lock().unwrap().reserve(payload.len());
+        if let Some(all) = &self.global_bucket {
+            wait = wait.max(all.lock().unwrap().reserve(payload.len()));
         }
-
-        let wait = {
-            let mut b = bucket.lock().unwrap();
-            match b.reserve(payload.len()) {
-                Ok(w) => w,
-                Err(()) => return,
-            }
-        };
-        let wait = match &self.global_bucket {
-            Some(g) => match g.lock().unwrap().reserve(payload.len()) {
-                Ok(w) => wait.max(w),
-                Err(()) => return,
-            },
-            None => wait,
-        };
-
         if !wait.is_zero() {
             let mut shut_rx = self.shutdown.subscribe();
             tokio::select! {
@@ -1970,27 +1614,68 @@ impl Hub {
                 _ = close_rx.changed() => return,
                 _ = shut_rx.changed() => return,
             }
+            // Its number may mean another channel by now.
+            if !self.state.lock().unwrap().relays.contains_key(&rid) {
+                return;
+            }
         }
 
         let Ok(out_frame) = encode_relay_frame(other_chan, payload) else {
             return;
         };
-
-        let send_res = tokio::time::timeout(
-            RELAY_FORWARD_TIMEOUT,
-            data_tx.send(Outbound::Binary(out_frame)),
-        )
-        .await;
-        if !matches!(send_res, Ok(Ok(()))) {
-            let removed = self.state.lock().unwrap().remove_relay_by_id(rid);
-            if let Some((oc, ochan, tc, tchan)) = removed {
-                let _ = (oc, tc);
-                self.send_ctl(conn_id, ServerMsg::RelayClose { chan });
-                self.send_ctl(other_conn, ServerMsg::RelayClose { chan: other_chan });
-                let _ = (ochan, tchan);
-            }
+        let sent = data_tx.send(HubFrame::Binary(out_frame));
+        if !matches!(
+            tokio::time::timeout(RELAY_FORWARD_TIMEOUT, sent).await,
+            Ok(Ok(()))
+        ) {
+            self.state.lock().unwrap().close_relay(rid, None, None);
         }
     }
+}
+
+/// The error a client gets, for its request `id` if it numbered it.
+fn refused(id: Option<u64>, code: &str, message: &str) -> ServerMsg {
+    ServerMsg::Error {
+        id,
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+/// End a session that hasn't begun, saying why.
+async fn turn_away<S>(mut stream: S, code: &str, message: &str)
+where
+    S: Sink<HubFrame, Error = HubTransportError> + Unpin,
+{
+    if let Ok(json) = refused(None, code, message).encode_json() {
+        let _ = stream.send(HubFrame::Text(json)).await;
+    }
+    let _ = stream.close().await;
+}
+
+/// What `peer` publishes about itself, or why it can't.
+fn check_record(
+    wire: &[u8],
+    peer: &PeerId,
+    now: u64,
+) -> Result<PeerRecord, (&'static str, String)> {
+    let signed: SignedPeerRecord = postcard::from_bytes(wire).map_err(|_| {
+        let why = "invalid SignedPeerRecord postcard";
+        ("malformed_record", why.into())
+    })?;
+    let record = signed.verify(now);
+    let record = record.map_err(|e| ("invalid_record", e.to_string()))?;
+    if record.peer != *peer {
+        let why = "record peer does not match authenticated peer";
+        return Err(("forbidden", why.into()));
+    }
+    Ok(record)
+}
+
+/// Whether `used` is more than one address may have of the `max` there is for
+/// everyone. Unspecified ones come from transports without peer info.
+fn beyond_share(ip: IpAddr, used: usize, max: usize) -> bool {
+    !ip.is_unspecified() && used > max.div_ceil(4)
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -2034,17 +1719,15 @@ async fn probe_hub(target: SocketAddr) -> Result<(String, PeerId), String> {
     }
 }
 
-/// Client IP set by a trusted reverse proxy: the first `X-Forwarded-For`
-/// entry, else `X-Real-IP`.
-fn forwarded_ip(headers: &HeaderMap) -> Option<IpAddr> {
-    let first = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .and_then(|v| v.trim().parse::<IpAddr>().ok())
-    };
-    first("x-forwarded-for").or_else(|| first("x-real-ip"))
+/// The client's address as the reverse proxy next to this server saw it: the
+/// last entry of `X-Forwarded-For`, or else `X-Real-IP`. The entries before it
+/// came with the request, so the client can write what it likes there.
+pub fn forwarded_ip(headers: &HeaderMap) -> Option<IpAddr> {
+    let name = ["x-forwarded-for", "x-real-ip"]
+        .into_iter()
+        .find(|name| headers.contains_key(*name))?;
+    let last = headers.get_all(name).iter().next_back()?.to_str().ok()?;
+    last.rsplit(',').next()?.trim().parse().ok()
 }
 
 /// Axum WebSocket route handler to mount at `/v2/ws`.
@@ -2078,12 +1761,16 @@ where
 
 /// Handle an already-upgraded `axum::extract::ws::WebSocket` with [`Hub`].
 pub async fn handle_axum_ws(socket: WebSocket, hub: Arc<Hub>, peer_addr: SocketAddr, host: String) {
-    let adapted = AxumWsAdapter { inner: socket };
+    let adapted = AxumWsAdapter {
+        inner: socket,
+        pulse: Pulse::default(),
+    };
     hub.serve_stream(adapted, peer_addr, host).await;
 }
 
 struct AxumWsAdapter {
     inner: WebSocket,
+    pulse: Pulse,
 }
 
 impl Stream for AxumWsAdapter {
@@ -2091,8 +1778,12 @@ impl Stream for AxumWsAdapter {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         loop {
-            match Pin::new(&mut self.inner).poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
+            let next = Pin::new(&mut self.inner).poll_next(cx);
+            if next.is_ready() {
+                self.pulse.heard();
+            }
+            match next {
+                Poll::Pending => return self.pulse.poll(cx),
                 Poll::Ready(None) => return Poll::Ready(None),
                 Poll::Ready(Some(Err(e))) => {
                     return Poll::Ready(Some(Err(HubTransportError(e.to_string()))))
@@ -2135,6 +1826,7 @@ impl Sink<HubFrame> for AxumWsAdapter {
         let msg = match item {
             HubFrame::Text(s) => Message::Text(s.into()),
             HubFrame::Binary(b) => Message::Binary(b.into()),
+            HubFrame::Ping => Message::Ping(Vec::new().into()),
         };
         Pin::new(&mut self.inner)
             .start_send(msg)
@@ -2153,10 +1845,6 @@ impl Sink<HubFrame> for AxumWsAdapter {
             .map_err(|e| HubTransportError(e.to_string()))
     }
 }
-
-// Keep unused imports silent if feature flags vary
-#[allow(dead_code)]
-fn _keep_hashset(_: HashSet<u32>) {}
 
 #[cfg(test)]
 mod tests {
@@ -2183,5 +1871,29 @@ mod tests {
         assert_ne!(ip_key(a), ip_key(c));
         let mapped: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
         assert_eq!(ip_key(mapped), "192.0.2.1".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn clients_cannot_choose_their_address() {
+        let ip = |headers: &[(&'static str, &str)]| {
+            let headers = headers.iter().map(|(k, v)| {
+                let name = axum::http::HeaderName::from_static(k);
+                (name, v.parse().unwrap())
+            });
+            let mut all = HeaderMap::new();
+            headers.for_each(|(k, v)| {
+                all.append(k, v);
+            });
+            forwarded_ip(&all).map(|ip| ip.to_string())
+        };
+        let (xff, real) = ("x-forwarded-for", "x-real-ip");
+        let one = Some("192.0.2.1".to_string());
+        assert_eq!(ip(&[(xff, "192.0.2.1")]), one);
+        assert_eq!(ip(&[(xff, "10.0.0.1, 192.0.2.1")]), one);
+        assert_eq!(ip(&[(xff, "10.0.0.1"), (xff, "192.0.2.1")]), one);
+        assert_eq!(ip(&[(real, "192.0.2.1")]), one);
+        assert_eq!(ip(&[(real, "10.0.0.1"), (xff, "192.0.2.1")]), one);
+        assert_eq!(ip(&[(real, "10.0.0.1"), (xff, "nonsense")]), None);
+        assert_eq!(ip(&[]), None);
     }
 }

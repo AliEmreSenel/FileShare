@@ -151,7 +151,7 @@ fn issued_password_is_turn_rest() {
         ttl: Duration::from_secs(600),
     };
     let peer = Identity::generate().peer_id();
-    let c = issuer.credential(&peer, 1_000);
+    let c = issuer.credential(&peer, 1_000, None);
     assert_eq!(c.username, format!("1600:{peer}"));
     assert_eq!(
         c.password,
