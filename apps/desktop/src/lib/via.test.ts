@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { canPause, changers, peerLabel, transferVia, waysToConnect } from './via';
+import { canPause, changers, peerLabel, seedOf, transferVia, waysToConnect } from './via';
 import type { AppConfig, Module } from './types';
 
 const mail: Module = {
@@ -33,6 +33,12 @@ describe('via', () => {
     expect(transferVia({ peer: 'x', peer_fingerprint: 'mail://a' }, [])).toBe('mail');
     expect(transferVia({ peer: 'fs1', peer_fingerprint: 'ab12' }, modules)).toBe('FileShare over E-mail');
     expect(transferVia({ peer: 'fs2', peer_fingerprint: 'cd34' }, modules)).toBe('FileShare');
+  });
+
+  it('gives someone the same picture as in the list of people', () => {
+    expect(seedOf({ peer: 'x', peer_fingerprint: 'mail://a' }, modules)).toBe('mail://a');
+    expect(seedOf({ peer: 'fs1', peer_fingerprint: 'ab12' }, modules)).toBe('mail://a');
+    expect(seedOf({ peer: 'fs2', peer_fingerprint: 'cd34' }, modules)).toBe('fs2');
   });
 
   it('never shows an address as a name', () => {

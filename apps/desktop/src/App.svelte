@@ -2,6 +2,8 @@
   import { onDestroy, onMount } from 'svelte';
   import Avatar from './components/Avatar.svelte';
   import Icon from './components/Icon.svelte';
+  import DropTray from './components/DropTray.svelte';
+  import Stage from './components/Stage.svelte';
   import TransferRow from './components/TransferRow.svelte';
   import OfferSheet from './components/OfferSheet.svelte';
   import SendSheet from './components/SendSheet.svelte';
@@ -49,6 +51,8 @@
   let transfers: TransferSummary[] = [];
   let online = new Set<string>();
   let speeds: Record<string, SpeedSample> = {};
+  /** Transfers that landed while you watched: their row celebrates once. */
+  let landed = new Set<string>();
   /** The connection to `fileshared`, when it isn't fine. */
   let connection: Exclude<ConnectionState, 'back'> | null = null;
 
@@ -162,7 +166,14 @@
     if (p.kind === 'nearby') return 'Runs FileShare';
     return `${p.online ? 'Online' : 'Device'}${p.verified ? ' · verified' : ''}`;
   }
+  /** There's something to show about them. */
+  const hasMore = (p: Person) => p.kind === 'device' || !!p.module?.contact || !!p.module?.actions.length;
   $: everyone = [...people, ...nearbyPeople, ...sections.flatMap((s) => s.people)];
+  $: lists = { people, nearbyPeople, sections, everyone };
+  /** What the window lists. It stays as it was while files are dragged: nobody
+   * may move, or the drop goes to someone else. */
+  let shown: typeof lists;
+  $: if (!dragging) shown = lists;
 
   // ---- transfers ----------------------------------------------------------
 
@@ -182,6 +193,7 @@
 
   function upsert(t: TransferSummary) {
     const i = transfers.findIndex((x) => x.id === t.id);
+    if (i !== -1 && transfers[i].status === 'Active' && t.status === 'Completed') celebrate(t.id);
     transfers = i === -1 ? [t, ...transfers] : transfers.map((x, j) => (j === i ? t : x));
     sample(t.id, t.bytes_done);
   }
@@ -198,6 +210,15 @@
     const inst = Math.max(0, bytes - prev.lastBytes) / dt;
     const bps = prev.bytesPerSec === 0 ? inst : prev.bytesPerSec * 0.6 + inst * 0.4;
     speeds = { ...speeds, [id]: { lastBytes: bytes, lastAtMs: now, bytesPerSec: bps } };
+  }
+
+  function celebrate(id: string) {
+    landed = new Set(landed).add(id);
+    setTimeout(() => {
+      const next = new Set(landed);
+      next.delete(id);
+      landed = next;
+    }, 1600);
   }
 
   function onEvent(ev: BackendEvent) {
@@ -379,15 +400,7 @@
   }
 
   function personAt(pos: { x: number; y: number }): string | null {
-    const scale = window.devicePixelRatio || 1;
-    for (const [x, y] of [
-      [pos.x, pos.y],
-      [pos.x / scale, pos.y / scale],
-    ]) {
-      const key = document.elementFromPoint(x, y)?.closest<HTMLElement>('[data-drop]')?.dataset.drop;
-      if (key) return key;
-    }
-    return null;
+    return document.elementFromPoint(pos.x, pos.y)?.closest<HTMLElement>('[data-drop]')?.dataset.drop ?? null;
   }
 
   /** Open the send sheet for files shared from another app or the OS. */
@@ -434,7 +447,9 @@
           dragging = false;
           dragOver = null;
         } else if (p.type === 'drop') {
-          const to = everyone.find((x) => x.key === personAt(p.position)) ?? null;
+          const key = personAt(p.position);
+          // Only whom the window said it goes to. If something moved after all, ask.
+          const to = key === dragOver ? (shown.everyone.find((x) => x.key === key) ?? null) : null;
           dragging = false;
           dragOver = null;
           if (p.paths.length === 0) return;
@@ -465,34 +480,40 @@
   });
 </script>
 
-{#snippet row(p: Person)}
-  <div class="person" class:over={dragOver === p.key} data-drop={p.key}>
-    <button type="button" class="cell tap" onclick={() => pickAndSend(p)}>
-      <Avatar name={p.name} seed={p.key} size={42} online={p.online} />
-      <span class="cell-main">
-        <span class="cell-title">{p.name}</span>
-        <span class="cell-sub">{about(p)}</span>
-      </span>
-    </button>
-    {#if p.kind === 'device' || p.module?.contact || p.module?.actions.length}
-      <button
-        type="button"
-        class="icon-btn"
-        aria-label="About {p.name}"
-        onclick={() => (sheet = { kind: 'contact', person: p })}
-      >
-        <Icon name="more" />
-      </button>
-    {/if}
+{#snippet tiles(all: Person[])}
+  <div class="tiles">
+    {#each all as p (p.key)}
+      <div class="tile" class:over={dragOver === p.key} data-drop={p.key}>
+        <button type="button" class="tile-tap" title="Send to {p.name}" onclick={() => pickAndSend(p)}>
+          <Avatar name={p.name} seed={p.key} size={64} online={p.online} />
+          <span class="cell-main">
+            <span class="cell-title">{p.name}</span>
+            <span class="cell-sub">{about(p)}</span>
+          </span>
+        </button>
+        {#if hasMore(p)}
+          <button
+            type="button"
+            class="icon-btn tile-more"
+            aria-label="About {p.name}"
+            onclick={() => (sheet = { kind: 'contact', person: p })}
+          >
+            <Icon name="more" size={18} />
+          </button>
+        {/if}
+      </div>
+    {/each}
   </div>
 {/snippet}
 
 <div class="app" class:dragging>
-  <header class="top">
-    <h1>FileShare</h1>
-    <button type="button" class="icon-btn" aria-label="Add someone" onclick={() => (sheet = { kind: 'add' })}>
-      <Icon name="plus" size={22} />
-    </button>
+  <header class="top" data-tauri-drag-region>
+    <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+      <rect x="3" y="3" width="17" height="21" rx="5" fill="var(--pop)" transform="rotate(-8 11 13)" />
+      <rect x="10" y="7" width="18" height="22" rx="5" fill="var(--stage)" />
+      <path d="M19 23v-9.5M15 17l4-4 4 4" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
+    <h1 data-tauri-drag-region>FileShare</h1>
     {#if !isWeb}
       <button type="button" class="icon-btn" aria-label="Activity" title="Network and disk activity" onclick={() => (sheet = { kind: 'activity' })}>
         <Icon name="activity" size={21} />
@@ -501,6 +522,11 @@
     <button type="button" class="icon-btn" aria-label="Settings" onclick={() => (sheet = { kind: 'settings' })}>
       <Icon name="gear" size={21} />
     </button>
+    {#if everyone.length > 0}
+      <button type="button" class="btn add" aria-label="Add someone" onclick={() => (sheet = { kind: 'add' })}>
+        <Icon name="plus" size={18} /> <span>Add someone</span>
+      </button>
+    {/if}
   </header>
 
   {#if connection}
@@ -516,58 +542,66 @@
 
   <main>
     <div class="content">
-      <section class="col-people">
-        {#if live.length > 0}
-          <div class="group transfers narrow-only">
-            {#each live as t (t.id)}
-              <TransferRow
-                {t}
-                speed={speeds[t.id]?.bytesPerSec ?? 0}
-                onOpen={(x) => (sheet = { kind: 'offer', id: x.id })}
-                onAccept={(x) => accept(x)}
-                onDecline={(x) => decline(x.id)}
-                onPause={(id) => act(() => api.pauseTransfer(id))}
-                onResume={(id) => act(() => api.resumeTransfer(id))}
-                onCancel={(id) => act(() => api.cancelTransfer(id))}
-                onRetry={(id) => act(() => api.retryTransfer(id))}
-                onRemove={removeTransfer}
-              />
-            {/each}
-          </div>
+      {#if live.length > 0}
+        <div class="transfers narrow-only">
+          {#each live as t (t.id)}
+            <TransferRow
+              {t}
+              speed={speeds[t.id]?.bytesPerSec ?? 0}
+              onOpen={(x) => (sheet = { kind: 'offer', id: x.id })}
+              onAccept={(x) => accept(x)}
+              onDecline={(x) => decline(x.id)}
+              onPause={(id) => act(() => api.pauseTransfer(id))}
+              onResume={(id) => act(() => api.resumeTransfer(id))}
+              onCancel={(id) => act(() => api.cancelTransfer(id))}
+              onRetry={(id) => act(() => api.retryTransfer(id))}
+              onRemove={removeTransfer}
+            />
+          {/each}
+        </div>
+      {/if}
+      <div class="stage-wrap" class:always={shown.everyone.length === 0}>
+        <Stage
+          people={shown.everyone}
+          {dragging}
+          over={dragOver}
+          {canPickFolder}
+          {about}
+          {hasMore}
+          sections={shown.sections}
+          onModulesChanged={loadModules}
+          onNotify={notify}
+          onSend={pickAndSend}
+          onAbout={(p) => (sheet = { kind: 'contact', person: p })}
+          onAdd={() => (sheet = { kind: 'add' })}
+        />
+      </div>
+      <section class="col-people" class:covered={shown.everyone.length === 0}>
+        {#if shown.people.length > 0}
+          <h3 class="group-title first">People</h3>
+          {@render tiles(shown.people)}
+        {/if}
+        {#if shown.nearbyPeople.length > 0}
+          <h3 class="group-title">Nearby</h3>
+          {@render tiles(shown.nearbyPeople)}
         {/if}
 
-        {#if people.length === 0 && nearbyPeople.length === 0}
-          <div class="empty">
-            <div class="empty-icon"><Icon name="send" size={30} /></div>
-            <h2>Send files to anyone</h2>
-            <p class="muted">Add a person or one of your devices. They stay in this list.</p>
-            <button type="button" class="btn primary" onclick={() => (sheet = { kind: 'add' })}>
-              <Icon name="plus" size={18} /> Add someone
-            </button>
-          </div>
-        {:else}
-          {#if people.length > 0}
-            <div class="group">{#each people as p (p.key)}{@render row(p)}{/each}</div>
-          {/if}
-          {#if nearbyPeople.length > 0}
-            <h3 class="group-title">Nearby</h3>
-            <div class="group">{#each nearbyPeople as p (p.key)}{@render row(p)}{/each}</div>
-          {/if}
-        {/if}
-
-        {#each sections as s (s.id)}
+        {#each shown.sections as s (s.id)}
           <h3 class="group-title">{s.name}</h3>
-          <div class="group module">
-            {#each s.people as p (p.key)}{@render row(p)}{/each}
-            {#each s.notes as line}<p class="muted">{line}</p>{/each}
-            <ModuleActions module={s.id} actions={s.actions} onChanged={loadModules} onNotify={notify} />
-          </div>
+          {#if s.people.length > 0}{@render tiles(s.people)}{/if}
+          {#if s.actions.length + s.notes.length > 0}
+            <div class="group module">
+              {#each s.notes as line}<p class="muted">{line}</p>{/each}
+              <ModuleActions module={s.id} actions={s.actions} onChanged={loadModules} onNotify={notify} />
+            </div>
+          {/if}
         {/each}
       </section>
 
       <section class="col-activity">
         {#if live.length > 0}
-          <div class="group transfers wide-only">
+          <h3 class="group-title first wide-only">Happening now</h3>
+          <div class="transfers wide-only">
             {#each live as t (t.id)}
               <TransferRow
                 {t}
@@ -586,13 +620,14 @@
         {/if}
         {#if recent.length > 0}
           <div class="recent-head">
-            <h3 class="group-title">Recent</h3>
+            <h3 class="group-title" class:first={live.length === 0}>Recent</h3>
             <button type="button" class="btn plain" onclick={clearRecent}>Clear</button>
           </div>
-          <div class="group transfers">
+          <div class="transfers">
             {#each recent as t (t.id)}
               <TransferRow
                 {t}
+                celebrate={landed.has(t.id)}
                 onOpen={(x) => (sheet = { kind: 'offer', id: x.id })}
                 onAccept={(x) => accept(x)}
                 onDecline={(x) => decline(x.id)}
@@ -604,9 +639,10 @@
               />
             {/each}
           </div>
-        {:else if live.length === 0 && everyone.length > 0}
+        {:else if live.length === 0}
+          <h3 class="group-title first wide-only">Transfers</h3>
           <p class="hint muted wide-only">
-            <Icon name="inbox" /> Files people send you show up here.
+            <Icon name="inbox" size={26} /> Nothing moving yet. Files you send and receive show up here.
           </p>
         {/if}
       </section>
@@ -694,16 +730,10 @@
   />
 {/if}
 
-{#if dragging}
-  <div class="drop-hint" role="status">
-    {#if dragOver}
-      Drop to send to {everyone.find((x) => x.key === dragOver)?.name ?? 'them'}
-    {:else if everyone.length > 0}
-      Drop on someone to send right away, or anywhere to choose
-    {:else}
-      Drop to choose who to send to
-    {/if}
-  </div>
+{#if dragging && shown.everyone.length > 0}
+  <DropTray
+    over={dragOver ? (shown.everyone.find((x) => x.key === dragOver)?.name ?? null) : null}
+  />
 {/if}
 
 {#if onboarding}
@@ -731,21 +761,34 @@
   .top {
     display: flex;
     align-items: center;
-    gap: 4px;
-    padding: calc(var(--safe-top) + 8px) 12px 6px 20px;
+    gap: 6px;
+    padding: calc(var(--safe-top) + var(--titlebar) + 12px) 24px 10px;
   }
 
   .top h1 {
     flex: 1;
-    font-size: 26px;
-    font-weight: 700;
-    letter-spacing: -0.01em;
+    font-size: 25px;
+    font-weight: 750;
+    letter-spacing: -0.015em;
+  }
+
+  .mark {
+    width: 34px;
+    height: 34px;
+    margin-right: 3px;
+    pointer-events: none;
+  }
+
+  .top .add {
+    margin: 0 2px 0 6px;
+    background: var(--accent-soft);
+    color: var(--accent);
   }
 
   .top .icon-btn {
     width: 40px;
     height: 40px;
-    color: var(--accent);
+    color: var(--text-2);
   }
 
   main {
@@ -757,53 +800,108 @@
   .content {
     max-width: 640px;
     margin: 0 auto;
-    padding: 8px 16px calc(96px + var(--safe-bottom));
+    padding: 4px 16px calc(96px + var(--safe-bottom));
   }
 
   .transfers {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
     margin-bottom: 16px;
   }
 
-  .person {
+  /* Files are in the air: everyone who can take them says so. */
+  .dragging .tile:not(.over) {
+    box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
+  }
+
+  .stage-wrap {
+    display: none;
+  }
+
+  .stage-wrap.always {
+    display: block;
+    margin: 8px 0 16px;
+  }
+
+  .col-people.covered {
+    display: none;
+  }
+
+  .group-title.first {
+    margin-top: 20px;
+  }
+
+  .tiles {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+    gap: 10px;
+  }
+
+  .tile {
+    position: relative;
+    border-radius: 22px;
+    background: var(--surface);
+    box-shadow: var(--shadow);
+    transition: transform 0.35s var(--spring), background 0.15s;
+  }
+
+  .tile:hover {
+    transform: translateY(-3px);
+  }
+
+  .tile:active {
+    transform: scale(0.97);
+  }
+
+  .tile-tap {
     display: flex;
+    flex-direction: column;
     align-items: center;
-    padding-right: 8px;
-    transition: background 0.12s;
+    width: 100%;
+    height: 100%;
+    padding: 18px 8px 14px;
+    border: none;
+    border-radius: inherit;
+    background: transparent;
+    text-align: center;
   }
 
-  .person + .person {
-    border-top: 1px solid var(--line);
+  .tile-tap .cell-main {
+    flex: none;
+    width: 100%;
+    margin-top: 11px;
   }
 
-  .person .tap {
-    flex: 1;
-    min-width: 0;
-    border-top: none;
-  }
-
-  .person.over {
-    background: var(--accent-soft);
-    box-shadow: inset 0 0 0 2px var(--accent);
-  }
-
-  .dragging .person {
-    outline: 1px dashed transparent;
-  }
-
-  .drop-hint {
-    position: fixed;
-    left: 50%;
-    bottom: 24px;
-    transform: translateX(-50%);
-    padding: 10px 16px;
-    border-radius: 999px;
-    background: var(--accent);
-    color: #fff;
+  /* Device names are long, and the end is what tells them apart. */
+  .tile-tap .cell-title {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-wrap: balance;
     font-weight: 600;
-    box-shadow: 0 6px 24px rgb(0 0 0 / 0.2);
-    pointer-events: none;
-    z-index: 50;
-    white-space: nowrap;
+    line-height: 1.25;
+  }
+
+  .tile-more {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 32px;
+    height: 32px;
+    color: var(--text-3);
+  }
+
+  .tile.over {
+    background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+    box-shadow: inset 0 0 0 3px var(--accent);
+  }
+
+  .tile.over {
+    transform: scale(1.06);
   }
 
   .recent-head {
@@ -812,32 +910,8 @@
     justify-content: space-between;
   }
 
-  .empty {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    text-align: center;
-    gap: 8px;
-    padding: 12vh 24px 24px;
-  }
-
-  .empty-icon {
-    width: 64px;
-    height: 64px;
-    border-radius: 999px;
-    display: grid;
-    place-items: center;
-    background: var(--accent-soft);
-    color: var(--accent);
-    margin-bottom: 8px;
-  }
-
-  .empty h2 {
-    font-size: 20px;
-  }
-
-  .empty .btn {
-    margin-top: 12px;
+  .tiles + .module {
+    margin-top: 10px;
   }
 
   .module p {
@@ -848,8 +922,10 @@
   .hint {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 16px;
+    gap: 14px;
+    padding: 26px 22px;
+    border: 2px dashed var(--line);
+    border-radius: var(--radius);
     font-size: 14px;
   }
 
@@ -901,21 +977,38 @@
     min-width: 200px;
   }
 
-  .wide-only {
+  .wide-only,
+  .transfers.wide-only {
     display: none;
+  }
+
+  @media (max-width: 480px) {
+    .top {
+      padding-left: 16px;
+      padding-right: 10px;
+    }
+
+    .top .add {
+      padding: 0 11px;
+    }
+
+    .top .add span {
+      display: none;
+    }
   }
 
   /* Wide windows and landscape tablets: people left, transfers right. */
   @media (min-width: 900px) {
     .content {
-      max-width: 1080px;
+      max-width: 1128px;
+      padding: 0 24px calc(20px + var(--safe-bottom));
       display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
       gap: 24px;
       align-items: start;
     }
 
-    .narrow-only {
+    .transfers.narrow-only {
       display: none;
     }
 
@@ -927,10 +1020,30 @@
       display: flex;
     }
 
+    /* Everyone is on the stage here, and it stays while transfers scroll. */
+    .stage-wrap,
+    .stage-wrap.always {
+      display: block;
+      position: sticky;
+      top: 4px;
+      margin: 4px 0 0;
+      --stage-height: clamp(430px, calc(100vh - var(--titlebar) - 92px), 720px);
+    }
+
+    .col-people {
+      display: none;
+    }
+
+    .group-title.first {
+      margin-top: 8px;
+    }
+
     .send-bar {
-      justify-content: flex-end;
-      background: none;
-      padding-right: calc(24px + var(--safe-right));
+      display: none;
+    }
+
+    .transfers.wide-only {
+      display: grid;
     }
   }
 

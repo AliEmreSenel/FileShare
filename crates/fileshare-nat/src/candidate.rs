@@ -6,7 +6,6 @@ use std::{
     net::{IpAddr, SocketAddr},
 };
 
-use fileshare_core::interface::is_tunnel;
 use serde::{Deserialize, Serialize};
 
 use crate::{datagram::canonical, quic::QuicTransport, stun::NatBehaviour};
@@ -14,8 +13,9 @@ use crate::{datagram::canonical, quic::QuicTransport, stun::NatBehaviour};
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
+    /// `tunnel` is what older versions say for a VPN's.
+    #[serde(alias = "tunnel")]
     Host,
-    Tunnel,
     ServerReflexive,
     PortMapped,
     Relay,
@@ -27,7 +27,6 @@ impl Kind {
             Self::Host => 500,
             Self::PortMapped => 400,
             Self::ServerReflexive => 300,
-            Self::Tunnel => 200,
             Self::Relay => 100,
         }
     }
@@ -97,14 +96,12 @@ pub fn host_candidates(bind: SocketAddr, dual_stack: bool) -> io::Result<Vec<Can
         {
             continue;
         }
-        let kind = if is_tunnel(&interface.name, interface.is_p2p()) {
-            Kind::Tunnel
-        } else {
-            Kind::Host
-        };
         let address = canonical(SocketAddr::new(interface.ip(), bind.port()));
         if ordinary_address(address) {
-            found.push(Candidate { address, kind });
+            found.push(Candidate {
+                address,
+                kind: Kind::Host,
+            });
         }
     }
 

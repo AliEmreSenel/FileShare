@@ -143,6 +143,21 @@ pub extern "C" fn fileshare_set_network_metered(state: i32) {
     });
 }
 
+/// Called by the iOS shell with the interfaces of the networks that aren't
+/// metered, separated by commas, whenever they change.
+///
+/// # Safety
+/// `names` is null or a C string, valid during the call.
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub unsafe extern "C" fn fileshare_set_unmetered(names: *const std::ffi::c_char) {
+    if names.is_null() {
+        return;
+    }
+    let names = std::ffi::CStr::from_ptr(names).to_string_lossy();
+    fileshare_daemon::metered::set_unmetered(names.split(',').map(Into::into).collect());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

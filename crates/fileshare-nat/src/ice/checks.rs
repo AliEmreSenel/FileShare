@@ -545,7 +545,7 @@ impl HostNetworks {
         let interfaces = if_addrs::get_if_addrs().unwrap_or_default();
         let networks = candidates
             .iter()
-            .filter(|candidate| matches!(candidate.kind, Kind::Host | Kind::Tunnel))
+            .filter(|candidate| candidate.kind == Kind::Host)
             .map(|candidate| {
                 let ip = candidate.address.ip();
                 let prefix = interfaces
