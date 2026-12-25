@@ -68,19 +68,12 @@ mod with_sockets {
     use tokio::net::{lookup_host, TcpSocket, TcpStream, ToSocketAddrs};
 
     /// The interfaces to open paths over, the one the system prefers first.
-    /// Tunnels aren't among them: they run over the others. With a VPN
-    /// carrying everything there are none, so nothing goes around it.
+    /// Tunnels aren't among them: they run over the others.
     pub fn interfaces() -> Vec<Interface> {
         let all = if_addrs::get_if_addrs().unwrap_or_default();
         let internet = ["192.0.2.1:9", "[2001:db8::1]:9"].map(|a| a.parse().unwrap());
         let preferred: Vec<IpAddr> = internet.into_iter().filter_map(route_to).collect();
         let is_preferred = |ip: IpAddr| preferred.contains(&ip);
-        if all
-            .iter()
-            .any(|i| is_preferred(i.ip()) && is_tunnel(&i.name, i.is_p2p()))
-        {
-            return Vec::new();
-        }
         let mut found: Vec<Interface> = Vec::new();
         for i in &all {
             if i.is_loopback()
