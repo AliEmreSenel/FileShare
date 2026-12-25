@@ -484,7 +484,7 @@
   <div class="tiles">
     {#each all as p (p.key)}
       <div class="tile" class:over={dragOver === p.key} data-drop={p.key}>
-        <button type="button" class="tile-tap" title="Send to {p.name}" onclick={() => pickAndSend(p)}>
+        <button type="button" class="tile-tap" title={dragging ? null : `Send to ${p.name}`} onclick={() => pickAndSend(p)}>
           <Avatar name={p.name} seed={p.key} size={64} online={p.online} />
           <span class="cell-main">
             <span class="cell-title">{p.name}</span>
