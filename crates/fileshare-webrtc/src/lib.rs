@@ -21,16 +21,17 @@ use peer::make;
 
 use async_trait::async_trait;
 use fileshare_core::{
-    transport::{Address, Link, LinkInfo, Listener, Transport, LAST_RESORT},
+    transport::{Address, Link, LinkInfo, Listener, Signals, Transport, LAST_RESORT},
     Error, PeerId, Result,
 };
 use fileshare_rendezvous::client::RendezvousClient;
+use futures::{stream::unfold, Stream, StreamExt};
 use peer::Peer;
 use signal::{Candidate, Description, Signal, MAX_CANDIDATES};
 use std::{
     collections::{hash_map::Entry, HashMap},
     net::SocketAddr,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::Duration,
 };
 use tokio::{
@@ -47,6 +48,8 @@ pub const GATHER: Duration = Duration::from_millis(100);
 /// How many connections are made at the same time. Others wait.
 const MAX_CONNECTING: usize = 32;
 const MAX_INCOMING: usize = 16;
+/// How many of them one device may ask for, so that there's room for others.
+const MAX_OF_ONE: usize = 4;
 
 #[derive(Clone)]
 pub struct Config {
@@ -68,14 +71,20 @@ impl Default for Config {
     }
 }
 
+/// Where two devices agree on a connection.
 struct Rendezvous {
     authority: String,
     client: RendezvousClient,
 }
 
+/// In the place of a server's name, for devices that are connected already and
+/// agree over that.
+const SESSION: &str = "-";
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Key {
-    server: usize,
+    /// Which one, or none for a [`SESSION`].
+    server: Option<usize>,
     peer: PeerId,
     id: String,
 }
@@ -84,6 +93,7 @@ struct Inner {
     me: PeerId,
     config: Config,
     servers: Vec<Rendezvous>,
+    sessions: OnceLock<Arc<Signals>>,
     incoming: Mutex<Option<mpsc::Sender<Link>>>,
     routes: Mutex<HashMap<Key, mpsc::Sender<Signal>>>,
     permits: Arc<Semaphore>,
@@ -137,37 +147,24 @@ impl WebRtcTransport {
                 });
             }
         }
-        if servers.is_empty() || config.bind.is_empty() {
-            return Err(Error::malformed(
-                "WebRTC requires a rendezvous server and a UDP bind address",
-            ));
+        if config.bind.is_empty() {
+            return Err(Error::malformed("WebRTC requires a UDP bind address"));
         }
         let inner = Arc::new(Inner {
             me,
             config,
             servers,
+            sessions: OnceLock::new(),
             incoming: Mutex::new(None),
             routes: Mutex::new(HashMap::new()),
             permits: Arc::new(Semaphore::new(MAX_CONNECTING)),
             readers: Mutex::new(Vec::new()),
         });
         for (index, server) in inner.servers.iter().enumerate() {
-            let mut receiver = server.client.signals();
-            let weak = Arc::downgrade(&inner);
-            let task = tokio::spawn(async move {
-                while let Some((peer, value)) = receiver.recv().await {
-                    let Some(inner) = weak.upgrade() else { break };
-                    if peer == inner.me {
-                        continue;
-                    }
-                    match Signal::decode(value) {
-                        Ok(Some(signal)) => inner.dispatch(index, peer, signal),
-                        Ok(None) => {}
-                        Err(err) => tracing::debug!(%peer, %err, "rejected WebRTC signal"),
-                    }
-                }
+            let signals = unfold(server.client.signals(), |mut signals| async {
+                Some((signals.recv().await?, signals))
             });
-            inner.readers.lock().unwrap().push(task.abort_handle());
+            inner.listen(Some(index), signals);
         }
         Ok(Self(inner))
     }
@@ -176,16 +173,53 @@ impl WebRtcTransport {
         self.0
             .servers
             .iter()
-            .filter_map(|server| make_address(server, self.0.me).ok())
+            .filter_map(|server| make_address(&server.authority, &self.0.me).ok())
             .collect()
     }
 }
 
-fn make_address(server: &Rendezvous, peer: PeerId) -> Result<Address> {
-    Address::new(format!("{SCHEME}://{}/{peer}", server.authority))
+fn make_address(authority: &str, peer: &PeerId) -> Result<Address> {
+    Address::new(format!("{SCHEME}://{authority}/{peer}"))
 }
 
 impl Inner {
+    /// Take what's said at a `server`, or over a session.
+    fn listen(
+        self: &Arc<Self>,
+        server: Option<usize>,
+        signals: impl Stream<Item = (PeerId, serde_json::Value)> + Send + 'static,
+    ) {
+        let weak = Arc::downgrade(self);
+        let task = tokio::spawn(async move {
+            let mut signals = std::pin::pin!(signals);
+            while let Some((peer, value)) = signals.next().await {
+                let Some(inner) = weak.upgrade() else { break };
+                if peer == inner.me {
+                    continue;
+                }
+                match Signal::decode(value) {
+                    Ok(Some(signal)) => inner.dispatch(server, peer, signal),
+                    Ok(None) => {}
+                    Err(err) => tracing::debug!(%peer, %err, "rejected WebRTC signal"),
+                }
+            }
+        });
+        self.readers.lock().unwrap().push(task.abort_handle());
+    }
+
+    async fn say(&self, key: &Key, signal: serde_json::Value) -> Result<()> {
+        match key.server {
+            Some(server) => {
+                let client = &self.servers[server].client;
+                client.send_signal(key.peer, signal).await
+            }
+            None => {
+                let sessions = self.sessions.get().ok_or(Error::Closed)?;
+                sessions.say(key.peer, signal)
+            }
+        }
+    }
+
     fn register(self: &Arc<Self>, key: Key) -> Result<(Route, mpsc::Receiver<Signal>)> {
         let (tx, rx) = mpsc::channel(MAX_CANDIDATES + 1);
         match self.routes.lock().unwrap().entry(key.clone()) {
@@ -201,13 +235,17 @@ impl Inner {
         ))
     }
 
-    fn dispatch(self: &Arc<Self>, server: usize, peer: PeerId, signal: Signal) {
+    fn dispatch(self: &Arc<Self>, server: Option<usize>, peer: PeerId, signal: Signal) {
         let key = Key {
             server,
             peer,
             id: signal.id().to_owned(),
         };
         if let Signal::Offer(offer) = signal {
+            let of_one = |k: &&Key| k.peer == peer;
+            if self.routes.lock().unwrap().keys().filter(of_one).count() >= MAX_OF_ONE {
+                return;
+            }
             let Some(incoming) = self.incoming.lock().unwrap().clone() else {
                 return;
             };
@@ -242,11 +280,20 @@ impl Inner {
         signals: mpsc::Receiver<Signal>,
         offer: Option<Description>,
     ) -> Result<Link> {
-        let server = &self.servers[route.key.server];
-        let issued = server.client.turn_credentials().await.unwrap_or_default();
-        let ways = ice::servers(&self.config, server.client.limits(), &issued);
+        let key = &route.key;
+        // Any server that's there can say how we're reached.
+        let servers = self.servers.iter().enumerate().filter(|(n, s)| {
+            (key.server).map_or_else(|| s.client.is_connected(), |server| server == *n)
+        });
+        let mut ways = ice::servers(&self.config, None, &[]);
+        for (_, Rendezvous { client, .. }) in servers {
+            let issued = client.turn_credentials().await.unwrap_or_default();
+            for way in ice::servers(&self.config, client.limits(), &issued) {
+                ice::add(&mut ways, way);
+            }
+        }
         let peer = make(&self.config, ways).await?;
-        let attempt = negotiate(&*peer, server, &route.key, signals, offer);
+        let attempt = self.negotiate(&*peer, key, signals, offer);
         let attempt = timeout(CONNECT_TIMEOUT, attempt).await;
         let relayed = match attempt.map_err(|_| Error::Timeout).and_then(|r| r) {
             Ok(relayed) => relayed,
@@ -258,9 +305,10 @@ impl Inner {
                 return Err(err);
             }
         };
+        let server = key.server.map(|n| &*self.servers[n].authority);
         let info = LinkInfo {
             transport: SCHEME.into(),
-            remote: make_address(server, route.key.peer)?.to_string(),
+            remote: make_address(server.unwrap_or(SESSION), &key.peer)?.to_string(),
             relayed,
             via: None,
         };
@@ -269,65 +317,62 @@ impl Inner {
             info,
         })
     }
-}
 
-/// Whether the connection that came about goes through a relay.
-async fn negotiate(
-    peer: &dyn Peer,
-    server: &Rendezvous,
-    key: &Key,
-    mut signals: mpsc::Receiver<Signal>,
-    offer: Option<Description>,
-) -> Result<bool> {
-    let outbound = offer.is_none();
-    let sdp = peer.describe(offer.map(|offer| offer.sdp)).await?;
-    let description = Description {
-        id: key.id.clone(),
-        sdp,
-    };
-    let signal = if outbound {
-        Signal::Offer(description)
-    } else {
-        Signal::Answer(description)
-    };
-    server
-        .client
-        .send_signal(key.peer, signal.encode()?)
-        .await?;
+    /// Whether the connection that came about goes through a relay.
+    async fn negotiate(
+        &self,
+        peer: &dyn Peer,
+        key: &Key,
+        mut signals: mpsc::Receiver<Signal>,
+        offer: Option<Description>,
+    ) -> Result<bool> {
+        let outbound = offer.is_none();
+        let sdp = peer.describe(offer.map(|offer| offer.sdp)).await?;
+        let description = Description {
+            id: key.id.clone(),
+            sdp,
+        };
+        let signal = if outbound {
+            Signal::Offer(description)
+        } else {
+            Signal::Answer(description)
+        };
+        self.say(key, signal.encode()?).await?;
 
-    let mut have_remote = !outbound;
-    let mut candidates = Vec::new();
-    let mut candidate_count = 0;
-    let opened = peer.opened();
-    tokio::pin!(opened);
-    loop {
-        tokio::select! {
-            signal = signals.recv() => match signal {
-                Some(Signal::Answer(answer)) if !have_remote => {
-                    peer.answered(answer.sdp).await?;
-                    have_remote = true;
-                    for candidate in candidates.drain(..) {
-                        peer.candidate(candidate).await?;
+        let mut have_remote = !outbound;
+        let mut candidates = Vec::new();
+        let mut candidate_count = 0;
+        let opened = peer.opened();
+        tokio::pin!(opened);
+        loop {
+            tokio::select! {
+                signal = signals.recv() => match signal {
+                    Some(Signal::Answer(answer)) if !have_remote => {
+                        peer.answered(answer.sdp).await?;
+                        have_remote = true;
+                        for candidate in candidates.drain(..) {
+                            peer.candidate(candidate).await?;
+                        }
+                    }
+                    Some(Signal::Candidate(candidate)) if candidate_count < MAX_CANDIDATES => {
+                        candidate_count += 1;
+                        if have_remote {
+                            peer.candidate(candidate.ice).await?;
+                        } else {
+                            candidates.push(candidate.ice);
+                        }
+                    }
+                    Some(_) => {}
+                    None => return Err(Error::Closed),
+                },
+                ice = peer.found() => {
+                    let id = key.id.clone();
+                    if let Ok(signal) = Signal::Candidate(Candidate { id, ice }).encode() {
+                        self.say(key, signal).await?;
                     }
                 }
-                Some(Signal::Candidate(candidate)) if candidate_count < MAX_CANDIDATES => {
-                    candidate_count += 1;
-                    if have_remote {
-                        peer.candidate(candidate.ice).await?;
-                    } else {
-                        candidates.push(candidate.ice);
-                    }
-                }
-                Some(_) => {}
-                None => return Err(Error::Closed),
-            },
-            ice = peer.found() => {
-                let id = key.id.clone();
-                if let Ok(signal) = Signal::Candidate(Candidate { id, ice }).encode() {
-                    server.client.send_signal(key.peer, signal).await?;
-                }
+                relayed = &mut opened => return relayed,
             }
-            relayed = &mut opened => return relayed,
         }
     }
 }
@@ -354,14 +399,13 @@ impl Transport for WebRtcTransport {
         if peer == self.0.me {
             return Err(Error::malformed("cannot dial our own WebRTC address"));
         }
-        let server = self
-            .0
-            .servers
-            .iter()
-            .position(|server| server.authority == authority)
-            .ok_or_else(|| {
-                Error::NotFound("no configured WebRTC rendezvous for this address".into())
-            })?;
+        let mut servers = self.0.servers.iter();
+        let server = servers.position(|server| server.authority == authority);
+        if server.is_none() && authority != SESSION {
+            return Err(Error::NotFound(
+                "no configured WebRTC rendezvous for this address".into(),
+            ));
+        }
         let _turn = self.0.permits.acquire().await;
         let mut id = [0; 16];
         getrandom::fill(&mut id).map_err(|err| Error::Other(err.to_string()))?;
@@ -371,6 +415,19 @@ impl Transport for WebRtcTransport {
             id: hex::encode(id),
         })?;
         self.0.connect(route, rx, None).await
+    }
+
+    fn agree_over(&self, signals: Arc<Signals>) {
+        let heard = unfold(signals.listen(), |mut heard| async {
+            Some((heard.recv().await?, heard))
+        });
+        if self.0.sessions.set(signals).is_ok() {
+            self.0.listen(None, heard);
+        }
+    }
+
+    fn address_over_signals(&self, peer: &PeerId) -> Option<Address> {
+        make_address(SESSION, peer).ok()
     }
 
     /// A dial takes messages through a server and several sockets, so not

@@ -23,6 +23,9 @@ pub const MAX_TEXT: usize = 4096;
 /// Longest name of a device.
 pub const MAX_NAME: usize = 128;
 
+/// The longest message between two transports.
+const MAX_SIGNAL: usize = 64 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkRange {
     pub start: u64,
@@ -206,6 +209,13 @@ pub enum Msg {
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
     },
+    /// What a transport says to the same one of the other device, to agree on
+    /// a better connection than this (JSON). Sent only to peers whose Hello
+    /// lists "signals".
+    Signal {
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
 }
 
 impl Msg {
@@ -286,6 +296,7 @@ impl Msg {
             Msg::Packed { data, by, .. } => {
                 data.len() <= MAX_PACKED && (1..=32).contains(&by.len())
             }
+            Msg::Signal { data } => data.len() <= MAX_SIGNAL,
             _ => true,
         };
         match fits {

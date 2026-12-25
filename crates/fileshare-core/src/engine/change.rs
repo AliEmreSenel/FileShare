@@ -341,6 +341,7 @@ impl Node {
             "file-failed",
             "profile",
             "have",
+            "signals",
             FEATURE_CDC,
         ];
         let mut features = ours.map(String::from).to_vec();

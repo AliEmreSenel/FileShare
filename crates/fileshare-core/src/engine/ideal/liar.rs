@@ -434,6 +434,9 @@ impl Side {
         });
         lies.push(Msg::Ping { n: PROBE_PING });
         lies.push(Msg::Pong { n: u64::MAX });
+        lies.extend([&b"{}"[..], b"\xff", b""].map(|data| Msg::Signal {
+            data: data.to_vec(),
+        }));
         if told.is_none() {
             // Its offer, others that nobody can take, and one that isn't its own.
             let bad = |path: &str, size| vec![entry(path, size, [7; 32])];

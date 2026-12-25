@@ -2746,6 +2746,7 @@ dependencies = [
  "bytes",
  "fileshare-core",
  "fileshare-rendezvous",
+ "futures",
  "getrandom 0.3.4",
  "hex",
  "serde",

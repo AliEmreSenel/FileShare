@@ -2,7 +2,7 @@
 //! it. Devices find each other, and a relay among them, by themselves.
 #![cfg(all(feature = "discovery-mainline", feature = "rendezvous"))]
 
-use fileshare_core::{manifest::TransferId, store::Status};
+use fileshare_core::{engine::TransferSummary, manifest::TransferId, store::Status};
 use fileshare_daemon::{start_embedded, DaemonOptions, EmbeddedDaemon};
 use fileshare_ipc::Backend;
 use serde_json::json;
@@ -40,13 +40,14 @@ async fn device(dir: &Path, name: &str, dht: &[String], settings: &str) -> Embed
     start_embedded(options).await.unwrap()
 }
 
-async fn status(b: &dyn Backend, id: TransferId) -> Option<Status> {
+async fn transfer(b: &dyn Backend, id: TransferId) -> Option<TransferSummary> {
     let all = b.transfers_list().await.unwrap();
-    all.into_iter().find(|t| t.id == id).map(|t| t.status)
+    all.into_iter().find(|t| t.id == id)
 }
 
-/// Two devices that can't reach each other in any way, and know nothing but
-/// each other's key. A third one offers to relay, to whoever finds it.
+/// Two devices that know nothing but each other's key, and no address where
+/// they'd be reached. A third one offers to relay, to whoever finds it. Once
+/// they're connected through it, they agree on a direct connection.
 #[tokio::test(flavor = "multi_thread")]
 async fn devices_and_relays_are_found_by_themselves() {
     let net = mainline::Testnet::builder(5).build().unwrap();
@@ -63,23 +64,35 @@ async fn devices_and_relays_are_found_by_themselves() {
         access = \"open\"";
     let alone = "[transports]
         tcp = false
-        webrtc = false
         [relay]
         find_relays = true";
     let relay = device(tmp.path(), "relay", dht(0), relay).await;
     let from = device(tmp.path(), "from", dht(1), alone).await;
     let to = device(tmp.path(), "to", dht(2), alone).await;
 
-    let file = tmp.path().join("hello.txt");
-    std::fs::write(&file, "without a server").unwrap();
+    // Enough that the relay needs some seconds for it.
+    let number = |n: u32| n.wrapping_mul(0x9e37_79b9).to_le_bytes();
+    let data: Vec<u8> = (0..10 << 20).flat_map(number).collect();
+    let file = tmp.path().join("hello");
+    std::fs::write(&file, &data).unwrap();
     let whom = to.backend.status().await.unwrap().peer_id.to_string();
     let id = from.backend.send(whom, vec![file], None).await.unwrap();
+    let mut ways = Vec::new();
     let done = async {
-        while status(&*to.backend, id).await != Some(Status::AwaitingDecision) {
+        while transfer(&*to.backend, id).await.is_none() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         to.backend.accept(id, None, None).await.unwrap();
-        while status(&*from.backend, id).await != Some(Status::Completed) {
+        loop {
+            let t = transfer(&*from.backend, id).await.unwrap();
+            for p in t.paths.iter().map(|p| (p.transport.clone(), p.relayed)) {
+                if !ways.contains(&p) {
+                    ways.push(p);
+                }
+            }
+            if t.status == Status::Completed {
+                return;
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     };
@@ -90,8 +103,10 @@ async fn devices_and_relays_are_found_by_themselves() {
     };
     let (relay_is, to_is) = (seen(&relay).await, seen(&to).await);
     assert!(done.is_ok(), "relay: {relay_is:#}\nto: {to_is:#}");
-    let got = tmp.path().join("to/got/hello.txt");
-    assert_eq!(std::fs::read_to_string(got).unwrap(), "without a server");
+    let got = std::fs::read(tmp.path().join("to/got/hello")).unwrap();
+    assert!(got == data);
+    assert!(ways[0].1, "{ways:?}");
+    assert!(ways.contains(&("webrtc".into(), false)), "{ways:?}");
     assert_eq!(
         to_is["using"][0].as_str().map(|u| &u[..16]),
         Some("wss://127.0.0.1:")

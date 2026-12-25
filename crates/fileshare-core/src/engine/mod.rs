@@ -54,7 +54,7 @@ use crate::{
         Bitmap, FilePriority, FsStore, PeerEntry, PendingSend, RateLimits, StateStore, Status,
         TransferRecord,
     },
-    transport::{Address, Link, LinkInfo, Transport, TransportSet},
+    transport::{Address, Link, LinkInfo, Signals, Transport, TransportSet},
     wire::{
         ChunkRange, Control, ErrorCode, Msg, OfferReply, PauseWhy, Role, MAX_HASHES_PER_MSG,
         MAX_RANGES,
@@ -72,7 +72,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, AtomicU8, Ordering},
-        Arc, Mutex, RwLock,
+        Arc, Mutex, RwLock, Weak,
     },
     time::Duration,
 };
@@ -265,6 +265,7 @@ impl NodeBuilder {
     pub async fn start(self) -> Result<Node> {
         let node = self.build()?;
         for t in node.inner.transports.all().to_vec() {
+            t.agree_over(node.inner.signals.clone());
             match t.listen().await {
                 Ok(l) => node.spawn_listener(l),
                 Err(Error::Unsupported(_)) => {}
@@ -329,7 +330,14 @@ impl NodeBuilder {
         }
         let mut shown = Shown::default();
         state.transfers.values().for_each(|t| shown.add(t));
-        let inner = Arc::new(Inner {
+        let inner = Arc::new_cyclic(|inner: &Weak<Inner>| Inner {
+            signals: Arc::new(Signals::new({
+                let inner = inner.clone();
+                move |to, what| {
+                    let inner = inner.upgrade().ok_or(Error::Closed)?;
+                    Node { inner }.signal(to, &what)
+                }
+            })),
             display_name: RwLock::new(self.cfg.display_name.clone()),
             download_dir: RwLock::new(self.cfg.download_dir.clone()),
             policy: self.policy.unwrap_or_else(|| {
@@ -371,6 +379,7 @@ pub struct Node {
 }
 
 struct Inner {
+    signals: Arc<Signals>,
     identity: Identity,
     cfg: NodeConfig,
     changers: Arc<Changers>,
@@ -1499,6 +1508,15 @@ impl Node {
         }
     }
 
+    fn signal(&self, to: PeerId, what: &serde_json::Value) -> Result<()> {
+        let data = what.to_string().into_bytes();
+        let st = self.inner.st.lock().unwrap();
+        let session = st.sessions(&to).iter().find(|s| s.feats.has(FEAT_SIGNALS));
+        let session = session.ok_or(Error::Closed)?;
+        session.ctl.send(Msg::Signal { data });
+        Ok(())
+    }
+
     /// Open the paths that are missing to a device that is connected already.
     async fn add_paths(&self, peer: PeerId) {
         let source = self.inner.cfg.interfaces;
@@ -1523,6 +1541,18 @@ impl Node {
             st.peers.get(&peer).map(|e| e.addresses.clone())
         };
         let mut addrs = known.unwrap_or_default();
+        // What we can agree on here needs no server for it.
+        let agreeing = {
+            let st = self.inner.st.lock().unwrap();
+            let mut sessions = st.sessions(&peer).iter();
+            sessions.any(|s| s.feats.has(FEAT_SIGNALS))
+        };
+        for t in self.inner.transports.all().iter().filter(|_| agreeing) {
+            if let Some(address) = t.address_over_signals(&peer) {
+                addrs.retain(|a| a.scheme() != address.scheme());
+                addrs.push(address);
+            }
+        }
         // The best relays first: there may not be room for all.
         addrs.sort_by_key(|a| std::cmp::Reverse(self.inner.transports.address_priority(a)));
         let wants = wanted(Some(&addrs));
@@ -1824,6 +1854,9 @@ impl Node {
                 if features.iter().any(|f| f == "pause-failed") {
                     bits |= FEAT_PAUSE_FAILED;
                 }
+                if features.iter().any(|f| f == "signals") {
+                    bits |= FEAT_SIGNALS;
+                }
                 let there = features.iter().filter_map(|f| change::feature(f));
                 *ctx.feats.changers.lock().unwrap() = there.collect();
                 let known = ctx.feats.bits.swap(bits, Ordering::Relaxed) & FEAT_KNOWN != 0;
@@ -1834,6 +1867,12 @@ impl Node {
                     // It can say hello as often as it likes.
                     true => ctx.ctl.reply(m),
                 });
+            }
+            Msg::Signal { data } => {
+                // One nobody here knows of isn't worth the session.
+                if let Ok(what) = serde_json::from_slice(&data) {
+                    self.inner.signals.heard(ctx.peer, what);
+                }
             }
             Msg::Ping { n } => {
                 ctx.ctl.reply(Msg::Pong { n });
@@ -4992,6 +5031,7 @@ const FEAT_HAVE: u8 = 2;
 const FEAT_CDC: u8 = 4;
 const FEAT_PAUSE_WHY: u8 = 8;
 const FEAT_PAUSE_FAILED: u8 = 16;
+const FEAT_SIGNALS: u8 = 32;
 
 /// A pause, with as much of the reason as a peer with `feats` can read.
 fn pause_control(why: PauseWhy, feats: u8) -> Control {

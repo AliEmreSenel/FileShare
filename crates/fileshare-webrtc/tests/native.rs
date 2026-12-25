@@ -5,17 +5,19 @@ use fileshare_core::{
     crypto::noise::{NoiseXxAesGcm, SUITE_AESGCM},
     engine::{events::Event, AcceptOptions, NodeBuilder, NodeConfig, SendOptions},
     store::Status,
-    transport::{Address, AsyncLink, Link, Listener, Transport},
-    Identity, Result,
+    transport::{Address, AsyncLink, Link, Listener, Signals, Transport},
+    Identity, PeerId, Result,
 };
 use fileshare_rendezvous::client::RendezvousClient;
 use fileshare_webrtc::{Config, WebRtcTransport};
+use serde_json::Value;
 use std::{
+    collections::HashMap,
     io,
     pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex, MutexGuard,
     },
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -239,6 +241,52 @@ async fn ways_found_late_hold_up_nothing() {
     assert!(late.contains("192.0.2.7 4660 typ srflx"), "{late}");
     dial.abort();
     hub.abort();
+}
+
+/// Devices that are connected need nobody else to agree on a better way. One
+/// that asks without end leaves room for others.
+#[tokio::test]
+async fn agreed_over_the_connection_there_is() {
+    type Said = Arc<Mutex<Vec<(PeerId, PeerId, Value)>>>;
+    let (said, all) = (Said::default(), Arc::new(Mutex::new(HashMap::new())));
+    let device = || {
+        let me = Identity::generate().peer_id();
+        let config = Config {
+            bind: vec!["127.0.0.1:0".parse().unwrap()],
+            ..Config::default()
+        };
+        let rtc = WebRtcTransport::new(me, vec![], config).unwrap();
+        let (said, others) = (said.clone(), all.clone());
+        let signals = Arc::new(Signals::new(move |to, what: Value| {
+            said.lock().unwrap().push((me, to, what.clone()));
+            let others: MutexGuard<HashMap<PeerId, Arc<Signals>>> = others.lock().unwrap();
+            others.get(&to).map(|to| to.heard(me, what));
+            Ok(())
+        }));
+        rtc.agree_over(signals.clone());
+        all.lock().unwrap().insert(me, signals);
+        (rtc, me)
+    };
+    let ((a, _), (b, to), (_, loud)) = (device(), device(), device());
+    let mut incoming = b.listen().await.unwrap();
+    let to_b = a.address_over_signals(&to).unwrap();
+
+    let (out, came) = tokio::join!(a.dial(&to_b), incoming.accept());
+    assert!(!out.unwrap().info.relayed && !came.unwrap().info.relayed);
+
+    let mut offer = said.lock().unwrap()[0].2.clone();
+    let id = offer["signal"]["offer"]["id"].take();
+    let id = id.as_str().unwrap().to_owned();
+    for n in 10..99 {
+        offer["signal"]["offer"]["id"] = format!("{}{n}", &id[2..]).into();
+        all.lock().unwrap()[&to].heard(loud, offer.clone());
+    }
+    sleep(Duration::from_millis(100)).await;
+    let both = async { tokio::join!(a.dial(&to_b), incoming.accept()) };
+    let (out, came) = timeout(Duration::from_secs(2), both).await.unwrap();
+    assert!(out.is_ok() && came.is_ok());
+    let answer = |s: &&(PeerId, PeerId, Value)| s.1 == loud && s.2["signal"]["answer"].is_object();
+    assert_eq!(said.lock().unwrap().iter().filter(answer).count(), 4);
 }
 
 struct DropFirst {

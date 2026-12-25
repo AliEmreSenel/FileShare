@@ -5,7 +5,7 @@
 //! every transport, so new ones (QUIC, WebRTC, relays, Bluetooth ...)
 //! plug in by implementing [`Transport`] and registering it on the node.
 
-use crate::{interface::Interface, Error, Result};
+use crate::{interface::Interface, Error, PeerId, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -15,7 +15,10 @@ use std::{
     sync::{Arc, Mutex},
     task::{Context, Poll},
 };
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    sync::mpsc,
+};
 
 /// A transport address: `scheme://rest`, e.g. `quic://1.2.3.4:4433`,
 /// `tcp://[::1]:7000`, `relay+wss://relay.example/r/<peer>`, `mem://alice`.
@@ -156,6 +159,48 @@ pub const LAST_RESORT: i32 = -1000;
 /// Transport name and address scheme of Bluetooth LE links.
 pub const BLE: &str = "ble";
 
+/// What a transport says to the same one of another device over a connection
+/// they have, to agree on a better one. It needs nobody else for that.
+pub struct Signals {
+    say: Box<Say>,
+    heard: Mutex<Vec<mpsc::Sender<(PeerId, serde_json::Value)>>>,
+}
+
+type Say = dyn Fn(PeerId, serde_json::Value) -> Result<()> + Send + Sync;
+
+impl Signals {
+    pub fn new(
+        say: impl Fn(PeerId, serde_json::Value) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            say: Box::new(say),
+            heard: Mutex::default(),
+        }
+    }
+
+    /// Fails if there's no connection to `to`, or it doesn't know of these.
+    pub fn say(&self, to: PeerId, what: serde_json::Value) -> Result<()> {
+        (self.say)(to, what)
+    }
+
+    /// Everything that's said to us, by devices that are who they say.
+    pub fn listen(&self) -> mpsc::Receiver<(PeerId, serde_json::Value)> {
+        let (tx, rx) = mpsc::channel(256);
+        self.heard.lock().unwrap().push(tx);
+        rx
+    }
+
+    /// Tell everyone who listens what `from` said.
+    pub fn heard(&self, from: PeerId, what: serde_json::Value) {
+        let mut heard = self.heard.lock().unwrap();
+        heard.retain(|to| !to.is_closed());
+        for to in heard.iter() {
+            // Whoever says more than can be dealt with has to say it again.
+            let _ = to.try_send((from, what.clone()));
+        }
+    }
+}
+
 #[async_trait]
 pub trait Transport: Send + Sync + 'static {
     /// Stable identifier, e.g. "quic", "tcp", "relay-ws".
@@ -167,6 +212,13 @@ pub trait Transport: Send + Sync + 'static {
     async fn dial_from(&self, _addr: &Address, _from: &Interface) -> Result<Link> {
         let why = format!("{} can't choose an interface", self.name());
         Err(Error::Unsupported(why))
+    }
+    /// For transports that two devices have to agree on: with these they can
+    /// once they're connected in some other way.
+    fn agree_over(&self, _signals: Arc<Signals>) {}
+    /// The address of a device for which that is all it takes.
+    fn address_over_signals(&self, _peer: &PeerId) -> Option<Address> {
+        None
     }
     /// Start accepting inbound links. Transports that cannot listen (pure
     /// clients) return `Unsupported`.
