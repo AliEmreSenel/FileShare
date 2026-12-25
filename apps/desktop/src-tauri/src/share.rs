@@ -9,7 +9,7 @@
 //! ```text
 //! <inbox>/<batch>/            one directory per share
 //! <inbox>/<batch>/<items…>    the shared files and folders
-//! <inbox>/<batch>/.fileshare-share.json   optional: {"to": "<contact key>"}
+//! <inbox>/<batch>/.fileshare-share.json   optional: {"to": "<contact key>", "failed": 2}
 //! <inbox>/<batch>/.ready      written last; batches without it are still being copied
 //! ```
 //!
@@ -39,12 +39,16 @@ pub struct SharedBatch {
     pub paths: Vec<String>,
     #[serde(default)]
     pub to: Option<String>,
+    /// How many more there were that couldn't be read.
+    #[serde(default)]
+    pub failed: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct BatchMeta {
-    #[serde(default)]
     to: Option<String>,
+    failed: u32,
 }
 
 /// Arguments from a launcher, split into `fileshare://` links and local paths.
@@ -133,12 +137,10 @@ pub fn drain_inbox(inbox: &Path, staging: &Path) -> Vec<SharedBatch> {
 
 /// The items of a staged batch directory.
 fn read_batch(dir: &Path) -> Option<SharedBatch> {
-    let to = std::fs::read(dir.join(META_FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<BatchMeta>(&b).ok())
-        .and_then(|m| m.to)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let meta = std::fs::read(dir.join(META_FILE)).ok();
+    let meta = meta.and_then(|b| serde_json::from_slice::<BatchMeta>(&b).ok());
+    let BatchMeta { to, failed } = meta.unwrap_or_default();
+    let to = to.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let mut paths: Vec<String> = std::fs::read_dir(dir)
         .ok()?
         .filter_map(|e| e.ok())
@@ -151,9 +153,11 @@ fn read_batch(dir: &Path) -> Option<SharedBatch> {
     paths.sort();
     if paths.is_empty() {
         let _ = std::fs::remove_dir_all(dir);
-        return None;
+        if failed == 0 {
+            return None;
+        }
     }
-    Some(SharedBatch { paths, to })
+    Some(SharedBatch { paths, to, failed })
 }
 
 /// File next to the inbox listing contacts for direct-share suggestions
@@ -276,8 +280,17 @@ mod tests {
         std::fs::create_dir_all(&pending).unwrap();
         std::fs::write(pending.join("half.bin"), b"..").unwrap();
 
-        let got = drain_inbox(&inbox, &staging);
-        assert_eq!(got.len(), 1);
+        // One where nothing could be read: that's to be said.
+        let failed = inbox.join("b3");
+        std::fs::create_dir_all(&failed).unwrap();
+        std::fs::write(failed.join(META_FILE), br#"{"failed":2}"#).unwrap();
+        std::fs::write(failed.join(READY_MARKER), b"").unwrap();
+
+        let mut got = drain_inbox(&inbox, &staging);
+        got.sort_by_key(|b| b.failed);
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[1].failed, got[1].paths.len()), (2, 0));
+        assert!(!staging.join("b3").exists());
         assert_eq!(got[0].to.as_deref(), Some("peer-key"));
         assert_eq!(
             got[0].paths,

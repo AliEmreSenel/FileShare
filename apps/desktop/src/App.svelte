@@ -454,11 +454,17 @@
     return document.elementFromPoint(pos.x, pos.y)?.closest<HTMLElement>('[data-drop]')?.dataset.drop ?? null;
   }
 
+  /** Of what was dropped or shared. */
+  function leftOut(files: number) {
+    if (files > 0) notify('error', `Couldn't read ${files === 1 ? 'a file' : `${files} files`}, so ${files === 1 ? "it's" : "they're"} left out.`);
+  }
+
   /** Open the send sheet for files shared from another app or the OS. */
   async function openShared() {
     const batches = await api.takePendingShare().catch(() => []);
-    if (batches.length === 0) return;
+    leftOut(batches.reduce((n, b) => n + (b.failed ?? 0), 0));
     const paths = batches.flatMap((b) => b.paths);
+    if (paths.length === 0) return;
     const key = [...batches].reverse().find((b) => b.to)?.to ?? null;
     const to = key ? (everyone.find((x) => x.key === key || x.peer?.peer === key) ?? null) : null;
     if (sheet?.kind === 'offer') {
@@ -506,6 +512,7 @@
           const to = key === dragOver ? (shown.everyone.find((x) => x.key === key) ?? null) : null;
           dragging = false;
           dragOver = null;
+          leftOut(p.failed ?? 0);
           if (p.paths.length === 0) return;
           // On a person: send right away. Anywhere else: choose who.
           if (to) void sendDropped(to, p.paths);

@@ -289,8 +289,10 @@ async function listenDrops(cb: (p: DragDrop) => void) {
     if (!e.dataTransfer?.types.includes('Files')) return;
     e.preventDefault();
     const at = position(e);
-    const paths = await dropped(e.dataTransfer).then(pathsOf).catch(() => []);
-    cb({ type: 'drop', paths, position: at });
+    const [paths, failed] = await dropped(e.dataTransfer)
+      .then(pathsOf)
+      .then((paths) => [paths, 0] as const, () => [[], 1] as const);
+    cb({ type: 'drop', paths: [...paths], position: at, failed });
   };
   window.addEventListener('dragover', over);
   window.addEventListener('dragleave', leave);
@@ -306,6 +308,8 @@ async function listenDrops(cb: (p: DragDrop) => void) {
  * where web-public/sw.js left them. */
 async function takeShared(): Promise<SharedBatch[]> {
   const params = new URLSearchParams(location.search);
+  // It couldn't be kept (sw.js).
+  const failed = params.get('share') === 'failed' ? 1 : 0;
   if (params.has('share')) history.replaceState(null, '', location.pathname + location.hash);
   const db = await new Promise<IDBDatabase>((resolve, reject) => {
     const asked = indexedDB.open('fileshare-share', 1);
@@ -321,7 +325,7 @@ async function takeShared(): Promise<SharedBatch[]> {
     change.onerror = () => reject(change.error);
   }).finally(() => db.close());
   const files = batches.flatMap((b) => b.files).map(({ name, blob }) => ({ path: name, file: new File([blob], name) }));
-  return files.length > 0 ? [{ paths: await pathsOf(files), to: null }] : [];
+  return files.length + failed > 0 ? [{ paths: await pathsOf(files), to: null, failed }] : [];
 }
 
 /** What came in and isn't handed over yet, and what needs no room any more. */

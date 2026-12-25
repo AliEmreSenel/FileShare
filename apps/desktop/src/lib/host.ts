@@ -9,7 +9,7 @@ type Position = { x: number; y: number };
 export type DragDrop =
   | { type: 'enter'; paths: string[]; position: Position }
   | { type: 'over'; position: Position }
-  | { type: 'drop'; paths: string[]; position: Position }
+  | { type: 'drop'; paths: string[]; position: Position; failed?: number }
   | { type: 'leave' };
 
 export interface Host {

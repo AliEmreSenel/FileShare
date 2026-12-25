@@ -128,10 +128,7 @@ mod linux {
         sync::Arc,
         time::Duration,
     };
-    use tokio::{
-        sync::watch,
-        time::Instant,
-    };
+    use tokio::{sync::watch, time::Instant};
     use zbus::zvariant::Value;
 
     // The buttons' keys are one of these, a colon and the transfer, so an
@@ -327,7 +324,12 @@ mod linux {
             for t in all {
                 self.update(t, on).await;
             }
-            let gone: Vec<_> = self.live.keys().filter(|id| !there.contains(id)).copied().collect();
+            let gone: Vec<_> = self
+                .live
+                .keys()
+                .filter(|id| !there.contains(id))
+                .copied()
+                .collect();
             for id in gone {
                 self.close(&id).await;
             }

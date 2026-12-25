@@ -457,4 +457,6 @@ export interface IdentitiesListResponse {
 export interface SharedBatch {
   paths: string[];
   to: string | null;
+  /** How many more there were that couldn't be read. */
+  failed?: number;
 }

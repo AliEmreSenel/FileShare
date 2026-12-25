@@ -162,7 +162,10 @@ impl App {
                 Event::TransferRemoved { as_of, .. } => *as_of,
                 _ => last,
             };
-            assert!(as_of >= last, "told of something older after something newer");
+            assert!(
+                as_of >= last,
+                "told of something older after something newer"
+            );
             last = as_of;
             match e {
                 Event::OfferReceived { transfer } | Event::TransferUpdated { transfer } => {

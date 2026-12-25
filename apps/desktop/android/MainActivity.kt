@@ -22,7 +22,8 @@ import kotlin.concurrent.thread
  * scripts/android-patch.py). Adds the Android share sheet: files shared with
  * FileShare are copied into the share inbox the Rust side drains
  * (src-tauri/src/share.rs), one directory per share, marked `.ready` last.
- * A direct-share pick (a contact shortcut) goes along as `{"to": key}`.
+ * A direct-share pick (a contact shortcut) goes along as `{"to": key}`, and
+ * how many couldn't be read as `{"failed": 2}`.
  *
  * Also takes files dragged onto the app from another app (split screen):
  * the page gets `fileshare-native-drag` events with the position and, on a
@@ -34,6 +35,13 @@ import kotlin.concurrent.thread
  * lets [BleBridge] ask for the Bluetooth permissions from it.
  */
 class MainActivity : TauriActivity() {
+    companion object {
+        /** Shares that are being copied, also while the activity is made anew. */
+        private val copying: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    }
+
+    private var page: WebView? = null
+
     private fun shareInbox(): File = File(cacheDir, "share-inbox")
 
     // While on screen, start the transfer service as soon as something
@@ -64,6 +72,10 @@ class MainActivity : TauriActivity() {
             Os.setenv("FILESHARE_SHARE_INBOX", shareInbox().absolutePath, true)
         } catch (_: Throwable) {
         }
+        // Those that were cut off when the app was ended.
+        shareInbox().listFiles()?.forEach {
+            if (it.name !in copying && !File(it, ".ready").exists()) it.deleteRecursively()
+        }
         stageShare(intent)
         super.onCreate(savedInstanceState)
         NetworkBridge.holdMulticast(this)
@@ -77,6 +89,7 @@ class MainActivity : TauriActivity() {
 
     override fun onWebViewCreate(webView: WebView) {
         super.onWebViewCreate(webView)
+        page = webView
         webView.setOnDragListener { _, event -> onDrag(webView, event) }
     }
 
@@ -114,16 +127,14 @@ class MainActivity : TauriActivity() {
         thread(name = "fileshare-drop") {
             dir.mkdirs()
             val items = JSONArray()
+            var failed = 0
             for (i in 0 until clip.itemCount) {
                 val item = clip.getItemAt(i)
                 try {
                     val uri = item.uri
                     if (uri != null) {
-                        val dest = uniqueFile(dir, displayName(uri))
-                        contentResolver.openInputStream(uri)?.use { input ->
-                            dest.outputStream().use { input.copyTo(it) }
-                            items.put(JSONObject().put("path", dest.absolutePath))
-                        }
+                        val copy = copyIn(uri, dir)
+                        if (copy == null) failed++ else items.put(JSONObject().put("path", copy.absolutePath))
                     } else {
                         val text = item.coerceToText(this)?.toString()
                         if (!text.isNullOrBlank()) {
@@ -133,12 +144,17 @@ class MainActivity : TauriActivity() {
                         }
                     }
                 } catch (_: Throwable) {
+                    failed++
                 }
             }
             permissions?.release()
             if (items.length() == 0) dir.deleteRecursively()
+            val nothing = items.length() == 0 && failed == 0
             runOnUiThread {
-                postDrag(webView, if (items.length() == 0) JSONObject().put("type", "leave") else at.put("items", items))
+                postDrag(
+                    webView,
+                    if (nothing) JSONObject().put("type", "leave") else at.put("items", items).put("failed", failed)
+                )
             }
         }
     }
@@ -172,33 +188,46 @@ class MainActivity : TauriActivity() {
         setIntent(Intent(this, MainActivity::class.java))
         if (uris.isEmpty() && text.isNullOrBlank()) return
         val batch = File(shareInbox(), UUID.randomUUID().toString())
-        // Large files take a while: copy off the main thread. The app polls
-        // for finished batches for a few seconds after it comes forward.
+        copying.add(batch.name)
+        // Large files take a while: copy off the main thread, and tell the
+        // page when they're there.
         thread(name = "fileshare-share") {
-            batch.mkdirs()
-            var count = 0
-            for (uri in uris) {
-                try {
-                    val dest = uniqueFile(batch, displayName(uri))
-                    contentResolver.openInputStream(uri)?.use { input ->
-                        dest.outputStream().use { input.copyTo(it) }
-                        count++
+            try {
+                batch.mkdirs()
+                var failed = uris.count { copyIn(it, batch) == null }
+                if (uris.isEmpty() && !text.isNullOrBlank()) {
+                    try {
+                        uniqueFile(batch, "Shared text.txt").writeText(text)
+                    } catch (_: Throwable) {
+                        failed++
                     }
-                } catch (_: Throwable) {
                 }
-            }
-            if (uris.isEmpty() && !text.isNullOrBlank()) {
-                uniqueFile(batch, "Shared text.txt").writeText(text)
-                count++
-            }
-            if (count == 0) {
+                val about = JSONObject().put("failed", failed)
+                if (!to.isNullOrBlank()) about.put("to", to)
+                File(batch, ".fileshare-share.json").writeText(about.toString())
+                File(batch, ".ready").writeText("")
+            } catch (_: Throwable) {
+                // No room even for that.
                 batch.deleteRecursively()
-                return@thread
+            } finally {
+                copying.remove(batch.name)
             }
-            if (!to.isNullOrBlank()) {
-                File(batch, ".fileshare-share.json").writeText(org.json.JSONObject().put("to", to).toString())
+            runOnUiThread {
+                page?.evaluateJavascript("window.dispatchEvent(new Event('fileshare-shared'))", null)
             }
-            File(batch, ".ready").writeText("")
+        }
+    }
+
+    /** All of it, or nothing. */
+    private fun copyIn(uri: Uri, dir: File): File? {
+        val copy = uniqueFile(dir, displayName(uri))
+        try {
+            val from = contentResolver.openInputStream(uri) ?: return null
+            from.use { input -> copy.outputStream().use { input.copyTo(it) } }
+            return copy
+        } catch (_: Throwable) {
+            copy.delete()
+            return null
         }
     }
 

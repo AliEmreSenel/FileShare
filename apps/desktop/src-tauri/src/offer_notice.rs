@@ -1,7 +1,8 @@
 //! Incoming offers as notifications with Accept and Decline buttons, on
-//! every platform. A notification's ID is derived from its transfer's ID,
-//! so an answer finds its offer without state kept in between: on iOS the
-//! app may have been suspended or relaunched before the user answers.
+//! every platform. A notification's number is derived from its transfer's ID,
+//! so an answer finds its offer also if the app was relaunched before the user
+//! answers (on iOS). Its sender chose that ID, so another offer can have the
+//! same number: the answer is only for the one that was shown under it.
 //!
 //! On Linux a separate `fileshared` shows them instead, with or without the
 //! app (`fileshare_daemon::notify`); here only when the daemon runs in the app.
@@ -12,7 +13,10 @@
 
 use crate::commands::BackendService;
 use fileshare_core::{engine::TransferSummary, manifest::TransferId, store::Status};
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex, OnceLock},
+};
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_notification::{Action, ActionType, NotificationExt};
 
@@ -25,6 +29,23 @@ static TARGET: OnceLock<(AppHandle, Arc<BackendService>)> = OnceLock::new();
 
 pub fn notification_id(id: &TransferId) -> i32 {
     i32::from_be_bytes([id.0[0], id.0[1], id.0[2], id.0[3]]) & i32::MAX
+}
+
+/// Which offer was last shown under a number, since the app started.
+static SHOWN: LazyLock<Mutex<HashMap<i32, TransferId>>> = LazyLock::new(Default::default);
+
+/// Which of those `waiting` for an answer the notification with this number
+/// showed. None if that can't be told.
+fn offer_of(
+    number: i32,
+    shown: Option<TransferId>,
+    waiting: impl Iterator<Item = TransferId>,
+) -> Option<TransferId> {
+    let mut fits = waiting.filter(|id| match shown {
+        Some(shown) => *id == shown,
+        None => notification_id(id) == number,
+    });
+    fits.next().filter(|_| fits.next().is_none())
 }
 
 pub fn install(app: &AppHandle, service: Arc<BackendService>) {
@@ -54,11 +75,13 @@ pub fn install(app: &AppHandle, service: Arc<BackendService>) {
 }
 
 pub fn show(app: &AppHandle, t: &TransferSummary) {
+    let number = notification_id(&t.id);
+    SHOWN.lock().unwrap().insert(number, t.id);
     let (title, body) = fileshare_daemon::notify::offer_text(t);
     let shown = app
         .notification()
         .builder()
-        .id(notification_id(&t.id))
+        .id(number)
         .title(title)
         .body(body)
         .action_type_id(ACTION_TYPE)
@@ -71,7 +94,15 @@ pub fn show(app: &AppHandle, t: &TransferSummary) {
 
 /// The offer was answered (here or in the app): its notification goes.
 pub fn clear(app: &AppHandle, id: &TransferId) {
-    let _ = app.notification().remove_active(vec![notification_id(id)]);
+    let number = notification_id(id);
+    if SHOWN
+        .lock()
+        .unwrap()
+        .get(&number)
+        .is_none_or(|shown| shown == id)
+    {
+        let _ = app.notification().remove_active(vec![number]);
+    }
 }
 
 /// A button or tap on a notification. `notification` is its ID, when the
@@ -83,29 +114,31 @@ pub fn answer(notification: Option<i32>, action: &str) {
     let action = action.to_owned();
     tauri::async_runtime::spawn(async move {
         let offer = match notification {
-            Some(nid) => service.list_transfers().await.ok().and_then(|all| {
-                all.into_iter()
-                    .find(|t| t.status == Status::AwaitingDecision && notification_id(&t.id) == nid)
-            }),
+            Some(number) => {
+                let all = service.list_transfers().await.unwrap_or_default();
+                let waiting = all.iter().filter(|t| t.status == Status::AwaitingDecision);
+                let shown = SHOWN.lock().unwrap().get(&number).copied();
+                offer_of(number, shown, waiting.map(|t| t.id))
+            }
             None => None,
         };
         match (action.as_str(), offer) {
-            ("accept", Some(t)) => {
-                if let Err(e) = service.accept_transfer(t.id.to_string(), None, None).await {
-                    tracing::warn!(id = %t.id, "accepting from the notification failed: {e}");
+            ("accept", Some(id)) => {
+                if let Err(e) = service.accept_transfer(id.to_string(), None, None).await {
+                    tracing::warn!(%id, "accepting from the notification failed: {e}");
                 }
             }
-            ("decline", Some(t)) => {
-                if let Err(e) = service.reject_transfer(t.id.to_string(), None).await {
-                    tracing::warn!(id = %t.id, "declining from the notification failed: {e}");
+            ("decline", Some(id)) => {
+                if let Err(e) = service.reject_transfer(id.to_string(), None).await {
+                    tracing::warn!(%id, "declining from the notification failed: {e}");
                 }
             }
             ("dismiss", _) => {}
             // A tap, or a button on an offer that's gone: show the app.
             (_, offer) => {
                 crate::focus_main_window(&app);
-                if let Some(t) = offer {
-                    let _ = app.emit(OPEN_EVENT, t.id.to_string());
+                if let Some(id) = offer {
+                    let _ = app.emit(OPEN_EVENT, id.to_string());
                 }
             }
         }
@@ -137,5 +170,31 @@ mod tests {
         let mut other = [0u8; 16];
         other[3] = 7;
         assert_eq!(notification_id(&TransferId(other)), 7);
+    }
+
+    #[test]
+    fn an_answer_is_for_the_offer_that_was_shown() {
+        let [shown, same, other] = [
+            [1; 16],
+            [1, 1, 1, 1, 2, 2, 2, 2].repeat(2).try_into().unwrap(),
+            [3; 16],
+        ]
+        .map(TransferId);
+        let number = notification_id(&shown);
+        assert_eq!(number, notification_id(&same));
+        let all = [same, shown, other];
+        // Whichever are waiting, and in whatever order.
+        for which in 0..8 {
+            let waiting = |n: &usize| which & (1 << n) != 0;
+            let ids = || (0..3).filter(waiting).map(|n| all[n]);
+            for ids in [ids().collect::<Vec<_>>(), ids().rev().collect()] {
+                let known = offer_of(number, Some(shown), ids.iter().copied());
+                assert_eq!(known, ids.contains(&shown).then_some(shown));
+                // After a restart: only if there's no doubt.
+                let guessed = offer_of(number, None, ids.iter().copied());
+                let fits: Vec<_> = ids.iter().filter(|id| **id != other).collect();
+                assert_eq!(guessed, (fits.len() == 1).then(|| *fits[0]));
+            }
+        }
     }
 }

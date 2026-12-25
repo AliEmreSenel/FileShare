@@ -44,23 +44,15 @@ async function pickDestinationFolder(defaultPath?: string): Promise<string | nul
 }
 
 async function listenShared(cb: () => void): Promise<Unlisten> {
-  let timers: ReturnType<typeof setTimeout>[] = [];
-  const onVisible = () => {
-    if (document.visibilityState !== 'visible') return;
-    // Android copies large shares in the background after bringing the app
-    // forward; look again for a few seconds.
-    timers.forEach(clearTimeout);
-    timers = [0, 1500, 4000, 8000].map((ms) => setTimeout(cb, ms));
-  };
-  // Phone share sheets stage files and bring the app forward.
+  // Phone share sheets stage files and bring the app forward. Android copies
+  // them only then, and says when it's done.
+  const onVisible = () => document.visibilityState === 'visible' && cb();
   document.addEventListener('visibilitychange', onVisible);
-  const stop = () => {
-    document.removeEventListener('visibilitychange', onVisible);
-    timers.forEach(clearTimeout);
-  };
+  window.addEventListener('fileshare-shared', cb);
   const un = await listen<void>('fileshare://shared', () => cb());
   return () => {
-    stop();
+    document.removeEventListener('visibilitychange', onVisible);
+    window.removeEventListener('fileshare-shared', cb);
     un();
   };
 }
@@ -72,7 +64,7 @@ type NativeDrag =
   | { type: 'enter'; x: number; y: number }
   | { type: 'over'; x: number; y: number }
   | { type: 'leave' }
-  | { type: 'drop'; x: number; y: number; items: { path: string; bookmark?: string }[] };
+  | { type: 'drop'; x: number; y: number; items: { path: string; bookmark?: string }[]; failed?: number };
 
 function listenNativeDrag(cb: (p: DragDrop) => void): Unlisten {
   const on = (e: Event) => {
@@ -81,10 +73,10 @@ function listenNativeDrag(cb: (p: DragDrop) => void): Unlisten {
     const position = { x: d.x, y: d.y };
     if (d.type === 'enter') return cb({ type: 'enter', paths: [], position });
     if (d.type === 'over') return cb({ type: 'over', position });
-    const items = d.items;
+    const { items, failed } = d;
     void invoke<string[]>('take_dropped', { items })
       .catch(() => items.map((i) => i.path))
-      .then((paths) => cb({ type: 'drop', paths, position }));
+      .then((paths) => cb({ type: 'drop', paths, position, failed }));
   };
   window.addEventListener('fileshare-native-drag', on);
   return () => window.removeEventListener('fileshare-native-drag', on);

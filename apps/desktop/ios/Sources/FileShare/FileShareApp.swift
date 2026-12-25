@@ -284,7 +284,11 @@ enum BackgroundTime {
             }
         }
         center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { endGrace() }
+            MainActor.assumeIsolated {
+                endGrace()
+                // Ask again: iOS ended the last one, or refused it.
+                if continued == nil { requested = false }
+            }
         }
         center.addObserver(forName: UIApplication.didFinishLaunchingNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { startPolling() }
@@ -379,8 +383,15 @@ enum BackgroundTime {
                 MainActor.assumeIsolated {
                     continued = task
                     task.expirationHandler = {
-                        // iOS needs the time back: transfers pause and resume later.
-                        DispatchQueue.main.async { continued = nil }
+                        // iOS needs the time back: transfers pause and go on
+                        // later. A little is left to save where they are.
+                        task.setTaskCompleted(success: false)
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated {
+                                continued = nil
+                                if UIApplication.shared.applicationState == .background { beginGrace() }
+                            }
+                        }
                     }
                     updateContinued(progress())
                 }
@@ -392,8 +403,9 @@ enum BackgroundTime {
                 subtitle: "FileShare keeps going in the background"
             )
             request.strategy = .fail
-            // A refusal is not retried until these transfers end: iOS would
-            // refuse every second the same way. The grace period still applies.
+            // A refusal is not retried until the app comes back on screen: iOS
+            // would refuse every second the same way. The grace period still
+            // applies.
             try? BGTaskScheduler.shared.submit(request)
         }
         #endif
@@ -567,19 +579,15 @@ enum DropTarget {
             let name = provider.suggestedName.map { name in
                 url.pathExtension.isEmpty || name.hasSuffix(".\(url.pathExtension)") ? name : "\(name).\(url.pathExtension)"
             } ?? url.lastPathComponent
-            var dest = dir.appendingPathComponent(name)
-            var n = 2
-            while FileManager.default.fileExists(atPath: dest.path) {
-                let stem = (name as NSString).deletingPathExtension
-                let ext = (name as NSString).pathExtension
-                dest = dir.appendingPathComponent(ext.isEmpty ? "\(stem) \(n)" : "\(stem) \(n).\(ext)")
-                n += 1
-            }
+            // Several are read at once, and can have the same name.
+            let own = dir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            let dest = own.appendingPathComponent(name.replacingOccurrences(of: "/", with: "_"))
             do {
-                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: own, withIntermediateDirectories: true)
                 try FileManager.default.copyItem(at: url, to: dest)
                 done(["path": dest.path])
             } catch {
+                try? FileManager.default.removeItem(at: own)
                 done(nil)
             }
         }
@@ -625,11 +633,8 @@ enum DropTarget {
             group.notify(queue: .main) {
                 MainActor.assumeIsolated {
                     let found = items.compactMap { $0 }
-                    guard !found.isEmpty else {
-                        DropTarget.post(web, ["type": "leave"])
-                        return
-                    }
                     detail["items"] = found
+                    detail["failed"] = items.count - found.count
                     DropTarget.post(web, detail)
                 }
             }

@@ -236,6 +236,7 @@ impl BackendService {
         let args = std::mem::take(&mut *self.pending_shared_paths.lock().unwrap());
         if !args.is_empty() {
             out.push(crate::share::SharedBatch {
+                failed: 0,
                 paths: args,
                 to: None,
             });
