@@ -96,10 +96,10 @@ Pong, FileFailed, Profile, ChunkZ, Have, GetChunkMap, ChunkMap and Packed.
 Both ends keep to the same bounds, and one that doesn't loses the session:
 
 * A message is at most 2 MiB. The list of files of a transfer goes in one, so
-  a transfer has room for some 14,000 files with long names, up to 37,000 with
-  short ones. The sender says so when there are more.
-* All files of a transfer have at most 2^27 chunks together. Chunks are larger
-  from 4 TiB on, so that's 128 TiB.
+  it has room for some 14,000 files with long names, up to 37,000 with short
+  ones. More go in parts (see below).
+* All files on such a list have at most 2^27 chunks together. Chunks are larger
+  from 4 TiB on, so that's 128 TiB. More go in parts too.
 * Hashes and chunk maps come in lists of at most 16,384, `Request` and `Have`
   with at most 1,024 ranges.
 * A reason or error is at most 4,096 bytes, a device's name 128. The sender
@@ -143,6 +143,39 @@ replaces a nickname the user gave the contact.
   signature. The receiver requires `manifest.sender == session peer` and, if
   set, `manifest.recipient == self`. An offer it can't take it turns down with
   the reason, and the session goes on.
+
+## Transfers in parts
+
+What doesn't fit into one offer goes in parts, so there's no limit to how many
+files can be sent. Each part is a transfer like any other, with a list, a
+signature and an id of its own. After the list, its manifest has a
+`Part { first, nth, files, bytes, last }`:
+
+* `first` is the id of the first part, and `nth` how many came before this one.
+  The id of a later part is the start of
+  `BLAKE3-derive-key("fileshare v2 part", first ‖ nth u32le)`. A manifest in
+  which that isn't so is malformed.
+* `files` and `bytes` are those of all parts, counted before the first was
+  offered. That's what the receiver's user is asked about.
+* `last` is there in the last part only: how many of the files counted were gone
+  by the time it was their turn.
+
+The sender offers a part once it has the receiver's `Done` for the one before,
+and prepares it while that one is on its way. An offer that follows a part of
+which everything is there takes its place, on both sides, with what their users
+said about it: the folder, speed limits, and who paused it. The receiver doesn't
+ask its user again, as long as all parts so far are no more than a tenth over
+what they said yes to, in files or bytes. It does if they are, and a
+second yes is for all that follows. After a no or a cancel, no part follows,
+whichever part the other device heard it for. To its users it's one transfer.
+
+Between two parts both sides say that they have all of the first one, but that
+it isn't the end (`Done`, then a `Ping`, until its `Pong` arrives). That `Ping`
+is another one than for how the transfer ended. So who cancels in between knows
+which of the two the other one heard.
+
+A device that doesn't know of parts doesn't look behind the list. It gets
+transfers one after the other, and its user is asked for each.
 
 ## Transfer state machine
 

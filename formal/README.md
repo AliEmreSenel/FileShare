@@ -16,6 +16,7 @@ tries every input there is, within the limits given here.
 | What's signed for it says which module and what data in one way only, so it's never what's signed for another module or by FileShare. | Ids of 2, 3, 31 and 32 letters, 8 bytes of data | same |
 | Only modules made for a version of the interface that this FileShare has all of run. | All versions | same |
 | The chunks of a file follow each other without a gap, and end where it does. | Files of any size, in the chunk size FileShare uses and the smallest and largest allowed. In chunks of any size: files of up to 64 KiB | `fileshare-core`, `manifest.rs` |
+| As long as something is missing there's a connection to ask for it on, or something is on its way already. One that was given up on is asked only if all were, and none for more than it answers. What's stuck goes to another one that works. | Up to three connections of any speed, with anything on its way. How long a chunk takes counts as any time there is | `fileshare-core`, `engine/paths.rs` |
 | What's noted of the chunks that are there is a set: noting one changes that one only, the next one missing is the first that isn't there, and what's saved reads back as the same. | 65 to 128 chunks | `fileshare-core`, `store.rs` |
 
 Kani is slow at text and at anything with many steps. There, ordinary tests go
@@ -55,6 +56,8 @@ In every state:
 * Nothing arrives without a yes, after a no, twice, or other than it was sent.
 * A no stays a no, and what the user took off the list stays off.
 * Nobody takes a transfer for completed that isn't.
+* What an app shows is what's so. At most it doesn't know yet how much of it is
+  there by now.
 
 And once nobody does anything any more, and the devices have said what they
 wanted to:
@@ -63,6 +66,7 @@ wanted to:
   paused it, or its files are gone. It never just stands still.
 * Both agree on how it ended, which files are there, and who paused it.
 * No parts of files are left lying around.
+* The apps show all there is to show.
 
 In between, what the engine remembers to be quick is what it would find by
 looking, and there's nothing left to save of a file that's in its place.
@@ -77,6 +81,8 @@ looking, and there's nothing left to save of a file that's in its place.
 | An empty file | 869 |
 | The same over two connections at once, where one's messages overtake the other's | 174,600 |
 | Two files over two connections, and cancelling | 49,193 |
+| Two files that don't fit into one offer, so that one follows the other: all of the first row, with crashes | PARTS1 |
+| The same with pauses, files that disappear, and two connections | PARTS2 |
 
 Limits: one transfer of one or two files. Users do something only while no more
 than two messages of either side are on their way, or one with two connections.

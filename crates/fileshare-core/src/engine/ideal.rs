@@ -1618,6 +1618,11 @@ fn one_after_the_other() {
         Crash(To),
     ];
     explore_parts(&[SMALL, SMALL], &what);
+    let what = [Accept, Pause(From), Pause(To), Resume(From), Resume(To)];
+    explore_parts(&[SMALL, 0], &what);
+    explore_parts(&[0, SMALL], &[Accept, File, Retry(From), Retry(To)]);
+    let what = [Accept, Cancel(From), Cancel(To)];
+    explore_over(true, true, &[SMALL, 0], &what);
 }
 
 /// Over two connections, where one's messages overtake the other's.
