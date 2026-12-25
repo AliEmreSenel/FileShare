@@ -1,3 +1,4 @@
+use super::rendezvous::Servers;
 use crate::{
     config::DaemonConfig,
     module::{Module, Setup},
@@ -38,8 +39,11 @@ impl Module for WebRtc {
                 .collect(),
             ..Default::default()
         };
-        let servers = &cfg.discovery.rendezvous_servers;
-        match WebRtcTransport::start(servers, &setup.identity, config) {
+        // Not connections of its own: a server hands relayed links to a
+        // device's latest one, where nobody would take them.
+        let Servers(servers) = setup.shared().unwrap_or_default();
+        let servers = servers.into_iter().map(|(_, client)| client).collect();
+        match WebRtcTransport::new(setup.identity.peer_id(), servers, config) {
             Ok(webrtc) => setup.transport(webrtc),
             Err(e) => tracing::warn!("failed to start WebRTC: {e}"),
         }

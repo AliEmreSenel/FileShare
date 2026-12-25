@@ -20,9 +20,9 @@ use peer::make;
 use async_trait::async_trait;
 use fileshare_core::{
     transport::{Address, Link, LinkInfo, Listener, Transport},
-    Error, Identity, PeerId, Result,
+    Error, PeerId, Result,
 };
-use fileshare_rendezvous::client::{ClientConfig, RendezvousClient};
+use fileshare_rendezvous::client::RendezvousClient;
 use peer::Peer;
 use signal::{Description, Signal, MAX_CANDIDATES};
 use std::{
@@ -110,20 +110,7 @@ impl Drop for Route {
 pub struct WebRtcTransport(Arc<Inner>);
 
 impl WebRtcTransport {
-    /// Start signalling on the supplied rendezvous endpoints under one identity.
-    /// Must be called from a Tokio runtime.
-    pub fn start(urls: &[String], identity: &Identity, config: Config) -> Result<Self> {
-        let mut clients = Vec::new();
-        for url in urls {
-            match RendezvousClient::start(ClientConfig::new(url.clone()), identity.clone()) {
-                Ok(client) => clients.push(client),
-                Err(err) => tracing::warn!(%err, "invalid WebRTC rendezvous endpoint"),
-            }
-        }
-        Self::new(identity.peer_id(), clients, config)
-    }
-
-    /// Reuse existing rendezvous connections authenticated as `me`.
+    /// Signal over these connections, logged in as `me`.
     /// Must be called from a Tokio runtime.
     pub fn new(me: PeerId, clients: Vec<RendezvousClient>, config: Config) -> Result<Self> {
         let mut servers: Vec<Rendezvous> = Vec::new();

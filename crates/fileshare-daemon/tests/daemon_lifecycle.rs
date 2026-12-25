@@ -687,3 +687,37 @@ async fn modules_connect_fileshare_devices_and_sign_for_this_one() {
     assert!(peer.verify(b"me", &sig).is_err());
     daemons.iter().for_each(|d| d.shutdown());
 }
+
+/// A server hands relayed links to a device's latest connection, so all that
+/// goes through a server has to share one.
+#[tokio::test]
+async fn one_connection_per_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("daemon.toml");
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    std::fs::write(
+        &cfg,
+        format!(
+            "[discovery]\nlan = false\nbluetooth = false\nrendezvous_servers = [\"ws://{addr}/v2/ws\"]\n\n\
+             [transports]\nwebrtc = true\nstun_servers = []\n[mailbox]\nenabled = true\n"
+        ),
+    )
+    .unwrap();
+    let _daemon = fileshare_daemon::start_embedded(fileshare_daemon::DaemonOptions {
+        config_path: cfg,
+        state_dir: Some(dir.path().join("state")),
+        download_dir: Some(dir.path().join("downloads")),
+        socket: None,
+        tcp_bind: Some("127.0.0.1:0".into()),
+        display_name: None,
+        keychain: false,
+        bundled_modules: None,
+    })
+    .await
+    .unwrap();
+    // It doesn't answer, so nobody gives up and connects again either.
+    let _first = server.accept().await.unwrap();
+    let second = tokio::time::timeout(Duration::from_millis(700), server.accept()).await;
+    assert!(second.is_err(), "another connection to the same server");
+}
