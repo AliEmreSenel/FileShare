@@ -169,6 +169,11 @@
   /** There's something to show about them. */
   const hasMore = (p: Person) => p.kind === 'device' || !!p.module?.contact || !!p.module?.actions.length;
   $: everyone = [...people, ...nearbyPeople, ...sections.flatMap((s) => s.people)];
+  $: lists = { people, nearbyPeople, sections, everyone };
+  /** What the window lists. It stays as it was while files are dragged: nobody
+   * may move, or the drop goes to someone else. */
+  let shown: typeof lists;
+  $: if (!dragging) shown = lists;
 
   // ---- transfers ----------------------------------------------------------
 
@@ -395,15 +400,7 @@
   }
 
   function personAt(pos: { x: number; y: number }): string | null {
-    const scale = window.devicePixelRatio || 1;
-    for (const [x, y] of [
-      [pos.x, pos.y],
-      [pos.x / scale, pos.y / scale],
-    ]) {
-      const key = document.elementFromPoint(x, y)?.closest<HTMLElement>('[data-drop]')?.dataset.drop;
-      if (key) return key;
-    }
-    return null;
+    return document.elementFromPoint(pos.x, pos.y)?.closest<HTMLElement>('[data-drop]')?.dataset.drop ?? null;
   }
 
   /** Open the send sheet for files shared from another app or the OS. */
@@ -450,7 +447,9 @@
           dragging = false;
           dragOver = null;
         } else if (p.type === 'drop') {
-          const to = everyone.find((x) => x.key === personAt(p.position)) ?? null;
+          const key = personAt(p.position);
+          // Only whom the window said it goes to. If something moved after all, ask.
+          const to = key === dragOver ? (shown.everyone.find((x) => x.key === key) ?? null) : null;
           dragging = false;
           dragOver = null;
           if (p.paths.length === 0) return;
@@ -561,15 +560,15 @@
           {/each}
         </div>
       {/if}
-      <div class="stage-wrap" class:always={everyone.length === 0}>
+      <div class="stage-wrap" class:always={shown.everyone.length === 0}>
         <Stage
-          people={everyone}
+          people={shown.everyone}
           {dragging}
           over={dragOver}
           {canPickFolder}
           {about}
           {hasMore}
-          {sections}
+          sections={shown.sections}
           onModulesChanged={loadModules}
           onNotify={notify}
           onSend={pickAndSend}
@@ -577,17 +576,17 @@
           onAdd={() => (sheet = { kind: 'add' })}
         />
       </div>
-      <section class="col-people" class:covered={everyone.length === 0}>
-        {#if people.length > 0}
+      <section class="col-people" class:covered={shown.everyone.length === 0}>
+        {#if shown.people.length > 0}
           <h3 class="group-title first">People</h3>
-          {@render tiles(people)}
+          {@render tiles(shown.people)}
         {/if}
-        {#if nearbyPeople.length > 0}
+        {#if shown.nearbyPeople.length > 0}
           <h3 class="group-title">Nearby</h3>
-          {@render tiles(nearbyPeople)}
+          {@render tiles(shown.nearbyPeople)}
         {/if}
 
-        {#each sections as s (s.id)}
+        {#each shown.sections as s (s.id)}
           <h3 class="group-title">{s.name}</h3>
           {#if s.people.length > 0}{@render tiles(s.people)}{/if}
           {#if s.actions.length + s.notes.length > 0}
@@ -731,9 +730,9 @@
   />
 {/if}
 
-{#if dragging && everyone.length > 0}
+{#if dragging && shown.everyone.length > 0}
   <DropTray
-    over={dragOver ? (everyone.find((x) => x.key === dragOver)?.name ?? null) : null}
+    over={dragOver ? (shown.everyone.find((x) => x.key === dragOver)?.name ?? null) : null}
   />
 {/if}
 

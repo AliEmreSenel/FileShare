@@ -256,6 +256,7 @@ export function listenOpenOffer(cb: (id: string) => void): Promise<UnlistenFn> {
   return listen<string>('fileshare://open-offer', (event) => cb(event.payload));
 }
 
+/** Positions are in CSS pixels. */
 export type DragDropPayload =
   | { type: 'enter'; paths: string[]; position: { x: number; y: number } }
   | { type: 'over'; position: { x: number; y: number } }
@@ -287,6 +288,13 @@ function listenNativeDrag(cb: (payload: DragDropPayload) => void): UnlistenFn {
   return () => window.removeEventListener('fileshare-native-drag', on);
 }
 
+/** Tauri calls every position physical, but only Windows reports it that way:
+ * macOS and Linux give CSS pixels. Guessing would find someone else. */
+function cssPosition({ x, y }: { x: number; y: number }): { x: number; y: number } {
+  const scale = /Windows/i.test(navigator.userAgent) ? window.devicePixelRatio || 1 : 1;
+  return { x: x / scale, y: y / scale };
+}
+
 export async function listenDragDrop(cb: (payload: DragDropPayload) => void): Promise<UnlistenFn> {
   if (isWeb) return webDragDrop(cb);
   // Tauri reports drops on desktop; on iOS and Android the shell does.
@@ -294,11 +302,11 @@ export async function listenDragDrop(cb: (payload: DragDropPayload) => void): Pr
   const desktop = await getCurrentWebview().onDragDropEvent((event) => {
     const p = event.payload;
     if (p.type === 'enter') {
-      cb({ type: 'enter', paths: p.paths, position: p.position });
+      cb({ type: 'enter', paths: p.paths, position: cssPosition(p.position) });
     } else if (p.type === 'over') {
-      cb({ type: 'over', position: p.position });
+      cb({ type: 'over', position: cssPosition(p.position) });
     } else if (p.type === 'drop') {
-      cb({ type: 'drop', paths: p.paths, position: p.position });
+      cb({ type: 'drop', paths: p.paths, position: cssPosition(p.position) });
     } else {
       cb({ type: 'leave' });
     }
