@@ -8,7 +8,7 @@
 
 use crate::{
     id::PeerId,
-    manifest::{Hash, Part, Place, SignedManifest, TransferId},
+    manifest::{Hash, Manifest, Part, Place, SignedManifest, TransferId},
     transport::Address,
     wire::Role,
     Error, Result,
@@ -230,6 +230,14 @@ impl TransferRecord {
     /// The receiver said yes to this file. `accepted` is in order.
     pub fn wants(&self, file: u32) -> bool {
         self.accepted.binary_search(&file).is_ok()
+    }
+
+    /// Which device's of ours it is, if its manifest says so.
+    pub fn owner(&self, manifest: &Manifest) -> Option<PeerId> {
+        match self.role {
+            Role::Sender => Some(manifest.sender),
+            Role::Receiver => manifest.recipient,
+        }
     }
 }
 
@@ -471,13 +479,24 @@ pub struct NextPart {
 /// Directory-backed store: `<root>/transfers/<id>/...`, `<root>/peers.json`.
 pub struct FsStore {
     root: PathBuf,
+    peers: PathBuf,
 }
 
 impl FsStore {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         std::fs::create_dir_all(root.join("transfers"))?;
-        Ok(Self { root })
+        Ok(Self {
+            peers: root.clone(),
+            root,
+        })
+    }
+    /// The known devices are in `dir` instead.
+    pub fn peers_in(self, dir: impl Into<PathBuf>) -> Self {
+        Self {
+            peers: dir.into(),
+            ..self
+        }
     }
     fn dir(&self, id: &TransferId) -> PathBuf {
         self.root.join("transfers").join(id.to_string())
@@ -533,6 +552,16 @@ fn chunk_map_bytes(chunks: &[(u32, Hash)]) -> Vec<u8> {
     raw
 }
 
+/// The transfer in `dir`, if all of it had been saved.
+fn load(dir: &Path) -> Result<Option<(TransferRecord, SignedManifest)>> {
+    let [rec, manifest] = ["record.json", "manifest.bin"].map(|name| read_opt(&dir.join(name)));
+    let (Some(rec), Some(manifest)) = (rec?, manifest?) else {
+        return Ok(None);
+    };
+    let rec = serde_json::from_slice(&rec).map_err(|e| Error::Other(e.to_string()))?;
+    Ok(Some((rec, postcard::from_bytes(&manifest)?)))
+}
+
 fn read_opt(p: &Path) -> Result<Option<Vec<u8>>> {
     match std::fs::read(p) {
         Ok(b) => Ok(Some(b)),
@@ -551,22 +580,14 @@ impl StateStore for FsStore {
     }
     fn load_all(&self) -> Result<Vec<(TransferRecord, SignedManifest)>> {
         let mut out = Vec::new();
-        for e in std::fs::read_dir(self.root.join("transfers"))? {
-            let d = e?.path();
-            let (Some(r), Some(m)) = (
-                read_opt(&d.join("record.json"))?,
-                read_opt(&d.join("manifest.bin"))?,
-            ) else {
-                continue;
-            };
-            let (Ok(r), Ok(m)) = (
-                serde_json::from_slice::<TransferRecord>(&r),
-                postcard::from_bytes::<SignedManifest>(&m),
-            ) else {
-                tracing::warn!("skipping corrupt transfer state in {}", d.display());
-                continue;
-            };
-            out.push((r, m));
+        for d in std::fs::read_dir(self.root.join("transfers"))?.flatten() {
+            let d = d.path();
+            // Whatever is in there, and whatever became of one: the others go on.
+            match load(&d) {
+                Ok(Some(one)) => out.push(one),
+                Ok(None) => {}
+                Err(e) => tracing::warn!("a transfer can't be read, in {}: {e}", d.display()),
+            }
         }
         Ok(out)
     }
@@ -631,10 +652,10 @@ impl StateStore for FsStore {
     }
     fn save_peers(&self, peers: &[PeerEntry]) -> Result<()> {
         let j = serde_json::to_vec_pretty(peers).map_err(|e| Error::Other(e.to_string()))?;
-        write_atomic(&self.root.join("peers.json"), &j)
+        write_atomic(&self.peers.join("peers.json"), &j)
     }
     fn load_peers(&self) -> Result<Vec<PeerEntry>> {
-        let at = self.root.join("peers.json");
+        let at = self.peers.join("peers.json");
         let Some(b) = read_opt(&at)? else {
             return Ok(Vec::new());
         };
@@ -790,6 +811,34 @@ mod tests {
                 assert!(read.len() == 3 || std::fs::read(&kept).unwrap() == bad);
             }
         }
+    }
+
+    /// Whatever else is among the transfers, and whatever became of one, we
+    /// start, and those that can be read are there.
+    #[test]
+    fn a_transfer_that_cant_be_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FsStore::open(tmp.path()).unwrap();
+        let all = tmp.path().join("transfers");
+        let me = crate::Identity::generate();
+        let one = |_| {
+            let size = crate::manifest::MIN_CHUNK_SIZE;
+            let m = Manifest::new(&me, 1, None, size, None);
+            let rec = TransferRecord::incoming(&m);
+            store.save_transfer(&rec).unwrap();
+            store.save_manifest(&rec.id, &m.sign(&me).unwrap()).unwrap();
+            rec.id
+        };
+        let [good, cut, unreadable] = [0, 1, 2].map(one);
+        let at = |id: TransferId, name: &str| all.join(id.to_string()).join(name);
+        std::fs::write(all.join(".DS_Store"), "x").unwrap();
+        std::fs::create_dir(all.join("empty")).unwrap();
+        std::fs::write(at(cut, "manifest.bin"), "x").unwrap();
+        // Reading that is an error, whoever we are.
+        std::fs::remove_file(at(unreadable, "record.json")).unwrap();
+        std::fs::create_dir(at(unreadable, "record.json")).unwrap();
+        let read = store.load_all().unwrap();
+        assert_eq!(read.iter().map(|(r, _)| r.id).collect::<Vec<_>>(), [good]);
     }
 
     /// Each file gets its own list back, a list saved for one file goes

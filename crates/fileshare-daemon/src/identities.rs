@@ -21,7 +21,7 @@ use fileshare_core::{
     engine::{Event, Node, NodeBuilder, SendOptions, TransferSummary},
     id::PeerId,
     manifest::TransferId,
-    store::{now_secs, write_atomic, PeerEntry},
+    store::{now_secs, write_atomic, FsStore, PeerEntry, StateStore},
     Identity,
 };
 use fileshare_ipc::{IdentityBackend, IpcError, MethodHandler, Result};
@@ -107,6 +107,56 @@ fn key_path_for(state_dir: &Path, slug: &str) -> PathBuf {
     } else {
         state_dir.join("identities").join(format!("{slug}.key"))
     }
+}
+
+/// The transfers of an identity are here, whichever is the default.
+pub fn transfers_of(state_dir: &Path, slug: &str) -> PathBuf {
+    if slug == "default" {
+        state_dir.to_path_buf()
+    } else {
+        own_dir(state_dir, slug)
+    }
+}
+
+/// What else there is of an identity while it isn't the default.
+fn own_dir(state_dir: &Path, slug: &str) -> PathBuf {
+    state_dir.join("identities").join(slug).join("state")
+}
+
+/// Older versions kept transfers where those of the default identity were,
+/// even after another one became that. Put each where it's looked for.
+fn sort_transfers(
+    state_dir: &Path,
+    keys: &HashMap<String, Identity>,
+) -> fileshare_core::Result<()> {
+    let owners: HashMap<_, _> = keys.iter().map(|(slug, id)| (id.peer_id(), slug)).collect();
+    for slug in keys.keys() {
+        let from = transfers_of(state_dir, slug);
+        if !from.join("transfers").exists() {
+            continue;
+        }
+        for (rec, signed) in FsStore::open(&from)?.load_all()? {
+            let owner = signed.open().ok().and_then(|m| rec.owner(&m));
+            let Some(&of) = owner
+                .and_then(|key| owners.get(&key))
+                .filter(|&of| *of != slug)
+            else {
+                continue;
+            };
+            let to = transfers_of(state_dir, of);
+            for (dir, name) in [
+                ("sealed", format!("{}.box", rec.id)),
+                ("transfers", rec.id.to_string()),
+            ] {
+                let from = from.join(dir).join(&name);
+                if from.exists() {
+                    std::fs::create_dir_all(to.join(dir))?;
+                    std::fs::rename(from, to.join(dir).join(name))?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn keychain_account_for(slug: &str) -> String {
@@ -208,6 +258,9 @@ pub fn load_default_identity_for_daemon(
     if file != was || !state_dir.join(IDENTITIES_FILE).exists() {
         save_identities_file(state_dir, &file)?;
     }
+    if let Err(e) = sort_transfers(state_dir, &keys) {
+        tracing::warn!("some transfers may be missing: {e}");
+    }
     let def_slug = file.default.clone();
     let def_id = keys[&def_slug].clone();
     Ok((
@@ -295,7 +348,7 @@ impl IdentityManager {
                 .collect()
         };
         for slug in slugs {
-            let state = self.state_dir.join("identities").join(&slug).join("state");
+            let state = transfers_of(&self.state_dir, &slug);
             // On their way, or still being made ready.
             let some =
                 |dir| std::fs::read_dir(state.join(dir)).is_ok_and(|mut d| d.next().is_some());
@@ -352,9 +405,11 @@ impl IdentityManager {
             .ok_or_else(|| IpcError::NotFound(format!("unknown identity {slug:?}")))?;
 
         let mut sec_cfg = self.cfg.read().unwrap().clone();
-        let sec_state = self.state_dir.join("identities").join(slug).join("state");
+        let sec_state = own_dir(&self.state_dir, slug);
         std::fs::create_dir_all(&sec_state)?;
-        sec_cfg.node.state_dir = Some(sec_state.clone());
+        let transfers = transfers_of(&self.state_dir, slug);
+        let store = FsStore::open(&transfers).map_err(IpcError::from)?;
+        sec_cfg.node.state_dir = Some(transfers);
         sec_cfg.transports.tcp_bind = "0.0.0.0:0".to_string();
         sec_cfg.transports.quic = false;
         sec_cfg.transports.webrtc = false;
@@ -366,6 +421,7 @@ impl IdentityManager {
 
         // App-wide limits and the metered rule cover every identity.
         let builder = NodeBuilder::new(identity.clone(), sec_cfg.to_node_config())
+            .store(Arc::new(store.peers_in(&sec_state)))
             .policy(self.primary_node.policy());
         let mut setup = Setup::new(
             Arc::new(RwLock::new(sec_cfg)),
@@ -484,6 +540,10 @@ impl IdentityManager {
             _ => Ok(()),
         };
         gone(std::fs::remove_file(key_path_for(&self.state_dir, slug)))?;
+        let transfers = transfers_of(&self.state_dir, slug);
+        for dir in ["transfers", "sending", "sealed", "made"] {
+            gone(std::fs::remove_dir_all(transfers.join(dir)))?;
+        }
         gone(std::fs::remove_dir_all(
             self.state_dir.join("identities").join(slug),
         ))

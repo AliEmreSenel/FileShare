@@ -584,9 +584,8 @@ impl Side {
                     // Only what no honest device can say ends the session.
                     let honest = match &self.lies[n] {
                         Msg::Hello { version, .. } => *version == PROTOCOL_VERSION,
-                        Msg::Offer { manifest } => {
-                            manifest.open().is_ok_and(|m| m.sender == self.liar)
-                        }
+                        // One may have been given another identity's transfers.
+                        Msg::Offer { manifest } => manifest.open().is_ok(),
                         _ => true,
                     };
                     assert!(!honest, "that ended the session");

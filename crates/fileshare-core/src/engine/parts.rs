@@ -98,7 +98,7 @@ pub(super) enum Follows {
 
 impl TransferRecord {
     /// One that someone offers.
-    pub(super) fn incoming(m: &Manifest) -> Self {
+    pub(crate) fn incoming(m: &Manifest) -> Self {
         let now = crate::store::now_secs();
         Self {
             id: m.transfer_id,

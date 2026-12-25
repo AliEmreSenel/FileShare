@@ -314,7 +314,7 @@ impl NodeBuilder {
                 .into_iter()
                 .map(|f| f.map(fsio::relocated))
                 .collect();
-            match Transfer::restore(rec, signed, store.as_ref()) {
+            match Transfer::restore(rec, signed, store.as_ref(), &self.identity.peer_id()) {
                 Ok(mut t) => {
                     if t.rec.status.is_final() {
                         // A crash may have come before this when it ended.
@@ -2057,11 +2057,6 @@ impl Node {
 
     fn on_offer(&self, ctx: &SessCtx, signed: SignedManifest) -> Result<()> {
         let m = signed.open()?;
-        if m.sender != ctx.peer {
-            return Err(Error::Auth(
-                "offer signed by a different identity than the session peer".into(),
-            ));
-        }
         let refuse = |reason: String| {
             ctx.ctl.reply(Msg::OfferReply {
                 id: m.transfer_id,
@@ -2069,6 +2064,10 @@ impl Node {
             })
         };
         // Not a reason to end the session: it would only be offered again.
+        if m.sender != ctx.peer {
+            refuse("offer signed by another device".into());
+            return Ok(());
+        }
         if let Err(e) = m.validate() {
             refuse(format!("The other device can't take this: {e}"));
             return Ok(());
@@ -5365,8 +5364,12 @@ impl Transfer {
         rec: TransferRecord,
         signed: SignedManifest,
         store: &dyn StateStore,
+        me: &PeerId,
     ) -> Result<Self> {
         let m = signed.verify()?;
+        if rec.owner(&m).is_some_and(|owner| owner != *me) {
+            return Err(Error::Auth("it's another identity's".into()));
+        }
         if m.transfer_id != rec.id {
             return Err(Error::Integrity("record/manifest id mismatch".into()));
         }

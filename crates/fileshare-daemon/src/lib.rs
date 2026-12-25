@@ -19,7 +19,7 @@ use crate::{
     config::{DaemonConfig, DaemonConfigHandler},
     module::{Module, Setup},
 };
-use fileshare_core::engine::NodeBuilder;
+use fileshare_core::{engine::NodeBuilder, store::FsStore};
 use fileshare_ipc::{
     endpoint::default_endpoint_with_state, lock::InstanceLock, Backend, EmbeddedBackend, Endpoint,
 };
@@ -221,7 +221,9 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
 
     let (id_catalog, primary_slug, identity) =
         identities::load_default_identity_for_daemon(&state_dir, opts.keychain)?;
-    let node_cfg = cfg.to_node_config();
+    let mut node_cfg = cfg.to_node_config();
+    node_cfg.state_dir = identities::transfers_of(&state_dir, &primary_slug);
+    let store = FsStore::open(&node_cfg.state_dir)?.peers_in(&state_dir);
     let cfg_shared = Arc::new(RwLock::new(cfg));
     let endpoint = {
         let cfg_guard = cfg_shared.read().unwrap();
@@ -247,7 +249,7 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
     setup.add(modules::services()).await?;
     setup.add(extra).await?;
     module_host::host(&mut setup, opts.bundled_modules.clone());
-    let builder = NodeBuilder::new(identity, node_cfg);
+    let builder = NodeBuilder::new(identity, node_cfg).store(Arc::new(store));
     let (node, tasks) = setup.start(builder).await?;
     tracing::info!(
         peer_id = %node.peer_id(),
