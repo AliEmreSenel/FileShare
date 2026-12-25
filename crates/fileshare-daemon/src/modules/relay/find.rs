@@ -4,20 +4,28 @@
 //! passes). Their addresses, pinned to their keys, go into our peer record.
 
 use crate::{config::DaemonConfig, modules::discovery::LanHandle};
-use fileshare_core::{engine::Node, id::PeerId, store::now_secs, Identity};
+use fileshare_core::{
+    engine::Node, id::PeerId, retry::Backoff, store::now_secs, transport::Address, Identity,
+};
 use fileshare_rendezvous::{
     pool::{describe_relay_pinned, RelayPool, RelayTarget},
     proto::{Limits, RelayAccess},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
-const FIND_EVERY: Duration = Duration::from_secs(30 * 60);
+/// How often the relays in use are asked whether they still take us.
+const CHECK_EVERY: Duration = Duration::from_secs(60);
+/// How often one may not answer in a row: it may be our own network.
+const MAY_MISS: u8 = 3;
+/// While there are too few, more are looked for every so often: at first, and
+/// after a while.
+const FIND_AFTER: [Duration; 2] = [Duration::from_secs(60), Duration::from_secs(30 * 60)];
 const MAX_DISCOVERED: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,13 +116,23 @@ pub async fn discover_once(
     status: &ServeStatus,
 ) -> Vec<DiscoveredRelay> {
     #[cfg(feature = "discovery-mainline")]
-    let dir = fileshare_discovery::relay_directory::RelayDirectory::new().ok();
+    let dir = directory(cfg);
     #[cfg(feature = "discovery-mainline")]
     let probed = discover_inner(cfg, identity, node, lan, dir.as_ref(), status).await;
     #[cfg(not(feature = "discovery-mainline"))]
     let probed = discover_inner(cfg, identity, node, lan, status).await;
     let _ = probed;
     status.discovered()
+}
+
+#[cfg(feature = "discovery-mainline")]
+pub(super) fn directory(
+    cfg: &DaemonConfig,
+) -> Option<fileshare_discovery::relay_directory::RelayDirectory> {
+    let config = crate::modules::discovery::settings(cfg).mainline;
+    fileshare_discovery::relay_directory::RelayDirectory::new(&config)
+        .map_err(|e| tracing::warn!("relay directory unavailable: {e}"))
+        .ok()
 }
 
 async fn discover_inner(
@@ -185,26 +203,17 @@ async fn discover_inner(
 
     // 2. Nostr relay announcements (`kind: 30079`) global + subscribed groups.
     #[cfg(feature = "discovery-nostr")]
-    if !cfg.discovery.nostr_relays.is_empty() {
-        for ann in fileshare_discovery::nostr::query_relay_announcements(
-            &cfg.discovery.nostr_relays,
-            None,
-            32,
-        )
-        .await
-        {
+    {
+        let nostr = crate::modules::discovery::nostr_relays(cfg);
+        let all = fileshare_discovery::nostr::query_relay_announcements(&nostr, None, 32);
+        for ann in all.await {
             for u in ann.urls {
                 push(u, None, Some(ann.peer), "nostr", ann.groups.clone());
             }
         }
         for g in &cfg.relay.relay_groups {
-            for ann in fileshare_discovery::nostr::query_relay_announcements(
-                &cfg.discovery.nostr_relays,
-                Some(g),
-                16,
-            )
-            .await
-            {
+            let of = fileshare_discovery::nostr::query_relay_announcements(&nostr, Some(g), 16);
+            for ann in of.await {
                 let mut groups = ann.groups.clone();
                 if !groups.contains(g) {
                     groups.push(g.clone());
@@ -302,6 +311,15 @@ async fn discover_inner(
     probed
 }
 
+/// A relay that was found, and that we can be reached through.
+struct InUse {
+    url: String,
+    key: PeerId,
+    address: Address,
+    /// How often it didn't answer in a row.
+    missed: u8,
+}
+
 /// Keep up to `relay.max_relays` relays from the directory that accept us.
 pub async fn find(
     cfg: Arc<RwLock<DaemonConfig>>,
@@ -316,17 +334,21 @@ pub async fn find(
         return;
     }
     #[cfg(feature = "discovery-mainline")]
-    let directory = fileshare_discovery::relay_directory::RelayDirectory::new()
-        .map_err(|e| tracing::warn!("relay directory unavailable: {e}"))
-        .ok();
-    let mut using: Vec<(String, PeerId, fileshare_core::transport::Address)> = Vec::new();
-    let mut delay = Duration::from_secs(10);
+    let directory = directory(&cfg.read().unwrap().clone());
+    let mut using: Vec<InUse> = Vec::new();
+    let mut searches = Backoff::new(FIND_AFTER[0], FIND_AFTER[1]);
+    // Give what else starts a moment.
+    let mut search_at = Instant::now() + Duration::from_secs(3);
     loop {
+        let mut next = Instant::now() + CHECK_EVERY;
+        // In the past if there were enough of them by then.
+        if search_at > Instant::now() {
+            next = next.min(search_at);
+        }
         tokio::select! {
             _ = shut.changed() => return,
-            _ = tokio::time::sleep(delay) => {}
+            _ = tokio::time::sleep_until(next) => {}
         }
-        delay = FIND_EVERY;
         let (cfg_snap, max, passes) = {
             let c = cfg.read().unwrap().clone();
             let p = super::parse_passes(&c.relay.passes, &identity);
@@ -336,23 +358,32 @@ pub async fn find(
         // Drop relays that went away or stopped accepting us.
         let mut changed = false;
         let mut kept = Vec::new();
-        let mut seen = HashSet::new();
-        for (url, key, addr) in using.drain(..) {
-            let ok = match pool.home_clients().into_iter().find(|c| c.url() == url) {
-                Some(c) => matches!(c.relay_usage().await, Ok(u) if u.authorized),
-                None => false,
+        for mut relay in using.drain(..) {
+            let clients = pool.home_clients();
+            let client = clients.into_iter().find(|c| c.url() == relay.url);
+            let usage = match client {
+                Some(c) => c.relay_usage().await.ok(),
+                None => None,
             };
-            if ok {
-                seen.insert(key);
-                kept.push((url, key, addr));
+            relay.missed = match usage {
+                Some(u) if u.authorized => 0,
+                Some(_) => MAY_MISS,
+                None => relay.missed + 1,
+            };
+            if relay.missed < MAY_MISS {
+                kept.push(relay);
             } else {
-                pool.remove(&url);
-                node.remove_advertised_address(&addr);
+                pool.remove(&relay.url);
+                node.remove_advertised_address(&relay.address);
                 changed = true;
             }
         }
         using = kept;
-        if using.len() < max {
+        if changed {
+            searches.reset();
+            search_at = Instant::now();
+        }
+        if using.len() < max && Instant::now() >= search_at {
             #[cfg(feature = "discovery-mainline")]
             let found = discover_inner(
                 &cfg_snap,
@@ -372,7 +403,8 @@ pub async fn find(
                 if using.len() >= max {
                     break;
                 }
-                let Some(key) = entry.peer_id.filter(|key| !seen.contains(key)) else {
+                let new = |key: &PeerId| !using.iter().any(|u| u.key == *key);
+                let Some(key) = entry.peer_id.filter(new) else {
                     continue;
                 };
                 let worth_trying = match limits.relay_access {
@@ -409,17 +441,22 @@ pub async fn find(
                     let addr = pool.address_via(&client);
                     node.add_advertised_address(addr.clone());
                     tracing::info!(url = %entry.url, relay = %key, source = %entry.source, "using discovered relay");
-                    seen.insert(key);
-                    using.push((entry.url, key, addr));
+                    using.push(InUse {
+                        url: entry.url,
+                        key,
+                        address: addr,
+                        missed: 0,
+                    });
                     changed = true;
                 } else {
                     pool.remove(&entry.url);
                 }
             }
+            search_at = Instant::now() + searches.next_delay();
         }
         if changed {
             node.announce().await;
         }
-        status.update(|s| s.using = using.iter().map(|(u, ..)| u.clone()).collect());
+        status.update(|s| s.using = using.iter().map(|u| u.url.clone()).collect());
     }
 }

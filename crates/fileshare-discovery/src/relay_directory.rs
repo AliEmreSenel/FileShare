@@ -6,9 +6,13 @@
 //! challenge (key, access mode, trusted pass issuers, limits), so a client
 //! probes candidates before using them and then pins the key it saw.
 
+use crate::{
+    config::MainlineConfig,
+    mainline::{join, joined},
+};
 use fileshare_core::{Error, Result};
 use futures::StreamExt;
-use mainline::{async_dht::AsyncDht, Dht, Id};
+use mainline::{async_dht::AsyncDht, Id};
 use sha1::{Digest, Sha1};
 use std::{
     collections::HashSet,
@@ -45,10 +49,14 @@ pub struct RelayDirectory {
 
 impl RelayDirectory {
     /// A DHT client of its own (not a routing node).
-    pub fn new() -> Result<Self> {
-        let dht = Dht::client().map_err(|e| Error::Other(format!("mainline DHT: {e}")))?;
+    pub fn new(config: &MainlineConfig) -> Result<Self> {
+        // The other one may have this port.
+        let config = MainlineConfig {
+            port: None,
+            ..config.clone()
+        };
         Ok(Self {
-            dht: dht.as_async(),
+            dht: join(&config)?,
         })
     }
 
@@ -59,6 +67,7 @@ impl RelayDirectory {
     /// Announce a relay listening on `port` at our public IPv4 address.
     /// Announcements expire after about 30 minutes; repeat them.
     pub async fn announce(&self, port: u16) -> Result<()> {
+        joined(&self.dht).await;
         self.dht
             .announce_peer(directory_id(), Some(port))
             .await
@@ -86,6 +95,7 @@ impl RelayDirectory {
     }
 
     async fn find_by_id(&self, id: Id, limit: usize, wait: Duration) -> Vec<SocketAddr> {
+        joined(&self.dht).await;
         let mut seen: HashSet<SocketAddrV4> = HashSet::new();
         let mut stream = self.dht.get_peers(id);
         let _ = tokio::time::timeout(wait, async {

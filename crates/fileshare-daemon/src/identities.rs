@@ -854,11 +854,12 @@ mod tests {
     }
 
     /// FileShare, as it starts with this folder.
-    fn start(state: &Path) -> (Arc<IdentityManager>, PeerId) {
+    async fn start(state: &Path) -> (Arc<IdentityManager>, PeerId) {
         let (catalog, slug, id) = load_default_identity_for_daemon(state, false).unwrap();
         let node = NodeBuilder::new(id.clone(), NodeConfig::new(state.join("node"), state));
         let shut = watch::channel(false).1;
-        let node = node.build().unwrap();
+        let node = node.start().await.unwrap();
+        node.shutdown();
         let mgr = IdentityManager::new(catalog, slug, node, Default::default(), shut);
         (mgr, id.peer_id())
     }
@@ -883,11 +884,11 @@ mod tests {
     async fn no_key_is_lost_and_none_comes_back() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path();
-        let (mgr, me) = start(state);
+        let (mgr, me) = start(state).await;
         let work = mgr.new_work().unwrap();
         let (list, key) = (state.join(IDENTITIES_FILE), key_path_for(state, "work"));
-        let same = |state: &Path| {
-            let (mgr, is) = start(state);
+        let same = async |state: &Path| {
+            let (mgr, is) = start(state).await;
             assert_eq!((is, mgr.has("default")), (me, Some(me)));
             assert_eq!(mgr.has("work"), Some(work));
             mgr
@@ -902,10 +903,10 @@ mod tests {
         let whole = std::fs::read(&list).unwrap();
         for end in 0..whole.len() {
             std::fs::write(&list, &whole[..end]).unwrap();
-            same(state);
+            same(state).await;
         }
         std::fs::remove_file(&list).unwrap();
-        let mgr = same(state);
+        let mgr = same(state).await;
 
         // What can't be saved doesn't count.
         std::fs::remove_file(&list).unwrap();
@@ -917,7 +918,7 @@ mod tests {
         assert_eq!((mgr.has("home"), mgr.has("work")), (None, Some(work)));
         assert_eq!(mgr.list_json()["default"], "default");
         std::fs::remove_dir(&list).unwrap();
-        let mgr = same(state);
+        let mgr = same(state).await;
 
         // The power goes out right after it was taken off the list.
         let old = std::fs::read(&key).unwrap();
@@ -926,14 +927,14 @@ mod tests {
         std::fs::write(&key, old).unwrap();
         let sent = state.join("identities/work/state/transfers/1");
         std::fs::create_dir_all(&sent).unwrap();
-        let (mgr, is) = start(state);
+        let (mgr, is) = start(state).await;
         assert_eq!((is, mgr.has("work")), (me, None));
         let new = mgr.new_work().unwrap();
         assert!(new != work && !sent.exists());
 
         // One key that's damaged stops nothing else, and isn't replaced.
         std::fs::write(&key, "short").unwrap();
-        let (mgr, is) = start(state);
+        let (mgr, is) = start(state).await;
         assert_eq!((is, mgr.has("work")), (me, None));
         assert_eq!(std::fs::read(&key).unwrap(), b"short");
         // This device's own, neither.

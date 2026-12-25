@@ -1,7 +1,8 @@
 //! Serving as a peer relay: the daemon runs the same hub as the server, under its own
-//! device key, on `relay.listen`. With `serve = "auto"` it asks its
-//! rendezvous server to dial back (after trying a router port mapping) and
-//! only advertises the relay once that works. The default policy relays only
+//! device key, on `relay.listen`. With `serve = "auto"` it asks the servers and
+//! relays it's connected to to dial back (after trying a router port mapping)
+//! and only advertises the relay once that works. If there are none, it's
+//! enough that the router forwards the port. The default policy relays only
 //! for peers holding a pass this device issued, at a modest bandwidth cap.
 
 use super::find::ServeStatus;
@@ -9,9 +10,8 @@ use crate::{
     config::{DaemonConfig, RelayServe},
     modules::discovery::LanHandle,
 };
-use fileshare_core::Identity;
+use fileshare_core::{retry::Backoff, Identity};
 use fileshare_rendezvous::{
-    client::RendezvousClient,
     pool::RelayPool,
     proto::{Limits, RelayAccess},
     quic::{bind_quic_server, serve_quic, serve_tls_ws_listener, server_tls_config},
@@ -24,7 +24,10 @@ use std::{
 };
 use tokio::sync::watch;
 
+/// How often it's announced, and how soon again if that failed: there may be no
+/// network yet, or nobody who can tell whether others get here.
 const REANNOUNCE: Duration = Duration::from_secs(20 * 60);
+const RETRY: Duration = Duration::from_secs(30);
 
 fn hub_config(cfg: &DaemonConfig, me: &Identity) -> Result<HubConfig, String> {
     let policy: RelayPolicyConfig = toml::Value::Table(cfg.relay.policy.clone())
@@ -164,11 +167,10 @@ pub async fn start(
     tracing::info!(listen = ?local, policy = ?policy_access, groups = ?policy_groups, "serving as a TLS/QUIC peer relay");
     status.update(|s| s.listening = local.map(|a| a.to_string()));
 
-    let homes = pool.map(|p| p.home_clients()).unwrap_or_default();
     tokio::spawn(advertise_loop(
         snapshot,
         identity,
-        homes,
+        pool,
         local,
         policy_groups,
         policy_access,
@@ -182,7 +184,7 @@ pub async fn start(
 async fn advertise_loop(
     cfg: DaemonConfig,
     identity: Identity,
-    homes: Vec<RendezvousClient>,
+    pool: Option<RelayPool>,
     local: Option<SocketAddr>,
     policy_groups: Vec<String>,
     policy_access: RelayAccess,
@@ -195,28 +197,32 @@ async fn advertise_loop(
     let _ = &lan;
     let _ = (&policy_groups, policy_access);
     #[cfg(feature = "nat")]
-    let _mapping =
+    let mapping =
         fileshare_nat::port_mapping::RouterMapping::start_tcp(port, "FileShare relay").ok();
     #[cfg(feature = "discovery-mainline")]
-    let directory = if cfg.relay.advertise {
-        fileshare_discovery::relay_directory::RelayDirectory::new()
-            .map_err(|e| tracing::warn!("relay directory unavailable: {e}"))
-            .ok()
-    } else {
-        None
-    };
+    let directory = (cfg.relay.advertise).then(|| super::find::directory(&cfg));
+    #[cfg(feature = "discovery-mainline")]
+    let directory = directory.flatten();
     // Give the rendezvous sessions and the port mapping a moment.
     let mut delay = Duration::from_secs(5);
+    let mut retries = Backoff::new(RETRY, REANNOUNCE);
     loop {
         tokio::select! {
             _ = shut.changed() => return,
             _ = tokio::time::sleep(delay) => {}
         }
-        delay = REANNOUNCE;
+        // The router may have given another port to it.
+        #[cfg(feature = "nat")]
+        let forwarded = mapping.as_ref().and_then(|m| m.public_address());
+        #[cfg(not(feature = "nat"))]
+        let forwarded: Option<SocketAddr> = None;
+        let port = forwarded.map_or(port, |a| a.port());
 
+        // Any server or relay we're connected to can try whether it gets here.
         let mut reachable = None;
         let mut public_url = cfg.relay.public_url.clone();
-        for c in &homes {
+        let others = pool.as_ref().map(|p| p.home_clients()).unwrap_or_default();
+        for c in others.iter().filter(|c| c.is_connected()) {
             match c.probe(port).await {
                 Ok((url, key)) if key == identity.peer_id() => {
                     reachable = Some(true);
@@ -233,10 +239,12 @@ async fn advertise_loop(
                 }
             }
         }
-        let advertise = match cfg.relay.serve {
-            RelayServe::On => true,
-            _ => reachable == Some(true),
-        };
+        // Without any, the router's word has to do.
+        if let (None, Some(at)) = (reachable, forwarded) {
+            reachable = Some(true);
+            public_url.get_or_insert(format!("wss://{at}/v2/ws"));
+        }
+        let advertise = cfg.relay.serve == RelayServe::On || reachable == Some(true);
         #[allow(unused_mut)]
         let mut advertised = false;
         if advertise && cfg.relay.advertise {
@@ -270,16 +278,14 @@ async fn advertise_loop(
                     };
                     if let Ok(signed) = ann.sign(&identity) {
                         #[cfg(feature = "discovery-nostr")]
-                        if !cfg.discovery.nostr_relays.is_empty()
-                            && fileshare_discovery::nostr::publish_relay_announcement(
-                                &cfg.discovery.nostr_relays,
-                                &identity,
-                                &signed,
-                            )
-                            .await
-                            .is_ok()
                         {
-                            advertised = true;
+                            let nostr = crate::modules::discovery::nostr_relays(&cfg);
+                            advertised |= !nostr.is_empty()
+                                && fileshare_discovery::nostr::publish_relay_announcement(
+                                    &nostr, &identity, &signed,
+                                )
+                                .await
+                                .is_ok();
                         }
                         #[cfg(feature = "discovery-lan")]
                         if let Some(ref lan_disc) = lan {
@@ -291,7 +297,13 @@ async fn advertise_loop(
                 }
             }
         }
-        let _ = advertise;
+        delay = match advertised || !cfg.relay.advertise {
+            true => {
+                retries.reset();
+                REANNOUNCE
+            }
+            false => retries.next_delay(),
+        };
         let share = public_url
             .as_ref()
             .map(|u| format!("{u}#{}", identity.peer_id()));

@@ -64,6 +64,7 @@ libc.workspace = true
 
 [dev-dependencies]
 fileshare-module = { path = "../fileshare-module" }
+mainline.workspace = true
 tempfile.workspace = true
 
 # Getting and unpacking modules (src/module_host/package.rs); phones run none.

@@ -70,8 +70,10 @@ pub struct RelaySection {
     /// Peer relays to stay reachable through, as
     /// `ws://host:port[/v2/ws]#<relay id>` (the id pins the relay's key).
     pub use_relays: Vec<String>,
-    /// Look for relays in the public DHT directory that accept this device
-    /// (open ones, or ones trusting an issuer of our passes).
+    /// Look for relays that accept this device (open ones, or ones trusting an
+    /// issuer of our passes): in the public DHT directory, on the local
+    /// network, among those of verified contacts, and with `discovery.nostr`
+    /// on Nostr. That needs no rendezvous server.
     pub find_relays: bool,
     /// Preferred relay URLs or keys (`relay.star`).
     pub starred_relays: Vec<String>,
@@ -79,8 +81,9 @@ pub struct RelaySection {
     pub relay_groups: Vec<String>,
     /// Most relays to use from the directory.
     pub max_relays: usize,
-    /// Serve as a relay for other peers: "off", "auto" (only when the
-    /// rendezvous server can reach us at `listen`), or "on".
+    /// Serve as a relay for other peers: "off", "auto" (only when a server or
+    /// relay can reach us at `listen`, or the router says so if there's none
+    /// to ask), or "on".
     pub serve: RelayServe,
     /// WebSocket listener for serving.
     pub listen: std::net::SocketAddr,

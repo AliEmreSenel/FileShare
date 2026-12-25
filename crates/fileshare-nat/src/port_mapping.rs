@@ -5,7 +5,7 @@ use std::{net::SocketAddr, num::NonZeroU16, time::Duration};
 use fileshare_core::{Error, Result};
 use port_control_client::{Config, Method, PortMapping, Protocol};
 
-use crate::quic::QuicTransport;
+use crate::{candidate::public_ip, quic::QuicTransport};
 
 pub use port_control_client::{Mapping, Status};
 
@@ -40,6 +40,12 @@ impl RouterMapping {
 
     pub fn address(&self) -> Option<SocketAddr> {
         self.0.mapping().map(|mapping| mapping.external.into())
+    }
+
+    /// Where it's reached from the internet, unless there's another router
+    /// behind this one.
+    pub fn public_address(&self) -> Option<SocketAddr> {
+        self.address().filter(|a| public_ip(a.ip()))
     }
 
     pub fn status(&self) -> Status {

@@ -87,6 +87,29 @@ pub fn compact_record_for_bep44(
     }
 }
 
+/// Join the DHT, as `config` says.
+pub(crate) fn join(config: &MainlineConfig) -> Result<AsyncDht> {
+    let mut builder = Dht::builder();
+    if config.bootstrap.is_empty() {
+        builder.no_bootstrap();
+    } else {
+        builder.bootstrap(&config.bootstrap);
+    }
+    if let Some(ref addr_str) = config.bind_address {
+        let ip: Ipv4Addr = addr_str
+            .parse()
+            .map_err(|e| Error::malformed(format!("invalid mainline bind_address: {e}")))?;
+        builder.bind_address(ip);
+    }
+    if let Some(port) = config.port {
+        builder.port(port);
+    }
+    if config.request_timeout_secs > 0 {
+        builder.request_timeout(Duration::from_secs(config.request_timeout_secs));
+    }
+    Ok(builder.build()?.as_async())
+}
+
 /// BitTorrent Mainline DHT discovery backend using BEP-44 mutable items.
 pub struct MainlineDiscovery {
     config: MainlineConfig,
@@ -100,26 +123,7 @@ pub struct MainlineDiscovery {
 impl MainlineDiscovery {
     /// Start a Mainline DHT node according to `config` for `identity`.
     pub fn new(config: MainlineConfig, identity: &Identity) -> Result<Self> {
-        let mut builder = Dht::builder();
-        if config.bootstrap.is_empty() {
-            builder.no_bootstrap();
-        } else {
-            builder.bootstrap(&config.bootstrap);
-        }
-        if let Some(ref addr_str) = config.bind_address {
-            let ip: Ipv4Addr = addr_str
-                .parse()
-                .map_err(|e| Error::malformed(format!("invalid mainline bind_address: {e}")))?;
-            builder.bind_address(ip);
-        }
-        if let Some(port) = config.port {
-            builder.port(port);
-        }
-        if config.request_timeout_secs > 0 {
-            builder.request_timeout(Duration::from_secs(config.request_timeout_secs));
-        }
-
-        let dht = builder.build()?.as_async();
+        let dht = join(&config)?;
         let latest_record = Arc::new(Mutex::new(None::<SignedPeerRecord>));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
@@ -268,7 +272,7 @@ impl Discovery for MainlineDiscovery {
 
 /// Wait (bounded) until the node has joined the DHT: a put or get issued
 /// right after start finds no nodes and fails.
-async fn joined(dht: &AsyncDht) {
+pub(crate) async fn joined(dht: &AsyncDht) {
     let _ = tokio::time::timeout(Duration::from_secs(30), dht.bootstrapped()).await;
 }
 
