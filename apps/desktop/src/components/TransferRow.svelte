@@ -5,7 +5,7 @@
   import { baseName } from '../lib/api';
   import { formatBytes, formatSpeed, hashingPct, transferStatus } from '../lib/format';
   import type { TransferSummary } from '../lib/types';
-  import { canPause, peerLabel, modules, transferVia } from '../lib/via';
+  import { canPause, peerLabel, modules, seedOf, transferVia } from '../lib/via';
 
   export let t: TransferSummary;
   export let speed = 0;
@@ -77,7 +77,7 @@
 <div class="row" class:attention={needsDecision}>
   {#if celebrate}<Confetti />{/if}
   <button type="button" class="tap" onclick={() => onOpen(t)}>
-    <Avatar {name} seed={t.peer} size={46} {badge} />
+    <Avatar {name} seed={seedOf(t, $modules)} size={46} {badge} />
     <span class="main">
       <span class="head">
         <span class="title">

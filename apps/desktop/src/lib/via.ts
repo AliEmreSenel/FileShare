@@ -30,6 +30,13 @@ export function transferVia(t: Pick<TransferSummary, 'peer' | 'peer_fingerprint'
   return by ? `FileShare over ${by.name}` : 'FileShare';
 }
 
+/** What the picture of who's on the other end is made from: the same as in the
+ * list of people, where a module's are known by their address. */
+export function seedOf(t: Pick<TransferSummary, 'peer' | 'peer_fingerprint'>, modules: Module[]): string {
+  if (isForeign(t)) return t.peer_fingerprint;
+  return linkedBy(t.peer, modules)?.view.people.find((d) => d.peers.includes(t.peer))?.to ?? t.peer;
+}
+
 /** Who's on the other end of a transfer, for people to read. */
 export function peerLabel(t: Pick<TransferSummary, 'peer_name' | 'peer_fingerprint'>, modules: Module[]): string {
   const name = t.peer_name?.trim();

@@ -118,6 +118,7 @@
     /* What sits on the stage borders on it (the online dots). */
     --surface: var(--stage);
     --online: #4be3a4;
+    scrollbar-color: rgba(255, 255, 255, 0.4) transparent;
   }
 
   .stage :focus-visible {
