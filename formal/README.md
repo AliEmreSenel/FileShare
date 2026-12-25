@@ -16,6 +16,7 @@ tries every input there is, within the limits given here.
 | What's signed for it says which module and what data in one way only, so it's never what's signed for another module or by FileShare. | Ids of 2, 3, 31 and 32 letters, 8 bytes of data | same |
 | Only modules made for a version of the interface that this FileShare has all of run. | All versions | same |
 | The chunks of a file follow each other without a gap, and end where it does. | Files of any size, in the chunk size FileShare uses and the smallest and largest allowed. In chunks of any size: files of up to 64 KiB | `fileshare-core`, `manifest.rs` |
+| What's noted of the chunks that are there is a set: noting one changes that one only, the next one missing is the first that isn't there, and what's saved reads back as the same. | 65 to 128 chunks | `fileshare-core`, `store.rs` |
 
 Kani is slow at text and at anything with many steps. There, ordinary tests go
 through all short cases, made of every kind of part that matters. Each says what
@@ -31,6 +32,13 @@ should be so, whatever the code does:
 | A device is found if any way to find devices finds it, whatever the others answer, and nothing else passes for it: any three ways, each doing one of eight things. | `fileshare-core`, `discovery.rs` |
 | What's received never overwrites anything, however much arrives at once and whatever it's called. | `fileshare-core`, `engine/fsio.rs` |
 | No name leads out of its folder. | `fileshare-core`, `manifest.rs` |
+| What one device can say to another, the other one takes: every message at each of its limits, and a text of any length and script, which is cut where it has to be. | `fileshare-core`, `wire.rs` |
+| No list of files, true or not, makes a device keep more than it has memory for. Too many files are refused when they're picked, with the reason. | `fileshare-core`, `manifest.rs` and `engine/ideal/liar.rs` |
+| Whatever happens to the list of devices on disk, FileShare starts, forgets none that can still be read, and keeps the rest: every byte changed, and the file cut off after each. | `fileshare-core`, `store.rs` |
+| What a device says about itself reaches others by every way to find devices, however long its name is and however many addresses it has, with the most useful of these where not all fit. Nothing that was changed on the way is taken: every single bit, and cut off after every byte. | `fileshare-discovery`, `tests/every_way.rs`; `fileshare-bluetooth`, `ble.rs` |
+| On the local network a device answers for itself when it's asked, whoever else asks for what, and what it remembers of others is what they said last, in limited room: every order of five or six things it can hear. | `fileshare-discovery`, `lan.rs` |
+| A signed message to or from a server that relays or tells addresses counts only as it was signed: every single bit changed. What a device says about how to reach it directly the other one understands, however many addresses it has. | `fileshare-nat`, `tests/stun_codec.rs` and `ice/signal.rs` |
+| A code to scan says what it was made of, whatever the device is called. | `fileshare-ipc`, `qr.rs` |
 | No path of a module's leads out of the folders it was given. | `fileshare-daemon`, `module_host/files.rs` |
 | The permission for the internet leads to nothing at home, whatever addresses things there have, and without it nobody outside hears of anything. | `fileshare-daemon`, `module_host/wasm.rs` and `desk.rs` |
 
@@ -70,6 +78,35 @@ Limits: one transfer of one or two files. Users do something only while no more
 than two messages of either side are on their way, or one with two connections.
 A test also goes through a transfer that comes through the mailbox, with a
 crash at every write.
+
+## A device that says anything
+
+`engine/ideal/liar.rs` puts one of the two devices in the hands of someone who
+follows no rules. It says everything there is to say, true or not, about its own
+transfer, about others and about none, in any order, and with numbers beyond all
+there is, mixed with all that the user of the other device can do. In every
+state:
+
+* What the user has is what they said yes to, as it was offered. Nothing is
+  written before.
+* It gets only what the user sent it, only the files it said yes to, and only
+  while the user lets it.
+* Transfers with others go on as if it weren't there. It can't even find out
+  that there are any.
+* Nothing it says makes the device stop, wait, keep more than a few pieces for
+  it, or say much for little.
+* What the user decided stays decided.
+
+| Goes through | States | Things said or done in them |
+| --- | --- | --- |
+| It offers a file in two chunks of the same length, and a small one | 12,572 | 5.4 million |
+| The same with chunks of any length, and pauses | 53,653 | 22.5 million |
+| It's offered some | 15,965 | 6.5 million |
+
+Other tests see to what only shows in large numbers: a peer that asks for a lot
+and never reads, more hashes than are asked for at once, and crowds of
+strangers, who can neither use up the room there is nor keep anyone out that
+the user knows.
 
 ## Modules that come and go: every state
 
@@ -142,6 +179,16 @@ Limits: anyone can make up any number of devices. From enough addresses they
 can still fill a mailbox, what the server has room for, or the channels another
 device may have.
 
+## The server for direct connections: every state
+
+`fileshare-nat`, `turn/server/ideal.rs` does the same with the server that
+relays between devices that don't find a direct way (TURN). Two clients ask for
+all it can do, in every order, also with a wrong password, someone else's, or a
+login that was meant for another client or is an hour old, while time passes. It
+relays to and from those only that the client asked for, for as long as it did,
+and does nothing for anyone without a login. That's 32,988 states and 230,979
+requests, up to seven of them in a row.
+
 ## The protocol: Tamarin
 
 [Tamarin](https://tamarin-prover.com) proves it for any number of devices and
@@ -187,6 +234,13 @@ a pairing code. The checks don't run them.
   trust does. The user trusts them with it.
 * What a module that can `receive` reads in the folder for received files. The
   user is told when they add it.
+* That nobody can get in the way. A device that's connected can keep this one
+  busy with what costs it nothing, and strangers with handshakes. Whoever is on
+  the same network can announce a code as their own and make many devices up,
+  and on public servers others can crowd out what a device says about itself.
+  They only keep devices from finding each other: nobody passes for another.
+* That devices find each other when their clocks differ by more than an hour.
+* What happens when the disk loses what it had saved.
 * That it always finishes with modules: one can always make a transfer fail.
 * More than one transfer at a time, relays, dedup and compression are only
   tested, not gone through in every order.

@@ -365,13 +365,7 @@ async fn save_relay_usage(hub: &Hub, path: &StdPath) {
     let Ok(json) = serde_json::to_vec(&records) else {
         return;
     };
-    let tmp = path.with_extension("json.tmp");
-    let res = async {
-        fs::write(&tmp, &json).await?;
-        fs::rename(&tmp, path).await
-    }
-    .await;
-    if let Err(e) = res {
+    if let Err(e) = fileshare_core::store::write_atomic(path, &json) {
         tracing::warn!("could not save {}: {e}", path.display());
     }
 }

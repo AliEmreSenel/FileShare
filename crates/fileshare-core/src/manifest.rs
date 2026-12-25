@@ -21,12 +21,14 @@ use std::{
 pub const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;
 pub const MIN_CHUNK_SIZE: u32 = 4 * 1024;
 pub const MAX_CHUNK_SIZE: u32 = 1024 * 1024;
-pub const MAX_FILES: usize = 1_000_000;
+/// Most chunks of all files together: 32 TiB in chunks of the default size.
+/// Progress and hashes of all of them have to fit into memory.
+pub const MAX_CHUNKS: u64 = 1 << 27;
 pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_COMPONENT_BYTES: usize = 255;
 pub const MAX_MESSAGE_BYTES: usize = 4096;
-/// Upper bound of a postcard-encoded manifest (protects parsers).
-pub const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
+/// Largest encoded manifest: an offer is one message, with a signature.
+pub const MAX_MANIFEST_BYTES: usize = crate::wire::MAX_MESSAGE - 1024;
 
 const SIG_CONTEXT: &[u8] = b"fileshare v2 manifest\0";
 
@@ -125,8 +127,8 @@ impl Manifest {
         if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&self.chunk_size) {
             return Err(Error::malformed("chunk size out of range"));
         }
-        if self.files.is_empty() || self.files.len() > MAX_FILES {
-            return Err(Error::malformed("file count out of range"));
+        if self.files.is_empty() {
+            return Err(Error::malformed("no files"));
         }
         if self
             .message
@@ -136,7 +138,7 @@ impl Manifest {
             return Err(Error::malformed("message too long"));
         }
         let mut seen = HashSet::new();
-        let mut total: u64 = 0;
+        let mut chunks: u64 = 0;
         for f in &self.files {
             validate_rel_path(&f.path)?;
             // Case-folded uniqueness so the set is extractable on
@@ -144,11 +146,13 @@ impl Manifest {
             if !seen.insert(f.path.to_lowercase()) {
                 return Err(Error::malformed(format!("duplicate path {}", f.path)));
             }
-            total = total
-                .checked_add(f.size)
-                .ok_or_else(|| Error::malformed("total size overflows"))?;
-            if f.mime.as_ref().is_some_and(|m| m.len() > 255) {
-                return Err(Error::malformed("mime too long"));
+            chunks += chunk_count(f.size, self.chunk_size);
+            if chunks > MAX_CHUNKS {
+                return Err(Error::malformed("more data than one transfer can have"));
+            }
+            let mime = f.mime.as_deref().unwrap_or_default();
+            if mime.len() > 255 || mime.contains(hidden) {
+                return Err(Error::malformed("bad mime type"));
             }
         }
         // A file must not also be used as a directory ("a" and "a/b").
@@ -183,6 +187,9 @@ impl Manifest {
             ));
         }
         let bytes = postcard::to_stdvec(self)?;
+        if bytes.len() > MAX_MANIFEST_BYTES {
+            return Err(too_many_files(self.files.len()));
+        }
         let sig = identity.sign(&signing_input(&bytes));
         Ok(SignedManifest {
             bytes,
@@ -200,8 +207,15 @@ pub struct SignedManifest {
 }
 
 impl SignedManifest {
-    /// Decode, check the signature against the embedded sender, and validate.
+    /// [`open`](Self::open) it, and check that all in it can be received.
     pub fn verify(&self) -> Result<Manifest> {
+        let m = self.open()?;
+        m.validate()?;
+        Ok(m)
+    }
+
+    /// Decode, and check the signature against the embedded sender.
+    pub fn open(&self) -> Result<Manifest> {
         if self.bytes.len() > MAX_MANIFEST_BYTES {
             return Err(Error::malformed("manifest too large"));
         }
@@ -212,13 +226,29 @@ impl SignedManifest {
             .try_into()
             .map_err(|_| Error::malformed("signature must be 64 bytes"))?;
         m.sender.verify(&signing_input(&self.bytes), &sig)?;
-        m.validate()?;
         Ok(m)
     }
 
     /// Hash identifying this exact manifest (used in resume tokens).
     pub fn digest(&self) -> Hash {
         *blake3::hash(&self.bytes).as_bytes()
+    }
+}
+
+fn too_many_files(n: usize) -> Error {
+    Error::Unsupported(format!(
+        "{n} files are too many for one transfer: send them in parts, or pack them into an archive first"
+    ))
+}
+
+/// Whether an offer of these files will fit into a message, before they're
+/// hashed, which can take long.
+pub fn check_file_count(sources: &[SourceFile]) -> Result<()> {
+    // Hash, size, mode, time and lengths take about this much, or more.
+    let bytes: usize = sources.iter().map(|s| s.rel.len() + 32 + 8).sum();
+    match bytes > MAX_MANIFEST_BYTES {
+        true => Err(too_many_files(sources.len())),
+        false => Ok(()),
     }
 }
 
@@ -345,6 +375,11 @@ pub(crate) fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<us
 /// like another one, `gpj.exe` like `exe.jpg`.
 pub fn hidden(c: char) -> bool {
     c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// What someone else wrote, fit to show.
+pub fn shown_text(text: &str) -> String {
+    text.chars().filter(|c| *c == '\n' || !hidden(*c)).collect()
 }
 
 /// What someone else calls their device, fit to show.
@@ -788,6 +823,100 @@ mod tests {
         assert!(mk(&["a", "A"]).validate().is_err());
         assert!(mk(&["a", "a/b"]).validate().is_err());
         mk(&["a/x", "a/y", "b"]).validate().unwrap();
+    }
+
+    /// What's refused before hashing wouldn't fit into an offer, and what
+    /// can't be offered isn't signed.
+    #[test]
+    fn only_offers_that_can_arrive_are_made() {
+        let id = Identity::generate();
+        for name in [10, 100, 200] {
+            let rel = |n: usize| format!("{n:0name$}");
+            let signed = |n: usize| {
+                let file = |n| FileEntry {
+                    path: rel(n),
+                    size: 1 << 20,
+                    root: [7; 32],
+                    mode: Some(0o644),
+                    mtime: Some(1 << 30),
+                    mime: None,
+                };
+                let m = Manifest {
+                    version: crate::PROTOCOL_VERSION,
+                    transfer_id: TransferId([7; 16]),
+                    sender: id.peer_id(),
+                    recipient: None,
+                    created_at: 0,
+                    chunk_size: DEFAULT_CHUNK_SIZE,
+                    files: (0..n).map(file).collect(),
+                    message: Some("x".repeat(MAX_MESSAGE_BYTES)),
+                };
+                m.sign(&id)
+            };
+            let source = |n| SourceFile {
+                path: PathBuf::new(),
+                rel: rel(n),
+            };
+            let checked = |n: usize| check_file_count(&(0..n).map(source).collect::<Vec<_>>());
+            // The most that can be signed.
+            let (mut fits, mut over) = (1, 100_000);
+            while over - fits > 1 {
+                let n = (fits + over) / 2;
+                match signed(n) {
+                    Ok(_) => fits = n,
+                    Err(_) => over = n,
+                }
+            }
+            let manifest = signed(fits).unwrap();
+            assert!(manifest.verify().unwrap().files.len() == fits);
+            assert!(crate::wire::Msg::Offer { manifest }.encode().is_ok());
+            assert!(checked(fits).is_ok());
+            // Close enough to not hash much for nothing.
+            assert!(checked(fits * 5 / 4).is_err(), "{name} {fits}");
+            println!("{fits} files with names of {name} letters");
+        }
+    }
+
+    /// A file that claims to be larger than any would take all the memory.
+    #[test]
+    fn sizes_have_an_end() {
+        let m = |sizes: &[u64]| Manifest {
+            version: crate::PROTOCOL_VERSION,
+            transfer_id: TransferId([7; 16]),
+            sender: Identity::generate().peer_id(),
+            recipient: None,
+            created_at: 0,
+            chunk_size: MIN_CHUNK_SIZE,
+            files: sizes
+                .iter()
+                .enumerate()
+                .map(|(n, size)| FileEntry {
+                    path: n.to_string(),
+                    size: *size,
+                    root: [0; 32],
+                    mode: None,
+                    mtime: None,
+                    mime: None,
+                })
+                .collect(),
+            message: None,
+        };
+        let mut hides = m(&[1]);
+        for (mime, good) in [("text/plain", true), ("a\u{1b}[2J", false)] {
+            hides.files[0].mime = Some(mime.into());
+            assert_eq!(hides.validate().is_ok(), good, "{mime:?}");
+        }
+        let most = MAX_CHUNKS * MIN_CHUNK_SIZE as u64;
+        m(&[most]).validate().unwrap();
+        m(&[most - 1, 0]).validate().unwrap();
+        for bad in [
+            &[most + 1][..],
+            &[most, 1],
+            &[u64::MAX, u64::MAX],
+            &[1, u64::MAX],
+        ] {
+            assert!(m(bad).validate().is_err(), "{bad:?}");
+        }
     }
 
     #[test]

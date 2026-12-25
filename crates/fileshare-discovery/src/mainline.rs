@@ -26,7 +26,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use fileshare_core::{
-    discovery::{Discovery, PeerRecord, SignedPeerRecord},
+    discovery::{Discovery, SignedPeerRecord},
     store::{now_millis, now_secs},
     Error, Identity, PeerId, Result,
 };
@@ -63,58 +63,27 @@ pub fn nameplate_salt(nameplate: &str) -> Vec<u8> {
     format!("fileshare/v2/nameplate/{nameplate}").into_bytes()
 }
 
-/// Encode `record` into `<= 1000` bytes for BEP-44.
-///
-/// If the encoded [`SignedPeerRecord`] already fits in 1000 bytes it is
-/// returned unchanged. Otherwise, if `signer` matches `record.peer`, duplicate
-/// addresses are removed and excess addresses are dropped from the tail until
-/// the re-signed record fits within [`BEP44_MAX_VALUE_BYTES`].
+/// Encode `record` into `<= 1000` bytes for BEP-44: unchanged if it fits,
+/// and if not, and `signer` is the one who made it, signed again with those
+/// addresses there is room for that are most use from elsewhere.
 pub fn compact_record_for_bep44(
     record: &SignedPeerRecord,
     signer: Option<&Identity>,
 ) -> Result<Vec<u8>> {
     let parsed = verify_now(record, None)?;
-    let encoded = encode_signed_record(record)?;
-    if encoded.len() <= BEP44_MAX_VALUE_BYTES {
-        return Ok(encoded);
-    }
-
-    let Some(id) = signer.filter(|id| id.peer_id() == parsed.peer) else {
-        return Err(Error::malformed(format!(
-            "record is {} bytes, exceeding BEP-44 {} byte limit",
-            encoded.len(),
-            BEP44_MAX_VALUE_BYTES
-        )));
+    let encode = |record: &SignedPeerRecord| {
+        let value = encode_signed_record(record)?;
+        if value.len() > BEP44_MAX_VALUE_BYTES {
+            return Err(Error::malformed(format!(
+                "record is {} bytes, exceeding BEP-44 {BEP44_MAX_VALUE_BYTES} byte limit",
+                value.len()
+            )));
+        }
+        Ok(value)
     };
-
-    let mut compact = PeerRecord {
-        peer: parsed.peer,
-        seq: parsed.seq,
-        expires_at: parsed.expires_at,
-        name: parsed.name,
-        handle: parsed.handle,
-        addresses: Vec::with_capacity(parsed.addresses.len()),
-    };
-    for addr in parsed.addresses {
-        if !compact.addresses.contains(&addr) {
-            compact.addresses.push(addr);
-        }
-    }
-
-    loop {
-        let candidate = compact.sign(id)?;
-        let bytes = encode_signed_record(&candidate)?;
-        if bytes.len() <= BEP44_MAX_VALUE_BYTES {
-            return Ok(bytes);
-        }
-        if compact.addresses.pop().is_none()
-            && compact.handle.take().is_none()
-            && compact.name.take().is_none()
-        {
-            return Err(Error::malformed(
-                "peer record cannot fit within BEP-44 1000-byte limit",
-            ));
-        }
+    match signer.filter(|id| id.peer_id() == parsed.peer) {
+        Some(id) => encode(record).or_else(|_| parsed.sign_fitting(id, encode)),
+        None => encode(record),
     }
 }
 
@@ -396,7 +365,7 @@ async fn get_mutable_records(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fileshare_core::transport::Address;
+    use fileshare_core::{discovery::PeerRecord, transport::Address};
 
     #[test]
     fn nameplate_key_derivation_and_salt_deterministic() {

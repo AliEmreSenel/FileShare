@@ -9,6 +9,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::Mutex,
+    time::{Duration, UNIX_EPOCH},
 };
 
 pub fn write_at(f: &File, buf: &[u8], off: u64) -> io::Result<()> {
@@ -108,11 +109,11 @@ pub fn apply_metadata(path: &Path, mode: Option<u32>, mtime: Option<i64>) {
     }
     #[cfg(not(unix))]
     let _ = mode;
-    if let Some(t) = mtime.filter(|t| *t >= 0) {
-        if let Ok(f) = File::options().write(true).open(path) {
-            let _ =
-                f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(t as u64));
-        }
+    // Not every system knows a time that far away.
+    let since = mtime.and_then(|t| u64::try_from(t).ok());
+    let time = since.and_then(|t| UNIX_EPOCH.checked_add(Duration::from_secs(t)));
+    if let Some((time, f)) = time.zip(File::options().write(true).open(path).ok()) {
+        let _ = f.set_modified(time);
     }
 }
 

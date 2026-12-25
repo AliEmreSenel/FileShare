@@ -428,7 +428,7 @@ struct Prep {
 #[derive(Clone)]
 struct Sess {
     id: u64,
-    ctl: mpsc::UnboundedSender<Msg>,
+    ctl: Ctl,
     info: LinkInfo,
     close: watch::Sender<bool>,
     feats: Arc<Feats>,
@@ -449,6 +449,13 @@ const PROBE_PING: u64 = 1 << 63;
 /// Pings with this bit follow the word on how a transfer ended (see
 /// [`told_ping`]).
 const TOLD_PING: u64 = 1 << 62;
+
+/// The most devices that the user hasn't dealt with: connected or with offers
+/// waiting, and remembered.
+const MAX_STRANGERS: usize = 64;
+const MAX_STRANGERS_KNOWN: usize = 256;
+/// How much the lists of files take that all strangers together offer.
+const MAX_STRANGERS_OFFER: usize = 16 << 20;
 
 /// How many ended transfers with a peer to remember while it's connected.
 const MAX_OVER: usize = 1000;
@@ -542,21 +549,84 @@ impl State {
         }
         lanes
     }
+    /// Devices the user has dealt with. All others together get only so much
+    /// room here: there can be any number, and they may all be the same one.
+    fn familiar(&self) -> HashSet<PeerId> {
+        let dealt = |t: &&Transfer| t.rec.role == Role::Sender || !t.rec.accepted.is_empty();
+        let by_transfer = self.transfers.values().filter(dealt).map(|t| t.rec.peer);
+        let known = self.peers.iter().filter(|(_, e)| !e.is_stranger());
+        let sending = self.preparing.values().map(|p| p.pending.peer);
+        let known = known.map(|(p, _)| *p);
+        known.chain(by_transfer).chain(sending).collect()
+    }
+
+    /// What's known of a device, or a new entry for it, in place of the
+    /// stranger that was gone for the longest time if there are too many.
+    fn remember(&mut self, peer: PeerId) -> &mut PeerEntry {
+        if !self.peers.contains_key(&peer) && self.peers.len() >= MAX_STRANGERS_KNOWN {
+            let familiar = self.familiar();
+            let strangers = self.peers.iter().filter(|(p, _)| !familiar.contains(p));
+            let mut over = (strangers.clone().count() + 1).saturating_sub(MAX_STRANGERS_KNOWN);
+            let mut here: HashSet<_> = self.sessions.keys().copied().collect();
+            here.extend(self.transfers.values().map(|t| t.rec.peer));
+            let gone = strangers.filter(|(p, _)| !here.contains(p));
+            let mut gone: Vec<_> = gone.map(|(p, e)| (e.last_seen, *p)).collect();
+            gone.sort_unstable();
+            over = over.min(gone.len());
+            for (_, p) in &gone[..over] {
+                self.peers.remove(p);
+            }
+        }
+        self.peers.entry(peer).or_insert_with(|| PeerEntry {
+            peer: Some(peer),
+            ..Default::default()
+        })
+    }
+
+    /// Whether this device may connect. One stranger too many takes the place
+    /// of the first that wants nothing.
+    fn let_in(&mut self, peer: &PeerId) -> bool {
+        if self.sessions.contains_key(peer) || self.sessions.len() < MAX_STRANGERS {
+            return true;
+        }
+        let familiar = self.familiar();
+        let strangers = self.sessions.iter().filter(|(p, _)| !familiar.contains(p));
+        let strangers: Vec<_> = strangers.collect();
+        if familiar.contains(peer) || strangers.len() < MAX_STRANGERS {
+            return true;
+        }
+        let wants = |p: &PeerId| {
+            let mut theirs = self.transfers.values().filter(|t| t.rec.peer == *p);
+            theirs.any(|t| !t.rec.status.is_terminal())
+        };
+        let idle = strangers.iter().filter(|(p, _)| !wants(p));
+        let Some((p, list)) = idle.min_by_key(|(_, list)| list.iter().map(|s| s.id).min()) else {
+            return false;
+        };
+        for s in *list {
+            let _ = s.close.send(true);
+        }
+        let p = **p;
+        self.sessions.remove(&p);
+        self.over.remove(&p);
+        true
+    }
+
     fn send_peer(&self, p: &PeerId, m: Msg) {
         if let Some(s) = self.sessions(p).first() {
-            let _ = s.ctl.send(m);
+            s.ctl.send(m);
         }
     }
     /// Say on a connection where we are with each transfer.
-    fn greet(&self, p: &PeerId, ctl: &mpsc::UnboundedSender<Msg>) {
+    fn greet(&self, p: &PeerId, ctl: &Ctl) {
         let ours = self.transfers.values().filter(|t| t.rec.peer == *p);
         for m in ours.flat_map(|t| t.on_session_up()) {
-            let _ = ctl.send(m);
+            ctl.send(m);
         }
     }
     /// Then how those ended that the peer may not know of, and why others
     /// wait. That depends on what it understands, so its Hello has to be there.
-    fn explain(&self, p: &PeerId, ctl: &mpsc::UnboundedSender<Msg>, feats: &Feats) {
+    fn explain(&self, p: &PeerId, feats: &Feats, say: impl Fn(Msg)) {
         if !feats.has(FEAT_KNOWN) {
             return;
         }
@@ -566,9 +636,7 @@ impl State {
                 true => Vec::new(),
                 false => vec![t.hold(feats)],
             };
-            for m in said {
-                let _ = ctl.send(m);
-            }
+            said.into_iter().for_each(&say);
         }
     }
     /// Tell the peer how a transfer ended, on every connection: one may be
@@ -580,7 +648,7 @@ impl State {
         let sessions = self.sessions(&t.rec.peer).iter();
         for s in sessions.filter(|s| s.feats.has(FEAT_KNOWN)) {
             for m in t.last_word(&s.feats) {
-                let _ = s.ctl.send(m);
+                s.ctl.send(m);
             }
         }
     }
@@ -601,7 +669,8 @@ impl State {
             None => Control::Resume,
             Some(why) => pause_control(why, s.feats.all()),
         };
-        s.ctl.send(Msg::Control { id, control }).is_ok()
+        s.ctl.send(Msg::Control { id, control });
+        true
     }
 }
 
@@ -647,7 +716,7 @@ impl Node {
         {
             let st = self.inner.st.lock().unwrap();
             for s in st.sessions.values().flatten() {
-                let _ = s.ctl.send(profile.clone());
+                s.ctl.send(profile.clone());
             }
         }
         self.announce().await;
@@ -743,7 +812,7 @@ impl Node {
             handle: None,
             addresses: self.listen_addresses(),
         }
-        .sign(&self.inner.identity)
+        .sign_fitting(&self.inner.identity, |signed| Ok(signed.clone()))
     }
 
     /// Publish our record on every enabled discovery backend.
@@ -759,20 +828,19 @@ impl Node {
     /// Learn addresses for a peer (from a QR code, LAN, a contact card ...).
     pub fn add_peer_record(&self, rec: &PeerRecord) {
         let mut st = self.inner.st.lock().unwrap();
-        let e = st.peers.entry(rec.peer).or_insert_with(|| PeerEntry {
-            peer: Some(rec.peer),
-            ..Default::default()
-        });
+        let e = st.remember(rec.peer);
+        let before = (e.name.clone(), e.addresses.clone());
         if e.name.is_none() {
-            e.name = rec.name.clone();
+            // Not every record comes signed and checked: a QR code, say.
+            e.name = rec.name.as_deref().and_then(manifest::shown_name);
         }
-        for a in &rec.addresses {
-            if !e.addresses.contains(a) {
-                e.addresses.push(a.clone());
-            }
-        }
+        // The latest first: those it no longer has are the ones to forget.
+        e.addresses.retain(|a| !rec.addresses.contains(a));
+        e.addresses.splice(0..0, rec.addresses.iter().cloned());
         e.addresses.truncate(32);
-        self.save_peers(&st);
+        if before != (e.name.clone(), e.addresses.clone()) {
+            self.save_peers(&st);
+        }
     }
 
     pub fn add_peer_address(&self, peer: PeerId, addr: Address) {
@@ -1404,7 +1472,7 @@ impl Node {
             received,
             ..
         } = ch;
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+        let (ctl_tx, ctl_rx) = Ctl::new();
         let (data_tx, data_rx) = mpsc::channel::<Msg>(8);
         let (serve_tx, serve_rx) = mpsc::unbounded_channel::<ServeReq>();
         let (close_tx, close_rx) = watch::channel(false);
@@ -1417,6 +1485,10 @@ impl Node {
         let learn;
         {
             let mut st = self.inner.st.lock().unwrap();
+            if !st.let_in(&remote) {
+                tracing::debug!("too many strangers: not {}", remote.fingerprint());
+                return;
+            }
             st.next_sess += 1;
             sid = st.next_sess;
             let list = st.sessions.entry(remote).or_default();
@@ -1438,20 +1510,9 @@ impl Node {
             // Best kind first: control messages take the first.
             list.sort_by_key(|s| Kind::of(&s.info));
             st.backoff.remove(&remote);
-            if let Some(e) = st.peers.get_mut(&remote) {
-                e.last_seen = crate::store::now_secs();
-                learn = e.name.is_none() && e.addresses.is_empty();
-            } else {
-                st.peers.insert(
-                    remote,
-                    PeerEntry {
-                        peer: Some(remote),
-                        last_seen: crate::store::now_secs(),
-                        ..Default::default()
-                    },
-                );
-                learn = true;
-            }
+            let e = st.remember(remote);
+            e.last_seen = crate::store::now_secs();
+            learn = e.name.is_none() && e.addresses.is_empty();
         }
         if learn {
             // A peer that dialed us (e.g. after code pairing) is unknown here:
@@ -1472,8 +1533,8 @@ impl Node {
             info: info.clone(),
             suite: suite.to_string(),
         });
-        let _ = ctl_tx.send(self.hello());
-        let _ = ctl_tx.send(Msg::Profile {
+        ctl_tx.send(self.hello());
+        ctl_tx.send(Msg::Profile {
             name: self.display_name(),
         });
 
@@ -1487,14 +1548,21 @@ impl Node {
             let mut ping = tokio::time::interval(keepalive);
             let mut n = 0u64;
             loop {
-                let m = tokio::select! {
+                // Held until it's sent.
+                let (m, _due) = tokio::select! {
                     biased;
                     _ = wclose.changed() => break,
                     m = ctl_rx.recv() => match m { Some(m) => m, None => break },
-                    m = data_rx.recv() => match m { Some(m) => m, None => break },
-                    _ = ping.tick() => { n += 1; Msg::Ping { n } }
+                    m = data_rx.recv() => match m { Some(m) => (m, None), None => break },
+                    _ = ping.tick() => { n += 1; (Msg::Ping { n }, None) }
                 };
-                let Ok(bytes) = m.encode() else { continue };
+                let bytes = match m.encode() {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        tracing::error!("not sent: {e}");
+                        continue;
+                    }
+                };
                 if tx.send(&bytes).await.is_err() {
                     break;
                 }
@@ -1523,7 +1591,7 @@ impl Node {
                     }
                     Ok(None) => {}
                     Err(msg) => {
-                        let _ = ctl2.send(msg);
+                        ctl2.send(msg);
                     }
                 }
             }
@@ -1546,9 +1614,15 @@ impl Node {
             };
             node.on_session_up(&ctx);
             let reason = loop {
+                let next = async {
+                    match ctx.ctl.caught_up(idle).await {
+                        true => next_message(rx.as_mut(), &received, idle).await,
+                        false => None,
+                    }
+                };
                 let frame = tokio::select! {
                     _ = rclose.changed() => break "closed locally".to_string(),
-                    r = next_message(rx.as_mut(), &received, idle) => r,
+                    r = next => r,
                 };
                 let bytes = match frame {
                     None => break "idle timeout".to_string(),
@@ -1603,12 +1677,12 @@ impl Node {
         // Requests outstanding on the dead session are re-issued at once.
         for t in st.transfers.values_mut().filter(|t| t.rec.peer == peer) {
             t.inflight.retain(|_, c| c.sess != sid);
-            t.hash_inflight.retain(|_, (_, s)| *s != sid);
+            t.hash_inflight.retain(|_, (_, s, _)| *s != sid);
         }
         // What was said on it may be lost: say where we are on another.
         if let Some(s) = st.sessions(&peer).first() {
             st.greet(&peer, &s.ctl);
-            st.explain(&peer, &s.ctl, &s.feats);
+            st.explain(&peer, &s.feats, |m| s.ctl.send(m));
         }
         // Look for a replacement soon.
         st.widen.remove(&peer);
@@ -1645,13 +1719,17 @@ impl Node {
                 }
                 let there = features.iter().filter_map(|f| change::feature(f));
                 *ctx.feats.changers.lock().unwrap() = there.collect();
-                ctx.feats.bits.store(bits, Ordering::Relaxed);
+                let known = ctx.feats.bits.swap(bits, Ordering::Relaxed) & FEAT_KNOWN != 0;
                 self.agree_anew(ctx.peer);
                 let st = self.inner.st.lock().unwrap();
-                st.explain(&ctx.peer, &ctx.ctl, &ctx.feats);
+                st.explain(&ctx.peer, &ctx.feats, |m| match known {
+                    false => ctx.ctl.send(m),
+                    // It can say hello as often as it likes.
+                    true => ctx.ctl.reply(m),
+                });
             }
             Msg::Ping { n } => {
-                let _ = ctx.ctl.send(Msg::Pong { n });
+                ctx.ctl.reply(Msg::Pong { n });
             }
             Msg::Pong { n } => {
                 if n & PROBE_PING != 0 {
@@ -1689,16 +1767,14 @@ impl Node {
                 file,
                 index,
                 data,
-            } => match Zstd::unpack_now(&data) {
-                Ok(raw) => self.on_chunk(ctx, id, file, index, raw, data.len()),
-                Err(e) => self.emit(Event::Warning {
-                    id: Some(id),
-                    peer: Some(ctx.peer),
-                    message: format!(
-                        "chunk {index} of file {file} did not decompress ({e}); asking again"
-                    ),
-                }),
-            },
+            } => {
+                // One that can't be undone is as wrong as one with other bytes.
+                let raw = match self.misses(ctx, id, file, index) {
+                    true => Zstd::unpack_now(&data).unwrap_or_default(),
+                    false => Vec::new(),
+                };
+                self.on_chunk(ctx, id, file, index, raw, data.len())
+            }
             // Taken care of by the reader.
             Msg::Packed { .. } => {}
             Msg::Control { id, control } => self.on_control(ctx, id, control),
@@ -1745,12 +1821,67 @@ impl Node {
         }
     }
 
+    /// Whether one more offer from `peer`, of so many bytes, may wait for an
+    /// answer. A stranger's takes the place of those that strangers withdrew.
+    fn make_room(&self, st: &mut State, peer: &PeerId, bytes: usize) -> bool {
+        let waits = |t: &&Transfer| t.rec.status == Status::AwaitingDecision;
+        let theirs = st.transfers.values().filter(|t| t.rec.peer == *peer);
+        if theirs.filter(waits).count() >= self.inner.cfg.max_pending_offers_per_peer {
+            return false;
+        }
+        let familiar = st.familiar();
+        if familiar.contains(peer) {
+            return true;
+        }
+        let offers = st.transfers.values();
+        let mut offers: Vec<_> = offers
+            .filter(|t| !familiar.contains(&t.rec.peer))
+            .map(|t| {
+                let over = t.rec.status.is_final() && !t.rec.notify_pending;
+                (over, t.rec.updated_at, t.signed.bytes.len(), t.rec.id)
+            })
+            .collect();
+        // Those that are over last, and the oldest of them at the very end.
+        offers.sort_unstable_by_key(|&(over, at, ..)| (over, std::cmp::Reverse(at)));
+        let mut all = bytes + offers.iter().map(|o| o.2).sum::<usize>();
+        while offers.len() >= MAX_STRANGERS || all > MAX_STRANGERS_OFFER {
+            let Some((true, _, bytes, id)) = offers.pop() else {
+                return false;
+            };
+            all -= bytes;
+            if let Err(e) = self.forget(st, &id) {
+                tracing::warn!("forgetting transfer {id}: {e}");
+            }
+            self.emit(Event::TransferRemoved { id });
+        }
+        true
+    }
+
+    /// Whether a chunk belongs to files that are being received from the
+    /// session's peer, and isn't there yet.
+    fn misses(&self, ctx: &SessCtx, id: TransferId, file: u32, index: u64) -> bool {
+        let st = self.inner.st.lock().unwrap();
+        let t = st.transfers.get(&id).filter(|t| t.rec.peer == ctx.peer);
+        t.is_some_and(|t| t.misses(file, index))
+    }
+
     fn on_offer(&self, ctx: &SessCtx, signed: SignedManifest) -> Result<()> {
-        let m = signed.verify()?;
+        let m = signed.open()?;
         if m.sender != ctx.peer {
             return Err(Error::Auth(
                 "offer signed by a different identity than the session peer".into(),
             ));
+        }
+        let refuse = |reason: String| {
+            ctx.ctl.reply(Msg::OfferReply {
+                id: m.transfer_id,
+                reply: OfferReply::Reject { reason },
+            })
+        };
+        // Not a reason to end the session: it would only be offered again.
+        if let Err(e) = m.validate() {
+            refuse(format!("The other device can't take this: {e}"));
+            return Ok(());
         }
         let me = self.peer_id();
         let mut st = self.inner.st.lock().unwrap();
@@ -1763,10 +1894,10 @@ impl Node {
             }
             // Re-sent offer (reconnect): repeat our current answer.
             if let Some(r) = t.reply_for_resent_offer() {
-                let _ = ctx.ctl.send(r);
+                ctx.ctl.reply(r);
             }
             if matches!(t.rec.status, Status::Failed { .. }) {
-                let _ = ctx.ctl.send(t.hold(&ctx.feats));
+                ctx.ctl.reply(t.hold(&ctx.feats));
             }
             return Ok(());
         }
@@ -1775,26 +1906,11 @@ impl Node {
             return Ok(());
         }
         if m.recipient.is_some_and(|r| r != me) {
-            let _ = ctx.ctl.send(Msg::OfferReply {
-                id: m.transfer_id,
-                reply: OfferReply::Reject {
-                    reason: "offer addressed to another device".into(),
-                },
-            });
+            refuse("offer addressed to another device".into());
             return Ok(());
         }
-        let pending = st
-            .transfers
-            .values()
-            .filter(|t| t.rec.peer == ctx.peer && t.rec.status == Status::AwaitingDecision)
-            .count();
-        if pending >= self.inner.cfg.max_pending_offers_per_peer {
-            let _ = ctx.ctl.send(Msg::OfferReply {
-                id: m.transfer_id,
-                reply: OfferReply::Reject {
-                    reason: "too many pending offers".into(),
-                },
-            });
+        if !self.make_room(&mut st, &ctx.peer, signed.bytes.len()) {
+            refuse("too many pending offers".into());
             return Ok(());
         }
         let now = crate::store::now_secs();
@@ -1822,9 +1938,22 @@ impl Node {
             modules: Vec::new(),
             made: None,
         };
-        self.inner.store.save_manifest(&rec.id, &signed)?;
-        self.inner.store.save_transfer(&rec)?;
         let id = rec.id;
+        let store = &self.inner.store;
+        let saved = store.save_manifest(&id, &signed);
+        if let Err(e) = saved.and_then(|_| store.save_transfer(&rec)) {
+            // It's offered again when they connect the next time.
+            let _ = store.delete_transfer(&id);
+            drop(st);
+            self.emit(Event::Warning {
+                id: None,
+                peer: Some(ctx.peer),
+                message: format!(
+                    "Someone wants to send files, but there's no room to note that down: {e}"
+                ),
+            });
+            return Ok(());
+        }
         let t = Transfer::new(rec, m, signed);
         st.transfers.insert(id, t);
         let peer_entry = st.peers.get(&ctx.peer).cloned();
@@ -1835,15 +1964,16 @@ impl Node {
         drop(st);
         if auto {
             let dest = peer_entry.and_then(|p| p.dest_dir);
-            self.accept_inner(
+            // Fails only if the user was faster.
+            let _ = self.accept_inner(
                 id,
                 AcceptOptions {
                     files: None,
                     dest_dir: dest,
                 },
-            )?;
+            );
         } else {
-            let _ = ctx.ctl.send(Msg::OfferReply {
+            ctx.ctl.reply(Msg::OfferReply {
                 id,
                 reply: OfferReply::Pending,
             });
@@ -1904,13 +2034,13 @@ impl Node {
         });
         match reply {
             Some(Some(m)) => {
-                let _ = ctx.ctl.send(m);
+                ctx.ctl.reply(m);
             }
             // Gone because we are shutting down: say nothing, the peer
             // resumes with our next start.
             None if self.is_shut_down() => {}
             None => {
-                let _ = ctx.ctl.send(Msg::Error {
+                ctx.ctl.reply(Msg::Error {
                     id: Some(id),
                     code: ErrorCode::UnknownTransfer,
                     message: "unknown transfer".into(),
@@ -1957,11 +2087,11 @@ impl Node {
         });
         match reply {
             Some(Some(m)) => {
-                let _ = ctx.ctl.send(m);
+                ctx.ctl.reply(m);
             }
             None if self.is_shut_down() => {}
             None => {
-                let _ = ctx.ctl.send(Msg::Error {
+                ctx.ctl.reply(Msg::Error {
                     id: Some(id),
                     code: ErrorCode::UnknownTransfer,
                     message: "unknown transfer".into(),
@@ -2000,12 +2130,12 @@ impl Node {
                 && t.rec.status == Status::Active
                 && !t.local_paused()
                 && !t.rec.paused_remote
-                && t.rec.accepted.contains(&file)
+                && t.rec.wants(file)
         });
         match ok {
             None if self.is_shut_down() => return,
             None => {
-                let _ = ctx.ctl.send(Msg::Error {
+                ctx.ctl.reply(Msg::Error {
                     id: Some(id),
                     code: ErrorCode::UnknownTransfer,
                     message: "unknown transfer".into(),
@@ -2138,7 +2268,7 @@ impl Node {
                 || t.rec.status != Status::Active
                 || t.local_paused()
                 || t.rec.paused_remote
-                || !t.rec.accepted.contains(&req.file)
+                || !t.rec.wants(req.file)
             {
                 return Ok(None);
             }
@@ -2267,7 +2397,7 @@ impl Node {
                 return;
             };
             if t.rec.status.is_terminal()
-                || !t.rec.accepted.contains(&file)
+                || !t.rec.wants(file)
                 || t.rec.failed.contains_key(&file)
                 || t.rec
                     .finished
@@ -2381,6 +2511,12 @@ impl Node {
                     peer: Some(ctx.peer),
                     message: e.to_string(),
                 });
+                let st = self.inner.st.lock().unwrap();
+                let bad = st.transfers.get(&id).is_some_and(|t| t.bad >= MAX_BAD);
+                drop(st);
+                if bad {
+                    self.on_metadata_error(&id, file, e);
+                }
             }
             Err(e @ Error::Io(_)) => {
                 // Disk full, folder gone, no permission: nothing received so
@@ -2448,9 +2584,7 @@ impl Node {
             let count = t.file_chunk_count(file as usize)?;
             let bm = t.acked[file as usize].get_or_insert_with(|| Bitmap::new(count));
             for r in &ranges {
-                for i in r.start..r.start.saturating_add(r.count as u64).min(count) {
-                    bm.set(i);
-                }
+                bm.set_range(r.start, r.start.saturating_add(r.count as u64));
             }
             t.peer_acks = true;
             // It had arrived already when it couldn't be read here any more.
@@ -2493,7 +2627,7 @@ impl Node {
                     }
             );
             if failed && !knows {
-                let _ = ctx.ctl.send(t.hold(&ctx.feats));
+                ctx.ctl.reply(t.hold(&ctx.feats));
             }
             match c {
                 // Pause state is repeated periodically: only a change counts.
@@ -2577,7 +2711,7 @@ impl Node {
             if failed {
                 // Not a cancel: it can be retried here. Hold it there until
                 // it is (a cancel would end it for good, retry or not).
-                let _ = ctx.ctl.send(t.hold(&ctx.feats));
+                ctx.ctl.reply(t.hold(&ctx.feats));
             }
             // An accepted-but-unacknowledged offer: the receiver resuming
             // proves acceptance (its Accept reply may have been lost).
@@ -2588,7 +2722,7 @@ impl Node {
             // end a transfer that resumes fine after the restart.
             None if self.is_shut_down() => {}
             None => {
-                let _ = ctx.ctl.send(Msg::Control {
+                ctx.ctl.reply(Msg::Control {
                     id,
                     control: Control::Cancel {
                         reason: "unknown transfer".into(),
@@ -2596,7 +2730,7 @@ impl Node {
                 });
             }
             Some(Some(m)) => {
-                let _ = ctx.ctl.send(m);
+                ctx.ctl.reply(m);
             }
             Some(None) => {
                 self.emit_update(&id);
@@ -2696,7 +2830,7 @@ impl Node {
             Error::Integrity(_) => self.fail(
                 id,
                 format!(
-                    "The sender's description of \"{name}\" doesn't match what they offered, so nothing of it was kept. \
+                    "What the sender sends of \"{name}\" doesn't match what they offered, so it wasn't kept. \
                      This points to a bug or tampering on their side; ask them to send it again."
                 ),
             ),
@@ -2734,6 +2868,9 @@ impl Node {
                 let now = Instant::now();
                 let st = &mut *st;
                 let mut lanes = st.lanes(peer, &sessions, now);
+                let asked = st.transfers.values().filter(|t| t.rec.peer == *peer);
+                let asked = asked.flat_map(|t| t.hash_inflight.values());
+                let mut room = MAX_ASKED.saturating_sub(asked.map(|(.., size)| size).sum());
                 for id in ids {
                     let t = st.transfers.get_mut(&id).unwrap();
                     // Download limits pace what we ask for: the sender only
@@ -2746,8 +2883,14 @@ impl Node {
                     ]);
                     let budget = allowance.map(|a| if a > 0.0 { a.ceil() as u64 } else { 0 });
                     let mut requested = 0u64;
-                    for (si, m) in t.pump(&self.inner.cfg, &mut lanes, budget, &mut requested) {
-                        let _ = sessions[si].ctl.send(m);
+                    for (si, m) in t.pump(
+                        &self.inner.cfg,
+                        &mut lanes,
+                        budget,
+                        &mut room,
+                        &mut requested,
+                    ) {
+                        sessions[si].ctl.send(m);
                     }
                     if requested > 0 {
                         app.1.charge(limit, requested, now);
@@ -2882,7 +3025,7 @@ impl Node {
             let mut n = 0u64;
             for s in st.sessions.values().flatten() {
                 n += 1;
-                let _ = s.ctl.send(Msg::Ping {
+                s.ctl.send(Msg::Ping {
                     n: probe.unwrap_or(n),
                 });
             }
@@ -2947,7 +3090,7 @@ impl Node {
                         })
                 });
                 t.hash_inflight
-                    .retain(|_, (at, _)| now.duration_since(*at) < timeout);
+                    .retain(|_, (at, ..)| now.duration_since(*at) < timeout);
                 // Requests timed out, or an active download has nothing in
                 // flight (e.g. after a retry or a lost reply): ask again.
                 let idle = t.rec.role == Role::Receiver
@@ -2984,7 +3127,7 @@ impl Node {
                     continue;
                 };
                 for m in have_messages(t.rec.id, batch) {
-                    let _ = s.ctl.send(m);
+                    s.ctl.send(m);
                 }
             }
             let mut reassert = Vec::new();
@@ -3225,6 +3368,15 @@ impl Node {
                 return Err(e);
             }
         };
+        let fits = {
+            let st = self.inner.st.lock().unwrap();
+            let p = st.preparing.get(&tid);
+            p.map_or(Ok(()), |p| manifest::check_file_count(&p.sources))
+        };
+        if let Err(e) = fits {
+            self.prep_failed(&tid, &e);
+            return Err(e);
+        }
         let (pending, sources, progress, use_cdc) = {
             let st = self.inner.st.lock().unwrap();
             let p = st
@@ -3281,7 +3433,13 @@ impl Node {
                 return Err(e);
             }
         }
-        let signed = m.sign(&self.inner.identity)?;
+        let signed = match m.sign(&self.inner.identity) {
+            Ok(signed) => signed,
+            Err(e) => {
+                self.prep_failed(&tid, &e);
+                return Err(e);
+            }
+        };
         let rec = TransferRecord {
             id: tid,
             role: Role::Sender,
@@ -3658,12 +3816,7 @@ impl Node {
         if st.peers.get(&sender).is_some_and(|p| p.blocked) {
             return Err(Error::Auth("sealed transfer from a blocked device".into()));
         }
-        let pending = st
-            .transfers
-            .values()
-            .filter(|t| t.rec.peer == sender && t.rec.status == Status::AwaitingDecision)
-            .count();
-        if pending >= self.inner.cfg.max_pending_offers_per_peer {
+        if !self.make_room(&mut st, &sender, p.manifest.bytes.len()) {
             return Err(Error::protocol("too many pending offers from this peer"));
         }
         let path = self.sealed_path(&id);
@@ -3718,10 +3871,7 @@ impl Node {
         store.save_manifest(&id, &p.manifest)?;
         store.save_transfer(&rec)?;
         st.transfers.insert(id, Transfer::new(rec, m, p.manifest));
-        st.peers.entry(sender).or_insert_with(|| PeerEntry {
-            peer: Some(sender),
-            ..Default::default()
-        });
+        st.remember(sender).last_seen = now;
         let peer_entry = st.peers.get(&sender).cloned();
         let auto = peer_entry
             .as_ref()
@@ -4449,7 +4599,7 @@ impl Node {
             .iter()
             .enumerate()
             .map(|(i, f)| {
-                let accepted = t.rec.accepted.contains(&(i as u32))
+                let accepted = t.rec.wants(i as u32)
                     || t.rec.status == Status::AwaitingDecision
                     || t.rec.status == Status::Offered;
                 FileSummary {
@@ -4492,7 +4642,7 @@ impl Node {
             } else {
                 None
             },
-            message: t.manifest.message.clone(),
+            message: t.manifest.message.as_deref().map(manifest::shown_text),
             files,
             bytes_total: t.bytes_total(),
             bytes_done: t.bytes_done(),
@@ -4617,10 +4767,75 @@ struct InFlight {
     len: u64,
 }
 
+/// How much of what a peer asked for may wait to be sent before we stop
+/// listening to it. More than a device asks for at once (see [`MAX_ASKED`]),
+/// or two that ask each other for a lot would both stop.
+const MAX_DUE: usize = 4 << 20;
+/// How much of hashes to ask a peer for at once, give or take a message.
+const MAX_ASKED: usize = 2 << 20;
+
+/// Where the messages of a session wait to be sent, in order.
+#[derive(Clone)]
+struct Ctl {
+    queue: mpsc::UnboundedSender<(Msg, Option<Due>)>,
+    /// How much of it is replies.
+    due: watch::Sender<usize>,
+}
+
+/// A reply that isn't sent yet, and about how much memory it takes.
+struct Due(watch::Sender<usize>, usize);
+
+impl Drop for Due {
+    fn drop(&mut self) {
+        self.0.send_modify(|due| *due -= self.1);
+    }
+}
+
+impl Ctl {
+    fn new() -> (Self, mpsc::UnboundedReceiver<(Msg, Option<Due>)>) {
+        let (queue, rx) = mpsc::unbounded_channel();
+        let due = watch::Sender::new(0);
+        (Self { queue, due }, rx)
+    }
+
+    fn send(&self, m: Msg) {
+        let _ = self.queue.send((m, None));
+    }
+
+    /// Say something only because the peer said something. It could go on
+    /// without ever reading that.
+    fn reply(&self, m: Msg) {
+        let size = 64
+            + match &m {
+                Msg::Hashes { hashes, .. } => size_of_val(&hashes[..]),
+                Msg::ChunkMap { chunks, .. } => size_of_val(&chunks[..]),
+                Msg::OfferReply {
+                    reply: OfferReply::Accept { files },
+                    ..
+                } => size_of_val(&files[..]),
+                _ => 0,
+            };
+        self.due.send_modify(|due| *due += size);
+        let _ = self.queue.send((m, Some(Due(self.due.clone(), size))));
+    }
+
+    /// Wait until the peer has read most of its replies. False: for `idle`,
+    /// it didn't read any.
+    async fn caught_up(&self, idle: Duration) -> bool {
+        let mut due = self.due.subscribe();
+        while *due.borrow_and_update() > MAX_DUE {
+            if tokio::time::timeout(idle, due.changed()).await.is_err() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 struct SessCtx {
     peer: PeerId,
     sid: u64,
-    ctl: mpsc::UnboundedSender<Msg>,
+    ctl: Ctl,
     serve: mpsc::UnboundedSender<ServeReq>,
     queued: Queued,
     /// What the peer said it supports in its Hello (FEAT_* bits).
@@ -4746,6 +4961,10 @@ struct ServeReq {
 // Per-transfer state machine
 // ---------------------------------------------------------------------------
 
+/// How many chunks may be wrong before it's no use asking again: they're
+/// checked before they're sent, so none should be.
+const MAX_BAD: u32 = if cfg!(test) { 2 } else { 8 };
+
 struct RecvFile {
     hashes: Option<Vec<Hash>>,
     partial: Vec<Hash>,
@@ -4777,6 +4996,8 @@ struct Transfer {
     chain: Option<Vec<Arc<dyn Changer>>>,
     /// Receiver: the changers that were told of it.
     begun: HashSet<String>,
+    /// Receiver: chunks that weren't what was offered.
+    bad: u32,
     /// Receiver: files whose hashes came. Someone here may have their chunks.
     seek: Vec<u32>,
     /// Receiver: chunks someone here has, being read. All of a file's until
@@ -4799,7 +5020,8 @@ struct Transfer {
     deduped: Vec<Option<Bitmap>>,
     dedup_bytes: u64,
     inflight: HashMap<(u32, u64), InFlight>,
-    hash_inflight: HashMap<u32, (Instant, u64)>,
+    /// When hashes were asked for, on which session, and how much that is.
+    hash_inflight: HashMap<u32, (Instant, u64, usize)>,
     last_progress: Option<Instant>,
     /// After a local pause or resume, when to repeat our pause state. A
     /// Pause and a later Resume can be reordered across two sessions, or the
@@ -4880,6 +5102,7 @@ impl Transfer {
             zstats: (0..n).map(|_| ZStats::default()).collect(),
             chain: None,
             begun: HashSet::new(),
+            bad: 0,
             seek: Vec::new(),
             kept: HashSet::new(),
             wire_bytes: 0,
@@ -5339,6 +5562,17 @@ impl Transfer {
         self.hashes[fi].clone()
     }
 
+    /// It's to be received, its hash is known, and it isn't there yet.
+    fn misses(&self, file: u32, index: u64) -> bool {
+        self.rec.role == Role::Receiver
+            && self.rec.status == Status::Active
+            && !self.rec.failed.contains_key(&file)
+            && self.files.get(file as usize).is_some_and(|rf| {
+                let rf = rf.as_ref().filter(|rf| rf.hashes.is_some());
+                rf.is_some_and(|rf| index < rf.bitmap.len() && !rf.bitmap.get(index))
+            })
+    }
+
     fn on_hashes(
         &mut self,
         file: u32,
@@ -5346,7 +5580,7 @@ impl Transfer {
         hashes: Vec<Hash>,
         store: &dyn StateStore,
     ) -> Result<()> {
-        if self.rec.role != Role::Receiver || self.rec.status != Status::Active {
+        if self.rec.role != Role::Receiver || self.rec.status != Status::Active || self.is_cdc() {
             return Ok(());
         }
         let fi = file as usize;
@@ -5360,13 +5594,16 @@ impl Transfer {
         let Some(Some(rf)) = self.files.get_mut(fi) else {
             return Ok(());
         };
-        self.hash_inflight.remove(&file);
         if rf.hashes.is_some() || start != rf.partial.len() as u64 {
-            return Ok(()); // duplicate or stale page
+            return Ok(()); // not the page that's asked for now
         }
-        if rf.partial.len() as u64 + hashes.len() as u64 > count {
+        self.hash_inflight.remove(&file);
+        let some = hashes.len() as u64;
+        if some == 0 && start < count || start + some > count {
             rf.partial.clear();
-            return Err(Error::Integrity("sender sent too many chunk hashes".into()));
+            return Err(Error::Integrity(
+                "sender sent too many chunk hashes, or none".into(),
+            ));
         }
         rf.partial.extend(hashes);
         if rf.partial.len() as u64 == count {
@@ -5410,10 +5647,10 @@ impl Transfer {
         let Some(Some(rf)) = self.files.get_mut(fi) else {
             return Ok(());
         };
-        self.hash_inflight.remove(&file);
         if rf.chunk_map.is_some() || start != rf.partial_chunks.len() as u64 {
             return Ok(());
         }
+        self.hash_inflight.remove(&file);
         if chunks.is_empty() && rf.partial_chunk_bytes < entry.size {
             rf.partial_chunks.clear();
             rf.partial_chunk_bytes = 0;
@@ -5421,27 +5658,24 @@ impl Transfer {
                 "sender sent an incomplete CDC chunk map".into(),
             ));
         }
-        let mut added = 0u64;
-        for &(len, _) in &chunks {
-            if len == 0 || len > manifest::MAX_CHUNK_SIZE {
-                rf.partial_chunks.clear();
-                rf.partial_chunk_bytes = 0;
-                return Err(Error::Integrity("invalid CDC chunk length".into()));
-            }
-            added = added
-                .checked_add(len as u64)
-                .ok_or_else(|| Error::Integrity("CDC chunk map size overflow".into()))?;
-        }
-        let next_bytes = rf
-            .partial_chunk_bytes
-            .checked_add(added)
-            .ok_or_else(|| Error::Integrity("CDC chunk map size overflow".into()))?;
-        if next_bytes > entry.size {
+        // Each but the last has the least length there is, so the list can't
+        // take more memory than the file is worth.
+        let mut bytes = rf.partial_chunk_bytes;
+        let fits = chunks.iter().all(|&(len, _)| {
+            bytes = bytes.saturating_add(len as u64);
+            let least = if bytes == entry.size {
+                1
+            } else {
+                cdc::CDC_MIN_SIZE
+            };
+            bytes <= entry.size && (least..=cdc::CDC_MAX_SIZE).contains(&len)
+        });
+        if !fits {
             rf.partial_chunks.clear();
             rf.partial_chunk_bytes = 0;
-            return Err(Error::Integrity("CDC chunk map exceeds file size".into()));
+            return Err(Error::Integrity("impossible CDC chunk map".into()));
         }
-        rf.partial_chunk_bytes = next_bytes;
+        rf.partial_chunk_bytes = bytes;
         rf.partial_chunks.extend(chunks);
 
         if rf.partial_chunk_bytes == entry.size {
@@ -5481,13 +5715,14 @@ impl Transfer {
 
     /// Decide what to request next, highest priority files first, and from
     /// which path. Returns (session index, message) pairs. `byte_budget`
-    /// caps the bytes requested (speed limits); what was asked for is added
-    /// to `requested`.
+    /// caps the bytes requested (speed limits), and `room` the hashes; what was
+    /// asked for is added to `requested`.
     fn pump(
         &mut self,
         cfg: &NodeConfig,
         lanes: &mut [Lane],
         byte_budget: Option<u64>,
+        room: &mut usize,
         requested: &mut u64,
     ) -> Vec<(usize, Msg)> {
         let mut out = Vec::new();
@@ -5542,35 +5777,40 @@ impl Transfer {
                 continue;
             };
             if rf.hashes.is_none() {
-                if let Entry::Vacant(asked) = self.hash_inflight.entry(f) {
-                    let si = lanes.iter().position(|l| !l.benched).unwrap_or(0);
-                    asked.insert((now, lanes[si].sess));
-                    if is_cdc {
-                        let start = rf.partial_chunks.len() as u64;
-                        out.push((
-                            si,
-                            Msg::GetChunkMap {
-                                id,
-                                file: f,
-                                start,
-                                count: MAX_HASHES_PER_MSG,
-                            },
-                        ));
-                    } else {
-                        let count = self.manifest.chunk_count(fi);
-                        let start = rf.partial.len() as u64;
-                        let n = (count - start).min(MAX_HASHES_PER_MSG as u64) as u32;
-                        out.push((
-                            si,
-                            Msg::GetHashes {
-                                id,
-                                file: f,
-                                start,
-                                count: n,
-                            },
-                        ));
-                    }
+                let Entry::Vacant(asked) = self.hash_inflight.entry(f) else {
+                    continue;
+                };
+                if *room == 0 {
+                    continue;
                 }
+                let si = lanes.iter().position(|l| !l.benched).unwrap_or(0);
+                let (start, left) = if is_cdc {
+                    let bytes = self.manifest.files[fi].size - rf.partial_chunk_bytes;
+                    let most = bytes / cdc::CDC_MIN_SIZE as u64 + 1;
+                    (rf.partial_chunks.len() as u64, most)
+                } else {
+                    let start = rf.partial.len() as u64;
+                    (start, self.manifest.chunk_count(fi) - start)
+                };
+                let count = left.min(MAX_HASHES_PER_MSG as u64) as u32;
+                let size = 64 + count as usize * size_of::<(u32, Hash)>();
+                *room = room.saturating_sub(size);
+                asked.insert((now, lanes[si].sess, size));
+                let m = match is_cdc {
+                    true => Msg::GetChunkMap {
+                        id,
+                        file: f,
+                        start,
+                        count,
+                    },
+                    false => Msg::GetHashes {
+                        id,
+                        file: f,
+                        start,
+                        count,
+                    },
+                };
+                out.push((si, m));
                 continue;
             }
             let mut i = rf.bitmap.next_missing(0);
@@ -5695,7 +5935,7 @@ impl Transfer {
             return Ok(out);
         }
         let fi = file as usize;
-        if !self.rec.accepted.contains(&file)
+        if !self.rec.wants(file)
             || self.rec.failed.contains_key(&file)
             || fi >= self.manifest.files.len()
         {
@@ -5720,6 +5960,7 @@ impl Transfer {
         }
         if data.len() != expect_len || manifest::chunk_hash(data) != hashes[index as usize] {
             self.inflight.remove(&(file, index));
+            self.bad += 1;
             return Err(Error::Integrity(format!(
                 "chunk {index} of file {file} failed verification; re-requesting"
             )));
@@ -5972,6 +6213,7 @@ impl Transfer {
             Status::Active
         };
         self.rec.failed.clear();
+        self.bad = 0;
         self.hashes.iter_mut().for_each(|h| *h = None);
     }
 
@@ -6018,7 +6260,7 @@ impl Transfer {
             Role::Receiver => self.rec.finished.get(i).is_some_and(|f| f.is_some()),
             Role::Sender => {
                 self.rec.status == Status::Completed
-                    && self.rec.accepted.contains(&(i as u32))
+                    && self.rec.wants(i as u32)
                     && !self.rec.failed.contains_key(&(i as u32))
             }
         }

@@ -9,6 +9,8 @@ use super::*;
 use crate::store::PendingSend;
 use std::collections::BTreeMap;
 
+mod liar;
+
 // ---------------------------------------------------------------------------
 // What isn't the engine
 // ---------------------------------------------------------------------------
@@ -18,6 +20,7 @@ use std::collections::BTreeMap;
 struct Saved {
     transfers: BTreeMap<TransferId, (Option<TransferRecord>, Option<SignedManifest>)>,
     hashes: BTreeMap<(TransferId, u32), Vec<Hash>>,
+    maps: BTreeMap<(TransferId, u32), Vec<(u32, Hash)>>,
     bitmaps: BTreeMap<(TransferId, u32), Bitmap>,
     peers: Vec<PeerEntry>,
 }
@@ -66,22 +69,24 @@ impl StateStore for MemStore {
     fn load_hashes(&self, id: &TransferId, file: u32) -> Result<Option<Vec<Hash>>> {
         Ok(self.0.lock().unwrap().hashes.get(&(*id, file)).cloned())
     }
-    fn save_chunk_map(&self, _: &TransferId, _: u32, _: &[(u32, Hash)]) -> Result<()> {
-        unreachable!()
+    fn save_chunk_map(&self, id: &TransferId, file: u32, map: &[(u32, Hash)]) -> Result<()> {
+        self.write(|s| _ = s.maps.insert((*id, file), map.to_vec()))
     }
-    fn load_chunk_map(&self, _: &TransferId, _: u32) -> Result<Option<Vec<(u32, Hash)>>> {
-        unreachable!()
+    fn load_chunk_map(&self, id: &TransferId, file: u32) -> Result<Option<Vec<(u32, Hash)>>> {
+        Ok(self.0.lock().unwrap().maps.get(&(*id, file)).cloned())
     }
     fn save_bitmap(&self, id: &TransferId, file: u32, bm: &Bitmap) -> Result<()> {
         self.write(|s| _ = s.bitmaps.insert((*id, file), bm.clone()))
     }
-    fn load_bitmap(&self, id: &TransferId, file: u32, _: u64) -> Result<Option<Bitmap>> {
-        Ok(self.0.lock().unwrap().bitmaps.get(&(*id, file)).cloned())
+    fn load_bitmap(&self, id: &TransferId, file: u32, len: u64) -> Result<Option<Bitmap>> {
+        let there = self.0.lock().unwrap().bitmaps.get(&(*id, file)).cloned();
+        there.filter(|b| b.len() == len).map(Ok).transpose()
     }
     fn delete_transfer(&self, id: &TransferId) -> Result<()> {
         self.write(|s| {
             s.transfers.remove(id);
             s.hashes.retain(|(t, _), _| t != id);
+            s.maps.retain(|(t, _), _| t != id);
             s.bitmaps.retain(|(t, _), _| t != id);
         })
     }
@@ -99,7 +104,7 @@ impl StateStore for MemStore {
 /// A connection, as one of the two devices has it.
 struct End {
     ctx: SessCtx,
-    ctl: mpsc::UnboundedReceiver<Msg>,
+    ctl: mpsc::UnboundedReceiver<(Msg, Option<Due>)>,
     serve: mpsc::UnboundedReceiver<ServeReq>,
     /// Said, and not there yet.
     said: VecDeque<Msg>,
@@ -269,8 +274,7 @@ impl Device {
     }
 
     fn join(&mut self, link: usize, peer: PeerId) {
-        let ((ctl, ctl_rx), (serve, serve_rx)) =
-            (mpsc::unbounded_channel(), mpsc::unbounded_channel());
+        let ((ctl, ctl_rx), (serve, serve_rx)) = (Ctl::new(), mpsc::unbounded_channel());
         let feats = Arc::<Feats>::default();
         let ctx = SessCtx {
             peer,
@@ -329,13 +333,15 @@ impl Device {
                 let served = futures::FutureExt::now_or_never(served).expect("nothing to wait for");
                 match served {
                     Ok(Some((m, _))) | Err(m) => {
-                        let _ = end.ctx.ctl.send(m);
+                        end.ctx.ctl.send(m);
                     }
                     Ok(None) => {}
                 }
             }
             let mut said = Vec::new();
-            while let Ok(m) = end.ctl.try_recv() {
+            while let Ok((m, _)) = end.ctl.try_recv() {
+                let there = Msg::decode(&m.clone().encode().unwrap()).unwrap();
+                assert_eq!(there, m);
                 said.push(m);
             }
             // Which file it asks for first is up to chance.
@@ -395,6 +401,19 @@ impl Device {
 
     /// All that decides what it does next, in words.
     fn state(&self, id: &TransferId) -> String {
+        let mut out = self.about(id);
+        let st = self.node.inner.st.lock().unwrap();
+        let over = st.over.values().flatten().count();
+        let links: Vec<_> = st.sessions.values().flatten().map(|s| s.id).collect();
+        out += &format!(" over {} links {links:?}", over > 0);
+        if self.node.inner.policy.metered() {
+            out += " metered";
+        }
+        out
+    }
+
+    /// The part of it that's about one transfer.
+    fn about(&self, id: &TransferId) -> String {
         let mut out = String::new();
         let rec = |r: &TransferRecord| {
             let finished: Vec<_> = r.finished.iter().map(|f| f.is_some()).collect();
@@ -418,36 +437,31 @@ impl Device {
             inflight.sort();
             let mut asked: Vec<_> = t.hash_inflight.keys().collect();
             asked.sort();
+            let mut unreported = t.unreported.clone();
+            unreported.sort();
             let bits = |b: &Option<Bitmap>| b.as_ref().map(|b| b.ones().collect::<Vec<_>>());
             out += &format!(
-                " held {} inflight {inflight:?} {asked:?} again {} checking {:?} unreported {:?} acks {} {:?}",
+                " held {} inflight {inflight:?} {asked:?} again {} checking {:?} unreported {unreported:?} acks {} {:?}",
                 t.held,
                 t.pause_reassert.is_some(),
                 t.checking,
-                t.unreported,
                 t.peer_acks,
                 t.acked.iter().map(bits).collect::<Vec<_>>(),
             );
             for f in t.files.iter().flatten() {
                 let ones: Vec<_> = f.bitmap.ones().collect();
-                out += &format!(" [{} {ones:?} {}]", f.hashes.is_some(), f.dirty);
+                let part = f.partial.len() + f.partial_chunks.len();
+                out += &format!(" [{} {part} {ones:?} {}]", f.hashes.is_some(), f.dirty);
             }
         }
-        let over = st.over.values().flatten().count();
-        let links: Vec<_> = st.sessions.values().flatten().map(|s| s.id).collect();
-        out += &format!(" over {} links {links:?}", over > 0);
         let saved = self.store.0.lock().unwrap();
         if let Some((Some(r), _)) = saved.transfers.get(id) {
             out += &format!(" | saved {}", rec(r));
         }
-        for ((_, f), b) in &saved.bitmaps {
+        for ((_, f), b) in saved.bitmaps.iter().filter(|((t, _), _)| t == id) {
             out += &format!(" {f}:{:?}", b.ones().collect::<Vec<_>>());
         }
-        out + if self.node.inner.policy.metered() {
-            " metered"
-        } else {
-            ""
-        }
+        out
     }
 
     /// It looks for the other one.

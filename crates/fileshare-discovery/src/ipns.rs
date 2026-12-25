@@ -43,12 +43,18 @@ pub fn record_key(peer: &PeerId) -> Vec<u8> {
 }
 
 /// Wrap `record` (signed by `identity`) in an IPNS record signed by the
-/// same key. `parsed` is the verified content of `record`.
+/// same key. `parsed` is the verified content of `record`. Without some of
+/// its addresses, if there are too many for it.
 pub fn encode(
     identity: &Identity,
     record: &SignedPeerRecord,
     parsed: &PeerRecord,
 ) -> Result<Vec<u8>> {
+    let encode = |record: &SignedPeerRecord| wrap(identity, record, parsed);
+    encode(record).or_else(|_| parsed.sign_fitting(identity, encode))
+}
+
+fn wrap(identity: &Identity, record: &SignedPeerRecord, parsed: &PeerRecord) -> Result<Vec<u8>> {
     let inner = encode_signed_record(record)?;
     let mut cid = CID_PREFIX.to_vec();
     put_varint(&mut cid, inner.len() as u64);

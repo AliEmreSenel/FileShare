@@ -140,6 +140,40 @@ mod tests {
         assert!((95_000.0..=105_000.0).contains(&rate), "{rate}");
     }
 
+    /// In no stretch of time goes more than the rate allows, and what can be
+    /// saved up. And nobody waits longer than that takes. For everything that
+    /// can be sent in 6 steps: nothing, a little or a lot, at once or later.
+    #[test]
+    fn nobody_waits_too_long_or_not_long_enough() {
+        let start = Instant::now();
+        for rate in [1u64, 1000] {
+            let (sizes, pauses) = ([0, rate / 4, 3 * rate], [0u64, 100, 3000]);
+            for way in 0..9usize.pow(6) / if rate == 1 { 9 } else { 1 } {
+                let mut b = Bucket::default();
+                let mut now = start;
+                let mut sent: Vec<(Instant, u64)> = Vec::new();
+                for step in 0..6 {
+                    let what = way / 9usize.pow(step) % 9;
+                    now += Duration::from_millis(pauses[what / 3]);
+                    sent.push((now, sizes[what % 3]));
+                    let wait = b.charge(Some(rate), sizes[what % 3], now);
+                    // Of any stretch until now, the one that needs the longest.
+                    let mut n = 0;
+                    let least = sent.iter().rev().map(|(since, size)| {
+                        n += size;
+                        let takes = (n as f64 - rate as f64 * BURST_SECS) / rate as f64;
+                        takes - (now - *since).as_secs_f64()
+                    });
+                    let least = least.fold(0.0, f64::max);
+                    assert!(
+                        (wait.as_secs_f64() - least).abs() < 1e-6,
+                        "{sent:?} {wait:?} {least}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn unlimited_never_waits() {
         let mut b = Bucket::default();

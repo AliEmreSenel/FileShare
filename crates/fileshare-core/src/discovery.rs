@@ -13,6 +13,10 @@ use std::{collections::HashMap, sync::Arc};
 
 const RECORD_CONTEXT: &[u8] = b"fileshare v2 peer record\0";
 pub const MAX_RECORD_BYTES: usize = 8 * 1024;
+/// There's room for this much in an announcement on the local network.
+const MAX_SENT_BYTES: usize = 6 * 1024;
+const MAX_ADDRESSES: usize = 64;
+const MAX_NAME_BYTES: usize = 128;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerRecord {
@@ -34,14 +38,53 @@ pub struct SignedPeerRecord {
 }
 
 impl PeerRecord {
+    /// What nobody takes, and so nobody should send.
+    fn check(&self) -> Result<()> {
+        let name = self.name.as_ref().map_or(0, String::len);
+        if self.addresses.len() > MAX_ADDRESSES || name > MAX_NAME_BYTES {
+            return Err(Error::malformed("peer record fields too large"));
+        }
+        Ok(())
+    }
+
+    /// Signed, as `encode` writes it. If that has no room for all of it, the
+    /// addresses least likely to work from elsewhere stay out.
+    pub fn sign_fitting<T>(
+        &self,
+        id: &Identity,
+        encode: impl Fn(&SignedPeerRecord) -> Result<T>,
+    ) -> Result<T> {
+        let mut some = self.clone();
+        if let Some(name) = &mut some.name {
+            name.truncate(name.floor_char_boundary(MAX_NAME_BYTES));
+        }
+        if let Ok(all) = some.sign(id).and_then(|signed| encode(&signed)) {
+            return Ok(all);
+        }
+        let mut addresses = std::mem::take(&mut some.addresses);
+        addresses.sort_by_key(Address::reach);
+        let mut best = encode(&some.sign(id)?)?;
+        for address in addresses {
+            some.addresses.push(address);
+            match some.sign(id).and_then(|signed| encode(&signed)) {
+                Ok(more) => best = more,
+                Err(_) => {
+                    some.addresses.pop();
+                }
+            }
+        }
+        Ok(best)
+    }
+
     pub fn sign(&self, id: &Identity) -> Result<SignedPeerRecord> {
         if id.peer_id() != self.peer {
             return Err(Error::Auth(
                 "record peer is not the signing identity".into(),
             ));
         }
+        self.check()?;
         let bytes = postcard::to_stdvec(self)?;
-        if bytes.len() > MAX_RECORD_BYTES {
+        if bytes.len() > MAX_SENT_BYTES {
             return Err(Error::malformed("peer record too large"));
         }
         let mut input = RECORD_CONTEXT.to_vec();
@@ -70,9 +113,7 @@ impl SignedPeerRecord {
         if r.expires_at < now {
             return Err(Error::Auth("peer record expired".into()));
         }
-        if r.addresses.len() > 64 || r.name.as_ref().is_some_and(|n| n.len() > 128) {
-            return Err(Error::malformed("peer record fields too large"));
-        }
+        r.check()?;
         r.name = r.name.and_then(|n| crate::manifest::shown_name(&n));
         Ok(r)
     }
@@ -273,7 +314,7 @@ pub fn merge(records: Vec<SignedPeerRecord>, only: Option<PeerId>) -> Vec<PeerRe
                     (cur.clone(), r)
                 };
                 for a in older.addresses {
-                    if !newer.addresses.contains(&a) && newer.addresses.len() < 64 {
+                    if !newer.addresses.contains(&a) && newer.addresses.len() < MAX_ADDRESSES {
                         newer.addresses.push(a);
                     }
                 }
@@ -345,6 +386,131 @@ mod tests {
     use super::*;
     use crate::store::now_secs;
     use std::time::Duration;
+
+    /// Whatever a device is called and however many addresses it has, it can
+    /// say so, and the others take it: with all of it if there is room, and
+    /// if not, with those addresses that are most use to them.
+    #[test]
+    fn what_is_sent_is_taken() {
+        let id = Identity::generate();
+        let lengths = [0, 1, 31, 32, 33, 42, 43, 44, 64, 127, 128, 129, 300];
+        let names = ["a", "ß", "語", "🙂"].into_iter();
+        let names = names.flat_map(|c| lengths.map(|n| Some(c.repeat(n))));
+        let relay = Address::new(format!("relay+wss://relay.example/{}", id.peer_id())).unwrap();
+        for name in names.chain([None]) {
+            for (count, long) in [(0, 0), (1, 2000), (5, 2000), (63, 20), (64, 100), (300, 9)] {
+                let direct = |i| format!("tcp://{i:03}{}", "x".repeat(long));
+                let direct = (0..count).map(|i| Address::new(direct(i)).unwrap());
+                let record = PeerRecord {
+                    peer: id.peer_id(),
+                    seq: 7,
+                    expires_at: now_secs() + 600,
+                    name: name.clone(),
+                    handle: None,
+                    addresses: direct.chain([relay.clone()]).collect(),
+                };
+                // What it would rather not take isn't signed to begin with.
+                if let Ok(all) = record.sign(&id) {
+                    assert_eq!(all.verify(0).unwrap().addresses, record.addresses);
+                }
+                for room in [500, 1000, MAX_RECORD_BYTES + 100] {
+                    let encode = |signed: &SignedPeerRecord| {
+                        let bytes = postcard::to_stdvec(signed)?;
+                        let fits = Some(bytes).filter(|b| b.len() <= room);
+                        fits.ok_or_else(|| Error::malformed("too long"))
+                    };
+                    let sent = record.sign_fitting(&id, encode).unwrap();
+                    assert!(sent.len() <= room);
+                    let sent: SignedPeerRecord = postcard::from_bytes(&sent).unwrap();
+                    let taken = sent.verify(now_secs()).unwrap();
+                    assert_eq!((taken.peer, taken.seq), (record.peer, record.seq));
+                    assert!(taken.addresses.contains(&relay), "{count} {long} {room}");
+                    let ours = |a: &Address| record.addresses.contains(a);
+                    assert!(taken.addresses.iter().all(ours));
+                    let all = record.addresses.len();
+                    let most = all.min(MAX_ADDRESSES);
+                    if most * (long + 12) + 400 < room.min(MAX_SENT_BYTES) {
+                        assert_eq!(taken.addresses.len(), most);
+                    }
+                    if taken.addresses.len() == all {
+                        assert_eq!(taken.addresses, record.addresses);
+                    }
+                    let shown = name.as_deref().map(|n| &n[..n.floor_char_boundary(128)]);
+                    let shown = shown.and_then(crate::manifest::shown_name);
+                    assert_eq!(taken.name, shown);
+                }
+            }
+        }
+    }
+
+    /// One that has no room keeps none out that has.
+    #[test]
+    fn as_much_is_sent_as_fits() {
+        let id = Identity::generate();
+        let lengths = [30, 400, 30, 300, 30, 200, 30, 100, 30, 30, 30, 30, 30];
+        let address = |(i, len)| Address::new(format!("tcp://{i:02}{}", "x".repeat(len)));
+        let record = PeerRecord {
+            peer: id.peer_id(),
+            seq: 7,
+            expires_at: 1000,
+            name: None,
+            handle: None,
+            addresses: (0..).zip(lengths).flat_map(address).collect(),
+        };
+        for room in 200..1500 {
+            let encode = |signed: &SignedPeerRecord| match signed.bytes.len() <= room {
+                true => Ok(signed.clone()),
+                false => Err(Error::malformed("too long")),
+            };
+            let mut sent = record.sign_fitting(&id, encode).unwrap().verify(0).unwrap();
+            let left = record.addresses.iter();
+            let left: Vec<_> = left.filter(|a| !sent.addresses.contains(a)).collect();
+            for more in left {
+                sent.addresses.push(more.clone());
+                assert!(encode(&sent.sign(&id).unwrap()).is_err(), "{room} {more}");
+                sent.addresses.pop();
+            }
+        }
+    }
+
+    /// Nothing counts that the device itself didn't say, not even a bit, and
+    /// nothing that it shouldn't have said.
+    #[test]
+    fn what_should_not_be_sent_is_not_taken() {
+        let id = Identity::generate();
+        let record = |name: usize, addresses| PeerRecord {
+            peer: id.peer_id(),
+            seq: 7,
+            expires_at: 1000,
+            name: Some("x".repeat(name)),
+            handle: None,
+            addresses: vec![Address::new("tcp://1.2.3.4:5").unwrap(); addresses],
+        };
+        // As someone would who doesn't check it first.
+        let sign = |record: &PeerRecord| {
+            let bytes = postcard::to_stdvec(record).unwrap();
+            let sig = id.sign(&[RECORD_CONTEXT, &bytes].concat()).to_vec();
+            SignedPeerRecord { bytes, sig }
+        };
+        for (name, addresses, good) in [(128, 64, true), (129, 1, false), (1, 65, false)] {
+            let taken = sign(&record(name, addresses)).verify(1000);
+            assert_eq!(taken.is_ok(), good, "{name} {addresses}");
+        }
+        let signed = sign(&record(5, 2));
+        assert!(signed.verify(1000).is_ok() && signed.verify(1001).is_err());
+        for bit in 0..(signed.bytes.len() + 64) * 8 {
+            let mut other = signed.clone();
+            let mut all = other.bytes.iter_mut().chain(&mut other.sig);
+            *all.nth(bit / 8).unwrap() ^= 1 << (bit % 8);
+            assert!(other.verify(0).is_err(), "bit {bit}");
+        }
+        let long = "x".repeat(1000);
+        let mut large = record(5, 0);
+        large.addresses = (0..9)
+            .map(|i| Address::new(format!("tcp://{i}{long}")).unwrap())
+            .collect();
+        assert!(sign(&large).verify(0).is_err());
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Way {

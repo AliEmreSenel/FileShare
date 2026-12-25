@@ -278,49 +278,28 @@ impl BleDiscovery {
     }
 }
 
-/// `record`, re-signed with as many of its addresses as fit one attribute:
-/// Bluetooth itself (links are taken at `psm`), then those most likely to
-/// work from elsewhere (relays, then the hole-punched and direct ones).
+/// `record`, signed again with as much of it as fits one attribute, and with
+/// where links are taken over Bluetooth itself (`psm`).
 pub fn trimmed(record: &PeerRecord, identity: &Identity, psm: Option<u16>) -> Result<Vec<u8>> {
-    fn rank(scheme: &str) -> u8 {
-        match scheme {
-            s if s.starts_with("relay") => 0,
-            "ice" | "webrtc" => 1,
-            "quic" => 2,
-            "tcp" => 3,
-            _ => 4,
-        }
-    }
     let mut addresses = record.addresses.clone();
     // Means the reader itself, over there.
     addresses.retain(|a| !a.rest().starts_with("127.") && !a.rest().starts_with("[::1]"));
-    addresses.sort_by_key(|a| rank(a.scheme()));
     if let Some(psm) = psm {
         addresses.insert(0, link::address(&record.peer, psm)?);
     }
-    let mut out = PeerRecord {
-        addresses: Vec::new(),
-        name: record
-            .name
-            .as_ref()
-            .map(|n| n.chars().take(40).collect::<String>()),
+    let name = record.name.as_ref();
+    let trimmed = PeerRecord {
+        addresses,
+        name: name.map(|n| n.chars().take(40).collect::<String>()),
         // Handles are for servers; nearby devices go by name.
         handle: None,
         ..record.clone()
     };
-    let encode =
-        |r: &PeerRecord| -> Result<Vec<u8>> { Ok(postcard::to_stdvec(&r.sign(identity)?)?) };
-    let mut best = encode(&out)?;
-    for a in addresses {
-        out.addresses.push(a);
-        match encode(&out)? {
-            v if v.len() <= MAX_VALUE => best = v,
-            _ => {
-                out.addresses.pop();
-            }
-        }
-    }
-    Ok(best)
+    trimmed.sign_fitting(identity, |signed| {
+        let value = postcard::to_stdvec(signed)?;
+        let fits = Some(value).filter(|v| v.len() <= MAX_VALUE);
+        fits.ok_or_else(|| fileshare_core::Error::malformed("too long for an attribute"))
+    })
 }
 
 #[async_trait]
@@ -409,11 +388,16 @@ mod tests {
         assert_eq!(shared.peer_at("AA"), Some(id.peer_id()));
         assert_eq!(shared.peer_at("BB"), None);
         assert_eq!(shared.nearby().len(), 1);
-        // Tampering breaks the signature.
-        let mut bad = value.clone();
-        let n = bad.len();
-        bad[n / 2] ^= 1;
-        assert_eq!(shared.found("AA", &bad), None);
+        // Nothing that was changed on the way is taken.
+        for bit in 0..value.len() * 8 {
+            let mut bad = value.clone();
+            bad[bit / 8] ^= 1 << (bit % 8);
+            assert_eq!(shared.found("BB", &bad), None, "bit {bit}");
+        }
+        for end in 0..value.len() {
+            assert_eq!(shared.found("BB", &value[..end]), None, "{end} bytes");
+        }
+        assert_eq!(shared.peer_at("AA"), Some(id.peer_id()));
         assert_eq!(shared.found("AA", b"junk"), None);
         assert_eq!(shared.nearby().len(), 1);
     }

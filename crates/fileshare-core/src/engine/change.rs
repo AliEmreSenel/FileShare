@@ -12,7 +12,6 @@ use crate::{
     manifest::{
         chunk_hash, validate_rel_path, Hash, Manifest, SourceFile, TransferId, MAX_CHUNK_SIZE,
     },
-    store::Status,
     wire::{Msg, Role},
     Error, Result, FEATURE_CDC, PROTOCOL_VERSION,
 };
@@ -367,7 +366,7 @@ impl Node {
                     let mut st = node.inner.st.lock().unwrap();
                     st.transfers.values_mut().for_each(|t| t.begun.clear());
                     for s in st.sessions.values().flatten() {
-                        let _ = s.ctl.send(node.hello());
+                        s.ctl.send(node.hello());
                     }
                     st.sessions.keys().copied().collect()
                 };
@@ -497,11 +496,7 @@ impl Node {
         let undone = async {
             let (mut about, mut piece) = {
                 let st = self.inner.st.lock().unwrap();
-                let wanted = |t: &&super::Transfer| {
-                    t.rec.peer == ctx.peer
-                        && t.rec.role == Role::Receiver
-                        && t.rec.status == Status::Active
-                };
+                let wanted = |t: &&super::Transfer| t.rec.peer == ctx.peer && t.misses(file, index);
                 let Some(t) = st.transfers.get(&id).filter(wanted) else {
                     return Ok(false);
                 };

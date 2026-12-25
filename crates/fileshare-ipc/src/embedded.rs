@@ -747,17 +747,10 @@ impl Backend for EmbeddedBackend {
             peer,
             seq: 0,
             expires_at: u64::MAX,
-            name: name.clone(),
+            name,
             handle: None,
             addresses,
         });
-        if let Some(name) = name {
-            self.node.set_peer(peer, |e| {
-                if e.name.is_none() {
-                    e.name = Some(name);
-                }
-            });
-        }
         Ok(())
     }
 
@@ -804,15 +797,12 @@ impl Backend for EmbeddedBackend {
                     peer,
                     seq: 0,
                     expires_at: u64::MAX,
-                    name: name.clone(),
+                    name,
                     handle: None,
                     addresses,
                 });
                 self.node.set_peer(peer, |e| {
                     e.verified = true;
-                    if e.name.is_none() {
-                        e.name = name;
-                    }
                 });
                 Ok(peer)
             }

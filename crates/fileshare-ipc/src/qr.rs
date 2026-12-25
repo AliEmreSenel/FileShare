@@ -130,6 +130,36 @@ mod tests {
         }
     }
 
+    /// Whatever a device is called and wherever it is, the code says it.
+    #[test]
+    fn a_code_says_what_it_was_made_of() {
+        let peer = Identity::generate().peer_id();
+        let odd = [
+            "a b",
+            " a ",
+            "a+b&c=d",
+            "#?/%",
+            "%41",
+            "&n=x",
+            "?a=",
+            "\"'<>\\",
+            "家🏠é",
+            "\u{7f}\n\t",
+        ];
+        for text in odd {
+            let whole = Address::new(format!("tcp://[fe80::1%{text}]:1"));
+            let addresses: Vec<_> = whole.into_iter().collect();
+            assert!(addresses.len() == 1 || text.contains('\n'));
+            let uri = format_peer_qr(&peer, &addresses, Some(text));
+            let made_of = ParsedQr::Peer {
+                peer,
+                addresses,
+                name: Some(text.into()),
+            };
+            assert_eq!(parse_qr_uri(&uri).unwrap(), made_of, "{uri}");
+        }
+    }
+
     #[test]
     fn code_qr_roundtrip() {
         let addrs = vec![Address::new("tcp://10.0.0.5:9000").unwrap()];

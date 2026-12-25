@@ -13,7 +13,7 @@ use crate::{
     wire::Role,
     Error, Result,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -92,6 +92,14 @@ impl Bitmap {
     pub fn ones(&self) -> impl Iterator<Item = u64> + '_ {
         (0..self.len).filter(|&i| self.get(i))
     }
+    /// Set all from `start` up to, not including, `end`.
+    pub fn set_range(&mut self, start: u64, end: u64) {
+        let mut next = start;
+        while let Some(i) = self.next_missing(next).filter(|i| *i < end) {
+            self.set(i);
+            next = i + 1;
+        }
+    }
     pub fn count(&self) -> u64 {
         self.words.iter().map(|w| w.count_ones() as u64).sum()
     }
@@ -102,15 +110,11 @@ impl Bitmap {
     pub fn next_missing(&self, from: u64) -> Option<u64> {
         let mut i = from;
         while i < self.len {
-            let w = self.words[(i / 64) as usize] >> (i % 64);
-            if w == u64::MAX >> (i % 64) {
-                i = (i / 64 + 1) * 64;
-                continue;
-            }
-            if !self.get(i) {
+            let ones = (self.words[(i / 64) as usize] >> (i % 64)).trailing_ones() as u64;
+            if ones == 0 {
                 return Some(i);
             }
-            i += 1;
+            i += ones;
         }
         None
     }
@@ -150,6 +154,13 @@ pub enum Status {
     Failed {
         reason: String,
     },
+}
+
+impl TransferRecord {
+    /// The receiver said yes to this file. `accepted` is in order.
+    pub fn wants(&self, file: u32) -> bool {
+        self.accepted.binary_search(&file).is_ok()
+    }
 }
 
 impl Status {
@@ -274,11 +285,34 @@ pub struct PeerEntry {
     /// Speed limits for everything exchanged with this device.
     #[serde(default, skip_serializing_if = "RateLimits::is_unlimited")]
     pub limits: RateLimits,
+    #[serde(deserialize_with = "good_addresses")]
     pub addresses: Vec<Address>,
     pub last_seen: u64,
     /// Refuse every connection, offer and mailbox delivery from this device.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
+}
+
+/// Older versions took addresses that aren't any. A device with one is still
+/// the same device.
+fn good_addresses<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Address>, D::Error> {
+    let all = Vec::<String>::deserialize(d)?;
+    Ok(all.into_iter().flat_map(Address::try_from).collect())
+}
+
+impl PeerEntry {
+    /// It came by itself, and the user has decided nothing about it. One that
+    /// was never here, the user added.
+    pub fn is_stranger(&self) -> bool {
+        self.last_seen != 0
+            && !self.verified
+            && !self.nickname
+            && !self.blocked
+            && !self.auto_accept
+            && self.dest_dir.is_none()
+            && self.preferred_identity.is_none()
+            && self.limits.is_unlimited()
+    }
 }
 
 pub trait StateStore: Send + Sync + 'static {
@@ -433,10 +467,21 @@ impl StateStore for FsStore {
         write_atomic(&self.root.join("peers.json"), &j)
     }
     fn load_peers(&self) -> Result<Vec<PeerEntry>> {
-        Ok(match read_opt(&self.root.join("peers.json"))? {
-            Some(b) => serde_json::from_slice(&b).unwrap_or_default(),
-            None => Vec::new(),
-        })
+        let at = self.root.join("peers.json");
+        let Some(b) = read_opt(&at)? else {
+            return Ok(Vec::new());
+        };
+        // One device that can't be read doesn't make us forget the others,
+        // which ones are blocked say.
+        let all: Option<Vec<serde_json::Value>> = serde_json::from_slice(&b).ok();
+        let all = all.map(|all| (all.len(), all.into_iter().flat_map(serde_json::from_value)));
+        let (len, peers) = all.map_or((1, Vec::new()), |(len, all)| (len, all.collect()));
+        if peers.len() != len {
+            let kept = at.with_extension("json.damaged");
+            tracing::warn!("some devices can't be read, see {}", kept.display());
+            let _ = std::fs::copy(&at, &kept);
+        }
+        Ok(peers)
     }
     fn save_pending_send(&self, p: &PendingSend) -> Result<()> {
         let j = serde_json::to_vec_pretty(p).map_err(|e| Error::Other(e.to_string()))?;
@@ -475,25 +520,139 @@ impl StateStore for FsStore {
     }
 }
 
+/// What's proven of [`Bitmap`]: see `formal/README.md`.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Any of 65 to 128 chunks.
+    fn any() -> Bitmap {
+        let len = kani::any_where(|len: &u64| (65..=128).contains(len));
+        let (first, mut last): (u64, u64) = kani::any();
+        last &= u64::MAX >> (128 - len);
+        let words = vec![first, last];
+        Bitmap { len, words }
+    }
+
+    /// Setting and clearing one changes that one only.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn a_bitmap_is_a_set() {
+        let (mut b, i, other): (_, u64, u64) = (any(), kani::any(), kani::any());
+        let (was, there) = (b.get(other), b.get(i));
+        assert!(!there || i < b.len());
+        if kani::any() {
+            kani::assume(i < b.len());
+            b.set(i);
+            assert_eq!(b.get(other), was || other == i);
+        } else {
+            b.clear(i);
+            assert_eq!(b.get(other), was && other != i);
+        }
+    }
+
+    /// The next missing one is missing, and there's none before it.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn no_missing_chunk_is_passed_over() {
+        let (b, from, other): (_, u64, u64) = (any(), kani::any(), kani::any());
+        let next = b.next_missing(from);
+        if let Some(i) = next {
+            assert!(from <= i && i < b.len() && !b.get(i));
+        }
+        kani::assume(from <= other && other < next.unwrap_or(b.len()));
+        assert!(b.get(other));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn full_is_when_none_is_missing() {
+        let b = any();
+        assert_eq!(b.is_full(), b.next_missing(0).is_none());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    /// Whatever happens to the list of devices on disk, we start, forget none
+    /// that can still be read, and keep the rest for whoever looks into it.
+    #[test]
+    fn a_damaged_list_of_devices() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FsStore::open(tmp.path()).unwrap();
+        let (at, kept) = ["peers.json", "peers.json.damaged"]
+            .map(|name| tmp.path().join(name))
+            .into();
+        let names = |all: &[PeerEntry]| -> Vec<_> { all.iter().map(|p| p.name.clone()).collect() };
+        let peers = ["a", "b", "c"].map(|name| PeerEntry {
+            peer: Some(crate::Identity::generate().peer_id()),
+            name: Some(name.into()),
+            blocked: name == "b",
+            addresses: vec![Address::new("tcp://1.2.3.4:5").unwrap()],
+            ..PeerEntry::default()
+        });
+        store.save_peers(&peers).unwrap();
+        assert_eq!(names(&store.load_peers().unwrap()), names(&peers));
+        let whole = std::fs::read(&at).unwrap();
+
+        // An address older versions took is left out.
+        let text = String::from_utf8(whole.clone()).unwrap();
+        std::fs::write(&at, text.replacen("tcp://1.2.3.4:5", "nowhere", 1)).unwrap();
+        let read = store.load_peers().unwrap();
+        assert_eq!(names(&read), names(&peers));
+        let addresses = |p: &PeerEntry| p.addresses.len();
+        assert_eq!(read.iter().map(addresses).collect::<Vec<_>>(), [0, 1, 1]);
+        assert!(read[1].blocked && !kept.exists());
+
+        // The second one can't be read.
+        std::fs::write(&at, text.replacen("\"blocked\": true", "\"blocked\": 7", 1)).unwrap();
+        let read = store.load_peers().unwrap();
+        assert_eq!(names(&read), [Some("a".into()), Some("c".into())]);
+        assert_eq!(std::fs::read(&at).unwrap(), std::fs::read(&kept).unwrap());
+
+        for i in 0..whole.len() {
+            let mut other = whole.clone();
+            other[i] ^= 0x15;
+            for bad in [&other, &whole[..i]] {
+                let _ = std::fs::remove_file(&kept);
+                std::fs::write(&at, bad).unwrap();
+                let read = store.load_peers().unwrap();
+                assert!(read.len() == 3 || std::fs::read(&kept).unwrap() == bad);
+            }
+        }
+    }
+
     proptest! {
         #[test]
-        fn bitmap_model(len in 0u64..700, sets in proptest::collection::vec(0u64..700, 0..300)) {
+        fn bitmap_model(
+            len in 0u64..700,
+            sets in proptest::collection::vec(0u64..700, 0..300),
+            ranges in proptest::collection::vec((0u64..800, 0u64..800), 0..3),
+        ) {
             let mut bm = Bitmap::new(len);
             let mut model = std::collections::BTreeSet::new();
             for s in sets {
                 if s < len { bm.set(s); model.insert(s); }
+            }
+            for (start, end) in ranges {
+                bm.set_range(start, end);
+                model.extend(start..end.min(len));
             }
             prop_assert_eq!(bm.count(), model.len() as u64);
             prop_assert_eq!(bm.is_full(), model.len() as u64 == len);
             let first_missing = (0..len).find(|i| !model.contains(i));
             prop_assert_eq!(bm.next_missing(0), first_missing);
             let rt = Bitmap::from_bytes(&bm.to_bytes(), len).unwrap();
-            prop_assert_eq!(rt, bm);
+            prop_assert_eq!(&rt, &bm);
+            // Bits beyond the end don't count.
+            let mut stray = bm.clone();
+            if let Some(last) = stray.words.last_mut().filter(|_| len % 64 != 0) {
+                *last |= u64::MAX << (len % 64);
+            }
+            prop_assert_eq!(Bitmap::from_bytes(&stray.to_bytes(), len).unwrap(), bm);
         }
     }
 }

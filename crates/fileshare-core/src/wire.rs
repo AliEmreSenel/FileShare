@@ -7,7 +7,7 @@
 
 use crate::{
     engine::change::MAX_PACKED,
-    manifest::{Hash, SignedManifest, TransferId},
+    manifest::{shown_text, Hash, SignedManifest, TransferId, MAX_CHUNK_SIZE, MAX_MANIFEST_BYTES},
     Error, Result,
 };
 use serde::{Deserialize, Serialize};
@@ -16,8 +16,12 @@ use serde::{Deserialize, Serialize};
 pub const MAX_MESSAGE: usize = 2 * 1024 * 1024;
 /// Most hashes per `Hashes` message.
 pub const MAX_HASHES_PER_MSG: u32 = 16 * 1024;
-/// Most chunk ranges per `Request`.
+/// Most chunk ranges per `Request` or `Have`.
 pub const MAX_RANGES: usize = 1024;
+/// Longest text, such as why something failed. Longer ones are cut short.
+pub const MAX_TEXT: usize = 4096;
+/// Longest name of a device.
+pub const MAX_NAME: usize = 128;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkRange {
@@ -205,8 +209,12 @@ pub enum Msg {
 }
 
 impl Msg {
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        let v = postcard::to_stdvec(self)?;
+    /// What the other end takes, whatever is in the texts. Of the rest, only
+    /// what's in `check_bounds` is refused, and nothing makes such messages.
+    pub fn encode(mut self) -> Result<Vec<u8>> {
+        self.fit_text();
+        self.check_bounds()?;
+        let v = postcard::to_stdvec(&self)?;
         if v.len() > MAX_MESSAGE {
             return Err(Error::protocol("message too large to send"));
         }
@@ -217,59 +225,72 @@ impl Msg {
         if bytes.len() > MAX_MESSAGE {
             return Err(Error::malformed("message too large"));
         }
-        let m: Msg = postcard::from_bytes(bytes)?;
+        let mut m: Msg = postcard::from_bytes(bytes)?;
+        m.fit_text();
         m.check_bounds()?;
         Ok(m)
     }
 
-    fn check_bounds(&self) -> Result<()> {
-        match self {
-            Msg::Hello {
-                agent, features, ..
-            } if agent.len() > 256 || features.len() > 64 => {
-                Err(Error::malformed("hello too large"))
-            }
-            Msg::Hashes { hashes, .. } if hashes.len() > MAX_HASHES_PER_MSG as usize => {
-                Err(Error::malformed("too many hashes"))
-            }
-            Msg::GetHashes { count, .. } | Msg::GetChunkMap { count, .. }
-                if *count > MAX_HASHES_PER_MSG =>
-            {
-                Err(Error::malformed("too many hashes requested"))
-            }
-            Msg::ChunkMap { chunks, .. }
-                if chunks.len() > MAX_HASHES_PER_MSG as usize
-                    || chunks
-                        .iter()
-                        .any(|&(len, _)| len == 0 || len > crate::manifest::MAX_CHUNK_SIZE) =>
-            {
-                Err(Error::malformed("invalid chunk map entry"))
-            }
-            Msg::Request { ranges, .. } | Msg::Have { ranges, .. } if ranges.len() > MAX_RANGES => {
-                Err(Error::malformed("too many ranges"))
-            }
-            Msg::Profile { name: Some(name) } if name.len() > 128 => {
-                Err(Error::malformed("name too long"))
-            }
-            Msg::Chunk { data, .. } | Msg::ChunkZ { data, .. }
-                if data.len() > crate::manifest::MAX_CHUNK_SIZE as usize =>
-            {
-                Err(Error::malformed("chunk too large"))
-            }
-            Msg::Packed { data, by, .. }
-                if data.len() > MAX_PACKED || by.is_empty() || by.len() > 32 =>
-            {
-                Err(Error::malformed("changed chunk too large"))
-            }
-            Msg::Error { message, .. }
+    /// Texts are for people to read. One that's too long or can't be shown as
+    /// it is shouldn't cost the session, which would come back and hear the
+    /// same again.
+    fn fit_text(&mut self) {
+        if let Some((text, max)) = self.text() {
+            text.truncate(text.floor_char_boundary(max));
+            *text = shown_text(text);
+        }
+    }
+
+    /// The text in it, and how long it can be.
+    fn text(&mut self) -> Option<(&mut String, usize)> {
+        Some(match self {
+            Msg::Profile { name: Some(name) } => (name, MAX_NAME),
+            Msg::Error { message: text, .. }
+            | Msg::FileFailed { reason: text, .. }
             | Msg::Control {
-                control: Control::Cancel { reason: message },
+                control: Control::Cancel { reason: text },
                 ..
             }
-            | Msg::FileFailed {
-                reason: message, ..
-            } if message.len() > 4096 => Err(Error::malformed("text too long")),
-            _ => Ok(()),
+            | Msg::OfferReply {
+                reply: OfferReply::Reject { reason: text },
+                ..
+            } => (text, MAX_TEXT),
+            _ => return None,
+        })
+    }
+
+    fn check_bounds(&self) -> Result<()> {
+        let fits = match self {
+            Msg::Hello {
+                agent, features, ..
+            } => {
+                agent.len() <= 256
+                    && features.len() <= 64
+                    && features.iter().all(|f| f.len() <= 1024)
+            }
+            Msg::Offer { manifest } => manifest.bytes.len() <= MAX_MANIFEST_BYTES,
+            Msg::Hashes { hashes, .. } => hashes.len() <= MAX_HASHES_PER_MSG as usize,
+            Msg::GetHashes { count, .. } | Msg::GetChunkMap { count, .. } => {
+                *count <= MAX_HASHES_PER_MSG
+            }
+            Msg::ChunkMap { chunks, .. } => {
+                chunks.len() <= MAX_HASHES_PER_MSG as usize
+                    && chunks
+                        .iter()
+                        .all(|&(len, _)| (1..=MAX_CHUNK_SIZE).contains(&len))
+            }
+            Msg::Request { ranges, .. } | Msg::Have { ranges, .. } => ranges.len() <= MAX_RANGES,
+            Msg::Chunk { data, .. } | Msg::ChunkZ { data, .. } => {
+                data.len() <= MAX_CHUNK_SIZE as usize
+            }
+            Msg::Packed { data, by, .. } => {
+                data.len() <= MAX_PACKED && (1..=32).contains(&by.len())
+            }
+            _ => true,
+        };
+        match fits {
+            true => Ok(()),
+            false => Err(Error::malformed("message out of bounds")),
         }
     }
 }
@@ -287,7 +308,7 @@ mod tests {
             index: 99,
             data: vec![1, 2, 3],
         };
-        assert_eq!(Msg::decode(&m.encode().unwrap()).unwrap(), m);
+        assert_eq!(Msg::decode(&m.clone().encode().unwrap()).unwrap(), m);
     }
 
     // Older peers know only the first three Control variants: those must
@@ -327,6 +348,173 @@ mod tests {
             }),
             [3, 3]
         );
+    }
+
+    /// Whatever has a limit, right at it and just beyond.
+    fn at_the_limits() -> Vec<(bool, Msg)> {
+        let (id, file, index, start) = (TransferId([7; 16]), 3, 99, 5);
+        let mut out = Vec::new();
+        for over in [0, 1] {
+            let mut add = |m: Msg| out.push((over == 0, m));
+            let hello = |agent: usize, features: usize, each: usize| Msg::Hello {
+                version: 1,
+                agent: "x".repeat(agent),
+                features: vec!["x".repeat(each); features],
+            };
+            add(hello(256 + over, 1, 1));
+            add(hello(1, 64 + over, 1));
+            add(hello(1, 1, 1024 + over));
+            let bytes = vec![7; MAX_MANIFEST_BYTES + over];
+            let sig = vec![7; 64];
+            add(Msg::Offer {
+                manifest: SignedManifest { bytes, sig },
+            });
+            let most = MAX_HASHES_PER_MSG as usize + over;
+            let count = most as u32;
+            add(Msg::GetHashes {
+                id,
+                file,
+                start,
+                count,
+            });
+            add(Msg::GetChunkMap {
+                id,
+                file,
+                start,
+                count,
+            });
+            let hashes = vec![[7; 32]; most];
+            add(Msg::Hashes {
+                id,
+                file,
+                start,
+                hashes,
+            });
+            for (n, len) in [
+                (most, MAX_CHUNK_SIZE),
+                (1, MAX_CHUNK_SIZE + over as u32),
+                (1, 1 - over as u32),
+            ] {
+                let chunks = vec![(len, [7; 32]); n];
+                add(Msg::ChunkMap {
+                    id,
+                    file,
+                    start,
+                    chunks,
+                });
+            }
+            let ranges = vec![
+                ChunkRange {
+                    start: u64::MAX,
+                    count: u32::MAX
+                };
+                MAX_RANGES + over
+            ];
+            add(Msg::Request {
+                id,
+                file,
+                ranges: ranges.clone(),
+            });
+            add(Msg::Have { id, file, ranges });
+            let data = vec![7; MAX_CHUNK_SIZE as usize + over];
+            add(Msg::Chunk {
+                id,
+                file,
+                index,
+                data: data.clone(),
+            });
+            add(Msg::ChunkZ {
+                id,
+                file,
+                index,
+                data,
+            });
+            let by = vec!["a".to_string(); 32 + over];
+            add(Msg::Packed {
+                id,
+                file,
+                index,
+                by: by.clone(),
+                data: vec![7; MAX_PACKED],
+            });
+            add(Msg::Packed {
+                id,
+                file,
+                index,
+                by: by[over..1].to_vec(),
+                data: vec![7; MAX_PACKED],
+            });
+            add(Msg::Packed {
+                id,
+                file,
+                index,
+                by: vec!["a".into()],
+                data: vec![7; MAX_PACKED + over],
+            });
+            // Texts always arrive, if not all of it.
+            for text in ["x", "\u{e9}", "\u{1f980}", "\u{202e}", "\u{1b}[31m\n"] {
+                let text = text.repeat(5000);
+                let reason = text.clone();
+                out.push((
+                    true,
+                    Msg::Profile {
+                        name: Some(text.clone()),
+                    },
+                ));
+                out.push((
+                    true,
+                    Msg::FileFailed {
+                        id,
+                        file,
+                        reason: reason.clone(),
+                    },
+                ));
+                let code = ErrorCode::Internal;
+                out.push((
+                    true,
+                    Msg::Error {
+                        id: None,
+                        code,
+                        message: text,
+                    },
+                ));
+                let control = Control::Cancel {
+                    reason: reason.clone(),
+                };
+                out.push((true, Msg::Control { id, control }));
+                let reply = OfferReply::Reject { reason };
+                out.push((true, Msg::OfferReply { id, reply }));
+            }
+        }
+        // The most files that fit into an offer.
+        let files = (0..MAX_MANIFEST_BYTES as u32 / 36).collect();
+        let reply = OfferReply::Accept { files };
+        out.push((true, Msg::OfferReply { id, reply }));
+        out
+    }
+
+    /// What one device can say, the other takes as it was meant: nothing ends
+    /// a session by its length. And what it wouldn't take can't be said.
+    #[test]
+    fn both_ends_agree_on_the_limits() {
+        for (fits, m) in at_the_limits() {
+            let brief = format!("{m:.60?}");
+            let brief = &brief[..brief.floor_char_boundary(60)];
+            let raw = postcard::to_stdvec(&m).unwrap();
+            assert_eq!(Msg::decode(&raw).is_ok(), fits, "{brief}");
+            let said = m.clone().encode();
+            assert_eq!(said.is_ok(), fits, "{brief}");
+            let Ok(said) = said else { continue };
+            assert!(said.len() <= MAX_MESSAGE, "{brief}");
+            let mut there = Msg::decode(&said).unwrap();
+            assert_eq!(there, Msg::decode(&raw).unwrap(), "{brief}");
+            let Some(text) = there.text() else {
+                assert_eq!(there, m, "{brief}");
+                continue;
+            };
+            assert!(text.0.len() <= text.1, "{brief}");
+            assert!(!text.0.contains(|c| c != '\n' && crate::manifest::hidden(c)));
+        }
     }
 
     proptest! {

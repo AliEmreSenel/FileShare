@@ -28,6 +28,8 @@ modules() {
 server() {
   cargo test --config profile.dev.package.fileshare-rendezvous.opt-level=2 \
     -p fileshare-rendezvous --lib server::ideal -- --ignored --nocapture --test-threads=1
+  cargo test --config profile.dev.package.fileshare-nat.opt-level=2 \
+    -p fileshare-nat --lib server::ideal -- --ignored --nocapture
 }
 
 # What came of the lemmas in <model>, with these [option]s.

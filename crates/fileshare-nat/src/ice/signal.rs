@@ -177,3 +177,59 @@ impl Prediction {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stun::Filtering;
+
+    /// However many addresses a device has, the other one takes what it says
+    /// about them, all of it, and knows the most useful ones.
+    #[test]
+    fn what_is_said_is_understood() {
+        let kinds = [
+            Kind::Host,
+            Kind::Tunnel,
+            Kind::ServerReflexive,
+            Kind::PortMapped,
+            Kind::Relay,
+        ];
+        let nat = NatBehaviour {
+            observations: Vec::new(),
+            mapping: Mapping::Unknown,
+            filtering: Filtering::Unknown,
+        };
+        for hosts in [0, 1, 11, 12, 13, 24, 200] {
+            for others in [0, 1, 11, 12, 23, 24, 200] {
+                let mut all = Vec::new();
+                for i in 0..hosts + others {
+                    let kind = kinds[if i < hosts { i % 2 } else { 2 + i % 3 }];
+                    // As long as an address can be.
+                    let ip = [
+                        0x2001, 0xdb8, 0x1111, 0x2222, 0x3333, 0x4444, 0x5555, i as u16,
+                    ];
+                    let address = SocketAddr::new(ip.into(), 65535);
+                    all.push(Candidate { address, kind });
+                }
+                let said = Description::local(all.clone(), &nat);
+                let from_elsewhere = |c: &&Candidate| !matches!(c.kind, Kind::Host | Kind::Tunnel);
+                assert_eq!(
+                    said.candidates.iter().filter(from_elsewhere).count(),
+                    others.min(MAX_CANDIDATES - 1 - hosts.min(MAX_CANDIDATES / 2))
+                );
+                let offer = Signal::Offer {
+                    id: [255; 16],
+                    key: [255; 32],
+                    description: said.clone(),
+                };
+                let heard = match Envelope::decode(Envelope::encode(offer).unwrap()) {
+                    Some(Signal::Offer { description, .. }) => description.validate().unwrap(),
+                    _ => panic!("not understood"),
+                };
+                let mut said = said.candidates;
+                sort_dedup(&mut said);
+                assert_eq!(heard.candidates, said);
+            }
+        }
+    }
+}
