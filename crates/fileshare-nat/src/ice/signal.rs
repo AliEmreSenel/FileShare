@@ -84,7 +84,7 @@ impl Description {
         // Reserve room on signal for paths that don't depend on the LAN.
         let mut hosts = 0;
         candidates.retain(|candidate| match candidate.kind {
-            Kind::Host | Kind::Tunnel => {
+            Kind::Host => {
                 hosts += 1;
                 hosts <= MAX_CANDIDATES / 2
             }
@@ -183,13 +183,20 @@ mod tests {
     use super::*;
     use crate::stun::Filtering;
 
+    /// Older versions tell a VPN's addresses apart.
+    #[test]
+    fn a_tunnel_is_an_address_like_another() {
+        let said = serde_json::json!({ "address": "10.8.0.2:7000", "kind": "tunnel" });
+        let heard: Candidate = serde_json::from_value(said).unwrap();
+        assert_eq!(heard.kind, Kind::Host);
+    }
+
     /// However many addresses a device has, the other one takes what it says
     /// about them, all of it, and knows the most useful ones.
     #[test]
     fn what_is_said_is_understood() {
         let kinds = [
             Kind::Host,
-            Kind::Tunnel,
             Kind::ServerReflexive,
             Kind::PortMapped,
             Kind::Relay,
@@ -203,7 +210,7 @@ mod tests {
             for others in [0, 1, 11, 12, 23, 24, 200] {
                 let mut all = Vec::new();
                 for i in 0..hosts + others {
-                    let kind = kinds[if i < hosts { i % 2 } else { 2 + i % 3 }];
+                    let kind = kinds[if i < hosts { 0 } else { 1 + i % 3 }];
                     // As long as an address can be.
                     let ip = [
                         0x2001, 0xdb8, 0x1111, 0x2222, 0x3333, 0x4444, 0x5555, i as u16,
@@ -212,7 +219,7 @@ mod tests {
                     all.push(Candidate { address, kind });
                 }
                 let said = Description::local(all.clone(), &nat);
-                let from_elsewhere = |c: &&Candidate| !matches!(c.kind, Kind::Host | Kind::Tunnel);
+                let from_elsewhere = |c: &&Candidate| c.kind != Kind::Host;
                 assert_eq!(
                     said.candidates.iter().filter(from_elsewhere).count(),
                     others.min(MAX_CANDIDATES - 1 - hosts.min(MAX_CANDIDATES / 2))

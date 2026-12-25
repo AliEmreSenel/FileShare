@@ -2,11 +2,12 @@ package io.fileshare.desktop
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 
 /**
- * Whether the active network is metered (mobile data, a metered Wi-Fi or
- * hotspot), for the daemon's "wait for an unmetered network" rule.
+ * Which networks are metered (mobile data, a metered Wi-Fi or hotspot), for
+ * the daemon's "wait for an unmetered network" rule.
  * Called from Rust over JNI (crates/fileshare-daemon/src/metered.rs).
  */
 object NetworkBridge {
@@ -27,6 +28,28 @@ object NetworkBridge {
                 acquire()
             }
         } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * The interfaces of the networks that aren't metered, separated by
+     * commas. The active one isn't the only one there is: mobile data can be
+     * on next to Wi-Fi.
+     */
+    @Suppress("DEPRECATION") // Asking for all of them needs no callback.
+    @JvmStatic
+    fun unmetered(context: Context): String {
+        return try {
+            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return ""
+            cm.allNetworks
+                .filter {
+                    val can = cm.getNetworkCapabilities(it)
+                    can?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true
+                }
+                .mapNotNull { cm.getLinkProperties(it)?.interfaceName }
+                .joinToString(",")
+        } catch (_: Throwable) {
+            ""
         }
     }
 
