@@ -1,12 +1,12 @@
 use super::rendezvous::Servers;
 use crate::{
-    config::DaemonConfig,
+    config::{DaemonConfig, TurnServerEntry},
     module::{Module, Setup},
 };
 use async_trait::async_trait;
 use fileshare_core::Result;
 use fileshare_ipc::module::{Capability, Kind, Manifest};
-use fileshare_nat::{IceTransport, QuicTransport};
+use fileshare_nat::{turn::TurnEndpoint, IceTransport, QuicTransport};
 use fileshare_rendezvous::client::RendezvousClient;
 use std::sync::Arc;
 
@@ -36,8 +36,16 @@ impl Module for Ice {
         };
         let Servers(servers) = setup.shared().unwrap_or_default();
         for (url, client) in servers {
-            let mut ice_cfg = ice_config(&cfg);
-            ice_cfg.turn_source = Some(Arc::new(RendezvousTurn(client.clone())));
+            let turn = Turn {
+                servers: cfg.transports.turn_servers.clone(),
+                issued: client.clone(),
+            };
+            let ice_cfg = fileshare_nat::IceConfig {
+                stun_servers: cfg.transports.stun_servers.clone(),
+                turn_source: Some(Arc::new(turn)),
+                allow_port_spray: cfg.transports.allow_port_spray,
+                ..Default::default()
+            };
             match IceTransport::new(
                 quic.clone(),
                 setup.identity.peer_id(),
@@ -73,67 +81,39 @@ impl fileshare_nat::Signaling for RendezvousSignaling {
     }
 }
 
-fn ice_config(cfg: &DaemonConfig) -> fileshare_nat::IceConfig {
-    use std::net::ToSocketAddrs;
-    let resolve = |s: &str| -> Option<std::net::SocketAddr> {
-        match s.to_socket_addrs() {
-            Ok(mut it) => it.next(),
-            Err(e) => {
-                tracing::warn!(server = %s, "cannot resolve NAT server: {e}");
-                None
-            }
-        }
-    };
-    fileshare_nat::IceConfig {
-        stun_servers: cfg
-            .transports
-            .stun_servers
-            .iter()
-            .filter_map(|s| resolve(s))
-            .collect(),
-        turn_servers: cfg
-            .transports
-            .turn_servers
-            .iter()
-            .filter_map(|t| {
-                resolve(&t.server).map(|a| {
-                    fileshare_nat::turn::TurnEndpoint::new(
-                        a,
-                        t.username.clone(),
-                        t.password.clone(),
-                    )
-                })
-            })
-            .collect(),
-        allow_port_spray: cfg.transports.allow_port_spray,
-        ..Default::default()
-    }
+/// The TURN servers in the settings, and those of a rendezvous server with its
+/// short-lived logins.
+struct Turn {
+    servers: Vec<TurnServerEntry>,
+    issued: RendezvousClient,
 }
 
-/// Short-lived TURN logins issued by a rendezvous server.
-struct RendezvousTurn(RendezvousClient);
-
 #[async_trait]
-impl fileshare_nat::TurnSource for RendezvousTurn {
-    async fn endpoints(&self) -> Vec<fileshare_nat::turn::TurnEndpoint> {
-        let creds = self.0.turn_credentials().await.unwrap_or_default();
+impl fileshare_nat::TurnSource for Turn {
+    async fn endpoints(&self) -> Vec<TurnEndpoint> {
+        let set = self.servers.iter().cloned();
+        let set = set.map(|t| (Some(t.server), t.username, t.password));
+        let issued = self.issued.turn_credentials().await.unwrap_or_default();
+        let issued = issued.iter().flat_map(|c| {
+            let of = |url| {
+                let login = (c.username.clone(), c.password.clone());
+                (turn_udp_authority(url), login.0, login.1)
+            };
+            c.urls.iter().map(|url| of(url)).collect::<Vec<_>>()
+        });
         let mut out = Vec::new();
-        for c in creds {
-            for url in &c.urls {
-                let Some(authority) = turn_udp_authority(url) else {
-                    continue;
-                };
-                if let Ok(Some(addr)) = tokio::net::lookup_host(authority)
-                    .await
-                    .map(|mut a| a.next())
-                {
-                    out.push(fileshare_nat::turn::TurnEndpoint::new(
-                        addr,
-                        c.username.clone(),
-                        c.password.clone(),
-                    ));
-                }
-            }
+        for (server, username, password) in set.chain(issued) {
+            let Some(server) = server else { continue };
+            // One with IPv4 and one with IPv6. It uses what it can reach.
+            let found = tokio::net::lookup_host(server).await;
+            let found: Vec<_> = found.into_iter().flatten().collect();
+            let of = |v4| found.iter().find(|a| a.is_ipv4() == v4);
+            out.extend(
+                [true, false]
+                    .into_iter()
+                    .filter_map(of)
+                    .map(|addr| TurnEndpoint::new(*addr, username.clone(), password.clone())),
+            );
         }
         out
     }

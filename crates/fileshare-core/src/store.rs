@@ -34,7 +34,8 @@ pub fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// Write via temp file + fsync + rename so readers never see a torn file.
+/// Write via temp file + fsync + rename so readers never see a torn file, and
+/// other users of the computer see none of it.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     write(path, data, true)
 }
@@ -57,7 +58,11 @@ fn write(path: &Path, data: &[u8], durable: bool) -> Result<()> {
         me
     ));
     {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut how = std::fs::OpenOptions::new();
+        how.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
+        let mut f = how.open(&tmp)?;
         f.write_all(data)?;
         if durable {
             f.sync_all()?;

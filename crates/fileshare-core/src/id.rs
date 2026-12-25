@@ -122,7 +122,7 @@ impl Identity {
         self.key.to_scalar_bytes()
     }
 
-    /// Load the identity stored at `path`, creating it (mode 0600) if absent.
+    /// Load the identity stored at `path`, creating it if absent.
     pub fn load_or_create(path: &std::path::Path) -> Result<Self> {
         match std::fs::read(path) {
             Ok(bytes) => {
@@ -138,11 +138,6 @@ impl Identity {
                     std::fs::create_dir_all(dir)?;
                 }
                 crate::store::write_atomic(path, &id.seed())?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-                }
                 Ok(id)
             }
             Err(e) => Err(e.into()),

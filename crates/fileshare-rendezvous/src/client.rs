@@ -174,6 +174,16 @@ struct ClientState {
     active_nameplates: Vec<String>,
 }
 
+impl ClientState {
+    /// This channel ends. After a new connection, another one may have its
+    /// number.
+    fn forget(&mut self, chan: u32, closed: &Arc<AtomicBool>) -> Option<ChannelEntry> {
+        let same = |e: &ChannelEntry| Arc::ptr_eq(&e.closed, closed);
+        self.channels.get(&chan).filter(|e| same(e))?;
+        self.channels.remove(&chan)
+    }
+}
+
 struct Inner {
     ws_url: Url,
     relay_scheme: String,
@@ -266,6 +276,7 @@ impl RendezvousClient {
             hurry: Notify::new(),
         });
         let client = Self { inner };
+        client.inner.hurry.notify_one();
         let mgr = client.clone();
         tokio::spawn(async move {
             // An already-finished "session" sends the loop straight into its
@@ -408,7 +419,7 @@ impl RendezvousClient {
         }
     }
 
-    /// List pending mailbox items addressed to our own [`PeerId`].
+    /// The relay passes that this server can check.
     fn passes_for(&self, limits: &Limits, server: &PeerId) -> Vec<SignedRelayPass> {
         let me = self.inner.identity.peer_id();
         let now = now_secs();
@@ -511,6 +522,7 @@ impl RendezvousClient {
         self.inner.state.lock().unwrap().turn.clone()
     }
 
+    /// List pending mailbox items addressed to our own [`PeerId`].
     pub async fn mailbox_list(&self) -> Result<Vec<MailboxEntry>> {
         let id = self.next_req_id();
         let resp = self.request(id, ClientMsg::MailboxList { id }).await?;
@@ -593,7 +605,7 @@ impl RendezvousClient {
         tokio::time::timeout(timeout, async move {
             loop {
                 tokio::select! {
-                    _ = shut.changed() => return Err(Error::Closed),
+                    _ = shut.wait_for(|s| *s) => return Err(Error::Closed),
                     r = rx.changed() => {
                         if r.is_err() {
                             return Err(Error::Closed);
@@ -640,9 +652,19 @@ impl RendezvousClient {
             st.session.as_ref().map(|s| s.ctl_tx.clone())
         }
         .ok_or(Error::Closed)?;
-        tx.send(HubFrame::Text(json))
-            .await
-            .map_err(|_| Error::Closed)
+        self.queue(&tx, json).await
+    }
+
+    /// Say something once what was said before is on its way, unless the server
+    /// takes nothing.
+    async fn queue(&self, tx: &mpsc::Sender<HubFrame>, json: String) -> Result<()> {
+        use mpsc::error::SendTimeoutError;
+        let limit = self.inner.cfg.request_timeout;
+        let sent = tx.send_timeout(HubFrame::Text(json), limit).await;
+        sent.map_err(|e| match e {
+            SendTimeoutError::Closed(_) => Error::Closed,
+            SendTimeoutError::Timeout(_) => Error::Timeout,
+        })
     }
 
     async fn request(&self, id: u64, msg: ClientMsg) -> Result<ServerMsg> {
@@ -659,9 +681,9 @@ impl RendezvousClient {
             st.pending_reqs.insert(id, resp_tx);
             tx
         };
-        if tx.send(HubFrame::Text(json)).await.is_err() {
+        if let Err(e) = self.queue(&tx, json).await {
             self.inner.state.lock().unwrap().pending_reqs.remove(&id);
-            return Err(Error::Closed);
+            return Err(e);
         }
         match tokio::time::timeout(self.inner.cfg.request_timeout, resp_rx).await {
             Ok(Ok(res)) => res,
@@ -852,7 +874,7 @@ impl RendezvousClient {
             loop {
                 let msg = tokio::select! {
                     biased;
-                    _ = shut_w.changed() => break,
+                    _ = shut_w.wait_for(|s| *s) => break,
                     m = ctl_rx.recv() => match m { Some(m) => m, None => break },
                     m = data_rx.recv() => match m { Some(m) => m, None => break },
                 };
@@ -868,7 +890,7 @@ impl RendezvousClient {
             let mut shut_r = client.inner.shutdown.subscribe();
             loop {
                 let next = tokio::select! {
-                    _ = shut_r.changed() => break,
+                    _ = shut_r.wait_for(|s| *s) => break,
                     _ = gone.notified() => break,
                     m = source.next() => m,
                 };
@@ -903,28 +925,25 @@ impl RendezvousClient {
         let mut shut = self.inner.shutdown.subscribe();
 
         loop {
+            let since = Instant::now();
             tokio::select! {
                 _ = &mut active_task => {}
-                _ = shut.changed() => {
+                _ = shut.wait_for(|s| *s) => {
                     active_task.abort();
                     return;
                 }
             }
-
-            if *self.inner.shutdown.borrow() {
-                return;
+            // One that lets us in and then throws us out isn't asked again
+            // and again without a pause.
+            if since.elapsed() > self.inner.cfg.reconnect_max {
+                backoff.reset();
             }
-
-            backoff.reset();
             loop {
-                if *self.inner.shutdown.borrow() {
-                    return;
-                }
                 let delay = backoff.next_delay();
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}
                     _ = self.inner.hurry.notified() => {}
-                    _ = shut.changed() => return,
+                    _ = shut.wait_for(|s| *s) => return,
                 }
                 match self.open_and_auth_session().await {
                     Ok(sess) => {
@@ -1093,13 +1112,8 @@ impl RendezvousClient {
                     let _ = data_tx.send(HubFrame::Text(json)).await;
                 }
             }
-            let _ = client_fwd
-                .inner
-                .state
-                .lock()
-                .unwrap()
-                .channels
-                .remove(&chan);
+            let mut st = client_fwd.inner.state.lock().unwrap();
+            st.forget(chan, &closed_fwd);
         });
 
         {
@@ -1373,9 +1387,9 @@ impl Transport for RendezvousClient {
         .encode_json()
         .map_err(|e| Error::malformed(e.to_string()))?;
 
-        if ctl_tx.send(HubFrame::Text(open_json)).await.is_err() {
+        if let Err(e) = self.queue(&ctl_tx, open_json).await {
             self.inner.state.lock().unwrap().pending_dials.remove(&chan);
-            return Err(Error::Closed);
+            return Err(e);
         }
 
         match tokio::time::timeout(self.inner.cfg.request_timeout, rx).await {
@@ -1430,12 +1444,12 @@ impl Drop for RelayStream {
         let for_links = self.client.inner.cfg.interface.is_some();
         if !was_closed || for_links {
             let client = self.client.clone();
-            let chan = self.chan;
+            let (chan, closed) = (self.chan, self.closed.clone());
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
                     let (entry, last) = {
                         let mut st = client.inner.state.lock().unwrap();
-                        (st.channels.remove(&chan), st.channels.is_empty())
+                        (st.forget(chan, &closed), st.channels.is_empty())
                     };
                     if let Some(e) = entry {
                         e.forwarder.abort();

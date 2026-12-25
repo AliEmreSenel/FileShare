@@ -44,7 +44,7 @@ pub struct IdentityRecord {
     pub created_at: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct IdentitiesFile {
     default: String,
     identities: Vec<IdentityRecord>,
@@ -123,6 +123,54 @@ fn save_identities_file(state_dir: &Path, file: &IdentitiesFile) -> std::io::Res
     write_atomic(&state_dir.join(IDENTITIES_FILE), &json).map_err(std::io::Error::other)
 }
 
+/// The list in `state_dir`. If it's damaged, or there's none yet, it's made of
+/// the keys that are there: whatever happens to it, no identity is lost.
+fn load_identities_file(state_dir: &Path) -> std::io::Result<IdentitiesFile> {
+    let path = state_dir.join(IDENTITIES_FILE);
+    match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<IdentitiesFile>(&bytes) {
+            Ok(file) if !file.identities.is_empty() => return Ok(file),
+            _ => {
+                let kept = path.with_extension("json.damaged");
+                tracing::warn!("the identities can't be read, see {}", kept.display());
+                std::fs::rename(&path, kept)?;
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut slugs = Vec::new();
+    for at in std::fs::read_dir(state_dir.join("identities"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let at = at.path();
+        let slug = at.file_stem().and_then(|s| s.to_str());
+        let slug = slug.filter(|s| validate_slug(s).is_ok_and(|v| v == *s));
+        if let (Some(slug), Some("key")) = (slug, at.extension().and_then(|e| e.to_str())) {
+            slugs.push(slug.to_string());
+        }
+    }
+    slugs.sort();
+    if slugs.is_empty() || key_path_for(state_dir, "default").exists() {
+        slugs.insert(0, "default".to_string());
+    }
+    let record = |slug: String| IdentityRecord {
+        label: match slug.as_str() {
+            "default" => "Default".to_string(),
+            _ => slug.clone(),
+        },
+        slug,
+        peer_id: PeerId([0; 32]),
+        created_at: now_secs(),
+    };
+    Ok(IdentitiesFile {
+        default: slugs[0].clone(),
+        identities: slugs.into_iter().map(record).collect(),
+    })
+}
+
 /// Load (or initialize/migrate) all identities in `state_dir`, returning
 /// `(Store, active_default_slug, active_default_identity)`.
 pub fn load_default_identity_for_daemon(
@@ -133,63 +181,35 @@ pub fn load_default_identity_for_daemon(
     Box<dyn std::error::Error + Send + Sync>,
 > {
     std::fs::create_dir_all(state_dir)?;
-    let path = state_dir.join(IDENTITIES_FILE);
+    let mut file = load_identities_file(state_dir)?;
+    let was = file.clone();
+    if !file.identities.iter().any(|r| r.slug == file.default) {
+        file.default = file.identities[0].slug.clone();
+    }
     let mut keys = HashMap::new();
-    let file = match std::fs::read(&path) {
-        Ok(bytes) => {
-            let mut parsed: IdentitiesFile = serde_json::from_slice(&bytes)?;
-            if parsed.identities.is_empty() {
-                let id =
-                    load_identity_named(&key_path_for(state_dir, "default"), "default", keychain)?;
-                parsed.default = "default".to_string();
-                parsed.identities.push(IdentityRecord {
-                    slug: "default".to_string(),
-                    label: "Default".to_string(),
-                    peer_id: id.peer_id(),
-                    created_at: now_secs(),
-                });
-                keys.insert("default".to_string(), id);
-                save_identities_file(state_dir, &parsed)?;
-            } else {
-                for rec in &mut parsed.identities {
-                    let id = load_identity_named(
-                        &key_path_for(state_dir, &rec.slug),
-                        &keychain_account_for(&rec.slug),
-                        keychain,
-                    )?;
-                    rec.peer_id = id.peer_id();
-                    keys.insert(rec.slug.clone(), id);
-                }
-                if !parsed.identities.iter().any(|r| r.slug == parsed.default) {
-                    parsed.default = parsed.identities[0].slug.clone();
-                    save_identities_file(state_dir, &parsed)?;
-                }
+    for rec in &mut file.identities {
+        let key = load_identity_named(
+            &key_path_for(state_dir, &rec.slug),
+            &keychain_account_for(&rec.slug),
+            keychain,
+        );
+        match key {
+            Ok(id) => {
+                rec.peer_id = id.peer_id();
+                keys.insert(rec.slug.clone(), id);
             }
-            parsed
+            // The others work without it.
+            Err(e) if rec.slug != file.default => {
+                tracing::warn!(slug = rec.slug, "this identity can't be used: {e}");
+            }
+            Err(e) => return Err(e.into()),
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let id = load_identity_named(&key_path_for(state_dir, "default"), "default", keychain)?;
-            let parsed = IdentitiesFile {
-                default: "default".to_string(),
-                identities: vec![IdentityRecord {
-                    slug: "default".to_string(),
-                    label: "Default".to_string(),
-                    peer_id: id.peer_id(),
-                    created_at: now_secs(),
-                }],
-            };
-            keys.insert("default".to_string(), id);
-            save_identities_file(state_dir, &parsed)?;
-            parsed
-        }
-        Err(e) => return Err(Box::new(e)),
-    };
-
+    }
+    if file != was || !state_dir.join(IDENTITIES_FILE).exists() {
+        save_identities_file(state_dir, &file)?;
+    }
     let def_slug = file.default.clone();
-    let def_id = keys
-        .get(&def_slug)
-        .cloned()
-        .ok_or_else(|| "missing default identity key".to_string())?;
+    let def_id = keys[&def_slug].clone();
     Ok((
         IdentityCatalog {
             state_dir: state_dir.to_path_buf(),
@@ -444,6 +464,35 @@ impl IdentityManager {
         json!({ "default": g.default, "identities": items })
     }
 
+    /// Change the list once that's on disk, so that nobody sees what a crash,
+    /// or a full disk, would undo.
+    fn change<R>(
+        &self,
+        list: &mut IdentitiesFile,
+        change: impl FnOnce(&mut IdentitiesFile) -> R,
+    ) -> Result<R> {
+        let mut new = list.clone();
+        let done = change(&mut new);
+        save_identities_file(&self.state_dir, &new)?;
+        *list = new;
+        Ok(done)
+    }
+
+    /// Delete all there is of an identity that's not on the list.
+    fn clear(&self, slug: &str) -> std::io::Result<()> {
+        if self.keychain {
+            delete_identity_keychain(&keychain_account_for(slug));
+        }
+        let gone = |done: std::io::Result<()>| match done {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+        gone(std::fs::remove_file(key_path_for(&self.state_dir, slug)))?;
+        gone(std::fs::remove_dir_all(
+            self.state_dir.join("identities").join(slug),
+        ))
+    }
+
     fn create(&self, slug: Option<String>, label: String) -> Result<Value> {
         let label = label.trim().to_string();
         if label.is_empty() || label.len() > 64 {
@@ -461,6 +510,8 @@ impl IdentityManager {
                 "identity {slug:?} already exists"
             )));
         }
+        // One that was deleted doesn't come back, also if that was cut short.
+        self.clear(&slug)?;
         let key_path = key_path_for(&self.state_dir, &slug);
         let id = load_identity_named(&key_path, &keychain_account_for(&slug), self.keychain)?;
         let rec = IdentityRecord {
@@ -469,8 +520,7 @@ impl IdentityManager {
             peer_id: id.peer_id(),
             created_at: now_secs(),
         };
-        g.identities.push(rec.clone());
-        save_identities_file(&self.state_dir, &g)?;
+        self.change(&mut g, |g| g.identities.push(rec.clone()))?;
         self.keys.lock().unwrap().insert(slug, id);
         let is_default = rec.slug == g.default;
         Ok(json!({
@@ -492,18 +542,13 @@ impl IdentityManager {
         }
         let slug = validate_slug(&slug).map_err(IpcError::InvalidParams)?;
         let mut g = self.file.lock().unwrap();
-        let rec = g
-            .identities
-            .iter_mut()
-            .find(|r| r.slug == slug)
-            .ok_or_else(|| IpcError::NotFound(format!("unknown identity {slug:?}")))?
-            .clone();
-        let mut updated = rec;
-        updated.label = label;
-        if let Some(slot) = g.identities.iter_mut().find(|r| r.slug == slug) {
-            *slot = updated.clone();
-        }
-        save_identities_file(&self.state_dir, &g)?;
+        let updated = self.change(&mut g, |g| {
+            let rec = g.identities.iter_mut().find(|r| r.slug == slug)?;
+            rec.label = label;
+            Some(rec.clone())
+        })?;
+        let updated =
+            updated.ok_or_else(|| IpcError::NotFound(format!("unknown identity {slug:?}")))?;
         Ok(json!({
             "slug": updated.slug,
             "label": updated.label,
@@ -538,17 +583,16 @@ impl IdentityManager {
                 .iter()
                 .position(|r| r.slug == slug)
                 .ok_or_else(|| IpcError::NotFound(format!("unknown identity {slug:?}")))?;
-            g.identities.remove(pos);
-            save_identities_file(&self.state_dir, &g)?;
+            self.change(&mut g, |g| g.identities.remove(pos))?;
             self.keys.lock().unwrap().remove(&slug);
             // Stop its node before deleting its folder, or its last save
             // would recreate files in it.
             if let Some(n) = self.secondary_nodes.lock().unwrap().remove(&slug) {
                 n.shutdown();
             }
-            let _ = std::fs::remove_file(key_path_for(&self.state_dir, &slug));
-            let _ = std::fs::remove_dir_all(self.state_dir.join("identities").join(&slug));
-            delete_identity_keychain(&keychain_account_for(&slug));
+            if let Err(e) = self.clear(&slug) {
+                tracing::warn!(%slug, "some of this identity is still there: {e}");
+            }
         }
         Ok(json!({ "deleted": slug }))
     }
@@ -559,8 +603,7 @@ impl IdentityManager {
         if !g.identities.iter().any(|r| r.slug == slug) {
             return Err(IpcError::NotFound(format!("unknown identity {slug:?}")));
         }
-        g.default = slug.clone();
-        save_identities_file(&self.state_dir, &g)?;
+        self.change(&mut g, |g| g.default = slug.clone())?;
         Ok(json!({ "default": slug }))
     }
 }
@@ -712,6 +755,7 @@ impl MethodHandler for IdentityManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fileshare_core::engine::NodeConfig;
 
     #[tokio::test]
     async fn migrates_default_creates_secondary_and_routes_send() {
@@ -807,5 +851,93 @@ mod tests {
 
         let _ = shut_tx.send(true);
         primary.shutdown();
+    }
+
+    /// FileShare, as it starts with this folder.
+    fn start(state: &Path) -> (Arc<IdentityManager>, PeerId) {
+        let (catalog, slug, id) = load_default_identity_for_daemon(state, false).unwrap();
+        let node = NodeBuilder::new(id.clone(), NodeConfig::new(state.join("node"), state));
+        let shut = watch::channel(false).1;
+        let node = node.build().unwrap();
+        let mgr = IdentityManager::new(catalog, slug, node, Default::default(), shut);
+        (mgr, id.peer_id())
+    }
+
+    impl IdentityManager {
+        fn has(&self, slug: &str) -> Option<PeerId> {
+            let listed = self.file.lock().unwrap();
+            let listed = listed.identities.iter().find(|r| r.slug == slug)?.peer_id;
+            let key = self.keys.lock().unwrap().get(slug)?.peer_id();
+            assert_eq!(listed, key);
+            Some(key)
+        }
+        fn new_work(&self) -> Result<PeerId> {
+            self.create(Some("work".into()), "Work".into())?;
+            Ok(self.has("work").unwrap())
+        }
+    }
+
+    /// Contacts know a device by its key. So whatever happens to the list, and
+    /// whenever the power goes out, FileShare starts with the keys it had.
+    #[tokio::test]
+    async fn no_key_is_lost_and_none_comes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let (mgr, me) = start(state);
+        let work = mgr.new_work().unwrap();
+        let (list, key) = (state.join(IDENTITIES_FILE), key_path_for(state, "work"));
+        let same = |state: &Path| {
+            let (mgr, is) = start(state);
+            assert_eq!((is, mgr.has("default")), (me, Some(me)));
+            assert_eq!(mgr.has("work"), Some(work));
+            mgr
+        };
+
+        #[cfg(unix)]
+        for at in [&list, &key] {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(at).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", at.display());
+        }
+        let whole = std::fs::read(&list).unwrap();
+        for end in 0..whole.len() {
+            std::fs::write(&list, &whole[..end]).unwrap();
+            same(state);
+        }
+        std::fs::remove_file(&list).unwrap();
+        let mgr = same(state);
+
+        // What can't be saved doesn't count.
+        std::fs::remove_file(&list).unwrap();
+        std::fs::create_dir(&list).unwrap();
+        assert!(mgr.create(Some("home".into()), "Home".into()).is_err());
+        assert!(mgr.delete("work".into()).is_err());
+        assert!(mgr.rename("work".into(), "Other".into()).is_err());
+        assert!(mgr.set_default("work".into()).is_err());
+        assert_eq!((mgr.has("home"), mgr.has("work")), (None, Some(work)));
+        assert_eq!(mgr.list_json()["default"], "default");
+        std::fs::remove_dir(&list).unwrap();
+        let mgr = same(state);
+
+        // The power goes out right after it was taken off the list.
+        let old = std::fs::read(&key).unwrap();
+        mgr.delete("work".into()).unwrap();
+        assert!(!key.exists());
+        std::fs::write(&key, old).unwrap();
+        let sent = state.join("identities/work/state/transfers/1");
+        std::fs::create_dir_all(&sent).unwrap();
+        let (mgr, is) = start(state);
+        assert_eq!((is, mgr.has("work")), (me, None));
+        let new = mgr.new_work().unwrap();
+        assert!(new != work && !sent.exists());
+
+        // One key that's damaged stops nothing else, and isn't replaced.
+        std::fs::write(&key, "short").unwrap();
+        let (mgr, is) = start(state);
+        assert_eq!((is, mgr.has("work")), (me, None));
+        assert_eq!(std::fs::read(&key).unwrap(), b"short");
+        // This device's own, neither.
+        std::fs::write(key_path_for(state, "default"), "short").unwrap();
+        assert!(load_default_identity_for_daemon(state, false).is_err());
     }
 }

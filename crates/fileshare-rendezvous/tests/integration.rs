@@ -3,6 +3,7 @@ use fileshare_core::{
     crypto::PakeCode,
     discovery::{Discovery, PeerRecord},
     engine::{AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions},
+    interface::Interface,
     store::Status,
     transport::{Address, Transport},
     Identity,
@@ -15,12 +16,21 @@ use fileshare_rendezvous::{
     server::{axum_handler, Hub, HubConfig},
 };
 use futures::{SinkExt, StreamExt};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use serde_json::json;
+use std::{
+    future::Future,
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{connect_async, tungstenite::Message, WebSocketStream};
 
 struct ServerGuard {
     addr: SocketAddr,
@@ -779,6 +789,125 @@ async fn a_slow_device_gets_everything() {
     to.io.read_to_end(&mut got).await.unwrap();
     assert!(got == all, "{} of {} bytes came", got.len(), all.len());
     sends.await.unwrap();
+}
+
+/// A server that lets everyone in, and from then on does what the test says.
+async fn odd_server<F: Future<Output = ()> + Send>(
+    then: impl Fn(WebSocketStream<TcpStream>) -> F + Send + 'static,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v2/ws", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let key = Identity::generate().peer_id();
+        while let Ok((tcp, _)) = listener.accept().await {
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let hello = ServerMsg::Challenge {
+                nonce: B64Bytes(vec![0; 32]),
+                server: key,
+                limits: Limits::default(),
+                login: 0,
+            };
+            say(&mut ws, hello).await;
+            ws.next().await.unwrap().unwrap();
+            let (observed, turn) = (String::new(), Vec::new());
+            say(&mut ws, ServerMsg::Welcome { observed, turn }).await;
+            then(ws).await;
+        }
+    });
+    url
+}
+
+async fn say(ws: &mut WebSocketStream<TcpStream>, msg: ServerMsg) {
+    let msg = Message::Text(msg.encode_json().unwrap().into());
+    ws.send(msg).await.unwrap();
+}
+
+/// A server that throws everyone out again gets its rest.
+#[tokio::test]
+async fn an_unfriendly_server_is_left_alone() {
+    let times = Arc::new(AtomicUsize::new(0));
+    let count = times.clone();
+    let url = odd_server(move |ws| {
+        count.fetch_add(1, Ordering::Relaxed);
+        async move { drop(ws) }
+    });
+    let mut cfg = ClientConfig::new(url.await);
+    cfg.reconnect_base = Duration::from_millis(10);
+    cfg.reconnect_max = Duration::from_millis(800);
+    let client = RendezvousClient::start(cfg, Identity::generate()).unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let times = times.load(Ordering::Relaxed);
+    assert!((5..15).contains(&times), "{times} times");
+    client.shutdown();
+}
+
+/// Nothing waits forever for a server that's there, but takes nothing.
+#[tokio::test]
+async fn a_server_that_does_not_listen() {
+    let url = odd_server(|ws| async move {
+        std::future::pending::<()>().await;
+        drop(ws);
+    });
+    let mut cfg = ClientConfig::new(url.await);
+    cfg.request_timeout = Duration::from_millis(500);
+    let client = RendezvousClient::connect_with_config(cfg, Identity::generate());
+    let client = client.await.unwrap();
+    let to = Identity::generate().peer_id();
+    let limit = Duration::from_secs(20);
+    let full = tokio::time::timeout(limit, async {
+        let long = json!("x".repeat(60_000));
+        while client.send_signal(to, long.clone()).await.is_ok() {}
+    });
+    full.await.expect("it says that it can't");
+    let asked = tokio::time::timeout(limit, client.lookup(&to)).await;
+    assert!(asked.expect("nor does this wait").is_err());
+
+    // Neither does what comes after the end.
+    client.shutdown();
+    let brief = Duration::from_millis(100);
+    let there = client.relay_address();
+    let dialled = tokio::time::timeout(brief, client.dial(&there)).await;
+    assert!(dialled.expect("it's over").is_err());
+}
+
+/// The server numbers the channels it opens anew on every connection. What's
+/// left of one doesn't take the other's with it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_channel_ends_only_itself() {
+    let (next, wait) = tokio::sync::watch::channel(());
+    let url = odd_server(move |mut ws| {
+        let mut wait = wait.clone();
+        async move {
+            wait.mark_unchanged();
+            let from = Identity::generate().peer_id();
+            say(&mut ws, ServerMsg::RelayIncoming { from, chan: 2 }).await;
+            wait.changed().await.unwrap();
+            let frame = [&2u32.to_be_bytes()[..], b"hello"].concat();
+            ws.send(Message::Binary(frame.into())).await.ok();
+            wait.changed().await.ok();
+        }
+    });
+    let mut cfg = ClientConfig::new(url.await);
+    cfg.interface = Some(Interface {
+        name: "lo".into(),
+        index: None,
+        ips: vec![[127, 0, 0, 1].into()],
+        metered: false,
+    });
+    let client = RendezvousClient::start(cfg, Identity::generate()).unwrap();
+    let mut listener = client.listen().await.unwrap();
+    let old = listener.accept().await.unwrap();
+    next.send_replace(());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    next.send_replace(());
+    let mut new = listener.accept().await.unwrap();
+    drop(old);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    next.send_replace(());
+    let mut got = [0; 5];
+    new.io.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"hello");
 }
 
 /// A daemon may start while the server is unreachable: `start` must not

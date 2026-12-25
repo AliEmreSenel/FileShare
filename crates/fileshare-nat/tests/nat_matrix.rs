@@ -286,7 +286,7 @@ async fn punch(left: Nat, right: Nat) -> bool {
             "nat.test",
             signal.endpoint(id),
             IceConfig {
-                stun_servers: stun_servers().to_vec(),
+                stun_servers: stun_servers().map(|s| s.to_string()).to_vec(),
                 ..IceConfig::default()
             },
         )
@@ -342,6 +342,38 @@ async fn direct_punch_matrix() {
     }
 }
 
+/// A device that starts again, or whose network changes, tries again at once.
+/// The other one is still busy with what it wanted before.
+#[tokio::test]
+async fn the_newest_offer_counts() {
+    let network = Arc::new(Network::default());
+    let signal = MemorySignaling::default();
+    let client = |n| {
+        let nat = Nat::NonSequentialSymmetric;
+        let quic = QuicTransport::from_socket(network.attach(n, nat)).unwrap();
+        let id = Identity::generate().peer_id();
+        let config = IceConfig {
+            stun_servers: stun_servers().map(|s| s.to_string()).to_vec(),
+            ..IceConfig::default()
+        };
+        IceTransport::new(quic, id, "nat.test", signal.endpoint(id), config).unwrap()
+    };
+    let (a, b) = (client(1), client(2));
+    let mut listener = b.listen().await.unwrap();
+    let to = b.address().unwrap();
+    // These two can't get through to each other, until their network is
+    // another one.
+    let first = timeout(Duration::from_millis(1500), a.dial(&to)).await;
+    assert!(first.is_err(), "it's still trying");
+    for gateway in network.0.lock().unwrap().values_mut() {
+        gateway.kind = Nat::FullCone;
+        gateway.mappings.clear();
+    }
+    let link = timeout(Duration::from_secs(3), a.dial(&to)).await;
+    link.expect("it doesn't wait for the old one").unwrap();
+    listener.accept().await.unwrap();
+}
+
 #[tokio::test]
 async fn live_quic_link_survives_nat_port_rebinding() {
     let network = Arc::new(Network::default());
@@ -355,7 +387,7 @@ async fn live_quic_link_survives_nat_port_rebinding() {
             "nat.test",
             signal.endpoint(id),
             IceConfig {
-                stun_servers: stun_servers().to_vec(),
+                stun_servers: stun_servers().map(|s| s.to_string()).to_vec(),
                 ..IceConfig::default()
             },
         )
