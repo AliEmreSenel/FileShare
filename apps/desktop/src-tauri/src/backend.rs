@@ -5,22 +5,15 @@
 //! On iOS and Android, always runs the daemon inside the app sandbox.
 #![cfg_attr(any(target_os = "ios", target_os = "android"), allow(unused))]
 
+use fileshare_app::BackendMode;
 use fileshare_ipc::{
     endpoint::default_endpoint_with_state, Backend, Endpoint, IpcBackend, IpcClientConfig,
 };
-use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BackendMode {
-    Daemon,
-    Embedded,
-}
 
 /// The app's connection to `fileshared` survives a daemon restart: it
 /// reconnects and re-subscribes on its own (see [`crate::watch_daemon`]).
