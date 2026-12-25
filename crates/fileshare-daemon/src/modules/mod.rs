@@ -1,0 +1,108 @@
+//! The modules built into FileShare. Each follows its own switch in the
+//! configuration.
+
+use crate::{config::DaemonConfig, module::Module};
+use std::sync::Arc;
+
+#[cfg(feature = "bluetooth")]
+mod bluetooth;
+mod changes;
+mod discovery;
+#[cfg(all(feature = "nat", feature = "rendezvous"))]
+mod ice;
+#[cfg(feature = "rendezvous")]
+mod mailbox;
+#[cfg(feature = "nat")]
+mod quic;
+#[cfg(feature = "rendezvous")]
+pub mod relay;
+#[cfg(feature = "rendezvous")]
+mod rendezvous;
+mod tcp;
+#[cfg(feature = "webrtc")]
+mod webrtc;
+
+/// Reaching and finding other devices, for every identity. Some use what an
+/// earlier one shares.
+pub fn connections() -> Vec<Arc<dyn Module>> {
+    vec![
+        Arc::new(tcp::Tcp),
+        #[cfg(feature = "nat")]
+        Arc::new(quic::Quic),
+        #[cfg(feature = "rendezvous")]
+        Arc::new(rendezvous::Rendezvous),
+        #[cfg(all(feature = "nat", feature = "rendezvous"))]
+        Arc::new(ice::Ice),
+        #[cfg(feature = "discovery-lan")]
+        Arc::new(discovery::Lan),
+        #[cfg(feature = "discovery-mainline")]
+        Arc::new(discovery::Backend("mainline")),
+        #[cfg(feature = "discovery-kad")]
+        Arc::new(discovery::Backend("kad")),
+        #[cfg(feature = "discovery-nostr")]
+        Arc::new(discovery::Backend("nostr")),
+        #[cfg(feature = "webrtc")]
+        Arc::new(webrtc::WebRtc),
+    ]
+}
+
+/// What there's one of per device.
+pub fn services() -> Vec<Arc<dyn Module>> {
+    vec![
+        Arc::new(changes::Compression),
+        Arc::new(changes::Dedup),
+        #[cfg(feature = "rendezvous")]
+        Arc::new(mailbox::Mailbox),
+        #[cfg(feature = "rendezvous")]
+        Arc::new(relay::Relay),
+        #[cfg(feature = "bluetooth")]
+        Arc::new(bluetooth::Bluetooth),
+    ]
+}
+
+/// Warn of what the configuration has on and this build doesn't have.
+pub fn warn_of_missing(cfg: &DaemonConfig) {
+    let rendezvous = cfg.discovery.rendezvous || cfg.transports.relay || cfg.mailbox.enabled;
+    for (on, built, setting) in [
+        (
+            cfg.transports.quic,
+            cfg!(feature = "nat"),
+            "transports.quic",
+        ),
+        (cfg.transports.ice, cfg!(feature = "nat"), "transports.ice"),
+        (
+            cfg.transports.webrtc,
+            cfg!(feature = "webrtc"),
+            "transports.webrtc",
+        ),
+        (
+            rendezvous,
+            cfg!(feature = "rendezvous"),
+            "discovery.rendezvous",
+        ),
+        (
+            cfg.discovery.lan,
+            cfg!(feature = "discovery-lan"),
+            "discovery.lan",
+        ),
+        (
+            cfg.discovery.mainline,
+            cfg!(feature = "discovery-mainline"),
+            "discovery.mainline",
+        ),
+        (
+            cfg.discovery.kad,
+            cfg!(feature = "discovery-kad"),
+            "discovery.kad",
+        ),
+        (
+            cfg.discovery.nostr,
+            cfg!(feature = "discovery-nostr"),
+            "discovery.nostr",
+        ),
+    ] {
+        if on && !built {
+            tracing::warn!("{setting} is on, but this build doesn't have it");
+        }
+    }
+}

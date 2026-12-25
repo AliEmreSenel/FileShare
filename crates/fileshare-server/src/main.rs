@@ -15,7 +15,7 @@ use chacha20::{
 };
 use config::ServerConfig;
 use fileshare_core::Identity;
-use fileshare_rendezvous::server::{axum_handler, Hub, HubConfig};
+use fileshare_rendezvous::server::{axum_handler, forwarded_ip, Hub, HubConfig};
 use rand::{distr::Alphanumeric, Rng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -48,6 +48,7 @@ struct AppState {
     max_upload_size: usize,
     legacy_enabled: bool,
     hub: Option<Arc<Hub>>,
+    trust_proxy_headers: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -167,6 +168,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         let hub_cfg = HubConfig {
             limits: cfg.effective_limits(),
+            names: vec![cfg.public_host.clone().unwrap_or("*".into())],
             relay_enabled: cfg.rendezvous.relay_enabled,
             mailbox_enabled: cfg.rendezvous.mailbox_enabled,
             max_connections_per_peer: cfg.rendezvous.max_connections_per_peer,
@@ -184,6 +186,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!(urls = ?t.urls, "issuing TURN logins to clients");
         } else if cfg.turn.enabled {
             tracing::info!("TURN runs without turn.shared_secret: clients get no TURN logins");
+        }
+        if cfg.public_host.is_none() {
+            tracing::warn!("public_host isn't set: any other server that a device uses can log in here in its place");
         }
         hub_identity = Some(identity.clone());
         let hub = Hub::new(identity, hub_cfg);
@@ -311,6 +316,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_upload_size: cfg.legacy.max_upload_size,
         legacy_enabled: cfg.legacy.enabled,
         hub: hub.clone(),
+        trust_proxy_headers: cfg.rendezvous.trust_proxy_headers,
     });
     let app = build_app(state);
 
@@ -359,13 +365,7 @@ async fn save_relay_usage(hub: &Hub, path: &StdPath) {
     let Ok(json) = serde_json::to_vec(&records) else {
         return;
     };
-    let tmp = path.with_extension("json.tmp");
-    let res = async {
-        fs::write(&tmp, &json).await?;
-        fs::rename(&tmp, path).await
-    }
-    .await;
-    if let Err(e) = res {
+    if let Err(e) = fileshare_core::store::write_atomic(path, &json) {
         tracing::warn!("could not save {}: {e}", path.display());
     }
 }
@@ -592,17 +592,9 @@ fn content_disposition(filename: &str) -> HeaderValue {
 }
 
 // --- HELPER: Extract Real IP ---
-fn get_real_ip(headers: &HeaderMap, addr: SocketAddr) -> String {
-    if let Some(val) = headers.get("x-forwarded-for") {
-        if let Ok(s) = val.to_str() {
-            // X-Forwarded-For can be "client, proxy1, proxy2". We want the first one.
-            if let Some(first) = s.split(',').next() {
-                return first.trim().to_string();
-            }
-        }
-    }
-    // Fallback to the direct connection IP (Docker gateway) if header is missing
-    addr.ip().to_string()
+fn get_real_ip(state: &AppState, headers: &HeaderMap, addr: SocketAddr) -> String {
+    let forwarded = state.trust_proxy_headers.then(|| forwarded_ip(headers));
+    forwarded.flatten().unwrap_or(addr.ip()).to_string()
 }
 
 async fn show_upload() -> Html<String> {
@@ -726,7 +718,7 @@ async fn handle_upload(
     let mut stored: Option<StoredUpload> = None;
 
     // Resolve IP immediately
-    let user_ip = get_real_ip(&headers, addr);
+    let user_ip = get_real_ip(&state, &headers, addr);
 
     let parse_result: Result<(), AppError> = async {
         while let Some(mut field) = multipart
@@ -1109,6 +1101,7 @@ mod tests {
                 max_upload_size: MAX_SIZE,
                 legacy_enabled: true,
                 hub: Some(hub),
+                trust_proxy_headers: false,
             });
             let router = build_app(state.clone());
 
@@ -1611,6 +1604,7 @@ mod tests {
             max_upload_size: MAX_SIZE,
             legacy_enabled: false,
             hub: Some(hub.clone()),
+            trust_proxy_headers: false,
         });
         let app = build_app(state);
 

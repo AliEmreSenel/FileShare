@@ -2,7 +2,7 @@
 //!
 //! A transport yields reliable, ordered byte streams ([`Link`]s). Everything
 //! above (handshake, framing, transfer protocol, resume) is identical for
-//! every transport, so new ones (QUIC, WebRTC, relays, Bluetooth, Blip ...)
+//! every transport, so new ones (QUIC, WebRTC, relays, Bluetooth ...)
 //! plug in by implementing [`Transport`] and registering it on the node.
 
 use crate::{interface::Interface, Error, Result};
@@ -20,17 +20,43 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// A transport address: `scheme://rest`, e.g. `quic://1.2.3.4:4433`,
 /// `tcp://[::1]:7000`, `relay+wss://relay.example/r/<peer>`, `mem://alice`.
+/// Other devices send these: there is none that isn't checked.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct Address(String);
+
+impl TryFrom<String> for Address {
+    type Error = Error;
+    fn try_from(s: String) -> Result<Self> {
+        Self::new(s)
+    }
+}
 
 impl Address {
     pub fn new(s: impl Into<String>) -> Result<Self> {
         let s = s.into();
         match s.split_once("://") {
-            Some((scheme, rest)) if !scheme.is_empty() && !rest.is_empty() && s.len() <= 2048 => {
+            Some((scheme, rest))
+                if !scheme.is_empty()
+                    && !rest.is_empty()
+                    && s.len() <= 2048
+                    && !s.contains(crate::manifest::hidden) =>
+            {
                 Ok(Self(s))
             }
             _ => Err(Error::malformed(format!("bad address {s:?}"))),
+        }
+    }
+    /// How likely it is to work from elsewhere, the best first. Bluetooth is
+    /// for the one who is near enough to be told about it.
+    pub(crate) fn reach(&self) -> u8 {
+        match self.scheme() {
+            BLE => 0,
+            s if s.starts_with("relay") => 1,
+            "ice" | "webrtc" => 2,
+            "quic" => 3,
+            "tcp" => 4,
+            _ => 5,
         }
     }
     pub fn scheme(&self) -> &str {
@@ -69,7 +95,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncLink for T {}
 pub struct LinkInfo {
     pub transport: String,
     pub remote: String,
-    /// True if bytes pass through a third party (relay, TURN, Blip relay).
+    /// True if bytes pass through a third party (relay, TURN).
     pub relayed: bool,
     /// The network interface of this machine that it uses, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -277,6 +303,17 @@ pub mod tcp {
             .into_iter()
             .filter_map(|a| Address::new(format!("tcp://{a}")).ok())
             .collect()
+    }
+
+    /// The networks this device is on: its address in each, and how many bits
+    /// of it all there share.
+    pub fn networks() -> Vec<(std::net::IpAddr, u8)> {
+        let all = if_addrs::get_if_addrs().unwrap_or_default();
+        let network = |i: if_addrs::Interface| match i.addr {
+            if_addrs::IfAddr::V4(a) => (a.ip.into(), a.prefixlen),
+            if_addrs::IfAddr::V6(a) => (a.ip.into(), a.prefixlen),
+        };
+        all.into_iter().map(network).collect()
     }
 
     /// Turn a wildcard bind address (`0.0.0.0:p`, `[::]:p`) into one
@@ -565,5 +602,37 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for ChaosIo<T> {
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An address another device sends is one we could have made ourselves:
+    /// every one there is can be taken apart.
+    #[test]
+    fn there_are_no_bad_addresses() {
+        let long = "x".repeat(2044);
+        let parts = ["", "a", ":", "/", "://", "\u{202e}", "\n", "é", &long];
+        for i in 0..parts.len().pow(4) {
+            let n = parts.len();
+            let text: String = [i / n.pow(3), i / n.pow(2) % n, i / n % n, i % n]
+                .map(|i| parts[i])
+                .concat();
+            let made = Address::new(&*text).ok();
+            let split = text.split_once("://");
+            let good = split.is_some_and(|(scheme, rest)| !scheme.is_empty() && !rest.is_empty())
+                && text.len() <= 2048
+                && !text.contains(['\u{202e}', '\n']);
+            assert_eq!(made.is_some(), good, "{text:?}");
+            let sent = postcard::to_stdvec(&text).unwrap();
+            assert_eq!(postcard::from_bytes(&sent).ok(), made, "{text:?}");
+            let saved = serde_json::to_string(&text).unwrap();
+            assert_eq!(serde_json::from_str(&saved).ok(), made, "{text:?}");
+            let Some(address) = made else { continue };
+            assert_eq!(postcard::to_stdvec(&address).unwrap(), sent);
+            assert_eq!(Some((address.scheme(), address.rest())), split);
+        }
     }
 }

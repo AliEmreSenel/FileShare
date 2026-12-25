@@ -1,34 +1,47 @@
-// Which network a transfer or person uses, as the app names it:
-// plain Blip (the other side runs a Blip app), FileShare over Blip (both
-// run FileShare and found each other through Blip), Bluetooth (any device's
-// "Send via Bluetooth"), or FileShare.
+// Which way a transfer goes, as the app names it: FileShare, a module (the
+// other side runs something else), or FileShare over a module (both run
+// FileShare and found each other through it).
 import { writable } from 'svelte/store';
-import type { BlipPerson, TransferSummary } from './types';
+import type { Module, TransferSummary } from './types';
 
-export type Via = 'Blip' | 'FileShare over Blip' | 'Bluetooth' | 'FileShare';
+export const modules = writable<Module[]>([]);
 
-/** FileShare peer IDs of Blip people's devices that run FileShare. */
-export const linkedPeers = writable<Set<string>>(new Set());
+type Address = Pick<TransferSummary, 'peer_fingerprint'>;
 
-export function linkedOf(people: BlipPerson[]): Set<string> {
-  return new Set(people.flatMap((p) => p.fileshare_peers ?? []));
-}
+/** Not with another FileShare: such transfers come whole and have no safety words. */
+export const isForeign = (t: Address) => t.peer_fingerprint.includes('://');
 
-export function transferVia(t: Pick<TransferSummary, 'peer' | 'peer_fingerprint'>, linked: Set<string>): Via {
-  if (t.peer_fingerprint.startsWith('blip://')) return 'Blip';
-  if (t.peer_fingerprint.startsWith('bluetooth://')) return 'Bluetooth';
-  return linked.has(t.peer) ? 'FileShare over Blip' : 'FileShare';
+/** A module's addresses start with its id. */
+const moduleOf = (t: Address, modules: Module[]) =>
+  modules.find((p) => t.peer_fingerprint.startsWith(`${p.id}://`));
+
+export const canPause = (t: Address, modules: Module[]) => !isForeign(t) || !!moduleOf(t, modules)?.capabilities.includes('pause');
+
+/** The module through which a FileShare device is reached. */
+export const linkedBy = (peer: string, modules: Module[]) =>
+  modules.find((p) => p.view.people.some((d) => d.peers.includes(peer)));
+
+const nameOf = (t: Address, modules: Module[]) =>
+  moduleOf(t, modules)?.name ?? t.peer_fingerprint.split('://')[0];
+
+export function transferVia(t: Pick<TransferSummary, 'peer' | 'peer_fingerprint'>, modules: Module[]): string {
+  if (isForeign(t)) return nameOf(t, modules);
+  const by = linkedBy(t.peer, modules);
+  return by ? `FileShare over ${by.name}` : 'FileShare';
 }
 
 /** Who's on the other end of a transfer, for people to read. */
-export function peerLabel(t: Pick<TransferSummary, 'peer_name' | 'peer_fingerprint'>): string {
+export function peerLabel(t: Pick<TransferSummary, 'peer_name' | 'peer_fingerprint'>, modules: Module[]): string {
   const name = t.peer_name?.trim();
   if (name) return name;
-  if (t.peer_fingerprint.startsWith('blip://')) return 'Blip device';
-  if (t.peer_fingerprint.startsWith('bluetooth://')) return 'Bluetooth device';
-  return `Device ${t.peer_fingerprint.slice(0, 6)}`;
+  return isForeign(t) ? `${nameOf(t, modules)} device` : `Device ${t.peer_fingerprint.slice(0, 6)}`;
 }
 
-export function personVia(p: BlipPerson): Via {
-  return p.fileshare_peers?.length ? 'FileShare over Blip' : 'Blip';
-}
+/** The modules that change what's sent to someone, besides FileShare's own.
+ * What only happens on the way takes FileShare at the other end. */
+export const changers = (all: Module[], toModule: boolean) =>
+  all.filter(
+    (m) =>
+      m.always !== undefined &&
+      (m.capabilities.includes('prepare') || (!toModule && m.capabilities.includes('pack'))),
+  );

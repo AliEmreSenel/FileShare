@@ -1,0 +1,1439 @@
+//! Two devices and one transfer, in every state they can get into.
+//!
+//! The devices are real [`Node`]s. The test is the network between them, the
+//! users, and time: it delivers each message or loses it, presses the buttons,
+//! and restarts them, in every order. Out of that comes a graph of all states,
+//! and [`check`] says what should be so in them, whatever the engine does.
+
+use super::*;
+use crate::store::PendingSend;
+use std::collections::BTreeMap;
+
+mod liar;
+
+// ---------------------------------------------------------------------------
+// What isn't the engine
+// ---------------------------------------------------------------------------
+
+/// What's on a device's disk, and survives a crash.
+#[derive(Default, Clone)]
+struct Saved {
+    transfers: BTreeMap<TransferId, (Option<TransferRecord>, Option<SignedManifest>)>,
+    hashes: BTreeMap<(TransferId, u32), Vec<Hash>>,
+    maps: BTreeMap<(TransferId, u32), Vec<(u32, Hash)>>,
+    bitmaps: BTreeMap<(TransferId, u32), Bitmap>,
+    peers: Vec<PeerEntry>,
+}
+
+#[derive(Default, Clone)]
+struct MemStore(Arc<Mutex<Saved>>, Dies);
+
+/// When its device dies, if it's about to: 1 is before its next write to disk,
+/// 2 right after that, 3 before the one that follows, and so on.
+#[derive(Default, Clone)]
+struct Dies(Arc<AtomicU8>);
+
+impl Dies {
+    fn now(&self) {
+        let left = self.0.load(Ordering::Relaxed);
+        self.0.store(left.saturating_sub(1), Ordering::Relaxed);
+        if left == 1 {
+            std::panic::resume_unwind(Box::new("dead"));
+        }
+    }
+}
+
+impl MemStore {
+    fn write(&self, what: impl FnOnce(&mut Saved)) -> Result<()> {
+        self.1.now();
+        what(&mut self.0.lock().unwrap());
+        self.1.now();
+        Ok(())
+    }
+}
+
+impl StateStore for MemStore {
+    fn save_transfer(&self, rec: &TransferRecord) -> Result<()> {
+        self.write(|s| s.transfers.entry(rec.id).or_default().0 = Some(rec.clone()))
+    }
+    fn save_manifest(&self, id: &TransferId, m: &SignedManifest) -> Result<()> {
+        self.write(|s| s.transfers.entry(*id).or_default().1 = Some(m.clone()))
+    }
+    fn load_all(&self) -> Result<Vec<(TransferRecord, SignedManifest)>> {
+        let all = self.0.lock().unwrap().transfers.clone();
+        Ok(all.into_values().filter_map(|(r, m)| r.zip(m)).collect())
+    }
+    fn save_hashes(&self, id: &TransferId, file: u32, hashes: &[Hash]) -> Result<()> {
+        self.write(|s| _ = s.hashes.insert((*id, file), hashes.to_vec()))
+    }
+    fn load_hashes(&self, id: &TransferId, file: u32) -> Result<Option<Vec<Hash>>> {
+        Ok(self.0.lock().unwrap().hashes.get(&(*id, file)).cloned())
+    }
+    fn save_chunk_map(&self, id: &TransferId, file: u32, map: &[(u32, Hash)]) -> Result<()> {
+        self.write(|s| _ = s.maps.insert((*id, file), map.to_vec()))
+    }
+    fn load_chunk_map(&self, id: &TransferId, file: u32) -> Result<Option<Vec<(u32, Hash)>>> {
+        Ok(self.0.lock().unwrap().maps.get(&(*id, file)).cloned())
+    }
+    fn save_bitmap(&self, id: &TransferId, file: u32, bm: &Bitmap) -> Result<()> {
+        self.write(|s| _ = s.bitmaps.insert((*id, file), bm.clone()))
+    }
+    fn load_bitmap(&self, id: &TransferId, file: u32, len: u64) -> Result<Option<Bitmap>> {
+        let there = self.0.lock().unwrap().bitmaps.get(&(*id, file)).cloned();
+        there.filter(|b| b.len() == len).map(Ok).transpose()
+    }
+    fn delete_transfer(&self, id: &TransferId) -> Result<()> {
+        self.write(|s| {
+            s.transfers.remove(id);
+            s.hashes.retain(|(t, _), _| t != id);
+            s.maps.retain(|(t, _), _| t != id);
+            s.bitmaps.retain(|(t, _), _| t != id);
+        })
+    }
+    fn save_peers(&self, peers: &[PeerEntry]) -> Result<()> {
+        self.write(|s| s.peers = peers.to_vec())
+    }
+    fn load_peers(&self) -> Result<Vec<PeerEntry>> {
+        Ok(self.0.lock().unwrap().peers.clone())
+    }
+    fn save_pending_send(&self, _: &PendingSend) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// A connection, as one of the two devices has it.
+struct End {
+    ctx: SessCtx,
+    ctl: mpsc::UnboundedReceiver<(Msg, Option<Due>)>,
+    serve: mpsc::UnboundedReceiver<ServeReq>,
+    /// Said, and not there yet.
+    said: VecDeque<Msg>,
+}
+
+struct Device {
+    id: Identity,
+    dir: PathBuf,
+    store: MemStore,
+    node: Node,
+    /// By connection.
+    ends: [Option<End>; 2],
+}
+
+/// Which of the two: who sends the files, or who gets them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Who {
+    From,
+    To,
+}
+use Who::*;
+
+impl Who {
+    fn other(self) -> Self {
+        match self {
+            From => To,
+            To => From,
+        }
+    }
+}
+
+/// What can happen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Do {
+    /// The next message of this one on this connection arrives.
+    Hear(usize, Who),
+    /// The connection breaks, with all that's on the way.
+    Lose(usize),
+    Join(usize),
+    /// Nothing happens for a long time.
+    Wait,
+    Accept,
+    /// Only the last of two files.
+    AcceptLast,
+    Reject,
+    Pause(Who),
+    Resume(Who),
+    Cancel(Who),
+    Retry(Who),
+    Remove(Who),
+    /// It ends without warning and starts again.
+    Crash(Who),
+    /// It's on mobile data now, or no longer, and waits for something better.
+    Metered(Who),
+    /// The last file to send disappears, or is back.
+    File,
+    /// Nothing can be saved for the moment.
+    DiskFull,
+}
+
+impl Do {
+    /// Whose user does it, if one does.
+    fn by(self) -> Option<Who> {
+        Some(match self {
+            Do::Hear(_, who) => who.other(),
+            Do::Accept | Do::AcceptLast | Do::Reject | Do::DiskFull => To,
+            Do::Pause(who) | Do::Resume(who) | Do::Cancel(who) => who,
+            Do::Retry(who) | Do::Remove(who) | Do::Metered(who) => who,
+            _ => return None,
+        })
+    }
+}
+
+/// Something that happens, and which device dies meanwhile, and when, as in
+/// [`Dies`]. If it doesn't write that much, it doesn't.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Step(Do, Option<(Who, u8)>);
+
+impl std::fmt::Debug for Step {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.0.fmt(f)?;
+        match self.1 {
+            None => Ok(()),
+            Some((who, when)) => write!(f, " †{who:?} {when}"),
+        }
+    }
+}
+
+struct World {
+    rt: tokio::runtime::Runtime,
+    id: TransferId,
+    first: Saved,
+    dir: PathBuf,
+    from: Device,
+    to: Device,
+    /// They can have a second connection, once. Whether it's still to come.
+    two: bool,
+    second: bool,
+    /// How long the files are.
+    sizes: Vec<usize>,
+    got: Got,
+    ghost: Ghost,
+}
+
+/// What the users did and saw, for the ideal to go by.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+struct Ghost {
+    /// They were asked.
+    asked: bool,
+    /// How many files they wanted.
+    yes: usize,
+    /// Who said no, or that they've had enough, while it was still going.
+    no: Option<Who>,
+    /// Who took it off their list.
+    removed: (bool, bool),
+    /// The receiver had all it could get.
+    done: bool,
+    /// The files that were there when `To` said no.
+    then: Option<usize>,
+}
+
+/// Time stands still in it, except where the test lets it pass.
+fn runtime() -> tokio::runtime::Runtime {
+    let mut rt = tokio::runtime::Builder::new_current_thread();
+    rt.enable_all().start_paused(true).build().unwrap()
+}
+
+const LONG: Duration = Duration::from_secs(3600);
+
+/// What was received.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Got {
+    /// Files that are there as they were sent.
+    files: usize,
+    /// Something else is there.
+    wrong: bool,
+    /// Parts of files are there.
+    partial: bool,
+}
+
+/// No two chunks of these are the same.
+fn content(file: usize, size: usize) -> Vec<u8> {
+    let n = |i: usize| (i / 256 + i + 100 * file) as u8;
+    (0..size).map(n).collect()
+}
+
+impl Device {
+    fn start(id: &Identity, dir: &Path, store: &MemStore) -> Node {
+        let mut cfg = NodeConfig::new(dir.join("state"), dir.join("got"));
+        cfg.chunk_size = manifest::MIN_CHUNK_SIZE;
+        cfg.pause_on_metered = true;
+        let builder = NodeBuilder::new(id.clone(), cfg)
+            .store(Arc::new(store.clone()))
+            .changers(Arc::default());
+        builder.build().unwrap()
+    }
+
+    fn new(id: &Identity, dir: PathBuf, saved: Saved) -> Self {
+        let store = MemStore(Arc::new(Mutex::new(saved)), Dies::default());
+        Self {
+            id: id.clone(),
+            node: Self::start(id, &dir, &store),
+            dir,
+            store,
+            ends: [None, None],
+        }
+    }
+
+    fn join(&mut self, link: usize, peer: PeerId) {
+        let ((ctl, ctl_rx), (serve, serve_rx)) = (Ctl::new(), mpsc::unbounded_channel());
+        let feats = Arc::<Feats>::default();
+        let ctx = SessCtx {
+            peer,
+            sid: link as u64,
+            ctl: ctl.clone(),
+            serve,
+            queued: Arc::default(),
+            feats: feats.clone(),
+            probe_ack: Arc::default(),
+        };
+        let sess = Sess {
+            id: link as u64,
+            ctl,
+            info: LinkInfo {
+                transport: "test".into(),
+                remote: String::new(),
+                relayed: false,
+                via: None,
+            },
+            close: watch::channel(false).0,
+            feats,
+            probe_ack: Arc::default(),
+            speed: Arc::default(),
+            used: Instant::now(),
+        };
+        let mut st = self.node.inner.st.lock().unwrap();
+        st.sessions.entry(peer).or_default().push(sess);
+        st.peers.entry(peer).or_insert_with(|| PeerEntry {
+            peer: Some(peer),
+            ..Default::default()
+        });
+        drop(st);
+        self.node.on_session_up(&ctx);
+        self.ends[link] = Some(End {
+            ctx,
+            ctl: ctl_rx,
+            serve: serve_rx,
+            said: VecDeque::new(),
+        });
+    }
+
+    fn lose(&mut self, link: usize) {
+        if let Some(end) = self.ends[link].take() {
+            self.node
+                .on_session_down(end.ctx.peer, end.ctx.sid, "lost".into());
+        }
+    }
+
+    /// Do what it does by itself at once, and see what it said.
+    fn settle(&mut self) {
+        for end in self.ends.iter_mut().flatten() {
+            while let Ok(req) = end.serve.try_recv() {
+                let key = (req.id, req.file, req.index);
+                end.ctx.queued.lock().unwrap().remove(&key);
+                let served = self.node.serve(end.ctx.peer, &req, &end.ctx.feats);
+                let served = futures::FutureExt::now_or_never(served).expect("nothing to wait for");
+                match served {
+                    Ok(Some((m, _))) | Err(m) => {
+                        end.ctx.ctl.send(m);
+                    }
+                    Ok(None) => {}
+                }
+            }
+            let mut said = Vec::new();
+            while let Ok((m, _)) = end.ctl.try_recv() {
+                let there = Msg::decode(&m.clone().encode().unwrap()).unwrap();
+                assert_eq!(there, m);
+                said.push(m);
+            }
+            // Which file it asks for first is up to chance.
+            let asks = |m: &Msg| match m {
+                Msg::Request { file, .. } | Msg::GetHashes { file, .. } => Some(*file),
+                _ => None,
+            };
+            for run in said.chunk_by_mut(|a, b| asks(a).is_some() && asks(b).is_some()) {
+                run.sort_by_key(asks);
+            }
+            end.said.extend(said);
+        }
+        // How fast one was before doesn't matter here.
+        for s in self
+            .node
+            .inner
+            .st
+            .lock()
+            .unwrap()
+            .sessions
+            .values()
+            .flatten()
+        {
+            *s.speed.lock().unwrap() = Default::default();
+        }
+    }
+
+    /// What's in the folder for received files, when these were `sent`.
+    fn got(&self, sent: &[usize]) -> Got {
+        let mut got = Got::default();
+        let mut left: Vec<_> = sent
+            .iter()
+            .enumerate()
+            .map(|(f, n)| content(f, *n))
+            .collect();
+        for entry in std::fs::read_dir(self.dir.join("got"))
+            .into_iter()
+            .flatten()
+        {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                got.partial = true;
+                continue;
+            }
+            let there = std::fs::read(path).unwrap();
+            // None of them twice.
+            match left.iter().position(|sent| *sent == there) {
+                Some(n) => {
+                    left.remove(n);
+                    got.files += 1;
+                }
+                None => got.wrong = true,
+            }
+        }
+        got
+    }
+
+    /// All that decides what it does next, in words.
+    fn state(&self, id: &TransferId) -> String {
+        let mut out = self.about(id);
+        let st = self.node.inner.st.lock().unwrap();
+        let over = st.over.values().flatten().count();
+        let links: Vec<_> = st.sessions.values().flatten().map(|s| s.id).collect();
+        out += &format!(" over {} links {links:?}", over > 0);
+        if self.node.inner.policy.metered() {
+            out += " metered";
+        }
+        out
+    }
+
+    /// The part of it that's about one transfer.
+    fn about(&self, id: &TransferId) -> String {
+        let mut out = String::new();
+        let rec = |r: &TransferRecord| {
+            let finished: Vec<_> = r.finished.iter().map(|f| f.is_some()).collect();
+            format!(
+                "{:?} pause {} {} {:?} {:?} accepted {:?} finished {finished:?} failed {:?} owes {} removed {}",
+                r.status,
+                r.paused_local,
+                r.paused_remote,
+                r.remote_pause,
+                r.paused_reason,
+                r.accepted,
+                r.failed,
+                r.notify_pending,
+                r.removed
+            )
+        };
+        let st = self.node.inner.st.lock().unwrap();
+        if let Some(t) = st.transfers.get(id) {
+            out += &rec(&t.rec);
+            let mut inflight: Vec<_> = t.inflight.iter().map(|(at, c)| (at, c.sess)).collect();
+            inflight.sort();
+            let mut asked: Vec<_> = t.hash_inflight.keys().collect();
+            asked.sort();
+            let mut unreported = t.unreported.clone();
+            unreported.sort();
+            let bits = |b: &Option<Bitmap>| b.as_ref().map(|b| b.ones().collect::<Vec<_>>());
+            out += &format!(
+                " held {} inflight {inflight:?} {asked:?} again {} checking {:?} unreported {unreported:?} acks {} {:?}",
+                t.held,
+                t.pause_reassert.is_some(),
+                t.checking,
+                t.peer_acks,
+                t.acked.iter().map(bits).collect::<Vec<_>>(),
+            );
+            for f in t.files.iter().flatten() {
+                let ones: Vec<_> = f.bitmap.ones().collect();
+                let part = f.partial.len() + f.partial_chunks.len();
+                out += &format!(" [{} {part} {ones:?} {}]", f.hashes.is_some(), f.dirty);
+            }
+        }
+        let saved = self.store.0.lock().unwrap();
+        if let Some((Some(r), _)) = saved.transfers.get(id) {
+            out += &format!(" | saved {}", rec(r));
+        }
+        for ((_, f), b) in saved.bitmaps.iter().filter(|((t, _), _)| t == id) {
+            out += &format!(" {f}:{:?}", b.ones().collect::<Vec<_>>());
+        }
+        out
+    }
+
+    /// It looks for the other one.
+    fn wants(&self, id: &TransferId) -> bool {
+        let st = self.node.inner.st.lock().unwrap();
+        let t = st.transfers.get(id);
+        t.is_some_and(|t| t.wants_connection())
+    }
+
+    fn view(&self, id: &TransferId) -> Option<View> {
+        let st = self.node.inner.st.lock().unwrap();
+        let t = st.transfers.get(id).filter(|t| !t.rec.removed)?;
+        Some(View {
+            status: t.rec.status.clone(),
+            paused: t.local_paused(),
+            theirs: t.rec.paused_remote,
+            why: t.rec.remote_pause,
+            taken: t.rec.accepted.len(),
+            failed: t.rec.failed.len(),
+        })
+    }
+}
+
+/// What a user sees of the transfer.
+#[derive(Clone, Debug, PartialEq)]
+struct View {
+    status: Status,
+    paused: bool,
+    theirs: bool,
+    why: Option<PauseWhy>,
+    /// Files that were wanted, as far as it knows.
+    taken: usize,
+    failed: usize,
+}
+
+fn brief(m: &Msg) -> String {
+    match m {
+        Msg::Offer { .. } => "Offer".into(),
+        Msg::Chunk { file, index, .. } => format!("Chunk {file} {index}"),
+        Msg::Hashes { file, hashes, .. } => format!("Hashes {file} {}", hashes.len()),
+        Msg::Resume { role, paused, .. } => format!("Resume {role:?} {paused}"),
+        Msg::OfferReply { reply, .. } => format!("{reply:?}"),
+        Msg::Control { control, .. } => format!("{control:?}"),
+        Msg::GetHashes { file, .. } => format!("GetHashes {file}"),
+        Msg::Request { file, ranges, .. } => format!("Request {file} {ranges:?}"),
+        Msg::Have { file, ranges, .. } => format!("Have {file} {ranges:?}"),
+        Msg::Error { code, .. } => format!("Error {code:?}"),
+        Msg::Done { .. } => "Done".into(),
+        m => format!("{m:?}"),
+    }
+}
+
+/// How many messages may be on the way from one before nothing else happens.
+const ON_THE_WAY: usize = 2;
+
+impl World {
+    fn new(dir: PathBuf, sizes: &[usize]) -> Self {
+        let rt = runtime();
+        let _in = rt.enter();
+        let ids = [Identity::generate(), Identity::generate()];
+        let paths: Vec<_> = (0..sizes.len())
+            .map(|f| dir.join(format!("from/{f}")))
+            .collect();
+        std::fs::create_dir_all(dir.join("from")).unwrap();
+        for (f, path) in paths.iter().enumerate() {
+            std::fs::write(path, content(f, sizes[f])).unwrap();
+        }
+        let from = Device::new(&ids[0], dir.join("from"), Saved::default());
+        let sent = from
+            .node
+            .send(ids[1].peer_id(), paths, SendOptions::default());
+        let id = rt.block_on(sent).unwrap();
+        let first = from.store.0.lock().unwrap().clone();
+        drop(_in);
+        let to = {
+            let _in = rt.enter();
+            Device::new(&ids[1], dir.join("to"), Saved::default())
+        };
+        Self {
+            rt,
+            id,
+            first,
+            dir,
+            from,
+            to,
+            two: false,
+            second: false,
+            sizes: sizes.to_vec(),
+            got: Got::default(),
+            ghost: Ghost::default(),
+        }
+    }
+
+    /// Another one like it, to go elsewhere with.
+    fn copy(
+        dir: PathBuf,
+        sizes: &[usize],
+        id: TransferId,
+        first: Saved,
+        ids: [Identity; 2],
+    ) -> Self {
+        let rt = runtime();
+        let _in = rt.enter();
+        std::fs::create_dir_all(dir.join("from")).unwrap();
+        // The files to send, by their new place.
+        let mut first = first;
+        for (rec, _) in first.transfers.values_mut() {
+            let rec = rec.as_mut().unwrap();
+            for (f, size) in sizes.iter().enumerate() {
+                rec.sources[f] = dir.join(format!("from/{f}"));
+                std::fs::write(&rec.sources[f], content(f, *size)).unwrap();
+            }
+        }
+        let from = Device::new(&ids[0], dir.join("from"), first.clone());
+        let to = Device::new(&ids[1], dir.join("to"), Saved::default());
+        drop(_in);
+        Self {
+            rt,
+            id,
+            first,
+            dir,
+            from,
+            to,
+            two: false,
+            second: false,
+            sizes: sizes.to_vec(),
+            got: Got::default(),
+            ghost: Ghost::default(),
+        }
+    }
+
+    /// As it was when the files were just sent.
+    fn restart(&mut self) {
+        let _in = self.rt.enter();
+        let _ = std::fs::remove_dir_all(self.dir.join("to"));
+        if self.gone() {
+            self.happen(Do::File);
+        }
+        self.from = Device::new(&self.from.id, self.dir.join("from"), self.first.clone());
+        self.to = Device::new(&self.to.id, self.dir.join("to"), Saved::default());
+        self.got = Got::default();
+        self.ghost = Ghost::default();
+        self.second = self.two;
+    }
+
+    /// The last of the files to send.
+    fn last(&self) -> (usize, &Path) {
+        let rec = self.first.transfers[&self.id].0.as_ref().unwrap();
+        let last = rec.sources.len() - 1;
+        (last, &rec.sources[last])
+    }
+
+    fn gone(&self) -> bool {
+        !self.last().1.exists()
+    }
+
+    fn device(&mut self, who: Who) -> &mut Device {
+        match who {
+            From => &mut self.from,
+            To => &mut self.to,
+        }
+    }
+
+    fn state(&self) -> String {
+        let said = |d: &Device| {
+            let said = |e: &End| e.said.iter().map(brief).collect::<Vec<_>>();
+            d.ends.each_ref().map(|e| e.as_ref().map(said))
+        };
+        format!(
+            "{}{}\n{:?}\n{}\n{:?}\n{:?} {:?} {}",
+            self.from.state(&self.id),
+            if self.gone() { " gone" } else { "" },
+            said(&self.from),
+            self.to.state(&self.id),
+            said(&self.to),
+            self.got,
+            self.ghost,
+            self.second
+        )
+    }
+
+    fn seen(&self) -> Seen {
+        let said = |d: &Device, link: usize| d.ends[link].as_ref().map(|e| e.said.len());
+        Seen {
+            from: self.from.view(&self.id),
+            to: self.to.view(&self.id),
+            on_the_way: [0, 1].map(|n| said(&self.from, n).zip(said(&self.to, n))),
+            wanted: self.from.wants(&self.id) || self.to.wants(&self.id),
+            got: self.got,
+            ghost: self.ghost.clone(),
+        }
+    }
+
+    /// Whether it died of it.
+    fn act(&mut self, Step(what, dies): Step) -> bool {
+        let before = self.seen();
+        let runtime = self.rt.handle().clone();
+        let _in = runtime.enter();
+        let act = |w: &mut Self| {
+            w.happen(what);
+            w.settle();
+        };
+        let dead = match dies {
+            Some((who, when)) => self.dies(who, when, act),
+            None => {
+                act(self);
+                false
+            }
+        };
+        if dead {
+            self.settle();
+        }
+        self.got = self.to.got(&self.sizes);
+        let now = self.seen();
+        self.ghost.asked |= matches!(&now.to, Some(v) if v.status == Status::AwaitingDecision);
+        self.ghost.done |= matches!(&now.to, Some(v) if v.status == Status::Completed);
+        // What a user said is said once it shows.
+        let (was, is) = match what.by() {
+            Some(To) => (&before.to, &now.to),
+            _ => (&before.from, &now.from),
+        };
+        let failed = |v: &View| matches!(v.status, Status::Failed { .. });
+        let going = |v: &View| !v.status.is_terminal() || failed(v);
+        let ended = is.as_ref().is_none_or(refused);
+        match what {
+            Do::Accept | Do::AcceptLast => {
+                if let Some(v) = is.as_ref().filter(|v| v.taken > 0) {
+                    self.ghost.yes = v.taken;
+                }
+            }
+            Do::Reject | Do::Cancel(_) | Do::Remove(_) if ended => {
+                let who = what.by().unwrap();
+                if was.as_ref().is_some_and(going) {
+                    self.ghost.no.get_or_insert(who);
+                    if who == To {
+                        self.ghost.then.get_or_insert(before.got.files);
+                    }
+                }
+                match who {
+                    From => self.ghost.removed.0 |= is.is_none(),
+                    To => self.ghost.removed.1 |= is.is_none(),
+                }
+            }
+            _ => {}
+        }
+        dead
+    }
+
+    fn settle(&mut self) {
+        self.from.settle();
+        self.to.settle();
+    }
+
+    /// Do something in which a device dies, as in [`Dies`]. Whether it did.
+    fn dies(&mut self, who: Who, dies: u8, what: impl FnOnce(&mut Self)) -> bool {
+        let left = self.device(who).store.1.clone();
+        left.0.store(dies, Ordering::Relaxed);
+        let how = std::panic::AssertUnwindSafe(|| what(self));
+        let how = std::panic::catch_unwind(how);
+        left.0.store(0, Ordering::Relaxed);
+        let Err(e) = how else { return false };
+        if e.downcast_ref::<&str>() != Some(&"dead") {
+            std::panic::resume_unwind(e);
+        }
+        self.crash(who);
+        true
+    }
+
+    fn crash(&mut self, who: Who) {
+        (0..2).for_each(|link| self.device(who.other()).lose(link));
+        // All it was still doing dies with it.
+        let now = Instant::now();
+        std::mem::replace(&mut self.rt, runtime()).shutdown_background();
+        let runtime = self.rt.handle().clone();
+        let _in = runtime.enter();
+        // It's later there, not earlier.
+        let late = now.saturating_duration_since(Instant::now());
+        runtime.block_on(tokio::time::advance(late));
+        let d = self.device(who);
+        d.ends = [None, None];
+        d.node = Device::start(&d.id, &d.dir, &d.store);
+        runtime.block_on(d.node.recheck());
+    }
+
+    fn happen(&mut self, what: Do) {
+        let id = self.id;
+        match what {
+            Do::Hear(link, who) => {
+                let end = self.device(who).ends[link].as_mut().unwrap();
+                let m = end.said.pop_front().unwrap();
+                let there = self.device(who.other());
+                let end = there.ends[link].as_ref().unwrap();
+                // Nothing an honest device says ends a connection.
+                there.node.on_msg(&end.ctx, m).unwrap();
+            }
+            Do::Lose(link) => {
+                self.from.lose(link);
+                self.to.lose(link);
+            }
+            Do::Join(link) => {
+                self.second &= link == 0;
+                let ids = [self.from.id.peer_id(), self.to.id.peer_id()];
+                self.from.join(link, ids[1]);
+                self.to.join(link, ids[0]);
+                let hello = [self.from.node.hello(), self.to.node.hello()];
+                let [from, to] = hello;
+                let end = self.to.ends[link].as_ref().unwrap();
+                self.to.node.on_msg(&end.ctx, from).unwrap();
+                let end = self.from.ends[link].as_ref().unwrap();
+                self.from.node.on_msg(&end.ctx, to).unwrap();
+            }
+            Do::Wait => {
+                self.rt.block_on(tokio::time::advance(LONG));
+                self.from.node.tick();
+                self.to.node.tick();
+            }
+            Do::Accept => self.to.node.accept(id, AcceptOptions::default()).unwrap(),
+            Do::AcceptLast => {
+                let opts = AcceptOptions {
+                    files: Some(vec![1]),
+                    ..Default::default()
+                };
+                self.to.node.accept(id, opts).unwrap()
+            }
+            Do::Reject => self.to.node.reject(id, "no").unwrap(),
+            Do::Pause(who) => self.device(who).node.pause(id).unwrap(),
+            Do::Resume(who) => self.device(who).node.resume(id).unwrap(),
+            Do::Cancel(who) => self.device(who).node.cancel(id, "enough").unwrap(),
+            Do::Retry(who) => self.device(who).node.retry(id).unwrap(),
+            // Always possible, whoever knows what.
+            Do::Remove(who) => self.device(who).node.remove(id).unwrap(),
+            Do::Crash(who) => self.crash(who),
+            Do::Metered(who) => {
+                let node = &self.device(who).node;
+                node.set_metered(!node.is_metered());
+            }
+            Do::File => {
+                let (last, path) = self.last();
+                match self.gone() {
+                    true => std::fs::write(path, content(last, self.sizes[last])).unwrap(),
+                    false => std::fs::remove_file(path).unwrap(),
+                }
+            }
+            Do::DiskFull => self.to.node.pause_with_reason(id, "full".into()),
+        }
+    }
+
+    /// What can happen next, of `what` is looked at.
+    fn possible(&self, what: &[Do]) -> Vec<Step> {
+        let dies = [From, To].into_iter();
+        let dies = dies.filter(|who| what.contains(&Do::Crash(*who)));
+        let how: Vec<_> = dies.map(|who| Some((who, 1))).chain([None]).collect();
+        let could = self.could(what).into_iter();
+        could
+            .flat_map(|d| how.iter().map(move |dies| Step(d, *dies)))
+            .collect()
+    }
+
+    fn could(&self, what: &[Do]) -> Vec<Do> {
+        let now = self.seen();
+        let view = |who| if who == From { &now.from } else { &now.to };
+        let is = |who, f: &dyn Fn(&View) -> bool| view(who).as_ref().is_some_and(f);
+        let ended = |v: &View| v.status.is_terminal();
+        let going = |v: &View| !v.status.is_terminal();
+        let mut out = Vec::new();
+        for (link, on_the_way) in now.on_the_way.into_iter().enumerate() {
+            let Some((from, to)) = on_the_way else {
+                let may = match link {
+                    0 => now.on_the_way[1].is_none(),
+                    _ => now.on_the_way[0].is_some() && self.second,
+                };
+                out.extend(may.then_some(Do::Join(link)));
+                continue;
+            };
+            out.push(Do::Lose(link));
+            out.extend((from > 0).then_some(Do::Hear(link, From)));
+            out.extend((to > 0).then_some(Do::Hear(link, To)));
+        }
+        let all = now.on_the_way.into_iter().flatten();
+        // With two connections there are too many ways to go otherwise.
+        let most = ON_THE_WAY - usize::from(self.two);
+        if { all }.any(|(a, b)| a.max(b) > most) {
+            return out;
+        }
+        out.push(Do::Wait);
+        out.extend(what.iter().copied().filter(|d| match *d {
+            Do::Accept | Do::AcceptLast | Do::Reject => {
+                is(To, &|v| v.status == Status::AwaitingDecision)
+            }
+            Do::Pause(who) => is(who, &|v| going(v) && !v.paused),
+            Do::Resume(who) => is(who, &|v| going(v) && v.paused),
+            Do::Cancel(who) => is(who, &going),
+            Do::Retry(who) => is(who, &|v| matches!(v.status, Status::Failed { .. })),
+            Do::Remove(who) => is(who, &ended),
+            Do::DiskFull => is(To, &|v| v.status == Status::Active),
+            Do::Crash(_) | Do::Metered(_) | Do::File => true,
+            _ => unreachable!(),
+        }));
+        out
+    }
+}
+
+/// A state, as the users have it.
+#[derive(Clone, Debug, PartialEq)]
+struct Seen {
+    from: Option<View>,
+    to: Option<View>,
+    /// For each connection: how much each has said that isn't there yet.
+    on_the_way: [Option<(usize, usize)>; 2],
+    /// One looks for the other.
+    wanted: bool,
+    got: Got,
+    ghost: Ghost,
+}
+
+// ---------------------------------------------------------------------------
+// What should be so
+// ---------------------------------------------------------------------------
+
+/// The user of either said no, and this device knows.
+fn refused(v: &View) -> bool {
+    matches!(v.status, Status::Cancelled { .. } | Status::Rejected { .. })
+}
+
+/// In every state, whatever has happened.
+fn always(s: &Seen) -> std::result::Result<(), &'static str> {
+    let is = |b: bool, what| if b { Ok(()) } else { Err(what) };
+    let ghost = &s.ghost;
+    is(!s.got.wrong, "something came that wasn't sent, or twice")?;
+    is(s.got.files <= ghost.yes, "files came without a yes")?;
+    is(
+        ghost.then.is_none_or(|n| n == s.got.files),
+        "files came after a no",
+    )?;
+    is(
+        s.from.is_none() || !ghost.removed.0,
+        "it's back on the sender's list",
+    )?;
+    is(
+        s.to.is_none() || !ghost.removed.1,
+        "it's back on the receiver's list",
+    )?;
+    if let Some(to) = &s.to {
+        is(
+            ghost.no != Some(To) || refused(to),
+            "the receiver's no is gone",
+        )?;
+        let all = s.got.files + to.failed == ghost.yes;
+        is(
+            to.status != Status::Completed || all,
+            "completed without all files",
+        )?;
+    }
+    if let Some(from) = &s.from {
+        let there = s.got.files + from.failed >= ghost.yes;
+        is(
+            from.status != Status::Completed || there,
+            "the sender takes it for completed",
+        )?;
+    }
+    Ok(())
+}
+
+/// Once the users leave it alone, and the devices have said all they wanted.
+fn at_rest(s: &Seen) -> std::result::Result<(), &'static str> {
+    let is = |b: bool, what| if b { Ok(()) } else { Err(what) };
+    let ghost = &s.ghost;
+    let done = |v: &View| v.status == Status::Completed;
+    let failed = |v: &View| matches!(v.status, Status::Failed { .. });
+    let (from, to) = (s.from.as_ref(), s.to.as_ref());
+    is(
+        !s.got.partial || to.is_some_and(|v| !v.status.is_final()),
+        "parts of files are left lying around",
+    )?;
+    // All of it is there: both know, also if someone would have rather not.
+    if ghost.done {
+        is(
+            from.is_none_or(done),
+            "the sender doesn't know that it's all there",
+        )?;
+        return is(
+            from.is_none_or(|v| v.taken == ghost.yes && s.got.files + v.failed == v.taken),
+            "the sender doesn't know which files are there",
+        );
+    }
+    if ghost.no.is_some() {
+        is(
+            from.is_none_or(refused),
+            "the sender doesn't know of the no",
+        )?;
+        return is(
+            to.is_none_or(refused),
+            "the receiver doesn't know of the no",
+        );
+    }
+    let from = from.ok_or("gone from the sender's list, and nobody said no")?;
+    let Some(to) = to else {
+        is(
+            !ghost.removed.1,
+            "off the receiver's list, and the sender doesn't know",
+        )?;
+        return is(from.paused, "the receiver was never asked");
+    };
+    is(
+        !refused(from) && !refused(to),
+        "it ended, and nobody said no",
+    )?;
+    // If neither wants to go on, they don't look for each other to say so.
+    let apart = s.on_the_way == [None, None];
+    if failed(from) || failed(to) {
+        // Only the sender's files go missing here.
+        is(
+            apart || failed(from),
+            "the sender tries again, and the receiver doesn't",
+        )?;
+        let knows = |v: &View| failed(v) || (v.theirs && v.why == Some(PauseWhy::Failed));
+        return is(
+            apart || knows(from) && knows(to),
+            "one failed, and the other doesn't know",
+        );
+    }
+    is(
+        apart || from.theirs == to.paused,
+        "the sender is wrong about a pause",
+    )?;
+    is(
+        apart || to.theirs == from.paused,
+        "the receiver is wrong about a pause",
+    )?;
+    if ghost.yes == 0 {
+        let asking = from.status == Status::Offered && to.status == Status::AwaitingDecision;
+        return is(asking, "the receiver isn't asked");
+    }
+    is(
+        from.paused || to.paused,
+        "it stands still, and nobody paused it",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Going everywhere
+// ---------------------------------------------------------------------------
+
+struct Place {
+    /// All of it in words, for the first ones.
+    state: String,
+    seen: Seen,
+    /// How it was first reached.
+    after: Option<(usize, Step)>,
+    left: Vec<Step>,
+    then: Vec<(Step, usize)>,
+}
+
+#[derive(Default)]
+struct Graph {
+    ids: HashMap<Hash, usize>,
+    all: Vec<Place>,
+    todo: VecDeque<usize>,
+    busy: usize,
+}
+
+/// Where to go on from, what to do there, and how to get there first: from
+/// here, or from the start.
+enum Pick {
+    Go(usize, Step, Vec<Step>, bool),
+    /// The others are still finding places.
+    Later,
+    Done,
+}
+
+/// How many places are looked at before starting over is the better way.
+const NEAR: usize = 200;
+
+impl Graph {
+    /// On from here if possible, or else from the nearest place nobody has
+    /// gone everywhere from.
+    fn pick(&mut self, at: usize) -> Pick {
+        // Every place near here, and the one before it on the way there.
+        let mut near = vec![(at, 0, None)];
+        let mut been = HashSet::from([at]);
+        let mut n = 0;
+        while n < near.len() {
+            let at = near[n].0;
+            if let Some(step) = self.all[at].left.pop() {
+                self.busy += 1;
+                let mut way = Vec::new();
+                let mut back = n;
+                while let (_, before, Some(how)) = near[back] {
+                    way.push(how);
+                    back = before;
+                }
+                way.reverse();
+                return Pick::Go(at, step, way, false);
+            }
+            for &(how, next) in &self.all[at].then {
+                if near.len() < NEAR && been.insert(next) {
+                    near.push((next, n, Some(how)));
+                }
+            }
+            n += 1;
+        }
+        while let Some(&next) = self.todo.front() {
+            let Some(step) = self.all[next].left.pop() else {
+                self.todo.pop_front();
+                continue;
+            };
+            self.busy += 1;
+            return Pick::Go(next, step, self.way(next), true);
+        }
+        match self.busy {
+            0 => Pick::Done,
+            _ => Pick::Later,
+        }
+    }
+
+    fn add(&mut self, key: Hash, place: Place) -> usize {
+        let id = self.all.len();
+        self.ids.insert(key, id);
+        self.todo.push_back(id);
+        self.all.push(place);
+        id
+    }
+
+    fn way(&self, mut id: usize) -> Vec<Step> {
+        let mut way = Vec::new();
+        while let Some((before, how)) = self.all[id].after {
+            way.push(how);
+            id = before;
+        }
+        way.reverse();
+        way
+    }
+
+    /// Remember the shortest way to each place.
+    fn shorten(&mut self) {
+        let mut been = HashSet::from([0]);
+        let mut near = VecDeque::from([0]);
+        while let Some(at) = near.pop_front() {
+            for (how, next) in self.all[at].then.clone() {
+                if been.insert(next) {
+                    self.all[next].after = Some((at, how));
+                    near.push_back(next);
+                }
+            }
+        }
+    }
+
+    /// What the devices do by themselves.
+    fn next(&self, id: usize) -> Option<usize> {
+        let s = &self.all[id];
+        let hear = |(link, n): (usize, &Option<_>)| match n {
+            Some((1.., _)) => Some(Do::Hear(link, From)),
+            Some((_, 1..)) => Some(Do::Hear(link, To)),
+            _ => None,
+        };
+        let apart = s.seen.on_the_way == [None, None];
+        let step = match s.seen.on_the_way.iter().enumerate().find_map(hear) {
+            Some(hear) => hear,
+            None if apart && s.seen.wanted => Do::Join(0),
+            None => Do::Wait,
+        };
+        let then = s.then.iter().find(|(how, _)| *how == Step(step, None))?;
+        Some(then.1)
+    }
+}
+
+/// One that panics takes the others with it.
+struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The number of the place where `world` is.
+fn place(graph: &Mutex<Graph>, world: &World, what: &[Do], after: Option<(usize, Step)>) -> usize {
+    let state = world.state();
+    let key = manifest::chunk_hash(state.as_bytes());
+    if let Some(id) = graph.lock().unwrap().ids.get(&key) {
+        return *id;
+    }
+    let mut new = Place {
+        state,
+        seen: world.seen(),
+        after,
+        left: world.possible(what),
+        then: Vec::new(),
+    };
+    let mut g = graph.lock().unwrap();
+    if g.all.len() > 50_000 {
+        new.state = String::new();
+    }
+    match g.ids.get(&key) {
+        Some(id) => *id,
+        None => g.add(key, new),
+    }
+}
+
+/// Go everywhere with files this long, over one connection.
+fn explore(sizes: &[usize], what: &[Do]) {
+    explore_over(false, sizes, what);
+}
+
+fn explore_over(two: bool, sizes: &[usize], what: &[Do]) {
+    let began = std::time::Instant::now();
+    // In memory: a few hundred bytes, synced many thousands of times.
+    let tmp = tempfile::tempdir_in("/dev/shm").unwrap();
+    let graph = Mutex::new(Graph::default());
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    // To look at a part of something big.
+    let secs = std::env::var("IDEAL_SECS").map_or(3600, |n| n.parse().unwrap());
+    let first = World::new(tmp.path().join("first"), sizes);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for n in 0..threads {
+            let (graph, first, stop) = (&graph, &first, &stop);
+            let dir = tmp.path().join(n.to_string());
+            let (id, saved, ids) = (
+                first.id,
+                first.first.clone(),
+                [&first.from.id, &first.to.id],
+            );
+            let ids = ids.map(Clone::clone);
+            scope.spawn(move || {
+                let mut world = World::copy(dir, sizes, id, saved, ids);
+                (world.two, world.second) = (two, two);
+                place(graph, &world, what, None);
+                let mut at = 0;
+                let _stop = Stop(stop);
+                while !stop.load(Ordering::Relaxed) && began.elapsed().as_secs() < secs {
+                    let next = graph.lock().unwrap().pick(at);
+                    let (from, step, way, again) = match next {
+                        Pick::Go(from, step, way, again) => (from, step, way, again),
+                        Pick::Later => {
+                            std::thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
+                        Pick::Done => return,
+                    };
+                    if again {
+                        world.restart();
+                    }
+                    if again || !way.is_empty() {
+                        way.iter().for_each(|how| _ = world.act(*how));
+                        let there = place(graph, &world, what, None);
+                        let now = world.state();
+                        let then = &graph.lock().unwrap().all[from].state;
+                        assert!(there == from, "{way:?} leads to\n{now}\nand did to\n{then}");
+                    }
+                    let died = world.act(step);
+                    at = place(graph, &world, what, Some((from, step)));
+                    let mut g = graph.lock().unwrap();
+                    g.all[from].then.push((step, at));
+                    if let (true, Step(what, Some((who, when)))) = (died, step) {
+                        // It may write more than that.
+                        g.all[from].left.push(Step(what, Some((who, when + 1))));
+                        g.todo.push_front(from);
+                    }
+                    g.busy -= 1;
+                }
+            });
+        }
+    });
+    let mut g = graph.into_inner().unwrap();
+    g.shorten();
+    let mut wrong: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    let mut note = |what: std::result::Result<(), &'static str>, id: usize| {
+        let Err(what) = what else { return };
+        let (n, shortest) = wrong.entry(what).or_insert((0, id));
+        *n += 1;
+        if g.way(id).len() < g.way(*shortest).len() {
+            *shortest = id;
+        }
+    };
+    let mut rest = vec![false; g.all.len()];
+    let mut round = vec![usize::MAX; g.all.len()];
+    for start in 0..g.all.len() {
+        note(always(&g.all[start].seen), start);
+        // Where it ends up if nobody does anything: around in a circle.
+        let mut at = start;
+        while round[at] == usize::MAX {
+            round[at] = start;
+            match g.next(at) {
+                Some(next) => at = next,
+                None => break,
+            }
+        }
+        while round[at] == start && !rest[at] {
+            let Some(next) = g.next(at) else { break };
+            rest[at] = true;
+            note(at_rest(&g.all[at].seen), at);
+            at = next;
+        }
+    }
+    for how in what {
+        let done = |p: &Place| p.then.iter().any(|(s, _)| s.0 == *how);
+        assert!(g.all.iter().any(done), "it never came to {how:?}");
+    }
+    let left = g.all.iter().filter(|p| !p.left.is_empty()).count();
+    println!(
+        "{} states, {left} unfinished, {} at rest, {:?}",
+        g.all.len(),
+        rest.iter().filter(|r| **r).count(),
+        began.elapsed()
+    );
+    for (what, (n, id)) in &wrong {
+        println!(
+            "\n{what} ({n} states), after {:?}:\n{:?}",
+            g.way(*id),
+            g.all[*id].seen
+        );
+    }
+    assert!(wrong.is_empty());
+}
+
+const SMALL: usize = 100;
+/// More than one chunk.
+const LARGE: usize = manifest::MIN_CHUNK_SIZE as usize + SMALL;
+
+/// The full ones go through every state, which takes a while. This one leaves
+/// most of what users can do out, and goes with every test run.
+#[test]
+fn in_short() {
+    use Do::*;
+    explore(&[SMALL], &[Accept, Cancel(From), Remove(To), Crash(To)]);
+    explore(&[LARGE], &[Accept, Pause(From), Resume(From)]);
+    explore(&[SMALL], &[Accept, File, Retry(From)]);
+}
+
+#[test]
+#[ignore = "see formal/check.sh"]
+fn answers() {
+    use Do::*;
+    let what = [
+        Accept,
+        Reject,
+        Cancel(From),
+        Cancel(To),
+        Remove(From),
+        Remove(To),
+        Crash(From),
+        Crash(To),
+    ];
+    explore(&[SMALL], &what);
+}
+
+#[test]
+#[ignore = "see formal/check.sh"]
+fn pauses() {
+    use Do::*;
+    explore(
+        &[SMALL],
+        &[Accept, Pause(From), Resume(From), Crash(From), Crash(To)],
+    );
+    let what = [Accept, Pause(To), Resume(To), Metered(To), Crash(To)];
+    explore(&[SMALL], &what);
+    let what = [Accept, Pause(From), Pause(To), Resume(From), Resume(To)];
+    explore(&[LARGE], &what);
+}
+
+#[test]
+#[ignore = "see formal/check.sh"]
+fn failures() {
+    use Do::*;
+    let what = [
+        Accept,
+        File,
+        Retry(From),
+        Retry(To),
+        Remove(From),
+        Remove(To),
+        Crash(To),
+    ];
+    explore(&[SMALL], &what);
+    let what = [
+        Accept,
+        File,
+        DiskFull,
+        Resume(To),
+        Retry(From),
+        Retry(To),
+        Remove(To),
+        Crash(From),
+    ];
+    explore(&[SMALL], &what);
+}
+
+/// Some of it can fail, or not be wanted.
+#[test]
+#[ignore = "see formal/check.sh"]
+fn parts() {
+    use Do::*;
+    let what = [Accept, AcceptLast, File, Cancel(To), Crash(From), Crash(To)];
+    explore(&[SMALL, SMALL], &what);
+}
+
+#[test]
+#[ignore = "see formal/check.sh"]
+fn chunks() {
+    use Do::*;
+    let what = [Accept, File, DiskFull, Resume(To), Crash(To)];
+    explore(&[LARGE], &what);
+}
+
+/// One that needs nothing from the sender.
+#[test]
+#[ignore = "see formal/check.sh"]
+fn empty() {
+    use Do::*;
+    let what = [
+        Accept,
+        Cancel(From),
+        Remove(From),
+        Remove(To),
+        Crash(From),
+        Crash(To),
+    ];
+    explore(&[0], &what);
+}
+
+/// Over two connections, where one's messages overtake the other's.
+#[test]
+#[ignore = "see formal/check.sh"]
+fn two_ways() {
+    use Do::*;
+    let what = [
+        Accept,
+        Reject,
+        Cancel(From),
+        Cancel(To),
+        Remove(From),
+        Remove(To),
+    ];
+    explore_over(true, &[SMALL], &what);
+    let what = [Accept, Pause(From), Pause(To), Resume(From), Resume(To)];
+    explore_over(true, &[SMALL], &what);
+}
+
+/// What comes through a mailbox has everything with it, and its sender may be
+/// gone for good. So once the user wants it, it's all there.
+#[test]
+fn from_the_mailbox() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Dying as it's taken from there, and as the user says yes: as late as
+    // there's something left to do.
+    for taking in [true, false] {
+        let survived = (1..).find(|&dies| {
+            let dir = tmp.path().join(format!("{taking} {dies}"));
+            let mut world = World::new(dir, &[LARGE, SMALL]);
+            let (id, runtime) = (world.id, world.rt.handle().clone());
+            let boxed = runtime.block_on(world.from.node.seal_outgoing(id, 1 << 20));
+            let boxed = boxed.unwrap();
+            let _in = runtime.enter();
+            let take = |w: &mut World| _ = w.to.node.import_sealed(&boxed).unwrap();
+            let accept = |w: &mut World| w.to.node.accept(id, AcceptOptions::default()).unwrap();
+
+            let mut died = taking && world.dies(To, dies, take);
+            // The mailbox keeps it until it's taken.
+            take(&mut world);
+            died |= !taking && world.dies(To, dies, accept);
+            if world.to.view(&id).unwrap().status == Status::AwaitingDecision {
+                accept(&mut world);
+            }
+            let to = world.to.view(&id).unwrap();
+            assert_eq!(to.status, Status::Completed, "{taking} {dies}");
+            let got = world.to.got(&world.sizes);
+            assert!(got.files == 2 && !got.wrong && !got.partial, "{got:?}");
+            !died
+        });
+        assert!(survived > Some(1));
+    }
+}

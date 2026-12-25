@@ -1,5 +1,6 @@
 //! Bluetooth file transfer with any device (OBEX Object Push), shown and
-//! controlled like FileShare's own transfers (a [`TransferBridge`]).
+//! controlled like FileShare's own transfers (a [`TransferBridge`]). What
+//! else the module shows and does is in `module.rs`.
 //!
 //! Sending: one OBEX session per transfer, one object per file. Receiving:
 //! the first object of a session is an offer the user accepts or declines;
@@ -8,27 +9,29 @@
 //! never accepted without the user saying so.
 
 use crate::{
+    ble::BleDiscovery,
+    module::Looked,
     obex::{self, Client, ObexError, Server},
     Device, Radio,
 };
 use async_trait::async_trait;
 use fileshare_core::{
-    engine::{Event, FileSummary, TransferSummary},
-    manifest::{collect_sources, validate_rel_path, TransferId},
-    store::{now_secs, FilePriority, Status},
-    wire::Role,
-    Identity, PeerId,
+    engine::{place, Event, FileSummary, TransferSummary},
+    manifest::{collect_sources, hidden, validate_rel_path, SourceFile, TransferId},
+    store::Status,
 };
-use fileshare_ipc::{IpcError, Result, TransferBridge};
+use fileshare_ipc::{
+    ledger::{self, cancelled},
+    Decision, IpcError, Ledger, Result, TransferBridge,
+};
 use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncWriteExt, BufReader, BufWriter},
-    sync::{broadcast, mpsc, oneshot, watch},
+    io::{BufReader, BufWriter},
+    sync::{broadcast, mpsc, watch},
 };
 
 /// How long an incoming offer waits for an answer before it is declined.
@@ -36,64 +39,77 @@ use tokio::{
 const ANSWER_WITHIN: Duration = Duration::from_secs(100);
 /// Cap on an incoming object that doesn't say how large it is.
 const UNSIZED_LIMIT: u64 = 4 << 30;
-const PROGRESS_EVERY: Duration = Duration::from_millis(250);
-const SCHEME: &str = "bluetooth://";
+pub(crate) const SCHEME: &str = "bluetooth://";
 
 /// What the daemon's configuration says, read whenever it matters.
 #[derive(Clone, Debug)]
 pub struct Settings {
     /// Take files other devices send over Bluetooth (as offers).
     pub receive: bool,
+    /// Be visible to, and look for, FileShare devices over Bluetooth LE.
+    pub discover: bool,
     /// Where accepted files go unless the user picks another folder.
     pub download_dir: PathBuf,
 }
 
-enum Decision {
-    Accept(Option<PathBuf>),
-    Reject,
+/// What the user can switch in [`Settings`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Switch {
+    Receive,
+    Discover,
 }
 
-struct Entry {
-    summary: TransferSummary,
-    /// An incoming offer still waiting for the user.
-    decide: Option<oneshot::Sender<Decision>>,
-    /// Stops the work in flight.
-    stop: Option<watch::Sender<bool>>,
-    /// Sender: where to and what, to try again.
-    resend: Option<(String, Vec<PathBuf>)>,
+/// What a sender has for us, once the user has said yes.
+struct Session {
+    id: TransferId,
+    dir: PathBuf,
+    /// Changes when the user has had enough.
+    stop: watch::Receiver<bool>,
 }
 
-pub struct Opp {
+/// Resolves when the user stops the session, if there is one.
+async fn stopped(session: &mut Option<Session>) {
+    match session {
+        Some(s) => {
+            let _ = s.stop.wait_for(|stop| *stop).await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+pub struct Bluetooth {
     /// Ourselves, for work that outlives a call through `&self`.
-    me: std::sync::Weak<Opp>,
-    radio: Arc<dyn Radio>,
-    settings: Box<dyn Fn() -> Settings + Send + Sync>,
-    transfers: Mutex<HashMap<TransferId, Entry>>,
-    events: broadcast::Sender<Event>,
+    me: std::sync::Weak<Bluetooth>,
+    pub(crate) radio: Option<Arc<dyn Radio>>,
+    pub(crate) ble: Option<Arc<BleDiscovery>>,
+    pub(crate) settings: Box<dyn Fn() -> Settings + Send + Sync>,
+    pub(crate) set: Box<dyn Fn(Switch, bool) -> Result<()> + Send + Sync>,
+    pub(crate) ledger: Ledger,
+    pub(crate) looked: Mutex<Looked>,
     /// Why receiving is off although it should be on.
     problem: Mutex<Option<String>>,
     receiving: Mutex<bool>,
 }
 
-impl Opp {
+impl Bluetooth {
+    /// `radio` and `ble` are what this platform has; `set` changes `settings`.
     pub fn new(
-        radio: Arc<dyn Radio>,
+        radio: Option<Arc<dyn Radio>>,
+        ble: Option<Arc<BleDiscovery>>,
         settings: impl Fn() -> Settings + Send + Sync + 'static,
+        set: impl Fn(Switch, bool) -> Result<()> + Send + Sync + 'static,
     ) -> Arc<Self> {
-        let (events, _) = broadcast::channel(1024);
         Arc::new_cyclic(|me| Self {
             me: me.clone(),
             radio,
+            ble,
             settings: Box::new(settings),
-            transfers: Mutex::new(HashMap::new()),
-            events,
+            set: Box::new(set),
+            ledger: Ledger::new(SCHEME),
+            looked: Mutex::default(),
             problem: Mutex::new(None),
             receiving: Mutex::new(false),
         })
-    }
-
-    pub fn radio(&self) -> &Arc<dyn Radio> {
-        &self.radio
     }
 
     /// Whether incoming files are being taken, and if not although they
@@ -107,6 +123,7 @@ impl Opp {
 
     /// Take incoming connections while the settings say so, until `shut`.
     pub async fn run(self: Arc<Self>, mut shut: watch::Receiver<bool>) {
+        let Some(radio) = &self.radio else { return };
         let (tx, mut rx) = mpsc::channel(8);
         let mut listening = None;
         let mut tick = tokio::time::interval(Duration::from_secs(3));
@@ -120,7 +137,7 @@ impl Opp {
                 _ = tick.tick() => {
                     let want = (self.settings)().receive;
                     if want && listening.is_none() {
-                        match self.radio.listen(tx.clone()).await {
+                        match radio.listen(tx.clone()).await {
                             Ok(guard) => {
                                 listening = Some(guard);
                                 *self.problem.lock().unwrap() = None;
@@ -146,193 +163,118 @@ impl Opp {
         *self.receiving.lock().unwrap() = false;
     }
 
-    fn emit(&self, ev: Event) {
-        let _ = self.events.send(ev);
-    }
-
-    /// Change a transfer and tell listeners.
-    fn update(&self, id: TransferId, f: impl FnOnce(&mut TransferSummary)) {
-        let summary = {
-            let mut map = self.transfers.lock().unwrap();
-            let Some(e) = map.get_mut(&id) else { return };
-            f(&mut e.summary);
-            e.summary.clone()
-        };
-        self.emit(Event::TransferUpdated { transfer: summary });
-    }
-
-    fn finish(&self, id: TransferId, status: Status) {
-        if let Some(e) = self.transfers.lock().unwrap().get_mut(&id) {
-            e.stop = None;
-            e.decide = None;
-        }
-        self.update(id, |s| s.status = status);
-    }
-
-    /// Progress, at most a few times a second (and always at the end).
-    fn progress(&self, id: TransferId, done: u64, last: &mut Instant, force: bool) {
-        if !force && last.elapsed() < PROGRESS_EVERY {
-            return;
-        }
-        *last = Instant::now();
-        let total = {
-            let mut map = self.transfers.lock().unwrap();
-            let Some(e) = map.get_mut(&id) else { return };
-            e.summary.bytes_done = done;
-            e.summary.bytes_total = e.summary.bytes_total.max(done);
-            e.summary.bytes_total
-        };
-        self.emit(Event::Progress {
-            id,
-            bytes_done: done,
-            bytes_total: total,
-        });
-    }
-
     // ---- receiving ----------------------------------------------------------
 
     async fn serve(self: Arc<Self>, incoming: crate::Incoming) {
-        let crate::Incoming {
-            address,
-            name,
-            link,
-        } = incoming;
-        tracing::info!(%address, "Bluetooth file transfer connection");
-        let mut server = Server::new(link);
-        // The session's transfer, once its first object was answered.
-        let mut session: Option<(TransferId, PathBuf, watch::Receiver<bool>)> = None;
+        tracing::info!(address = %incoming.address, "Bluetooth file transfer connection");
+        let mut server = Server::new(incoming.link);
+        let (address, name) = (incoming.address, incoming.name);
+        let mut session = None;
+        let end = self
+            .take(&address, name.as_deref(), &mut server, &mut session)
+            .await;
+        let Some(Session { id, stop, .. }) = session else {
+            return;
+        };
+        let (status, code) = match end {
+            Ok(()) => return self.ledger.finish(id, Status::Completed),
+            Err(_) if *stop.borrow() => (cancelled(), obex::code::FORBIDDEN),
+            Err(reason) => (Status::Failed { reason }, obex::code::INTERNAL_ERROR),
+        };
+        self.ledger.finish(id, status);
+        // Tell the sender, if they still listen.
+        let _ = tokio::time::timeout(Duration::from_secs(5), server.refuse(code)).await;
+    }
+
+    /// Take what the sender has until they're done. `session` is set once the
+    /// user has accepted it.
+    async fn take(
+        &self,
+        address: &str,
+        name: Option<&str>,
+        server: &mut Server<crate::BoxLink>,
+        session: &mut Option<Session>,
+    ) -> std::result::Result<(), String> {
         let mut declined = false;
         loop {
-            let offer = match server.next().await {
-                Ok(Some(o)) => o,
-                Ok(None) => break,
-                Err(e) => {
-                    if let Some((id, ..)) = &session {
-                        self.finish(
-                            *id,
-                            Status::Failed {
-                                reason: e.to_string(),
-                            },
-                        );
-                        return;
-                    }
-                    break;
-                }
+            let offer = tokio::select! {
+                biased;
+                _ = stopped(session) => return Err("Cancelled".into()),
+                offer = server.next() => offer.map_err(|e| e.to_string())?,
             };
+            let Some(offer) = offer else { return Ok(()) };
             if declined {
                 let _ = server.refuse(obex::code::FORBIDDEN).await;
                 continue;
             }
             let file_name = safe_name(&offer.name, offer.mime.as_deref());
-            let (id, dir, mut stop, index) = match &session {
-                Some((id, dir, stop)) => {
-                    let index = self.add_file(*id, &file_name, offer.length);
-                    (*id, dir.clone(), stop.clone(), index)
-                }
+            let first = file(0, &file_name, offer.length.unwrap_or(0));
+            let index = match session {
+                Some(s) => self.add_file(s.id, first),
                 None => {
-                    let (id, rx) = self.offer(&address, name.as_deref(), &file_name, offer.length);
-                    let answer = tokio::time::timeout(ANSWER_WITHIN, rx).await;
-                    let dest = match answer {
-                        Ok(Ok(Decision::Accept(dest))) => dest,
-                        other => {
-                            let reason = match other {
-                                Err(_) => "Not answered in time",
-                                _ => "Declined",
-                            };
-                            let _ = server.refuse(obex::code::FORBIDDEN).await;
-                            self.finish(
-                                id,
-                                Status::Rejected {
-                                    reason: reason.into(),
-                                },
-                            );
-                            declined = true;
-                            continue;
-                        }
-                    };
-                    let dir = dest.unwrap_or_else(|| (self.settings)().download_dir);
-                    let (stop_tx, stop_rx) = watch::channel(false);
-                    if let Some(e) = self.transfers.lock().unwrap().get_mut(&id) {
-                        e.stop = Some(stop_tx);
-                    }
-                    self.update(id, |s| {
-                        s.status = Status::Active;
-                        s.dest_dir = Some(dir.clone());
-                    });
-                    session = Some((id, dir.clone(), stop_rx.clone()));
-                    (id, dir, stop_rx, 0)
+                    *session = self.ask(address, name, server, first).await?;
+                    declined = session.is_none();
+                    0
                 }
             };
-            let limit = offer.length.unwrap_or(UNSIZED_LIMIT);
-            let staging = dir.join(format!(".fileshare-{}-{index}.part", &id.to_string()[..8]));
-            let saved = tokio::select! {
-                r = self.save(id, index, &mut server, &staging, &file_name, limit) => r,
-                _ = stop.changed() => {
-                    let _ = tokio::fs::remove_file(&staging).await;
-                    Err("Cancelled".to_string())
-                }
-            };
-            match saved {
-                Ok(path) => {
-                    let _ = server.finish(true).await;
-                    self.emit(Event::FileCompleted { id, index, path });
-                }
-                Err(reason) => {
-                    let status = if *stop.borrow() {
-                        Status::Cancelled {
-                            by_local: true,
-                            reason: "cancelled by user".into(),
-                        }
-                    } else {
-                        Status::Failed { reason }
-                    };
-                    self.finish(id, status);
-                    return;
-                }
+            if let Some(session) = session {
+                let path = self.save(session, index, server, &file_name).await?;
+                let _ = server.finish(true).await;
+                let id = session.id;
+                self.ledger.emit(Event::FileCompleted { id, index, path });
             }
-        }
-        if let Some((id, ..)) = session {
-            self.finish(id, Status::Completed);
         }
     }
 
-    /// A new incoming offer; the receiver resolves with the user's answer.
-    fn offer(
+    /// Ask the user about a session's first file. Unless they accept it, the
+    /// transfer is over when this returns, and so is the connection if the
+    /// sender took it back.
+    async fn ask(
         &self,
         address: &str,
         name: Option<&str>,
-        file_name: &str,
-        length: Option<u64>,
-    ) -> (TransferId, oneshot::Receiver<Decision>) {
-        let id = TransferId::random();
-        let (tx, rx) = oneshot::channel();
-        let summary = summary(
-            id,
-            Role::Receiver,
-            address,
-            name,
-            Status::AwaitingDecision,
-            vec![file(0, file_name, length.unwrap_or(0))],
-        );
-        self.transfers.lock().unwrap().insert(
-            id,
-            Entry {
-                summary: summary.clone(),
-                decide: Some(tx),
-                stop: None,
-                resend: None,
+        server: &mut Server<crate::BoxLink>,
+        first: FileSummary,
+    ) -> std::result::Result<Option<Session>, String> {
+        let (id, answer) = self.ledger.offer(address, name, None, vec![first]);
+        let rejected = |reason: &str| Status::Rejected {
+            reason: reason.into(),
+        };
+        let no = tokio::select! {
+            biased;
+            answer = tokio::time::timeout(ANSWER_WITHIN, answer) => match answer {
+                Ok(Ok(Decision::Accept(dest))) => {
+                    let dir = dest.unwrap_or_else(|| (self.settings)().download_dir);
+                    if let Some(stop) = self.ledger.accepted(id, dir.clone()) {
+                        return Ok(Some(Session { id, dir, stop }));
+                    }
+                    cancelled()
+                }
+                Ok(_) => rejected("Declined"),
+                Err(_) => rejected("Not answered in time"),
             },
-        );
-        self.emit(Event::OfferReceived { transfer: summary });
-        (id, rx)
+            _ = server.withdrawn() => {
+                let reason = "taken back".to_string();
+                let status = Status::Cancelled {
+                    by_local: false,
+                    reason: reason.clone(),
+                };
+                self.ledger.finish(id, status);
+                let _ = server.refuse(obex::code::FORBIDDEN).await;
+                return Err(reason);
+            }
+        };
+        self.ledger.finish(id, no);
+        let _ = server.refuse(obex::code::FORBIDDEN).await;
+        Ok(None)
     }
 
     /// Another object in an accepted session: one more file.
-    fn add_file(&self, id: TransferId, file_name: &str, length: Option<u64>) -> u32 {
+    fn add_file(&self, id: TransferId, mut f: FileSummary) -> u32 {
         let mut index = 0;
-        self.update(id, |s| {
+        self.ledger.update(id, |s| {
             index = s.files.len() as u32;
-            let mut f = file(index, file_name, length.unwrap_or(0));
+            f.index = index;
             f.accepted = true;
             s.bytes_total += f.size;
             s.files.push(f);
@@ -340,77 +282,67 @@ impl Opp {
         index
     }
 
-    /// Receive the pending object through `staging`, then move it next to
-    /// it as `file_name`, never overwriting anything.
+    /// Receive the pending object into a file of its own, then give it its
+    /// name, never overwriting anything.
     async fn save(
         &self,
-        id: TransferId,
+        session: &mut Session,
         index: u32,
         server: &mut Server<crate::BoxLink>,
-        staging: &Path,
         file_name: &str,
-        limit: u64,
     ) -> std::result::Result<PathBuf, String> {
-        let dir = staging.parent().unwrap_or(Path::new("."));
-        tokio::fs::create_dir_all(dir)
+        let (id, dir) = (session.id, session.dir.clone());
+        tokio::fs::create_dir_all(&dir)
             .await
             .map_err(|e| format!("Can't create {}: {e}", dir.display()))?;
+        let staging = dir.join(format!(".fileshare-{}-{index}.part", &id.to_string()[..8]));
         let out = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(staging)
+            .open(&staging)
             .await
             .map_err(|e| format!("Can't save into {}: {e}", dir.display()))?;
         let mut out = BufWriter::new(out);
-        let base = self
-            .transfers
-            .lock()
-            .unwrap()
-            .get(&id)
-            .map(|e| {
-                e.summary
-                    .files
-                    .iter()
-                    .filter(|f| f.complete)
-                    .map(|f| f.size)
-                    .sum::<u64>()
-            })
-            .unwrap_or(0);
+        let base = self.ledger.get(id).map_or(0, |s| s.bytes_done);
         let mut last = Instant::now();
-        let got = server
-            .receive(&mut out, limit, |n| {
-                self.progress(id, base + n, &mut last, false)
-            })
-            .await;
+        let progress = |n| self.ledger.progress(id, base + n, &mut last, false);
         let result = async {
-            let size = got.map_err(|e| e.to_string())?;
-            out.flush().await.map_err(|e| e.to_string())?;
+            let size = tokio::select! {
+                biased;
+                _ = session.stop.wait_for(|stop| *stop) => return Err("Cancelled".to_string()),
+                got = server.receive(&mut out, UNSIZED_LIMIT, progress) => {
+                    got.map_err(|e| e.to_string())?
+                }
+            };
             out.get_ref().sync_all().await.map_err(|e| e.to_string())?;
             drop(out);
-            let path = fileshare_core::engine::unique_path(&dir.join(file_name));
-            tokio::fs::rename(staging, &path)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok::<_, String>((path, size))
+            if *session.stop.borrow() {
+                return Err("Cancelled".into());
+            }
+            let (from, to) = (staging.clone(), dir.join(file_name));
+            let placed = tokio::task::spawn_blocking(move || place(&from, &to, |_| Ok(())));
+            let path = placed.await.map_err(|e| e.to_string())?;
+            Ok::<_, String>((path.map_err(|e| e.to_string())?, size))
         }
         .await;
         let (path, size) = match result {
             Ok(v) => v,
             Err(e) => {
-                let _ = tokio::fs::remove_file(staging).await;
+                let _ = tokio::fs::remove_file(&staging).await;
                 return Err(e);
             }
         };
-        self.update(id, |s| {
+        self.ledger.update(id, |s| {
             if let Some(f) = s.files.get_mut(index as usize) {
-                s.bytes_total = s.bytes_total - f.size + size;
                 f.size = size;
                 f.bytes_done = size;
                 f.complete = true;
                 f.destination = Some(path.clone());
             }
+            // Senders needn't say beforehand how much there is.
+            s.bytes_total = s.files.iter().map(|f| f.size).sum();
         });
-        self.progress(id, base + size, &mut last, true);
+        self.ledger.progress(id, base + size, &mut last, true);
         Ok(path)
     }
 
@@ -422,68 +354,30 @@ impl Opp {
         address: String,
         paths: Vec<PathBuf>,
     ) -> Result<()> {
-        let sources = collect_sources(&paths).map_err(|e| IpcError::Protocol(e.to_string()))?;
-        if sources.is_empty() {
-            return Err(IpcError::InvalidParams("nothing to send".into()));
-        }
-        let mut files = Vec::new();
-        for (i, src) in sources.iter().enumerate() {
-            let size = std::fs::metadata(&src.path)
-                .map_err(|e| IpcError::Protocol(format!("{}: {e}", src.path.display())))?
-                .len();
-            let mut f = file(i as u32, &base_name(&src.rel), size);
-            f.accepted = true;
-            f.destination = Some(src.path.clone());
-            files.push(f);
-        }
-        let name = self.known_name(&address);
-        let summary = summary(
-            id,
-            Role::Sender,
-            &address,
-            name.as_deref(),
-            Status::Offered,
-            files,
-        );
-        let (stop_tx, stop_rx) = watch::channel(false);
-        self.transfers.lock().unwrap().insert(
-            id,
-            Entry {
-                summary: summary.clone(),
-                decide: None,
-                stop: Some(stop_tx),
-                resend: Some((address.clone(), paths)),
-            },
-        );
-        self.emit(Event::TransferUpdated { transfer: summary });
+        let (sources, files) = listed(&paths)?;
+        let name = self.ledger.known_name(&address);
+        let again = (address.clone(), paths);
+        let stop = self
+            .ledger
+            .sending(id, &address, name.as_deref(), files, again);
         let me = self.clone();
-        tokio::spawn(async move { me.push(id, address, sources, stop_rx).await });
+        tokio::spawn(async move { me.push(id, address, sources, stop).await });
         Ok(())
-    }
-
-    /// A device's name from an earlier listing, for the transfer list.
-    fn known_name(&self, address: &str) -> Option<String> {
-        self.transfers
-            .lock()
-            .unwrap()
-            .values()
-            .find(|e| {
-                e.summary
-                    .peer_fingerprint
-                    .eq_ignore_ascii_case(&format!("{SCHEME}{address}"))
-            })
-            .and_then(|e| e.summary.peer_name.clone())
     }
 
     async fn push(
         self: Arc<Self>,
         id: TransferId,
         address: String,
-        sources: Vec<fileshare_core::manifest::SourceFile>,
+        sources: Vec<SourceFile>,
         mut stop: watch::Receiver<bool>,
     ) {
         let work = async {
-            let link = self.radio.connect(&address).await.map_err(|e| {
+            let radio = self.radio.as_ref().ok_or_else(|| {
+                let no = "Files can't be sent over Bluetooth from here.";
+                ObexError::Io(std::io::Error::other(no))
+            })?;
+            let link = radio.connect(&address).await.map_err(|e| {
                 ObexError::Io(std::io::Error::other(format!("Couldn't connect: {e}")))
             })?;
             let mut client = Client::connect(link).await?;
@@ -496,19 +390,19 @@ impl Opp {
                 client
                     .put(&name, mime_for(&name), len, BufReader::new(f), |n| {
                         if n == 0 && index == 0 {
-                            self.update(id, |s| s.status = Status::Active);
+                            self.ledger.update(id, |s| s.status = Status::Active);
                         }
-                        self.progress(id, base + n, &mut last, false);
+                        self.ledger.progress(id, base + n, &mut last, false);
                     })
                     .await?;
                 base += len;
-                self.update(id, |s| {
+                self.ledger.update(id, |s| {
                     if let Some(f) = s.files.get_mut(index) {
                         f.bytes_done = len;
                         f.complete = true;
                     }
                 });
-                self.progress(id, base, &mut last, true);
+                self.ledger.progress(id, base, &mut last, true);
             }
             client.disconnect().await;
             Ok::<_, ObexError>(())
@@ -519,52 +413,24 @@ impl Opp {
                 Err(e) if e.declined() => Status::Rejected { reason: e.to_string() },
                 Err(e) => Status::Failed { reason: e.to_string() },
             },
-            _ = stop.changed() => Status::Cancelled {
-                by_local: true,
-                reason: "cancelled by user".into(),
-            },
+            _ = stop.changed() => cancelled(),
         };
-        self.finish(id, status);
+        self.ledger.finish(id, status);
     }
 
     /// Remember device names from a listing, so transfers to them show it.
     pub(crate) fn learn_names(&self, devices: &[Device]) {
-        let mut map = self.transfers.lock().unwrap();
-        for e in map.values_mut() {
-            if e.summary.peer_name.is_some() {
-                continue;
-            }
-            if let Some(d) = devices.iter().find(|d| {
-                e.summary
-                    .peer_fingerprint
-                    .eq_ignore_ascii_case(&format!("{SCHEME}{}", d.address))
-            }) {
-                e.summary.peer_name = d.name.clone();
-            }
-        }
-    }
-
-    fn entry_mut<T>(&self, id: TransferId, f: impl FnOnce(&mut Entry) -> Result<T>) -> Result<T> {
-        let mut map = self.transfers.lock().unwrap();
-        let e = map
-            .get_mut(&id)
-            .ok_or_else(|| IpcError::NotFound(format!("transfer {id} not found")))?;
-        f(e)
-    }
-
-    fn decide(&self, id: TransferId, d: Decision) -> Result<()> {
-        let tx = self.entry_mut(id, |e| {
-            e.decide.take().ok_or_else(|| {
-                IpcError::Protocol("This transfer isn't waiting for an answer.".into())
-            })
-        })?;
-        let _ = tx.send(d);
-        Ok(())
+        self.ledger.learn_names(|address| {
+            let d = devices
+                .iter()
+                .find(|d| d.address.eq_ignore_ascii_case(address))?;
+            d.name.clone()
+        });
     }
 }
 
 #[async_trait]
-impl TransferBridge for Opp {
+impl TransferBridge for Bluetooth {
     fn name(&self) -> &'static str {
         "Bluetooth"
     }
@@ -574,28 +440,26 @@ impl TransferBridge for Opp {
     }
 
     fn owns(&self, id: TransferId) -> bool {
-        self.transfers.lock().unwrap().contains_key(&id)
+        self.ledger.owns(id)
     }
 
     fn subscribe(&self) -> broadcast::Receiver<Event> {
-        self.events.subscribe()
+        self.ledger.subscribe()
     }
 
     async fn list(&self) -> Result<Vec<TransferSummary>> {
-        Ok(self
-            .transfers
-            .lock()
-            .unwrap()
-            .values()
-            .map(|e| e.summary.clone())
-            .collect())
+        Ok(self.ledger.list())
     }
 
     async fn get(&self, id: TransferId) -> Result<TransferSummary> {
-        self.entry_mut(id, |e| Ok(e.summary.clone()))
+        self.ledger.get(id)
     }
 
     async fn send(&self, to: String, paths: Vec<PathBuf>) -> Result<TransferId> {
+        #[cfg(target_os = "android")]
+        if to == crate::module::SYSTEM_SHARE {
+            return self.share(paths).await;
+        }
         let address = parse_target(&to)?;
         let id = TransferId::random();
         self.me()?.start_send(id, address, paths)?;
@@ -603,56 +467,29 @@ impl TransferBridge for Opp {
     }
 
     async fn accept(&self, id: TransferId, dest: Option<PathBuf>) -> Result<()> {
-        self.decide(id, Decision::Accept(dest))
+        self.ledger.decide(id, Decision::Accept(dest))
     }
 
     async fn reject(&self, id: TransferId) -> Result<()> {
-        self.decide(id, Decision::Reject)
+        self.ledger.decide(id, Decision::Reject)
     }
 
     async fn cancel(&self, id: TransferId) -> Result<()> {
-        let (decide, stop) = self.entry_mut(id, |e| Ok((e.decide.take(), e.stop.take())))?;
-        if let Some(tx) = decide {
-            let _ = tx.send(Decision::Reject);
-        }
-        match stop {
-            Some(stop) => {
-                let _ = stop.send(true);
-            }
-            None => self.update(id, |s| {
-                if matches!(s.status, Status::Offered | Status::AwaitingDecision) {
-                    s.status = Status::Cancelled {
-                        by_local: true,
-                        reason: "cancelled by user".into(),
-                    };
-                }
-            }),
-        }
-        Ok(())
+        self.ledger.cancel(id)
     }
 
     async fn remove(&self, id: TransferId) -> Result<()> {
-        self.cancel(id).await?;
-        self.transfers.lock().unwrap().remove(&id);
-        Ok(())
+        self.ledger.remove(id)
     }
 
     async fn retry(&self, id: TransferId) -> Result<()> {
-        let (address, paths) = self.entry_mut(id, |e| {
-            if e.stop.is_some() {
-                return Err(IpcError::Protocol("This transfer is still going.".into()));
-            }
-            e.resend
-                .clone()
-                .ok_or_else(|| IpcError::Protocol("Only the sender can try again.".into()))
-        })?;
-        self.transfers.lock().unwrap().remove(&id);
+        let (address, paths) = self.ledger.take_resend(id)?;
         self.me()?.start_send(id, address, paths)
     }
 }
 
-impl Opp {
-    fn me(&self) -> Result<Arc<Self>> {
+impl Bluetooth {
+    pub(crate) fn me(&self) -> Result<Arc<Self>> {
         self.me
             .upgrade()
             .ok_or_else(|| IpcError::Protocol("Bluetooth is shutting down.".into()))
@@ -680,68 +517,26 @@ pub fn parse_target(to: &str) -> Result<String> {
     Ok(address)
 }
 
-/// The key a Bluetooth device shows under in transfer lists. Clients read
-/// every summary's peer as an Ed25519 key, so it seeds one rather than
-/// being a bare hash; it authenticates nothing.
-pub fn display_peer(address: &str) -> PeerId {
-    Identity::from_seed(blake3::derive_key(
-        "FileShare Bluetooth device summary",
-        address.to_ascii_uppercase().as_bytes(),
-    ))
-    .peer_id()
-}
-
-fn summary(
-    id: TransferId,
-    role: Role,
-    address: &str,
-    name: Option<&str>,
-    status: Status,
-    files: Vec<FileSummary>,
-) -> TransferSummary {
-    TransferSummary {
-        id,
-        role,
-        peer: display_peer(address),
-        peer_name: name.map(str::to_string).filter(|n| !n.trim().is_empty()),
-        peer_fingerprint: format!("{SCHEME}{}", address.to_ascii_uppercase()),
-        peer_verified: false,
-        sas: String::new(),
-        status,
-        paused_local: false,
-        paused_remote: false,
-        remote_pause: None,
-        message: None,
-        bytes_total: files.iter().map(|f| f.size).sum(),
-        files,
-        bytes_done: 0,
-        dest_dir: None,
-        paths: Vec::new(),
-        created_at: now_secs(),
-        paused_reason: None,
-        waiting_for_unmetered: false,
-        allow_metered: false,
-        rate_limit: None,
-        checking: false,
-        checking_progress: None,
-        preparing: None,
+/// The files in `paths`, and how a transfer lists them.
+pub(crate) fn listed(paths: &[PathBuf]) -> Result<(Vec<SourceFile>, Vec<FileSummary>)> {
+    let sources = collect_sources(paths).map_err(|e| IpcError::Protocol(e.to_string()))?;
+    if sources.is_empty() {
+        return Err(IpcError::InvalidParams("nothing to send".into()));
     }
+    let mut files = Vec::new();
+    for (i, src) in sources.iter().enumerate() {
+        let size = std::fs::metadata(&src.path)
+            .map_err(|e| IpcError::Protocol(format!("{}: {e}", src.path.display())))?
+            .len();
+        let mut f = file(i as u32, &base_name(&src.rel), size);
+        f.destination = Some(src.path.clone());
+        files.push(f);
+    }
+    Ok((sources, files))
 }
 
 fn file(index: u32, name: &str, size: u64) -> FileSummary {
-    FileSummary {
-        index,
-        path: name.to_string(),
-        size,
-        root: String::new(),
-        mime: mime_for(name).map(str::to_string),
-        accepted: false,
-        bytes_done: 0,
-        destination: None,
-        complete: false,
-        failed: None,
-        priority: FilePriority::default(),
-    }
+    ledger::file(index, name, size, mime_for(name))
 }
 
 fn base_name(rel: &str) -> String {
@@ -755,7 +550,7 @@ fn safe_name(name: &str, mime: Option<&str>) -> String {
     let cleaned: String = last
         .chars()
         .map(|c| {
-            if c.is_control() || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') {
+            if hidden(c) || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') {
                 '_'
             } else {
                 c
@@ -836,6 +631,7 @@ fn extension_for(mime: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use crate::{BoxLink, Incoming, Listening};
+    use std::path::Path;
 
     /// Two devices joined by in-memory links: what one connects to, the
     /// other's listener takes.
@@ -878,21 +674,23 @@ mod tests {
         }
     }
 
-    fn device(name: &str, dir: &Path) -> (Arc<Opp>, Arc<MemRadio>) {
+    fn device(name: &str, dir: &Path) -> (Arc<Bluetooth>, Arc<MemRadio>) {
         let radio = Arc::new(MemRadio {
             me: name.into(),
             peer: Mutex::new(None),
         });
         let dir = dir.to_path_buf();
-        let opp = Opp::new(radio.clone(), move || Settings {
+        let settings = move || Settings {
             receive: true,
+            discover: false,
             download_dir: dir.clone(),
-        });
-        (opp, radio)
+        };
+        let bluetooth = Bluetooth::new(Some(radio.clone()), None, settings, |_, _| Ok(()));
+        (bluetooth, radio)
     }
 
     /// Join `a`'s outgoing connections to `b`'s listener, and serve `b`.
-    fn link(a: &MemRadio, b: &Arc<Opp>) -> watch::Sender<bool> {
+    fn link(a: &MemRadio, b: &Arc<Bluetooth>) -> watch::Sender<bool> {
         let (tx, mut rx) = mpsc::channel::<Incoming>(4);
         *a.peer.lock().unwrap() = Some(tx);
         let (shut, mut shut_rx) = watch::channel(false);
@@ -1055,6 +853,310 @@ mod tests {
         .await;
     }
 
+    /// What can happen while a device sends us files.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Do {
+        /// The start of a file: its name, without or with how long it is.
+        Name,
+        Sized,
+        /// One more byte, and the last one. Without a name the file has none.
+        More,
+        Last,
+        Abort,
+        Bye,
+        /// Something else a device can ask for.
+        Other,
+        /// The connection ends.
+        Close,
+        Yes,
+        No,
+        Cancel,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum End {
+        Completed,
+        Failed,
+        Declined,
+        Cancelled,
+        TakenBack,
+    }
+
+    /// What should be so: only what the user said yes to is saved, each file
+    /// as it was sent, whole. A no, or that they've had enough, counts at
+    /// once. Both sides hear how it ends.
+    #[derive(Clone, Default)]
+    struct Ideal {
+        /// The user's last word, once they were asked.
+        asked: bool,
+        said: Option<bool>,
+        /// The file on its way, and how long it is if they said.
+        file: Option<(Vec<u8>, Option<usize>)>,
+        whole: bool,
+        saved: Vec<Vec<u8>>,
+        end: Option<End>,
+        /// The connection is over.
+        closed: bool,
+        bytes: u8,
+    }
+
+    /// The answer a sender gets: go on, no, or none yet.
+    #[derive(Debug, PartialEq)]
+    enum Hears {
+        Fine,
+        No,
+        Nothing,
+    }
+
+    impl Ideal {
+        fn waiting(&self) -> bool {
+            self.asked && self.said.is_none() && self.end.is_none()
+        }
+
+        fn possible(&self) -> Vec<Do> {
+            use Do::*;
+            if self.waiting() {
+                return vec![Yes, No, Cancel, Abort, Close];
+            }
+            let mut all = vec![Name, Sized, More, Last, Abort, Bye, Other, Close];
+            if self.said == Some(true) {
+                all.push(Cancel);
+            }
+            all
+        }
+
+        fn over(&mut self, end: End) {
+            self.closed = true;
+            self.file = None;
+            if self.said == Some(true) {
+                self.end = Some(end);
+            }
+        }
+
+        /// Whether there's a file to go on with, or it has just been saved.
+        fn go_on(&mut self) -> Hears {
+            let (data, len) = self.file.clone().unwrap();
+            let n = data.len();
+            if len.is_some_and(|len| n > len || (self.whole && n != len)) {
+                self.over(End::Failed);
+                return Hears::No;
+            }
+            if self.whole {
+                self.saved.push(data);
+                (self.file, self.whole) = (None, false);
+            }
+            Hears::Fine
+        }
+
+        fn step(&mut self, step: Do) -> Hears {
+            use Do::*;
+            match step {
+                Yes => {
+                    self.said = Some(true);
+                    self.go_on()
+                }
+                No | Cancel if self.waiting() => {
+                    self.said = Some(false);
+                    self.file = None;
+                    self.end = Some(if step == No {
+                        End::Declined
+                    } else {
+                        End::Cancelled
+                    });
+                    Hears::No
+                }
+                No => unreachable!(),
+                Cancel => {
+                    self.over(End::Cancelled);
+                    Hears::No
+                }
+                Abort | Close if self.waiting() => {
+                    self.end = Some(End::TakenBack);
+                    self.said = Some(false);
+                    self.file = None;
+                    self.closed = true;
+                    Hears::No
+                }
+                Name | Sized | More | Last => {
+                    let had = self.file.is_some();
+                    let (data, len) = self.file.get_or_insert_default();
+                    if step == Sized {
+                        *len = Some(2);
+                    }
+                    if matches!(step, More | Last) {
+                        self.bytes += 1;
+                        data.push(self.bytes);
+                    }
+                    self.whole = step == Last;
+                    match self.said {
+                        Some(true) => {}
+                        Some(false) => {
+                            self.file = None;
+                            return Hears::No;
+                        }
+                        None => {
+                            assert!(!had);
+                            self.asked = true;
+                            return Hears::Nothing;
+                        }
+                    }
+                    // Said late, a length counts with the next byte.
+                    match step {
+                        Name | Sized => Hears::Fine,
+                        _ => self.go_on(),
+                    }
+                }
+                Abort | Other if self.file.is_none() => match step {
+                    Abort => Hears::Fine,
+                    _ => Hears::No,
+                },
+                Abort | Other | Bye | Close => {
+                    let half = self.file.is_some();
+                    self.over(if half { End::Failed } else { End::Completed });
+                    match step {
+                        Other => Hears::No,
+                        _ => Hears::Fine,
+                    }
+                }
+            }
+        }
+    }
+
+    fn stories(so_far: Vec<Do>, ideal: Ideal, left: usize, all: &mut Vec<Vec<Do>>) {
+        if left == 0 || ideal.closed {
+            return all.push(so_far);
+        }
+        for step in ideal.possible() {
+            let (mut story, mut ideal) = (so_far.clone(), ideal.clone());
+            story.push(step);
+            ideal.step(step);
+            stories(story, ideal, left - 1, all);
+        }
+    }
+
+    /// Every order of five things that can happen, and then the connection
+    /// ends.
+    #[test]
+    fn only_what_the_user_took_is_saved_and_whole() {
+        let mut all = Vec::new();
+        stories(Vec::new(), Ideal::default(), 5, &mut all);
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        std::thread::scope(|s| {
+            for some in all.chunks(all.len().div_ceil(threads)) {
+                s.spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread();
+                    let rt = { rt }.enable_all().build().unwrap();
+                    let tmp = tempfile::tempdir().unwrap();
+                    for (i, story) in some.iter().enumerate() {
+                        let inbox = tmp.path().join(i.to_string());
+                        rt.block_on(async {
+                            let told = tell(story, &inbox);
+                            let told = tokio::time::timeout(Duration::from_secs(20), told).await;
+                            told.unwrap_or_else(|_| panic!("{story:?} hangs"));
+                        });
+                        let _ = std::fs::remove_dir_all(&inbox);
+                    }
+                });
+            }
+        });
+    }
+
+    async fn tell(story: &[Do], inbox: &Path) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (bob, _) = device("Bob", inbox);
+        let mut events = bob.subscribe();
+        let (sender, link) = tokio::io::duplex(1024);
+        let serving = tokio::spawn(bob.clone().serve(Incoming {
+            address: "11:22:33:44:55:66".into(),
+            name: None,
+            link: Box::new(link),
+        }));
+        let (mut sender, mut ideal, mut id) = (Some(sender), Ideal::default(), None);
+        for step in story {
+            let before = ideal.clone();
+            let hears = ideal.step(*step);
+            let byte = ideal.bytes;
+            let packet: &[u8] = match step {
+                Do::Name => &[0x02, 0, 10, 0x01, 0, 7, 0, b'a', 0, 0],
+                Do::Sized => &[0x02, 0, 15, 0x01, 0, 7, 0, b'a', 0, 0, 0xc3, 0, 0, 0, 2],
+                Do::More => &[0x02, 0, 7, 0x48, 0, 4, byte],
+                Do::Last => &[0x82, 0, 7, 0x49, 0, 4, byte],
+                Do::Abort => &[0xff, 0, 3],
+                Do::Bye => &[0x81, 0, 3],
+                Do::Other => &[0x03, 0, 3],
+                Do::Close => {
+                    sender = None;
+                    break;
+                }
+                Do::Yes => {
+                    bob.accept(id.unwrap(), None).await.unwrap();
+                    &[]
+                }
+                Do::No => {
+                    bob.reject(id.unwrap()).await.unwrap();
+                    &[]
+                }
+                Do::Cancel => {
+                    bob.cancel(id.unwrap()).await.unwrap();
+                    &[]
+                }
+            };
+            let link = sender.as_mut().unwrap();
+            link.write_all(packet).await.unwrap();
+            if hears == Hears::Nothing {
+                match wait_for(&mut events, |e| matches!(e, Event::OfferReceived { .. })).await {
+                    Event::OfferReceived { transfer } => id = Some(transfer.id),
+                    _ => unreachable!(),
+                }
+                assert!(!before.asked, "{story:?}: asked again");
+                continue;
+            }
+            let mut answer = [0; 3];
+            link.read_exact(&mut answer)
+                .await
+                .unwrap_or_else(|e| panic!("{story:?}: {step:?}: {e}"));
+            let fine = matches!(answer[0], obex::code::CONTINUE | obex::code::SUCCESS);
+            assert_eq!(answer[1..], [0, 3]);
+            assert_eq!(fine, hears == Hears::Fine, "{story:?}: {step:?}");
+        }
+        // What's over ends without the sender doing anything.
+        if !ideal.closed {
+            ideal.step(Do::Close);
+            sender = None;
+        }
+        serving.await.unwrap();
+        drop(sender);
+
+        let list = bob.list().await.unwrap();
+        assert_eq!(list.len(), usize::from(ideal.asked), "{story:?}");
+        let saved = std::fs::read_dir(inbox).into_iter().flatten();
+        let mut saved: Vec<_> = saved
+            .map(|f| std::fs::read(f.unwrap().path()).unwrap())
+            .collect();
+        saved.sort();
+        assert_eq!(saved, ideal.saved, "{story:?}");
+        let Some(t) = list.first() else { return };
+        let end = match &t.status {
+            Status::Completed => End::Completed,
+            Status::Failed { .. } => End::Failed,
+            Status::Rejected { .. } => End::Declined,
+            Status::Cancelled { by_local: true, .. } => End::Cancelled,
+            Status::Cancelled { .. } => End::TakenBack,
+            other => panic!("{story:?}: still {other:?}"),
+        };
+        assert_eq!(Some(end), ideal.end, "{story:?}: {:?}", t.status);
+        let shown = t.files.iter().filter(|f| f.complete);
+        let shown: Vec<_> = shown
+            .map(|f| std::fs::read(f.destination.as_ref().unwrap()).unwrap())
+            .collect();
+        assert_eq!(shown, ideal.saved, "{story:?}");
+        if end == End::Completed {
+            let sizes: u64 = t.files.iter().map(|f| f.size).sum();
+            assert_eq!((t.bytes_done, t.bytes_total), (sizes, sizes), "{story:?}");
+            assert_eq!(t.files.len(), shown.len(), "{story:?}");
+        }
+    }
+
     #[test]
     fn names_and_targets() {
         assert_eq!(safe_name("../../etc/passwd", None), "passwd");
@@ -1071,12 +1173,8 @@ mod tests {
             "AA:BB:CC:DD:EE:0F"
         );
         assert!(parse_target("bluetooth://aa:bb").is_err());
-        assert!(parse_target("blip:someone").is_err());
+        assert!(parse_target("mail:someone").is_err());
         assert_eq!(mime_for("IMG_1.JPG"), Some("image/jpeg"));
         assert_eq!(mime_for("noext"), None);
-        assert_eq!(
-            display_peer("aa:bb:cc:dd:ee:ff"),
-            display_peer("AA:BB:CC:DD:EE:FF")
-        );
     }
 }

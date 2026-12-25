@@ -10,7 +10,7 @@ use fileshare_core::{
     transport::Address,
     wire::Role,
 };
-use fileshare_ipc::{Backend, PeersUpdateParams, StatusResult};
+use fileshare_ipc::{Backend, PeersUpdateParams, SendParams, StatusResult};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -390,7 +390,7 @@ impl BackendService {
         paths: Vec<String>,
         message: Option<String>,
     ) -> Result<String, String> {
-        self.send_files_as(to, paths, message, None).await
+        self.send_files_as(to, paths, message, None, None).await
     }
 
     pub async fn send_files_as(
@@ -399,20 +399,25 @@ impl BackendService {
         paths: Vec<String>,
         message: Option<String>,
         from_identity: Option<String>,
+        modules: Option<Vec<String>>,
     ) -> Result<String, String> {
-        let cleaned_paths = self.claim(local_paths(paths));
-        if cleaned_paths.is_empty() {
+        let paths = self.claim(local_paths(paths));
+        if paths.is_empty() {
             return Err("Select at least one file or folder to send.".to_string());
         }
-        let msg = message
+        let message = message
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
 
-        let id = self
-            .backend
-            .send_as(to, cleaned_paths, msg, from_identity)
-            .await
-            .map_err(|e| e.to_string())?;
+        let what = SendParams {
+            to,
+            paths,
+            message,
+            from_identity,
+            modules,
+        };
+        let id = self.backend.send_as(what).await;
+        let id = id.map_err(|e| e.to_string())?;
         Ok(id.to_string())
     }
 
@@ -823,10 +828,11 @@ pub async fn send_files(
     paths: Vec<String>,
     message: Option<String>,
     from_identity: Option<String>,
+    modules: Option<Vec<String>>,
 ) -> Result<String, String> {
     state
         .0
-        .send_files_as(to, paths, message, from_identity)
+        .send_files_as(to, paths, message, from_identity, modules)
         .await
 }
 
@@ -1097,41 +1103,6 @@ pub async fn take_pending_share(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn own_blip_devices_are_listed_one_by_one_and_people_grouped() {
-        let device = |user: &str, id: &str, name: &str, is_self: bool, fs: Option<&str>| {
-            fileshare_ipc::BlipDeviceInfo {
-                user_id: user.into(),
-                device_id: id.into(),
-                handle: format!("blip:{user}"),
-                address: format!("blip://{user}/{id}"),
-                contact_name: if is_self { "Me".into() } else { "Alice".into() },
-                device_name: name.into(),
-                online: true,
-                pushable: true,
-                is_contact: !is_self,
-                fileshare_peer: fs.map(Into::into),
-                is_self,
-            }
-        };
-        let people = super::group_blip_devices(vec![
-            device("alice", "a1", "Alice Mac", false, None),
-            device("alice", "a2", "Alice Phone", false, Some("fs-alice")),
-            device("me", "m1", "My iPhone", true, Some("fs-phone")),
-            device("me", "m2", "My Laptop", true, None),
-        ]);
-        assert_eq!(people.len(), 3);
-        let alice = people.iter().find(|p| p.user_id == "alice").unwrap();
-        assert_eq!(alice.devices, ["Alice Mac", "Alice Phone"]);
-        assert_eq!(alice.fileshare_peers, ["fs-alice"]);
-        assert!(!alice.own && alice.send_to.is_none());
-        let own: Vec<_> = people.iter().filter(|p| p.own).collect();
-        assert_eq!(own[0].name, "My iPhone");
-        assert_eq!(own[0].send_to.as_deref(), Some("blip://me/m1"));
-        assert_eq!(own[0].fileshare_peers, ["fs-phone"]);
-        assert_eq!(own[1].name, "My Laptop");
-        assert_eq!(own[1].send_to.as_deref(), Some("blip://me/m2"));
-    }
 
     #[cfg(unix)]
     #[test]
@@ -1554,251 +1525,7 @@ mod tests {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Blip accounts (available when the backend runs the Blip extension)
-// ---------------------------------------------------------------------------
-
-/// A Blip account as the GUI shows it: one entry per person, not per device.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlipPerson {
-    pub user_id: String,
-    pub name: String,
-    pub online: bool,
-    pub devices: Vec<String>,
-    /// Kept in this app's contact list.
-    pub saved: bool,
-    /// Listed as a contact by the Blip server.
-    pub blip_contact: bool,
-    /// Their devices that proved they run FileShare (FileShare peer IDs):
-    /// sends to them go with FileShare over Blip.
-    #[serde(default)]
-    pub fileshare_peers: Vec<String>,
-    /// One of the user's own other devices, listed on its own: send to
-    /// `send_to` (its `blip://<account>/<device>` address).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub own: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub send_to: Option<String>,
-}
-
-fn group_blip_devices(devices: Vec<fileshare_ipc::BlipDeviceInfo>) -> Vec<BlipPerson> {
-    let mut out: Vec<BlipPerson> = Vec::new();
-    for d in devices {
-        let device = if !d.device_name.trim().is_empty() {
-            Some(d.device_name.clone())
-        } else if !d.device_id.trim().is_empty() {
-            Some(d.device_id.clone())
-        } else {
-            None
-        };
-        if d.is_self {
-            out.push(BlipPerson {
-                user_id: d.user_id,
-                name: device.unwrap_or_else(|| "My device".to_string()),
-                online: d.online,
-                devices: Vec::new(),
-                saved: false,
-                blip_contact: false,
-                fileshare_peers: d.fileshare_peer.into_iter().collect(),
-                own: true,
-                send_to: Some(d.address),
-            });
-            continue;
-        }
-        if let Some(p) = out.iter_mut().find(|p| p.user_id == d.user_id && !p.own) {
-            p.online |= d.online;
-            p.blip_contact |= d.is_contact;
-            if let Some(peer) = d.fileshare_peer {
-                if !p.fileshare_peers.contains(&peer) {
-                    p.fileshare_peers.push(peer);
-                }
-            }
-            if let Some(device) = device {
-                if !p.devices.contains(&device) {
-                    p.devices.push(device);
-                }
-            }
-            continue;
-        }
-        let name = [d.contact_name.trim(), d.handle.trim()]
-            .into_iter()
-            .find(|s| !s.is_empty())
-            .unwrap_or("Blip user")
-            .to_string();
-        out.push(BlipPerson {
-            user_id: d.user_id,
-            name,
-            online: d.online,
-            devices: device.into_iter().collect(),
-            saved: false,
-            blip_contact: d.is_contact,
-            fileshare_peers: d.fileshare_peer.into_iter().collect(),
-            own: false,
-            send_to: None,
-        });
-    }
-    out
-}
-
 impl BackendService {
-    pub async fn blip_status(&self) -> Result<fileshare_ipc::BlipStatus, String> {
-        self.backend.blip_status().await.map_err(|e| e.to_string())
-    }
-
-    pub async fn blip_request_code(&self, email: String) -> Result<(), String> {
-        let email = email.trim().to_string();
-        if !email.contains('@') {
-            return Err("Enter the email address of your Blip account.".into());
-        }
-        let name = self.backend.status().await.ok().and_then(|s| s.name);
-        self.backend
-            .blip_login_request_code(email, name)
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-
-    pub async fn blip_login(&self, code: String) -> Result<fileshare_ipc::BlipStatus, String> {
-        self.backend
-            .blip_login_complete(code.trim().to_string())
-            .await
-            .map_err(|e| e.to_string())?;
-        // Signalling is what makes the account usable; turn it on with the login.
-        let status = self.blip_status().await?;
-        if status.level == fileshare_ipc::BlipInteropLevel::Off {
-            return self
-                .backend
-                .blip_set_level(fileshare_ipc::BlipInteropLevel::Full)
-                .await
-                .map_err(|e| e.to_string());
-        }
-        Ok(status)
-    }
-
-    pub async fn blip_logout(&self) -> Result<(), String> {
-        self.backend.blip_logout().await.map_err(|e| e.to_string())
-    }
-
-    pub async fn blip_set_level(
-        &self,
-        level: fileshare_ipc::BlipInteropLevel,
-    ) -> Result<fileshare_ipc::BlipStatus, String> {
-        self.backend
-            .blip_set_level(level)
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    /// Saved Blip contacts plus the ones the Blip server lists.
-    pub async fn blip_people(&self) -> Result<Vec<BlipPerson>, String> {
-        let saved = self.prefs.read().unwrap().blip_contacts.clone();
-        let mut people = match self.backend.blip_contacts().await {
-            Ok(devices) => group_blip_devices(devices),
-            Err(_) => Vec::new(),
-        };
-        for p in people.iter_mut().filter(|p| !p.own) {
-            if let Some(s) = saved.iter().find(|s| s.user_id == p.user_id) {
-                p.saved = true;
-                if !s.name.trim().is_empty() {
-                    p.name = s.name.clone();
-                }
-            }
-        }
-        for s in saved {
-            if !people.iter().any(|p| p.user_id == s.user_id) {
-                people.push(BlipPerson {
-                    user_id: s.user_id,
-                    name: s.name,
-                    online: false,
-                    devices: Vec::new(),
-                    saved: true,
-                    blip_contact: false,
-                    fileshare_peers: Vec::new(),
-                    own: false,
-                    send_to: None,
-                });
-            }
-        }
-        // Sync any locally saved contacts that aren't yet registered on the
-        // Blip server so those accounts can see our devices and online status.
-        for p in &people {
-            if p.saved && !p.blip_contact {
-                if let Err(e) = self.backend.blip_set_contact(p.user_id.clone(), true).await {
-                    tracing::debug!(user_id = %p.user_id, "syncing saved Blip contact failed: {e}");
-                }
-            }
-        }
-        Ok(people)
-    }
-
-    pub async fn blip_search(&self, query: String) -> Result<Vec<BlipPerson>, String> {
-        let q = query.trim().to_string();
-        if q.len() < 2 {
-            return Ok(Vec::new());
-        }
-        let devices = self
-            .backend
-            .blip_search(q, Some(20))
-            .await
-            .map_err(|e| e.to_string())?;
-        let saved = self.prefs.read().unwrap().blip_contacts.clone();
-        let mut people = group_blip_devices(devices);
-        for p in &mut people {
-            p.saved = saved.iter().any(|s| s.user_id == p.user_id);
-        }
-        Ok(people)
-    }
-
-    pub async fn blip_save_contact(&self, user_id: String, name: String) -> Result<(), String> {
-        let user_id = user_id.trim().to_string();
-        if user_id.is_empty() {
-            return Err("missing Blip account id".into());
-        }
-        {
-            let mut prefs = self.prefs.write().unwrap();
-            match prefs
-                .blip_contacts
-                .iter_mut()
-                .find(|c| c.user_id == user_id)
-            {
-                Some(c) => c.name = name,
-                None => prefs.blip_contacts.push(crate::prefs::SavedBlipContact {
-                    user_id: user_id.clone(),
-                    name,
-                }),
-            }
-            prefs.save(&self.prefs_path)?;
-        }
-        if let Err(e) = self.backend.blip_set_contact(user_id.clone(), true).await {
-            tracing::warn!(%user_id, "adding Blip contact on server failed: {e}");
-        }
-        Ok(())
-    }
-
-    pub async fn blip_forget_contact(&self, user_id: String) -> Result<(), String> {
-        {
-            let mut prefs = self.prefs.write().unwrap();
-            prefs.blip_contacts.retain(|c| c.user_id != user_id);
-            prefs.save(&self.prefs_path)?;
-        }
-        if let Err(e) = self.backend.blip_set_contact(user_id.clone(), false).await {
-            tracing::warn!(%user_id, "removing Blip contact on server failed: {e}");
-        }
-        Ok(())
-    }
-
-    pub async fn blip_send(&self, user_id: String, paths: Vec<String>) -> Result<String, String> {
-        let paths = self.claim(local_paths(paths));
-        if paths.is_empty() {
-            return Err("Select at least one file or folder to send.".to_string());
-        }
-        self.backend
-            .blip_send(user_id, paths)
-            .await
-            .map(|id| id.to_string())
-            .map_err(|e| e.to_string())
-    }
-
     pub async fn call_ext(
         &self,
         method: String,
@@ -1818,74 +1545,4 @@ pub async fn call_ext(
     params: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     state.0.call_ext(method, params).await
-}
-
-#[tauri::command]
-pub async fn blip_status(state: State<'_, AppState>) -> Result<fileshare_ipc::BlipStatus, String> {
-    state.0.blip_status().await
-}
-
-#[tauri::command]
-pub async fn blip_request_code(state: State<'_, AppState>, email: String) -> Result<(), String> {
-    state.0.blip_request_code(email).await
-}
-
-#[tauri::command]
-pub async fn blip_login(
-    state: State<'_, AppState>,
-    code: String,
-) -> Result<fileshare_ipc::BlipStatus, String> {
-    state.0.blip_login(code).await
-}
-
-#[tauri::command]
-pub async fn blip_logout(state: State<'_, AppState>) -> Result<(), String> {
-    state.0.blip_logout().await
-}
-
-#[tauri::command]
-pub async fn blip_set_level(
-    state: State<'_, AppState>,
-    level: fileshare_ipc::BlipInteropLevel,
-) -> Result<fileshare_ipc::BlipStatus, String> {
-    state.0.blip_set_level(level).await
-}
-
-#[tauri::command]
-pub async fn blip_people(state: State<'_, AppState>) -> Result<Vec<BlipPerson>, String> {
-    state.0.blip_people().await
-}
-
-#[tauri::command]
-pub async fn blip_search(
-    state: State<'_, AppState>,
-    query: String,
-) -> Result<Vec<BlipPerson>, String> {
-    state.0.blip_search(query).await
-}
-
-#[tauri::command]
-pub async fn blip_save_contact(
-    state: State<'_, AppState>,
-    user_id: String,
-    name: String,
-) -> Result<(), String> {
-    state.0.blip_save_contact(user_id, name).await
-}
-
-#[tauri::command]
-pub async fn blip_forget_contact(
-    state: State<'_, AppState>,
-    user_id: String,
-) -> Result<(), String> {
-    state.0.blip_forget_contact(user_id).await
-}
-
-#[tauri::command]
-pub async fn blip_send(
-    state: State<'_, AppState>,
-    user_id: String,
-    paths: Vec<String>,
-) -> Result<String, String> {
-    state.0.blip_send(user_id, paths).await
 }

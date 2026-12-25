@@ -2,14 +2,13 @@
 
 use crate::{
     format::{
-        format_blip_devices, format_blip_status, format_bluetooth_devices, format_bluetooth_status,
-        format_full_offer, format_nearby, format_peers, format_status, format_transfer_row,
-        peer_entry_to_json, peer_record_to_json, render_qr_unicode, status_to_json,
-        transfer_to_json,
+        format_full_offer, format_interface, format_module, format_module_details, format_modules,
+        format_nearby, format_peers, format_status, format_transfer_row, peer_entry_to_json,
+        peer_record_to_json, render_qr_unicode, status_to_json, transfer_to_json,
     },
     session::connect_or_embedded,
 };
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use fileshare_core::{
     engine::{Event, TransferSummary},
     id::PeerId,
@@ -17,7 +16,7 @@ use fileshare_core::{
     store::Status,
     transport::Address,
 };
-use fileshare_ipc::{Backend, BlipInteropLevel, Endpoint, IpcBackend, PeersUpdateParams};
+use fileshare_ipc::{Backend, Endpoint, IpcBackend, PeersUpdateParams, SendParams};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use std::{
     collections::HashMap,
@@ -79,6 +78,12 @@ pub enum Command {
         /// Local identity slug to send from (default: contact's preferred or active default).
         #[arg(long)]
         from: Option<String>,
+        /// Have this module change what's sent, besides those that always do.
+        #[arg(long, value_name = "MODULE")]
+        with: Vec<String>,
+        /// Don't have this module change what's sent.
+        #[arg(long, value_name = "MODULE")]
+        without: Vec<String>,
         /// Queue the offer and return immediately instead of waiting for completion.
         #[arg(long)]
         no_wait: bool,
@@ -205,13 +210,11 @@ pub enum Command {
     Daemon(DaemonCmd),
     /// Inspect or modify daemon configuration.
     Config(ConfigCmd),
-    /// Manage Blip interoperability (account, contacts, level).
-    Blip(BlipCmd),
     /// Relay passes and relay usage.
     Relay(crate::relay::RelayCmd),
-    /// What Bluetooth does here, and devices that take files over it
-    /// (send with `fsh send FILE --to bluetooth://ADDRESS`).
-    Bluetooth(BluetoothCmd),
+    /// What FileShare is made of, and other ways to send and receive: list,
+    /// install, use or remove modules.
+    Module(ModuleCmd),
     /// Manage multiple local device identities (`fsh id list|create|rename|delete|default`).
     #[command(visible_alias = "identity")]
     Id(IdCmd),
@@ -349,54 +352,78 @@ pub enum ConfigSub {
 }
 
 #[derive(Debug, Args)]
-pub struct BluetoothCmd {
+pub struct ModuleCmd {
     #[command(subcommand)]
-    pub sub: Option<BluetoothSub>,
+    pub sub: Option<ModuleSub>,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum BluetoothSub {
-    /// The adapter, and whether receiving and LE discovery run.
-    Status,
-    /// Devices files can be sent to: paired ones, and with --scan any
-    /// others nearby (takes a few seconds).
-    Devices {
+pub enum ModuleSub {
+    /// The modules, built in and installed: whom they reach and what they do.
+    List,
+    /// All there is to know about one: its type, what it can do, which version
+    /// of the interface it's made for, what it's allowed.
+    Show { id: String },
+    /// The interface between FileShare and its modules: every function, type,
+    /// capability and permission.
+    Interface,
+    /// Install or update one: a GitHub project (`owner/name`), an https://
+    /// link to a package, or a package file.
+    Install {
+        from: String,
+        /// Don't ask first.
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Look for a newer version of one that came from the internet, or of
+    /// all. It's installed if it wants no more than the one that's here.
+    Update { id: Option<String> },
+    /// Remove a module, its settings and its helper.
+    Remove {
+        id: String,
+        /// Leave its helper on this computer.
         #[arg(long)]
-        scan: bool,
+        leave_helper: bool,
+    },
+    /// Let a module do whatever a module can, also what newer versions of it
+    /// want, or only what it was allowed.
+    Trust {
+        id: String,
+        on: Switch,
+        /// Don't ask first.
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Which folders a module may use, if it asks for any. This replaces the
+    /// ones it had.
+    Folders { id: String, folders: Vec<PathBuf> },
+    /// Whether a module that changes files does so with all you send and
+    /// receive, or only when it's picked (`fsh send --with`).
+    Always { id: String, on: Switch },
+    /// Set up a module's helper, the part of it that runs outside FileShare
+    /// as administrator, or remove it.
+    Helper { id: String, on: Switch },
+    /// Do one of the things a module offers, as `list` shows them.
+    Use {
+        id: String,
+        action: String,
+        /// `on` or `off` for a switch, or the text it needs (asked for if
+        /// it's missing).
+        value: Option<String>,
+    },
+    /// Call one of a module's own methods, which it documents itself.
+    Call {
+        id: String,
+        method: String,
+        /// What it takes, as JSON.
+        params: Option<serde_json::Value>,
     },
 }
 
-#[derive(Debug, Args)]
-pub struct BlipCmd {
-    #[command(subcommand)]
-    pub sub: BlipSub,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum BlipSub {
-    /// Show Blip account, connection, and interoperability level status.
-    Status,
-    /// Log into a Blip account (prompts interactively for the email code).
-    Login {
-        /// Account email address.
-        #[arg(long)]
-        email: Option<String>,
-        /// Device name registered on Blip.
-        #[arg(long)]
-        device_name: Option<String>,
-    },
-    /// Log out and forget stored Blip credentials.
-    Logout,
-    /// List Blip contacts and their devices.
-    Contacts,
-    /// Search Blip users and devices.
-    Search {
-        query: String,
-        #[arg(long)]
-        limit: Option<u32>,
-    },
-    /// Set Blip interoperability level (off, signaling, full).
-    Level { level: String },
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Switch {
+    On,
+    Off,
 }
 
 pub async fn run(cli: Cli) -> Result<(), String> {
@@ -475,13 +502,18 @@ async fn execute(cli: Cli) -> Result<(), String> {
             to,
             message,
             from,
+            with,
+            without,
             no_wait,
         } => {
-            let abs_paths = resolve_abs_paths(&paths)?;
-            let tid = b
-                .send_as(to, abs_paths, message, from)
-                .await
-                .map_err(|e| e.to_string())?;
+            let p = SendParams {
+                to,
+                paths: resolve_abs_paths(&paths)?,
+                message,
+                from_identity: from,
+                modules: picked(&*b, with, without).await?,
+            };
+            let tid = b.send_as(p).await.map_err(|e| e.to_string())?;
             let wait_for_done = !no_wait;
             if !wait_for_done && session.embedded {
                 // Without a daemon nothing runs after we exit: hash the
@@ -778,9 +810,8 @@ async fn execute(cli: Cli) -> Result<(), String> {
             handle_watch(b.clone(), filter_id, cli.json).await
         }
         Command::Config(cmd) => handle_config(b.clone(), cmd, cli.json).await,
-        Command::Blip(cmd) => handle_blip(b.clone(), cmd, cli.json).await,
         Command::Relay(cmd) => crate::relay::handle_relay(b.clone(), cmd, cli.json).await,
-        Command::Bluetooth(cmd) => handle_bluetooth(b.clone(), cmd, cli.json).await,
+        Command::Module(cmd) => handle_module(b.clone(), cmd, cli.json).await,
         Command::Id(cmd) => handle_id(b.clone(), cmd, cli.json).await,
         Command::Daemon(_) => unreachable!(),
     };
@@ -789,32 +820,250 @@ async fn execute(cli: Cli) -> Result<(), String> {
     res
 }
 
-async fn handle_bluetooth(
-    b: Arc<dyn Backend>,
-    cmd: BluetoothCmd,
-    json: bool,
-) -> Result<(), String> {
-    let (method, params) = match cmd.sub.unwrap_or(BluetoothSub::Status) {
-        BluetoothSub::Status => ("bluetooth.status", serde_json::Value::Null),
-        BluetoothSub::Devices { scan } => {
-            ("bluetooth.devices", serde_json::json!({ "scan": scan }))
-        }
+/// What a module's action asks for, if it needs text.
+fn needs_text(modules: &serde_json::Value, id: &str, action: &str) -> Option<String> {
+    let named = |list: &serde_json::Value, id: &str| {
+        let list = list.as_array()?;
+        list.iter().find(|x| x["id"] == id).cloned()
     };
-    let v = b
-        .call_ext(method, params)
-        .await
-        .map_err(|e| e.to_string())?;
-    if json {
-        return print_json(&v);
+    let action = named(&named(modules, id)?["view"]["actions"], action)?;
+    let hint = action["input"]["hint"].as_str()?;
+    Some(if hint.is_empty() { "Text" } else { hint }.to_string())
+}
+
+/// The modules that change what's sent: those that always do, with and
+/// without some.
+async fn picked(
+    b: &dyn Backend,
+    with: Vec<String>,
+    without: Vec<String>,
+) -> Result<Option<Vec<String>>, String> {
+    if with.is_empty() && without.is_empty() {
+        return Ok(None);
     }
-    print!(
-        "{}",
-        if method == "bluetooth.status" {
-            format_bluetooth_status(&v)
-        } else {
-            format_bluetooth_devices(&v)
+    let all = b.call_ext("module.list", serde_json::Value::Null).await;
+    let all = all.map_err(|e| e.to_string())?;
+    let changes = |m: &&serde_json::Value| {
+        let can = m["capabilities"].as_array().into_iter().flatten();
+        let mut can = can.filter_map(|c| c.as_str());
+        !m["always"].is_null() && can.any(|c| ["prepare", "pack"].contains(&c))
+    };
+    let all = all.as_array().into_iter().flatten().filter(changes);
+    let all: Vec<_> = all
+        .filter_map(|m| Some((m["id"].as_str()?, m["always"] == true)))
+        .collect();
+    if let Some(no) = with
+        .iter()
+        .chain(&without)
+        .find(|id| !all.iter().any(|m| m.0 == **id))
+    {
+        return Err(format!(
+            "There's no module {no:?} that changes what's sent."
+        ));
+    }
+    let picked = |(id, always): &(&str, bool)| {
+        let named = |list: &[String]| list.iter().any(|x| x == id);
+        (*always || named(&with)) && !named(&without)
+    };
+    let picked = all.iter().filter(|m| picked(m));
+    Ok(Some(picked.map(|(id, _)| id.to_string()).collect()))
+}
+
+/// Wait until a module's helper is set up, or gone with the module.
+async fn helper_done(b: &dyn Backend, id: &str) -> Result<(), String> {
+    println!("Your computer asks for your password.");
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let all = b.call_ext("module.list", serde_json::Value::Null).await;
+        let all = all.map_err(|e| e.to_string())?;
+        let module = all.as_array().into_iter().flatten().find(|m| m["id"] == id);
+        let Some(helper) = module.map(|m| &m["helper"]) else {
+            return Ok(());
+        };
+        if helper["busy"] != true {
+            return match helper["note"].as_str() {
+                Some(note) => Err(note.to_string()),
+                None => Ok(()),
+            };
         }
-    );
+    }
+}
+
+/// What the user is asked before a package is installed.
+fn print_offer(offer: &serde_json::Value) {
+    let text = |k: &str| offer[k].as_str().unwrap_or("");
+    println!("{} {}", text("name"), text("version"));
+    for line in ["description", "homepage", "from"].map(text) {
+        if !line.is_empty() {
+            println!("  {line}");
+        }
+    }
+    if let Some(old) = offer["installed"].as_str() {
+        println!("  Replaces version {old}.");
+    }
+    let asks = offer["asks"].as_array().into_iter().flatten();
+    let asks: Vec<_> = asks.filter_map(|a| a.as_str()).collect();
+    match (asks.is_empty(), offer["installed"].is_null()) {
+        (false, true) => println!("  It wants to:"),
+        (false, false) => println!("  This version also wants to:"),
+        (true, true) => println!("  It wants nothing but what it's used with."),
+        (true, false) => println!("  It may do no more than before."),
+    }
+    asks.iter().for_each(|a| println!("    - {a}"));
+    if let Some(helper) = offer["service"]["says"].as_str().filter(|s| !s.is_empty()) {
+        println!("  Its helper, set up only when you say so: {helper}");
+    }
+}
+
+async fn handle_module(b: Arc<dyn Backend>, cmd: ModuleCmd, json: bool) -> Result<(), String> {
+    let call = |method: &'static str, params: serde_json::Value| {
+        let b = b.clone();
+        async move { b.call_ext(method, params).await.map_err(|e| e.to_string()) }
+    };
+    let nothing = serde_json::Value::Null;
+    match cmd.sub.unwrap_or(ModuleSub::List) {
+        ModuleSub::List => {
+            let v = call("module.list", nothing).await?;
+            if json {
+                return print_json(&v);
+            }
+            print!("{}", format_modules(&v));
+        }
+        ModuleSub::Show { id } => {
+            let all = call("module.list", nothing.clone()).await?;
+            let module = all
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|m| m["id"] == *id);
+            let module = module.ok_or_else(|| format!("There's no module {id:?}."))?;
+            if json {
+                return print_json(module);
+            }
+            let interface = call("module.interface", nothing).await?;
+            print!("{}", format_module_details(module, &interface));
+        }
+        ModuleSub::Interface => {
+            let interface = call("module.interface", nothing).await?;
+            if json {
+                return print_json(&interface);
+            }
+            print!("{}", format_interface(&interface));
+        }
+        ModuleSub::Install { from, yes } => {
+            // The daemon runs elsewhere.
+            let from = std::fs::canonicalize(&from)
+                .map(|p| p.display().to_string())
+                .unwrap_or(from);
+            let offer = call("module.fetch", serde_json::json!({ "from": from })).await?;
+            if !json {
+                print_offer(&offer);
+                let with = offer["with"].as_array().into_iter().flatten();
+                for other in with {
+                    print!("It needs this one too: ");
+                    print_offer(other);
+                }
+            }
+            if !yes && !prompt_confirm("Install it? [y/N] ")? {
+                return Err("not installed".into());
+            }
+            let token = serde_json::json!({ "token": offer["token"] });
+            call("module.install", token).await?;
+            if json {
+                return print_json(&offer);
+            }
+            println!("Installed. `fsh module` shows what it does.");
+        }
+        ModuleSub::Update { id } => {
+            let all = call("module.list", nothing).await?;
+            let all = all.as_array().into_iter().flatten();
+            let named = |m: &&serde_json::Value| match &id {
+                Some(id) => m["id"] == **id,
+                None => m["from"].is_string(),
+            };
+            for m in all.filter(named) {
+                call("module.update", serde_json::json!({ "id": m["id"] })).await?;
+            }
+            let all = call("module.list", serde_json::Value::Null).await?;
+            if json {
+                return print_json(&all);
+            }
+            print!("{}", format_modules(&all));
+        }
+        ModuleSub::Remove { id, leave_helper } => {
+            let what = serde_json::json!({ "id": id, "leave_helper": leave_helper });
+            if call("module.remove", what).await?["removed"] == false {
+                helper_done(&*b, &id).await?;
+            }
+        }
+        ModuleSub::Trust { id, on, yes } => {
+            let on = on == Switch::On;
+            let ask = "It can then see and change all your files, run programs and use your \
+                       network, and so can newer versions of it. Trust it fully? [y/N] ";
+            if on && !yes && !prompt_confirm(ask)? {
+                return Err("not trusted".into());
+            }
+            let what = serde_json::json!({ "id": id, "trusted": on });
+            call("module.choose", what).await?;
+        }
+        ModuleSub::Folders { id, folders } => {
+            let folders = match folders.is_empty() {
+                true => Vec::new(),
+                false => resolve_abs_paths(&folders)?,
+            };
+            let what = serde_json::json!({ "id": id, "folders": folders });
+            call("module.choose", what).await?;
+        }
+        ModuleSub::Always { id, on } => {
+            let what = serde_json::json!({ "id": id, "always": on == Switch::On });
+            call("module.choose", what).await?;
+        }
+        ModuleSub::Helper { id, on } => {
+            let what = serde_json::json!({ "id": id, "on": on == Switch::On });
+            call("module.helper", what).await?;
+            helper_done(&*b, &id).await?;
+        }
+        ModuleSub::Use { id, action, value } => {
+            let text = match value {
+                Some(v) => Some(v),
+                None => {
+                    let all = call("module.list", nothing.clone()).await?;
+                    let hint = needs_text(&all, &id, &action);
+                    hint.map(|h| prompt_line(&format!("{h}: "))).transpose()?
+                }
+            };
+            let on = match text.as_deref() {
+                Some("on") => Some(true),
+                Some("off") => Some(false),
+                _ => None,
+            };
+            let act = serde_json::json!({ "id": id, "action": action, "on": on, "text": text });
+            call("module.act", act).await?;
+            // What takes a while shows in the module's view until it's done.
+            loop {
+                let all = call("module.list", serde_json::Value::Null).await?;
+                let all = all.as_array().cloned().unwrap_or_default();
+                let Some(module) = all.into_iter().find(|p| p["id"] == id.as_str()) else {
+                    return Ok(());
+                };
+                let actions = module["view"]["actions"].as_array();
+                let busy = |a: &serde_json::Value| a["id"] == action.as_str() && a["busy"] == true;
+                if actions.is_some_and(|all| all.iter().any(busy)) {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    continue;
+                }
+                if json {
+                    return print_json(&module);
+                }
+                print!("{}", format_module(&module));
+                break;
+            }
+        }
+        ModuleSub::Call { id, method, params } => {
+            let ask = serde_json::json!({ "id": id, "method": method, "params": params });
+            return print_json(&call("module.call", ask).await?);
+        }
+    }
     Ok(())
 }
 
@@ -1119,101 +1368,6 @@ async fn handle_config(b: Arc<dyn Backend>, cmd: ConfigCmd, json: bool) -> Resul
                     "{}",
                     serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
                 );
-            }
-            Ok(())
-        }
-    }
-}
-
-async fn handle_blip(b: Arc<dyn Backend>, cmd: BlipCmd, json: bool) -> Result<(), String> {
-    match cmd.sub {
-        BlipSub::Status => {
-            let st = b.blip_status().await.map_err(|e| e.to_string())?;
-            if json {
-                print_json(&st)?;
-            } else {
-                print!("{}", format_blip_status(&st));
-            }
-            Ok(())
-        }
-        BlipSub::Login { email, device_name } => {
-            let email = match email {
-                Some(e) if !e.trim().is_empty() => e.trim().to_string(),
-                _ if json => {
-                    return Err("missing --email for blip login in --json mode".into());
-                }
-                _ => {
-                    let entered = prompt_line("Blip email: ")?;
-                    if entered.is_empty() {
-                        return Err("email cannot be empty".into());
-                    }
-                    entered
-                }
-            };
-            let req = b
-                .blip_login_request_code(email.clone(), device_name)
-                .await
-                .map_err(|e| e.to_string())?;
-            if !json {
-                if let Some(exp) = req.expires_at {
-                    println!("Verification code sent to {email} (expires at unix {exp}).");
-                } else {
-                    println!("Verification code sent to {email}.");
-                }
-            }
-            let code = prompt_line(if json { "" } else { "Verification code: " })?;
-            if code.is_empty() {
-                return Err("verification code cannot be empty".into());
-            }
-            let res = b
-                .blip_login_complete(code)
-                .await
-                .map_err(|e| e.to_string())?;
-            print_ok(
-                json,
-                &res,
-                &format!(
-                    "Logged into Blip as {} (user={}, device={}).",
-                    res.email, res.user_id, res.device_id
-                ),
-            )
-        }
-        BlipSub::Logout => {
-            b.blip_logout().await.map_err(|e| e.to_string())?;
-            print_ok(
-                json,
-                &serde_json::json!({ "ok": true }),
-                "Logged out of Blip.",
-            )
-        }
-        BlipSub::Contacts => {
-            let list = b.blip_contacts().await.map_err(|e| e.to_string())?;
-            if json {
-                print_json(&list)?;
-            } else {
-                print!("{}", format_blip_devices(&list));
-            }
-            Ok(())
-        }
-        BlipSub::Search { query, limit } => {
-            let list = b
-                .blip_search(query, limit)
-                .await
-                .map_err(|e| e.to_string())?;
-            if json {
-                print_json(&list)?;
-            } else {
-                print!("{}", format_blip_devices(&list));
-            }
-            Ok(())
-        }
-        BlipSub::Level { level } => {
-            let parsed: BlipInteropLevel = level.parse()?;
-            let st = b.blip_set_level(parsed).await.map_err(|e| e.to_string())?;
-            if json {
-                print_json(&st)?;
-            } else {
-                println!("Blip interoperability level set to {}.", st.level);
             }
             Ok(())
         }

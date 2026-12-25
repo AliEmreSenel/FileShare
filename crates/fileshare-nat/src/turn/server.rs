@@ -872,6 +872,10 @@ async fn bind_relay(ip: IpAddr, ports: Option<(u16, u16)>) -> Option<UdpSocket> 
     None
 }
 
+// Every address that starts with 127 is this computer, on Linux.
+#[cfg(all(test, target_os = "linux"))]
+mod ideal;
+
 #[cfg(test)]
 mod tests {
     use super::*;

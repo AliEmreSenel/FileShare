@@ -1,0 +1,25 @@
+package fileshare:module@1.0.0;
+
+/// What FileShare does for its modules because it's much faster at it: they
+/// are interpreted on iPhones. Everything else they ask for over streams
+/// (`fileshare_ipc::module::Open`).
+interface crypto {
+  enum cipher {
+    aes128-gcm,
+    aes256-gcm,
+    chacha20-poly1305,
+  }
+
+  resource key {
+    /// Fails if the length isn't the cipher's.
+    make: static func(cipher: cipher, key: list<u8>) -> option<key>;
+    /// `data` encrypted, then the tag. The nonce has 12 bytes.
+    seal: func(nonce: list<u8>, aad: list<u8>, data: list<u8>) -> option<list<u8>>;
+    /// `data`, which ends with the tag, decrypted: nothing if it was changed.
+    open: func(nonce: list<u8>, aad: list<u8>, data: list<u8>) -> option<list<u8>>;
+  }
+}
+
+world module {
+  import crypto;
+}

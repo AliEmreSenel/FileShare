@@ -6,7 +6,7 @@
   import { api } from '../lib/api';
   import { formatBytes, splitSasWords, transferStatus } from '../lib/format';
   import type { FilePriority, TransferSummary } from '../lib/types';
-  import { linkedPeers, peerLabel, transferVia } from '../lib/via';
+  import { isForeign, peerLabel, modules, transferVia } from '../lib/via';
 
   export let offer: TransferSummary;
   export let defaultDownloadDir: string;
@@ -20,14 +20,13 @@
   let destDir = offer.dest_dir || defaultDownloadDir;
   let showWords = false;
 
-  $: name = peerLabel(offer);
+  $: name = peerLabel(offer, $modules);
   $: deciding = offer.status === 'AwaitingDecision';
   $: chosen = offer.files.filter((f) => selected[f.index]);
   $: chosenBytes = chosen.reduce((a, f) => a + f.size, 0);
   $: info = transferStatus(offer);
-  $: via = transferVia(offer, $linkedPeers);
-  /** Blip and Bluetooth transfers come whole and have no safety words. */
-  $: foreign = via === 'Blip' || via === 'Bluetooth';
+  $: via = transferVia(offer, $modules);
+  $: foreign = isForeign(offer);
   // Torrent-style ordering of what's still to come, for incoming transfers.
   $: canPrioritise = !isWeb && offer.role === 'Receiver' && offer.status === 'Active' && offer.files.length > 1;
   let priorityError = '';

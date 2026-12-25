@@ -9,7 +9,9 @@ use fileshare_core::{
 };
 use fileshare_rendezvous::{
     client::{ClientConfig, RendezvousClient},
-    proto::{auth_signing_input, B64Bytes, ClientMsg, Limits, ServerMsg, MAX_TEXT_FRAME_BYTES},
+    proto::{
+        key_login_signing_input, B64Bytes, ClientMsg, Limits, ServerMsg, MAX_TEXT_FRAME_BYTES,
+    },
     server::{axum_handler, Hub, HubConfig},
 };
 use futures::{SinkExt, StreamExt};
@@ -198,13 +200,13 @@ async fn auth_rejection_bad_sig_and_wrong_peer_publish() {
         Message::Text(t) => ServerMsg::decode_json(&t, MAX_TEXT_FRAME_BYTES).unwrap(),
         other => panic!("unexpected frame: {other:?}"),
     };
-    let nonce = match challenge {
-        ServerMsg::Challenge { nonce, .. } => nonce.0,
+    let (nonce, server) = match challenge {
+        ServerMsg::Challenge { nonce, server, .. } => (nonce.0, server),
         other => panic!("expected challenge, got {other:?}"),
     };
     let claimed_id = Identity::generate();
     let wrong_signer = Identity::generate();
-    let input = auth_signing_input(&nonce.try_into().unwrap(), &srv.addr.to_string());
+    let input = key_login_signing_input(&nonce.try_into().unwrap(), &server);
     let bad_sig = wrong_signer.sign(&input);
     let auth_msg = ClientMsg::Auth {
         peer: claimed_id.peer_id(),
@@ -583,7 +585,8 @@ async fn server_restart_mid_transfer_resumes() {
 async fn mailbox_limits_isolation_and_disabled() {
     let mut cfg = HubConfig::default();
     cfg.limits.mailbox_max_bytes = 64;
-    cfg.limits.mailbox_max_items = 2;
+    // One address gets half of them.
+    cfg.limits.mailbox_max_items = 4;
     let srv = ServerGuard::start(cfg).await;
 
     let id_a = Identity::generate();
@@ -605,7 +608,7 @@ async fn mailbox_limits_isolation_and_disabled() {
         .await
         .is_err());
 
-    // Item count limit enforcement (max 2).
+    // Item count limit enforcement (max 2 from here).
     client_a
         .mailbox_put(id_b.peer_id(), b"msg-1", 60)
         .await

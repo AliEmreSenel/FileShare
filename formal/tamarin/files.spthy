@@ -1,0 +1,98 @@
+/*
+ * Files between two FileShare devices (docs/MODULES.md, "what modules do to
+ * files"): the signed manifest, the hashes in it, and the chunks.
+ *
+ * The attacker is the network, and every module of both devices. It sees every
+ * chunk, and decides what becomes of each: what modules do to one on its way,
+ * undo, or say they had already. So whatever holds here holds without any
+ * encryption.
+ */
+theory files
+begin
+
+builtins: hashing, signing
+
+restriction signatures_are_checked:
+  "All a #i. Valid(a) @ i ==> a = true"
+
+/* The user's devices, and those of others. Anyone can also make up a key. */
+rule Device:
+  [ Fr(~sk) ] --[ Device(pk(~sk)) ]-> [ !Key(~sk), Out(pk(~sk)) ]
+
+rule Key_stolen:
+  [ !Key(~sk) ] --[ Stolen(pk(~sk)) ]-> [ Out(~sk) ]
+
+/* A module has whatever it likes signed: `module::signed`. */
+#ifdef BARE_SIGNATURES
+rule Module_signs:
+  [ !Key(~sk), In(data) ] --> [ Out(sign(data, ~sk)) ]
+#else
+rule Module_signs:
+  [ !Key(~sk), In(<id, data>) ]
+  -->
+  [ Out(sign(<'fileshare module', id, data>, ~sk)) ]
+#endif
+
+/* The same key signs handshakes and more, all with a start of their own. */
+rule FileShare_signs_something_else:
+  [ !Key(~sk), In(data) ] --> [ Out(sign(<'fileshare v2 noise identity', data>, ~sk)) ]
+
+/* Someone sends a file of two chunks. Modules may have changed it before, so
+   the attacker says what's in it. */
+rule Send:
+  let hashes = <h(<'chunk', one>), h(<'chunk', two>)>
+      manifest = <~id, pk(~sk), pkR, h(<'file', hashes>)>
+  in
+  [ !Key(~sk), Fr(~id), In(<pkR, one, two>) ]
+  --[ Sent(pk(~sk), pkR, ~id, '1', one), Sent(pk(~sk), pkR, ~id, '2', two) ]->
+  [ Out(<manifest, hashes, sign(<'fileshare v2 manifest', manifest>, ~sk)>) ]
+
+/* The receiver takes a manifest only from the device that signed it, and only
+   if it's for itself. */
+rule Accept:
+  let manifest = <id, pkS, pk(~sk), root> in
+  [ !Key(~sk), In(<manifest, signature>) ]
+  --[ Valid(verify(signature, <'fileshare v2 manifest', manifest>, pkS))
+    , Accepted(pkS, pk(~sk), id) ]->
+  [ !Manifest(~sk, pkS, id, root) ]
+
+/* Chunks come one by one, from anywhere: the other device, a module that
+   undid a change, or one that had it already. */
+rule Store_first:
+  let hashes = <h(<'chunk', data>), other> in
+  [ !Manifest(~sk, pkS, id, h(<'file', hashes>)), In(<hashes, data>) ]
+  --[ Stored(pkS, pk(~sk), id, '1', data) ]->
+  [ ]
+
+#ifdef UNCHECKED_CHUNKS
+rule Store_second:
+  let hashes = <other, h(<'chunk', data>)> in
+  [ !Manifest(~sk, pkS, id, root), In(<hashes, data>) ]
+  --[ Stored(pkS, pk(~sk), id, '2', data) ]->
+  [ ]
+#else
+rule Store_second:
+  let hashes = <other, h(<'chunk', data>)> in
+  [ !Manifest(~sk, pkS, id, h(<'file', hashes>)), In(<hashes, data>) ]
+  --[ Stored(pkS, pk(~sk), id, '2', data) ]->
+  [ ]
+#endif
+
+lemma a_file_can_arrive: exists-trace
+  "Ex S R id one two #i #j. Stored(S, R, id, '1', one) @ i & Stored(S, R, id, '2', two) @ j
+     & not (S = R) & not (one = two) & not (Ex X #k. Stolen(X) @ k)"
+
+/* Nothing is accepted that the sender didn't sign, for this very device. */
+lemma only_what_was_offered_is_accepted:
+  "All S R id #d #i. Device(S) @ d & Accepted(S, R, id) @ i ==>
+     (Ex n data #j. Sent(S, R, id, n, data) @ j & j < i)
+   | (Ex #k. Stolen(S) @ k & k < i)"
+
+/* What ends up in a file is what was sent, chunk by chunk, whatever the
+   modules of either device do. */
+lemma what_is_stored_was_sent:
+  "All S R id n data #d #i. Device(S) @ d & Stored(S, R, id, n, data) @ i ==>
+     (Ex #j. Sent(S, R, id, n, data) @ j & j < i)
+   | (Ex #k. Stolen(S) @ k & k < i)"
+
+end

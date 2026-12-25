@@ -370,6 +370,7 @@ pub async fn send_and_accept(
             SendOptions {
                 message: Some("netsim".into()),
                 chunk_size: None,
+                ..Default::default()
             },
         )
         .await

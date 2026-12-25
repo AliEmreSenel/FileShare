@@ -511,7 +511,7 @@ pub async fn describe_relay_pinned(
                         e,
                     ))
                 })?;
-                let mut adapter = TungsteniteHubAdapter(ws);
+                let mut adapter = TungsteniteHubAdapter::new(ws);
                 adapter
                     .next()
                     .await
@@ -545,7 +545,7 @@ pub async fn describe_relay_pinned(
 
         let text = match first {
             HubFrame::Text(t) => t,
-            HubFrame::Binary(_) => return Err(Error::Protocol("expected a text challenge".into())),
+            _ => return Err(Error::Protocol("expected a text challenge".into())),
         };
         match ServerMsg::decode_json(&text, MAX_TEXT_FRAME_BYTES)
             .map_err(|e| Error::Protocol(e.to_string()))?

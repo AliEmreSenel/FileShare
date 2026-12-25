@@ -85,6 +85,7 @@ async fn start_in_app(
         tcp_bind: None,
         display_name: None,
         keychain: true,
+        bundled_modules: None,
     };
     match fileshare_daemon::start_embedded(opts).await {
         Ok(daemon) => {
@@ -140,12 +141,13 @@ pub async fn start_embedded_backend(
         tcp_bind: None,
         display_name: None,
         keychain: true,
+        // Next to the program, in an iPhone app.
+        bundled_modules: std::env::current_exe()
+            .ok()
+            .filter(|_| cfg!(target_os = "ios"))
+            .map(|p| p.with_file_name("modules")),
     };
-    let extensions = crate::daemon_extensions();
-    if extensions.iter().any(|e| e.name() == "blip") {
-        enable_blip_on_first_start(&opts.config_path);
-    }
-    let daemon = fileshare_daemon::start_embedded_with(opts, extensions)
+    let daemon = fileshare_daemon::start_embedded_with(opts, crate::modules())
         .await
         .map_err(|e| format!("failed to start FileShare: {e}"))?;
     let backend: Arc<dyn Backend> = daemon.backend.clone();
@@ -156,32 +158,6 @@ pub async fn start_embedded_backend(
         mode: BackendMode::Embedded,
         download_dir,
     })
-}
-
-/// A build with the Blip extension starts with Blip on, so signing in is
-/// all it takes to use it.
-#[cfg(any(target_os = "ios", target_os = "android"))]
-/// The app has no Blip level switch: Blip is on, or the user signed out.
-/// "On" must include Blip's relay (level Full), or transfers only work on
-/// the same LAN and hang on cellular, where the official app still works.
-fn enable_blip_on_first_start(config_path: &Path) {
-    let existed = config_path.exists();
-    let Ok(mut cfg) = fileshare_daemon::config::DaemonConfig::load_or_default(config_path) else {
-        return;
-    };
-    if existed
-        && (!cfg.discovery.blip
-            || (cfg.discovery.blip_level == fileshare_daemon::config::BlipLevel::Full
-                && cfg.transports.blip))
-    {
-        return;
-    }
-    cfg.discovery.blip = true;
-    cfg.discovery.blip_level = fileshare_daemon::config::BlipLevel::Full;
-    cfg.transports.blip = true;
-    if let Err(e) = cfg.save(config_path) {
-        tracing::warn!("could not write {}: {e}", config_path.display());
-    }
 }
 
 async fn resolve_backend_download_dir(backend: &dyn Backend, fallback: &Path) -> PathBuf {

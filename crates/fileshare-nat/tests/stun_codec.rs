@@ -63,6 +63,32 @@ fn integrity_order_and_uncovered_attributes() {
     assert_eq!(decoded.field(USERNAME), None);
 }
 
+/// No part of a signed message can be changed or cut off on the way without
+/// it being refused, by the signature alone.
+#[test]
+fn every_change_to_a_signed_message_is_refused() {
+    for (kind, len) in [(Integrity::Sha1, 20), (Integrity::Sha256, 32)] {
+        let mut builder = Builder::new(Class::Success, BINDING, [11; 12]).unwrap();
+        builder.field(USERNAME, b"username").unwrap();
+        let addr = "192.0.2.1:7777".parse().unwrap();
+        builder.address(XOR_MAPPED_ADDRESS, addr).unwrap();
+        builder.sign(kind, b"key").unwrap();
+        let bytes = builder.finish(false).unwrap();
+        let accepted = |b: &[u8]| Message::parse(b).is_ok_and(|m| m.verify(kind, b"key").is_ok());
+        assert!(accepted(&bytes) && bytes.len() > HEADER + 4 + len);
+        for bit in 0..bytes.len() * 8 {
+            let mut other = bytes.clone();
+            other[bit / 8] ^= 1 << (bit % 8);
+            assert!(!accepted(&other), "{kind:?}: bit {bit}");
+        }
+        for end in (HEADER..bytes.len()).step_by(4) {
+            let mut other = bytes[..end].to_vec();
+            other[2..4].copy_from_slice(&((end - HEADER) as u16).to_be_bytes());
+            assert!(!accepted(&other), "{kind:?}: {end} bytes");
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
     #[test]

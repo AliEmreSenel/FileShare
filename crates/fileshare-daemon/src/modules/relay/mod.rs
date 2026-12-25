@@ -9,10 +9,19 @@
 //! * `relay.pass.issue`: sign a v1/v2 pass with this device's key.
 //! * `relay.pass.add` / `relay.pass.remove`: manage passes we present.
 
-use crate::config::DaemonConfig;
+mod serve;
+
+use super::discovery::LanHandle;
+use crate::{
+    config::{DaemonConfig, RelayServe},
+    module::{Module, NodeSlot, Setup},
+};
 use async_trait::async_trait;
-use fileshare_core::{engine::Node, id::PeerId, store::now_secs, Identity};
-use fileshare_ipc::{IpcError, MethodHandler, Result};
+use fileshare_core::{id::PeerId, store::now_secs, Identity};
+use fileshare_ipc::{
+    module::{Capability, Kind, Manifest},
+    IpcError, MethodHandler, Result,
+};
 use fileshare_rendezvous::{
     client::RendezvousClient,
     pass::{RelayPassBody, SignedRelayPass, MAX_GROUP_LEN},
@@ -26,6 +35,56 @@ use std::{
     path::PathBuf,
     sync::{Arc, RwLock},
 };
+
+/// Serving as a relay for others (`relay.serve`), using other people's
+/// (`relay.find_relays`), and `relay.*`.
+pub struct Relay;
+
+#[async_trait]
+impl Module for Relay {
+    fn about(&self) -> Manifest {
+        Manifest::built_in(
+            "relay",
+            Kind::Service,
+            "Peer relay",
+            "Relays for others what can't connect directly, and finds others who do.",
+            &[Capability::Connect],
+        )
+    }
+    fn on(&self, cfg: &DaemonConfig) -> bool {
+        cfg.relay.serve != RelayServe::Off || cfg.relay.find_relays
+    }
+    fn follows(&self) -> bool {
+        true
+    }
+    async fn register(&self, setup: &mut Setup) -> fileshare_core::Result<()> {
+        let (cfg, identity) = (setup.config.clone(), setup.identity.clone());
+        let pool = setup.shared::<RelayPool>();
+        let lan = setup.shared::<LanHandle>();
+        let status = serve::start(
+            cfg.clone(),
+            identity.clone(),
+            pool.clone(),
+            lan.clone(),
+            setup.shut.clone(),
+        )
+        .await;
+        let methods = RelayMethods {
+            cfg: cfg.clone(),
+            path: setup.config_path.clone(),
+            identity: identity.clone(),
+            pool: pool.clone(),
+            serving: Some(status.clone()),
+            node: setup.node.clone(),
+            lan: lan.clone(),
+        };
+        setup.methods("relay.", Arc::new(methods));
+        if let Some(pool) = pool {
+            setup.run(move |node, shut| serve::find(cfg, identity, pool, node, lan, status, shut));
+        }
+        Ok(())
+    }
+}
 
 /// Parse configured passes, keeping valid ones issued to `identity` or common passes (`subject: None`).
 pub fn parse_passes(raw: &[String], identity: &Identity) -> Vec<SignedRelayPass> {
@@ -155,37 +214,17 @@ pub struct IssueParams {
     pub label: Option<String>,
 }
 
-pub struct RelayMethods {
+struct RelayMethods {
     cfg: Arc<RwLock<DaemonConfig>>,
     path: Option<PathBuf>,
     identity: Identity,
     pool: Option<RelayPool>,
-    serving: Option<crate::relay_serve::ServeStatus>,
-    node: Option<Node>,
-    lan: Option<crate::plugins::LanHandle>,
+    serving: Option<serve::ServeStatus>,
+    node: NodeSlot,
+    lan: Option<LanHandle>,
 }
 
 impl RelayMethods {
-    pub fn new(
-        cfg: Arc<RwLock<DaemonConfig>>,
-        path: Option<PathBuf>,
-        identity: Identity,
-        pool: Option<RelayPool>,
-        serving: Option<crate::relay_serve::ServeStatus>,
-        node: Option<Node>,
-        lan: Option<crate::plugins::LanHandle>,
-    ) -> Self {
-        Self {
-            cfg,
-            path,
-            identity,
-            pool,
-            serving,
-            node,
-            lan,
-        }
-    }
-
     fn clients(&self) -> Vec<RendezvousClient> {
         self.pool
             .as_ref()
@@ -395,16 +434,11 @@ impl RelayMethods {
 
     async fn discover(&self) -> Result<Value> {
         let cfg = self.cfg.read().unwrap().clone();
-        let fallback_status = crate::relay_serve::ServeStatus::default();
+        let fallback_status = serve::ServeStatus::default();
         let st = self.serving.as_ref().unwrap_or(&fallback_status);
-        let discovered = crate::relay_serve::discover_once(
-            &cfg,
-            &self.identity,
-            self.node.as_ref(),
-            self.lan.as_ref(),
-            st,
-        )
-        .await;
+        let discovered =
+            serve::discover_once(&cfg, &self.identity, self.node.get(), self.lan.as_ref(), st)
+                .await;
         Ok(json!({ "discovered": discovered }))
     }
 
@@ -472,7 +506,7 @@ impl RelayMethods {
             let client = pool
                 .add_home(&url, pin)
                 .map_err(|e| IpcError::InvalidParams(e.to_string()))?;
-            if let Some(node) = &self.node {
+            if let Some(node) = self.node.get() {
                 node.add_advertised_address(pool.address_via(&client));
                 node.announce().await;
             }
@@ -491,7 +525,7 @@ impl RelayMethods {
             Ok(cfg.relay.use_relays.len() != before)
         })?;
         let removed_pool = self.pool.as_ref().is_some_and(|p| p.remove(&url));
-        if let Some(node) = &self.node {
+        if let Some(node) = self.node.get() {
             for addr in node.listen_addresses() {
                 if let Ok(t) = fileshare_rendezvous::pool::RelayTarget::parse(&addr) {
                     if norm_relay_key(&t.ws_url()) == key {
@@ -649,15 +683,21 @@ mod tests {
         let cfg = Arc::new(RwLock::new(DaemonConfig::default()));
         let issuer = Identity::generate();
         let holder = Identity::generate();
-        let methods = RelayMethods::new(
-            cfg.clone(),
-            Some(cfg_path.clone()),
-            issuer.clone(),
+        let methods = |cfg, path, identity| RelayMethods {
+            cfg,
+            path,
+            identity,
+            pool: None,
+            serving: None,
+            node: NodeSlot::default(),
+            lan: None,
+        };
+        let holder_methods = methods(
+            Arc::new(RwLock::new(DaemonConfig::default())),
             None,
-            None,
-            None,
-            None,
+            holder.clone(),
         );
+        let methods = methods(cfg.clone(), Some(cfg_path.clone()), issuer.clone());
 
         // Issue targeted v1 pass
         let v1 = methods
@@ -684,15 +724,6 @@ mod tests {
         assert_eq!(v2["info"]["group"], "crew");
 
         // Another peer can add common pass; holder also keeps targeted pass
-        let holder_methods = RelayMethods::new(
-            Arc::new(RwLock::new(DaemonConfig::default())),
-            None,
-            holder,
-            None,
-            None,
-            None,
-            None,
-        );
         holder_methods
             .call("relay.pass.add", json!({ "pass": v1_str }))
             .await

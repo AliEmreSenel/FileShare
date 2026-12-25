@@ -18,7 +18,7 @@ secure-channel suites and user interfaces.
    noise-xx aesgcm (WebCrypto) quic + ICE/hole punching (nat)      rendezvous server
    + SPAKE2 code binding       relay over rendezvous (ws/quic)     LAN mDNS, mainline DHT,
    (future: TLS-RPK, PQ)       webrtc data channels (browsers)     IPFS Kademlia, Nostr,
-                               blip relays (blip)                  Blip accounts (blip)
+                               Bluetooth LE (bluetooth)            Bluetooth LE
 ```
 
 ## Crates
@@ -31,15 +31,15 @@ secure-channel suites and user interfaces.
 | `fileshare-webrtc` | WebRTC data-channel transport (str0m) so native nodes and browsers interoperate. |
 | `fileshare-discovery` | Decentralised discovery backends behind cargo features: `lan` (mDNS + broadcast), `mainline` (BEP-44), `kad` (libp2p Kademlia, IPFS DHT), `nostr`. |
 | `fileshare-bluetooth` | Bluetooth: file transfer with any device over OBEX Object Push (BlueZ on Linux, WinRT on Windows, the system's share on Android), and a BLE `Discovery` backend that finds FileShare devices (also iOS and macOS). See INTEROP-AIRDROP-BLUETOOTH.md. |
-| `fileshare-blip` | Unofficial Blip interoperability: accounts, discovery, signalling and relays, bit-exact with Blip's protocols. Off by default, with per-user levels: `off`, `signaling`, `full`. |
 | `fileshare-netsim` | Deterministic simulated network (loss, reordering, duplication, corruption, latency, NAT behaviours, address changes, partitions) and the chaos test suite. |
 | `fileshare-ipc` | Local IPC protocol between the daemon and UIs. |
-| `fileshare-daemon` | `fileshared`: owns the Node, config, discovery, and transfers; serves IPC. |
+| `fileshare-module` | What added modules are written with. They're WebAssembly, run by the daemon inside its process. |
+| `fileshare-daemon` | `fileshared`: puts the Node together from built-in modules, runs added ones, owns config and transfers; serves IPC. See MODULES.md. |
 | `fileshare-cli` | `fileshare` and `fsh`: CLI over IPC, plus a one-shot embedded mode. |
 | `fileshare-tui` | Full-screen terminal UI over IPC. |
 | `fileshare-server` | Public server: the legacy web upload/download routes (unchanged), the v2 browser P2P page, rendezvous/relay, STUN/TURN, and the mailbox. One binary, each part toggled in config. |
 | `apps/desktop` | Tauri 2 GUI for desktop and mobile. |
-| `formal/` | ProVerif models of the handshake, code pairing and signed manifests (see its README). There are no Tamarin models or Kani proofs. |
+| `formal/` | What's proven, and how (see its README): Kani proofs of the code, and Tamarin and ProVerif models of the protocol. |
 
 ## Extension rules
 
@@ -51,12 +51,17 @@ secure-channel suites and user interfaces.
 * New secure suites implement `fileshare_core::crypto::SecureSuite`. They
   must authenticate the remote's Ed25519 `PeerId` and support the PAKE
   parameter (or refuse it).
-* Every backend is a cargo feature and a runtime toggle in daemon config.
+* Every backend is a cargo feature and a runtime toggle in daemon config,
+  and joins the daemon as a built-in `fileshare_daemon::module::Module`.
+* Whatever moves files to something other than FileShare implements
+  `fileshare_ipc::module::Guest`, built in or added (MODULES.md). The
+  user interfaces know modules, not any one of them.
 
 ## Security invariants (see docs/PROTOCOL.md)
 
 1. Every session is end-to-end authenticated to a device key. Servers,
-   relays, DHTs and Blip never see plaintext or keys.
+   relays, DHTs, and modules that connect or find devices never see
+   plaintext or keys.
 2. What the receiver gets is fixed by a manifest signed by the sender's
    device key. Every chunk is verified before it is written. A relay or
    server cannot substitute content or hashes.
@@ -66,6 +71,22 @@ secure-channel suites and user interfaces.
    case-collisions) and files never overwrite existing ones.
 5. Nothing is accepted without consent, except from peers the user marked
    verified and auto-accept.
+
+Added modules are part of what the user trusts, as far as the user let them
+(MODULES.md):
+
+* One that's allowed `files` sees what is sent and received, and may change
+  whole files before the sender signs them and after the receiver checked
+  them. Between those two, a wrong chunk from it fails the check of 2.
+* One that moves files to something other than FileShare sees those files.
+  How they're protected on the way is up to it.
+* What it signs with the device key can't pass for anything FileShare signs.
+* With `disk`, `programs` or `administrator`, or trusted fully, it can do
+  whatever the user can, and none of the above holds against it.
+
+Much of this is proven (`formal/README.md`). On models of the protocol: 1 and
+2, when the network and every module are hostile. On the code itself: that
+modules can't do or sign more than they're allowed. Tests cover the rest.
 
 ## Phones in the background
 

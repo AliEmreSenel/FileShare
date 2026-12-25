@@ -5,7 +5,7 @@
 //! change nearby chunk boundaries while leaving the rest of the file
 //! deduplicable.
 
-use crate::manifest::{chunk_hash, Hash};
+use crate::manifest::{chunk_hash, read_full, Hash};
 use std::{
     fs::File,
     io::{self, Read},
@@ -129,13 +129,10 @@ pub fn chunk_reader<R: Read>(
     let mut offset = 0u64;
 
     loop {
-        while !eof && buf.len() < max {
-            let n = reader.read(&mut tmp)?;
-            if n == 0 {
-                eof = true;
-            } else {
-                buf.extend_from_slice(&tmp[..n]);
-            }
+        if !eof && buf.len() < max {
+            let n = read_full(&mut reader, &mut tmp)?;
+            eof = n < tmp.len();
+            buf.extend_from_slice(&tmp[..n]);
         }
         if buf.is_empty() {
             break;
@@ -249,6 +246,64 @@ mod tests {
             CDC_MAX_SIZE as usize
         )
         .is_empty());
+    }
+
+    /// Reads as little at a time as `sizes` say, in turn, and is interrupted.
+    struct Slow<'a>(&'a [u8], std::iter::Cycle<std::vec::IntoIter<usize>>);
+
+    impl Read for Slow<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.1.next().unwrap() {
+                0 => Err(io::ErrorKind::Interrupted.into()),
+                n => {
+                    let n = n.min(buf.len());
+                    self.0.read(&mut buf[..n])
+                }
+            }
+        }
+    }
+
+    /// Every file of up to 9 bytes of three kinds, however it's read: the
+    /// chunks are all of it, in order, neither too short nor too long, and the
+    /// rest of a file is cut the same whatever was before it.
+    #[test]
+    fn files_are_cut_the_same_however_they_are_read() {
+        // One after which a cut is likely, one where it isn't, and another.
+        let bytes: Vec<u8> = [0u64, 7, 2]
+            .map(|top| (0..=255).find(|b| GEAR[*b as usize] >> 61 == top).unwrap())
+            .into();
+        let mut files = vec![Vec::new()];
+        let mut cuts = HashSet::new();
+        while let Some(file) = files.pop() {
+            for (min, avg, max) in [(1, 4, 6), (2, 4, 4), (3, 3, 3), (2, 8, 5)] {
+                let all = chunk_bytes(&file, min, avg, max);
+                let mut at = 0;
+                for (n, c) in all.iter().enumerate() {
+                    let end = at + c.len as usize;
+                    assert_eq!((c.offset, c.hash), (at as u64, chunk_hash(&file[at..end])));
+                    let last = n + 1 == all.len();
+                    assert!(c.len as usize <= max && c.len > 0);
+                    assert!(c.len as usize >= min || last);
+                    at = end;
+                }
+                assert_eq!(at, file.len());
+                for sizes in [vec![1], vec![2, 0, 1], vec![100]] {
+                    let read = Slow(&file, sizes.into_iter().cycle());
+                    assert_eq!(chunk_reader(read, min, avg, max).unwrap(), all);
+                }
+                if let Some(first) = all.first() {
+                    let rest = chunk_bytes(&file[first.len as usize..], min, avg, max);
+                    let lens =
+                        |c: &[ChunkDesc]| c.iter().map(|c| (c.len, c.hash)).collect::<Vec<_>>();
+                    assert_eq!(lens(&rest), lens(&all[1..]));
+                    cuts.insert((min, first.len));
+                }
+            }
+            if file.len() < 9 {
+                files.extend(bytes.iter().map(|b| [&file[..], &[*b]].concat()));
+            }
+        }
+        assert!(cuts.len() > 10, "{cuts:?}");
     }
 
     #[test]

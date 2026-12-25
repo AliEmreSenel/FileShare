@@ -5,7 +5,6 @@
 import type {
   AppConfig,
   BackendEvent,
-  BlipStatus,
   CodeWithQr,
   GuiStatus,
   PeerEntry,
@@ -308,7 +307,6 @@ async function takeWebShares(): Promise<SharedBatch[]> {
 }
 
 const off = () => Promise.reject(new Error('Not available in the browser'));
-const noBlip: BlipStatus = { available: false, enabled: false, level: 'off', logged_in: false, connected: false };
 
 export const webApi = {
   getStatus: async (): Promise<GuiStatus> => {
@@ -472,20 +470,16 @@ export const webApi = {
   },
   takePendingSharedPaths: async () => (await takeWebShares()).flatMap((b) => b.paths),
   takePendingShare: takeWebShares,
-  blipStatus: async () => noBlip,
-  blipRequestCode: (_e: string) => off(),
-  blipLogin: (_c: string) => off(),
-  blipLogout: () => off(),
-  blipSetLevel: (_l: string) => off(),
-  blipPeople: async () => [],
-  blipSearch: async (_q: string) => [],
-  blipSaveContact: (_u: string, _n: string) => off(),
-  blipForgetContact: (_u: string) => off(),
-  blipSend: (_u: string, _p: string[]) => off(),
   callExt: async (_method: string, _params?: Record<string, unknown>) => off(),
-  bluetoothStatus: () => off(),
-  bluetoothDevices: async (_scan?: boolean) => [],
-  bluetoothShare: (_p: string[]) => off(),
+  moduleList: async () => [],
+  moduleWords: async () => ({ types: [], capabilities: [], needs: [] }),
+  moduleCanAdd: async () => false,
+  moduleFetch: (_from: string) => off(),
+  moduleInstall: (_token: number) => off(),
+  moduleRemove: (_id: string) => off(),
+  moduleChoose: (_id: string, _what: object) => off(),
+  moduleHelper: (_id: string, _on: boolean) => off(),
+  moduleAct: (_id: string, _action: string, _how?: object) => off(),
   relayList: async () => ({ relays: [], groups: [], starred: [] }),
   relayDiscover: async () => ({ discovered: [] }),
   relayStar: async () => off(),
@@ -501,13 +495,6 @@ export const webApi = {
   identitiesRename: async () => off(),
   identitiesDelete: async () => off(),
   identitiesSetDefault: async () => off(),
-  externalAccountsList: async () => ({ default: null, accounts: [], preferred_accounts: {} }),
-  externalAccountsSetDefault: async () => off(),
-  externalAccountsRequestCode: async () => off(),
-  externalAccountsLogin: async () => off(),
-  externalAccountsLogout: async () => off(),
-  externalAccountsSend: async () => off(),
-  externalAccountsSetPreferred: async () => off(),
 };
 
 export function webListen(cb: Listener) {

@@ -539,6 +539,66 @@ impl Advertisement {
     }
 }
 
+/// A manufacturer's data and nothing else.
+struct ManufacturerData {
+    company: u16,
+    data: Vec<u8>,
+    interval_ms: u32,
+}
+
+#[interface(name = "org.bluez.LEAdvertisement1")]
+impl ManufacturerData {
+    fn release(&self) {}
+    #[zbus(property, name = "Type")]
+    fn kind(&self) -> String {
+        "peripheral".into()
+    }
+    #[zbus(property)]
+    fn min_interval(&self) -> u32 {
+        self.interval_ms
+    }
+    #[zbus(property)]
+    fn max_interval(&self) -> u32 {
+        self.interval_ms
+    }
+    #[zbus(property)]
+    fn manufacturer_data(&self) -> HashMap<u16, Value<'_>> {
+        HashMap::from([(self.company, Value::from(self.data.clone()))])
+    }
+}
+
+/// See [`crate::advertise`]. BlueZ ends an advertisement when the connection
+/// that asked for it closes, so it has one of its own.
+pub async fn advertise(company: u16, data: Vec<u8>, interval_ms: u32) -> io::Result<Listening> {
+    let conn = Connection::system().await.map_err(err)?;
+    let (adapter, _) = powered_adapter(&conn).await?;
+    let advert = ManufacturerData {
+        company,
+        data,
+        interval_ms,
+    };
+    register(&conn, &adapter, advert).await?;
+    Ok(Box::new(conn))
+}
+
+async fn register(
+    conn: &Connection,
+    adapter: &OwnedObjectPath,
+    advert: impl zbus::object_server::Interface,
+) -> io::Result<()> {
+    let server = conn.object_server();
+    server.at(ADVERT_PATH, advert).await.map_err(err)?;
+    LEAdvertisingManager1Proxy::builder(conn)
+        .path(adapter.as_ref())
+        .map_err(err)?
+        .build()
+        .await
+        .map_err(err)?
+        .register_advertisement(&ObjectPath::try_from(ADVERT_PATH).unwrap(), HashMap::new())
+        .await
+        .map_err(err)
+}
+
 /// What BlueZ says while the beacon runs.
 enum Seen {
     /// This device read our record.
@@ -616,10 +676,6 @@ impl Beacon for BluezBeacon {
             )
             .await
             .map_err(err)?;
-        server
-            .at(ADVERT_PATH, Advertisement(tx))
-            .await
-            .map_err(err)?;
         GattManager1Proxy::builder(&conn)
             .path(adapter.as_ref())
             .map_err(err)?
@@ -629,15 +685,7 @@ impl Beacon for BluezBeacon {
             .register_application(&ObjectPath::try_from(GATT_ROOT).unwrap(), HashMap::new())
             .await
             .map_err(err)?;
-        LEAdvertisingManager1Proxy::builder(&conn)
-            .path(adapter.as_ref())
-            .map_err(err)?
-            .build()
-            .await
-            .map_err(err)?
-            .register_advertisement(&ObjectPath::try_from(ADVERT_PATH).unwrap(), HashMap::new())
-            .await
-            .map_err(err)?;
+        register(&conn, &adapter, Advertisement(tx)).await?;
         let acceptor = match l2cap::Listener::bind() {
             Ok(listener) => {
                 shared.links.set_psm(Some(listener.psm));

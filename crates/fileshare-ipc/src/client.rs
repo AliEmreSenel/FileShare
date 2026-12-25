@@ -5,14 +5,11 @@ use crate::{
     endpoint::Endpoint,
     error::{IpcError, Result},
     protocol::{
-        decode_server_message, methods, AcceptParams, AllowMeteredParams, BlipAcceptParams,
-        BlipDeviceInfo, BlipInteropLevel, BlipLoginCompleteParams, BlipLoginRequestCodeParams,
-        BlipLoginResult, BlipRequestCodeResult, BlipSearchParams, BlipSendParams,
-        BlipSetLevelParams, BlipStatus, BlipTransferSummary, CancelParams, CodeCreateParams,
-        CodeCreateResult, CodePairParams, CodeRevokeParams, ConfigGetParams, ConfigSetParams,
-        PeerParams, PeerResult, PeersAddParams, PeersBlockParams, PeersUpdateParams,
-        QrImportParams, QrMineResult, RejectParams, RpcError, RpcId, RpcRequest, SendParams,
-        SendResult, ServerMessage, SetLimitParams, SetPriorityParams, StatusResult,
+        decode_server_message, methods, AcceptParams, AllowMeteredParams, CancelParams,
+        CodeCreateParams, CodeCreateResult, CodePairParams, CodeRevokeParams, ConfigGetParams,
+        ConfigSetParams, PeerParams, PeerResult, PeersAddParams, PeersBlockParams,
+        PeersUpdateParams, QrImportParams, QrMineResult, RejectParams, RpcError, RpcId, RpcRequest,
+        SendParams, SendResult, ServerMessage, SetLimitParams, SetPriorityParams, StatusResult,
         TransferIdParams,
     },
     server::{read_line_limited, MAX_IPC_LINE_BYTES},
@@ -63,12 +60,12 @@ impl Default for IpcClientConfig {
     }
 }
 
-/// One connection to the daemon.
-struct Conn {
+/// One connection to the daemon (or the daemon's to a module).
+pub(crate) struct Conn {
     out_tx: mpsc::Sender<String>,
     pending: Arc<PendingMap>,
     /// Becomes `true` when the connection is gone.
-    closed: watch::Receiver<bool>,
+    pub(crate) closed: watch::Receiver<bool>,
     reader_task: tokio::task::JoinHandle<()>,
     writer_task: tokio::task::JoinHandle<()>,
 }
@@ -81,6 +78,7 @@ impl Drop for Conn {
 }
 
 impl Conn {
+    #[cfg_attr(not(any(unix, windows)), allow(unused_variables))]
     async fn open(
         endpoint: &Endpoint,
         cfg: &IpcClientConfig,
@@ -127,7 +125,7 @@ impl Conn {
         }
     }
 
-    fn start<S>(stream: S, events_tx: broadcast::Sender<Event>) -> Self
+    pub(crate) fn start<S>(stream: S, events_tx: broadcast::Sender<Event>) -> Self
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -201,7 +199,7 @@ impl Conn {
         }
     }
 
-    async fn call_value(
+    pub(crate) async fn call_value(
         &self,
         id: RpcId,
         method: &str,
@@ -215,13 +213,22 @@ impl Conn {
             self.pending.lock().unwrap().remove(&id);
             return Err(IpcError::Closed);
         }
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(Ok(v))) => Ok(v),
-            Ok(Ok(Err(err))) => Err(IpcError::Rpc {
+        let mut closed = self.closed.clone();
+        let answer = async {
+            tokio::select! {
+                biased;
+                r = rx => r.ok(),
+                // Asked too late for the reader to drop the question.
+                _ = closed.wait_for(|c| *c) => None,
+            }
+        };
+        match tokio::time::timeout(timeout, answer).await {
+            Ok(Some(Ok(v))) => Ok(v),
+            Ok(Some(Err(err))) => Err(IpcError::Rpc {
                 code: err.code,
                 message: err.message,
             }),
-            Ok(Err(_)) => Err(IpcError::Closed),
+            Ok(None) => Err(IpcError::Closed),
             Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
                 Err(IpcError::Timeout)
@@ -276,6 +283,23 @@ impl IpcBackend {
     pub async fn connect_with_config(endpoint: Endpoint, cfg: IpcClientConfig) -> Result<Self> {
         let (events_tx, _) = broadcast::channel(4096);
         let conn = Conn::open(&endpoint, &cfg, &events_tx).await?;
+        Ok(Self::with(conn, endpoint, cfg, events_tx))
+    }
+
+    /// Talk to the daemon over a connection made elsewhere.
+    pub fn over(stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Self {
+        let (events_tx, _) = broadcast::channel(4096);
+        let conn = Conn::start(stream, events_tx.clone());
+        let nowhere = Endpoint::unix(PathBuf::new());
+        Self::with(conn, nowhere, IpcClientConfig::default(), events_tx)
+    }
+
+    fn with(
+        conn: Conn,
+        endpoint: Endpoint,
+        cfg: IpcClientConfig,
+        events_tx: broadcast::Sender<Event>,
+    ) -> Self {
         let reconnect = cfg.reconnect;
         let (up, _) = watch::channel(true);
         let shared = Arc::new(Shared {
@@ -288,11 +312,11 @@ impl IpcBackend {
             up,
         });
         let reconnector = reconnect.then(|| tokio::spawn(reconnect_loop(Arc::downgrade(&shared))));
-        Ok(Self {
+        Self {
             shared,
             subscribe_lock: tokio::sync::Mutex::new(()),
             reconnector,
-        })
+        }
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -437,27 +461,17 @@ impl Backend for IpcBackend {
         paths: Vec<PathBuf>,
         message: Option<String>,
     ) -> Result<TransferId> {
-        self.send_as(to, paths, message, None).await
+        let p = SendParams {
+            to,
+            paths,
+            message,
+            ..SendParams::default()
+        };
+        self.send_as(p).await
     }
 
-    async fn send_as(
-        &self,
-        to: String,
-        paths: Vec<PathBuf>,
-        message: Option<String>,
-        from_identity: Option<String>,
-    ) -> Result<TransferId> {
-        let res: SendResult = self
-            .call(
-                methods::SEND,
-                SendParams {
-                    to,
-                    paths,
-                    message,
-                    from_identity,
-                },
-            )
-            .await?;
+    async fn send_as(&self, p: SendParams) -> Result<TransferId> {
+        let res: SendResult = self.call(methods::SEND, p).await?;
         Ok(res.id)
     }
 
@@ -656,110 +670,7 @@ impl Backend for IpcBackend {
         Ok(())
     }
 
-    async fn blip_status(&self) -> Result<BlipStatus> {
-        self.call(methods::BLIP_STATUS, serde_json::json!({})).await
-    }
-
     async fn call_ext(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
         self.call(method, params).await
-    }
-
-    async fn blip_login_request_code(
-        &self,
-        email: String,
-        device_name: Option<String>,
-    ) -> Result<BlipRequestCodeResult> {
-        self.call(
-            methods::BLIP_LOGIN_REQUEST_CODE,
-            BlipLoginRequestCodeParams { email, device_name },
-        )
-        .await
-    }
-
-    async fn blip_login_complete(&self, code: String) -> Result<BlipLoginResult> {
-        self.call(
-            methods::BLIP_LOGIN_COMPLETE,
-            BlipLoginCompleteParams { code },
-        )
-        .await
-    }
-
-    async fn blip_logout(&self) -> Result<()> {
-        let _: bool = self
-            .call(methods::BLIP_LOGOUT, serde_json::json!({}))
-            .await?;
-        Ok(())
-    }
-
-    async fn blip_contacts(&self) -> Result<Vec<BlipDeviceInfo>> {
-        self.call(methods::BLIP_CONTACTS, serde_json::json!({}))
-            .await
-    }
-
-    async fn blip_set_contact(&self, user_id: String, add: bool) -> Result<()> {
-        let _: bool = self
-            .call(
-                methods::BLIP_SET_CONTACT,
-                serde_json::json!({ "user_id": user_id, "add": add }),
-            )
-            .await?;
-        Ok(())
-    }
-
-    async fn blip_search(&self, query: String, limit: Option<u32>) -> Result<Vec<BlipDeviceInfo>> {
-        self.call(methods::BLIP_SEARCH, BlipSearchParams { query, limit })
-            .await
-    }
-
-    async fn blip_send(&self, to: String, paths: Vec<PathBuf>) -> Result<TransferId> {
-        let res: SendResult = self
-            .call(methods::BLIP_SEND, BlipSendParams { to, paths })
-            .await?;
-        Ok(res.id)
-    }
-
-    async fn blip_accept(&self, id: TransferId, dest: Option<PathBuf>) -> Result<()> {
-        let _: bool = self
-            .call(methods::BLIP_ACCEPT, BlipAcceptParams { id, dest })
-            .await?;
-        Ok(())
-    }
-
-    async fn blip_reject(&self, id: TransferId) -> Result<()> {
-        let _: bool = self
-            .call(methods::BLIP_REJECT, TransferIdParams { id })
-            .await?;
-        Ok(())
-    }
-
-    async fn blip_pause(&self, id: TransferId) -> Result<()> {
-        let _: bool = self
-            .call(methods::BLIP_PAUSE, TransferIdParams { id })
-            .await?;
-        Ok(())
-    }
-
-    async fn blip_resume(&self, id: TransferId) -> Result<()> {
-        let _: bool = self
-            .call(methods::BLIP_RESUME, TransferIdParams { id })
-            .await?;
-        Ok(())
-    }
-
-    async fn blip_cancel(&self, id: TransferId) -> Result<()> {
-        let _: bool = self
-            .call(methods::BLIP_CANCEL, TransferIdParams { id })
-            .await?;
-        Ok(())
-    }
-
-    async fn blip_transfers(&self) -> Result<Vec<BlipTransferSummary>> {
-        self.call(methods::BLIP_TRANSFERS, serde_json::json!({}))
-            .await
-    }
-
-    async fn blip_set_level(&self, level: BlipInteropLevel) -> Result<BlipStatus> {
-        self.call(methods::BLIP_SET_LEVEL, BlipSetLevelParams { level })
-            .await
     }
 }

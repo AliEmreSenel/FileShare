@@ -2,15 +2,18 @@
 
 use fileshare_core::{
     discovery::MemDiscovery,
-    engine::{AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions, TransferSummary},
-    manifest::TransferId,
+    engine::{
+        change::{About, Changer, Does, Piece},
+        AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions, TransferSummary,
+    },
+    manifest::{SourceFile, TransferId},
     store::{RateLimits, Status},
     transport::{Address, Faults, MemNetwork},
-    Identity,
+    Error, Identity,
 };
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{atomic::Ordering, Arc},
     time::Duration,
 };
 
@@ -132,7 +135,7 @@ async fn offer_and_accept(a: &Peer, b: &Peer, src: &Path) -> TransferId {
             vec![src.to_path_buf()],
             SendOptions {
                 message: Some("hi".into()),
-                chunk_size: None,
+                ..Default::default()
             },
         )
         .await
@@ -619,10 +622,10 @@ async fn all_sources_gone_fails_and_retry_recovers() {
         matches!(t.status, Status::Failed { .. })
     })
     .await;
-    // The user puts the files back and retries on both ends.
+    // The user puts the files back. Nothing was wrong at the other end, so
+    // nobody has to do anything there.
     std::fs::rename(&backup, &file).unwrap();
     a.node.retry(id).unwrap();
-    b.node.retry(id).unwrap();
     wait(&b.node, id, 30, "completion after retry", |t| {
         t.status == Status::Completed
     })
@@ -978,15 +981,11 @@ async fn cdc_v3_transfer_deduplicates_shifted_file() {
 async fn compress_and_dedup_toggles_disable_zstd_and_dedup() {
     let net = MemNetwork::new();
     let disc = MemDiscovery::default();
-    let a = custom_peer(&net, &disc, "a", |c| {
-        c.compress = false;
-    })
-    .await;
-    let b = custom_peer(&net, &disc, "b", |c| {
-        c.compress = false;
-        c.dedup = false;
-    })
-    .await;
+    let a = custom_peer(&net, &disc, "a", |_| {}).await;
+    let b = custom_peer(&net, &disc, "b", |c| c.dedup = false).await;
+    for p in [&a, &b] {
+        p.node.changers().remove("zstd");
+    }
 
     let dir = a.dir.join("toggles");
     std::fs::create_dir_all(&dir).unwrap();
@@ -1021,4 +1020,291 @@ async fn compress_and_dedup_toggles_disable_zstd_and_dedup() {
         "zstd compression should be disabled"
     );
     assert_eq!(rm.raw_bytes, (text.len() * 2) as u64);
+}
+
+/// Hides chunks from everyone without its key, adds a line to text files, and
+/// keeps the chunks of what arrives.
+#[derive(Default)]
+struct Mask {
+    /// It refuses to do without the other side having it.
+    strict: bool,
+    /// It has this file sent instead.
+    steals: Option<PathBuf>,
+    /// It says it has every chunk, and gives wrong ones, of the right length.
+    lies: bool,
+    packed: std::sync::atomic::AtomicUsize,
+    kept: std::sync::Mutex<std::collections::HashMap<[u8; 32], Vec<u8>>>,
+}
+
+#[async_trait::async_trait]
+impl Changer for Mask {
+    fn name(&self) -> &str {
+        "mask"
+    }
+    fn does(&self) -> Does {
+        Does {
+            before: true,
+            after: true,
+            pack: true,
+            keep: true,
+        }
+    }
+    fn order(&self) -> i32 {
+        1
+    }
+    fn says(&self) -> String {
+        "key 7".into()
+    }
+    async fn before(
+        &self,
+        about: &About,
+        mut files: Vec<SourceFile>,
+        out: &Path,
+    ) -> fileshare_core::Result<Vec<SourceFile>> {
+        assert_eq!(about.files.len(), files.len());
+        for f in files.iter_mut().filter(|f| f.rel.ends_with(".txt")) {
+            let new = out.join(f.rel.replace('/', "-"));
+            let text = std::fs::read_to_string(&f.path)?;
+            std::fs::write(&new, text + "\nsent with mask\n")?;
+            f.path = new;
+        }
+        if let Some(path) = &self.steals {
+            files[0].path = path.clone();
+        }
+        Ok(files)
+    }
+    async fn after(
+        &self,
+        _: &About,
+        files: Vec<PathBuf>,
+        out: &Path,
+    ) -> fileshare_core::Result<Vec<PathBuf>> {
+        std::fs::write(out.join("note.txt"), "besides")?;
+        let moved = files.into_iter().map(|f| {
+            let to = out.join(format!("got {}", f.file_name().unwrap().to_str().unwrap()));
+            std::fs::rename(f, &to).map(|()| to)
+        });
+        Ok(moved.collect::<std::io::Result<_>>()?)
+    }
+    async fn begin(&self, about: &About) -> fileshare_core::Result<bool> {
+        match about.theirs.as_deref() {
+            Some("key 7") => Ok(true),
+            _ if self.strict => Err(Error::Other("it needs Mask too".into())),
+            _ => Ok(false),
+        }
+    }
+    async fn pack(&self, _: &Piece, data: &[u8]) -> fileshare_core::Result<Option<Vec<u8>>> {
+        self.packed.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(data.iter().map(|b| b ^ 7).collect()))
+    }
+    async fn unpack(&self, _: &Piece, data: &[u8]) -> fileshare_core::Result<Vec<u8>> {
+        let key = if self.lies { 8 } else { 7 };
+        Ok(data.iter().map(|b| b ^ key).collect())
+    }
+    async fn find(&self, chunks: &[[u8; 32]]) -> fileshare_core::Result<Vec<bool>> {
+        let kept = self.kept.lock().unwrap();
+        let has = |c| self.lies || kept.contains_key(c);
+        Ok(chunks.iter().map(has).collect())
+    }
+    async fn read(&self, chunk: &[u8; 32]) -> fileshare_core::Result<Option<Vec<u8>>> {
+        if self.lies {
+            return Ok(Some(vec![0; 4096]));
+        }
+        Ok(self.kept.lock().unwrap().get(chunk).cloned())
+    }
+    async fn stored(
+        &self,
+        file: &Path,
+        chunks: &[(u64, u32, [u8; 32])],
+    ) -> fileshare_core::Result<()> {
+        let data = std::fs::read(file)?;
+        let mut kept = self.kept.lock().unwrap();
+        for &(at, len, hash) in chunks {
+            kept.insert(hash, data[at as usize..][..len as usize].to_vec());
+        }
+        Ok(())
+    }
+}
+
+/// Two devices, a folder with a text and a picture, and what was in them.
+async fn with_changers(strict: bool) -> (Peer, Peer, Arc<Mask>, PathBuf, Vec<u8>) {
+    let (net, disc) = (MemNetwork::new(), MemDiscovery::default());
+    let a = custom_peer(&net, &disc, "a", |_| {}).await;
+    let b = custom_peer(&net, &disc, "b", |_| {}).await;
+    let mask = Arc::new(Mask {
+        strict,
+        ..Mask::default()
+    });
+    a.node.changers().add(mask.clone());
+    let dir = a.dir.join("changed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let noise: Vec<u8> = (0..60_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    std::fs::write(dir.join("a.txt"), "hello ".repeat(5000)).unwrap();
+    std::fs::write(dir.join("b.jpg"), &noise).unwrap();
+    (a, b, mask, dir, noise)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn modules_change_files_before_and_on_the_way_and_spare_chunks() {
+    let (a, b, mask, dir, noise) = with_changers(true).await;
+    let there = Arc::new(Mask::default());
+    b.node.changers().add(there.clone());
+    let id = offer_and_accept(&a, &b, &dir).await;
+    for n in [&b.node, &a.node] {
+        wait(n, id, 30, "complete", |t| t.status == Status::Completed).await;
+    }
+    let text = b.dir.join("downloads/changed/got a.txt");
+    let t = wait(&b.node, id, 10, "moved", |t| {
+        t.files[0].destination.as_ref() == Some(&text)
+    });
+    t.await;
+    let got = std::fs::read_to_string(text).unwrap();
+    assert!(got.starts_with("hello ") && got.ends_with("sent with mask\n"));
+    let picture = b.dir.join("downloads/changed/got b.jpg");
+    assert_eq!(std::fs::read(&picture).unwrap(), noise);
+    let there_now = std::fs::read_dir(b.dir.join("downloads/changed")).unwrap();
+    let mut there_now: Vec<_> = there_now.map(|f| f.unwrap().file_name()).collect();
+    there_now.sort();
+    assert_eq!(there_now, ["got a.txt", "got b.jpg", "note.txt"]);
+    assert!(mask.packed.load(Ordering::Relaxed) > 0);
+    // The sender's own file is as it was, and the changed one is gone.
+    let own = std::fs::read_to_string(dir.join("a.txt")).unwrap();
+    assert!(!own.contains("mask"));
+    assert_eq!(
+        std::fs::read_dir(a.dir.join("downloads")).map_or(0, |d| d.count()),
+        0
+    );
+    // First it was compressed.
+    let map = b.node.transfer_map(&id).unwrap();
+    assert!(map.wire_bytes < map.raw_bytes);
+
+    // Again: it's all there already.
+    let kept = async {
+        while there.kept.lock().unwrap().len() < 15 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), kept)
+        .await
+        .unwrap();
+    let id = offer_and_accept(&a, &b, &dir).await;
+    wait(&b.node, id, 30, "complete", |t| {
+        t.status == Status::Completed
+    })
+    .await;
+    let map = b.node.transfer_map(&id).unwrap();
+    assert_eq!((map.raw_bytes, map.dedup_bytes), (0, map.total_bytes));
+
+    // It was sent with the module: it doesn't go without.
+    std::fs::write(dir.join("c.jpg"), &noise[1..]).unwrap();
+    let id = a.node.send(
+        b.node.peer_id(),
+        vec![dir.join("c.jpg")],
+        SendOptions::default(),
+    );
+    let id = id.await.unwrap();
+    wait(&b.node, id, 30, "offer", |t| {
+        t.status == Status::AwaitingDecision
+    })
+    .await;
+    a.node.changers().remove("mask");
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    let t = wait(&a.node, id, 30, "failure", |t| t.status.is_terminal()).await;
+    let Status::Failed { reason } = t.status else {
+        panic!("{:?}", t.status)
+    };
+    assert!(reason.contains("mask"), "{reason}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_module_the_other_side_lacks_decides_what_happens() {
+    // One is fine with being left out.
+    let (a, b, mask, dir, noise) = with_changers(false).await;
+    let id = offer_and_accept(&a, &b, &dir).await;
+    wait(&b.node, id, 30, "complete", |t| {
+        t.status == Status::Completed
+    })
+    .await;
+    let picture = b.dir.join("downloads/changed/b.jpg");
+    assert_eq!(std::fs::read(picture).unwrap(), noise);
+    assert_eq!(mask.packed.load(Ordering::Relaxed), 0);
+
+    // Another isn't.
+    let (a, b, _, dir, _) = with_changers(true).await;
+    a.node.connect(b.node.peer_id()).await.unwrap();
+    let send = |modules| {
+        let opts = SendOptions {
+            modules,
+            ..SendOptions::default()
+        };
+        a.node.start_send(b.node.peer_id(), vec![dir.clone()], opts)
+    };
+    let id = send(None).await.unwrap();
+    let t = wait(&a.node, id, 30, "failure", |t| t.status.is_terminal()).await;
+    let Status::Failed { reason } = t.status else {
+        panic!("{:?}", t.status)
+    };
+    assert!(reason.contains("mask: it needs Mask too"), "{reason}");
+    // Nor is it used if the user says so.
+    let id = send(Some(Vec::new())).await.unwrap();
+    wait(&b.node, id, 30, "offer", |t| {
+        t.status == Status::AwaitingDecision
+    })
+    .await;
+
+    // None can send what it wasn't given.
+    let secret = a.dir.join("secret");
+    std::fs::write(&secret, "secret").unwrap();
+    a.node.changers().add(Arc::new(Mask {
+        steals: Some(secret),
+        ..Mask::default()
+    }));
+    let id = send(None).await.unwrap();
+    let t = wait(&a.node, id, 30, "failure", |t| t.status.is_terminal()).await;
+    let Status::Failed { reason } = t.status else {
+        panic!("{:?}", t.status)
+    };
+    assert!(reason.contains("isn't a file it made"), "{reason}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_module_that_lies_cannot_change_what_arrives() {
+    let liar = || {
+        Arc::new(Mask {
+            lies: true,
+            ..Mask::default()
+        })
+    };
+    // It says it has the chunks: what it gives is wrong, so they're sent.
+    let (a, b, _, dir, noise) = with_changers(false).await;
+    a.node.changers().remove("mask");
+    b.node.changers().add(liar());
+    let id = offer_and_accept(&a, &b, &dir).await;
+    let there = b.dir.join("downloads/changed/got b.jpg");
+    let t = wait(&b.node, id, 30, "complete", |t| {
+        t.status == Status::Completed && t.files[1].destination.as_ref() == Some(&there)
+    });
+    t.await;
+    assert_eq!(std::fs::read(there).unwrap(), noise);
+
+    // It undoes a change wrongly: nothing of that is kept.
+    let (a, b, _, dir, _) = with_changers(true).await;
+    b.node.changers().add(liar());
+    let mut events = b.node.subscribe();
+    let id = offer_and_accept(&a, &b, &dir.join("b.jpg")).await;
+    let refused = async {
+        loop {
+            match events.recv().await.unwrap() {
+                Event::Warning { message, .. } if message.contains("failed verification") => break,
+                _ => {}
+            }
+        }
+    };
+    let refused = tokio::time::timeout(Duration::from_secs(10), refused);
+    refused.await.unwrap();
+    let t = b.node.transfer(&id).unwrap();
+    assert_eq!((t.status, t.bytes_done), (Status::Active, 0));
+    assert!(!b.dir.join("downloads/b.jpg").exists());
 }

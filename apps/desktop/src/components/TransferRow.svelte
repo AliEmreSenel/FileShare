@@ -4,7 +4,7 @@
   import { baseName } from '../lib/api';
   import { formatBytes, formatSpeed, hashingPct, transferStatus } from '../lib/format';
   import type { TransferSummary } from '../lib/types';
-  import { linkedPeers, peerLabel, transferVia } from '../lib/via';
+  import { canPause, peerLabel, modules, transferVia } from '../lib/via';
 
   export let t: TransferSummary;
   export let speed = 0;
@@ -17,9 +17,9 @@
   export let onRetry: (id: string) => void;
   export let onRemove: (id: string) => void;
 
-  $: name = peerLabel(t);
+  $: name = peerLabel(t, $modules);
   $: info = transferStatus(t);
-  $: via = transferVia(t, $linkedPeers);
+  $: via = transferVia(t, $modules);
   $: someFailed = t.files.some((f) => f.failed);
   $: incoming = t.role === 'Receiver';
   $: needsDecision = t.status === 'AwaitingDecision';
@@ -93,7 +93,7 @@
         <button type="button" class="icon-btn" aria-label="Resume" onclick={() => onResume(t.id)}>
           <Icon name="play" size={18} />
         </button>
-      {:else}
+      {:else if canPause(t, $modules)}
         <button type="button" class="icon-btn" aria-label="Pause" onclick={() => onPause(t.id)}>
           <Icon name="pause" size={18} />
         </button>

@@ -76,8 +76,14 @@ map $http_upgrade $connection_upgrade { default upgrade; '' close; }
 ```
 
 `FILESHARE_TRUST_PROXY_HEADERS=true` makes per-IP limits use the address the
-proxy reports. Keep it only while port 8080 is reachable from the proxy alone
-(the compose file binds it to 127.0.0.1).
+proxy reports: the last one in `X-Forwarded-For`, as clients can write the ones
+before it. With two proxies in a row, have the one next to the server pass on
+the client's (in nginx with the `realip` module). Keep it only while port 8080
+is reachable from the proxy alone (the compose file binds it to 127.0.0.1).
+
+`PUBLIC_HOST` has to be the name in the address devices use. The server refuses
+logins made for another one, which is how other servers can't log in here in a
+device's place.
 
 ## Checks
 

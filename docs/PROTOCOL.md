@@ -92,8 +92,19 @@ per direction, and any AEAD failure closes the session.
 
 Messages are postcard-encoded `wire::Msg`: Hello, Offer, OfferReply,
 GetHashes, Hashes, Request, Chunk, Control, Resume, Done, Error, Ping,
-Pong, FileFailed, Profile, ChunkZ and Have. Decoders enforce size bounds,
-and any decode error closes the session.
+Pong, FileFailed, Profile, ChunkZ, Have, GetChunkMap, ChunkMap and Packed.
+Both ends keep to the same bounds, and one that doesn't loses the session:
+
+* A message is at most 2 MiB. The list of files of a transfer goes in one, so
+  a transfer has room for some 14,000 files with long names, up to 37,000 with
+  short ones. The sender says so when there are more.
+* All files of a transfer have at most 2^27 chunks together (32 TiB in chunks
+  of the usual size).
+* Hashes and chunk maps come in lists of at most 16,384, `Request` and `Have`
+  with at most 1,024 ranges.
+* A reason or error is at most 4,096 bytes, a device's name 128. The sender
+  cuts longer ones at the end of a character. Whoever shows a text from
+  elsewhere leaves out control characters and those that nobody can see.
 
 `Hello.features` says what else a peer understands. A sender sends
 `ChunkZ` (a zstd-compressed chunk) only to peers that list `zstd`, and only
@@ -105,6 +116,16 @@ and checks the hash of the result exactly as for `Chunk`. A receiver sends
 `Have { id, file, ranges }` (batched, about twice a second) for chunks it
 has verified and stored, to peers that list `have`. That lets the sender
 show what really arrived rather than what it sent.
+
+Modules can change chunks too (`MODULES.md`). A device lists each such module
+it has as `pack:<id>=<text>`, where the text is up to the module, 200 bytes at
+most, and sends another Hello when they change. The sender's module decides
+by it whether to change a transfer's chunks, leave them or end the transfer.
+A changed chunk goes as `Packed { id, file, index, by, data }`, with the
+modules in `by` in the order they changed it, `zstd` among them. It's sent only
+to peers that list all of these. The receiver has the same modules undo it in
+reverse, each result at most 64 KiB larger than the largest chunk, then checks
+the hash as for `Chunk`. So a module can stop a transfer, but not alter it.
 
 `Profile { name }` follows `Hello` on every session, and is sent again when
 the name changes. It is the only way a device name travels between
@@ -120,7 +141,8 @@ replaces a nickname the user gave the contact.
 * The manifest is postcard bytes, and the signature covers
   `"fileshare v2 manifest\0" ‖ bytes`. The canonical bytes travel with the
   signature. The receiver requires `manifest.sender == session peer` and, if
-  set, `manifest.recipient == self`.
+  set, `manifest.recipient == self`. An offer it can't take it turns down with
+  the reason, and the session goes on.
 
 ## Transfer state machine
 
@@ -151,10 +173,17 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
   `<dest>/.fileshare-<id>/<file>.part`. The bitmap is persisted only after
   `fsync` of the data. Completed files are renamed to a unique path.
 * **Resume.** On every new session, each side sends `Resume` for each live
-  transfer. It also re-sends an `Offer` that hasn't been answered, re-sends
-  `Accept` for active transfers, re-sends `Done` for completed transfers, and
-  sends any `Cancel` or `Reject` it still owes. Unknown transfer ids are
-  answered with `Cancel`, so stale peers stop retrying.
+  transfer. It also re-sends an `Offer` that hasn't been answered, and
+  re-sends `Accept` for active transfers. Unknown transfer ids are answered
+  with `Cancel`, so stale peers stop retrying.
+* **Endings.** A transfer that has ended here is owed to the other side until
+  it's sure to have heard: on every session, after `Hello`, comes `Done`,
+  `Cancel` or `Reject`, followed by a `Ping`, until its `Pong` arrives. A
+  receiver says `Accept` and, to peers that list `have`, `Have` for every
+  file before its `Done`, so a sender that missed them knows what arrived.
+  What the user removes disappears from their list at once, but is kept until
+  then. An offer for something that ended while the two were connected is
+  ignored: it was overtaken on a slower session.
 * **Reconnection.** Reconnection is automatic for any non-terminal transfer
   that the local side hasn't paused. Capped exponential backoff with jitter
   retries forever. Every known address is dialled concurrently, and the first
@@ -166,8 +195,8 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
   unmetered network, or it can't save files. To peers that also list
   `pause-failed`, a side where the transfer *failed* says so with a pause
   (`Failed`) rather than a cancel: the transfer stays alive on the other
-  side, and a retry on the failed side resumes both. Older peers get a
-  plain pause.
+  side, and a retry on the failed side resumes both. A failed transfer still
+  hears the other side's cancels and pauses. Older peers get a plain pause.
 * **Source changes.** The sender re-hashes every chunk it reads. If a
   source file was deleted, can't be read, or no longer matches what was
   offered, the sender gives up on that file alone and sends
@@ -176,12 +205,25 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
   finishes the others. Nothing unverified is ever written to the
   destination. The transfer ends `Completed` if any file arrived, or
   `Failed` if none could (partial data is then kept, so a retry after the
-  file is restored resumes).
+  file is restored resumes). A retry at the sender is enough: the receiver
+  goes on when it hears of it.
 * **Dedup.** The receiver knows every chunk's hash before it asks for
   it. A chunk identical to one it already stored (in any file of the
   transfer) is copied locally from disk, re-checked against its hash, and
   never requested. If the copy can't be read back it is fetched instead.
   Identical chunks already on their way are not requested twice.
+* **What a device may cost.** Whatever comes from others, each step takes
+  little time, and what's kept for them has an end:
+  * Replies wait for a peer that reads slowly, up to 4 MiB. Then nothing more
+    is read from it until it takes some. A receiver asks for at most 2 MiB of
+    hashes at once, so two that receive from each other don't both wait.
+  * A chunk with the wrong content is asked for again. After 8 of them the
+    transfer fails.
+  * Devices the user has done nothing about (didn't add, verify, name, or
+    exchange files with) are strangers. At most 64 of them are connected, have
+    at most 64 offers of 16 MiB together, and 256 are remembered. A new one
+    takes the place of one that wants nothing, or has withdrawn its offer.
+    Nobody else is ever turned away because of them.
 * **Network changes.** The node checks the machine's interfaces every
   two seconds (apps can also call `Node::network_changed` from OS
   callbacks). On a change it advertises its new addresses at once, resets
@@ -192,6 +234,23 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
 * **Self-healing.** An active download with nothing in flight (a lost
   reply) is re-pumped on the next tick. A staging file that vanished or
   shrank under the receiver is downloaded again instead of being finalised.
+
+## Records
+
+A device says how it's reached in a `PeerRecord`, signed with its key and good
+for a limited time: a name of at most 128 bytes, a handle, and at most 64
+addresses, in 8 KiB. Devices sign at most 6 KiB, as an announcement on the local
+network has room for that. An address is `scheme://rest`, with nothing in it
+that can't be seen. Whoever signs a record checks the same as whoever reads it.
+
+A longer name is cut. Where there's less room (Bluetooth takes 512 bytes, the
+BitTorrent DHT 1000), the device signs a shorter record, without the addresses
+that are the least use from elsewhere: relays are the last to go. A record
+counts as whole or not at all, and never replaces one with a higher `seq`.
+
+On the local network a device answers only for itself, and only if it wasn't
+asked the same just before. Of what others announce it remembers a limited
+number: those it heard of last.
 
 ## Sealed mailbox transfers
 

@@ -1,7 +1,7 @@
 //! Discovery abstraction.
 //!
 //! Every discovery backend (our server, LAN mDNS, IPFS Kademlia, BitTorrent
-//! mainline DHT, Nostr, Blip accounts ...) publishes and resolves the same
+//! mainline DHT, Nostr ...) publishes and resolves the same
 //! self-signed [`PeerRecord`]. Records are signed by the device key, so a
 //! backend can only withhold or delay them, never forge addresses for a peer.
 //! (Addresses are hints anyway: connections are authenticated end to end.)
@@ -13,6 +13,10 @@ use std::{collections::HashMap, sync::Arc};
 
 const RECORD_CONTEXT: &[u8] = b"fileshare v2 peer record\0";
 pub const MAX_RECORD_BYTES: usize = 8 * 1024;
+/// There's room for this much in an announcement on the local network.
+const MAX_SENT_BYTES: usize = 6 * 1024;
+const MAX_ADDRESSES: usize = 64;
+const MAX_NAME_BYTES: usize = 128;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerRecord {
@@ -22,7 +26,7 @@ pub struct PeerRecord {
     pub expires_at: u64,
     /// Display name chosen by the device owner (untrusted, display only).
     pub name: Option<String>,
-    /// Optional account handle (`alice@fileshare.example`, `blip:alice`).
+    /// Optional account handle (`alice@fileshare.example`).
     pub handle: Option<String>,
     pub addresses: Vec<Address>,
 }
@@ -34,14 +38,53 @@ pub struct SignedPeerRecord {
 }
 
 impl PeerRecord {
+    /// What nobody takes, and so nobody should send.
+    fn check(&self) -> Result<()> {
+        let name = self.name.as_ref().map_or(0, String::len);
+        if self.addresses.len() > MAX_ADDRESSES || name > MAX_NAME_BYTES {
+            return Err(Error::malformed("peer record fields too large"));
+        }
+        Ok(())
+    }
+
+    /// Signed, as `encode` writes it. If that has no room for all of it, the
+    /// addresses least likely to work from elsewhere stay out.
+    pub fn sign_fitting<T>(
+        &self,
+        id: &Identity,
+        encode: impl Fn(&SignedPeerRecord) -> Result<T>,
+    ) -> Result<T> {
+        let mut some = self.clone();
+        if let Some(name) = &mut some.name {
+            name.truncate(name.floor_char_boundary(MAX_NAME_BYTES));
+        }
+        if let Ok(all) = some.sign(id).and_then(|signed| encode(&signed)) {
+            return Ok(all);
+        }
+        let mut addresses = std::mem::take(&mut some.addresses);
+        addresses.sort_by_key(Address::reach);
+        let mut best = encode(&some.sign(id)?)?;
+        for address in addresses {
+            some.addresses.push(address);
+            match some.sign(id).and_then(|signed| encode(&signed)) {
+                Ok(more) => best = more,
+                Err(_) => {
+                    some.addresses.pop();
+                }
+            }
+        }
+        Ok(best)
+    }
+
     pub fn sign(&self, id: &Identity) -> Result<SignedPeerRecord> {
         if id.peer_id() != self.peer {
             return Err(Error::Auth(
                 "record peer is not the signing identity".into(),
             ));
         }
+        self.check()?;
         let bytes = postcard::to_stdvec(self)?;
-        if bytes.len() > MAX_RECORD_BYTES {
+        if bytes.len() > MAX_SENT_BYTES {
             return Err(Error::malformed("peer record too large"));
         }
         let mut input = RECORD_CONTEXT.to_vec();
@@ -58,7 +101,7 @@ impl SignedPeerRecord {
         if self.bytes.len() > MAX_RECORD_BYTES {
             return Err(Error::malformed("peer record too large"));
         }
-        let r: PeerRecord = postcard::from_bytes(&self.bytes)?;
+        let mut r: PeerRecord = postcard::from_bytes(&self.bytes)?;
         let sig: [u8; 64] = self
             .sig
             .as_slice()
@@ -70,16 +113,15 @@ impl SignedPeerRecord {
         if r.expires_at < now {
             return Err(Error::Auth("peer record expired".into()));
         }
-        if r.addresses.len() > 64 || r.name.as_ref().is_some_and(|n| n.len() > 128) {
-            return Err(Error::malformed("peer record fields too large"));
-        }
+        r.check()?;
+        r.name = r.name.and_then(|n| crate::manifest::shown_name(&n));
         Ok(r)
     }
 }
 
 #[async_trait]
 pub trait Discovery: Send + Sync + 'static {
-    /// Stable identifier used in config (`server`, `lan`, `kad`, `mainline`, `nostr`, `blip`).
+    /// Stable identifier used in config (`server`, `lan`, `kad`, `mainline`, `nostr`).
     fn name(&self) -> &'static str;
 
     /// Announce our record (re-called periodically and on address changes).
@@ -88,7 +130,7 @@ pub trait Discovery: Send + Sync + 'static {
     /// Find records for a peer.
     async fn lookup(&self, peer: &PeerId) -> Result<Vec<SignedPeerRecord>>;
 
-    /// Resolve a human handle to device records (accounts, Blip users ...).
+    /// Resolve a human handle to device records (accounts ...).
     async fn resolve_handle(&self, _handle: &str) -> Result<Vec<SignedPeerRecord>> {
         Err(Error::Unsupported(format!(
             "{} cannot resolve handles",
@@ -177,12 +219,12 @@ impl DiscoverySet {
     /// with addresses from older records (address lists are hints).
     pub async fn lookup(&self, peer: &PeerId) -> Vec<PeerRecord> {
         let futs = self.backends.iter().map(|b| b.lookup(peer));
-        merge(first_answers(futs).await, Some(*peer))
+        merge(first_answers(futs, Some(*peer)).await, Some(*peer))
     }
 
     pub async fn lookup_nameplate(&self, nameplate: &str) -> Vec<PeerRecord> {
         let futs = self.backends.iter().map(|b| b.lookup_nameplate(nameplate));
-        merge(first_answers(futs).await, None)
+        merge(first_answers(futs, None).await, None)
     }
 
     pub async fn release_nameplate(&self, nameplate: &str) {
@@ -213,11 +255,14 @@ impl DiscoverySet {
     }
 }
 
-/// Run lookups on all backends at once. Fast ones (LAN, the rendezvous
-/// server) usually answer in milliseconds while DHTs take many seconds, so
-/// once anything is found we give the rest only a short grace period
-/// instead of waiting for the slowest.
-async fn first_answers<F>(futs: impl Iterator<Item = F>) -> Vec<SignedPeerRecord>
+/// Run lookups at once, for `only` this device if given. Fast ones (LAN, the
+/// rendezvous server) usually answer in milliseconds while DHTs take many
+/// seconds, so once anything is found we give the rest only a short grace
+/// period instead of waiting for the slowest.
+pub async fn first_answers<F>(
+    futs: impl Iterator<Item = F>,
+    only: Option<PeerId>,
+) -> Vec<SignedPeerRecord>
 where
     F: std::future::Future<Output = Result<Vec<SignedPeerRecord>>>,
 {
@@ -235,7 +280,11 @@ where
             },
         };
         let Some(res) = next else { break };
-        if let Ok(recs) = res {
+        if let Ok(mut recs) = res {
+            // One that answers with something else has found nothing.
+            let now = crate::store::now_secs();
+            let right = |r: PeerRecord| only.is_none_or(|p| p == r.peer);
+            recs.retain(|r| r.verify(now).is_ok_and(right));
             if !recs.is_empty() && deadline.is_none() {
                 deadline = Some(tokio::time::Instant::now() + GRACE);
             }
@@ -265,7 +314,7 @@ pub fn merge(records: Vec<SignedPeerRecord>, only: Option<PeerId>) -> Vec<PeerRe
                     (cur.clone(), r)
                 };
                 for a in older.addresses {
-                    if !newer.addresses.contains(&a) && newer.addresses.len() < 64 {
+                    if !newer.addresses.contains(&a) && newer.addresses.len() < MAX_ADDRESSES {
                         newer.addresses.push(a);
                     }
                 }
@@ -329,5 +378,236 @@ impl Discovery for MemDiscovery {
     }
     async fn release_nameplate(&self, nameplate: &str) {
         self.inner.lock().unwrap().1.remove(nameplate);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::now_secs;
+    use std::time::Duration;
+
+    /// Whatever a device is called and however many addresses it has, it can
+    /// say so, and the others take it: with all of it if there is room, and
+    /// if not, with those addresses that are most use to them.
+    #[test]
+    fn what_is_sent_is_taken() {
+        let id = Identity::generate();
+        let lengths = [0, 1, 31, 32, 33, 42, 43, 44, 64, 127, 128, 129, 300];
+        let names = ["a", "ß", "語", "🙂"].into_iter();
+        let names = names.flat_map(|c| lengths.map(|n| Some(c.repeat(n))));
+        let relay = Address::new(format!("relay+wss://relay.example/{}", id.peer_id())).unwrap();
+        for name in names.chain([None]) {
+            for (count, long) in [(0, 0), (1, 2000), (5, 2000), (63, 20), (64, 100), (300, 9)] {
+                let direct = |i| format!("tcp://{i:03}{}", "x".repeat(long));
+                let direct = (0..count).map(|i| Address::new(direct(i)).unwrap());
+                let record = PeerRecord {
+                    peer: id.peer_id(),
+                    seq: 7,
+                    expires_at: now_secs() + 600,
+                    name: name.clone(),
+                    handle: None,
+                    addresses: direct.chain([relay.clone()]).collect(),
+                };
+                // What it would rather not take isn't signed to begin with.
+                if let Ok(all) = record.sign(&id) {
+                    assert_eq!(all.verify(0).unwrap().addresses, record.addresses);
+                }
+                for room in [500, 1000, MAX_RECORD_BYTES + 100] {
+                    let encode = |signed: &SignedPeerRecord| {
+                        let bytes = postcard::to_stdvec(signed)?;
+                        let fits = Some(bytes).filter(|b| b.len() <= room);
+                        fits.ok_or_else(|| Error::malformed("too long"))
+                    };
+                    let sent = record.sign_fitting(&id, encode).unwrap();
+                    assert!(sent.len() <= room);
+                    let sent: SignedPeerRecord = postcard::from_bytes(&sent).unwrap();
+                    let taken = sent.verify(now_secs()).unwrap();
+                    assert_eq!((taken.peer, taken.seq), (record.peer, record.seq));
+                    assert!(taken.addresses.contains(&relay), "{count} {long} {room}");
+                    let ours = |a: &Address| record.addresses.contains(a);
+                    assert!(taken.addresses.iter().all(ours));
+                    let all = record.addresses.len();
+                    let most = all.min(MAX_ADDRESSES);
+                    if most * (long + 12) + 400 < room.min(MAX_SENT_BYTES) {
+                        assert_eq!(taken.addresses.len(), most);
+                    }
+                    if taken.addresses.len() == all {
+                        assert_eq!(taken.addresses, record.addresses);
+                    }
+                    let shown = name.as_deref().map(|n| &n[..n.floor_char_boundary(128)]);
+                    let shown = shown.and_then(crate::manifest::shown_name);
+                    assert_eq!(taken.name, shown);
+                }
+            }
+        }
+    }
+
+    /// One that has no room keeps none out that has.
+    #[test]
+    fn as_much_is_sent_as_fits() {
+        let id = Identity::generate();
+        let lengths = [30, 400, 30, 300, 30, 200, 30, 100, 30, 30, 30, 30, 30];
+        let address = |(i, len)| Address::new(format!("tcp://{i:02}{}", "x".repeat(len)));
+        let record = PeerRecord {
+            peer: id.peer_id(),
+            seq: 7,
+            expires_at: 1000,
+            name: None,
+            handle: None,
+            addresses: (0..).zip(lengths).flat_map(address).collect(),
+        };
+        for room in 200..1500 {
+            let encode = |signed: &SignedPeerRecord| match signed.bytes.len() <= room {
+                true => Ok(signed.clone()),
+                false => Err(Error::malformed("too long")),
+            };
+            let mut sent = record.sign_fitting(&id, encode).unwrap().verify(0).unwrap();
+            let left = record.addresses.iter();
+            let left: Vec<_> = left.filter(|a| !sent.addresses.contains(a)).collect();
+            for more in left {
+                sent.addresses.push(more.clone());
+                assert!(encode(&sent.sign(&id).unwrap()).is_err(), "{room} {more}");
+                sent.addresses.pop();
+            }
+        }
+    }
+
+    /// Nothing counts that the device itself didn't say, not even a bit, and
+    /// nothing that it shouldn't have said.
+    #[test]
+    fn what_should_not_be_sent_is_not_taken() {
+        let id = Identity::generate();
+        let record = |name: usize, addresses| PeerRecord {
+            peer: id.peer_id(),
+            seq: 7,
+            expires_at: 1000,
+            name: Some("x".repeat(name)),
+            handle: None,
+            addresses: vec![Address::new("tcp://1.2.3.4:5").unwrap(); addresses],
+        };
+        // As someone would who doesn't check it first.
+        let sign = |record: &PeerRecord| {
+            let bytes = postcard::to_stdvec(record).unwrap();
+            let sig = id.sign(&[RECORD_CONTEXT, &bytes].concat()).to_vec();
+            SignedPeerRecord { bytes, sig }
+        };
+        for (name, addresses, good) in [(128, 64, true), (129, 1, false), (1, 65, false)] {
+            let taken = sign(&record(name, addresses)).verify(1000);
+            assert_eq!(taken.is_ok(), good, "{name} {addresses}");
+        }
+        let signed = sign(&record(5, 2));
+        assert!(signed.verify(1000).is_ok() && signed.verify(1001).is_err());
+        for bit in 0..(signed.bytes.len() + 64) * 8 {
+            let mut other = signed.clone();
+            let mut all = other.bytes.iter_mut().chain(&mut other.sig);
+            *all.nth(bit / 8).unwrap() ^= 1 << (bit % 8);
+            assert!(other.verify(0).is_err(), "bit {bit}");
+        }
+        let long = "x".repeat(1000);
+        let mut large = record(5, 0);
+        large.addresses = (0..9)
+            .map(|i| Address::new(format!("tcp://{i}{long}")).unwrap())
+            .collect();
+        assert!(sign(&large).verify(0).is_err());
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Way {
+        Finds,
+        FindsLate,
+        /// Its record, changed.
+        Forges,
+        FindsAnother,
+        FindsAnOldOne,
+        FindsNothing,
+        Fails,
+        NeverAnswers,
+    }
+
+    struct Backend(Way, SignedPeerRecord);
+
+    #[async_trait]
+    impl Discovery for Backend {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        async fn publish(&self, _: &SignedPeerRecord) -> Result<()> {
+            Ok(())
+        }
+        async fn lookup(&self, _: &PeerId) -> Result<Vec<SignedPeerRecord>> {
+            match self.0 {
+                Way::FindsNothing => return Ok(Vec::new()),
+                Way::Fails => return Err(Error::Closed),
+                Way::NeverAnswers => std::future::pending().await,
+                Way::FindsLate => tokio::time::sleep(Duration::from_secs(10)).await,
+                _ => {}
+            }
+            Ok(vec![self.1.clone()])
+        }
+    }
+
+    /// If any way to find a device finds it, it's found, whatever the others
+    /// say, or don't. And nothing else ever passes for it.
+    #[tokio::test(start_paused = true)]
+    async fn nobody_keeps_a_device_from_being_found() {
+        use Way::*;
+        let (id, another) = (Identity::generate(), Identity::generate());
+        let signed = |id: &Identity, expires_at| {
+            let record = PeerRecord {
+                peer: id.peer_id(),
+                seq: 1,
+                expires_at,
+                name: Some("exe\u{202e}gpj".into()),
+                handle: None,
+                addresses: Vec::new(),
+            };
+            record.sign(id).unwrap()
+        };
+        let good = signed(&id, now_secs() + 600);
+        let mut forged = good.clone();
+        *forged.bytes.last_mut().unwrap() ^= 1;
+        let others = signed(&another, now_secs() + 600);
+        let old = signed(&id, 1);
+        let backend = |way| {
+            let record = match way {
+                Forges => &forged,
+                FindsAnother => &others,
+                FindsAnOldOne => &old,
+                _ => &good,
+            };
+            Arc::new(Backend(way, record.clone())) as Arc<dyn Discovery>
+        };
+        let ways = [
+            Finds,
+            FindsLate,
+            Forges,
+            FindsAnother,
+            FindsAnOldOne,
+            FindsNothing,
+            Fails,
+            NeverAnswers,
+        ];
+        for case in 0..ways.len().pow(3) {
+            let three = [case % 8, case / 8 % 8, case / 64];
+            // Their order makes no difference.
+            if !three.is_sorted() {
+                continue;
+            }
+            let three = three.map(|i| ways[i]);
+            let backends = three.map(backend).to_vec();
+            let should = three.contains(&Finds) || three.contains(&FindsLate);
+            // Giving up is up to each of them.
+            if !should && three.contains(&NeverAnswers) {
+                continue;
+            }
+            let peer = id.peer_id();
+            let set = DiscoverySet { backends };
+            let found = tokio::time::timeout(Duration::from_secs(12), set.lookup(&peer));
+            let found = found.await.unwrap_or_else(|_| panic!("{three:?} hangs"));
+            assert_eq!(found.len(), usize::from(should), "{three:?}");
+            assert!(found.iter().all(|r| r.peer == peer), "{three:?}");
+            assert!(found.iter().all(|r| r.name.as_deref() == Some("exegpj")));
+        }
     }
 }

@@ -1,7 +1,13 @@
 //! Daemon TOML configuration and `config.get` / `config.set` IPC handler.
 
-use fileshare_core::{engine::NodeConfig, store::write_atomic};
-use fileshare_ipc::{BlipInteropLevel, ConfigHandler, IpcError, Result};
+use fileshare_core::{
+    engine::{
+        change::{Zstd, ZSTD},
+        NodeConfig,
+    },
+    store::write_atomic,
+};
+use fileshare_ipc::{ConfigHandler, IpcError, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -25,6 +31,7 @@ pub struct DaemonConfig {
     pub mailbox: MailboxSection,
     pub relay: RelaySection,
     pub bluetooth: BluetoothSection,
+    pub modules: ModulesSection,
     pub logging: LoggingSection,
 }
 
@@ -36,6 +43,21 @@ pub struct DaemonConfig {
 pub struct BluetoothSection {
     /// Take files other devices send over Bluetooth, as offers to accept.
     pub receive: bool,
+}
+
+/// Added modules.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModulesSection {
+    /// Look for newer versions once a day. Those that want nothing more than
+    /// the ones they replace are installed.
+    pub update: bool,
+}
+
+impl Default for ModulesSection {
+    fn default() -> Self {
+        Self { update: true }
+    }
 }
 
 /// Peer relays: using other people's relays, and serving as one.
@@ -218,7 +240,6 @@ pub struct TransportsSection {
     /// Opt-in high-port spraying against symmetric NATs.
     pub allow_port_spray: bool,
     pub webrtc: bool,
-    pub blip: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -246,7 +267,6 @@ impl Default for TransportsSection {
             turn_servers: Vec::new(),
             allow_port_spray: false,
             webrtc: false,
-            blip: false,
         }
     }
 }
@@ -261,17 +281,9 @@ pub struct DiscoverySection {
     pub kad: bool,
     pub nostr: bool,
     pub nostr_relays: Vec<String>,
-    pub blip: bool,
-    pub blip_level: BlipLevel,
     /// Be visible to, and find, FileShare devices nearby over Bluetooth LE.
     /// Anyone nearby can read the device's name and key, as on the LAN.
     pub bluetooth: bool,
-    /// Optional custom Blip API origin (defaults to production Blip origin).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blip_origin: Option<String>,
-    /// Optional PEM root certificate path for custom Blip API origins (tests).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blip_ca_cert: Option<PathBuf>,
     /// Per-backend tuning (`[discovery.backends.lan]`, `.mainline`, `.kad`,
     /// `.nostr`), passed through to the discovery crate. The booleans above
     /// decide which backends run.
@@ -289,40 +301,8 @@ impl Default for DiscoverySection {
             kad: false,
             nostr: false,
             nostr_relays: Vec::new(),
-            blip: false,
-            blip_level: BlipLevel::Off,
             bluetooth: true,
-            blip_origin: None,
-            blip_ca_cert: None,
             backends: toml::Table::new(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BlipLevel {
-    Off,
-    Signaling,
-    Full,
-}
-
-impl From<BlipLevel> for BlipInteropLevel {
-    fn from(v: BlipLevel) -> Self {
-        match v {
-            BlipLevel::Off => Self::Off,
-            BlipLevel::Signaling => Self::Signaling,
-            BlipLevel::Full => Self::Full,
-        }
-    }
-}
-
-impl From<BlipInteropLevel> for BlipLevel {
-    fn from(v: BlipInteropLevel) -> Self {
-        match v {
-            BlipInteropLevel::Off => Self::Off,
-            BlipInteropLevel::Signaling => Self::Signaling,
-            BlipInteropLevel::Full => Self::Full,
         }
     }
 }
@@ -408,7 +388,6 @@ impl DaemonConfig {
         nc.max_inflight = self.node.max_inflight.max(1);
         nc.keep_partial_on_cancel = self.node.keep_partial_on_cancel;
         nc.max_sessions_per_peer = self.node.max_sessions_per_peer.max(1);
-        nc.compress = self.node.compress;
         nc.dedup = self.node.dedup;
         nc.chunking = self.node.chunking;
         nc.request_timeout = Duration::from_secs(20);
@@ -456,6 +435,12 @@ impl DaemonConfigHandler {
 
 /// Push the settings a running node can take without a restart.
 pub fn apply_live(cfg: &DaemonConfig, node: &fileshare_core::engine::Node) {
+    let changers = node.changers();
+    match (cfg.node.compress, changers.get(ZSTD).is_some()) {
+        (true, false) => changers.add(Arc::new(Zstd)),
+        (false, true) => changers.remove(ZSTD),
+        _ => {}
+    }
     node.set_rate_limits(cfg.rate_limits());
     node.set_pause_on_metered(cfg.pause_on_metered());
     match cfg.node.metered {

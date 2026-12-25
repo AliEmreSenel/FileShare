@@ -7,14 +7,11 @@ import type {
   ActivitySnapshot,
   AppConfig,
   BackendEvent,
-  BlipLevel,
-  BlipPerson,
-  BlipStatus,
-  BluetoothDevice,
-  BluetoothStatus,
+  Module,
+  ModuleOffer,
+  ModuleWords,
   CodeWithQr,
   ConnectionState,
-  ExternalAccountsResponse,
   GuiStatus,
   IdentitiesListResponse,
   FilePriority,
@@ -40,12 +37,14 @@ const tauriApi = {
   listTransfers: () => invoke<TransferSummary[]>('list_transfers'),
   getTransfer: (id: string) => invoke<TransferSummary>('get_transfer', { id }),
   transferMap: (id: string) => invoke<TransferMap>('transfer_map', { id }),
-  sendFiles: (to: string, paths: string[], message?: string | null, fromIdentity?: string | null) =>
+  /** `modules` are those that may change what's sent; `null` for the ones that always do. */
+  sendFiles: (to: string, paths: string[], message?: string | null, fromIdentity?: string | null, modules?: string[] | null) =>
     invoke<string>('send_files', {
       to,
       paths,
       message: message ?? null,
       fromIdentity: fromIdentity ?? null,
+      modules: modules ?? null,
     }),
   acceptTransfer: (id: string, files: number[] | null, destDir: string | null) =>
     invoke<void>('accept_transfer', { id, files, destDir }),
@@ -100,24 +99,23 @@ const tauriApi = {
   takePendingDeepLinks: () => invoke<string[]>('take_pending_deep_links'),
   takePendingSharedPaths: () => invoke<string[]>('take_pending_shared_paths'),
   takePendingShare: () => invoke<SharedBatch[]>('take_pending_share'),
-  blipStatus: () => invoke<BlipStatus>('blip_status'),
-  blipRequestCode: (email: string) => invoke<void>('blip_request_code', { email }),
-  blipLogin: (code: string) => invoke<BlipStatus>('blip_login', { code }),
-  blipLogout: () => invoke<void>('blip_logout'),
-  blipSetLevel: (level: BlipLevel) => invoke<BlipStatus>('blip_set_level', { level }),
-  blipPeople: () => invoke<BlipPerson[]>('blip_people'),
-  blipSearch: (query: string) => invoke<BlipPerson[]>('blip_search', { query }),
-  blipSaveContact: (userId: string, name: string) =>
-    invoke<void>('blip_save_contact', { userId, name }),
-  blipForgetContact: (userId: string) => invoke<void>('blip_forget_contact', { userId }),
-  blipSend: (userId: string, paths: string[]) =>
-    invoke<string>('blip_send', { userId, paths }),
   callExt,
-  bluetoothStatus: () => callExt<BluetoothStatus>('bluetooth.status'),
-  /** Paired devices that take files; `scan` also looks for others (8 s). */
-  bluetoothDevices: (scan = false) => callExt<BluetoothDevice[]>('bluetooth.devices', { scan }),
-  /** Hand files to the system's Bluetooth sharing (Android). */
-  bluetoothShare: (paths: string[]) => callExt<null>('bluetooth.share', { paths }),
+  moduleList: () => callExt<Module[]>('module.list'),
+  moduleWords: () => callExt<ModuleWords>('module.interface'),
+  /** Not in the App Store's version: Apple reviews what's in there. */
+  moduleCanAdd: () => callExt<boolean>('module.can_add'),
+  /** Get a module to look at; `moduleInstall` with its token installs it. */
+  moduleFetch: (from: string) => callExt<ModuleOffer>('module.fetch', { from }),
+  moduleInstall: (token: number) => callExt<null>('module.install', { token }),
+  /** If it isn't gone yet, its helper goes first, which takes the user's password. */
+  moduleRemove: (id: string) => callExt<{ removed: boolean }>('module.remove', { id }),
+  moduleChoose: (id: string, what: { trusted?: boolean; folders?: string[]; always?: boolean }) =>
+    callExt<null>('module.choose', { id, ...what }),
+  /** How it goes is in the module's `helper`. */
+  moduleHelper: (id: string, on: boolean) => callExt<null>('module.helper', { id, on }),
+  /** `on` for a switch, `text` for one that needs it. */
+  moduleAct: (id: string, action: string, how: { on?: boolean; text?: string } = {}) =>
+    callExt<null>('module.act', { id, action, ...how }),
   relayList: () => callExt<RelayListResponse>('relay.list'),
   relayDiscover: () => callExt<{ discovered: RelayInfo[] }>('relay.discover'),
   relayStar: (url: string, starred: boolean) =>
@@ -144,23 +142,6 @@ const tauriApi = {
   identitiesDelete: (slug: string) => callExt<{ deleted: string }>('identities.delete', { slug }),
   identitiesSetDefault: (slug: string) =>
     callExt<{ default: string }>('identities.set_default', { slug }),
-  externalAccountsList: () => callExt<ExternalAccountsResponse>('blip.accounts.list'),
-  externalAccountsSetDefault: (accountId: string) =>
-    callExt<{ default: string }>('blip.accounts.set_default', { account_id: accountId }),
-  externalAccountsRequestCode: (email: string) =>
-    callExt('blip.accounts.request_code', { email }),
-  externalAccountsLogin: (email: string, code: string) =>
-    callExt('blip.accounts.login', { email, code }),
-  externalAccountsLogout: (accountId: string) =>
-    callExt('blip.accounts.logout', { account_id: accountId }),
-  externalAccountsSend: (to: string, paths: string[], accountId?: string | null) =>
-    callExt<{ id: string }>('blip.accounts.send', {
-      to,
-      paths,
-      account_id: accountId ?? null,
-    }),
-  externalAccountsSetPreferred: (userId: string, accountId: string | null) =>
-    callExt('blip.accounts.set_preferred', { user_id: userId, account_id: accountId }),
 };
 
 /** Built for the browser (served by the FileShare server as a web app). */
@@ -188,7 +169,10 @@ export const canPickFolder = !/Android/i.test(navigator.userAgent);
 
 const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
 
-export async function pickFilesOrFolders(directory: boolean): Promise<string[] | null> {
+export async function pickFilesOrFolders(
+  directory: boolean,
+  title = directory ? 'Choose folder to send' : 'Choose files to send',
+): Promise<string[] | null> {
   if (isWeb) return webPickFiles(directory);
   if (isIOS) {
     // Opens files where they are instead of copying them into the app, so
@@ -202,7 +186,7 @@ export async function pickFilesOrFolders(directory: boolean): Promise<string[] |
   const result = await open({
     multiple: !directory,
     directory,
-    title: directory ? 'Choose folder to send' : 'Choose files to send',
+    title,
   });
   if (!result) return null;
   const paths = Array.isArray(result) ? result : [result];

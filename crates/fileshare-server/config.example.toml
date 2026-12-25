@@ -5,7 +5,9 @@
 # HTTP / WebSocket listener address.
 http_bind = "0.0.0.0:8080"
 
-# Optional public hostname advertised in rendezvous limits (e.g. "stun:<public_host>:3478").
+# The host name devices reach this server by. Set it: without it, any other
+# server that a device uses can log in here in its place. Devices that use
+# another name are refused. Also advertised as "stun:<public_host>:3478".
 # public_host = "files.example.com"
 
 # Base directory for SQLite DB, uploaded files, and the server's Ed25519 identity.

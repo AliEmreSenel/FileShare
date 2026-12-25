@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use fileshare_core::{Error, Result};
 use quinn::udp::EcnCodepoint;
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, Notify},
     time::{self, Instant},
 };
 
@@ -137,7 +137,10 @@ impl Control {
                 }
                 (Some(challenge), Class::Error, Some(code)) => {
                     message.verify(Integrity::Sha1, &challenge.key)?;
-                    return Err(Error::protocol(format!("TURN error {code}")));
+                    return Err(match code {
+                        437 => Error::NotFound("TURN allocation".into()),
+                        _ => Error::protocol(format!("TURN error {code}")),
+                    });
                 }
                 _ => return Err(Error::protocol("unexpected TURN response")),
             }
@@ -156,11 +159,29 @@ struct Lease {
     control: Arc<Control>,
     address: SocketAddr,
     expires: Mutex<Instant>,
+    /// The server doesn't know it any more.
+    gone: Notify,
     permissions: Mutex<HashMap<IpAddr, Permission>>,
     permission_update: tokio::sync::Mutex<()>,
 }
 
 impl Lease {
+    /// Ask the server for something about this allocation. One that was
+    /// restarted has forgotten it: then a new one is needed, now and not
+    /// when this one would have expired.
+    async fn request(
+        &self,
+        method: u16,
+        fields: impl Fn(&mut Builder) -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        let result = self.control.request(method, fields).await;
+        if matches!(result, Err(Error::NotFound(_))) {
+            *self.expires.lock().expect("TURN lease lock") = Instant::now();
+            self.gone.notify_one();
+        }
+        result
+    }
+
     fn available(&self) -> bool {
         *self.expires.lock().expect("TURN lease lock") > Instant::now()
     }
@@ -206,14 +227,13 @@ impl Lease {
         if peers.is_empty() {
             return Ok(());
         }
-        self.control
-            .request(CREATE_PERMISSION, |request| {
-                for &peer in &peers {
-                    request.address(XOR_PEER_ADDRESS, peer)?;
-                }
-                Ok(())
-            })
-            .await?;
+        self.request(CREATE_PERMISSION, |request| {
+            for &peer in &peers {
+                request.address(XOR_PEER_ADDRESS, peer)?;
+            }
+            Ok(())
+        })
+        .await?;
         let valid_until = Instant::now() + PERMISSION_LIFETIME;
         let mut known = self.permissions.lock().expect("TURN permissions lock");
         for peer in peers {
@@ -299,6 +319,7 @@ impl TurnClient {
             control,
             address,
             expires: Mutex::new(Instant::now() + lifetime),
+            gone: Notify::new(),
             permissions: Mutex::new(HashMap::new()),
             permission_update: tokio::sync::Mutex::new(()),
         });
@@ -353,12 +374,12 @@ async fn maintain(lease: &Lease, initial: Duration, mut closed: oneshot::Receive
                 })).await;
                 return;
             }
+            _ = lease.gone.notified() => return,
             _ = time::sleep_until(refresh.min(Instant::now() + Duration::from_secs(20))) => {}
         }
         let now = Instant::now();
         if refresh <= now {
             let renewed = lease
-                .control
                 .request(REFRESH, |_| Ok(()))
                 .await
                 .and_then(|reply| lifetime(&Message::parse(&reply)?));

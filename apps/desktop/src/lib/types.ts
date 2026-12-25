@@ -175,8 +175,6 @@ export interface QrPayload {
   svg: string;
 }
 
-export type BlipLevel = 'off' | 'signaling' | 'full';
-
 export interface AppConfig {
   node: {
     display_name: string | null;
@@ -204,7 +202,6 @@ export interface AppConfig {
     quic_bind: string;
     relay: boolean;
     webrtc: boolean;
-    blip: boolean;
   };
   discovery: {
     lan: boolean;
@@ -214,14 +211,6 @@ export interface AppConfig {
     kad: boolean;
     nostr: boolean;
     nostr_relays: string[];
-    blip: boolean;
-    blip_level: BlipLevel;
-    /** Be found by and find FileShare devices over Bluetooth LE. */
-    bluetooth?: boolean;
-  };
-  bluetooth?: {
-    /** Take files sent with "Send via Bluetooth" (asks first). */
-    receive: boolean;
   };
   /** Offline delivery through the servers' mailboxes. */
   mailbox?: {
@@ -237,77 +226,119 @@ export interface AppConfig {
   };
 }
 
-export interface BlipStatus {
-  available: boolean;
-  enabled: boolean;
-  level: BlipLevel;
-  logged_in: boolean;
-  connected: boolean;
-  user_id?: string;
-  email?: string;
-  device_id?: string;
-  last_error?: string;
-}
-
-/** A Blip account, one entry per person. */
-export interface BlipPerson {
-  user_id: string;
+/** One of the modules FileShare is made of, or an added one, and what it shows
+ * (`module.list`, docs/MODULES.md). */
+export interface Module {
+  id: string;
+  type: 'transfer' | 'transport' | 'discovery' | 'change' | 'service';
   name: string;
+  version: string;
+  description: string;
+  homepage?: string | null;
+  /** The version of the interface for modules that it needs, like `1.0`. */
+  interface: string;
+  capabilities: ('send' | 'receive' | 'pause' | 'retry' | 'connect' | 'discover' | 'prepare' | 'finish' | 'pack' | 'keep' | 'methods')[];
+  /** What it's allowed. */
+  needs: string[];
+  /** The modules it works with. */
+  uses: { id: string; optional: boolean }[];
+  /** Part of FileShare: it can't be removed. */
+  built_in: boolean;
+  on: boolean;
+  /** It may do whatever a module can. This and what follows is the user's
+   * choice, and not there for FileShare's own parts. */
+  trusted?: boolean;
+  /** Which it may use. */
+  folders?: string[];
+  /** One that changes files does so with all of them, not only when picked. */
+  always?: boolean;
+  /** Where it came from, if that's on the internet. */
+  from?: string | null;
+  /** A version that wants more than this one. */
+  newer?: string | null;
+  helper: ModuleHelper | null;
+  view: {
+    /** Why it can't be used now. */
+    problem: string | null;
+    note: string | null;
+    people: ModulePerson[];
+    actions: ModuleAction[];
+  };
+}
+
+/** The part of a module that runs outside FileShare, as administrator. */
+export interface ModuleHelper {
+  /** What it does and changes on the computer. */
+  says: string;
+  /** What sets it up. */
+  script: string;
+  installed: boolean;
+  /** It's being set up or removed: that waits for the user's password. */
+  busy: boolean;
+  /** How that went, if there's something to say. */
+  note: string | null;
+}
+
+export interface ModulePerson {
+  /** The address to send to. */
+  to: string;
+  name: string;
+  detail: string;
   online: boolean;
-  devices: string[];
-  saved: boolean;
-  blip_contact: boolean;
-  /** Their devices that run FileShare: sends go with FileShare over Blip. */
-  fileshare_peers?: string[];
-  /** One of the user's own other devices, listed on its own. */
-  own?: boolean;
-  /** Where to send instead of `user_id` (an own device's Blip address). */
-  send_to?: string;
+  /** Listed with FileShare's own contacts. */
+  contact: boolean;
+  /** Their devices that run FileShare, which aren't listed again. */
+  peers: string[];
+  actions: ModuleAction[];
 }
 
-/** `bluetooth.status`: what Bluetooth can do here and is doing. */
-export interface BluetoothStatus {
-  adapter: { name: string | null; address: string | null; powered: boolean } | null;
-  /** Files can be sent to and taken from any device (Linux, Windows). */
-  files: boolean;
-  /** Files can be handed to the system's Bluetooth sharing (Android). */
-  system_share: boolean;
-  receiving: boolean;
-  receive_problem: string | null;
-  /** FileShare devices can be found over Bluetooth LE here. */
-  discovery: boolean;
-  discovering: boolean;
-  discovery_problem: string | null;
+/** A switch (`on`), a line to type (`input`) or a button. */
+export interface ModuleAction {
+  id: string;
+  title: string;
+  detail: string;
+  busy: boolean;
+  /** Shown in the settings. */
+  settings: boolean;
+  on: boolean | null;
+  input: { hint: string; kind: 'text' | 'email' | 'code' } | null;
 }
 
-/** A device files can be sent to over Bluetooth (`bluetooth.devices`). */
-export interface BluetoothDevice {
-  address: string;
-  name: string | null;
-  paired: boolean;
-  /** 'phone', 'computer', ... */
-  kind: string | null;
-  /** It runs FileShare: sent to this peer, files go over Wi-Fi or the internet. */
-  peer?: string | null;
+/** A fetched module, for the user to decide about (`module.fetch`). */
+export interface ModuleOffer extends ModuleOffered {
+  token: number;
+  /** Others it needs, which come with it. */
+  with: ModuleOffered[];
 }
+
+export interface ModuleOffered extends Pick<Module, 'id' | 'name' | 'version' | 'description'> {
+  from: string;
+  service?: { says: string } | null;
+  /** The version it would replace. */
+  installed: string | null;
+  /** What it wants to do that the installed version may not. */
+  asks: string[];
+}
+
+/** What the names in a `Module` mean (`module.interface`). */
+export type ModuleWords = Record<'types' | 'capabilities' | 'needs', { name: string; says: string }[]>;
 
 /** Anyone the user can send to, whatever network reaches them. */
 export interface Person {
   key: string;
-  /** 'bluetooth' without `bluetooth`: the system's Bluetooth sharing. */
-  kind: 'device' | 'blip' | 'nearby' | 'bluetooth';
+  kind: 'device' | 'nearby' | 'module';
   name: string;
   online: boolean;
   verified: boolean;
   peer?: PeerEntry;
-  blip?: BlipPerson;
   record?: PeerRecord;
-  bluetooth?: BluetoothDevice;
+  module?: ModulePerson & { of: Module };
 }
 
 export type BackendEvent =
   | { type: 'offer_received'; transfer: TransferSummary }
   | { type: 'transfer_updated'; transfer: TransferSummary }
+  | { type: 'transfer_removed'; id: string }
   | { type: 'progress'; id: string; bytes_done: number; bytes_total: number }
   | { type: 'file_completed'; id: string; index: number; path: string }
   | { type: 'session_up'; peer: string; info: LinkInfo; suite: string }
@@ -399,24 +430,6 @@ export interface IdentitiesListResponse {
   default: string;
   identities: IdentityInfo[];
 }
-
-export interface ExternalAccountInfo {
-  id: string;
-  email: string;
-  user_id: string;
-  device_id: string;
-  logged_in: boolean;
-  connected: boolean;
-  needs_reauth?: boolean;
-  is_default: boolean;
-}
-
-export interface ExternalAccountsResponse {
-  default?: string | null;
-  accounts: ExternalAccountInfo[];
-  preferred_accounts?: Record<string, string>;
-}
-
 
 /** Files shared with the app by the OS; `to` is a contact chosen in the share sheet. */
 export interface SharedBatch {

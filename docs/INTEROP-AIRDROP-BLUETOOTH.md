@@ -1,14 +1,14 @@
 # Interoperability with AirDrop and Bluetooth file transfer
 
-Status, December 2026: AirDrop is a study, nothing of it is built. Bluetooth
-is built (crate `fileshare-bluetooth`, see [What's built](#whats-built)).
-macOS is out of scope for AirDrop (it has AirDrop).
+Status, December 2026: FileShare itself has no AirDrop. On Linux it can be
+done, and is, by a module outside this project (`MODULES.md`). Bluetooth is
+built (crate `fileshare-bluetooth`, see [What's built](#whats-built)). macOS is out of scope for AirDrop (it has AirDrop).
 
 ## Summary
 
 | | Linux | Windows | Android | iOS | Browser |
 | --- | --- | --- | --- | --- | --- |
-| **Send to AirDrop** | Possible with a monitor-mode Wi-Fi card, root, and our own AWDL stack. Large effort, fragile | Not possible (no frame injection; no Wi-Fi Aware API) | Only if AirDrop over Wi-Fi Aware gets documented; not for third-party apps today | Already there: the system share sheet | No |
+| **Send to AirDrop** | With a module: needs a Wi-Fi card that can inject frames, root once for setting up, and an AWDL implementation | Not possible (no frame injection; no Wi-Fi Aware API) | Only if AirDrop over Wi-Fi Aware gets documented; not for third-party apps today | Already there: the system share sheet | No |
 | **Receive from AirDrop** | Same as sending | Not possible | Same as sending | System only: AirDropped files land in Files or Photos, and the share extension sends them on | No |
 | **AirDrop over the internet** | Not possible: needs Apple accounts and Apple's servers | Not possible | Not possible | System only | No |
 | **Bluetooth OPP send** | **Built** (BlueZ profile API + our own OBEX) | **Built** (RFCOMM + our own OBEX) | **Built**: hands files to the system's Bluetooth share | Not possible (no OBEX; Classic Bluetooth needs MFi) | No (Web Bluetooth has no RFCOMM) |
@@ -17,10 +17,10 @@ macOS is out of scope for AirDrop (it has AirDrop).
 
 Bluetooth: built as above (Object Push on Linux and Windows, the system's
 share on Android, BLE discovery of FileShare devices everywhere but the
-browser). AirDrop: do **not** build it now: the only open path (AWDL on
-Linux) needs special hardware and root, and breaks the machine's Wi-Fi
-while it runs. Revisit when Apple's DMA obligations produce documented
-file-transfer interop (below).
+browser). AirDrop: not in FileShare. The only open path (AWDL on Linux) needs
+the right Wi-Fi card and root for setting up, which is a module's business.
+Revisit when Apple's DMA obligations produce documented file-transfer
+interop (below).
 
 ## AirDrop
 
@@ -68,12 +68,11 @@ it can validate. That is also all Google's implementation does ([9to5Google][9to
 
 ### Per platform
 
-* **Linux.** Feasible only as an optional, root-only bridge on supported
-  Wi-Fi cards. We would need our own AWDL implementation in Rust (OWL is a
-  large C code base and we don't run outside tools), BLE advertising in
-  Apple's format (BlueZ allows it), mDNS on the AWDL interface, and the
-  HTTPS/CPIO protocol. Months of work, a support burden per chipset, and
-  the machine's normal Wi-Fi drops while it runs. Not worth it now.
+* **Linux.** Feasible on Wi-Fi cards whose driver injects frames: an AWDL
+  implementation, BLE advertising in Apple's format (BlueZ allows it), mDNS
+  on the AWDL link, and the HTTPS/CPIO protocol. OWL takes the card off the
+  network, but it needn't be: a card can visit AWDL's channel for its short
+  windows and keep its normal connection, at the cost of speed.
 * **Windows.** Drivers don't expose monitor mode or frame injection, and
   there's no general Wi-Fi Aware API, so there's nothing to build AWDL on.
   Not feasible.
@@ -165,9 +164,10 @@ offer flow.
 * Receiving (`[bluetooth] receive = true`): the first object of a
   connection becomes an offer like any other, never auto-accepted; once
   accepted, the rest of that connection joins it. Unanswered offers are
-  declined after 100 s. Files are staged next to their destination, synced,
-  then renamed to a name that doesn't exist yet (`a (1).txt`); nothing is
-  overwritten. Objects without a length are capped at 4 GiB.
+  declined after 100 s, and end when the sender leaves. Files are staged next
+  to their destination, synced, then renamed to a name that doesn't exist yet
+  (`a (1).txt`); nothing is overwritten. An object that isn't as long as the
+  sender said fails, and those without a length are capped at 4 GiB.
 * Linux: BlueZ over D-Bus (`zbus`): `ProfileManager1.RegisterProfile` for
   the OPP client and server roles, `Device1.ConnectProfile` to connect, and
   the socket BlueZ hands to `Profile1.NewConnection`. If `obexd` already
@@ -176,7 +176,7 @@ offer flow.
   `RfcommServiceProvider` with our own SDP record to receive, which may
   lose to Windows' own receiver (`fsquirt`) when that is open.
 * Android: no API for Object Push, so the app hands files to the system's
-  Bluetooth sharing (`bluetooth.share`, `BluetoothShare.kt`), which asks
+  Bluetooth sharing (`bluetooth://share`, `BluetoothShare.kt`), which asks
   for a device. Receiving stays with the system.
 
 Transfers show up next to FileShare's own, with `bluetooth://ADDRESS` as
@@ -225,8 +225,8 @@ after the last transfer.
   streams. Android 10+: `BluetoothSocket`, pumped by `BleBridge.kt`.
 * Windows: apps have no API for L2CAP channels, so it only finds devices.
 
-**IPC**: `bluetooth.status`, `bluetooth.devices`, `bluetooth.share` (see
-`IPC.md`). **CLI**: `fsh bluetooth [status|devices --scan]`.
+**In the apps**: a built-in module (`module.rs`, see `MODULES.md`), `fsh
+module list` and `fsh module use bluetooth look|receive|discover [on|off]`.
 
 **Tested**: the OBEX codec, Object Push end to end over in-memory links
 (accepting, declining, retrying, no overwrites, cleanup), record trimming

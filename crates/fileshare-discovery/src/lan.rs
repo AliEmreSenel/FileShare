@@ -4,7 +4,7 @@
 use crate::{
     common::{
         decode_and_verify_record, encode_signed_record, validate_nameplate, verify_now,
-        RelayAnnouncement, SignedRelayAnnouncement,
+        RelayAnnouncement, SignedRelayAnnouncement, RELAY_ANNOUNCE_TTL_SECS,
     },
     config::LanConfig,
 };
@@ -39,8 +39,6 @@ pub const MAX_BEACON_BYTES: usize = 10 * 1024;
 const TXT_CHUNK_LEN: usize = 235;
 /// Maximum number of TXT chunks allowed for a single peer record.
 const MAX_TXT_CHUNKS: usize = 36;
-/// Maximum global query replies emitted per second.
-const MAX_REPLIES_PER_SEC: u32 = 20;
 
 /// UDP multicast/broadcast beacon messages.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,130 +235,164 @@ pub fn decode_beacon(data: &[u8], now: u64) -> Result<DecodedBeacon> {
     }
 }
 
+/// Things heard of, by whom or what they are about.
 #[derive(Clone)]
-struct CachedPeer {
-    signed: SignedPeerRecord,
-    seen_at: u64,
-    expires_at: u64,
-}
+struct Heard<K, T>(HashMap<K, Entry<T>>);
 
 #[derive(Clone)]
-struct CachedNameplate {
-    signed: SignedPeerRecord,
-    expires_at: u64,
+struct Entry<T> {
+    it: T,
+    at: u64,
+    /// No use after this.
+    until: u64,
 }
 
+impl<K: Clone + Eq + std::hash::Hash, T> Heard<K, T> {
+    /// Keep `it`, and of all others at most `max`: those heard of last.
+    fn add(&mut self, about: K, it: T, now: u64, until: u64, max: usize) {
+        self.0.insert(about.clone(), Entry { it, at: now, until });
+        while self.0.len() > max.max(1) {
+            let oldest = self.0.iter().min_by_key(|(k, e)| (e.at, **k == about));
+            let Some(oldest) = oldest.map(|(k, _)| k.clone()) else {
+                return;
+            };
+            self.0.remove(&oldest);
+        }
+    }
+}
+
+/// What is asked for on the network.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Asked {
+    Peer(PeerId),
+    Nameplate(String),
+    Relays,
+}
+
+/// When each thing was last asked for or answered: not all the time.
 #[derive(Clone)]
-struct LocalNameplate {
-    signed: SignedPeerRecord,
-    expires_at: u64,
-}
-
-struct ReplyLimiter {
-    window_start: Instant,
-    window_count: u32,
-    per_peer: HashMap<PeerId, Instant>,
-    per_nameplate: HashMap<String, Instant>,
+struct Limiter {
+    last: HashMap<Asked, Instant>,
     min_interval: Duration,
 }
 
-impl ReplyLimiter {
-    fn new(min_interval: Duration) -> Self {
-        Self {
-            window_start: Instant::now(),
-            window_count: 0,
-            per_peer: HashMap::new(),
-            per_nameplate: HashMap::new(),
-            min_interval,
-        }
-    }
-
-    fn allow_global(&mut self, now: Instant) -> bool {
-        if now.duration_since(self.window_start) >= Duration::from_secs(1) {
-            self.window_start = now;
-            self.window_count = 0;
-        }
-        if self.window_count >= MAX_REPLIES_PER_SEC {
+impl Limiter {
+    fn allow(&mut self, what: Asked, now: Instant) -> bool {
+        let every = self.min_interval;
+        self.last.retain(|_, at| now.duration_since(*at) < every);
+        if self.last.contains_key(&what) {
             return false;
         }
-        self.window_count += 1;
-        true
-    }
-
-    fn allow_peer(&mut self, peer: &PeerId) -> bool {
-        let now = Instant::now();
-        if !self.allow_global(now) {
-            return false;
-        }
-        if let Some(prev) = self.per_peer.get(peer) {
-            if now.duration_since(*prev) < self.min_interval {
-                return false;
-            }
-        }
-        if self.per_peer.len() > 1024 {
-            let min_iv = self.min_interval;
-            self.per_peer.retain(|_, t| now.duration_since(*t) < min_iv);
-        }
-        self.per_peer.insert(*peer, now);
-        true
-    }
-
-    fn allow_nameplate(&mut self, nameplate: &str) -> bool {
-        let now = Instant::now();
-        if !self.allow_global(now) {
-            return false;
-        }
-        if let Some(prev) = self.per_nameplate.get(nameplate) {
-            if now.duration_since(*prev) < self.min_interval {
-                return false;
-            }
-        }
-        if self.per_nameplate.len() > 1024 {
-            let min_iv = self.min_interval;
-            self.per_nameplate
-                .retain(|_, t| now.duration_since(*t) < min_iv);
-        }
-        self.per_nameplate.insert(nameplate.to_string(), now);
+        self.last.insert(what, now);
         true
     }
 }
 
+#[derive(Clone)]
 struct LanState {
     local_record: Option<SignedPeerRecord>,
-    local_nameplates: HashMap<String, LocalNameplate>,
+    local_nameplates: HashMap<String, (SignedPeerRecord, u64)>,
     local_relay: Option<(SignedRelayAnnouncement, u64)>,
-    peers: HashMap<PeerId, CachedPeer>,
-    nameplates: HashMap<String, CachedNameplate>,
-    relays: HashMap<PeerId, (SignedRelayAnnouncement, RelayAnnouncement)>,
-    limiter: ReplyLimiter,
+    peers: Heard<PeerId, (SignedPeerRecord, u64)>,
+    nameplates: Heard<String, SignedPeerRecord>,
+    relays: Heard<PeerId, RelayAnnouncement>,
+    limiter: Limiter,
 }
 
 impl LanState {
-    fn prune(&mut self, now: u64, peer_ttl: u64, max_peers: usize) {
-        self.peers
-            .retain(|_, v| v.expires_at >= now && v.seen_at.saturating_add(peer_ttl) >= now);
-        while self.peers.len() > max_peers {
-            if let Some(oldest) = self
-                .peers
-                .iter()
-                .min_by_key(|(_, v)| v.seen_at)
-                .map(|(k, _)| *k)
-            {
-                self.peers.remove(&oldest);
-            } else {
-                break;
+    fn new(min_interval: Duration) -> Self {
+        Self {
+            local_record: None,
+            local_nameplates: HashMap::new(),
+            local_relay: None,
+            peers: Heard(HashMap::new()),
+            nameplates: Heard(HashMap::new()),
+            relays: Heard(HashMap::new()),
+            limiter: Limiter {
+                last: HashMap::new(),
+                min_interval,
+            },
+        }
+    }
+
+    fn prune(&mut self, now: u64) {
+        self.peers.0.retain(|_, e| e.until >= now);
+        self.nameplates.0.retain(|_, e| e.until >= now);
+        self.relays.0.retain(|_, e| e.until >= now);
+        self.local_nameplates.retain(|_, (_, until)| *until >= now);
+        self.local_relay.take_if(|(_, until)| *until <= now);
+    }
+
+    /// Something verified was heard on the network, at `now`: whether it is
+    /// news about another device, and what to answer.
+    fn hear(
+        &mut self,
+        heard: DecodedBeacon,
+        me: PeerId,
+        cfg: &LanConfig,
+        now: u64,
+        at: Instant,
+    ) -> (bool, Option<LanBeaconMsg>) {
+        self.prune(now);
+        let max = cfg.max_cached_peers;
+        let answer = match heard {
+            DecodedBeacon::Announce { signed, record } => {
+                let known = self.peers.0.get(&record.peer);
+                if record.peer == me || known.is_some_and(|e| e.it.1 > record.seq) {
+                    return (false, None);
+                }
+                let until = (record.expires_at).min(now.saturating_add(cfg.peer_ttl_secs));
+                self.peers
+                    .add(record.peer, (signed, record.seq), now, until, max);
+                return (true, None);
             }
-        }
-        self.nameplates.retain(|_, v| v.expires_at >= now);
-        self.local_nameplates.retain(|_, v| v.expires_at >= now);
-        self.relays.retain(|_, (_, a)| a.expires_at > now);
-        if self
-            .local_relay
-            .as_ref()
-            .is_some_and(|(_, exp)| *exp <= now)
-        {
-            self.local_relay = None;
-        }
+            DecodedBeacon::AnnounceNameplate {
+                nameplate,
+                signed,
+                record,
+            } => {
+                if record.peer == me {
+                    return (false, None);
+                }
+                let until = (record.expires_at).min(now.saturating_add(cfg.nameplate_ttl_secs));
+                self.nameplates.add(nameplate, signed, now, until, max);
+                return (true, None);
+            }
+            DecodedBeacon::AnnounceRelay { announcement, .. } => {
+                let known = self.relays.0.get(&announcement.peer);
+                if announcement.peer == me || known.is_some_and(|e| e.it.ts > announcement.ts) {
+                    return (false, None);
+                }
+                // The first second it's no longer valid is `expires_at`.
+                let until =
+                    (announcement.expires_at.saturating_sub(1)).min(now + RELAY_ANNOUNCE_TTL_SECS);
+                self.relays
+                    .add(announcement.peer, announcement, now, until, max);
+                return (true, None);
+            }
+            // What others are asked for is theirs to answer, and doesn't
+            // count towards what we may.
+            DecodedBeacon::QueryPeer { peer } if peer == me => {
+                let record = self.local_record.clone();
+                record.map(|record| (Asked::Peer(me), LanBeaconMsg::Announce { record }))
+            }
+            DecodedBeacon::QueryPeer { .. } => None,
+            DecodedBeacon::QueryNameplate { nameplate } => {
+                let ours = self.local_nameplates.get(&nameplate);
+                ours.map(|(record, _)| record.clone()).map(|record| {
+                    let asked = Asked::Nameplate(nameplate.clone());
+                    (asked, LanBeaconMsg::AnnounceNameplate { nameplate, record })
+                })
+            }
+            DecodedBeacon::QueryRelays => {
+                let ours = self.local_relay.as_ref().map(|(relay, _)| relay.clone());
+                ours.map(|announcement| {
+                    (Asked::Relays, LanBeaconMsg::AnnounceRelay { announcement })
+                })
+            }
+        };
+        let answer = answer.filter(|(asked, _)| self.limiter.allow(asked.clone(), at));
+        (false, answer.map(|(_, answer)| answer))
     }
 }
 
@@ -447,15 +479,8 @@ impl LanDiscovery {
             None
         };
 
-        let state = Arc::new(Mutex::new(LanState {
-            local_record: None,
-            local_nameplates: HashMap::new(),
-            local_relay: None,
-            peers: HashMap::new(),
-            nameplates: HashMap::new(),
-            relays: HashMap::new(),
-            limiter: ReplyLimiter::new(Duration::from_millis(config.min_query_reply_interval_ms)),
-        }));
+        let every = Duration::from_millis(config.min_query_reply_interval_ms);
+        let state = Arc::new(Mutex::new(LanState::new(every)));
         let notify = Arc::new(Notify::new());
 
         #[cfg(any(target_os = "ios", feature = "dnssd"))]
@@ -589,12 +614,12 @@ impl LanDiscovery {
                             _ = tick.tick() => {
                                 let (rec, nps, local_relay) = {
                                     let mut g = st.lock().unwrap();
-                                    g.prune(now_secs(), cfg.peer_ttl_secs, cfg.max_cached_peers);
+                                    g.prune(now_secs());
                                     let r = g.local_record.clone();
                                     let nps: Vec<(String, SignedPeerRecord)> = g
                                         .local_nameplates
                                         .iter()
-                                        .map(|(k, v)| (k.clone(), v.signed.clone()))
+                                        .map(|(k, (record, _))| (k.clone(), record.clone()))
                                         .collect();
                                     let lr = g.local_relay.as_ref().map(|(s, _)| s.clone());
                                     (r, nps, lr)
@@ -670,12 +695,8 @@ impl LanDiscovery {
         }
         let now = now_secs();
         let mut g = self.state.lock().unwrap();
-        g.prune(now, self.config.peer_ttl_secs, self.config.max_cached_peers);
-        g.relays
-            .values()
-            .filter(|(_, a)| a.peer != self.peer_id)
-            .map(|(_, a)| a.clone())
-            .collect()
+        g.prune(now);
+        g.relays.0.values().map(|e| e.it.clone()).collect()
     }
 
     fn register_mdns_record(
@@ -787,13 +808,13 @@ impl Discovery for LanDiscovery {
         let now = now_secs();
         let cached = {
             let mut g = self.state.lock().unwrap();
-            g.prune(now, self.config.peer_ttl_secs, self.config.max_cached_peers);
-            g.peers.get(peer).map(|c| c.signed.clone())
+            g.prune(now);
+            g.peers.0.get(peer).map(|e| e.it.0.clone())
         };
 
         let should_query = {
             let mut g = self.state.lock().unwrap();
-            g.limiter.allow_peer(peer)
+            g.limiter.allow(Asked::Peer(*peer), Instant::now())
         };
         if should_query {
             self.send_msg(&LanBeaconMsg::QueryPeer { peer: *peer })
@@ -811,13 +832,9 @@ impl Discovery for LanDiscovery {
                 let notified = self.notify.notified();
                 {
                     let mut g = self.state.lock().unwrap();
-                    g.prune(
-                        now_secs(),
-                        self.config.peer_ttl_secs,
-                        self.config.max_cached_peers,
-                    );
-                    if let Some(c) = g.peers.get(peer) {
-                        return Ok(vec![c.signed.clone()]);
+                    g.prune(now_secs());
+                    if let Some(e) = g.peers.0.get(peer) {
+                        return Ok(vec![e.it.0.clone()]);
                     }
                 }
                 let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -829,8 +846,9 @@ impl Discovery for LanDiscovery {
 
         let g = self.state.lock().unwrap();
         Ok(g.peers
+            .0
             .get(peer)
-            .map(|c| c.signed.clone())
+            .map(|e| e.it.0.clone())
             .into_iter()
             .collect())
     }
@@ -844,13 +862,8 @@ impl Discovery for LanDiscovery {
             .min(now.saturating_add(self.config.nameplate_ttl_secs));
         {
             let mut g = self.state.lock().unwrap();
-            g.local_nameplates.insert(
-                nameplate.to_string(),
-                LocalNameplate {
-                    signed: record.clone(),
-                    expires_at,
-                },
-            );
+            g.local_nameplates
+                .insert(nameplate.to_string(), (record.clone(), expires_at));
         }
         self.register_mdns_record(record, &parsed, Some(nameplate));
         self.send_msg(&LanBeaconMsg::AnnounceNameplate {
@@ -890,13 +903,14 @@ impl Discovery for LanDiscovery {
         let now = now_secs();
         let cached = {
             let mut g = self.state.lock().unwrap();
-            g.prune(now, self.config.peer_ttl_secs, self.config.max_cached_peers);
-            g.nameplates.get(nameplate).map(|c| c.signed.clone())
+            g.prune(now);
+            g.nameplates.0.get(nameplate).map(|e| e.it.clone())
         };
 
         let should_query = {
             let mut g = self.state.lock().unwrap();
-            g.limiter.allow_nameplate(nameplate)
+            let asked = Asked::Nameplate(nameplate.into());
+            g.limiter.allow(asked, Instant::now())
         };
         if should_query {
             self.send_msg(&LanBeaconMsg::QueryNameplate {
@@ -916,13 +930,9 @@ impl Discovery for LanDiscovery {
                 let notified = self.notify.notified();
                 {
                     let mut g = self.state.lock().unwrap();
-                    g.prune(
-                        now_secs(),
-                        self.config.peer_ttl_secs,
-                        self.config.max_cached_peers,
-                    );
-                    if let Some(c) = g.nameplates.get(nameplate) {
-                        return Ok(vec![c.signed.clone()]);
+                    g.prune(now_secs());
+                    if let Some(e) = g.nameplates.0.get(nameplate) {
+                        return Ok(vec![e.it.clone()]);
                     }
                 }
                 let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -934,8 +944,9 @@ impl Discovery for LanDiscovery {
 
         let g = self.state.lock().unwrap();
         Ok(g.nameplates
+            .0
             .get(nameplate)
-            .map(|c| c.signed.clone())
+            .map(|e| e.it.clone())
             .into_iter()
             .collect())
     }
@@ -943,12 +954,8 @@ impl Discovery for LanDiscovery {
     async fn nearby(&self) -> Result<Vec<SignedPeerRecord>> {
         let now = now_secs();
         let mut g = self.state.lock().unwrap();
-        g.prune(now, self.config.peer_ttl_secs, self.config.max_cached_peers);
-        Ok(g.peers
-            .iter()
-            .filter(|(id, _)| *id != &self.peer_id)
-            .map(|(_, c)| c.signed.clone())
-            .collect())
+        g.prune(now);
+        Ok(g.peers.0.values().map(|e| e.it.0.clone()).collect())
     }
 }
 
@@ -975,26 +982,17 @@ fn handle_txt<'a>(
     let Ok((signed, record, nameplate)) = decode_txt_pairs(pairs, now) else {
         return;
     };
-    if record.peer == self_id {
-        return;
-    }
-
     let mut g = state.lock().unwrap();
-    g.prune(now, cfg.peer_ttl_secs, cfg.max_cached_peers);
-    if let Some(np) = nameplate {
-        let expires_at = record
-            .expires_at
-            .min(now.saturating_add(cfg.nameplate_ttl_secs));
-        g.nameplates.insert(
-            np,
-            CachedNameplate {
-                signed: signed.clone(),
-                expires_at,
-            },
-        );
+    let named = nameplate.map(|nameplate| DecodedBeacon::AnnounceNameplate {
+        nameplate,
+        signed: signed.clone(),
+        record: record.clone(),
+    });
+    for heard in (named.into_iter()).chain([DecodedBeacon::Announce { signed, record }]) {
+        if g.hear(heard, self_id, cfg, now, Instant::now()).0 {
+            notify.notify_waiters();
+        }
     }
-    insert_peer_if_newer(&mut g.peers, record.peer, signed, record.expires_at, now);
-    notify.notify_waiters();
 }
 
 async fn handle_beacon_datagram(
@@ -1011,119 +1009,19 @@ async fn handle_beacon_datagram(
         return;
     };
 
-    let reply: Option<LanBeaconMsg> = match decoded {
-        DecodedBeacon::Announce { signed, record } => {
-            if record.peer != self_id {
-                let mut g = state.lock().unwrap();
-                g.prune(now, cfg.peer_ttl_secs, cfg.max_cached_peers);
-                insert_peer_if_newer(&mut g.peers, record.peer, signed, record.expires_at, now);
-                notify.notify_waiters();
-            }
-            None
-        }
-        DecodedBeacon::AnnounceNameplate {
-            nameplate,
-            signed,
-            record,
-        } => {
-            if record.peer != self_id {
-                let mut g = state.lock().unwrap();
-                g.prune(now, cfg.peer_ttl_secs, cfg.max_cached_peers);
-                let expires_at = record
-                    .expires_at
-                    .min(now.saturating_add(cfg.nameplate_ttl_secs));
-                g.nameplates
-                    .insert(nameplate, CachedNameplate { signed, expires_at });
-                notify.notify_waiters();
-            }
-            None
-        }
-        DecodedBeacon::QueryPeer { peer } => {
-            if peer == self_id {
-                let mut g = state.lock().unwrap();
-                if g.limiter.allow_peer(&peer) {
-                    g.local_record
-                        .clone()
-                        .map(|record| LanBeaconMsg::Announce { record })
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        }
-        DecodedBeacon::QueryNameplate { nameplate } => {
-            let mut g = state.lock().unwrap();
-            g.prune(now, cfg.peer_ttl_secs, cfg.max_cached_peers);
-            if g.limiter.allow_nameplate(&nameplate) {
-                g.local_nameplates
-                    .get(&nameplate)
-                    .map(|np| LanBeaconMsg::AnnounceNameplate {
-                        nameplate,
-                        record: np.signed.clone(),
-                    })
-            } else {
-                None
-            }
-        }
-        DecodedBeacon::AnnounceRelay {
-            signed,
-            announcement,
-        } => {
-            if announcement.peer != self_id {
-                let mut g = state.lock().unwrap();
-                g.prune(now, cfg.peer_ttl_secs, cfg.max_cached_peers);
-                let replace = g
-                    .relays
-                    .get(&announcement.peer)
-                    .is_none_or(|(_, prev)| announcement.ts > prev.ts);
-                if replace {
-                    g.relays.insert(announcement.peer, (signed, announcement));
-                    notify.notify_waiters();
-                }
-            }
-            None
-        }
-        DecodedBeacon::QueryRelays => {
-            let mut g = state.lock().unwrap();
-            g.prune(now, cfg.peer_ttl_secs, cfg.max_cached_peers);
-            g.local_relay
-                .as_ref()
-                .map(|(signed, _)| LanBeaconMsg::AnnounceRelay {
-                    announcement: signed.clone(),
-                })
-        }
+    let (news, reply) = {
+        let mut g = state.lock().unwrap();
+        g.hear(decoded, self_id, cfg, now, Instant::now())
     };
+    if news {
+        notify.notify_waiters();
+    }
 
     if let Some(msg) = reply {
         if let Ok(pkt) = encode_beacon(&msg) {
             send_beacon(sock, &pkt, cfg.beacon_port, mcast, cfg.broadcast).await;
         }
     }
-}
-
-fn insert_peer_if_newer(
-    peers: &mut HashMap<PeerId, CachedPeer>,
-    peer: PeerId,
-    signed: SignedPeerRecord,
-    expires_at: u64,
-    now: u64,
-) {
-    let new_seq = signed.verify(now).map(|r| r.seq).unwrap_or(0);
-    if let Some(existing) = peers.get(&peer) {
-        let old_seq = existing.signed.verify(now).map(|r| r.seq).unwrap_or(0);
-        if old_seq > new_seq {
-            return;
-        }
-    }
-    peers.insert(
-        peer,
-        CachedPeer {
-            signed,
-            seen_at: now,
-            expires_at,
-        },
-    );
 }
 
 fn extract_port(record: &PeerRecord) -> Option<u16> {
@@ -1304,55 +1202,317 @@ mod tests {
         .is_err());
     }
 
-    #[test]
-    fn cache_prunes_expired_and_oversized_entries() {
-        let now = now_secs();
-        let mut st = LanState {
-            local_record: None,
-            local_nameplates: HashMap::new(),
-            local_relay: None,
-            peers: HashMap::new(),
-            nameplates: HashMap::new(),
-            relays: HashMap::new(),
-            limiter: ReplyLimiter::new(Duration::from_millis(50)),
+    /// What can be heard on the network, and time going by.
+    #[derive(Clone, Debug)]
+    enum Act {
+        Heard(DecodedBeacon),
+        Wait(u64),
+    }
+
+    /// What was heard about one thing: when, how new it is, for how long it
+    /// is of use, and what.
+    type Told<'a, T> = Vec<(u64, u64, u64, &'a T)>;
+
+    /// What is known about a thing was said about it, is still of use, and
+    /// the newest there is. Only when as many others were heard of since as
+    /// there is `room` for may it be forgotten, and never what came `last`.
+    fn ideal<T: PartialEq + std::fmt::Debug>(
+        known: Option<&T>,
+        about: &Told<T>,
+        others: &[u64],
+        last: Option<&T>,
+        room: usize,
+        now: u64,
+    ) {
+        let forgotten = |(at, _, _, it): &(u64, u64, u64, &T)| {
+            let since = others.iter().filter(|other| *other >= at).count();
+            since >= room && !last.is_some_and(|last| std::ptr::eq(last, *it))
         };
+        let known = known.map(|known| {
+            let mut of_use = about.iter().filter(|(_, _, until, _)| *until >= now);
+            let said = of_use.rfind(|(.., it)| *it == known);
+            said.expect("nobody says so, or not any more")
+        });
+        let newest = about.iter().max_by_key(|(at, order, ..)| (order, at));
+        if let Some(newest) = newest.filter(|n| n.2 >= now && !forgotten(n)) {
+            assert_eq!(known.map(|k| k.3), Some(newest.3), "at {now}");
+        }
+        for told in about.iter().filter(|t| t.2 >= now && !forgotten(t)) {
+            let newer = known.is_some_and(|k| told.1 > k.1);
+            assert!(!newer, "{told:?} is newer than {known:?}, at {now}");
+        }
+    }
 
-        let id1 = Identity::generate();
-        let id2 = Identity::generate();
-        let id3 = Identity::generate();
-        let rec1 = make_record(&id1, 1, now + 100);
-        let rec2 = make_record(&id2, 1, now + 100);
-        let rec3 = make_record(&id3, 1, now + 100);
+    /// Whatever is heard on the network, in any order: other devices, their
+    /// codes and relays are known as [`ideal`] says, we answer for ourselves
+    /// and for nobody else, and what others ask or say keeps us from neither.
+    #[test]
+    fn whatever_is_heard() {
+        const ROOM: usize = 2;
+        const START: u64 = 1_000_000;
+        let every = Duration::from_millis(500);
+        let cfg = LanConfig {
+            max_cached_peers: ROOM,
+            peer_ttl_secs: 60,
+            nameplate_ttl_secs: 100,
+            min_query_reply_interval_ms: every.as_millis() as u64,
+            ..Default::default()
+        };
+        let ids: Vec<_> = (1..5).map(|i| Identity::from_seed([i; 32])).collect();
+        let me = ids[0].peer_id();
+        let record = |who: usize, seq, expires_at| {
+            let record = PeerRecord {
+                peer: ids[who].peer_id(),
+                seq,
+                expires_at,
+                name: None,
+                handle: None,
+                addresses: Vec::new(),
+            };
+            (record.sign(&ids[who]).unwrap(), record)
+        };
+        let device = |who, seq, expires_at| {
+            let (signed, record) = record(who, seq, expires_at);
+            Act::Heard(DecodedBeacon::Announce { signed, record })
+        };
+        let code = |nameplate: &str, who, expires_at| {
+            let (signed, record) = record(who, 1, expires_at);
+            Act::Heard(DecodedBeacon::AnnounceNameplate {
+                nameplate: nameplate.into(),
+                signed,
+                record,
+            })
+        };
+        let relay = |who: usize, ts, expires_at| {
+            let announcement = RelayAnnouncement {
+                peer: ids[who].peer_id(),
+                urls: vec!["wss://relay.example".into()],
+                groups: Vec::new(),
+                access: "open".into(),
+                ts,
+                expires_at,
+            };
+            Act::Heard(DecodedBeacon::AnnounceRelay {
+                signed: announcement.sign(&ids[who]).unwrap(),
+                announcement,
+            })
+        };
+        let ask = |nameplate: &str| {
+            Act::Heard(DecodedBeacon::QueryNameplate {
+                nameplate: nameplate.into(),
+            })
+        };
+        let peer = |who: usize| {
+            Act::Heard(DecodedBeacon::QueryPeer {
+                peer: ids[who].peer_id(),
+            })
+        };
+        let long = START + 100_000;
+        let devices = vec![
+            device(0, 9, long),
+            device(1, 1, START + 30),
+            device(1, 2, long),
+            device(1, 3, long),
+            device(2, 1, long),
+            device(3, 1, long),
+            Act::Wait(30_000),
+            Act::Wait(61_000),
+        ];
+        let codes = vec![
+            code("our-code", 0, long),
+            code("one", 1, long),
+            code("one", 2, START + 30),
+            code("two", 1, long),
+            code("three", 3, long),
+            Act::Wait(30_000),
+            Act::Wait(101_000),
+        ];
+        let relays = vec![
+            relay(0, 9, long),
+            relay(1, 1, START + 30),
+            relay(1, 2, long),
+            relay(2, 1, long),
+            relay(3, 1, long),
+            Act::Wait(30_000),
+            Act::Wait(7_201_000),
+        ];
+        let questions = vec![
+            peer(0),
+            peer(1),
+            ask("our-code"),
+            ask("one"),
+            Act::Heard(DecodedBeacon::QueryRelays),
+            Act::Wait(200),
+            Act::Wait(300),
+            Act::Wait(40_000),
+        ];
+        let some = [&devices[1..2], &codes[1..2], &relays[1..2], &questions[..3]].concat();
+        let every_kind = [some, vec![Act::Wait(300), Act::Wait(61_000)]].concat();
 
-        st.peers.insert(
-            id1.peer_id(),
-            CachedPeer {
-                signed: rec1,
-                seen_at: now - 120,
-                expires_at: now + 100,
-            },
-        );
-        st.peers.insert(
-            id2.peer_id(),
-            CachedPeer {
-                signed: rec2,
-                seen_at: now - 10,
-                expires_at: now + 100,
-            },
-        );
-        st.peers.insert(
-            id3.peer_id(),
-            CachedPeer {
-                signed: rec3,
-                seen_at: now,
-                expires_at: now + 100,
-            },
-        );
+        // What we say of ourselves.
+        let ours = record(0, 9, long).0;
+        let our_code = record(0, 8, long).0;
+        let Act::Heard(DecodedBeacon::AnnounceRelay {
+            signed: our_relay, ..
+        }) = relays[0].clone()
+        else {
+            unreachable!()
+        };
+        let mut start = LanState::new(every);
+        start.local_record = Some(ours.clone());
+        start.local_relay = Some((our_relay.clone(), START + 70));
+        start
+            .local_nameplates
+            .insert("our-code".into(), (our_code.clone(), START + 50));
 
-        // id1 expired by peer_ttl (60s); max_peers=1 evicts older id2 leaving id3.
-        st.prune(now, 60, 1);
-        assert!(!st.peers.contains_key(&id1.peer_id()));
-        assert!(!st.peers.contains_key(&id2.peer_id()));
-        assert!(st.peers.contains_key(&id3.peer_id()));
+        let clock = Instant::now();
+        for (acts, steps) in [
+            (devices, 5),
+            (codes, 5),
+            (relays, 5),
+            (questions, 6),
+            (every_kind, 5),
+        ] {
+            // Every order of `steps` of them.
+            let mut todo = vec![(start.clone(), Vec::<(u64, &Act)>::new(), 0u64, steps)];
+            while let Some((state, before, ms, left)) = todo.pop() {
+                for act in &acts {
+                    let (mut state, mut past, mut ms) = (state.clone(), before.clone(), ms);
+                    let now = START + ms / 1000;
+                    // Decoding refuses what has expired.
+                    let valid = match act {
+                        Act::Heard(DecodedBeacon::Announce { record, .. })
+                        | Act::Heard(DecodedBeacon::AnnounceNameplate { record, .. }) => {
+                            record.expires_at >= now
+                        }
+                        Act::Heard(DecodedBeacon::AnnounceRelay { announcement, .. }) => {
+                            announcement.expires_at > now
+                        }
+                        _ => true,
+                    };
+                    if !valid {
+                        continue;
+                    }
+                    let answer = match act {
+                        Act::Wait(more) => {
+                            ms += more;
+                            None
+                        }
+                        Act::Heard(heard) => {
+                            let at = clock + Duration::from_millis(ms);
+                            state.hear(heard.clone(), me, &cfg, now, at).1
+                        }
+                    };
+                    let now = START + ms / 1000;
+                    let answer_for = |act: &Act| match act {
+                        Act::Heard(DecodedBeacon::QueryPeer { peer }) if *peer == me => {
+                            let record = ours.clone();
+                            Some(LanBeaconMsg::Announce { record })
+                        }
+                        Act::Heard(DecodedBeacon::QueryNameplate { nameplate })
+                            if nameplate == "our-code" && now <= START + 50 =>
+                        {
+                            Some(LanBeaconMsg::AnnounceNameplate {
+                                nameplate: nameplate.clone(),
+                                record: our_code.clone(),
+                            })
+                        }
+                        Act::Heard(DecodedBeacon::QueryRelays) if now < START + 70 => {
+                            let announcement = our_relay.clone();
+                            Some(LanBeaconMsg::AnnounceRelay { announcement })
+                        }
+                        _ => None,
+                    };
+                    // The times it was answered, counted from the start.
+                    let should = answer_for(act);
+                    let mut answered = None;
+                    if should.is_some() {
+                        for (at, _) in past.iter().filter(|(_, a)| answer_for(a) == should) {
+                            if answered.is_none_or(|last| at - last >= 500) {
+                                answered = Some(*at);
+                            }
+                        }
+                    }
+                    let too_soon = answered.is_some_and(|last| ms - last < 500);
+                    assert_eq!(answer, should.filter(|_| !too_soon), "{past:?} {act:?}");
+
+                    if matches!(act, Act::Heard(_)) {
+                        past.push((ms, act));
+                    }
+                    state.prune(now);
+                    let heard = past.iter().filter_map(|(at, act)| match act {
+                        Act::Heard(heard) => Some((START + at / 1000, heard)),
+                        Act::Wait(_) => None,
+                    });
+                    let (mut of_devices, mut of_codes, mut of_relays) =
+                        (Vec::new(), Vec::new(), Vec::new());
+                    for (order, (at, heard)) in heard.enumerate() {
+                        match heard {
+                            DecodedBeacon::Announce { signed, record } if record.peer != me => {
+                                let until = record.expires_at.min(at + 60);
+                                of_devices.push((record.peer, (at, record.seq, until, signed)));
+                            }
+                            DecodedBeacon::AnnounceNameplate {
+                                nameplate,
+                                signed,
+                                record,
+                            } if record.peer != me => {
+                                let until = record.expires_at.min(at + 100);
+                                of_codes.push((nameplate, (at, order as u64, until, signed)));
+                            }
+                            DecodedBeacon::AnnounceRelay { announcement, .. }
+                                if announcement.peer != me =>
+                            {
+                                let until = (announcement.expires_at - 1).min(at + 7200);
+                                let told = (at, announcement.ts, until, announcement);
+                                of_relays.push((announcement.peer, told));
+                            }
+                            _ => {}
+                        }
+                    }
+                    for id in &ids {
+                        let id = id.peer_id();
+                        let known = state.peers.0.get(&id).map(|e| &e.it.0);
+                        all_told(known, &id, &of_devices, ROOM, now);
+                        let known = state.relays.0.get(&id).map(|e| &e.it);
+                        all_told(known, &id, &of_relays, ROOM, now);
+                    }
+                    for name in ["our-code", "one", "two", "three"].map(String::from) {
+                        let known = state.nameplates.0.get(&name).map(|e| &e.it);
+                        all_told(known, &&name, &of_codes, ROOM, now);
+                    }
+                    assert!(state.peers.0.len() <= ROOM);
+                    assert!(state.relays.0.len() <= ROOM);
+                    assert!(state.nameplates.0.len() <= ROOM);
+                    if left > 1 {
+                        todo.push((state, past, ms, left - 1));
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`ideal`] for one thing, out of all that was heard.
+    fn all_told<K: PartialEq, T: PartialEq + std::fmt::Debug>(
+        known: Option<&T>,
+        about: &K,
+        told: &[(K, (u64, u64, u64, &T))],
+        room: usize,
+        now: u64,
+    ) {
+        let of = |k: &K| -> Told<T> {
+            let of = told.iter().filter(|(about, _)| about == k);
+            of.map(|(_, told)| *told).collect()
+        };
+        // When each of the others was last heard of.
+        let mut others: Vec<(&K, u64)> = Vec::new();
+        for (k, (at, ..)) in told.iter().filter(|(k, _)| k != about) {
+            others.retain(|(other, _)| *other != k);
+            others.push((k, *at));
+        }
+        let others: Vec<u64> = others.into_iter().map(|(_, at)| at).collect();
+        let last = told.last().filter(|(k, _)| k == about);
+        let last = last.map(|(_, (.., it))| *it);
+        ideal(known, &of(about), &others, last, room, now);
     }
 }

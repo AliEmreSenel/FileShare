@@ -7,8 +7,14 @@ use fileshare_core::id::PeerId;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::str::FromStr;
 
-/// Domain separation prefix for WebSocket authentication signatures.
+/// Starts the signature of a login at a server known by its name.
 pub const AUTH_CONTEXT: &[u8] = b"fileshare v2 rendezvous auth\0";
+
+/// Starts the signature of a login at a server known by its key.
+pub const KEY_LOGIN_CONTEXT: &[u8] = b"fileshare v2 rendezvous login\0";
+
+/// What a server's challenge says if it takes logins by key.
+pub const LOGIN_BY_KEY: u8 = 2;
 
 /// Maximum JSON text frame accepted by client or server (covers 1 MiB base64 mailbox put + JSON framing).
 pub const MAX_TEXT_FRAME_BYTES: usize = 2 * 1024 * 1024;
@@ -49,6 +55,52 @@ pub enum ProtoError {
 pub enum HubFrame {
     Text(String),
     Binary(Vec<u8>),
+    /// Asks the other end whether it's still there. A WebSocket's stream
+    /// yields one when it's time to send it; QUIC asks by itself.
+    Ping,
+}
+
+/// Notices that the other end of a WebSocket is gone. A device that drops off
+/// the network doesn't say so, and nothing else would tell.
+pub(crate) struct Pulse {
+    tick: tokio::time::Interval,
+    unanswered: u8,
+}
+
+impl Default for Pulse {
+    fn default() -> Self {
+        Self::every(std::time::Duration::from_secs(30))
+    }
+}
+
+impl Pulse {
+    pub fn every(period: std::time::Duration) -> Self {
+        let start = tokio::time::Instant::now() + period;
+        let mut tick = tokio::time::interval_at(start, period);
+        // Counts how often it asked, not how long nobody looked.
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Self {
+            tick,
+            unanswered: 0,
+        }
+    }
+
+    /// Something came from the other end.
+    pub fn heard(&mut self) {
+        self.unanswered = 0;
+    }
+
+    /// What the stream yields while nothing comes: a ping to send, or its end
+    /// after two that nothing followed.
+    pub fn poll(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<HubFrame, HubTransportError>>> {
+        self.tick.poll_tick(cx).map(|_| {
+            self.unanswered += 1;
+            (self.unanswered <= 2).then_some(Ok(HubFrame::Ping))
+        })
+    }
 }
 
 /// Transport error passed to [`crate::server::Hub::serve_stream`].
@@ -320,6 +372,9 @@ pub enum ServerMsg {
         #[serde(with = "serde_peer_id")]
         server: PeerId,
         limits: Limits,
+        /// See [`LOGIN_BY_KEY`]. Older servers don't send it.
+        #[serde(default)]
+        login: u8,
     },
     Welcome {
         observed: String,
@@ -566,7 +621,15 @@ pub fn validate_mid(mid: &str) -> Result<(), ProtoError> {
     Ok(())
 }
 
-/// Construct the canonical Ed25519 signature input for rendezvous authentication:
+/// What a device signs to log in at a server that it knows by its key.
+///
+/// This and [`auth_signing_input`] say which server is meant, so that a login
+/// is worth nothing at any other. The one it's for could pass it on.
+pub fn key_login_signing_input(nonce: &[u8; 32], server: &PeerId) -> Vec<u8> {
+    [KEY_LOGIN_CONTEXT, nonce, &server.0].concat()
+}
+
+/// What a device signs to log in at a server that it only knows by its name:
 /// `'fileshare v2 rendezvous auth\0' || nonce || host`.
 pub fn auth_signing_input(nonce: &[u8; 32], host: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(AUTH_CONTEXT.len() + 32 + host.len());
@@ -617,6 +680,7 @@ mod tests {
             nonce: B64Bytes(vec![7u8; 32]),
             server: id,
             limits: Limits::default(),
+            login: LOGIN_BY_KEY,
         };
         let s = challenge.encode_json().unwrap();
         let v: serde_json::Value = serde_json::from_str(&s).unwrap();

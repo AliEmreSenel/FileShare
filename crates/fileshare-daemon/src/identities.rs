@@ -12,12 +12,13 @@
 use crate::{
     config::{DaemonConfig, RelayServe},
     identity::{delete_identity_keychain, load_identity_named},
-    plugins::register_plugins,
+    module::Setup,
+    modules,
 };
 use async_trait::async_trait;
 use fileshare_core::{
     discovery::PeerRecord,
-    engine::{AcceptOptions, Event, Node, NodeBuilder, SendOptions, TransferMap, TransferSummary},
+    engine::{Event, Node, NodeBuilder, SendOptions, TransferSummary},
     id::PeerId,
     manifest::TransferId,
     store::{now_secs, write_atomic, PeerEntry},
@@ -338,7 +339,7 @@ impl IdentityManager {
         let mut sec_cfg = self.cfg.read().unwrap().clone();
         let sec_state = self.state_dir.join("identities").join(slug).join("state");
         std::fs::create_dir_all(&sec_state)?;
-        sec_cfg.node.state_dir = Some(sec_state);
+        sec_cfg.node.state_dir = Some(sec_state.clone());
         sec_cfg.transports.tcp_bind = "0.0.0.0:0".to_string();
         sec_cfg.transports.quic = false;
         sec_cfg.transports.webrtc = false;
@@ -351,8 +352,17 @@ impl IdentityManager {
         // App-wide limits and the metered rule cover every identity.
         let builder = NodeBuilder::new(identity.clone(), sec_cfg.to_node_config())
             .policy(self.primary_node.policy());
-        let (builder, _) = register_plugins(builder, &sec_cfg, &identity)?;
-        let node = builder.start().await?;
+        let mut setup = Setup::new(
+            Arc::new(RwLock::new(sec_cfg)),
+            None,
+            identity,
+            sec_state,
+            self.shut.clone(),
+        );
+        // What there's one of per device.
+        setup.changers = self.primary_node.changers().clone();
+        setup.add(modules::connections()).await?;
+        let (node, _) = setup.start(builder).await?;
 
         let mut rx = node.subscribe();
         let tx = self.events.clone();
@@ -575,18 +585,6 @@ impl IdentityBackend for IdentityManager {
         out
     }
 
-    fn transfer_get(&self, id: TransferId) -> Option<TransferSummary> {
-        self.find_owner(&id).and_then(|n| n.transfer(&id))
-    }
-
-    fn transfer_map(&self, id: TransferId) -> Option<TransferMap> {
-        self.find_owner(&id).and_then(|n| n.transfer_map(&id))
-    }
-
-    fn owns_transfer(&self, id: TransferId) -> bool {
-        self.find_owner(&id).is_some()
-    }
-
     async fn send_as(
         &self,
         from_identity: Option<&str>,
@@ -614,43 +612,8 @@ impl IdentityBackend for IdentityManager {
         )
     }
 
-    fn accept(&self, id: TransferId, opts: AcceptOptions) -> Option<Result<()>> {
-        self.find_owner(&id)
-            .map(|n| n.accept(id, opts).map_err(IpcError::from))
-    }
-
-    fn reject(&self, id: TransferId, reason: String) -> Option<Result<()>> {
-        self.find_owner(&id)
-            .map(|n| n.reject(id, reason).map_err(IpcError::from))
-    }
-
     fn owner_node(&self, id: TransferId) -> Option<Node> {
         self.find_owner(&id)
-    }
-
-    fn pause(&self, id: TransferId) -> Option<Result<()>> {
-        self.find_owner(&id)
-            .map(|n| n.pause(id).map_err(IpcError::from))
-    }
-
-    fn resume(&self, id: TransferId) -> Option<Result<()>> {
-        self.find_owner(&id)
-            .map(|n| n.resume(id).map_err(IpcError::from))
-    }
-
-    fn retry(&self, id: TransferId) -> Option<Result<()>> {
-        self.find_owner(&id)
-            .map(|n| n.retry(id).map_err(IpcError::from))
-    }
-
-    fn cancel(&self, id: TransferId, reason: String) -> Option<Result<()>> {
-        self.find_owner(&id)
-            .map(|n| n.cancel(id, reason).map_err(IpcError::from))
-    }
-
-    fn remove(&self, id: TransferId) -> Option<Result<()>> {
-        self.find_owner(&id)
-            .map(|n| n.remove(id).map_err(IpcError::from))
     }
 }
 
@@ -699,6 +662,8 @@ impl MethodHandler for IdentityManager {
                     paths: Vec<PathBuf>,
                     #[serde(default)]
                     message: Option<String>,
+                    #[serde(default)]
+                    modules: Option<Vec<String>>,
                 }
                 let p: Params = serde_json::from_value(params)
                     .map_err(|e| IpcError::InvalidParams(e.to_string()))?;
@@ -728,6 +693,7 @@ impl MethodHandler for IdentityManager {
                 let opts = SendOptions {
                     message: p.message,
                     chunk_size: None,
+                    modules: p.modules,
                 };
                 let tid = match self
                     .send_as(
@@ -820,9 +786,9 @@ mod tests {
             .unwrap();
 
         assert!(primary.transfer(&tid).is_none());
-        assert!(mgr.owns_transfer(tid));
+        let holder = mgr.owner_node(tid).unwrap();
         assert_eq!(mgr.transfers_list().len(), 1);
-        mgr.cancel(tid, "test cleanup".into()).unwrap().unwrap();
+        holder.cancel(tid, "test cleanup").unwrap();
 
         // Reload from disk preserves both identities cleanly.
         let (reloaded, _, _) = load_default_identity_for_daemon(&state, false).unwrap();

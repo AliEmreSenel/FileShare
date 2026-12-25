@@ -7,9 +7,9 @@
 
 use crate::pass::{SignedRelayPass, MAX_PASSES_PER_AUTH};
 use crate::proto::{
-    auth_signing_input, decode_relay_frame, encode_relay_frame, B64Bytes, ClientMsg, HubFrame,
-    HubTransportError, Limits, MailboxEntry, RelayUsage, ServerMsg, TurnCredential,
-    MAX_RELAY_PAYLOAD_BYTES, MAX_TEXT_FRAME_BYTES,
+    auth_signing_input, decode_relay_frame, encode_relay_frame, key_login_signing_input, B64Bytes,
+    ClientMsg, HubFrame, HubTransportError, Limits, MailboxEntry, RelayUsage, ServerMsg,
+    TurnCredential, LOGIN_BY_KEY, MAX_RELAY_PAYLOAD_BYTES, MAX_TEXT_FRAME_BYTES,
 };
 use crate::quic::{client_tls_config, connect_quic, TungsteniteHubAdapter};
 use async_trait::async_trait;
@@ -750,7 +750,7 @@ impl RendezvousClient {
             .map_err(|_| Error::Timeout)??;
             local_ip = Some(ip);
 
-            (Box::pin(TungsteniteHubAdapter(ws)), host, None)
+            (Box::pin(TungsteniteHubAdapter::new(ws)), host, None)
         };
 
         // 1. Read challenge
@@ -764,17 +764,18 @@ impl RendezvousClient {
                 Err(_) => return Err(Error::Timeout),
             };
 
-        let (nonce, server_peer, limits) = match challenge {
+        let (nonce, server_peer, limits, login) = match challenge {
             ServerMsg::Challenge {
                 nonce,
                 server,
                 limits,
+                login,
             } => {
                 let n: [u8; 32] = nonce
                     .0
                     .try_into()
                     .map_err(|_| Error::Protocol("invalid challenge nonce len".into()))?;
-                (n, server, limits)
+                (n, server, limits, login)
             }
             ServerMsg::Error { message, .. } => return Err(Error::Auth(message)),
             _ => {
@@ -783,7 +784,10 @@ impl RendezvousClient {
                 ))
             }
         };
+        // Whether it's more than what the server says about itself.
+        let mut key_known = false;
         if let Some(expected) = self.inner.cfg.expected_server {
+            key_known = true;
             if expected != server_peer {
                 return Err(Error::Auth(format!(
                     "server identity {server_peer} does not match the expected {expected}"
@@ -792,6 +796,7 @@ impl RendezvousClient {
         }
         if let Some(slot) = captured_spki {
             if let Some(pk) = *slot.lock().unwrap() {
+                key_known = true;
                 if pk != server_peer.0 {
                     return Err(Error::Auth(format!(
                         "server TLS key does not match challenge identity {server_peer}"
@@ -804,7 +809,11 @@ impl RendezvousClient {
         let passes = self.passes_for(&limits, &server_peer);
 
         // 2. Send auth
-        let input = auth_signing_input(&nonce, &host);
+        let input = if key_known && login >= LOGIN_BY_KEY {
+            key_login_signing_input(&nonce, &server_peer)
+        } else {
+            auth_signing_input(&nonce, &host)
+        };
         let sig = self.inner.identity.sign(&input);
         let auth_json = ClientMsg::Auth {
             peer: self.inner.identity.peer_id(),
@@ -943,6 +952,9 @@ impl RendezvousClient {
                     }
                     Some(Ok(HubFrame::Binary(bin))) => {
                         client.handle_server_binary(&bin).await;
+                    }
+                    Some(Ok(HubFrame::Ping)) => {
+                        let _ = ctl_tx.try_send(HubFrame::Ping);
                     }
                     Some(Err(_)) | None => break,
                 }

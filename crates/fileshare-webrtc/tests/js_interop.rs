@@ -103,6 +103,7 @@ async fn rust_node_sends_files_and_folder_to_js_client() {
                 SendOptions {
                     message: Some("rust to browser".into()),
                     chunk_size: Some(4096),
+                    ..Default::default()
                 },
             )
             .await

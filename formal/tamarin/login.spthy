@@ -1,0 +1,110 @@
+/*
+ * Logging in at rendezvous servers and relays (docs/RENDEZVOUS.md,
+ * "Authentication").
+ *
+ * The attacker is the network and runs servers of its own, which devices use
+ * too: they find relays in a public directory. It passes on what it likes. No
+ * connection is encrypted here, so all of this holds without that.
+ */
+theory login
+begin
+
+builtins: signing
+
+restriction signatures_are_checked:
+  "All a #i. Valid(a) @ i ==> a = true"
+
+rule Device:
+  [ Fr(~sk) ] --[ Device(pk(~sk)) ]-> [ !Key(~sk), Out(pk(~sk)) ]
+
+rule Key_stolen:
+  [ !Key(~sk) ] --[ Stolen(pk(~sk)) ]-> [ Out(~sk) ]
+
+/* The same key signs what modules want, handshakes and more, all with a start
+   of their own. */
+rule It_signs_something_else:
+  [ !Key(~sk), In(<id, data>) ]
+  -->
+  [ Out(sign(<'fileshare module', id, data>, ~sk)) ]
+
+/* Honest servers. One knows its name, which leads to nobody else, and a relay
+   on somebody's device only knows its key. */
+rule Named_server:
+  [ Fr(~key), Fr(~name) ] --> [ !Named(~name, pk(~key)), Out(<~name, pk(~key)>) ]
+
+rule Relay:
+  [ Fr(~key) ] --> [ !Relay(pk(~key)), Out(pk(~key)) ]
+
+rule Named_server_challenges:
+  [ !Named(name, key), Fr(~nonce) ] --> [ Asked(name, key, ~nonce), Out(<~nonce, key>) ]
+
+rule Relay_challenges:
+  [ !Relay(key), Fr(~nonce) ] --> [ Relay_asked(key, ~nonce), Out(<~nonce, key>) ]
+
+/* A device logs in at a server of which it knows only the name. That can be
+   the attacker's, and what it says is its key can be another one's. */
+rule Log_in_by_name:
+  [ !Key(~sk), In(<name, nonce, key>) ]
+  --[ Meant_name(pk(~sk), name, nonce) ]->
+  [ Out(<pk(~sk), name, sign(<'fileshare v2 rendezvous auth', nonce, name>, ~sk)>) ]
+
+/* Or at one of which it knows the key, from the address of the device that's
+   reached through it. That can be the attacker's as well. */
+rule Log_in_by_key:
+  [ !Key(~sk), In(<name, nonce, key>) ]
+  --[ Meant_key(pk(~sk), key, nonce) ]->
+  [ Out(<pk(~sk), name, sign(<'fileshare v2 rendezvous login', nonce, key>, ~sk)>) ]
+
+/* An older relay wants the name from those that know its key too. */
+rule Log_in_by_key_at_an_older_one:
+  [ !Key(~sk), In(<name, nonce, key>) ]
+  --[ Meant_name(pk(~sk), name, nonce) ]->
+  [ Out(<pk(~sk), name, sign(<'fileshare v2 rendezvous auth', nonce, name>, ~sk)>) ]
+
+#ifdef ANY_NAME
+/* It believes what it's told that it's called, as it did once. */
+rule Named_server_lets_in_by_name:
+  [ Asked(name, key, nonce), In(<device, called, signature>) ]
+  --[ Valid(verify(signature, <'fileshare v2 rendezvous auth', nonce, called>, device))
+    , In_by_name(name, key, device, nonce) ]->
+  [ ]
+#else
+rule Named_server_lets_in_by_name:
+  [ Asked(name, key, nonce), In(<device, name, signature>) ]
+  --[ Valid(verify(signature, <'fileshare v2 rendezvous auth', nonce, name>, device))
+    , In_by_name(name, key, device, nonce) ]->
+  [ ]
+#endif
+
+rule Named_server_lets_in_by_key:
+  [ Asked(name, key, nonce), In(<device, signature>) ]
+  --[ Valid(verify(signature, <'fileshare v2 rendezvous login', nonce, key>, device))
+    , In_by_key(key, device, nonce) ]->
+  [ ]
+
+rule Relay_lets_in:
+  [ Relay_asked(key, nonce), In(<device, signature>) ]
+  --[ Valid(verify(signature, <'fileshare v2 rendezvous login', nonce, key>, device))
+    , In_by_key(key, device, nonce) ]->
+  [ ]
+
+lemma one_can_log_in_by_name: exists-trace
+  "Ex S K D n #i. In_by_name(S, K, D, n) @ i & not (Ex X #k. Stolen(X) @ k)"
+
+lemma one_can_log_in_by_key: exists-trace
+  "Ex K D n #i. In_by_key(K, D, n) @ i & not (Ex X #k. Stolen(X) @ k)"
+
+/* Who gets in is the device, which meant this very server, and this once. */
+lemma nobody_else_gets_in_by_name:
+  "All S K D n #d #i. Device(D) @ d & In_by_name(S, K, D, n) @ i ==>
+     ( (Ex #j. Meant_name(D, S, n) @ j & j < i)
+     & (All S2 K2 D2 #i2. In_by_name(S2, K2, D2, n) @ i2 ==> #i2 = #i) )
+   | (Ex #k. Stolen(D) @ k & k < i)"
+
+lemma nobody_else_gets_in_by_key:
+  "All K D n #d #i. Device(D) @ d & In_by_key(K, D, n) @ i ==>
+     ( (Ex #j. Meant_key(D, K, n) @ j & j < i)
+     & (All K2 D2 #i2. In_by_key(K2, D2, n) @ i2 ==> #i2 = #i) )
+   | (Ex #k. Stolen(D) @ k & k < i)"
+
+end

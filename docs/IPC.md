@@ -21,7 +21,7 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | `transfers.set_priority` | `{id, files: [u32], priority}` | `true`; `"high"`, `"normal"`, `"low"` or `"skip"` |
 | `transfers.allow_metered` | `{id, allow}` | `true`; lets one transfer use a metered network |
 | `activity.get` | `{seconds?}` | `ActivitySnapshot` (network and disk rates) |
-| `send` | `{to: peer id or handle or code, paths: [abs path], message?, from_identity?}` | `{id}` |
+| `send` | `{to: peer id or handle or code, paths: [abs path], message?, from_identity?, modules?: [id]}` | `{id}`; `modules` are those that may change what's sent, instead of the ones that always do |
 | `accept` | `{id, files?: [u32], dest_dir?}` | `true` |
 | `reject` | `{id, reason?}` | `true` |
 | `pause` / `resume` / `retry` | `{id}` | `true` |
@@ -42,7 +42,7 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | `shutdown` | – | `true` |
 
 Events (`params` of `"event"` notifications) are `offer_received`,
-`transfer_updated`, `progress`, `file_completed`, `session_up`,
+`transfer_updated`, `transfer_removed` (`{id}`), `progress`, `file_completed`, `session_up`,
 `session_down`, `peer_updated`, `warning`, `code_used` (`{nameplate, peer}`:
 someone paired with our code, which is now withdrawn) and `code_burned`
 (`{nameplate}`: three wrong tries disabled it).
@@ -78,13 +78,12 @@ socket.
 | `identities.rename` | `{slug, label}` | identity info |
 | `identities.delete` | `{slug}` | `{deleted}`; erases the key for good |
 | `identities.set_default` | `{slug}` | `{default}` (applies at the next start) |
-| `relay.list` / `relay.discover` / `relay.star` / `relay.add` / `relay.remove` / `relay.groups.set` | see `crates/fileshare-daemon/src/relay.rs` | relay directory management |
+| `relay.list` / `relay.discover` / `relay.star` / `relay.add` / `relay.remove` / `relay.groups.set` | see `crates/fileshare-daemon/src/modules/relay/` | relay directory management |
 
 ## Relay passes (`relay.*`)
 
-Extensions can serve extra methods under a prefix
-(`EmbeddedBackend::with_method_handler`). Clients reach them with
-`Backend::call_ext`, and unknown methods fall through to it.
+Modules can serve extra methods under a prefix (`Setup::methods`). Clients
+reach them with `Backend::call_ext`, and unknown methods fall through to it.
 
 | method | params | result |
 | --- | --- | --- |
@@ -95,52 +94,26 @@ Extensions can serve extra methods under a prefix
 
 `usage` is the server's `relay_usage` answer (see `RENDEZVOUS.md`).
 
-## Bluetooth (`bluetooth.*`)
+## Modules (`module.*`)
 
-Served by `fileshared` built with the `bluetooth` feature (the default).
-Bluetooth transfers are bridged into the ordinary `transfer.*` methods and
-events, like Blip ones: `transfer.send` to `bluetooth://AA:BB:CC:DD:EE:FF`
-pushes files to that device, incoming pushes arrive as `OfferReceived`
-(never auto-accepted), and their `peer_fingerprint` is `bluetooth://` and
-the address. Accept, reject, cancel, retry (sender) and remove work;
-pause, speed limits and choosing files don't. Config: `bluetooth.receive`
-(off by default) and `discovery.bluetooth` (on); both apply within seconds.
+Ways to send and receive other than FileShare's own, Bluetooth among them
+(`MODULES.md`). Their transfers are in the ordinary methods and events:
+`send` to `<id>://...` goes through that module, what it receives arrives as
+`offer_received` (never auto-accepted), and `peer_fingerprint` is
+`<id>://...`. Accept, reject, cancel, retry (sender) and remove work, pause
+only where the module can `pause`; speed limits and choosing files don't.
 
 | method | params | result |
 | --- | --- | --- |
-| `bluetooth.status` | – | `{adapter: {name, address, powered}?, files, system_share, receiving, receive_problem?, discovery, discovering, discovery_problem?}`. `files`: Object Push works here (Linux, Windows); `system_share`: `bluetooth.share` does (Android); `discovery`: BLE discovery does |
-| `bluetooth.devices` | `{scan?}` | `[{address, name?, paired, kind?}]`: paired devices that take files, plus, with `scan`, others found in 8 s. `kind` is `"phone"`, `"computer"`, … |
-| `bluetooth.share` | `{paths}` | `null`; hands the files to the system's Bluetooth sharing (Android only) |
-
-## Blip interoperability (`blip.*`)
-
-When `fileshared` runs with a Blip bridge extension (built out of tree), Blip transfers are bridged
-into `subscribe` events, `transfers.list`, and `transfers.get` alongside native
-FileShare transfers. On the JSON wire, Blip transfer objects and transfer-scoped
-event notifications include `"protocol": "blip"` plus `"blip_user_id"` and
-`"blip_device_id"`. Because Blip transfers have no native FileShare device key
-or SAS, `peer_fingerprint` carries `blip://<user_id>/<device_id>` and `sas` is
-empty. The standard `send` (`to: "blip:<email-or-handle>"`), `accept`,
-`reject`, `pause`, `resume`, `cancel`, and `remove` methods also dispatch to
-Blip when given a Blip target or transfer ID.
-
-`level` values are `"off"`, `"signaling"` (account + LAN direct only, no Blip
-relays), and `"full"` (relays allowed). Level `"off"` permits zero Blip
-network connections.
-
-| method | params | result |
-| --- | --- | --- |
-| `blip.status` | – | `{available, enabled, level, logged_in, connected, user_id?, email?, device_id?, origin?, last_error?}` |
-| `blip.login.request_code` | `{email, device_name?}` | `{sent, expires_at?}` |
-| `blip.login.complete` | `{code}` | `{user_id, email, device_id}` |
-| `blip.logout` | – | `true` |
-| `blip.contacts` | – | `[{user_id, device_id, handle, address, contact_name, device_name, online, pushable, is_contact}]` |
-| `blip.search` | `{query, limit?}` | `[BlipDeviceInfo]` |
-| `blip.send` | `{to, paths: [abs path]}` | `{id}` |
-| `blip.accept` | `{id, dest?}` | `true` |
-| `blip.reject` | `{id}` | `true` |
-| `blip.pause` | `{id}` | `true` |
-| `blip.resume` | `{id}` | `true` |
-| `blip.cancel` | `{id}` | `true` |
-| `blip.transfers` | – | `[BlipTransferSummary]` (`TransferSummary` + `protocol: "blip"`, `blip_user_id`, `blip_device_id`) |
-| `blip.set_level` | `{level}` | `BlipStatus` |
+| `module.list` | – | `[{id, type, name, version, description, homepage?, interface, capabilities, needs, uses, service?, built_in, on, view, helper, trusted, folders, always, from, newer}]`: all there are, by type. `view` is what it shows now. `helper` is its part outside FileShare: `null`, or `{says, script, installed, busy, note}`. What follows that is what the user chose, which FileShare's own parts don't have; `from` is the link it came from, and `newer` a version there that wants more than this one |
+| `module.interface` | – | `{version, types, capabilities, needs, functions}`: the interface between FileShare and its modules |
+| `module.act` | `{id, action, on?, text?}` | `null`; use one of its actions |
+| `module.call` | `{id, method, params?}` | whatever the module's own method answers. If it's starting, this waits |
+| `module.choose` | `{id, trusted?, folders?: [abs path], always?}` | `null`; what the user lets it do: anything at all, use these folders, change all files and not only when picked. The first two restart it |
+| `module.helper` | `{id, on}` | `null` at once; sets its helper up or removes it. That waits for the user's password: see `helper` in `module.list` |
+| `module.fetch` | `{from}` | `{token, from, installed?, asks, with}` and what its `module.json` says: gets a package, without running anything of it. `asks` is what the user has to allow it, as sentences: what it wants, unless they allowed it before for one from the same place, and that it takes the place of another. `with` has the same for each module it needs that isn't there |
+| `module.can_add` | – | `false` in the App Store's version, which has no `module.fetch`, `module.install`, `module.update` or `module.remove` |
+| `module.install` | `{token}` | `null`; installs what was fetched, or replaces the versions there are. An error if what the user was shown isn't true any more |
+| `module.update` | `{id}` | `null`; looks for a newer version of one that came from the internet, and installs it if it wants no more. FileShare does this daily, and hourly for one it can't run |
+| `module.remove` | `{id, leave_helper?}` | `{removed}`; removes it, its data and its helper. `false` if the helper is still being removed: the module goes after it |
+| `module.sign`, `module.link`, `module.reachable` | | for modules, see `MODULES.md` |

@@ -506,6 +506,7 @@ impl App {
             Event::CodeUsed { peer, .. } => {
                 self.set_toast(format!("Paired with {}", peer.fingerprint()), false);
             }
+            Event::TransferRemoved { id } => self.transfers.retain(|t| t.id != id),
             Event::PeerUpdated { .. } | Event::CodeBurned { .. } => {}
         }
     }

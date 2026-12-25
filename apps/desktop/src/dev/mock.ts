@@ -1,5 +1,7 @@
 // Development only: a fake backend so the UI renders in a plain browser
 // (`vite` dev server, screenshots). Never bundled into the app.
+import type { Module, ModuleAction, ModulePerson } from '../lib/types';
+
 const now = Math.floor(Date.now() / 1000);
 const file = (index: number, path: string, size: number, done = 0) => ({
   index, path, size, root: '', mime: null, accepted: true, bytes_done: done,
@@ -42,14 +44,10 @@ const data: Record<string, unknown> = {
     transfer({ id: '4'.repeat(32), role: 'Sender', status: { Failed: { reason: 'connection lost' } }, peer_name: 'Jonas', created_at: now - 900,
       files: [file(0, 'song.mp3', 5_000_000)], bytes_total: 5_000_000 }),
   ],
-  blip_status: { available: true, enabled: true, level: 'full', logged_in: true, connected: true, email: 'ali@example.com' },
-  blip_people: empty ? [] : [{ user_id: 'u1', name: 'Sam (Blip)', online: false, devices: ['Pixel 8'], saved: true, blip_contact: true }],
-  blip_search: [{ user_id: 'u2', name: 'Alex Kim', online: true, devices: ['MacBook'], saved: false, blip_contact: false }],
   get_config: {
     node: { display_name: 'Ali’s iPhone', download_dir: null, chunk_size: 0, max_inflight: 0, keep_partial_on_cancel: false, max_sessions_per_peer: 1 },
-    transports: { tcp: true, tcp_bind: '', quic: true, quic_bind: '', relay: true, webrtc: false, blip: true },
-    discovery: { lan: true, rendezvous: true, rendezvous_servers: ['wss://fs.myc.li'], mainline: true, kad: false, nostr: true, nostr_relays: [], blip: true, blip_level: 'full', bluetooth: true },
-    bluetooth: { receive: false },
+    transports: { tcp: true, tcp_bind: '', quic: true, quic_bind: '', relay: true, webrtc: false },
+    discovery: { lan: true, rendezvous: true, rendezvous_servers: ['wss://fs.myc.li'], mainline: true, kad: false, nostr: true, nostr_relays: [] },
     relay: { serve: 'off' },
     mailbox: { enabled: false, max_bytes: 1048576 },
     gui: { notify_offers: true, notify_completions: true },
@@ -63,23 +61,110 @@ const data: Record<string, unknown> = {
   'plugin:dialog|open': ['/Users/ali/Pictures/Holiday/IMG_2041.jpg', 'file:///private/var/mobile/tmp/My%20Notes.txt'],
 };
 
+const action = (o: Partial<ModuleAction>): ModuleAction => ({
+  id: '', title: '', detail: '', busy: false, settings: false, on: null, input: null, ...o,
+});
+const person = (o: Partial<ModulePerson>): ModulePerson => ({
+  to: '', name: '', detail: '', online: false, contact: false, peers: [], actions: [], ...o,
+});
+const module = (o: Partial<Module>, view: Partial<Module['view']>): Module => ({
+  id: '', type: 'transfer', name: '', version: '1.0.0', description: '', interface: '1.0', capabilities: ['send', 'receive'], needs: [],
+  built_in: false, on: true, uses: [], helper: null,
+  ...(o.built_in ? {} : { trusted: false, folders: [], always: true, from: null, newer: null }), ...o,
+  view: { problem: null, note: null, people: [], actions: [], ...view },
+});
+const modules = [
+  module(
+    { id: 'bluetooth', name: 'Bluetooth', description: 'Any phone or computer with "Send via Bluetooth".', built_in: true },
+    {
+      people: empty ? [] : [person({ to: 'bluetooth://4C:57:CA:12:34:56', name: 'Galaxy S21', detail: 'Phone · paired' })],
+      actions: [
+        action({ id: 'look', title: 'Look for devices', detail: 'Phones and computers nearby that take files over Bluetooth' }),
+        action({ id: 'receive', title: 'Take files sent over Bluetooth', detail: 'You’re asked before anything is saved.', settings: true, on: false }),
+      ],
+    },
+  ),
+  module(
+    { id: 'example', name: 'Example', description: 'Sends files to people on example.org.', capabilities: ['send', 'receive', 'pause'], needs: ['internet'] },
+    {
+      people: empty ? [] : [person({
+        to: 'example://deniz', name: 'Deniz', detail: 'Tablet', online: true, contact: true,
+        actions: [
+          action({ id: 'rename deniz', title: 'Rename', input: { hint: 'Name', kind: 'text' } }),
+          action({ id: 'remove deniz', title: 'Remove from Example' }),
+        ],
+      })],
+      actions: [
+        action({ id: 'find', title: 'Find', input: { hint: 'Name or email', kind: 'text' } }),
+        action({ id: 'sign-in', title: 'Sign in', settings: true, input: { hint: 'Example account email', kind: 'email' } }),
+        action({ id: 'relay', title: 'Use its relays', detail: 'When there’s no direct way.', settings: true, on: true }),
+      ],
+    },
+  ),
+  module({
+    id: 'metadata', type: 'change', name: 'Private photos', description: 'Takes out where and when your photos were taken.',
+    capabilities: ['prepare'], needs: ['files', 'folders'], folders: ['/Users/ali/Pictures'], uses: [{ id: 'photos', optional: false }],
+    from: 'https://github.com/someone/metadata', newer: '1.2.0',
+    helper: { says: 'Reads raw photos with a program of its own.', script: '/home/ali/.local/share/fileshare/modules/metadata/setup.sh', installed: true, busy: false, note: null },
+  }, {}),
+  module({ id: 'zstd', type: 'change', name: 'Compression', description: 'Sends less of files that get smaller by it, with zstd.', capabilities: ['pack'], built_in: true }, {}),
+  module({ id: 'tcp', type: 'transport', name: 'TCP', description: 'Direct connections.', capabilities: ['connect'], built_in: true }, {}),
+  module({ id: 'nostr', type: 'discovery', name: 'Nostr', description: 'Finds devices through Nostr relays.', capabilities: ['discover'], built_in: true, on: false }, {}),
+];
+const says = (name: string, says: string) => ({ name, says });
+
 let cb = 0;
 (window as any).__TAURI_INTERNALS__ = {
   metadata: { currentWindow: { label: 'main' }, currentWebview: { windowLabel: 'main', label: 'main' } },
   transformCallback: () => ++cb,
-  invoke: async (cmd: string, args?: { seconds?: number; paths?: string[] }) => {
+  invoke: async (cmd: string, args?: { seconds?: number; paths?: string[]; method?: string; params?: any }) => {
     if (cmd.startsWith('plugin:event|')) return cb;
     if (cmd === 'claim_picked') return args?.paths ?? [];
     if (cmd === 'call_ext') {
-      const method = (args as { method?: string } | undefined)?.method;
-      if (method === 'bluetooth.status') {
+      const method = args?.method;
+      if (method === 'module.list') return modules;
+      if (method === 'module.can_add') return true;
+      if (method === 'module.interface') {
         return {
-          adapter: { name: 'laptop', address: '00:1A:7D:DA:71:13', powered: true }, files: true, system_share: false,
-          receiving: false, receive_problem: null, discovery: true, discovering: true, discovery_problem: null,
+          types: [
+            says('transfer', "Moves files to and from something that isn't FileShare"),
+            says('transport', 'Connects FileShare devices'),
+            says('discovery', 'Finds FileShare devices'),
+            says('change', 'Changes files that are sent or received, or spares sending them'),
+          ],
+          capabilities: [
+            says('send', 'Send files'), says('receive', 'Receive files'), says('pause', 'Pause transfers and go on later'),
+            says('connect', 'Connect FileShare devices'), says('discover', 'Find FileShare devices'),
+          ],
+          needs: [
+            says('internet', 'Connect to the internet'), says('files', 'See and change the files you send and receive'),
+            says('folders', 'Use the folders you choose for it'),
+          ],
         };
       }
-      if (method === 'bluetooth.devices') {
-        return empty ? [] : [{ address: '4C:57:CA:12:34:56', name: 'Galaxy S21', paired: true, kind: 'phone' }];
+      if (method === 'module.act') {
+        const { id, action, on } = args!.params!;
+        const all = modules.find((p) => p.id === id)!.view.actions;
+        for (const a of all) if (a.id === action && on !== undefined) a.on = on;
+      }
+      if (method === 'module.choose') {
+        const { id, ...what } = args!.params!;
+        Object.assign(modules.find((p) => p.id === id)!, what);
+      }
+      if (method === 'module.helper') {
+        modules.find((p) => p.id === args!.params!.id)!.helper!.installed = args!.params!.on;
+      }
+      if (method === 'module.remove') return { removed: true };
+      if (method === 'module.fetch') {
+        return {
+          token: 1, id: 'other', name: 'Other', version: '2.1.0', description: 'Sends files some other way.',
+          homepage: 'https://github.com/someone/other', from: 'https://github.com/someone/other/releases/latest', installed: null,
+          asks: ['Connect to devices on your network', 'Use Bluetooth'],
+          with: [{
+            id: 'photos', name: 'Photos', version: '1.0.0', description: 'Reads photos for other modules.',
+            from: 'https://github.com/someone/photos', installed: null, asks: [],
+          }],
+        };
       }
       return null;
     }

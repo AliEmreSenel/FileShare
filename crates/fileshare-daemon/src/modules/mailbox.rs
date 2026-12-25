@@ -9,18 +9,21 @@
 //! ([`Node::import_sealed`]) that needs the user's consent (or a trusted
 //! contact's auto-accept) like any other.
 
+use super::rendezvous::Servers;
 use crate::{
     config::{DaemonConfig, MailboxSection},
-    plugins::RendezvousHandle,
+    module::{Module, Setup},
 };
-#[cfg(feature = "rendezvous")]
-use fileshare_core::Error;
+use async_trait::async_trait;
 use fileshare_core::{
     engine::Node,
     manifest::TransferId,
     store::{write_atomic, Status},
     wire::Role,
+    Error, Result,
 };
+use fileshare_ipc::module::{Capability, Kind, Manifest};
+use fileshare_rendezvous::client::RendezvousClient;
 use std::{
     collections::HashSet,
     path::PathBuf,
@@ -29,12 +32,40 @@ use std::{
 };
 use tokio::sync::watch;
 
+pub struct Mailbox;
+
+#[async_trait]
+impl Module for Mailbox {
+    fn about(&self) -> Manifest {
+        Manifest::built_in(
+            "mailbox",
+            Kind::Service,
+            "Mailbox",
+            "Leaves small files, encrypted, on the rendezvous servers for devices that are offline.",
+            &[Capability::Send, Capability::Receive],
+        )
+    }
+    fn on(&self, cfg: &DaemonConfig) -> bool {
+        cfg.mailbox.enabled
+    }
+    fn follows(&self) -> bool {
+        true
+    }
+    async fn register(&self, setup: &mut Setup) -> Result<()> {
+        let Servers(servers) = setup.shared().unwrap_or_default();
+        let clients = servers.into_iter().map(|(_, c)| c).collect();
+        let (cfg, state_dir) = (setup.config.clone(), setup.state_dir.clone());
+        setup.run(move |node, shut| run(node, clients, cfg, state_dir, shut));
+        Ok(())
+    }
+}
+
 /// Run the mailbox while `mailbox.enabled` is on. The setting is read on
 /// every round, so turning it on or off (e.g. from the app's settings)
 /// takes effect without a restart.
-pub fn spawn(
+async fn run(
     node: Node,
-    clients: Vec<RendezvousHandle>,
+    clients: Vec<RendezvousClient>,
     cfg: Arc<RwLock<DaemonConfig>>,
     state_dir: PathBuf,
     mut shutdown: watch::Receiver<bool>,
@@ -44,40 +75,37 @@ pub fn spawn(
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
-    tokio::spawn(async move {
-        let mut warned = false;
-        loop {
-            let mb: MailboxSection = cfg.read().unwrap().mailbox.clone();
-            if mb.enabled && clients.is_empty() && !warned {
-                tracing::warn!("mailbox.enabled=true but no rendezvous servers are configured");
-                warned = true;
+    let mut warned = false;
+    loop {
+        let mb: MailboxSection = cfg.read().unwrap().mailbox.clone();
+        if mb.enabled && clients.is_empty() && !warned {
+            tracing::warn!("mailbox.enabled=true but no rendezvous servers are configured");
+            warned = true;
+        }
+        if mb.enabled && !clients.is_empty() {
+            for c in &clients {
+                fetch(&node, c, &mb).await;
             }
-            if mb.enabled && !clients.is_empty() {
-                for c in &clients {
-                    fetch(&node, c, &mb).await;
+            if deposit(&node, &clients, &mb, &mut sent).await {
+                if let Ok(b) = serde_json::to_vec(&sent) {
+                    let _ = write_atomic(&sent_path, &b);
                 }
-                if deposit(&node, &clients, &mb, &mut sent).await {
-                    if let Ok(b) = serde_json::to_vec(&sent) {
-                        let _ = write_atomic(&sent_path, &b);
-                    }
-                }
-            }
-            // Off: look again soon, so switching it on is felt quickly.
-            let wait = if mb.enabled {
-                mb.poll_secs.clamp(5, 3600)
-            } else {
-                5
-            };
-            tokio::select! {
-                _ = shutdown.changed() => break,
-                _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
             }
         }
-    });
+        // Off: look again soon, so switching it on is felt quickly.
+        let wait = if mb.enabled {
+            mb.poll_secs.clamp(5, 3600)
+        } else {
+            5
+        };
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
+        }
+    }
 }
 
-#[cfg(feature = "rendezvous")]
-async fn fetch(node: &Node, c: &RendezvousHandle, cfg: &MailboxSection) {
+async fn fetch(node: &Node, c: &RendezvousClient, cfg: &MailboxSection) {
     let items = match c.mailbox_list().await {
         Ok(items) => items,
         Err(e) => {
@@ -115,14 +143,11 @@ async fn fetch(node: &Node, c: &RendezvousHandle, cfg: &MailboxSection) {
     }
 }
 
-#[cfg(not(feature = "rendezvous"))]
-async fn fetch(_: &Node, _: &RendezvousHandle, _: &MailboxSection) {}
-
 /// Seal and deposit stale offers to unreachable peers. Returns whether the
 /// set of sealed transfers changed.
 async fn deposit(
     node: &Node,
-    clients: &[RendezvousHandle],
+    clients: &[RendezvousClient],
     cfg: &MailboxSection,
     sent: &mut HashSet<TransferId>,
 ) -> bool {
@@ -159,9 +184,8 @@ async fn deposit(
     changed
 }
 
-#[cfg(feature = "rendezvous")]
 async fn put_any(
-    clients: &[RendezvousHandle],
+    clients: &[RendezvousClient],
     t: &fileshare_core::engine::TransferSummary,
     boxed: &[u8],
     ttl: u64,
@@ -174,14 +198,4 @@ async fn put_any(
         }
     }
     ok
-}
-
-#[cfg(not(feature = "rendezvous"))]
-async fn put_any(
-    _: &[RendezvousHandle],
-    _: &fileshare_core::engine::TransferSummary,
-    _: &[u8],
-    _: u64,
-) -> bool {
-    false
 }

@@ -116,6 +116,50 @@ async fn turn_requires_credentials_enforces_quotas_and_relays_permitted_datagram
     task.abort();
 }
 
+/// A server that was restarted has forgotten what it was asked to relay. The
+/// first answer that says so ends the lease, so that a new one is made, and
+/// not when it would have run out.
+#[tokio::test]
+async fn a_restarted_server_is_noticed() {
+    let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let serve = |at| {
+        let socket = Arc::new(NativeSocket::bind(at).unwrap());
+        let addr = socket.local_addr().unwrap();
+        let credentials = Credentials {
+            users: [("valid".into(), "test-password".into())].into(),
+            ..Credentials::default()
+        };
+        let mut config = TurnConfig::new("fileshare.test", credentials, addr.ip());
+        config.allow_private_peers = true;
+        (tokio::spawn(turn::serve(socket, config)), addr)
+    };
+    let (server, addr) = serve(any);
+    let quic = QuicTransport::bind(any).unwrap();
+    let mut endpoint = TurnEndpoint::new(addr, "valid", "test-password");
+    endpoint.allow_private_peers = true;
+    let allocation = TurnClient::allocate(&quic, endpoint.clone()).await.unwrap();
+    let peer = |port| SocketAddr::new([127, 0, 0, port].into(), 4000);
+    allocation.permit(&[peer(2)]).await.unwrap();
+    server.abort();
+    let _ = server.await;
+    let (_server, _) = serve(addr);
+    assert!(allocation.is_available());
+    assert!(allocation.permit(&[peer(3)]).await.is_err());
+    assert!(!allocation.is_available());
+    // It makes room for a new one, whoever still holds on to it.
+    let again = timeout(Duration::from_secs(5), async {
+        loop {
+            match TurnClient::allocate(&quic, endpoint.clone()).await {
+                Ok(new) => return new,
+                Err(_) => sleep(Duration::from_millis(20)).await,
+            }
+        }
+    });
+    let again = again.await.expect("a new one");
+    again.permit(&[peer(3)]).await.unwrap();
+    assert!(again.is_available() && !allocation.is_available());
+}
+
 #[tokio::test]
 async fn turn_channel_bind_handles_channel_data_and_rejects_rebinding() {
     use fileshare_nat::stun::codec::*;

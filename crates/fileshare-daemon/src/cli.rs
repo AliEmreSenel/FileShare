@@ -2,7 +2,7 @@
 
 use crate::{
     config::{default_config_path, DaemonConfig},
-    extension::DaemonExtension,
+    module::Module,
     run_daemon_with, DaemonOptions,
 };
 use clap::Parser;
@@ -67,8 +67,8 @@ fn init_logging(
 }
 
 /// The `fileshared` command line: parse arguments, set up logging and run
-/// the daemon with the given extensions until shutdown.
-pub async fn cli_main(extensions: Vec<Arc<dyn DaemonExtension>>) {
+/// the daemon, with modules besides the built-in ones, until shutdown.
+pub async fn cli_main(extra: Vec<Arc<dyn Module>>) {
     let args = Args::parse();
     let config_path = args.config.unwrap_or_else(default_config_path);
     let pre_cfg = DaemonConfig::load_or_default(&config_path).unwrap_or_default();
@@ -87,6 +87,7 @@ pub async fn cli_main(extensions: Vec<Arc<dyn DaemonExtension>>) {
         // A daemon on the default state dir is the user's device; one on a
         // chosen dir (tests, extra instances) keeps its own key file.
         keychain: args.state_dir.is_none(),
+        bundled_modules: None,
         state_dir: args.state_dir,
         download_dir: args.download_dir,
         socket: args.socket,
@@ -94,7 +95,7 @@ pub async fn cli_main(extensions: Vec<Arc<dyn DaemonExtension>>) {
         display_name: args.name,
     };
 
-    if let Err(e) = run_daemon_with(opts, extensions).await {
+    if let Err(e) = run_daemon_with(opts, extra).await {
         tracing::error!("fileshared exited with error: {e}");
         std::process::exit(1);
     }

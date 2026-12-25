@@ -7,7 +7,7 @@ use fileshare_core::{
     store::{PeerEntry, Status},
     wire::Role,
 };
-use fileshare_ipc::{BlipDeviceInfo, BlipStatus, StatusResult};
+use fileshare_ipc::StatusResult;
 use qrcode::{render::unicode, QrCode};
 use std::path::Path;
 
@@ -292,14 +292,12 @@ pub fn parse_rate(s: &str) -> Result<Option<u64>, String> {
 
 /// The other network a transfer goes over, when it isn't FileShare's own:
 /// its name in output, and in a sentence.
-fn foreign_protocol(t: &TransferSummary) -> Option<(&'static str, &'static str)> {
-    if t.peer_fingerprint.starts_with("blip://") {
-        Some(("blip", "Blip"))
-    } else if t.peer_fingerprint.starts_with("bluetooth://") {
-        Some(("bluetooth", "Bluetooth"))
-    } else {
-        None
-    }
+fn foreign_protocol(t: &TransferSummary) -> Option<(&str, &str)> {
+    let (scheme, _) = t.peer_fingerprint.split_once("://")?;
+    Some(match scheme {
+        "bluetooth" => (scheme, "Bluetooth"),
+        module => (module, module),
+    })
 }
 
 pub fn format_transfer_row(t: &TransferSummary) -> String {
@@ -580,135 +578,223 @@ pub fn transfer_to_json(t: &TransferSummary) -> serde_json::Value {
     v
 }
 
-/// `bluetooth.status`, for people to read.
-pub fn format_bluetooth_status(v: &serde_json::Value) -> String {
-    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
-    let yes = |k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
-    let state = |on: bool, problem: Option<String>| match (on, problem) {
-        (true, _) => "on".to_string(),
-        (false, Some(p)) => format!("off ({p})"),
-        (false, None) => "off".to_string(),
+fn format_module_action(module: &str, a: &serde_json::Value) -> String {
+    let text = |k: &str| a[k].as_str().unwrap_or("");
+    let state = match (a["on"].as_bool(), a["busy"] == true) {
+        (Some(true), _) => " (on)",
+        (Some(false), _) => " (off)",
+        (None, true) => " (now)",
+        (None, false) => "",
     };
-    let mut out = String::new();
-    let adapter = v.get("adapter").filter(|a| !a.is_null());
-    out.push_str(&format!(
-        "Adapter:     {}\n",
-        match adapter {
-            Some(a) => format!(
-                "{} {}{}",
-                a.get("name")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("<unnamed>"),
-                a.get("address").and_then(|x| x.as_str()).unwrap_or(""),
-                if a.get("powered").and_then(|x| x.as_bool()) == Some(true) {
-                    ""
-                } else {
-                    " (off)"
-                }
-            ),
-            None => "none".to_string(),
-        }
-    ));
-    if yes("files") {
-        out.push_str(&format!(
-            "Receiving:   {}\n",
-            state(yes("receiving"), text("receive_problem"))
-        ));
-    } else {
-        out.push_str("Files:       not over Bluetooth on this platform\n");
+    let value = match (a["on"].is_boolean(), a["input"].is_object()) {
+        (true, _) => " on|off",
+        (_, true) => " TEXT",
+        _ => "",
+    };
+    let title = format!("{}{state}", text("title"));
+    format!("{title:<28} fsh module use {module} {}{value}", text("id"))
+}
+
+fn text(v: &serde_json::Value) -> String {
+    v.as_str().unwrap_or("").to_string()
+}
+
+fn list(v: &serde_json::Value) -> Vec<serde_json::Value> {
+    v.as_array().cloned().unwrap_or_default()
+}
+
+fn comma(v: &serde_json::Value) -> String {
+    list(v).iter().map(text).collect::<Vec<_>>().join(", ")
+}
+
+/// It moves files or has something to show; the others just work.
+fn is_used(module: &serde_json::Value) -> bool {
+    module["type"] == "transfer" || module["built_in"] != true
+}
+
+/// `module.list`.
+pub fn format_modules(all: &serde_json::Value) -> String {
+    let (used, quiet): (Vec<_>, Vec<_>) = list(all).into_iter().partition(is_used);
+    let mut out: String = used.iter().map(format_module).collect();
+    out.push_str("Part of FileShare:\n");
+    for m in quiet {
+        let state = if m["on"] == true { "on" } else { "off" };
+        let [id, name, kind] = ["id", "name", "type"].map(|k| text(&m[k]));
+        out.push_str(&format!("  {id:<12} {name:<20} {kind:<10} {state}\n"));
     }
-    if yes("discovery") {
-        out.push_str(&format!(
-            "LE discovery: {}\n",
-            state(yes("discovering"), text("discovery_problem"))
-        ));
-    }
+    out.push_str("`fsh module show ID` has the details.\n");
     out
 }
 
-/// `bluetooth.devices`, one per line.
-pub fn format_bluetooth_devices(v: &serde_json::Value) -> String {
-    let list = v.as_array().cloned().unwrap_or_default();
-    if list.is_empty() {
-        return "No devices that take files over Bluetooth found. --scan also looks for unpaired ones (make them visible first).\n".to_string();
-    }
-    let mut out = String::new();
-    for d in list {
-        let s = |k: &str| d.get(k).and_then(|x| x.as_str()).unwrap_or("");
-        let paired = d.get("paired").and_then(|x| x.as_bool()) == Some(true);
-        out.push_str(&format!(
-            "bluetooth://{}  {:24}  {}{}{}\n",
-            s("address"),
-            if s("name").is_empty() {
-                "<unnamed>"
-            } else {
-                s("name")
-            },
-            if s("kind").is_empty() {
-                "device"
-            } else {
-                s("kind")
-            },
-            if paired { ", paired" } else { "" },
-            match s("peer") {
-                "" => String::new(),
-                peer => format!(", runs FileShare (faster: --to {peer})"),
-            }
-        ));
-    }
-    out
+/// Whether a module takes part in, or may use, a function.
+fn in_use(m: &serde_json::Value, f: &serde_json::Value, limited: bool) -> bool {
+    let any = |of: &str| {
+        let has = list(&m[of]);
+        let wants = list(&f[of]);
+        wants.is_empty() || wants.iter().any(|w| has.contains(w))
+    };
+    any("capabilities") && (!limited || any("needs"))
 }
 
-pub fn format_blip_status(st: &BlipStatus) -> String {
-    let mut out = String::new();
-    out.push_str(&format!(
-        "Available:   {}\n",
-        if st.available { "yes" } else { "no" }
+/// A module of `module.list` with all that's known of it, going by
+/// `module.interface`.
+pub fn format_module_details(m: &serde_json::Value, interface: &serde_json::Value) -> String {
+    let says = |of: &str, name: &serde_json::Value| {
+        let all = list(&interface[of]);
+        let found = all.iter().find(|x| x["name"] == *name);
+        found.map(|x| text(&x["says"])).unwrap_or_default()
+    };
+    let each = |of: &'static str| {
+        let named = |v: &serde_json::Value| format!("{}: {}", text(v), says(of, v));
+        move |v| named(&v)
+    };
+    let mut rows = vec![("Type", vec![each("types")(m["type"].clone())])];
+    let can = list(&m["capabilities"]);
+    rows.push(("Can", can.into_iter().map(each("capabilities")).collect()));
+    rows.push((
+        "Interface",
+        vec![format!(
+            "version {}; this FileShare has version {}",
+            text(&m["interface"]),
+            text(&interface["version"])
+        )],
     ));
-    out.push_str(&format!("Level:       {}\n", st.level));
-    out.push_str(&format!(
-        "Logged in:   {}\n",
-        if st.logged_in { "yes" } else { "no" }
-    ));
-    out.push_str(&format!(
-        "Connected:   {}\n",
-        if st.connected { "yes" } else { "no" }
-    ));
-    if let Some(ref email) = st.email {
-        out.push_str(&format!("Email:       {email}\n"));
+    let built_in = m["built_in"] == true;
+    rows.push(match (built_in, m["on"] == true) {
+        (true, true) => ("From", vec!["part of FileShare, on".into()]),
+        (true, false) => ("From", vec!["part of FileShare, off".into()]),
+        (false, _) => ("From", vec!["added".into(), text(&m["homepage"])]),
+    });
+    let needs = list(&m["needs"]);
+    let limited = !built_in || !needs.is_empty();
+    if m["trusted"] == true {
+        rows.push(("Allowed", vec!["everything, as you trust it fully".into()]));
+    } else if limited {
+        rows.push(("Allowed", needs.into_iter().map(each("needs")).collect()));
     }
-    if let Some(ref uid) = st.user_id {
-        out.push_str(&format!("User ID:     {uid}\n"));
+    let limited = limited && m["trusted"] != true;
+    rows.push(("Folders", list(&m["folders"]).iter().map(text).collect()));
+    let uses = list(&m["uses"])
+        .into_iter()
+        .map(|u| match u["optional"] == true {
+            true => format!("{}, if it's there", text(&u["id"])),
+            false => text(&u["id"]),
+        });
+    rows.push(("Works with", uses.collect()));
+    if m["always"] == false {
+        rows.push(("Used", vec!["only when picked".into()]));
     }
-    if let Some(ref did) = st.device_id {
-        out.push_str(&format!("Device ID:   {did}\n"));
-    }
-    if let Some(ref origin) = st.origin {
-        out.push_str(&format!("Origin:      {origin}\n"));
-    }
-    if let Some(ref err) = st.last_error {
-        out.push_str(&format!("Last error:  {err}\n"));
-    }
-    out
-}
-
-pub fn format_blip_devices(devices: &[BlipDeviceInfo]) -> String {
-    if devices.is_empty() {
-        return "No Blip devices found.\n".to_string();
-    }
-    let mut out = String::new();
-    for d in devices {
-        let name = if d.contact_name.is_empty() {
-            "<unnamed>"
-        } else {
-            &d.contact_name
+    if m["helper"].is_object() {
+        let there = match m["helper"]["installed"] == true {
+            true => "set up",
+            false => "not set up",
         };
-        let status = if d.online { "online" } else { "offline" };
-        let contact = if d.is_contact { " [contact]" } else { "" };
+        let more = ["says", "script", "note"].map(|k| text(&m["helper"][k]));
+        rows.push(("Helper", [vec![there.into()], more.into()].concat()));
+    }
+    if is_used(m) {
+        let of = |who: &'static str| {
+            let functions = list(&interface["functions"]).into_iter();
+            let its_own = |f: &serde_json::Value| f["of"] == "module" || f["of"] == "chunks";
+            let functions = functions.filter(move |f| its_own(f) == (who == "module"));
+            let its = functions.filter(|f| in_use(m, f, limited));
+            let names: Vec<_> = its.map(|f| text(&f["name"])).collect();
+            vec![names.join(", ")]
+        };
+        rows.push(("Answers", of("module")));
+        if limited {
+            rows.push(("May ask for", of("fileshare")));
+        }
+    }
+    let [id, name, version, description] =
+        ["id", "name", "version", "description"].map(|k| text(&m[k]));
+    let mut out = format!("{id}: {name} {version}\n  {description}\n");
+    for (title, lines) in rows {
+        let mut title = title;
+        for line in lines.iter().filter(|l| !l.is_empty()) {
+            out.push_str(&format!("  {title:<12} {line}\n"));
+            title = "";
+        }
+    }
+    out
+}
+
+/// `module.interface`.
+pub fn format_interface(i: &serde_json::Value) -> String {
+    let mut out = format!("Interface for modules, version {}\n", text(&i["version"]));
+    for (title, of) in [
+        ("Types", "types"),
+        ("Capabilities", "capabilities"),
+        ("Permissions", "needs"),
+    ] {
+        out.push_str(&format!("\n{title}\n"));
+        for x in list(&i[of]) {
+            out.push_str(&format!(
+                "  {:<18} {}\n",
+                text(&x["name"]),
+                text(&x["says"])
+            ));
+        }
+    }
+    for (title, of) in [
+        ("FileShare asks a module", "module"),
+        ("FileShare has a module do with chunks", "chunks"),
+        ("A module asks FileShare", "fileshare"),
+        ("A module opens", "open"),
+        ("A module calls", "crypto"),
+    ] {
+        out.push_str(&format!("\n{title}\n"));
+        for f in list(&i["functions"]).iter().filter(|f| f["of"] == of) {
+            let [name, params, result, says] =
+                ["name", "params", "result", "says"].map(|k| text(&f[k]));
+            let only = match [&f["capabilities"], &f["needs"]].map(comma) {
+                [can, _] if !can.is_empty() => format!(" [can {can}]"),
+                [_, needs] if !needs.is_empty() => format!(" [allowed {needs}]"),
+                _ => String::new(),
+            };
+            out.push_str(&format!(
+                "  {name}: {params} -> {result}{only}\n      {says}\n"
+            ));
+            if let Some(instead) = f["deprecated"].as_str() {
+                out.push_str(&format!("      Going away. Instead: {instead}\n"));
+            }
+        }
+    }
+    out
+}
+
+/// A module of `module.list`: what it is and what it shows.
+pub fn format_module(p: &serde_json::Value) -> String {
+    let id = text(&p["id"]);
+    let [name, version, kind] = ["name", "version", "type"].map(|k| text(&p[k]));
+    let mut out = format!("{id}: {name} {version}, {kind}\n");
+    if let Some(newer) = p["newer"].as_str() {
+        let from = text(&p["from"]);
         out.push_str(&format!(
-            "{name}  {}  [{status}]{contact}\n  device: {}  ({})\n",
-            d.handle, d.device_name, d.address
+            "  Version {newer} wants more: fsh module install {from}\n"
         ));
+    }
+    let view = &p["view"];
+    for line in [&view["problem"], &view["note"]] {
+        if let Some(line) = line.as_str() {
+            out.push_str(&format!("  {line}\n"));
+        }
+    }
+    for who in list(&view["people"]) {
+        let name = match who["online"] == true {
+            true => format!("{} (online)", text(&who["name"])),
+            false => text(&who["name"]),
+        };
+        out.push_str(&format!(
+            "  {name:<28} fsh send FILE --to {:?}\n",
+            text(&who["to"])
+        ));
+        for a in list(&who["actions"]) {
+            out.push_str(&format!("    {}\n", format_module_action(&id, &a)));
+        }
+    }
+    for a in list(&view["actions"]) {
+        out.push_str(&format!("  {}\n", format_module_action(&id, &a)));
     }
     out
 }

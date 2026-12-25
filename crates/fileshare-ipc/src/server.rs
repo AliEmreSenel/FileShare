@@ -1,16 +1,18 @@
 //! Local IPC JSON-RPC 2.0 server (Unix domain socket + Windows named pipe).
 
+#[cfg(any(unix, windows))]
+use crate::endpoint::Endpoint;
 use crate::{
-    backend::{annotate_transfer_json, dispatch_rpc, Backend},
-    endpoint::Endpoint,
+    backend::{dispatch_inner, Backend},
     error::{codes, IpcError, Result},
     protocol::{methods, RpcId, RpcNotification, RpcRequest, RpcResponse},
 };
+use async_trait::async_trait;
 use fileshare_core::engine::Event;
 use std::sync::Arc;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
-    sync::{mpsc, watch, Semaphore},
+    sync::{broadcast, mpsc, watch, Semaphore},
 };
 
 pub const MAX_IPC_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -55,6 +57,7 @@ pub(crate) async fn read_line_limited<R: AsyncBufRead + Unpin>(
         .map_err(|_| IpcError::Protocol("non-UTF8 IPC frame".into()))
 }
 
+#[cfg(any(unix, windows))]
 pub struct IpcServer {
     endpoint: Endpoint,
     backend: Arc<dyn Backend>,
@@ -78,6 +81,7 @@ impl Drop for SocketCleanup {
     }
 }
 
+#[cfg(any(unix, windows))]
 impl IpcServer {
     pub async fn bind(endpoint: Endpoint, backend: Arc<dyn Backend>) -> Result<Self> {
         #[cfg(unix)]
@@ -268,13 +272,31 @@ fn check_peer_cred(stream: &tokio::net::UnixStream) -> bool {
     true
 }
 
-async fn serve_stream<S>(
+/// What a connection serves: a [`Backend`], or a module.
+#[async_trait]
+pub(crate) trait Service: Send + Sync + 'static {
+    async fn subscribe(&self) -> Result<broadcast::Receiver<Event>>;
+    async fn dispatch(&self, req: &RpcRequest) -> Result<serde_json::Value>;
+}
+
+#[async_trait]
+impl Service for dyn Backend {
+    async fn subscribe(&self) -> Result<broadcast::Receiver<Event>> {
+        Backend::subscribe(self).await
+    }
+    async fn dispatch(&self, req: &RpcRequest) -> Result<serde_json::Value> {
+        dispatch_inner(self, req).await
+    }
+}
+
+pub(crate) async fn serve_stream<S, B>(
     stream: S,
-    backend: Arc<dyn Backend>,
+    backend: Arc<B>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: Service + ?Sized,
 {
     let (rd, mut wr) = tokio::io::split(stream);
     let mut reader = BufReader::new(rd);
@@ -340,7 +362,6 @@ where
                     Ok(mut rx) => {
                         let tx = out_tx.clone();
                         let mut ev_shut = shutdown.clone();
-                        let ev_backend = backend.clone();
                         event_task = Some(tokio::spawn(async move {
                             loop {
                                 let ev = tokio::select! {
@@ -354,8 +375,7 @@ where
                                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                                     }
                                 };
-                                if let Some(json) =
-                                    encode_event_notification(ev, ev_backend.as_ref())
+                                if let Ok(json) = serde_json::to_string(&RpcNotification::event(ev))
                                 {
                                     if tx.try_send(json).is_err() {
                                         tracing::debug!(
@@ -394,9 +414,12 @@ where
         let tx = out_tx.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let resp = match dispatch_rpc(b.as_ref(), &req).await {
+            let resp = match b.dispatch(&req).await {
                 Ok(val) => RpcResponse::ok(req.id, val),
-                Err((code, msg)) => RpcResponse::err(req.id, code, msg),
+                Err(e) => {
+                    let (code, message) = e.to_rpc_code_and_message();
+                    RpcResponse::err(req.id, code, message)
+                }
             };
             if let Ok(json) = serde_json::to_string(&resp) {
                 let _ = tx.send(json).await;
@@ -416,39 +439,6 @@ where
     drop(out_tx);
     let _ = writer.await;
     Ok(())
-}
-
-fn encode_event_notification(ev: Event, backend: &dyn Backend) -> Option<String> {
-    let tid = match &ev {
-        Event::OfferReceived { transfer } | Event::TransferUpdated { transfer } => {
-            Some(transfer.id)
-        }
-        Event::Progress { id, .. } | Event::FileCompleted { id, .. } => Some(*id),
-        Event::Warning { id, .. } => *id,
-        Event::SessionUp { .. }
-        | Event::SessionDown { .. }
-        | Event::PeerUpdated { .. }
-        | Event::CodeUsed { .. }
-        | Event::CodeBurned { .. } => None,
-    };
-    let blip_meta = tid.and_then(|id| backend.blip_transfer_meta(id));
-    let notif = RpcNotification::event(ev);
-    let Some((user_id, device_id)) = blip_meta else {
-        return serde_json::to_string(&notif).ok();
-    };
-    let mut val = serde_json::to_value(&notif).ok()?;
-    if let Some(params) = val.get_mut("params").and_then(|v| v.as_object_mut()) {
-        params.insert("protocol".into(), serde_json::Value::String("blip".into()));
-        params.insert("blip_user_id".into(), serde_json::Value::String(user_id));
-        params.insert(
-            "blip_device_id".into(),
-            serde_json::Value::String(device_id),
-        );
-        if let (Some(id), Some(transfer)) = (tid, params.get_mut("transfer")) {
-            annotate_transfer_json(transfer, id, backend);
-        }
-    }
-    serde_json::to_string(&val).ok()
 }
 
 fn extract_partial_id(line: &str) -> Option<RpcId> {

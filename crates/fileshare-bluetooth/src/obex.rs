@@ -6,6 +6,7 @@
 //! A packet is an opcode, a 16-bit big-endian length covering the whole
 //! packet, CONNECT's own fields, then headers.
 
+use fileshare_core::manifest::shorten;
 use std::fmt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -53,6 +54,8 @@ pub enum ObexError {
     Disconnected,
     /// More data than the object's stated length, or than allowed.
     TooLarge,
+    /// Not as much data as the object's stated length.
+    Incomplete,
     /// The file being sent ended before its size said.
     SourceChanged,
 }
@@ -84,6 +87,7 @@ impl fmt::Display for ObexError {
             Self::Aborted => f.write_str("the other device stopped sending"),
             Self::Disconnected => f.write_str("the connection closed"),
             Self::TooLarge => f.write_str("larger than allowed"),
+            Self::Incomplete => f.write_str("the other device sent only a part of it"),
             Self::SourceChanged => f.write_str("the file changed while it was being sent"),
         }
     }
@@ -318,7 +322,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         Ok(reply.code)
     }
 
-    /// Push one object of exactly `len` bytes read from `body`.
+    /// Push one object of exactly `len` bytes read from `body`. A name too
+    /// long for the other side is shortened.
     /// `progress` gets the bytes sent so far, first with 0 once the other
     /// side has taken the object (that is, accepted it).
     pub async fn put<R: AsyncRead + Unpin>(
@@ -329,7 +334,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         mut body: R,
         mut progress: impl FnMut(u64),
     ) -> Result<()> {
-        let mut first = Packet::new(PUT).with(Header::Name(name.to_string()));
+        let mut first = Packet::new(PUT);
         if let Some(m) = mime {
             first = first.with(Header::Type(m.to_string()));
         }
@@ -337,9 +342,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
             first = first.with(Header::Length(n));
         }
         if len == 0 {
-            let mut only = first.with(Header::EndOfBody(Vec::new()));
-            only.code = PUT_FINAL;
-            return match self.exchange(&only).await? {
+            first.code = PUT_FINAL;
+            first = first.with(Header::EndOfBody(Vec::new()));
+        }
+        // What's left for the name after its own five bytes, two for each
+        // UTF-16 unit. A string has no more of those than of bytes.
+        let room = (self.max - first.encode().len()).saturating_sub(5) / 2;
+        let name = match name.encode_utf16().count() {
+            units if units <= room => name.to_string(),
+            _ => shorten(name, "", room),
+        };
+        first.headers.insert(0, Header::Name(name));
+        if len == 0 {
+            return match self.exchange(&first).await? {
                 code::SUCCESS => {
                     progress(0);
                     Ok(())
@@ -406,6 +421,8 @@ pub struct Server<S> {
     pending: Vec<u8>,
     /// Whether those packets already ended the object.
     ended: bool,
+    /// How long the sender says the object is.
+    length: Option<u64>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Server<S> {
@@ -414,6 +431,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Server<S> {
             io,
             pending: Vec::new(),
             ended: false,
+            length: None,
         }
     }
 
@@ -427,6 +445,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Server<S> {
     pub async fn next(&mut self) -> Result<Option<Offer>> {
         self.pending.clear();
         self.ended = false;
+        self.length = None;
         loop {
             let Some(p) = read_packet(&mut self.io, false).await? else {
                 return Ok(None);
@@ -457,11 +476,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Server<S> {
             length: None,
         };
         loop {
+            self.note_length(&p);
+            offer.length = self.length;
             for h in &p.headers {
                 match h {
                     Header::Name(n) => offer.name = n.clone(),
                     Header::Type(t) => offer.mime = Some(t.clone()),
-                    Header::Length(n) => offer.length = Some(u64::from(*n)),
                     _ => {}
                 }
             }
@@ -488,15 +508,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Server<S> {
         }
     }
 
+    fn note_length(&mut self, p: &Packet) {
+        for h in &p.headers {
+            if let Header::Length(n) = h {
+                self.length = Some(u64::from(*n));
+            }
+        }
+    }
+
+    /// Resolves once the sender takes the pending object back or goes away:
+    /// it has nothing else to say until it's answered.
+    pub async fn withdrawn(&mut self) {
+        let _ = self.io.read(&mut [0]).await;
+    }
+
     /// Turn the pending object down with `code` (say [`code::FORBIDDEN`]).
     pub async fn refuse(&mut self, code: u8) -> Result<()> {
         self.pending.clear();
         self.respond(code).await
     }
 
-    /// Take the pending object into `out`, at most `limit` bytes. Returns
-    /// its size once its last packet is in; answer it with
-    /// [`Server::finish`] after saving it.
+    /// Take the pending object into `out`, at most `limit` bytes, and as many
+    /// as the sender said if it did. Returns its size once its last packet is
+    /// in; answer it with [`Server::finish`] after saving it.
     pub async fn receive<W: AsyncWrite + Unpin>(
         &mut self,
         out: &mut W,
@@ -504,37 +538,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Server<S> {
         mut progress: impl FnMut(u64),
     ) -> Result<u64> {
         let first = std::mem::take(&mut self.pending);
-        let mut total = first.len() as u64;
-        if total > limit {
-            self.respond(code::ENTITY_TOO_LARGE).await?;
-            return Err(ObexError::TooLarge);
-        }
-        out.write_all(&first).await?;
+        let mut total = 0;
+        self.keep(&first, out, &mut total, limit).await?;
         progress(total);
-        if self.ended {
-            return Ok(total);
-        }
-        self.respond(code::CONTINUE).await?;
-        loop {
+        let mut ended = self.ended;
+        while !ended {
+            self.respond(code::CONTINUE).await?;
             let p = read_packet(&mut self.io, false)
                 .await?
                 .ok_or(ObexError::Disconnected)?;
             match p.code {
                 PUT | PUT_FINAL => {
+                    self.note_length(&p);
                     for b in p.body() {
-                        total += b.len() as u64;
-                        if total > limit {
-                            self.respond(code::ENTITY_TOO_LARGE).await?;
-                            return Err(ObexError::TooLarge);
-                        }
-                        out.write_all(b).await?;
+                        self.keep(b, out, &mut total, limit).await?;
                     }
                     progress(total);
-                    if p.code == PUT_FINAL {
-                        out.flush().await?;
-                        return Ok(total);
-                    }
-                    self.respond(code::CONTINUE).await?;
+                    ended = p.code == PUT_FINAL;
                 }
                 ABORT => {
                     self.respond(code::SUCCESS).await?;
@@ -550,6 +570,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Server<S> {
                 }
             }
         }
+        if self.length.is_some_and(|n| n != total) {
+            self.respond(code::BAD_REQUEST).await?;
+            return Err(ObexError::Incomplete);
+        }
+        out.flush().await?;
+        Ok(total)
+    }
+
+    async fn keep<W: AsyncWrite + Unpin>(
+        &mut self,
+        data: &[u8],
+        out: &mut W,
+        total: &mut u64,
+        limit: u64,
+    ) -> Result<()> {
+        *total += data.len() as u64;
+        if *total > self.length.unwrap_or(limit).min(limit) {
+            self.respond(code::ENTITY_TOO_LARGE).await?;
+            return Err(ObexError::TooLarge);
+        }
+        out.write_all(data).await?;
+        Ok(())
     }
 
     /// Answer the object [`Server::receive`] took: saved, or not.
@@ -700,6 +742,56 @@ mod tests {
         );
         let got = server.await.unwrap();
         assert!(matches!(got[0].1, Err(ObexError::TooLarge)));
+    }
+
+    /// The other side gets no packet larger than it takes, whatever the file
+    /// is called, and as much of the name as fits.
+    #[tokio::test]
+    async fn packets_fit_the_other_side() {
+        for name in [
+            "a.txt".to_string(),
+            "x".repeat(251) + ".txt",
+            "\u{e7}".repeat(127),
+        ] {
+            for data in [&b""[..], &[1; 1000]] {
+                let (a, mut b) = tokio::io::duplex(4096);
+                let sent = tokio::spawn({
+                    let name = name.clone();
+                    async move {
+                        let mut client = Client::connect(a).await.unwrap();
+                        let len = data.len() as u64;
+                        client
+                            .put(&name, Some("text/plain"), len, data, |_| {})
+                            .await
+                    }
+                });
+                let (mut got, mut called) = (Vec::new(), String::new());
+                loop {
+                    let p = read_packet(&mut b, false).await.unwrap().unwrap();
+                    assert!(p.encode().len() <= MIN_PACKET, "{}", p.encode().len());
+                    called.extend(p.name());
+                    p.body().for_each(|b| got.extend_from_slice(b));
+                    let mut reply = Packet::new(code::CONTINUE);
+                    if p.code == CONNECT {
+                        reply.connect = Some((OBEX_VERSION, 0, MIN_PACKET as u16));
+                    }
+                    if p.code != PUT {
+                        reply.code = code::SUCCESS;
+                    }
+                    write_packet(&mut b, &reply).await.unwrap();
+                    if p.code == PUT_FINAL {
+                        break;
+                    }
+                }
+                sent.await.unwrap().unwrap();
+                assert_eq!(got, data);
+                assert_eq!(called.rsplit_once('.'), {
+                    let ext = name.rsplit_once('.').map(|(_, ext)| ext);
+                    ext.map(|ext| (&called[..called.len() - ext.len() - 1], ext))
+                });
+                assert!(called == name || called.len() > 80, "{called}");
+            }
+        }
     }
 
     #[tokio::test]

@@ -3,10 +3,10 @@
   import Sheet from './Sheet.svelte';
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
+  import ModuleActions from './ModuleActions.svelte';
   import { api, isWeb } from '../lib/api';
   import { formatLimit, LIMIT_PRESETS, splitSasWords } from '../lib/format';
-  import type { ExternalAccountInfo, IdentityInfo, Person, RateLimits } from '../lib/types';
-  import { personVia } from '../lib/via';
+  import type { IdentityInfo, Person, RateLimits } from '../lib/types';
 
   export let person: Person;
   export let onChanged: () => Promise<void>;
@@ -19,10 +19,10 @@
   let confirmRemove = false;
   let identities: IdentityInfo[] = [];
   let preferredIdentity = person.peer?.preferred_identity ?? '';
-  let extAccounts: ExternalAccountInfo[] = [];
-  let preferredAccount = '';
 
   $: peerId = person.peer?.peer ?? null;
+  // A module's people are renamed by the module.
+  $: if (person.module) name = person.name;
 
   onMount(async () => {
     if (peerId && !person.verified) {
@@ -32,22 +32,13 @@
       const idRes = await api.identitiesList().catch(() => null);
       identities = idRes?.identities ?? [];
     }
-    if (!isWeb && person.kind === 'blip' && person.blip) {
-      const extRes = await api.externalAccountsList().catch(() => null);
-      extAccounts = extRes?.accounts ?? [];
-      preferredAccount = extRes?.preferred_accounts?.[person.blip.user_id] ?? '';
-    }
   });
-
-  // The user's own device: its name is set on the device itself.
-  $: own = !!person.blip?.own;
 
   async function saveName() {
     const n = name.trim();
     if (!n || n === person.name) return;
     try {
-      if (person.kind === 'blip' && person.blip) await api.blipSaveContact(person.blip.user_id, n);
-      else if (peerId) await api.updatePeer({ peer: peerId, name: n });
+      if (peerId) await api.updatePeer({ peer: peerId, name: n });
       await onChanged();
     } catch (e) {
       onNotify('error', String(e));
@@ -83,21 +74,9 @@
     }
   }
 
-  async function setPreferredExtAccount(accountId: string) {
-    if (person.kind !== 'blip' || !person.blip) return;
-    preferredAccount = accountId;
-    try {
-      await api.externalAccountsSetPreferred(person.blip.user_id, accountId || null);
-      await onChanged();
-    } catch (e) {
-      onNotify('error', String(e));
-    }
-  }
-
   async function remove(block = false) {
     try {
-      if (person.kind === 'blip' && person.blip) await api.blipForgetContact(person.blip.user_id);
-      else if (peerId && block) await api.blockPeer(peerId, true);
+      if (peerId && block) await api.blockPeer(peerId, true);
       else if (peerId) await api.removePeer(peerId);
       await onChanged();
       if (block) onNotify('info', `Blocked ${person.name}. Unblock in Settings.`);
@@ -107,12 +86,11 @@
     }
   }
 
-  $: detail =
-    person.kind === 'blip'
-      ? `${person.blip?.own ? 'Your device · ' : ''}${person.blip ? personVia(person.blip) : 'Blip'}${person.blip?.devices.length ? ` · ${person.blip.devices.join(', ')}` : ''}`
-      : person.online
-        ? 'Connected now'
-        : 'FileShare device';
+  $: detail = person.module
+    ? [person.module.of.name, person.module.detail].filter(Boolean).join(' · ')
+    : person.online
+      ? 'Connected now'
+      : 'FileShare device';
 </script>
 
 <Sheet title="" {onClose}>
@@ -121,7 +99,7 @@
     <input
       class="name"
       aria-label="Name"
-      readonly={own}
+      readonly={!peerId}
       bind:value={name}
       onblur={saveName}
       onkeydown={(e) => e.key === 'Enter' && (e.currentTarget as HTMLInputElement).blur()}
@@ -208,29 +186,15 @@
       </div>
       <p class="muted small-note">App-wide and per-transfer limits apply too; the lowest one wins.</p>
     {/if}
-  {:else if person.kind === 'blip' && !own && extAccounts.length > 1}
-    <div class="group" style="margin-top:16px">
-      <label class="cell">
-        <span class="cell-main">
-          <span class="cell-title">Send from account</span>
-          <span class="cell-sub">Preferred account for {person.name}</span>
-        </span>
-        <select
-          class="input"
-          style="width:auto"
-          value={preferredAccount}
-          onchange={(e) => setPreferredExtAccount(e.currentTarget.value)}
-        >
-          <option value="">Default account</option>
-          {#each extAccounts as acct (acct.id)}
-            <option value={acct.id}>{acct.email || acct.user_id}</option>
-          {/each}
-        </select>
-      </label>
-    </div>
   {/if}
 
-  {#if !own}
+  {#if person.module}
+    {#if person.module.actions.length > 0}
+      <div class="group" style="margin-top:16px">
+        <ModuleActions module={person.module.of.id} actions={person.module.actions} {onChanged} {onNotify} />
+      </div>
+    {/if}
+  {:else}
   <div class="group" style="margin-top:16px">
     {#if confirmRemove}
       <div class="cell confirm">

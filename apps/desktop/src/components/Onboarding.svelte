@@ -5,12 +5,10 @@
   import Icon from './Icon.svelte';
   import { api, baseName, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
   import { onboardingSteps, serverState, type ServerState, type Step } from '../lib/onboarding';
-  import type { BlipStatus, GuiStatus, RelayInfo } from '../lib/types';
+  import type { GuiStatus, RelayInfo } from '../lib/types';
 
   export let status: GuiStatus | null;
-  export let blip: BlipStatus | null;
   export let onStatusChanged: () => Promise<void>;
-  export let onBlipChanged: () => Promise<void>;
   export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
   /** Setup is over; `add` opens the Add sheet on the given page. */
   export let onFinish: (add: 'mycode' | 'enter' | 'nearby' | null) => void;
@@ -24,7 +22,6 @@
     steps = onboardingSteps({
       web: isWeb,
       mobile: isMobile,
-      blip: !!blip?.available && !blip.logged_in,
       notifications,
     });
   });
@@ -94,38 +91,6 @@
   onDestroy(() => {
     if (poll) clearInterval(poll);
   });
-
-  // Blip sign-in
-  let email = '';
-  let code = '';
-  let codeSent = false;
-  let busy = false;
-  async function requestCode(e: SubmitEvent) {
-    e.preventDefault();
-    busy = true;
-    try {
-      await api.blipRequestCode(email);
-      codeSent = true;
-    } catch (err) {
-      onNotify('error', String(err));
-    } finally {
-      busy = false;
-    }
-  }
-  async function login(e: SubmitEvent) {
-    e.preventDefault();
-    busy = true;
-    try {
-      await api.blipLogin(code);
-      await onBlipChanged();
-      onNotify('success', 'Signed in to Blip.');
-      next();
-    } catch (err) {
-      onNotify('error', String(err));
-    } finally {
-      busy = false;
-    }
-  }
 
   async function allowNotifications() {
     await requestPermission().catch(() => 'denied');
@@ -234,22 +199,6 @@
       <button type="button" class="btn primary block" onclick={next}>
         {server === 'checking' ? 'Continue without waiting' : 'Continue'}
       </button>
-    {:else if step === 'blip'}
-      <div class="hero"><Icon name="search" size={34} /></div>
-      <h1>Use Blip too?</h1>
-      <p class="lead">Sign in with your Blip account to send to and receive from people who use Blip.</p>
-      {#if !codeSent}
-        <form class="stack" onsubmit={requestCode}>
-          <input class="input" type="email" placeholder="Blip account email" autocapitalize="off" bind:value={email} />
-          <button type="submit" class="btn primary block" disabled={busy || !email.includes('@')}>Send me a code</button>
-        </form>
-      {:else}
-        <form class="stack" onsubmit={login}>
-          <input class="input" inputmode="numeric" autocomplete="one-time-code" placeholder="Code from the email" bind:value={code} />
-          <button type="submit" class="btn primary block" disabled={busy || !code.trim()}>Sign in</button>
-        </form>
-      {/if}
-      <button type="button" class="btn plain block" onclick={next}>Not now</button>
     {:else if step === 'notifications'}
       <div class="hero"><Icon name="inbox" size={34} /></div>
       <h1>Know when files arrive</h1>

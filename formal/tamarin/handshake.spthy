@@ -1,0 +1,213 @@
+/*
+ * The handshake between two FileShare devices (docs/PROTOCOL.md): the choice
+ * of a suite, Noise XX, the device keys' signatures and the key confirmation.
+ * Pairing with a code isn't here, see ../proverif.
+ *
+ * The attacker is the network, and every module of every device: those that
+ * find devices and carry connections, and any that has data of its choice
+ * signed with a device's key.
+ */
+theory handshake
+begin
+
+builtins: diffie-hellman, hashing, signing
+
+/* Encrypted with a key, together with what else has to be the same (`ad`). */
+functions: aead/3, plain/2
+equations: plain(k, aead(k, ad, m)) = m
+
+/* What both begin the hash of everything they say with. */
+#ifdef UNBOUND_OFFER
+macros: start(suite, offer) = h(<suite, 'nothing'>)
+#else
+macros: start(suite, offer) = h(<suite, offer, suite>)
+#endif
+
+restriction signatures_are_checked:
+  "All a #i. Valid(a) @ i ==> a = true"
+
+/* The user's devices, and those of others, known by their public keys. Anyone
+   can also make up a key. */
+rule Device:
+  [ Fr(~sk) ] --[ Device(pk(~sk)) ]-> [ !Key(~sk), Out(pk(~sk)) ]
+
+/* Someone gets hold of a device's key, at any time. */
+rule Key_stolen:
+  [ !Key(~sk) ] --[ Stolen(pk(~sk)) ]-> [ Out(~sk) ]
+
+/* A module has whatever it likes signed: `module::signed`. */
+rule Module_signs:
+  [ !Key(~sk), In(<id, data>) ]
+  -->
+  [ Out(sign(<'fileshare module', id, data>, ~sk)) ]
+
+/* The same key signs manifests and more, all with a start of their own. */
+rule FileShare_signs_something_else:
+  [ !Key(~sk), In(data) ] --> [ Out(sign(<'fileshare v2 manifest', data>, ~sk)) ]
+
+/* The suites both devices know, the better one first. */
+restriction the_first_suite_that_is_known:
+  "All a b s #i. Chose(a, b, s) @ i ==>
+     ((a = 'chacha' | a = 'aesgcm') & s = a)
+   | (not (a = 'chacha') & not (a = 'aesgcm') & (b = 'chacha' | b = 'aesgcm') & s = b)"
+restriction a_suite_that_was_offered:
+  "All s #i. Offered(s) @ i ==> s = 'chacha' | s = 'aesgcm'"
+
+/* The initiator offers its suites, to a device it knows. */
+rule I_offer:
+  [ !Key(~sk), In(pkR) ]
+  -->
+  [ Out(<'FSV2', 'chacha', 'aesgcm', 'bound'>), I_offered(~sk, pkR) ]
+
+/* The responder chooses, and both have what was said so far in the hash. */
+rule R_choose:
+  let offer = <'FSV2', a, b, 'bound'> in
+  [ !Key(~sk), In(<offer, suite>) ]
+  --[ Chose(a, b, suite) ]->
+  [ Out(suite), R_chose(~sk, suite, start(suite, offer)) ]
+
+/* From an initiator from before they did. */
+rule R_choose_unbound:
+  [ !Key(~sk), In(<'FSV2', a, b, 'unbound', suite>) ]
+  --[ Chose(a, b, suite) ]->
+  [ Out(suite), R_chose(~sk, suite, h(<suite, 'nothing'>)) ]
+
+/* -> e */
+rule I_1:
+  let offer = <'FSV2', 'chacha', 'aesgcm', 'bound'>
+      h1 = h(<start(suite, offer), 'g'^~ei>)
+  in
+  [ I_offered(~sk, pkR), In(suite), Fr(~ei) ]
+  --[ Offered(suite) ]->
+  [ Out('g'^~ei), I_1(~sk, pkR, suite, ~ei, h1) ]
+
+/* <- e, ee, s, es, and who the responder is */
+rule R_2:
+  let h1 = h(<h0, X>)
+      h2 = h(<h1, 'g'^~er>)
+      c1 = h(<suite, X^~er>)
+      static = aead(h(<'key', c1>), h2, 'g'^~sr)
+      h3 = h(<h2, static>)
+      c2 = h(<c1, X^~sr>)
+      proof = sign(<'fileshare v2 noise identity', 'g'^~sr, h1>, ~sk)
+      who = aead(h(<'key', c2>), h3, <pk(~sk), proof>)
+      h4 = h(<h3, who>)
+  in
+  [ R_chose(~sk, suite, h0), In(X), Fr(~er), Fr(~sr) ]
+  --[ Signed(pk(~sk), 'g'^~sr, h1) ]->
+  [ Out(<'g'^~er, static, who>), R_2(~sk, suite, ~er, c2, h4) ]
+
+/* -> s, se, and who the initiator is */
+rule I_3:
+  let h2 = h(<h1, Y>)
+      c1 = h(<suite, Y^~ei>)
+      static = aead(h(<'key', c1>), h2, P)
+      h3 = h(<h2, static>)
+      c2 = h(<c1, P^~ei>)
+      who = aead(h(<'key', c2>), h3, <pkR, proof>)
+      h4 = h(<h3, who>)
+      mine = aead(h(<'key', c2>), h4, 'g'^~si)
+      h5 = h(<h4, mine>)
+      c3 = h(<c2, Y^~si>)
+      my_proof = sign(<'fileshare v2 noise identity', 'g'^~si, h4>, ~sk)
+      me = aead(h(<'key', c3>), h5, <pk(~sk), my_proof>)
+      h6 = h(<h5, me>)
+  in
+  [ I_1(~sk, pkR, suite, ~ei, h1), In(<Y, static, who>), Fr(~si) ]
+  --[ Valid(verify(proof, <'fileshare v2 noise identity', P, h1>, pkR))
+    , Proven(pkR, P, h1), Signed(pk(~sk), 'g'^~si, h4)
+    , I_sent(pk(~sk), pkR, suite, h6) ]->
+  [ Out(<mine, me>), I_3(~sk, pkR, suite, c3, h6) ]
+
+/* The responder knows who it is, and confirms that it has the keys. */
+rule R_accept:
+  let static = aead(h(<'key', c2>), h4, P)
+      h5 = h(<h4, static>)
+      c3 = h(<c2, P^~er>)
+      who = aead(h(<'key', c3>), h5, <pkI, proof>)
+      h6 = h(<h5, who>)
+  in
+  [ R_2(~sk, suite, ~er, c2, h4), In(<static, who>) ]
+  --[ Valid(verify(proof, <'fileshare v2 noise identity', P, h4>, pkI))
+    , Proven(pkI, P, h4)
+    , R_accepted(pkI, pk(~sk), suite, h6)
+    , R_keys(pkI, pk(~sk), h(<'to responder', c3>), h(<'to initiator', c3>)) ]->
+  [ Out(aead(h(<'to initiator', c3>), 'nothing', 'fileshare v2 confirm')) ]
+
+rule I_finish:
+  [ I_3(~sk, pkR, suite, c3, h6)
+  , In(aead(h(<'to initiator', c3>), 'nothing', 'fileshare v2 confirm')) ]
+  --[ I_finished(pk(~sk), pkR, suite, h6)
+    , I_keys(pk(~sk), pkR, h(<'to responder', c3>), h(<'to initiator', c3>)) ]->
+  [ ]
+
+/* It can be done at all, without anyone's key. */
+lemma two_devices_can_connect: exists-trace
+  "Ex I R t #i #j. I_finished(I, R, 'chacha', t) @ i & R_accepted(I, R, 'chacha', t) @ j
+     & not (I = R) & not (Ex X #k. Stolen(X) @ k)"
+
+#ifdef UNBOUND_OFFER
+/* Without that, there's the attack that `the_better_suite_is_used` rules out. */
+lemma someone_in_between_makes_it_worse: exists-trace
+  "Ex I R t #i #j. I_finished(I, R, 'aesgcm', t) @ i & R_accepted(I, R, 'aesgcm', t) @ j
+     & not (I = R) & not (Ex X #k. Stolen(X) @ k)"
+#endif
+
+/* Where a signature is from, before what can be known of any key. */
+tactic: signatures_first
+presort: s
+prio:
+  regex ".*Proven\(.*"
+prio:
+  regex ".*KU\( *sign\(.*"
+prio:
+  regex ".*KU\( *aead\(.*"
+prio:
+  regex ".*KU\( *~sk.*"
+deprio:
+  regex ".*KU\( *h\(.*"
+deprio:
+  regex ".*\^.*"
+
+/* Only the device itself signs for its connection, whatever modules have
+   signed. The proofs below build on this. */
+lemma a_signature_is_the_devices_own [reuse, heuristic={signatures_first}]:
+  "All A P t #d #i. Device(A) @ d & Proven(A, P, t) @ i ==>
+     (Ex #j. Signed(A, P, t) @ j & j < i)
+   | (Ex #k. Stolen(A) @ k & k < i)"
+
+/* Each talks to who it thinks it does: about the same suite, with everything
+   that was said the same, and once for each time. */
+lemma the_initiator_is_who_it_says [reuse]:
+  "All I R s t #d #i. Device(I) @ d & R_accepted(I, R, s, t) @ i ==>
+     (Ex #j. I_sent(I, R, s, t) @ j & j < i)
+   | (Ex #k. Stolen(I) @ k & k < i)"
+
+lemma a_handshake_is_accepted_once [reuse]:
+  "All I R s I2 R2 s2 t #i #j.
+     R_accepted(I, R, s, t) @ i & R_accepted(I2, R2, s2, t) @ j ==> #i = #j"
+
+lemma the_responder_is_who_it_says [reuse]:
+  "All I R s t #d #i. Device(R) @ d & I_finished(I, R, s, t) @ i ==>
+     ((Ex #j. R_accepted(I, R, s, t) @ j & j < i)
+       & not (Ex I2 R2 s2 #j. I_finished(I2, R2, s2, t) @ j & not (#i = #j)))
+   | (Ex #k. Stolen(R) @ k & k < i)"
+
+/* Nobody in between can talk them into the suite they like less. */
+lemma the_better_suite_is_used:
+  "All I R s t #d #i. Device(R) @ d & I_finished(I, R, s, t) @ i ==>
+     s = 'chacha' | (Ex #k. Stolen(R) @ k & k < i)"
+
+/* Nobody else gets the keys, not even with both devices' own keys later. Nor
+   with one's own key: that only lets others pretend to be this device. */
+lemma only_the_responder_has_the_keys:
+  "All I R a b #d #i. Device(R) @ d & I_keys(I, R, a, b) @ i ==>
+     (not (Ex #k. K(a) @ k) & not (Ex #k. K(b) @ k))
+   | (Ex #k. Stolen(R) @ k & k < i)"
+
+lemma only_the_initiator_has_the_keys:
+  "All I R a b #d #i. Device(I) @ d & R_keys(I, R, a, b) @ i ==>
+     (not (Ex #k. K(a) @ k) & not (Ex #k. K(b) @ k))
+   | (Ex #k. Stolen(I) @ k & k < i)"
+
+end
