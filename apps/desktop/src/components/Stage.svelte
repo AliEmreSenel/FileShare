@@ -78,7 +78,7 @@
     <div class="people">
       {#each people as p, i (p.key)}
         <div class="who" class:over={over === p.key} data-drop={p.key} style="--x:{seats?.at[i].x ?? 0}px;--y:{seats?.at[i].y ?? 0}px;--i:{i}">
-          <button type="button" class="face" title="Send to {p.name} ({about(p)})" onclick={() => onSend(p)}>
+          <button type="button" class="face" title={dragging ? null : `Send to ${p.name} (${about(p)})`} onclick={() => onSend(p)}>
             <Avatar name={p.name} seed={p.key} size={68} online={p.online} />
             <span class="name">{p.name}</span>
             <span class="sub">{about(p)}</span>

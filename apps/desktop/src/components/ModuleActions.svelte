@@ -44,6 +44,7 @@
         spellcheck="false"
         placeholder={a.input.hint}
         aria-label={a.input.hint}
+        style:width="{Math.min(Math.max(a.input.hint.length + 1, 14), 30)}ch"
         bind:value={typed[a.id]}
       />
       <button type="submit" disabled={busy || a.busy || !typed[a.id]?.trim()}>{a.title}</button>
@@ -168,7 +169,6 @@
   }
 
   .field input {
-    width: 106px;
     min-width: 0;
     border: none;
     outline: none;
