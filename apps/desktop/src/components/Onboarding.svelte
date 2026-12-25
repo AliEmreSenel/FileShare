@@ -99,7 +99,7 @@
 </script>
 
 <div class="onboarding" role="dialog" aria-modal="true" aria-label="Set up FileShare">
-  <header>
+  <header data-tauri-drag-region>
     {#if index > 0}
       <button type="button" class="icon-btn" aria-label="Back" onclick={() => (index -= 1)}>
         <Icon name="back" />
@@ -256,7 +256,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 10px 12px;
+    padding: calc(var(--titlebar) + 10px) 12px 10px;
   }
 
   .spacer {
@@ -301,19 +301,24 @@
 
   .hero {
     align-self: center;
-    width: 72px;
-    height: 72px;
-    border-radius: 999px;
+    width: 84px;
+    height: 100px;
+    margin-bottom: 10px;
+    border-radius: 20px;
     display: grid;
     place-items: center;
-    background: var(--accent-soft);
-    color: var(--accent);
+    background: var(--stage);
+    color: #fff;
+    transform: rotate(6deg);
+    /* The sheet behind it, as in the app icon. */
+    box-shadow: -14px -6px 0 -2px var(--pop);
   }
 
   h1 {
     text-align: center;
-    font-size: 24px;
-    font-weight: 700;
+    font-size: 32px;
+    font-weight: 750;
+    letter-spacing: -0.015em;
   }
 
   .lead {
