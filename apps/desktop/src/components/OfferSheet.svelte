@@ -4,13 +4,13 @@
   import TransferDetails from './TransferDetails.svelte';
   import { baseName, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
   import { api } from '../lib/api';
-  import { formatBytes, splitSasWords, transferStatus } from '../lib/format';
+  import { fileCount, formatBytes, missingCount, splitSasWords, transferStatus } from '../lib/format';
   import type { FilePriority, TransferSummary } from '../lib/types';
   import { isForeign, peerLabel, modules, transferVia } from '../lib/via';
 
   export let offer: TransferSummary;
   export let defaultDownloadDir: string;
-  export let onAccept: (id: string, files: number[], destDir: string) => void;
+  export let onAccept: (id: string, files: number[] | null, destDir: string) => void;
   export let onReject: (id: string) => void;
   export let onVerifyPeer: (peerId: string) => void;
   export let onClose: () => void;
@@ -35,7 +35,9 @@
   $: via = transferVia(offer, $modules);
   $: foreign = isForeign(offer);
   // Torrent-style ordering of what's still to come, for incoming transfers.
-  $: canPrioritise = offer.role === 'Receiver' && offer.status === 'Active' && offer.files.length > 1;
+  $: canPrioritise = offer.role === 'Receiver' && offer.status === 'Active' && offer.files.length > 1 && !offer.parts;
+  $: count = fileCount(offer);
+  $: missed = missingCount(offer);
   let priorityError = '';
   async function setPriority(index: number, p: FilePriority) {
     priorityError = '';
@@ -97,10 +99,29 @@
   {/if}
 
   <h3 class="group-title">
-    {offer.files.length.toLocaleString()} {offer.files.length === 1 ? 'file' : 'files'} · {formatBytes(offer.bytes_total)}
+    {count.toLocaleString()} {count === 1 ? 'file' : 'files'} · {formatBytes(offer.bytes_total)}
     {#if !deciding}· {info.label}{/if}
   </h3>
+  {#if offer.parts}
+    <p class="hint">
+      {#if deciding}
+        Too many to choose from: you get all of them. These are the first ones.
+      {:else}
+        {offer.parts.done.toLocaleString()} are there{missed ? `, and ${missed.toLocaleString()} couldn't be sent` : ''}. These are the ones it's at.
+      {/if}
+    </p>
+  {/if}
   <div class="group files">
+    {#each (offer.parts?.which ?? []).slice(0, most) as [path, why]}
+      <div class="cell">
+        <Icon name="file" size={18} />
+        <span class="cell-main">
+          <span class="cell-title">{baseName(path)}</span>
+          <span class="cell-sub bad">{why}</span>
+        </span>
+        <Icon name="alert" size={18} />
+      </div>
+    {/each}
     {#each rows as f (f.index)}
       <label class="cell">
         <Icon name="file" size={18} />
@@ -116,7 +137,7 @@
           {/if}
         </span>
         <span class="muted size">{formatBytes(f.size)}</span>
-        {#if deciding && offer.files.length > 1 && !foreign}
+        {#if deciding && offer.files.length > 1 && !foreign && !offer.parts}
           <input type="checkbox" bind:checked={selected[f.index]} />
         {:else if canPrioritise && f.accepted && !f.complete && !f.failed}
           <select
@@ -141,7 +162,7 @@
     {/each}
     {#if offer.files.length > rows.length}
       <button type="button" class="cell more" onclick={() => (most *= 2)}>
-        Show more. These are {rows.length.toLocaleString()} of {offer.files.length.toLocaleString()} files.
+        Show more. These are {rows.length.toLocaleString()} of {offer.files.length.toLocaleString()}.
       </button>
     {/if}
   </div>
@@ -176,7 +197,7 @@
           type="button"
           class="btn primary"
           disabled={chosen.length === 0}
-          onclick={() => onAccept(offer.id, chosen.map((f) => f.index), destDir)}
+          onclick={() => onAccept(offer.id, offer.parts ? null : chosen.map((f) => f.index), destDir)}
         >
           {chosen.length === offer.files.length
             ? 'Accept'

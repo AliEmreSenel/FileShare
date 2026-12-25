@@ -11,13 +11,17 @@
 use crate::{id::PeerId, Error, Identity, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     ffi::OsStr,
     fmt,
+    hash::{Hash as _, Hasher},
     io::Read,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
+
+mod sources;
+pub use sources::{collect_sources, Found, Place, SourceFile, Sources};
 
 pub const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;
 pub const MIN_CHUNK_SIZE: u32 = 4 * 1024;
@@ -101,6 +105,51 @@ pub struct Manifest {
     pub files: Vec<FileEntry>,
     /// Optional free-form note from the sender, shown to the receiver.
     pub message: Option<String>,
+    /// Of a transfer in parts, which one this is. It comes after the rest of
+    /// the list, where older versions don't look: to them each part is a
+    /// transfer of its own.
+    #[serde(skip)]
+    pub part: Option<Part>,
+}
+
+/// A transfer with more files than fit into one offer goes in parts. Each is a
+/// transfer like any other, and the next is offered once all of it is there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Part {
+    /// The id of the first, under which all are shown.
+    pub first: TransferId,
+    /// How many there were before this one.
+    pub nth: u32,
+    /// The files of all parts together and their bytes, as they were counted
+    /// at the start.
+    pub files: u64,
+    pub bytes: u64,
+    /// The last one. How many files were gone by the time it was their turn.
+    pub last: Option<u64>,
+}
+
+impl Part {
+    /// The id of the one that has so many before it.
+    pub fn id(first: TransferId, nth: u32) -> TransferId {
+        if nth == 0 {
+            return first;
+        }
+        let mut h = blake3::Hasher::new_derive_key("fileshare v2 part");
+        h.update(&first.0);
+        h.update(&nth.to_le_bytes());
+        let id = h.finalize();
+        TransferId(id.as_bytes()[..16].try_into().unwrap())
+    }
+
+    pub fn next(&self) -> Option<TransferId> {
+        let nth = self.nth.checked_add(1).filter(|_| self.last.is_none())?;
+        Some(Self::id(self.first, nth))
+    }
+
+    pub fn before(&self) -> Option<TransferId> {
+        let nth = self.nth.checked_sub(1)?;
+        Some(Self::id(self.first, nth))
+    }
 }
 
 impl Manifest {
@@ -130,6 +179,10 @@ impl Manifest {
         }
         if self.files.is_empty() {
             return Err(Error::malformed("no files"));
+        }
+        let part = self.part.as_ref();
+        if part.is_some_and(|p| Part::id(p.first, p.nth) != self.transfer_id) {
+            return Err(Error::malformed("part of another transfer"));
         }
         if self
             .message
@@ -187,7 +240,10 @@ impl Manifest {
                 "manifest sender is not the signing identity".into(),
             ));
         }
-        let bytes = postcard::to_stdvec(self)?;
+        let mut bytes = postcard::to_stdvec(self)?;
+        if let Some(part) = &self.part {
+            bytes.extend(postcard::to_stdvec(part)?);
+        }
         if bytes.len() > MAX_MANIFEST_BYTES {
             return Err(too_many_files(self.files.len()));
         }
@@ -220,7 +276,10 @@ impl SignedManifest {
         if self.bytes.len() > MAX_MANIFEST_BYTES {
             return Err(Error::malformed("manifest too large"));
         }
-        let m: Manifest = postcard::from_bytes(&self.bytes)?;
+        let (mut m, rest) = postcard::take_from_bytes::<Manifest>(&self.bytes)?;
+        if !rest.is_empty() {
+            m.part = Some(postcard::from_bytes(rest)?);
+        }
         let sig: [u8; 64] = self
             .sig
             .as_slice()
@@ -237,20 +296,7 @@ impl SignedManifest {
 }
 
 fn too_many_files(n: usize) -> Error {
-    Error::Other(format!(
-        "{n} files are too many for one transfer: send them in parts, or pack them into an archive first"
-    ))
-}
-
-/// Whether an offer of these files will fit into a message, before they're
-/// hashed, which can take long.
-pub fn check_file_count(sources: &[SourceFile]) -> Result<()> {
-    // Hash, size, mode, time and lengths take about this much, or more.
-    let bytes: usize = sources.iter().map(|s| s.rel.len() + 32 + 8).sum();
-    match bytes > MAX_MANIFEST_BYTES {
-        true => Err(too_many_files(sources.len())),
-        false => Ok(()),
-    }
+    Error::Other(format!("the list of {n} files is too long for an offer"))
 }
 
 fn signing_input(bytes: &[u8]) -> Vec<u8> {
@@ -418,9 +464,12 @@ fn reserved(c: char) -> bool {
     hidden(c) || matches!(c, '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
 }
 
+/// Names that are taken, in a few bytes each: there can be millions in a folder.
+type Names = HashSet<u64>;
+
 /// The name a file or folder is sent under: its own, or one like it that every
 /// system can store and that nothing in `taken`, the ones next to it, has.
-fn sent_name(name: &OsStr, taken: &mut HashSet<String>) -> String {
+fn sent_name(name: &OsStr, taken: &mut Names) -> String {
     let mut name = name.to_string_lossy().into_owned();
     if validate_rel_path(&name).is_err() {
         name = name.replace(reserved, "_");
@@ -435,7 +484,11 @@ fn sent_name(name: &OsStr, taken: &mut HashSet<String>) -> String {
         }
     }
     // Some systems don't tell upper from lower case.
-    let mut free = |n: &str| taken.insert(n.to_lowercase());
+    let mut free = |n: &str| {
+        let mut h = std::hash::DefaultHasher::new();
+        n.to_lowercase().hash(&mut h);
+        taken.insert(h.finish())
+    };
     if free(&name) {
         return name;
     }
@@ -484,61 +537,8 @@ pub fn validate_rel_path(p: &str) -> Result<()> {
     Ok(())
 }
 
-/// Join a validated relative path onto `base`.
-pub fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
-    validate_rel_path(rel)?;
-    let mut out = base.to_path_buf();
-    for comp in rel.split('/') {
-        out.push(comp);
-    }
-    Ok(out)
-}
-
-/// A file the sender will offer, before hashing.
-#[derive(Clone, Debug)]
-pub struct SourceFile {
-    pub path: PathBuf,
-    pub rel: String,
-}
-
-/// Expand user-selected paths (files or directories) into source files with
-/// relative names. Directories keep their own name as the top component.
-/// Names no other system could store are changed, and so are those that two
-/// have (see [`sent_name`]).
-pub fn collect_sources(paths: &[PathBuf]) -> Result<Vec<SourceFile>> {
-    let mut out = Vec::new();
-    let mut names = HashSet::new();
-    let mut picked = HashSet::new();
-    for p in paths {
-        if !picked.insert(p) {
-            continue;
-        }
-        let meta = std::fs::metadata(p).map_err(|e| unreadable(p, e))?;
-        // A pipe would keep whoever opens it waiting, and a device never end.
-        if !meta.is_dir() && !meta.is_file() {
-            return Err(Error::Other(format!(
-                "{} isn't a file or a folder.",
-                p.display()
-            )));
-        }
-        let name = p
-            .file_name()
-            .ok_or_else(|| Error::Other(format!("{} has no name to send.", p.display())))?;
-        let rel = sent_name(name, &mut names);
-        if meta.is_dir() {
-            walk(p, &rel, &mut out)?;
-        } else {
-            out.push(SourceFile {
-                path: p.clone(),
-                rel,
-            });
-        }
-    }
-    Ok(out)
-}
-
 /// Why a file that was picked can't be sent.
-pub(crate) fn unreadable(path: &Path, e: std::io::Error) -> Error {
+pub(crate) fn not_sendable(path: &Path, e: std::io::Error) -> Error {
     let path = path.display();
     match e.kind() {
         std::io::ErrorKind::NotFound => {
@@ -551,27 +551,14 @@ pub(crate) fn unreadable(path: &Path, e: std::io::Error) -> Error {
     }
 }
 
-fn walk(dir: &Path, rel: &str, out: &mut Vec<SourceFile>) -> Result<()> {
-    let entries = std::fs::read_dir(dir).and_then(|all| all.collect::<std::io::Result<_>>());
-    let mut entries: Vec<_> = entries.map_err(|e| unreadable(dir, e))?;
-    entries.sort_by_key(|e| e.file_name());
-    let mut names = HashSet::new();
-    for e in entries {
-        let ft = e.file_type()?;
-        if !ft.is_dir() && !ft.is_file() {
-            continue; // symlinks and specials are skipped deliberately
-        }
-        let child = format!("{rel}/{}", sent_name(&e.file_name(), &mut names));
-        if ft.is_dir() {
-            walk(&e.path(), &child, out)?;
-        } else {
-            out.push(SourceFile {
-                path: e.path(),
-                rel: child,
-            });
-        }
+/// Join a validated relative path onto `base`.
+pub fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
+    validate_rel_path(rel)?;
+    let mut out = base.to_path_buf();
+    for comp in rel.split('/') {
+        out.push(comp);
     }
-    Ok(())
+    Ok(out)
 }
 
 /// Build (and hash) a manifest for the given sources.
@@ -601,46 +588,12 @@ pub fn build_manifest_with(
     message: Option<String>,
     progress: &HashProgress,
 ) -> Result<(Manifest, Vec<Vec<Hash>>)> {
-    let mut files = Vec::with_capacity(sources.len());
-    let mut all_hashes = Vec::with_capacity(sources.len());
-    for s in sources {
-        let meta = std::fs::metadata(&s.path)?;
-        let (size, root, hashes) = hash_file_with(&s.path, chunk_size, progress)?;
-        progress.files_done.fetch_add(1, Ordering::Relaxed);
-        #[cfg(unix)]
-        let mode = {
-            use std::os::unix::fs::PermissionsExt;
-            Some(meta.permissions().mode() & 0o777)
-        };
-        #[cfg(not(unix))]
-        let mode = None;
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64);
-        files.push(FileEntry {
-            path: s.rel.clone(),
-            size,
-            root,
-            mode,
-            mtime,
-            mime: None,
-        });
-        all_hashes.push(hashes);
-    }
-    let m = Manifest {
-        version: crate::PROTOCOL_VERSION,
-        transfer_id: TransferId::random(),
-        sender: identity.peer_id(),
-        recipient,
-        created_at: crate::store::now_secs(),
-        chunk_size,
-        files,
-        message,
-    };
+    let hash = |path: &Path| hash_file_with(path, chunk_size, progress);
+    let version = crate::PROTOCOL_VERSION;
+    let mut m = Manifest::new(identity, version, recipient, chunk_size, message);
+    let hashes = m.add(sources, progress, None, hash)?;
     m.validate()?;
-    Ok((m, all_hashes))
+    Ok((m, hashes))
 }
 
 /// Build (and FastCDC-chunk) a `v3` manifest for the given sources.
@@ -667,59 +620,119 @@ pub fn build_cdc_manifest_with(
     message: Option<String>,
     progress: &HashProgress,
 ) -> Result<(Manifest, Vec<Vec<(u32, Hash)>>)> {
-    let mut files = Vec::with_capacity(sources.len());
-    let mut all_chunks = Vec::with_capacity(sources.len());
-    for s in sources {
-        let meta = std::fs::metadata(&s.path)?;
-        let f = Counting {
-            inner: std::fs::File::open(&s.path)?,
-            progress,
-        };
-        let descs = crate::cdc::chunk_reader(
-            f,
-            crate::cdc::CDC_MIN_SIZE as usize,
-            crate::cdc::CDC_AVG_SIZE as usize,
-            crate::cdc::CDC_MAX_SIZE as usize,
-        )
-        .map_err(cancelled_or)?;
-        let size: u64 = descs.iter().map(|c| c.len as u64).sum();
-        progress.files_done.fetch_add(1, Ordering::Relaxed);
-        let root = crate::cdc::cdc_file_root(&descs);
-        let pairs: Vec<(u32, Hash)> = descs.into_iter().map(|c| (c.len, c.hash)).collect();
-        #[cfg(unix)]
-        let mode = {
-            use std::os::unix::fs::PermissionsExt;
-            Some(meta.permissions().mode() & 0o777)
-        };
-        #[cfg(not(unix))]
-        let mode = None;
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64);
-        files.push(FileEntry {
-            path: s.rel.clone(),
-            size,
-            root,
-            mode,
-            mtime,
-            mime: None,
-        });
-        all_chunks.push(pairs);
-    }
-    let m = Manifest {
-        version: crate::PROTOCOL_VERSION_CDC,
-        transfer_id: TransferId::random(),
-        sender: identity.peer_id(),
-        recipient,
-        created_at: crate::store::now_secs(),
-        chunk_size: crate::cdc::CDC_MAX_SIZE,
-        files,
-        message,
-    };
+    let (version, size) = (crate::PROTOCOL_VERSION_CDC, crate::cdc::CDC_MAX_SIZE);
+    let mut m = Manifest::new(identity, version, recipient, size, message);
+    let chunks = m.add(sources, progress, None, |path| cut_file(path, progress))?;
     m.validate()?;
-    Ok((m, all_chunks))
+    Ok((m, chunks))
+}
+
+/// As [`hash_file_with`], in chunks that depend on the content.
+pub fn cut_file(path: &Path, progress: &HashProgress) -> Result<(u64, Hash, Vec<(u32, Hash)>)> {
+    let f = Counting {
+        inner: std::fs::File::open(path)?,
+        progress,
+    };
+    let descs = crate::cdc::chunk_reader(
+        f,
+        crate::cdc::CDC_MIN_SIZE as usize,
+        crate::cdc::CDC_AVG_SIZE as usize,
+        crate::cdc::CDC_MAX_SIZE as usize,
+    )
+    .map_err(cancelled_or)?;
+    let size: u64 = descs.iter().map(|c| c.len as u64).sum();
+    let root = crate::cdc::cdc_file_root(&descs);
+    let pairs = descs.into_iter().map(|c| (c.len, c.hash)).collect();
+    Ok((size, root, pairs))
+}
+
+impl Manifest {
+    /// One without files yet.
+    pub fn new(
+        identity: &Identity,
+        version: u16,
+        recipient: Option<PeerId>,
+        chunk_size: u32,
+        message: Option<String>,
+    ) -> Self {
+        Self {
+            version,
+            transfer_id: TransferId::random(),
+            sender: identity.peer_id(),
+            recipient,
+            created_at: crate::store::now_secs(),
+            chunk_size,
+            files: Vec::new(),
+            message,
+            part: None,
+        }
+    }
+
+    /// Read and `hash` these files, and list them. If there's a place for them,
+    /// `unread` are those that can't be, and why: they're listed too, for the
+    /// receiver to know of them, but nothing can be sent of them.
+    pub fn add<H: Default>(
+        &mut self,
+        sources: &[SourceFile],
+        progress: &HashProgress,
+        mut unread: Option<&mut BTreeMap<u32, String>>,
+        hash: impl Fn(&Path) -> Result<(u64, Hash, H)>,
+    ) -> Result<Vec<H>> {
+        self.files.reserve(sources.len());
+        let mut all = Vec::with_capacity(sources.len());
+        for s in sources {
+            let meta = std::fs::metadata(&s.path);
+            let read = match &meta {
+                Ok(_) => hash(&s.path),
+                Err(e) => Err(std::io::Error::new(e.kind(), e.to_string()).into()),
+            };
+            let meta = meta.ok();
+            let (size, root, hashes) = match (read, &mut unread) {
+                (Ok(read), _) => read,
+                (Err(Error::Io(e)), Some(unread)) => {
+                    unread.insert(self.files.len() as u32, unreadable(&s.path, &e));
+                    // One without content would need nothing, and be complete.
+                    let size = meta.as_ref().map_or(1, |m| m.len().max(1));
+                    (size, Hash::default(), H::default())
+                }
+                (Err(e), _) => return Err(e),
+            };
+            progress.files_done.fetch_add(1, Ordering::Relaxed);
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                meta.as_ref().map(|m| m.permissions().mode() & 0o777)
+            };
+            #[cfg(not(unix))]
+            let mode = None;
+            let mtime = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64);
+            self.files.push(FileEntry {
+                path: s.rel.clone(),
+                size,
+                root,
+                mode,
+                mtime,
+                mime: None,
+            });
+            all.push(hashes);
+        }
+        Ok(all)
+    }
+}
+
+/// Why a file can't be sent, for the receiver too.
+pub fn unreadable(path: &Path, e: &std::io::Error) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    let name = name.to_string_lossy();
+    match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            format!("{name} was moved or deleted on the sending device, so it can't be sent.")
+        }
+        _ => format!("{name} can't be read on the sending device: {e}."),
+    }
 }
 
 /// What's proven of the above: see `formal/README.md`.
@@ -913,6 +926,7 @@ mod tests {
                 mime: None,
             }],
             message: None,
+            part: None,
         };
         let s = m.sign(&id).unwrap();
         assert_eq!(s.verify().unwrap(), m);
@@ -950,62 +964,101 @@ mod tests {
                 })
                 .collect(),
             message: None,
+            part: None,
         };
         assert!(mk(&["a", "A"]).validate().is_err());
         assert!(mk(&["a", "a/b"]).validate().is_err());
         mk(&["a/x", "a/y", "b"]).validate().unwrap();
     }
 
-    /// What's refused before hashing wouldn't fit into an offer, and what
-    /// can't be offered isn't signed.
+    /// As many files as go into a part fit into an offer, whatever they are.
     #[test]
-    fn only_offers_that_can_arrive_are_made() {
+    fn a_part_is_an_offer_that_can_arrive() {
         let id = Identity::generate();
-        for name in [10, 100, 200] {
+        for name in [1, 10, 200, 1000] {
             let rel = |n: usize| format!("{n:0name$}");
-            let signed = |n: usize| {
-                let file = |n| FileEntry {
-                    path: rel(n),
-                    size: 1 << 20,
-                    root: [7; 32],
-                    mode: Some(0o644),
-                    mtime: Some(1 << 30),
-                    mime: None,
-                };
-                let m = Manifest {
-                    version: crate::PROTOCOL_VERSION,
-                    transfer_id: TransferId([7; 16]),
-                    sender: id.peer_id(),
-                    recipient: None,
-                    created_at: 0,
-                    chunk_size: DEFAULT_CHUNK_SIZE,
-                    files: (0..n).map(file).collect(),
-                    message: Some("x".repeat(MAX_MESSAGE_BYTES)),
-                };
-                m.sign(&id)
+            let file = |n| FileEntry {
+                path: rel(n),
+                size: u64::MAX,
+                root: [7; 32],
+                mode: Some(0o777),
+                mtime: Some(i64::MAX),
+                mime: None,
             };
-            let source = |n| SourceFile {
-                path: PathBuf::new(),
-                rel: rel(n),
-            };
-            let checked = |n: usize| check_file_count(&(0..n).map(source).collect::<Vec<_>>());
-            // The most that can be signed, or almost.
-            let (mut fits, mut over) = (1, MAX_MANIFEST_BYTES / name);
-            while over - fits > fits / 500 {
-                let n = (fits + over) / 2;
-                match signed(n) {
-                    Ok(_) => fits = n,
-                    Err(_) => over = n,
-                }
+            let mut room = crate::engine::NodeConfig::new("", "").part_list;
+            let mut files = Vec::new();
+            while let Some(left) = room.checked_sub(sources::listed(&rel(files.len()))) {
+                room = left;
+                files.push(file(files.len()));
             }
-            let manifest = signed(fits).unwrap();
-            assert!(manifest.verify().unwrap().files.len() == fits);
+            let first = TransferId([7; 16]);
+            let (n, list) = (files.len(), rel(0).len() * files.len());
+            let version = crate::PROTOCOL_VERSION_CDC;
+            let note = Some("x".repeat(MAX_MESSAGE_BYTES));
+            let mut m = Manifest::new(&id, version, Some(id.peer_id()), u32::MAX, note);
+            m.transfer_id = Part::id(first, u32::MAX);
+            m.files = files;
+            m.part = Some(Part {
+                first,
+                nth: u32::MAX,
+                files: u64::MAX,
+                bytes: u64::MAX,
+                last: Some(u64::MAX),
+            });
+            let manifest = m.sign(&id).unwrap();
+            assert_eq!(manifest.open().unwrap(), m);
+            // There isn't much room left over.
+            assert!(
+                manifest.bytes.len() > (MAX_MANIFEST_BYTES - list) * 4 / 5 + list,
+                "{name}"
+            );
             assert!(crate::wire::Msg::Offer { manifest }.encode().is_ok());
-            assert!(checked(fits).is_ok());
-            // Close enough to not hash much for nothing.
-            assert!(checked(fits * 5 / 4).is_err(), "{name} {fits}");
-            println!("{fits} files with names of {name} letters");
+            println!("{n} files with names of {name} letters");
         }
+    }
+
+    /// Only the parts of a transfer have its ids, and older versions take each
+    /// for a transfer.
+    #[test]
+    fn parts_belong_together() {
+        let id = Identity::generate();
+        let first = TransferId([7; 16]);
+        let mut m = Manifest::new(&id, crate::PROTOCOL_VERSION, None, MIN_CHUNK_SIZE, None);
+        m.files.push(FileEntry {
+            path: "a".into(),
+            size: 0,
+            root: [0; 32],
+            mode: None,
+            mtime: None,
+            mime: None,
+        });
+        m.transfer_id = first;
+        let alone = m.sign(&id).unwrap();
+        let part = |nth, last| Part {
+            first,
+            nth,
+            files: 3,
+            bytes: 0,
+            last,
+        };
+        m.part = Some(part(0, None));
+        m.validate().unwrap();
+        let signed = m.sign(&id).unwrap();
+        assert!(signed.bytes.starts_with(&alone.bytes) && signed.bytes != alone.bytes);
+        let older: Manifest = postcard::from_bytes(&signed.bytes).unwrap();
+        assert_eq!(Some(older), alone.verify().ok());
+        m.part = Some(part(1, None));
+        assert!(m.validate().is_err());
+        m.transfer_id = part(0, None).next().unwrap();
+        m.validate().unwrap();
+        assert_eq!(m.sign(&id).unwrap().verify().unwrap(), m);
+        assert_eq!(part(1, None).before(), Some(first));
+        assert_eq!(part(1, None).next(), part(3, None).before());
+        assert_eq!(
+            (part(0, None).before(), part(5, Some(0)).next()),
+            (None, None)
+        );
+        assert_eq!(part(u32::MAX, None).next(), None);
     }
 
     /// A file that claims to be larger than any would take all the memory.
@@ -1031,6 +1084,7 @@ mod tests {
                 })
                 .collect(),
             message: None,
+            part: None,
         };
         let mut hides = m(&[1]);
         for (mime, good) in [("text/plain", true), ("a\u{1b}[2J", false)] {

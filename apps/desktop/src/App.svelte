@@ -258,6 +258,8 @@
           t.id === ev.id ? { ...t, bytes_done: ev.bytes_done, bytes_total: ev.bytes_total } : t
         );
         sample(ev.id, ev.bytes_done);
+        // Its files are shown, each with how much of it is there.
+        if (offerOpen?.id === ev.id) void refresh(ev.id);
         break;
       case 'file_completed':
         void refresh(ev.id);

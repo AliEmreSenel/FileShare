@@ -27,7 +27,7 @@ pub fn outcome_text(t: &TransferSummary) -> Option<(String, String)> {
                 true => format!("Received from {who}"),
                 false => format!("Sent to {who}"),
             };
-            let missed = match t.files.iter().filter(|f| f.failed.is_some()).count() {
+            let missed = match t.missing_count() {
                 0 => String::new(),
                 1 => " · 1 file couldn't be sent".into(),
                 n => format!(" · {n} files couldn't be sent"),
@@ -82,14 +82,14 @@ fn capital(who: String, t: &TransferSummary) -> String {
 fn what(t: &TransferSummary) -> String {
     let root = |path: &str| path.split(['/', '\\']).next().unwrap_or(path).to_string();
     match t.files.as_slice() {
-        [one] => {
+        [one] if t.parts.is_none() => {
             let file = one.path.rsplit(['/', '\\']).next();
             file.unwrap_or(&one.path).to_string()
         }
         [first, rest @ ..] if rest.iter().all(|f| root(&f.path) == root(&first.path)) => {
-            format!("{} ({} files)", root(&first.path), t.files.len())
+            format!("{} ({} files)", root(&first.path), t.file_count())
         }
-        files => format!("{} files", files.len()),
+        _ => format!("{} files", t.file_count()),
     }
 }
 

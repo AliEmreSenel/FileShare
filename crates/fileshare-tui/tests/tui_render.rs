@@ -71,6 +71,7 @@ fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> T
                 priority: Default::default(),
             },
         ],
+        parts: None,
         bytes_total: 1024 * 1024 + 2048,
         bytes_done: 512 * 1024,
         dest_dir: Some(PathBuf::from("/tmp/dl")),

@@ -220,6 +220,24 @@ export function getStatusInfo(
   return { label: 'Active', tone: 'accent', isTerminal: false, isPaused: false };
 }
 
+export function fileCount(t: TransferSummary): number {
+  return t.parts?.files ?? t.files.length;
+}
+
+/** How many of its files couldn't be sent. */
+export function missingCount(t: TransferSummary): number {
+  return t.parts ? t.parts.failed + t.parts.gone : t.files.filter((f) => f.failed).length;
+}
+
+/** `Photos (12 files)`, or the name of the only file. */
+export function describeFiles(t: TransferSummary): string {
+  const count = `${fileCount(t).toLocaleString()} files`;
+  const roots = [...new Set(t.files.map((f) => f.path.split(/[\\/]/)[0]))];
+  if (roots.length > 1) return t.parts ? count : `${roots[0]} and ${roots.length - 1} more`;
+  const first = roots[0] || 'files';
+  return fileCount(t) <= 1 ? first : `${first} (${count})`;
+}
+
 /** Status of a transfer, including why it isn't moving when it isn't. */
 export function transferStatus(t: TransferSummary): StatusInfo {
   const base = getStatusInfo(t.status, t.paused_local, t.paused_remote);

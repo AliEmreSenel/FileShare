@@ -83,6 +83,7 @@ fn wire() -> Value {
             },
         ],
         message: Some("golden test bundle".into()),
+        part: None,
     };
     let signed_manifest = manifest.sign(&alice).unwrap();
     let manifest_digest = signed_manifest.digest();

@@ -187,7 +187,11 @@ impl BackendService {
                     Status::Completed | Status::Cancelled { .. } | Status::Rejected { .. }
                 )
             })
-            .flat_map(|t| t.files.iter().filter_map(|f| f.destination.clone()))
+            .flat_map(|t| {
+                let picked = t.parts.iter().flat_map(|p| p.picked.clone());
+                let files = t.files.iter().filter_map(|f| f.destination.clone());
+                files.chain(picked)
+            })
             .collect();
         let batches = sources
             .iter()

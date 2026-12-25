@@ -61,7 +61,7 @@ pub fn status_label(status: &Status, paused_local: bool, paused_remote: bool) ->
     let base = match status {
         Status::Offered => "Offered".to_string(),
         Status::AwaitingDecision => "AwaitingDecision".to_string(),
-        Status::Active => "Active".to_string(),
+        Status::Active | Status::PartDone => "Active".to_string(),
         Status::Completed => "Completed".to_string(),
         Status::Rejected { reason } => format!("Rejected ({reason})"),
         Status::Cancelled { by_local, reason } => {
@@ -467,12 +467,25 @@ pub fn format_full_offer(
             ));
         }
     }
+    if let Some(p) = &t.parts {
+        out.push_str("  These are only the files it's at now.\n");
+        for (path, why) in &p.which {
+            out.push_str(&format!("  [FAILED: {why}] {path}\n"));
+        }
+        all_total = t.bytes_total;
+    }
     out.push_str(&format!(
         "Total:       {} files ({} / {} B)",
-        t.files.len(),
+        t.file_count(),
         human_bytes(all_total),
         all_total
     ));
+    if let Some(p) = &t.parts {
+        out.push_str(&format!("  |  There: {} files", p.done));
+        if t.missing_count() > 0 {
+            out.push_str(&format!("  |  Not sent: {} files", t.missing_count()));
+        }
+    }
     if only.is_some() {
         out.push_str(&format!(
             "  |  Selected: {} files ({} / {} B)",

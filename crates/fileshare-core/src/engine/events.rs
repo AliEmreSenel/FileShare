@@ -87,6 +87,10 @@ pub struct TransferSummary {
     pub remote_pause: Option<crate::wire::PauseWhy>,
     pub message: Option<String>,
     pub files: Vec<FileSummary>,
+    /// Set if these are only the files of the part it's at, of one with too
+    /// many for a single list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<PartsSummary>,
     pub bytes_total: u64,
     pub bytes_done: u64,
     pub dest_dir: Option<PathBuf>,
@@ -115,6 +119,37 @@ pub struct TransferSummary {
     /// when this is done.
     #[serde(default)]
     pub preparing: Option<Hashing>,
+}
+
+/// A transfer in parts, as a whole.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartsSummary {
+    pub files: u64,
+    /// Of these, how many are there.
+    pub done: u64,
+    pub failed: u64,
+    /// Files that were gone when it was their turn, and aren't among the others.
+    pub gone: u64,
+    /// The files that failed in earlier parts and why, as far as there's room.
+    pub which: Vec<(String, String)>,
+    /// Sender: what was picked, while there's more of it to come.
+    #[serde(with = "crate::store::path::all")]
+    pub picked: Vec<PathBuf>,
+}
+
+impl TransferSummary {
+    /// How many files it has.
+    pub fn file_count(&self) -> u64 {
+        let all = self.parts.as_ref().map(|p| p.files);
+        all.unwrap_or(self.files.len() as u64)
+    }
+
+    /// How many of them couldn't be sent.
+    pub fn missing_count(&self) -> u64 {
+        let here = || self.files.iter().filter(|f| f.failed.is_some()).count() as u64;
+        let all = self.parts.as_ref().map(|p| p.failed + p.gone);
+        all.unwrap_or_else(here)
+    }
 }
 
 /// Progress of reading and hashing files (before sending, or checking
@@ -186,6 +221,18 @@ pub enum Event {
 }
 
 impl Event {
+    /// About which one, with another id for it.
+    pub(super) fn of(mut self, shown: impl Fn(TransferId) -> TransferId) -> Self {
+        match &mut self {
+            Self::Progress { id, .. }
+            | Self::FileCompleted { id, .. }
+            | Self::TransferRemoved { id }
+            | Self::Warning { id: Some(id), .. } => *id = shown(*id),
+            _ => {}
+        }
+        self
+    }
+
     /// The transfer it's about.
     pub fn transfer(&self) -> Option<TransferId> {
         match self {

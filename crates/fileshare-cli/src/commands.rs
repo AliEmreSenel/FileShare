@@ -2025,6 +2025,7 @@ mod tests {
             paused_remote: false,
             remote_pause: None,
             message: Some("Vacation photos".into()),
+            parts: None,
             files: vec![
                 FileSummary {
                     index: 0,

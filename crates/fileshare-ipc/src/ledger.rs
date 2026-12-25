@@ -320,6 +320,7 @@ impl Ledger {
             message: None,
             bytes_total: files.iter().map(|f| f.size).sum(),
             files,
+            parts: None,
             bytes_done: 0,
             dest_dir: None,
             paths: Vec::new(),

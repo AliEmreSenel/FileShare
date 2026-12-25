@@ -486,6 +486,7 @@ impl MaliciousServerPeer {
                         mime: None,
                     }],
                     message: Some("forged sender".into()),
+                    part: None,
                 };
                 (m.sign(other_sender)?, tid)
             }
@@ -506,6 +507,7 @@ impl MaliciousServerPeer {
                         mime: None,
                     }],
                     message: None,
+                    part: None,
                 };
                 let mut s = m.sign(&self.identity)?;
                 let last = s.bytes.len() - 1;
@@ -529,6 +531,7 @@ impl MaliciousServerPeer {
                         mime: None,
                     }],
                     message: None,
+                    part: None,
                 };
                 // Sign raw bytes bypassing Manifest::validate() to test receiver validation.
                 let bytes = postcard::to_stdvec(&m)?;
@@ -554,6 +557,7 @@ impl MaliciousServerPeer {
                         mime: None,
                     }],
                     message: Some("attack".into()),
+                    part: None,
                 };
                 (m.sign(&self.identity)?, tid)
             }

@@ -72,6 +72,8 @@ export interface TransferSummary {
   paused_remote: boolean;
   message: string | null;
   files: FileSummary[];
+  /** Set if `files` are only those it's at, of one with too many for a list. */
+  parts?: PartsSummary | null;
   bytes_total: number;
   bytes_done: number;
   dest_dir: string | null;
@@ -93,6 +95,18 @@ export interface TransferSummary {
   checking_progress?: Hashing | null;
   /** Sending: the files are being read and hashed before the offer goes out. */
   preparing?: Hashing | null;
+}
+
+/** A transfer with too many files for a single list, as a whole. */
+export interface PartsSummary {
+  files: number;
+  /** Of these, how many are there. */
+  done: number;
+  failed: number;
+  /** Files that were gone when it was their turn. */
+  gone: number;
+  /** Files that failed earlier and why, as far as there's room. */
+  which: [string, string][];
 }
 
 /** Progress of reading and hashing files. */

@@ -6,7 +6,7 @@
 //! and [`check`] says what should be so in them, whatever the engine does.
 
 use super::*;
-use crate::store::PendingSend;
+use crate::{manifest::Part, store::PendingSend};
 use std::collections::BTreeMap;
 
 mod liar;
@@ -119,11 +119,98 @@ struct End {
 
 struct Device {
     id: Identity,
+    /// Each file is a part of its own.
+    parts: bool,
     dir: PathBuf,
     store: MemStore,
     node: Node,
+    app: App,
     /// By connection.
     ends: [Option<End>; 2],
+}
+
+/// An app that shows its user the transfers, as it was told of them.
+struct App {
+    told: broadcast::Receiver<Event>,
+    shows: BTreeMap<TransferId, TransferSummary>,
+}
+
+/// How far what it shows is from what's so.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Shows {
+    Right,
+    /// It doesn't know how much is there by now.
+    Late,
+    Wrong,
+}
+
+impl App {
+    fn open(node: &Node) -> Self {
+        let told = node.subscribe();
+        let shows = node.transfers().into_iter().map(|t| (t.id, t)).collect();
+        Self { told, shows }
+    }
+
+    /// Do what the apps do with what they're told.
+    fn listen(&mut self, node: &Node) {
+        while let Ok(e) = self.told.try_recv() {
+            match e {
+                Event::OfferReceived { transfer } | Event::TransferUpdated { transfer } => {
+                    self.shows.insert(transfer.id, transfer);
+                }
+                Event::TransferRemoved { id } => _ = self.shows.remove(&id),
+                Event::Progress { id, .. } | Event::FileCompleted { id, .. } => {
+                    if let (Some(t), true) = (node.transfer(&id), self.shows.contains_key(&id)) {
+                        self.shows.insert(id, t);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn compare(&self, node: &Node) -> (Shows, String) {
+        let is = node.transfers().into_iter();
+        let all = |all: Vec<TransferSummary>, late: bool| {
+            let words = all.into_iter().map(|mut t| {
+                t.paths.clear();
+                if !late {
+                    t.bytes_done = 0;
+                    t.files.iter_mut().for_each(|f| f.bytes_done = 0);
+                }
+                format!("{t:?}")
+            });
+            words.collect::<Vec<_>>()
+        };
+        let is: Vec<_> = BTreeMap::from_iter(is.map(|t| (t.id, t)))
+            .into_values()
+            .collect();
+        let shows: Vec<_> = self.shows.values().cloned().collect();
+        let differ = |late| all(is.clone(), late) != all(shows.clone(), late);
+        let how = match (differ(false), differ(true)) {
+            (true, _) => Shows::Wrong,
+            (_, true) => Shows::Late,
+            _ => return (Shows::Right, String::new()),
+        };
+        // In words that are the same for the same state of another world.
+        let words = shows.iter().map(|t| {
+            let files = t.files.iter();
+            let files = files.map(|f| (f.accepted, f.complete, f.bytes_done, &f.failed));
+            format!(
+                "{:?} {} {} {:?} {:?} {} {} {:?}",
+                t.status,
+                t.paused_local,
+                t.paused_remote,
+                t.remote_pause,
+                t.paused_reason,
+                t.waiting_for_unmetered,
+                t.bytes_done,
+                files.collect::<Vec<_>>()
+            )
+        });
+        let words: Vec<_> = words.collect();
+        (how, format!(" the app shows {words:?}"))
+    }
 }
 
 /// Which of the two: who sends the files, or who gets them.
@@ -170,6 +257,8 @@ enum Do {
     File,
     /// Nothing can be saved for the moment.
     DiskFull,
+    /// The sender has got the next part ready.
+    Prepare,
 }
 
 impl Do {
@@ -212,8 +301,12 @@ struct World {
     second: bool,
     /// How long the files are.
     sizes: Vec<usize>,
+    /// Each is a part of its own.
+    parts: bool,
     got: Got,
     ghost: Ghost,
+    /// All that happened in it.
+    did: Vec<Step>,
 }
 
 /// What the users did and saw, for the ideal to go by.
@@ -259,21 +352,27 @@ fn content(file: usize, size: usize) -> Vec<u8> {
 }
 
 impl Device {
-    fn start(id: &Identity, dir: &Path, store: &MemStore) -> Node {
+    fn start(id: &Identity, parts: bool, dir: &Path, store: &MemStore) -> Node {
         let mut cfg = NodeConfig::new(dir.join("state"), dir.join("got"));
         cfg.chunk_size = manifest::MIN_CHUNK_SIZE;
         cfg.pause_on_metered = true;
+        if parts {
+            cfg.part_list = 0;
+        }
         let builder = NodeBuilder::new(id.clone(), cfg)
             .store(Arc::new(store.clone()))
             .changers(Arc::default());
         builder.build().unwrap()
     }
 
-    fn new(id: &Identity, dir: PathBuf, saved: Saved) -> Self {
+    fn new(id: &Identity, parts: bool, dir: PathBuf, saved: Saved) -> Self {
         let store = MemStore(Arc::new(Mutex::new(saved)), Dies::default());
+        let node = Self::start(id, parts, &dir, &store);
         Self {
             id: id.clone(),
-            node: Self::start(id, &dir, &store),
+            parts,
+            app: App::open(&node),
+            node,
             dir,
             store,
             ends: [None, None],
@@ -361,6 +460,7 @@ impl Device {
             }
             end.said.extend(said);
         }
+        self.app.listen(&self.node);
         let st = self.node.inner.st.lock().unwrap();
         // How fast one was before doesn't matter here.
         for s in st.sessions.values().flatten() {
@@ -411,13 +511,18 @@ impl Device {
     fn state(&self, id: &TransferId) -> String {
         let mut out = self.about(id);
         let st = self.node.inner.st.lock().unwrap();
-        let over = st.over.values().flatten().count();
+        let over = st.over.values().flatten().map(|over| nth(id, over));
+        let mut over: Vec<_> = over.collect();
+        over.sort();
+        over.dedup();
         let links: Vec<_> = st.sessions.values().flatten().map(|s| s.id).collect();
-        out += &format!(" over {} links {links:?}", over > 0);
+        let ready: Vec<_> = st.preparing.values().map(|p| p.ready.is_some()).collect();
+        out += &format!(" over {over:?} links {links:?} next {ready:?}");
         if self.node.inner.policy.metered() {
             out += " metered";
         }
-        out
+        drop(st);
+        out + &self.app.compare(&self.node).1
     }
 
     /// The part of it that's about one transfer.
@@ -439,7 +544,9 @@ impl Device {
             )
         };
         let st = self.node.inner.st.lock().unwrap();
-        if let Some(t) = st.transfers.get(id) {
+        for t in st.transfers.values().filter(|t| t.shown() == *id) {
+            let part = nth(id, &t.rec.id);
+            out += &format!("{part:?} asked {} {:?} ", t.asked, t.rec.before);
             out += &rec(&t.rec);
             let mut inflight: Vec<_> = t.inflight.iter().map(|(at, c)| (at, c.sess)).collect();
             inflight.sort();
@@ -449,10 +556,13 @@ impl Device {
             unreported.sort();
             let bits = |b: &Option<Bitmap>| b.as_ref().map(|b| b.ones().collect::<Vec<_>>());
             out += &format!(
-                " held {} inflight {inflight:?} {asked:?} again {} checking {:?} unreported {unreported:?} acks {} {:?}",
+                " held {} told {} {} inflight {inflight:?} {asked:?} again {} checking {:?} unreported {unreported:?} sent {:?} acks {} {:?}",
                 t.held,
+                t.last_progress.is_some_and(|p| p.elapsed() < TELL_EVERY),
+                t.untold,
                 t.pause_reassert.is_some(),
                 t.checking,
+                t.sent.iter().map(bits).collect::<Vec<_>>(),
                 t.peer_acks,
                 t.acked.iter().map(bits).collect::<Vec<_>>(),
             );
@@ -463,11 +573,15 @@ impl Device {
             }
         }
         let saved = self.store.0.lock().unwrap();
-        if let Some((Some(r), _)) = saved.transfers.get(id) {
-            out += &format!(" | saved {}", rec(r));
+        for (t, (r, _)) in &saved.transfers {
+            if let (Some(part), Some(r)) = (nth(id, t), r) {
+                out += &format!(" | saved {part} {:?} {}", r.before, rec(r));
+            }
         }
-        for ((_, f), b) in saved.bitmaps.iter().filter(|((t, _), _)| t == id) {
-            out += &format!(" {f}:{:?}", b.ones().collect::<Vec<_>>());
+        for ((t, f), b) in &saved.bitmaps {
+            if let Some(part) = nth(id, t) {
+                out += &format!(" {part} {f}:{:?}", b.ones().collect::<Vec<_>>());
+            }
         }
         out
     }
@@ -475,22 +589,44 @@ impl Device {
     /// It looks for the other one.
     fn wants(&self, id: &TransferId) -> bool {
         let st = self.node.inner.st.lock().unwrap();
-        let t = st.transfers.get(id);
+        let t = st.transfers.get(&self.node.now(*id));
         t.is_some_and(|t| t.wants_connection())
+    }
+
+    /// There's a next part, and it isn't being prepared.
+    fn due(&self) -> bool {
+        let st = self.node.inner.st.lock().unwrap();
+        let mut all = st.transfers.values();
+        all.any(|t| {
+            let going = matches!(t.rec.status, Status::Active | Status::PartDone);
+            let next = t.rec.next.as_ref().filter(|_| going && !t.rec.paused_local);
+            next.is_some_and(|n| !st.preparing.contains_key(&n.id))
+        })
     }
 
     fn view(&self, id: &TransferId) -> Option<View> {
         let st = self.node.inner.st.lock().unwrap();
-        let t = st.transfers.get(id).filter(|t| !t.rec.removed)?;
+        let t = st.transfers.get(&self.node.now(*id));
+        let t = t.filter(|t| !t.rec.removed)?;
+        let before = t.rec.before.clone().unwrap_or_default();
+        let yes = !t.rec.accepted.is_empty() || before.files > 0;
         Some(View {
-            status: t.rec.status.clone(),
+            status: t.shown_status(),
             paused: t.local_paused(),
             theirs: t.rec.paused_remote,
             why: t.rec.remote_pause,
-            taken: t.rec.accepted.len(),
-            failed: t.rec.failed.len(),
+            taken: match t.manifest.part {
+                Some(_) if yes => t.totals().0 as usize,
+                _ => t.rec.accepted.len(),
+            },
+            failed: before.failed as usize + t.rec.failed.len(),
         })
     }
+}
+
+/// Which part of a transfer this is, if it's one.
+fn nth(first: &TransferId, id: &TransferId) -> Option<u32> {
+    (0..4).find(|n| Part::id(*first, *n) == *id)
 }
 
 /// What a user sees of the transfer.
@@ -505,8 +641,24 @@ struct View {
     failed: usize,
 }
 
-fn brief(m: &Msg) -> String {
-    match m {
+fn brief(first: &TransferId, m: &Msg) -> String {
+    let id = match m {
+        Msg::Offer { manifest } => Some(manifest.open().unwrap().transfer_id),
+        Msg::OfferReply { id, .. }
+        | Msg::GetHashes { id, .. }
+        | Msg::Hashes { id, .. }
+        | Msg::Request { id, .. }
+        | Msg::Chunk { id, .. }
+        | Msg::Control { id, .. }
+        | Msg::Resume { id, .. }
+        | Msg::Done { id }
+        | Msg::FileFailed { id, .. }
+        | Msg::Have { id, .. } => Some(*id),
+        Msg::Error { id, .. } => *id,
+        _ => None,
+    };
+    let part = id.and_then(|id| nth(first, &id)).unwrap_or(0);
+    let said = match m {
         Msg::Offer { .. } => "Offer".into(),
         Msg::Chunk { file, index, .. } => format!("Chunk {file} {index}"),
         Msg::Hashes { file, hashes, .. } => format!("Hashes {file} {}", hashes.len()),
@@ -519,6 +671,10 @@ fn brief(m: &Msg) -> String {
         Msg::Error { code, .. } => format!("Error {code:?}"),
         Msg::Done { .. } => "Done".into(),
         m => format!("{m:?}"),
+    };
+    match part {
+        0 => said,
+        n => format!("{said} of {n}"),
     }
 }
 
@@ -526,7 +682,7 @@ fn brief(m: &Msg) -> String {
 const ON_THE_WAY: usize = 2;
 
 impl World {
-    fn new(dir: PathBuf, sizes: &[usize]) -> Self {
+    fn new(dir: PathBuf, sizes: &[usize], parts: bool) -> Self {
         let rt = runtime();
         let _in = rt.enter();
         let ids = [Identity::generate(), Identity::generate()];
@@ -537,7 +693,7 @@ impl World {
         for (f, path) in paths.iter().enumerate() {
             std::fs::write(path, content(f, sizes[f])).unwrap();
         }
-        let from = Device::new(&ids[0], dir.join("from"), Saved::default());
+        let from = Device::new(&ids[0], parts, dir.join("from"), Saved::default());
         let sent = from
             .node
             .send(ids[1].peer_id(), paths, SendOptions::default());
@@ -546,7 +702,7 @@ impl World {
         drop(_in);
         let to = {
             let _in = rt.enter();
-            Device::new(&ids[1], dir.join("to"), Saved::default())
+            Device::new(&ids[1], parts, dir.join("to"), Saved::default())
         };
         Self {
             rt,
@@ -558,8 +714,10 @@ impl World {
             two: false,
             second: false,
             sizes: sizes.to_vec(),
+            parts,
             got: Got::default(),
             ghost: Ghost::default(),
+            did: Vec::new(),
         }
     }
 
@@ -567,6 +725,7 @@ impl World {
     fn copy(
         dir: PathBuf,
         sizes: &[usize],
+        parts: bool,
         id: TransferId,
         first: Saved,
         ids: [Identity; 2],
@@ -576,15 +735,21 @@ impl World {
         std::fs::create_dir_all(dir.join("from")).unwrap();
         // The files to send, by their new place.
         let mut first = first;
+        let paths = (0..sizes.len()).map(|f| dir.join(format!("from/{f}")));
+        let paths: Vec<_> = paths.collect();
+        for (f, path) in paths.iter().enumerate() {
+            std::fs::write(path, content(f, sizes[f])).unwrap();
+        }
         for (rec, _) in first.transfers.values_mut() {
             let rec = rec.as_mut().unwrap();
-            for (f, size) in sizes.iter().enumerate() {
-                rec.sources[f] = dir.join(format!("from/{f}"));
-                std::fs::write(&rec.sources[f], content(f, *size)).unwrap();
+            let here = rec.sources.len();
+            rec.sources = paths[..here].to_vec();
+            if let Some(next) = &mut rec.next {
+                next.paths = paths.clone();
             }
         }
-        let from = Device::new(&ids[0], dir.join("from"), first.clone());
-        let to = Device::new(&ids[1], dir.join("to"), Saved::default());
+        let from = Device::new(&ids[0], parts, dir.join("from"), first.clone());
+        let to = Device::new(&ids[1], parts, dir.join("to"), Saved::default());
         drop(_in);
         Self {
             rt,
@@ -596,8 +761,10 @@ impl World {
             two: false,
             second: false,
             sizes: sizes.to_vec(),
+            parts,
             got: Got::default(),
             ghost: Ghost::default(),
+            did: Vec::new(),
         }
     }
 
@@ -608,18 +775,19 @@ impl World {
         if self.gone() {
             self.happen(Do::File);
         }
-        self.from = Device::new(&self.from.id, self.dir.join("from"), self.first.clone());
-        self.to = Device::new(&self.to.id, self.dir.join("to"), Saved::default());
+        let (parts, first) = (self.parts, self.first.clone());
+        self.from = Device::new(&self.from.id, parts, self.dir.join("from"), first);
+        self.to = Device::new(&self.to.id, parts, self.dir.join("to"), Saved::default());
         self.got = Got::default();
         self.ghost = Ghost::default();
+        self.did.clear();
         self.second = self.two;
     }
 
     /// The last of the files to send.
-    fn last(&self) -> (usize, &Path) {
-        let rec = self.first.transfers[&self.id].0.as_ref().unwrap();
-        let last = rec.sources.len() - 1;
-        (last, &rec.sources[last])
+    fn last(&self) -> (usize, PathBuf) {
+        let last = self.sizes.len() - 1;
+        (last, self.dir.join(format!("from/{last}")))
     }
 
     fn gone(&self) -> bool {
@@ -634,8 +802,12 @@ impl World {
     }
 
     fn state(&self) -> String {
+        let _in = self.rt.enter();
         let said = |d: &Device| {
-            let said = |e: &End| e.said.iter().map(brief).collect::<Vec<_>>();
+            let said = |e: &End| {
+                let said = e.said.iter().map(|m| brief(&self.id, m));
+                said.collect::<Vec<_>>()
+            };
             d.ends.each_ref().map(|e| e.as_ref().map(said))
         };
         format!(
@@ -658,13 +830,16 @@ impl World {
             to: self.to.view(&self.id),
             on_the_way: [0, 1].map(|n| said(&self.from, n).zip(said(&self.to, n))),
             wanted: self.from.wants(&self.id) || self.to.wants(&self.id),
+            due: self.from.due(),
             got: self.got,
+            shown: [&self.from, &self.to].map(|d| d.app.compare(&d.node).0),
             ghost: self.ghost.clone(),
         }
     }
 
     /// Whether it died of it.
     fn act(&mut self, Step(what, dies): Step) -> bool {
+        self.did.push(Step(what, dies));
         let before = self.seen();
         let runtime = self.rt.handle().clone();
         let _in = runtime.enter();
@@ -745,12 +920,13 @@ impl World {
         std::mem::replace(&mut self.rt, runtime()).shutdown_background();
         let runtime = self.rt.handle().clone();
         let _in = runtime.enter();
-        // It's later there, not earlier.
+        // It's later there, not earlier, and it takes a moment.
         let late = now.saturating_duration_since(Instant::now());
-        runtime.block_on(tokio::time::advance(late));
+        runtime.block_on(tokio::time::advance(late + Duration::from_secs(1)));
         let d = self.device(who);
         d.ends = [None, None];
-        d.node = Device::start(&d.id, &d.dir, &d.store);
+        d.node = Device::start(&d.id, d.parts, &d.dir, &d.store);
+        d.app = App::open(&d.node);
         runtime.block_on(d.node.recheck());
     }
 
@@ -813,7 +989,15 @@ impl World {
                     false => std::fs::remove_file(path).unwrap(),
                 }
             }
-            Do::DiskFull => self.to.node.pause_with_reason(id, "full".into()),
+            Do::DiskFull => {
+                let node = &self.to.node;
+                node.pause_with_reason(node.now(id), "full".into())
+            }
+            Do::Prepare => {
+                for next in self.from.node.parts_due() {
+                    self.rt.block_on(self.from.node.prepare_part(next));
+                }
+            }
         }
     }
 
@@ -855,6 +1039,7 @@ impl World {
             return out;
         }
         out.push(Do::Wait);
+        out.extend(now.due.then_some(Do::Prepare));
         out.extend(what.iter().copied().filter(|d| match *d {
             Do::Accept | Do::AcceptLast | Do::Reject => {
                 is(To, &|v| v.status == Status::AwaitingDecision)
@@ -881,7 +1066,11 @@ struct Seen {
     on_the_way: [Option<(usize, usize)>; 2],
     /// One looks for the other.
     wanted: bool,
+    /// The sender has a part to prepare.
+    due: bool,
     got: Got,
+    /// What the apps of both show.
+    shown: [Shows; 2],
     ghost: Ghost,
 }
 
@@ -898,6 +1087,10 @@ fn refused(v: &View) -> bool {
 fn always(s: &Seen) -> std::result::Result<(), &'static str> {
     let is = |b: bool, what| if b { Ok(()) } else { Err(what) };
     let ghost = &s.ghost;
+    is(
+        s.shown.iter().all(|s| *s != Shows::Wrong),
+        "an app shows something that isn't so",
+    )?;
     is(!s.got.wrong, "something came that wasn't sent, or twice")?;
     is(s.got.files <= ghost.yes, "files came without a yes")?;
     is(
@@ -940,6 +1133,10 @@ fn at_rest(s: &Seen) -> std::result::Result<(), &'static str> {
     let done = |v: &View| v.status == Status::Completed;
     let failed = |v: &View| matches!(v.status, Status::Failed { .. });
     let (from, to) = (s.from.as_ref(), s.to.as_ref());
+    is(
+        s.shown == [Shows::Right; 2],
+        "an app doesn't show all that's there",
+    )?;
     is(
         !s.got.partial || to.is_some_and(|v| !v.status.is_final()),
         "parts of files are left lying around",
@@ -1128,6 +1325,7 @@ impl Graph {
         let apart = s.seen.on_the_way == [None, None];
         let step = match s.seen.on_the_way.iter().enumerate().find_map(hear) {
             Some(hear) => hear,
+            None if s.seen.due => Do::Prepare,
             None if apart && s.seen.wanted => Do::Join(0),
             None => Do::Wait,
         };
@@ -1173,10 +1371,15 @@ fn place(graph: &Mutex<Graph>, world: &World, what: &[Do], after: Option<(usize,
 
 /// Go everywhere with files this long, over one connection.
 fn explore(sizes: &[usize], what: &[Do]) {
-    explore_over(false, sizes, what);
+    explore_over(false, false, sizes, what);
 }
 
-fn explore_over(two: bool, sizes: &[usize], what: &[Do]) {
+/// With each of the files in a part of its own.
+fn explore_parts(sizes: &[usize], what: &[Do]) {
+    explore_over(false, true, sizes, what);
+}
+
+fn explore_over(two: bool, parts: bool, sizes: &[usize], what: &[Do]) {
     let began = std::time::Instant::now();
     // In memory: a few hundred bytes, synced many thousands of times.
     let tmp = tempfile::tempdir_in("/dev/shm").unwrap();
@@ -1184,7 +1387,7 @@ fn explore_over(two: bool, sizes: &[usize], what: &[Do]) {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     // To look at a part of something big.
     let secs = std::env::var("IDEAL_SECS").map_or(3600, |n| n.parse().unwrap());
-    let first = World::new(tmp.path().join("first"), sizes);
+    let first = World::new(tmp.path().join("first"), sizes, parts);
     let stop = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
         for n in 0..threads {
@@ -1197,7 +1400,7 @@ fn explore_over(two: bool, sizes: &[usize], what: &[Do]) {
             );
             let ids = ids.map(Clone::clone);
             scope.spawn(move || {
-                let mut world = World::copy(dir, sizes, id, saved, ids);
+                let mut world = World::copy(dir, sizes, parts, id, saved, ids);
                 (world.two, world.second) = (two, two);
                 place(graph, &world, what, None);
                 let mut at = 0;
@@ -1219,8 +1422,12 @@ fn explore_over(two: bool, sizes: &[usize], what: &[Do]) {
                         way.iter().for_each(|how| _ = world.act(*how));
                         let there = place(graph, &world, what, None);
                         let now = world.state();
-                        let then = &graph.lock().unwrap().all[from].state;
-                        assert!(there == from, "{way:?} leads to\n{now}\nand did to\n{then}");
+                        if there != from {
+                            let g = graph.lock().unwrap();
+                            let (then, first) = (&g.all[from].state, g.way(from));
+                            let way = &world.did;
+                            panic!("{way:?} leads to\n{now}\nand {first:?} did to\n{then}");
+                        }
                     }
                     let died = world.act(step);
                     at = place(graph, &world, what, Some((from, step)));
@@ -1300,6 +1507,7 @@ fn in_short() {
     explore(&[SMALL], &[Accept, Cancel(From), Remove(To), Crash(To)]);
     explore(&[LARGE], &[Accept, Pause(From), Resume(From)]);
     explore(&[SMALL], &[Accept, File, Retry(From)]);
+    explore_parts(&[SMALL, 0], &[Accept, Cancel(To), Crash(To)]);
 }
 
 #[test]
@@ -1393,6 +1601,25 @@ fn empty() {
     explore(&[0], &what);
 }
 
+/// Two parts, which are one transfer to everyone who uses it: what should be
+/// so is no different.
+#[test]
+#[ignore = "see formal/check.sh"]
+fn one_after_the_other() {
+    use Do::*;
+    let what = [
+        Accept,
+        Reject,
+        Cancel(From),
+        Cancel(To),
+        Remove(From),
+        Remove(To),
+        Crash(From),
+        Crash(To),
+    ];
+    explore_parts(&[SMALL, SMALL], &what);
+}
+
 /// Over two connections, where one's messages overtake the other's.
 #[test]
 #[ignore = "see formal/check.sh"]
@@ -1406,10 +1633,10 @@ fn two_ways() {
         Remove(From),
         Remove(To),
     ];
-    explore_over(true, &[SMALL], &what);
+    explore_over(true, false, &[SMALL], &what);
     let what = [Accept, Pause(From), Pause(To), Resume(From), Resume(To)];
-    explore_over(true, &[SMALL], &what);
-    explore_over(true, &[SMALL, SMALL], &[Accept, Cancel(From)]);
+    explore_over(true, false, &[SMALL], &what);
+    explore_over(true, false, &[SMALL, SMALL], &[Accept, Cancel(From)]);
 }
 
 /// The sender dies while it gets files ready. They're either not sent, which
@@ -1418,8 +1645,8 @@ fn two_ways() {
 fn dying_before_the_offer() {
     let tmp = tempfile::tempdir().unwrap();
     let survived = (1..).find(|&dies| {
-        let mut world = World::new(tmp.path().join(dies.to_string()), &[LARGE]);
-        let (to, file) = (world.to.id.peer_id(), world.last().1.to_path_buf());
+        let mut world = World::new(tmp.path().join(dies.to_string()), &[LARGE], false);
+        let (to, file) = (world.to.id.peer_id(), world.last().1);
         let died = world.dies(From, dies, |w| {
             let node = w.from.node.clone();
             let sent = node.send(to, vec![file], SendOptions::default());
@@ -1456,7 +1683,7 @@ fn from_the_mailbox() {
     for taking in [true, false] {
         let survived = (1..).find(|&dies| {
             let dir = tmp.path().join(format!("{taking} {dies}"));
-            let mut world = World::new(dir, &[LARGE, SMALL]);
+            let mut world = World::new(dir, &[LARGE, SMALL], false);
             let (id, runtime) = (world.id, world.rt.handle().clone());
             let boxed = runtime.block_on(world.from.node.seal_outgoing(id, 1 << 20));
             let boxed = boxed.unwrap();

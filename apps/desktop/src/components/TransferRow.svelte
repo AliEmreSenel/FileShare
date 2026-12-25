@@ -2,8 +2,7 @@
   import Avatar from './Avatar.svelte';
   import Confetti from './Confetti.svelte';
   import Icon from './Icon.svelte';
-  import { baseName } from '../lib/api';
-  import { formatBytes, formatSpeed, hashingPct, transferStatus } from '../lib/format';
+  import { describeFiles, formatBytes, formatSpeed, hashingPct, missingCount, transferStatus } from '../lib/format';
   import type { TransferSummary } from '../lib/types';
   import { canPause, peerLabel, modules, seedOf, transferVia } from '../lib/via';
 
@@ -23,7 +22,7 @@
   $: name = peerLabel(t, $modules);
   $: info = transferStatus(t);
   $: via = transferVia(t, $modules);
-  $: someFailed = t.files.some((f) => f.failed);
+  $: someFailed = missingCount(t) > 0;
   $: incoming = t.role === 'Receiver';
   $: needsDecision = t.status === 'AwaitingDecision';
   $: active = t.status === 'Active';
@@ -35,14 +34,6 @@
   // Every value the line reads is passed in: `$:` only re-runs when a value
   // named here changes, not ones read inside the function.
   $: line = statusLine(t, pct, info, speed, what, hashing);
-
-  function describeFiles(t: TransferSummary): string {
-    const roots = [...new Set(t.files.map((f) => f.path.split(/[\\/]/)[0]))];
-    const first = roots.length ? baseName(roots[0]) : 'files';
-    if (t.files.length <= 1) return first;
-    if (roots.length === 1) return `${first} (${t.files.length} files)`;
-    return `${first} and ${roots.length - 1} more`;
-  }
 
   function statusLine(
     t: TransferSummary,
@@ -66,8 +57,8 @@
       return `${what} · ${formatBytes(t.bytes_done)} of ${size}${rate}`;
     }
     if (t.status === 'Completed') {
-      const missed = t.files.filter((f) => f.failed).length;
-      const note = missed ? ` · ${missed} ${missed === 1 ? 'file' : 'files'} couldn't be sent` : '';
+      const missed = missingCount(t);
+      const note = missed ? ` · ${missed.toLocaleString()} ${missed === 1 ? 'file' : 'files'} couldn't be sent` : '';
       return `${incoming ? 'Received' : 'Sent'} ${what} · ${size}${note}`;
     }
     return `${what} · ${info.label.toLowerCase()}${info.reason ? `: ${info.reason}` : ''}`;

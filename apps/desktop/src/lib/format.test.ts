@@ -10,7 +10,7 @@ import {
   hashPrefix,
   initialsFor,
   splitSasWords,
-  summarizeTransferPaths, transferStatus, formatLimit, plain } from './format';
+  summarizeTransferPaths, transferStatus, formatLimit, plain, describeFiles, missingCount } from './format';
 import type { TransferSummary } from './types';
 
 describe('format helpers', () => {
@@ -163,6 +163,16 @@ describe('transferStatus', () => {
 
   it('keeps finished states as they are', () => {
     expect(transferStatus({ ...base, status: 'Completed', waiting_for_unmetered: true }).label).toBe('Completed');
+  });
+
+  it('counts all files of a transfer, not only those it is at', () => {
+    const files = ['trip/a.jpg', 'trip/b.jpg'].map((path, index) => ({ path, index }));
+    const t = { ...base, files } as TransferSummary;
+    expect(describeFiles(t)).toBe('trip (2 files)');
+    expect(describeFiles({ ...t, files: t.files.slice(1) })).toBe('trip');
+    const parts = { files: 10_000_000, done: 5, failed: 2, gone: 1, which: [] };
+    expect(describeFiles({ ...t, files: t.files.slice(1), parts })).toBe(`trip (${(10_000_000).toLocaleString()} files)`);
+    expect([missingCount(t), missingCount({ ...t, parts })]).toEqual([0, 3]);
   });
 
   it('formats limits', () => {

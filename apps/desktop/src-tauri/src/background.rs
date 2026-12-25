@@ -178,6 +178,7 @@ mod tests {
             remote_pause: None,
             message: None,
             files: Vec::new(),
+            parts: None,
             bytes_total: total,
             bytes_done: done,
             dest_dir: None,

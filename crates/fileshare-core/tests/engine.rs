@@ -12,6 +12,7 @@ use fileshare_core::{
     Error, Identity,
 };
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{atomic::Ordering, Arc},
     time::Duration,
@@ -1313,4 +1314,119 @@ async fn a_module_that_lies_cannot_change_what_arrives() {
     let t = b.node.transfer(&id).unwrap();
     assert_eq!((t.status, t.bytes_done), (Status::Active, 0));
     assert!(!b.dir.join("downloads/b.jpg").exists());
+}
+
+/// More files than fit into an offer: to both users it's one transfer, whatever
+/// happens to it on the way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn more_files_than_an_offer_has_room_for() {
+    let net = MemNetwork::new();
+    let disc = MemDiscovery::default();
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let seeds = [Identity::generate().seed(), Identity::generate().seed()];
+    let start = async |n: usize| {
+        let mut c = cfg(dirs[n].path());
+        // Five or six files each.
+        c.part_list = 400;
+        let id = Identity::from_seed(seeds[n]);
+        let node = NodeBuilder::new(id, c)
+            .transport(Arc::new(net.transport(&n.to_string())))
+            .discovery(Arc::new(disc.clone()));
+        let node = node.start().await.unwrap();
+        node.announce().await;
+        node
+    };
+    let mut nodes = [start(0).await, start(1).await];
+
+    let src = dirs[0].path().join("many");
+    let mut files = HashMap::new();
+    for n in 0..60usize {
+        let rel = format!("many/{}/{n}", n % 7);
+        let at = dirs[0].path().join(&rel);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        let data = vec![n as u8; n * 300];
+        std::fs::write(at, &data).unwrap();
+        files.insert(rel, data);
+    }
+    // Not all names are text, and not all files stay.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = std::ffi::OsStr::from_bytes(b"3/caf\xe9");
+        std::fs::write(src.join(odd), "odd").unwrap();
+        files.insert("many/3/caf\u{fffd}".into(), b"odd".to_vec());
+    }
+    let count = files.len() as u64;
+    let bytes: u64 = files.values().map(|d| d.len() as u64).sum();
+
+    let mut seen = nodes[1].subscribe();
+    let to = nodes[1].peer_id();
+    let id = nodes[0].send(to, vec![src.clone()], SendOptions::default());
+    let id = id.await.unwrap();
+    let waits = |t: &TransferSummary| t.status == Status::AwaitingDecision;
+    let offer = wait(&nodes[1], id, 20, "the offer", waits).await;
+    assert_eq!((offer.file_count(), offer.bytes_total), (count, bytes));
+    assert!(offer.files.len() < 10);
+    let some = AcceptOptions {
+        files: Some(vec![0]),
+        ..Default::default()
+    };
+    assert!(nodes[1].accept(id, some).is_err());
+    // One is gone when it's its turn.
+    std::fs::remove_file(src.join("6/55")).unwrap();
+    files.remove("many/6/55");
+    nodes[1].accept(id, AcceptOptions::default()).unwrap();
+
+    // Each restarts on the way, and one pauses.
+    for n in [1, 0] {
+        let far = count * (2 - n as u64) / 3;
+        let there = |t: &TransferSummary| t.parts.as_ref().unwrap().done >= far;
+        let now = wait(&nodes[n], id, 30, "a part of it", there).await;
+        assert_eq!(now.status, Status::Active);
+        nodes[n].pause(id).unwrap();
+        nodes[n].shutdown();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        nodes[n] = start(n).await;
+        assert!(nodes[n].transfer(&id).unwrap().paused_local);
+        nodes[n].resume(id).unwrap();
+        if n == 1 {
+            let mut old = std::mem::replace(&mut seen, nodes[1].subscribe());
+            let mut asked = 0;
+            while let Ok(e) = old.try_recv() {
+                asked += matches!(e, Event::OfferReceived { .. }) as u32;
+                assert!(e.transfer().is_none_or(|t| t == id), "{e:?}");
+            }
+            assert_eq!(asked, 1);
+        }
+    }
+    for node in &nodes {
+        let done = |t: &TransferSummary| t.status == Status::Completed;
+        let done = wait(node, id, 60, "the end", done).await;
+        let parts = done.parts.as_ref().unwrap();
+        assert_eq!((parts.done, parts.failed + parts.gone), (count - 1, 1));
+        let bytes: usize = files.values().map(|d| d.len()).sum();
+        assert_eq!(
+            (done.bytes_done, done.bytes_total),
+            (bytes as u64, bytes as u64)
+        );
+        assert_eq!(node.transfers().len(), 1);
+    }
+    while let Ok(e) = seen.try_recv() {
+        assert!(!matches!(e, Event::OfferReceived { .. }));
+        assert!(e.transfer().is_none_or(|t| t == id), "{e:?}");
+    }
+    let got = dirs[1].path().join("downloads");
+    for (rel, data) in &files {
+        assert!(std::fs::read(got.join(rel)).unwrap() == *data, "{rel}");
+    }
+    assert!(!got.join("many/6/55").exists());
+    assert_eq!(std::fs::read_dir(&got).unwrap().count(), 1);
+
+    // Nothing of it is left behind, and it can be taken off the lists.
+    for (node, dir) in nodes.iter().zip(&dirs) {
+        let saved = std::fs::read_dir(dir.path().join("state/transfers"));
+        assert_eq!(saved.unwrap().count(), 1);
+        node.remove(id).unwrap();
+        assert!(node.transfers().is_empty());
+    }
 }

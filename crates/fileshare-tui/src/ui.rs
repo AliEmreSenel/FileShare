@@ -346,7 +346,7 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
             )),
             Line::from(format!(
                 "Files: {}  |  Path: {}  |  Dest: {}",
-                t.files.len(),
+                t.file_count(),
                 format_path_summary(t),
                 dest
             )),
@@ -454,7 +454,7 @@ fn render_offer_modal(frame: &mut Frame, m: &OfferModalState) {
         Line::from(format!(
             "Selected:    {} / {} files ({} / {})",
             m.selected_indices().len(),
-            m.transfer.files.len(),
+            m.transfer.file_count(),
             format_bytes(m.selected_bytes()),
             format_bytes(m.transfer.bytes_total),
         )),
@@ -1090,7 +1090,7 @@ fn status_badge(s: &Status, paused_local: bool, paused_remote: bool) -> (String,
     match s {
         Status::Offered => ("Offered".into(), Color::Blue),
         Status::AwaitingDecision => ("Awaiting Decision".into(), Color::Yellow),
-        Status::Active => ("Active".into(), Color::Cyan),
+        Status::Active | Status::PartDone => ("Active".into(), Color::Cyan),
         Status::Completed => ("Completed".into(), Color::Green),
         Status::Rejected { .. } => ("Rejected".into(), Color::Red),
         Status::Cancelled { .. } => ("Cancelled".into(), Color::Red),

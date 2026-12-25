@@ -8,7 +8,7 @@
 
 use crate::{
     id::PeerId,
-    manifest::{Hash, SignedManifest, TransferId},
+    manifest::{Hash, Part, Place, SignedManifest, TransferId},
     transport::Address,
     wire::Role,
     Error, Result,
@@ -69,6 +69,53 @@ fn write(path: &Path, data: &[u8], durable: bool) -> Result<()> {
         let _ = d.sync_all();
     }
     Ok(())
+}
+
+/// Saves paths as they are. Most are text; the names of some files aren't.
+pub mod path {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::path::{Path, PathBuf};
+
+    pub fn serialize<S: Serializer>(path: &Path, s: S) -> Result<S::Ok, S::Error> {
+        #[cfg(any(unix, windows))]
+        if path.to_str().is_none() {
+            return path.as_os_str().serialize(s);
+        }
+        path.to_string_lossy().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<PathBuf, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Either {
+            Text(PathBuf),
+            #[cfg(any(unix, windows))]
+            Raw(std::ffi::OsString),
+        }
+        Ok(match Either::deserialize(d)? {
+            Either::Text(path) => path,
+            #[cfg(any(unix, windows))]
+            Either::Raw(path) => path.into(),
+        })
+    }
+
+    /// Many of them.
+    pub mod all {
+        use super::*;
+
+        #[derive(Serialize, Deserialize)]
+        #[serde(transparent)]
+        struct One(#[serde(with = "super")] PathBuf);
+
+        pub fn serialize<S: Serializer>(paths: &[PathBuf], s: S) -> Result<S::Ok, S::Error> {
+            s.collect_seq(paths.iter().map(|p| One(p.clone())))
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PathBuf>, D::Error> {
+            let all = Vec::<One>::deserialize(d)?;
+            Ok(all.into_iter().map(|p| p.0).collect())
+        }
+    }
 }
 
 /// A fixed-size bitset of verified chunks.
@@ -158,6 +205,9 @@ pub enum Status {
     /// Receiver: waiting for the local user to accept or reject.
     AwaitingDecision,
     Active,
+    /// All of this part is there, and another one is still to come. Users see
+    /// the parts as one transfer, and this as [`Status::Active`].
+    PartDone,
     Completed,
     Rejected {
         reason: String,
@@ -208,6 +258,7 @@ pub struct TransferRecord {
     #[serde(default)]
     pub remote_pause: Option<crate::wire::PauseWhy>,
     /// Sender: absolute source path for each manifest file.
+    #[serde(with = "path::all")]
     pub sources: Vec<PathBuf>,
     /// Receiver: directory files are placed under.
     pub dest_dir: Option<PathBuf>,
@@ -247,6 +298,25 @@ pub struct TransferRecord {
     /// Sender: the folder of files that modules made for this transfer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made: Option<PathBuf>,
+    /// Of a transfer in parts: what came before this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<Before>,
+    /// Sender: the part that comes next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<PendingSend>,
+}
+
+/// The parts of a transfer that are over, all together.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Before {
+    pub files: u64,
+    pub bytes: u64,
+    /// How many of the files aren't there, and which they were and why, as far
+    /// as there's room for that.
+    pub failed: u64,
+    pub which: Vec<(String, String)>,
+    /// Receiver: how many files and bytes the user said yes to.
+    pub agreed: Option<(u64, u64)>,
 }
 
 /// Bytes per second each way; `None` means no limit.
@@ -366,10 +436,11 @@ pub trait StateStore: Send + Sync + 'static {
 }
 
 /// What the user asked to send, before it becomes a transfer.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingSend {
     pub id: TransferId,
     pub peer: PeerId,
+    #[serde(with = "path::all")]
     pub paths: Vec<PathBuf>,
     pub message: Option<String>,
     pub chunk_size: Option<u32>,
@@ -378,6 +449,18 @@ pub struct PendingSend {
     /// those that always do.
     #[serde(default)]
     pub modules: Option<Vec<String>>,
+    /// Set if it's a later part of a transfer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<NextPart>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NextPart {
+    pub part: Part,
+    /// Its first file.
+    pub from: Place,
+    /// How many files were found before that.
+    pub found: u64,
 }
 
 /// Directory-backed store: `<root>/transfers/<id>/...`, `<root>/peers.json`.

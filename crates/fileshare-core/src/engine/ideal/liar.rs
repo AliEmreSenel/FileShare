@@ -276,7 +276,10 @@ fn about(id: TransferId, digest: Hash, files: &[Vec<u8>], cdc: bool) -> Vec<Msg>
             message: reason.clone(),
         });
     }
-    out.push(Msg::Pong { n: told_ping(&id) });
+    for part in [false, true] {
+        let n = told_ping(&id, part);
+        out.push(Msg::Pong { n });
+    }
     out
 }
 
@@ -311,6 +314,7 @@ fn offer_as(
         chunk_size,
         files,
         message: None,
+        part: None,
     };
     m.sign(from).unwrap()
 }
@@ -355,7 +359,7 @@ impl Side {
         (0..2).for_each(|f| std::fs::write(mine(f), &files[f]).unwrap());
 
         // Something is on its way from a friend, and something to them.
-        let mut d = Device::new(&me, dir.clone(), Saved::default());
+        let mut d = Device::new(&me, false, dir.clone(), Saved::default());
         let theirs = offer(&friend, None, entries(false), false);
         let get = theirs.open().unwrap().transfer_id;
         d.join(0, friend.peer_id());
@@ -489,7 +493,7 @@ impl Side {
         let runtime = self.rt.handle().clone();
         let _in = runtime.enter();
         let _ = std::fs::remove_dir_all(self.dir.join("got"));
-        self.me = Device::new(&self.me.id, self.dir.clone(), self.first.clone());
+        self.me = Device::new(&self.me.id, false, self.dir.clone(), self.first.clone());
         runtime.block_on(self.me.node.recheck());
         (self.yes, self.no, self.theirs) = (0, false, Vec::new());
         self.me.join(0, self.liar);
@@ -503,6 +507,7 @@ impl Side {
     }
 
     fn state(&self) -> String {
+        let _in = self.rt.enter();
         let feats = self.me.ends[0].as_ref().map(|e| e.ctx.feats.all());
         // How much was bad, and what the chunks still to come should be.
         let bad = {
@@ -603,7 +608,8 @@ impl Side {
                 drop(node);
                 self.me.lose(0);
                 self.me.node.flush_all();
-                self.me.node = Device::start(&self.me.id, &self.me.dir, &self.me.store);
+                self.me.node =
+                    Device::start(&self.me.id, self.me.parts, &self.me.dir, &self.me.store);
                 runtime.block_on(self.me.node.recheck());
             }
         }
@@ -977,7 +983,7 @@ fn who_never_listens() {
     let rt = runtime();
     let _in = rt.enter();
     let [me, liar] = [(); 2].map(|_| Identity::generate());
-    let d = Device::new(&me, tmp.path().into(), Saved::default());
+    let d = Device::new(&me, false, tmp.path().into(), Saved::default());
     let file = tmp.path().join("file");
     std::fs::write(&file, content(0, LARGE)).unwrap();
     let sent = d
@@ -1049,7 +1055,7 @@ fn answer_twice(cdc: bool) {
     let rt = runtime();
     let _in = rt.enter();
     let [me, liar] = [(); 2].map(|_| Identity::generate());
-    let mut d = Device::new(&me, tmp.path().into(), Saved::default());
+    let mut d = Device::new(&me, false, tmp.path().into(), Saved::default());
     let page = MAX_HASHES_PER_MSG as usize;
     let len = match cdc {
         true => cdc::CDC_MIN_SIZE,
@@ -1166,7 +1172,7 @@ fn a_crowd_of_strangers() {
         Crowd::OffersALot,
         Crowd::Insists,
     ] {
-        let d = Device::new(&me, tmp.path().into(), Saved::default());
+        let d = Device::new(&me, false, tmp.path().into(), Saved::default());
         d.node.set_peer(friend.peer_id(), |p| p.verified = true);
         d.node
             .add_peer_address(added, Address::new("mem://x").unwrap());
@@ -1230,31 +1236,4 @@ fn a_crowd_of_strangers() {
         let room = MAX_WAITING_OFFERS - bytes - count * KEPT_OF_OFFER;
         assert!(count > 900 && room < 2 * KEPT_OF_OFFER, "{count} {bytes}");
     }
-}
-
-/// One that can't be offered fails, and says why.
-#[test]
-fn too_many_files() {
-    let tmp = tempfile::tempdir().unwrap();
-    let rt = runtime();
-    let _in = rt.enter();
-    let [me, friend] = [(); 2].map(|_| Identity::generate());
-    let d = Device::new(&me, tmp.path().join("me"), Saved::default());
-    // Long names, so it needn't be that many.
-    let long = "x".repeat(250);
-    let mut dir = tmp.path().join("dir");
-    (0..12).for_each(|_| dir.push(&long));
-    std::fs::create_dir_all(&dir).unwrap();
-    for n in 0..800 {
-        std::fs::write(dir.join(n.to_string()), "").unwrap();
-    }
-    let all = vec![tmp.path().join("dir")];
-    let sent = d.node.send(friend.peer_id(), all, SendOptions::default());
-    let e = rt.block_on(sent).unwrap_err().to_string();
-    assert!(e.contains("800 files are too many"), "{e}");
-    let shown = d.node.transfers();
-    assert!(
-        matches!(&shown[0].status, Status::Failed { reason } if reason.contains(&e)),
-        "{shown:?}"
-    );
 }

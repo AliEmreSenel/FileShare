@@ -279,13 +279,18 @@ impl Lane {
 
     /// Seconds until `len` more bytes would be here, if that's known.
     pub fn finish(&self, len: u64) -> Option<f64> {
-        self.rate.map(|r| (self.queued + len) as f64 / r.max(1.0))
+        self.rate.map(|r| seconds(self.queued + len, r))
     }
 
     fn has_room(&self, len: u64) -> bool {
         self.chunks < PROBE
             || self.chunks < super::MIN_SERVE_QUEUE && self.finish(len).is_some_and(|t| t <= AHEAD)
     }
+}
+
+/// How long this much takes at this many bytes per second.
+fn seconds(bytes: u64, rate: f64) -> f64 {
+    bytes as f64 / rate.max(1.0)
 }
 
 /// The path to ask for the next chunk of `len` bytes, with `left` bytes of
@@ -308,7 +313,7 @@ pub(super) fn pick(lanes: &[Lane], len: u64, left: u64) -> Option<usize> {
     let (fastest, top) = fastest?;
     // When it's all here if every path keeps going: a chunk that takes
     // longer on its own would only delay the end.
-    let end = left as f64 / on().filter_map(|(_, l)| l.rate).sum::<f64>().max(1.0);
+    let end = seconds(left, on().filter_map(|(_, l)| l.rate).sum());
     on().filter(|(_, l)| l.has_room(len))
         .filter_map(|(i, l)| Some((i, l.rate?, l.finish(len)?)))
         .filter(|&(i, rate, finish)| i == fastest || (rate * WORTH >= top && finish <= end))
@@ -505,5 +510,85 @@ mod tests {
         let suit = |w: &Want| addresses.iter().filter(|a| w.suits(a)).count();
         assert_eq!(suit(&through("one")), 2);
         assert_eq!(suit(&Want::Over(Direct, eth)), 1);
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// A path in any state there is: with any speed that can be measured, or
+    /// none yet, and with any number of chunks on their way.
+    fn any() -> Lane {
+        let (rate, chunks): (f64, u8) = (kani::any(), kani::any());
+        kani::assume(rate.is_finite() && rate >= 0.0);
+        Lane {
+            sess: 0,
+            rate: kani::any::<bool>().then_some(rate),
+            chunks: chunks.into(),
+            queued: kani::any::<u32>().into(),
+            benched: kani::any(),
+            silent: false,
+            was_idle: chunks == 0,
+        }
+    }
+
+    /// Of a chunk.
+    fn length() -> u64 {
+        let len: u32 = kani::any();
+        kani::assume(len <= crate::manifest::MAX_CHUNK_SIZE);
+        len.into()
+    }
+
+    /// Dividing is hard to prove things about. So these hold whatever comes
+    /// of it.
+    fn any_time(_: u64, _: f64) -> f64 {
+        let time = kani::any();
+        kani::assume(time >= 0.0);
+        time
+    }
+
+    /// As long as something is missing, it's on its way or asked for now, if
+    /// there's any path at all.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(seconds, any_time)]
+    fn it_never_stands_still() {
+        let lanes = [any(), any(), any()];
+        kani::assume(lanes.iter().all(|l| l.chunks == 0));
+        let paths: usize = kani::any();
+        kani::assume((1..=3).contains(&paths));
+        assert!(pick(&lanes[..paths], length(), kani::any()).is_some());
+    }
+
+    /// One that was given up on gets nothing while there's another, and
+    /// nobody is asked for more than they answer.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(seconds, any_time)]
+    fn it_asks_only_those_who_answer() {
+        let lanes = [any(), any(), any()];
+        let paths: usize = kani::any();
+        kani::assume((1..=3).contains(&paths));
+        let lanes = &lanes[..paths];
+        if let Some(i) = pick(lanes, length(), kani::any()) {
+            assert!(!lanes[i].benched || lanes.iter().all(|l| l.benched));
+            assert!(lanes[i].chunks < super::super::MIN_SERVE_QUEUE);
+        }
+    }
+
+    /// What's stuck goes to another path, and only to one that works and has
+    /// nothing better to do.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(seconds, any_time)]
+    fn what_is_stuck_goes_elsewhere() {
+        let lanes = [any(), any(), any()];
+        let on: usize = kani::any();
+        kani::assume(on < 3);
+        if let Some(i) = rescuer(&lanes, on, length(), kani::any()) {
+            assert!(i != on && !lanes[i].benched);
+            assert!(lanes[i].chunks < super::super::MIN_SERVE_QUEUE);
+        }
     }
 }
