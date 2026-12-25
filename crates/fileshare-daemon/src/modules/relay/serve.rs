@@ -4,12 +4,12 @@
 //! only advertises the relay once that works. The default policy relays only
 //! for peers holding a pass this device issued, at a modest bandwidth cap.
 
-use super::find::{access_label, ServeStatus};
+use super::find::ServeStatus;
 use crate::{
     config::{DaemonConfig, RelayServe},
     modules::discovery::LanHandle,
 };
-use fileshare_core::{store::now_secs, Identity};
+use fileshare_core::Identity;
 use fileshare_rendezvous::{
     client::RendezvousClient,
     pool::RelayPool,
@@ -259,12 +259,12 @@ async fn advertise_loop(
             {
                 let urls = announce_urls(public_url.as_deref(), local);
                 if !urls.is_empty() {
-                    let now = now_secs();
+                    let now = fileshare_core::store::now_secs();
                     let ann = fileshare_discovery::RelayAnnouncement {
                         peer: identity.peer_id(),
                         urls,
                         groups: policy_groups.clone(),
-                        access: access_label(policy_access).to_string(),
+                        access: super::find::access_label(policy_access).to_string(),
                         ts: now,
                         expires_at: now + fileshare_discovery::RELAY_ANNOUNCE_TTL_SECS,
                     };
