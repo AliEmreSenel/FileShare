@@ -777,7 +777,7 @@ impl RendezvousClient {
                     .map_err(|_| Error::Protocol("invalid challenge nonce len".into()))?;
                 (n, server, limits, login)
             }
-            ServerMsg::Error { message, .. } => return Err(Error::Auth(message)),
+            ServerMsg::Error { code, message, .. } => return Err(map_server_err(&code, &message)),
             _ => {
                 return Err(Error::Protocol(
                     "unexpected message instead of challenge".into(),
@@ -837,11 +837,7 @@ impl RendezvousClient {
                     {
                         ServerMsg::Welcome { observed, turn } => (observed, turn),
                         ServerMsg::Error { code, message, .. } => {
-                            return Err(if code.contains("auth") {
-                                Error::Auth(message)
-                            } else {
-                                Error::Protocol(message)
-                            });
+                            return Err(map_server_err(&code, &message));
                         }
                         _ => return Err(Error::Protocol("expected welcome".into())),
                     }

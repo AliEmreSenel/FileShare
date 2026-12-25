@@ -44,8 +44,11 @@ impl Transport for ThroughModules {
     fn schemes(&self) -> Vec<&'static str> {
         vec![SCHEME]
     }
-    fn address_priority(&self, _: &Address) -> i32 {
-        LAST_RESORT
+    fn address_priority(&self, at: &Address) -> i32 {
+        match at.rest().split_once('/') {
+            Some((id, _)) if self.0.is_direct(id) => 0,
+            _ => LAST_RESORT,
+        }
     }
     async fn dial(&self, addr: &Address) -> Result<Link> {
         let no = |e: &dyn std::fmt::Display| Error::Other(format!("{addr}: {e}"));

@@ -3,7 +3,8 @@
   import Sheet from './Sheet.svelte';
   import Avatar from './Avatar.svelte';
   import ModuleSettings from './ModuleSettings.svelte';
-  import { api, baseName, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
+  import { api, baseName, isMac, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
+  import { modules, waysToConnect } from '../lib/via';
   import { formatBytes, formatLimit, LIMIT_PRESETS } from '../lib/format';
   import type {
     AppConfig,
@@ -129,19 +130,7 @@
     }
   }
 
-  const discovery: [keyof AppConfig['discovery'], string, string][] = [
-    ['lan', 'Local network', 'Find devices on the same Wi-Fi'],
-    ['rendezvous', 'FileShare server', 'Reach people anywhere through the server'],
-    ['mainline', 'BitTorrent DHT', 'Find contacts without the server'],
-    ['kad', 'IPFS DHT', 'Find contacts without the server'],
-    ['nostr', 'Nostr relays', 'Find contacts without the server'],
-  ];
-  const transports: [keyof AppConfig['transports'], string][] = [
-    ['tcp', 'Direct TCP'],
-    ['quic', 'Direct QUIC (with NAT traversal)'],
-    ['webrtc', 'WebRTC (browsers)'],
-    ['relay', 'Relays when nothing else works'],
-  ];
+  $: switches = cfg?.discovery && cfg?.transports ? waysToConnect($modules, cfg) : [];
 </script>
 
 <Sheet title="Settings" {onClose}>
@@ -337,7 +326,7 @@
       <label class="cell">
         <span class="cell-main">
           <span class="cell-title">This network is metered</span>
-          <span class="cell-sub">Automatic asks your system{isMobile ? '' : ' (not available on macOS)'}</span>
+          <span class="cell-sub">Automatic asks your system{isMac ? ', which can’t tell on a Mac' : ''}</span>
         </span>
         <select class="input" style="width:auto" value={cfg.node.metered ?? 'auto'} onchange={(e) => set('node.metered', e.currentTarget.value)}>
           <option value="auto">Automatic</option>
@@ -363,39 +352,22 @@
   {#if cfg?.discovery && cfg?.transports}
     <details>
       <summary class="group-title">Advanced</summary>
-      <div class="group">
-        {#each discovery as [key, title, sub]}
-          <label class="cell">
-            <span class="cell-main">
-              <span class="cell-title">{title}</span>
-              <span class="cell-sub">{sub}</span>
-            </span>
-            <span class="switch">
-              <input
-                type="checkbox"
-                checked={Boolean(cfg.discovery[key])}
-                onchange={(e) => set(`discovery.${key}`, e.currentTarget.checked, true)}
-              />
-              <span></span>
-            </span>
-          </label>
-        {/each}
-      </div>
-      <div class="group">
-        {#each transports as [key, title]}
-          <label class="cell">
-            <span class="cell-main"><span class="cell-title">{title}</span></span>
-            <span class="switch">
-              <input
-                type="checkbox"
-                checked={Boolean(cfg.transports[key])}
-                onchange={(e) => set(`transports.${key}`, e.currentTarget.checked, true)}
-              />
-              <span></span>
-            </span>
-          </label>
-        {/each}
-      </div>
+      {#each switches as group}
+        <div class="group">
+          {#each group as { key, on, title, detail } (key)}
+            <label class="cell">
+              <span class="cell-main">
+                <span class="cell-title">{title}</span>
+                <span class="cell-sub">{detail}</span>
+              </span>
+              <span class="switch">
+                <input type="checkbox" checked={on} onchange={(e) => set(key, e.currentTarget.checked, true)} />
+                <span></span>
+              </span>
+            </label>
+          {/each}
+        </div>
+      {/each}
       <div class="group">
         <label class="cell">
           <span class="cell-main">

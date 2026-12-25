@@ -18,6 +18,8 @@ use fileshare_core::{
 use serde::{Deserialize, Serialize};
 
 pub const RELAY_ANNOUNCE_CONTEXT: &[u8] = b"fileshare relay announcement v1\0";
+/// An announcement says no more addresses than this.
+pub const MAX_RELAY_URLS: usize = 8;
 pub const RELAY_ANNOUNCE_TTL_SECS: u64 = 7200;
 const MAX_RELAY_ANNOUNCE_BYTES: usize = 2048;
 
@@ -44,7 +46,7 @@ impl RelayAnnouncement {
         if self.expires_at <= now {
             return Err(Error::malformed("relay announcement expired"));
         }
-        if self.urls.is_empty() || self.urls.len() > 8 {
+        if self.urls.is_empty() || self.urls.len() > MAX_RELAY_URLS {
             return Err(Error::malformed(
                 "relay announcement url count out of bounds",
             ));

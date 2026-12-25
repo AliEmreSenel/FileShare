@@ -48,7 +48,8 @@ impl Address {
         }
     }
     /// How likely it is to work from elsewhere, the best first. Bluetooth is
-    /// for the one who is near enough to be told about it.
+    /// for the one who is near enough to be told about it. Of a kind that isn't
+    /// known here, a module's, that can't be told.
     pub(crate) fn reach(&self) -> u8 {
         match self.scheme() {
             BLE => 0,

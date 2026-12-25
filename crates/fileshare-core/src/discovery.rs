@@ -47,8 +47,9 @@ impl PeerRecord {
         Ok(())
     }
 
-    /// Signed, as `encode` writes it. If that has no room for all of it, the
-    /// addresses least likely to work from elsewhere stay out.
+    /// Signed, as `encode` writes it. If that has no room for all of it, it
+    /// has one address of every kind before more of any, and those most likely
+    /// to work from elsewhere first.
     pub fn sign_fitting<T>(
         &self,
         id: &Identity,
@@ -61,10 +62,18 @@ impl PeerRecord {
         if let Ok(all) = some.sign(id).and_then(|signed| encode(&signed)) {
             return Ok(all);
         }
+        let mut kinds: HashMap<String, usize> = HashMap::new();
         let mut addresses = std::mem::take(&mut some.addresses);
-        addresses.sort_by_key(Address::reach);
+        let rank = |a: &Address| {
+            let of_its_kind = kinds.entry(a.scheme().into()).or_default();
+            *of_its_kind += 1;
+            (*of_its_kind, a.reach())
+        };
+        let ranks: Vec<_> = addresses.iter().map(rank).collect();
+        let mut ranked: Vec<_> = ranks.into_iter().zip(addresses.drain(..)).collect();
+        ranked.sort_by_key(|(rank, _)| *rank);
         let mut best = encode(&some.sign(id)?)?;
-        for address in addresses {
+        for (_, address) in ranked {
             some.addresses.push(address);
             match some.sign(id).and_then(|signed| encode(&signed)) {
                 Ok(more) => best = more,

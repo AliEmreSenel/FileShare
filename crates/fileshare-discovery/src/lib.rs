@@ -15,7 +15,9 @@
 
 pub mod common;
 pub mod config;
-pub use common::{RelayAnnouncement, SignedRelayAnnouncement, RELAY_ANNOUNCE_TTL_SECS};
+pub use common::{
+    RelayAnnouncement, SignedRelayAnnouncement, MAX_RELAY_URLS, RELAY_ANNOUNCE_TTL_SECS,
+};
 
 #[cfg(feature = "lan")]
 pub mod dnssd;

@@ -46,7 +46,7 @@ use tokio::{
 /// added, or marked as [`Function::deprecated`]. With a new one, anything may
 /// change or go, except for what tells versions apart: [`HELLO`], and `id`
 /// and `interface` in `module.json`.
-pub const INTERFACE: Version = Version(1, 0);
+pub const INTERFACE: Version = Version(1, 1);
 /// The first number of the oldest version whose modules still run.
 pub const OLDEST: u32 = 1;
 /// Set for a module: see [`system`].
@@ -165,6 +165,10 @@ pub struct Manifest {
     /// FileShare asks no more of it than this takes.
     #[serde(default)]
     pub capabilities: Vec<Capability>,
+    /// The connections it makes go straight to the other device: FileShare
+    /// tries them along with its own. Others wait until nothing better works.
+    #[serde(default)]
+    pub direct: bool,
     /// What it's allowed to do. It always gets the files it's asked to send
     /// and the folder for received ones, and a folder of its own.
     #[serde(default)]
@@ -236,6 +240,7 @@ impl Manifest {
             homepage: None,
             interface: INTERFACE,
             capabilities: capabilities.into(),
+            direct: false,
             needs: Vec::new(),
             service: None,
             uses: Vec::new(),
@@ -1881,7 +1886,8 @@ mod tests {
         program.interface.1 += 1;
         assert_eq!(about(&[]).mismatch(&program), None);
         program.interface = Version(INTERFACE.0 + 1, 0);
-        assert!(about(&[]).mismatch(&program).unwrap().contains("not 1.0"));
+        let ours = format!("not {INTERFACE}");
+        assert!(about(&[]).mismatch(&program).unwrap().contains(&ours));
 
         // It's offered what it may use.
         let mut some = about(&[]);

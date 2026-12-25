@@ -265,6 +265,12 @@ impl Modules {
         self.all.lock().unwrap().insert(id, entry);
     }
 
+    /// Whether the connections of module `id` go straight to other devices.
+    fn is_direct(&self, id: &str) -> bool {
+        let all = self.all.lock().unwrap();
+        all.get(id).is_some_and(|p| p.manifest.direct)
+    }
+
     fn link(&self, id: &str) -> Result<Arc<Live>> {
         let all = self.all.lock().unwrap();
         let p = all

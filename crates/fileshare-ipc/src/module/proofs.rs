@@ -43,6 +43,7 @@ fn module(id: String, needs: Vec<Need>, uses: Option<String>) -> Manifest {
         homepage: None,
         interface: INTERFACE,
         capabilities: Vec::new(),
+        direct: false,
         needs,
         service: None,
         uses: uses.into_iter().collect(),
