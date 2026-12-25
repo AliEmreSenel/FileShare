@@ -56,7 +56,6 @@ const data: Record<string, unknown> = {
   my_qr: { uri: 'fileshare://me', svg: '<svg viewBox="0 0 10 10"><rect width="10" height="10" fill="#000"/></svg>' },
   peer_sas: 'apple-river-stone-maple',
   take_pending_deep_links: [],
-  take_pending_shared_paths: [],
   take_pending_share: [],
   'plugin:dialog|open': ['/Users/ali/Pictures/Holiday/IMG_2041.jpg', 'file:///private/var/mobile/tmp/My%20Notes.txt'],
 };
@@ -117,7 +116,8 @@ let cb = 0;
 (window as any).__TAURI_INTERNALS__ = {
   metadata: { currentWindow: { label: 'main' }, currentWebview: { windowLabel: 'main', label: 'main' } },
   transformCallback: () => ++cb,
-  invoke: async (cmd: string, args?: { seconds?: number; paths?: string[]; method?: string; params?: any }) => {
+  invoke: async (cmd: string, args?: any) => {
+    if (cmd === 'call') [cmd, args] = [args.name, args.args];
     if (cmd.startsWith('plugin:event|')) return cb;
     if (cmd === 'claim_picked') return args?.paths ?? [];
     if (cmd === 'call_ext') {

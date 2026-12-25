@@ -3,7 +3,7 @@
   import Sheet from './Sheet.svelte';
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
-  import { api, baseName, canPickFolder, isWeb, pickFilesOrFolders } from '../lib/api';
+  import { api, baseName, canPickFolder, pickFilesOrFolders } from '../lib/api';
   import type { IdentityInfo, Module, Person } from '../lib/types';
   import { changers, modules } from '../lib/via';
 
@@ -30,7 +30,6 @@
   const uses = (m: Module, picked: Record<string, boolean>) => picked[m.id] ?? !!m.always;
 
   onMount(async () => {
-    if (isWeb) return;
     identities = (await api.identitiesList().catch(() => null))?.identities ?? [];
     syncFromSelection(recipient);
   });

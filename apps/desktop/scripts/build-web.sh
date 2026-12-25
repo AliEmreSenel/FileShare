@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
-# Build the browser version of the app and put it where the server embeds it
-# (crates/fileshare-server/static/app). Commit the result with UI changes.
+# Build the web app: FileShare's engine as WebAssembly, and the page around it.
+# The server takes the result (crates/fileshare-server/static/app) when it's
+# built after this. Needs clang, and the target
+# `rustup target add wasm32-wasip1-threads`.
 set -euo pipefail
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT="$APP_DIR/../../crates/fileshare-server/static/app"
+ROOT="$APP_DIR/../.."
+OUT="$ROOT/crates/fileshare-server/static/app"
+TARGET=wasm32-wasip1-threads
+cd "$ROOT"
+cargo build --release --locked -p fileshare-web --target "$TARGET"
+cp "${CARGO_TARGET_DIR:-target}/$TARGET/release/fileshare_web.wasm" "$APP_DIR/src/web/fileshare.wasm"
 cd "$APP_DIR"
 node_modules/.bin/vite build --mode web
+gzip -9n dist-web/assets/*.{wasm,js,css}
 rm -rf "$OUT"
 mkdir -p "$OUT"
 cp -R dist-web/. "$OUT/"

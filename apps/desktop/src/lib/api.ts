@@ -1,17 +1,13 @@
-import { invoke } from '@tauri-apps/api/core';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { getCurrentWebview } from '@tauri-apps/api/webview';
-import { open } from '@tauri-apps/plugin-dialog';
-import { webApi, webDragDrop, webListen, webPickFiles } from './web';
+// What the app asks FileShare for. The program behind it is the same
+// everywhere; how it's reached, and what the system can do, is in `host`.
+import { host } from '$host';
 import type {
   ActivitySnapshot,
   AppConfig,
-  BackendEvent,
   Module,
   ModuleOffer,
   ModuleWords,
   CodeWithQr,
-  ConnectionState,
   GuiStatus,
   IdentitiesListResponse,
   FilePriority,
@@ -24,22 +20,22 @@ import type {
   RelayListResponse,
   RelayPassInfo,
   RelayStatusResponse,
-  SharedBatch,
   TransferMap,
   TransferSummary,
 } from './types';
 
+const { call } = host;
 const callExt = <T = unknown>(method: string, params: Record<string, unknown> = {}) =>
-  invoke<T>('call_ext', { method, params });
+  call<T>('call_ext', { method, params });
 
-const tauriApi = {
-  getStatus: () => invoke<GuiStatus>('get_status'),
-  listTransfers: () => invoke<TransferSummary[]>('list_transfers'),
-  getTransfer: (id: string) => invoke<TransferSummary>('get_transfer', { id }),
-  transferMap: (id: string) => invoke<TransferMap>('transfer_map', { id }),
+export const api = {
+  getStatus: () => call<GuiStatus>('get_status'),
+  listTransfers: () => call<TransferSummary[]>('list_transfers'),
+  getTransfer: (id: string) => call<TransferSummary>('get_transfer', { id }),
+  transferMap: (id: string) => call<TransferMap>('transfer_map', { id }),
   /** `modules` are those that may change what's sent; `null` for the ones that always do. */
   sendFiles: (to: string, paths: string[], message?: string | null, fromIdentity?: string | null, modules?: string[] | null) =>
-    invoke<string>('send_files', {
+    call<string>('send_files', {
       to,
       paths,
       message: message ?? null,
@@ -47,24 +43,24 @@ const tauriApi = {
       modules: modules ?? null,
     }),
   acceptTransfer: (id: string, files: number[] | null, destDir: string | null) =>
-    invoke<void>('accept_transfer', { id, files, destDir }),
+    call<void>('accept_transfer', { id, files, destDir }),
   rejectTransfer: (id: string, reason?: string | null) =>
-    invoke<void>('reject_transfer', { id, reason: reason ?? null }),
-  pauseTransfer: (id: string) => invoke<void>('pause_transfer', { id }),
-  resumeTransfer: (id: string) => invoke<void>('resume_transfer', { id }),
-  retryTransfer: (id: string) => invoke<void>('retry_transfer', { id }),
+    call<void>('reject_transfer', { id, reason: reason ?? null }),
+  pauseTransfer: (id: string) => call<void>('pause_transfer', { id }),
+  resumeTransfer: (id: string) => call<void>('resume_transfer', { id }),
+  retryTransfer: (id: string) => call<void>('retry_transfer', { id }),
   /** This transfer's own speed limit in bytes/s; null lifts it. */
-  setTransferLimit: (id: string, limit: number | null) => invoke<void>('set_transfer_limit', { id, limit }),
+  setTransferLimit: (id: string, limit: number | null) => call<void>('set_transfer_limit', { id, limit }),
   setFilePriority: (id: string, files: number[], priority: FilePriority) =>
-    invoke<void>('set_file_priority', { id, files, priority }),
+    call<void>('set_file_priority', { id, files, priority }),
   /** Let a transfer use mobile data / a metered network. */
-  allowMetered: (id: string, allow: boolean) => invoke<void>('allow_metered', { id, allow }),
-  getActivity: (seconds: number) => invoke<ActivitySnapshot>('get_activity', { seconds }),
+  allowMetered: (id: string, allow: boolean) => call<void>('allow_metered', { id, allow }),
+  getActivity: (seconds: number) => call<ActivitySnapshot>('get_activity', { seconds }),
   cancelTransfer: (id: string, reason?: string | null) =>
-    invoke<void>('cancel_transfer', { id, reason: reason ?? null }),
-  removeTransfer: (id: string) => invoke<void>('remove_transfer', { id }),
-  listPeers: () => invoke<PeerEntry[]>('list_peers'),
-  listNearbyPeers: () => invoke<PeerRecord[]>('list_nearby_peers'),
+    call<void>('cancel_transfer', { id, reason: reason ?? null }),
+  removeTransfer: (id: string) => call<void>('remove_transfer', { id }),
+  listPeers: () => call<PeerEntry[]>('list_peers'),
+  listNearbyPeers: () => call<PeerRecord[]>('list_nearby_peers'),
   updatePeer: (input: {
     peer: string;
     name?: string | null;
@@ -73,32 +69,31 @@ const tauriApi = {
     dest_dir?: string | null;
     preferred_identity?: string | null;
     limits?: RateLimits | null;
-  }) => invoke<void>('update_peer', { input }),
+  }) => call<void>('update_peer', { input }),
   addPeer: (peer: string, addresses: string[], name?: string | null) =>
-    invoke<void>('add_peer', { peer, addresses, name: name ?? null }),
-  removePeer: (peer: string) => invoke<void>('remove_peer', { peer }),
-  blockPeer: (peer: string, blocked: boolean) => invoke<void>('block_peer', { peer, blocked }),
+    call<void>('add_peer', { peer, addresses, name: name ?? null }),
+  removePeer: (peer: string) => call<void>('remove_peer', { peer }),
+  blockPeer: (peer: string, blocked: boolean) => call<void>('block_peer', { peer, blocked }),
   /** Withdraw a pairing code nobody used. */
-  revokeCode: (code: string) => invoke<void>('revoke_code', { code }),
+  revokeCode: (code: string) => call<void>('revoke_code', { code }),
   /** Open a received file with its usual app. */
-  openPath: (path: string) => invoke<void>('open_path', { path }),
+  openPath: host.openPath,
   /** Show a received file in the file manager. */
-  revealPath: (path: string) => invoke<void>('reveal_path', { path }),
-  restartApp: () => invoke<void>('restart_app'),
-  peerSas: (peer: string) => invoke<string>('peer_sas', { peer }),
+  revealPath: host.revealPath,
+  restartApp: host.restart,
+  takePendingDeepLinks: host.takeLinks,
+  takePendingShare: host.takeShared,
+  peerSas: (peer: string) => call<string>('peer_sas', { peer }),
   createCode: (ttlSecs?: number | null) =>
-    invoke<CodeWithQr>('create_code', { ttlSecs: ttlSecs ?? null }),
-  pairCode: (code: string) => invoke<string>('pair_code', { code }),
-  myQr: () => invoke<QrPayload>('my_qr'),
-  importQr: (uri: string) => invoke<string>('import_qr', { uri }),
-  getConfig: () => invoke<AppConfig>('get_config'),
+    call<CodeWithQr>('create_code', { ttlSecs: ttlSecs ?? null }),
+  pairCode: (code: string) => call<string>('pair_code', { code }),
+  myQr: () => call<QrPayload>('my_qr'),
+  importQr: (uri: string) => call<string>('import_qr', { uri }),
+  getConfig: () => call<AppConfig>('get_config'),
   setConfig: (key: string, value: unknown) =>
-    invoke<AppConfig>('set_config', { key, value }),
+    call<AppConfig>('set_config', { key, value }),
   previewOfferPaths: (destDir: string, relPaths: string[]) =>
-    invoke<string[]>('preview_offer_paths', { destDir, relPaths }),
-  takePendingDeepLinks: () => invoke<string[]>('take_pending_deep_links'),
-  takePendingSharedPaths: () => invoke<string[]>('take_pending_shared_paths'),
-  takePendingShare: () => invoke<SharedBatch[]>('take_pending_share'),
+    call<string[]>('preview_offer_paths', { destDir, relPaths }),
   callExt,
   moduleList: () => callExt<Module[]>('module.list'),
   moduleWords: () => callExt<ModuleWords>('module.interface'),
@@ -144,10 +139,8 @@ const tauriApi = {
     callExt<{ default: string }>('identities.set_default', { slug }),
 };
 
-/** Built for the browser (served by the FileShare server as a web app). */
-export const isWeb = import.meta.env.VITE_TARGET === 'web';
-
-export const api: typeof tauriApi = isWeb ? (webApi as unknown as typeof tauriApi) : tauriApi;
+/** Built for the browser: a FileShare server's own page. */
+export const isWeb = import.meta.env.MODE === 'web';
 
 /** Last component of a path, for showing picked files by name. */
 export function baseName(path: string): string {
@@ -162,161 +155,19 @@ export function baseName(path: string): string {
   }
 }
 
-/** The system the app runs on, as Rust calls it (src-tauri/src/lib.rs). */
-const os = (globalThis as { __FILESHARE_OS__?: string }).__FILESHARE_OS__;
-const isIOS = os === 'ios';
-export const isMac = os === 'macos';
-
-/** A phone or tablet. A browser only says how it's used. */
-export const isMobile = isWeb ? matchMedia('(pointer: coarse)').matches : isIOS || os === 'android';
-
-/** Android's file dialog can't pick a folder. */
-export const canPickFolder = isWeb ? 'webkitdirectory' in HTMLInputElement.prototype : os !== 'android';
-
-export async function pickFilesOrFolders(
-  directory: boolean,
-  title = directory ? 'Choose folder to send' : 'Choose files to send',
-): Promise<string[] | null> {
-  if (isWeb) return webPickFiles(directory);
-  if (isIOS) {
-    // Opens files where they are instead of copying them into the app, so
-    // a 30 GB video sends at once and takes no extra space.
-    try {
-      return await invoke<string[] | null>('pick_in_place', { directory });
-    } catch {
-      // This build has no in-place picker: use the dialog plugin's.
-    }
-  }
-  const result = await open({
-    multiple: !directory,
-    directory,
-    title,
-  });
-  if (!result) return null;
-  const paths = Array.isArray(result) ? result : [result];
-  // iOS deletes the picker's copies when it likes; keep them in app storage.
-  return invoke<string[]>('claim_picked', { paths }).catch(() => paths);
-}
-
-export async function pickDestinationFolder(defaultPath?: string): Promise<string | null> {
-  if (isWeb) return null;
-  const result = await open({
-    multiple: false,
-    directory: true,
-    defaultPath: defaultPath || undefined,
-    title: 'Choose destination folder',
-  });
-  if (!result) return null;
-  return Array.isArray(result) ? result[0] ?? null : result;
-}
-
-export function listenBackendEvents(cb: (ev: BackendEvent) => void): Promise<UnlistenFn> {
-  if (isWeb) return Promise.resolve(webListen(cb) as unknown as UnlistenFn);
-  return listen<BackendEvent>('fileshare://event', (event) => cb(event.payload));
-}
-
-/** The connection to `fileshared` was lost, came back, or is gone. */
-export function listenConnection(cb: (state: ConnectionState) => void): Promise<UnlistenFn> {
-  if (isWeb) return Promise.resolve(() => {});
-  return listen<ConnectionState>('fileshare://connection', (event) => cb(event.payload));
-}
-
-export function listenDeepLinks(cb: (uri: string) => void): Promise<UnlistenFn> {
-  if (isWeb) return Promise.resolve(() => {});
-  return listen<string>('fileshare://deep-link', (event) => cb(event.payload));
-}
-
-/** Files shared with the app while it runs (Open with, share sheet, Send to). */
-export function listenShared(cb: () => void): Promise<UnlistenFn> {
-  let timers: ReturnType<typeof setTimeout>[] = [];
-  const onVisible = () => {
-    if (document.visibilityState !== 'visible') return;
-    // Android copies large shares in the background after bringing the app
-    // forward; look again for a few seconds.
-    timers.forEach(clearTimeout);
-    timers = [0, 1500, 4000, 8000].map((ms) => setTimeout(cb, ms));
-  };
-  // Phone share sheets stage files and bring the app forward.
-  document.addEventListener('visibilitychange', onVisible);
-  const stop = () => {
-    document.removeEventListener('visibilitychange', onVisible);
-    timers.forEach(clearTimeout);
-  };
-  if (isWeb) return Promise.resolve(stop);
-  return listen<void>('fileshare://shared', () => cb()).then((un) => () => {
-    stop();
-    un();
-  });
-}
-
-export function listenTraySend(cb: () => void): Promise<UnlistenFn> {
-  if (isWeb) return Promise.resolve(() => {});
-  return listen<void>('fileshare://tray-send', () => cb());
-}
-
-/** A tap on an incoming-offer notification: the offer's transfer ID. */
-export function listenOpenOffer(cb: (id: string) => void): Promise<UnlistenFn> {
-  if (isWeb) return Promise.resolve(() => {});
-  return listen<string>('fileshare://open-offer', (event) => cb(event.payload));
-}
-
-/** Positions are in CSS pixels. */
-export type DragDropPayload =
-  | { type: 'enter'; paths: string[]; position: { x: number; y: number } }
-  | { type: 'over'; position: { x: number; y: number } }
-  | { type: 'drop'; paths: string[]; position: { x: number; y: number } }
-  | { type: 'leave' };
-
-/** What the iOS and Android shells send the page while files are dragged
- * over the app (`fileshare-native-drag` events): positions in CSS pixels,
- * and on a drop the files, with a bookmark for each one read in place. */
-type NativeDrag =
-  | { type: 'enter'; x: number; y: number }
-  | { type: 'over'; x: number; y: number }
-  | { type: 'leave' }
-  | { type: 'drop'; x: number; y: number; items: { path: string; bookmark?: string }[] };
-
-function listenNativeDrag(cb: (payload: DragDropPayload) => void): UnlistenFn {
-  const on = (e: Event) => {
-    const d = (e as CustomEvent<NativeDrag>).detail;
-    if (d.type === 'leave') return cb({ type: 'leave' });
-    const position = { x: d.x, y: d.y };
-    if (d.type === 'enter') return cb({ type: 'enter', paths: [], position });
-    if (d.type === 'over') return cb({ type: 'over', position });
-    const items = d.items;
-    void invoke<string[]>('take_dropped', { items })
-      .catch(() => items.map((i) => i.path))
-      .then((paths) => cb({ type: 'drop', paths, position }));
-  };
-  window.addEventListener('fileshare-native-drag', on);
-  return () => window.removeEventListener('fileshare-native-drag', on);
-}
-
-/** Tauri calls every position physical, but only Windows reports it that way:
- * macOS and Linux give CSS pixels. Guessing would find someone else. */
-function cssPosition({ x, y }: { x: number; y: number }): { x: number; y: number } {
-  const scale = /Windows/i.test(navigator.userAgent) ? window.devicePixelRatio || 1 : 1;
-  return { x: x / scale, y: y / scale };
-}
-
-export async function listenDragDrop(cb: (payload: DragDropPayload) => void): Promise<UnlistenFn> {
-  if (isWeb) return webDragDrop(cb);
-  // Tauri reports drops on desktop; on iOS and Android the shell does.
-  const native = listenNativeDrag(cb);
-  const desktop = await getCurrentWebview().onDragDropEvent((event) => {
-    const p = event.payload;
-    if (p.type === 'enter') {
-      cb({ type: 'enter', paths: p.paths, position: cssPosition(p.position) });
-    } else if (p.type === 'over') {
-      cb({ type: 'over', position: cssPosition(p.position) });
-    } else if (p.type === 'drop') {
-      cb({ type: 'drop', paths: p.paths, position: cssPosition(p.position) });
-    } else {
-      cb({ type: 'leave' });
-    }
-  });
-  return () => {
-    native();
-    desktop();
-  };
-}
+export const {
+  canNotify,
+  askToNotify,
+  isMac,
+  isMobile,
+  canPickFolder,
+  pickFilesOrFolders,
+  pickDestinationFolder,
+  listenBackendEvents,
+  listenConnection,
+  listenDeepLinks,
+  listenShared,
+  listenTraySend,
+  listenOpenOffer,
+  listenDragDrop,
+} = host;

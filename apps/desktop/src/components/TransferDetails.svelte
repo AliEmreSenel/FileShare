@@ -5,7 +5,7 @@
   // its real size) showing which chunks are verified, on their way, sent
   // but unconfirmed, copied from identical ones, or lost with a failed file.
   import { onDestroy } from 'svelte';
-  import { api, baseName, isWeb } from '../lib/api';
+  import { api, baseName } from '../lib/api';
   import { formatBytes, formatEta, formatLimit, formatSpeed, hashingText, LIMIT_PRESETS, transportName } from '../lib/format';
   import type { TransferMap, TransferSummary } from '../lib/types';
 
@@ -77,9 +77,9 @@
 
   $: saved = map && map.raw_bytes > 0 && map.wire_bytes < map.raw_bytes ? 1 - map.wire_bytes / map.raw_bytes : 0;
 
-  // Controls for a transfer that isn't over yet (not in the browser).
+  // Controls for a transfer that isn't over yet.
   // (A send still being prepared has none yet.)
-  $: open_ = !isWeb && (t.status === 'Active' || t.status === 'Offered') && !t.preparing;
+  $: open_ = (t.status === 'Active' || t.status === 'Offered') && !t.preparing;
   $: limits = [...new Set([...LIMIT_PRESETS, ...(t.rate_limit ? [t.rate_limit] : [])])].sort((a, b) => a - b);
   let problem = '';
   async function run(f: () => Promise<void>) {

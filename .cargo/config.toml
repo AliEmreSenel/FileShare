@@ -5,8 +5,16 @@
 rustflags = ["--cfg", "tokio_unstable"]
 
 # FileShare in the browser (crates/fileshare-web), the same way.
+# The page makes the memory: `MEMORY` in apps/desktop/src/web/messages.ts.
 [target.wasm32-wasip1-threads]
-rustflags = ["--cfg", "tokio_unstable"]
+rustflags = [
+    "--cfg", "tokio_unstable",
+    # The compiler doesn't tell yet that this target has them. Without, tokio's
+    # threads sleep when they should wait to be woken.
+    "--cfg", 'target_feature="atomics"', "-Aexplicit_builtin_cfgs_in_flags",
+    "-Clink-arg=--initial-memory=33554432",
+    "-Clink-arg=--max-memory=536870912",
+]
 
 [env]
 CC_wasm32_wasip2 = "clang"

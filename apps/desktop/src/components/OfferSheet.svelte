@@ -28,7 +28,7 @@
   $: via = transferVia(offer, $modules);
   $: foreign = isForeign(offer);
   // Torrent-style ordering of what's still to come, for incoming transfers.
-  $: canPrioritise = !isWeb && offer.role === 'Receiver' && offer.status === 'Active' && offer.files.length > 1;
+  $: canPrioritise = offer.role === 'Receiver' && offer.status === 'Active' && offer.files.length > 1;
   let priorityError = '';
   async function setPriority(index: number, p: FilePriority) {
     priorityError = '';
@@ -40,8 +40,9 @@
   }
   $: words = splitSasWords(offer.sas);
 
-  // Received files: open them, or show them in the file manager.
-  $: canOpen = !isWeb && !isMobile && offer.role === 'Receiver';
+  // Received files: open them, or show them in the file manager. A browser
+  // saves them once more, in case it didn't.
+  $: canOpen = (isWeb || !isMobile) && offer.role === 'Receiver';
   $: firstSaved = offer.files.find((f) => f.complete && f.destination)?.destination ?? null;
   let openError = '';
   async function openFile(path: string, reveal = false) {
@@ -125,14 +126,14 @@
         {:else if f.failed}
           <Icon name="alert" size={18} />
         {:else if canOpen && f.complete && f.destination}
-          <button type="button" class="btn plain open" onclick={(e) => { e.preventDefault(); void openFile(f.destination!); }}>Open</button>
+          <button type="button" class="btn plain open" onclick={(e) => { e.preventDefault(); void openFile(f.destination!); }}>{isWeb ? 'Save' : 'Open'}</button>
         {:else if f.complete}
           <Icon name="check" size={18} />
         {/if}
       </label>
     {/each}
   </div>
-  {#if canOpen && firstSaved}
+  {#if canOpen && !isWeb && firstSaved}
     <button type="button" class="btn plain reveal" onclick={() => openFile(firstSaved!, true)}>
       <Icon name="folder" size={16} /> Show in folder
     </button>

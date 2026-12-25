@@ -4,7 +4,7 @@
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
   import ModuleActions from './ModuleActions.svelte';
-  import { api, isWeb } from '../lib/api';
+  import { api } from '../lib/api';
   import { formatLimit, LIMIT_PRESETS, splitSasWords } from '../lib/format';
   import type { IdentityInfo, Person, RateLimits } from '../lib/types';
 
@@ -28,7 +28,7 @@
     if (peerId && !person.verified) {
       words = splitSasWords(await api.peerSas(peerId).catch(() => ''));
     }
-    if (!isWeb && peerId) {
+    if (peerId) {
       const idRes = await api.identitiesList().catch(() => null);
       identities = idRes?.identities ?? [];
     }
@@ -166,26 +166,24 @@
       {/if}
     </div>
 
-    {#if !isWeb}
-      <h3 class="group-title">Speed limits for {person.name}</h3>
-      <div class="group">
-        {#each [['upload', 'Sending to them'], ['download', 'Receiving from them']] as [dir, label]}
-          <label class="cell">
-            <span class="cell-main"><span class="cell-title">{label}</span></span>
-            <select
-              class="input"
-              style="width:auto"
-              value={limits[dir as 'upload' | 'download'] ? String(limits[dir as 'upload' | 'download']) : ''}
-              onchange={(e) => setLimit(dir as 'upload' | 'download', e.currentTarget.value)}
-            >
-              <option value="">No limit</option>
-              {#each choices(limits[dir as 'upload' | 'download']) as l}<option value={String(l)}>{formatLimit(l)}</option>{/each}
-            </select>
-          </label>
-        {/each}
-      </div>
-      <p class="muted small-note">App-wide and per-transfer limits apply too; the lowest one wins.</p>
-    {/if}
+    <h3 class="group-title">Speed limits for {person.name}</h3>
+    <div class="group">
+      {#each [['upload', 'Sending to them'], ['download', 'Receiving from them']] as [dir, label]}
+        <label class="cell">
+          <span class="cell-main"><span class="cell-title">{label}</span></span>
+          <select
+            class="input"
+            style="width:auto"
+            value={limits[dir as 'upload' | 'download'] ? String(limits[dir as 'upload' | 'download']) : ''}
+            onchange={(e) => setLimit(dir as 'upload' | 'download', e.currentTarget.value)}
+          >
+            <option value="">No limit</option>
+            {#each choices(limits[dir as 'upload' | 'download']) as l}<option value={String(l)}>{formatLimit(l)}</option>{/each}
+          </select>
+        </label>
+      {/each}
+    </div>
+    <p class="muted small-note">App-wide and per-transfer limits apply too; the lowest one wins.</p>
   {/if}
 
   {#if person.module}
@@ -200,12 +198,12 @@
       <div class="cell confirm">
         <span class="cell-main">
           <span class="cell-title">Remove {person.name}?</span>
-          {#if peerId && !isWeb}
+          {#if peerId}
             <span class="cell-sub">Removed, they can still reach you as a new device. Blocked, they can't connect or send.</span>
           {/if}
         </span>
         <button type="button" class="btn" onclick={() => (confirmRemove = false)}>Keep</button>
-        {#if peerId && !isWeb}
+        {#if peerId}
           <button type="button" class="btn danger" onclick={() => remove(true)}>Block</button>
         {/if}
         <button type="button" class="btn danger" onclick={() => remove()}>Remove</button>

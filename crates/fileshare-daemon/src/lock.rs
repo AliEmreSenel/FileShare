@@ -28,6 +28,7 @@ impl InstanceLock {
         file.try_lock_exclusive()?;
         file.set_len(0)?;
         file.seek(SeekFrom::Start(0))?;
+        #[cfg(not(target_os = "wasi"))]
         writeln!(file, "{}", std::process::id())?;
         file.flush()?;
         Ok(Self { file, path })

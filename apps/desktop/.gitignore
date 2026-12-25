@@ -5,3 +5,4 @@ dist
 src-tauri/gen
 src-tauri/target
 dist-web
+src/web/fileshare.wasm

@@ -1,6 +1,6 @@
 // Keeps the app shell available offline and quick to open. The network
 // always wins when it answers, so a new server version shows up at once.
-const CACHE = 'fileshare-app-v2';
+const CACHE = 'fileshare-app-VERSION'; // vite.config.ts fills it in
 const SHELL = ['/', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (e) => {
@@ -17,7 +17,7 @@ self.addEventListener('activate', (e) => {
 });
 
 // Files shared from another app (Web Share Target). They wait in IndexedDB
-// until the page takes them (`takePendingShare` in web.ts).
+// until the page takes them (`takePendingShare` in src/web/page.ts).
 const SHARE_DB = 'fileshare-share';
 const SHARE_STORE = 'batches';
 
@@ -56,6 +56,18 @@ async function keepShare(request) {
     return Response.redirect('/?share=failed', 303);
   }
 }
+
+// A tap on an offer's notification: show the page and tell it which.
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  e.waitUntil(
+    self.clients.matchAll({ type: 'window' }).then(async ([page]) => {
+      if (!page) return self.clients.openWindow('/');
+      page.postMessage(e.notification.tag);
+      return page.focus();
+    })
+  );
+});
 
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);

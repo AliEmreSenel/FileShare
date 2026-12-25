@@ -1,0 +1,115 @@
+// The web app against the real binaries: a server, one native device, and a
+// headless Chromium. They pair by code and send files both ways, over WebRTC
+// and then over the server's relay. Halfway through a file the page is
+// reloaded, and it goes on from there.
+//
+//   apps/desktop/scripts/build-web.sh
+//   cargo build -p fileshare-server -p fileshare-daemon -p fileshare-cli
+//   E2E_DIR=/some/disk/dir BIN=target/debug node scripts/e2e-web.mjs
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
+import { chromium, sleep, until } from './chromium.mjs';
+
+const BIN = resolve(process.env.BIN ?? 'target/debug');
+const PORT = Number(process.env.PORT ?? 18081);
+const SIZE = Number(process.env.SIZE_MB ?? 60) * 1_000_000;
+const base = resolve(process.env.E2E_DIR ?? 'target/e2e-web');
+
+async function over(way) {
+  const dir = join(base, way);
+  rmSync(dir, { recursive: true, force: true });
+  for (const d of ['src/folder/sub', 'native/dl', 'browser']) mkdirSync(join(dir, d), { recursive: true });
+  process.env.E2E_DIR = dir;
+  const at = (...p) => join(dir, ...p);
+  const server = `127.0.0.1:${PORT}`;
+  writeFileSync(at('server.toml'), `http_bind = "${server}"\ndata_dir = "${at('data')}"
+[stun]\nenabled = false\n[rendezvous.limits]\nrelay_bytes_per_sec = 200000000\n`);
+  writeFileSync(at('native/config.toml'), `[transports]\ntcp = false\nquic = false\nwebrtc = ${way === 'webrtc'}
+relay = ${way !== 'webrtc'}
+[discovery]\nlan = false\nbluetooth = false\nrendezvous_servers = ["ws://${server}/v2/ws"]\n`);
+  const big = randomBytes(SIZE);
+  writeFileSync(at('src/big.bin'), big);
+  writeFileSync(at('src/folder/sub/hi.txt'), 'hello');
+  writeFileSync(at('src/from the web.bin'), big.subarray(0, SIZE / 2));
+
+  const running = [];
+  const run = (name, program, ...args) => {
+    const log = openSync(at(`${name}.log`), 'a');
+    running.push(spawn(join(BIN, program), args, { stdio: ['ignore', log, log] }));
+    closeSync(log);
+  };
+  const fsh = async (...args) =>
+    (await promisify(execFile)(join(BIN, 'fsh'), ['--socket', at('native/sock'), ...args])).stdout;
+  const native = async (id) => JSON.parse(await fsh('--json', 'show', id));
+
+  run('server', 'fileshare-server', '--config', at('server.toml'));
+  await sleep(500);
+  run('native', 'fileshared', '--config', at('native/config.toml'), '--state-dir', at('native/state'),
+    '--download-dir', at('native/dl'), '--socket', at('native/sock'), '--name', 'Native');
+  const log = [];
+  const browser = await chromium();
+  let page;
+  try {
+    page = await browser.tab(`http://${server}/`, { downloads: at('browser'), log: (l) => log.push(l) });
+    await page.sees('Welcome to FileShare', 30);
+    await page.click('Skip');
+
+    await page.click('Add someone');
+    await page.click('Show my code');
+    const code = await until('a code', async () => (await page.text()).match(/\d+-[a-z]+-[a-z]+(-[a-z]+)?/)?.[0]);
+    await until('the native device', () => fsh('status').catch(() => null));
+    const send = (...files) =>
+      fsh('--json', 'send', '--no-wait', '--yes', '--to', ...files).then((said) => said.match(/[0-9a-f]{32}/)[0]);
+    // Either may still be connecting to the server.
+    await until('the code to work', () => send(code, at('src/folder')).catch((e) => void log.push(e.stderr)), 15);
+    await page.sees('Native');
+    await page.click('Accept');
+    const file = (name) => at('browser', name);
+    const arrives = (name, seconds) =>
+      until(`${name} to arrive`, () => existsSync(file(name)) && !existsSync(`${file(name)}.crdownload`), seconds);
+    await arrives('hi.txt');
+    assert.equal(readFileSync(file('hi.txt'), 'utf8'), 'hello');
+    console.log(`${way}: paired, and a folder came in`);
+
+    const me = JSON.parse(await fsh('--json', 'peers', 'list')).find((p) => p.name === 'Web browser');
+    let since = Date.now();
+    const id = await send(me.peer, at('src/big.bin'));
+    await page.sees('Accept');
+    await page.click('Accept');
+    const { paths } = await until('half of it', async () => {
+      const t = await native(id);
+      return t.bytes_done > SIZE / 3 && t;
+    }, 60);
+    assert.deepEqual([...new Set(paths.map((p) => p.transport))], [way], JSON.stringify(paths));
+    const before = (await native(id)).status;
+    await page.reload();
+    await arrives('big.bin', 30);
+    assert.ok(readFileSync(file('big.bin')).equals(big), 'big.bin is the same');
+    console.log(`${way}: a large file came in, with a reload at "${before}": ${((Date.now() - since) / 1000).toFixed(1)} s`);
+
+    void fsh('receive', '--yes').catch(() => {});
+    page.picks([at('src/from the web.bin')]);
+    since = Date.now();
+    await page.click('Native');
+    await page.click('Send to Native');
+    const got = at('native/dl/from the web.bin');
+    await until('what the browser sends', () => existsSync(got), 60);
+    assert.ok(readFileSync(got).equals(big.subarray(0, SIZE / 2)), 'what the browser sent is the same');
+    console.log(`${way}: a file went out: ${((Date.now() - since) / 1000).toFixed(1)} s`);
+  } catch (e) {
+    console.log(log.slice(-40).join('\n'));
+    console.log(await page?.text());
+    console.log(await fsh('ls').catch(String));
+    throw e;
+  } finally {
+    await browser.close();
+    for (const child of running) child.kill();
+    await sleep(300);
+  }
+}
+
+for (const way of process.argv.length > 2 ? process.argv.slice(2) : ['webrtc', 'relay-ws']) await over(way);

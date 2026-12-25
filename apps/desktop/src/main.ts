@@ -1,12 +1,12 @@
 import { mount } from 'svelte';
 import './app.css';
 import App from './App.svelte';
+import { isWeb } from './lib/api';
 
 // The Mac window has no title bar of its own (tauri.conf.json): the header
 // runs under the window buttons. iPads also say Macintosh, but have touch.
 if (
   '__TAURI_INTERNALS__' in window &&
-  import.meta.env.VITE_TARGET !== 'web' &&
   /Macintosh/.test(navigator.userAgent) &&
   navigator.maxTouchPoints === 0
 ) {
@@ -24,12 +24,12 @@ for (const type of ['gesturestart', 'gesturechange', 'gestureend']) {
 window.addEventListener('wheel', (e) => e.ctrlKey && e.preventDefault(), { passive: false });
 
 // In a plain browser during development, render against a fake backend.
-if (import.meta.env.DEV && !('__TAURI_INTERNALS__' in window)) {
+if (import.meta.env.DEV && !isWeb && !('__TAURI_INTERNALS__' in window)) {
   void import('./dev/mock').then(start);
 } else {
   start();
 }
 
-if (import.meta.env.VITE_TARGET === 'web' && 'serviceWorker' in navigator && import.meta.env.PROD) {
+if (isWeb && 'serviceWorker' in navigator && import.meta.env.PROD) {
   void navigator.serviceWorker.register('/sw.js');
 }

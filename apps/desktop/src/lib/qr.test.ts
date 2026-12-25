@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseScanned, qrSvg } from './qr';
+import { parseScanned } from './qr';
 
 describe('qr', () => {
   it('reads every link form', () => {
@@ -13,6 +13,11 @@ describe('qr', () => {
     const uri =
       'fileshare://code/033184-crown-molar-magnet?a=relay%2Bwss%3A%2F%2Ffs.myc.li%2Fz5q2&a=tcp%3A%2F%2F10.42.0.1%3A36327';
     expect(parseScanned(uri)).toEqual({ kind: 'code', code: '033184-crown-molar-magnet', uri });
+    expect(parseScanned(uri.replace('fileshare://code/', 'https://fs.myc.li/#code=').replace('?', '&'))).toEqual({
+      kind: 'code',
+      code: '033184-crown-molar-magnet',
+      uri,
+    });
     expect(parseScanned('fileshare://code/033184-crown-molar-magnet#x')?.kind).toBe('code');
     expect(parseScanned('fileshare://code/not-a-code?a=x')).toBeNull();
   });
@@ -20,8 +25,5 @@ describe('qr', () => {
     expect(parseScanned('https://example.com/')).toBeNull();
     expect(parseScanned('https://fs.myc.li/?code=1-a-b')).toBeNull(); // codes never go in the query
     expect(parseScanned('hello')).toBeNull();
-  });
-  it('draws an svg', () => {
-    expect(qrSvg('fileshare://code/1-a-b')).toMatch(/^<svg[^>]*viewBox="0 0 \d+ \d+"/);
   });
 });

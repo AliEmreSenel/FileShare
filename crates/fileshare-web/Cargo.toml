@@ -1,0 +1,25 @@
+[package]
+name = "fileshare-web"
+description = "FileShare in a browser: the engine as WebAssembly, for the page to talk to"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+# Elsewhere it's empty.
+[target.'cfg(target_os = "wasi")'.dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+fileshare-app = { path = "../fileshare-app" }
+fileshare-core.workspace = true
+fileshare-daemon = { path = "../fileshare-daemon", default-features = false, features = ["rendezvous", "webrtc"] }
+fileshare-rendezvous = { path = "../fileshare-rendezvous" }
+fileshare-webrtc = { path = "../fileshare-webrtc" }
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
