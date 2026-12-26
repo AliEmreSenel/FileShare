@@ -497,7 +497,7 @@ impl Side {
         let _in = runtime.enter();
         let _ = std::fs::remove_dir_all(self.dir.join("got"));
         self.me = Device::new(&self.me.id, false, self.dir.clone(), self.first.clone());
-        runtime.block_on(self.me.node.recheck());
+        self.me.node.recheck();
         (self.yes, self.no, self.theirs) = (0, false, Vec::new());
         self.me.join(0, self.liar);
         self.me.settle();
@@ -612,7 +612,7 @@ impl Side {
                 self.me.node.flush_all();
                 self.me.node =
                     Device::start(&self.me.id, self.me.parts, &self.me.dir, &self.me.store);
-                runtime.block_on(self.me.node.recheck());
+                self.me.node.recheck();
             }
         }
         self.me.settle();

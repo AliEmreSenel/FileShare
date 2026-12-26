@@ -123,6 +123,7 @@ impl TransferRecord {
             priority: Default::default(),
             modules: Vec::new(),
             made: None,
+            owed: Vec::new(),
             before: None,
             next: None,
         }

@@ -213,21 +213,8 @@ impl Changers {
 
     /// Files arrived: have those that want to change them do so. Where each is
     /// now, and what went wrong; the files stay as they are then.
-    pub async fn after(
-        &self,
-        about: &About,
-        mut files: Vec<PathBuf>,
-    ) -> (Vec<PathBuf>, Vec<String>) {
-        let mut problems = Vec::new();
-        for c in self.all() {
-            if !c.does().after || !c.always() {
-                continue;
-            }
-            if let Err(e) = after(&*c, about, &mut files).await {
-                problems.push(of(&*c)(e).to_string());
-            }
-        }
-        (files, problems)
+    pub async fn after(&self, about: &About, files: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<String>) {
+        after_all(&self.all(), about, files).await
     }
 
     /// The names of those that change what's sent without choosing.
@@ -356,6 +343,7 @@ impl Node {
     /// Tell the others when changers come and go.
     pub(super) fn watch_changers(&self) {
         let (node, mut changed) = (self.clone(), self.inner.changers.watch());
+        self.hand_over_owed();
         let mut shutdown = self.inner.shutdown.subscribe();
         tokio::spawn(async move {
             loop {
@@ -372,6 +360,7 @@ impl Node {
                     st.sessions.keys().copied().collect()
                 };
                 peers.into_iter().for_each(|p| node.agree_anew(p));
+                node.hand_over_owed();
             }
         });
     }
@@ -633,38 +622,74 @@ impl Node {
         Ok(packs)
     }
 
-    /// All files of a transfer arrived: changers may have them now.
-    pub(super) fn received(&self, id: &TransferId) {
-        let (about, files) = {
-            let mut st = self.inner.st.lock().unwrap();
-            let Some(t) = st.transfers.get_mut(id) else {
-                return;
-            };
-            t.telling = true;
-            let finished = t.rec.finished.iter().enumerate();
-            let files = finished.filter_map(|(i, p)| Some((i, p.clone()?)));
-            let (at, files): (Vec<usize>, Vec<PathBuf>) = files.unzip();
-            let mut about = About::of(&t.manifest, Role::Receiver, t.rec.peer);
-            about.files = at.iter().map(|&i| about.files[i].clone()).collect();
-            (about, (at, files))
+    /// All files of a transfer arrived: changers may have them now. Part of
+    /// the same step, as the next part may take its place right after.
+    pub(super) fn received(&self, st: &mut super::State, id: &TransferId) {
+        let mut all = self.inner.changers.all();
+        all.retain(|c| c.does().keep || c.does().after && c.always());
+        let Some(t) = st.transfers.get_mut(id).filter(|_| !all.is_empty()) else {
+            return;
         };
-        let (node, (at, files)) = (self.clone(), files);
-        let mut keepers = self.inner.changers.all();
-        keepers.retain(|c| c.does().keep);
+        t.rec.owed = all.iter().map(|c| c.name().to_string()).collect();
+        t.touch(self.inner.store.as_ref());
+        self.hand_over(t, all);
+    }
+
+    /// Those that weren't there when files arrived, or weren't done with them
+    /// before the end, may have them now.
+    pub(super) fn hand_over_owed(&self) {
+        let all = self.inner.changers.all();
+        let mut st = self.inner.st.lock().unwrap();
+        let owed = st.transfers.going_mut().filter(|t| !t.handing);
+        for t in owed.filter(|t| t.rec.status.is_final()) {
+            let who = all
+                .iter()
+                .filter(|c| t.rec.owed.iter().any(|n| n == c.name()));
+            let who: Vec<_> = who.cloned().collect();
+            if !who.is_empty() {
+                self.hand_over(t, who);
+            }
+        }
+    }
+
+    fn hand_over(&self, t: &mut super::Transfer, who: Vec<Arc<dyn Changer>>) {
+        t.handing = true;
+        let store = self.inner.store.as_ref();
+        let mut about = About::of(&t.manifest, Role::Receiver, t.rec.peer);
+        let keepers: Vec<_> = who.iter().filter(|c| c.does().keep).cloned().collect();
+        let there = |(i, at): (usize, &Option<PathBuf>)| Some((i, at.clone()?));
+        let mut files: Vec<_> = t
+            .rec
+            .finished
+            .iter()
+            .enumerate()
+            .filter_map(there)
+            .collect();
+        // It may be a while since they came.
+        files.retain(|(_, at)| at.exists());
+        about.files = files.iter().map(|(i, _)| about.files[*i].clone()).collect();
+        let chunks = files.iter().filter(|_| !keepers.is_empty());
+        let chunks: Vec<_> = chunks.map(|(i, _)| t.made_of(*i as u32, store)).collect();
+        let (at, files): (Vec<usize>, Vec<PathBuf>) = files.into_iter().unzip();
+        let node = self.clone();
+        let mut shutdown = self.inner.shutdown.subscribe();
         tokio::spawn(async move {
-            // As they were sent, before anything changes them.
-            for (&i, path) in at.iter().zip(&files) {
-                for k in &keepers {
-                    let chunks = node.chunks(&about.id, i as u32);
-                    if let Err(e) = k.stored(path, &chunks).await {
-                        tracing::warn!("{}: {e}", k.name());
+            let done = async {
+                // As they were sent, before anything changes them.
+                for (path, chunks) in files.iter().zip(&chunks) {
+                    for k in &keepers {
+                        if let Err(e) = k.stored(path, chunks).await {
+                            tracing::warn!("{}: {e}", k.name());
+                        }
                     }
                 }
-            }
-            if let Some(t) = node.inner.st.lock().unwrap().transfers.get_mut(&about.id) {
-                t.telling = false;
-            }
-            let (now, problems) = node.inner.changers.after(&about, files.clone()).await;
+                after_all(&who, &about, files.clone()).await
+            };
+            let (now, problems) = tokio::select! {
+                done = done => done,
+                // They get them again after the next start.
+                _ = shutdown.wait_for(|s| *s) => return,
+            };
             for message in problems {
                 node.emit(super::Event::Warning {
                     id: Some(about.id),
@@ -672,16 +697,19 @@ impl Node {
                     message,
                 });
             }
-            if now == files {
-                return;
-            }
-            if let Some(t) = node.inner.st.lock().unwrap().transfers.get_mut(&about.id) {
-                for (i, path) in at.into_iter().zip(now) {
-                    t.rec.finished[i] = Some(path);
+            node.with(&about.id, |t| {
+                t.handing = false;
+                t.rec.owed.retain(|n| !who.iter().any(|c| c.name() == n));
+                for (&i, path) in at.iter().zip(&now) {
+                    t.rec.finished[i] = Some(path.clone());
                 }
                 t.touch(node.inner.store.as_ref());
+            });
+            if now != files {
+                node.emit_update(&about.id);
             }
-            node.emit_update(&about.id);
+            // Of those that came meanwhile.
+            node.hand_over_owed();
         });
     }
 
@@ -767,22 +795,6 @@ impl Node {
             self.fill(id, w, data);
         }
     }
-
-    /// The chunks a file was made of.
-    fn chunks(&self, id: &TransferId, file: u32) -> Vec<(u64, u32, Hash)> {
-        let st = self.inner.st.lock().unwrap();
-        let Some(t) = st.transfers.get(id) else {
-            return Vec::new();
-        };
-        let known = t.files.get(file as usize).and_then(|f| f.as_ref());
-        let hashes = known.and_then(|f| f.hashes.as_ref());
-        let place = |(i, h): (usize, &Hash)| {
-            let (at, len) = t.chunk_span(file as usize, i as u64)?;
-            Some((at, len, *h))
-        };
-        let all = hashes.into_iter().flatten().enumerate();
-        all.filter_map(place).collect()
-    }
 }
 
 /// The folder with what modules make of files, next to received ones. Nobody
@@ -812,6 +824,22 @@ pub async fn before(
     Ok(new)
 }
 
+/// Have changers change files that arrived. The files that are there then, and
+/// what went wrong.
+async fn after_all(
+    all: &[Arc<dyn Changer>],
+    about: &About,
+    mut files: Vec<PathBuf>,
+) -> (Vec<PathBuf>, Vec<String>) {
+    let mut problems = Vec::new();
+    for c in all.iter().filter(|c| c.does().after && c.always()) {
+        if let Err(e) = after(&**c, about, &mut files).await {
+            problems.push(of(&**c)(e).to_string());
+        }
+    }
+    (files, problems)
+}
+
 /// Have a changer change files that arrived.
 async fn after(c: &dyn Changer, about: &About, files: &mut [PathBuf]) -> Result<()> {
     let Some(dir) = files.first().and_then(|f| f.parent()) else {
@@ -820,6 +848,8 @@ async fn after(c: &dyn Changer, about: &About, files: &mut [PathBuf]) -> Result<
     let dir = dir.to_path_buf();
     let made = dir.join(MADE);
     let out = made.join(format!("{}-{}", about.id, c.name()));
+    // Of the last time, if FileShare ended before it was done.
+    let _ = std::fs::remove_dir_all(&out);
     // The one it's in may just be deleted, as nothing else was in it.
     while let Err(e) = std::fs::create_dir_all(&out) {
         if e.kind() != std::io::ErrorKind::NotFound {

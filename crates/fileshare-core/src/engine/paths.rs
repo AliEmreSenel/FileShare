@@ -298,14 +298,29 @@ fn seconds(bytes: u64, rate: f64) -> f64 {
 }
 
 /// The path to ask for the next chunk of `len` bytes, with `left` bytes of
-/// the transfer still to come. None: every path has enough to do.
-pub(super) fn pick(lanes: &[Lane], len: u64, left: u64) -> Option<usize> {
-    // With every path benched, any of them is better than none.
-    let all_benched = lanes.iter().all(|l| l.benched);
-    let on = || {
-        let all = lanes.iter().enumerate();
-        all.filter(move |(_, l)| all_benched || !l.benched)
-    };
+/// the transfer still to come. None: every path has enough to do. But if it's
+/// the `first`, with nothing of the transfer on its way, that's no reason to
+/// wait: the others may come slowly for their own limits, not for the path.
+pub(super) fn pick(lanes: &[Lane], len: u64, left: u64, first: bool) -> Option<usize> {
+    soonest(lanes, len, left).or_else(|| {
+        let on = lanes
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| first && l.chunks < super::MIN_SERVE_QUEUE && usable(lanes, l));
+        let speed = |l: &Lane| l.rate.unwrap_or_default();
+        on.max_by(|a, b| speed(a.1).total_cmp(&speed(b.1)))
+            .map(|(i, _)| i)
+    })
+}
+
+/// With every path benched, any of them is better than none.
+fn usable(lanes: &[Lane], lane: &Lane) -> bool {
+    !lane.benched || lanes.iter().all(|l| l.benched)
+}
+
+/// Of the paths with room for more, the one that has it here first.
+fn soonest(lanes: &[Lane], len: u64, left: u64) -> Option<usize> {
+    let on = || lanes.iter().enumerate().filter(|(_, l)| usable(lanes, l));
     let fastest = on()
         .filter_map(|(i, l)| Some((i, l.rate?)))
         .max_by(|a, b| a.1.total_cmp(&b.1));
@@ -361,7 +376,7 @@ mod tests {
 
     /// Hand out chunks until every path has enough.
     fn hand_out(lanes: &mut [Lane], left: u64) -> Vec<usize> {
-        while let Some(i) = pick(lanes, LEN, left) {
+        while let Some(i) = pick(lanes, LEN, left, false) {
             lanes[i].add(LEN);
         }
         lanes.iter().map(|l| l.chunks).collect()
@@ -396,6 +411,14 @@ mod tests {
         let got = hand_out(&mut [benched.clone(), lane(Some(500e3))], 1 << 30);
         assert_eq!(got[0], 0);
         assert_eq!(hand_out(&mut [benched], 1 << 30), [FIRST]);
+        // Where others have as much on its way as it should have, one that has
+        // nothing yet still gets its first.
+        for rate in [None, Some(1e3)] {
+            let mut full = lane(rate);
+            hand_out(std::slice::from_mut(&mut full), 1 << 30);
+            assert_eq!(pick(&[full.clone()], LEN, LEN, false), None);
+            assert_eq!(pick(&[full], LEN, LEN, true), Some(0));
+        }
     }
 
     #[test]
@@ -524,7 +547,7 @@ mod proofs {
     /// A path in any state there is: with any speed that can be measured, or
     /// none yet, and with any number of chunks on their way.
     fn any() -> Lane {
-        let (rate, chunks): (f64, u8) = (kani::any(), kani::any());
+        let (rate, chunks): (f64, u16) = (kani::any(), kani::any());
         kani::assume(rate.is_finite() && rate >= 0.0);
         Lane {
             sess: 0,
@@ -558,11 +581,18 @@ mod proofs {
     #[kani::unwind(4)]
     #[kani::stub(seconds, any_time)]
     fn it_never_stands_still() {
-        let lanes = [any(), any(), any()];
-        kani::assume(lanes.iter().all(|l| l.chunks == 0));
+        let (lanes, first) = ([any(), any(), any()], kani::any());
         let paths: usize = kani::any();
         kani::assume((1..=3).contains(&paths));
-        assert!(pick(&lanes[..paths], length(), kani::any()).is_some());
+        let lanes = &lanes[..paths];
+        // Whatever the others wait for, if none of this one is on its way.
+        let most = if first {
+            super::super::MIN_SERVE_QUEUE
+        } else {
+            1
+        };
+        kani::assume(lanes.iter().all(|l| l.chunks < most));
+        assert!(pick(lanes, length(), kani::any(), first).is_some());
     }
 
     /// One that was given up on gets nothing while there's another, and
@@ -575,7 +605,7 @@ mod proofs {
         let paths: usize = kani::any();
         kani::assume((1..=3).contains(&paths));
         let lanes = &lanes[..paths];
-        if let Some(i) = pick(lanes, length(), kani::any()) {
+        if let Some(i) = pick(lanes, length(), kani::any(), kani::any()) {
             assert!(!lanes[i].benched || lanes.iter().all(|l| l.benched));
             assert!(lanes[i].chunks < super::super::MIN_SERVE_QUEUE);
         }

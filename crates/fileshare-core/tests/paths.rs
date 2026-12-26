@@ -339,6 +339,52 @@ async fn a_chunk_may_take_a_slow_path_a_minute() {
     assert!(bluetooth.carried() < 1_550_000, "{}", bluetooth.carried());
 }
 
+/// The sender takes its time as the user wants it to: that's not for a path
+/// that doesn't work. So nothing is asked for a second time.
+#[tokio::test(start_paused = true)]
+async fn a_limit_makes_nothing_come_twice() {
+    for chunk in [16 * 1024, 256 * 1024] {
+        let (one, two) = (Net::new(1_000_000), Net::new(500_000));
+        let nets = vec![("eth", one.clone()), ("wifi", two.clone())];
+        let started = Instant::now();
+        let p = sending_in_chunks(&[("lan", nets)], 3_000_000, chunk).await;
+        p.a.set_transfer_rate_limit(p.id, Some(20_000)).unwrap();
+        p.completes_within(600).await;
+        let took = started.elapsed().as_secs_f64();
+        let carried = one.carried() + two.carried();
+        assert!(carried < 3_150_000, "{chunk}: {carried} in {took} s");
+        assert!(took < 165.0, "{chunk}: took {took} s");
+    }
+}
+
+/// Nor is it for a path that is slow: what comes next needn't wait for that.
+#[tokio::test(start_paused = true)]
+async fn a_limit_for_one_holds_up_no_other() {
+    let net = vec![("eth", Net::new(1_000_000))];
+    let p = sending_over(&[("lan", net)], 3_000_000).await;
+    p.a.set_transfer_rate_limit(p.id, Some(8_000)).unwrap();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let started = Instant::now();
+    let file = p.dir.path().join("next.bin");
+    std::fs::write(&file, &p.data[..2_000_000]).unwrap();
+    let mut events = p.b.subscribe();
+    let to = p.b.peer_id();
+    p.a.send(to, vec![file], SendOptions::default())
+        .await
+        .unwrap();
+    loop {
+        match events.recv().await.unwrap() {
+            Event::OfferReceived { transfer } => {
+                p.b.accept(transfer.id, AcceptOptions::default()).unwrap()
+            }
+            Event::FileCompleted { .. } => break,
+            _ => {}
+        }
+    }
+    let took = started.elapsed().as_secs_f64();
+    assert!(took < 8.0, "took {took} s");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_slow_path_never_holds_a_fast_one_up() {
     let mut took = Vec::new();

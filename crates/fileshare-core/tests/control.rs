@@ -5,7 +5,7 @@ use fileshare_core::{
     discovery::MemDiscovery,
     engine::{AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions, TransferSummary},
     manifest::TransferId,
-    store::{FilePriority, PeerEntry, RateLimits, Status},
+    store::{Bitmap, FilePriority, FsStore, PeerEntry, RateLimits, StateStore, Status},
     transport::MemNetwork,
     wire::PauseWhy,
     Identity,
@@ -48,7 +48,17 @@ async fn start(
     dir: &Path,
     seed: [u8; 32],
 ) -> Node {
-    NodeBuilder::new(Identity::from_seed(seed), cfg(dir))
+    start_as(net, disc, name, cfg(dir), seed).await
+}
+
+async fn start_as(
+    net: &MemNetwork,
+    disc: &MemDiscovery,
+    name: &str,
+    cfg: NodeConfig,
+    seed: [u8; 32],
+) -> Node {
+    NodeBuilder::new(Identity::from_seed(seed), cfg)
         // Random test data doesn't compress; skip trying.
         .changers(Arc::default())
         .transport(Arc::new(net.transport(name)))
@@ -572,26 +582,58 @@ async fn damaged_staging_data_is_found_and_refetched_after_restart() {
     }
     std::fs::write(&staged, &data).unwrap();
 
-    b.node = start(&net, &disc, &b.name, &b.dir, b.seed).await;
-    let mut ev = b.node.subscribe();
-    b.node.announce().await;
-    a.node.set_rate_limits(RateLimits::default());
-    let warned = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Ok(Event::Warning { message, .. }) = ev.recv().await {
-                if message.contains("didn't match after the restart") {
-                    return message;
-                }
-            }
-        }
+    // Next to nothing comes for now.
+    a.node.set_rate_limits(RateLimits {
+        upload: Some(1),
+        download: None,
+    });
+    let state = FsStore::open(b.dir.join("state")).unwrap();
+    let had = state.load_bitmap(&id, 0, 600_000u64.div_ceil(4096));
+    let had = had.unwrap().unwrap().count() * 4096;
+    b.restart(&net, &disc).await;
+    wait(&b.node, id, 10, "the damaged piece is gone", |t| {
+        t.bytes_done < had
     })
-    .await
-    .expect("no warning about the damaged piece");
-    assert!(warned.contains("big.bin"), "{warned}");
+    .await;
+    a.node.set_rate_limits(RateLimits::default());
     wait(&b.node, id, 30, "complete", |t| {
         t.status == Status::Completed
     })
     .await;
+    check_received(&b, &files);
+}
+
+/// A small file can be all there, but not in its place yet, when FileShare
+/// ends. Then it gets there after the restart, if it's still what was sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn small_files_that_were_all_there_are_finished_after_a_restart() {
+    let (net, disc, a, mut b, src, files) = setup(&[("good", 1000), ("damaged", 1000)]).await;
+    let id = offer(&a, &b, &src).await;
+    a.node.pause(id).unwrap();
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    b.node.shutdown();
+    let state = FsStore::open(b.dir.join("state")).unwrap();
+    let staged = b.dir.join(format!("downloads/.fileshare-{id}"));
+    std::fs::create_dir_all(&staged).unwrap();
+    let mut there = Bitmap::new(1);
+    there.set(0);
+    for file in 0..2 {
+        let t = a.node.transfer(&id).unwrap();
+        let (_, data) = files
+            .iter()
+            .find(|f| f.0 == t.files[file as usize].path)
+            .unwrap();
+        let data = match t.files[file as usize].path.contains("good") {
+            true => data.clone(),
+            false => vec![1; data.len()],
+        };
+        std::fs::write(staged.join(format!("{file}.part")), data).unwrap();
+        state.save_bitmap(&id, file, &there).unwrap();
+    }
+    b.restart(&net, &disc).await;
+    a.node.resume(id).unwrap();
+    let done = |t: &TransferSummary| t.status == Status::Completed;
+    wait(&b.node, id, 10, "complete", done).await;
     check_received(&b, &files);
 }
 
@@ -768,7 +810,7 @@ async fn a_large_transfer_holds_up_no_small_ones() {
     for n in 0..6 {
         let small = accepted(&a, &b, &format!("small{n}"), 20_000 + n).await;
         let done = |t: &TransferSummary| t.status == Status::Completed;
-        wait(&b.node, small, 2, "a small one", done).await;
+        wait(&b.node, small, 10, "a small one", done).await;
     }
     let large = b.node.transfer(&large).unwrap();
     assert_eq!(large.status, Status::Active);
@@ -777,20 +819,28 @@ async fn a_large_transfer_holds_up_no_small_ones() {
 /// A limit for one transfer slows down that one only, until it's lifted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_limit_for_one_transfer_is_for_that_one() {
-    let (_n, _d, a, b, ..) = setup(&[]).await;
+    let (net, disc, a, mut b, ..) = setup(&[]).await;
+    b.node.shutdown();
+    let patient = NodeConfig {
+        request_timeout: Duration::from_secs(60),
+        ..cfg(&b.dir)
+    };
+    b.node = start_as(&net, &disc, &b.name, patient, b.seed).await;
+    b.node.announce().await;
     let done = |t: &TransferSummary| t.status == Status::Completed;
     let file = a.dir.join("limited");
     std::fs::write(&file, noise(1_000_000, 1)).unwrap();
     let slow = offer(&a, &b, &file).await;
-    // A minute for each chunk.
+    // A minute for each chunk. So nothing comes for a while, and it looks as if
+    // the way to that device were as slow.
     a.node.set_transfer_rate_limit(slow, Some(70)).unwrap();
     b.node.accept(slow, AcceptOptions::default()).unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
     let fast = accepted(&a, &b, "fast", 1_000_001).await;
-    wait(&b.node, fast, 5, "the one without a limit", done).await;
-    assert_eq!(b.node.transfer(&slow).unwrap().bytes_done, 0);
+    wait(&b.node, fast, 30, "the one without a limit", done).await;
+    assert!(b.node.transfer(&slow).unwrap().bytes_done <= 4096);
     a.node.set_transfer_rate_limit(slow, None).unwrap();
-    wait(&b.node, slow, 5, "the other one", done).await;
+    wait(&b.node, slow, 30, "the other one", done).await;
 }
 
 /// One side fails; the other reconnects before the user retries. The

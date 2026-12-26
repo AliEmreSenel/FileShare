@@ -353,6 +353,9 @@ pub struct TransferRecord {
         with = "path::option"
     )]
     pub made: Option<PathBuf>,
+    /// Modules that are still to have the files that arrived, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owed: Vec<String>,
     /// Of a transfer in parts: what came before this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<Before>,

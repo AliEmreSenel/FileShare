@@ -462,6 +462,10 @@ In Rust that's one trait, `core::engine::change::Changer`, returned by
 And with `keep` it can hold on to chunks of files, and be asked for them
 instead of the other device.
 
+A module that isn't there when files arrive, or isn't done with them when
+FileShare ends, gets them the next time both are there. So it can get the same
+ones twice, as they are by then.
+
 *Before sending* and *after receiving* also work for what other modules send
 and receive. The other two are between FileShare devices.
 

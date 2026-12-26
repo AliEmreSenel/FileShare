@@ -132,7 +132,6 @@ impl StateStore for MemStore {
 struct End {
     ctx: SessCtx,
     ctl: mpsc::UnboundedReceiver<(Msg, Option<Due>)>,
-    serve: mpsc::UnboundedReceiver<ServeReq>,
     /// Said, and not there yet.
     said: VecDeque<Msg>,
 }
@@ -292,6 +291,9 @@ enum Do {
     Remove(Who),
     /// It ends without warning and starts again.
     Crash(Who),
+    /// It ends properly and starts again. Someone may have changed what it has
+    /// of the files meanwhile.
+    Quit(Who),
     /// It's on mobile data now, or no longer, and waits for something better.
     Metered(Who),
     /// The last file to send disappears, or is back.
@@ -452,14 +454,14 @@ impl Device {
     }
 
     fn join(&mut self, link: usize, peer: PeerId) {
-        let ((ctl, ctl_rx), (serve, serve_rx)) = (Ctl::new(), mpsc::unbounded_channel());
+        let (ctl, ctl_rx) = Ctl::new();
+        let asked = Arc::<Asked>::default();
         let feats = Arc::<Feats>::default();
         let ctx = SessCtx {
             peer,
             sid: link as u64,
             ctl: ctl.clone(),
-            serve,
-            queued: Arc::default(),
+            asked: asked.clone(),
             feats: feats.clone(),
             probe_ack: Arc::default(),
         };
@@ -473,6 +475,7 @@ impl Device {
                 via: None,
             },
             close: watch::channel(false).0,
+            asked,
             feats,
             probe_ack: Arc::default(),
             taken: Arc::default(),
@@ -490,7 +493,6 @@ impl Device {
         self.ends[link] = Some(End {
             ctx,
             ctl: ctl_rx,
-            serve: serve_rx,
             said: VecDeque::new(),
         });
     }
@@ -506,9 +508,7 @@ impl Device {
     fn settle(&mut self) {
         while !self.slow && self.work(0) {}
         for end in self.ends.iter_mut().flatten() {
-            while let Ok(req) = end.serve.try_recv() {
-                let key = (req.id, req.file, req.index);
-                end.ctx.queued.lock().unwrap().remove(&key);
+            while let Ok(req) = end.ctx.asked.next(|_| Duration::ZERO) {
                 let served = self.node.serve(end.ctx.peer, &req, &end.ctx.feats);
                 let served = futures::FutureExt::now_or_never(served).expect("nothing to wait for");
                 match served {
@@ -1062,8 +1062,8 @@ impl World {
         let d = self.device(who);
         d.ends = [None, None];
         d.node = Device::start(&d.id, d.parts, &d.dir, &d.store);
+        d.node.recheck();
         d.app = App::open(&d.node);
-        runtime.block_on(d.node.recheck());
     }
 
     fn happen(&mut self, what: Do) {
@@ -1115,6 +1115,11 @@ impl World {
             // Always possible, whoever knows what.
             Do::Remove(who) => self.device(who).node.remove(id).unwrap(),
             Do::Crash(who) => self.crash(who),
+            Do::Quit(who) => {
+                self.device(who).node.shutdown();
+                self.device(who).store.0.lock().unwrap().closed = None;
+                self.crash(who);
+            }
             Do::Metered(who) => {
                 let node = &self.device(who).node;
                 node.set_metered(!node.is_metered());
@@ -1213,7 +1218,7 @@ impl World {
             Do::Retry(who) => is(who, &|v| matches!(v.status, Status::Failed { .. })),
             Do::Remove(who) => is(who, &ended),
             Do::DiskFull => is(To, &|v| v.status == Status::Active),
-            Do::Crash(_) | Do::Metered(_) | Do::Mail | Do::Drive => true,
+            Do::Crash(_) | Do::Quit(_) | Do::Metered(_) | Do::Mail | Do::Drive => true,
             Do::File | Do::Files => !self.away(),
             _ => unreachable!(),
         }));
@@ -1959,6 +1964,7 @@ fn what_is_checked_after_a_restart() {
     world.settle();
 
     world.crash(To);
+    while world.to.work(0) {}
     let mut order = Vec::new();
     while let Ok(e) = world.to.app.told.try_recv() {
         match e {
@@ -1979,10 +1985,10 @@ fn what_is_checked_after_a_restart() {
         }
         let d = &mut world.to;
         d.node = Device::start(&d.id, d.parts, &d.dir, &d.store);
-        let check = d.node.recheck();
+        d.node.recheck();
         let checked = d.node.transfers().into_iter().filter(|t| t.checking);
         let checked: Vec<_> = checked.map(|t| t.id).collect();
-        world.rt.block_on(check);
+        d.settle();
         checked
     };
     assert_eq!(again(None), []);
@@ -2103,14 +2109,18 @@ fn by_mail() {
 #[ignore = "see formal/check.sh"]
 fn a_slow_disk() {
     use Do::*;
-    explore(
-        &[SMALL],
-        &[Accept, Disk(0), Cancel(To), Remove(To), Crash(To)],
-    );
+    explore(&[SMALL], &[Accept, Disk(0), Cancel(To), Remove(To)]);
     explore(&[SMALL], &[Accept, Disk(0), Pause(To), Resume(To), File]);
     explore(&[LARGE], &[Accept, Disk(0), Pause(To), Resume(To)]);
     explore(&[SMALL, SMALL], &[Accept, Disk(0), Cancel(To)]);
     explore_over(true, false, &[SMALL], &[Accept, Disk(0), Cancel(From)]);
+}
+
+/// And it's read again after a restart.
+#[test]
+#[ignore = "see formal/check.sh"]
+fn a_slow_disk_after_a_restart() {
+    explore(&[SMALL], &[Do::Accept, Do::Disk(0), Do::Quit(To)]);
 }
 
 /// Some of it can fail, or not be wanted.

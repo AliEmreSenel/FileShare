@@ -542,6 +542,7 @@ impl Manifest {
                     let size = meta.as_ref().map_or(1, |m| m.len().max(1));
                     (size, Hash::default(), H::default())
                 }
+                (Err(Error::Io(e)), None) => return Err(Error::Unreadable(s.rel.clone(), e)),
                 (Err(e), _) => return Err(e),
             };
             #[cfg(unix)]

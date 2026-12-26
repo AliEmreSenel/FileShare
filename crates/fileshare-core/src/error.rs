@@ -6,6 +6,9 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub enum Error {
     #[error("File error: {0}")]
     Io(#[from] io::Error),
+    /// A file that was to be sent.
+    #[error("{0} can't be read: {1}")]
+    Unreadable(String, io::Error),
     #[error("malformed message: {0}")]
     Malformed(String),
     #[error("protocol violation: {0}")]

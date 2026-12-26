@@ -1506,3 +1506,92 @@ async fn a_device_is_reached_as_soon_as_that_is_possible() {
     })
     .await;
 }
+
+/// Notes what arrived, and of how many chunks, unless it takes forever.
+#[derive(Default)]
+struct Keeper {
+    hangs: bool,
+    asked: std::sync::atomic::AtomicUsize,
+    got: std::sync::Mutex<HashMap<String, usize>>,
+}
+
+#[async_trait]
+impl Changer for Keeper {
+    fn name(&self) -> &str {
+        "keeper"
+    }
+    fn does(&self) -> Does {
+        Does {
+            keep: true,
+            ..Does::default()
+        }
+    }
+    async fn find(&self, chunks: &[[u8; 32]]) -> Result<Vec<bool>> {
+        Ok(vec![false; chunks.len()])
+    }
+    async fn read(&self, _: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    async fn stored(&self, file: &Path, chunks: &[(u64, u32, [u8; 32])]) -> Result<()> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        if self.hangs {
+            std::future::pending::<()>().await;
+        }
+        let name = file.file_name().unwrap().to_str().unwrap().to_string();
+        self.got.lock().unwrap().insert(name, chunks.len());
+        Ok(())
+    }
+}
+
+/// Modules hear of every file that arrives: also of those of a part, which is
+/// gone as soon as the next one comes, and if FileShare ends in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn modules_get_all_that_arrived() {
+    let (net, disc) = (MemNetwork::new(), MemDiscovery::default());
+    let a = custom_peer(&net, &disc, "a", |c| c.part_list = 400).await;
+    let mut b = custom_peer(&net, &disc, "b", |c| c.part_list = 400).await;
+    let src = a.dir.join("many");
+    std::fs::create_dir_all(&src).unwrap();
+    let mut files = HashMap::new();
+    for n in 1..40usize {
+        std::fs::write(src.join(n.to_string()), vec![n as u8; n * 1000]).unwrap();
+        files.insert(n.to_string(), (n * 1000).div_ceil(4096));
+    }
+    let until = async |what: &str, so: &dyn Fn() -> bool| {
+        for _ in 0..500 {
+            if so() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{what}");
+    };
+    let done = |t: &TransferSummary| t.status == Status::Completed;
+    let keeper = Arc::new(Keeper::default());
+    b.node.changers().add(keeper.clone());
+    let id = offer_and_accept(&a, &b, &src).await;
+    wait(&b.node, id, 30, "complete", done).await;
+    until("all of them", &|| keeper.got.lock().unwrap().len() == 39).await;
+    assert_eq!(*keeper.got.lock().unwrap(), files);
+
+    let keeper = Arc::new(Keeper {
+        hangs: true,
+        ..Keeper::default()
+    });
+    b.node.changers().add(keeper.clone());
+    let id = offer_and_accept(&a, &b, &src.join("39")).await;
+    wait(&b.node, id, 30, "complete", done).await;
+    until("asked", &|| keeper.asked.load(Ordering::Relaxed) == 1).await;
+    for again in [true, false] {
+        b.restart(&net, &disc).await;
+        let keeper = Arc::new(Keeper::default());
+        b.node.changers().add(keeper.clone());
+        if again {
+            until("again", &|| !keeper.got.lock().unwrap().is_empty()).await;
+            assert_eq!(keeper.got.lock().unwrap()["39"], files["39"]);
+        } else {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(keeper.asked.load(Ordering::Relaxed), 0);
+        }
+    }
+}

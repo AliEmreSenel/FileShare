@@ -26,7 +26,7 @@ use std::{
 pub struct HashProgress {
     /// Bytes read so far, all files together.
     pub bytes: AtomicU64,
-    /// Files finished; also the index of the one being read.
+    /// Files finished, which is about how far in the list it is.
     pub files_done: AtomicU32,
     /// Set to stop: reading fails with [`Error::Cancelled`].
     pub cancel: AtomicBool,
