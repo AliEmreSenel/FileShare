@@ -18,10 +18,11 @@ use std::{
         Arc,
     },
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::UdpSocket,
     time::{sleep, timeout},
 };
 
@@ -171,6 +172,73 @@ async fn transfer(drop_first: bool) {
     })
     .await
     .expect("loopback transfer timed out");
+}
+
+/// Where some adapter leads nowhere, some ways to reach a device are found
+/// late or never. Nobody waits for them, and the other device hears of them.
+#[tokio::test]
+async fn ways_found_late_hold_up_nothing() {
+    let (url, hub) = common::hub().await;
+    let stun = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let device = async |silent: bool| {
+        let me = Identity::generate();
+        let client = RendezvousClient::connect(&url, me.clone()).await.unwrap();
+        let server = match silent {
+            true => "127.0.0.1:9".into(),
+            false => stun.local_addr().unwrap().to_string(),
+        };
+        let config = Config {
+            bind: vec!["127.0.0.1:0".parse().unwrap()],
+            stun_servers: vec![format!("stun:{server}")],
+            ..Config::default()
+        };
+        let rtc = WebRtcTransport::new(me.peer_id(), vec![client.clone()], config).unwrap();
+        (rtc, client)
+    };
+
+    let (a, _) = device(true).await;
+    let (b, _) = device(true).await;
+    let mut incoming = b.listen().await.unwrap();
+    let (to, start) = (b.addresses().remove(0), Instant::now());
+    let (out, came) = tokio::join!(a.dial(&to), incoming.accept());
+    assert!(out.is_ok() && came.is_ok());
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(2), "{took:?}");
+
+    // Someone who only listens, and a server that takes its time.
+    let ((a, _), (b, listens)) = (device(false).await, device(true).await);
+    let mut signals = listens.signals();
+    let to = b.addresses().remove(0);
+    drop(b);
+    let dial = tokio::spawn(async move { a.dial(&to).await.map(drop) });
+    let offer = signals.recv().await.unwrap().1["signal"]["offer"].take();
+    let offer = offer["sdp"].as_str().unwrap().to_owned();
+    assert!(offer.contains("typ host") && !offer.contains("typ srflx"));
+    let mut asked = [0; 128];
+    let (_, from) = stun.recv_from(&mut asked).await.unwrap();
+    let mut says = vec![1, 1, 0, 12];
+    says.extend(&asked[4..20]);
+    // The address 192.0.2.7:4660, as it's written there.
+    says.extend([
+        0,
+        0x20,
+        0,
+        8,
+        0,
+        1,
+        0x33,
+        0x26,
+        192 ^ 0x21,
+        0x12,
+        2 ^ 0xa4,
+        7 ^ 0x42,
+    ]);
+    stun.send_to(&says, from).await.unwrap();
+    let late = signals.recv().await.unwrap().1["signal"]["candidate"].take();
+    let late = late["ice"]["candidate"].as_str().unwrap();
+    assert!(late.contains("192.0.2.7 4660 typ srflx"), "{late}");
+    dial.abort();
+    hub.abort();
 }
 
 struct DropFirst {

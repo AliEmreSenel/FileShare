@@ -17,6 +17,13 @@
   export let speed = 0;
 
   let selected: Record<number, boolean> = Object.fromEntries(offer.files.map((f) => [f.index, true]));
+  // Thousands of rows would take the window seconds each time. Those that
+  // failed come first then.
+  let most = 200;
+  $: rows =
+    offer.files.length > most
+      ? [...offer.files].sort((a, b) => Number(!!b.failed) - Number(!!a.failed)).slice(0, most)
+      : offer.files;
   let destDir = offer.dest_dir || defaultDownloadDir;
   let showWords = false;
 
@@ -90,11 +97,11 @@
   {/if}
 
   <h3 class="group-title">
-    {offer.files.length} {offer.files.length === 1 ? 'file' : 'files'} · {formatBytes(offer.bytes_total)}
+    {offer.files.length.toLocaleString()} {offer.files.length === 1 ? 'file' : 'files'} · {formatBytes(offer.bytes_total)}
     {#if !deciding}· {info.label}{/if}
   </h3>
   <div class="group files">
-    {#each offer.files as f (f.index)}
+    {#each rows as f (f.index)}
       <label class="cell">
         <Icon name="file" size={18} />
         <span class="cell-main">
@@ -132,6 +139,11 @@
         {/if}
       </label>
     {/each}
+    {#if offer.files.length > rows.length}
+      <button type="button" class="cell more" onclick={() => (most *= 2)}>
+        Show more. These are {rows.length.toLocaleString()} of {offer.files.length.toLocaleString()} files.
+      </button>
+    {/if}
   </div>
   {#if canOpen && !isWeb && firstSaved}
     <button type="button" class="btn plain reveal" onclick={() => openFile(firstSaved!, true)}>

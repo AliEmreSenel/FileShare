@@ -35,7 +35,7 @@ export interface Message {
 }
 
 /** The program's memory, in pages of 64 KiB, as .cargo/config.toml has it. */
-export const MEMORY = { initial: 512, maximum: 8192, shared: true } as const;
+export const MEMORY = { initial: 8192, maximum: 8192, shared: true } as const;
 
 /** What a thread needs to run a part of the program. */
 export interface ThreadStart {

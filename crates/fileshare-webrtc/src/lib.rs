@@ -5,6 +5,8 @@ mod ice;
 #[cfg(not(target_os = "wasi"))]
 mod native;
 pub mod peer;
+#[cfg(not(target_os = "wasi"))]
+mod runtime;
 mod signal;
 mod stream;
 
@@ -24,7 +26,7 @@ use fileshare_core::{
 };
 use fileshare_rendezvous::client::RendezvousClient;
 use peer::Peer;
-use signal::{Description, Signal, MAX_CANDIDATES};
+use signal::{Candidate, Description, Signal, MAX_CANDIDATES};
 use std::{
     collections::{hash_map::Entry, HashMap},
     net::SocketAddr,
@@ -32,15 +34,18 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{mpsc, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, Semaphore},
     task::AbortHandle,
     time::timeout,
 };
 const SCHEME: &str = "webrtc";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
-/// How long to look for ways to reach us before saying which there are.
-pub const GATHER_TIMEOUT: Duration = Duration::from_millis(2400);
-const MAX_LINKS: usize = 32;
+/// How long to look for ways to reach us before saying which there are. Most
+/// are known at once. The others, which can take seconds where some adapter
+/// leads nowhere, are said when they're found.
+pub const GATHER: Duration = Duration::from_millis(100);
+/// How many connections are made at the same time. Others wait.
+const MAX_CONNECTING: usize = 32;
 const MAX_INCOMING: usize = 16;
 
 #[derive(Clone)]
@@ -143,7 +148,7 @@ impl WebRtcTransport {
             servers,
             incoming: Mutex::new(None),
             routes: Mutex::new(HashMap::new()),
-            permits: Arc::new(Semaphore::new(MAX_LINKS)),
+            permits: Arc::new(Semaphore::new(MAX_CONNECTING)),
             readers: Mutex::new(Vec::new()),
         });
         for (index, server) in inner.servers.iter().enumerate() {
@@ -217,7 +222,9 @@ impl Inner {
             };
             let inner = self.clone();
             tokio::spawn(async move {
-                match inner.connect(permit, route, rx, Some(offer)).await {
+                let made = inner.connect(route, rx, Some(offer)).await;
+                drop(permit);
+                match made {
                     Ok(link) => {
                         delivery.send(link);
                     }
@@ -231,7 +238,6 @@ impl Inner {
 
     async fn connect(
         &self,
-        permit: OwnedSemaphorePermit,
         route: Route,
         signals: mpsc::Receiver<Signal>,
         offer: Option<Description>,
@@ -259,7 +265,7 @@ impl Inner {
             via: None,
         };
         Ok(Link {
-            io: Box::new(stream::attach(peer, permit)),
+            io: Box::new(stream::attach(peer)),
             info,
         })
     }
@@ -315,6 +321,12 @@ async fn negotiate(
                 Some(_) => {}
                 None => return Err(Error::Closed),
             },
+            ice = peer.found() => {
+                let id = key.id.clone();
+                if let Ok(signal) = Signal::Candidate(Candidate { id, ice }).encode() {
+                    server.client.send_signal(key.peer, signal).await?;
+                }
+            }
             relayed = &mut opened => return relayed,
         }
     }
@@ -350,12 +362,7 @@ impl Transport for WebRtcTransport {
             .ok_or_else(|| {
                 Error::NotFound("no configured WebRTC rendezvous for this address".into())
             })?;
-        let permit = self
-            .0
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::Other("WebRTC connection limit reached".into()))?;
+        let _turn = self.0.permits.acquire().await;
         let mut id = [0; 16];
         getrandom::fill(&mut id).map_err(|err| Error::Other(err.to_string()))?;
         let (route, rx) = self.0.register(Key {
@@ -363,7 +370,7 @@ impl Transport for WebRtcTransport {
             peer,
             id: hex::encode(id),
         })?;
-        self.0.connect(permit, route, rx, None).await
+        self.0.connect(route, rx, None).await
     }
 
     /// A dial takes messages through a server and several sockets, so not

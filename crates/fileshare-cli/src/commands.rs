@@ -427,6 +427,12 @@ pub enum Switch {
 }
 
 pub async fn run(cli: Cli) -> Result<(), String> {
+    // `fsh ls | head` ends quietly once nobody reads on.
+    #[cfg(unix)]
+    // SAFETY: restores the default action; no handler of ours is involved.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let json_mode = cli.json;
     match execute(cli).await {
         Ok(()) => Ok(()),
@@ -1912,15 +1918,11 @@ fn transfer_pb_msg(t: &TransferSummary) -> String {
 
 fn parse_transfer_id(s: &str) -> Result<TransferId, String> {
     let trimmed = s.trim();
-    if trimmed.len() == 36 && trimmed.chars().filter(|&c| c == '-').count() == 4 {
-        let compact: String = trimmed.chars().filter(|&c| c != '-').collect();
-        return compact
-            .parse::<TransferId>()
-            .map_err(|e| format!("invalid transfer id {s:?}: {e}"));
-    }
-    trimmed
-        .parse::<TransferId>()
-        .map_err(|e| format!("invalid transfer id {s:?}: {e}"))
+    let id = match trimmed.len() == 36 && trimmed.matches('-').count() == 4 {
+        true => trimmed.replace('-', "").parse(),
+        false => trimmed.parse(),
+    };
+    id.map_err(|_| format!("{s:?} isn't the ID of a transfer: `fsh ls` shows them."))
 }
 
 fn parse_peer_id(s: &str) -> Result<PeerId, String> {
@@ -1942,7 +1944,12 @@ fn absolutize_path(p: PathBuf) -> Result<PathBuf, String> {
 fn resolve_abs_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     paths
         .iter()
-        .map(|p| std::fs::canonicalize(p).map_err(|e| format!("invalid path {}: {e}", p.display())))
+        .map(|p| {
+            std::fs::canonicalize(p).map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => format!("There's nothing at {}.", p.display()),
+                _ => format!("Can't open {}: {e}", p.display()),
+            })
+        })
         .collect()
 }
 

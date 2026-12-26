@@ -819,7 +819,7 @@ fn put(new: Vec<PathBuf>, files: &mut [PathBuf], out: &Path, dir: &Path) -> Resu
             std::fs::rename(&new, &*old)?;
             continue;
         }
-        let to = place(&new, &old.with_file_name(name), |_| Ok(()))?;
+        let to = place(&new, &old.with_file_name(name))?;
         // Unless the module moved it.
         if old.exists() {
             std::fs::remove_file(&*old)?;
@@ -827,7 +827,7 @@ fn put(new: Vec<PathBuf>, files: &mut [PathBuf], out: &Path, dir: &Path) -> Resu
         *old = to;
     }
     for left in std::fs::read_dir(out)?.flatten() {
-        place(&left.path(), &dir.join(left.file_name()), |_| Ok(()))?;
+        place(&left.path(), &dir.join(left.file_name()))?;
     }
     Ok(())
 }

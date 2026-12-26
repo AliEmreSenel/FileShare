@@ -1220,12 +1220,15 @@ fn a_crowd_of_strangers() {
             Crowd::OffersALot => assert!(last.1 > MAX_STRANGERS_OFFER * 3 / 4, "{last:?}"),
             _ => assert!(last.0 > MAX_STRANGERS / 2, "{last:?}"),
         }
-        // None of it is taken from the user's friends.
-        let theirs = offers(&friend, 20, 1);
+        // None of it is taken from the user's friends. They can offer more than
+        // anyone looks through, but not without end.
+        let theirs = offers(&friend, 1000, 1);
         connect(&d.node, friend.peer_id(), theirs, None, Duration::ZERO);
         wait();
         assert!(d.node.is_connected(&friend.peer_id()));
-        assert_eq!(waiting(&d, Some(friend.peer_id())).0, 16);
+        let (count, bytes) = waiting(&d, Some(friend.peer_id()));
+        let room = MAX_WAITING_OFFERS - bytes - count * KEPT_OF_OFFER;
+        assert!(count > 900 && room < 2 * KEPT_OF_OFFER, "{count} {bytes}");
     }
 }
 

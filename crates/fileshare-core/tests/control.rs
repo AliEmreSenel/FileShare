@@ -5,7 +5,7 @@ use fileshare_core::{
     discovery::MemDiscovery,
     engine::{AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions, TransferSummary},
     manifest::TransferId,
-    store::{FilePriority, RateLimits, Status},
+    store::{Bitmap, FilePriority, FsStore, RateLimits, StateStore, Status},
     transport::MemNetwork,
     wire::PauseWhy,
     Identity,
@@ -595,6 +595,40 @@ async fn damaged_staging_data_is_found_and_refetched_after_restart() {
     check_received(&b, &files);
 }
 
+/// A small file can be all there, but not in its place yet, when FileShare
+/// ends. Then it gets there after the restart, if it's still what was sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn small_files_that_were_all_there_are_finished_after_a_restart() {
+    let (net, disc, a, mut b, src, files) = setup(&[("good", 1000), ("damaged", 1000)]).await;
+    let id = offer(&a, &b, &src).await;
+    a.node.pause(id).unwrap();
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    b.node.shutdown();
+    let state = FsStore::open(b.dir.join("state")).unwrap();
+    let staged = b.dir.join(format!("downloads/.fileshare-{id}"));
+    std::fs::create_dir_all(&staged).unwrap();
+    let mut there = Bitmap::new(1);
+    there.set(0);
+    for file in 0..2 {
+        let t = a.node.transfer(&id).unwrap();
+        let (_, data) = files
+            .iter()
+            .find(|f| f.0 == t.files[file as usize].path)
+            .unwrap();
+        let data = match t.files[file as usize].path.contains("good") {
+            true => data.clone(),
+            false => vec![1; data.len()],
+        };
+        std::fs::write(staged.join(format!("{file}.part")), data).unwrap();
+        state.save_bitmap(&id, file, &there).unwrap();
+    }
+    b.restart(&net, &disc).await;
+    a.node.resume(id).unwrap();
+    let done = |t: &TransferSummary| t.status == Status::Completed;
+    wait(&b.node, id, 10, "complete", done).await;
+    check_received(&b, &files);
+}
+
 /// Restart, kill and restart again many times at random points: the result
 /// is always exact and nothing is downloaded twice under another name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -842,6 +876,40 @@ async fn a_send_still_being_prepared_starts_over_after_a_restart() {
         t.status == Status::Completed
     })
     .await;
+    check_received(&b, &files);
+}
+
+/// What a send that starts over doesn't find any more is named, and can be
+/// sent once it's back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_that_are_gone_after_a_restart_are_named() {
+    let (net, disc, mut a, b, src, files) = setup(&[("one.bin", 3_000_000)]).await;
+    let sent = a
+        .node
+        .start_send(b.node.peer_id(), vec![src.clone()], SendOptions::default());
+    let id = sent.await.unwrap();
+    a.node.shutdown();
+    let away = src.with_file_name("away");
+    std::fs::rename(&src, &away).unwrap();
+    a.restart(&net, &disc).await;
+    let failed = |t: &TransferSummary| matches!(t.status, Status::Failed { .. });
+    let t = wait(&a.node, id, 30, "failed", failed).await;
+    let name = src.file_name().unwrap().to_str().unwrap();
+    assert_eq!(t.files[0].path, name);
+    let Status::Failed { reason } = t.status else {
+        unreachable!()
+    };
+    assert!(
+        reason.contains(name) && !reason.contains("os error"),
+        "{reason}"
+    );
+    std::fs::rename(&away, &src).unwrap();
+    a.node.retry(id).unwrap();
+    let asked = |t: &TransferSummary| t.status == Status::AwaitingDecision;
+    wait(&b.node, id, 30, "offered", asked).await;
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    let done = |t: &TransferSummary| t.status == Status::Completed;
+    wait(&b.node, id, 30, "complete", done).await;
     check_received(&b, &files);
 }
 

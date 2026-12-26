@@ -48,6 +48,12 @@ pub async fn connect_or_embedded(
                     endpoint,
                 });
             }
+            // Told where it runs: never act as someone else instead.
+            Err(e) if e.is_not_running() && socket.is_some() => {
+                return Err(IpcError::Protocol(format!(
+                    "FileShare isn't running at {endpoint}."
+                )));
+            }
             Err(e) if e.is_not_running() => {}
             Err(e) => return Err(e),
         }

@@ -20,6 +20,7 @@ url.workspace = true
 
 # A browser makes its connections itself (src/peer.rs).
 [target.'cfg(not(target_os = "wasi"))'.dependencies]
+socket2.workspace = true
 webrtc = "0.21"
 
 [dev-dependencies]

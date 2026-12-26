@@ -14,9 +14,11 @@ pub const PACKET: usize = 16 * 1024;
 /// beforehand, reliable and in order.
 #[async_trait]
 pub trait Peer: Send + Sync {
-    /// Our side of it, once it has the ways to reach us: an answer to `offer`,
-    /// or an offer.
+    /// Our side of it, with the ways to reach us that are found within
+    /// [`crate::GATHER`]: an answer to `offer`, or an offer.
     async fn describe(&self, offer: Option<String>) -> Result<String>;
+    /// The next way to reach us that's found after that, if there's one yet.
+    async fn found(&self) -> Ice;
     async fn answered(&self, answer: String) -> Result<()>;
     /// Another way to reach the other side.
     async fn candidate(&self, ice: Ice) -> Result<()>;

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import { plain } from './lib/format';
   import Avatar from './components/Avatar.svelte';
   import Icon from './components/Icon.svelte';
   import DropTray from './components/DropTray.svelte';
@@ -21,7 +22,6 @@
     api,
     baseName,
     canPickFolder,
-    isWeb,
     listenBackendEvents,
     listenConnection,
     listenDeepLinks,
@@ -198,6 +198,26 @@
     sample(t.id, t.bytes_done);
   }
 
+  // Which of its files are there by now. With many it takes a while to tell,
+  // and small ones come hundreds at a time: one look for all of them, and
+  // ten times as long nothing.
+  const looking = new Map<string, boolean>();
+  async function refresh(id: string) {
+    if (looking.has(id)) {
+      looking.set(id, true);
+      return;
+    }
+    let took = 30;
+    do {
+      looking.set(id, false);
+      await new Promise((done) => setTimeout(done, took * 10));
+      const began = performance.now();
+      await api.getTransfer(id).then(upsert).catch(() => {});
+      took = performance.now() - began;
+    } while (looking.get(id));
+    looking.delete(id);
+  }
+
   function sample(id: string, bytes: number) {
     const now = Date.now();
     const prev = speeds[id];
@@ -240,7 +260,7 @@
         sample(ev.id, ev.bytes_done);
         break;
       case 'file_completed':
-        void api.getTransfer(ev.id).then(upsert).catch(() => {});
+        void refresh(ev.id);
         break;
       case 'session_up':
         online = new Set(online).add(ev.peer);
@@ -259,7 +279,7 @@
         break;
       }
       case 'warning':
-        notify('info', ev.message);
+        notify('info', plain(ev.message));
         if (ev.peer) void loadPeers();
         break;
       case 'code_used':
@@ -303,7 +323,8 @@
         api.listTransfers(),
       ]);
     } catch (e) {
-      notify('error', `FileShare is not running: ${String(e)}`);
+      // Unless the line at the top says it.
+      if (!connection) notify('error', `FileShare is not running: ${String(e)}`);
     }
     nearby = await api.listNearbyPeers().catch(() => []);
     await loadModules();
@@ -390,13 +411,18 @@
   async function handleLink(uri: string) {
     const offer = uri.match(/^fileshare:\/\/offer\/([^/?#]+)/)?.[1];
     if (offer) return openOffer(offer);
+    notify('info', 'Adding who that code is from…');
     try {
-      await api.importQr(uri);
+      await api.addBy(uri);
       await loadPeers();
       notify('success', 'Contact added.');
     } catch (e) {
-      notify('error', `Could not open link: ${String(e)}`);
+      notify('error', `Couldn't add who that code is from: ${String(e)}`);
     }
+  }
+
+  async function openLinks() {
+    for (const uri of await api.takePendingDeepLinks().catch(() => [])) void handleLink(uri);
   }
 
   function personAt(pos: { x: number; y: number }): string | null {
@@ -434,12 +460,13 @@
     } catch {
       onboarding = false;
     }
-    for (const uri of await api.takePendingDeepLinks().catch(() => [])) await handleLink(uri);
-    await openShared();
 
     unsubs.push(await listenBackendEvents(onEvent));
-    unsubs.push(await listenDeepLinks((uri) => void handleLink(uri)));
-    unsubs.push(await listenShared(() => void openShared()));
+    unsubs.push(await listenDeepLinks(openLinks));
+    unsubs.push(await listenShared(openShared));
+    // What came before anyone listened.
+    void openLinks();
+    void openShared();
     unsubs.push(await listenTraySend(() => void pickAndSend(null)));
     unsubs.push(await listenOpenOffer((id) => void openOffer(id)));
     unsubs.push(
@@ -535,8 +562,8 @@
       {:else if connection === 'elsewhere'}
         <span>FileShare is open in another tab. Files you're sending from there stop if you use it here.</span>
         <button type="button" class="btn" onclick={() => void api.restartApp()}>Use it here</button>
-      {:else if isWeb}
-        <span>FileShare stopped.</span>
+      {:else if typeof connection === 'object'}
+        <span>{connection.stopped}</span>
         <button type="button" class="btn" onclick={() => void api.restartApp()}>Reload</button>
       {:else}
         <span>FileShare's background service stopped and couldn't be started again.</span>

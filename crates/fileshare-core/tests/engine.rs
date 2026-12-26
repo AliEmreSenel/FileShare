@@ -297,11 +297,17 @@ async fn either_side_can_pause_and_resume() {
         t.paused_remote
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let p1 = b.node.transfer(&id).unwrap().bytes_done;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let p2 = b.node.transfer(&id).unwrap().bytes_done;
-    assert_eq!(p1, p2, "progress while paused");
+    // What was on its way still arrives.
+    let mut p2 = 0;
+    for _ in 0..20 {
+        let p1 = std::mem::replace(&mut p2, b.node.transfer(&id).unwrap().bytes_done);
+        if p1 == p2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let paused = b.node.transfer(&id).unwrap();
+    assert!(paused.bytes_done == p2 && p2 < paused.bytes_total);
     // Sender also pauses; receiver resuming alone must not restart it.
     a.node.pause(id).unwrap();
     b.node.resume(id).unwrap();

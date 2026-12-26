@@ -56,6 +56,8 @@ class Running {
   private questions = new Map<number, Question>();
   private next = 1;
   private peers = new Map<number, Peer>();
+  /** Why it runs no more. */
+  private over: string | null = null;
   readonly started: Promise<void>;
 
   constructor(private onCrash: (why: string) => void) {
@@ -91,6 +93,7 @@ class Running {
   }
 
   stop(why: string) {
+    this.over = why;
     this.engine.terminate();
     for (const peer of this.peers.values()) peer.stop();
     for (const { reject } of this.questions.values()) reject(new Error(why));
@@ -99,13 +102,16 @@ class Running {
   }
 
   private crashed(why: string) {
-    console.error(`FileShare stopped: ${why}`);
-    this.stop(`FileShare stopped: ${why}`);
+    if (this.over) return;
+    why = `FileShare stopped: ${why}`;
+    console.error(why);
+    this.stop(why);
     this.onCrash(why);
   }
 
   private ask(how: (id: number) => void) {
     return new Promise((resolve, reject) => {
+      if (this.over) return reject(new Error(this.over));
       const id = this.next++;
       this.questions.set(id, { resolve, reject });
       how(id);
@@ -176,6 +182,16 @@ async function call<T>(name: string, args: object = {}): Promise<T> {
 }
 
 async function start(): Promise<Running> {
+  try {
+    return await run();
+  } catch (e) {
+    const why = e instanceof Error ? e.message : String(e);
+    if (typeof connection === 'string') emit('connection', { stopped: `FileShare can't run here. ${why}` });
+    throw e;
+  }
+}
+
+async function run(): Promise<Running> {
   if (!globalThis.crossOriginIsolated || !navigator.storage?.getDirectory || !navigator.locks) {
     throw new Error(
       isSecureContext
@@ -184,7 +200,7 @@ async function start(): Promise<Running> {
     );
   }
   await onlyTab();
-  const it = new Running(() => emit('connection', 'unavailable'));
+  const it = new Running((stopped) => emit('connection', { stopped }));
   await it.started;
   void handOver(it);
   if (connection !== 'back') emit('connection', 'back');
@@ -406,9 +422,8 @@ export const host: Host = {
   listenBackendEvents: listen('event'),
   listenConnection: listen('connection'),
   listenDeepLinks: async (cb) => {
-    const on = () => takeLink().forEach(cb);
-    window.addEventListener('hashchange', on);
-    return () => window.removeEventListener('hashchange', on);
+    window.addEventListener('hashchange', cb);
+    return () => window.removeEventListener('hashchange', cb);
   },
   // Sharing opens the page anew.
   listenShared: never,

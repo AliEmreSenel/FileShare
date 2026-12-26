@@ -119,6 +119,10 @@ export interface PathBadge {
   detail: string;
 }
 
+/** What went wrong, without the words that are for whoever wrote the program. */
+export const plain = (why: string) =>
+  why.replace(/^Error: /, '').replace(/\b(malformed message|protocol violation|invalid params|not found|json error): /gi, '');
+
 export function transportName(transport: string): string {
   return transport === 'ble' ? 'Bluetooth' : transport.toUpperCase();
 }
@@ -177,7 +181,7 @@ export function getStatusInfo(
       tone: 'danger',
       isTerminal: true,
       isPaused: false,
-      reason: status.Rejected.reason,
+      reason: status.Rejected.reason && plain(status.Rejected.reason),
     };
   }
   if (typeof status === 'object' && 'Cancelled' in status) {
@@ -186,7 +190,7 @@ export function getStatusInfo(
       tone: 'neutral',
       isTerminal: true,
       isPaused: false,
-      reason: status.Cancelled.reason,
+      reason: status.Cancelled.reason && plain(status.Cancelled.reason),
     };
   }
   if (typeof status === 'object' && 'Failed' in status) {
@@ -195,7 +199,7 @@ export function getStatusInfo(
       tone: 'danger',
       isTerminal: true,
       isPaused: false,
-      reason: status.Failed.reason,
+      reason: plain(status.Failed.reason),
     };
   }
   if (status === 'AwaitingDecision') {

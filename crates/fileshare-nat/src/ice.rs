@@ -185,11 +185,7 @@ impl IceTransport {
 
     async fn dial_peer(&self, peer: PeerId) -> Result<Link> {
         let state = &self.state;
-        let _budget = state
-            .budget
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::protocol("ICE dial limit"))?;
+        let _turn = state.budget.acquire().await;
         let id = random()?;
         let key = random()?;
         let (gathered, relay) = state.gather().await?;

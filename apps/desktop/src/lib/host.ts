@@ -37,7 +37,8 @@ export interface Host {
   listenBackendEvents(cb: (ev: BackendEvent) => void): Promise<Unlisten>;
   /** FileShare itself was lost, came back, or is gone. */
   listenConnection(cb: (state: ConnectionState) => void): Promise<Unlisten>;
-  listenDeepLinks(cb: (uri: string) => void): Promise<Unlisten>;
+  /** Links wait in `takeLinks`. */
+  listenDeepLinks(cb: () => void): Promise<Unlisten>;
   /** Files shared with the app while it runs (Open with, share sheet, Send to). */
   listenShared(cb: () => void): Promise<Unlisten>;
   listenTraySend(cb: () => void): Promise<Unlisten>;

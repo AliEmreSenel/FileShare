@@ -1,6 +1,8 @@
 // What the app asks FileShare for. The program behind it is the same
 // everywhere; how it's reached, and what the system can do, is in `host`.
 import { host } from '$host';
+import { plain } from './format';
+import { parseScanned, type Scanned } from './qr';
 import type {
   ActivitySnapshot,
   AppConfig,
@@ -24,7 +26,10 @@ import type {
   TransferSummary,
 } from './types';
 
-const { call } = host;
+const call = <T>(command: string, args?: Record<string, unknown>) =>
+  host.call<T>(command, args).catch((e) => {
+    throw plain(String(e));
+  });
 const callExt = <T = unknown>(method: string, params: Record<string, unknown> = {}) =>
   call<T>('call_ext', { method, params });
 
@@ -86,9 +91,15 @@ export const api = {
   peerSas: (peer: string) => call<string>('peer_sas', { peer }),
   createCode: (ttlSecs?: number | null) =>
     call<CodeWithQr>('create_code', { ttlSecs: ttlSecs ?? null }),
-  pairCode: (code: string) => call<string>('pair_code', { code }),
+  /** Add who a link or code is from: opened, typed or scanned. */
+  addBy: async (from: string | Scanned) => {
+    const it = typeof from === 'string' ? parseScanned(from) : from;
+    if (!it) throw "That isn't a FileShare code or link.";
+    // A link with address hints pairs through them; a bare code through the
+    // rendezvous server.
+    return it.uri ? call<string>('import_qr', { uri: it.uri }) : call<string>('pair_code', { code: (it as { code: string }).code });
+  },
   myQr: () => call<QrPayload>('my_qr'),
-  importQr: (uri: string) => call<string>('import_qr', { uri }),
   getConfig: () => call<AppConfig>('get_config'),
   setConfig: (key: string, value: unknown) =>
     call<AppConfig>('set_config', { key, value }),

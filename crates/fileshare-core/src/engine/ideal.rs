@@ -23,6 +23,7 @@ struct Saved {
     maps: BTreeMap<(TransferId, u32), Vec<(u32, Hash)>>,
     bitmaps: BTreeMap<(TransferId, u32), Bitmap>,
     peers: Vec<PeerEntry>,
+    sending: BTreeMap<TransferId, PendingSend>,
 }
 
 #[derive(Default, Clone)]
@@ -96,8 +97,14 @@ impl StateStore for MemStore {
     fn load_peers(&self) -> Result<Vec<PeerEntry>> {
         Ok(self.0.lock().unwrap().peers.clone())
     }
-    fn save_pending_send(&self, _: &PendingSend) -> Result<()> {
-        Ok(())
+    fn save_pending_send(&self, p: &PendingSend) -> Result<()> {
+        self.write(|s| _ = s.sending.insert(p.id, p.clone()))
+    }
+    fn load_pending_sends(&self) -> Result<Vec<PendingSend>> {
+        Ok(self.0.lock().unwrap().sending.values().cloned().collect())
+    }
+    fn delete_pending_send(&self, id: &TransferId) -> Result<()> {
+        self.write(|s| _ = s.sending.remove(id))
     }
 }
 
@@ -354,18 +361,19 @@ impl Device {
             }
             end.said.extend(said);
         }
+        let st = self.node.inner.st.lock().unwrap();
         // How fast one was before doesn't matter here.
-        for s in self
-            .node
-            .inner
-            .st
-            .lock()
-            .unwrap()
-            .sessions
-            .values()
-            .flatten()
-        {
+        for s in st.sessions.values().flatten() {
             *s.speed.lock().unwrap() = Default::default();
+        }
+        // With thousands of files, saving each would take minutes.
+        for t in st.transfers.values() {
+            let mut files = t.files.iter().zip(&t.rec.finished);
+            let saves =
+                files.any(|(f, at)| at.is_some() && f.as_ref().is_some_and(|f| f.dirty > 0));
+            assert!(!saves, "there's more to save of a file that's in its place");
+            let known = t.open.as_ref().is_none_or(|open| *open == t.to_get());
+            assert!(known, "it looks for the wrong files");
         }
     }
 
@@ -1401,6 +1409,41 @@ fn two_ways() {
     explore_over(true, &[SMALL], &what);
     let what = [Accept, Pause(From), Pause(To), Resume(From), Resume(To)];
     explore_over(true, &[SMALL], &what);
+    explore_over(true, &[SMALL, SMALL], &[Accept, Cancel(From)]);
+}
+
+/// The sender dies while it gets files ready. They're either not sent, which
+/// its user can see, or it starts over and has all that's needed to send them.
+#[test]
+fn dying_before_the_offer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let survived = (1..).find(|&dies| {
+        let mut world = World::new(tmp.path().join(dies.to_string()), &[LARGE]);
+        let (to, file) = (world.to.id.peer_id(), world.last().1.to_path_buf());
+        let died = world.dies(From, dies, |w| {
+            let node = w.from.node.clone();
+            let sent = node.send(to, vec![file], SendOptions::default());
+            w.rt.block_on(sent).unwrap();
+        });
+        let node = world.from.node.clone();
+        world.rt.block_on(async {
+            node.resume_pending_sends();
+            while !node.inner.st.lock().unwrap().preparing.is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        let store = world.from.store.clone();
+        assert!(store.load_pending_sends().unwrap().is_empty());
+        let mut st = node.inner.st.lock().unwrap();
+        // The one of this world, and this one unless nothing was saved of it.
+        assert_eq!(st.transfers.len(), 1 + usize::from(dies > 1), "{dies}");
+        for t in st.transfers.values_mut() {
+            assert_eq!(t.rec.status, Status::Offered);
+            assert_eq!(t.sender_hashes(0, &store).unwrap().len(), 2, "{dies}");
+        }
+        !died
+    });
+    assert!(survived > Some(4), "{survived:?}");
 }
 
 /// What comes through a mailbox has everything with it, and its sender may be

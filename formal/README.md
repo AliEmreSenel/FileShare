@@ -64,20 +64,25 @@ wanted to:
 * Both agree on how it ended, which files are there, and who paused it.
 * No parts of files are left lying around.
 
+In between, what the engine remembers to be quick is what it would find by
+looking, and there's nothing left to save of a file that's in its place.
+
 | Goes through | States |
 | --- | --- |
-| Accept, decline, cancel, remove, on both sides, with crashes | 4,595 |
-| Pause and resume on both sides, metered networks, with crashes | 48,612 |
-| Files that disappear and come back, retry, with crashes | 25,669 |
-| Two files, of which some can fail or not be wanted | 14,038 |
-| A file of two chunks and a full disk | 17,746 |
+| Accept, decline, cancel, remove, on both sides, with crashes | 5,424 |
+| Pause and resume on both sides, metered networks, with crashes | 56,871 |
+| Files that disappear and come back, retry, with crashes | 28,351 |
+| Two files, of which some can fail or not be wanted | 24,263 |
+| A file of two chunks and a full disk | 19,377 |
 | An empty file | 869 |
 | The same over two connections at once, where one's messages overtake the other's | 174,600 |
+| Two files over two connections, and cancelling | 49,193 |
 
 Limits: one transfer of one or two files. Users do something only while no more
 than two messages of either side are on their way, or one with two connections.
-A test also goes through a transfer that comes through the mailbox, with a
-crash at every write.
+Tests also go through what comes before and beside that, with a crash at every
+write: the sender getting the files ready, which it then either offers or has
+never heard of, and a transfer that comes through the mailbox.
 
 ## A device that says anything
 
@@ -99,8 +104,8 @@ state:
 
 | Goes through | States | Things said or done in them |
 | --- | --- | --- |
-| It offers a file in two chunks of the same length, and a small one | 12,572 | 5.4 million |
-| The same with chunks of any length, and pauses | 53,653 | 22.5 million |
+| It offers a file in two chunks of the same length, and a small one | 32,520 | 13.8 million |
+| The same with chunks of any length, and pauses | 137,925 | 57.7 million |
 | It's offered some | 15,965 | 6.5 million |
 
 Other tests see to what only shows in large numbers: a peer that asks for a lot

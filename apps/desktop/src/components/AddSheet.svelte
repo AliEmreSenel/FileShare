@@ -38,20 +38,17 @@
     nearbyTimer = null;
   }
 
-  // Scanned a QR code: pair by its code, or add the contact card.
-  async function onScanned(s: Scanned) {
+  // Entered or scanned: pair by the code, or add the contact card.
+  async function add(from: string | Scanned) {
     busy = true;
     try {
-      // A link with address hints pairs through them; a bare code through
-      // the rendezvous server.
-      if (s.kind === 'code' && !s.uri) await api.pairCode(s.code);
-      else await api.importQr(s.uri!);
+      await api.addBy(from);
       onNotify('success', 'Contact added.');
       await onAdded();
       onClose();
     } catch (err) {
       onNotify('error', `Could not add: ${String(err)}`);
-      view = 'menu';
+      if (view === 'scan') view = 'menu';
     } finally {
       busy = false;
     }
@@ -100,20 +97,7 @@
   let busy = false;
   async function submitEntry(e: SubmitEvent) {
     e.preventDefault();
-    const raw = entry.trim();
-    if (!raw) return;
-    busy = true;
-    try {
-      if (raw.startsWith('fileshare://')) await api.importQr(raw);
-      else await api.pairCode(raw);
-      onNotify('success', 'Contact added.');
-      await onAdded();
-      onClose();
-    } catch (err) {
-      onNotify('error', `Could not add: ${String(err)}`);
-    } finally {
-      busy = false;
-    }
+    if (entry.trim()) await add(entry);
   }
 
   onDestroy(() => {
@@ -207,7 +191,7 @@
     {#if busy}
       <p class="hint">Adding…</p>
     {:else}
-      <QrScanner onResult={onScanned} />
+      <QrScanner onResult={add} />
     {/if}
   {:else if view === 'nearby'}
     {#if others.length === 0}

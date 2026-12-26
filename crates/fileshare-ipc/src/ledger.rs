@@ -83,7 +83,7 @@ impl Ledger {
         let mut map = self.transfers.lock().unwrap();
         let e = map
             .get_mut(&id)
-            .ok_or_else(|| IpcError::NotFound(format!("transfer {id} not found")))?;
+            .ok_or_else(|| IpcError::NotFound("This transfer isn't there any more.".into()))?;
         f(e)
     }
 
