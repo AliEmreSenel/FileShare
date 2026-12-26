@@ -532,6 +532,48 @@ async fn trusted_contact_auto_accepts_into_its_folder() {
     }
 }
 
+/// All contacts' files are taken if the user wants that: of those who are sure
+/// to be who they say, and not of those the user wants to be asked about.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_of_all_contacts_are_taken_without_asking() {
+    let (_net, _d, a, b, src, _files) = setup().await;
+    let who = a.node.peer_id();
+    b.node.policy().set_accept_from_contacts(true);
+    let mut events = b.node.subscribe();
+    for (verified, own, taken) in [
+        (false, None, false),
+        (true, None, true),
+        (true, Some(false), false),
+        (true, Some(true), true),
+    ] {
+        let set = b.node.set_peer(who, |p| {
+            p.verified = verified;
+            if let Some(own) = own {
+                p.set_accepts(own);
+            }
+        });
+        set.unwrap();
+        let whom = b.node.peer_id();
+        let id = a.node.send(whom, vec![src.clone()], SendOptions::default());
+        let id = id.await.unwrap();
+        let asked = async {
+            loop {
+                match events.recv().await.unwrap() {
+                    Event::OfferReceived { transfer: t } if t.id == id => return true,
+                    Event::TransferUpdated { transfer: t }
+                        if t.id == id && t.status == Status::Completed =>
+                    {
+                        return false
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let asked = tokio::time::timeout(Duration::from_secs(30), asked).await;
+        assert_eq!(asked, Ok(!taken), "verified: {verified}, own: {own:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn source_modified_after_offer_fails_only_that_file() {
     let (_net, _d, a, b, src, files) = setup().await;

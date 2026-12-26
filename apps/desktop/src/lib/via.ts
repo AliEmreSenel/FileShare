@@ -36,13 +36,6 @@ export function transferVia(t: Pick<TransferSummary, 'peer' | 'peer_fingerprint'
   return by ? `FileShare over ${by.name}` : 'FileShare';
 }
 
-/** What the picture of who's on the other end is made from: the same as in the
- * list of people, where a module's are known by their address. */
-export function seedOf(t: Pick<TransferSummary, 'peer' | 'peer_fingerprint'>, modules: Module[]): string {
-  if (isForeign(t)) return t.peer_fingerprint;
-  return linkedBy(t.peer, modules)?.view.people.find((d) => d.peers.includes(t.peer))?.to ?? t.peer;
-}
-
 /** A device that has no name. */
 export const unnamed = (peer: string | null) => `Device ${(peer ?? '').slice(0, 6)}`;
 

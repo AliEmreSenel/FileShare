@@ -9,25 +9,36 @@
 //! through, and the time to pay the debt back is the wait before the next
 //! one. That keeps the long-run rate exact whatever the chunk size.
 
-use crate::{manifest::Shared, store::RateLimits};
+use crate::{manifest::Shared, store::RateLimits, PeerId};
+use async_trait::async_trait;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
     },
     time::Duration,
 };
 use tokio::time::Instant;
 
+/// Knows more than the user's list of contacts about whose a device is.
+#[async_trait]
+pub trait Vouch: Send + Sync {
+    /// Whether what this device sends is to be taken without asking. The user
+    /// isn't asked before this answers.
+    async fn vouches(&self, peer: &PeerId) -> bool;
+}
+
 /// What the whole app has in common: one per process, shared by every node
 /// it runs (one per identity), so app-wide limits hold across all of them.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct SharedPolicy {
     limits: RwLock<RateLimits>,
     /// App-wide upload and download buckets.
     pub(crate) buckets: Mutex<(Bucket, Bucket)>,
     metered: AtomicBool,
     pause_on_metered: AtomicBool,
+    accept_from_contacts: AtomicBool,
+    vouch: OnceLock<Arc<dyn Vouch>>,
     /// The files being read for sends.
     pub(crate) hashing: Shared,
 }
@@ -58,6 +69,22 @@ impl SharedPolicy {
     }
     pub(crate) fn set_pause_on_metered(&self, on: bool) {
         self.pause_on_metered.store(on, Ordering::Relaxed)
+    }
+    pub(crate) fn accept_from_contacts(&self) -> bool {
+        self.accept_from_contacts.load(Ordering::Relaxed)
+    }
+    /// What verified contacts send is accepted without asking, except from
+    /// those the user wants to be asked about. Counts for what's offered from
+    /// now on.
+    pub fn set_accept_from_contacts(&self, on: bool) {
+        self.accept_from_contacts.store(on, Ordering::Relaxed)
+    }
+    pub(crate) fn vouch(&self) -> Option<&Arc<dyn Vouch>> {
+        self.vouch.get()
+    }
+    /// Once, as long as this lasts.
+    pub fn set_vouch(&self, v: Arc<dyn Vouch>) {
+        let _ = self.vouch.set(v);
     }
     /// Metered and set to wait for an unmetered network.
     pub(crate) fn holding(&self) -> bool {

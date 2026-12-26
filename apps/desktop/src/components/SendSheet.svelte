@@ -5,6 +5,7 @@
   import Icon from './Icon.svelte';
   import { api, baseName, canPickFolder, pickFilesOrFolders } from '../lib/api';
   import type { IdentityInfo, Module, Person } from '../lib/types';
+  import { networks, through, wayLabel } from '../lib/people';
   import { changers, modules } from '../lib/via';
 
   export let paths: string[];
@@ -87,7 +88,7 @@
             <Avatar name={p.name} seed={p.key} size={36} online={p.online} />
             <span class="cell-main">
               <span class="cell-title">{p.name}</span>
-              <span class="cell-sub">{p.module ? p.module.of.name : p.kind === 'nearby' ? 'Nearby' : p.online ? 'Online' : 'Device'}</span>
+              <span class="cell-sub">{p.ways ? networks(p) : p.module ? p.module.of.name : p.kind === 'nearby' ? 'Nearby' : p.online ? 'Online' : 'Device'}</span>
             </span>
           </button>
         {/each}
@@ -105,6 +106,16 @@
         </span>
         <span class="btn plain">Change</span>
       </button>
+      {#if recipient.ways}
+        <label class="cell">
+          <span class="cell-main"><span class="cell-title">Over</span></span>
+          <select class="input way" value={recipient.way} onchange={(e) => choose(through(recipient!, recipient!.ways!.find((w) => w.way === e.currentTarget.value)!))}>
+            {#each recipient.ways as w (w.way)}
+              <option value={w.way}>{wayLabel(w)}</option>
+            {/each}
+          </select>
+        </label>
+      {/if}
     </div>
 
     <h3 class="group-title">{paths.length} {paths.length === 1 ? 'item' : 'items'}</h3>
@@ -180,6 +191,11 @@
 {/if}
 
 <style>
+  .way {
+    width: auto;
+    max-width: 65%;
+  }
+
   .what {
     white-space: normal;
   }

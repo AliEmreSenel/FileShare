@@ -45,7 +45,7 @@ const data: Record<string, unknown> = {
       files: [file(0, 'song.mp3', 5_000_000)], bytes_total: 5_000_000 }),
   ],
   get_config: {
-    node: { display_name: 'Ali’s iPhone', download_dir: null, max_inflight: 0, keep_partial_on_cancel: false, max_sessions_per_peer: 1 },
+    node: { display_name: 'Ali’s iPhone', download_dir: null, max_inflight: 0, keep_partial_on_cancel: false, max_sessions_per_peer: 1, accept_from_contacts: false },
     transports: { tcp: true, tcp_bind: '', quic: true, quic_bind: '', relay: true, webrtc: true },
     discovery: { lan: true, rendezvous: true, rendezvous_servers: ['wss://fs.myc.li'], mainline: true, kad: false, nostr: true, nostr_relays: [] },
     relay: { serve: 'off' },
@@ -59,6 +59,8 @@ const data: Record<string, unknown> = {
   take_pending_share: [],
   'plugin:dialog|open': ['/Users/ali/Pictures/Holiday/IMG_2041.jpg', 'file:///private/var/mobile/tmp/My%20Notes.txt'],
 };
+
+const who = { people: empty ? [] : [['p1', 'p2']], accept: ['p1'] };
 
 const action = (o: Partial<ModuleAction>): ModuleAction => ({
   id: '', title: '', detail: '', busy: false, settings: false, on: null, input: null, ...o,
@@ -123,6 +125,15 @@ let cb = 0;
     if (cmd === 'call_ext') {
       const method = args?.method;
       if (method === 'module.list') return modules;
+      if (method === 'people.list') return who;
+      if (method.startsWith('people.')) {
+        const { ways, way } = args?.params as { ways?: string[]; way?: string };
+        const own = ways ?? [way!];
+        const others = who.people.map((p) => p.filter((w) => !own.includes(w))).filter((p) => p.length > 0);
+        if (method !== 'people.accept') who.people = [own, ...others];
+        else who.accept = who.accept.includes(way!) ? who.accept.filter((w) => w !== way) : [...who.accept, way!];
+        return true;
+      }
       if (method === 'module.can_add') return true;
       if (method === 'module.interface') {
         return {

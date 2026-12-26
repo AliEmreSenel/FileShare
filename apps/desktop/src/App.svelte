@@ -9,7 +9,7 @@
   import OfferSheet from './components/OfferSheet.svelte';
   import SendSheet from './components/SendSheet.svelte';
   import AddSheet from './components/AddSheet.svelte';
-  import ContactSheet from './components/ContactSheet.svelte';
+  import PersonSheet from './components/PersonSheet.svelte';
   import SettingsSheet from './components/SettingsSheet.svelte';
   import RelaysSheet from './components/RelaysSheet.svelte';
   import ActivitySheet from './components/ActivitySheet.svelte';
@@ -19,6 +19,7 @@
   import ModuleActions from './components/ModuleActions.svelte';
   import { again, slowed, Transfers } from './lib/live';
   import { linkedBy, modules, peerLabel, unnamed } from './lib/via';
+  import { isKeyed, named, networks, people as known, together } from './lib/people';
   import {
     api,
     baseName,
@@ -43,14 +44,18 @@
     SpeedSample,
     ToastItem,
     TransferSummary,
+    Who,
   } from './lib/types';
 
   let status: GuiStatus | null = null;
   let peers: PeerEntry[] = [];
   let nearby: PeerRecord[] = [];
+  let who: Who = { people: [], accept: [] };
   let moduleTimer: ReturnType<typeof setTimeout> | undefined;
   const held = new Transfers(() => api.listTransfers());
-  let transfers: TransferSummary[] = [];
+  let listed: TransferSummary[] = [];
+  /** To show. What isn't drawn yet is in `held`. */
+  $: transfers = named(listed, $known);
   let speeds: Record<string, SpeedSample> = {};
   /** Transfers that landed while you watched: their row celebrates once. */
   let landed = new Set<string>();
@@ -128,6 +133,7 @@
   $: fromModules = $modules.flatMap((of) =>
     of.view.people.map<Person>((d) => ({
       key: d.to,
+      way: d.to,
       kind: 'module',
       name: d.name,
       online: d.online,
@@ -135,23 +141,24 @@
       module: { ...d, of },
     })),
   );
-  $: people = buildPeople(peers, nearby, fromModules, online);
+  $: people = buildPeople(peers, nearby, fromModules, online, who);
+  $: $known = people;
 
   function buildPeople(
     peers: PeerEntry[],
     nearby: PeerRecord[],
     fromModules: Person[],
-    online: Set<string>
+    online: Set<string>,
+    who: Who
   ): Person[] {
     const near = new Set(nearby.map((r) => r.peer));
     const out = fromModules.filter((p) => p.module?.contact);
     for (const p of peers) {
       const key = p.peer ?? p.handle;
       if (!key || p.blocked) continue;
-      // One that a module reaches shows once, as the module has it.
-      if (p.peer && linkedBy(p.peer, $modules)) continue;
       out.push({
         key: `dev:${key}`,
+        way: key,
         kind: 'device',
         name: deviceName(p),
         online: !!p.peer && (online.has(p.peer) || near.has(p.peer)),
@@ -159,13 +166,16 @@
         peer: p,
       });
     }
-    return out.sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
+    const taken = new Set(who.accept);
+    for (const p of out) p.accepts = taken.has(p.way);
+    return together(out, who).sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
   }
 
-  $: known = new Set(peers.map((p) => p.peer).filter(Boolean) as string[]);
-  $: newNearby = nearby.filter((r) => !known.has(r.peer) && r.peer !== status?.peer_id && !linkedBy(r.peer, $modules));
+  $: added = new Set(peers.map((p) => p.peer).filter(Boolean) as string[]);
+  $: newNearby = nearby.filter((r) => !added.has(r.peer) && r.peer !== status?.peer_id && !linkedBy(r.peer, $modules));
   $: nearbyPeople = newNearby.map<Person>((r) => ({
     key: `near:${r.peer}`,
+    way: r.peer,
     kind: 'nearby',
     name: r.name || 'Unnamed device',
     online: true,
@@ -186,6 +196,7 @@
     .filter((s) => s.people.length + s.actions.length > 0 || (!s.built_in && s.notes.length > 0));
 
   function about(p: Person): string {
+    if (p.ways) return networks(p);
     if (p.module) {
       const via = p.module.peers.length > 0 ? `FileShare over ${p.module.of.name}` : p.module.of.name;
       const detail = p.module.detail;
@@ -214,7 +225,7 @@
   // Whom a module no longer has can't be shown.
   $: if (sheet?.kind === 'contact') {
     const { key } = sheet.person;
-    const now = everyone.find((p) => p.key === key);
+    const now = everyone.find(isKeyed(key));
     if (!now) sheet = null;
     else if (now !== sheet.person) sheet = { kind: 'contact', person: now };
   }
@@ -226,16 +237,16 @@
   }
 
   function upsert(t: TransferSummary) {
-    const before = transfers.find((x) => x.id === t.id)?.status;
+    const before = held.all.find((x) => x.id === t.id)?.status;
     if (!held.put(t)) return;
-    transfers = held.all;
+    listed = held.all;
     if (before === 'Active' && t.status === 'Completed') celebrate(t.id);
     sample(t.id, t.bytes_done);
   }
 
   async function loadTransfers() {
     await held.load();
-    transfers = held.all;
+    listed = held.all;
   }
 
   // Which of its files are there by now. With many it takes a while to tell,
@@ -253,7 +264,7 @@
       await new Promise((done) => setTimeout(done, took * 10));
       const began = performance.now();
       await api.getTransfer(id).then((t) => held.renew(t)).catch(() => {});
-      transfers = held.all;
+      listed = held.all;
       took = performance.now() - began;
     } while (looking.get(id));
     looking.delete(id);
@@ -294,21 +305,21 @@
         break;
       case 'transfer_removed':
         held.remove(ev.id, ev.as_of);
-        transfers = held.all;
+        listed = held.all;
         break;
       case 'missed':
         void loadAll();
         break;
       case 'progress':
         held.progress(ev.id, ev.bytes_done, ev.bytes_total);
-        transfers = held.all;
+        listed = held.all;
         sample(ev.id, ev.bytes_done);
         // Its files are shown, each with how much of it is there.
         if (offerOpen?.id === ev.id) void refresh(ev.id);
         break;
       case 'hashing':
         held.hashing(ev.id, ev.hashing);
-        transfers = held.all;
+        listed = held.all;
         break;
       case 'file_completed':
         void refresh(ev.id);
@@ -355,7 +366,7 @@
     status = await api.getStatus().catch(() => status);
   });
   const loadPeers = again(async () => {
-    peers = await api.listPeers().catch(() => peers);
+    [peers, who] = await Promise.all([api.listPeers().catch(() => peers), api.peopleList().catch(() => who)]);
   });
   const loadNearby = again(async () => {
     nearby = await api.listNearbyPeers().catch(() => nearby);
@@ -364,7 +375,7 @@
 
   const loadModules = again(async () => {
     clearTimeout(moduleTimer);
-    $modules = await api.moduleList().catch(() => $modules);
+    [$modules, who] = await Promise.all([api.moduleList().catch(() => $modules), api.peopleList().catch(() => who)]);
     // Follow what one is busy with.
     const busy = (all: ModuleAction[]) => all.some((a) => a.busy);
     if ($modules.some(({ view: v, helper }) => helper?.busy || busy(v.actions) || v.people.some((p) => busy(p.actions)))) {
@@ -474,7 +485,7 @@
   /** Show an offer still waiting for an answer (from its notification). */
   async function openOffer(id: string) {
     await loadTransfers().catch(() => {});
-    const offer = transfers.find((t) => t.id === id);
+    const offer = named(held.all, $known).find((t) => t.id === id);
     if (!offer) return;
     // A code that's on screen would no longer be good.
     if (sheet?.kind === 'add') return notify('info', `${apart(peerLabel(offer, $modules))} wants to send you ${describeFiles(offer)}.`);
@@ -520,7 +531,7 @@
     const paths = batches.flatMap((b) => b.paths);
     if (paths.length === 0) return;
     const key = [...batches].reverse().find((b) => b.to)?.to ?? null;
-    const to = key ? (everyone.find((x) => x.key === key || x.peer?.peer === key) ?? null) : null;
+    const to = key ? (everyone.find(isKeyed(key)) ?? null) : null;
     toSend(paths, to);
   }
 
@@ -547,7 +558,7 @@
     unsubs.push(await listenBackendEvents(onEvent));
     await loadAll();
     try {
-      onboarding = !!status && shouldOnboard(localStorage, { contacts: people.length, transfers: transfers.length });
+      onboarding = !!status && shouldOnboard(localStorage, { contacts: people.length, transfers: held.all.length });
     } catch {
       onboarding = false;
     }
@@ -833,7 +844,7 @@
     {status}
     onModulesChanged={loadModules}
     onStatusChanged={async () => {
-      await loadStatus();
+      await Promise.all([loadStatus(), loadPeers()]);
     }}
     onOpenRelays={() => (sheet = { kind: 'relays' })}
     onRunSetup={() => {
@@ -848,8 +859,9 @@
 {:else if sheet?.kind === 'activity'}
   <ActivitySheet onClose={() => (sheet = null)} />
 {:else if sheet?.kind === 'contact'}
-  <ContactSheet
+  <PersonSheet
     person={sheet.person}
+    {people}
     onChanged={async () => {
       await loadPeers();
       await loadModules();

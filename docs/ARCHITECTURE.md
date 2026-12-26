@@ -71,8 +71,9 @@ secure-channel suites and user interfaces.
    a hidden staging directory and is renamed into place only once complete.
 4. Received paths are sanitised (no traversal, reserved names, or
    case-collisions) and files never overwrite existing ones.
-5. Nothing is accepted without consent, except from peers the user marked
-   verified and auto-accept.
+5. Nothing is accepted without consent, except from whom the user said so:
+   one contact, or all of them. A device must be verified for that, or be
+   someone's a module knows and the user takes files from.
 
 Added modules are part of what the user trusts, as far as the user let them
 (MODULES.md):

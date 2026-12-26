@@ -187,6 +187,9 @@ pub struct NodeSection {
     /// Hold transfers while the network is metered (mobile data, a
     /// phone's hotspot); each transfer can still be allowed to continue.
     pub pause_on_metered: bool,
+    /// Accept what contacts send without asking, except from those with whom
+    /// that's switched off. Of FileShare's own contacts only verified ones.
+    pub accept_from_contacts: bool,
     /// Whether the network counts as metered: "auto" (ask the system),
     /// "always" or "never".
     pub metered: crate::metered::MeteredMode,
@@ -214,6 +217,7 @@ impl Default for NodeSection {
             upload_limit: None,
             download_limit: None,
             pause_on_metered: true,
+            accept_from_contacts: false,
             metered: crate::metered::MeteredMode::Auto,
             notify_offers: true,
             notify_transfers: true,
@@ -537,6 +541,8 @@ pub fn apply_live(cfg: &DaemonConfig, node: &fileshare_core::engine::Node) {
     }
     node.set_rate_limits(cfg.rate_limits());
     node.set_pause_on_metered(cfg.pause_on_metered());
+    let policy = node.policy();
+    policy.set_accept_from_contacts(cfg.node.accept_from_contacts);
     match cfg.node.metered {
         crate::metered::MeteredMode::Always => node.set_metered(true),
         crate::metered::MeteredMode::Never => node.set_metered(false),
@@ -698,6 +704,8 @@ mod tests {
             handler.set(key, "0.0.0.0:0".into()).unwrap();
         }
         let set = |key: &str, value| handler.set(key, value).unwrap();
+        set("node.accept_from_contacts", true.into());
+        assert!(node.accept_from_contacts());
         set("node.display_name", "Ann's phone".into());
         assert_eq!(node.display_name().as_deref(), Some("Ann's phone"));
         set("node.download_dir", at("now").to_str().unwrap().into());

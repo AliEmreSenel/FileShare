@@ -6,6 +6,7 @@
   import ModuleActions from './ModuleActions.svelte';
   import { api } from '../lib/api';
   import { formatLimit, LIMIT_PRESETS, splitSasWords } from '../lib/format';
+  import { namesake, networks, wayLabel } from '../lib/people';
   import type { IdentityInfo, Person, RateLimits } from '../lib/types';
 
   export let person: Person;
@@ -13,6 +14,15 @@
   export let onSend: (p: Person) => void;
   export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
   export let onClose: () => void;
+  export let onBack: (() => void) | null = null;
+  /** Show one of the ways to reach them. */
+  export let onOpen: (way: Person) => void = () => {};
+  /** From now on they're reached this way. */
+  export let onUse: (way: Person) => void = () => {};
+  /** Say who else they are. */
+  export let onSame: (() => void) | null = null;
+  /** Say that it's someone else. */
+  export let onSplit: (() => void) | null = null;
 
   let name = person.name;
   let words: string[] = [];
@@ -20,7 +30,10 @@
   let identities: IdentityInfo[] = [];
   let preferredIdentity = person.peer?.preferred_identity ?? '';
 
-  $: peerId = person.peer?.peer ?? null;
+  $: ways = person.ways ?? [person];
+  $: peerId = person.ways ? null : (person.peer?.peer ?? null);
+  /** Only devices can be given a name. */
+  $: renamed = (namesake(ways).peer ?? ways.find((w) => w.peer)?.peer)?.peer ?? null;
   // It may change while this is open, on their device too. What the user writes
   // here stays.
   let known = name;
@@ -53,16 +66,31 @@
     const n = name.trim();
     if (!n || n === person.name) return;
     try {
-      if (peerId) await api.updatePeer({ peer: peerId, name: n });
+      if (renamed) await api.updatePeer({ peer: renamed, name: n });
       await onChanged();
     } catch (e) {
       onNotify('error', String(e));
     }
   }
 
+  /** Whose files can be taken without asking: who's sure to be them. */
+  $: sure = ways.filter((w) => w.module?.contact || (w.peer && w.verified));
+  /** A module says that it's theirs: it goes with that. */
+  const vouched = (d: Person, ways: Person[]) => ways.some((w) => w.module?.contact && w.module.peers.includes(d.way));
+  $: unsure = ways.filter((w) => !sure.includes(w) && !vouched(w, ways));
+
+  async function setAccept(on: boolean) {
+    try {
+      for (const w of sure) await api.peopleAccept(w.way, on);
+      await onChanged();
+    } catch (e) {
+      refused++;
+      onNotify('error', String(e));
+    }
+  }
+
   async function setFlag(patch: {
     verified?: boolean;
-    auto_accept?: boolean;
     preferred_identity?: string | null;
   }) {
     if (!peerId) return;
@@ -108,20 +136,22 @@
     }
   }
 
-  $: detail = person.module
+  $: detail = person.ways
+    ? networks(person)
+    : person.module
     ? [person.module.of.name, person.module.detail].filter(Boolean).join(' · ')
     : person.online
       ? 'Connected now'
       : 'FileShare device';
 </script>
 
-<Sheet title="" {onClose}>
+<Sheet title="" {onClose} {onBack}>
   <div class="head">
     <Avatar name={name || person.name} seed={person.key} size={72} online={person.online} />
     <input
       class="name"
       aria-label="Name"
-      readonly={!peerId}
+      readonly={!renamed}
       bind:value={name}
       onblur={saveName}
       onkeydown={(e) => e.key === 'Enter' && (e.currentTarget as HTMLInputElement).blur()}
@@ -131,6 +161,26 @@
       <Icon name="send" size={18} /> Send files
     </button>
   </div>
+
+  {#if person.ways}
+    <h3 class="group-title">Ways to reach {person.name}</h3>
+    <div class="group">
+      {#each person.ways as w, i (w.way)}
+        <div class="cell">
+          <label class="way">
+            <input type="radio" name="way" checked={i === 0} onchange={() => onUse(w)} />
+            <span class="cell-main">
+              <span class="cell-title">{wayLabel(w)}</span>
+              <span class="cell-sub">{[i === 0 && 'Your files go here', w.online && 'online'].filter(Boolean).join(', ')}</span>
+            </span>
+          </label>
+          <button type="button" class="icon-btn" aria-label="About {wayLabel(w)}" onclick={() => onOpen(w)}>
+            <Icon name="more" size={18} />
+          </button>
+        </div>
+      {/each}
+    </div>
+  {/if}
 
   {#if peerId}
     {#if !person.verified && words.length > 0}
@@ -144,28 +194,35 @@
       <p class="verified"><Icon name="shield" size={16} /> Verified</p>
     {/if}
 
-    {#key refused}
+  {/if}
+
+  {#key refused}
+  {#if sure.length + ways.filter((w) => w.peer).length > 0}
     <div class="group" style="margin-top:16px">
       <label class="cell">
         <span class="cell-main">
           <span class="cell-title">Accept files automatically</span>
           <span class="cell-sub">
-            {person.verified
-              ? `Skip the question when ${person.name} sends`
-              : 'Only for verified devices: do the safety check first'}
+            {#if sure.length === 0 && !person.accepts}
+              Only for verified devices: do the safety check first
+            {:else if unsure.length > 0}
+              Not from {unsure.map(wayLabel).join(', ')}: do the safety check first
+            {:else}
+              Skip the question when {person.name} sends
+            {/if}
           </span>
         </span>
         <span class="switch">
           <input
             type="checkbox"
-            disabled={!person.verified}
-            checked={person.verified && person.peer?.auto_accept}
-            onchange={(e) => setFlag({ auto_accept: e.currentTarget.checked })}
+            disabled={sure.length === 0}
+            checked={ways.some((w) => w.accepts) && sure.every((w) => w.accepts)}
+            onchange={(e) => setAccept(e.currentTarget.checked)}
           />
           <span></span>
         </span>
       </label>
-      {#if identities.length > 1}
+      {#if peerId && identities.length > 1}
         <label class="cell">
           <span class="cell-main">
             <span class="cell-title">Send from identity</span>
@@ -188,8 +245,10 @@
         </label>
       {/if}
     </div>
-    {/key}
+  {/if}
+  {/key}
 
+  {#if peerId}
     <h3 class="group-title">Speed limits for {person.name}</h3>
     <div class="group">
       {#each [['upload', 'Sending to them'], ['download', 'Receiving from them']] as [dir, label]}
@@ -210,7 +269,30 @@
     <p class="muted small-note">App-wide and per-transfer limits apply too; the lowest one wins.</p>
   {/if}
 
-  {#if person.module}
+  {#if onSame || onSplit}
+    <div class="group" style="margin-top:16px">
+      {#if onSame}
+        <button type="button" class="cell" onclick={onSame}>
+          <span class="cell-main">
+            <span class="cell-title">Same person as…</span>
+            <span class="cell-sub">If you have {person.name} in this list twice</span>
+          </span>
+        </button>
+      {/if}
+      {#if onSplit}
+        <button type="button" class="cell" onclick={onSplit}>
+          <span class="cell-main">
+            <span class="cell-title">Not the same person</span>
+            <span class="cell-sub">Show {wayLabel(person)} on its own</span>
+          </span>
+        </button>
+      {/if}
+    </div>
+  {/if}
+
+  {#if person.ways}
+    <!-- Each way has its own. -->
+  {:else if person.module}
     {#if person.module.actions.length > 0}
       <div class="group" style="margin-top:16px">
         <ModuleActions module={person.module.of.id} actions={person.module.actions} {onChanged} {onNotify} />
@@ -303,6 +385,14 @@
     color: var(--ok);
     font-weight: 600;
     margin-top: 6px;
+  }
+
+  .way {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex: 1;
+    min-width: 0;
   }
 
   .danger-text {

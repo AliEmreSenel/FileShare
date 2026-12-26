@@ -27,11 +27,13 @@ mod cost;
 #[cfg(all(test, target_os = "linux"))]
 mod disk;
 #[cfg(all(test, target_os = "linux"))]
-use disk::Locked;
+use disk::{Guard, Locked};
 /// Everything waits for who has this: they never wait for a disk with received
 /// files, or files to send, meanwhile.
 #[cfg(not(all(test, target_os = "linux")))]
 type Locked<T> = Mutex<T>;
+#[cfg(not(all(test, target_os = "linux")))]
+use std::sync::MutexGuard as Guard;
 pub mod events;
 pub(crate) mod fsio;
 // It syncs to disk many thousands of times: only where that can be in memory.
@@ -43,7 +45,7 @@ mod parts;
 mod paths;
 mod staged;
 pub use fsio::place;
-pub use limits::SharedPolicy;
+pub use limits::{SharedPolicy, Vouch};
 
 pub use events::{
     Event, FileSpan, FileSummary, Hashing, PartsSummary, TransferMap, TransferSummary, MAP_DEDUP,
@@ -1504,7 +1506,7 @@ impl Node {
             }
             e.nickname = is.nickname;
             e.verified = is.verified;
-            e.auto_accept = is.auto_accept;
+            (e.auto_accept, e.asks) = (is.auto_accept, is.asks);
             e.dest_dir = is.dest_dir;
             e.limits = is.limits;
             e.blocked = is.blocked;
@@ -2706,31 +2708,45 @@ impl Node {
             self.pump_peer(&ctx.peer);
             return Ok(());
         }
-        let peer_entry = st.peers.get(&ctx.peer).cloned();
-        let auto = peer_entry
-            .as_ref()
-            .is_some_and(|p| p.auto_accept && p.verified);
-        if !auto {
-            self.emit_offer(&st, &id);
-        }
-        drop(st);
-        if auto {
-            let dest = peer_entry.and_then(|p| p.dest_dir);
-            // Fails only if the user was faster.
-            let _ = self.accept_inner(
-                id,
-                AcceptOptions {
-                    files: None,
-                    dest_dir: dest,
-                },
-            );
-        } else {
+        // Taking it fails only if the user was faster.
+        if let Ok(false) = self.take_or_ask(st, &ctx.peer, id) {
             ctx.ctl.reply(Msg::OfferReply {
                 id,
                 reply: OfferReply::Pending,
             });
         }
         Ok(())
+    }
+
+    /// Take what `peer` offers, or ask the user. `false` if it isn't taken yet.
+    fn take_or_ask(&self, st: Guard<'_, State>, peer: &PeerId, id: TransferId) -> Result<bool> {
+        let policy = &self.inner.policy;
+        let p = st.peers.get(peer);
+        let how = AcceptOptions {
+            files: None,
+            dest_dir: p.and_then(|p| p.dest_dir.clone()),
+        };
+        if p.is_some_and(|p| p.accepts(policy.accept_from_contacts())) {
+            drop(st);
+            return self.accept_inner(id, how).map(|_| true);
+        }
+        let vouch = policy.vouch().filter(|_| !p.is_some_and(|p| p.asks));
+        let Some(vouch) = vouch.cloned() else {
+            self.emit_offer(&st, &id);
+            return Ok(false);
+        };
+        let (me, peer) = (self.clone(), *peer);
+        tokio::spawn(async move {
+            if vouch.vouches(&peer).await && me.accept_inner(id, how).is_ok() {
+                return;
+            }
+            let st = me.inner.st.lock().unwrap();
+            let waits = |t: &Transfer| t.rec.status == Status::AwaitingDecision;
+            if st.transfers.get(&id).is_some_and(waits) {
+                me.emit_offer(&st, &id);
+            }
+        });
+        Ok(false)
     }
 
     fn on_offer_reply(&self, ctx: &SessCtx, id: TransferId, reply: OfferReply) {
@@ -5638,24 +5654,7 @@ impl Node {
         let t = Transfer::new(rec, m, signed, &self.inner.drives);
         st.transfers.insert(id, t);
         st.remember(sender).last_seen = crate::store::now_secs();
-        let peer_entry = st.peers.get(&sender).cloned();
-        let auto = peer_entry
-            .as_ref()
-            .is_some_and(|p| p.auto_accept && p.verified);
-        if !auto {
-            self.emit_offer(&st, &id);
-        }
-        drop(st);
-        if auto {
-            let dest = peer_entry.and_then(|p| p.dest_dir);
-            self.accept_inner(
-                id,
-                AcceptOptions {
-                    files: None,
-                    dest_dir: dest,
-                },
-            )?;
-        }
+        self.take_or_ask(st, &sender, id)?;
         Ok(Some(id))
     }
 
@@ -6128,6 +6127,10 @@ impl Node {
 
     pub fn is_metered(&self) -> bool {
         self.inner.policy.metered()
+    }
+
+    pub fn accept_from_contacts(&self) -> bool {
+        self.inner.policy.accept_from_contacts()
     }
 
     /// Whether transfers wait for an unmetered network.

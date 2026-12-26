@@ -115,8 +115,8 @@ removed, all of that is done when it starts again, or none of it.
 
 **A module's transfers are encrypted only as well as the other side
 allows.** Something that isn't FileShare has none of FileShare's own
-guarantees (`PROTOCOL.md`). That's why such transfers have no safety words
-and are never accepted automatically.
+guarantees (`PROTOCOL.md`). That's why such transfers have no safety words,
+and are only accepted automatically from contacts the user chose for it.
 
 ## A package
 
@@ -399,7 +399,7 @@ app:
   "people": [{
     "to": "example://desk",   // whom `send` is for
     "name": "Desk", "detail": "Computer", "online": true,
-    "contact": false,         // true: listed with FileShare's own contacts
+    "contact": false,         // true: the user knows them, not just the module
     "peers": [],              // their devices that run FileShare
     "actions": []             // what can be done about them
   }],
@@ -411,6 +411,13 @@ app:
   }]
 }
 ```
+
+A `contact` is listed with FileShare's own, as one person with the devices in
+`peers`; the user may see it differently ([IPC.md](IPC.md#people)). What a contact
+sends is taken without asking if the user wants that. It's from them if its address
+(`peer_fingerprint`) is their `to`, or begins with that and a `/`. So say `contact`
+only of whom the user has chosen, and only what's sure of whose a transfer or a
+device is.
 
 ### Connecting FileShare devices
 

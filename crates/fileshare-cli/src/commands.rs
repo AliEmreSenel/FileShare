@@ -271,6 +271,24 @@ pub enum PeersSub {
     },
     /// Show nearby peers seen on LAN / discovery.
     Nearby,
+    /// List people with every way to reach them; the first is the one used.
+    People,
+    /// Make several ways to reach someone one person: `fsh send` then uses the
+    /// first, whichever of their names it's given.
+    Join {
+        /// Contact names, peer IDs, or a module's addresses (blah://...).
+        #[arg(required = true)]
+        ways: Vec<String>,
+    },
+    /// Make one way to reach someone a person of its own again.
+    Split { way: String },
+    /// Accept files from this contact without asking, or ask again. For all
+    /// contacts: `fsh config set node.accept_from_contacts true`.
+    Accept {
+        who: String,
+        #[arg(value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
+        on: bool,
+    },
     /// Update peer metadata.
     Update {
         peer: String,
@@ -550,8 +568,10 @@ async fn execute(cli: Cli) -> Result<(), Undone> {
             without,
             no_wait,
         } => {
+            let known = People::ask(&*b).await.unwrap_or_default();
             let p = SendParams {
-                to,
+                // Whom it doesn't know, FileShare may find.
+                to: known.way_to(&to).map_or(to, String::from),
                 paths: resolve_abs_paths(&paths)?,
                 message,
                 from_identity: from,
@@ -1113,8 +1133,107 @@ async fn handle_module(b: Arc<dyn Backend>, cmd: ModuleCmd, json: bool) -> Resul
     Ok(())
 }
 
+/// Everyone the user knows, as `people.list` says.
+#[derive(Default, serde::Deserialize)]
+struct People {
+    /// Each with every way to them, the one to use first.
+    people: Vec<Vec<String>>,
+    names: HashMap<String, String>,
+}
+
+impl People {
+    async fn ask(b: &dyn Backend) -> Result<Self, String> {
+        let all = b.call_ext("people.list", serde_json::Value::Null).await;
+        serde_json::from_value(all.map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    }
+
+    /// The ways that `who` may mean: one itself, or all with that name.
+    fn called(&self, who: &str) -> Vec<&str> {
+        let all = || self.people.iter().flatten().map(String::as_str);
+        let named = |w: &&str| self.names.get(*w).is_some_and(|n| n == who);
+        let itself = all().filter(|w| *w == who);
+        match itself.collect::<Vec<_>>() {
+            none if none.is_empty() => all().filter(named).collect(),
+            itself => itself,
+        }
+    }
+
+    /// How to reach the one with this name, if there's only one.
+    fn way_to(&self, name: &str) -> Option<&str> {
+        let called = self.called(name);
+        let mut they = (self.people.iter()).filter(|p| p.iter().any(|w| called.contains(&&**w)));
+        let one = they
+            .next()
+            .filter(|_| they.next().is_none() && !called.contains(&name))?;
+        one.first().map(String::as_str)
+    }
+
+    /// The one way that `who` means.
+    fn one(&self, who: &str) -> Result<String, String> {
+        match self.called(who)[..] {
+            [] => Err(format!("no contact {who:?}; see `fsh peers people`")),
+            [one] => Ok(one.into()),
+            ref all => Err(format!(
+                "{who:?} may be any of {}; say which",
+                all.join(", ")
+            )),
+        }
+    }
+}
+
 async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<(), Undone> {
+    let say = async |method: &str, params: serde_json::Value| {
+        let done = b.call_ext(method, params).await;
+        done.map(drop).map_err(|e| e.to_string())
+    };
     match cmd.sub.unwrap_or(PeersSub::List) {
+        PeersSub::People => {
+            let all = People::ask(&*b).await?;
+            let shown = |way: &String| match all.names.get(way) {
+                Some(name) => format!("{name}  {way}"),
+                None => way.clone(),
+            };
+            let people = all.people.iter();
+            let people: Vec<Vec<_>> = people.map(|p| p.iter().map(shown).collect()).collect();
+            if json {
+                print_json(&all.people)?;
+                return Ok(());
+            }
+            people
+                .iter()
+                .for_each(|p| println!("{}", p.join("\n    or: ")));
+            Ok(())
+        }
+        PeersSub::Join { ways } => {
+            let all = People::ask(&*b).await?;
+            let ways: Result<Vec<_>, _> = ways.iter().map(|w| all.one(w)).collect();
+            let ways = ways?;
+            say("people.join", serde_json::json!({ "ways": ways })).await?;
+            let done = serde_json::json!({ "ok": true, "ways": ways });
+            print_ok(
+                json,
+                &done,
+                &format!("One person, reached through {}.", ways[0]),
+            )
+        }
+        PeersSub::Split { way } => {
+            let way = People::ask(&*b).await?.one(&way)?;
+            say("people.split", serde_json::json!({ "way": way })).await?;
+            let done = serde_json::json!({ "ok": true, "way": way });
+            print_ok(json, &done, &format!("{way} is a person of its own."))
+        }
+        PeersSub::Accept { who, on } => {
+            let way = People::ask(&*b).await?.one(&who)?;
+            let accept = serde_json::json!({ "way": way, "accept": on });
+            say("people.accept", accept).await?;
+            let done = serde_json::json!({ "ok": true, "way": way, "accept": on });
+            let how = if on {
+                "accepted without asking"
+            } else {
+                "asked about"
+            };
+            print_ok(json, &done, &format!("Files from {who} are {how}."))
+        }
         PeersSub::List => {
             let list = b.peers_list().await.map_err(|e| e.to_string())?;
             if json {

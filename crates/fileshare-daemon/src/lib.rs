@@ -14,6 +14,7 @@ pub mod module;
 pub mod module_host;
 pub mod modules;
 pub mod notify;
+pub mod people;
 
 use crate::{
     config::{DaemonConfig, DaemonConfigHandler},
@@ -267,9 +268,16 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
     setup.add(modules::connections()).await?;
     setup.add(modules::services()).await?;
     setup.add(extra).await?;
-    module_host::host(&mut setup, opts.bundled_modules.clone());
+    let people = people::People::open(&state_dir, cfg_shared.clone(), setup.backend.clone());
+    let people = Arc::new(people);
+    setup.methods("people.", people.clone());
+    module_host::host(&mut setup, opts.bundled_modules.clone(), people.clone());
     let builder = NodeBuilder::new(identity, node_cfg).store(Arc::new(store));
     let (node, tasks) = setup.start(builder).await?;
+    // For all identities.
+    let policy = node.policy();
+    policy.set_accept_from_contacts(cfg_shared.read().unwrap().node.accept_from_contacts);
+    policy.set_vouch(people);
     tracing::info!(
         peer_id = %node.peer_id(),
         fingerprint = %node.peer_id().fingerprint(),

@@ -7,6 +7,7 @@ import type {
   ActivitySnapshot,
   AppConfig,
   Module,
+  Who,
   ModuleOffer,
   ModuleWords,
   CodeWithQr,
@@ -108,6 +109,13 @@ export const api = {
   previewOfferPaths: (destDir: string, relPaths: string[]) =>
     call<string[]>('preview_offer_paths', { destDir, relPaths }),
   callExt,
+  peopleList: () => callExt<Who>('people.list'),
+  /** They're one person, reached the first way. */
+  peopleJoin: (ways: string[]) => callExt<true>('people.join', { ways }),
+  /** This one is someone else. */
+  peopleSplit: (way: string) => callExt<true>('people.split', { way }),
+  /** Take their files without asking, or not. */
+  peopleAccept: (way: string, accept: boolean) => callExt<true>('people.accept', { way, accept }),
   moduleList: () => callExt<Module[]>('module.list'),
   moduleWords: () => callExt<ModuleWords>('module.interface'),
   /** Not in the App Store's version: Apple reviews what's in there. */

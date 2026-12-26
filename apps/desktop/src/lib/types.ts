@@ -148,6 +148,8 @@ export type RemotePause = 'user' | 'metered' | 'cant_save' | 'failed';
 export interface PeerEntry {
   peer: string | null;
   name: string | null;
+  /** The user picked the name. */
+  nickname?: boolean;
   handle: string | null;
   verified: boolean;
   auto_accept: boolean;
@@ -214,6 +216,7 @@ export interface AppConfig {
     download_limit?: number | null;
     /** Hold transfers on metered networks (mobile data). */
     pause_on_metered?: boolean;
+    accept_from_contacts?: boolean;
     /** Whether the network counts as metered. */
     metered?: 'auto' | 'always' | 'never';
   };
@@ -345,9 +348,19 @@ export interface ModuleOffered extends Pick<Module, 'id' | 'name' | 'version' | 
 /** What the names in a `Module` mean (`module.interface`). */
 export type ModuleWords = Record<'types' | 'capabilities' | 'needs', { name: string; says: string }[]>;
 
+/** Which ways to reach people belong together (`people.list`). */
+export interface Who {
+  /** Each is one person: the first way is the one to use. */
+  people: string[][];
+  /** Files from these are taken without asking. */
+  accept: string[];
+}
+
 /** Anyone the user can send to, whatever network reaches them. */
 export interface Person {
   key: string;
+  /** What sending to them takes: a device's id, or a module's address. */
+  way: string;
   kind: 'device' | 'nearby' | 'module';
   name: string;
   online: boolean;
@@ -355,6 +368,11 @@ export interface Person {
   peer?: PeerEntry;
   record?: PeerRecord;
   module?: ModulePerson & { of: Module };
+  /** Their files are taken without asking. */
+  accepts?: boolean;
+  /** Set if there are several ways to reach them. The rest is about the first,
+   * which is used unless the user says otherwise. */
+  ways?: Person[];
 }
 
 export type BackendEvent =

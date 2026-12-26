@@ -317,6 +317,17 @@ impl fileshare_ipc::MethodHandler for Mock {
             self.1.lock().unwrap().push(params);
             return Ok(Value::Null);
         }
+        if method.starts_with("people.") && method != "people.list" {
+            self.1.lock().unwrap().push(json!([method, params]));
+            return Ok(true.into());
+        }
+        if method == "people.list" {
+            // Bob is reached here, with a phone or a laptop. There are two Anns.
+            return Ok(json!({
+                "people": [["mock://bob", "phone", "laptop"], ["mock://ann"], ["ann2"]],
+                "names": { "mock://bob": "Bob", "phone": "Bob", "laptop": "Work", "mock://ann": "Ann", "ann2": "Ann" },
+            }));
+        }
         let code = json!({ "id": "code", "title": "Sign in", "input": { "hint": "Code" } });
         Ok(json!([{ "id": "mock", "name": "Mock", "version": "1", "view": { "actions": [code] } }]))
     }
@@ -335,6 +346,7 @@ async fn fsh_controls_a_module_and_its_transfers() {
     let (incoming, _answer) = mock.0.offer("alice/phone", Some("Alice"), None, files);
     let backend = EmbeddedBackend::new(node)
         .with_transfer_bridge(mock.clone())
+        .with_method_handler("people.", mock.clone())
         .with_method_handler("module.", mock.clone());
     let backend = Arc::new(backend);
     // A socket path on Unix, a pipe name on Windows (as `--socket` reads it).
@@ -390,6 +402,28 @@ async fn fsh_controls_a_module_and_its_transfers() {
             .clone();
         let send_json: Value = serde_json::from_slice(&send_out).unwrap();
         assert_eq!(send_json["id"], "77777777777777777777777777777777");
+
+        // Whoever is called so is sent to the way that's first.
+        let fsh = |args: &[&str]| {
+            let mut fsh = Command::cargo_bin("fsh").unwrap();
+            fsh.args(["--socket", &sock_str]).args(args).assert()
+        };
+        let file = send_file.to_str().unwrap();
+        for bob in ["Bob", "Work"] {
+            fsh(&["send", file, "--to", bob, "--no-wait"]).success();
+        }
+        for nobody in ["phone", "Ann", "Eve"] {
+            let sent = fsh(&["send", file, "--to", nobody, "--no-wait"]).failure();
+            sent.stderr(predicate::str::contains("cannot resolve"));
+        }
+        fsh(&["peers", "people"])
+            .success()
+            .stdout("Bob  mock://bob\n    or: Bob  phone\n    or: Work  laptop\nAnn  mock://ann\nAnn  ann2\n");
+        fsh(&["peers", "join", "Work", "mock://bob"]).success();
+        fsh(&["peers", "split", "Work"]).success();
+        fsh(&["peers", "accept", "mock://ann", "on"]).success();
+        let which = fsh(&["peers", "split", "Bob"]).failure();
+        which.stderr(predicate::str::contains("mock://bob, phone"));
 
         // `fsh ls --json` says which kind a transfer is.
         let ls_out = Command::cargo_bin("fsh")
@@ -454,7 +488,12 @@ async fn fsh_controls_a_module_and_its_transfers() {
     let _ = shut_tx.send(true);
     let _ = srv_task.await;
     result.unwrap();
-    let act = json!([{ "id": "mock", "action": "code", "on": null, "text": "654321" }]);
+    let act = json!([
+        { "id": "mock", "action": "code", "on": null, "text": "654321" },
+        ["people.join", { "ways": ["laptop", "mock://bob"] }],
+        ["people.split", { "way": "laptop" }],
+        ["people.accept", { "way": "mock://ann", "accept": true }],
+    ]);
     assert_eq!(json!(*mock.1.lock().unwrap()), act);
 }
 

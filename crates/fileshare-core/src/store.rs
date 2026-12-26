@@ -521,6 +521,10 @@ pub struct PeerEntry {
     pub verified: bool,
     /// Offers from this peer are accepted without prompting.
     pub auto_accept: bool,
+    /// The user wants to be asked about this one, also if all other contacts'
+    /// offers are accepted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asks: bool,
     /// Where auto-accepted files go (default: download dir).
     #[serde(default, with = "crate::store::path::option")]
     pub dest_dir: Option<PathBuf>,
@@ -557,9 +561,22 @@ impl PeerEntry {
             && !self.nickname
             && !self.blocked
             && !self.auto_accept
+            && !self.asks
             && self.dest_dir.is_none()
             && self.preferred_identity.is_none()
             && self.limits.is_unlimited()
+    }
+
+    /// What it sends is accepted without asking; `all`: so is what other
+    /// contacts send. Only from one that's sure to be who it says.
+    pub fn accepts(&self, all: bool) -> bool {
+        self.verified && (self.auto_accept || all && !self.asks)
+    }
+
+    /// The user decided it for this one.
+    pub fn set_accepts(&mut self, on: bool) {
+        self.auto_accept = on;
+        self.asks = !on;
     }
 }
 

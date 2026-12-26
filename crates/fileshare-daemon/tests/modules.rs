@@ -1,15 +1,30 @@
 //! What modules do for each other and to files, and what they may do.
 //! `daemon_lifecycle.rs` has how they come, go and move files.
 
-use fileshare_core::store::Status;
-use fileshare_daemon::{module::Compiled, module::Module, EmbeddedDaemon};
-use fileshare_ipc::{Backend, SendParams};
+use async_trait::async_trait;
+use fileshare_core::{
+    engine::{Event, NodeBuilder, NodeConfig, SendOptions, TransferSummary},
+    manifest::TransferId,
+    store::Status,
+    transport::tcp::TcpTransport,
+    Identity, PeerId,
+};
+use fileshare_daemon::{
+    module::{Compiled, Module, Setup},
+    EmbeddedDaemon,
+};
+use fileshare_ipc::{
+    ledger::{self, Ledger},
+    module::{Act, Capability, Guest, Kind, Manifest, ModuleSettings, Person, View},
+    Backend, IpcError, SendParams, TransferBridge,
+};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
+use tokio::sync::broadcast;
 
 #[path = "../../fileshare-module/examples/echo.rs"]
 #[allow(dead_code)]
@@ -373,4 +388,166 @@ async fn modules_change_files_between_devices() {
     assert_eq!(listed(a, "zstd").await["on"], json!(false));
     here.shutdown();
     there.shutdown();
+}
+
+/// A module that takes files from people, two of whom the user knows. The first
+/// runs FileShare as well.
+struct Friends(Arc<Ledger>, PeerId);
+
+#[async_trait]
+impl Module for Friends {
+    fn about(&self) -> Manifest {
+        let can = [Capability::Receive];
+        Manifest::built_in("x", Kind::Transport, "X", "", &can)
+    }
+    async fn register(&self, setup: &mut Setup) -> fileshare_core::Result<()> {
+        setup.guest(Arc::new(Self(self.0.clone(), self.1)));
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl TransferBridge for Friends {
+    fn name(&self) -> &'static str {
+        "X"
+    }
+    fn handles(&self, _: &str) -> bool {
+        false
+    }
+    fn owns(&self, id: TransferId) -> bool {
+        self.0.owns(id)
+    }
+    fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.0.subscribe()
+    }
+    async fn list(&self) -> Result<Vec<TransferSummary>, IpcError> {
+        Ok(self.0.list())
+    }
+    async fn get(&self, id: TransferId) -> Result<TransferSummary, IpcError> {
+        self.0.get(id)
+    }
+    async fn send(&self, _: String, _: Vec<PathBuf>) -> Result<TransferId, IpcError> {
+        Err(IpcError::Closed)
+    }
+    async fn accept(&self, id: TransferId, _: Option<PathBuf>) -> Result<(), IpcError> {
+        self.0.finish(id, Status::Completed);
+        Ok(())
+    }
+    async fn reject(&self, _: TransferId) -> Result<(), IpcError> {
+        Err(IpcError::Closed)
+    }
+    async fn cancel(&self, id: TransferId) -> Result<(), IpcError> {
+        self.0.cancel(id)
+    }
+    async fn remove(&self, id: TransferId) -> Result<(), IpcError> {
+        self.0.remove(id)
+    }
+}
+
+#[async_trait]
+impl Guest for Friends {
+    fn configure(&self, _: ModuleSettings) {}
+    async fn view(&self) -> View {
+        let person = |(name, contact): (&str, bool)| Person {
+            to: format!("x://{name}"),
+            name: name.into(),
+            contact,
+            peers: Vec::from_iter((name == "ann").then_some(self.1)),
+            ..Person::default()
+        };
+        View {
+            people: [("ann", true), ("bob", true), ("eve", false)]
+                .map(person)
+                .into(),
+            ..View::default()
+        }
+    }
+    async fn act(&self, _: Act) -> Result<(), IpcError> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_modules_contacts_send_is_taken_without_asking() {
+    let dir = tempfile::tempdir().unwrap();
+    let theirs = Arc::new(Ledger::new("x://"));
+    let cfg = NodeConfig::new(dir.path().join("ann"), dir.path().join("ann/got"));
+    let tcp = TcpTransport {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        port_in: None,
+    };
+    let node = NodeBuilder::new(Identity::generate(), cfg).transport(Arc::new(tcp));
+    let node = node.start().await.unwrap();
+    let friends = Friends(theirs.clone(), node.peer_id());
+    let d = daemon(dir.path(), vec![Arc::new(friends)]).await;
+    let b: &dyn Backend = &*d.backend;
+    let mut events = b.subscribe().await.unwrap();
+    // It's there once it answers.
+    while listed(b, "x").await["view"]["people"][0].is_null() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let me = b.status().await.unwrap();
+    for at in me.listen {
+        node.add_peer_address(me.peer_id, at);
+    }
+    let file = dir.path().join("hello.txt");
+    std::fs::write(&file, "hello").unwrap();
+    let mut asked = async |from: &str| {
+        let id = if from == "ann's device" {
+            let sent = node.send(me.peer_id, vec![file.clone()], SendOptions::default());
+            sent.await.unwrap()
+        } else {
+            let files = vec![ledger::file(0, "hello.txt", 5, None)];
+            theirs.offer(from, None, None, files).0
+        };
+        loop {
+            match events.recv().await.unwrap() {
+                Event::OfferReceived { transfer: t } if t.id == id => return true,
+                Event::TransferUpdated { transfer: t }
+                    if t.id == id && t.status == Status::Completed =>
+                {
+                    return false
+                }
+                _ => {}
+            }
+        }
+    };
+    let all = ["ann/phone", "bob", "eve", "anna"];
+    let accept = |way: &str, accept: bool| {
+        let p = json!({ "way": way, "accept": accept });
+        ask(b, "people.accept", p)
+    };
+    let device = "ann's device";
+    for from in all.into_iter().chain([device]) {
+        assert!(asked(from).await, "{from}");
+    }
+    accept("x://ann", true).await.unwrap();
+    assert!(!asked("ann/phone").await && asked("bob").await && asked("anna").await);
+    assert!(!asked(device).await);
+    let set = b.config_set("node.accept_from_contacts".into(), true.into());
+    set.await.unwrap();
+    for (from, asks) in all.into_iter().zip([false, false, true, true]) {
+        assert_eq!(asked(from).await, asks, "{from}");
+    }
+    accept("x://bob", false).await.unwrap();
+    assert!(!asked("ann/phone").await && asked("bob").await);
+
+    // Who she is goes by what the module says, unless the user knows better.
+    let hers = node.peer_id().to_string();
+    let refused = accept(&hers, true).await.unwrap_err();
+    assert!(refused.contains("Verify"), "{refused}");
+    let all = ask(b, "people.list", json!({})).await.unwrap();
+    assert_eq!(all["people"], json!([["x://ann", hers], ["x://bob"]]));
+    assert_eq!(all["accept"], json!(["x://ann", hers]));
+    let join = ask(b, "people.join", json!({ "ways": [hers, "x://ann"] }));
+    join.await.unwrap();
+    let all = ask(b, "people.list", json!({})).await.unwrap();
+    assert_eq!(all["people"], json!([[hers, "x://ann"], ["x://bob"]]));
+    accept(&hers, false).await.unwrap();
+    assert!(asked(device).await && !asked("ann/phone").await);
+    let split = ask(b, "people.split", json!({ "way": "x://ann" }));
+    split.await.unwrap();
+    let all = ask(b, "people.list", json!({})).await.unwrap();
+    assert_eq!(all["people"], json!([["x://ann"], [hers], ["x://bob"]]));
+    d.shutdown();
 }

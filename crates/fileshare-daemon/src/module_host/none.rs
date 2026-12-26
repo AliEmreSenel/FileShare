@@ -24,7 +24,7 @@ struct Parts {
     built_in: Vec<BuiltIn>,
 }
 
-pub(crate) fn host(setup: &mut Setup, _: Option<PathBuf>) {
+pub(crate) fn host(setup: &mut Setup, _: Option<PathBuf>, _: Arc<crate::people::People>) {
     let parts = Parts {
         cfg: setup.config.clone(),
         built_in: std::mem::take(&mut setup.modules),

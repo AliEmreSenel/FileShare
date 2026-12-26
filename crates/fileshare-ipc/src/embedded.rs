@@ -736,6 +736,10 @@ impl Backend for EmbeddedBackend {
             they.preferred_identity = Some(who);
             they
         }));
+        // As it is, whatever the reason.
+        for p in &mut all {
+            p.auto_accept = p.accepts(self.node.accept_from_contacts());
+        }
         Ok(all)
     }
 
@@ -784,10 +788,6 @@ impl Backend for EmbeddedBackend {
                 ));
             }
         }
-        if params.verified == Some(false) {
-            // Distrusting a device also stops accepting its files unasked.
-            params.auto_accept = Some(false);
-        }
         let (peer, limits) = (params.peer, params.limits.take());
         self.keep(peer)?;
         self.node.set_peer(params.peer, |e| {
@@ -797,9 +797,12 @@ impl Backend for EmbeddedBackend {
             }
             if let Some(verified) = params.verified {
                 e.verified = verified;
+                // Distrusting a device also stops accepting its files unasked.
+                e.auto_accept &= verified;
             }
-            if let Some(auto_accept) = params.auto_accept {
-                e.auto_accept = auto_accept;
+            let auto_accept = params.auto_accept.filter(|on| e.verified || !on);
+            if let Some(auto_accept) = auto_accept {
+                e.set_accepts(auto_accept);
             }
             if let Some(dest_dir) = params.dest_dir {
                 e.dest_dir = dest_dir;

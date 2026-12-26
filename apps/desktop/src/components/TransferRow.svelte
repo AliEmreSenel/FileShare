@@ -5,7 +5,8 @@
   import { describeFiles, formatBytes, formatSpeed, hashingPct, inLine, missingCount, OFFLINE, transferStatus } from '../lib/format';
   import { isMobile, isWeb } from '../lib/api';
   import type { TransferSummary } from '../lib/types';
-  import { canPause, canRetry, peerLabel, modules, saving, seedOf, transferVia } from '../lib/via';
+  import { people, seedOf } from '../lib/people';
+  import { canPause, canRetry, peerLabel, modules, saving, transferVia } from '../lib/via';
 
   export let t: TransferSummary;
   export let speed = 0;
@@ -90,7 +91,7 @@
 <div class="row" class:attention={needsDecision}>
   {#if celebrate}<Confetti />{/if}
   <button type="button" class="tap" onclick={() => onOpen(t)}>
-    <Avatar {name} seed={seedOf(t, $modules)} size={46} {badge} />
+    <Avatar {name} seed={seedOf(t, $people)} size={46} {badge} />
     <span class="main">
       <span class="head">
         <span class="title">

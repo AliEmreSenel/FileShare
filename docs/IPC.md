@@ -30,7 +30,7 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | `cancel` | `{id, reason?}` | `true` |
 | `remove` | `{id}` | `true` |
 | `peers.list` | – | `[PeerEntry]` (includes blocked devices, `blocked: true`) |
-| `peers.update` | `{peer, name?, verified?, auto_accept?, dest_dir?, preferred_identity?, limits?}` | `true`. `auto_accept: true` needs a verified device (`InvalidParams` otherwise); `verified: false` also turns auto-accept off |
+| `peers.update` | `{peer, name?, verified?, auto_accept?, dest_dir?, preferred_identity?, limits?}` | `true`. `auto_accept: true` needs a verified device (`InvalidParams` otherwise); `verified: false` also turns auto-accept off. In `peers.list` it's how it is, also because of `node.accept_from_contacts`; what's set here counts more than that |
 | `peers.add` | `{peer, addresses: [addr], name?}` | `true` |
 | `peers.remove` | `{peer}` | `true`; forgets the device, its name, trust and settings (it can reach us again as a new device) |
 | `peers.block` | `{peer, blocked?}` (default `true`) | `true`; a blocked device can't connect, send offers or mailbox deliveries; blocking drops its trust and auto-accept and closes its sessions |
@@ -40,7 +40,7 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | `code.revoke` | `{code}` | `true`; withdraws an unused code |
 | `qr.mine` | – | `{uri}`: `fileshare://peer/<peer id>?a=<addr>&a=...&n=<name>` |
 | `qr.import` | `{uri}` | `{peer}` (pins the key as verified) |
-| `config.get` / `config.set` | `{key?, value?}` | config object. `mailbox.enabled`, `bluetooth.receive`, `discovery.bluetooth` and the `node` limits apply at once; most others at the next start |
+| `config.get` / `config.set` | `{key?, value?}` | config object. `mailbox.enabled`, `node.accept_from_contacts`, `bluetooth.receive`, `discovery.bluetooth` and the `node` limits apply at once; most others at the next start |
 | `shutdown` | – | `true` |
 
 Events (`params` of `"event"` notifications) are `offer_received`,
@@ -73,6 +73,24 @@ and use its `Backend` directly, so no socket is needed there. A computer
 where `fileshared` can't be started does the same, and also serves the usual
 socket.
 
+## People
+
+Someone may be reached as several devices, and through modules. Which of these
+ways lead to the same person is the user's to say; until they do, a module's
+contact and the devices it says are theirs (`peers` in its view) are one. A way is
+what `send` takes: a peer id, or a module's `to`.
+
+| method | params | result |
+| --- | --- | --- |
+| `people.list` | – | `{people: [[way]], names: {way: name}, accept: [way]}`: everyone who can be sent to now, each with all ways to them. The first is the one to use. `accept` are those whose files are taken without asking |
+| `people.join` | `{ways: [way]}` | `true`; they're one person, with everything that leads to the same as any of them, and reached the first way. With one of someone's ways it's the one to use from now on |
+| `people.split` | `{way}` | `true`; it's a person of its own, whatever a module says |
+| `people.accept` | `{way, accept}` | `true`; take their files without asking, or ask. For a device it's `auto_accept` of `peers.update` |
+
+With `node.accept_from_contacts` all contacts' files are taken without asking,
+except from those with whom that's switched off: verified devices', modules'
+contacts', and their devices'.
+
 ## Identities and accounts
 
 | method | params | result |
@@ -103,7 +121,8 @@ reach them with `Backend::call_ext`, and unknown methods fall through to it.
 Ways to send and receive other than FileShare's own, Bluetooth among them
 (`MODULES.md`). Their transfers are in the ordinary methods and events:
 `send` to `<id>://...` goes through that module, what it receives arrives as
-`offer_received` (never auto-accepted), and `peer_fingerprint` is
+`offer_received` (unless its sender's files are taken without asking, see
+[People](#people)), and `peer_fingerprint` is
 `<id>://...`. Accept, reject, cancel, retry (sender) and remove work, pause
 only where the module can `pause`; speed limits and choosing files don't.
 

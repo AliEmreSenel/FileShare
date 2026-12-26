@@ -292,6 +292,12 @@ button.cell:hover {
   white-space: nowrap;
 }
 
+/* What's explained in a sheet is there to be read. */
+.sheet .cell-sub {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 /* Toggle switch */
 .switch {
   position: relative;

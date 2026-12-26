@@ -12,6 +12,7 @@
 use crate::{
     config::DaemonConfig,
     module::{BackendSlot, BuiltIn, Main, NodeSlot, Setup},
+    people::{self, People},
 };
 use async_trait::async_trait;
 use fileshare_core::{
@@ -110,6 +111,7 @@ struct Shared {
     /// Where those that change files take part.
     changers: Arc<Changers>,
     host: Weak<Modules>,
+    people: Arc<People>,
     shut: watch::Receiver<bool>,
 }
 
@@ -251,7 +253,7 @@ pub struct Modules {
 
 /// Take care of the modules: those built in, which are registered by now, the
 /// ones in the folder `bundled`, which came with the app, and added ones.
-pub(crate) fn host(setup: &mut Setup, bundled: Option<PathBuf>) {
+pub(crate) fn host(setup: &mut Setup, bundled: Option<PathBuf>, people: Arc<People>) {
     // Of transfers that were cut short.
     let made = setup.config().resolve_dirs().1.join(MADE);
     let _ = std::fs::remove_dir_all(made);
@@ -266,6 +268,7 @@ pub(crate) fn host(setup: &mut Setup, bundled: Option<PathBuf>) {
             transfers: Mutex::default(),
             node: setup.node.clone(),
             reachable: Mutex::default(),
+            people,
             shut: setup.shut.clone(),
         }),
         identity: setup.identity.clone(),
@@ -484,6 +487,12 @@ impl Modules {
         Ok(())
     }
 
+    async fn view(&self, module: &str) -> Result<View> {
+        let link = self.link(module)?;
+        let view = timeout(Duration::from_secs(5), link.call(module::VIEW, ()));
+        view.await.unwrap_or(Err(IpcError::Timeout))
+    }
+
     // ---- IPC ----------------------------------------------------------------
 
     async fn list(&self) -> Vec<Listed> {
@@ -495,12 +504,7 @@ impl Modules {
         let views = running
             .into_iter()
             .map(|(manifest, runs, choice)| async move {
-                let view = match self.link(&manifest.id) {
-                    Ok(link) => timeout(Duration::from_secs(5), link.call(module::VIEW, ()))
-                        .await
-                        .unwrap_or(Err(IpcError::Timeout)),
-                    Err(e) => Err(e),
-                };
+                let view = self.view(&manifest.id).await;
                 let view = view.unwrap_or_else(|e| View {
                     problem: Some(match e {
                         IpcError::Timeout => format!("{} isn't answering.", manifest.name),
@@ -780,7 +784,43 @@ impl Shared {
                 }
             }
         }
+        if let Event::OfferReceived { transfer } = &ev {
+            if self.take_unasked(module, transfer) {
+                return;
+            }
+        }
         let _ = self.events.send(ev);
+    }
+
+    /// Accept what one offers whose files are taken without asking. `false` if
+    /// the user is to be asked; else they are if it turns out that way.
+    fn take_unasked(self: &Arc<Self>, module: &str, t: &TransferSummary) -> bool {
+        let all = self.cfg.read().unwrap().node.accept_from_contacts;
+        let decided = self.people.accepts(&t.peer_fingerprint);
+        let host = self.host.upgrade().filter(|_| decided.unwrap_or(all));
+        let Some(host) = host.filter(|_| t.status == Status::AwaitingDecision) else {
+            return false;
+        };
+        let (me, id, address) = (self.clone(), t.id, t.peer_fingerprint.clone());
+        let module = module.to_string();
+        tokio::spawn(async move {
+            let yes = decided.is_some() || {
+                let view = host.view(&module).await.unwrap_or_default();
+                let mut contacts = view.people.iter().filter(|p| p.contact);
+                contacts.any(|p| people::leads_to(&p.to, &address))
+            };
+            if yes {
+                match host.accept(id, None).await {
+                    Ok(()) => return,
+                    Err(e) => tracing::warn!(module, "can't accept by itself: {e}"),
+                }
+            }
+            let all = me.transfers.lock().unwrap();
+            if let Some(transfer) = all.get(&id).and_then(|its| its.summary.clone()) {
+                let _ = me.events.send(Event::OfferReceived { transfer });
+            }
+        });
+        true
     }
 
     /// The module stopped: so did its transfers.
@@ -1400,6 +1440,7 @@ impl Shared {
     /// Without the rest of FileShare.
     fn alone(place: Place, host: Weak<Modules>) -> Self {
         Self {
+            people: Arc::new(People::open(&place.dir, Arc::default(), Arc::default())),
             place,
             backend: Default::default(),
             cfg: Default::default(),

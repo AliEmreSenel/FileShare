@@ -1,0 +1,79 @@
+<script lang="ts">
+  // Someone the user knows: who they are, one of the ways to them, or whoever
+  // else they are.
+  import Avatar from './Avatar.svelte';
+  import ContactSheet from './ContactSheet.svelte';
+  import Sheet from './Sheet.svelte';
+  import { api } from '../lib/api';
+  import { namesake, networks } from '../lib/people';
+  import type { Person } from '../lib/types';
+
+  export let person: Person;
+  /** Everyone, to say who's the same. */
+  export let people: Person[];
+  export let onChanged: () => Promise<void>;
+  export let onSend: (p: Person) => void;
+  export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
+  export let onClose: () => void;
+
+  let opened: string | null = null;
+  let choosing = false;
+  $: ways = person.ways ?? [person];
+  $: one = person.ways?.find((w) => w.way === opened) ?? null;
+  $: others = people.filter((p) => p.key !== person.key);
+
+  async function change(how: () => Promise<unknown>) {
+    try {
+      await how();
+      await onChanged();
+      opened = null;
+      choosing = false;
+    } catch (e) {
+      onNotify('error', String(e));
+    }
+  }
+
+  const join = (all: Person[]) => change(() => api.peopleJoin(all.map((w) => w.way)));
+
+  /** The others are `person`: that's their name, too. */
+  const joinWith = (p: Person) =>
+    change(async () => {
+      const all = [...ways, ...(p.ways ?? [p])];
+      await api.peopleJoin(all.map((w) => w.way));
+      const { name, peer } = namesake(all);
+      const device = peer ?? all.find((w) => w.peer)?.peer;
+      if (name !== person.name && device?.peer) await api.updatePeer({ peer: device.peer, name: person.name });
+    });
+</script>
+
+{#if choosing}
+  <Sheet title="Who else is {person.name}?" onBack={() => (choosing = false)} {onClose}>
+    <p class="muted">They become one person here. You choose which way your files go.</p>
+    <div class="group" style="margin-top:12px">
+      {#each others as p (p.key)}
+        <button type="button" class="cell" onclick={() => joinWith(p)}>
+          <Avatar name={p.name} seed={p.key} size={36} online={p.online} />
+          <span class="cell-main">
+            <span class="cell-title">{p.name}</span>
+            <span class="cell-sub">{networks(p)}</span>
+          </span>
+        </button>
+      {/each}
+    </div>
+  </Sheet>
+{:else}
+  {#key opened}
+    <ContactSheet
+      person={one ?? person}
+      {onChanged}
+      {onSend}
+      {onNotify}
+      {onClose}
+      onBack={one && (() => (opened = null))}
+      onOpen={(w) => (opened = w.way)}
+      onUse={(w) => join([w, ...ways.filter((o) => o !== w)])}
+      onSame={one || others.length === 0 ? null : () => (choosing = true)}
+      onSplit={one && (() => change(() => api.peopleSplit(one!.way)))}
+    />
+  {/key}
+{/if}

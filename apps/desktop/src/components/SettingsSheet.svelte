@@ -85,6 +85,11 @@
     await onStatusChanged();
   }
 
+  async function setAccept(on: boolean) {
+    await set('node.accept_from_contacts', on);
+    await onStatusChanged();
+  }
+
   // Closed with the keyboard, say: the field doesn't lose the focus first.
   onDestroy(saveName);
 
@@ -265,6 +270,18 @@
             checked={cfg.mailbox.enabled}
             onchange={(e) => set('mailbox.enabled', e.currentTarget.checked)}
           />
+          <span></span>
+        </span>
+      </label>
+    {/if}
+    {#if cfg?.node?.accept_from_contacts !== undefined}
+      <label class="cell">
+        <span class="cell-main">
+          <span class="cell-title">Accept files from contacts</span>
+          <span class="cell-sub">Without asking, once you've done the safety check with them. You can leave someone out on their page.</span>
+        </span>
+        <span class="switch">
+          <input type="checkbox" checked={cfg.node.accept_from_contacts} onchange={(e) => setAccept(e.currentTarget.checked)} />
           <span></span>
         </span>
       </label>
