@@ -209,25 +209,14 @@ async fn deposit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{serve, Router};
+    use crate::modules::testing::hub;
     use fileshare_core::{
         engine::{NodeBuilder, NodeConfig, SendOptions},
         transport::MemNetwork,
         Identity,
     };
-    use fileshare_rendezvous::{
-        client::ClientConfig,
-        server::{axum_handler, Hub, HubConfig},
-    };
-    use std::net::SocketAddr;
+    use fileshare_rendezvous::{client::ClientConfig, server::HubConfig};
     use tokio::net::TcpListener;
-
-    fn open(at: TcpListener) -> tokio::task::JoinHandle<()> {
-        let hub = Hub::new(Identity::generate(), HubConfig::default());
-        let app = Router::new().route("/v2/ws", axum_handler(hub));
-        let app = app.into_make_service_with_connect_info::<SocketAddr>();
-        tokio::spawn(async move { serve(at, app).await.unwrap() })
-    }
 
     /// Ideally something left for a device is wherever that may look, as soon
     /// as that's there, and once. Here one of two servers comes late.
@@ -263,7 +252,7 @@ mod tests {
             })
         };
         drop(late);
-        let _one = open(one);
+        let _one = hub(one, HubConfig::default());
         let (mine, theirs) = (client(&me), client(&friend));
         let cfg = MailboxSection {
             enabled: true,
@@ -277,7 +266,8 @@ mod tests {
             deposit(&node, &mine, &cfg, &mut sent).await;
             if _late.is_none() && sent.contains_key(&id) {
                 assert_eq!(sent[&id], BTreeSet::from([urls[0].clone()]));
-                _late = Some(open(TcpListener::bind(at[1]).await.unwrap()));
+                let at = TcpListener::bind(at[1]).await.unwrap();
+                _late = Some(hub(at, HubConfig::default()));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
             rounds += 1;

@@ -26,6 +26,10 @@ pub enum Error {
     Timeout,
     #[error("The connection closed")]
     Closed,
+    /// Someone on the way doesn't let it pass, for a reason that people can do
+    /// something about.
+    #[error("{0}")]
+    Refused(String),
     #[error("{0}")]
     Other(String),
 }

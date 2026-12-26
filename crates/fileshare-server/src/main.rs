@@ -1,4 +1,5 @@
 mod config;
+mod listen;
 mod stun;
 
 use axum::{
@@ -11,13 +12,9 @@ use axum::{
 };
 use config::ServerConfig;
 use fileshare_core::Identity;
+use fileshare_nat::{datagram::NativeSocket, turn};
 use fileshare_rendezvous::server::{axum_handler, Hub, HubConfig};
-use std::{
-    net::SocketAddr,
-    path::{Path as StdPath, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{net::UdpSocket, sync::watch};
 
 fn parse_config_arg() -> Option<PathBuf> {
@@ -54,6 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         e
     })?;
 
+    let turn = cfg.turn.enabled.then(|| bind_turn(&cfg.turn)).flatten();
     let mut hub_identity = None;
     let hub = if cfg.rendezvous.enabled {
         let id_path = cfg.identity_path();
@@ -93,8 +91,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             nameplate_misses_per_ip: cfg.rendezvous.nameplate_misses_per_ip,
             trust_proxy_headers: cfg.rendezvous.trust_proxy_headers,
             relay,
-            mailbox_dir: Some(cfg.data_dir.join("mailbox")),
-            turn: cfg.turn_issuer(),
+            dir: Some(cfg.data_dir.clone()),
+            // Nobody is sent to one that isn't there.
+            turn: turn.as_ref().and_then(|_| cfg.turn_issuer()),
             ..HubConfig::default()
         };
         if let Some(t) = &hub_cfg.turn {
@@ -107,23 +106,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         hub_identity = Some(identity.clone());
         let hub = Hub::new(identity, hub_cfg);
-        let usage_path = cfg.data_dir.join("relay-usage.json");
-        if let Ok(bytes) = std::fs::read(&usage_path) {
-            match serde_json::from_slice::<Vec<fileshare_rendezvous::server::UsageRecord>>(&bytes) {
-                Ok(records) => hub.load_relay_usage(records),
-                Err(e) => tracing::warn!("ignoring unreadable {}: {e}", usage_path.display()),
-            }
-        }
+        tokio::spawn(hub.clone().maintain());
         Some(hub)
     } else {
         None
     };
 
-    let turn_handle = if cfg.turn.enabled {
-        start_turn(&cfg.turn)
-    } else {
-        None
-    };
+    let turn_handle = turn.map(|turn| serve_turn(turn, hub.clone()));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -174,32 +163,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    // Purge expired hub state and persist relay quotas once a minute.
-    let hub_maint = hub.clone().map(|h| {
-        let path = cfg.data_dir.join("relay-usage.json");
-        let mut shut = shutdown_rx.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(60));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                let stop = tokio::select! {
-                    _ = shut.changed() => true,
-                    _ = ticker.tick() => false,
-                };
-                h.purge_expired();
-                save_relay_usage(&h, &path).await;
-                if stop {
-                    break;
-                }
-            }
-        })
-    });
-
     let app = build_app(hub.clone());
 
     let listener = tokio::net::TcpListener::bind(cfg.http_bind).await?;
     // Small messages don't wait for the last one to have arrived.
-    let listener = listener.tap_io(|tcp| drop(tcp.set_nodelay(true)));
+    let listener = listen::Alive(listener).tap_io(|c| drop(c.tcp.set_nodelay(true)));
     tracing::info!(bind = %cfg.http_bind, "HTTP/WebSocket server listening");
 
     let hub_shut = hub.clone();
@@ -220,9 +188,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(h) = turn_handle {
         h.abort();
     }
-    if let Some(h) = hub_maint {
-        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
-    }
     if let Some(h) = stun_handle {
         let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
     }
@@ -231,19 +196,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
-}
-
-async fn save_relay_usage(hub: &Hub, path: &StdPath) {
-    let records = hub.relay_usage_snapshot();
-    if records.is_empty() && !path.exists() {
-        return;
-    }
-    let Ok(json) = serde_json::to_vec(&records) else {
-        return;
-    };
-    if let Err(e) = fileshare_core::store::write_atomic(path, &json) {
-        tracing::warn!("could not save {}: {e}", path.display());
-    }
 }
 
 async fn shutdown_signal() {
@@ -370,10 +322,9 @@ async fn serve_app_root_file(Path(file): Path<String>) -> Response {
     }
 }
 
-/// Start the built-in TURN relay. Misconfiguration is logged, not fatal, so
-/// the HTTP and rendezvous services stay up.
-fn start_turn(t: &config::TurnConfig) -> Option<tokio::task::JoinHandle<()>> {
-    use fileshare_nat::{datagram::NativeSocket, turn};
+/// The built-in TURN relay, not running yet. Misconfiguration is logged, not
+/// fatal, so the HTTP and rendezvous services stay up.
+fn bind_turn(t: &config::TurnConfig) -> Option<(NativeSocket, turn::TurnConfig)> {
     let Some(relay_ip) = t.relay_ip else {
         tracing::error!("turn.enabled=true but turn.relay_ip is not set; TURN disabled");
         return None;
@@ -401,11 +352,20 @@ fn start_turn(t: &config::TurnConfig) -> Option<tokio::task::JoinHandle<()>> {
         }
     };
     tracing::info!(%bind, %relay_ip, "TURN relay listening");
-    Some(tokio::spawn(async move {
-        if let Err(e) = turn::serve(std::sync::Arc::new(socket), tc).await {
+    Some((socket, tc))
+}
+
+fn serve_turn(
+    (socket, mut config): (NativeSocket, turn::TurnConfig),
+    hub: Option<Arc<Hub>>,
+) -> tokio::task::JoinHandle<()> {
+    config.carry =
+        hub.map(|hub| Arc::new(move |who: &str, bytes| hub.carries(who, bytes)) as turn::Carry);
+    tokio::spawn(async move {
+        if let Err(e) = turn::serve(Arc::new(socket), config).await {
             tracing::error!("TURN relay stopped: {e}");
         }
-    }))
+    })
 }
 
 #[cfg(test)]

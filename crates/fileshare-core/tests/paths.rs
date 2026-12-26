@@ -413,3 +413,54 @@ async fn a_change_of_networks_ends_what_no_longer_works() {
         }
     }
 }
+
+/// Someone on the way who lets nobody through, and how often they were asked.
+#[derive(Default)]
+struct Gate(AtomicU64);
+
+#[async_trait]
+impl Transport for Gate {
+    fn name(&self) -> &'static str {
+        "gate"
+    }
+    fn schemes(&self) -> Vec<&'static str> {
+        vec!["gate"]
+    }
+    async fn dial(&self, _: &Address) -> Result<Link> {
+        self.0.fetch_add(1, Relaxed);
+        Err(Error::Refused("the gate is shut".into()))
+    }
+}
+
+/// Who waits for a device is told what's in the way, once.
+#[tokio::test]
+async fn a_refusal_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = NodeConfig::new(dir.path().join("state"), dir.path().join("in"));
+    config.reconnect_base = Duration::from_millis(10);
+    config.reconnect_max = Duration::from_millis(20);
+    config.tick = Duration::from_millis(10);
+    let gate = Arc::new(Gate::default());
+    let node = NodeBuilder::new(Identity::generate(), config).transport(gate.clone());
+    let node = node.start().await.unwrap();
+    let friend = Identity::generate().peer_id();
+    let there = vec![Address::new("gate://friend").unwrap()];
+    node.set_peer(friend, |e| e.addresses = there).unwrap();
+    let mut events = node.subscribe();
+    let file = dir.path().join("a");
+    std::fs::write(&file, "a").unwrap();
+    node.send(friend, vec![file], SendOptions::default())
+        .await
+        .unwrap();
+    while gate.0.load(Relaxed) < 5 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut told = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let Event::Warning { peer, message, .. } = event {
+            told.push((peer, message));
+        }
+    }
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].0 == Some(friend) && told[0].1.contains("the gate is shut"));
+}

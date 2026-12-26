@@ -14,6 +14,15 @@ pub struct Interface {
     pub metered: bool,
 }
 
+/// Whose address it is, as far as that can be told: with IPv6 everyone has a
+/// whole /64 of them.
+pub fn network(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6((v6.to_bits() & !u128::from(u64::MAX)).into()),
+        v4 => v4,
+    }
+}
+
 /// Whether an address is one of the internet's: the same everywhere.
 pub fn public_ip(ip: IpAddr) -> bool {
     match ip.to_canonical() {

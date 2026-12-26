@@ -124,12 +124,20 @@ async fn issued_turn_logins_allocate_on_the_relay_and_respect_relay_access() {
 
     // Without a pass the peer may not relay, so it gets no TURN login either.
     let stranger = Identity::generate();
+    let stranger_id = stranger.peer_id();
     let mut cfg = ClientConfig::new(&url);
     cfg.expected_server = Some(server_id.peer_id());
-    let client = RendezvousClient::connect_with_config(cfg, stranger)
-        .await
-        .unwrap();
+    let client = RendezvousClient::connect_with_config(cfg, stranger).await;
+    let (client, stranger) = (client.unwrap(), stranger_id);
     assert!(client.cached_turn_credentials().is_empty());
+    assert!(client.turn_credentials().await.unwrap().is_empty());
+
+    // It gets one with a pass, and none any more without it.
+    let pass = RelayPassBody::new(issuer_key.peer_id(), stranger, now_secs(), 3_600);
+    let pass = pass.sign(&issuer_key).unwrap();
+    client.set_passes(vec![pass]).await.unwrap();
+    assert_eq!(client.turn_credentials().await.unwrap().len(), 1);
+    client.set_passes(Vec::new()).await.unwrap();
     assert!(client.turn_credentials().await.unwrap().is_empty());
 }
 

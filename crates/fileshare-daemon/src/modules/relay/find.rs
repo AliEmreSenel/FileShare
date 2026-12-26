@@ -7,9 +7,12 @@
 //! be our own network that's gone.
 
 use crate::{config::DaemonConfig, modules::discovery::LanHandle};
-use fileshare_core::{engine::Node, id::PeerId, retry::Backoff, store::now_secs, Identity};
+use fileshare_core::{
+    engine::Node, id::PeerId, retry::Backoff, store::now_secs, transport::Transport, Error,
+    Identity, Result,
+};
 use fileshare_rendezvous::{
-    client::RendezvousClient,
+    client::{ClientConfig, RendezvousClient},
     pass::SignedRelayPass,
     pool::{describe_relay_pinned, RelayPool, RelayTarget},
     proto::{Limits, RelayAccess},
@@ -25,14 +28,20 @@ use std::{
     sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
-use tokio::{sync::watch, time::Instant};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::watch,
+    time::Instant,
+};
 
 /// How often the relays in use are asked whether they still take us.
 const CHECK_EVERY: Duration = Duration::from_secs(60);
 /// While there are too few, more are looked for every so often: at first, and
 /// after a while.
 const FIND_AFTER: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(30 * 60)];
-/// How long a relay may take to let us in.
+/// How often they have to show that they do relay.
+const TRY_EVERY: Duration = Duration::from_secs(60 * 60);
+/// How long a relay may take to let us in, and to carry something.
 const LET_IN: Duration = Duration::from_secs(8);
 const MAX_DISCOVERED: usize = 256;
 
@@ -284,8 +293,10 @@ struct InUse {
     client: RendezvousClient,
     /// Only in our own network: of no use to anyone elsewhere.
     near: bool,
-    /// Whether it took us when it was last asked. None if it didn't answer.
+    /// Whether it took us when it was last asked. None if it didn't answer, or
+    /// carried nothing.
     takes_us: Option<bool>,
+    tried: Option<Instant>,
 }
 
 impl InUse {
@@ -298,6 +309,48 @@ impl InUse {
         let answer = tokio::time::timeout(LET_IN, asked).await.ok().flatten();
         let right = client.server_peer_id() == Some(self.key);
         self.takes_us = answer.map(|usage| usage.authorized && right);
+        if self.works() && self.tried.is_none_or(|at| at.elapsed() > TRY_EVERY) {
+            let carried = tokio::time::timeout(LET_IN, self.carries()).await;
+            match carried.unwrap_or(Err(Error::Timeout)) {
+                Ok(()) => self.tried = Some(Instant::now()),
+                Err(e) => {
+                    tracing::info!(url = %self.url, "a relay that says it takes us doesn't: {e}");
+                    self.takes_us = None;
+                }
+            }
+        }
+    }
+
+    /// Send something through it, to a device that nobody has ever seen: anyone
+    /// can say that they're a relay.
+    async fn carries(&self) -> Result<()> {
+        let mut config = ClientConfig::new(&self.url);
+        config.expected_server = Some(self.key);
+        let other = RendezvousClient::connect_with_config(config, Identity::generate()).await?;
+        let mut there = other.listen().await?;
+        let at = other.relay_address();
+        let ways = tokio::try_join!(self.client.dial(&at), there.accept());
+        let (mut out, mut arrived) = match ways {
+            Ok(ways) => ways,
+            // It may want a pass of both.
+            Err(Error::Refused(_)) if self.wants_pass() => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let sent: [u8; 32] = Identity::generate().peer_id().0;
+        let mut came = [0; 32];
+        out.io.write_all(&sent).await?;
+        out.io.flush().await?;
+        arrived.io.read_exact(&mut came).await?;
+        other.shutdown();
+        match came == sent {
+            true => Ok(()),
+            false => Err(Error::protocol("something else came out of it")),
+        }
+    }
+
+    fn wants_pass(&self) -> bool {
+        let limits = self.client.limits();
+        limits.is_some_and(|l| l.relay_access == RelayAccess::Pass)
     }
 
     fn works(&self) -> bool {
@@ -391,6 +444,7 @@ pub async fn find(
                     client,
                     near,
                     takes_us: None,
+                    tried: None,
                 };
                 relay.ask().await;
                 if !relay.works() {
@@ -442,4 +496,40 @@ fn worth_trying(limits: &Limits, passes: &[SignedRelayPass]) -> bool {
             && now < p.body.not_after
     };
     limits.relay_access != RelayAccess::Pass || passes.iter().any(fits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modules::testing::hub;
+    use fileshare_rendezvous::server::HubConfig;
+    use tokio::net::TcpListener;
+
+    /// A relay is one that relays, whatever it says.
+    #[tokio::test]
+    async fn only_those_that_do_relay() {
+        for relays in [true, false] {
+            let mut config = HubConfig::default();
+            if !relays {
+                config.limits.relay_max_channels = 0;
+            }
+            let at = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}/v2/ws", at.local_addr().unwrap());
+            let _hub = hub(at, config);
+            let client = RendezvousClient::connect(&url, Identity::generate()).await;
+            let client = client.unwrap();
+            let mut relay = InUse {
+                url,
+                key: client.server_peer_id().unwrap(),
+                client,
+                near: true,
+                takes_us: None,
+                tried: None,
+            };
+            let usage = relay.client.relay_usage().await.unwrap();
+            assert!(usage.authorized);
+            relay.ask().await;
+            assert_eq!(relay.works(), relays);
+        }
+    }
 }

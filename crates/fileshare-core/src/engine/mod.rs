@@ -464,6 +464,8 @@ struct State {
     unsaved_peers: bool,
     dialing: HashSet<PeerId>,
     backoff: HashMap<PeerId, (Backoff, Instant)>,
+    /// Why someone doesn't let us through to a device, as the user was told.
+    refused: HashMap<PeerId, String>,
     /// When to try again for more paths to a connected device.
     widen: HashMap<PeerId, (Backoff, Instant)>,
     next_sess: u64,
@@ -1435,6 +1437,12 @@ impl Node {
         from: Option<&Interface>,
         p: &HandshakeParams,
     ) -> Result<SecureChannel> {
+        // Of all that went wrong, what helps the most to know.
+        let telling = |e: &Error| match e {
+            Error::Auth(_) => 2,
+            Error::Refused(_) => 1,
+            _ => 0,
+        };
         let mut addrs = std::pin::pin!(addrs.fuse());
         let mut tried = HashSet::new();
         let mut dials = FuturesUnordered::new();
@@ -1455,7 +1463,7 @@ impl Node {
                 }
                 Some(dialed) = dials.next() => match dialed {
                     Ok(ch) => return Ok(ch),
-                    Err(e) if matches!(e, Error::Auth(_)) || !matches!(last, Error::Auth(_)) => last = e,
+                    Err(e) if telling(&e) >= telling(&last) => last = e,
                     Err(_) => {}
                 },
                 else => return Err(last),
@@ -1685,6 +1693,7 @@ impl Node {
             // the older one may be dead, and the other side have moved on.
             list.sort_by_key(|s| (Kind::of(&s.info), std::cmp::Reverse(s.id)));
             st.backoff.remove(&remote);
+            st.refused.remove(&remote);
             let e = st.remember(remote);
             e.last_seen = crate::store::now_secs();
             learn = e.name.is_none() && e.addresses.is_empty();
@@ -3439,6 +3448,17 @@ impl Node {
                     let d = entry.0.next_delay();
                     entry.1 = Instant::now() + d;
                     tracing::debug!("reconnect to {p:?} failed ({e}); retry in {d:?}");
+                    if let Error::Refused(why) = e {
+                        let told = st.refused.insert(p, why.clone());
+                        drop(st);
+                        if told.as_ref() != Some(&why) {
+                            n.emit(Event::Warning {
+                                id: None,
+                                peer: Some(p),
+                                message: format!("Not connected yet: {why}"),
+                            });
+                        }
+                    }
                 }
             });
         }

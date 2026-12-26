@@ -102,8 +102,12 @@ curl -si --http1.1 -m 3 -H "Connection: Upgrade" -H "Upgrade: websocket" \
   https://fs.example.org/v2/ws | head -1
 ```
 
-Clients get a TURN login automatically after connecting; `RUST_LOG=debug`
-on the server logs each relay channel and TURN allocation.
+Clients get a TURN login automatically after connecting, if TURN runs. What
+goes over TURN counts towards the same quotas as other relayed bytes.
+
+Once a minute, if there's something to say, the server logs how many devices
+and relay channels there are, how much was relayed and what was refused how
+often. `/data` keeps the server's key, mailboxes and what was relayed for whom.
 
 ## Settings
 

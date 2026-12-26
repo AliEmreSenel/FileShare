@@ -202,7 +202,9 @@ async fn daily_quota_is_charged_to_the_authorized_side() {
     let owner = Identity::generate();
     let mut cfg = pass_mode(&owner);
     cfg.relay.daily_bytes_per_peer = 1 << 30;
-    let srv = Server::start(cfg).await;
+    let dir = tempfile::tempdir().unwrap();
+    cfg.dir = Some(dir.path().into());
+    let srv = Server::start(cfg.clone()).await;
     let (friend, stranger) = (Identity::generate(), Identity::generate());
     // The pass lowers the friend's daily quota to 32 KiB.
     let c_friend = srv
@@ -243,6 +245,13 @@ async fn daily_quota_is_charged_to_the_authorized_side() {
     assert!(got <= 40 * 1024, "quota not enforced: {got} bytes relayed");
     assert!(got >= 32 * 1024, "quota cut too early: {got}");
 
+    // Those who wait for it are told why.
+    let said = match c_stranger.dial(&c_friend.relay_address()).await {
+        Err(e) => e.to_string(),
+        Ok(_) => "it's open".into(),
+    };
+    assert!(said.contains("quota"), "{said}");
+
     let fu = c_friend.relay_usage().await.unwrap();
     assert!(fu.day_bytes >= 32 * 1024);
     assert_eq!(c_stranger.relay_usage().await.unwrap().day_bytes, 0);
@@ -251,13 +260,12 @@ async fn daily_quota_is_charged_to_the_authorized_side() {
         "over quota"
     );
 
-    // Usage survives a restart through the snapshot.
-    let snap = srv.hub.relay_usage_snapshot();
-    assert_eq!(snap.len(), 1);
-    assert_eq!(snap[0].peer, friend.peer_id());
-    let hub2 = Hub::new(Identity::generate(), HubConfig::default());
-    hub2.load_relay_usage(snap.clone());
-    assert_eq!(hub2.relay_usage_snapshot(), snap);
+    // It survives a restart.
+    let used = fu.month_bytes;
+    srv.hub.shutdown();
+    let srv = Server::start(cfg).await;
+    let c_friend = srv.client(&friend, vec![]).await;
+    assert_eq!(c_friend.relay_usage().await.unwrap().month_bytes, used);
 }
 
 #[tokio::test]

@@ -415,6 +415,12 @@ pub enum ServerMsg {
     },
     RelayClose {
         chan: u32,
+        /// Why, if it wasn't the other device that closed it. Older servers
+        /// said so in an [`ServerMsg::Error`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
     Mailbox {
         id: u64,

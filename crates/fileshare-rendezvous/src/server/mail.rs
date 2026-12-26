@@ -21,7 +21,7 @@ pub struct Item {
     pub nth: u64,
     pub to: PeerId,
     pub from: PeerId,
-    /// The address it came from, as in [`super::ip_key`].
+    /// The address it came from, as in [`fileshare_core::interface::network`].
     pub ip: IpAddr,
     pub expires: u64,
     pub len: usize,

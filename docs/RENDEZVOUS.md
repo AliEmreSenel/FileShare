@@ -90,13 +90,15 @@ C→S (target)    {"t":"relay_accept","chan":<its chan>}   or {"t":"relay_close"
 S→C (to opener) {"t":"relay_ready","chan":<opener chan>}
 binary frames: u32be chan | bytes   (both directions, server maps channel ids)
 C↔S {"t":"relay_close","chan":...}
+S→C {"t":"relay_close","chan":...,"code":"<why>","message":"..."}
 ```
 
 The server applies per-peer bandwidth and concurrency limits (`limits` in the
 challenge), plus optional server-wide caps on relay bandwidth and channels.
-A refused `relay_open` gets `relay_close` followed by an error: `relay_limit`,
-`relay_forbidden`, `relay_quota`, `peer_offline` or `relay_disabled`. When a
-channel closes, the other end first gets all that was sent on its way. A relay channel is a plain byte stream, and the FileShare
+If the server itself refuses or closes a channel, it says why: `relay_limit`,
+`relay_forbidden`, `relay_quota`, `peer_offline` or `relay_disabled` (older
+servers send that in an error next to it). When a channel closes, the other end
+first gets all that was sent on its way. A relay channel is a plain byte stream, and the FileShare
 preamble and Noise run inside it. Relayed links are reported to the user as
 `relayed: true`.
 
@@ -117,7 +119,14 @@ C→S {"t":"mailbox_delete","id":4,"mid":".."}
 Blobs are sealed to the recipient by the client. The server can't read them,
 and it enforces both size and count limits. One client address (IPv6 per /64)
 can fill at most half of a mailbox, and a quarter of the storage for all. The
-server operator can disable the mailbox, and clients must opt in to it.
+server operator can disable the mailbox, and clients must opt in to it. What's
+in it is on the server's disk before the server says `ok`, and still there
+after a restart. A client leaves an item on each server it uses, as nobody
+knows which the other one will ask first.
+
+A client that doesn't read its answers gets no more of them: with 1 MiB
+waiting, the server reads no further requests, and one that takes nothing for
+30 seconds is disconnected.
 
 ## Relay access and quotas
 

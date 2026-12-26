@@ -10,7 +10,8 @@ http_bind = "0.0.0.0:8080"
 # another name are refused. Also advertised as "stun:<public_host>:3478".
 # public_host = "files.example.com"
 
-# Where the server keeps its Ed25519 identity and what the relay was used for.
+# Where the server keeps its Ed25519 identity, mailboxes and what the relay was
+# used for.
 data_dir = "data"
 
 [rendezvous]

@@ -146,6 +146,9 @@ mod built {
     #[cfg(feature = "discovery-nostr")]
     pub(crate) fn nostr_relays(cfg: &DaemonConfig) -> Vec<String> {
         let used = cfg.discovery.nostr || !cfg.discovery.nostr_relays.is_empty();
-        used.then(|| settings(cfg).nostr.relays).unwrap_or_default()
+        match used {
+            true => settings(cfg).nostr.relays,
+            false => Vec::new(),
+        }
     }
 }

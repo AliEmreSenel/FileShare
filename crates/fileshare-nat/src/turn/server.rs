@@ -7,7 +7,7 @@ use std::{
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use fileshare_core::{Error, Result};
+use fileshare_core::{interface::network, Error, Result};
 use subtle::ConstantTimeEq;
 use tokio::{
     net::UdpSocket,
@@ -85,6 +85,9 @@ impl Default for TurnLimits {
     }
 }
 
+/// Whether an account may still relay that many bytes, which it counts then.
+pub type Carry = Arc<dyn Fn(&str, usize) -> bool + Send + Sync>;
+
 #[derive(Clone)]
 pub struct TurnConfig {
     pub realm: String,
@@ -100,6 +103,8 @@ pub struct TurnConfig {
     /// container can publish exactly these. `None`: any port.
     pub relay_ports: Option<(u16, u16)>,
     pub limits: TurnLimits,
+    /// What else decides about an account besides its login.
+    pub carry: Option<Carry>,
 }
 
 impl TurnConfig {
@@ -112,7 +117,14 @@ impl TurnConfig {
             allow_private_peers: false,
             relay_ports: None,
             limits: TurnLimits::default(),
+            carry: None,
         }
+    }
+
+    fn carries(&self, account: &str, bytes: usize) -> bool {
+        self.carry
+            .as_ref()
+            .is_none_or(|carry| carry(account, bytes))
     }
 
     fn validate(&self) -> Result<()> {
@@ -234,6 +246,8 @@ struct Server {
     allocations: HashMap<Client, Allocation>,
     cached: HashMap<(Client, TransactionId), Cached>,
     relayed: mpsc::Sender<Inbound>,
+    /// Answers for those without a login: they may come from anywhere, and say
+    /// they come from someone else.
     response_quota: Bucket,
 }
 
@@ -327,14 +341,12 @@ impl Server {
             }
             return;
         }
-        if message.class != Class::Request
-            || bytes.len() > MAX_REQUEST
-            || !self.response_quota.take(2048, 1)
-        {
+        if message.class != Class::Request || bytes.len() > MAX_REQUEST {
             return;
         }
         if message.method == BINDING {
-            if let Some(reply) = binding_response(bytes, client.remote) {
+            let reply = binding_response(bytes, client.remote);
+            if let Some(reply) = reply.filter(|_| self.response_quota.take(2048, 1)) {
                 self.send(client, &reply).await;
             }
             return;
@@ -370,6 +382,10 @@ impl Server {
         let auth = match self.authenticate(client, &message) {
             Ok(auth) => auth,
             Err(failure) => {
+                let known = matches!(failure, AuthFailure::Stale(_));
+                if !known && !self.response_quota.take(2048, 1) {
+                    return;
+                }
                 if let Ok(reply) = self.auth_error(&message, client, failure) {
                     self.send(client, &reply).await;
                 }
@@ -574,11 +590,12 @@ impl Server {
         let same_ip = self
             .allocations
             .keys()
-            .filter(|other| other.remote.ip() == client.remote.ip())
+            .filter(|other| network(other.remote.ip()) == network(client.remote.ip()))
             .count();
         if self.allocations.len() >= limits.allocations
             || same_account >= limits.allocations_per_user
             || same_ip >= limits.allocations_per_ip
+            || !self.config.carries(&auth.account, 0)
         {
             return error_response(msg, 486, "Allocation Quota Reached");
         }
@@ -719,6 +736,7 @@ impl Server {
             || !a
                 .quota
                 .take(self.config.limits.bytes_per_second, data.len() + 64)
+            || !self.config.carries(&a.account, data.len())
         {
             return;
         }
@@ -736,6 +754,7 @@ impl Server {
             || !a
                 .quota
                 .take(self.config.limits.bytes_per_second, packet.data.len() + 64)
+            || !self.config.carries(&a.account, packet.data.len())
         {
             return;
         }

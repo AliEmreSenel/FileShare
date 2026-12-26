@@ -567,6 +567,7 @@ impl Transport for RelayPool {
                 book.used(&client, Instant::now());
             }
             // It says that they aren't there: it works.
+            Err(Error::NotFound(_)) => self.note(&key, true, None),
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
                 self.note(&key, true, None);
             }

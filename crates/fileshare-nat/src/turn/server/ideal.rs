@@ -1,7 +1,8 @@
 //! What a TURN relay should do, stated by itself, and the real server
 //! compared to it in every state a few requests can bring it to: it carries
 //! datagrams between a client and exactly those that client asked for, for as
-//! long as it asked, and does nothing for anyone without a login.
+//! long as it asked and its account has some of its quota left, and does nothing
+//! for anyone without a login. However much strangers ask, that stays so.
 
 use super::*;
 use crate::datagram::Received;
@@ -35,6 +36,8 @@ enum Act {
     /// relay.
     Itself(bool),
     Wait(u64),
+    /// The account of the first client has used up what it may relay.
+    Spend,
 }
 
 /// How it should be: until when each thing lasts, in seconds.
@@ -42,6 +45,7 @@ enum Act {
 struct Ideal {
     now: u64,
     clients: [Lease; 2],
+    spent: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -61,9 +65,13 @@ impl Ideal {
                 self.now += secs;
                 true
             }
+            Act::Spend => {
+                self.spent = true;
+                true
+            }
             Act::Guess | Act::Pretend | Act::Stale(..) | Act::Itself(_) => false,
             Act::Allocate(c) => {
-                let free = !open(&self.clients[c]);
+                let free = !open(&self.clients[c]) && !(self.spent && c == 0);
                 if free {
                     self.clients[c] = Lease {
                         until: now + 600,
@@ -101,7 +109,7 @@ impl Ideal {
     fn may_talk(&self, c: usize, peer: SocketAddr) -> bool {
         let lease = &self.clients[c];
         let until = lease.permitted.get(&peer.ip()).copied().unwrap_or(0);
-        lease.until > self.now && until > self.now
+        lease.until > self.now && until > self.now && !(self.spent && c == 0)
     }
 
     fn channel(&self, c: usize, p: usize) -> Option<usize> {
@@ -163,6 +171,14 @@ struct World {
     /// Where each client's relay was last, and the one before.
     relays: [Vec<SocketAddr>; 2],
     ideal: Ideal,
+    account: Arc<Mutex<Account>>,
+}
+
+/// What the server asked and was told about who may relay how much.
+#[derive(Default)]
+struct Account {
+    spent: bool,
+    carried: [usize; 2],
 }
 
 impl World {
@@ -176,6 +192,15 @@ impl World {
         config.allow_private_peers = true;
         config.limits.permissions_per_allocation = ROOM;
         config.limits.channels_per_allocation = ROOM;
+        let account = Arc::<Mutex<Account>>::default();
+        let asked = account.clone();
+        config.carry = Some(Arc::new(move |who, bytes| {
+            let mut account = asked.lock().unwrap();
+            let c = USERS.iter().position(|user| *user == who).unwrap();
+            let may = !(account.spent && c == 0);
+            account.carried[c] += if may { bytes } else { 0 };
+            may
+        }));
         let outbox = Arc::<Outbox>::default();
         let server = Server {
             config,
@@ -192,6 +217,7 @@ impl World {
             outbox,
             relays: Default::default(),
             ideal: Ideal::default(),
+            account,
         }
     }
 
@@ -257,10 +283,20 @@ impl World {
     }
 
     async fn step(&mut self, act: Act, peers: &[SocketAddr]) {
-        if let Act::Wait(secs) = act {
-            tokio::time::advance(Duration::from_secs(secs)).await;
+        if let Act::Wait(_) | Act::Spend = act {
+            if let Act::Wait(secs) = act {
+                tokio::time::advance(Duration::from_secs(secs)).await;
+            } else {
+                self.account.lock().unwrap().spent = true;
+            }
             self.ideal.take(act, peers);
             return;
+        }
+        // Strangers have asked for all that they get answers to. A guess is
+        // one of theirs.
+        self.server.response_quota = Bucket::new(2048);
+        if !matches!(act, Act::Guess) {
+            assert!(self.server.response_quota.take(2048, 2048));
         }
         let (c, datagram) = self.datagram(act, peers);
         let reply = self.asked(c, &datagram).await;
@@ -302,7 +338,8 @@ impl World {
             let permitted: Vec<_> = permitted.collect();
             (left(lease.until), permitted, bound.collect::<Vec<_>>())
         });
-        format!("{clients:?} {ideal:?} {}", self.relays[0].len().min(2))
+        let (relays, spent) = (self.relays[0].len().min(2), self.ideal.spent);
+        format!("{clients:?} {ideal:?} {relays} {spent}")
     }
 
     /// Every client and every peer, in both directions, in every way.
@@ -314,9 +351,13 @@ impl World {
             let may = self.ideal.may_talk(c, peers[p]);
             let bound = self.ideal.channel(c, p);
             let relay = self.relays[c].last().copied();
+            let before = self.account.lock().unwrap().carried;
             let indication = data_indication(SEND, peers[p], b"out").unwrap();
             self.server.request(client(c), &indication).await;
             assert_eq!(arrived(sockets, p), relay.filter(|_| may), "{c} to {p}");
+            let mut counted = before;
+            counted[c] += if may { b"out".len() } else { 0 };
+            assert_eq!(self.account.lock().unwrap().carried, counted);
             for (n, channel) in CHANNELS.into_iter().enumerate() {
                 if bound == Some(n) {
                     let data = channel_data(channel, b"out");
@@ -425,6 +466,7 @@ async fn ask(steps: usize) {
         Act::Permit(1, 0),
         Act::Wait(200),
         Act::Wait(301),
+        Act::Spend,
     ];
     let mut seen = HashSet::new();
     let mut todo: VecDeque<Vec<Act>> = [Vec::new()].into();

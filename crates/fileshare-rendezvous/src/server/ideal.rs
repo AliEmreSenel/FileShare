@@ -160,9 +160,9 @@ enum Told {
     Incoming(usize, u32),
     Ready(u32),
     Data(u32, Vec<u8>),
-    /// Why it's closed, right before that.
-    Cut(u32, String),
     Closed(u32),
+    /// The same, and for any of these reasons.
+    Cut(u32, Vec<String>),
     /// Any of these reasons is true.
     No(Vec<String>),
     Signal(usize, String),
@@ -192,6 +192,9 @@ impl Told {
     fn matches(&self, real: &Told) -> bool {
         match (self, real) {
             (Told::No(why), Told::No(real)) => real.iter().all(|r| why.contains(r)),
+            (Told::Cut(n, why), Told::Cut(m, real)) => {
+                n == m && real.iter().all(|r| why.contains(r))
+            }
             _ => self == real,
         }
     }
@@ -358,10 +361,13 @@ impl Ideal {
     fn close(&mut self, n: usize, by: Option<usize>, why: Option<&str>) {
         for (line, number) in self.channels.remove(n).ends {
             if by != Some(line) {
-                if let Some(why) = why {
-                    self.tell(line, Told::Cut(number, why.into()));
-                }
-                self.tell(line, Told::Closed(number));
+                self.tell(
+                    line,
+                    match why {
+                        Some(why) => Told::Cut(number, vec![why.into()]),
+                        None => Told::Closed(number),
+                    },
+                );
             }
         }
     }
@@ -629,8 +635,7 @@ impl Ideal {
             _ => no(true, "relay_forbidden"),
         }
         let Some(there) = there.filter(|_| why.is_empty()) else {
-            self.tell(line, Told::Closed(number));
-            return self.tell(line, Told::No(why));
+            return self.tell(line, Told::Cut(number, why));
         };
         // Its number there is the server's to choose: one not in use.
         let new = real.last_number(there);
@@ -908,16 +913,7 @@ impl Real {
             all.push(said(frame, ideal));
         }
         while let Ok(frame) = line.data.try_recv() {
-            let what = said(frame, ideal);
-            match (all.last_mut(), &what) {
-                (Some(Told::Cut(which, _)), Told::Closed(n)) => *which = *n,
-                (Some(Told::Cut(..)), _) => panic!("{what:?} isn't what's cut"),
-                _ => {}
-            }
-            all.push(match what {
-                Told::No(why) => Told::Cut(0, why.concat()),
-                what => what,
-            });
+            all.push(said(frame, ideal));
         }
         all
     }
@@ -937,7 +933,10 @@ fn said(frame: HubFrame, ideal: &Ideal) -> Told {
     match msg {
         ServerMsg::RelayIncoming { from, chan } => Told::Incoming(who(from), chan),
         ServerMsg::RelayReady { chan } => Told::Ready(chan),
-        ServerMsg::RelayClose { chan } => Told::Closed(chan),
+        ServerMsg::RelayClose { chan, code, .. } => match code {
+            Some(code) => Told::Cut(chan, vec![code]),
+            None => Told::Closed(chan),
+        },
         ServerMsg::Error { code, .. } => Told::No(vec![code]),
         ServerMsg::Signal { from, data } => Told::Signal(who(from), data.to_string()),
         ServerMsg::Records { records, .. } => {
@@ -1047,7 +1046,9 @@ fn keeps(ideal: &Ideal, real: &Real) -> Result<usize, String> {
     let mail = st.mail.all();
     check("size of the mail", st.mail.counted());
     if let Some(dir) = st.mail.dir() {
-        let files = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap());
+        // It's made for the first of them.
+        let files = std::fs::read_dir(dir).into_iter().flatten();
+        let files = files.map(|f| f.unwrap());
         let files: BTreeSet<_> = files
             .map(|f| f.file_name().into_string().unwrap())
             .collect();
@@ -1101,22 +1102,27 @@ fn ask_all(ideal: &mut Ideal, real: &mut Real) -> Result<(), String> {
         }
         read(ideal, real, line)?;
 
-        // A login for the other relay is for those that may, while they may.
-        let st = real.hub.state.lock().unwrap();
-        let login = real.hub.turn_for(&st, &id_of(who), ideal.now);
+        // A login for the other relay is for those that may, while they may,
+        // and it asks this one.
+        let may = ideal.may(who) && !ideal.over(who);
+        let mut st = real.hub.state.lock().unwrap();
+        let login = real.hub.turn_for(&mut st, &id_of(who), ideal.now);
         let short = ideal.shown[&who] == Pass::Short && ideal.rules.own(who).allow != Some(true);
         let until = if short && ideal.rules.access == RelayAccess::Pass {
             START + SHORT
         } else {
             u64::MAX
         };
-        if login.len() != usize::from(ideal.may(who)) || login.iter().any(|l| l.expires > until) {
+        if login.len() != usize::from(may) || login.iter().any(|l| l.expires > until) {
             return Err(format!("{who}'s login is {login:?}"));
         }
         // What's listed is what's there.
         let id = 1;
         let msg = ClientMsg::MailboxList { id };
         drop(st);
+        if may && !real.hub.carries(&id_of(who).to_string(), 0) {
+            return Err(format!("nothing goes for {who}'s login"));
+        }
         real.ask(line, who, msg);
         let frame = real.lines.get_mut(&line).unwrap().ctl.try_recv();
         let Ok(HubFrame::Text(text)) = frame else {
@@ -1245,7 +1251,7 @@ async fn run(rules: &'static Scenario, path: &[Step]) -> Result<(Ideal, u64), St
     let mut ideal = Ideal::new(rules);
     let dir = rules.disk.then(|| tempfile::tempdir_in(RAM).unwrap());
     let mut config = rules.config();
-    config.mailbox_dir = dir.as_ref().map(|d| d.path().into());
+    config.dir = dir.as_ref().map(|d| d.path().into());
     let mut real = Real {
         hub: Hub::new(Identity::from_seed([8; 32]), config),
         lines: BTreeMap::new(),
@@ -1641,6 +1647,42 @@ fn unread(line: &mut Line) -> Vec<&'static str> {
     all
 }
 
+/// What a TURN server relays for a login of this one counts as well, and ends
+/// with what allowed it.
+#[tokio::test]
+async fn by_turn() {
+    let mut config = HubConfig {
+        turn: Some(TurnIssuer {
+            secret: b"a secret of the two".into(),
+            urls: vec!["turn:relay.example".into()],
+            ttl: Duration::from_secs(3600),
+        }),
+        ..HubConfig::default()
+    };
+    config.relay.daily_bytes_per_peer = 100;
+    let (hub, mut a, mut b) = joined(config).await;
+    let logins = |who| hub.turn_for(&mut hub.state.lock().unwrap(), &id_of(who), now_secs());
+    let carries = |who, bytes| hub.carries(&id_of(who).to_string(), bytes);
+    assert_eq!([logins(A).len(), logins(B).len()], [1, 1]);
+    assert!(carries(A, 60) && carries(A, 60));
+    // That was too much. The other one has all of its own.
+    assert!(!carries(A, 0) && !carries(A, 1) && logins(A).is_empty());
+    assert!(carries(B, 60) && hub.carries("the operator's", 1000));
+    let frame = encode_relay_frame(1, &[0; 10]).unwrap();
+    hub.handle_binary_frame(a.id, &frame, &mut a.close).await;
+    assert_eq!(unread(&mut a), ["ready", "closed"]);
+    assert_eq!(unread(&mut b), ["incoming", "closed"]);
+    // And one that may no longer relay at all can't there either.
+    hub.state.lock().unwrap().set_grant(
+        id_of(B),
+        Grant {
+            denied: true,
+            ..hub.grant_for(&id_of(B), &[], now_secs())
+        },
+    );
+    assert!(!carries(B, 1));
+}
+
 /// Data that waits for its turn doesn't come after its channel is closed.
 #[tokio::test(start_paused = true)]
 async fn waiting() {
@@ -1701,7 +1743,7 @@ async fn too_much_to_read() {
     }
     let (to, chan) = (id_of(B), 3);
     ask(&a, A, ClientMsg::RelayOpen { to, chan });
-    assert_eq!(unread(&mut a), ["closed", "error"]);
+    assert_eq!(unread(&mut a), ["closed"]);
     for _ in 0..10 {
         ask(&b, B, find());
     }

@@ -5,19 +5,20 @@
 //! enough that the router forwards the port. The default policy relays only
 //! for peers holding a pass this device issued, at a modest bandwidth cap.
 
-use super::find::ServeStatus;
+use super::{find::ServeStatus, norm_relay_key};
 use crate::{
     config::{DaemonConfig, RelayServe},
     modules::discovery::LanHandle,
 };
-use fileshare_core::{retry::Backoff, Identity};
+use fileshare_core::{id::PeerId, retry::Backoff, Identity};
 use fileshare_rendezvous::{
     pool::RelayPool,
     proto::{Limits, RelayAccess},
     quic::{bind_quic_server, serve_quic, serve_tls_ws_listener, server_tls_config},
     server::{Hub, HubConfig, RelayPolicyConfig},
 };
-use std::{net::SocketAddr, time::Duration};
+use futures::future::join_all;
+use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 use tokio::sync::watch;
 
 /// How often it's announced, and how soon again if that failed: there may be no
@@ -45,8 +46,30 @@ fn hub_config(cfg: &DaemonConfig, me: &Identity) -> Result<HubConfig, String> {
         max_connections_per_ip: 16,
         max_total_records: 10_000,
         relay: policy.to_policy(me.peer_id())?,
+        dir: Some(cfg.resolve_dirs().0),
         ..HubConfig::default()
     })
+}
+
+/// Whether that server is from the settings.
+fn is_chosen(cfg: &DaemonConfig, url: &str) -> bool {
+    let (servers, relays) = (&cfg.discovery.rendezvous_servers, &cfg.relay.use_relays);
+    let mut all = servers.iter().chain(relays);
+    all.any(|known| norm_relay_key(known) == norm_relay_key(url))
+}
+
+/// Where most of those who tried it reached this relay.
+fn most_say(said: Vec<fileshare_core::Result<(String, PeerId)>>, me: PeerId) -> Option<String> {
+    let mut times = BTreeMap::<String, usize>::new();
+    for answer in said {
+        match answer {
+            Ok((url, key)) if key == me => *times.entry(url).or_default() += 1,
+            Ok((url, key)) => tracing::warn!(%url, %key, "someone else answers there"),
+            Err(e) => tracing::info!("nobody gets here from outside: {e}"),
+        }
+    }
+    let most = times.into_iter().max_by_key(|(_, times)| *times);
+    most.map(|(url, _)| url)
 }
 
 /// Where others find this relay.
@@ -105,6 +128,7 @@ pub async fn start(
     let policy_groups = hub_cfg.relay.groups.clone();
     let policy_access = hub_cfg.relay.access;
     let hub = Hub::new(identity.clone(), hub_cfg);
+    tokio::spawn(hub.clone().maintain());
     let mut sans = Vec::new();
     if let Some(addr) = local {
         sans.push(addr.ip().to_string());
@@ -219,22 +243,17 @@ impl Serving {
             let mut reachable = None;
             let mut public_url = cfg.relay.public_url.clone();
             let others = pool.as_ref().map(|p| p.home_clients()).unwrap_or_default();
-            for c in others.iter().filter(|c| c.is_connected()) {
-                match c.probe(port).await {
-                    Ok((url, key)) if key == identity.peer_id() => {
-                        reachable = Some(true);
-                        public_url.get_or_insert(url);
-                        break;
-                    }
-                    Ok((url, key)) => {
-                        tracing::warn!(%url, %key, "relay probe reached someone else");
-                        reachable = Some(false);
-                    }
-                    Err(e) => {
-                        tracing::info!("relay not reachable from {}: {e}", c.url());
-                        reachable = Some(false);
-                    }
+            // Found ones could say anything, so those from the settings first.
+            let (chosen, found): (Vec<_>, Vec<_>) =
+                others.iter().partition(|c| is_chosen(&cfg, c.url()));
+            for some in [chosen, found] {
+                let said = join_all(some.into_iter().map(|c| c.probe(port))).await;
+                if said.is_empty() || reachable == Some(true) {
+                    continue;
                 }
+                let at = most_say(said, identity.peer_id());
+                reachable = Some(at.is_some());
+                public_url = public_url.or(at);
             }
             // Without any, the router's word has to do.
             if let (None, Some(at)) = (reachable, forwarded) {
@@ -319,6 +338,7 @@ impl Serving {
 mod tests {
     use super::*;
     use crate::config::RelayServe;
+    use fileshare_core::Error;
     use fileshare_rendezvous::client::{ClientConfig, RendezvousClient};
 
     #[cfg(any(feature = "discovery-nostr", feature = "discovery-lan"))]
@@ -337,6 +357,27 @@ mod tests {
         assert_eq!(at("[::]:7").len(), some(ours.len()));
         let v4 = ours.iter().filter(|ip| ip.is_ipv4());
         assert_eq!(at("0.0.0.0:7").len(), some(v4.count()));
+    }
+
+    /// One that lies doesn't say where this device is, if there are others.
+    #[test]
+    fn most_decide() {
+        let (me, other) = (
+            Identity::generate().peer_id(),
+            Identity::generate().peer_id(),
+        );
+        let here = |url: &str| Ok((url.to_string(), me));
+        let said = vec![here("a"), here("b"), Err(Error::Timeout), here("b")];
+        assert_eq!(most_say(said, me).as_deref(), Some("b"));
+        let said = vec![Ok(("a".into(), other)), Err(Error::Closed)];
+        assert_eq!(most_say(said, me), None);
+
+        let mut cfg = DaemonConfig::default();
+        cfg.discovery.rendezvous_servers = vec!["wss://mine.example/v2/ws".into()];
+        cfg.relay.use_relays = vec![format!("quic://friend.example:7#{other}")];
+        let chosen = |url| is_chosen(&cfg, url);
+        assert!(chosen("wss://mine.example/v2/ws") && chosen("quic://friend.example:7"));
+        assert!(!chosen("wss://found.example/v2/ws"));
     }
 
     #[tokio::test]

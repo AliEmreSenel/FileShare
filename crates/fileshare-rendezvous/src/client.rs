@@ -163,6 +163,9 @@ struct ClientState {
     limits: Option<Limits>,
     observed: Option<String>,
     turn: Vec<TurnCredential>,
+    /// When it came, and whether the server knows the request for another.
+    turn_since: u64,
+    asks_turn: bool,
     server_peer: Option<PeerId>,
     /// The interface the connection runs over.
     via: Option<String>,
@@ -414,7 +417,6 @@ impl RendezvousClient {
             .await?;
         match resp {
             ServerMsg::Ok { .. } => Ok(()),
-            ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
             _ => Err(Error::Protocol("unexpected response to mailbox_put".into())),
         }
     }
@@ -453,8 +455,13 @@ impl RendezvousClient {
         let passes = self.passes_for(&limits, &server);
         let id = self.next_req_id();
         match self.request(id, ClientMsg::Present { id, passes }).await? {
-            ServerMsg::RelayUsage { usage, .. } => Ok(Some(usage)),
-            ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
+            ServerMsg::RelayUsage { usage, .. } => {
+                // It may allow TURN now, or no more.
+                if self.inner.state.lock().unwrap().asks_turn {
+                    let _ = self.ask_turn().await;
+                }
+                Ok(Some(usage))
+            }
             _ => Err(Error::Protocol("unexpected response to present".into())),
         }
     }
@@ -478,7 +485,6 @@ impl RendezvousClient {
                 "{target} is not reachable from the server: {}",
                 error.unwrap_or_default()
             ))),
-            ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
             _ => Err(Error::Protocol("unexpected response to probe".into())),
         }
     }
@@ -488,28 +494,36 @@ impl RendezvousClient {
         let id = self.next_req_id();
         match self.request(id, ClientMsg::RelayUsage { id }).await? {
             ServerMsg::RelayUsage { usage, .. } => Ok(usage),
-            ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
             _ => Err(Error::Protocol("unexpected response to relay_usage".into())),
         }
     }
 
-    /// TURN logins from this server, renewed when they expire within ten
-    /// minutes. Empty if the server gave none at authentication (it runs no
-    /// TURN, does not let us relay, or predates TURN logins: such servers
-    /// are never asked).
+    /// TURN logins from this server, renewed after half of their time: a way
+    /// through TURN ends with the login. Empty if the server gave none at
+    /// authentication or for the last passes (it runs no TURN, does not let us
+    /// relay, or predates TURN logins: such servers are never asked).
     pub async fn turn_credentials(&self) -> Result<Vec<TurnCredential>> {
         let now = fileshare_core::store::now_secs();
-        let cached = self.inner.state.lock().unwrap().turn.clone();
-        if cached.is_empty() || cached.iter().all(|c| c.expires > now + 600) {
+        let (cached, since) = {
+            let st = self.inner.state.lock().unwrap();
+            (st.turn.clone(), st.turn_since)
+        };
+        let young = |c: &TurnCredential| now.saturating_sub(since) < c.expires.saturating_sub(now);
+        if cached.iter().all(young) {
             return Ok(cached);
         }
+        self.ask_turn().await
+    }
+
+    async fn ask_turn(&self) -> Result<Vec<TurnCredential>> {
         let id = self.next_req_id();
         match self.request(id, ClientMsg::TurnCredentials { id }).await? {
             ServerMsg::TurnCredentials { turn, .. } => {
-                self.inner.state.lock().unwrap().turn = turn.clone();
+                let mut st = self.inner.state.lock().unwrap();
+                st.turn = turn.clone();
+                st.turn_since = fileshare_core::store::now_secs();
                 Ok(turn)
             }
-            ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
             _ => Err(Error::Protocol(
                 "unexpected response to turn_credentials".into(),
             )),
@@ -528,7 +542,6 @@ impl RendezvousClient {
         let resp = self.request(id, ClientMsg::MailboxList { id }).await?;
         match resp {
             ServerMsg::Mailbox { items, .. } => Ok(items),
-            ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
             _ => Err(Error::Protocol(
                 "unexpected response to mailbox_list".into(),
             )),
@@ -555,7 +568,6 @@ impl RendezvousClient {
                 from,
                 blob: blob.0,
             }),
-            ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
             _ => Err(Error::Protocol("unexpected response to mailbox_get".into())),
         }
     }
@@ -574,7 +586,6 @@ impl RendezvousClient {
             .await?;
         match resp {
             ServerMsg::Ok { .. } => Ok(()),
-            ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
             _ => Err(Error::Protocol(
                 "unexpected response to mailbox_delete".into(),
             )),
@@ -829,6 +840,7 @@ impl RendezvousClient {
             limits,
             observed,
             turn,
+            login,
         })
     }
 
@@ -848,6 +860,8 @@ impl RendezvousClient {
             st.limits = Some(sess.limits);
             st.observed = Some(sess.observed);
             st.turn = sess.turn;
+            st.turn_since = fileshare_core::store::now_secs();
+            st.asks_turn = sess.login >= LOGIN_BY_KEY;
             st.server_peer = Some(sess.server_peer);
             st.via = sess.via;
         }
@@ -1051,11 +1065,25 @@ impl RendezvousClient {
                     let _ = self.send_ctl(ClientMsg::RelayClose { chan }).await;
                 }
             }
-            ServerMsg::RelayClose { chan } => {
+            ServerMsg::RelayClose {
+                chan,
+                code,
+                message,
+            } => {
+                let at = &self.inner.authority;
+                let why = match (code.as_deref(), message.unwrap_or_default()) {
+                    (None, _) => Error::Io(std::io::ErrorKind::ConnectionRefused.into()),
+                    (Some("relay_quota"), _) => {
+                        Error::Refused(format!("the quota at the relay {at} is used up"))
+                    }
+                    (Some("relay_forbidden"), _) => {
+                        Error::Refused(format!("the relay {at} takes a pass"))
+                    }
+                    (Some(code), message) => map_server_err(code, &message),
+                };
                 let pending = self.inner.state.lock().unwrap().pending_dials.remove(&chan);
                 if let Some(p) = pending {
-                    let _ =
-                        p.tx.send(Err(Error::Io(std::io::ErrorKind::ConnectionRefused.into())));
+                    let _ = p.tx.send(Err(why));
                 }
                 let entry = self.inner.state.lock().unwrap().channels.remove(&chan);
                 if let Some(entry) = entry {
@@ -1256,6 +1284,7 @@ struct AuthedSession {
     limits: Limits,
     observed: String,
     turn: Vec<TurnCredential>,
+    login: u8,
 }
 
 #[async_trait]
@@ -1286,7 +1315,6 @@ impl Discovery for RendezvousClient {
                 .into_iter()
                 .filter_map(|b| postcard::from_bytes::<SignedPeerRecord>(&b.0).ok())
                 .collect()),
-            ServerMsg::Error { code, message, .. } => Err(map_server_err(&code, &message)),
             _ => Err(Error::Protocol("unexpected response to lookup".into())),
         }
     }

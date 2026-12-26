@@ -108,3 +108,20 @@ pub fn warn_of_missing(cfg: &DaemonConfig) {
         }
     }
 }
+
+#[cfg(all(test, feature = "rendezvous"))]
+pub(crate) mod testing {
+    use axum::{serve, Router};
+    use fileshare_core::Identity;
+    use fileshare_rendezvous::server::{axum_handler, Hub, HubConfig};
+    use std::net::SocketAddr;
+    use tokio::{net::TcpListener, task::JoinHandle};
+
+    /// A server, without anything around it.
+    pub fn hub(at: TcpListener, config: HubConfig) -> JoinHandle<()> {
+        let hub = Hub::new(Identity::generate(), config);
+        let app = Router::new().route("/v2/ws", axum_handler(hub));
+        let app = app.into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move { serve(at, app).await.unwrap() })
+    }
+}

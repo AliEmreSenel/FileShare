@@ -19,14 +19,16 @@ use axum::{
 use fileshare_core::{
     discovery::{PeerRecord, SignedPeerRecord},
     id::PeerId,
+    interface::network,
+    store::write_atomic,
     Identity,
 };
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     convert::Infallible,
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -66,8 +68,9 @@ pub struct HubConfig {
     pub names: Vec<String>,
     pub relay_enabled: bool,
     pub mailbox_enabled: bool,
-    /// Where mailboxes are kept. Without it they end with the server.
-    pub mailbox_dir: Option<PathBuf>,
+    /// Where mailboxes are kept, and who relayed how much. Without it that ends
+    /// with the server.
+    pub dir: Option<PathBuf>,
     pub auth_timeout: Duration,
     pub max_connections_per_peer: usize,
     pub max_total_records: usize,
@@ -140,7 +143,7 @@ impl Default for HubConfig {
             names: Vec::new(),
             relay_enabled: true,
             mailbox_enabled: true,
-            mailbox_dir: None,
+            dir: None,
             auth_timeout: Duration::from_secs(10),
             max_connections_per_peer: 16,
             max_total_records: 100_000,
@@ -312,16 +315,41 @@ impl RelayPolicyConfig {
     }
 }
 
-/// Persisted relay usage for one peer (see [`Hub::relay_usage_snapshot`]).
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct UsageRecord {
-    pub peer: PeerId,
+/// The file in [`HubConfig::dir`] that says who relayed how much.
+const USAGE: &str = "relay-usage.json";
+
+/// Persisted relay usage for one peer.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct UsageRecord {
+    peer: PeerId,
     /// Days since the Unix epoch (UTC).
-    pub day: u64,
-    pub day_bytes: u64,
+    day: u64,
+    day_bytes: u64,
     /// `year * 12 + month0` (UTC).
-    pub month: u64,
-    pub month_bytes: u64,
+    month: u64,
+    month_bytes: u64,
+}
+
+fn read_usage(path: &Path, now: u64) -> HashMap<PeerId, Usage> {
+    let records: Vec<UsageRecord> = match std::fs::read(path).map(|b| serde_json::from_slice(&b)) {
+        Ok(Ok(records)) => records,
+        Ok(Err(e)) => {
+            tracing::warn!("ignoring unreadable {}: {e}", path.display());
+            return HashMap::new();
+        }
+        Err(_) => return HashMap::new(),
+    };
+    let known = records.into_iter().map(|r| {
+        let mut u = Usage {
+            day: r.day,
+            day_bytes: r.day_bytes,
+            month: r.month,
+            month_bytes: r.month_bytes,
+        };
+        u.roll(now);
+        (r.peer, u)
+    });
+    known.collect()
 }
 
 struct ConnHandle {
@@ -355,7 +383,7 @@ impl ConnHandle {
 
 struct StoredRecord {
     wire: Vec<u8>,
-    /// The address it came from, as in [`ip_key`].
+    /// The address it came from, as in [`network`].
     ip: IpAddr,
     seq: u64,
     expires_at: u64,
@@ -411,12 +439,26 @@ impl TokenBucket {
         }
     }
 
-    /// How long to wait before sending `bytes`.
-    fn reserve(&mut self, bytes: usize) -> Duration {
+    fn refill(&mut self) {
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_refill).as_secs_f64();
         self.last_refill = now;
         self.tokens = (self.tokens + elapsed * self.rate).min(self.burst);
+    }
+
+    /// Whether `bytes` may go at once: datagrams don't wait.
+    fn take(&mut self, bytes: usize) -> bool {
+        self.refill();
+        let may = self.tokens >= bytes as f64;
+        if may {
+            self.tokens -= bytes as f64;
+        }
+        may
+    }
+
+    /// How long to wait before sending `bytes`.
+    fn reserve(&mut self, bytes: usize) -> Duration {
+        self.refill();
         self.tokens -= bytes as f64;
         if self.tokens < 0.0 {
             Duration::from_secs_f64((-self.tokens) / self.rate)
@@ -446,6 +488,18 @@ struct HubState {
     nameplate_misses: HashMap<IpAddr, (u64, u32)>,
     /// When what expires was last looked through.
     purged: u64,
+    /// Who has a login for the TURN server, which knows nothing else of them.
+    turn: HashMap<PeerId, TurnUser>,
+    /// How many bytes went through since [`Hub::maintain`] last said so, and
+    /// what was refused how often.
+    relayed: u64,
+    refused: BTreeMap<String, u32>,
+}
+
+struct TurnUser {
+    grant: Grant,
+    bucket: Arc<Mutex<TokenBucket>>,
+    until: u64,
 }
 
 /// What a connected peer may do on the relay, fixed at authentication.
@@ -508,21 +562,6 @@ fn month_index(now: u64) -> u64 {
     (y * 12 + (m - 1)) as u64
 }
 
-/// Sessions are counted per IPv4 address and per IPv6 /64.
-fn ip_key(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(_) => ip,
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => {
-                let mut o = v6.octets();
-                o[8..].fill(0);
-                IpAddr::V6(o.into())
-            }
-        },
-    }
-}
-
 impl HubState {
     fn purge_expired(&mut self, now: u64) {
         // Times are whole seconds: nothing expires twice in one.
@@ -535,6 +574,7 @@ impl HubState {
         let month = month_index(now);
         self.usage
             .retain(|_, u| u.month == month && u.month_bytes > 0);
+        self.turn.retain(|_, user| user.until > now);
         // Windows are at most an hour long (see `nameplate_lookup_allowed`).
         self.nameplate_misses
             .retain(|_, (start, _)| now.saturating_sub(*start) < 3600);
@@ -579,7 +619,7 @@ impl HubState {
 
     /// Close a channel and tell both ends, except the one that closed it,
     /// behind what's still on its way to them.
-    fn close_relay(&mut self, relay_id: u64, by: Option<u64>, why: Option<ServerMsg>) {
+    fn close_relay(&mut self, relay_id: u64, by: Option<u64>, why: Option<Why>) {
         let Some(pair) = self.relays.remove(&relay_id) else {
             return;
         };
@@ -589,8 +629,7 @@ impl HubState {
         ] {
             self.relay_index.remove(&(conn, chan));
             if by != Some(conn) {
-                let close = ServerMsg::RelayClose { chan };
-                self.send_with_data(conn, why.iter().cloned().chain([close]));
+                self.send_with_data(conn, closed(chan, why));
             }
         }
     }
@@ -626,27 +665,19 @@ impl HubState {
     }
 
     /// Tell a connection something after the data that's on its way to it.
-    fn send_with_data(&self, conn_id: u64, msgs: impl Iterator<Item = ServerMsg>) {
-        let Some(conn) = self.conns.get(&conn_id) else {
+    fn send_with_data(&self, conn_id: u64, msg: ServerMsg) {
+        let (Some(conn), Ok(json)) = (self.conns.get(&conn_id), msg.encode_json()) else {
             return;
         };
-        let msgs = msgs.filter_map(|m| m.encode_json().ok().map(HubFrame::Text));
-        let mut late = Vec::new();
-        for msg in msgs {
-            if !late.is_empty() {
-                late.push(msg);
-            } else if let Err(mpsc::error::TrySendError::Full(msg)) = conn.data_tx.try_send(msg) {
-                late.push(msg);
-            }
-        }
-        if !late.is_empty() {
+        let sent = conn.data_tx.try_send(HubFrame::Text(json));
+        if let Err(mpsc::error::TrySendError::Full(late)) = sent {
             let tx = conn.data_tx.clone();
-            tokio::spawn(async move {
-                for msg in late {
-                    let _ = tx.send(msg).await;
-                }
-            });
+            tokio::spawn(async move { tx.send(late).await });
         }
+    }
+
+    fn count_refused(&mut self, code: &str) {
+        *self.refused.entry(code.into()).or_default() += 1;
     }
 
     /// The newest connection's passes decide what a peer may do.
@@ -655,6 +686,10 @@ impl HubState {
         let new = || Arc::new(Mutex::new(TokenBucket::new(rate)));
         let bucket = self.buckets.entry(peer).or_insert_with(new);
         bucket.lock().unwrap().set_rate(rate);
+        if let Some(user) = self.turn.get_mut(&peer) {
+            user.grant = grant.clone();
+            user.bucket = bucket.clone();
+        }
         self.grants.insert(peer, grant);
     }
 
@@ -665,9 +700,9 @@ impl HubState {
         self.grants.get(peer).is_some_and(|g| usage.over(g))
     }
 
-    /// Where a connection comes from, as in [`ip_key`].
+    /// Where a connection comes from, as in [`network`].
     fn address(&self, conn_id: u64) -> Option<IpAddr> {
-        self.conns.get(&conn_id).map(|c| ip_key(c.addr.ip()))
+        self.conns.get(&conn_id).map(|c| network(c.addr.ip()))
     }
 
     fn record(&self, peer: &PeerId) -> Option<B64Bytes> {
@@ -697,6 +732,8 @@ pub struct Hub {
     global_bucket: Option<Mutex<TokenBucket>>,
     /// Connections with a reachability probe in flight.
     probing: Arc<Mutex<HashSet<u64>>>,
+    /// What [`USAGE`] says.
+    saved: Mutex<Vec<u8>>,
 }
 
 /// Releases a session slot when the session ends.
@@ -723,14 +760,14 @@ impl Hub {
         let (shutdown, _) = watch::channel(false);
         let global_bucket = (config.relay.global_bytes_per_sec > 0)
             .then(|| Mutex::new(TokenBucket::new(config.relay.global_bytes_per_sec)));
-        let mail = config
-            .mailbox_dir
-            .clone()
-            .filter(|_| config.mailbox_enabled);
-        let state = HubState {
-            mail: Mail::open(mail),
+        let mail = config.dir.as_ref().filter(|_| config.mailbox_enabled);
+        let mut state = HubState {
+            mail: Mail::open(mail.map(|dir| dir.join("mailbox"))),
             ..HubState::default()
         };
+        if let Some(dir) = &config.dir {
+            state.usage = read_usage(&dir.join(USAGE), now_secs());
+        }
         Arc::new(Self {
             identity,
             config,
@@ -738,7 +775,48 @@ impl Hub {
             shutdown,
             global_bucket,
             probing: Arc::default(),
+            saved: Mutex::default(),
         })
+    }
+
+    /// What has to be done from time to time, for as long as it runs.
+    pub async fn maintain(self: Arc<Self>) {
+        let mut shut = self.shutdown.subscribe();
+        let mut minute = tokio::time::interval(Duration::from_secs(60));
+        minute.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shut.changed() => return,
+                _ = minute.tick() => {}
+            }
+            self.purge_expired();
+            self.save_usage();
+            let mut st = self.state.lock().unwrap();
+            let (relayed, refused) = (
+                std::mem::take(&mut st.relayed),
+                std::mem::take(&mut st.refused),
+            );
+            if relayed > 0 || !refused.is_empty() {
+                let (connections, channels) = (st.conns.len(), st.relays.len());
+                tracing::info!(connections, channels, relayed, ?refused, "the last minute");
+            }
+        }
+    }
+
+    /// Write down who relayed how much, if there's more than last time.
+    fn save_usage(&self) {
+        let Some(dir) = &self.config.dir else { return };
+        let Ok(json) = serde_json::to_vec(&self.relay_usage_snapshot()) else {
+            return;
+        };
+        let mut saved = self.saved.lock().unwrap();
+        if *saved == json || saved.is_empty() && json == b"[]" {
+            return;
+        }
+        match write_atomic(&dir.join(USAGE), &json) {
+            Ok(()) => *saved = json,
+            Err(e) => tracing::warn!("can't save {USAGE} in {}: {e}", dir.display()),
+        }
     }
 
     /// Whether `ip` may look up another code (see
@@ -761,7 +839,7 @@ impl Hub {
     }
 
     fn take_session_slot(&self, addr: SocketAddr) -> Result<SessionSlot<'_>, &'static str> {
-        let ip = ip_key(addr.ip());
+        let ip = network(addr.ip());
         let mut st = self.state.lock().unwrap();
         if self.config.max_total_connections > 0
             && st.open_sessions >= self.config.max_total_connections
@@ -849,47 +927,67 @@ impl Hub {
 
     /// TURN logins for `peer`: issued when the hub has a TURN secret and the
     /// peer may open relay channels itself (TURN relays like the hub does).
-    fn turn_for(&self, st: &HubState, peer: &PeerId, now: u64) -> Vec<TurnCredential> {
-        let Some(issuer) = self.config.turn.as_ref().filter(|t| !t.urls.is_empty()) else {
+    fn turn_for(&self, st: &mut HubState, peer: &PeerId, now: u64) -> Vec<TurnCredential> {
+        let issuer = self.config.turn.as_ref().filter(|t| !t.urls.is_empty());
+        let (Some(issuer), false) = (issuer, st.over(peer, now)) else {
             return Vec::new();
         };
         let grant = st.grants.get(peer).filter(|g| g.authorized_at(now));
-        let login = grant.map(|g| issuer.credential(peer, now, g.pass_expires));
-        login.into_iter().collect()
+        let (Some(grant), Some(bucket)) = (grant, st.buckets.get(peer)) else {
+            return Vec::new();
+        };
+        let login = issuer.credential(peer, now, grant.pass_expires);
+        let user = TurnUser {
+            grant: grant.clone(),
+            bucket: bucket.clone(),
+            until: login.expires,
+        };
+        st.turn.insert(*peer, user);
+        vec![login]
+    }
+
+    /// Whether the TURN server that takes this hub's logins may relay `bytes`
+    /// for `account`. They count as if the hub had relayed them.
+    pub fn carries(&self, account: &str, bytes: usize) -> bool {
+        // Others are the operator's own.
+        let Ok(peer) = account.parse::<PeerId>() else {
+            return true;
+        };
+        let mut st = self.state.lock().unwrap();
+        let st = &mut *st;
+        let now = now_secs();
+        let usage = st.usage.entry(peer).or_default();
+        usage.roll(now);
+        // One from before a restart may not be known yet.
+        let user = st.turn.get(&peer);
+        if user.is_some_and(|u| !u.grant.authorized_at(now) || usage.over(&u.grant)) {
+            return false;
+        }
+        let buckets = [user.map(|user| &*user.bucket), self.global_bucket.as_ref()];
+        let mut buckets = buckets.into_iter().flatten();
+        if bytes > 0 && !buckets.all(|b| b.lock().unwrap().take(bytes)) {
+            return false;
+        }
+        usage.day_bytes += bytes as u64;
+        usage.month_bytes += bytes as u64;
+        st.relayed += bytes as u64;
+        true
     }
 
     /// Relay usage to persist across restarts.
-    pub fn relay_usage_snapshot(&self) -> Vec<UsageRecord> {
+    fn relay_usage_snapshot(&self) -> Vec<UsageRecord> {
         let st = self.state.lock().unwrap();
-        st.usage
-            .iter()
-            .filter(|(_, u)| u.day_bytes > 0 || u.month_bytes > 0)
-            .map(|(p, u)| UsageRecord {
-                peer: *p,
-                day: u.day,
-                day_bytes: u.day_bytes,
-                month: u.month,
-                month_bytes: u.month_bytes,
-            })
-            .collect()
-    }
-
-    /// Restore usage saved by [`Self::relay_usage_snapshot`].
-    pub fn load_relay_usage(&self, records: impl IntoIterator<Item = UsageRecord>) {
-        let now = now_secs();
-        let mut st = self.state.lock().unwrap();
-        for r in records {
-            let mut u = Usage {
-                day: r.day,
-                day_bytes: r.day_bytes,
-                month: r.month,
-                month_bytes: r.month_bytes,
-            };
-            u.roll(now);
-            if u.day_bytes > 0 || u.month_bytes > 0 {
-                st.usage.insert(r.peer, u);
-            }
-        }
+        let used = st.usage.iter().filter(|(_, u)| u.month_bytes > 0);
+        let records = used.map(|(p, u)| UsageRecord {
+            peer: *p,
+            day: u.day,
+            day_bytes: u.day_bytes,
+            month: u.month,
+            month_bytes: u.month_bytes,
+        });
+        let mut records: Vec<_> = records.collect();
+        records.sort_by_key(|r| r.peer);
+        records
     }
 
     pub fn server_id(&self) -> PeerId {
@@ -921,7 +1019,7 @@ impl Hub {
     }
 
     /// Purge expired records, nameplates, and mailbox items.
-    pub fn purge_expired(&self) {
+    fn purge_expired(&self) {
         let now = now_secs();
         self.state.lock().unwrap().purge_expired(now);
     }
@@ -929,6 +1027,7 @@ impl Hub {
     /// Signal all active sessions to close cleanly.
     pub fn shutdown(&self) {
         self.shutdown.send_replace(true);
+        self.save_usage();
         let st = self.state.lock().unwrap();
         for conn in st.conns.values() {
             conn.close_tx.send_replace(true);
@@ -949,7 +1048,7 @@ impl Hub {
         }
         let _slot = match self.take_session_slot(peer_addr) {
             Ok(slot) => slot,
-            Err(reason) => return turn_away(stream, "too_many_connections", reason).await,
+            Err(reason) => return self.turn_away(stream, "too_many_connections", reason).await,
         };
 
         let mut nonce = [0u8; 32];
@@ -989,13 +1088,16 @@ impl Hub {
             }
         };
 
-        let (authed_peer, passes) = match tokio::time::timeout(self.config.auth_timeout, auth_fut)
-            .await
-        {
-            Ok(Ok(v)) => v,
-            Ok(Err(reason)) => return turn_away(stream, "auth_failed", &reason).await,
-            Err(_) => return turn_away(stream, "auth_timeout", "authentication timed out").await,
-        };
+        let (authed_peer, passes) =
+            match tokio::time::timeout(self.config.auth_timeout, auth_fut).await {
+                Ok(Ok(v)) => v,
+                Ok(Err(reason)) => return self.turn_away(stream, "auth_failed", &reason).await,
+                Err(_) => {
+                    return self
+                        .turn_away(stream, "auth_timeout", "authentication timed out")
+                        .await
+                }
+            };
 
         let (ctl_tx, mut ctl_rx) = mpsc::channel::<HubFrame>(OUTBOUND_CTL_CAP);
         let (data_tx, mut data_rx) = mpsc::channel::<HubFrame>(OUTBOUND_DATA_CAP);
@@ -1014,12 +1116,12 @@ impl Hub {
         };
         let Some(conn_id) = self.admit(handle, &passes) else {
             let reason = "per-peer connection limit exceeded";
-            return turn_away(stream, "too_many_connections", reason).await;
+            return self.turn_away(stream, "too_many_connections", reason).await;
         };
 
         let welcome = ServerMsg::Welcome {
             observed: peer_addr.to_string(),
-            turn: self.turn_for(&self.state.lock().unwrap(), &authed_peer, now_secs()),
+            turn: self.turn_for(&mut self.state.lock().unwrap(), &authed_peer, now_secs()),
         };
         if let Ok(welcome_json) = welcome.encode_json() {
             if stream.send(HubFrame::Text(welcome_json)).await.is_err() {
@@ -1093,6 +1195,18 @@ impl Hub {
 
         writer.abort();
         self.cleanup_conn(conn_id);
+    }
+
+    /// End a session that hasn't begun, saying why.
+    async fn turn_away<S>(&self, mut stream: S, code: &str, message: &str)
+    where
+        S: Sink<HubFrame, Error = HubTransportError> + Unpin,
+    {
+        self.state.lock().unwrap().count_refused(code);
+        if let Ok(json) = refused(None, code, message).encode_json() {
+            let _ = stream.send(HubFrame::Text(json)).await;
+        }
+        let _ = stream.close().await;
     }
 
     /// Whether `peer` signed a login for this server, and not one for another
@@ -1217,6 +1331,9 @@ impl Hub {
             }
         };
         if let Some(answer) = answer {
+            if let ServerMsg::Error { code, .. } = &answer {
+                st.count_refused(code);
+            }
             st.send_ctl(conn_id, answer);
         }
     }
@@ -1231,7 +1348,7 @@ impl Hub {
         blob: Vec<u8>,
         ttl: u64,
         now: u64,
-    ) -> Result<(), (&'static str, &'static str)> {
+    ) -> Result<(), Why> {
         if blob.len() > self.config.limits.mailbox_max_bytes {
             let why = "mailbox blob exceeds mailbox_max_bytes";
             return Err(("mailbox_too_large", why));
@@ -1415,10 +1532,9 @@ impl Hub {
                     let why = "channel id already in use";
                     return Some(refused(None, "channel_in_use", why));
                 }
-                let opened = self.open_relay(st, conn_id, peer, chan, to, now);
-                let (code, message) = opened.err()?;
-                st.send_ctl(conn_id, ServerMsg::RelayClose { chan });
-                Some(refused(None, code, message))
+                let why = self.open_relay(st, conn_id, peer, chan, to, now).err()?;
+                st.count_refused(why.0);
+                Some(closed(chan, Some(why)))
             }
             ClientMsg::RelayAccept { chan } => {
                 let rid = *st.relay_index.get(&(conn_id, chan))?;
@@ -1526,7 +1642,7 @@ impl Hub {
         chan: u32,
         to: PeerId,
         now: u64,
-    ) -> Result<(), (&'static str, &'static str)> {
+    ) -> Result<(), Why> {
         if !self.config.relay_enabled || self.config.limits.relay_bytes_per_sec == 0 {
             return Err(("relay_disabled", "relay is disabled on this server"));
         }
@@ -1624,13 +1740,11 @@ impl Hub {
             // A channel that nobody pays for any more is closed.
             let Some(payer) = st.payer(from, to, self.config.relay.require, now) else {
                 let why = "neither peer is authorized to use this relay any more";
-                let why = refused(None, "relay_forbidden", why);
-                return st.close_relay(rid, None, Some(why));
+                return st.close_relay(rid, None, Some(("relay_forbidden", why)));
             };
             if st.over(&payer, now) {
                 let why = "relay quota exhausted for this period";
-                let why = refused(None, "relay_quota", why);
-                return st.close_relay(rid, None, Some(why));
+                return st.close_relay(rid, None, Some(("relay_quota", why)));
             }
             let other = st.conns.get(&other_conn).map(|c| c.data_tx.clone());
             let bucket = st.buckets.get(&payer).cloned();
@@ -1641,6 +1755,7 @@ impl Hub {
             let u = st.usage.entry(payer).or_default();
             u.day_bytes += payload.len() as u64;
             u.month_bytes += payload.len() as u64;
+            st.relayed += payload.len() as u64;
             (rid, other_chan, data_tx, bucket)
         };
 
@@ -1674,6 +1789,17 @@ impl Hub {
     }
 }
 
+/// Why a channel isn't there: a code, and that in words.
+type Why = (&'static str, &'static str);
+
+fn closed(chan: u32, why: Option<Why>) -> ServerMsg {
+    ServerMsg::RelayClose {
+        chan,
+        code: why.map(|(code, _)| code.into()),
+        message: why.map(|(_, message)| message.into()),
+    }
+}
+
 /// The error a client gets, for its request `id` if it numbered it.
 fn refused(id: Option<u64>, code: &str, message: &str) -> ServerMsg {
     ServerMsg::Error {
@@ -1681,17 +1807,6 @@ fn refused(id: Option<u64>, code: &str, message: &str) -> ServerMsg {
         code: code.into(),
         message: message.into(),
     }
-}
-
-/// End a session that hasn't begun, saying why.
-async fn turn_away<S>(mut stream: S, code: &str, message: &str)
-where
-    S: Sink<HubFrame, Error = HubTransportError> + Unpin,
-{
-    if let Ok(json) = refused(None, code, message).encode_json() {
-        let _ = stream.send(HubFrame::Text(json)).await;
-    }
-    let _ = stream.close().await;
 }
 
 /// What `peer` publishes about itself, or why it can't.
@@ -1790,6 +1905,12 @@ where
                 let addr = if hub.config().trust_proxy_headers {
                     forwarded_ip(&headers).map_or(addr, |ip| SocketAddr::new(ip, addr.port()))
                 } else {
+                    if forwarded_ip(&headers).is_some() {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| {
+                            tracing::warn!("a proxy says where devices connect from, but trust_proxy_headers is off: they all share the limits of the address {}", addr.ip());
+                        });
+                    }
                     addr
                 };
                 ws.max_message_size(MAX_TEXT_FRAME_BYTES)
@@ -1908,10 +2029,10 @@ mod tests {
         let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
         let b: IpAddr = "2001:db8:1:2:bbbb::2".parse().unwrap();
         let c: IpAddr = "2001:db8:1:3::1".parse().unwrap();
-        assert_eq!(ip_key(a), ip_key(b));
-        assert_ne!(ip_key(a), ip_key(c));
+        assert_eq!(network(a), network(b));
+        assert_ne!(network(a), network(c));
         let mapped: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
-        assert_eq!(ip_key(mapped), "192.0.2.1".parse::<IpAddr>().unwrap());
+        assert_eq!(network(mapped), "192.0.2.1".parse::<IpAddr>().unwrap());
     }
 
     #[test]
