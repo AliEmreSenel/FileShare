@@ -638,10 +638,15 @@ impl Node {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             };
+            let given = sources.clone();
             let new = tokio::select! {
-                new = before(&*c, &mut about, sources, &made) => new?,
+                new = before(&*c, &mut about, sources, &made) => new,
                 // What it made went with that.
                 () = cancelled => return Err(stopped()),
+            };
+            let new = match new {
+                Ok(new) => new,
+                Err(e) => return Err(self.if_unread(given, e).await),
             };
             changed = true;
             sources = new;
@@ -661,6 +666,17 @@ impl Node {
             self.emit_update(&id);
         }
         Ok(packs)
+    }
+
+    /// A module failed with `e`. If one of the files can't be read, that's why.
+    async fn if_unread(&self, files: Vec<SourceFile>, e: Error) -> Error {
+        let node = self.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            let why = |s: SourceFile| super::reads(&s.path).err().map(|e| (s.path, e));
+            let first = files.into_iter().find_map(why);
+            first.map(|(path, e)| node.unreadable(path, e))
+        });
+        read.await.ok().flatten().unwrap_or(e)
     }
 
     /// Those that weren't there when files arrived, or weren't done with them

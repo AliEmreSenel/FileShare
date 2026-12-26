@@ -8,6 +8,7 @@ use super::{
     fsio,
 };
 use crate::{
+    drives::Drives,
     manifest::{self, Hash, TransferId},
     store::{Bitmap, StateStore},
 };
@@ -53,12 +54,22 @@ pub(super) struct Staging {
     pub made: AtomicBool,
     /// The same for the one that's in.
     pub there: AtomicBool,
+    pub drives: Arc<Drives>,
+}
+
+impl Staging {
+    pub fn on(drives: &Arc<Drives>) -> Arc<Self> {
+        Arc::new(Self {
+            drives: drives.clone(),
+            ..Self::default()
+        })
+    }
 }
 
 /// What there is of a transfer on the disk it's received on.
 #[derive(Debug, Default)]
 pub(super) struct Found {
-    /// Whether its folder is there, and the one that's in.
+    /// Whether its folder is there, and the one that's in, on its drive.
     pub folder: bool,
     pub within: bool,
     /// Files that aren't in their place yet.
@@ -79,10 +90,13 @@ pub(super) fn part_name(nth: u32, file: u32) -> String {
 impl Found {
     /// What's there of the `nth` part, and whether these are still in their
     /// places.
-    pub fn at((staging, nth): (&Path, u32), placed: Vec<(u32, PathBuf)>) -> Self {
+    pub fn at(drives: &Drives, (staging, nth): (&Path, u32), placed: Vec<(u32, PathBuf)>) -> Self {
         #[cfg(all(test, target_os = "linux"))]
         super::disk::waits();
-        let within = || staging.parent().is_some_and(|dir| dir.exists());
+        let within = || {
+            let there = |dir: &Path| dir.exists() && drives.away(dir).is_none();
+            staging.parent().is_some_and(there)
+        };
         let moved = placed.into_iter().filter(|(_, at)| !at.exists());
         let moved = moved.map(|(f, _)| f).collect();
         let all = std::fs::read_dir(staging).and_then(|all| {
@@ -163,13 +177,16 @@ impl Staged {
             return Ok(file);
         }
         let dir = self.at.parent().unwrap_or(&self.at);
-        let made = self.staging.made.load(Ordering::SeqCst)
-            || self.staging.there.load(Ordering::SeqCst)
-                && dir.parent().is_some_and(|within| !within.exists());
+        let made = || {
+            self.staging.made.load(Ordering::SeqCst)
+                || self.staging.there.load(Ordering::SeqCst)
+                    && dir.parent().is_some_and(|within| !within.exists())
+                || self.staging.drives.away(dir).is_some()
+        };
         let mut how = File::options();
         how.read(true).write(true).create(!self.old);
         let file = how.open(&self.at).or_else(|e| {
-            if e.kind() != io::ErrorKind::NotFound || self.old || made {
+            if e.kind() != io::ErrorKind::NotFound || self.old || made() {
                 return Err(e);
             }
             std::fs::create_dir_all(dir)?;

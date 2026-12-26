@@ -99,17 +99,18 @@
   const allowMetered = (allow: boolean) => run(() => api.allowMetered(t.id, allow));
 </script>
 
-{#if t.preparing && t.paused_reason}
-  <div class="notice bad" role="alert"><b>Paused.</b> {t.paused_reason}</div>
-{:else if t.preparing}
+{#if t.paused_reason}
+  <div class="notice bad" role="alert">
+    <span><b>Paused.</b> {t.paused_reason}</span>
+    <button type="button" class="btn plain" onclick={() => run(() => api.resumeTransfer(t.id))}>Resume</button>
+  </div>
+{:else if t.preparing && !t.paused_local}
   <div class="notice quiet" role="status">
     <span><b>Preparing.</b> Reading and hashing the files so the other side can verify every piece: {hashingText(t.preparing)}. The offer goes out when this is done.</span>
   </div>
 {/if}
 {#if open_}
-  {#if t.paused_reason}
-    <div class="notice bad" role="alert"><b>Paused.</b> {t.paused_reason}</div>
-  {:else if t.waiting_for_unmetered && !t.paused_local}
+  {#if t.waiting_for_unmetered && !t.paused_local}
     <div class="notice" role="status">
       <span><b>Waiting for Wi-Fi.</b> You're on mobile data or a metered network, so this transfer waits until you aren't.</span>
       <button type="button" class="btn plain" onclick={() => allowMetered(true)}>Use mobile data</button>
@@ -125,8 +126,8 @@
       Checking the parts saved before FileShare closed{t.checking_progress ? `: ${hashingText(t.checking_progress)}` : '…'}
     </div>
   {/if}
-  {#if problem}<div class="notice bad" role="alert">{problem}</div>{/if}
 {/if}
+{#if problem}<div class="notice bad" role="alert">{problem}</div>{/if}
 
 <div class="summary">
   <div class="big">

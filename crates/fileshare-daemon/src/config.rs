@@ -462,9 +462,20 @@ impl DaemonConfig {
         (state, download)
     }
 
+    /// Where the app puts what its user picks, if it's not to be sent from where
+    /// it is.
+    pub fn picked_dir(&self) -> PathBuf {
+        match cfg!(target_os = "wasi") {
+            // Until the page is closed (`files.worker.ts`).
+            true => "/picked".into(),
+            false => self.resolve_dirs().0.join("picked"),
+        }
+    }
+
     pub fn to_node_config(&self) -> NodeConfig {
         let (state_dir, download_dir) = self.resolve_dirs();
         let mut nc = NodeConfig::new(state_dir, download_dir);
+        nc.picked = Some(self.picked_dir());
         nc.display_name = self.node.display_name.clone();
         nc.max_inflight = self.node.max_inflight.max(1);
         nc.keep_partial_on_cancel = self.node.keep_partial_on_cancel;

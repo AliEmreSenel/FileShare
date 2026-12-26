@@ -50,7 +50,7 @@
     const incoming = t.role === 'Receiver';
     const size = formatBytes(t.bytes_total);
     if (needsDecision) return `wants to send ${what} · ${size}`;
-    if (t.preparing && !info.isPaused) return `${what} · preparing ${Math.floor(pct)}% of ${size}`;
+    if (t.preparing && !info.isPaused) return `${what} · ${t.bytes_total ? `preparing ${Math.floor(pct)}% of ${size}` : 'looking for the files'}`;
     if (t.status === 'Offered' && !t.preparing) return `${what} · waiting for them to accept`;
     if (active && hashing && !info.isPaused) return `${what} · checking saved data ${Math.floor(pct)}%`;
     if (active || t.preparing) {
@@ -66,6 +66,19 @@
     return `${what} · ${info.label.toLowerCase()}${info.reason ? `: ${info.reason}` : ''}`;
   }
 </script>
+
+{#snippet pause()}
+  {#if t.paused_local}
+    <!-- What that does then has to be read first. -->
+    <button type="button" class="icon-btn" aria-label="Resume" onclick={() => (t.paused_reason ? onOpen(t) : onResume(t.id))}>
+      <Icon name="play" size={18} />
+    </button>
+  {:else if canPause(t, $modules)}
+    <button type="button" class="icon-btn" aria-label="Pause" onclick={() => onPause(t.id)}>
+      <Icon name="pause" size={18} />
+    </button>
+  {/if}
+{/snippet}
 
 <div class="row" class:attention={needsDecision}>
   {#if celebrate}<Confetti />{/if}
@@ -90,24 +103,12 @@
       <button type="button" class="btn" onclick={() => onDecline(t)}>Decline</button>
       <button type="button" class="btn primary" onclick={() => onAccept(t)}>Accept</button>
     {:else if active}
-      {#if t.paused_local}
-        <button type="button" class="icon-btn" aria-label="Resume" onclick={() => onResume(t.id)}>
-          <Icon name="play" size={18} />
-        </button>
-      {:else if canPause(t, $modules)}
-        <button type="button" class="icon-btn" aria-label="Pause" onclick={() => onPause(t.id)}>
-          <Icon name="pause" size={18} />
-        </button>
-      {/if}
+      {@render pause()}
       <button type="button" class="icon-btn" aria-label="Cancel" onclick={() => onCancel(t.id)}>
         <Icon name="close" size={18} />
       </button>
     {:else if t.status === 'Offered'}
-      {#if t.preparing && t.paused_local}
-        <button type="button" class="icon-btn" aria-label="Resume" onclick={() => onResume(t.id)}>
-          <Icon name="play" size={18} />
-        </button>
-      {/if}
+      {#if t.preparing}{@render pause()}{/if}
       <button type="button" class="icon-btn" aria-label="Cancel" onclick={() => onCancel(t.id)}>
         <Icon name="close" size={18} />
       </button>

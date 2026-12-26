@@ -64,11 +64,17 @@
     await Promise.all([refreshIdentities(), refreshBlocked()]);
   });
 
+  /** How often something couldn't be changed: what's shown starts over then, as
+   * a switch stays as it was clicked otherwise. */
+  let refused = 0;
+  let advanced = false;
+
   async function set(key: string, value: unknown, needsRestart = false) {
     try {
       cfg = await api.setConfig(key, value);
       if (needsRestart) restartNeeded = true;
     } catch (e) {
+      refused++;
       onNotify('error', `Could not change setting: ${String(e)}`);
     }
   }
@@ -204,6 +210,7 @@
     </div>
   {/if}
 
+  {#key refused}
   <h3 class="group-title">This device</h3>
   <div class="group">
     {#if !isMobile && !isWeb && status}
@@ -356,7 +363,7 @@
   {/if}
 
   {#if cfg?.discovery && cfg?.transports}
-    <details>
+    <details bind:open={advanced}>
       <summary class="group-title">Advanced</summary>
       {#each switches as group}
         <div class="group">
@@ -421,6 +428,7 @@
       </div>
     </details>
   {/if}
+  {/key}
 
   <button type="button" class="btn plain setup-again" onclick={onRunSetup}>Run first-time setup again</button>
 

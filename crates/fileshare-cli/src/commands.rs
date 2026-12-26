@@ -1577,6 +1577,7 @@ async fn wait_one_shot_transfer(
     let mut ask = true;
     let mut up = b.connection_state();
     let (mut lost, mut known) = (None, None::<TransferSummary>);
+    let mut told = Told::default();
     loop {
         let t = tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -1653,6 +1654,7 @@ async fn wait_one_shot_transfer(
             pb.set_message(transfer_pb_msg(&t));
         }
         if !t.status.is_terminal() {
+            told.say(&t, pb.as_ref());
             known = Some(t);
             continue;
         }
@@ -1937,13 +1939,31 @@ fn progress_style() -> ProgressStyle {
     .progress_chars("#>-")
 }
 
+/// Says why a transfer doesn't go on, once each.
+#[derive(Default)]
+struct Told(Option<String>);
+
+impl Told {
+    fn say(&mut self, t: &TransferSummary, bar: Option<&ProgressBar>) {
+        let why = crate::format::waits_for(t);
+        if why == self.0 {
+            return;
+        }
+        if let Some(why) = &why {
+            let say = || eprintln!("{why}");
+            bar.map_or_else(say, |bar| bar.suspend(say));
+        }
+        self.0 = why;
+    }
+}
+
 /// Wait until a send's files are hashed (its offer is saved), showing
 /// progress.
 async fn wait_prepared(b: Arc<dyn Backend>, id: TransferId, json: bool) -> Result<(), Undone> {
     let mut events = b.subscribe().await.map_err(|e| e.to_string())?;
     let mut t = b.transfers_get(id).await.map_err(|e| e.to_string())?;
     let mut pb: Option<ProgressBar> = None;
-    let mut told = None;
+    let mut told = Told::default();
     loop {
         let Some(h) = &t.preparing else {
             if let Some(pb) = pb {
@@ -1964,11 +1984,8 @@ async fn wait_prepared(b: Arc<dyn Backend>, id: TransferId, json: bool) -> Resul
             bar.set_length(h.bytes_total.max(1));
             bar.set_position(h.bytes_done);
             bar.set_message(transfer_pb_msg(&t));
-            if let Some(why) = t.paused_reason.as_ref().filter(|_| told != t.paused_reason) {
-                bar.suspend(|| eprintln!("{why}"));
-            }
-            told.clone_from(&t.paused_reason);
         }
+        told.say(&t, pb.as_ref());
         match Event::next(&mut events).await {
             Some(Event::Hashing { id: which, hashing }) if which == id => t.hashed(hashing),
             Some(Event::TransferUpdated { transfer }) if transfer.id == id => t = transfer,
@@ -1991,7 +2008,7 @@ fn bar_position(t: &TransferSummary) -> (u64, u64) {
 }
 
 fn transfer_pb_msg(t: &TransferSummary) -> String {
-    if t.preparing.is_some() && t.paused_local {
+    if t.paused_local {
         return format!("{} [paused]", t.id);
     }
     if let Some(h) = &t.preparing {
@@ -2136,11 +2153,13 @@ mod tests {
                     size: 2048,
                     root: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
                     mime: None,
+                    mtime: None,
                     accepted: true,
                     bytes_done: 0,
                     destination: Some(PathBuf::from("/tmp/dl/photos/a.jpg")),
                     complete: false,
                     failed: None,
+                    waits: None,
                     priority: Default::default(),
                 },
                 FileSummary {
@@ -2149,11 +2168,13 @@ mod tests {
                     size: 4096,
                     root: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".into(),
                     mime: None,
+                    mtime: None,
                     accepted: true,
                     bytes_done: 0,
                     destination: Some(PathBuf::from("/tmp/dl/photos/b.jpg")),
                     complete: false,
                     failed: None,
+                    waits: None,
                     priority: Default::default(),
                 },
             ],

@@ -413,6 +413,10 @@ pub struct TransferRecord {
     /// Receiver: files that couldn't be saved here. Sender: there.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub unplaced: BTreeSet<u32>,
+    /// Sender: it waited for what wasn't there, and went on by itself. If it finds
+    /// another file then, the one that was sent may still be on its way back.
+    #[serde(default)]
+    pub went_on: bool,
     /// Of a transfer in parts: what came before this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<Before>,
@@ -558,6 +562,13 @@ pub trait StateStore: Send + Sync + 'static {
     fn load_ended(&self) -> Result<Vec<TransferId>> {
         Ok(Vec::new())
     }
+    /// See [`Drives`](crate::drives::Drives).
+    fn save_drives(&self, _all: &[(PathBuf, bool)]) -> Result<()> {
+        Ok(())
+    }
+    fn load_drives(&self) -> Result<Vec<(PathBuf, bool)>> {
+        Ok(Vec::new())
+    }
     /// Nothing is written from now on. If all is saved, these are the files
     /// that aren't all here yet, as they are now.
     fn close(&self, _all: Option<&[Partial]>) {}
@@ -605,6 +616,12 @@ pub struct PendingSend {
     /// Why nothing came of it, until the user tries again or removes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<String>,
+    /// How many files there were, and how large. In parts: of the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub had: Option<(u64, u64)>,
+    /// Its user stopped it, until they resume it.
+    #[serde(default)]
+    pub paused: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -909,6 +926,17 @@ impl StateStore for FsStore {
         }
         let id = |line: [u8; 24]| TransferId(line[..16].try_into().unwrap());
         Ok(recent.into_iter().map(id).collect())
+    }
+    fn save_drives(&self, all: &[(PathBuf, bool)]) -> Result<()> {
+        let one = |(at, waits): &(PathBuf, bool)| (path::One(at.clone()), *waits);
+        let all: Vec<_> = all.iter().map(one).collect();
+        let j = serde_json::to_vec(&all).map_err(|e| Error::Other(e.to_string()))?;
+        self.write(&self.root.join("drives.json"), &j, true)
+    }
+    fn load_drives(&self) -> Result<Vec<(PathBuf, bool)>> {
+        let all = read_opt(&self.root.join("drives.json"))?.unwrap_or_default();
+        let all: Vec<(path::One, bool)> = serde_json::from_slice(&all).unwrap_or_default();
+        Ok(all.into_iter().map(|(p, waits)| (p.0, waits)).collect())
     }
 }
 

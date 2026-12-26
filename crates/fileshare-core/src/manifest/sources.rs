@@ -1,12 +1,13 @@
 //! The files of a send, found one after the other: there can be millions.
 
 use super::{sent_name, Names, MAX_PATH_BYTES};
-use crate::{cdc, Error, Result, PROTOCOL_VERSION_CDC, PROTOCOL_VERSION_CUTS};
+use crate::{cdc, drives::Drives, Error, Result, PROTOCOL_VERSION_CDC, PROTOCOL_VERSION_CUTS};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     ffi::OsString,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// A file the sender will offer, before hashing.
@@ -23,8 +24,10 @@ pub enum Unread {
     Other,
     /// It's about this one only: it was moved, or nobody lets us read it.
     Itself,
-    /// The place that all are in isn't there.
-    Away,
+    /// This isn't there, nor is anything in it.
+    Away(PathBuf),
+    /// It never will be again.
+    Gone,
     /// It may help to wait.
     Else,
 }
@@ -32,21 +35,26 @@ pub enum Unread {
 impl Unread {
     /// Whether that's only for the users to know. If it's `anyway`, nobody waits
     /// for what can't be read right now.
-    pub fn passes(self, anyway: bool) -> bool {
-        anyway || matches!(self, Self::Other | Self::Itself)
+    pub fn passes(&self, anyway: bool) -> bool {
+        anyway || matches!(self, Self::Other | Self::Itself | Self::Gone)
     }
 
     /// Asks the disk, where `place` is what they're all in.
-    pub fn of(place: &Path, path: &Path, e: &std::io::Error) -> Self {
+    pub fn of(drives: &Drives, place: &Path, path: &Path, e: &std::io::Error) -> Self {
         use std::io::ErrorKind::*;
-        let gone = || !place.as_os_str().is_empty() && !place.exists();
+        let away = || {
+            let gone = || !place.as_os_str().is_empty() && !place.exists();
+            let there = path.parent().is_some_and(|dir| dir.exists());
+            drives
+                .away(path)
+                .or_else(|| (!there && gone()).then(|| place.into()))
+        };
         // One may be closed to us, or all are.
         let open = || !place.is_dir() || std::fs::read_dir(place).is_ok();
         match e.kind() {
             UnexpectedEof | IsADirectory | NotADirectory => Self::Other,
-            NotFound if path.parent().is_some_and(|dir| dir.exists()) => Self::Itself,
-            NotFound if gone() => Self::Away,
-            NotFound => Self::Itself,
+            NotFound if drives.once(path) => Self::Gone,
+            NotFound => away().map_or(Self::Itself, Self::Away),
             PermissionDenied if open() => Self::Itself,
             _ if in_use(e) => Self::Itself,
             _ => Self::Else,
@@ -148,6 +156,9 @@ pub struct Sources {
     next: Option<(SourceFile, Place)>,
     /// Go past what can't be read.
     pub lenient: Option<bool>,
+    pub drives: Arc<Drives>,
+    /// Where to go on from.
+    from: Option<Place>,
 }
 
 struct Folder {
@@ -206,14 +217,19 @@ impl Sources {
             picked.push((n, p.clone(), sent_name(name, &mut names)));
         }
         picked.retain(|p| from.is_none_or(|from| p.0 >= from.picked));
-        let mut all = Self {
+        Ok(Self {
             picked: picked.into_iter(),
+            from: from.cloned(),
             ..Self::default()
-        };
-        if let Some(from) = from {
-            all.go_to(from)?;
+        })
+    }
+
+    /// Whether what was picked can be looked into.
+    fn is_there(&self, path: &Path) -> Result<bool> {
+        match self.drives.away(path) {
+            Some(at) if self.lenient != Some(true) => Err(Error::Away(at)),
+            away => Ok(away.is_none()),
         }
-        Ok(all)
     }
 
     fn go_to(&mut self, from: &Place) -> Result<()> {
@@ -225,11 +241,17 @@ impl Sources {
         };
         self.at = (n, path.clone());
         let root = path.clone();
-        let first = Folder::open(path.clone(), rel.clone());
-        self.open
-            .push(first.map_err(|e| Error::Unreadable(root.clone(), e))?);
+        let (drives, anyway) = (self.drives.clone(), self.lenient == Some(true));
+        let of = |path: &Path, e: &_| Unread::of(&drives, &root, path, e);
         // Whether all folders on the way are still there.
-        let mut there = true;
+        let mut there = self.is_there(&root)?;
+        if there {
+            match Folder::open(path.clone(), rel.clone()) {
+                Ok(f) => self.open.push(f),
+                Err(_) if anyway => there = false,
+                Err(e) => return Err(Error::Unreadable(root.clone(), e)),
+            }
+        }
         for part in &from.below {
             let mut none = Names::new();
             let names = match self.open.last_mut() {
@@ -250,7 +272,7 @@ impl Sources {
             if there {
                 match Folder::open(path.clone(), rel.clone()) {
                     Ok(f) => self.open.push(f),
-                    Err(e) if Unread::of(&root, &path, &e).passes(false) => there = false,
+                    Err(e) if of(&path, &e).passes(anyway) => there = false,
                     Err(e) => return Err(Error::Unreadable(path, e)),
                 }
             }
@@ -293,6 +315,9 @@ impl Sources {
     }
 
     fn find(&mut self) -> Result<Option<(SourceFile, Place)>> {
+        if let Some(from) = self.from.take() {
+            self.go_to(&from)?;
+        }
         if let Some(next) = self.next.take() {
             return Ok(Some(next));
         }
@@ -310,9 +335,11 @@ impl Sources {
                         return Ok(None);
                     };
                     self.at = (n, path.clone());
+                    let there = self.is_there(&path)?;
                     let (dir, file) = match std::fs::metadata(&path) {
-                        Ok(meta) => (meta.is_dir(), meta.is_file()),
+                        Ok(meta) if there => (meta.is_dir(), meta.is_file()),
                         // Listed, for both users to know that it's gone.
+                        Ok(_) => (false, true),
                         Err(_) if self.lenient.is_some() => (false, true),
                         Err(e) => return Err(Error::Unreadable(path, e)),
                     };
@@ -351,8 +378,8 @@ impl Sources {
 
 impl Sources {
     fn passes(&self, path: &Path, e: &std::io::Error) -> bool {
-        let anyway = |anyway| Unread::of(&self.at.1, path, e).passes(anyway);
-        self.lenient.is_some_and(anyway)
+        let unread = Unread::of(&self.drives, &self.at.1, path, e);
+        self.lenient.is_some_and(|anyway| unread.passes(anyway))
     }
 }
 

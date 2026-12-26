@@ -104,6 +104,7 @@ fn core_error_code(e: &CoreError) -> i64 {
         CoreError::Cancelled(_) => codes::CANCELLED,
         CoreError::Io(_)
         | CoreError::Unreadable(..)
+        | CoreError::Away(_)
         | CoreError::Closed
         | CoreError::Refused(_)
         | CoreError::Other(_) => codes::OTHER,

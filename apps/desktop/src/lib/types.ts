@@ -23,12 +23,16 @@ export interface FileSummary {
   size: number;
   root: string;
   mime: string | null;
+  /** When it was changed last, in seconds, as the sender says. */
+  mtime?: number;
   accepted: boolean;
   bytes_done: number;
   destination: string | null;
   complete: boolean;
   /** Why this file could not be sent (deleted, changed or unreadable). */
   failed?: string | null;
+  /** Why it's tried again once all others are there, if it is. */
+  waits?: string | null;
   /** Receiver: download priority (torrent-style). */
   priority?: FilePriority;
 }
@@ -368,9 +372,9 @@ export type BackendEvent =
 
 /** The app's connection to `fileshared`: lost (reconnecting), back, or
  * gone for good (it stopped and could not be started again). A browser has it
- * in one tab at a time: maybe elsewhere. Where it stopped, or can't run, it
- * says why. */
-export type ConnectionState = 'lost' | 'back' | 'unavailable' | 'elsewhere' | { stopped: string };
+ * in one tab at a time: maybe elsewhere, and maybe that one is asleep and can't
+ * let go of it. Where it stopped, or can't run, it says why. */
+export type ConnectionState = 'lost' | 'back' | 'unavailable' | 'elsewhere' | 'asleep' | { stopped: string };
 
 
 export interface SpeedSample {

@@ -550,13 +550,12 @@ impl Manifest {
     /// Read and `hash` these files, and list them. If there's a place for them,
     /// `unread` are those that can't be, and why: they're listed too, for the
     /// receiver to know of them, but nothing can be sent of them. That's only for
-    /// those that are out of reach by themselves, of what's `picked`: the others
-    /// may just have to wait.
+    /// those that nobody waits for: that `passes`.
     pub fn add(
         &mut self,
         sources: &[SourceFile],
         progress: &HashProgress,
-        mut unread: Option<(&mut BTreeMap<u32, String>, &[PathBuf], bool)>,
+        mut unread: Option<Unreadable>,
         hash: impl Fn(&Path, &Metadata) -> Result<Hashed> + Sync,
     ) -> Result<Vec<Arc<Chunks>>> {
         self.files.reserve(sources.len());
@@ -581,17 +580,11 @@ impl Manifest {
             let read: Vec<_> = groups.flat_map(|group| at_once(group, read)).collect();
             some.into_iter().zip(read)
         });
-        let itself = |picked: &[PathBuf], anyway: bool, path: &Path, e: &std::io::Error| {
-            let place = picked.iter().find(|p| path.starts_with(p));
-            Unread::of(place.map_or(Path::new(""), |p| p), path, e).passes(anyway)
-        };
         for ((s, meta), read) in found {
             let meta = meta.ok();
             let (size, root, chunks) = match (read, &mut unread) {
                 (Ok(read), _) => read,
-                (Err(Error::Io(e)), Some((unread, picked, anyway)))
-                    if itself(picked, *anyway, &s.path, &e) =>
-                {
+                (Err(Error::Io(e)), Some((unread, passes))) if passes(&s.path, &e) => {
                     let why = not_sent(&unreadable(&s.path, &e));
                     unread.insert(self.files.len() as u32, why);
                     // One without content would need nothing, and be complete.
@@ -625,6 +618,13 @@ impl Manifest {
         Ok(all)
     }
 }
+
+/// Which of the files can't be read, and why, and whether that's so whoever
+/// waits.
+pub type Unreadable<'a> = (
+    &'a mut BTreeMap<u32, String>,
+    &'a dyn Fn(&Path, &std::io::Error) -> bool,
+);
 
 /// Open a file to send. By now it may be something else: a pipe would keep us
 /// waiting for ever.

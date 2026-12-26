@@ -22,7 +22,7 @@
   let most = 200;
   $: rows =
     offer.files.length > most
-      ? [...offer.files].sort((a, b) => Number(!!b.failed) - Number(!!a.failed)).slice(0, most)
+      ? [...offer.files].sort((a, b) => Number(!!(b.failed ?? b.waits)) - Number(!!(a.failed ?? a.waits))).slice(0, most)
       : offer.files;
   let destDir = offer.dest_dir || defaultDownloadDir;
   let showWords = false;
@@ -94,7 +94,7 @@
     <p class="message">“{offer.message}”</p>
   {/if}
 
-  {#if !deciding && offer.status !== 'Offered'}
+  {#if !deciding}
     <TransferDetails t={offer} {speed} />
   {/if}
 
@@ -129,6 +129,8 @@
           <span class="cell-title">{baseName(f.path)}</span>
           {#if f.failed}
             <span class="cell-sub bad">{f.failed}</span>
+          {:else if f.waits}
+            <span class="cell-sub bad">{f.waits}</span>
           {:else if f.path.includes('/')}
             <span class="cell-sub">in {f.path.split('/').slice(0, -1).join('/')}</span>
           {/if}

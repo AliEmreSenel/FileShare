@@ -315,3 +315,48 @@ async fn a_running_transfer_shows_how_it_is_getting_on() {
     shut_tx.send(true).unwrap();
     running.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_that_waits_says_why() {
+    let Some(bus) = Bus::start() else {
+        eprintln!("skipped: no dbus-daemon");
+        return;
+    };
+    let desktop = Desktop::default();
+    let _server = desktop.start(&bus).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (net, disc) = (MemNetwork::new(), MemDiscovery::default());
+    let alice = node(&net, &disc, "Alice", &dir.path().join("a")).await;
+    let bob = node(&net, &disc, "Bob", &dir.path().join("b")).await;
+    let backend = Arc::new(EmbeddedBackend::new(alice.clone()));
+    let (shut_tx, shut) = watch::channel(false);
+    let show = || Show {
+        offers: true,
+        transfers: true,
+    };
+    let running = tokio::spawn(run(bus.connect().await, backend, show, shut));
+
+    let file = dir.path().join("notes.txt");
+    std::fs::write(&file, "notes").unwrap();
+    let sent = alice.send(bob.peer_id(), vec![file.clone()], SendOptions::default());
+    let id = sent.await.unwrap();
+    until("offer", || bob.transfer(&id).is_some()).await;
+    std::fs::remove_file(&file).unwrap();
+    bob.accept(id, Default::default()).unwrap();
+    until("reason", || desktop.get(1).is_some()).await;
+    let shown = desktop.get(1).unwrap();
+    assert_eq!(shown.title, "Files to Bob are waiting");
+    let why = "notes.txt was moved or deleted";
+    assert!(shown.body.contains(why), "{shown:?}");
+    let buttons = [format!("resume:{id}"), format!("cancel:{id}")];
+    assert_eq!(
+        [&shown.actions[0], &shown.actions[2]],
+        [&buttons[0], &buttons[1]]
+    );
+
+    std::fs::write(&file, "notes").unwrap();
+    until("result", || desktop.get(1).unwrap().title == "Sent to Bob").await;
+    assert_eq!(desktop.count(), 1);
+    shut_tx.send(true).unwrap();
+    running.await.unwrap().unwrap();
+}

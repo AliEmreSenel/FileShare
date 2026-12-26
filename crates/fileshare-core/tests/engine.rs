@@ -606,6 +606,10 @@ async fn a_deleted_file_holds_up_no_others() {
     assert_eq!(t.status, Status::Active);
     let missing = |f: &fileshare_core::engine::FileSummary| f.path.ends_with("f5.bin");
     assert!(t.files.iter().all(|f| f.complete != missing(f)));
+    for p in [&a, &b] {
+        let t = p.node.transfer(&id).unwrap();
+        assert!(t.files.iter().all(|f| f.waits.is_some() == missing(f)));
+    }
     a.node.resume(id).unwrap();
     let t = wait(&b.node, id, 30, "the end", |t| {
         t.status == Status::Completed
@@ -656,6 +660,16 @@ async fn a_file_that_is_gone_is_waited_for() {
                 .await;
             }
         }
+        let (_, data) = files.iter().find(|(p, _)| p.ends_with("f6.bin")).unwrap();
+        if !gives_up {
+            // It isn't the first one with that name.
+            std::fs::write(&file, vec![7; data.len()]).unwrap();
+            let other = |t: &TransferSummary| {
+                let why = t.paused_reason.as_deref();
+                why.is_some_and(|why| why.contains("isn't what it was"))
+            };
+            wait(&a.node, id, 30, "another reason", other).await;
+        }
         // The user puts the file back. Nothing was wrong at the other end, so
         // nobody has to do anything there.
         std::fs::rename(&backup, &file).unwrap();
@@ -666,7 +680,6 @@ async fn a_file_that_is_gone_is_waited_for() {
             t.status == Status::Completed
         })
         .await;
-        let (_, data) = files.iter().find(|(p, _)| p.ends_with("f6.bin")).unwrap();
         assert_eq!(
             &std::fs::read(b.dir.join("downloads/f6.bin")).unwrap(),
             data

@@ -4,6 +4,7 @@ use crate::app::{
     format_bytes, format_eta, format_speed, qr_lines, App, CodePairState, CodeTab, DeviceRowKind,
     IdentitiesModalState, Modal, OfferModalState, Pane, RelaysModalState, SendFlowState, SendStep,
 };
+use fileshare_cli::format::transfer_state;
 use fileshare_core::{store::Status, wire::Role};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -233,16 +234,14 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
                     status_badge(&t.status, t.paused_local, t.paused_remote);
                 let reads = t.preparing.as_ref().filter(|_| !t.paused_local);
                 if let Some(h) = reads.or(t.checking_progress.as_ref()) {
-                    let pct = (h.bytes_done * 100)
-                        .checked_div(h.bytes_total)
-                        .unwrap_or(100);
                     st_label = format!(
-                        "{} {pct}%",
+                        "{} {}%",
                         if t.preparing.is_some() {
                             "Hashing"
                         } else {
                             "Checking"
-                        }
+                        },
+                        h.percent()
                     );
                 }
                 if t.paused_remote && !t.paused_local && !t.status.is_terminal() {
@@ -344,6 +343,7 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "—".into());
         let mut lines = vec![
+            Line::from(transfer_state(t)),
             Line::from(format!(
                 "ID: {}  |  Peer: {} ({})  |  SAS: {}",
                 t.id, t.peer_fingerprint, verified, t.sas

@@ -1,7 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use fileshare_core::{
     discovery::PeerRecord,
-    engine::{FileSummary, TransferSummary},
+    engine::{Event, FileSummary, TransferSummary},
     id::PeerId,
     manifest::TransferId,
     store::{PeerEntry, Status},
@@ -51,11 +51,13 @@ fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> T
                 size: 1024 * 1024,
                 root: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".into(),
                 mime: None,
+                mtime: None,
                 accepted: true,
                 bytes_done: 512 * 1024,
                 destination: Some(PathBuf::from("/tmp/dl/docs/spec.pdf")),
                 complete: false,
                 failed: None,
+                waits: None,
                 priority: Default::default(),
             },
             FileSummary {
@@ -64,11 +66,13 @@ fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> T
                 size: 2048,
                 root: "1122334455667788112233445566778811223344556677881122334455667788".into(),
                 mime: None,
+                mtime: None,
                 accepted: true,
                 bytes_done: 0,
                 destination: Some(PathBuf::from("/tmp/dl/notes.txt")),
                 complete: false,
                 failed: None,
+                waits: None,
                 priority: Default::default(),
             },
         ],
@@ -361,6 +365,43 @@ fn renders_identities_modal_and_emits_actions() {
 }
 
 /// Windows tells of letting go of a key as well.
+#[test]
+fn the_one_that_is_selected_stays_so_and_says_why_it_waits() {
+    let [me, alice] = [(); 2].map(|()| Identity::generate().peer_id());
+    let transfer = |n: u8| TransferSummary {
+        id: TransferId([n; 16]),
+        paused_local: true,
+        paused_reason: Some(format!("drive {n} isn't there")),
+        ..sample_transfer(alice, me, Status::Active, false)
+    };
+    let mut app = App::new(false, PathBuf::from("/tmp/dl"));
+    app.focus = Pane::Transfers;
+    app.update_transfers(vec![transfer(1), transfer(2), transfer(3)]);
+    let press = |app: &mut App, key| app.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+    press(&mut app, KeyCode::Down);
+    let cancels = |n| Action::Cancel {
+        id: TransferId([n; 16]),
+    };
+    // One comes in above it, and another one goes.
+    app.on_event(Event::TransferUpdated {
+        transfer: transfer(4),
+    });
+    app.on_event(Event::TransferRemoved {
+        id: TransferId([1; 16]),
+        as_of: 1,
+    });
+    assert_eq!(press(&mut app, KeyCode::Char('K')), cancels(2));
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    terminal.draw(|f| render(f, &app)).unwrap();
+    assert!(buffer_text(&terminal).contains("drive 2 isn't there"));
+    // Once it's gone, it's the one that was next to it.
+    app.on_event(Event::TransferRemoved {
+        id: TransferId([2; 16]),
+        as_of: 2,
+    });
+    assert_eq!(press(&mut app, KeyCode::Char('K')), cancels(3));
+}
+
 #[test]
 fn letting_go_of_a_key_does_nothing() {
     let mut app = App::new(false, PathBuf::from("/tmp"));

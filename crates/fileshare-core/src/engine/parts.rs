@@ -94,11 +94,11 @@ pub(super) struct Ready {
 
 impl Ready {
     /// All but the record: that comes last, with it it's there after a crash.
-    pub fn save(self, store: &dyn StateStore) -> Result<Transfer> {
+    pub fn save(self, store: &dyn StateStore, drives: &Arc<Drives>) -> Result<Transfer> {
         let id = self.rec.id;
         store.save_manifest(&id, &self.signed)?;
         store.save_all_chunks(&id, &self.chunks)?;
-        let mut t = Transfer::new(self.rec, self.manifest, self.signed);
+        let mut t = Transfer::new(self.rec, self.manifest, self.signed, drives);
         // There's none of those that couldn't be read.
         let there = |(chunks, f): (_, &FileEntry)| (!f.is_unread()).then_some(chunks);
         let chunks = self.chunks.into_iter().zip(&t.manifest.files);
@@ -161,6 +161,7 @@ impl TransferRecord {
             there: false,
             staged: Some(false),
             unplaced: Default::default(),
+            went_on: false,
             before: None,
             next: None,
         }
@@ -336,6 +337,7 @@ impl Node {
     ) -> Result<(Vec<(SourceFile, u64)>, Ahead)> {
         let mut walk = Sources::new(paths, None)?;
         walk.lenient = anyway.then_some(true);
+        walk.drives = self.inner.drives.clone();
         let found = walk.part(self.inner.cfg.part_list, manifest::MAX_CHUNKS)?;
         let passed = walk.passed;
         let ahead = Ahead {
@@ -404,7 +406,7 @@ impl Node {
                 .map(|n| n.paths.clone())
         });
         if let Some(paths) = tell.flatten() {
-            let unread = matches!(e, Error::Unreadable(..));
+            let unread = matches!(e, Error::Unreadable(..) | Error::Away(_));
             let passes = unread && paths.iter().any(|p| p.exists());
             let resume = match passes {
                 true => "go on without what can't be read by then",
@@ -431,7 +433,7 @@ impl Node {
             (before.and_then(|t| t.walk.take()), anyway)
         };
         let room = self.inner.cfg.part_list;
-        let paths = next.paths.clone();
+        let (paths, drives) = (next.paths.clone(), self.inner.drives.clone());
         let (found, walk) = tokio::task::spawn_blocking(move || -> Result<(Found, Sources)> {
             let mut walk = match walk {
                 Some(walk) => walk,
@@ -439,6 +441,7 @@ impl Node {
             };
             // Folders that can be read at the start can't always be later.
             walk.lenient = Some(anyway);
+            walk.drives = drives;
             Ok((walk.part(room, manifest::MAX_CHUNKS)?, walk))
         })
         .await
@@ -474,10 +477,11 @@ impl Node {
             let all = (p.ahead.found, bytes);
             (p.pending.paths.clone(), more, all, p.ahead.anyway)
         };
-        let reads = progress.clone();
+        let (reads, drives) = (progress.clone(), self.inner.drives.clone());
         let counted = tokio::task::spawn_blocking(move || -> Result<_> {
             let mut walk = Sources::new(&paths, Some(&more))?;
             walk.lenient = anyway.then_some(true);
+            walk.drives = drives;
             for file in &mut walk {
                 if reads.cancel.load(Ordering::Relaxed) {
                     return Err(stopped());

@@ -419,6 +419,7 @@ impl IdentityManager {
             .ok_or_else(|| IpcError::NotFound(format!("unknown identity {slug:?}")))?;
 
         let mut sec_cfg = self.cfg.read().unwrap().clone();
+        let picked = sec_cfg.picked_dir();
         let sec_state = own_dir(&self.state_dir, slug);
         std::fs::create_dir_all(&sec_state)?;
         let transfers = transfers_of(&self.state_dir, slug);
@@ -434,7 +435,9 @@ impl IdentityManager {
         sec_cfg.relay.find_relays = false;
 
         // App-wide limits and the metered rule cover every identity.
-        let builder = NodeBuilder::new(identity.clone(), sec_cfg.to_node_config())
+        let mut config = sec_cfg.to_node_config();
+        config.picked = Some(picked);
+        let builder = NodeBuilder::new(identity.clone(), config)
             .store(Arc::new(store.peers_in(&sec_state)))
             .policy(self.primary_node.policy());
         let mut setup = Setup::new(

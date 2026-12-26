@@ -10,6 +10,9 @@ pub enum Error {
     /// Something that was to be sent.
     #[error("{}", crate::manifest::unreadable_at(.0, .1))]
     Unreadable(PathBuf, io::Error),
+    /// The same, as all of what's there is away.
+    #[error("{} isn't there right now (a removed drive?)", .0.display())]
+    Away(PathBuf),
     #[error("malformed message: {0}")]
     Malformed(String),
     #[error("protocol violation: {0}")]

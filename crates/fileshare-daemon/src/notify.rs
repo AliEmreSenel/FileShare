@@ -4,9 +4,10 @@
 //! On Linux `fileshared` shows them itself (org.freedesktop.Notifications),
 //! so they arrive, and their buttons work, with no app window open; an app
 //! connected to it leaves them to it. Elsewhere the app shows offers and
-//! results, with the same words ([`offer_text`], [`outcome_text`]).
+//! results, with the same words ([`offer_text`], [`News`]).
 
-use fileshare_core::{engine::TransferSummary, store::Status, wire::Role};
+use fileshare_core::{engine::TransferSummary, manifest::TransferId, store::Status, wire::Role};
+use std::collections::HashMap;
 
 /// Title and body of an offer's notification.
 pub fn offer_text(t: &TransferSummary) -> (String, String) {
@@ -50,6 +51,43 @@ pub fn outcome_text(t: &TransferSummary) -> Option<(String, String)> {
         } => (format!("{} cancelled the transfer", capital(who, t)), what),
         _ => return None,
     })
+}
+
+/// Title and body saying why a transfer waits.
+pub fn waits_text(t: &TransferSummary, why: &str) -> (String, String) {
+    let who = who(t);
+    let title = match t.role {
+        Role::Receiver => format!("Files from {who} are waiting"),
+        Role::Sender => format!("Files to {who} are waiting"),
+    };
+    (title, format!("{} · {why}", what(t)))
+}
+
+/// What there is to say of transfers, once each: how they ended, and why they
+/// wait.
+#[derive(Default)]
+pub struct News {
+    /// Those that go on, and whether they wait.
+    going: HashMap<TransferId, bool>,
+}
+
+impl News {
+    /// This is how it is, and none of it is news.
+    pub fn known(&mut self, all: &[TransferSummary]) {
+        self.going.clear();
+        all.iter().for_each(|t| _ = self.of(t));
+    }
+
+    /// Title and body, if there's something new.
+    pub fn of(&mut self, t: &TransferSummary) -> Option<(String, String)> {
+        if t.status.is_terminal() {
+            return self.going.remove(&t.id).and_then(|_| outcome_text(t));
+        }
+        let why = t.paused_reason.as_ref();
+        let known = self.going.insert(t.id, why.is_some());
+        let why = why.filter(|_| known != Some(true))?;
+        Some(waits_text(t, why))
+    }
 }
 
 fn name(t: &TransferSummary) -> Option<&str> {
@@ -113,7 +151,7 @@ pub use linux::{run, Show};
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{human_bytes, offer_text, outcome_text, what, who};
+    use super::{human_bytes, offer_text, outcome_text, waits_text, what, who};
     use fileshare_core::{
         engine::{Event, TransferSummary},
         manifest::TransferId,
@@ -379,10 +417,28 @@ mod linux {
                 measured: (now, t.bytes_done),
                 speed: 0.0,
             });
-            let was = std::mem::replace(&mut card.transfer, t).status;
-            if card.transfer.status == Status::AwaitingDecision {
+            let was = std::mem::replace(&mut card.transfer, t);
+            let t = &card.transfer;
+            let (waited, waits) = (was.paused_reason.is_some(), t.paused_reason.as_ref());
+            if t.status == Status::AwaitingDecision {
                 self.offer(&id, on).await;
-            } else if was == Status::AwaitingDecision {
+            } else if let Some(why) = waits.filter(|_| on.transfers && !waited) {
+                let (title, body) = waits_text(t, why);
+                let buttons = match card.pauses {
+                    true => vec![(RESUME, "Resume"), (CANCEL, "Cancel")],
+                    false => vec![(CANCEL, "Cancel")],
+                };
+                let notice = Notice {
+                    title,
+                    body,
+                    buttons,
+                    percent: None,
+                    stay: false,
+                };
+                self.say(&id, notice).await;
+            } else if was.status == Status::AwaitingDecision
+                || waited && waits.is_none() && t.status != Status::Active
+            {
                 let number = std::mem::take(&mut card.number);
                 (card.says, card.dismissed, card.pressed) = (None, false, false);
                 if number != 0 {
@@ -622,6 +678,7 @@ mod linux {
     impl Card {
         fn moving(&self) -> bool {
             self.transfer.status == Status::Active
+                && self.transfer.paused_reason.is_none()
                 && !self.dismissed
                 && (self.number != 0 || self.moving_since.is_some())
         }
@@ -644,9 +701,7 @@ mod linux {
         fn progress(&self, now: Instant) -> Notice {
             let t = &self.transfer;
             let (who, what) = (who(t), what(t));
-            let paused = if let Some(why) = &t.paused_reason {
-                Some(format!("paused: {why}"))
-            } else if t.paused_local {
+            let paused = if t.paused_local {
                 Some("paused".into())
             } else if t.waiting_for_unmetered {
                 Some("waiting for Wi-Fi".into())
@@ -669,7 +724,7 @@ mod linux {
             });
             let mut buttons = vec![(CANCEL, "Cancel")];
             if self.pauses {
-                let pause = match t.paused_local || t.paused_reason.is_some() {
+                let pause = match t.paused_local {
                     true => (RESUME, "Resume"),
                     false => (PAUSE, "Pause"),
                 };
@@ -830,11 +885,69 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fileshare_core::PeerId;
 
     #[test]
     fn sizes_read_like_the_app() {
         assert_eq!(human_bytes(681), "681 B");
         assert_eq!(human_bytes(681_000), "681.0 KB");
         assert_eq!(human_bytes(25_400_000_000), "25.4 GB");
+    }
+
+    fn to_ann() -> TransferSummary {
+        TransferSummary {
+            id: TransferId([1; 16]),
+            as_of: 0,
+            role: Role::Sender,
+            peer: PeerId([7; 32]),
+            peer_fingerprint: String::new(),
+            peer_name: Some("Ann".into()),
+            peer_verified: true,
+            sas: String::new(),
+            status: Status::Offered,
+            paused_local: false,
+            paused_remote: false,
+            remote_pause: None,
+            message: None,
+            files: vec![],
+            parts: None,
+            bytes_total: 0,
+            bytes_done: 0,
+            dest_dir: None,
+            paths: vec![],
+            created_at: 0,
+            paused_reason: None,
+            waiting_for_unmetered: false,
+            allow_metered: false,
+            rate_limit: None,
+            checking: false,
+            checking_progress: None,
+            preparing: None,
+        }
+    }
+
+    #[test]
+    fn news_is_told_once() {
+        let mut t = to_ann();
+        let mut news = News::default();
+        assert_eq!(news.of(&t), None);
+        t.paused_reason = Some("a.txt was moved".into());
+        let (title, body) = news.of(&t).unwrap();
+        assert_eq!(title, "Files to Ann are waiting");
+        assert!(body.ends_with("a.txt was moved"), "{body}");
+        assert_eq!(news.of(&t), None);
+        t.paused_reason = None;
+        assert_eq!(news.of(&t), None);
+        t.paused_reason = Some("again".into());
+        assert!(news.of(&t).is_some());
+        t.status = Status::Rejected {
+            reason: "no".into(),
+        };
+        assert_eq!(news.of(&t).unwrap().0, "Ann declined your files");
+        assert_eq!(news.of(&t), None);
+        // Nor is what was so when the app started.
+        t.status = Status::Offered;
+        news.known(&[t.clone()]);
+        assert_eq!(news.of(&t), None);
     }
 }

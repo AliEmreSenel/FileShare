@@ -386,11 +386,13 @@ pub fn file(index: u32, name: &str, size: u64, mime: Option<&str>) -> FileSummar
         size,
         root: String::new(),
         mime: mime.map(str::to_string),
+        mtime: None,
         accepted: false,
         bytes_done: 0,
         destination: None,
         complete: false,
         failed: None,
+        waits: None,
         priority: FilePriority::default(),
     }
 }

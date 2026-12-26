@@ -39,6 +39,7 @@ fn cfg(dir: &Path) -> NodeConfig {
     c.tick = Duration::from_millis(25);
     c.flush_every = 32 << 10;
     c.probe_timeout = Duration::from_millis(800);
+    c.picked = Some(dir.join("picked"));
     c
 }
 
@@ -1138,6 +1139,15 @@ async fn files_that_are_gone_after_a_restart_are_waited_for() {
     // Nothing would be left without it.
     a.node.resume(id).unwrap();
     wait(&a.node, id, 30, "the same", waits).await;
+    // Nobody picked what's called the same now.
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("one.bin"), "another").unwrap();
+    let other = |t: &TransferSummary| {
+        let why = t.paused_reason.as_deref();
+        why.is_some_and(|why| why.contains("isn't what it was"))
+    };
+    wait(&a.node, id, 30, "another reason", other).await;
+    std::fs::remove_dir_all(&src).unwrap();
     std::fs::rename(&away, &src).unwrap();
     let asked = |t: &TransferSummary| t.status == Status::AwaitingDecision;
     wait(&b.node, id, 30, "offered", asked).await;
@@ -1188,6 +1198,85 @@ async fn preparing_waits_for_a_file_that_cant_be_read() {
         }
         check_received(&b, &files);
     }
+}
+
+/// What an app only had to send it doesn't come back: nobody waits for that, or
+/// gets another one that's called the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_picked_may_be_gone_for_good() {
+    let (net, disc, mut a, b, ..) = setup(&[]).await;
+    let picked = a.dir.join("picked/1");
+    let file = picked.join("image.jpg");
+    let pick = |what: &str| {
+        std::fs::create_dir_all(&picked).unwrap();
+        std::fs::write(&file, what).unwrap();
+        (vec![file.clone()], SendOptions::default())
+    };
+    let gone = |t: &TransferSummary| {
+        let why = "image.jpg isn't there any more. Pick it again";
+        matches!(&t.status, Status::Failed { reason } if reason.contains(why))
+    };
+    let (files, opts) = pick("for b");
+    let first = a.node.start_send(b.node.peer_id(), files, opts).await;
+    let first = first.unwrap();
+    a.node.shutdown();
+    std::fs::remove_dir_all(&picked).unwrap();
+    if b.node.transfer(&first).is_none() {
+        a.restart(&net, &disc).await;
+        wait(&a.node, first, 10, "it's gone", gone).await;
+    }
+    let (files, opts) = pick("another");
+    let id = a.node.send(b.node.peer_id(), files, opts).await.unwrap();
+    let asked = |t: &TransferSummary| t.status == Status::AwaitingDecision;
+    wait(&b.node, id, 10, "offered", asked).await;
+    std::fs::remove_dir_all(&picked).unwrap();
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    for p in [&a, &b] {
+        wait(&p.node, id, 10, "it's gone", gone).await;
+    }
+}
+
+/// Its user can stop one that's being prepared, also over a restart. Nothing's
+/// sent if all of it can't be read.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preparing_can_be_paused() {
+    use std::os::unix::fs::PermissionsExt;
+    let (net, disc, mut a, b, src, files) = setup(&[("one.bin", 1000)]).await;
+    let set = |mode| {
+        let file = src.join("one.bin");
+        std::fs::set_permissions(file, PermissionsExt::from_mode(mode)).unwrap();
+    };
+    set(0);
+    if std::fs::File::open(src.join("one.bin")).is_ok() {
+        return; // running as root: permissions don't apply
+    }
+    let sent = a
+        .node
+        .start_send(b.node.peer_id(), vec![src.clone()], SendOptions::default());
+    let id = sent.await.unwrap();
+    wait(&a.node, id, 10, "a reason", waits).await;
+    a.node.resume(id).unwrap();
+    wait(&a.node, id, 10, "the same", waits).await;
+    a.node.pause(id).unwrap();
+    set(0o644);
+    let rests = |t: TransferSummary| {
+        assert!(t.preparing.is_some() && t.paused_local && t.paused_reason.is_none());
+        assert!(t.files[0]
+            .path
+            .starts_with(&*src.file_name().unwrap().to_string_lossy()));
+    };
+    rests(a.node.transfer(&id).unwrap());
+    a.restart(&net, &disc).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    rests(a.node.transfer(&id).unwrap());
+    a.node.resume(id).unwrap();
+    let asked = |t: &TransferSummary| t.status == Status::AwaitingDecision;
+    wait(&b.node, id, 30, "offered", asked).await;
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    let done = |t: &TransferSummary| t.status == Status::Completed;
+    wait(&b.node, id, 20, "complete", done).await;
+    check_received(&b, &files);
 }
 
 // -- Activity monitor --------------------------------------------------------

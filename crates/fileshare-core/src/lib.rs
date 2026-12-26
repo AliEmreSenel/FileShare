@@ -22,6 +22,7 @@
 pub mod cdc;
 pub mod crypto;
 pub mod discovery;
+pub mod drives;
 pub mod engine;
 pub mod error;
 pub mod id;

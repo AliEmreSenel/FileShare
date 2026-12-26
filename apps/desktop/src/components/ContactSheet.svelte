@@ -21,8 +21,17 @@
   let preferredIdentity = person.peer?.preferred_identity ?? '';
 
   $: peerId = person.peer?.peer ?? null;
-  // A module's people are renamed by the module.
-  $: if (person.module) name = person.name;
+  // It may change while this is open, on their device too. What the user writes
+  // here stays.
+  let known = name;
+  $: {
+    if (name === known) name = person.name;
+    known = person.name;
+  }
+
+  /** How often something couldn't be changed: what's shown starts over then, as
+   * a switch stays as it was clicked otherwise. */
+  let refused = 0;
 
   onMount(async () => {
     if (peerId && !person.verified) {
@@ -56,6 +65,8 @@
       await onChanged();
       if (patch.verified) person = { ...person, verified: true };
     } catch (e) {
+      preferredIdentity = person.peer?.preferred_identity ?? '';
+      refused++;
       onNotify('error', String(e));
     }
   }
@@ -65,11 +76,13 @@
   const choices = (cur?: number | null) => [...new Set([...LIMIT_PRESETS, ...(cur ? [cur] : [])])].sort((a, b) => a - b);
   async function setLimit(dir: 'upload' | 'download', v: string) {
     if (!peerId) return;
+    const before = limits;
     limits = { ...limits, [dir]: v ? Number(v) : null };
     try {
       await api.updatePeer({ peer: peerId, limits });
       await onChanged();
     } catch (e) {
+      limits = before;
       onNotify('error', String(e));
     }
   }
@@ -122,6 +135,7 @@
       <p class="verified"><Icon name="shield" size={16} /> Verified</p>
     {/if}
 
+    {#key refused}
     <div class="group" style="margin-top:16px">
       <label class="cell">
         <span class="cell-main">
@@ -165,6 +179,7 @@
         </label>
       {/if}
     </div>
+    {/key}
 
     <h3 class="group-title">Speed limits for {person.name}</h3>
     <div class="group">
@@ -199,7 +214,7 @@
         <span class="cell-main">
           <span class="cell-title">Remove {person.name}?</span>
           {#if peerId}
-            <span class="cell-sub">Removed, they can still reach you as a new device. Blocked, they can't connect or send.</span>
+            <span class="cell-sub">Removed, they can still reach you as a new device. Blocked, they can't connect or send, and what's still going on with them ends.</span>
           {/if}
         </span>
         <button type="button" class="btn" onclick={() => (confirmRemove = false)}>Keep</button>

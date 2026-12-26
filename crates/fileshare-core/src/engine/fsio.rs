@@ -258,6 +258,10 @@ fn in_threads<T: Sync, R: Send>(n: usize, all: &[T], it: impl Fn(&T) -> R + Sync
 pub fn apply_metadata(path: &Path, mode: Option<u32>, mtime: Option<i64>) {
     #[cfg(all(test, target_os = "linux"))]
     disk::waits();
+    if cfg!(target_os = "wasi") {
+        // A browser has only its own times, and no rights.
+        return;
+    }
     #[cfg(unix)]
     if let Some(m) = mode {
         use std::os::unix::fs::PermissionsExt;

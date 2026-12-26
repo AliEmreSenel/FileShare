@@ -182,6 +182,7 @@ fn spawn_event_stream(
 
         // Offers whose notification may still be on screen.
         let mut notified = std::collections::HashSet::new();
+        let mut news = fileshare_daemon::notify::News::default();
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         let mut tray_says = String::new();
         // What was there before this heard of anything.
@@ -194,6 +195,7 @@ fn spawn_event_stream(
                         Event::Missed => match service.list_transfers().await {
                             Ok(all) => {
                                 background::catch_up(&all);
+                                news.known(&all);
                                 for t in &all {
                                     if t.status != Status::AwaitingDecision
                                         && notified.remove(&t.id)
@@ -205,6 +207,7 @@ fn spawn_event_stream(
                             Err(e) => tracing::warn!("asking for the transfers: {e}"),
                         },
                         Event::OfferReceived { transfer } => {
+                            news.of(transfer);
                             if service.should_notify_offer() {
                                 offer_notice::show(&app, transfer);
                                 notified.insert(transfer.id);
@@ -221,15 +224,11 @@ fn spawn_event_stream(
                             {
                                 service.prune_picked().await;
                             }
-                            if transfer.status == Status::Completed
-                                && service.should_notify_completion()
-                            {
-                                if let Some((title, body)) =
-                                    fileshare_daemon::notify::outcome_text(transfer)
-                                {
-                                    let _ =
-                                        app.notification().builder().title(title).body(body).show();
-                                }
+                            let news = news.of(transfer);
+                            let news = news.filter(|_| service.should_notify_completion());
+                            if let Some((title, body)) = news {
+                                let show = app.notification().builder();
+                                let _ = show.title(title).body(body).show();
                             }
                         }
                         Event::TransferRemoved { id, .. } if notified.remove(id) => {

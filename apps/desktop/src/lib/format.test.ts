@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  hashingPct,
+  hashingPct, hashingText,
   classifyFileType,
   computeEtaSeconds,
   formatBytes,
@@ -154,7 +154,11 @@ describe('transferStatus', () => {
     // Unless it waits for one that isn't there.
     const waits = transferStatus({ ...t, paused_local: true, paused_reason: 'In /x, b.mov was moved.' });
     expect(waits).toMatchObject({ label: 'Paused', isPaused: true, reason: 'In /x, b.mov was moved.' });
-    expect(hashingPct({ bytes_done: 0, bytes_total: 0, files_done: 0, files_total: 0, current: null })).toBe(100);
+    // It isn't known yet what there is, or all of it is empty.
+    const none = { bytes_done: 0, bytes_total: 0, files_done: 0, files_total: 1, current: null };
+    expect(hashingPct(none)).toBe(0);
+    expect(hashingText(none)).toBe('looking for the files');
+    expect(hashingPct({ ...none, files_done: 1 })).toBe(100);
   });
 
   it('shows how far the check after a restart has got', () => {

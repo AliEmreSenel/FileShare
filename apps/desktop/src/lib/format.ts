@@ -316,13 +316,15 @@ export function transferStatus(t: TransferSummary): StatusInfo {
   return base;
 }
 
-/** Share of hashing done, 0..100. */
+/** Share of hashing done, 0..100. Nothing, while it isn't known yet what there is. */
 export function hashingPct(h: Hashing): number {
-  return h.bytes_total > 0 ? Math.min(100, (h.bytes_done / h.bytes_total) * 100) : 100;
+  if (h.bytes_total > 0) return Math.min(100, (h.bytes_done / h.bytes_total) * 100);
+  return h.files_total > 0 && h.files_done >= h.files_total ? 100 : 0;
 }
 
 /** "42% of 1.2 GB · file 2 of 5: name" */
 export function hashingText(h: Hashing): string {
+  if (!h.bytes_total && !hashingPct(h)) return 'looking for the files';
   let s = `${Math.floor(hashingPct(h))}% of ${formatBytes(h.bytes_total)}`;
   if (h.files_total > 1) s += ` · file ${Math.min(h.files_done + 1, h.files_total)} of ${h.files_total}`;
   if (h.current) s += `: ${h.current}`;

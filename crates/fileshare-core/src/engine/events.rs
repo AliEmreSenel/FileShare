@@ -22,6 +22,9 @@ pub struct FileSummary {
     /// Hex BLAKE3 root the content is verified against.
     pub root: String,
     pub mime: Option<String>,
+    /// When it was changed last, in seconds since 1970, as the sender says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<i64>,
     pub accepted: bool,
     pub bytes_done: u64,
     /// Receiver: where this file will be (or was) written.
@@ -31,6 +34,9 @@ pub struct FileSummary {
     /// Why this file could not be sent, if it could not.
     #[serde(default)]
     pub failed: Option<String>,
+    /// Why it's tried again once all others are there, if it is.
+    #[serde(default)]
+    pub waits: Option<String>,
     /// Receiver: download priority.
     #[serde(default)]
     pub priority: FilePriority,
@@ -185,6 +191,15 @@ pub struct Hashing {
     pub files_total: u32,
     /// The file being read now.
     pub current: Option<String>,
+}
+
+impl Hashing {
+    /// Nothing, while it isn't known yet what there is.
+    pub fn percent(&self) -> u64 {
+        let all = self.files_total > 0 && self.files_done >= self.files_total;
+        let known = (self.bytes_done * 100).checked_div(self.bytes_total);
+        known.unwrap_or(if all { 100 } else { 0 }).min(100)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

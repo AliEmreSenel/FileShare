@@ -17,11 +17,13 @@
     fromId?: string | null,
     modules?: string[] | null
   ) => Promise<void>;
+  export let onAdd: () => void;
   export let onClose: () => void;
 
   let message = '';
   let sending = false;
-  let choosing = recipient === null;
+  let choosing = false;
+  $: if (!recipient) choosing = true;
   let identities: IdentityInfo[] = [];
   let fromId = '';
   /** Which modules change these files, where that's not as it always is. */
@@ -77,6 +79,7 @@
   >
     {#if people.length === 0}
       <p class="empty">Add someone first: with their code or a link.</p>
+      <button type="button" class="btn primary block" onclick={onAdd}>Add someone</button>
     {:else}
       <div class="group">
         {#each people as p (p.key)}

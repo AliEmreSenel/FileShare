@@ -20,8 +20,28 @@ pub(super) struct Aside {
     pub said: bool,
     /// Those that the user knows of, and wanted to be tried once more.
     pub told: BTreeSet<u32>,
+    /// Sender: how many of them were looked for, and how many were back.
+    pub looked: usize,
+    pub back: usize,
     /// All others are there, and these are being tried.
     pub last: bool,
+}
+
+/// A file can't get its place as its folder is closed to us. The one that all
+/// are received in isn't.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct ItsFolder(std::io::Error);
+
+/// Asks the disk whether that's why a file couldn't be moved.
+pub(super) fn if_its_folder(e: std::io::Error, from: &Path, to: &Path) -> std::io::Error {
+    let all = from.parent().and_then(|staging| staging.parent());
+    let its = to.parent().filter(|dir| Some(*dir) != all);
+    let closed = e.kind() == ErrorKind::PermissionDenied && its.is_some_and(|dir| dir.exists());
+    match closed {
+        true => std::io::Error::new(e.kind(), ItsFolder(e)),
+        false => e,
+    }
 }
 
 impl Aside {
@@ -34,7 +54,7 @@ impl Aside {
 impl Transfer {
     /// A file couldn't be written, or `placed` where it belongs.
     pub(super) fn not_saved(&mut self, f: u32, e: &Error, placed: bool) -> Option<Stop> {
-        let Some(why) = self.why_only(f, e, placed) else {
+        let Some(why) = Self::why_only(e, placed) else {
             let doing = if placed { "move it into" } else { "save into" };
             return self.stop(f, e, doing);
         };
@@ -51,15 +71,11 @@ impl Transfer {
     }
 
     /// What's wrong with this file, unless it may be so with all of them.
-    fn why_only(&self, f: u32, e: &Error, placed: bool) -> Option<&'static str> {
+    fn why_only(e: &Error, placed: bool) -> Option<&'static str> {
         let Error::Io(e) = e else {
             return None;
         };
-        let allowed = || {
-            let dest = self.rec.dest_dir.as_deref()?;
-            let at = dest.join(&self.manifest.files[f as usize].path);
-            Some(at.parent()? == dest || !at.parent()?.exists())
-        };
+        let its = || e.get_ref().is_some_and(|e| e.is::<ItsFolder>());
         match e.kind() {
             ErrorKind::FileTooLarge => Some("it's larger than any file on that disk can be"),
             _ if !placed => None,
@@ -67,7 +83,7 @@ impl Transfer {
             ErrorKind::NotADirectory | ErrorKind::AlreadyExists => {
                 Some("there's a file where its folder belongs")
             }
-            ErrorKind::PermissionDenied if allowed() == Some(false) => {
+            ErrorKind::PermissionDenied if its() => {
                 Some("FileShare isn't allowed to write to its folder")
             }
             _ => None,
@@ -128,14 +144,14 @@ impl Transfer {
         if self.aside.told.contains(&file) {
             return None;
         }
-        self.aside.unread.insert(file, (index, why));
+        self.others_wait |= self.aside.unread.insert(file, (index, why)).is_none();
         let id = self.rec.id;
         Some(Msg::Later { id, file })
     }
 
     /// Receiver: the sender can't read that one for now.
     pub(super) fn later(&mut self, file: u32) {
-        self.aside.theirs.insert(file);
+        self.others_wait |= self.aside.theirs.insert(file);
         self.open = None;
         self.inflight.retain(|(f, _), _| *f != file);
         self.hash_inflight.remove(&file);
@@ -183,6 +199,15 @@ impl Transfer {
         Some(Msg::Later { id, file })
     }
 
+    /// Why this one waits for the others.
+    pub(super) fn why_aside(&self, file: u32) -> Option<String> {
+        let Aside { which, unread, .. } = &self.aside;
+        let ours = which.get(&file).or(unread.get(&file).map(|(_, why)| why));
+        let theirs = || "The sending device can't read it right now.".to_string();
+        let theirs = self.aside.theirs.contains(&file).then(theirs);
+        ours.cloned().or(theirs)
+    }
+
     /// Sender: they have all but those that can't be read. What to tell its
     /// user, unless they only have to ask once more.
     pub(super) fn only_unread(&mut self) -> Option<String> {
@@ -192,6 +217,7 @@ impl Transfer {
         let (f, why) = new.first_key_value()?;
         if self.manifest.part.is_some() {
             unread.clear();
+            self.others_wait = true;
             let new = new
                 .into_iter()
                 .map(|(f, why)| (f, manifest::not_sent(&why)));

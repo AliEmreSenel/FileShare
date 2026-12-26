@@ -116,14 +116,19 @@ pub fn transfer_state(t: &TransferSummary) -> String {
     s
 }
 
+/// Why it doesn't go on, unless that's only as either side paused it.
+pub fn waits_for(t: &TransferSummary) -> Option<String> {
+    let theirs = || Some(remote_pause_text(t.remote_pause?, t));
+    let theirs = || theirs().filter(|_| t.paused_remote);
+    t.paused_reason.clone().or_else(theirs)
+}
+
 /// `42% of 1.2 GiB, file 2 of 5: name`
 pub fn hashing_text(h: &fileshare_core::engine::Hashing) -> String {
-    let pct = if h.bytes_total == 0 {
-        100.0
-    } else {
-        h.bytes_done as f64 * 100.0 / h.bytes_total as f64
-    };
-    let mut s = format!("{pct:.0}% of {}", human_bytes(h.bytes_total));
+    if h.bytes_total == 0 && h.percent() == 0 {
+        return "looking for the files".into();
+    }
+    let mut s = format!("{}% of {}", h.percent(), human_bytes(h.bytes_total));
     if h.files_total > 1 {
         s.push_str(&format!(
             ", file {} of {}",
@@ -920,13 +925,14 @@ mod activity_tests {
             current: Some("b.mov".into()),
         };
         assert_eq!(hashing_text(&h), "25% of 200 B, file 2 of 3: b.mov");
-        let one = Hashing {
+        let empty = |files_done| Hashing {
             bytes_done: 0,
             bytes_total: 0,
-            files_done: 0,
+            files_done,
             files_total: 1,
             current: None,
         };
-        assert_eq!(hashing_text(&one), "100% of 0 B");
+        assert_eq!(hashing_text(&empty(0)), "looking for the files");
+        assert_eq!(hashing_text(&empty(1)), "100% of 0 B");
     }
 }

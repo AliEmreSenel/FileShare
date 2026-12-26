@@ -197,7 +197,8 @@
 
   $: live = transfers.filter((t) => t.status === 'AwaitingDecision' || t.status === 'Active' || t.status === 'Offered');
   $: over = transfers.filter((t) => !live.includes(t)).sort((a, b) => b.created_at - a.created_at);
-  $: recent = over.slice(0, 8);
+  let most = 8;
+  $: recent = over.slice(0, most);
   // Whom a module no longer has can't be shown.
   $: if (sheet?.kind === 'contact') {
     const { key } = sheet.person;
@@ -375,7 +376,7 @@
   async function pickAndSend(to: Person | null, folder = false) {
     try {
       const paths = await pickFilesOrFolders(folder);
-      if (paths && paths.length > 0) sheet = { kind: 'send', paths, to };
+      if (paths && paths.length > 0) toSend(paths, to);
     } catch (e) {
       notify('error', `Could not open the file picker: ${String(e)}`);
     }
@@ -493,19 +494,23 @@
     if (paths.length === 0) return;
     const key = [...batches].reverse().find((b) => b.to)?.to ?? null;
     const to = key ? (everyone.find((x) => x.key === key || x.peer?.peer === key) ?? null) : null;
-    if (sheet?.kind === 'offer') {
-      // Answer the incoming offer first; the share opens when it closes.
-      queuedShare = { paths: [...(queuedShare?.paths ?? []), ...paths], to: to ?? queuedShare?.to ?? null };
-      return;
-    }
-    const prev = sheet?.kind === 'send' ? sheet : null;
-    sheet = { kind: 'send', paths: [...(prev?.paths ?? []), ...paths], to: to ?? prev?.to ?? null };
+    toSend(paths, to);
   }
 
-  let queuedShare: { paths: string[]; to: Person | null } | null = null;
-  $: if (sheet === null && queuedShare) {
-    sheet = { kind: 'send', paths: queuedShare.paths, to: queuedShare.to };
-    queuedShare = null;
+  /** Choose who gets these too, beside those that nobody was chosen for yet. */
+  function toSend(paths: string[], to: Person | null) {
+    const before = sheet?.kind === 'send' ? sheet : unsent;
+    const all = { paths: [...new Set([...(before?.paths ?? []), ...paths])], to: to ?? before?.to ?? null };
+    // First the setup, the incoming offer, or whom to add.
+    if (onboarding || sheet?.kind === 'offer' || sheet?.kind === 'add') unsent = all;
+    else sheet = { kind: 'send', ...all };
+  }
+
+  /** What to send, once nothing else is open. */
+  let unsent: { paths: string[]; to: Person | null } | null = null;
+  $: if (sheet === null && !onboarding && unsent) {
+    sheet = { kind: 'send', ...unsent };
+    unsent = null;
   }
 
   onMount(async () => {
@@ -542,7 +547,7 @@
           if (p.paths.length === 0) return;
           // On a person: send right away. Anywhere else: choose who.
           if (to) void sendDropped(to, p.paths);
-          else sheet = { kind: 'send', paths: p.paths, to: null };
+          else toSend(p.paths, null);
         } else {
           dragging = true;
           dragOver = personAt(p.position);
@@ -618,6 +623,8 @@
     <div class="conn" role="status">
       {#if connection === 'lost'}
         <span>Lost the connection to FileShare's background service. Reconnecting…</span>
+      {:else if connection === 'asleep'}
+        <span>The other tab with FileShare is asleep and doesn't let go of it. Go to that tab, or close it.</span>
       {:else if connection === 'elsewhere'}
         <span>FileShare is open in another tab. Files you're sending from there stop if you use it here.</span>
         <button type="button" class="btn" onclick={() => void api.restartApp()}>Use it here</button>
@@ -733,6 +740,9 @@
               />
             {/each}
           </div>
+          {#if over.length > most}
+            <button type="button" class="btn plain" onclick={() => (most *= 4)}>Show more ({(over.length - most).toLocaleString()})</button>
+          {/if}
         {:else if live.length === 0}
           <h3 class="group-title first wide-only">Transfers</h3>
           <p class="hint muted wide-only">
@@ -759,9 +769,13 @@
 
 {#if sheet?.kind === 'send'}
   <SendSheet
-    paths={sheet.paths}
-    recipient={sheet.to}
+    bind:paths={sheet.paths}
+    bind:recipient={sheet.to}
     people={everyone}
+    onAdd={() => {
+      if (sheet?.kind === 'send') unsent = sheet;
+      sheet = { kind: 'add' };
+    }}
     onSend={send}
     onClose={() => (sheet = null)}
   />

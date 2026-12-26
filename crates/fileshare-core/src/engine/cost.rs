@@ -30,7 +30,7 @@ fn mostly_the_same(chunks: u64, new: u64) -> (Transfer, tempfile::TempDir) {
         mime: None,
     });
     let signed = m.sign(&me).unwrap();
-    let mut t = Transfer::new(TransferRecord::incoming(&m), m, signed);
+    let mut t = Transfer::new(TransferRecord::incoming(&m), m, signed, &Arc::default());
     let store = FsStore::open(dir.path()).unwrap();
     t.take(vec![0], (dir.path().into(), true), &store);
     listed(&mut t, 0, Arc::new(all));
@@ -99,7 +99,7 @@ fn some_of(files: &[(u64, u8)], seed: u64) -> Transfer {
         mime: None,
     }));
     let signed = m.sign(&me).unwrap();
-    let mut t = Transfer::new(TransferRecord::incoming(&m), m, signed);
+    let mut t = Transfer::new(TransferRecord::incoming(&m), m, signed, &Arc::default());
     let dir = tempfile::tempdir().unwrap();
     let store = FsStore::open(dir.path()).unwrap();
     let all = (0..files.len() as u32).collect();

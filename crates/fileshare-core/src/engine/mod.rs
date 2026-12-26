@@ -64,6 +64,7 @@ use crate::{
     cdc::{self, Chunks, How},
     crypto::{self, HandshakeParams, PakeCode, SecureChannel, SecureSuite},
     discovery::{Discovery, DiscoverySet, PeerRecord, SignedPeerRecord},
+    drives::Drives,
     id::PeerId,
     interface::Interface,
     manifest::{self, FileEntry, Hash, Manifest, SignedManifest, TransferId, Unread},
@@ -110,6 +111,9 @@ pub struct NodeConfig {
     pub display_name: Option<String>,
     pub state_dir: PathBuf,
     pub download_dir: PathBuf,
+    /// Where an app puts what its user picks. If that's gone nobody waits for it,
+    /// as it doesn't come back.
+    pub picked: Option<PathBuf>,
     /// How files are cut into chunks.
     pub cut: How,
     /// How many bytes of small chunks go together.
@@ -161,6 +165,7 @@ impl NodeConfig {
             download_dir: download_dir.into(),
             cut: How::BySize,
             together: manifest::MAX_CHUNK_SIZE as usize,
+            picked: None,
             max_inflight: 64,
             // An offer has a note, too.
             part_list: manifest::MAX_MANIFEST_BYTES - 2 * manifest::MAX_MESSAGE_BYTES,
@@ -291,6 +296,7 @@ impl NodeBuilder {
         }
         node.recheck(None);
         node.resume_pending_sends();
+        node.note_folders();
         Ok(node)
     }
 
@@ -329,6 +335,7 @@ impl NodeBuilder {
                 .map(|(id, f, as_it_was)| ((id, f), as_it_was))
                 .collect(),
         );
+        let drives = Arc::new(Drives::new(store.load_drives()?, self.cfg.picked.clone()));
         for (mut rec, signed) in store.load_all()? {
             // Saved paths may name the app's container before an update (iOS).
             rec.sources = rec.sources.into_iter().map(fsio::relocated).collect();
@@ -338,7 +345,13 @@ impl NodeBuilder {
                 .into_iter()
                 .map(|f| f.map(fsio::relocated))
                 .collect();
-            match Transfer::restore(rec, signed, store.as_ref(), &self.identity.peer_id()) {
+            match Transfer::restore(
+                rec,
+                signed,
+                store.as_ref(),
+                &self.identity.peer_id(),
+                &drives,
+            ) {
                 Ok(t) => state.transfers.insert(t.rec.id, t),
                 Err(e) => tracing::warn!("cannot restore transfer: {e}"),
             }
@@ -374,6 +387,7 @@ impl NodeBuilder {
             suites: self.suites,
             discovery: RwLock::new(self.discovery),
             store,
+            drives,
             closed,
             events,
             st: Locked::new(state),
@@ -413,6 +427,7 @@ struct Inner {
     suites: Vec<Arc<dyn SecureSuite>>,
     discovery: RwLock<DiscoverySet>,
     store: Arc<dyn StateStore>,
+    drives: Arc<Drives>,
     /// When this was shut down before, if nothing has been written since.
     closed: Mutex<HashMap<(TransferId, u32), Stamp>>,
     events: broadcast::Sender<Event>,
@@ -452,8 +467,7 @@ struct NetWatch {
 /// What's left on the disk of a transfer that's over.
 struct Left {
     id: TransferId,
-    /// And whether one that isn't there may be on a drive that's away.
-    dirs: Vec<(PathBuf, bool)>,
+    dirs: Vec<PathBuf>,
     /// There may be a lot in them.
     cancelled: bool,
     /// Its drive may be back soon.
@@ -473,7 +487,7 @@ impl Left {
     fn made(id: TransferId, dir: PathBuf) -> Self {
         Self {
             id,
-            dirs: vec![(dir, false)],
+            dirs: vec![dir],
             cancelled: false,
             recent: false,
             forget: false,
@@ -535,8 +549,10 @@ struct State {
     backoff: HashMap<PeerId, (Backoff, Instant)>,
     /// Why someone doesn't let us through to a device, as the user was told.
     refused: HashMap<PeerId, String>,
-    /// When to look whether files to send can be read again.
+    /// When to look whether files to send can be read again, and for which
+    /// someone is looking.
     look_at: Option<Instant>,
+    looking: HashSet<TransferId>,
     /// When to try again for more paths to a connected device.
     widen: HashMap<PeerId, (Backoff, Instant)>,
     next_sess: u64,
@@ -572,22 +588,40 @@ struct Prep {
     ahead: Ahead,
     /// It's saved, and only waits for the part before it.
     ready: Option<Transfer>,
-    /// Why nothing comes of it for now, and what can't be read, if one can tell
-    /// by that when it's over.
-    waits: Option<(Option<PathBuf>, String)>,
+    waits: Option<Wait>,
+    /// How often that came to nothing, and why the last time.
+    tries: u32,
+    told: Option<String>,
+}
+
+/// Why nothing comes of a send for now.
+#[derive(Default)]
+struct Wait {
+    /// What can't be read. Nothing if its user paused it.
+    path: Option<PathBuf>,
+    why: Option<String>,
+    /// When to look whether that's over.
+    look_at: Option<Instant>,
 }
 
 impl Prep {
     fn new(pending: PendingSend) -> Self {
+        // Until it's known what's in them.
+        let name = |p: &PathBuf| {
+            let name = p.file_name()?.to_string_lossy().into_owned();
+            Some((name, p.clone(), 0))
+        };
         Self {
+            files: pending.paths.iter().filter_map(name).collect(),
             pending,
-            files: Vec::new(),
             sources: Vec::new(),
             progress: Arc::default(),
             status: Status::Offered,
             ahead: Ahead::default(),
             ready: None,
             waits: None,
+            tries: 0,
+            told: None,
         }
     }
 
@@ -595,18 +629,6 @@ impl Prep {
     fn fail(&mut self, reason: String) {
         self.pending.failed = Some(reason.clone());
         self.status = Status::Failed { reason };
-        self.name();
-    }
-
-    /// Show what was picked, if nothing is known of the files.
-    fn name(&mut self) {
-        if self.files.is_empty() {
-            let name = |p: &PathBuf| {
-                let name = p.file_name()?.to_string_lossy().into_owned();
-                Some((name, p.clone(), 0))
-            };
-            self.files = self.pending.paths.iter().filter_map(name).collect();
-        }
     }
 
     fn hashing(&self) -> Option<Hashing> {
@@ -618,6 +640,11 @@ impl Prep {
         let at = self.files.get(hashing.files_done as usize);
         hashing.current = at.map(|f| f.0.clone());
         Some(hashing)
+    }
+
+    /// How many files there are at first, and their bytes.
+    fn count(files: &[(manifest::SourceFile, u64)]) -> (u64, u64) {
+        (files.len() as u64, files.iter().map(|f| f.1).sum())
     }
 
     fn list(&mut self, files: Vec<(manifest::SourceFile, u64)>) {
@@ -998,6 +1025,38 @@ impl Node {
 
     pub fn set_download_dir(&self, dir: PathBuf) {
         *self.inner.download_dir.write().unwrap() = dir;
+        self.note_folders();
+    }
+
+    /// Remember which drives files are to be received on, while they're there.
+    fn note_folders(&self) {
+        let st = self.inner.st.lock().unwrap();
+        let theirs = st.peers.values().filter_map(|p| p.dest_dir.clone());
+        let all: BTreeSet<_> = theirs.chain([self.download_dir()]).collect();
+        drop(st);
+        self.apart(("folders", all), |node, (_, all)| {
+            all.iter().for_each(|dir| node.note_drive(dir));
+        });
+    }
+
+    fn note_drive(&self, path: &Path) {
+        if self.inner.drives.note(path) {
+            self.save_drives();
+        }
+    }
+
+    /// Someone doesn't want to wait for the one that this was on.
+    fn forget_drive(&self, path: &Path) {
+        if self.inner.drives.forget(path) {
+            self.save_drives();
+        }
+    }
+
+    fn save_drives(&self) {
+        let all = self.inner.drives.all();
+        if let Err(e) = self.inner.store.save_drives(&all) {
+            tracing::warn!("noting drives: {e}");
+        }
     }
 
     /// Peers currently seen nearby (LAN discovery and similar).
@@ -1193,11 +1252,15 @@ impl Node {
         let before = e.clone();
         f(e);
         e.peer = Some(peer);
-        if *e == before && !new && !st.unsaved_peers {
+        let (same, folder) = (*e == before, e.dest_dir != before.dest_dir);
+        if same && !new && !st.unsaved_peers {
             return Ok(());
         }
         let saved = self.save_peers(&mut st);
         drop(st);
+        if folder {
+            self.note_folders();
+        }
         self.emit(Event::PeerUpdated { peer });
         saved
     }
@@ -2387,7 +2450,7 @@ impl Node {
         }
         let id = m.transfer_id;
         let store = self.inner.store.as_ref();
-        let mut t = Transfer::new(TransferRecord::incoming(&m), m, signed);
+        let mut t = Transfer::new(TransferRecord::incoming(&m), m, signed, &self.inner.drives);
         if let Some(before) = before {
             self.follow(&mut st, &before, &mut t, agreed);
         }
@@ -2848,25 +2911,29 @@ impl Node {
             (t.rec.sources[f].clone(), off, len, expect, offered, worth)
         };
         let mut buf = vec![0u8; len as usize];
-        let reason = match read_source(&path, &mut buf, off) {
+        let e = match waiting(|| read_source(&path, &mut buf, off)) {
             Ok(()) if manifest::chunk_hash(&buf) == expect => {
                 return Ok(Some((buf, offered, worth)))
             }
-            Ok(()) => changed(&path),
-            Err(e) => match self.waits_for(req, &path, &e, feats.has(FEAT_LATER)) {
-                Some(said) => return said.map_or(Ok(None), Err),
-                None if e.kind() == std::io::ErrorKind::UnexpectedEof => changed(&path),
-                None => manifest::not_sent(&manifest::unreadable(&path, &e)),
-            },
+            Ok(()) => std::io::ErrorKind::UnexpectedEof.into(),
+            Err(e) => e,
+        };
+        if let Some(said) = self.waits_for(req, &path, &e, feats.has(FEAT_LATER)) {
+            return said.map_or(Ok(None), Err);
+        }
+        let reason = match e.kind() {
+            std::io::ErrorKind::UnexpectedEof => changed(&path),
+            std::io::ErrorKind::NotFound if self.inner.drives.once(&path) => pick_again(&path),
+            _ => manifest::not_sent(&manifest::unreadable(&path, &e)),
         };
         self.fail_file(&req.id, req.file, reason);
         Ok(None)
     }
 
     /// Sender: whether to wait for a file that can't be read, and what to say of
-    /// that. If all of them may be away, a network drive say, all of it waits.
-    /// If it's only this one it comes last, if the receiver can do that. Nobody
-    /// gives up on it before the user, who gets to know of it.
+    /// that. If its drive is away, or all of them, all of it waits. If it's only
+    /// this one it comes last, if the receiver can do that. Nobody gives up on it
+    /// before the user, who gets to know of it.
     fn waits_for(
         &self,
         req: &ServeReq,
@@ -2874,30 +2941,40 @@ impl Node {
         e: &std::io::Error,
         later: bool,
     ) -> Option<Option<Msg>> {
-        let Some(place) = self.with(&req.id, |t| t.place().to_owned()) else {
+        let Some((place, back)) = self.with(&req.id, |t| (t.place().to_owned(), t.rec.went_on))
+        else {
             return Some(None);
         };
-        let unread = Unread::of(&place, path, e);
-        let away = unread == Unread::Away;
-        let why = match unread {
-            Unread::Itself if later => {
-                let why = manifest::unreadable(path, e);
-                let said = self.with(&req.id, |t| t.not_read(req.file, req.index, why));
-                return said.map_or(Some(None), |said| said.map(Some));
-            }
-            Unread::Other | Unread::Itself => return None,
-            Unread::Away => {
-                format!(
-                    "{} isn't there right now (a removed drive?)",
-                    place.display()
-                )
-            }
-            Unread::Else => {
-                let name = path.file_name().unwrap_or(path.as_os_str());
-                format!("{} can't be read right now: {e}", name.to_string_lossy())
-            }
+        let unread = waiting(|| Unread::of(&self.inner.drives, &place, path, e));
+        let why = match &unread {
+            // It may still be on its way back.
+            Unread::Other if back => different(path),
+            Unread::Other | Unread::Gone => return None,
+            Unread::Away(at) => Error::Away(at.clone()).to_string(),
+            Unread::Itself | Unread::Else => manifest::unreadable(path, e),
         };
-        let reason = {
+        let waits = match unread {
+            Unread::Away(at) => at,
+            Unread::Else => path.into(),
+            Unread::Itself | Unread::Other if later => {
+                let said = self.with(&req.id, |t| {
+                    let first = t.aside.unread.is_empty();
+                    (first, t.not_read(req.file, req.index, why.clone()))
+                });
+                if let Some((true, Some(_))) = said {
+                    self.emit(Event::Warning {
+                        id: Some(req.id),
+                        peer: None,
+                        message: format!("{why}. All others are sent first."),
+                    });
+                }
+                return said.map_or(Some(None), |(_, said)| said.map(Some));
+            }
+            // Of all such, its user is asked once.
+            Unread::Itself | Unread::Other | Unread::Gone => PathBuf::new(),
+        };
+        let reason = format!("{why}. Paused: it goes on by itself once that's over. Resume to go on without what can't be read.");
+        let new = {
             let mut st = self.inner.st.lock().unwrap();
             let Some(t) = st.transfers.get_mut(&req.id) else {
                 return Some(None);
@@ -2906,19 +2983,15 @@ impl Node {
             if t.rec.paused_local {
                 return Some(None);
             }
-            if t.unread.iter().any(|(f, _)| *f == req.file) {
+            if t.away.insert(waits.clone(), false) == Some(true) {
+                t.away.insert(waits, true);
                 return None;
             }
-            if away && t.away == Away::Without {
-                return None;
-            }
-            if away {
-                t.away = Away::Told;
-            }
-            t.unread.push((req.file, req.index));
-            format!("{why}. Paused: it goes on by itself once that's over. Resume to go on without what can't be read.")
+            t.lost = Some((req.file, req.index));
+            self.pause_now(&mut st, &req.id, &reason)
         };
-        self.pause_with_reason(req.id, reason);
+        self.paused(req.id, reason, new);
+        self.save_chunks(req.id, true);
         Some(None)
     }
 
@@ -2935,88 +3008,144 @@ impl Node {
             st.look_at = Some(now + Duration::from_secs(10));
             self.delete(left);
         }
-        let store = self.inner.store.as_ref();
+        let st = &mut *st;
+        let (store, looking) = (self.inner.store.as_ref(), &mut st.looking);
         let waits = st.transfers.going_mut().filter(|t| {
             let waits = t.rec.paused_local && t.rec.paused_reason.is_some();
             let looks = !t.rec.paused_local && t.folder != Folder::There;
             t.rec.status == Status::Active && (waits || looks)
         });
-        let mut all: Vec<_> = waits
-            .filter_map(|t| {
-                let id = t.rec.id;
-                if t.rec.role == Role::Receiver {
-                    return (t.folder != Folder::There).then_some((id, Missing::Folder));
-                }
-                let told = t.aside.told_unread().map(|(f, (index, _))| (*f, *index));
-                let told: Vec<_> = told.take(1000).collect();
-                // After a restart nobody knows any more: any file will do.
-                let one = t.unread.last().copied().unwrap_or_default();
-                let mut at = |(file, index)| {
-                    let path = t.rec.sources.get(file as usize)?.clone();
-                    let (off, len, _) = t.sends(file, index, store).unwrap_or_default();
-                    Some((path, off, len))
-                };
-                let what = match told.is_empty() {
-                    true => Missing::All(at(one)?),
-                    false => Missing::Some(told.into_iter().filter_map(at).collect()),
-                };
-                Some((id, what))
-            })
-            .collect();
-        let waits = |(id, p): (&TransferId, &Prep)| {
-            let (path, _) = p.waits.as_ref()?;
-            let is = p.status == Status::Offered;
-            Some((
-                *id,
-                Missing::Some(vec![(path.clone().filter(|_| is)?, 0, 0)]),
-            ))
+        let of = waits.filter_map(|t| {
+            let id = t.rec.id;
+            if t.rec.role == Role::Receiver {
+                return (t.folder != Folder::There).then_some((id, Missing::Folder));
+            }
+            let one = |t: &mut Transfer, (file, index)| {
+                let (at, of) = (file as usize, t.sends(file, index, store));
+                let (path, size) = (t.rec.sources.get(at)?, t.manifest.files[at].size);
+                Some((path.clone(), size, of))
+            };
+            // They're many: some now, the others the next time.
+            let all = t.aside.told_unread().map(|(f, (index, _))| (*f, *index));
+            let mut all: Vec<_> = all.collect();
+            if all.is_empty() {
+                all.extend(t.lost);
+            }
+            if all.is_empty() {
+                // After a restart nobody knows any more: any will do.
+                return Some((id, Missing::Any(one(t, (0, 0))?)));
+            }
+            if all.len() > 1000 {
+                let from = t.aside.looked % all.len();
+                all.rotate_left(from);
+                all.truncate(1000);
+                t.aside.looked = from + 1000;
+            }
+            let all = all.into_iter().filter_map(|f| one(t, f)).collect();
+            Some((id, Missing::These(all)))
+        });
+        let mut all: Vec<_> = of.collect();
+        let waits = |(id, p): (&TransferId, &mut Prep)| {
+            let wait = p.waits.as_ref().filter(|_| p.status == Status::Offered)?;
+            let due = wait.look_at.is_none_or(|at| at <= now);
+            let path = wait.path.clone().filter(|_| due)?;
+            Some((*id, Missing::Picked(path, p.pending.clone())))
         };
-        all.extend(st.preparing.iter().filter_map(waits));
+        all.extend(st.preparing.iter_mut().filter_map(waits));
         // A disk may take its time: not twice at once.
+        all.retain(|(id, _)| looking.insert(*id));
         if !all.is_empty() {
-            st.look_at = Some(now + Duration::from_secs(3600));
+            st.look_at = Some(now + Duration::from_secs(10));
         }
         all
     }
 
     /// Whether that's there now, and then on with it.
-    fn look_again(&self, missing: Vec<(TransferId, Missing)>) {
-        for (id, what) in missing {
-            let place = self.with(&id, |t| t.place().to_owned());
-            let place = place.unwrap_or_default();
-            let read = |(path, off, len): &(PathBuf, u64, u32)| {
-                let read = match len {
-                    0 => reads(path),
-                    _ => read_source(path, &mut vec![0; *len as usize], *off),
-                };
-                read.map_err(|e| Unread::of(&place, path, &e))
-            };
-            let back = match &what {
-                Missing::Folder => {
-                    self.look_for(id);
-                    continue;
+    fn look_again(&self, id: TransferId, what: Missing) {
+        let back = match what {
+            Missing::Folder => {
+                // If its disk doesn't answer, nobody else asks it meanwhile.
+                let dir = self.with(&id, |t| t.staging_dir()).flatten();
+                let _ = dir.map(|dir| dir.exists());
+                self.look_for(id);
+                Ok(false)
+            }
+            Missing::Any((path, ..)) => {
+                let place = self.with(&id, |t| t.place().to_owned());
+                let place = place.unwrap_or_default();
+                let of = |e| Unread::of(&self.inner.drives, &place, &path, &e);
+                let read = reads(&path).map_err(of);
+                Ok(!matches!(read, Err(Unread::Away(_) | Unread::Else)))
+            }
+            Missing::These(files) => {
+                let mut other = None;
+                let there = files.iter().filter(|f| match is_back(f) {
+                    Ok(same) => {
+                        other = other.take().or((!same).then(|| different(&f.0)));
+                        same
+                    }
+                    Err(_) => false,
+                });
+                let n = there.count();
+                // Not one after the other, while they're on their way back.
+                let still = self.with(&id, |t| std::mem::replace(&mut t.aside.back, n) == n);
+                let back = n > 0 && (n == files.len() || still == Some(true));
+                match other {
+                    Some(why) if n == 0 => Err(why),
+                    _ => Ok(back),
                 }
-                Missing::Some(files) => files
-                    .iter()
-                    .any(|f| matches!(read(f), Ok(()) | Err(Unread::Other))),
-                Missing::All(file) => !matches!(read(file), Err(Unread::Away | Unread::Else)),
-            };
-            if back {
-                let _ = self.set_paused(id, false, true);
+            }
+            Missing::Picked(path, pending) => match reads(&path) {
+                Ok(()) => self.is_the_same(&pending),
+                Err(_) => Ok(false),
+            },
+        };
+        match back {
+            Ok(true) => _ = self.set_paused(id, false, true),
+            Ok(false) => {}
+            Err(why) => {
+                let how = "it goes on by itself once it's the same again. Resume to go on with what's there";
+                self.waits_because(&id, format!("{why}. Paused: {how}."));
             }
         }
-        self.inner.st.lock().unwrap().look_at = Some(Instant::now() + Duration::from_secs(10));
+        self.inner.st.lock().unwrap().looking.remove(&id);
+    }
+
+    /// Say why it waits by now, if that's something else.
+    fn waits_because(&self, id: &TransferId, why: String) {
+        {
+            let mut st = self.inner.st.lock().unwrap();
+            let st = &mut *st;
+            let t = st.transfers.get_mut(id).map(|t| &mut t.rec.paused_reason);
+            let p = st.preparing.get_mut(id).and_then(|p| p.waits.as_mut());
+            let known = match (t, p) {
+                (Some(known), _) => known,
+                (_, Some(wait)) => &mut wait.why,
+                _ => return,
+            };
+            if known.is_none() || known.as_ref() == Some(&why) {
+                return;
+            }
+            *known = Some(why);
+        }
+        self.emit_update(id);
     }
 
     /// Receiver: go on if the folder it's for is there again, or if the user
     /// doesn't want to wait for it.
     fn look_for(&self, id: TransferId) {
         self.apart("look", move |node, _| {
-            let of = node.with(&id, |t| Some((t.staging_dir()?, t.nth(), t.placed())));
-            let Some((dir, nth, placed)) = of.flatten() else {
+            let of = node.with(&id, |t| {
+                let without = t.folder == Folder::Without;
+                Some((t.staging_dir()?, t.nth(), t.placed(), without))
+            });
+            let Some((dir, nth, placed, without)) = of.flatten() else {
                 return;
             };
-            let found = Found::at((&dir, nth), placed);
+            let found = Found::at(&node.inner.drives, (&dir, nth), placed);
+            if without {
+                node.forget_drive(&dir);
+            }
             node.then(("found", found), move |node, (_, found)| {
                 let store = node.inner.store.as_ref();
                 let how = node.with(&id, |t| (t.rec.peer, t.back(found, store)));
@@ -3245,15 +3374,16 @@ impl Node {
                 // After a pause they ask for all of them again anyway.
                 return t.waits_without(file).then_some(None);
             }
-            let why = t.only_unread();
-            if why.is_none() {
+            let Some(why) = t.only_unread() else {
                 let control = Control::Resume;
                 ctx.ctl.reply(Msg::Control { id, control });
-            }
-            why.map(Some)
+                return None;
+            };
+            let new = self.pause_now(st, &id, &why);
+            Some(Some((why, new)))
         });
         match paused.flatten() {
-            Some(Some(why)) => self.pause_with_reason(id, why),
+            Some(Some((why, new))) => self.paused(id, why, new),
             Some(None) => _ = self.set_paused(id, false, true),
             None => {}
         }
@@ -3449,12 +3579,9 @@ impl Node {
         let staging = staging.filter(|_| t.rec.staged != Some(false));
         // The next part needs it.
         let staging = staging.filter(|_| t.rec.status != Status::PartDone);
-        let made = t.rec.made.clone().map(|dir| (dir, false));
         Left {
             id: t.rec.id,
-            dirs: (made.into_iter())
-                .chain(staging.map(|dir| (dir, t.rec.there)))
-                .collect(),
+            dirs: t.rec.made.clone().into_iter().chain(staging).collect(),
             cancelled,
             recent: t.rec.updated_at + crate::store::ENDED_FOR > crate::store::now_secs(),
             forget: false,
@@ -3480,11 +3607,9 @@ impl Node {
                 if again {
                     continue;
                 }
-                // Not if its drive is away. An empty folder may be where it was.
-                let used = |dir: &Path| dir.read_dir().is_ok_and(|mut d| d.next().is_some());
-                let gone = |(dir, was): &(PathBuf, bool)| match std::fs::remove_dir_all(dir) {
+                let gone = |dir: &PathBuf| match std::fs::remove_dir_all(dir) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        !was || dir.parent().is_some_and(used)
+                        !node.inner.drives.may_have(dir)
                     }
                     done => done.is_ok(),
                 };
@@ -4080,10 +4205,9 @@ impl Node {
                     node.network_changed();
                 }
                 node.tick();
-                let missing = node.missing();
-                if !missing.is_empty() {
+                for (id, what) in node.missing() {
                     let node = node.clone();
-                    tokio::task::spawn_blocking(move || node.look_again(missing));
+                    tokio::task::spawn_blocking(move || node.look_again(id, what));
                 }
                 node.prepare_parts();
                 node.watch_network();
@@ -4200,7 +4324,8 @@ impl Node {
         }
         let hashing: Vec<_> = {
             let st = self.inner.st.lock().unwrap();
-            let sends = st.preparing.iter().filter(|(_, p)| !p.pending.later());
+            let sends = st.preparing.iter();
+            let sends = sends.filter(|(_, p)| !p.pending.later() && p.waits.is_none());
             let sends = sends.filter_map(|(id, p)| Some((*id, p.hashing()?)));
             let checks = st.transfers.going();
             let checks = checks.filter_map(|t| Some((t.rec.id, t.hashing()?)));
@@ -4215,6 +4340,7 @@ impl Node {
         let mut peers_to_pump = HashSet::new();
         let mut ready = Vec::new();
         let mut more = Vec::new();
+        let mut others = Vec::new();
         let mut failed = Vec::new();
         let mut only = Vec::new();
         let mut keep = Vec::new();
@@ -4281,6 +4407,9 @@ impl Node {
                 }
                 if t.untold {
                     more.push((t.rec.id, t.more()));
+                }
+                if std::mem::take(&mut t.others_wait) {
+                    others.push(t.rec.id);
                 }
                 if !t.unsettled.is_empty() && t.settles_now() {
                     failed.push(t.rec.id);
@@ -4353,6 +4482,9 @@ impl Node {
         }
         for (id, more) in more {
             self.emit_progress(id, more);
+        }
+        for id in others {
+            self.emit_update(&id);
         }
         for id in failed {
             self.settle_failed(&id);
@@ -4455,6 +4587,8 @@ impl Node {
             modules: Some(opts.modules.unwrap_or_else(|| self.inner.changers.usual())),
             part: None,
             failed: None,
+            had: None,
+            paused: false,
         }
     }
 
@@ -4478,7 +4612,7 @@ impl Node {
                 "You blocked this device: unblock it to send to it.".into(),
             ));
         }
-        let paths = pending.paths.clone();
+        let (paths, had) = (pending.paths.clone(), pending.had);
         let node = self.clone();
         let anyway = listed.is_some_and(|progress| {
             let mut st = self.inner.st.lock().unwrap();
@@ -4492,10 +4626,17 @@ impl Node {
                     Ok(real) => out.push(real),
                     // Listed, for both users to know of it.
                     Err(_) if anyway => out.push(p),
-                    Err(e) => return Err(Error::Unreadable(p, e)),
+                    Err(e) => return Err(node.unreadable(p, e)),
                 }
             }
             let (files, ahead) = node.first_files(&out, anyway)?;
+            out.iter().for_each(|p| node.note_drive(p));
+            let first = out.first().filter(|_| !anyway);
+            let had = had.filter(|had| *had != Prep::count(&files));
+            if let Some(first) = had.and(first) {
+                let other = std::io::Error::other("it isn't what it was");
+                return Err(Error::Unreadable(first.clone(), other));
+            }
             if files.is_empty() {
                 let what = ahead.passed.told();
                 let what = what.unwrap_or_else(|| "nothing to send: the folders are empty".into());
@@ -4506,6 +4647,8 @@ impl Node {
         .await
         .map_err(|e| Error::Other(e.to_string()))??;
         pending.paths = paths;
+        // Also if some of them are left out now.
+        pending.had.get_or_insert(Prep::count(&files));
         let id = pending.id;
         {
             let mut st = self.inner.st.lock().unwrap();
@@ -4523,6 +4666,9 @@ impl Node {
             let mut prep = Prep::new(pending);
             prep.list(files);
             prep.ahead = ahead;
+            if let Some(before) = st.preparing.get_mut(&id) {
+                (prep.tries, prep.told) = (before.tries, before.told.take());
+            }
             st.preparing.insert(id, prep);
         }
         self.emit_update(&id);
@@ -4591,19 +4737,32 @@ impl Node {
             p.filter(some).map(|p| p.ahead.anyway)
         };
         let (msg, paths) = (pending.message.clone(), pending.paths.clone());
-        let (policy, reads) = (self.inner.policy.clone(), progress.clone());
+        let (policy, reading) = (self.inner.policy.clone(), progress.clone());
+        let (node, whole) = (self.clone(), !pending.later());
         let hashing = tokio::task::spawn_blocking(move || -> Result<_> {
             let mut unread = BTreeMap::new();
-            let failed = leaves.map(|anyway| (&mut unread, &*paths, anyway));
+            let passes = |path: &Path, e: &std::io::Error| {
+                let place = paths.iter().find(|p| path.starts_with(p));
+                let place = place.map_or(Path::new(""), |p| p);
+                Unread::of(&node.inner.drives, place, path, e).passes(leaves == Some(true))
+            };
+            let failed: Option<manifest::Unreadable> = leaves.map(|_| (&mut unread, &passes as _));
             let mut m = Manifest::new(&id, how.version(), Some(peer), how.alone(), msg);
-            let shared = policy.hashing.reader(reads.clone());
-            let chunks = m.add(&sources, &reads, failed, |path, meta| {
+            let shared = policy.hashing.reader(reading.clone());
+            let chunks = m.add(&sources, &reading, failed, |path, meta| {
                 shared.read((path, meta, how), |p| manifest::hash_file(path, how, p))
             })?;
-            // But it does if all that was picked is out of reach.
-            if !unread.is_empty() && !paths.iter().any(|p| p.exists()) {
-                let gone = std::io::ErrorKind::NotFound.into();
-                return Err(Error::Unreadable(paths[0].clone(), gone));
+            // But it does if none of them can be.
+            let none = unread.len() == sources.len() && whole;
+            if none || !unread.is_empty() && !paths.iter().any(|p| p.exists()) {
+                let first = sources
+                    .iter()
+                    .find_map(|s| Some((s, reads(&s.path).err()?)));
+                let (path, e) = first.map_or_else(
+                    || (paths[0].clone(), std::io::ErrorKind::NotFound.into()),
+                    |(s, e)| (s.path.clone(), e),
+                );
+                return Err(node.unreadable(path, e));
             }
             Ok((m, chunks, unread))
         });
@@ -4682,7 +4841,7 @@ impl Node {
             }
             going(&mut st).then_some(()).ok_or_else(stopped)?;
         }
-        let saved = ready.save(store);
+        let saved = ready.save(store, &self.inner.drives);
         let mut st = self.inner.st.lock().unwrap();
         let saved = match going(&mut st) {
             true => saved,
@@ -4734,10 +4893,10 @@ impl Node {
     /// be read, it waits for that.
     fn prep_failed(&self, id: &TransferId, progress: &Arc<manifest::HashProgress>, e: &Error) {
         let waits = match e {
-            Error::Unreadable(path, _) => Some(reads(path).is_err().then(|| path.clone())),
+            Error::Unreadable(path, _) | Error::Away(path) => Some(path.clone()),
             _ => None,
         };
-        let reason = {
+        let new = {
             let mut st = self.inner.st.lock().unwrap();
             let Some(p) = st.prep(id, progress) else {
                 return;
@@ -4751,15 +4910,22 @@ impl Node {
                 Some(path) => {
                     // Or nothing would be left to send.
                     let more = p.pending.paths.len() > 1 || p.files.len() > 1;
-                    let what = match (&path, more) {
-                        (Some(_), true) => "it goes on by itself once that's over. Resume to go on without what can't be read",
-                        (Some(_), false) => "it goes on by itself once that's over",
-                        (None, true) => "resume to try again, and to go on without what can't be read by then",
-                        (None, false) => "resume to try again",
+                    let resume = match more {
+                        true => " Resume to go on without what can't be read.",
+                        false => "",
                     };
-                    let reason = format!("{e}. Nothing was sent yet. Paused: {what}.");
-                    p.name();
-                    p.waits = Some((path, reason.clone()));
+                    let reason = format!("{e}. Nothing was sent yet. Paused: it goes on by itself once that's over.{resume}");
+                    // It may be readable, but not all of it.
+                    let wait =
+                        Duration::from_secs(5 << p.tries.min(7)).min(Duration::from_secs(600));
+                    p.tries += 1;
+                    // Then all of them are read again.
+                    p.progress = Arc::default();
+                    p.waits = Some(Wait {
+                        path: Some(path),
+                        why: Some(reason.clone()),
+                        look_at: Some(Instant::now() + wait),
+                    });
                     reason
                 }
             };
@@ -4768,14 +4934,39 @@ impl Node {
                 p.fail(reason.clone());
                 let _ = self.inner.store.save_pending_send(&p.pending);
             }
-            reason
+            let known = p.told.replace(reason.clone());
+            (known.as_ref() != Some(&reason)).then_some(reason)
         };
-        self.emit(Event::Warning {
-            id: Some(*id),
-            peer: None,
-            message: reason,
-        });
+        if let Some(message) = new {
+            self.emit(Event::Warning {
+                id: Some(*id),
+                peer: None,
+                message,
+            });
+        }
         self.emit_update(id);
+    }
+
+    /// If it's the drive that's away, that's why.
+    fn unreadable(&self, path: PathBuf, e: std::io::Error) -> Error {
+        match self.inner.drives.away(&path) {
+            Some(at) => Error::Away(at),
+            None if e.kind() == std::io::ErrorKind::NotFound && self.inner.drives.once(&path) => {
+                Error::NotFound(pick_again(&path))
+            }
+            None => Error::Unreadable(path, e),
+        }
+    }
+
+    /// Whether what was picked is there as it was. If it isn't, it may be on its
+    /// way back, or another drive is there.
+    fn is_the_same(&self, pending: &PendingSend) -> Result<bool, String> {
+        let Ok((files, _)) = self.first_files(&pending.paths, false) else {
+            return Ok(false);
+        };
+        let same = pending.had.is_none_or(|had| had == Prep::count(&files));
+        let first = pending.paths.first().map(|p| different(p));
+        same.then_some(true).ok_or(first.unwrap_or_default())
     }
 
     /// Stop a send that is still being prepared. False if `id` isn't one.
@@ -4796,6 +4987,26 @@ impl Node {
             }
             self.delete(vec![Left::made(*id, self.made(id))]);
         }
+        true
+    }
+
+    /// Its user doesn't want it to go on by itself.
+    fn pause_prep(&self, id: &TransferId) -> bool {
+        {
+            let mut st = self.inner.st.lock().unwrap();
+            let p = st.preparing.get_mut(id);
+            let Some(p) = p.filter(|p| p.status == Status::Offered && !p.pending.later()) else {
+                return false;
+            };
+            p.progress.cancel.store(true, Ordering::Relaxed);
+            p.progress = Arc::default();
+            p.waits = Some(Wait::default());
+            p.pending.paused = true;
+            if let Err(e) = self.inner.store.save_pending_send(&p.pending) {
+                tracing::warn!("noting that {id} is paused: {e}");
+            }
+        }
+        self.emit_update(id);
         true
     }
 
@@ -4822,11 +5033,20 @@ impl Node {
         if !is {
             return None;
         }
+        let (tries, told) = (p.tries, p.told.take());
+        let anyway = waits == Some(true) && p.waits.as_ref().is_some_and(|w| w.path.is_some());
+        let had = p.pending.had.filter(|_| !over);
         *p = Prep::new(PendingSend {
             failed: None,
+            paused: false,
+            had,
             ..p.pending.clone()
         });
-        p.ahead.anyway = waits == Some(true);
+        // The user may know that by now.
+        if waits == Some(false) {
+            (p.tries, p.told) = (tries, told);
+        }
+        p.ahead.anyway = anyway;
         Some(p.pending.clone())
     }
 
@@ -4851,12 +5071,15 @@ impl Node {
                 // Listed (and cancellable) at once; the files are filled in
                 // when they have been found again.
                 let mut prep = Prep::new(p.clone());
-                let failed = p.failed.is_some();
+                let rests = p.failed.is_some() || p.paused;
+                if p.paused {
+                    prep.waits = Some(Wait::default());
+                }
                 if let Some(reason) = p.failed.clone() {
                     prep.fail(reason);
                 }
                 st.preparing.insert(p.id, prep);
-                if failed {
+                if rests {
                     continue;
                 }
             }
@@ -4877,7 +5100,9 @@ impl Node {
             t.map(|t| self.dest_of(&st, &t.rec))
         });
         let dest = dest.ok_or_else(no_transfer)?;
-        let there = dest.exists();
+        // Or it was. A link leads to where that is.
+        let there = dest.exists() || dest.is_symlink() || self.inner.drives.away(&dest).is_some();
+        self.note_drive(&dest);
         let dest = (dest, there);
         let (id, peer) = {
             let mut st = self.inner.st.lock().unwrap();
@@ -5069,7 +5294,8 @@ impl Node {
         let rec = TransferRecord::incoming(&m);
         store.save_manifest(&id, &signed)?;
         store.save_transfer(&rec)?;
-        st.transfers.insert(id, Transfer::new(rec, m, signed));
+        let t = Transfer::new(rec, m, signed, &self.inner.drives);
+        st.transfers.insert(id, t);
         st.remember(sender).last_seen = crate::store::now_secs();
         let peer_entry = st.peers.get(&sender).cloned();
         let auto = peer_entry
@@ -5222,7 +5448,8 @@ impl Node {
                     true => Ok(false),
                     false => match m.to.fill(&m.from, &over) {
                         Err(_) if over() => Ok(false),
-                        there => there.map(|there| there.is_some()),
+                        Err(e) => Err(aside::if_its_folder(e, &m.from, m.to.path())),
+                        Ok(there) => Ok(there.is_some()),
                     },
                 };
                 // To another disk that takes a while. Only what nobody wants any
@@ -5298,7 +5525,11 @@ impl Node {
 
     /// `over`: only if it's still for the reason given, which is over.
     fn set_paused(&self, id: TransferId, paused: bool, over: bool) -> Result<()> {
-        if !paused && self.prepare_again(&id, Some(!over)) {
+        let again = match paused {
+            true => self.pause_prep(&id),
+            false => self.prepare_again(&id, Some(!over)),
+        };
+        if again {
             return Ok(());
         }
         let peer = {
@@ -5312,19 +5543,24 @@ impl Node {
                 if t.rec.paused_reason.is_none() {
                     return Ok(());
                 }
-                t.unread.clear();
-                t.away = Away::No;
+                t.away.clear();
+                t.lost = None;
                 t.aside.unread.clear();
                 if t.rec.role == Role::Sender {
                     t.aside.told.clear();
+                    t.rec.went_on = true;
                 }
             }
             t.later = None;
+            if paused && t.rec.role == Role::Sender {
+                // What they were told of isn't on the screen any more.
+                t.away.retain(|_, without| *without);
+                t.aside.told.clear();
+            }
             if !paused && !over {
                 // The user knows what isn't there, and wants the rest.
-                if t.away == Away::Told {
-                    t.away = Away::Without;
-                }
+                t.away.values_mut().for_each(|without| *without = true);
+                t.rec.went_on = false;
                 t.anyway |= t.rec.role == Role::Sender && t.waits_for_next();
             }
             if !paused && !t.aside.told.is_empty() {
@@ -5397,34 +5633,43 @@ impl Node {
     }
 
     fn pause_for(&self, id: TransferId, reason: String) {
-        let paused = {
+        let new = {
             let mut st = self.inner.st.lock().unwrap();
-            let Some(t) = st.transfers.get_mut(&id) else {
-                return;
-            };
-            let same = t.rec.paused_local && t.rec.paused_reason.as_ref() == Some(&reason);
-            if same || t.rec.status.is_terminal() {
-                return;
-            }
-            let was = t.local_paused();
-            t.rec.paused_local = true;
-            t.rec.paused_reason = Some(reason.clone());
-            t.pause_reassert = Some(Instant::now() + self.inner.cfg.keepalive);
-            t.inflight.clear();
-            t.touch(self.inner.store.as_ref());
-            let peer = t.rec.peer;
-            let why = t.pause_why();
-            st.send_pause(&peer, id, why);
-            !was
+            self.pause_now(&mut st, &id, &reason)
         };
-        if paused {
+        self.paused(id, reason, new);
+    }
+
+    /// Whether it wasn't paused yet, if there's anything new.
+    fn pause_now(&self, st: &mut State, id: &TransferId, reason: &str) -> Option<bool> {
+        let t = st.transfers.get_mut(id)?;
+        let same = t.rec.paused_local && t.rec.paused_reason.as_deref() == Some(reason);
+        if same || t.rec.status.is_terminal() {
+            return None;
+        }
+        let was = t.local_paused();
+        t.rec.paused_local = true;
+        t.rec.paused_reason = Some(reason.into());
+        t.pause_reassert = Some(Instant::now() + self.inner.cfg.keepalive);
+        t.inflight.clear();
+        t.touch(self.inner.store.as_ref());
+        let (peer, why) = (t.rec.peer, t.pause_why());
+        st.send_pause(&peer, *id, why);
+        Some(!was)
+    }
+
+    /// What to say of [`pause_now`](Self::pause_now).
+    fn paused(&self, id: TransferId, reason: String, new: Option<bool>) {
+        if new == Some(true) {
             self.emit(Event::Warning {
                 id: Some(id),
                 peer: None,
                 message: reason,
             });
         }
-        self.emit_update(&id);
+        if new.is_some() {
+            self.emit_update(&id);
+        }
     }
 
     // -- Speed limits, metered networks, priorities ----------------------
@@ -5779,7 +6024,12 @@ impl Node {
         };
         let of = (job.id, job.file);
         let closed = self.inner.closed.lock().unwrap().get(&of).copied();
-        if closed.is_some() && closed == Stamp::of(&file.metadata()?) {
+        let is = file.metadata()?;
+        // Only this page gets to a page's files, and what's noted as here was
+        // flushed before that.
+        let ours = cfg!(target_os = "wasi")
+            && (job.chunks.iter()).all(|c| c.at + c.len as u64 <= is.len());
+        if ours || closed.is_some() && closed == Stamp::of(&is) {
             read(job.chunks.iter().map(|c| c.len as u64).sum());
             return Ok(Vec::new());
         }
@@ -6072,6 +6322,7 @@ impl Node {
                     size: f.size,
                     root: data_encoding::HEXLOWER.encode(&f.root),
                     mime: f.mime.clone(),
+                    mtime: f.mtime,
                     accepted,
                     bytes_done: t.file_bytes_done(i),
                     destination: if t.rec.role == Role::Receiver {
@@ -6086,6 +6337,7 @@ impl Node {
                     },
                     complete: t.file_complete(i),
                     failed: t.rec.failed.get(&(i as u32)).cloned(),
+                    waits: t.why_aside(i as u32),
                     priority: t.priority(i as u32),
                 }
             })
@@ -6158,11 +6410,13 @@ impl Node {
                     size: *size,
                     root: String::new(),
                     mime: None,
+                    mtime: None,
                     accepted: true,
                     bytes_done: 0,
                     destination: Some(path.clone()),
                     complete: false,
                     failed: None,
+                    waits: None,
                     priority: FilePriority::Normal,
                 })
                 .collect(),
@@ -6172,7 +6426,7 @@ impl Node {
             dest_dir: None,
             paths: Vec::new(),
             created_at: p.pending.created_at,
-            paused_reason: p.waits.as_ref().map(|(_, why)| why.clone()),
+            paused_reason: p.waits.as_ref().and_then(|wait| wait.why.clone()),
             waiting_for_unmetered: false,
             allow_metered: false,
             rate_limit: None,
@@ -6533,6 +6787,8 @@ struct Transfer {
     last_progress: Option<Instant>,
     /// More is there by now than was said then.
     untold: bool,
+    /// Others wait by now than the apps know of: the next tick tells them.
+    others_wait: bool,
     /// After a local pause or resume, when to repeat our pause state. A
     /// Pause and a later Resume can be reordered across two sessions, or the
     /// Resume lost on a session that died, leaving the peer paused while the
@@ -6551,8 +6807,12 @@ struct Transfer {
     /// part.
     anyway: bool,
     told_unread: bool,
-    /// Sender: whether the place that all of its files are in is there.
-    away: Away,
+    /// Sender: what isn't there, as its user was told, and whether they want to
+    /// go on without what's in it. An empty one stands for all single files
+    /// that an older device can't wait for.
+    away: BTreeMap<PathBuf, bool>,
+    /// Sender: one that it's paused for, and which chunk.
+    lost: Option<(u32, u64)>,
     /// Receiver: what a move to another disk may have left when it was cut
     /// short.
     cut: Vec<PathBuf>,
@@ -6564,10 +6824,6 @@ struct Transfer {
     walk: Option<manifest::Sources>,
     /// Sender: when to prepare the next part again.
     later: Option<parts::Later>,
-    /// Sender: files, and which chunk, that it's paused for because they can't
-    /// be read for the moment. If the user goes on with it anyway, those are
-    /// given up on.
-    unread: Vec<(u32, u64)>,
     /// Sender: the folder all files are in, once that's asked for.
     place: Option<PathBuf>,
     /// Receiver: modules are being told what came, and how often they were.
@@ -6614,21 +6870,15 @@ enum Folder {
 enum Missing {
     /// Where it's received.
     Folder,
-    /// A file to read, and where in it: they're all away.
-    All((PathBuf, u64, u32)),
-    /// One of these.
-    Some(Vec<(PathBuf, u64, u32)>),
+    /// A file to send, if it isn't known which. Or it's about others.
+    Any(Lost),
+    These(Vec<Lost>),
+    /// One that was picked, while it's prepared.
+    Picked(PathBuf, PendingSend),
 }
 
-/// Sender: whether the place that all files are in is there.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Away {
-    No,
-    /// It isn't, and its user has been told.
-    Told,
-    /// They want to go on without what can't be read.
-    Without,
-}
+/// A file to send, how long it was, and one of its chunks.
+type Lost = (PathBuf, u64, Option<(u64, u32, Hash)>);
 
 /// A file to check: of which transfer, which one, where it is, and its chunks
 /// that should be there.
@@ -6758,6 +7008,18 @@ impl ChunkOutcome {
     }
 }
 
+fn different(path: &Path) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    format!("{} isn't what it was", name.to_string_lossy())
+}
+
+/// It was only there to be sent, see [`NodeConfig::picked`].
+fn pick_again(path: &Path) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    let name = name.to_string_lossy();
+    format!("{name} isn't there any more. Pick it again to send it.")
+}
+
 /// A source file edited after it was offered can't be sent as offered.
 fn changed(path: &Path) -> String {
     let name = path.file_name().unwrap_or(path.as_os_str());
@@ -6800,6 +7062,29 @@ fn reads(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Whether it's there, and what was offered.
+fn is_back((path, size, chunk): &Lost) -> std::io::Result<bool> {
+    reads(path)?;
+    if std::fs::metadata(path)?.len() != *size {
+        return Ok(false);
+    }
+    let Some((off, len, hash)) = chunk else {
+        return Ok(true);
+    };
+    let mut buf = vec![0; *len as usize];
+    read_source(path, &mut buf, *off)?;
+    Ok(manifest::chunk_hash(&buf) == *hash)
+}
+
+/// Ask a disk that may take its time, without holding up others.
+fn waiting<R>(what: impl FnOnce() -> R) -> R {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(what),
+        _ => what(),
+    }
+}
+
 fn read_source(path: &Path, buf: &mut [u8], off: u64) -> std::io::Result<()> {
     fsio::read_at(&manifest::open(path)?, buf, off)?;
     meter().add(Io::DiskRead, buf.len());
@@ -6807,7 +7092,12 @@ fn read_source(path: &Path, buf: &mut [u8], off: u64) -> std::io::Result<()> {
 }
 
 impl Transfer {
-    fn new(rec: TransferRecord, manifest: Manifest, signed: SignedManifest) -> Self {
+    fn new(
+        rec: TransferRecord,
+        manifest: Manifest,
+        signed: SignedManifest,
+        drives: &Arc<Drives>,
+    ) -> Self {
         let n = manifest.files.len();
         Self {
             digest: signed.digest(),
@@ -6850,6 +7140,7 @@ impl Transfer {
             open: None,
             last_progress: None,
             untold: false,
+            others_wait: false,
             bucket: Bucket::default(),
             held: false,
             checking: HashSet::new(),
@@ -6857,7 +7148,6 @@ impl Transfer {
             asked: false,
             walk: None,
             later: None,
-            unread: Vec::new(),
             place: None,
             handing: false,
             handed: 0,
@@ -6868,12 +7158,13 @@ impl Transfer {
             moving: Vec::new(),
             folder: Folder::default(),
             anyway: false,
-            away: Away::No,
+            away: BTreeMap::new(),
+            lost: None,
             told_unread: false,
             cut: Vec::new(),
             save_at: None,
             tried: false,
-            staging: Arc::default(),
+            staging: Staging::on(drives),
             copying: false,
             stale: false,
         }
@@ -6884,6 +7175,7 @@ impl Transfer {
         signed: SignedManifest,
         store: &dyn StateStore,
         me: &PeerId,
+        drives: &Arc<Drives>,
     ) -> Result<Self> {
         let m = signed.verify()?;
         if rec.owner(&m).is_some_and(|owner| owner != *me) {
@@ -6892,7 +7184,7 @@ impl Transfer {
         if m.transfer_id != rec.id {
             return Err(Error::Integrity("record/manifest id mismatch".into()));
         }
-        let mut t = Self::new(rec, m, signed);
+        let mut t = Self::new(rec, m, signed, drives);
         // Older versions took one part for all of it.
         let more = t.manifest.part.as_ref().is_some_and(|p| p.last.is_none());
         if more && t.rec.role == Role::Receiver && t.rec.status == Status::Completed {
@@ -6901,7 +7193,7 @@ impl Transfer {
         if t.rec.role == Role::Receiver && !t.rec.accepted.is_empty() {
             let going = t.staging_dir().filter(|_| t.rec.status == Status::Active);
             if let Some(staging) = going {
-                t.find(&Found::at((&staging, t.nth()), Vec::new()), store);
+                t.find(&Found::at(drives, (&staging, t.nth()), Vec::new()), store);
                 if let (Some(_), Folder::There) = (&t.rec.paused_reason, &t.folder) {
                     t.folder = Folder::New;
                     t.checking.clear();
@@ -8387,6 +8679,7 @@ impl Transfer {
         self.rec.unplaced.clear();
         self.unsettled.clear();
         self.aside = Default::default();
+        self.away.clear();
         self.open = None;
         self.bad = 0;
     }
@@ -8446,7 +8739,8 @@ impl Transfer {
 
     /// Nothing more is received of it.
     fn over(&mut self) {
-        let staging = std::mem::take(&mut self.staging);
+        let next = Staging::on(&self.staging.drives);
+        let staging = std::mem::replace(&mut self.staging, next);
         staging.over.store(true, Ordering::SeqCst);
         self.inflight.clear();
         self.hash_inflight.clear();
@@ -8536,7 +8830,7 @@ impl Transfer {
             }
             let complete = self.file_complete(fi);
             let failed = self.rec.failed.contains_key(&f);
-            let bm = self.progress_bitmap(fi).filter(|_| !complete);
+            let bm = self.readingbitmap(fi).filter(|_| !complete);
             let sent = self.sent.get(fi).and_then(|b| b.as_ref());
             let sent = sent.filter(|_| self.rec.role == Role::Sender && self.peer_acks);
             let dedup = self.deduped.get(fi).and_then(|b| b.as_ref());
@@ -8600,8 +8894,14 @@ impl Transfer {
     /// Some chunks of a file went out.
     fn sent_some(&mut self, chunks: &[OneOf], compressed: Option<bool>) {
         let file = chunks[0].file;
-        self.unread.retain(|(f, _)| *f != file);
-        self.aside.unread.remove(&file);
+        self.others_wait |= self.aside.unread.remove(&file).is_some();
+        // Or it was read before.
+        if !self.rec.paused_local {
+            self.aside.told.remove(&file);
+            let path = &self.rec.sources[file as usize];
+            let there = |at: &Path| !at.as_os_str().is_empty() && path.starts_with(at);
+            self.away.retain(|at, _| !there(at));
+        }
         if let Some(z) = self.zstats.get_mut(file as usize) {
             z.tries += 1;
             match compressed {
@@ -8634,7 +8934,7 @@ impl Transfer {
     }
 
     /// Chunks we hold (receiver) or have sent (sender) for file `i`.
-    fn progress_bitmap(&self, i: usize) -> Option<&Bitmap> {
+    fn readingbitmap(&self, i: usize) -> Option<&Bitmap> {
         // What there was of those that aren't all there is deleted.
         if self.rec.status.is_final() {
             return None;
@@ -8654,7 +8954,7 @@ impl Transfer {
         if self.file_complete(i) {
             return self.manifest.files[i].size;
         }
-        let Some(bm) = self.progress_bitmap(i) else {
+        let Some(bm) = self.readingbitmap(i) else {
             return 0;
         };
         if bm.is_empty() {

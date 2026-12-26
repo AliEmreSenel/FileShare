@@ -437,9 +437,23 @@ impl App {
                 )));
             }
         }
-        self.transfers = list;
-        if self.transfer_idx >= self.transfers.len() && !self.transfers.is_empty() {
-            self.transfer_idx = self.transfers.len() - 1;
+        self.change(|all| *all = list);
+    }
+
+    /// Whatever comes and goes, the same one stays selected.
+    fn change(&mut self, how: impl FnOnce(&mut Vec<TransferSummary>)) {
+        let selected = self.selected_transfer().map(|t| t.id);
+        how(&mut self.transfers);
+        let at = self.transfers.iter().position(|t| Some(t.id) == selected);
+        let last = self.transfers.len().saturating_sub(1);
+        self.transfer_idx = at.unwrap_or(self.transfer_idx.min(last));
+    }
+
+    /// The latest is on top.
+    fn put(&mut self, transfer: TransferSummary) {
+        match self.transfers.iter_mut().find(|t| t.id == transfer.id) {
+            Some(known) => *known = transfer,
+            None => self.change(|all| all.insert(0, transfer)),
         }
     }
 
@@ -458,11 +472,7 @@ impl App {
             Event::OfferReceived { transfer } => {
                 self.prompted_offers.insert(transfer.id);
                 let id = transfer.id;
-                if let Some(existing) = self.transfers.iter_mut().find(|t| t.id == id) {
-                    *existing = transfer.clone();
-                } else {
-                    self.transfers.insert(0, transfer.clone());
-                }
+                self.put(transfer.clone());
                 if self.modal.is_none() {
                     self.modal = Some(Modal::Offer(OfferModalState::from_transfer(
                         transfer,
@@ -477,11 +487,7 @@ impl App {
                     .entry(transfer.id)
                     .or_default()
                     .update(transfer.bytes_done, now);
-                if let Some(existing) = self.transfers.iter_mut().find(|t| t.id == transfer.id) {
-                    *existing = transfer;
-                } else {
-                    self.transfers.insert(0, transfer);
-                }
+                self.put(transfer);
             }
             Event::Progress {
                 id,
@@ -520,7 +526,7 @@ impl App {
             Event::CodeUsed { peer, .. } => {
                 self.set_toast(format!("Paired with {}", peer.fingerprint()), false);
             }
-            Event::TransferRemoved { id, .. } => self.transfers.retain(|t| t.id != id),
+            Event::TransferRemoved { id, .. } => self.change(|all| all.retain(|t| t.id != id)),
             // Who runs this asks for all of it then.
             Event::Missed | Event::PeerUpdated { .. } | Event::CodeBurned { .. } => {}
         }
