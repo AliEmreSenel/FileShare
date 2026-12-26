@@ -25,10 +25,15 @@ struct Saved {
     peers: Vec<PeerEntry>,
     sending: BTreeMap<TransferId, PendingSend>,
     ended: Vec<TransferId>,
+    closed: Option<std::time::SystemTime>,
 }
 
 #[derive(Default, Clone)]
-struct MemStore(Arc<Mutex<Saved>>, Dies);
+struct MemStore(Arc<Mutex<Saved>>, Dies, Arc<Hangs>);
+
+/// A disk that does nothing while this is locked, and whether it's waited for.
+#[derive(Default)]
+struct Hangs(Mutex<()>, std::sync::atomic::AtomicBool);
 
 /// When its device dies, if it's about to: 1 is before its next write to disk,
 /// 2 right after that, 3 before the one that follows, and so on.
@@ -78,6 +83,8 @@ impl StateStore for MemStore {
         Ok(self.0.lock().unwrap().maps.get(&(*id, file)).cloned())
     }
     fn save_bitmap(&self, id: &TransferId, file: u32, bm: &Bitmap) -> Result<()> {
+        self.2 .1.store(true, Ordering::Relaxed);
+        drop(self.2 .0.lock());
         self.write(|s| _ = s.bitmaps.insert((*id, file), bm.clone()))
     }
     fn load_bitmap(&self, id: &TransferId, file: u32, len: u64) -> Result<Option<Bitmap>> {
@@ -113,6 +120,12 @@ impl StateStore for MemStore {
     fn load_ended(&self) -> Result<Vec<TransferId>> {
         Ok(self.0.lock().unwrap().ended.clone())
     }
+    fn close(&self) -> Result<()> {
+        self.write(|s| s.closed = Some(std::time::SystemTime::now()))
+    }
+    fn reopen(&self) -> Option<std::time::SystemTime> {
+        self.0.lock().unwrap().closed.take()
+    }
 }
 
 /// A connection, as one of the two devices has it.
@@ -134,6 +147,8 @@ struct Device {
     app: App,
     /// By connection.
     ends: [Option<End>; 2],
+    /// Its disk takes its time.
+    slow: bool,
 }
 
 /// An app that shows its user the transfers, as it was told of them.
@@ -286,6 +301,9 @@ enum Do {
     Prepare,
     /// The receiver looks into its mailbox, where the sender left all of it.
     Mail,
+    /// The receiver's disk is done with one of the things it was to do. Only
+    /// if this is looked at it takes its time, and does them in any order.
+    Disk(usize),
 }
 
 impl Do {
@@ -328,6 +346,8 @@ struct World {
     /// They can have a second connection, once. Whether it's still to come.
     two: bool,
     second: bool,
+    /// The receiver's disk takes its time.
+    slow: bool,
     /// How long the files are.
     sizes: Vec<usize>,
     /// Each is a part of its own.
@@ -376,7 +396,7 @@ struct Got {
 
 /// No two chunks of these are the same.
 fn content(file: usize, size: usize) -> Vec<u8> {
-    let n = |i: usize| (i / 256 + i + 100 * file) as u8;
+    let n = |i: usize| (i / 65536 + i / 256 + i + 100 * file) as u8;
     (0..size).map(n).collect()
 }
 
@@ -396,16 +416,23 @@ impl Device {
         node
     }
 
-    /// Do what it does apart from everything else.
-    fn work(&self) -> bool {
+    /// Do the `n`th of what it does apart from everything else.
+    fn work(&self, n: usize) -> bool {
         let mut later = self.node.inner.apart.lock().unwrap();
-        let next = later.as_mut().unwrap().pop_front();
+        let next = later.as_mut().unwrap().remove(n);
         drop(later);
-        next.map(|what| what(&self.node)).is_some()
+        next.map(|(_, what)| what(&self.node)).is_some()
+    }
+
+    /// What of that is still to be done.
+    fn busy(&self) -> Vec<String> {
+        let later = self.node.inner.apart.lock().unwrap();
+        let later = later.as_ref().unwrap().iter();
+        later.map(|(name, _)| name.clone()).collect()
     }
 
     fn new(id: &Identity, parts: bool, dir: PathBuf, saved: Saved) -> Self {
-        let store = MemStore(Arc::new(Mutex::new(saved)), Dies::default());
+        let store = MemStore(Arc::new(Mutex::new(saved)), Dies::default(), Arc::default());
         let node = Self::start(id, parts, &dir, &store);
         Self {
             id: id.clone(),
@@ -415,6 +442,7 @@ impl Device {
             dir,
             store,
             ends: [None, None],
+            slow: false,
         }
     }
 
@@ -471,7 +499,7 @@ impl Device {
 
     /// Do what it does by itself at once, and see what it said.
     fn settle(&mut self) {
-        while self.work() {}
+        while !self.slow && self.work(0) {}
         for end in self.ends.iter_mut().flatten() {
             while let Ok(req) = end.serve.try_recv() {
                 let key = (req.id, req.file, req.index);
@@ -501,7 +529,7 @@ impl Device {
             }
             end.said.extend(said);
         }
-        if self.work() {
+        if !self.slow && self.work(0) {
             return self.settle();
         }
         self.app.listen(&self.node);
@@ -565,6 +593,7 @@ impl Device {
         let mail = self.node.sealed_path(id).exists();
         let mail = (mail, st.ended.contains(id));
         out += &format!(" over {over:?} links {links:?} next {ready:?} mail {mail:?}");
+        out += &format!(" busy {:?}", self.busy());
         if self.node.inner.policy.metered() {
             out += " metered";
         }
@@ -604,7 +633,13 @@ impl Device {
             unreported.sort();
             let bits = |b: &Option<Bitmap>| b.as_ref().map(|b| b.ones().collect::<Vec<_>>());
             out += &format!(
-                " held {} told {} {} inflight {inflight:?} {asked:?} again {} checking {:?} unreported {unreported:?} sent {:?} acks {} {:?} unsettled {:?} {}",
+                " ready {} new {:?} copy {:?} {} {} {} held {} told {} {} inflight {inflight:?} {asked:?} again {} checking {:?} unreported {unreported:?} sent {:?} acks {} {:?} unsettled {:?} {}",
+                t.ready,
+                t.unsaved,
+                t.copies,
+                t.keeping,
+                t.finishing,
+                t.copying,
                 t.held,
                 t.last_progress.is_some_and(|p| p.elapsed() < TELL_EVERY),
                 t.untold,
@@ -776,6 +811,7 @@ impl World {
             to,
             two: false,
             second: false,
+            slow: false,
             sizes: sizes.to_vec(),
             parts,
             got: Got::default(),
@@ -824,6 +860,7 @@ impl World {
             to,
             two: false,
             second: false,
+            slow: false,
             sizes: sizes.to_vec(),
             parts,
             got: Got::default(),
@@ -849,6 +886,7 @@ impl World {
         self.ghost = Ghost::default();
         self.did.clear();
         self.second = self.two;
+        self.to.slow = self.slow;
     }
 
     /// The last of the files to send.
@@ -913,6 +951,7 @@ impl World {
             got: self.got,
             shown: [&self.from, &self.to].map(|d| d.app.compare(&d.node).0),
             waits: !self.away() && self.from.waits(&self.id),
+            busy: self.to.busy().len(),
             ghost: self.ghost.clone(),
         }
     }
@@ -946,7 +985,7 @@ impl World {
         let boxed = self.to.node.sealed_path(&self.id).exists();
         let boxed = boxed || what == Do::Mail && dies.is_none();
         assert!(
-            !(boxed && now.to.as_ref().is_some_and(waits)),
+            !(boxed && now.busy == 0 && now.to.as_ref().is_some_and(waits)),
             "{:?}",
             self.did
         );
@@ -1107,6 +1146,7 @@ impl World {
                 let to = self.to.node.import_sealed(&self.boxed);
                 to.unwrap();
             }
+            Do::Disk(n) => _ = self.to.work(n),
             Do::Prepare => {
                 for next in self.from.node.parts_due() {
                     self.rt.block_on(self.from.node.prepare_part(next));
@@ -1132,7 +1172,8 @@ impl World {
         let is = |who, f: &dyn Fn(&View) -> bool| view(who).as_ref().is_some_and(f);
         let ended = |v: &View| v.status.is_terminal();
         let going = |v: &View| !v.status.is_terminal();
-        let mut out = Vec::new();
+        let busy = self.to.busy();
+        let mut out: Vec<_> = (0..busy.len()).map(Do::Disk).collect();
         for (link, on_the_way) in now.on_the_way.into_iter().enumerate() {
             let Some((from, to)) = on_the_way else {
                 let may = match link {
@@ -1143,7 +1184,9 @@ impl World {
                 continue;
             };
             out.push(Do::Lose(link));
-            out.extend((from > 0).then_some(Do::Hear(link, From)));
+            // One connection's chunks are written one after the other.
+            let link_busy = busy.iter().any(|b| b.starts_with(&format!("({link}, ")));
+            out.extend((from > 0 && !link_busy).then_some(Do::Hear(link, From)));
             out.extend((to > 0).then_some(Do::Hear(link, To)));
         }
         let all = now.on_the_way.into_iter().flatten();
@@ -1154,7 +1197,8 @@ impl World {
         }
         out.push(Do::Wait);
         out.extend(now.due.then_some(Do::Prepare));
-        out.extend(what.iter().copied().filter(|d| match *d {
+        let what = what.iter().filter(|d| !matches!(d, Do::Disk(_)));
+        out.extend(what.copied().filter(|d| match *d {
             Do::Accept | Do::AcceptLast | Do::Reject => {
                 is(To, &|v| v.status == Status::AwaitingDecision)
             }
@@ -1185,6 +1229,8 @@ struct Seen {
     due: bool,
     /// The sender waits for files that are there.
     waits: bool,
+    /// How much the receiver's disk still has to do.
+    busy: usize,
     got: Got,
     /// What the apps of both show.
     shown: [Shows; 2],
@@ -1442,6 +1488,7 @@ impl Graph {
         };
         let apart = s.seen.on_the_way == [None, None];
         let step = match s.seen.on_the_way.iter().enumerate().find_map(hear) {
+            _ if s.seen.busy > 0 => Do::Disk(0),
             Some(hear) => hear,
             None if s.seen.due => Do::Prepare,
             None if apart && s.seen.wanted => Do::Join(0),
@@ -1520,6 +1567,8 @@ fn explore_over(two: bool, parts: bool, sizes: &[usize], what: &[Do]) {
             scope.spawn(move || {
                 let mut world = World::copy(dir, sizes, parts, id, saved, ids);
                 (world.two, world.second) = (two, two);
+                world.slow = what.contains(&Do::Disk(0));
+                world.to.slow = world.slow;
                 place(graph, &world, what, None);
                 let mut at = 0;
                 let _stop = Stop(stop);
@@ -1697,6 +1746,177 @@ fn a_removed_drive() {
     explore(&[SMALL], &[Accept, Drive, Pause(From), Resume(From), File]);
 }
 
+/// One transfer for each of these, that many chunks long, and a bit.
+fn several(dir: PathBuf, chunks: &[usize]) -> (World, Vec<TransferId>) {
+    let long = |n: usize| n * manifest::MIN_CHUNK_SIZE as usize + SMALL;
+    let world = World::new(dir, &[long(chunks[0])], false);
+    let mut all = vec![world.id];
+    for (n, chunks) in chunks.iter().enumerate().skip(1) {
+        let path = world.dir.join(format!("from/more {n}"));
+        std::fs::write(&path, content(0, long(*chunks))).unwrap();
+        let (node, to) = (&world.from.node, world.to.id.peer_id());
+        let sent = node.send(to, vec![path], SendOptions::default());
+        all.push(world.rt.block_on(sent).unwrap());
+    }
+    (world, all)
+}
+
+/// Several transfers share what one connection, or the speed limit, allows.
+#[test]
+fn each_gets_its_turn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut world, all) = several(tmp.path().join("w"), &[8; 5]);
+    let runtime = world.rt.handle().clone();
+    let _in = runtime.enter();
+    let chunk = manifest::MIN_CHUNK_SIZE as u64;
+    world.to.node.set_rate_limits(RateLimits {
+        download: Some(chunk),
+        upload: None,
+    });
+    world.act(Step(Do::Join(0), None));
+    let mut done = vec![0; all.len()];
+    while done.iter().any(|done| *done < 8 * chunk) {
+        match world.seen().on_the_way[0] {
+            Some((1.., _)) => _ = world.act(Step(Do::Hear(0, From), None)),
+            Some((_, 1..)) => _ = world.act(Step(Do::Hear(0, To), None)),
+            _ => {
+                let second = tokio::time::advance(Duration::from_secs(1));
+                world.rt.block_on(second);
+                world.to.node.tick();
+                world.settle();
+            }
+        }
+        for (t, done) in all.iter().zip(&mut done) {
+            let Some(t) = world.to.node.transfer(t) else {
+                continue;
+            };
+            if t.status == Status::AwaitingDecision {
+                world.to.node.accept(t.id, Default::default()).unwrap();
+            }
+            *done = t.bytes_done;
+        }
+        let far = done.iter().max().unwrap() - done.iter().min().unwrap();
+        assert!(far <= 4 * chunk, "{done:?}");
+        assert!(world.did.len() < 2000);
+    }
+}
+
+/// What was here before a restart is read again, the least of it first. But
+/// not if it ended properly, and nobody has touched it since.
+#[test]
+fn what_is_checked_after_a_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut world, mut all) = several(tmp.path().join("w"), &[1, 2, 3, 4, 5]);
+    let runtime = world.rt.handle().clone();
+    let _in = runtime.enter();
+    world.act(Step(Do::Join(0), None));
+    // All that there is of them, but for the last chunk of each.
+    let there = |w: &World| {
+        let there = |(n, t): (u64, &_)| {
+            let t = w.to.node.transfer(t);
+            t.is_some_and(|t| t.bytes_done == (n + 1) * manifest::MIN_CHUNK_SIZE as u64)
+        };
+        (0..).zip(&all).all(there)
+    };
+    while !there(&world) {
+        let what = match world.seen().on_the_way[0] {
+            Some((1.., _)) => Do::Hear(0, From),
+            Some((_, 1..)) => Do::Hear(0, To),
+            _ => Do::Wait,
+        };
+        world.act(Step(what, None));
+        assert!(world.did.len() < 300, "some of them never come");
+        for t in world.to.node.transfers() {
+            if t.status == Status::AwaitingDecision {
+                world.to.node.accept(t.id, Default::default()).unwrap();
+            }
+        }
+        let last = |t: &_| all.iter().position(|a| a == t).unwrap() as u64 + 1;
+        let said = &mut world.from.ends[0].as_mut().unwrap().said;
+        said.retain(|m| !matches!(m, Msg::Chunk { id, index, .. } if *index == last(id)));
+    }
+    world.to.node.pause(all[0]).unwrap();
+    all.rotate_left(1);
+    all.iter().for_each(|t| world.to.node.save_chunks(*t, true));
+    world.settle();
+
+    world.crash(To);
+    let mut order = Vec::new();
+    while let Ok(e) = world.to.app.told.try_recv() {
+        match e {
+            Event::TransferUpdated { transfer: t } if !t.checking => order.push(t.id),
+            _ => {}
+        }
+    }
+    order.dedup();
+    assert_eq!(order, all);
+
+    let mut again = |touched: Option<TransferId>| {
+        world.to.node.shutdown();
+        if let Some(id) = touched {
+            let part = world.dir.join(format!("to/got/.fileshare-{id}/0.part"));
+            let part = File::options().append(true).open(part).unwrap();
+            let later = SystemTime::now() + Duration::from_secs(1);
+            part.set_modified(later).unwrap();
+        }
+        let d = &mut world.to;
+        d.node = Device::start(&d.id, d.parts, &d.dir, &d.store);
+        let check = d.node.recheck();
+        let checked = d.node.transfers().into_iter().filter(|t| t.checking);
+        let checked: Vec<_> = checked.map(|t| t.id).collect();
+        world.rt.block_on(check);
+        checked
+    };
+    assert_eq!(again(None), []);
+    assert_eq!(again(Some(all[2])), [all[2]]);
+}
+
+/// Everything else goes on while the disk hangs.
+#[test]
+fn a_disk_that_hangs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut world = World::new(tmp.path().join("w"), &[LARGE], false);
+    world.to.slow = true;
+    let hears = |link: &Option<(usize, usize)>| match link {
+        None => Do::Join(0),
+        Some((1.., _)) => Do::Hear(0, From),
+        _ => Do::Hear(0, To),
+    };
+    while world.seen().to.is_none() {
+        world.act(Step(hears(&world.seen().on_the_way[0]), None));
+    }
+    world.act(Step(Do::Accept, None));
+    while !world.to.busy().iter().any(|b| b.contains("wrote")) {
+        world.act(Step(hears(&world.seen().on_the_way[0]), None));
+    }
+    world.act(Step(Do::Disk(0), None));
+    let (id, node, disk) = (world.id, world.to.node.clone(), world.to.store.2.clone());
+    let hangs = disk.0.lock().unwrap();
+    node.save_chunks(id, true);
+    let to = &world.to;
+    std::thread::scope(|scope| {
+        let saves = scope.spawn(|| while to.work(0) {});
+        while !disk.1.load(Ordering::Relaxed) {
+            std::thread::yield_now();
+        }
+        let (done, all) = std::sync::mpsc::channel();
+        let there = node.clone();
+        let asks = std::thread::spawn(move || {
+            let was = there.transfers();
+            there.pause(id).unwrap();
+            done.send((was, there.transfers())).unwrap();
+        });
+        let answer = all.recv_timeout(Duration::from_secs(20));
+        assert!(!saves.is_finished());
+        drop(hangs);
+        let (was, is) = answer.expect("it waits for the disk");
+        assert!(!was[0].paused_local && is[0].paused_local);
+        asks.join().unwrap();
+        saves.join().unwrap();
+    });
+    assert_eq!(world.to.store.0.lock().unwrap().bitmaps.len(), 1);
+}
+
 /// A file that can't be read is waited for, unless the user goes on anyway:
 /// then only that one is missing.
 #[cfg(unix)]
@@ -1758,6 +1978,21 @@ fn by_mail() {
     explore(&[SMALL], &what);
     let what = [Mail, Accept, DiskFull, Resume(To), Metered(To), Crash(To)];
     explore(&[SMALL], &what);
+}
+
+/// The receiver's disk takes its time, and anything can happen meanwhile.
+#[test]
+#[ignore = "see formal/check.sh"]
+fn a_slow_disk() {
+    use Do::*;
+    explore(
+        &[SMALL],
+        &[Accept, Disk(0), Cancel(To), Remove(To), Crash(To)],
+    );
+    explore(&[SMALL], &[Accept, Disk(0), Pause(To), Resume(To), File]);
+    explore(&[LARGE], &[Accept, Disk(0), Pause(To), Resume(To)]);
+    explore(&[SMALL, SMALL], &[Accept, Disk(0), Cancel(To)]);
+    explore_over(true, false, &[SMALL], &[Accept, Disk(0), Cancel(From)]);
 }
 
 /// Some of it can fail, or not be wanted.

@@ -496,6 +496,14 @@ pub trait StateStore: Send + Sync + 'static {
     fn load_ended(&self) -> Result<Vec<TransferId>> {
         Ok(Vec::new())
     }
+    /// Note that all is saved, and that nothing is written from now on.
+    fn close(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Forget that, and say when it was, if nothing has been written since.
+    fn reopen(&self) -> Option<SystemTime> {
+        None
+    }
 }
 
 /// How long it matters that something ended: no mailbox keeps things longer.
@@ -755,6 +763,15 @@ impl StateStore for FsStore {
             }
         }
         Ok(out)
+    }
+    fn close(&self) -> Result<()> {
+        write_atomic(&self.root.join("closed"), b"")
+    }
+    fn reopen(&self) -> Option<SystemTime> {
+        let at = self.root.join("closed");
+        let closed = at.metadata().and_then(|m| m.modified()).ok()?;
+        std::fs::remove_file(at).ok()?;
+        Some(closed)
     }
     fn delete_pending_send(&self, id: &TransferId) -> Result<()> {
         match std::fs::remove_file(self.root.join("sending").join(format!("{id}.json"))) {

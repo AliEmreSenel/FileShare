@@ -76,7 +76,7 @@ use std::{
         atomic::{AtomicU64, AtomicU8, Ordering},
         Arc, Mutex, RwLock, Weak,
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{
     sync::{broadcast, mpsc, watch},
@@ -316,6 +316,7 @@ impl NodeBuilder {
                 state.peers.insert(id, p);
             }
         }
+        let closed = store.reopen();
         for (mut rec, signed) in store.load_all()? {
             // Saved paths may name the app's container before an update (iOS).
             rec.sources = rec.sources.into_iter().map(fsio::relocated).collect();
@@ -365,6 +366,7 @@ impl NodeBuilder {
             suites: self.suites,
             discovery: RwLock::new(self.discovery),
             store,
+            closed,
             events,
             st: Mutex::new(state),
             shown: RwLock::new(shown),
@@ -402,6 +404,8 @@ struct Inner {
     suites: Vec<Arc<dyn SecureSuite>>,
     discovery: RwLock<DiscoverySet>,
     store: Arc<dyn StateStore>,
+    /// When this was shut down before, if nothing has been written since.
+    closed: Option<SystemTime>,
     events: broadcast::Sender<Event>,
     st: Mutex<State>,
     /// Changes only together with it.
@@ -420,7 +424,7 @@ struct Inner {
     writing: RwLock<()>,
     /// What tests do [`apart`](Node::apart), when they want to.
     #[cfg(test)]
-    apart: Mutex<Option<VecDeque<Apart>>>,
+    apart: Mutex<Option<VecDeque<(String, Apart)>>>,
     /// Runtime-adjustable copies of the corresponding config fields.
     display_name: RwLock<Option<String>>,
     download_dir: RwLock<PathBuf>,
@@ -928,12 +932,17 @@ impl Node {
     /// the identity being deleted), and two writers would race, e.g. both
     /// finishing the same file under two names.
     pub fn shutdown(&self) {
-        let _ = self.inner.shutdown.send(true);
+        let mut all = !self.inner.shutdown.send_replace(true);
         // Whoever was writing is done with it then.
         drop(self.inner.writing.write().unwrap());
         let mut st = self.inner.st.lock().unwrap();
+        let store = self.inner.store.as_ref();
         for t in st.transfers.going_mut() {
-            t.save(self.inner.store.as_ref());
+            all &= t.save(store);
+        }
+        if all {
+            // If not, all that's here is only read again.
+            let _ = store.close();
         }
         for ss in st.sessions.values() {
             for s in ss {
@@ -2864,7 +2873,7 @@ impl Node {
         };
         let peer = ctx.peer;
         let wrote = self.write(expected, &data);
-        self.then(move |node| {
+        self.then((ctx.sid, "wrote", wrote), move |node, (.., wrote)| {
             if node.wrote(id, file, wrote) {
                 node.pump_peer(&peer);
             }
@@ -2901,29 +2910,31 @@ impl Node {
     }
 
     /// Do this apart from what called it: the disk may take its time.
-    fn apart(&self, what: impl FnOnce(&Node) + Send + 'static) {
+    fn apart<T: Work>(&self, with: T, what: impl FnOnce(&Node, T) + Send + 'static) {
         #[cfg(test)]
         if let Some(later) = self.inner.apart.lock().unwrap().as_mut() {
-            later.push_back(Box::new(what));
+            let name = format!("{with:?}");
+            later.push_back((name, Box::new(move |node| what(node, with))));
             return;
         }
         let node = self.clone();
-        tokio::task::spawn_blocking(move || what(&node));
+        tokio::task::spawn_blocking(move || what(&node, with));
     }
 
     /// Do this now. Others may have done something since what came before it.
-    fn then(&self, what: impl FnOnce(&Node) + Send + 'static) {
+    fn then<T: Work>(&self, with: T, what: impl FnOnce(&Node, T) + Send + 'static) {
         #[cfg(test)]
         if let Some(later) = self.inner.apart.lock().unwrap().as_mut() {
-            later.push_front(Box::new(what));
+            let name = format!("{with:?}");
+            later.push_front((name, Box::new(move |node| what(node, with))));
             return;
         }
-        what(self);
+        what(self, with);
     }
 
     /// Save which chunks are here.
     fn save_chunks(&self, id: TransferId, all: bool) {
-        self.apart(move |node| {
+        self.apart(("save", all), move |node, (_, all)| {
             let store = node.inner.store.as_ref();
             let keep = {
                 let mut st = node.inner.st.lock().unwrap();
@@ -2940,7 +2951,7 @@ impl Node {
             }
             let kept = keep.run(&id, store);
             drop(writing);
-            node.then(move |node| {
+            node.then(("saved", kept), move |node, (_, kept)| {
                 let mut st = node.inner.st.lock().unwrap();
                 match st.transfers.get_mut(&id) {
                     Some(t) => t.kept(&kept),
@@ -3334,77 +3345,76 @@ impl Node {
 
     fn pump_peer(&self, peer: &PeerId) {
         let copies = {
-            {
-                let mut st = self.inner.st.lock().unwrap();
-                let sessions: Vec<Sess> = st.sessions(peer).to_vec();
-                if sessions.is_empty() {
-                    return;
-                }
-                let going = st.transfers.going().filter(|t| {
-                    t.rec.peer == *peer
-                        && t.rec.role == Role::Receiver
-                        && t.rec.status == Status::Active
-                });
-                // They share the connections: the one with the least on the
-                // way asks first, or one could take all there is.
-                let coming = |t: &Transfer| t.inflight.values().map(|c| c.len).sum();
-                let mut ids: Vec<(u64, TransferId)> =
-                    going.map(|t| (coming(t), t.rec.id)).collect();
-                ids.sort_by_key(|(coming, _)| *coming);
-                let mut copies = Vec::new();
-                let limit = self.inner.policy.limits().download;
-                let mut app = self.inner.policy.buckets.lock().unwrap();
-                let peer_limit = st.peers.get(peer).and_then(|p| p.limits.download);
-                let now = Instant::now();
-                let st = &mut *st;
-                let mut lanes = st.lanes(peer, &sessions, now);
-                let asked = st.transfers.going().filter(|t| t.rec.peer == *peer);
-                let asked = asked.flat_map(|t| t.hash_inflight.values());
-                let mut room = MAX_ASKED.saturating_sub(asked.map(|(.., size)| size).sum());
-                for (_, id) in ids {
-                    let t = st.transfers.get_mut(&id).unwrap();
-                    // Download limits pace what we ask for: the sender only
-                    // sends what was requested.
-                    let peer_bucket = st.peer_down.entry(*peer).or_default();
-                    let allowance = tightest([
-                        app.1.available(limit, now),
-                        peer_bucket.available(peer_limit, now),
-                        t.bucket.available(t.rec.rate_limit, now),
-                    ]);
-                    let budget = allowance.map(|a| if a > 0.0 { a.ceil() as u64 } else { 0 });
-                    let mut requested = 0u64;
-                    for (si, m) in t.pump(
-                        &self.inner.cfg,
-                        &mut lanes,
-                        budget,
-                        &mut room,
-                        &mut requested,
-                    ) {
-                        sessions[si].ctl.send(m);
-                    }
-                    if requested > 0 {
-                        app.1.charge(limit, requested, now);
-                        peer_bucket.charge(peer_limit, requested, now);
-                        t.bucket.charge(t.rec.rate_limit, requested, now);
-                    }
-                    // Chunks identical to ones we already hold are copied
-                    // locally instead of fetched.
-                    if !t.copies.is_empty() {
-                        t.copying = true;
-                        copies.push((id, std::mem::take(&mut t.copies)));
-                    }
-                }
-                for (l, s) in lanes.iter().zip(&sessions) {
-                    if l.was_idle && l.chunks > 0 {
-                        s.speed.lock().unwrap().asked(now);
-                    }
-                }
-                copies
+            let mut st = self.inner.st.lock().unwrap();
+            let sessions: Vec<Sess> = st.sessions(peer).to_vec();
+            if sessions.is_empty() {
+                return;
             }
+            let going = st.transfers.going().filter(|t| {
+                t.rec.peer == *peer
+                    && t.rec.role == Role::Receiver
+                    && t.rec.status == Status::Active
+            });
+            // They share the connections, and the speed they may have: the one
+            // with the least on the way asks first, and of those the one that
+            // has waited longest, or one could take all there is.
+            let coming = |t: &Transfer| t.inflight.values().map(|c| c.len).sum::<u64>();
+            let mut ids: Vec<_> = going.map(|t| (coming(t), t.turn, t.rec.id)).collect();
+            ids.sort();
+            let mut copies = Vec::new();
+            let limit = self.inner.policy.limits().download;
+            let mut app = self.inner.policy.buckets.lock().unwrap();
+            let peer_limit = st.peers.get(peer).and_then(|p| p.limits.download);
+            let now = Instant::now();
+            let st = &mut *st;
+            let mut lanes = st.lanes(peer, &sessions, now);
+            let asked = st.transfers.going().filter(|t| t.rec.peer == *peer);
+            let asked = asked.flat_map(|t| t.hash_inflight.values());
+            let mut room = MAX_ASKED.saturating_sub(asked.map(|(.., size)| size).sum());
+            for (.., id) in ids {
+                let t = st.transfers.get_mut(&id).unwrap();
+                // Download limits pace what we ask for: the sender only
+                // sends what was requested.
+                let peer_bucket = st.peer_down.entry(*peer).or_default();
+                let allowance = tightest([
+                    app.1.available(limit, now),
+                    peer_bucket.available(peer_limit, now),
+                    t.bucket.available(t.rec.rate_limit, now),
+                ]);
+                let budget = allowance.map(|a| if a > 0.0 { a.ceil() as u64 } else { 0 });
+                let mut requested = 0u64;
+                for (si, m) in t.pump(
+                    &self.inner.cfg,
+                    &mut lanes,
+                    budget,
+                    &mut room,
+                    &mut requested,
+                ) {
+                    sessions[si].ctl.send(m);
+                }
+                if requested > 0 {
+                    t.turn = Some(now);
+                    app.1.charge(limit, requested, now);
+                    peer_bucket.charge(peer_limit, requested, now);
+                    t.bucket.charge(t.rec.rate_limit, requested, now);
+                }
+                // Chunks identical to ones we already hold are copied
+                // locally instead of fetched.
+                if !t.copies.is_empty() {
+                    t.copying = true;
+                    copies.push((id, std::mem::take(&mut t.copies)));
+                }
+            }
+            for (l, s) in lanes.iter().zip(&sessions) {
+                if l.was_idle && l.chunks > 0 {
+                    s.speed.lock().unwrap().asked(now);
+                }
+            }
+            copies
         };
         let peer = *peer;
         for (id, copies) in copies {
-            self.apart(move |node| {
+            self.apart(("copy", copies), move |node, (_, copies)| {
                 for copy in copies {
                     node.copy(&id, copy);
                 }
@@ -4497,7 +4507,7 @@ impl Node {
     /// Finish what needs nothing more from the sender: files without content,
     /// and what a crash cut short after the last of it came.
     fn finish_ready(&self, id: TransferId) {
-        self.apart(move |node| {
+        self.apart("finish", move |node, _| {
             let store = node.inner.store.as_ref();
             // What was written of each is there for good before it's called
             // finished. Not all are open at once: some systems allow only 256.
@@ -4524,7 +4534,9 @@ impl Node {
                 let all = open.into_iter().zip(done);
                 synced.extend(all.map(|((f, file), done)| (f, file.and(done))));
             }
-            node.then(move |node| node.finish(id, synced));
+            node.then(("finished", synced), move |node, (_, synced)| {
+                node.finish(id, synced);
+            });
         });
     }
 
@@ -4857,7 +4869,8 @@ impl Node {
     /// has and check them against their hashes, in the background. A
     /// staging file damaged while we were away (power cut on a disk that
     /// ignores flushes, edited by hand ...) then costs only its bad chunks,
-    /// and never ends up in a finished file.
+    /// and never ends up in a finished file. What nobody has touched since
+    /// all was closed properly needs no check.
     fn recheck(&self) -> impl Future<Output = ()> + Send + 'static {
         type Job = (
             TransferId,
@@ -4889,6 +4902,12 @@ impl Node {
                         nothing.push(f);
                         continue;
                     };
+                    let touched = || path.metadata().and_then(|m| m.modified()).ok();
+                    let closed = self.inner.closed.zip(touched());
+                    if closed.is_some_and(|(closed, touched)| touched < closed) {
+                        nothing.push(f);
+                        continue;
+                    }
                     let chunks: Vec<_> = rf
                         .bitmap
                         .ones()
@@ -4911,9 +4930,15 @@ impl Node {
                         .sum();
                     t.check_progress = Some((progress, bytes, todo.len() as u32));
                 }
-                jobs.extend(todo);
+                // The least first: large ones would hold the others up for long.
+                let paused = t.local_paused();
+                jobs.extend(todo.into_iter().map(|job| {
+                    let bytes: u64 = job.3.iter().map(|c| c.2 as u64).sum();
+                    ((paused, bytes), job)
+                }));
             }
-            jobs
+            jobs.sort_by_key(|(first, _)| *first);
+            jobs.into_iter().map(|(_, job)| job).collect()
         };
         let node = self.clone();
         async move {
@@ -5641,6 +5666,8 @@ struct Transfer {
     have_at: HashMap<Hash, (u32, u64)>,
     /// Receiver: chunks to copy from an identical one, found by `pump`.
     copies: Vec<(u32, u64, u32, u64)>,
+    /// Receiver: when it last asked for chunks.
+    turn: Option<Instant>,
     /// Receiver: chunks filled by copying, per file, and their bytes.
     deduped: Vec<Option<Bitmap>>,
     dedup_bytes: u64,
@@ -5709,6 +5736,17 @@ impl Write {
         Ok(())
     }
 }
+
+impl std::fmt::Debug for Write {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "chunk {} of {}", self.index, self.file)
+    }
+}
+
+/// What [`Node::apart`] works with. In words it says what's done, for tests.
+trait Work: std::fmt::Debug + Send + 'static {}
+
+impl<T: std::fmt::Debug + Send + 'static> Work for T {}
 
 /// Which chunks of some files are here, for the disk to keep, and how many of
 /// them are new.
@@ -5841,6 +5879,7 @@ impl Transfer {
             place: None,
             telling: false,
             unsaved: BTreeSet::new(),
+            turn: None,
             keeping: false,
             finishing: false,
             copying: false,
@@ -6909,13 +6948,16 @@ impl Transfer {
         }
     }
 
-    /// Save which chunks are here, right now.
-    fn save(&mut self, store: &dyn StateStore) {
+    /// Save which chunks are here, right now. Whether that worked for all.
+    fn save(&mut self, store: &dyn StateStore) -> bool {
         self.keeping = false;
-        if let Some(keep) = self.take_unsaved(true, 0) {
-            let kept = keep.run(&self.rec.id, store);
-            self.kept(&kept);
-        }
+        let Some(keep) = self.take_unsaved(true, 0) else {
+            return true;
+        };
+        let all = keep.0.len();
+        let kept = keep.run(&self.rec.id, store);
+        self.kept(&kept);
+        kept.len() == all
     }
 
     /// Whether files that are ready should be finished now, rather than wait for
