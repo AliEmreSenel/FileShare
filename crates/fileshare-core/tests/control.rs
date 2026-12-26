@@ -796,6 +796,31 @@ async fn blocking_with_a_full_disk() {
     assert!(b.node.remove_peer(&them).unwrap());
 }
 
+/// Nothing goes on with a device that's blocked, in either direction. It only
+/// hears of that once it may connect again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocking_ends_what_was_going() {
+    let (_n, _d, a, b, src, _) = setup(&[("a", 100_000)]).await;
+    let (me, them) = (b.node.peer_id(), a.node.peer_id());
+    let came = offer(&a, &b, &src).await;
+    let sent = b.node.send(them, vec![src], SendOptions::default());
+    let sent = sent.await.unwrap();
+    let offered = |t: &TransferSummary| t.status == Status::AwaitingDecision;
+    wait(&a.node, sent, 10, "offered", offered).await;
+    b.node.block_peer(them, true).unwrap();
+    let over = |by: bool| move |t: &TransferSummary| matches!(t.status, Status::Cancelled { by_local, .. } if by_local == by);
+    for id in [came, sent] {
+        assert!(over(true)(&b.node.transfer(&id).unwrap()));
+        assert!(!a.node.transfer(&id).unwrap().status.is_terminal());
+    }
+    assert!(b.node.accept(came, AcceptOptions::default()).is_err());
+    b.node.block_peer(them, false).unwrap();
+    a.node.connect(me).await.unwrap();
+    for id in [came, sent] {
+        wait(&a.node, id, 10, "told", over(false)).await;
+    }
+}
+
 // -- Several at once --------------------------------------------------------
 
 async fn accepted(a: &Peer, b: &Peer, name: &str, size: usize) -> TransferId {

@@ -1614,10 +1614,17 @@ async fn modules_get_all_that_arrived() {
         std::fs::write(three.join(name), name).unwrap();
     }
     a.node.changers().remove("zstd");
-    let sent = a.node.send(b.node.peer_id(), vec![three.clone()], SendOptions::default());
+    let sent = a.node.send(
+        b.node.peer_id(),
+        vec![three.clone()],
+        SendOptions::default(),
+    );
     let id = sent.await.unwrap();
     std::fs::remove_file(three.join("three")).unwrap();
-    wait(&b.node, id, 30, "offer", |t| t.status == Status::AwaitingDecision).await;
+    wait(&b.node, id, 30, "offer", |t| {
+        t.status == Status::AwaitingDecision
+    })
+    .await;
     b.node.accept(id, AcceptOptions::default()).unwrap();
     let t = wait(&b.node, id, 30, "complete", done).await;
     assert_eq!(t.files.iter().filter(|f| f.failed.is_some()).count(), 1);

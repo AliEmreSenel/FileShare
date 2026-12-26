@@ -6,11 +6,12 @@
 //! None of this can damage a file: what arrives is checked against the signed
 //! manifest after everything was undone.
 
-use super::{meter, place, stopped, Io, Node, SessCtx, FEAT_KNOWN};
+use super::{fsio, meter, place, stopped, Io, Node, SessCtx, FEAT_KNOWN};
 use crate::{
     id::PeerId,
     manifest::{
-        chunk_hash, validate_rel_path, Hash, HashProgress, Manifest, SourceFile, TransferId, MAX_CHUNK_SIZE,
+        chunk_hash, validate_rel_path, Hash, HashProgress, Manifest, SourceFile, TransferId,
+        MAX_CHUNK_SIZE,
     },
     store::Status,
     wire::{Msg, Role},
@@ -682,23 +683,34 @@ impl Node {
         let store = self.inner.store.as_ref();
         let mut about = About::of(&t.manifest, Role::Receiver, t.rec.peer);
         let keepers: Vec<_> = who.iter().filter(|c| c.does().keep).cloned().collect();
-        let there = |(i, at): (usize, &Option<PathBuf>)| Some((i, at.clone()?));
-        let mut files: Vec<_> = t
-            .rec
-            .finished
-            .iter()
-            .enumerate()
-            .filter_map(there)
+        let finished = t.rec.finished.iter().enumerate();
+        let mut files: Vec<_> = finished
+            .filter_map(|(i, at)| {
+                let at = at.clone()?;
+                let keeps = !keepers.is_empty();
+                let chunks = keeps.then(|| t.made_of(i as u32, store));
+                Some((i, at, chunks.unwrap_or_default()))
+            })
             .collect();
-        // It may be a while since they came.
-        files.retain(|(_, at)| at.exists());
-        about.files = files.iter().map(|(i, _)| about.files[*i].clone()).collect();
-        let chunks = files.iter().filter(|_| !keepers.is_empty());
-        let chunks: Vec<_> = chunks.map(|(i, _)| t.made_of(*i as u32, store)).collect();
-        let (at, files): (Vec<usize>, Vec<PathBuf>) = files.into_iter().unzip();
         let node = self.clone();
         let mut shutdown = self.inner.shutdown.subscribe();
         tokio::spawn(async move {
+            // It may be a while since they came.
+            let there = tokio::task::spawn_blocking(move || {
+                files.retain(|(_, at, _)| at.exists());
+                files
+            });
+            let Ok(there) = there.await else { return };
+            about.files = there
+                .iter()
+                .map(|(i, ..)| about.files[*i].clone())
+                .collect();
+            let (mut at, mut files, mut chunks) = (Vec::new(), Vec::new(), Vec::new());
+            for (i, path, of) in there {
+                at.push(i);
+                files.push(path);
+                chunks.push(of);
+            }
             let done = async {
                 // As they were sent, before anything changes them.
                 for (path, chunks) in files.iter().zip(&chunks) {
@@ -904,6 +916,9 @@ fn put(new: Vec<PathBuf>, files: &mut [PathBuf], out: &Path, dir: &Path) -> Resu
     if new.len() != files.len() || !new.iter().zip(&*files).all(known) {
         return Err(Error::Other("it lost track of the files".into()));
     }
+    // What arrived was made safe. So is this, before it takes its place.
+    fsio::sync_all_in(out)?;
+    let mut replaced = Vec::new();
     for (new, old) in new.into_iter().zip(files) {
         let Some(name) = new.file_name().filter(|_| new != *old) else {
             continue;
@@ -913,14 +928,16 @@ fn put(new: Vec<PathBuf>, files: &mut [PathBuf], out: &Path, dir: &Path) -> Resu
             continue;
         }
         let to = place(&new, &old.with_file_name(name))?;
-        // Unless the module moved it.
-        if old.exists() {
-            std::fs::remove_file(&*old)?;
-        }
-        *old = to;
+        replaced.push(std::mem::replace(old, to));
     }
     for left in std::fs::read_dir(out)?.flatten() {
         place(&left.path(), &dir.join(left.file_name()))?;
+    }
+    let dirs: BTreeSet<_> = replaced.iter().filter_map(|old| old.parent()).collect();
+    dirs.into_iter().for_each(fsio::sync_dir);
+    // Unless the module moved it.
+    for old in replaced.iter().filter(|old| old.exists()) {
+        std::fs::remove_file(old)?;
     }
     Ok(())
 }
@@ -943,4 +960,36 @@ fn check(new: &[SourceFile], given: &[SourceFile], out: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::engine::disk;
+
+    /// What a module made of a file only takes its place once a power cut can't
+    /// take it any more, and nothing else that's there is lost.
+    #[test]
+    fn what_modules_made_is_safe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let out = dir.join(MADE).join("one");
+        std::fs::create_dir_all(&out).unwrap();
+        disk::put(dir);
+        let write = |at: &Path, what: &str| std::fs::write(at, what).unwrap();
+        let mut files = ["a", "b.gz", "c"].map(|name| dir.join(name));
+        files.iter().for_each(|at| write(at, "came"));
+        write(&dir.join("b"), "was here");
+        let new = [out.join("a"), out.join("b"), files[2].clone()];
+        for at in new[..2].iter().chain([&out.join("more")]) {
+            write(at, "made");
+            disk::wrote(at, 0, 4);
+        }
+        put(new.to_vec(), &mut files, &out, dir).unwrap();
+        disk::power_cut(dir);
+        let is = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
+        let is = ["a", "b.gz", "b", "b (1)", "c", "more"].map(|name| is(name).unwrap_or_default());
+        assert_eq!(is, ["made", "", "was here", "made", "came", "made"]);
+        assert_eq!(files, ["a", "b (1)", "c"].map(|name| dir.join(name)));
+    }
 }

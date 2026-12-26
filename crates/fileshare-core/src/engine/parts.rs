@@ -396,11 +396,7 @@ impl Node {
                 return Ok(());
             };
             let bytes = p.files.iter().map(|f| f.2).sum::<u64>();
-            (
-                p.pending.paths.clone(),
-                more,
-                (p.ahead.found, bytes),
-            )
+            (p.pending.paths.clone(), more, (p.ahead.found, bytes))
         };
         let reads = progress.clone();
         let all = tokio::task::spawn_blocking(move || -> Result<(u64, u64)> {

@@ -348,6 +348,13 @@ fn entries(cdc: bool) -> Vec<FileEntry> {
     FILES.iter().enumerate().map(entry).collect()
 }
 
+fn flush_all(node: &Node) {
+    let mut st = node.inner.st.lock().unwrap();
+    for t in st.transfers.going_mut() {
+        t.save(node.inner.store.as_ref());
+    }
+}
+
 impl Side {
     fn new(dir: PathBuf, which: Which) -> Self {
         let rt = runtime();
@@ -395,7 +402,7 @@ impl Side {
         d.node.cancel(over, "enough").unwrap();
         let told = (which == Which::Gets).then(|| send(liar.peer_id()));
         d.lose(0);
-        d.node.flush_all();
+        flush_all(&d.node);
         let digest = |id: &TransferId| d.node.inner.st.lock().unwrap().transfers[id].digest;
 
         // What it can say, first of all what it could say anyway.
@@ -497,7 +504,7 @@ impl Side {
         let _in = runtime.enter();
         let _ = std::fs::remove_dir_all(self.dir.join("got"));
         self.me = Device::new(&self.me.id, false, self.dir.clone(), self.first.clone());
-        self.me.node.recheck();
+        self.me.node.recheck(None);
         (self.yes, self.no, self.theirs) = (0, false, Vec::new());
         self.me.join(0, self.liar);
         self.me.settle();
@@ -609,10 +616,10 @@ impl Side {
             Act::Crash => {
                 drop(node);
                 self.me.lose(0);
-                self.me.node.flush_all();
+                flush_all(&self.me.node);
                 self.me.node =
                     Device::start(&self.me.id, self.me.parts, &self.me.dir, &self.me.store);
-                self.me.node.recheck();
+                self.me.node.recheck(None);
             }
         }
         self.me.settle();

@@ -508,8 +508,9 @@ pub trait StateStore: Send + Sync + 'static {
     }
 }
 
-/// How long it matters that something ended: no mailbox keeps things longer.
-const ENDED_FOR: u64 = 30 * 86_400;
+/// How long it matters that something ended: nothing's taken from a mailbox that
+/// was offered longer ago than this.
+pub const ENDED_FOR: u64 = 30 * 86_400;
 
 /// What the user asked to send, before it becomes a transfer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -669,6 +670,8 @@ impl StateStore for FsStore {
             // Whatever is in there, and whatever became of one: the others go on.
             match load(&d) {
                 Ok(Some(one)) => out.push(one),
+                // It never got that far, or was about to be deleted.
+                Ok(None) if !d.join("record.json").exists() => _ = std::fs::remove_dir_all(&d),
                 Ok(None) => {}
                 Err(e) => tracing::warn!("a transfer can't be read, in {}: {e}", d.display()),
             }
@@ -731,7 +734,10 @@ impl StateStore for FsStore {
     }
     fn delete_transfer(&self, id: &TransferId) -> Result<()> {
         let _open = self.open_still()?;
-        match std::fs::remove_dir_all(self.dir(id)) {
+        let dir = self.dir(id);
+        // First, or it would be there again without the rest after a crash.
+        let _ = std::fs::remove_file(dir.join("record.json"));
+        match std::fs::remove_dir_all(dir) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
         }

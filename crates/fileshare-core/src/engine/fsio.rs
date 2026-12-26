@@ -137,8 +137,10 @@ impl Spot {
         if taken(&self.0) {
             return Ok(None);
         }
-        rename(from, &self.0)?;
-        Ok(Some(&self.0))
+        match rename(from, &self.0) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+            done => done.map(|()| Some(&*self.0)),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -166,8 +168,8 @@ pub fn place(from: &Path, path: &Path) -> Result<PathBuf> {
 }
 
 /// Move a file, also to another disk: a folder can be a link to one. It's not
-/// there under its name before all of it is.
-pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+/// there under its name before all of it is, and it's never in neither place.
+fn rename(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(all(test, target_os = "linux"))]
     disk::waits();
     match std::fs::rename(from, to) {
@@ -185,12 +187,21 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     let near = to.with_file_name(near);
     let moved = std::fs::copy(from, &near)
         .and_then(|_| File::options().write(true).open(&near)?.sync_all())
-        .and_then(|()| std::fs::rename(&near, to));
+        // That may have taken minutes.
+        .and_then(|()| match taken(to) {
+            true => Err(io::ErrorKind::AlreadyExists.into()),
+            false => std::fs::rename(&near, to),
+        });
     if moved.is_err() {
         let _ = std::fs::remove_file(&near);
     }
     moved?;
-    std::fs::remove_file(from)
+    if let Some(dir) = to.parent() {
+        sync_dir(dir);
+    }
+    // It's there, also if this one can't be deleted.
+    let _ = std::fs::remove_file(from);
+    Ok(())
 }
 
 /// Do `it` with each, many at once: the disk takes hardly longer to make many
@@ -261,6 +272,38 @@ pub fn sync_dir(dir: &Path) {
     let _ = dir;
 }
 
+/// Make all files in `dir` durable, and where they are.
+pub fn sync_all_in(dir: &Path) -> io::Result<()> {
+    let mut dirs = vec![dir.to_path_buf()];
+    let mut files = Vec::new();
+    let mut n = 0;
+    while n < dirs.len() {
+        for entry in std::fs::read_dir(&dirs[n])? {
+            let entry = entry?;
+            match entry.file_type()? {
+                t if t.is_dir() => dirs.push(entry.path()),
+                t if t.is_file() => files.push(entry.path()),
+                _ => {}
+            }
+        }
+        n += 1;
+    }
+    let sync = |at: &PathBuf| match File::options().write(true).open(at) {
+        Ok(file) => {
+            #[cfg(all(test, target_os = "linux"))]
+            disk::synced(at);
+            file.sync_all()
+        }
+        // One that can't be written to.
+        Err(_) => Ok(()),
+    };
+    at_once(&files, sync)
+        .into_iter()
+        .collect::<io::Result<()>>()?;
+    at_once(&dirs, |dir| sync_dir(dir));
+    Ok(())
+}
+
 /// Out of disk space or over quota.
 pub fn is_storage_full(e: &io::Error) -> bool {
     // Not every version of Rust or system maps these to the kinds.
@@ -317,6 +360,31 @@ pub fn relocated(path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What someone puts there while it's copied stays, and nothing is lost.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn moves_to_another_disk() {
+        use std::os::unix::fs::MetadataExt;
+        let here = tempfile::tempdir().unwrap();
+        let there = tempfile::tempdir_in("/dev/shm").unwrap();
+        let on = |dir: &Path| std::fs::metadata(dir).unwrap().dev();
+        if on(here.path()) == on(there.path()) {
+            return;
+        }
+        let (from, to) = (here.path().join("0.part"), there.path().join("a.txt"));
+        std::fs::write(&from, "new").unwrap();
+        std::fs::write(&to, "old").unwrap();
+        let taken = rename(&from, &to).unwrap_err();
+        assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&to).unwrap(), b"old");
+        assert_eq!(std::fs::read(&from).unwrap(), b"new");
+        let at = place(&from, &to).unwrap();
+        assert_eq!(at, there.path().join("a (1).txt"));
+        assert_eq!(std::fs::read(&at).unwrap(), b"new");
+        assert!(!from.exists());
+        assert_eq!(std::fs::read_dir(there.path()).unwrap().count(), 2);
+    }
 
     /// However many put files of the same name in the same place at once, all
     /// of them are there afterwards, next to what was there before.

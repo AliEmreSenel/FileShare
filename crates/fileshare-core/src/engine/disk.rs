@@ -16,8 +16,12 @@ struct Disk {
     written: BTreeMap<PathBuf, BTreeSet<(u64, usize)>>,
     /// Files that moved, from where to where, and may still turn up there again.
     moved: Vec<(PathBuf, PathBuf)>,
-    /// The next file that's to be kept won't be.
+    /// Nothing can be written to it.
     fails: bool,
+    /// Nothing more fits on it.
+    full: bool,
+    /// How often it was pulled out: what was open then fails from there on.
+    pulled: usize,
 }
 
 thread_local! {
@@ -69,10 +73,14 @@ pub fn waits() {
 
 /// But at the end nothing else is left to do.
 pub fn may_wait<R>(what: impl FnOnce() -> R) -> R {
-    let locked = LOCKED.replace(0);
-    let done = what();
-    LOCKED.set(locked);
-    done
+    struct Again(usize);
+    impl Drop for Again {
+        fn drop(&mut self) {
+            LOCKED.set(self.0);
+        }
+    }
+    let _again = Again(LOCKED.replace(0));
+    what()
 }
 
 /// The one this is on, if it's one of these.
@@ -89,22 +97,33 @@ pub fn put(dir: &Path) {
     DISKS.with_borrow_mut(|disks| _ = disks.insert(dir.into(), Disk::default()))
 }
 
+pub fn matters(at: &Path) -> bool {
+    on(at, |_| ()).is_some()
+}
+
 pub fn wrote(at: &Path, off: u64, len: usize) {
     on(at, |d| {
         d.written.entry(at.into()).or_default().insert((off, len))
     });
 }
 
-/// A file is to be kept as it is.
-pub fn synced(at: &Path) -> io::Result<()> {
-    let done = on(at, |d| match d.written.remove(at) {
-        Some(written) if std::mem::take(&mut d.fails) => {
-            lose(at, written);
+/// Whether a file can be written. If not, what wasn't safe of it is gone too:
+/// it may never say so again.
+pub fn works(at: &Path) -> io::Result<()> {
+    let done = on(at, |d| match (d.fails, d.full) {
+        (true, _) => {
+            lose(at, d.written.remove(at).unwrap_or_default());
             Err(io::Error::other("the disk failed"))
         }
+        (_, true) => Err(io::ErrorKind::StorageFull.into()),
         _ => Ok(()),
     });
     done.unwrap_or(Ok(()))
+}
+
+/// A file is to be kept as it is.
+pub fn synced(at: &Path) {
+    on(at, |d| _ = d.written.remove(at));
 }
 
 pub fn moved(from: &Path, to: &Path) {
@@ -119,19 +138,60 @@ pub fn dir_synced(dir: &Path) {
     on(dir, |d| d.moved.retain(|(_, to)| to.parent() != Some(dir)));
 }
 
-/// The next time something is to be kept, that fails.
-pub fn fail_next(dir: &Path) {
-    on(dir, |d| d.fails = true);
+/// Someone pulls it out: what's on it is somewhere else from now on, without
+/// what wasn't safe.
+pub fn pull(dir: &Path, away: &Path) {
+    power_cut(dir);
+    on(dir, |d| d.pulled += 1);
+    std::fs::rename(dir, away).unwrap();
 }
 
-pub fn fails(dir: &Path) -> bool {
-    on(dir, |d| d.fails).unwrap_or(false)
+pub fn pulled(at: &Path) -> usize {
+    on(at, |d| d.pulled).unwrap_or_default()
+}
+
+/// Whether what was opened when it had been pulled out that often still works.
+pub fn still(at: &Path, then: usize) -> io::Result<()> {
+    match pulled(at) == then {
+        true => Ok(()),
+        false => Err(io::Error::other("the disk is gone")),
+    }
+}
+
+/// It fails from now on, or no longer.
+pub fn fail(dir: &Path) {
+    on(dir, |d| d.fails = !d.fails);
+}
+
+/// It's full from now on, or no longer.
+pub fn fill(dir: &Path) {
+    on(dir, |d| d.full = !d.full);
+}
+
+/// Whether something's wrong with it.
+pub fn trouble(dir: &Path) -> bool {
+    on(dir, |d| d.fails || d.full).unwrap_or(false)
+}
+
+/// Someone else deletes all of this.
+pub fn delete(what: &Path) {
+    on(what, |d| d.written.retain(|at, _| !at.starts_with(what)));
+    match what.is_dir() {
+        true => std::fs::remove_dir_all(what).unwrap(),
+        false => std::fs::remove_file(what).unwrap(),
+    }
 }
 
 /// All that wasn't safe is gone.
 pub fn power_cut(dir: &Path) {
     on(dir, |d| {
-        let d = std::mem::take(d);
+        let new = Disk {
+            pulled: d.pulled,
+            fails: d.fails,
+            full: d.full,
+            ..Disk::default()
+        };
+        let d = std::mem::replace(d, new);
         d.written.into_iter().for_each(|(at, what)| lose(&at, what));
         for (from, to) in d.moved.into_iter().rev().filter(|(_, to)| to.exists()) {
             std::fs::create_dir_all(from.parent().unwrap()).unwrap();
@@ -142,7 +202,11 @@ pub fn power_cut(dir: &Path) {
 
 /// What could still get lost, in words.
 pub fn state(dir: &Path) -> String {
-    on(dir, |d| format!(" {d:?}")).unwrap_or_default()
+    let state = |d: &mut Disk| {
+        d.written.retain(|at, _| at.exists());
+        format!(" {:?} {:?} {} {}", d.written, d.moved, d.fails, d.full)
+    };
+    on(dir, state).unwrap_or_default()
 }
 
 fn lose(at: &Path, written: BTreeSet<(u64, usize)>) {
