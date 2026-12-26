@@ -34,7 +34,7 @@ use std::{
 };
 use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
 
-const IDENTITIES_FILE: &str = "identities.json";
+pub(crate) const IDENTITIES_FILE: &str = "identities.json";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityRecord {
@@ -48,6 +48,10 @@ pub struct IdentityRecord {
 struct IdentitiesFile {
     default: String,
     identities: Vec<IdentityRecord>,
+    /// What each was about to send is in its own place. Older versions had one
+    /// for whichever is the default.
+    #[serde(default)]
+    sorted: bool,
 }
 
 pub fn validate_slug(raw: &str) -> std::result::Result<String, String> {
@@ -216,6 +220,7 @@ fn load_identities_file(state_dir: &Path) -> std::io::Result<IdentitiesFile> {
         created_at: now_secs(),
     };
     Ok(IdentitiesFile {
+        sorted: false,
         default: slugs[0].clone(),
         identities: slugs.into_iter().map(record).collect(),
     })
@@ -254,6 +259,15 @@ pub fn load_default_identity_for_daemon(
             }
             Err(e) => return Err(e.into()),
         }
+    }
+    if !file.sorted {
+        let [from, to] = ["default", &file.default].map(|slug| transfers_of(state_dir, slug));
+        let from = from.join("sending");
+        if from.exists() && file.default != "default" {
+            std::fs::create_dir_all(&to)?;
+            std::fs::rename(from, to.join("sending"))?;
+        }
+        file.sorted = true;
     }
     if file != was || !state_dir.join(IDENTITIES_FILE).exists() {
         save_identities_file(state_dir, &file)?;
@@ -450,10 +464,15 @@ impl IdentityManager {
             }
         });
 
-        self.secondary_nodes
-            .lock()
-            .unwrap()
-            .insert(slug.to_string(), node.clone());
+        let mut nodes = self.secondary_nodes.lock().unwrap();
+        // It may have been deleted meanwhile.
+        if !self.keys.lock().unwrap().contains_key(slug) {
+            node.shutdown();
+            self.clear(slug)?;
+            return Err(IpcError::NotFound(format!("unknown identity {slug:?}")));
+        }
+        nodes.insert(slug.to_string(), node.clone());
+        drop(nodes);
         Ok(node)
     }
 
@@ -952,5 +971,34 @@ mod tests {
         // This device's own, neither.
         std::fs::write(key_path_for(state, "default"), "short").unwrap();
         assert!(load_default_identity_for_daemon(state, false).is_err());
+    }
+
+    /// Whoever was about to send something does so, not the default identity
+    /// of old.
+    #[test]
+    fn what_older_versions_were_sending() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        for slug in ["default", "work"] {
+            Identity::load_or_create(&key_path_for(state, slug)).unwrap();
+        }
+        let mut list = load_identities_file(state).unwrap();
+        list.default = "work".into();
+        let mut old = serde_json::to_value(&list).unwrap();
+        old.as_object_mut().unwrap().remove("sorted");
+        std::fs::write(state.join(IDENTITIES_FILE), old.to_string()).unwrap();
+        let send = |slug| transfers_of(state, slug).join("sending/1.json");
+        let write = |at: PathBuf| {
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, "it").unwrap();
+        };
+        write(send("default"));
+        let start = || load_default_identity_for_daemon(state, false).unwrap().1;
+        assert_eq!(start(), "work");
+        assert!(send("work").exists() && !send("default").exists());
+        // From then on that's the other's own.
+        write(send("default"));
+        assert_eq!(start(), "work");
+        assert!(send("work").exists() && send("default").exists());
     }
 }

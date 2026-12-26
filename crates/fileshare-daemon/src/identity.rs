@@ -8,7 +8,7 @@
 //! which wipes the state directory. On Linux it would add nothing, and
 //! starting would wait for someone to unlock it.
 
-use fileshare_core::{Identity, Result};
+use fileshare_core::{Error, Identity, Result};
 use std::path::Path;
 
 pub fn load_identity(path: &Path, keychain: bool) -> Result<Identity> {
@@ -59,6 +59,24 @@ fn with_copy(path: &Path, kept: Option<[u8; 32]>) -> Result<Identity> {
     }
     fileshare_core::store::write_atomic(path, &id.seed())?;
     Ok(id)
+}
+
+/// The same while it isn't known whether there's a copy. Who's been here before
+/// isn't given a new key because of that.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "ios", windows)),
+    allow(dead_code)
+)]
+fn without_copy(path: &Path, why: impl std::fmt::Display) -> Result<Identity> {
+    let mut around = path.ancestors().skip(1).take(2);
+    let known = around.any(|dir| dir.join(crate::identities::IDENTITIES_FILE).exists());
+    if known && !path.exists() {
+        return Err(Error::Other(format!(
+            "The key of this device is missing, and the copy in the keychain can't be read right now: {why}"
+        )));
+    }
+    tracing::warn!("could not read the system keychain ({why}); using the key file");
+    Identity::load_or_create(path)
 }
 
 /// Android: the seed is sealed with an AES key that never leaves the
@@ -183,20 +201,12 @@ mod keychain {
     pub fn load(path: &Path, account: &str) -> Result<Identity> {
         let entry = match keyring::Entry::new(SERVICE, account) {
             Ok(e) => e,
-            Err(e) => {
-                tracing::warn!(
-                    "system keychain unavailable ({e}); keeping the device key in a file only"
-                );
-                return Identity::load_or_create(path);
-            }
+            Err(e) => return without_copy(path, e),
         };
         let kept = match entry.get_secret() {
             Ok(secret) => <[u8; 32]>::try_from(secret.as_slice()).ok(),
             Err(keyring::Error::NoEntry) => None,
-            Err(e) => {
-                tracing::warn!("could not read the system keychain ({e}); using the key file");
-                return Identity::load_or_create(path);
-            }
+            Err(e) => return without_copy(path, e),
         };
         let id = with_copy(path, kept)?;
         if kept != Some(id.seed()) {
@@ -245,6 +255,17 @@ mod tests {
         assert!(with_copy(&path, None).is_err());
         assert_eq!(file(), b"short");
         assert_eq!(key(Some(copy)), copy);
+        // Nobody knows whether there's a copy.
+        std::fs::remove_file(&path).unwrap();
+        let list = dir
+            .path()
+            .join("state")
+            .join(crate::identities::IDENTITIES_FILE);
+        std::fs::write(&list, "[]").unwrap();
+        assert!(without_copy(&path, "locked").is_err() && !path.exists());
+        std::fs::remove_file(&list).unwrap();
+        assert!(without_copy(&path, "locked").is_ok() && path.exists());
+
         let damaged = path.with_extension("key.damaged");
         assert_eq!(std::fs::read(damaged).unwrap(), b"short");
     }

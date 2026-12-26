@@ -19,17 +19,17 @@ use async_trait::async_trait;
 use fileshare_core::{
     engine::Node,
     manifest::TransferId,
-    store::{write_atomic, Status},
+    store::{now_secs, write_atomic, Status, ENDED_FOR},
     wire::Role,
     Error, Result,
 };
 use fileshare_ipc::module::{Capability, Kind, Manifest};
 use fileshare_rendezvous::client::RendezvousClient;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::watch;
 
@@ -74,6 +74,7 @@ async fn run(
     let mut sent = std::fs::read(&sent_path)
         .map(|b| read_sent(&b, &clients))
         .unwrap_or_default();
+    let mut held = Held::new();
     let mut warned = false;
     loop {
         let mb: MailboxSection = cfg.read().unwrap().mailbox.clone();
@@ -83,7 +84,7 @@ async fn run(
         }
         if mb.enabled && !clients.is_empty() {
             for (_, c) in &clients {
-                fetch(&node, c, &mb).await;
+                fetch(&node, c, &mb, &mut held).await;
             }
             if deposit(&node, &clients, &mb, &mut sent).await {
                 if let Ok(b) = serde_json::to_vec(&sent) {
@@ -104,7 +105,11 @@ async fn run(
     }
 }
 
-async fn fetch(node: &Node, c: &RendezvousClient, cfg: &MailboxSection) {
+/// What can't be taken yet, and since when: it stays where it is.
+type Held = HashMap<String, Instant>;
+
+async fn fetch(node: &Node, c: &RendezvousClient, cfg: &MailboxSection, held: &mut Held) {
+    held.retain(|_, since| since.elapsed() < Duration::from_secs(600));
     let items = match c.mailbox_list().await {
         Ok(items) => items,
         Err(e) => {
@@ -113,6 +118,9 @@ async fn fetch(node: &Node, c: &RendezvousClient, cfg: &MailboxSection) {
         }
     };
     for item in items {
+        if held.contains_key(&item.mid) {
+            continue;
+        }
         if item.size > cfg.max_bytes {
             tracing::warn!(mid = %item.mid, size = item.size, "dropping oversized mailbox item");
             let _ = c.mailbox_delete(&item.mid).await;
@@ -130,9 +138,10 @@ async fn fetch(node: &Node, c: &RendezvousClient, cfg: &MailboxSection) {
                 tracing::info!(%id, from = %data.from, "imported sealed transfer from mailbox")
             }
             Ok(None) => {}
-            Err(Error::Io(e)) => {
-                tracing::warn!(mid = %item.mid, "cannot store mailbox item yet: {e}");
-                continue; // keep it for the next poll
+            Err(e @ (Error::Io(_) | Error::Closed | Error::Refused(_))) => {
+                tracing::warn!(mid = %item.mid, "cannot take mailbox item yet: {e}");
+                held.insert(item.mid, Instant::now());
+                continue;
             }
             Err(e) => {
                 tracing::warn!(mid = %item.mid, from = %data.from, "rejected mailbox item: {e}")
@@ -142,12 +151,12 @@ async fn fetch(node: &Node, c: &RendezvousClient, cfg: &MailboxSection) {
     }
 }
 
-/// Which servers have each transfer, by their addresses.
-type Sent = HashMap<TransferId, BTreeSet<String>>;
+/// Which servers have each transfer, by their addresses, and until when.
+type Sent = HashMap<TransferId, BTreeMap<String, u64>>;
 
-/// Older versions took one server's word for all.
+/// Older versions took one server's word for all, and for good.
 fn read_sent(file: &[u8], clients: &[(String, RendezvousClient)]) -> Sent {
-    let all = || clients.iter().map(|(url, _)| url.clone()).collect();
+    let all = || clients.iter().map(|(url, _)| (url.clone(), 0)).collect();
     let old = |ids: HashSet<TransferId>| ids.into_iter().map(|id| (id, all())).collect();
     serde_json::from_slice(file)
         .or_else(|_| serde_json::from_slice(file).map(old))
@@ -162,7 +171,7 @@ async fn deposit(
     cfg: &MailboxSection,
     sent: &mut Sent,
 ) -> bool {
-    let now = fileshare_core::store::now_secs();
+    let now = now_secs();
     let mut changed = false;
     let live: HashSet<TransferId> = node.transfers().iter().map(|t| t.id).collect();
     let before = sent.len();
@@ -178,8 +187,16 @@ async fn deposit(
         {
             continue;
         }
+        // Later it isn't taken any more.
+        let lasts = (t.created_at + ENDED_FOR).saturating_sub(now);
+        let lasts = lasts.min(cfg.ttl_secs);
         let there = sent.get(&t.id);
-        let lacks = |url: &String| there.is_none_or(|all| !all.contains(url));
+        let has = |url: &String| {
+            there
+                .and_then(|all| all.get(url))
+                .is_some_and(|at| *at > now)
+        };
+        let lacks = |url: &String| lasts > 0 && !has(url);
         let left: Vec<_> = clients.iter().filter(|(url, _)| lacks(url)).collect();
         if left.is_empty() {
             continue;
@@ -192,10 +209,12 @@ async fn deposit(
             }
         };
         for (url, c) in left {
-            match c.mailbox_put(t.peer, &boxed, cfg.ttl_secs).await {
+            match c.mailbox_put(t.peer, &boxed, lasts).await {
                 Ok(()) => {
                     tracing::info!(id = %t.id, peer = %t.peer, %url, bytes = boxed.len(), "deposited sealed transfer in mailbox");
-                    sent.entry(t.id).or_default().insert(url.clone());
+                    sent.entry(t.id)
+                        .or_default()
+                        .insert(url.clone(), now + lasts);
                     changed = true;
                 }
                 // It may have room, or be there, the next time.
@@ -265,7 +284,7 @@ mod tests {
         while sent.get(&id).is_none_or(|all| all.len() < 2) {
             deposit(&node, &mine, &cfg, &mut sent).await;
             if _late.is_none() && sent.contains_key(&id) {
-                assert_eq!(sent[&id], BTreeSet::from([urls[0].clone()]));
+                assert!(sent[&id].keys().eq([&urls[0]]));
                 let at = TcpListener::bind(at[1]).await.unwrap();
                 _late = Some(hub(at, HubConfig::default()));
             }
@@ -281,10 +300,41 @@ mod tests {
             assert_eq!(client.mailbox_list().await.unwrap().len(), 1, "{url}");
         }
 
-        // It's remembered, and so is what older versions wrote.
+        // It's remembered. Older versions didn't note until when.
         let file = serde_json::to_vec(&sent).unwrap();
         assert_eq!(read_sent(&file, &mine), sent);
         let old = serde_json::to_vec(&[id]).unwrap();
-        assert_eq!(read_sent(&old, &mine), sent);
+        let mut old = read_sent(&old, &mine);
+        assert!(old[&id].keys().eq(sent[&id].keys()));
+        // What the server has thrown away by now is left there again.
+        assert!(deposit(&node, &mine, &cfg, &mut old).await);
+        assert!(!deposit(&node, &mine, &cfg, &mut old).await);
+
+        // Who can't take it now doesn't lose it.
+        let start = |name: &str, most| {
+            let dir = dir.path().join(name);
+            let mut config = NodeConfig::new(dir.join("state"), dir.join("in"));
+            config.max_pending_offers_per_peer = most;
+            let node = NodeBuilder::new(friend.clone(), config);
+            node.transport(Arc::new(MemNetwork::new().transport("b")))
+                .start()
+        };
+        let there = &theirs[0].1;
+        let count = async || there.mailbox_list().await.unwrap().len();
+        assert_eq!(count().await, 2);
+        let full = start("full", 0).await.unwrap();
+        fetch(&full, there, &cfg, &mut Held::new()).await;
+        assert_eq!(count().await, 2);
+        let node = start("friend", 16).await.unwrap();
+        node.shutdown();
+        let mut held = Held::new();
+        fetch(&node, there, &cfg, &mut held).await;
+        assert_eq!((count().await, held.len()), (2, 2));
+        let node = start("friend", 16).await.unwrap();
+        fetch(&node, there, &cfg, &mut held).await;
+        assert_eq!(count().await, 2, "not at once again");
+        fetch(&node, there, &cfg, &mut Held::new()).await;
+        assert_eq!(count().await, 0);
+        assert_eq!(node.transfers().len(), 1);
     }
 }
