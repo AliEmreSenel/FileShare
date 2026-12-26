@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
-use tokio::{runtime::Runtime, sync::broadcast::error::RecvError};
+use tokio::runtime::Runtime;
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static APP: OnceLock<Arc<App>> = OnceLock::new();

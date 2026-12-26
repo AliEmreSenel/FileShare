@@ -3,7 +3,6 @@ use fileshare_core::{
     crypto::PakeCode,
     discovery::{Discovery, PeerRecord},
     engine::{AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions},
-    interface::Interface,
     store::Status,
     transport::{Address, Transport},
     Identity,
@@ -889,7 +888,7 @@ async fn a_channel_ends_only_itself() {
         }
     });
     let mut cfg = ClientConfig::new(url.await);
-    cfg.interface = Some(Interface {
+    cfg.interface = Some(fileshare_core::interface::Interface {
         name: "lo".into(),
         index: None,
         ips: vec![[127, 0, 0, 1].into()],

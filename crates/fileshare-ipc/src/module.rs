@@ -944,7 +944,6 @@ pub async fn ask(stream: &mut (impl AsyncLink + ?Sized), what: &Open) -> io::Res
 
 /// What a module says at once. Files go over streams of their own; the longest
 /// is a transfer with very many of them.
-#[cfg(not(target_env = "p2"))]
 const LONGEST_LINE: usize = 64 << 20;
 
 /// A line of at most 64 KiB, and nothing of what's after it.
