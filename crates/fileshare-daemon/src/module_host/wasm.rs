@@ -26,7 +26,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHa
 use wasmtime::{
     bail,
     component::{Component, HasSelf, Linker, Resource, ResourceTable, ResourceType},
-    Config, Engine, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder, UpdateDeadline,
+    Config, Engine, ResourceLimiter, Store, StoreContextMut, UpdateDeadline,
 };
 use wasmtime_wasi::{
     cli::{IsTerminal, StdoutStream},
@@ -162,7 +162,7 @@ async fn run(
         State {
             ctx,
             table: ResourceTable::new(),
-            limits: StoreLimitsBuilder::new().memory_size(MEMORY).build(),
+            limits: Limits(0),
             streams: HashMap::new(),
             root: None,
             desk,
@@ -248,10 +248,44 @@ fn networks() -> Arc<[(IpAddr, u8)]> {
     }
 }
 
+/// Counts all memory a module takes. None of it is given back before its end.
+struct Limits(usize);
+
+impl Limits {
+    fn take(&mut self, more: usize) -> bool {
+        let all = self.0.saturating_add(more);
+        if all <= MEMORY {
+            self.0 = all;
+        }
+        all <= MEMORY
+    }
+}
+
+impl ResourceLimiter for Limits {
+    fn memory_growing(
+        &mut self,
+        now: usize,
+        then: usize,
+        _: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        Ok(self.take(then.saturating_sub(now)))
+    }
+
+    fn table_growing(
+        &mut self,
+        now: usize,
+        then: usize,
+        _: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        // Each entry is a pointer and what comes with it.
+        Ok(self.take(then.saturating_sub(now).saturating_mul(16)))
+    }
+}
+
 pub struct State {
     ctx: WasiCtx,
     pub table: ResourceTable,
-    limits: StoreLimits,
+    limits: Limits,
     /// Sockets that are connected to FileShare, by their handle, and what
     /// the module writes to them.
     streams: HashMap<u32, Option<ToFileShare>>,

@@ -34,7 +34,7 @@ pub struct Desk {
     /// Its own folder.
     pub data: PathBuf,
     pub modules: Weak<Modules>,
-    pub files: Allowed,
+    pub files: Arc<Allowed>,
     pub backend: BackendSlot,
     /// Who waits for the stream for FileShare's calls.
     pub calls: Mutex<Option<oneshot::Sender<Stream>>>,
@@ -211,7 +211,7 @@ impl Desk {
         for path in &mut p.paths {
             // Nothing holds back what's compiled in.
             if self.package.is_some() {
-                *path = self.files.real(path).map_err(|e| {
+                *path = self.files.real(path, false).map_err(|e| {
                     let why = format!("{}: {}: {e}", self.manifest.name, path.display());
                     fileshare_ipc::IpcError::Protocol(why)
                 })?;
@@ -262,6 +262,12 @@ impl Desk {
         let name = &self.manifest.name;
         let service = self.manifest.service.as_ref();
         let service = service.ok_or_else(|| no(format!("{name} has no service.")))?;
+        if !service.is_its_own() {
+            return Err(no(format!(
+                "{name} may not use {}.",
+                service.socket.display()
+            )));
+        }
         let there = tokio::net::UnixStream::connect(&service.socket).await;
         there.map_err(|e| match e.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
@@ -471,7 +477,7 @@ mod tests {
                 package: None,
                 data: PathBuf::new(),
                 modules: Weak::new(),
-                files: Allowed::default(),
+                files: Arc::default(),
                 backend: BackendSlot::default(),
                 calls: Mutex::new(None),
                 runtime: tokio::runtime::Handle::current(),

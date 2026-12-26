@@ -479,8 +479,19 @@ pub struct Outside {
     /// `/bin/sh`, with the ID of the user who'll use it, or with `--remove`
     /// to undo all it did.
     pub setup: PathBuf,
-    /// The Unix socket it listens on.
+    /// The Unix socket it listens on: `/run/fileshare-NAME.sock`.
     pub socket: PathBuf,
+}
+
+impl Outside {
+    /// Only root makes something there. So the user gave their password for
+    /// it, and it isn't what another program listens on for its own.
+    pub fn is_its_own(&self) -> bool {
+        let at = self.socket.to_str();
+        let name = at.and_then(|at| at.strip_prefix("/run/fileshare-"));
+        name.and_then(|n| n.strip_suffix(".sock"))
+            .is_some_and(|n| !n.is_empty() && !n.contains('/'))
+    }
 }
 
 /// What one of the two, FileShare or a module, has for the other. Both ask
@@ -930,6 +941,11 @@ pub async fn ask(stream: &mut (impl AsyncLink + ?Sized), what: &Open) -> io::Res
         Some(why) => Err(io::Error::other::<String>(why)),
     }
 }
+
+/// What a module says at once. Files go over streams of their own; the longest
+/// is a transfer with very many of them.
+#[cfg(not(target_env = "p2"))]
+const LONGEST_LINE: usize = 64 << 20;
 
 /// A line of at most 64 KiB, and nothing of what's after it.
 pub async fn read_line(stream: &mut (impl AsyncLink + ?Sized)) -> io::Result<Vec<u8>> {
@@ -1587,7 +1603,7 @@ impl GuestLink {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let link = Self {
-            conn: Conn::start(stream, events),
+            conn: Conn::start(stream, events, LONGEST_LINE),
             next_id: AtomicI64::new(1),
             about: manifest.clone(),
         };

@@ -92,11 +92,20 @@ struct Package {
 const OURS: &str = "https://ours.example/a.tar.gz";
 const B: &str = "https://ours.example/b.tar.gz";
 
+/// The other one, and where it's from.
+fn other(id: &str) -> (&'static str, &'static str) {
+    match id {
+        "aa" => ("bb", B),
+        _ => ("aa", OURS),
+    }
+}
+
 impl Package {
     fn pack(&self) -> Vec<u8> {
+        let (id, from) = other(self.id);
         let uses = self.uses.map(|v| Uses {
-            id: "bb".into(),
-            from: Some(B.into()),
+            id: id.into(),
+            from: Some(from.into()),
             version: Some(v.into()),
             optional: false,
         });
@@ -195,22 +204,10 @@ struct Saved {
 }
 
 fn host(dir: &Path, fake: &Fake) -> Arc<Modules> {
+    let mut place = Place::new(dir.to_owned());
+    place.fake = fake.clone();
     let modules = Arc::new_cyclic(|host| Modules {
-        shared: Arc::new(Shared {
-            place: Place {
-                dir: dir.to_owned(),
-                fake: fake.clone(),
-            },
-            backend: Default::default(),
-            cfg: Default::default(),
-            events: broadcast::channel(16).0,
-            transfers: Default::default(),
-            node: Default::default(),
-            reachable: Default::default(),
-            changers: Default::default(),
-            host: host.clone(),
-            shut: watch::channel(false).1,
-        }),
+        shared: Arc::new(Shared::alone(place, host.clone())),
         identity: Identity::generate(),
         built_in: Vec::new(),
         bundled: None,
@@ -453,7 +450,8 @@ fn may(m: &Manifest) -> BTreeSet<String> {
 impl Package {
     fn wants(&self) -> BTreeSet<String> {
         let mut wants: BTreeSet<String> = self.needs.iter().map(|n| n.says().into()).collect();
-        wants.extend(self.uses.map(|_| "Use the module “bb”".into()));
+        let id = other(self.id).0;
+        wants.extend(self.uses.map(|_| format!("Use the module “{id}”")));
         wants
     }
 }
@@ -473,9 +471,17 @@ fn suits(is: &str, wanted: &str) -> bool {
     is.0 == wanted.0 && is >= wanted
 }
 
+/// They need each other, so that neither could be removed.
+fn in_a_circle<'a>(uses: impl Iterator<Item = (&'a str, bool)>) -> bool {
+    uses.filter(|(_, uses)| *uses).count() > 1
+}
+
 /// In every state.
 fn always(w: &World) {
     let now = w.views();
+    assert!(!in_a_circle(
+        now.iter().map(|(id, m)| (&**id, m.uses.is_some()))
+    ));
     for (id, m) in &now {
         let who = (id.clone(), m.from.clone());
         // It does only what the user said yes to, for this module from there.
@@ -571,10 +577,15 @@ async fn act(w: &mut World, what: Do) {
                 let new = uses.and_then(|u| Some((there(&u.id)?, u.version.as_ref()?)));
                 new.is_none_or(|(new, wanted)| suits(new.version, wanted))
             });
-            if then == before && suit {
+            let stay = before.iter().filter(|(id, _)| there(id).is_none());
+            let stay = stay.map(|(id, m)| (&**id, m.uses.is_some()));
+            let all = stay.chain(new.iter().map(|p| (p.id, p.uses.is_some())));
+            let circle = in_a_circle(all);
+            if then == before && suit && !circle {
                 assert!(did.is_ok(), "nothing has changed: {did:?}");
             }
             if did.is_ok() {
+                assert!(!circle, "neither could be removed");
                 assert!(suit, "what stays can't use it");
                 w.ghost.yes(&before, &new);
                 for p in &new {
@@ -617,21 +628,28 @@ async fn act(w: &mut World, what: Do) {
                 let who = (id.to_string(), was.from.clone());
                 let may = w.ghost.allowed.get(&who).cloned().unwrap_or_default();
                 let may = w.ghost.trusted.contains(&who) || new.wants().is_subset(&may);
-                let has = new.uses.is_none_or(|v| {
-                    let b = before.get("bb").filter(|b| b.may.is_some());
-                    b.is_some_and(|b| suits(&b.version, v))
-                });
+                let (other, its) = other(id);
+                let there = before.get(other).filter(|b| b.may.is_some());
+                let has = new
+                    .uses
+                    .is_none_or(|v| there.is_some_and(|b| suits(&b.version, v)));
                 // It's installed, or the user knows of it, unless what it needs
                 // is nowhere.
-                let published = new.uses.map(|v| (newest(w, B).unwrap().version, v));
-                let possible = has || published.is_some_and(|(b, v)| suits(b, v));
+                let published = new.uses.map(|v| (newest(w, its).unwrap(), v));
+                let back = |b: Option<bool>| new.uses.is_some() && b == Some(true);
+                let circle = match has {
+                    true => back(there.map(|b| b.uses.is_some())),
+                    false => back(published.map(|(b, _)| b.uses.is_some())),
+                };
+                let possible = has || published.is_some_and(|(b, v)| suits(b.version, v));
+                let possible = possible && !circle;
                 let told = m.newer.as_deref() == Some(new.version);
                 let fine = !newer || m.version == new.version || told || !possible;
                 assert!(fine, "{did:?}");
                 let users = before.values().filter_map(|m| m.uses.as_ref());
                 let mut users = users.filter(|u| u.id == id);
                 let suit = users.all(|u| suits(new.version, u.version.as_ref().unwrap()));
-                if newer && may && has && suit {
+                if newer && may && has && suit && !circle {
                     assert_eq!(m.version, new.version, "{did:?}");
                 }
             }
@@ -999,6 +1017,18 @@ const NEWER: &[&[Package]] = &[
     &[b(B, "1.0", &[]), b(B, "1.1", &[Need::Internet])],
 ];
 
+/// One that's needed, and comes to need the first one in turn.
+const EACH_OTHER: &[&[Package]] = &[
+    &[a("1.0", &[], Some("1.0")), a("1.1", &[], None)],
+    &[
+        b(B, "1.0", &[]),
+        Package {
+            uses: Some("1.0"),
+            ..b(B, "1.1", &[])
+        },
+    ],
+];
+
 /// One whose maker goes back to an older version of what it uses, as does the
 /// maker of that.
 const BACK: &[&[Package]] = &[
@@ -1068,4 +1098,5 @@ fn newer() {
     ];
     explore(NEWER, &what, true);
     explore(BACK, &what, false);
+    explore(EACH_OTHER, &what, false);
 }

@@ -19,7 +19,7 @@ use fileshare_core::{
         change::{About, Changers, Named},
         events, Event, TransferSummary,
     },
-    manifest::{hidden, TransferId},
+    manifest::{hidden, shown_text, TransferId},
     store::Status,
     transport::Address,
     wire::Role,
@@ -57,10 +57,13 @@ mod wasm;
 
 #[cfg(test)]
 mod ideal;
+#[cfg(test)]
+mod liar;
 
 use change::{Changing, Made};
 use choice::{Choice, Chosen, Place};
 use desk::Desk;
+use files::Leave;
 
 /// How long a module has to finish up when told to stop.
 const STOP_WITHIN: Duration = Duration::from_secs(3);
@@ -73,7 +76,25 @@ const TICK: Duration = Duration::from_secs(2);
 const RESTART_AFTER: Duration = Duration::from_secs(1);
 const RESTART_AFTER_MAX: Duration = Duration::from_secs(300);
 
-type Transfers = HashMap<TransferId, (String, Option<TransferSummary>)>;
+/// A module's own transfer.
+struct Its {
+    module: String,
+    /// None once the user removed it: word of it may still be on its way.
+    summary: Option<TransferSummary>,
+    /// What of the user's it has for it.
+    leave: Vec<Leave>,
+}
+
+/// So many are remembered of each module.
+const MOST_TRANSFERS: usize = 10_000;
+/// A module may say something about itself this often in ten seconds, and so
+/// much at once.
+const MOST_SAID: u32 = 5;
+const LONGEST: usize = 500;
+/// How often to see whether a module still answers, and how often it may miss
+/// that.
+const ASK_EVERY: Duration = Duration::from_secs(30);
+const MISSES: u32 = 2;
 
 /// What the running modules share.
 struct Shared {
@@ -81,9 +102,8 @@ struct Shared {
     backend: BackendSlot,
     cfg: Arc<RwLock<DaemonConfig>>,
     events: broadcast::Sender<Event>,
-    /// Every transfer the modules told of, with the module's id. No summary
-    /// once the user removed it: word of it may still be on its way.
-    transfers: Mutex<Transfers>,
+    /// Every transfer the modules told of.
+    transfers: Mutex<HashMap<TransferId, Its>>,
     node: NodeSlot,
     /// Where this device can be reached through each.
     reachable: Mutex<HashMap<String, Vec<Address>>>,
@@ -105,6 +125,8 @@ struct Live {
     /// Of one that has only the files it's given.
     desk: Option<Arc<Desk>>,
     uses: Mutex<Uses>,
+    /// What it said about itself: since when, and how often.
+    said: Mutex<Option<(Instant, u32)>>,
 }
 
 /// How it's used for transfers that aren't its own.
@@ -115,12 +137,51 @@ struct Uses {
 }
 
 impl Live {
-    /// Let it use something of the user's. Where that is, as it sees it.
-    fn give(&self, path: &Path, write: bool) -> Result<PathBuf> {
+    /// Let it use something of the user's, for as long as the second is there.
+    /// The first is where that is, as it sees it.
+    fn give(&self, path: &Path, write: bool) -> Result<(PathBuf, Option<Leave>)> {
         Ok(match &self.desk {
-            Some(desk) => desk.files.allow(path, write)?,
-            None => std::path::absolute(path)?,
+            Some(desk) => {
+                let (at, leave) = desk.files.allow(path, write)?;
+                (at, Some(leave))
+            }
+            None => (std::path::absolute(path)?, None),
         })
+    }
+
+    /// The same for all of these.
+    fn give_all(&self, paths: &[PathBuf], write: bool) -> Result<(Vec<PathBuf>, Vec<Leave>)> {
+        let given = paths.iter().map(|p| self.give(p, write));
+        let given = given.collect::<Result<Vec<_>>>()?;
+        let (at, leave): (_, Vec<_>) = given.into_iter().unzip();
+        Ok((at, leave.into_iter().flatten().collect()))
+    }
+
+    /// Returns once it doesn't answer any more. One that works on files may
+    /// take its time.
+    async fn hangs(&self) {
+        let mut missed = 0;
+        while missed < MISSES {
+            tokio::time::sleep(ASK_EVERY).await;
+            let busy = || self.uses.lock().unwrap().now > 0;
+            if busy() {
+                continue;
+            }
+            match self.call::<View>(module::VIEW, ()).await {
+                Err(IpcError::Timeout) if !busy() => missed += 1,
+                _ => missed = 0,
+            }
+        }
+    }
+
+    /// Whether it can say one more thing about itself now.
+    fn may_say(&self) -> bool {
+        let mut said = self.said.lock().unwrap();
+        let (since, times) = (*said)
+            .filter(|(since, _)| since.elapsed() < Duration::from_secs(10))
+            .unwrap_or((Instant::now(), 0));
+        *said = Some((since, times + 1));
+        times < MOST_SAID
     }
 }
 
@@ -307,10 +368,10 @@ impl Modules {
             uses.now > 0 || uses.last.is_some_and(|t| t.elapsed() < STILL_USED)
         });
         let all = self.shared.transfers.lock().unwrap();
-        let mut its = all.values().filter(|(m, _)| *m == module.id);
+        let mut its = all.values().filter(|its| its.module == module.id);
         let runs =
             |t: &TransferSummary| !t.status.is_terminal() && t.status != Status::AwaitingDecision;
-        if of_others || its.any(|(_, t)| t.as_ref().is_some_and(runs)) {
+        if of_others || its.any(|its| its.summary.as_ref().is_some_and(runs)) {
             let why = "is busy with files. Try again when that's done.";
             return Err(IpcError::Protocol(format!("{} {why}", module.name)));
         }
@@ -343,7 +404,7 @@ impl Modules {
         }
     }
 
-    /// Note something for a module. That's called with `fetched` held.
+    /// Note something for a module.
     fn chose(&self, id: &str, choose: impl FnOnce(&mut Choice)) -> Result<Choice> {
         let mut now = Choice::default();
         self.shared.place.change(|all| {
@@ -474,8 +535,9 @@ impl Shared {
         about: &Manifest,
         chosen: &Chosen,
         desk: Option<&Desk>,
-    ) -> Result<ModuleSettings> {
+    ) -> Result<(ModuleSettings, Vec<Leave>)> {
         let mut s = self.settings();
+        let mut leave = Vec::new();
         if about.needs.contains(&Need::Folders) {
             s.folders = chosen.read().unwrap().folders.clone();
         }
@@ -486,16 +548,20 @@ impl Shared {
             s.download_dir = match about.can(Capability::Receive) {
                 true => {
                     std::fs::create_dir_all(&s.download_dir)?;
-                    desk.files.allow(&s.download_dir, true)?
+                    let (at, may) = desk.files.allow(&s.download_dir, true)?;
+                    leave.push(may);
+                    at
                 }
                 // The others have no business there.
                 false => PathBuf::new(),
             };
             // One may be on a disk that isn't there now.
             let folders = s.folders.iter().map(|f| desk.files.allow(f, true));
-            s.folders = folders.filter_map(std::io::Result::ok).collect();
+            let (at, may): (_, Vec<_>) = folders.filter_map(std::io::Result::ok).unzip();
+            s.folders = at;
+            leave.extend(may);
         }
-        Ok(s)
+        Ok((s, leave))
     }
 
     /// Tell others that this device can be reached there through `module`.
@@ -519,8 +585,27 @@ impl Shared {
     }
 
     fn known(&self, id: TransferId) -> Option<(String, TransferSummary)> {
-        let (module, summary) = self.transfers.lock().unwrap().get(&id)?.clone();
-        Some((module, summary?))
+        let all = self.transfers.lock().unwrap();
+        let its = all.get(&id)?;
+        Some((its.module.clone(), its.summary.clone()?))
+    }
+
+    /// Forget the oldest transfer of a module that has too many.
+    fn make_room(&self, all: &mut HashMap<TransferId, Its>, module: &str) {
+        let its = all.iter().filter(|(_, its)| its.module == module);
+        if its.clone().count() < MOST_TRANSFERS {
+            return;
+        }
+        let over = |its: &Its| {
+            let t = its.summary.as_ref()?;
+            Some((!t.status.is_terminal(), t.created_at))
+        };
+        let oldest = its.min_by_key(|(_, its)| over(its)).map(|(id, _)| *id);
+        if let Some(id) = oldest {
+            if all.remove(&id).is_some_and(|its| its.summary.is_some()) {
+                let _ = self.events.send(Event::removed(id));
+            }
+        }
     }
 
     /// Files came in through a module: others may change them now.
@@ -559,7 +644,7 @@ impl Shared {
                 return;
             }
             let mut known = me.transfers.lock().unwrap();
-            if let Some((_, Some(t))) = known.get_mut(&t.id) {
+            if let Some(t) = known.get_mut(&t.id).and_then(|its| its.summary.as_mut()) {
                 for ((i, ..), at) in all.iter().zip(now) {
                     t.files[*i].destination = Some(at);
                 }
@@ -570,19 +655,16 @@ impl Shared {
         });
     }
 
-    /// Something happened to a transfer of `module`.
-    fn saw(self: &Arc<Self>, module: &str, mut ev: Event) {
-        // Added modules have a way of their own to write paths on Windows.
-        let outside = |p: &mut PathBuf| *p = files::outside(p);
-        match &mut ev {
-            Event::OfferReceived { transfer } | Event::TransferUpdated { transfer } => {
-                let files = transfer.files.iter_mut();
-                let kept = files.filter_map(|f| f.destination.as_mut());
-                kept.chain(&mut transfer.dest_dir).for_each(outside);
-            }
-            Event::FileCompleted { path, .. } => outside(path),
-            _ => {}
-        }
+    /// Something happened to a transfer of the module `about`, it says. If it
+    /// has a desk, it was added, and may be anyone's.
+    fn saw(self: &Arc<Self>, about: &Manifest, desk: Option<&Desk>, mut ev: Event) {
+        let module = about.id.as_str();
+        // A file it received is where it may put one. Others open it there, and
+        // may be let change it.
+        let put = |at: &Path| {
+            let may = desk.is_none_or(|d| d.files.real(at, true).is_ok());
+            may.then(|| files::outside(at))
+        };
         let mut all = self.transfers.lock().unwrap();
         match &mut ev {
             Event::OfferReceived { transfer } | Event::TransferUpdated { transfer } => {
@@ -592,31 +674,55 @@ impl Shared {
                     tracing::warn!(module, id = %transfer.id, "told of a transfer that isn't its own");
                     return;
                 }
-                let known = all
-                    .entry(transfer.id)
-                    .or_insert_with(|| (module.to_string(), Some(transfer.clone())));
-                let (of, Some(summary)) = known else {
+                let known = all.get(&transfer.id).and_then(|its| its.summary.as_ref());
+                let file = |i: usize| known?.files.get(i)?.destination.as_ref();
+                // Once it's done, it may be let in there no longer.
+                let there = |at: &mut Option<PathBuf>, known: Option<&PathBuf>| {
+                    let same = |at: &PathBuf| known.filter(|k| **k == files::outside(at)).cloned();
+                    *at = at.take().and_then(|at| same(&at).or_else(|| put(&at)));
+                };
+                for (i, f) in transfer.files.iter_mut().enumerate() {
+                    there(&mut f.destination, file(i));
+                }
+                there(
+                    &mut transfer.dest_dir,
+                    known.and_then(|t| t.dest_dir.as_ref()),
+                );
+                if !all.contains_key(&transfer.id) {
+                    self.make_room(&mut all, module);
+                }
+                let its = all.entry(transfer.id).or_insert_with(|| Its {
+                    module: module.into(),
+                    summary: Some(transfer.clone()),
+                    leave: Vec::new(),
+                });
+                let Some(summary) = its.summary.as_mut().filter(|_| its.module == module) else {
                     return;
                 };
-                if of != module {
-                    return;
-                }
                 let before = std::mem::replace(summary, transfer.clone());
+                its.settle();
                 if (transfer.role, &transfer.status) == (Role::Receiver, &Status::Completed)
                     && before.status != Status::Completed
                 {
                     self.received(transfer.clone());
                 }
             }
-            Event::Warning { id: None, .. } => {}
+            Event::Warning {
+                id: None,
+                peer,
+                message,
+            } => {
+                *peer = None;
+                *message = format!("{}: {}", about.name, said(message));
+            }
             ev => {
                 // Of its own transfers; the rest isn't for a module to say.
                 let its = ev.transfer().and_then(|id| all.get_mut(&id));
-                let Some((_, summary)) = its.filter(|(of, _)| of == module) else {
+                let Some(its) = its.filter(|its| its.module == module) else {
                     return;
                 };
-                let shown = summary.is_some();
-                match (ev, summary) {
+                let shown = its.summary.is_some();
+                match (ev, &mut its.summary) {
                     // The module may show it again later.
                     (Event::TransferRemoved { id, as_of }, _) => {
                         *as_of = events::now();
@@ -633,6 +739,14 @@ impl Shared {
                         summary.bytes_done = *bytes_done;
                         summary.bytes_total = *bytes_total;
                     }
+                    (Event::FileCompleted { path, .. }, _) => match put(path) {
+                        Some(there) => *path = there,
+                        None => return,
+                    },
+                    (Event::Warning { peer, message, .. }, _) => {
+                        *peer = None;
+                        *message = said(message);
+                    }
                     _ => {}
                 }
                 if !shown {
@@ -646,8 +760,13 @@ impl Shared {
     /// The module stopped: so did its transfers.
     fn fail(&self, module: &str, reason: &str) {
         let mut all = self.transfers.lock().unwrap();
-        let its = all.values_mut().filter(|(p, _)| p == module);
-        for summary in its.filter_map(|(_, s)| s.as_mut()) {
+        let its = all.values_mut().filter(|its| its.module == module);
+        for its in its {
+            // None of it is any use to the next one that runs.
+            its.leave.clear();
+            let Some(summary) = &mut its.summary else {
+                continue;
+            };
             if summary.status.is_terminal() {
                 continue;
             }
@@ -662,9 +781,33 @@ impl Shared {
 
     fn forget(&self, module: &str) {
         let mut all = self.transfers.lock().unwrap();
-        let its = all.values_mut().filter(|(p, _)| p == module);
-        its.for_each(|(_, summary)| *summary = None);
+        for (id, its) in all.iter_mut().filter(|(_, its)| its.module == module) {
+            if its.summary.take().is_some() {
+                let _ = self.events.send(Event::removed(*id));
+            }
+        }
     }
+}
+
+impl Its {
+    /// It needs nothing of the user's any more, once it's over. One that
+    /// failed may be tried again.
+    fn settle(&mut self) {
+        let status = self.summary.as_ref().map(|t| &t.status);
+        if status.is_none_or(|s| s.is_terminal() && !matches!(s, Status::Failed { .. })) {
+            self.leave.clear();
+        }
+    }
+}
+
+/// What a module says, fit to show.
+fn said(text: &str) -> String {
+    let mut text = shown_text(text);
+    if let Some((end, _)) = text.char_indices().nth(LONGEST) {
+        text.truncate(end);
+        text.push('…');
+    }
+    text
 }
 
 /// Make what a module says of a transfer fit to show: the user must be able
@@ -679,6 +822,14 @@ fn all_its_own(module: &str, t: &mut TransferSummary) -> bool {
         .chain(&mut t.peer_name)
         .chain([&mut t.peer_fingerprint]);
     names.for_each(|n| n.retain(|c| !hidden(c)));
+    let why = match &mut t.status {
+        Status::Rejected { reason } | Status::Cancelled { reason, .. } => Some(reason),
+        Status::Failed { reason } => Some(reason),
+        _ => None,
+    };
+    let texts = why.into_iter().chain(&mut t.message);
+    let texts = texts.chain(&mut t.paused_reason);
+    texts.for_each(|text| *text = said(text));
     t.peer_fingerprint.starts_with(&format!("{module}://"))
 }
 
@@ -732,9 +883,16 @@ async fn ended(running: Option<running::Running>) -> String {
             return how;
         }
         running.end();
-        return running.ended().await;
+        return stopped(running).await;
     }
     "it closed the connection".into()
+}
+
+/// Wait until one that was ended is gone, but not for one that's in the middle
+/// of something with a disk that doesn't answer. It ends once that does.
+async fn stopped(mut running: running::Running) -> String {
+    let how = timeout(STOP_WITHIN, running.ended()).await;
+    how.unwrap_or_else(|_| "it was stopped".into())
 }
 
 /// Start a module that's a program of its own, from its package or compiled
@@ -783,12 +941,11 @@ async fn start(
         () = stop => Ok(None),
     };
     running.end();
-    running.ended().await;
+    stopped(running).await;
     started
 }
 
-/// `None` when told to stop, else how it ended. It's gone by then, and its
-/// files are free.
+/// `None` when told to stop, else how it ended.
 async fn run_once(
     shared: &Arc<Shared>,
     manifest: &Manifest,
@@ -836,7 +993,7 @@ async fn attend(
     let id = &manifest.id;
     let (tx, mut events) = broadcast::channel(4096);
     let mut told = shared.settings();
-    let first = shared.settings_for(manifest, chosen, desk.as_deref())?;
+    let (first, mut leave) = shared.settings_for(manifest, chosen, desk.as_deref())?;
     let link = tokio::select! {
         _ = stop.as_mut() => return Ok(true),
         link = GuestLink::open(stream, tx, manifest, &first) => match link {
@@ -850,9 +1007,13 @@ async fn attend(
         link,
         desk,
         uses: Mutex::default(),
+        said: Mutex::default(),
     });
     let does = manifest.changes();
-    let _part = Changing::start(shared, id, does, link.clone(), chosen.clone()).await?;
+    let _part = tokio::select! {
+        _ = stop.as_mut() => return Ok(true),
+        part = Changing::start(shared, id, does, link.clone(), chosen.clone()) => part?,
+    };
     *slot.lock().unwrap() = Slot {
         live: Some(link.clone()),
         problem: None,
@@ -863,26 +1024,38 @@ async fn attend(
             tokio::spawn(async move { node.announce().await });
         }
     }
-    let mut tick = tokio::time::interval(TICK);
+    // Asked next to listening to it, as it may not answer.
+    let kept_up = async {
+        let mut tick = tokio::time::interval(TICK);
+        loop {
+            tick.tick().await;
+            let now = shared.settings();
+            if now != told {
+                let (settings, new) =
+                    shared.settings_for(manifest, chosen, link.desk.as_deref())?;
+                link.call::<bool>(module::CONFIGURE, settings).await?;
+                // It has no business with what it had before.
+                leave = new;
+                told = now;
+            }
+        }
+    };
+    let mut kept_up = std::pin::pin!(kept_up);
+    let mut hangs = std::pin::pin!(link.hangs());
     loop {
         tokio::select! {
             // What it still said comes before its end.
             biased;
             ev = Event::next(&mut events) => match ev {
                 Some(Event::Missed) => tracing::warn!(module = id, "missed some events"),
-                Some(ev) => shared.saw(id, ev),
+                Some(Event::Warning { id: None, .. }) if !link.may_say() => {}
+                Some(ev) => shared.saw(manifest, link.desk.as_deref(), ev),
                 None => return Ok(false),
             },
             _ = stop.as_mut() => return Ok(true),
             _ = link.closed() => return Ok(false),
-            _ = tick.tick() => {
-                let now = shared.settings();
-                if now != told {
-                    let settings = shared.settings_for(manifest, chosen, link.desk.as_deref())?;
-                    link.call::<bool>(module::CONFIGURE, settings).await?;
-                    told = now;
-                }
-            }
+            why = &mut kept_up => return why,
+            () = &mut hangs => return Err(IpcError::Protocol("it didn't answer any more".into())),
         }
     }
 }
@@ -908,7 +1081,7 @@ impl TransferBridge for Modules {
 
     async fn list(&self) -> Result<Vec<TransferSummary>> {
         let all = self.shared.transfers.lock().unwrap();
-        Ok(all.values().filter_map(|(_, s)| s.clone()).collect())
+        Ok(all.values().filter_map(|its| its.summary.clone()).collect())
     }
 
     async fn get(&self, id: TransferId) -> Result<TransferSummary> {
@@ -933,10 +1106,10 @@ impl TransferBridge for Modules {
         let downloads = self.shared.settings().download_dir;
         let (paths, made) = change::change_first(&self.shared.changers, &p, &downloads).await?;
         let link = self.link(&module)?;
-        let paths = paths.iter().map(|p| link.give(p, false));
+        let (paths, leave) = link.give_all(&paths, false)?;
         let params = SendParams {
             to: p.to,
-            paths: paths.collect::<Result<_>>()?,
+            paths,
             ..SendParams::default()
         };
         let mut sent: TransferSummary = link.call(methods::SEND, params).await?;
@@ -951,7 +1124,16 @@ impl TransferBridge for Modules {
         }
         // Unless word of it was faster.
         let mut all = self.shared.transfers.lock().unwrap();
-        all.entry(id).or_insert_with(|| (module, Some(sent)));
+        if !all.contains_key(&id) {
+            self.shared.make_room(&mut all, &module);
+        }
+        let its = all.entry(id).or_insert_with(|| Its {
+            module,
+            summary: Some(sent),
+            leave: Vec::new(),
+        });
+        its.leave = leave;
+        its.settle();
         Ok(id)
     }
 
@@ -961,10 +1143,16 @@ impl TransferBridge for Modules {
             std::fs::create_dir_all(&d)?;
             link.give(&d, true)
         });
+        let (dest_dir, leave) = dest.transpose()?.unzip();
+        // Before it's told: the first file may be there before the answer.
+        let leave = leave.flatten().into_iter();
+        let hold = |its: &mut Its| its.leave.extend(leave);
+        let held = self.shared.transfers.lock().unwrap().get_mut(&id).map(hold);
+        held.ok_or_else(|| not_found(id))?;
         let params = AcceptParams {
             id,
             files: None,
-            dest_dir: dest.transpose()?,
+            dest_dir,
         };
         link.call::<bool>(methods::ACCEPT, params).await?;
         Ok(())
@@ -1006,8 +1194,11 @@ impl TransferBridge for Modules {
             _ => {}
         }
         let mut all = self.shared.transfers.lock().unwrap();
-        if all.get_mut(&id).and_then(|(_, s)| s.take()).is_some() {
-            let _ = self.shared.events.send(Event::removed(id));
+        if let Some(its) = all.get_mut(&id) {
+            if its.summary.take().is_some() {
+                let _ = self.shared.events.send(Event::removed(id));
+            }
+            its.settle();
         }
         Ok(())
     }
@@ -1074,6 +1265,12 @@ impl MethodHandler for Modules {
                 let new: Choose = params(p)?;
                 if new.folders.iter().flatten().any(|f| !f.is_dir()) {
                     return Err(IpcError::InvalidParams("That isn't a folder.".into()));
+                }
+                if let (Some(always), None, None) = (new.always, new.trusted, &new.folders) {
+                    // Nothing has to stop or start for that.
+                    self.running(&new.id)?;
+                    self.chose(&new.id, |c| c.always = always)?;
+                    return Ok(serde_json::Value::Null);
                 }
                 let choose = |c: &mut Choice| {
                     c.trusted = new.trusted.unwrap_or(c.trusted);
@@ -1173,6 +1370,25 @@ impl MethodHandler for Modules {
 }
 
 #[cfg(test)]
+impl Shared {
+    /// Without the rest of FileShare.
+    fn alone(place: Place, host: Weak<Modules>) -> Self {
+        Self {
+            place,
+            backend: Default::default(),
+            cfg: Default::default(),
+            events: broadcast::channel(16).0,
+            transfers: Default::default(),
+            node: Default::default(),
+            reachable: Default::default(),
+            changers: Default::default(),
+            host,
+            shut: watch::channel(false).1,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1184,19 +1400,9 @@ mod tests {
     #[tokio::test]
     async fn modules_speak_only_of_their_own_transfers() {
         let friend = Identity::generate().peer_id();
-        let events = broadcast::channel(16).0;
-        let shared = Arc::new(Shared {
-            place: Default::default(),
-            backend: Default::default(),
-            cfg: Default::default(),
-            events: events.clone(),
-            transfers: Default::default(),
-            node: Default::default(),
-            reachable: Default::default(),
-            changers: Default::default(),
-            host: Weak::new(),
-            shut: watch::channel(false).1,
-        });
+        let shared = Arc::new(Shared::alone(Place::default(), Weak::new()));
+        let events = shared.events.clone();
+        let about = |id: &str| liar::about(id);
         let known = ledger::Ledger::new("x://");
         let files = vec![ledger::file(0, "a\u{202e}gpj.exe", 9, None)];
         let (id, _decide) = known.offer("me", Some("A\u{202e}nn"), None, files);
@@ -1266,11 +1472,14 @@ mod tests {
                 let before = shared.known(id).map(|(_, t)| format!("{t:?}"));
                 let Some(said) = says.get(step / 2) else {
                     let mut all = shared.transfers.lock().unwrap();
-                    off |= all.get_mut(&id).and_then(|(_, t)| t.take()).is_some();
+                    off |= all
+                        .get_mut(&id)
+                        .and_then(|its| its.summary.take())
+                        .is_some();
                     continue;
                 };
                 let module = ["a", "b"][step % 2];
-                shared.saw(module, said.clone());
+                shared.saw(&about(module), None, said.clone());
                 let now = shared.known(id);
                 let told = std::iter::from_fn(|| heard.try_recv().ok()).count();
                 if owner.is_some_and(|o| o != module) {

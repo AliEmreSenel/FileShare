@@ -93,7 +93,7 @@ impl Conn {
                 )
                 .await
                 .map_err(|_| IpcError::Timeout)??;
-                Ok(Self::start(stream, events_tx.clone()))
+                Ok(Self::start(stream, events_tx.clone(), MAX_IPC_LINE_BYTES))
             }
             #[cfg(not(unix))]
             Endpoint::Unix(p) => Err(IpcError::InvalidParams(format!(
@@ -116,7 +116,7 @@ impl Conn {
                         Err(e) => return Err(IpcError::Io(e)),
                     }
                 };
-                Ok(Self::start(stream, events_tx.clone()))
+                Ok(Self::start(stream, events_tx.clone(), MAX_IPC_LINE_BYTES))
             }
             #[cfg(not(windows))]
             Endpoint::Pipe(p) => Err(IpcError::InvalidParams(format!(
@@ -125,7 +125,8 @@ impl Conn {
         }
     }
 
-    pub(crate) fn start<S>(stream: S, events_tx: broadcast::Sender<Event>) -> Self
+    /// `longest` is how long a line from there may be.
+    pub(crate) fn start<S>(stream: S, events_tx: broadcast::Sender<Event>, longest: usize) -> Self
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -152,7 +153,7 @@ impl Conn {
         let reader_task = tokio::spawn(async move {
             let mut reader = BufReader::new(rd);
             loop {
-                match read_line_limited(&mut reader, MAX_IPC_LINE_BYTES).await {
+                match read_line_limited(&mut reader, longest).await {
                     Ok(Some(line)) => {
                         if line.trim().is_empty() {
                             continue;
@@ -209,12 +210,12 @@ impl Conn {
         let json = serde_json::to_string(&RpcRequest::new(id.clone(), method, params))?;
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id.clone(), tx);
-        if self.out_tx.send(json).await.is_err() {
-            self.pending.lock().unwrap().remove(&id);
-            return Err(IpcError::Closed);
-        }
+        // Also if nobody waits for the answer any more.
+        let _asked = Asked(&self.pending, &id);
         let mut closed = self.closed.clone();
         let answer = async {
+            // One that doesn't listen has no more room for questions.
+            self.out_tx.send(json).await.ok()?;
             tokio::select! {
                 biased;
                 r = rx => r.ok(),
@@ -229,11 +230,16 @@ impl Conn {
                 message: err.message,
             }),
             Ok(None) => Err(IpcError::Closed),
-            Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
-                Err(IpcError::Timeout)
-            }
+            Err(_) => Err(IpcError::Timeout),
         }
+    }
+}
+
+struct Asked<'a>(&'a PendingMap, &'a RpcId);
+
+impl Drop for Asked<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(self.1);
     }
 }
 
@@ -287,7 +293,7 @@ impl IpcBackend {
     /// Talk to the daemon over a connection made elsewhere.
     pub fn over(stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Self {
         let (events_tx, _) = broadcast::channel(4096);
-        let conn = Conn::start(stream, events_tx.clone());
+        let conn = Conn::start(stream, events_tx.clone(), MAX_IPC_LINE_BYTES);
         let nowhere = Endpoint::unix(PathBuf::new());
         Self::with(conn, nowhere, IpcClientConfig::default(), events_tx)
     }

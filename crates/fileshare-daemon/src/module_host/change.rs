@@ -178,15 +178,18 @@ impl Changer for Changing {
         // Where each is, by how the module sees it.
         let mut real = HashMap::new();
         let mut given = Vec::new();
+        let mut leave = Vec::new();
         for f in files {
-            let path = self.live.give(&f.path, false).map_err(error)?;
+            let (path, may) = self.live.give(&f.path, false).map_err(error)?;
+            leave.push(may);
             real.insert(path.clone(), f.path);
             given.push(Named { name: f.rel, path });
         }
+        let (at, _may) = self.live.give(out, true).map_err(error)?;
         let what = Prepare {
             about: about.clone(),
             files: given,
-            out: self.live.give(out, true).map_err(error)?,
+            out: at,
         };
         let new: Vec<Named> = self.work(about.id, module::PREPARE, what).await?;
         let back = |f: Named| SourceFile {
@@ -199,15 +202,18 @@ impl Changer for Changing {
     async fn after(&self, about: &About, files: Vec<PathBuf>, out: &Path) -> Result<Vec<PathBuf>> {
         let mut real = HashMap::new();
         let mut given = Vec::new();
+        let mut leave = Vec::new();
         for f in files {
-            let path = self.live.give(&f, true).map_err(error)?;
+            let (path, may) = self.live.give(&f, true).map_err(error)?;
+            leave.push(may);
             real.insert(path.clone(), f);
             given.push(path);
         }
+        let (at, _may) = self.live.give(out, true).map_err(error)?;
         let what = Finish {
             about: about.clone(),
             files: given,
-            out: self.live.give(out, true).map_err(error)?,
+            out: at,
         };
         let new: Vec<PathBuf> = self.work(about.id, module::FINISH, what).await?;
         let back = |f: &PathBuf| (real.get(f).cloned()).unwrap_or_else(|| files::outside(f));
@@ -232,7 +238,7 @@ impl Changer for Changing {
         self.ask(ChunkCall::Read, chunk).await
     }
     async fn stored(&self, file: &Path, chunks: &[(u64, u32, Hash)]) -> Result<()> {
-        let path = self.live.give(file, false).map_err(error)?;
+        let (path, _may) = self.live.give(file, false).map_err(error)?;
         let what = ChunkCall::Stored { path };
         self.ask(what, &chunks::list(chunks)).await.map(drop)
     }

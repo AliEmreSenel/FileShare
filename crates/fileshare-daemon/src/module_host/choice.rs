@@ -17,7 +17,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
     time::Instant,
 };
 
@@ -151,6 +151,8 @@ pub fn look_again(all: &mut All) {
 #[derive(Clone, Default)]
 pub struct Place {
     pub dir: PathBuf,
+    /// One changes the file at a time.
+    writing: Arc<Mutex<()>>,
     /// What a test has in the place of a real disk and the internet.
     #[cfg(test)]
     pub fake: super::ideal::Fake,
@@ -160,6 +162,7 @@ impl Place {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             dir,
+            writing: Arc::default(),
             #[cfg(test)]
             fake: Default::default(),
         }
@@ -198,6 +201,7 @@ impl Place {
     }
 
     pub fn change(&self, change: impl FnOnce(&mut All)) -> Result<()> {
+        let _writing = self.writing.lock().unwrap();
         let mut all = self.all()?;
         change(&mut all);
         let text = serde_json::to_vec_pretty(&all)?;

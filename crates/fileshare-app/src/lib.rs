@@ -939,12 +939,21 @@ mod tests {
         let received = custom_dest.join("hello.txt").display().to_string();
         let id = bob_svc.list_transfers().await.unwrap()[0].id.to_string();
         assert_eq!(
-            bob_svc.received_path(id.clone(), received.clone()).await.unwrap(),
+            bob_svc
+                .received_path(id.clone(), received.clone())
+                .await
+                .unwrap(),
             custom_dest.join("hello.txt")
         );
-        assert!(bob_svc.received_path(id.clone(), "/etc/passwd".into()).await.is_err());
+        assert!(bob_svc
+            .received_path(id.clone(), "/etc/passwd".into())
+            .await
+            .is_err());
         assert!(
-            alice_svc.received_path(id.clone(), received.clone()).await.is_err(),
+            alice_svc
+                .received_path(id.clone(), received.clone())
+                .await
+                .is_err(),
             "the sender didn't receive it"
         );
 

@@ -1,8 +1,11 @@
 //! The files a module sees. Everything has its usual path, but only what the
 //! user picked is there: the files a module is told to send, and the folders
-//! it's told to save to. They're added while it runs, which WASI has no way
-//! to do, so here a folder that stands for the whole disk looks up who may go
-//! where.
+//! it's told to save to, for as long as it has to do with them. They come and
+//! go while it runs, which WASI has no way to do, so here a folder that stands
+//! for the whole disk looks up who may go where.
+//!
+//! FileShare follows links, and looks at what a module made more than once. So
+//! modules make none, and don't move any: what a path was found to be, it is.
 
 use super::wasm::State;
 use std::{
@@ -10,8 +13,8 @@ use std::{
     fs, io,
     path::{Component, Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
     },
 };
 use wasmtime::{
@@ -24,8 +27,8 @@ use wasmtime_wasi::{
         bindings::filesystem::{
             preopens,
             types::{
-                DescriptorFlags, DescriptorStat, ErrorCode, HostDescriptor, MetadataHashValue,
-                NewTimestamp, OpenFlags, PathFlags,
+                DescriptorFlags, DescriptorStat, DescriptorType, ErrorCode, HostDescriptor,
+                MetadataHashValue, NewTimestamp, OpenFlags, PathFlags,
             },
         },
         FsResult,
@@ -35,13 +38,40 @@ use wasmtime_wasi::{
 
 #[derive(Default)]
 pub struct Allowed {
-    /// By the path that's shown to the module.
-    all: Mutex<HashMap<PathBuf, Entry>>,
+    /// By the path that's shown to the module, for each time it was allowed.
+    all: Mutex<HashMap<PathBuf, Vec<Entry>>>,
     /// It has the whole disk.
     everything: AtomicBool,
 }
 
+/// The module may use something for as long as this is there.
+pub struct Leave {
+    of: Arc<Allowed>,
+    at: PathBuf,
+    entry: u64,
+}
+
+#[cfg(test)]
+impl Leave {
+    pub fn at(&self) -> &Path {
+        &self.at
+    }
+}
+
+impl Drop for Leave {
+    fn drop(&mut self) {
+        let mut all = self.of.all.lock().unwrap();
+        if let Some(here) = all.get_mut(&self.at) {
+            here.retain(|e| e.number != self.entry);
+            if here.is_empty() {
+                all.remove(&self.at);
+            }
+        }
+    }
+}
+
 struct Entry {
+    number: u64,
     /// The folder it's in, or that it is.
     dir: PathBuf,
     /// Only this in `dir`.
@@ -84,7 +114,8 @@ pub fn outside(path: &Path) -> PathBuf {
 
 impl Allowed {
     /// Let the module use `path`, and what's in it. What it is there.
-    pub fn allow(&self, path: &Path, write: bool) -> io::Result<PathBuf> {
+    pub fn allow(self: &Arc<Self>, path: &Path, write: bool) -> io::Result<(PathBuf, Leave)> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let at = inside(path)?;
         // Where it really is: nothing else gets reached through links.
         let real = fs::canonicalize(path)?;
@@ -97,12 +128,21 @@ impl Allowed {
                 (parent.to_path_buf(), Some(name))
             }
         };
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let entry = Entry {
+            number,
+            dir,
+            file,
+            write,
+        };
         let mut all = self.all.lock().unwrap();
-        let had = all.get(&at).is_some_and(|e| e.write && !write);
-        if !had {
-            all.insert(at.clone(), Entry { dir, file, write });
-        }
-        Ok(at)
+        all.entry(at.clone()).or_default().push(entry);
+        let leave = Leave {
+            of: self.clone(),
+            at: at.clone(),
+            entry: number,
+        };
+        Ok((at, leave))
     }
 
     pub fn allow_everything(&self) {
@@ -122,8 +162,9 @@ impl Allowed {
             return whole_disk(&path);
         }
         let all = self.all.lock().unwrap();
-        let here = path.ancestors().filter_map(|at| {
-            let e = all.get(at)?;
+        let given = path.ancestors().filter_map(|at| Some((at, all.get(at)?)));
+        let given = given.flat_map(|(at, all)| all.iter().map(move |e| (at, e)));
+        let here = given.filter_map(|(at, e)| {
             let rest = path.strip_prefix(at).ok()?;
             // By itself, `C:` is a disk again on Windows.
             if !rest.components().all(|c| matches!(c, Component::Normal(_))) {
@@ -143,19 +184,17 @@ impl Allowed {
         Some((best.0.dir.clone(), best.1.clone(), best.0.write))
     }
 
-    /// What a path of the module's stands for, if it may use it.
-    pub fn real(&self, path: &Path) -> io::Result<PathBuf> {
+    /// Where what the module means by this path really is, if it may use it, or
+    /// change it.
+    pub fn real(&self, path: &Path, change: bool) -> io::Result<PathBuf> {
         let no = || io::Error::from(io::ErrorKind::PermissionDenied);
         let inside = path.to_str().and_then(|p| p.strip_prefix('/'));
-        let (dir, rest, _) = inside.and_then(|p| self.find(p)).ok_or_else(no)?;
-        let real = match rest.as_str() {
-            "." => dir.clone(),
-            rest => dir.join(rest),
-        };
+        let (dir, rest, write) = inside.and_then(|p| self.find(p)).ok_or_else(no)?;
         // Not through a link either.
-        let there = fs::canonicalize(&real)?;
-        match self.everything.load(Ordering::Relaxed) || there.starts_with(&dir) {
-            true => Ok(real),
+        let there = fs::canonicalize(dir.join(rest))?;
+        let within = self.everything.load(Ordering::Relaxed) || there.starts_with(&dir);
+        match within && write >= change {
+            true => Ok(there),
             false => Err(no()),
         }
     }
@@ -196,6 +235,11 @@ struct Place {
 }
 
 impl State {
+    /// What it has is all there is: nothing leads out of it.
+    fn may_link(&self) -> bool {
+        self.desk.files.everything.load(Ordering::Relaxed)
+    }
+
     fn place(&mut self, dir: Handle, path: String) -> FsResult<Place> {
         if Some(dir.rep()) != self.root {
             let new = false;
@@ -263,6 +307,9 @@ pub fn add_to_linker(l: &mut Linker<State>) -> wasmtime::Result<()> {
                 |mut c: StoreContextMut<State>, (dir, $($a,)* path, $($b,)*): (Handle, $($A,)* String, $($B,)*)| {
                     Box::new(async move {
                         let s = c.data_mut();
+                        if $name == "symlink-at" && !s.may_link() {
+                            return answer::<$R>(Err(ErrorCode::NotPermitted.into()));
+                        }
                         let p = match s.place(dir, path) {
                             Ok(p) => p,
                             Err(e) => return answer::<$R>(Err(e)),
@@ -297,7 +344,13 @@ pub fn add_to_linker(l: &mut Linker<State>) -> wasmtime::Result<()> {
                             Ok(p) => p,
                             Err(e) => return answer(Err(e)),
                         };
-                        let r = match s.place(to_dir, to_path) {
+                        let what = s.filesystem().stat_at(same(&from.dir), PathFlags::empty(), from.path.clone()).await;
+                        let link = what.is_ok_and(|f| f.type_ == DescriptorType::SymbolicLink);
+                        let to = match link && !s.may_link() {
+                            true => Err(ErrorCode::NotPermitted.into()),
+                            false => s.place(to_dir, to_path),
+                        };
+                        let r = match to {
                             Ok(to) => {
                                 let r = s.filesystem().$call(same(&from.dir), $($a,)* from.path.clone(), same(&to.dir), to.path.clone()).await;
                                 s.done(to);
@@ -328,14 +381,14 @@ mod tests {
         let at = |p: &str| root.join(p);
         fs::create_dir_all(at("inbox/sub")).unwrap();
         fs::write(at("a.txt"), "a").unwrap();
-        let files = Allowed::default();
+        let files = Arc::<Allowed>::default();
         let find = |p: &Path| {
             let p = inside(p).unwrap();
             files.find(&p.to_str().unwrap()[1..])
         };
         assert_eq!(find(&at("a.txt")), None);
-        files.allow(&at("a.txt"), false).unwrap();
-        files.allow(&at("inbox"), true).unwrap();
+        let _leave = [("a.txt", false), ("inbox", true), ("inbox", false)]
+            .map(|(p, write)| files.allow(&at(p), write).unwrap());
         let file = (root.clone(), "a.txt".into(), false);
         assert_eq!(find(&at("a.txt")), Some(file));
         let inbox = (at("inbox"), "sub/x".into(), true);
@@ -349,8 +402,11 @@ mod tests {
 
         // What it may have FileShare send.
         fs::write(at("secret"), "s").unwrap();
-        let real = |p: &str| files.real(&inside(&at(p)).unwrap()).ok();
+        let may = |p: &str, change| files.real(&inside(&at(p)).unwrap(), change).ok();
+        let real = |p: &str| may(p, false);
         assert_eq!(real("a.txt"), Some(at("a.txt")));
+        assert_eq!(may("a.txt", true), None);
+        assert_eq!(may("inbox/sub", true), Some(at("inbox").join("sub")));
         assert_eq!(real("inbox/sub"), Some(at("inbox").join("sub")));
         assert_eq!(real("secret"), None);
         #[cfg(unix)]
@@ -359,8 +415,7 @@ mod tests {
             assert_eq!(real("inbox/link"), None);
         }
         files.allow_everything();
-        let real = real("secret").map(|p| fs::canonicalize(p).unwrap());
-        assert_eq!(real, Some(at("secret")));
+        assert_eq!(real("secret"), Some(at("secret")));
         assert_eq!(whole_disk(Path::new("/")).is_some(), cfg!(unix));
     }
 
@@ -372,9 +427,8 @@ mod tests {
         let (inbox, file) = (root.join("inbox"), root.join("a.txt"));
         fs::create_dir(&inbox).unwrap();
         fs::write(&file, "a").unwrap();
-        let files = Allowed::default();
-        files.allow(&file, false).unwrap();
-        files.allow(&inbox, true).unwrap();
+        let files = Arc::<Allowed>::default();
+        let _leave = [(&file, false), (&inbox, true)].map(|(p, w)| files.allow(p, w).unwrap());
         let top = inside(&root).unwrap();
         let mut found = (0, 0);
         let mut paths = vec![top.to_str().unwrap()[1..].to_string()];

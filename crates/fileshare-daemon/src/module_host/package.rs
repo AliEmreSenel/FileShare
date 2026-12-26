@@ -5,14 +5,14 @@ use super::{
     choice::{look_again, sync, Kept, Place},
     wasm, Choice, Modules, Runs,
 };
-use fileshare_core::engine::change::Does;
+use fileshare_core::{engine::change::Does, manifest::hidden};
 use fileshare_ipc::{
     module::{older, Manifest, Need, Uses, Version, INTERFACE},
     IpcError, Result,
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{self, Read},
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -21,6 +21,8 @@ use std::{
 
 /// What a module and all it needs may take up, unpacked.
 const MAX_UNPACKED: u64 = 500 * 1024 * 1024;
+/// And how many files each can have: all are written for sure before it's used.
+const MAX_FILES: usize = 10_000;
 /// For a module and all it needs. Shorter than a client waits for an answer.
 const FETCH_WITHIN: Duration = Duration::from_secs(40);
 /// How often to look whether it's time to look for newer versions, and how
@@ -174,9 +176,11 @@ impl Modules {
                 place.change(|all| _ = all.insert(id, Kept::default()))?;
                 continue;
             }
-            match about(&at).filter(|m| m.id == id) {
-                Some(m) => self.launch(m, Runs::Added(at)),
-                None => tracing::warn!(id, "its package is gone or broken"),
+            // If that's gone or broken, the user sees it and can remove it.
+            let about = about(&at).filter(|m| m.id == id);
+            let about = about.or_else(|| only_named(&id));
+            if let Some(m) = about {
+                self.launch(m, Runs::Added(at));
             }
         }
         tidied(place.tidy());
@@ -252,19 +256,24 @@ impl Modules {
 
     /// See [`gather`]. They're put into the folder `to` of [`Place`].
     async fn gather(&self, from: String, tag: Option<String>, to: &str) -> Result<Vec<New>> {
-        let (place, to, here) = (self.shared.place.clone(), to.to_string(), self.here());
-        blocking(move || {
+        let (place, folder, here) = (self.shared.place.clone(), to.to_string(), self.here());
+        let got = blocking(move || {
             // One that's gone must be before it can come again: it would have
             // what the first one was allowed, and what that has stored.
             place.tidy()?;
-            place.clear(&to)?;
-            let got = gather(&from, tag, &place, &place.dir.join(&to), &here);
+            place.clear(&folder)?;
+            let got = gather(&from, tag, &place, &place.dir.join(&folder), &here);
             if got.is_err() {
-                place.clear(&to)?;
+                place.clear(&folder)?;
             }
             got.map_err(IpcError::Protocol)
-        })
-        .await
+        });
+        let got = got.await?;
+        if let Err(e) = self.none_in_a_circle(&got) {
+            self.shared.place.clear(to)?;
+            return Err(e);
+        }
+        Ok(got)
     }
 
     /// The user said yes to what they were shown.
@@ -297,6 +306,7 @@ impl Modules {
             let built_in = false;
             (new.manifest.id.clone(), Here { version, built_in })
         }));
+        self.none_in_a_circle(&all)?;
         for New { manifest, .. } in &all {
             self.idle(manifest)?;
             self.suits_others(manifest, &all)?;
@@ -353,6 +363,32 @@ impl Modules {
             tracing::warn!("leftovers of modules: {e}");
         }
         put.map(drop)
+    }
+
+    /// Modules that need each other could never be removed.
+    fn none_in_a_circle(&self, new: &[New]) -> Result<()> {
+        let there = self.all.lock().unwrap();
+        let mut all: HashMap<&str, &Manifest> = HashMap::new();
+        all.extend(there.values().map(|p| (&*p.manifest.id, &p.manifest)));
+        all.extend(new.iter().map(|n| (&*n.manifest.id, &n.manifest)));
+        for New { manifest, .. } in new {
+            let needs = |id: &str| all.get(id).into_iter().flat_map(|m| &m.uses);
+            let mut todo: Vec<&str> = vec![&manifest.id];
+            let mut seen = HashSet::new();
+            while let Some(id) = todo.pop() {
+                for u in needs(id).filter(|u| !u.optional) {
+                    if u.id == manifest.id {
+                        let by = all[id].name.as_str();
+                        let why = format!("{} and {by} need each other.", manifest.name);
+                        return Err(IpcError::InvalidParams(why));
+                    }
+                    if seen.insert(&u.id) {
+                        todo.push(&u.id);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Whether those that need this module can use this version of it: an
@@ -600,10 +636,7 @@ fn about(package: &Path) -> Option<Manifest> {
         return Some(m);
     }
     let said: serde_json::Map<_, _> = serde_json::from_slice(&text).ok()?;
-    let id = said.get("id")?;
-    let mut about = serde_json::json!({
-        "id": id, "name": id, "type": "service", "version": "", "interface": INTERFACE,
-    });
+    let mut about = serde_json::to_value(only_named(said.get("id")?.as_str()?)?).ok()?;
     for (what, is) in said {
         let mut more = about.clone();
         more[what] = is;
@@ -611,6 +644,14 @@ fn about(package: &Path) -> Option<Manifest> {
             about = more;
         }
     }
+    serde_json::from_value(about).ok()
+}
+
+/// A module of which nothing else is known.
+fn only_named(id: &str) -> Option<Manifest> {
+    let about = serde_json::json!({
+        "id": id, "name": id, "type": "service", "version": "", "interface": INTERFACE,
+    });
     serde_json::from_value(about).ok()
 }
 
@@ -646,7 +687,7 @@ pub(super) fn manifest(dir: &Path) -> std::result::Result<Manifest, String> {
     }
     let shown = [&m.name, &m.version, &m.description];
     let shown = shown.into_iter().chain(&m.homepage);
-    if m.name.trim().is_empty() || shown.flat_map(|s| s.chars()).any(char::is_control) {
+    if m.name.trim().is_empty() || shown.flat_map(|s| s.chars()).any(hidden) {
         return Err("module.json: its name or description can't be shown".into());
     }
     if !dir.join(wasm::PROGRAM).is_file() {
@@ -659,6 +700,10 @@ pub(super) fn manifest(dir: &Path) -> std::result::Result<Manifest, String> {
         }
         if !m.needs.contains(&Need::Administrator) {
             return Err("module.json: a service needs \"administrator\"".into());
+        }
+        if !service.is_its_own() {
+            let why = "module.json: a service listens on /run/fileshare-NAME.sock";
+            return Err(why.into());
         }
     }
     if m.changes() != Does::default() && !m.needs.contains(&Need::Files) {
@@ -760,15 +805,22 @@ fn unpack(package: impl Read, to: &Path, left: &mut u64) -> std::result::Result<
     // Everything counts, also what's only about the files.
     let mut all = flate2::read::GzDecoder::new(package).take(*left);
     let mut files = tar::Archive::new(&mut all);
+    let mut count = 0;
     let unpacked = files.entries().map_err(bad).and_then(|mut entries| {
         entries.try_for_each(|entry| {
             let mut entry = entry.map_err(bad)?;
             let kind = entry.header().entry_type();
-            if kind.is_pax_global_extensions() {
+            // Folders are made for what's in them. As the package has them,
+            // nobody might be allowed to delete that again.
+            if kind.is_pax_global_extensions() || kind.is_dir() {
                 return Ok(());
             }
+            count += 1;
+            if count > MAX_FILES {
+                return Err("The package has too many files.".into());
+            }
             let path = entry.path().map_err(bad)?.display().to_string();
-            if !kind.is_file() && !kind.is_dir() {
+            if !kind.is_file() {
                 return Err(format!("The package has a link or device in it: {path}"));
             }
             match entry.unpack_in(to).map_err(bad)? {
@@ -807,7 +859,7 @@ mod tests {
     const JSON: &str =
         r#"{"id":"echo","type":"transfer","name":"Echo","version":"1","interface":"1.0"}"#;
     const ROOT: &str = r#"{"id":"echo","type":"service","name":"Echo","version":"1","interface":"1.0",
-        "needs":["administrator"],"service":{"setup":"bin/setup","socket":"/run/echo.sock"}}"#;
+        "needs":["administrator"],"service":{"setup":"bin/setup","socket":"/run/fileshare-echo.sock"}}"#;
 
     #[test]
     fn packages_stay_in_their_folder() {
@@ -864,6 +916,29 @@ mod tests {
                 unpack(&p[..], &to(&i.to_string()), &mut MAX_UNPACKED.clone()).is_err(),
                 "{json}"
             );
+        }
+        // Folders nobody may change, as some systems have them.
+        let folder = |name: &str, mode| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Directory);
+            h.set_path(name).unwrap();
+            h.set_size(0);
+            h.set_mode(mode);
+            h.set_cksum();
+            h.as_bytes().to_vec()
+        };
+        for mode in [0o555, 0] {
+            let mut tar = folder("bin/", mode);
+            let mut rest = Vec::new();
+            flate2::read::GzDecoder::new(&good[..])
+                .read_to_end(&mut rest)
+                .unwrap();
+            tar.extend(rest);
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            io::Write::write_all(&mut gz, &tar).unwrap();
+            let at = to(&format!("mode {mode}"));
+            unpack(&gz.finish().unwrap()[..], &at, &mut MAX_UNPACKED.clone()).unwrap();
+            std::fs::remove_dir_all(at).unwrap();
         }
         assert!(unpack(
             &b"not a package"[..],
