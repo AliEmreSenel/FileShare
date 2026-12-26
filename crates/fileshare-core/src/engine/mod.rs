@@ -512,6 +512,19 @@ impl Prep {
         }
     }
 
+    /// Nothing comes of it, unless the user tries again.
+    fn fail(&mut self, reason: String) {
+        self.pending.failed = Some(reason.clone());
+        self.status = Status::Failed { reason };
+        if self.files.is_empty() {
+            let name = |p: &PathBuf| {
+                let name = p.file_name()?.to_string_lossy().into_owned();
+                Some((name, p.clone(), 0))
+            };
+            self.files = self.pending.paths.iter().filter_map(name).collect();
+        }
+    }
+
     fn list(&mut self, files: Vec<(manifest::SourceFile, u64)>) {
         let shown =
             |(f, size): &(manifest::SourceFile, u64)| (f.rel.clone(), f.path.clone(), *size);
@@ -3676,6 +3689,7 @@ impl Node {
             created_at: crate::store::now_secs(),
             modules: Some(opts.modules.unwrap_or_else(|| self.inner.changers.usual())),
             part: None,
+            failed: None,
         }
     }
 
@@ -3747,17 +3761,9 @@ impl Node {
             Err(Error::Cancelled(_)) => {}
             Err(e) => {
                 let reason = format!("The files couldn't be prepared, so nothing was sent: {e}. Send them again once they're back.");
-                let _ = self.inner.store.delete_pending_send(&id);
-                let name = |p: &PathBuf| {
-                    let name = p.file_name()?.to_string_lossy().into_owned();
-                    Some((name, p.clone(), 0))
-                };
-                let files = pending.paths.iter().filter_map(name).collect();
                 let mut prep = Prep::new(pending);
-                prep.files = files;
-                prep.status = Status::Failed {
-                    reason: reason.clone(),
-                };
+                prep.fail(reason.clone());
+                let _ = self.inner.store.save_pending_send(&prep.pending);
                 self.inner.st.lock().unwrap().preparing.insert(id, prep);
                 self.emit(Event::Warning {
                     id: Some(id),
@@ -3982,11 +3988,9 @@ impl Node {
                 }
                 e => format!("The files couldn't be prepared, so nothing was sent: {e}"),
             };
-            p.status = Status::Failed {
-                reason: reason.clone(),
-            };
             // Under the lock: whoever sees it failed finds nothing to resume.
-            let _ = self.inner.store.delete_pending_send(id);
+            p.fail(reason.clone());
+            let _ = self.inner.store.save_pending_send(&p.pending);
             let _ = std::fs::remove_dir_all(self.made(id));
             reason
         };
@@ -4016,15 +4020,18 @@ impl Node {
         true
     }
 
-    /// A send that failed while being prepared, taken out to run again.
-    fn take_failed_prep(&self, id: &TransferId) -> Option<PendingSend> {
+    /// A send that failed while being prepared, to run again.
+    fn retry_prep(&self, id: &TransferId) -> Option<PendingSend> {
         let mut st = self.inner.st.lock().unwrap();
-        match st.preparing.get(id) {
-            Some(p) if matches!(p.status, Status::Failed { .. } | Status::Cancelled { .. }) => {
-                st.preparing.remove(id).map(|p| p.pending)
-            }
-            _ => None,
+        let p = st.preparing.get_mut(id)?;
+        if !matches!(p.status, Status::Failed { .. } | Status::Cancelled { .. }) {
+            return None;
         }
+        *p = Prep::new(PendingSend {
+            failed: None,
+            ..p.pending.clone()
+        });
+        Some(p.pending.clone())
     }
 
     /// Sends that were still being prepared when we stopped start over.
@@ -4047,7 +4054,15 @@ impl Node {
                 }
                 // Listed (and cancellable) at once; the files are filled in
                 // when they have been found again.
-                st.preparing.insert(p.id, Prep::new(p.clone()));
+                let mut prep = Prep::new(p.clone());
+                let failed = p.failed.is_some();
+                if let Some(reason) = p.failed.clone() {
+                    prep.fail(reason);
+                }
+                st.preparing.insert(p.id, prep);
+                if failed {
+                    continue;
+                }
             }
             let node = self.clone();
             tokio::spawn(async move { node.run_send(p).await });
@@ -4828,6 +4843,7 @@ impl Node {
                 ));
             }
             st.preparing.remove(&id);
+            let _ = self.inner.store.delete_pending_send(&id);
             let _ = std::fs::remove_dir_all(self.made(&id));
             self.emit(Event::removed(id));
             return Ok(());
@@ -4884,7 +4900,8 @@ impl Node {
     /// Restart a failed transfer (e.g. after the user restored a source
     /// file or after a hash-list mismatch). Progress is kept.
     pub fn retry(&self, id: TransferId) -> Result<()> {
-        if let Some(pending) = self.take_failed_prep(&id) {
+        if let Some(pending) = self.retry_prep(&id) {
+            self.emit_update(&id);
             let node = self.clone();
             tokio::spawn(async move { node.run_send(pending).await });
             return Ok(());

@@ -972,6 +972,11 @@ async fn files_that_are_gone_after_a_restart_are_named() {
         reason.contains(name) && !reason.contains("os error"),
         "{reason}"
     );
+    // The user may not have looked by then.
+    a.restart(&net, &disc).await;
+    let t = a.node.transfer(&id).unwrap();
+    assert_eq!(t.status, Status::Failed { reason });
+    assert_eq!(t.files[0].path, name);
     std::fs::rename(&away, &src).unwrap();
     a.node.retry(id).unwrap();
     let asked = |t: &TransferSummary| t.status == Status::AwaitingDecision;
@@ -1009,7 +1014,7 @@ async fn an_unreadable_file_fails_preparing_with_a_clear_reason() {
             && reason.contains("nothing was sent"),
         "{reason}"
     );
-    assert_eq!(pending_sends(&a), 0);
+    assert_eq!(pending_sends(&a), 1, "until the user has seen it");
 
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
     let mut ev = b.node.subscribe();

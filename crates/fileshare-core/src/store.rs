@@ -518,6 +518,9 @@ pub struct PendingSend {
     /// Set if it's a later part of a transfer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part: Option<NextPart>,
+    /// Why nothing came of it, until the user tries again or removes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
