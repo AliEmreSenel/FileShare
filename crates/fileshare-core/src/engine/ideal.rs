@@ -391,7 +391,17 @@ impl Device {
         let builder = NodeBuilder::new(id.clone(), cfg)
             .store(Arc::new(store.clone()))
             .changers(Arc::default());
-        builder.build().unwrap()
+        let node = builder.build().unwrap();
+        *node.inner.apart.lock().unwrap() = Some(VecDeque::new());
+        node
+    }
+
+    /// Do what it does apart from everything else.
+    fn work(&self) -> bool {
+        let mut later = self.node.inner.apart.lock().unwrap();
+        let next = later.as_mut().unwrap().pop_front();
+        drop(later);
+        next.map(|what| what(&self.node)).is_some()
     }
 
     fn new(id: &Identity, parts: bool, dir: PathBuf, saved: Saved) -> Self {
@@ -461,6 +471,7 @@ impl Device {
 
     /// Do what it does by itself at once, and see what it said.
     fn settle(&mut self) {
+        while self.work() {}
         for end in self.ends.iter_mut().flatten() {
             while let Ok(req) = end.serve.try_recv() {
                 let key = (req.id, req.file, req.index);
@@ -489,6 +500,9 @@ impl Device {
                 run.sort_by_key(asks);
             }
             end.said.extend(said);
+        }
+        if self.work() {
+            return self.settle();
         }
         self.app.listen(&self.node);
         let st = self.node.inner.st.lock().unwrap();
@@ -969,6 +983,9 @@ impl World {
     }
 
     fn settle(&mut self) {
+        // It may be a new one since a crash.
+        let runtime = self.rt.handle().clone();
+        let _in = runtime.enter();
         self.from.settle();
         self.to.settle();
     }
@@ -1882,13 +1899,20 @@ fn from_the_mailbox() {
             let (id, runtime) = (world.id, world.rt.handle().clone());
             let boxed = world.boxed.clone();
             let _in = runtime.enter();
-            let take = |w: &mut World| _ = w.to.node.import_sealed(&boxed).unwrap();
-            let accept = |w: &mut World| w.to.node.accept(id, AcceptOptions::default()).unwrap();
+            let take = |w: &mut World| {
+                w.to.node.import_sealed(&boxed).unwrap();
+                w.settle();
+            };
+            let accept = |w: &mut World| {
+                w.to.node.accept(id, AcceptOptions::default()).unwrap();
+                w.settle();
+            };
 
             let mut died = taking && world.dies(To, dies, take);
             // The mailbox keeps it until it's taken.
             take(&mut world);
             died |= !taking && world.dies(To, dies, accept);
+            world.settle();
             if world.to.view(&id).unwrap().status == Status::AwaitingDecision {
                 accept(&mut world);
             }

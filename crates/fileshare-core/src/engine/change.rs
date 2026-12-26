@@ -6,7 +6,7 @@
 //! None of this can damage a file: what arrives is checked against the signed
 //! manifest after everything was undone.
 
-use super::{meter, place, ChunkOutcome, Io, Node, SessCtx, FEAT_KNOWN};
+use super::{meter, place, Io, Node, SessCtx, FEAT_KNOWN};
 use crate::{
     id::PeerId,
     manifest::{
@@ -721,13 +721,10 @@ impl Node {
                 for (k, (i, h)) in found {
                     let data = timeout(FOUND_WITHIN, k.read(&h)).await;
                     let data = data.ok().and_then(Result::ok).flatten();
-                    let out = data
-                        .filter(|d| chunk_hash(d) == h)
-                        .and_then(|d| node.found(&id, f, i, &d));
-                    node.let_go(&id, f, [i]);
-                    if let Some(out) = out {
-                        node.apply_outcome(id, out);
+                    if let Some(data) = data.filter(|d| chunk_hash(d) == h) {
+                        node.found(&id, f, i, &data);
                     }
+                    node.let_go(&id, f, [i]);
                 }
                 node.pump_peer(&peer);
             }
@@ -744,14 +741,16 @@ impl Node {
     }
 
     /// A chunk that didn't have to be sent.
-    fn found(&self, id: &TransferId, file: u32, index: u64, data: &[u8]) -> Option<ChunkOutcome> {
-        let mut st = self.inner.st.lock().unwrap();
-        let t = st.transfers.get_mut(id)?;
-        let store = self.inner.store.as_ref();
-        let out = t.on_chunk(file, index, data, &self.inner.cfg, store).ok()?;
-        t.copied(file, index, data.len());
-        meter().add(Io::DiskRead, data.len());
-        Some(out)
+    fn found(&self, id: &TransferId, file: u32, index: u64, data: &[u8]) {
+        let expected = {
+            let mut st = self.inner.st.lock().unwrap();
+            let t = st.transfers.get_mut(id);
+            t.map(|t| t.expects(file, index))
+        };
+        if let Some(Ok(Some(w))) = expected {
+            meter().add(Io::DiskRead, data.len());
+            self.fill(id, w, data);
+        }
     }
 
     /// The chunks a file was made of.

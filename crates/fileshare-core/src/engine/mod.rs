@@ -68,7 +68,7 @@ use futures::{
     Stream, StreamExt,
 };
 use std::{
-    collections::{hash_map::Entry, BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs::File,
     future::Future,
     path::{Path, PathBuf},
@@ -375,6 +375,9 @@ impl NodeBuilder {
             epoch: Instant::now(),
             codes: Mutex::new(HashMap::new()),
             shutdown,
+            writing: RwLock::new(()),
+            #[cfg(test)]
+            apart: Mutex::default(),
         });
         Ok(Node { inner })
     }
@@ -412,6 +415,12 @@ struct Inner {
     epoch: Instant,
     codes: Mutex<HashMap<String, CodeSlot>>,
     shutdown: watch::Sender<bool>,
+    /// Held by whoever writes files without holding `st`. Nobody does any
+    /// more once this node is shut down.
+    writing: RwLock<()>,
+    /// What tests do [`apart`](Node::apart), when they want to.
+    #[cfg(test)]
+    apart: Mutex<Option<VecDeque<Apart>>>,
     /// Runtime-adjustable copies of the corresponding config fields.
     display_name: RwLock<Option<String>>,
     download_dir: RwLock<PathBuf>,
@@ -920,9 +929,11 @@ impl Node {
     /// finishing the same file under two names.
     pub fn shutdown(&self) {
         let _ = self.inner.shutdown.send(true);
+        // Whoever was writing is done with it then.
+        drop(self.inner.writing.write().unwrap());
         let mut st = self.inner.st.lock().unwrap();
         for t in st.transfers.going_mut() {
-            t.maybe_flush(true, self.inner.store.as_ref());
+            t.save(self.inner.store.as_ref());
         }
         for ss in st.sessions.values() {
             for s in ss {
@@ -2846,20 +2857,102 @@ impl Node {
             let t = st.transfers.get_mut(&id).unwrap();
             t.wire_bytes += wire as u64;
             t.raw_bytes += data.len() as u64;
-            t.on_chunk(
-                file,
-                index,
-                &data,
-                &self.inner.cfg,
-                self.inner.store.as_ref(),
-            )
+            t.expects(file, index)
         });
-        if r.is_some_and(|r| self.took(id, file, r)) {
-            self.pump_peer(&ctx.peer);
+        let Some(expected) = r else {
+            return;
+        };
+        let peer = ctx.peer;
+        let wrote = self.write(expected, &data);
+        self.then(move |node| {
+            if node.wrote(id, file, wrote) {
+                node.pump_peer(&peer);
+            }
+        });
+    }
+
+    /// Write a chunk, if it's wanted.
+    fn write(&self, expected: Result<Option<Write>>, data: &[u8]) -> Wrote {
+        let Some(w) = expected? else {
+            return Ok(None);
+        };
+        let _writing = self.inner.writing.read().unwrap();
+        if self.is_shut_down() {
+            return Ok(None);
         }
+        let done = w.run(data);
+        Ok(Some((w, done)))
     }
 
     /// A chunk has been written, or couldn't be. Says whether it goes on.
+    fn wrote(&self, id: TransferId, file: u32, wrote: Wrote) -> bool {
+        let r = {
+            let mut st = self.inner.st.lock().unwrap();
+            let Some(t) = st.transfers.get_mut(&id) else {
+                return false;
+            };
+            match wrote {
+                Ok(Some((w, done))) => t.wrote(w, done, &self.inner.cfg),
+                Ok(None) => Ok(ChunkOutcome::default()),
+                Err(e) => Err(e),
+            }
+        };
+        self.took(id, file, r)
+    }
+
+    /// Do this apart from what called it: the disk may take its time.
+    fn apart(&self, what: impl FnOnce(&Node) + Send + 'static) {
+        #[cfg(test)]
+        if let Some(later) = self.inner.apart.lock().unwrap().as_mut() {
+            later.push_back(Box::new(what));
+            return;
+        }
+        let node = self.clone();
+        tokio::task::spawn_blocking(move || what(&node));
+    }
+
+    /// Do this now. Others may have done something since what came before it.
+    fn then(&self, what: impl FnOnce(&Node) + Send + 'static) {
+        #[cfg(test)]
+        if let Some(later) = self.inner.apart.lock().unwrap().as_mut() {
+            later.push_front(Box::new(what));
+            return;
+        }
+        what(self);
+    }
+
+    /// Save which chunks are here.
+    fn save_chunks(&self, id: TransferId, all: bool) {
+        self.apart(move |node| {
+            let store = node.inner.store.as_ref();
+            let keep = {
+                let mut st = node.inner.st.lock().unwrap();
+                let t = st.transfers.get_mut(&id);
+                let every = node.inner.cfg.flush_every;
+                let Some(keep) = t.and_then(|t| t.take_unsaved(all, every)) else {
+                    return;
+                };
+                keep
+            };
+            let writing = node.inner.writing.read().unwrap();
+            if node.is_shut_down() {
+                return;
+            }
+            let kept = keep.run(&id, store);
+            drop(writing);
+            node.then(move |node| {
+                let mut st = node.inner.st.lock().unwrap();
+                match st.transfers.get_mut(&id) {
+                    Some(t) => t.kept(&kept),
+                    None if node.is_shut_down() => {}
+                    // Taken off the list meanwhile, with all that was saved.
+                    None => _ = node.inner.store.delete_transfer(&id),
+                }
+            });
+        });
+    }
+
+    /// What came of a chunk. Says whether it goes on.
     fn took(&self, id: TransferId, file: u32, r: Result<ChunkOutcome>) -> bool {
         match r {
             Err(e @ Error::Integrity(_)) => {
@@ -2914,6 +3007,12 @@ impl Node {
     fn apply_outcome(&self, id: TransferId, out: ChunkOutcome) {
         if let Some(reason) = out.pause {
             self.pause_with_reason(id, reason);
+        }
+        if out.keep {
+            self.save_chunks(id, false);
+        }
+        if out.finish {
+            self.finish_ready(id);
         }
         for (index, path) in out.files_completed {
             self.emit(Event::FileCompleted { id, index, path });
@@ -3234,11 +3333,8 @@ impl Node {
     // ----- scheduling ------------------------------------------------------
 
     fn pump_peer(&self, peer: &PeerId) {
-        // Chunks identical to ones we already hold are copied locally instead
-        // of fetched; finishing those can free more work, so go round again
-        // (bounded, so one call never hogs the lock).
-        for _ in 0..64 {
-            let outcomes = {
+        let copies = {
+            {
                 let mut st = self.inner.st.lock().unwrap();
                 let sessions: Vec<Sess> = st.sessions(peer).to_vec();
                 if sessions.is_empty() {
@@ -3255,7 +3351,7 @@ impl Node {
                 let mut ids: Vec<(u64, TransferId)> =
                     going.map(|t| (coming(t), t.rec.id)).collect();
                 ids.sort_by_key(|(coming, _)| *coming);
-                let mut outcomes = Vec::new();
+                let mut copies = Vec::new();
                 let limit = self.inner.policy.limits().download;
                 let mut app = self.inner.policy.buckets.lock().unwrap();
                 let peer_limit = st.peers.get(peer).and_then(|p| p.limits.download);
@@ -3291,8 +3387,11 @@ impl Node {
                         peer_bucket.charge(peer_limit, requested, now);
                         t.bucket.charge(t.rec.rate_limit, requested, now);
                     }
-                    for out in t.copy_duplicates(&self.inner.cfg, self.inner.store.as_ref()) {
-                        outcomes.push((id, out));
+                    // Chunks identical to ones we already hold are copied
+                    // locally instead of fetched.
+                    if !t.copies.is_empty() {
+                        t.copying = true;
+                        copies.push((id, std::mem::take(&mut t.copies)));
                     }
                 }
                 for (l, s) in lanes.iter().zip(&sessions) {
@@ -3300,15 +3399,63 @@ impl Node {
                         s.speed.lock().unwrap().asked(now);
                     }
                 }
-                outcomes
-            };
-            if outcomes.is_empty() {
-                return;
+                copies
             }
-            for (id, out) in outcomes {
-                self.apply_outcome(id, out);
+        };
+        let peer = *peer;
+        for (id, copies) in copies {
+            self.apart(move |node| {
+                for copy in copies {
+                    node.copy(&id, copy);
+                }
+                if let Some(t) = node.inner.st.lock().unwrap().transfers.get_mut(&id) {
+                    t.copying = false;
+                }
+                node.pump_peer(&peer);
+            });
+        }
+    }
+
+    /// Fill a chunk found identical to one already stored, by copying it from
+    /// disk. One that can't be read back (or no longer matches) is forgotten,
+    /// and the chunk is fetched from the sender instead.
+    fn copy(&self, id: &TransferId, (file, index, from, nth): (u32, u64, u32, u64)) {
+        let (expected, at) = {
+            let mut st = self.inner.st.lock().unwrap();
+            let Some(t) = st.transfers.get_mut(id) else {
+                return;
+            };
+            (t.expects(file, index), t.stored(from, nth))
+        };
+        let Ok(Some(w)) = expected else {
+            return;
+        };
+        let read = at.and_then(|(path, at)| {
+            let mut buf = vec![0; w.len as usize];
+            fsio::read_at(&File::open(path).ok()?, &mut buf, at).ok()?;
+            meter().add(Io::DiskRead, buf.len());
+            Some(buf)
+        });
+        let hash = w.hash;
+        if !read.is_some_and(|data| self.fill(id, w, &data)) {
+            if let Some(t) = self.inner.st.lock().unwrap().transfers.get_mut(id) {
+                t.have_at.remove(&hash);
             }
         }
+    }
+
+    /// Write a chunk that didn't have to be sent. Whether that worked.
+    fn fill(&self, id: &TransferId, w: Write, data: &[u8]) -> bool {
+        let (file, index) = (w.file, w.index);
+        let done = self.write(Ok(Some(w)), data);
+        let written = matches!(&done, Ok(Some((_, Ok(())))));
+        if written {
+            if let Some(t) = self.inner.st.lock().unwrap().transfers.get_mut(id) {
+                t.copied(file, index, data.len());
+            }
+            self.wrote(*id, file, done);
+        }
+        written
     }
 
     fn spawn_ticker(&self) {
@@ -3474,6 +3621,7 @@ impl Node {
         let mut ready = Vec::new();
         let mut more = Vec::new();
         let mut failed = Vec::new();
+        let mut keep = Vec::new();
         {
             let mut st = self.inner.st.lock().unwrap();
             if st.unsaved_peers {
@@ -3522,7 +3670,9 @@ impl Node {
                 if idle || several || before != t.inflight.len() + t.hash_inflight.len() {
                     peers_to_pump.insert(t.rec.peer);
                 }
-                t.maybe_flush(false, self.inner.store.as_ref());
+                if t.is_due(false, self.inner.cfg.flush_every).next().is_some() {
+                    keep.push(t.rec.id);
+                }
                 if t.ready > 0 && t.finishes_now() {
                     ready.push(t.rec.id);
                 }
@@ -3592,6 +3742,9 @@ impl Node {
             self.settle_failed(&id);
         }
         self.update_holds();
+        for id in keep {
+            self.save_chunks(id, false);
+        }
         for id in ready {
             self.finish_ready(id);
         }
@@ -3641,7 +3794,7 @@ impl Node {
     pub fn flush_all(&self) {
         let mut st = self.inner.st.lock().unwrap();
         for t in st.transfers.going_mut() {
-            t.maybe_flush(true, self.inner.store.as_ref());
+            t.save(self.inner.store.as_ref());
         }
     }
 
@@ -4311,17 +4464,10 @@ impl Node {
             }
         };
         let store = self.inner.store.as_ref();
-        // What's paused, or over by now, isn't written to.
-        let with = |f: &dyn Fn(&mut Transfer) -> Result<ChunkOutcome>| {
-            let mut st = self.inner.st.lock().unwrap();
-            let t = st.transfers.get_mut(id)?;
-            (t.rec.status == Status::Active && !t.rec.paused_local).then(|| f(t))
-        };
         for (f, data) in (0..).zip(&files) {
             let pieces = pieces(&m, data);
-            let listed = with(&|t| t.on_pieces(f, &pieces, store).map(|_| Default::default()));
-            match listed {
-                Some(Ok(_)) => {}
+            match self.going(id, |t| t.on_pieces(f, &pieces, store)) {
+                Some(Ok(())) => {}
                 Some(Err(e)) => return self.on_metadata_error(id, f, e),
                 None => return,
             }
@@ -4329,27 +4475,71 @@ impl Node {
             for (index, (len, _)) in (0..).zip(pieces) {
                 let (piece, after) = rest.split_at(len as usize);
                 rest = after;
-                let r = with(&|t| t.on_chunk(f, index, piece, &self.inner.cfg, store));
-                if !r.is_some_and(|r| self.took(*id, f, r)) {
+                let Some(expected) = self.going(id, |t| t.expects(f, index)) else {
+                    return;
+                };
+                let wrote = self.write(expected, piece);
+                if !self.wrote(*id, f, wrote) {
                     return;
                 }
             }
         }
-        if let Some(t) = self.inner.st.lock().unwrap().transfers.get_mut(id) {
-            t.maybe_flush(true, store);
-        }
+        self.save_chunks(*id, true);
+    }
+
+    /// Do this to a transfer, unless it's paused here, or over by now.
+    fn going<R>(&self, id: &TransferId, what: impl FnOnce(&mut Transfer) -> R) -> Option<R> {
+        let mut st = self.inner.st.lock().unwrap();
+        let t = st.transfers.get_mut(id)?;
+        (t.rec.status == Status::Active && !t.rec.paused_local).then(|| what(t))
     }
 
     /// Finish what needs nothing more from the sender: files without content,
     /// and what a crash cut short after the last of it came.
     fn finish_ready(&self, id: TransferId) {
-        let mut st = self.inner.st.lock().unwrap();
-        let Some(t) = st.transfers.get_mut(&id) else {
-            return;
+        self.apart(move |node| {
+            let store = node.inner.store.as_ref();
+            // What was written of each is there for good before it's called
+            // finished. Not all are open at once: some systems allow only 256.
+            let mut synced = Synced::new();
+            loop {
+                let open = {
+                    let mut st = node.inner.st.lock().unwrap();
+                    let Some(t) = st.transfers.get_mut(&id) else {
+                        return;
+                    };
+                    let from = synced.last().map(|(f, _)| *f);
+                    if from.is_none() && std::mem::replace(&mut t.finishing, true) {
+                        return;
+                    }
+                    t.open_ready(from, store)
+                };
+                if open.is_empty() {
+                    break;
+                }
+                let done = fsio::at_once(&open, |(_, file)| match file {
+                    Ok(file) => file.sync_all(),
+                    Err(_) => Ok(()),
+                });
+                let all = open.into_iter().zip(done);
+                synced.extend(all.map(|((f, file), done)| (f, file.and(done))));
+            }
+            node.then(move |node| node.finish(id, synced));
+        });
+    }
+
+    /// Move these into place.
+    fn finish(&self, id: TransferId, synced: Synced) {
+        let (peer, out) = {
+            let mut st = self.inner.st.lock().unwrap();
+            let Some(t) = st.transfers.get_mut(&id) else {
+                return;
+            };
+            t.finishing = false;
+            (t.rec.peer, t.finish(synced, self.inner.store.as_ref()))
         };
-        let out = t.finish_ready_files(self.inner.store.as_ref());
-        drop(st);
         self.apply_outcome(id, out);
+        self.pump_peer(&peer);
     }
 
     pub fn reject(&self, id: TransferId, reason: impl Into<String>) -> Result<()> {
@@ -4401,7 +4591,6 @@ impl Node {
             t.rec.paused_reason = None;
             t.pause_reassert = Some(Instant::now() + self.inner.cfg.keepalive);
             t.inflight.clear();
-            t.maybe_flush(true, self.inner.store.as_ref());
             t.touch(self.inner.store.as_ref());
             let peer = t.rec.peer;
             let now_paused = t.local_paused();
@@ -4414,6 +4603,7 @@ impl Node {
             }
             peer
         };
+        self.save_chunks(id, true);
         self.emit_update(&id);
         match paused {
             true => self.pump_peer(&peer),
@@ -4446,13 +4636,13 @@ impl Node {
             t.rec.paused_reason = Some(reason.clone());
             t.pause_reassert = Some(Instant::now() + self.inner.cfg.keepalive);
             t.inflight.clear();
-            t.maybe_flush(true, self.inner.store.as_ref());
             t.touch(self.inner.store.as_ref());
             let peer = t.rec.peer;
             let why = t.pause_why();
             st.send_pause(&peer, id, why);
             !was
         };
+        self.save_chunks(id, true);
         if paused {
             self.emit(Event::Warning {
                 id: Some(id),
@@ -4619,9 +4809,6 @@ impl Node {
                 if t.local_paused() != was {
                     t.inflight.clear();
                     t.pause_reassert = Some(now + self.inner.cfg.keepalive);
-                    if hold {
-                        t.maybe_flush(true, self.inner.store.as_ref());
-                    }
                 }
                 // Sent even when a user pause already holds it: the
                 // reason shown on the other side may change.
@@ -4633,6 +4820,7 @@ impl Node {
             }
         }
         for (id, peer) in changed {
+            self.save_chunks(id, true);
             self.emit_update(&id);
             self.pump_peer(&peer);
         }
@@ -4767,7 +4955,7 @@ impl Node {
     }
 
     fn finish_recheck(&self, id: TransferId, f: u32, bad: Vec<u64>) {
-        let (peer, out, name) = {
+        let (peer, name) = {
             let mut st = self.inner.st.lock().unwrap();
             let Some(t) = st.transfers.get_mut(&id) else {
                 return;
@@ -4792,12 +4980,7 @@ impl Node {
                 t.have_at
                     .retain(|_, at| !(at.0 == f && bad.contains(&at.1)));
             }
-            let out = if t.rec.status == Status::Active {
-                t.finish_ready_files(self.inner.store.as_ref())
-            } else {
-                ChunkOutcome::default()
-            };
-            (t.rec.peer, out, name)
+            (t.rec.peer, name)
         };
         if !bad.is_empty() {
             let n = bad.len();
@@ -4810,7 +4993,7 @@ impl Node {
                 ),
             });
         }
-        self.apply_outcome(id, out);
+        self.finish_ready(id);
         self.emit_update(&id);
         self.pump_peer(&peer);
     }
@@ -4888,12 +5071,12 @@ impl Node {
             t.rec.status = Status::Failed {
                 reason: reason.clone(),
             };
-            t.maybe_flush(true, self.inner.store.as_ref());
             t.touch(self.inner.store.as_ref());
             // Hold it on the other side until it is retried here.
             let peer = t.rec.peer;
             st.send_pause(&peer, *id, Some(PauseWhy::Failed));
         }
+        self.save_chunks(*id, true);
         self.emit(Event::Warning {
             id: Some(*id),
             peer: None,
@@ -5393,6 +5576,9 @@ const FINISH_TOGETHER: usize = 64;
 /// checked before they're sent, so none should be.
 const MAX_BAD: u32 = if cfg!(test) { 2 } else { 8 };
 
+#[cfg(test)]
+type Apart = Box<dyn FnOnce(&Node) + Send>;
+
 struct RecvFile {
     hashes: Option<Vec<Hash>>,
     partial: Vec<Hash>,
@@ -5400,7 +5586,8 @@ struct RecvFile {
     partial_chunks: Vec<(u32, Hash)>,
     partial_chunk_bytes: u64,
     bitmap: Bitmap,
-    handle: Option<File>,
+    handle: Option<Arc<File>>,
+    /// Chunks written since those that are here were last saved.
     dirty: u32,
     last_flush: Instant,
 }
@@ -5489,7 +5676,62 @@ struct Transfer {
     place: Option<PathBuf>,
     /// Receiver: modules are being told what came.
     telling: bool,
+    /// Receiver: files of which more is here than was saved.
+    unsaved: BTreeSet<u32>,
+    /// Receiver: which chunks are here is being saved.
+    keeping: bool,
+    /// Receiver: files are being finished.
+    finishing: bool,
+    /// Receiver: chunks are being copied from identical ones.
+    copying: bool,
 }
+
+/// A chunk to be written.
+struct Write {
+    file: u32,
+    index: u64,
+    at: u64,
+    len: u32,
+    hash: Hash,
+    to: Arc<File>,
+}
+
+impl Write {
+    fn run(&self, data: &[u8]) -> Result<()> {
+        if data.len() != self.len as usize || manifest::chunk_hash(data) != self.hash {
+            let (index, file) = (self.index, self.file);
+            return Err(Error::Integrity(format!(
+                "chunk {index} of file {file} failed verification; re-requesting"
+            )));
+        }
+        fsio::write_at(&self.to, data, self.at)?;
+        meter().add(Io::DiskWrite, data.len());
+        Ok(())
+    }
+}
+
+/// Which chunks of some files are here, for the disk to keep, and how many of
+/// them are new.
+struct Keep(Vec<(u32, Option<Arc<File>>, Bitmap, u32)>);
+
+impl Keep {
+    /// Those that are kept now.
+    fn run(self, id: &TransferId, store: &dyn StateStore) -> Vec<(u32, u32)> {
+        let saved = fsio::at_once(&self.0, |(file, handle, bitmap, _)| {
+            // Data first, then the bitmap that claims it (crash-safety invariant).
+            let there = handle.as_ref().is_none_or(|h| h.sync_data().is_ok());
+            there && store.save_bitmap(id, *file, bitmap).is_ok()
+        });
+        let saved = self.0.into_iter().zip(saved).filter(|(_, saved)| *saved);
+        saved.map(|((file, .., new), _)| (file, new)).collect()
+    }
+}
+
+/// What became of a chunk, if it was wanted.
+type Wrote = Result<Option<(Write, Result<()>)>>;
+
+/// Files that are all here, and what became of making sure they stay.
+type Synced = Vec<(u32, std::io::Result<()>)>;
 
 /// Adaptive compression for one file: a file that keeps failing to shrink
 /// (already compressed, encrypted, random) is only probed now and then.
@@ -5507,6 +5749,10 @@ struct ChunkOutcome {
     progress: Option<(u64, u64)>,
     /// Received data can't be stored right now: pause, with this reason.
     pause: Option<String>,
+    /// It's time to save which chunks are here.
+    keep: bool,
+    /// There are files to finish.
+    finish: bool,
 }
 
 /// A source file edited after it was offered can't be sent as offered.
@@ -5594,6 +5840,10 @@ impl Transfer {
             unread: Vec::new(),
             place: None,
             telling: false,
+            unsaved: BTreeSet::new(),
+            keeping: false,
+            finishing: false,
+            copying: false,
         }
     }
 
@@ -6424,7 +6674,7 @@ impl Transfer {
                     if cfg.dedup {
                         match self.have_at.get(&h) {
                             Some(&(sf, si)) if (sf, si) != (f, idx) => {
-                                if self.copies.len() < budget.max(8) {
+                                if !self.copying && self.copies.len() < budget.max(8) {
                                     self.copies.push((f, idx, sf, si));
                                 }
                             }
@@ -6523,114 +6773,149 @@ impl Transfer {
         );
     }
 
-    fn on_chunk(
-        &mut self,
-        file: u32,
-        index: u64,
-        data: &[u8],
-        cfg: &NodeConfig,
-        store: &dyn StateStore,
-    ) -> Result<ChunkOutcome> {
-        let mut out = ChunkOutcome::default();
+    /// Where to write a chunk, if it's wanted.
+    fn expects(&mut self, file: u32, index: u64) -> Result<Option<Write>> {
         if self.rec.role != Role::Receiver || self.rec.status != Status::Active {
-            return Ok(out);
+            return Ok(None);
         }
         let fi = file as usize;
         if !self.rec.wants(file) || self.given_up(file) || fi >= self.manifest.files.len() {
-            return Ok(out);
+            return Ok(None);
         }
-        let Some((off, expect_len_u32)) = self.chunk_span(fi, index) else {
-            return Ok(out);
+        let Some((at, len)) = self.chunk_span(fi, index) else {
+            return Ok(None);
         };
-        let expect_len = expect_len_u32 as usize;
         let part = self
             .part_path(file)
             .ok_or_else(|| Error::protocol("no destination"))?;
         let Some(Some(rf)) = self.files.get_mut(fi) else {
-            return Ok(out);
+            return Ok(None);
         };
         let Some(hashes) = rf.hashes.as_ref() else {
-            return Ok(out);
+            return Ok(None);
         };
         if rf.bitmap.get(index) {
             self.inflight.remove(&(file, index));
-            return Ok(out); // duplicate
+            return Ok(None); // duplicate
         }
-        if data.len() != expect_len || manifest::chunk_hash(data) != hashes[index as usize] {
-            self.inflight.remove(&(file, index));
-            self.bad += 1;
-            return Err(Error::Integrity(format!(
-                "chunk {index} of file {file} failed verification; re-requesting"
-            )));
-        }
+        let to = match &rf.handle {
+            Some(to) => to.clone(),
+            None => {
+                std::fs::create_dir_all(part.parent().unwrap())?;
+                let mut how = File::options();
+                how.read(true).write(true).create(true).truncate(false);
+                rf.handle.insert(Arc::new(how.open(&part)?)).clone()
+            }
+        };
         let hash = hashes[index as usize];
-        if rf.handle.is_none() {
-            std::fs::create_dir_all(part.parent().unwrap())?;
-            rf.handle = Some(
-                File::options()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&part)?,
-            );
+        // It's here, however long the disk takes.
+        if let Some(c) = self.inflight.get_mut(&(file, index)) {
+            c.until = Instant::now() + Duration::from_secs(3600);
         }
-        fsio::write_at(rf.handle.as_ref().unwrap(), data, off)?;
-        meter().add(Io::DiskWrite, data.len());
+        Ok(Some(Write {
+            file,
+            index,
+            at,
+            len,
+            hash,
+            to,
+        }))
+    }
+
+    /// A chunk that was wanted has been written, or couldn't be.
+    fn wrote(&mut self, w: Write, done: Result<()>, cfg: &NodeConfig) -> Result<ChunkOutcome> {
+        let mut out = ChunkOutcome::default();
+        let (file, index) = (w.file, w.index);
+        if let Err(e) = done {
+            if let Error::Integrity(_) = e {
+                self.inflight.remove(&(file, index));
+                self.bad += 1;
+            }
+            return Err(e);
+        }
+        self.inflight.remove(&(file, index));
+        let given_up = self.given_up(file);
+        let Some(Some(rf)) = self.files.get_mut(file as usize) else {
+            return Ok(out);
+        };
+        // Somewhere else by now: it was started over. Or it came twice.
+        let there = rf.handle.as_ref().is_some_and(|h| Arc::ptr_eq(h, &w.to));
+        if self.rec.status != Status::Active || given_up || !there || rf.bitmap.get(index) {
+            return Ok(out);
+        }
         rf.bitmap.set(index);
         rf.dirty += 1;
+        self.unsaved.insert(file);
         let full = rf.bitmap.is_full();
-        self.inflight.remove(&(file, index));
+        out.keep = !full && rf.dirty >= cfg.flush_every && !self.keeping;
         self.unreported.push((file, index));
-        self.have_at.entry(hash).or_insert((file, index));
-        if rf.dirty >= cfg.flush_every {
-            Self::flush_files(&self.rec.id, vec![(file, rf)], store);
-        }
+        self.have_at.entry(w.hash).or_insert((file, index));
         self.ready += usize::from(full);
         if full && self.ready > FINISH_TOGETHER {
             // There's a limit to how many can be open.
-            self.files[fi].as_mut().unwrap().handle = None;
+            rf.handle = None;
         }
-        // Small files finish together. What's left does with the next tick.
-        // As all of them are noted each time, more of many do.
-        let together = FINISH_TOGETHER.max(self.manifest.files.len() / 64);
-        if self.inflight.is_empty() || self.ready >= together {
-            let fin = self.finish_ready_files(store);
-            out.files_completed = fin.files_completed;
-            out.transfer_completed = fin.transfer_completed;
-            out.pause = fin.pause;
-        }
-        if out.transfer_completed {
-            self.last_progress = None;
-        }
+        out.finish = self.finishes();
         out.progress = self.more();
         Ok(out)
     }
 
-    /// Save which chunks of these are here.
-    fn flush_files(id: &TransferId, files: Vec<(u32, &mut RecvFile)>, store: &dyn StateStore) {
-        let dirty: Vec<_> = files.into_iter().filter(|(_, rf)| rf.dirty > 0).collect();
-        let saved = fsio::at_once(&dirty, |(file, rf)| {
-            // Data first, then the bitmap that claims it (crash-safety invariant).
-            let there = rf.handle.as_ref().is_none_or(|h| h.sync_data().is_ok());
-            there && store.save_bitmap(id, *file, &rf.bitmap).is_ok()
-        });
-        for ((_, rf), _) in dirty.into_iter().zip(saved).filter(|(_, saved)| *saved) {
-            rf.dirty = 0;
-            rf.last_flush = Instant::now();
+    /// Small files finish together. What's left does with the next tick. As
+    /// all of them are noted each time, more of many do.
+    fn finishes(&self) -> bool {
+        let together = FINISH_TOGETHER.max(self.manifest.files.len() / 64);
+        let now = self.inflight.is_empty() || self.ready >= together;
+        self.ready > 0 && now && !self.finishing
+    }
+
+    /// Files of which more is here than was saved, and that's for a while, or
+    /// a lot. Or `all`. Those that wait to be finished are saved then.
+    fn is_due(&self, all: bool, every: u32) -> impl Iterator<Item = u32> + '_ {
+        let finishes = !all && self.rec.status == Status::Active;
+        self.unsaved.iter().copied().filter(move |&f| {
+            let Some(Some(rf)) = self.files.get(f as usize) else {
+                return false;
+            };
+            let waits = finishes && rf.bitmap.is_full();
+            let long = rf.last_flush.elapsed() > Duration::from_secs(2);
+            all || !waits && (long || rf.dirty >= every)
+        })
+    }
+
+    /// Nothing if some of it is being saved already.
+    fn take_unsaved(&mut self, all: bool, every: u32) -> Option<Keep> {
+        let due: Vec<u32> = self.is_due(all, every).collect();
+        if due.is_empty() || std::mem::replace(&mut self.keeping, true) {
+            return None;
+        }
+        let of = |f: u32| {
+            let rf = self.files[f as usize].as_ref().unwrap();
+            (f, rf.handle.clone(), rf.bitmap.clone(), rf.dirty)
+        };
+        Some(Keep(due.into_iter().map(of).collect()))
+    }
+
+    /// So many chunks of these files were saved.
+    fn kept(&mut self, files: &[(u32, u32)]) {
+        self.keeping = false;
+        for (f, new) in files {
+            if let Some(Some(rf)) = self.files.get_mut(*f as usize) {
+                rf.dirty = rf.dirty.saturating_sub(*new);
+                rf.last_flush = Instant::now();
+                if rf.dirty == 0 {
+                    self.unsaved.remove(f);
+                }
+            }
         }
     }
 
-    fn maybe_flush(&mut self, force: bool, store: &dyn StateStore) {
-        // Those that wait to be finished are saved then, all at once.
-        let finishes = !force && self.rec.status == Status::Active;
-        let files = (0..).zip(&mut self.files);
-        let due = files.filter_map(|(i, rf)| Some((i, rf.as_mut()?)));
-        let due = due.filter(|(_, rf)| {
-            let waits = finishes && rf.bitmap.is_full();
-            force || !waits && rf.last_flush.elapsed() > Duration::from_secs(2)
-        });
-        Self::flush_files(&self.rec.id, due.collect(), store);
+    /// Save which chunks are here, right now.
+    fn save(&mut self, store: &dyn StateStore) {
+        self.keeping = false;
+        if let Some(keep) = self.take_unsaved(true, 0) {
+            let kept = keep.run(&self.rec.id, store);
+            self.kept(&kept);
+        }
     }
 
     /// Whether files that are ready should be finished now, rather than wait for
@@ -6642,10 +6927,83 @@ impl Transfer {
             .is_none_or(|t| t.elapsed() > Duration::from_secs(10))
     }
 
+    /// Files that are all here, opened to make sure that what was written of
+    /// them stays: some of those after `from`, or the first.
+    fn open_ready(
+        &mut self,
+        from: Option<u32>,
+        store: &dyn StateStore,
+    ) -> Vec<(u32, std::io::Result<Arc<File>>)> {
+        let mut open = Vec::new();
+        if self.rec.role != Role::Receiver || self.rec.status != Status::Active {
+            return open;
+        }
+        if from.is_none() {
+            self.ready = 0;
+            self.finished_at = Some(Instant::now());
+            self.open = None;
+        }
+        let first = from.map_or(0, |from| self.rec.accepted.partition_point(|&f| f <= from));
+        for at in first..self.rec.accepted.len() {
+            let f = self.rec.accepted[at];
+            if !self.is_ready(f) {
+                continue;
+            }
+            let (fi, part) = (f as usize, self.part_path(f).unwrap());
+            let size = self.manifest.files[fi].size;
+            let count = self.file_chunk_count(fi).unwrap_or(0);
+            let rf = self.files[fi].as_mut().unwrap();
+            // Someone deleted or truncated the staging file under us: what
+            // is on disk no longer matches what we received, so fetch the
+            // file again rather than finalise garbage or stall.
+            let on_disk = std::fs::metadata(&part).map(|m| m.len()).ok();
+            if size > 0 && on_disk.is_none_or(|n| n < size) {
+                tracing::warn!(
+                    "staging file for {} vanished or shrank; downloading it again",
+                    self.manifest.files[fi].path
+                );
+                rf.handle = None;
+                rf.bitmap = Bitmap::new(count);
+                rf.dirty = 0;
+                self.unsaved.remove(&f);
+                let _ = store.save_bitmap(&self.rec.id, f, &rf.bitmap);
+                continue;
+            }
+            let file = (|| {
+                let file = match (rf.handle.take(), on_disk) {
+                    (Some(file), _) => file,
+                    (None, Some(_)) => Arc::new(File::options().write(true).open(&part)?),
+                    (None, None) => {
+                        std::fs::create_dir_all(part.parent().unwrap())?;
+                        Arc::new(File::create(&part)?)
+                    }
+                };
+                if on_disk.is_some_and(|n| n > size) {
+                    file.set_len(size)?; // stale, longer leftover
+                }
+                Ok(file)
+            })();
+            open.push((f, file));
+            if open.len() == FINISH_TOGETHER {
+                break;
+            }
+        }
+        open
+    }
+
+    /// Whether all of a file is here, and it isn't in its place yet.
+    fn is_ready(&self, f: u32) -> bool {
+        let rf = self.files.get(f as usize);
+        self.rec.finished[f as usize].is_none()
+            && !self.given_up(f)
+            && !self.checking.contains(&f)
+            && matches!(rf, Some(Some(rf)) if rf.hashes.is_some() && rf.bitmap.is_full())
+    }
+
     /// Move fully verified files into place; complete the transfer if all are.
     /// Many at once take the disk little longer than one: making sure that
     /// something stays is what takes time, not writing it.
-    fn finish_ready_files(&mut self, store: &dyn StateStore) -> ChunkOutcome {
+    fn finish(&mut self, synced: Synced, store: &dyn StateStore) -> ChunkOutcome {
         let mut out = ChunkOutcome::default();
         if self.rec.role != Role::Receiver || self.rec.status != Status::Active {
             return out;
@@ -6653,78 +7011,26 @@ impl Transfer {
         let Some(dest) = self.rec.dest_dir.clone() else {
             return out;
         };
-        self.ready = 0;
-        self.finished_at = Some(Instant::now());
         self.open = None;
-        let ready = self.rec.accepted.iter().copied().filter(|&f| {
-            let rf = &self.files[f as usize];
-            self.rec.finished[f as usize].is_none()
-                && !self.given_up(f)
-                && !self.checking.contains(&f)
-                && matches!(rf, Some(rf) if rf.hashes.is_some() && rf.bitmap.is_full())
-        });
         let mut failed = |f: u32, e: Error| {
             let path = &self.manifest.files[f as usize].path;
             tracing::warn!("finalising {path}: {e}");
             out.pause = Some(describe_write_error(&e, path, &dest, "move it into"));
         };
-        // What was written of each is there for good before it's called
-        // finished. Not all are open at once: some systems allow only 256.
-        let mut written = Vec::new();
-        for group in ready.collect::<Vec<_>>().chunks(FINISH_TOGETHER) {
-            let mut open: Vec<(u32, File)> = Vec::new();
-            for &f in group {
-                let (fi, part) = (f as usize, self.part_path(f).unwrap());
-                let size = self.manifest.files[fi].size;
-                let count = self.file_chunk_count(fi).unwrap_or(0);
-                let rf = self.files[fi].as_mut().unwrap();
-                // Someone deleted or truncated the staging file under us: what
-                // is on disk no longer matches what we received, so fetch the
-                // file again rather than finalise garbage or stall.
-                let on_disk = std::fs::metadata(&part).map(|m| m.len()).ok();
-                if size > 0 && on_disk.is_none_or(|n| n < size) {
-                    tracing::warn!(
-                        "staging file for {} vanished or shrank; downloading it again",
-                        self.manifest.files[fi].path
-                    );
-                    rf.handle = None;
-                    rf.bitmap = Bitmap::new(count);
-                    rf.dirty = 0;
-                    let _ = store.save_bitmap(&self.rec.id, f, &rf.bitmap);
-                    continue;
-                }
-                let file = (|| -> Result<File> {
-                    let file = match (rf.handle.take(), on_disk) {
-                        (Some(file), _) => file,
-                        (None, Some(_)) => File::options().write(true).open(&part)?,
-                        (None, None) => {
-                            std::fs::create_dir_all(part.parent().unwrap())?;
-                            File::create(&part)?
-                        }
-                    };
-                    if on_disk.is_some_and(|n| n > size) {
-                        file.set_len(size)?; // stale, longer leftover
-                    }
-                    Ok(file)
-                })();
-                match file {
-                    Ok(file) => open.push((f, file)),
-                    Err(e) => failed(f, e),
-                }
-            }
-            let synced = fsio::at_once(&open, |(_, file)| file.sync_all());
-            written.extend(open.into_iter().map(|(f, _)| f).zip(synced));
-        }
-
         let mut moves: Vec<(u32, PathBuf, PathBuf)> = Vec::new();
         let _turn = fsio::placing();
-        for (f, synced) in written {
+        for (f, synced) in synced {
+            // Someone may have given up on it meanwhile.
+            if !self.is_ready(f) {
+                continue;
+            }
             let (fi, part) = (f as usize, self.part_path(f).unwrap());
             // Of one that took a while the full bitmap is stored before it
             // moves, so the staging file is never mistaken for a partial one.
             let rf = self.files[fi].as_mut().unwrap();
             if synced.is_ok() && (1..rf.bitmap.len()).contains(&(rf.dirty as u64)) {
                 rf.dirty = 0;
+                self.unsaved.remove(&f);
                 let _ = store.save_bitmap(&self.rec.id, f, &rf.bitmap);
             }
             let target = synced.map_err(Error::from).and_then(|()| {
@@ -6769,6 +7075,7 @@ impl Transfer {
             } else {
                 // `finished` says it all: which chunks are here no longer counts.
                 self.files[f as usize].as_mut().unwrap().dirty = 0;
+                self.unsaved.remove(&f);
                 fsio::apply_metadata(&target, entry.mode, entry.mtime);
                 out.files_completed.push((f, target));
             }
@@ -6778,6 +7085,12 @@ impl Transfer {
         if settled.is_some() || out.files_completed.len() < count {
             self.touch(store);
         }
+        if out.transfer_completed {
+            self.last_progress = None;
+            out.progress = self.more();
+        }
+        // More came meanwhile.
+        out.finish = out.pause.is_none() && self.finishes();
         out
     }
 
@@ -6942,43 +7255,6 @@ impl Transfer {
         }
     }
 
-    /// Fill chunks found identical to ones already stored, by copying them
-    /// from disk. A copy that can't be read back (or no longer matches) is
-    /// forgotten, and the chunk is fetched from the sender instead.
-    fn copy_duplicates(&mut self, cfg: &NodeConfig, store: &dyn StateStore) -> Vec<ChunkOutcome> {
-        if !cfg.dedup {
-            self.copies.clear();
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for (f, idx, sf, si) in std::mem::take(&mut self.copies) {
-            let Some(h) = self
-                .files
-                .get(f as usize)
-                .and_then(|r| r.as_ref()?.hashes.as_ref().map(|h| h[idx as usize]))
-            else {
-                continue;
-            };
-            let data = self
-                .read_stored(sf, si)
-                .filter(|d| manifest::chunk_hash(d) == h);
-            let Some(data) = data else {
-                self.have_at.remove(&h);
-                continue;
-            };
-            match self.on_chunk(f, idx, &data, cfg, store) {
-                Ok(o) => {
-                    self.copied(f, idx, data.len());
-                    out.push(o);
-                }
-                Err(_) => {
-                    self.have_at.remove(&h);
-                }
-            }
-        }
-        out
-    }
-
     /// This chunk didn't have to be sent.
     fn copied(&mut self, f: u32, idx: u64, len: usize) {
         let count = self.file_chunk_count(f as usize).unwrap_or(0);
@@ -6988,23 +7264,12 @@ impl Transfer {
         self.dedup_bytes += len as u64;
     }
 
-    /// A verified chunk we stored earlier, read back from its staging file
-    /// (or its final place, if that file is finished).
-    fn read_stored(&self, f: u32, i: u64) -> Option<Vec<u8>> {
-        let fi = f as usize;
-        let path = self
-            .rec
-            .finished
-            .get(fi)
-            .cloned()
-            .flatten()
-            .or_else(|| self.part_path(f))?;
-        let (off, len) = self.chunk_span(fi, i)?;
-        let mut buf = vec![0u8; len as usize];
-        let file = File::open(path).ok()?;
-        fsio::read_at(&file, &mut buf, off).ok()?;
-        meter().add(Io::DiskRead, buf.len());
-        Some(buf)
+    /// Where a verified chunk is that we stored earlier: in its staging file,
+    /// or its final place, if that file is finished.
+    fn stored(&self, f: u32, i: u64) -> Option<(PathBuf, u64)> {
+        let place = self.rec.finished.get(f as usize).cloned().flatten();
+        let path = place.or_else(|| self.part_path(f))?;
+        Some((path, self.chunk_span(f as usize, i)?.0))
     }
 
     fn map(&self) -> TransferMap {
