@@ -14,8 +14,8 @@ use crate::{
         MAX_CHUNK_SIZE,
     },
     store::Status,
-    wire::{Msg, Role},
-    Error, Result, FEATURE_CDC, PROTOCOL_VERSION,
+    wire::{Msg, OneOf, Role},
+    Error, Result, FEATURE_CDC, FEATURE_CUTS, PROTOCOL_VERSION,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -317,20 +317,24 @@ impl Changer for Zstd {
         Ok(about.theirs.is_some())
     }
     async fn pack(&self, piece: &Piece, data: &[u8]) -> Result<Option<Vec<u8>>> {
-        if precompressed(&piece.name) {
-            return Ok(None);
+        match precompressed(&piece.name) {
+            true => Ok(None),
+            false => smaller(data),
         }
-        let z = zstd::bulk::compress(data, 3)?;
-        // Keep it only if it saves a meaningful amount.
-        Ok((z.len() + z.len() / 16 < data.len()).then_some(z))
     }
     async fn unpack(&self, _: &Piece, data: &[u8]) -> Result<Vec<u8>> {
         Self::unpack_now(data)
     }
 }
 
+/// Only if that saves a meaningful amount.
+pub(super) fn smaller(data: &[u8]) -> Result<Option<Vec<u8>>> {
+    let z = zstd::bulk::compress(data, 3)?;
+    Ok((z.len() + z.len() / 16 < data.len()).then_some(z))
+}
+
 /// Formats that are already compressed: not worth trying zstd on.
-fn precompressed(path: &str) -> bool {
+pub(super) fn precompressed(path: &str) -> bool {
     const EXT: &[&str] = &[
         "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif", "jxl", "mp4", "m4v", "mov",
         "mkv", "webm", "avi", "mp3", "m4a", "aac", "ogg", "oga", "opus", "flac", "zip", "gz",
@@ -364,6 +368,7 @@ impl Node {
             "signals",
             "later",
             FEATURE_CDC,
+            FEATURE_CUTS,
         ];
         let mut features = ours.map(String::from).to_vec();
         features.extend(self.inner.changers.features());
@@ -581,7 +586,10 @@ impl Node {
             Ok::<_, Error>(true)
         };
         match undone.await {
-            Ok(true) => self.on_chunk(ctx, id, file, index, data, wire),
+            Ok(true) => {
+                let len = data.len() as u32;
+                self.on_chunks(ctx, id, vec![OneOf { file, index, len }], data, wire)
+            }
             Ok(false) => {}
             Err(e) => self.fail(&id, e.to_string()),
         }
@@ -685,31 +693,21 @@ impl Node {
         let store = self.inner.store.as_ref();
         let mut about = About::of(&t.manifest, Role::Receiver, t.rec.peer);
         let keepers: Vec<_> = who.iter().filter(|c| c.does().keep).cloned().collect();
-        let (keeps, chunk) = (!keepers.is_empty(), t.manifest.chunk_size as u64);
-        let finished = t.rec.finished.iter().enumerate();
-        let mut files: Vec<_> = finished
-            .filter_map(|(i, at)| {
-                let at = at.clone()?;
-                let chunks = keeps.then(|| t.made_of(i as u32, store));
-                Some((i, at, chunks.unwrap_or_default()))
-            })
-            .collect();
+        let keeps = !keepers.is_empty();
+        let mut files = Vec::new();
+        for i in 0..t.rec.finished.len() {
+            let Some(at) = t.rec.finished[i].clone() else {
+                continue;
+            };
+            let chunks = keeps.then(|| t.chunks(i as u32, store)).flatten();
+            files.push((i, at, chunks.unwrap_or_default()));
+        }
         let node = self.clone();
         let mut shutdown = self.inner.shutdown.subscribe();
         tokio::spawn(async move {
             // It may be a while since they came.
             let there = tokio::task::spawn_blocking(move || {
-                files.retain_mut(|(_, at, chunks)| {
-                    let Ok(size) = std::fs::metadata(&at).map(|m| m.len()) else {
-                        return false;
-                    };
-                    // Nobody has asked for the hash of a file's only chunk.
-                    let one = keeps && chunks.is_empty() && size > 0 && size <= chunk;
-                    if let Some(data) = one.then(|| std::fs::read(&at).ok()).flatten() {
-                        chunks.push((0, data.len() as u32, chunk_hash(&data)));
-                    }
-                    true
-                });
+                files.retain(|(_, at, _)| at.exists());
                 files
             });
             let Ok(there) = there.await else { return };
@@ -726,6 +724,7 @@ impl Node {
             let done = async {
                 // As they were sent, before anything changes them.
                 for (path, chunks) in files.iter().zip(&chunks) {
+                    let chunks: Vec<_> = chunks.iter().collect();
                     for some in chunks.chunks(AT_ONCE) {
                         for k in &keepers {
                             if let Err(e) = k.stored(path, some).await {
@@ -776,7 +775,7 @@ impl Node {
     pub(super) fn seek(&self, id: &TransferId) {
         let mut keepers = self.inner.changers.all();
         keepers.retain(|c| c.does().keep);
-        let (id, peer, files) = {
+        let (id, peer, missing) = {
             let mut st = self.inner.st.lock().unwrap();
             let Some(t) = st.transfers.get_mut(id) else {
                 return;
@@ -785,50 +784,45 @@ impl Node {
             if keepers.is_empty() || files.is_empty() {
                 return;
             }
-            let missing = |&f: &u32| {
-                let rf = t.files.get(f as usize)?.as_ref()?;
-                let all = rf.hashes.as_ref()?.iter().enumerate();
-                let all = all.map(|(i, h)| (i as u64, *h));
-                let missing: Vec<_> = all.filter(|(i, _)| !rf.bitmap.get(*i)).collect();
-                Some((f, missing))
+            let of = |f: u32| {
+                let here = &t.files.get(f as usize)?.as_ref()?.bitmap;
+                let all = (0..).zip(t.chunks.get(f as usize)?.as_ref()?.list());
+                let missing = all.filter(|(i, _)| !here.get(*i));
+                Some(missing.map(move |(i, (_, h))| ((f, i), *h)))
             };
-            let files: Vec<_> = files.iter().filter_map(missing).collect();
-            for (f, missing) in &files {
-                t.kept.extend(missing.iter().map(|(i, _)| (*f, *i)));
-            }
-            (*id, t.rec.peer, files)
+            let missing: Vec<_> = files.into_iter().filter_map(of).flatten().collect();
+            t.kept.extend(missing.iter().map(|(at, _)| *at));
+            (*id, t.rec.peer, missing)
         };
         let node = self.clone();
         tokio::spawn(async move {
-            for (f, missing) in files {
-                let mut found = Vec::new();
-                for some in missing.chunks(AT_ONCE) {
-                    let mut missing = some.to_vec();
-                    for k in &keepers {
-                        let hashes: Vec<Hash> = missing.iter().map(|(_, h)| *h).collect();
-                        let has = match timeout(FOUND_WITHIN, k.find(&hashes)).await {
-                            Ok(Ok(has)) if has.len() == hashes.len() => has,
-                            _ => continue,
-                        };
-                        let mut has = has.into_iter();
-                        missing.retain(|c| {
-                            let has = has.next() == Some(true);
-                            if has {
-                                found.push((k.clone(), *c));
-                            }
-                            !has
-                        });
-                    }
-                    node.let_go(&id, f, missing.iter().map(|(i, _)| *i));
-                    node.pump_peer(&peer);
+            // Of many small files as many at a time as of a large one.
+            for some in missing.chunks(AT_ONCE) {
+                let (mut missing, mut found) = (some.to_vec(), Vec::new());
+                for k in &keepers {
+                    let hashes: Vec<Hash> = missing.iter().map(|(_, h)| *h).collect();
+                    let has = match timeout(FOUND_WITHIN, k.find(&hashes)).await {
+                        Ok(Ok(has)) if has.len() == hashes.len() => has,
+                        _ => continue,
+                    };
+                    let mut has = has.into_iter();
+                    missing.retain(|c| {
+                        let has = has.next() == Some(true);
+                        if has {
+                            found.push((k.clone(), *c));
+                        }
+                        !has
+                    });
                 }
-                for (k, (i, h)) in found {
+                node.let_go(&id, missing.iter().map(|(at, _)| *at));
+                node.pump_peer(&peer);
+                for (k, ((f, i), h)) in found {
                     let data = timeout(FOUND_WITHIN, k.read(&h)).await;
                     let data = data.ok().and_then(Result::ok).flatten();
                     if let Some(data) = data.filter(|d| chunk_hash(d) == h) {
                         node.found(&id, f, i, &data);
                     }
-                    node.let_go(&id, f, [i]);
+                    node.let_go(&id, [(f, i)]);
                 }
                 node.pump_peer(&peer);
             }
@@ -836,10 +830,10 @@ impl Node {
     }
 
     /// Have these chunks sent after all, unless they're here by now.
-    fn let_go(&self, id: &TransferId, file: u32, chunks: impl IntoIterator<Item = u64>) {
+    fn let_go(&self, id: &TransferId, chunks: impl IntoIterator<Item = (u32, u64)>) {
         if let Some(t) = self.inner.st.lock().unwrap().transfers.get_mut(id) {
-            for i in chunks {
-                t.kept.remove(&(file, i));
+            for at in chunks {
+                t.kept.remove(&at);
             }
         }
     }

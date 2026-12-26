@@ -160,7 +160,7 @@
 {#if open}
   {#if map && cells.length > 0}
     <h3 class="group-title">
-      {map.chunks} {map.chunks === 1 ? 'chunk' : 'chunks'} of {formatBytes(map.chunk_size)}
+      {map.chunks.toLocaleString()} {map.chunks === 1 ? 'chunk' : 'chunks'}
       {#if map.files.length > 1}across {map.files.length.toLocaleString()} files{t.parts ? " it's at" : ''}{/if}
     </h3>
     <div class="group pieces">

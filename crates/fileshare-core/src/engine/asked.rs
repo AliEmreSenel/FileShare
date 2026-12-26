@@ -86,6 +86,27 @@ impl Asked {
         Err(first)
     }
 
+    /// What waits next of a transfer, up to `most` of it, and how many there are.
+    pub fn waiting(&self, id: &TransferId, most: usize) -> (Vec<ServeReq>, usize) {
+        let q = self.0.lock().unwrap();
+        let all = q.of.iter().find(|(of, _)| of == id).map(|(_, all)| all);
+        all.map_or_else(Default::default, |all| {
+            (all.iter().take(most).copied().collect(), all.len())
+        })
+    }
+
+    /// Of these, those that still wait, to send them now.
+    pub fn take(&self, mut these: Vec<ServeReq>) -> Vec<ServeReq> {
+        let mut q = self.0.lock().unwrap();
+        these.retain(|req| q.all.remove(req));
+        let q = &mut *q;
+        q.of.retain_mut(|(_, all)| {
+            all.retain(|req| q.all.contains(req));
+            !all.is_empty()
+        });
+        these
+    }
+
     /// Until something was asked for since the last look.
     pub async fn more(&self) {
         self.1.notified().await
@@ -132,6 +153,21 @@ mod tests {
         let second = Duration::from_secs(1);
         assert_eq!(asked.next(|_| second), Err(Some(second)));
         assert_eq!(all(&asked, None), [(1, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn several_at_once() {
+        let asked = Asked::default();
+        asked.add(some(1, 0..5), 9);
+        asked.add(some(2, 0..1), 9);
+        let id = TransferId([1; 16]);
+        let (first, waiting) = asked.waiting(&id, 3);
+        assert_eq!((first.len(), waiting), (3, 5));
+        asked.withdraw(|req| req.id == id && req.index == 1);
+        let took = asked.take(first);
+        assert_eq!(took, some(1, 0..3).step_by(2).collect::<Vec<_>>());
+        assert_eq!(all(&asked, None), [(1, 3), (2, 0), (1, 4)]);
+        assert_eq!(asked.waiting(&id, 3), (vec![], 0));
     }
 
     #[test]

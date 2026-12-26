@@ -1,5 +1,6 @@
 use axum::Router;
 use fileshare_core::{
+    cdc::How,
     crypto::PakeCode,
     discovery::{Discovery, PeerRecord},
     engine::{AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions},
@@ -114,11 +115,11 @@ async fn make_relay_only_node(
     let arc_client = Arc::new(client.clone());
 
     let mut ncfg = NodeConfig::new(dir.path().join("state"), dir.path().join("dl"));
-    ncfg.chunk_size = chunk_size;
+    ncfg.cut = How::Each(chunk_size);
     ncfg.reconnect_base = Duration::from_millis(100);
     ncfg.reconnect_max = Duration::from_millis(500);
     ncfg.tick = Duration::from_millis(80);
-    ncfg.flush_every = 4;
+    ncfg.flush_every = 64 << 10;
 
     let node = NodeBuilder::new(id, ncfg)
         .transport(arc_client.clone())
@@ -1268,7 +1269,7 @@ async fn multi_relay_failover_switches_to_backup_hub() {
         }
 
         let mut ncfg = NodeConfig::new(dir.path().join("state"), dir.path().join("dl"));
-        ncfg.chunk_size = 16 * 1024;
+        ncfg.cut = How::Each(16 * 1024);
         ncfg.reconnect_base = Duration::from_millis(80);
         ncfg.reconnect_max = Duration::from_millis(300);
         ncfg.tick = Duration::from_millis(60);

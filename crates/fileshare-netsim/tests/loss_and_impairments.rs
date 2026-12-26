@@ -10,6 +10,7 @@ use common::{
     write_standard_tree, DEFAULT_CHUNK_SIZE,
 };
 use fileshare_core::{
+    cdc::How,
     discovery::MemDiscovery,
     engine::{NodeConfig, TransferSummary},
     store::Status,
@@ -146,13 +147,13 @@ async fn run_extreme_loss_test(loss_rate: f64, seed: u64, compact: bool, timeout
     let tmp_b = tempfile::tempdir().unwrap();
     let mut cfg_a = fast_node_config(tmp_a.path());
     let mut cfg_b = fast_node_config(tmp_b.path());
-    let chunk_sz = if loss_rate >= 0.99 {
+    let chunk = if loss_rate >= 0.99 {
         4096
     } else {
         DEFAULT_CHUNK_SIZE
     };
     for c in [&mut cfg_a, &mut cfg_b] {
-        c.chunk_size = chunk_sz;
+        c.cut = How::Each(chunk);
         c.dial_timeout = Duration::from_secs(600);
         c.handshake_timeout = Duration::from_secs(600);
         c.request_timeout = Duration::from_secs(120);
@@ -187,9 +188,9 @@ async fn run_extreme_loss_test(loss_rate: f64, seed: u64, compact: bool, timeout
     tokio::time::sleep(Duration::from_secs(60)).await;
 
     let (src_path, expected) = if compact {
-        write_compact_tree(&a.src_dir(), chunk_sz as usize, &rng)
+        write_compact_tree(&a.src_dir(), chunk as usize, &rng)
     } else {
-        write_standard_tree(&a.src_dir(), chunk_sz as usize, &rng)
+        write_standard_tree(&a.src_dir(), chunk as usize, &rng)
     };
 
     let id = send_and_accept(&a, &b, &src_path, Duration::from_secs(timeout_secs)).await;
@@ -542,7 +543,7 @@ async fn a_large_transfer_shares_a_slow_connection() {
     });
     let (ip_a, ip_b) = common::ipv4_pair();
     let usual = |c: &mut NodeConfig| {
-        c.chunk_size = 256 * 1024;
+        c.cut = How::BySize;
         c.max_inflight = 64;
     };
     let (a, b, _) = make_quic_pair(&net, ip_a, ip_b, SimQuicConfig::default(), usual).await;

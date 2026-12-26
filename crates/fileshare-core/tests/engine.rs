@@ -2,6 +2,7 @@
 
 use async_trait::async_trait;
 use fileshare_core::{
+    cdc::How,
     discovery::{Discovery, MemDiscovery, SignedPeerRecord},
     engine::{
         change::{About, Changer, Does, Piece},
@@ -31,7 +32,9 @@ struct Peer {
 
 fn cfg(dir: &Path) -> NodeConfig {
     let mut c = NodeConfig::new(dir.join("state"), dir.join("downloads"));
-    c.chunk_size = 4096;
+    c.cut = How::Each(4096);
+    // Or all of it is there before anything can go wrong.
+    c.together = 1;
     c.max_inflight = 16;
     c.request_timeout = Duration::from_millis(1500);
     c.idle_timeout = Duration::from_secs(5);
@@ -41,7 +44,7 @@ fn cfg(dir: &Path) -> NodeConfig {
     c.reconnect_base = Duration::from_millis(20);
     c.reconnect_max = Duration::from_millis(300);
     c.tick = Duration::from_millis(25);
-    c.flush_every = 8;
+    c.flush_every = 32 << 10;
     c.probe_timeout = Duration::from_millis(800);
     c
 }
@@ -838,7 +841,7 @@ async fn sender_sees_progress_and_both_sides_have_transfer_maps() {
                 .iter()
                 .sum::<u64>()
         );
-        assert_eq!(m.done.len() as u64, m.chunks.min(512));
+        assert_eq!(m.done.len() as u64, m.total_bytes.div_ceil(64 << 10));
         assert!(m.done.iter().all(|&c| c == 255), "{m:?}");
         assert!(m.flags.iter().all(|&f| f
             & (fileshare_core::engine::MAP_IN_FLIGHT | fileshare_core::engine::MAP_FAILED)
@@ -961,54 +964,43 @@ async fn custom_peer(
     }
 }
 
+/// What's the same in two files is sent once, wherever it is in them: also by
+/// those who cut them as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cdc_v3_transfer_deduplicates_shifted_file() {
-    use fileshare_core::engine::ChunkingMode;
+async fn a_shifted_file_is_mostly_copied() {
+    for how in [How::Old, How::BySize] {
+        let (net, disc) = (MemNetwork::new(), MemDiscovery::default());
+        let a = custom_peer(&net, &disc, "a", |c| c.cut = how).await;
+        let b = custom_peer(&net, &disc, "b", |_| {}).await;
 
-    let net = MemNetwork::new();
-    let disc = MemDiscovery::default();
-    let a = custom_peer(&net, &disc, "a", |c| {
-        c.chunking = ChunkingMode::Cdc;
-    })
-    .await;
-    let b = custom_peer(&net, &disc, "b", |_| {}).await;
+        let dir = a.dir.join("source");
+        std::fs::create_dir_all(&dir).unwrap();
+        let some = |n: u32, by: u32, shift: u32| -> Vec<u8> {
+            (0..n)
+                .map(|i| (i.wrapping_mul(by) >> shift) as u8)
+                .collect()
+        };
+        let base = some(512 << 10, 2_654_435_761, 13);
+        let shifted = [some(137, 1_103_515_245, 11), base.clone()].concat();
+        let files = [("base.bin", base), ("shifted.bin", shifted)];
+        for (name, what) in &files {
+            std::fs::write(dir.join(name), what).unwrap();
+        }
 
-    let dir = a.dir.join("cdc_src");
-    std::fs::create_dir_all(&dir).unwrap();
-    let base: Vec<u8> = (0..(512 * 1024u32))
-        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
-        .collect();
-    let mut shifted: Vec<u8> = (0..137u32)
-        .map(|i| (i.wrapping_mul(1_103_515_245) >> 11) as u8)
-        .collect();
-    shifted.extend_from_slice(&base);
-    std::fs::write(dir.join("base.bin"), &base).unwrap();
-    std::fs::write(dir.join("shifted.bin"), &shifted).unwrap();
-
-    let id = offer_and_accept(&a, &b, &dir).await;
-    wait(&b.node, id, 30, "cdc receiver complete", |t| {
-        t.status == Status::Completed
-    })
-    .await;
-    wait(&a.node, id, 30, "cdc sender complete", |t| {
-        t.status == Status::Completed
-    })
-    .await;
-
-    assert_eq!(
-        std::fs::read(b.dir.join("downloads/cdc_src/base.bin")).unwrap(),
-        base
-    );
-    assert_eq!(
-        std::fs::read(b.dir.join("downloads/cdc_src/shifted.bin")).unwrap(),
-        shifted
-    );
-    let rm = b.node.transfer_map(&id).unwrap();
-    assert!(
-        rm.dedup_bytes > 300_000,
-        "expected >300 KiB shifted dedup bytes, got {}",
-        rm.dedup_bytes
-    );
+        let id = offer_and_accept(&a, &b, &dir).await;
+        for p in [&b, &a] {
+            wait(&p.node, id, 30, "complete", |t| {
+                t.status == Status::Completed
+            })
+            .await;
+        }
+        for (name, what) in &files {
+            let got = b.dir.join("downloads/source").join(name);
+            assert_eq!(std::fs::read(got).unwrap(), *what);
+        }
+        let copied = b.node.transfer_map(&id).unwrap().dedup_bytes;
+        assert!(copied > 300_000, "{how:?}: {copied}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

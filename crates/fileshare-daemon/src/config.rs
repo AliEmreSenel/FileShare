@@ -169,7 +169,6 @@ pub struct NodeSection {
     pub display_name: Option<String>,
     pub state_dir: Option<PathBuf>,
     pub download_dir: Option<PathBuf>,
-    pub chunk_size: u32,
     pub max_inflight: usize,
     pub keep_partial_on_cancel: bool,
     /// What comes in goes into a folder of its own, named by its id.
@@ -178,7 +177,6 @@ pub struct NodeSection {
     pub advertise_addresses: Vec<String>,
     pub compress: bool,
     pub dedup: bool,
-    pub chunking: fileshare_core::engine::ChunkingMode,
     /// App-wide speed limits in bytes per second (all devices, all
     /// transfers, all identities); unset means unlimited.
     pub upload_limit: Option<u64>,
@@ -203,7 +201,6 @@ impl Default for NodeSection {
             display_name: fileshare_ipc::hostname(),
             state_dir: None,
             download_dir: None,
-            chunk_size: 256 * 1024,
             max_inflight: 64,
             keep_partial_on_cancel: false,
             folder_each: false,
@@ -211,7 +208,6 @@ impl Default for NodeSection {
             advertise_addresses: Vec::new(),
             compress: true,
             dedup: true,
-            chunking: fileshare_core::engine::ChunkingMode::Fixed,
             upload_limit: None,
             download_limit: None,
             pause_on_metered: true,
@@ -470,16 +466,11 @@ impl DaemonConfig {
         let (state_dir, download_dir) = self.resolve_dirs();
         let mut nc = NodeConfig::new(state_dir, download_dir);
         nc.display_name = self.node.display_name.clone();
-        nc.chunk_size = self.node.chunk_size.clamp(
-            fileshare_core::manifest::MIN_CHUNK_SIZE,
-            fileshare_core::manifest::MAX_CHUNK_SIZE,
-        );
         nc.max_inflight = self.node.max_inflight.max(1);
         nc.keep_partial_on_cancel = self.node.keep_partial_on_cancel;
         nc.folder_each = self.node.folder_each;
         nc.max_sessions_per_peer = self.node.max_sessions_per_peer.max(1);
         nc.dedup = self.node.dedup;
-        nc.chunking = self.node.chunking;
         nc.request_timeout = Duration::from_secs(20);
         nc.limits = self.rate_limits();
         nc.pause_on_metered = self.pause_on_metered();
@@ -682,7 +673,7 @@ mod tests {
         let (kept, path) = (dir.path().join("kept"), dir.path().join("daemon.toml"));
         let before = "# mine
 [node]
-chunk_size = 65536 # small
+max_inflight = 16 # small
 upload_limit = 7 # for now
 of_a_newer_version = [1, 2]
 
@@ -703,7 +694,7 @@ serve = \"off\"
         let file = || std::fs::read_to_string(&path).unwrap();
 
         // Edited after that.
-        let edited = before.replace("65536", "131072");
+        let edited = before.replace("16 #", "32 #");
         std::fs::write(&path, &edited).unwrap();
         set("node.upload_limit", 5.into());
         let changed = edited.replace("7 #", "5 #");
@@ -713,8 +704,8 @@ serve = \"off\"
         assert!(path.is_symlink());
 
         // As it is already here, but not there.
-        set("node.chunk_size", 65536.into());
-        assert_eq!(file(), changed.replace("131072", "65536"));
+        set("node.max_inflight", 16.into());
+        assert_eq!(file(), changed.replace("32 #", "16 #"));
         set("node.upload_limit", serde_json::Value::Null);
         set("discovery.lan", false.into());
         set(

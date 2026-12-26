@@ -47,11 +47,11 @@ pub struct FileSpan {
 
 /// The whole transfer as one bar, like a torrent client's: every accepted
 /// file laid end to end at its real (uncompressed) size, cut into at most
-/// 512 cells.
+/// 512 cells. Each of them can be in several chunks, and each chunk in several
+/// cells.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferMap {
     pub total_bytes: u64,
-    pub chunk_size: u32,
     pub chunks: u64,
     /// Per cell: share of its chunks verified by the receiver, 0..=255.
     pub done: Vec<u8>,

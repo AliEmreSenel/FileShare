@@ -115,14 +115,7 @@ async fn transfer(drop_first: bool) {
         let source = tmp.path().join("payload.bin");
         std::fs::write(&source, &payload).unwrap();
         let id = a
-            .send(
-                b.peer_id(),
-                vec![source],
-                SendOptions {
-                    chunk_size: Some(64 * 1024),
-                    ..Default::default()
-                },
-            )
+            .send(b.peer_id(), vec![source], SendOptions::default())
             .await
             .unwrap();
         while b.transfer(&id).is_none() {

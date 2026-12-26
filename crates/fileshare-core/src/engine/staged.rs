@@ -22,31 +22,12 @@ use std::{
     },
 };
 
-/// What a chunk is known by: its hash, or that of a file that has no other.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(super) struct Known {
-    pub hash: Hash,
-    /// The latter, and what's in it besides: how large chunks and the file are.
-    pub alone: Option<(u32, u64)>,
-}
-
-impl Known {
-    pub fn is(&self, data: &[u8]) -> bool {
-        let hash = manifest::chunk_hash(data);
-        self.hash
-            == match self.alone {
-                Some((chunk, size)) => manifest::file_root(chunk, size, &[hash]),
-                None => hash,
-            }
-    }
-}
-
 /// A chunk, and where it is in its file.
 pub(super) struct Span {
     pub index: u64,
     pub at: u64,
     pub len: u32,
-    pub known: Known,
+    pub hash: Hash,
 }
 
 impl Span {
@@ -57,7 +38,7 @@ impl Span {
         meter().add(Io::DiskRead, buf.len());
         match read {
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
-            read => read.map(|()| self.known.is(buf)),
+            read => read.map(|()| manifest::chunk_hash(buf) == self.hash),
         }
     }
 }

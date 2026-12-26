@@ -1,10 +1,11 @@
 //! Reading files to know their hashes.
 
-use super::{chunk_hash, file_root, Hash};
+use super::Hash;
 use crate::{
+    cdc::{Chunks, How},
     engine::{
         activity::{meter, Io},
-        fsio, Hashing,
+        Hashing,
     },
     Error, Result,
 };
@@ -49,6 +50,9 @@ impl HashProgress {
     }
 }
 
+/// A file's size, what stands for it in an offer, and its chunks.
+pub type Hashed = (u64, Hash, Arc<Chunks>);
+
 /// Counts what goes through a reader, and stops it when cancelled.
 struct Counting<'a, R> {
     inner: R,
@@ -81,32 +85,21 @@ fn stopped() -> Error {
     Error::Cancelled("stopped while preparing".into())
 }
 
-/// How much of a file is read before it's hashed, by all processors at once.
-const TOGETHER: u64 = 16 << 20;
-
-/// Hash a file on disk, returning (size, root, chunk hashes).
-pub fn hash_file(
-    path: &Path,
-    chunk_size: u32,
-    progress: &HashProgress,
-) -> Result<(u64, Hash, Vec<Hash>)> {
-    let inner = super::open(path)?;
-    let len = inner.metadata()?.len().clamp(1, TOGETHER);
-    let mut f = Counting { inner, progress };
-    let chunk = chunk_size as usize;
-    let mut buf = vec![0u8; len.div_ceil(chunk_size as u64) as usize * chunk];
-    let mut hashes = Vec::new();
-    let mut size = 0u64;
+/// Read a file on disk, and cut it into chunks.
+pub fn hash_file(path: &Path, how: How, progress: &HashProgress) -> Result<Hashed> {
+    let mut inner = super::open(path)?;
+    let mut size = inner.metadata()?.len();
     loop {
-        let n = read_full(&mut f, &mut buf).map_err(cancelled_or)?;
-        let chunks: Vec<_> = buf[..n].chunks(chunk).collect();
-        hashes.extend(fsio::on_all_processors(&chunks, |chunk| chunk_hash(chunk)));
-        size += n as u64;
-        if n < buf.len() {
-            break;
+        let file = Counting { inner, progress };
+        let chunks = how.cut(size).read(file, size).map_err(cancelled_or)?;
+        // It may have grown meanwhile, or the other way round.
+        let read = chunks.bytes();
+        if how.cut(read) == how.cut(size) {
+            let root = super::root(how.version(), how.alone(), read, chunks.list());
+            return Ok((read, root, Arc::new(chunks)));
         }
+        (inner, size) = (super::open(path)?, read);
     }
-    Ok((size, file_root(chunk_size, size, &hashes), hashes))
 }
 
 pub(crate) fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -122,59 +115,31 @@ pub(crate) fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<us
     Ok(n)
 }
 
-/// As [`hash_file`], in chunks that depend on the content.
-pub fn cut_file(path: &Path, progress: &HashProgress) -> Result<(u64, Hash, Vec<(u32, Hash)>)> {
-    let f = Counting {
-        inner: super::open(path)?,
-        progress,
-    };
-    let descs = crate::cdc::chunk_reader(
-        f,
-        crate::cdc::CDC_MIN_SIZE as usize,
-        crate::cdc::CDC_AVG_SIZE as usize,
-        crate::cdc::CDC_MAX_SIZE as usize,
-    )
-    .map_err(cancelled_or)?;
-    let size: u64 = descs.iter().map(|c| c.len as u64).sum();
-    let root = crate::cdc::cdc_file_root(&descs);
-    let pairs = descs.into_iter().map(|c| (c.len, c.hash)).collect();
-    Ok((size, root, pairs))
-}
-
-/// A file's size, its root, and the hashes of its chunks.
-type Hashed<H> = (u64, Hash, H);
-
-/// A file as it is now, and the size of its chunks.
-type Of = (PathBuf, u64, Option<SystemTime>, u32);
+/// A file as it is now, and how it's cut.
+type Of = (PathBuf, u64, Option<SystemTime>, How);
 
 /// Files that several sends want hashed at the same time: one reads each, and
 /// the others wait for it.
-#[derive(Debug)]
-pub struct Shared<H>(Mutex<HashMap<Of, Weak<One<H>>>>);
+#[derive(Debug, Default)]
+pub struct Shared(Mutex<HashMap<Of, Weak<One>>>);
 
-#[derive(Debug)]
-struct One<H> {
+#[derive(Debug, Default)]
+struct One {
     /// Locked by who reads it.
-    hashed: Mutex<Option<Hashed<H>>>,
+    hashed: Mutex<Option<Hashed>>,
     /// Who that is, and how much it had read before.
     by: Mutex<Option<(Arc<HashProgress>, u64)>>,
 }
 
 /// One send. What it has asked for stays known until it's dropped.
-pub struct Reader<'a, H> {
-    all: &'a Shared<H>,
-    held: Mutex<Vec<Arc<One<H>>>>,
+pub struct Reader<'a> {
+    all: &'a Shared,
+    held: Mutex<Vec<Arc<One>>>,
     progress: Arc<HashProgress>,
 }
 
-impl<H> Default for Shared<H> {
-    fn default() -> Self {
-        Self(Mutex::default())
-    }
-}
-
-impl<H> Shared<H> {
-    pub fn reader(&self, progress: Arc<HashProgress>) -> Reader<'_, H> {
+impl Shared {
+    pub fn reader(&self, progress: Arc<HashProgress>) -> Reader<'_> {
         Reader {
             all: self,
             held: Mutex::default(),
@@ -182,26 +147,25 @@ impl<H> Shared<H> {
         }
     }
 
-    fn one(&self, of: Of) -> Arc<One<H>> {
+    fn one(&self, of: Of) -> Arc<One> {
         let mut all = self.0.lock().unwrap();
         let known = all.get(&of).and_then(Weak::upgrade);
         known.unwrap_or_else(|| {
-            let (hashed, by) = Default::default();
-            let new = Arc::new(One { hashed, by });
+            let new = Arc::<One>::default();
             all.insert(of, Arc::downgrade(&new));
             new
         })
     }
 }
 
-impl<H: Clone> Reader<'_, H> {
+impl Reader<'_> {
     /// What `read` says of this file, or has said to another send.
     pub fn read(
         &self,
-        (path, meta, chunk): (&Path, &Metadata, u32),
-        read: impl FnOnce(&HashProgress) -> Result<Hashed<H>>,
-    ) -> Result<Hashed<H>> {
-        let of = (path.into(), meta.len(), meta.modified().ok(), chunk);
+        (path, meta, how): (&Path, &Metadata, How),
+        read: impl FnOnce(&HashProgress) -> Result<Hashed>,
+    ) -> Result<Hashed> {
+        let of = (path.into(), meta.len(), meta.modified().ok(), how);
         let one = self.all.one(of);
         self.held.lock().unwrap().push(one.clone());
         let progress = &self.progress;
@@ -240,7 +204,7 @@ impl<H: Clone> Reader<'_, H> {
     }
 }
 
-impl<H> Drop for Reader<'_, H> {
+impl Drop for Reader<'_> {
     fn drop(&mut self) {
         self.held.get_mut().unwrap().clear();
         let mut all = self.all.0.lock().unwrap();
@@ -265,9 +229,9 @@ mod tests {
             let (reads, other) = (AtomicU32::new(0), Barrier::new(2));
             let read = |progress: &HashProgress| {
                 reads.fetch_add(1, Ordering::Relaxed);
-                hash_file(&path, 4096, progress)
+                hash_file(&path, How::Each(4096), progress)
             };
-            let of = || (&*path, &meta, 4096);
+            let of = || (&*path, &meta, How::Each(4096));
             std::thread::scope(|scope| {
                 let first = scope.spawn(|| {
                     let reader = shared.reader(Arc::default());

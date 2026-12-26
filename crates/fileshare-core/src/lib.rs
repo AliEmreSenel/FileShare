@@ -38,7 +38,11 @@ pub use id::{Identity, PeerId};
 
 /// Protocol version spoken on the wire. Bumped on incompatible changes.
 pub const PROTOCOL_VERSION: u16 = 2;
-/// Manifest version for Restic-style content-defined chunking (negotiated via `"cdc"`).
+/// Version of a manifest whose files are cut where their content says so, for
+/// devices with FileShare 0.2 (they say `"cdc"`).
 pub const PROTOCOL_VERSION_CDC: u16 = 3;
-/// Feature string advertised in `Hello.features` for v3 CDC chunking.
+/// The same, with chunks whose lengths depend on the file's: see [`cdc`].
+pub const PROTOCOL_VERSION_CUTS: u16 = 4;
+/// What a device says in its Hello if it takes version 3, and 4.
 pub const FEATURE_CDC: &str = "cdc";
+pub const FEATURE_CUTS: &str = "cuts";

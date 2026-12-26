@@ -1,25 +1,190 @@
-//! FastCDC content-defined chunking (`v3` protocol).
-//!
-//! Uses a deterministic 256-entry Gear table with normalized cutpoint masks
-//! between [`CDC_MIN_SIZE`] and [`CDC_MAX_SIZE`] so small edits/insertions only
-//! change nearby chunk boundaries while leaving the rest of the file
-//! deduplicable.
+//! Where files are cut into chunks: where their content says so (FastCDC). What's
+//! the same in two files, or in two places of one, gives the same chunks then,
+//! also if something was put in before it.
 
-use crate::manifest::{chunk_hash, read_full, Hash};
+use crate::{
+    engine::fsio::on_all_processors,
+    manifest::{chunk_hash, read_full, Hash, DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE},
+    store::Bitmap,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_CDC, PROTOCOL_VERSION_CUTS,
+};
 use std::io::{self, Read};
 
-pub const CDC_MIN_SIZE: u32 = 16 * 1024;
-pub const CDC_AVG_SIZE: u32 = 64 * 1024;
-pub const CDC_MAX_SIZE: u32 = 256 * 1024;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChunkDesc {
-    pub offset: u64,
-    pub len: u32,
-    pub hash: Hash,
+/// How the files of a send are cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum How {
+    /// As FileShare 0.2 can take it.
+    Old,
+    BySize,
+    /// All are this long: for tests, where a few bytes are many chunks then.
+    Each(u32),
 }
 
-const fn gen_gear_table() -> [u64; 256] {
+/// How long chunks are, except for the last one of a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cut {
+    least: usize,
+    /// Most are about that long, or somewhat longer.
+    aim: usize,
+    most: usize,
+}
+
+const KIB: usize = 1 << 10;
+
+impl How {
+    pub fn version(self) -> u16 {
+        match self {
+            Self::Old => PROTOCOL_VERSION_CDC,
+            _ => PROTOCOL_VERSION_CUTS,
+        }
+    }
+
+    /// Files up to this long are a single chunk.
+    pub fn alone(self) -> u32 {
+        match self {
+            Self::Each(len) => len,
+            _ => DEFAULT_CHUNK_SIZE,
+        }
+    }
+
+    /// It has to be the same for the same file, or nothing would be found again.
+    pub fn cut(self, size: u64) -> Cut {
+        let alone = self.alone() as usize;
+        let [least, aim, most] = match self {
+            Self::Old => [16, 64, 256].map(|n| n * KIB),
+            _ if size <= alone as u64 => [alone; 3],
+            Self::Each(len) => [len as usize; 3],
+            Self::BySize if size <= SMALL => [16, 64, 256].map(|n| n * KIB),
+            Self::BySize if size <= LARGE => [256, 512, 1024].map(|n| n * KIB),
+            // Or their hashes would fill the memory.
+            Self::BySize => [MAX_CHUNK_SIZE as usize; 3],
+        };
+        Cut { least, aim, most }
+    }
+}
+
+const SMALL: u64 = 1 << 30;
+const LARGE: u64 = 1 << 40;
+
+/// The shortest that chunks of a file can be, however its sender cuts it: that
+/// limits how much its list takes.
+pub fn least(version: u16, size: u64) -> u32 {
+    match version {
+        PROTOCOL_VERSION => MIN_CHUNK_SIZE,
+        PROTOCOL_VERSION_CDC => 16 << 10,
+        _ if size <= SMALL => 4 << 10,
+        _ if size <= LARGE => 64 << 10,
+        _ => MAX_CHUNK_SIZE,
+    }
+}
+
+/// So a file of this size has no more than so many.
+pub fn most(version: u16, size: u64) -> u64 {
+    size.div_ceil(least(version, size) as u64)
+}
+
+/// Whether the next chunks of a file of this `size`, of which `known` bytes are
+/// listed so far, can have these lengths. Then how much is.
+pub fn fits(
+    version: u16,
+    size: u64,
+    known: u64,
+    mut lens: impl Iterator<Item = u32>,
+) -> Option<u64> {
+    let least = least(version, size);
+    lens.try_fold(known, |known, len| {
+        let known = known.checked_add(len as u64)?;
+        // Only the last one is as short as it is.
+        let least = if known == size { 1 } else { least };
+        (known <= size && (least..=MAX_CHUNK_SIZE).contains(&len)).then_some(known)
+    })
+}
+
+/// The chunks of a file: how long each is, and its hash.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Chunks {
+    all: Vec<(u32, Hash)>,
+    /// Where every 64th begins, and where the last one ends.
+    starts: Vec<u64>,
+}
+
+impl Chunks {
+    pub fn new(all: Vec<(u32, Hash)>) -> Self {
+        let mut starts = Vec::with_capacity(all.len() / 64 + 2);
+        let mut at = 0;
+        for some in all.chunks(64) {
+            starts.push(at);
+            at += some.iter().map(|c| c.0 as u64).sum::<u64>();
+        }
+        starts.push(at);
+        Self { all, starts }
+    }
+
+    /// What `data` is if it's cut like that. None if it isn't as long.
+    pub fn of(data: &[u8], lens: impl IntoIterator<Item = u32>) -> Option<Self> {
+        let mut rest = data;
+        let all = lens.into_iter().map(|len| {
+            let chunk = rest.split_off(..len as usize)?;
+            Some((len, chunk_hash(chunk)))
+        });
+        let all = all.collect::<Option<_>>()?;
+        rest.is_empty().then(|| Self::new(all))
+    }
+
+    pub fn list(&self) -> &[(u32, Hash)] {
+        &self.all
+    }
+
+    pub fn count(&self) -> u64 {
+        self.all.len() as u64
+    }
+
+    /// All together.
+    pub fn bytes(&self) -> u64 {
+        self.starts.last().copied().unwrap_or(0)
+    }
+
+    pub fn hash(&self, index: u64) -> Option<Hash> {
+        self.all.get(usize::try_from(index).ok()?).map(|c| c.1)
+    }
+
+    /// Where it begins, its length and its hash.
+    pub fn get(&self, index: u64) -> Option<(u64, u32, Hash)> {
+        let at = usize::try_from(index).ok()?;
+        let &(len, hash) = self.all.get(at)?;
+        let before = &self.all[at / 64 * 64..at];
+        let start = self.starts[at / 64] + before.iter().map(|c| c.0 as u64).sum::<u64>();
+        Some((start, len, hash))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u64, u32, Hash)> + '_ {
+        self.all.iter().scan(0, |at, &(len, hash)| {
+            let start = *at;
+            *at += len as u64;
+            Some((start, len, hash))
+        })
+    }
+
+    /// How many bytes those `here` have.
+    pub fn bytes_of(&self, here: &Bitmap) -> u64 {
+        let words = self.all.chunks(64).zip(here.words());
+        let some = words.zip(self.starts.windows(2));
+        some.map(|((chunks, word), at)| match word.count_ones() as usize {
+            0 => 0,
+            n if n == chunks.len() => at[1] - at[0],
+            _ => {
+                let set = |(i, _): &(usize, _)| word >> i & 1 == 1;
+                let set = chunks.iter().enumerate().filter(set);
+                set.map(|(_, c)| c.0 as u64).sum()
+            }
+        })
+        .sum()
+    }
+}
+
+/// One entry for each byte there is: what follows on it looks like chance, but
+/// is the same everywhere.
+const GEAR: [u64; 256] = {
     let mut table = [0u64; 256];
     let mut state = 0x5265_7374_6963_4344u64;
     let mut i = 0;
@@ -33,131 +198,101 @@ const fn gen_gear_table() -> [u64; 256] {
         i += 1;
     }
     table
-}
+};
 
-const GEAR: [u64; 256] = gen_gear_table();
+/// How many bytes decide whether there's a cut after them: each moves up by a bit
+/// with every one that follows.
+const SEEN: usize = u64::BITS as usize;
 
-#[inline]
-const fn high_mask(bits: usize) -> u64 {
-    if bits >= 64 {
-        u64::MAX
-    } else if bits == 0 {
-        0
-    } else {
-        u64::MAX << (64 - bits)
+/// How much is searched by one processor at a time.
+const SHARE: usize = 1 << 20;
+
+/// How much is read before it's cut and hashed, by all processors at once.
+const TOGETHER: usize = 16 << 20;
+
+/// Where a chunk may end, and whether also if it's shorter than most.
+type Place = (usize, bool);
+
+impl Cut {
+    /// Cut what's read into chunks, about `size` bytes.
+    pub fn read(self, read: impl Read, size: u64) -> io::Result<Chunks> {
+        let size = usize::try_from(size).unwrap_or(TOGETHER);
+        // With one more it's seen at once that there's no more.
+        self.read_by(read, size.saturating_add(1).min(TOGETHER))
     }
-}
 
-/// Find the next chunk boundary in `buf` (guaranteed `1..=buf.len().min(max)`).
-fn find_cut(buf: &[u8], min: usize, avg: usize, max: usize) -> usize {
-    if buf.len() <= min {
-        return buf.len();
-    }
-    let limit = buf.len().min(max);
-    let norm = avg.min(limit);
-    let bits = avg.max(2).ilog2() as usize;
-    let mask_s = high_mask(bits.saturating_add(1).min(63));
-    let mask_l = high_mask(bits.saturating_sub(1).max(1));
-
-    let mut fp: u64 = 0;
-    let mut pos = min;
-    // Fast-forward Gear state over the 64-byte tail of the minimum window so
-    // `fp` only depends on recent bytes (left-shifts forget everything >64 B old).
-    let warmup_start = min.saturating_sub(64);
-    for &b in &buf[warmup_start..min] {
-        fp = (fp << 1).wrapping_add(GEAR[b as usize]);
-    }
-    while pos < norm {
-        fp = (fp << 1).wrapping_add(GEAR[buf[pos] as usize]);
-        pos += 1;
-        if (fp & mask_s) == 0 {
-            return pos;
+    fn read_by(self, mut read: impl Read, room: usize) -> io::Result<Chunks> {
+        let mut buf = vec![0; room.max(2 * self.most)];
+        let (mut held, mut all) = (0, Vec::new());
+        loop {
+            let end = held + read_full(&mut read, &mut buf[held..])?;
+            let last = end < buf.len();
+            let mut rest = &buf[..end];
+            let lens = self.pick(&self.places(rest), end, last);
+            let take = |len| rest.split_off(..len).unwrap();
+            let chunks: Vec<&[u8]> = lens.into_iter().map(take).collect();
+            let hash = |chunk: &&[u8]| (chunk.len() as u32, chunk_hash(chunk));
+            all.extend(on_all_processors(&chunks, hash));
+            if last {
+                return Ok(Chunks::new(all));
+            }
+            held = rest.len();
+            buf.copy_within(end - held.., 0);
         }
     }
-    while pos < limit {
-        fp = (fp << 1).wrapping_add(GEAR[buf[pos] as usize]);
-        pos += 1;
-        if (fp & mask_l) == 0 {
-            return pos;
-        }
+
+    /// The same for what's in memory.
+    pub fn bytes(self, data: &[u8]) -> Chunks {
+        self.read(data, data.len() as u64)
+            .expect("memory can be read")
     }
-    limit
-}
 
-fn normalize_params(min: usize, avg: usize, max: usize) -> (usize, usize, usize) {
-    let min = min.max(1);
-    let max = max.max(min);
-    let avg = avg.clamp(min, max);
-    (min, avg, max)
-}
-
-/// Split `data` into content-defined chunks.
-pub fn chunk_bytes(data: &[u8], min: usize, avg: usize, max: usize) -> Vec<ChunkDesc> {
-    let (min, avg, max) = normalize_params(min, avg, max);
-    let mut out = Vec::new();
-    let mut off = 0usize;
-    while off < data.len() {
-        let len = find_cut(&data[off..], min, avg, max);
-        let slice = &data[off..off + len];
-        out.push(ChunkDesc {
-            offset: off as u64,
-            len: len as u32,
-            hash: chunk_hash(slice),
+    /// Where the content says that a chunk may end.
+    fn places(self, data: &[u8]) -> Vec<Place> {
+        if self.least == self.most {
+            return Vec::new();
+        }
+        debug_assert!(self.least >= SEEN);
+        let bits = self.aim.ilog2();
+        // It's less likely before it's as long as it should be, and more so
+        // after that: more of them are about that long then.
+        let [rare, often] = [bits + 1, bits - 1].map(|n| u64::MAX << (u64::BITS - n));
+        let shares: Vec<usize> = (0..data.len()).step_by(SHARE).collect();
+        let found = on_all_processors(&shares, |&from| {
+            let to = data.len().min(from + SHARE);
+            let next = |sum: u64, b: &u8| (sum << 1).wrapping_add(GEAR[*b as usize]);
+            let mut sum = data[from.saturating_sub(SEEN)..from].iter().fold(0, next);
+            let mut found = Vec::new();
+            for (at, b) in (from + 1..).zip(&data[from..to]) {
+                sum = next(sum, b);
+                if sum & often == 0 {
+                    found.push((at, sum & rare == 0));
+                }
+            }
+            found
         });
-        off += len;
+        found.concat()
     }
-    out
-}
 
-/// Stream `reader` into content-defined chunks with the same cutpoints as
-/// [`chunk_bytes`].
-pub fn chunk_reader<R: Read>(
-    mut reader: R,
-    min: usize,
-    avg: usize,
-    max: usize,
-) -> io::Result<Vec<ChunkDesc>> {
-    let (min, avg, max) = normalize_params(min, avg, max);
-    let mut buf = Vec::with_capacity(max * 2);
-    let mut tmp = vec![0u8; max.max(64 * 1024)];
-    let mut eof = false;
-    let mut out = Vec::new();
-    let mut offset = 0u64;
-
-    loop {
-        if !eof && buf.len() < max {
-            let n = read_full(&mut reader, &mut tmp)?;
-            eof = n < tmp.len();
-            buf.extend_from_slice(&tmp[..n]);
+    /// The lengths of the chunks up to `end`, or as far as it's known without
+    /// what follows if that isn't the `last` of it.
+    fn pick(self, mut places: &[Place], end: usize, last: bool) -> Vec<usize> {
+        let (mut from, mut all) = (0, Vec::new());
+        while from < end && (last || end - from >= self.most) {
+            let most = end.min(from + self.most);
+            let short = places.partition_point(|p| p.0 <= from + self.least);
+            places = &places[short..];
+            let ends = |p: &&Place| p.1 || p.0 > from + self.aim;
+            let first = places.iter().find(ends).map_or(most, |p| p.0.min(most));
+            all.push(first - from);
+            from = first;
         }
-        if buf.is_empty() {
-            break;
-        }
-        let len = find_cut(&buf, min, avg, max);
-        let hash = chunk_hash(&buf[..len]);
-        out.push(ChunkDesc {
-            offset,
-            len: len as u32,
-            hash,
-        });
-        offset += len as u64;
-        buf.drain(..len);
+        all
     }
-    Ok(out)
 }
 
-/// Domain-separated root hash committing to every `(len, hash)` pair in order.
-pub fn cdc_file_root(chunks: &[ChunkDesc]) -> Hash {
-    let mut h = blake3::Hasher::new_derive_key("fileshare v3 cdc file root\0");
-    for c in chunks {
-        h.update(&c.len.to_le_bytes());
-        h.update(&c.hash);
-    }
-    *h.finalize().as_bytes()
-}
-
-/// Identical root calculation from `(len, hash)` wire pairs.
-pub fn cdc_file_root_from_pairs(chunks: &[(u32, Hash)]) -> Hash {
+/// What a file's list of chunks has to hash to.
+pub fn cdc_file_root(chunks: &[(u32, Hash)]) -> Hash {
     let mut h = blake3::Hasher::new_derive_key("fileshare v3 cdc file root\0");
     for (len, hash) in chunks {
         h.update(&len.to_le_bytes());
@@ -166,72 +301,94 @@ pub fn cdc_file_root_from_pairs(chunks: &[(u32, Hash)]) -> Hash {
     *h.finalize().as_bytes()
 }
 
+/// What's proven of the above: see `formal/README.md`.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Wherever the content says that chunks may end: they're all of the file,
+    /// none is too long, and only the last one is shorter than the shortest.
+    /// And if more follows, not more is left over than fits into one.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn chunks_are_all_of_the_file() {
+        let cut = Cut {
+            least: 2,
+            aim: 3,
+            most: 5,
+        };
+        let places: [Place; 4] = kani::any();
+        kani::assume(places.windows(2).all(|p| p[0].0 < p[1].0));
+        let (end, last): (usize, bool) = kani::any();
+        kani::assume(end <= 12 && places.iter().all(|p| p.0 <= end));
+        let all = cut.pick(&places, end, last);
+        let sum: usize = all.iter().sum();
+        if last {
+            assert_eq!(sum, end);
+        } else {
+            assert!(sum <= end && end - sum < cut.most);
+        }
+        for (n, len) in all.iter().enumerate() {
+            assert!(*len > 0 && *len <= cut.most);
+            assert!(*len >= cut.least || last && n + 1 == all.len());
+        }
+    }
+
+    /// A list that's taken is all of its file, or goes on, and it's never longer
+    /// than the least length allows.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn a_list_has_an_end() {
+        let (version, size, known): (u16, u64, u64) = kani::any();
+        let lens: [u32; 3] = kani::any();
+        kani::assume(known <= size);
+        let Some(then) = fits(version, size, known, lens.into_iter()) else {
+            return;
+        };
+        assert!(then <= size && then > known);
+        let least = least(version, size) as u64;
+        assert!(then == size || then - known >= least * lens.len() as u64);
+        assert!(then - known > least * (lens.len() as u64 - 1));
+        assert!(known > 0 || lens.len() as u64 <= most(version, size));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;
-    use std::io::Cursor;
 
-    fn pseudo_bytes(len: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(len);
+    fn noise(len: usize) -> Vec<u8> {
         let mut s = 0x1234_5678_9abc_def0u64;
-        for _ in 0..len {
+        let next = |_| {
             s = s
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
-            out.push((s >> 32) as u8);
-        }
-        out
+            (s >> 32) as u8
+        };
+        (0..len).map(next).collect()
     }
 
-    #[test]
-    fn gear_table_has_unique_nonzero_entries() {
-        let uniq: HashSet<u64> = GEAR.into_iter().collect();
-        assert_eq!(uniq.len(), 256);
-        assert!(!uniq.contains(&0));
+    fn lens(chunks: &Chunks) -> Vec<u32> {
+        chunks.list().iter().map(|c| c.0).collect()
     }
 
-    #[test]
-    fn chunk_bytes_and_reader_are_identical_and_bounded() {
-        let data = pseudo_bytes(512 * 1024 + 777);
-        let a = chunk_bytes(
-            &data,
-            CDC_MIN_SIZE as usize,
-            CDC_AVG_SIZE as usize,
-            CDC_MAX_SIZE as usize,
-        );
-        let b = chunk_reader(
-            Cursor::new(&data),
-            CDC_MIN_SIZE as usize,
-            CDC_AVG_SIZE as usize,
-            CDC_MAX_SIZE as usize,
-        )
-        .unwrap();
-        assert_eq!(a, b);
-        assert_eq!(
-            cdc_file_root(&a),
-            cdc_file_root_from_pairs(&a.iter().map(|c| (c.len, c.hash)).collect::<Vec<_>>())
-        );
-
-        let mut rebuilt = Vec::with_capacity(data.len());
-        for (idx, c) in a.iter().enumerate() {
-            assert!(c.len <= CDC_MAX_SIZE);
-            if idx + 1 < a.len() {
-                assert!(c.len >= CDC_MIN_SIZE);
+    /// The first place where it may be cut, looked for as if there was nothing
+    /// else in the world.
+    fn alone(cut: Cut, data: &[u8]) -> usize {
+        let bits = cut.aim.ilog2();
+        for at in cut.least + 1..=cut.most.min(data.len()) {
+            let of = data[at - SEEN..at].iter();
+            let sum = of.fold(0u64, |s, b| (s << 1).wrapping_add(GEAR[*b as usize]));
+            let zeros = if at <= cut.aim { bits + 1 } else { bits - 1 };
+            if sum.leading_zeros() >= zeros {
+                return at;
             }
-            rebuilt.extend_from_slice(&data[c.offset as usize..c.offset as usize + c.len as usize]);
         }
-        assert_eq!(rebuilt, data);
-        assert!(chunk_bytes(
-            &[],
-            CDC_MIN_SIZE as usize,
-            CDC_AVG_SIZE as usize,
-            CDC_MAX_SIZE as usize
-        )
-        .is_empty());
+        cut.most.min(data.len())
     }
 
-    /// Reads as little at a time as `sizes` say, in turn, and is interrupted.
+    /// Reads as little at a time as these say, in turn, and is interrupted.
     struct Slow<'a>(&'a [u8], std::iter::Cycle<std::vec::IntoIter<usize>>);
 
     impl Read for Slow<'_> {
@@ -246,73 +403,99 @@ mod tests {
         }
     }
 
-    /// Every file of up to 9 bytes of three kinds, however it's read: the
-    /// chunks are all of it, in order, neither too short nor too long, and the
-    /// rest of a file is cut the same whatever was before it.
+    /// However a file is read, and however much of it at once: its chunks are all
+    /// of it, and each ends at the first place where it can.
     #[test]
     fn files_are_cut_the_same_however_they_are_read() {
-        // One after which a cut is likely, one where it isn't, and another.
-        let bytes: Vec<u8> = [0u64, 7, 2]
-            .map(|top| (0..=255).find(|b| GEAR[*b as usize] >> 61 == top).unwrap())
-            .into();
-        let mut files = vec![Vec::new()];
+        let data = noise(3000);
         let mut cuts = HashSet::new();
-        while let Some(file) = files.pop() {
-            for (min, avg, max) in [(1, 4, 6), (2, 4, 4), (3, 3, 3), (2, 8, 5)] {
-                let all = chunk_bytes(&file, min, avg, max);
+        for [least, aim, most] in [[64, 100, 200], [64, 64, 300], [100, 100, 100]] {
+            let cut = Cut { least, aim, most };
+            for len in (0..700).chain([1500, 3000]) {
+                let file = &data[..len];
+                let all = cut.bytes(file);
                 let mut at = 0;
-                for (n, c) in all.iter().enumerate() {
-                    let end = at + c.len as usize;
-                    assert_eq!((c.offset, c.hash), (at as u64, chunk_hash(&file[at..end])));
-                    let last = n + 1 == all.len();
-                    assert!(c.len as usize <= max && c.len > 0);
-                    assert!(c.len as usize >= min || last);
-                    at = end;
+                for (start, len, hash) in all.iter() {
+                    let here = &file[at..][..len as usize];
+                    assert_eq!((start, hash), (at as u64, chunk_hash(here)));
+                    assert_eq!(len as usize, alone(cut, &file[at..]));
+                    at += len as usize;
+                    cuts.insert(len);
                 }
-                assert_eq!(at, file.len());
-                for sizes in [vec![1], vec![2, 0, 1], vec![100]] {
-                    let read = Slow(&file, sizes.into_iter().cycle());
-                    assert_eq!(chunk_reader(read, min, avg, max).unwrap(), all);
+                assert_eq!((at, all.bytes()), (len, len as u64));
+                for room in [0, 401, 500, 2000] {
+                    for sizes in [vec![100, 0, 7], vec![5000]] {
+                        let read = Slow(file, sizes.into_iter().cycle());
+                        assert_eq!(cut.read_by(read, room).unwrap(), all, "{len} {room}");
+                    }
                 }
-                if let Some(first) = all.first() {
-                    let rest = chunk_bytes(&file[first.len as usize..], min, avg, max);
-                    let lens =
-                        |c: &[ChunkDesc]| c.iter().map(|c| (c.len, c.hash)).collect::<Vec<_>>();
-                    assert_eq!(lens(&rest), lens(&all[1..]));
-                    cuts.insert((min, first.len));
-                }
-            }
-            if file.len() < 9 {
-                files.extend(bytes.iter().map(|b| [&file[..], &[*b]].concat()));
             }
         }
-        assert!(cuts.len() > 10, "{cuts:?}");
+        assert!(cuts.len() > 100, "{}", cuts.len());
+    }
+
+    /// FileShare 0.2 cuts what's in its mailbox once more, and has to find the
+    /// same.
+    #[test]
+    fn the_same_as_ever() {
+        let all = How::Old.cut(0).bytes(&noise(3 << 20));
+        assert_eq!(all.count(), 41);
+        assert_eq!(lens(&all)[..4], [103347, 71178, 80184, 135911]);
+        let root = data_encoding::HEXLOWER.encode(&cdc_file_root(all.list()));
+        let ever = "5e115cb84b225db5530ace3a54759ea0a1fa8da9121cd1ee376dea557ea76bea";
+        assert_eq!(root, ever);
+    }
+
+    /// What's made can be taken, whatever the size.
+    #[test]
+    fn what_is_made_fits() {
+        for how in [How::Old, How::BySize] {
+            for size in [0, SMALL, SMALL + 1, LARGE, LARGE + 1, u64::MAX] {
+                let (cut, least) = (how.cut(size), least(how.version(), size));
+                assert!(cut.least >= least as usize && cut.most <= MAX_CHUNK_SIZE as usize);
+                assert!(cut.least <= cut.aim && cut.aim <= cut.most);
+            }
+            let all = how.cut(3 << 20).bytes(&noise(3 << 20));
+            let fits = |size, some: &[u32]| fits(how.version(), size, 0, some.iter().copied());
+            assert_eq!(fits(3 << 20, &lens(&all)), Some(3 << 20));
+            for bad in [&[0][..], &[1, 1], &[4000, 5000], &[3 << 20], &[5000]] {
+                let size = if bad == [5000] { 4999 } else { 3 << 20 };
+                assert_eq!(fits(size, bad), None, "{bad:?}");
+            }
+        }
     }
 
     #[test]
-    fn prepending_bytes_preserves_most_chunks() {
-        let orig = pseudo_bytes(768 * 1024);
-        let mut shifted = pseudo_bytes(137);
-        shifted.extend_from_slice(&orig);
+    fn what_comes_first_changes_little() {
+        let (file, cut) = (noise(768 << 10), How::BySize.cut(SMALL));
+        let more = [&file[1000..1137], &file].concat();
+        let hashes = |data: &[u8]| -> HashSet<Hash> {
+            let all = cut.bytes(data);
+            all.list().iter().map(|c| c.1).collect()
+        };
+        let (before, after) = (hashes(&file), hashes(&more));
+        assert!(before.len() > 5 && before.difference(&after).count() <= 1);
+    }
 
-        let c1 = chunk_bytes(
-            &orig,
-            CDC_MIN_SIZE as usize,
-            CDC_AVG_SIZE as usize,
-            CDC_MAX_SIZE as usize,
-        );
-        let c2 = chunk_bytes(
-            &shifted,
-            CDC_MIN_SIZE as usize,
-            CDC_AVG_SIZE as usize,
-            CDC_MAX_SIZE as usize,
-        );
-        let s1: HashSet<Hash> = c1.iter().map(|c| c.hash).collect();
-        let reused = c2.iter().filter(|c| s1.contains(&c.hash)).count();
-        assert!(
-            reused * 100 >= c1.len() * 70,
-            "expected >=70% chunk reuse after shift, got {reused}/{}",
-            c1.len()
-        );
+    /// Where each begins, and how much some have, for every number of chunks up
+    /// to a few times 64.
+    #[test]
+    fn places_and_bytes() {
+        for n in 0..200usize {
+            let all = Chunks::new((0..n).map(|i| (i as u32 + 1, [i as u8; 32])).collect());
+            let simple: Vec<_> = all.iter().collect();
+            let one = |i: usize| all.get(i as u64);
+            assert_eq!((0..n).filter_map(one).collect::<Vec<_>>(), simple);
+            assert_eq!((one(n), one(usize::MAX)), (None, None));
+            assert_eq!(all.bytes(), simple.iter().map(|c| c.1 as u64).sum::<u64>());
+            for some in [1, 2, 3, 64, 100, 1000] {
+                let mut here = Bitmap::new(n as u64);
+                (0..n as u64)
+                    .filter(|i| i % some != 1)
+                    .for_each(|i| here.set(i));
+                let bytes = here.ones().map(|i| i + 1).sum::<u64>();
+                assert_eq!(all.bytes_of(&here), bytes, "{n} {some}");
+            }
+        }
     }
 }

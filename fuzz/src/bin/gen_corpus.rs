@@ -1,7 +1,7 @@
 use fileshare_core::{
     crypto::noise,
     discovery::{PeerRecord, SignedPeerRecord},
-    manifest::{chunk_hash, file_root, FileEntry, Manifest, TransferId, DEFAULT_CHUNK_SIZE},
+    manifest::{chunk_hash, root, FileEntry, Manifest, TransferId, DEFAULT_CHUNK_SIZE},
     transport::Address,
     wire::{ChunkRange, Control, ErrorCode, Msg, OfferReply, Role},
     Identity, PROTOCOL_VERSION,
@@ -36,7 +36,7 @@ fn main() {
             FileEntry {
                 path: "docs/readme.txt".into(),
                 size: 11,
-                root: file_root(DEFAULT_CHUNK_SIZE, 11, &[chunk_hash(b"hello world")]),
+                root: root(PROTOCOL_VERSION, DEFAULT_CHUNK_SIZE, 11, &[(11, chunk_hash(b"hello world"))]),
                 mode: Some(0o644),
                 mtime: Some(1_700_000_000),
                 mime: Some("text/plain".into()),
@@ -44,7 +44,7 @@ fn main() {
             FileEntry {
                 path: "empty.bin".into(),
                 size: 0,
-                root: file_root(DEFAULT_CHUNK_SIZE, 0, &[]),
+                root: root(PROTOCOL_VERSION, DEFAULT_CHUNK_SIZE, 0, &[]),
                 mode: None,
                 mtime: None,
                 mime: None,

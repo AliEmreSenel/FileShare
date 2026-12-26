@@ -10,6 +10,7 @@ use std::{
 
 use async_trait::async_trait;
 use fileshare_core::{
+    cdc::How,
     engine::{AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions},
     store::Status,
     transport::{Address, Transport},
@@ -27,7 +28,7 @@ use common::MemorySignaling;
 
 async fn start(id: Identity, dir: &Path, transport: impl Transport) -> Node {
     let mut config = NodeConfig::new(dir.join("state"), dir.join("downloads"));
-    config.chunk_size = 4096;
+    config.cut = How::Each(4096);
     config.tick = Duration::from_millis(30);
     NodeBuilder::new(id, config)
         .transport(Arc::new(transport))

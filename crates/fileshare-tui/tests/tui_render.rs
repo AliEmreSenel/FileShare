@@ -120,16 +120,9 @@ fn renders_dashboard_with_devices_transfers_speed_eta_and_paths() {
         vec![PeerEntry {
             peer: Some(alice),
             name: Some("Alice Laptop".into()),
-            nickname: false,
-            handle: None,
             verified: true,
             auto_accept: true,
-            dest_dir: None,
-            preferred_identity: None,
-            limits: Default::default(),
-            addresses: vec![Address::new("tcp://10.0.0.2:7000").unwrap()],
-            last_seen: 10,
-            blocked: false,
+            ..PeerEntry::default()
         }],
         vec![PeerRecord {
             peer: bob,
@@ -234,16 +227,8 @@ fn renders_send_flow_and_code_pair_modals() {
         vec![PeerEntry {
             peer: Some(alice),
             name: Some("Alice".into()),
-            nickname: false,
-            handle: None,
             verified: true,
-            auto_accept: false,
-            dest_dir: None,
-            preferred_identity: None,
-            limits: Default::default(),
-            addresses: vec![],
-            last_seen: 0,
-            blocked: false,
+            ..PeerEntry::default()
         }],
         vec![],
     );

@@ -45,7 +45,7 @@ const data: Record<string, unknown> = {
       files: [file(0, 'song.mp3', 5_000_000)], bytes_total: 5_000_000 }),
   ],
   get_config: {
-    node: { display_name: 'Ali’s iPhone', download_dir: null, chunk_size: 0, max_inflight: 0, keep_partial_on_cancel: false, max_sessions_per_peer: 1 },
+    node: { display_name: 'Ali’s iPhone', download_dir: null, max_inflight: 0, keep_partial_on_cancel: false, max_sessions_per_peer: 1 },
     transports: { tcp: true, tcp_bind: '', quic: true, quic_bind: '', relay: true, webrtc: true },
     discovery: { lan: true, rendezvous: true, rendezvous_servers: ['wss://fs.myc.li'], mainline: true, kad: false, nostr: true, nostr_relays: [] },
     relay: { serve: 'off' },
@@ -187,7 +187,7 @@ let cb = 0;
     if (cmd === 'transfer_map') {
       const n = 180;
       return {
-        total_bytes: 12_000_000, chunk_size: 262_144, chunks: n,
+        total_bytes: 12_000_000, chunks: n,
         done: Array.from({ length: n }, (_, i) => (i < 96 || (i > 120 && i < 128) ? 255 : i === 96 ? 128 : 0)),
         flags: Array.from({ length: n }, (_, i) => (i > 96 && i < 106 ? 1 : i > 120 && i < 124 ? 4 : 0)),
         files: [{ index: 0, offset: 0, size: 12_000_000 }],

@@ -8,7 +8,12 @@
 //! hashes: every byte written to disk is verified against a chunk hash, and
 //! every chunk hash against the signed root.
 
-use crate::{engine::fsio::at_once, id::PeerId, Error, Identity, Result};
+use crate::{
+    cdc::{self, Chunks},
+    engine::fsio::at_once,
+    id::PeerId,
+    Error, Identity, Result, PROTOCOL_VERSION, PROTOCOL_VERSION_CDC, PROTOCOL_VERSION_CUTS,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -17,21 +22,22 @@ use std::{
     fs::Metadata,
     hash::{Hash as _, Hasher},
     path::{Path, PathBuf},
-    sync::atomic::Ordering,
+    sync::{atomic::Ordering, Arc},
 };
 
 mod hashing;
 mod sources;
 pub(crate) use hashing::read_full;
-pub use hashing::{cut_file, hash_file, HashProgress, Shared};
+pub use hashing::{hash_file, HashProgress, Hashed, Shared};
 use sources::in_use;
 pub use sources::{collect_sources, Found, Passed, Place, SourceFile, Sources, Unread};
 
+/// A file no longer than this is a single chunk.
 pub const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;
 pub const MIN_CHUNK_SIZE: u32 = 4 * 1024;
 pub const MAX_CHUNK_SIZE: u32 = 1024 * 1024;
-/// Most chunks of all files together: 128 TiB in the largest ones. Progress and
-/// hashes of all of them have to fit into memory.
+/// Most chunks of all files together: 128 TiB in the largest ones. Their hashes
+/// have to fit into memory.
 pub const MAX_CHUNKS: u64 = 1 << 27;
 pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_COMPONENT_BYTES: usize = 255;
@@ -87,7 +93,7 @@ pub struct FileEntry {
     /// Relative path using `/` separators. Validated by [`validate_rel_path`].
     pub path: String,
     pub size: u64,
-    /// BLAKE3 root over this file's chunk hashes (see [`file_root`]).
+    /// BLAKE3 hash over the list of this file's chunks (see [`root`]).
     pub root: Hash,
     /// Unix permission bits (only the 0o777 part is honoured, never setuid).
     pub mode: Option<u32>,
@@ -115,6 +121,8 @@ pub struct Manifest {
     /// If set, only this peer may accept the transfer.
     pub recipient: Option<PeerId>,
     pub created_at: u64,
+    /// A file no longer than this is a single chunk. In version 2 all chunks but
+    /// the last one are this long.
     pub chunk_size: u32,
     pub files: Vec<FileEntry>,
     /// Optional free-form note from the sender, shown to the receiver.
@@ -171,18 +179,48 @@ impl Manifest {
         self.files.iter().map(|f| f.size).sum()
     }
 
-    pub fn chunk_count(&self, file: usize) -> u64 {
-        chunk_count(self.files[file].size, self.chunk_size)
+    /// The chunks of a file, if nobody has to be asked for them.
+    pub fn known(&self, file: usize) -> Option<Chunks> {
+        let FileEntry { size, root, .. } = self.files[file];
+        let alone = self.version == PROTOCOL_VERSION_CUTS && size <= self.chunk_size as u64;
+        match size {
+            0 => Some(Chunks::default()),
+            _ if alone => Some(Chunks::new(vec![(size as u32, root)])),
+            _ => None,
+        }
     }
 
-    /// Length of a given chunk.
-    pub fn chunk_len(&self, file: usize, index: u64) -> u32 {
-        chunk_len(self.files[file].size, self.chunk_size, index)
+    /// The most chunks that a file can have.
+    pub fn most_chunks(&self, file: usize) -> u64 {
+        let size = self.files[file].size;
+        match self.version {
+            PROTOCOL_VERSION => chunk_count(size, self.chunk_size),
+            version => cdc::most(version, size),
+        }
+    }
+
+    /// Whether that's what it's cut into.
+    pub fn is_list_of(&self, file: usize, chunks: &Chunks) -> bool {
+        let FileEntry { size, root, .. } = self.files[file];
+        let list = chunks.list();
+        let right = || self::root(self.version, self.chunk_size, size, list) == root;
+        chunks.bytes() == size && (size == 0 || right())
+    }
+
+    /// Version 2 says only what chunks hash to: these are those from `start` on.
+    /// None if there aren't so many.
+    pub fn equal(&self, file: usize, start: u64, hashes: Vec<Hash>) -> Option<Vec<(u32, Hash)>> {
+        let (size, each) = (self.files[file].size, self.chunk_size);
+        let end = start.checked_add(hashes.len() as u64)?;
+        let all = (start..).zip(hashes);
+        let all = || all.map(|(i, h)| (chunk_len(size, each, i), h)).collect();
+        (end <= chunk_count(size, each)).then(all)
     }
 
     /// Structural validation applied to every manifest that is received.
     pub fn validate(&self) -> Result<()> {
-        if self.version != crate::PROTOCOL_VERSION && self.version != crate::PROTOCOL_VERSION_CDC {
+        let versions = PROTOCOL_VERSION..=PROTOCOL_VERSION_CUTS;
+        if !versions.contains(&self.version) {
             return Err(Error::Unsupported(format!(
                 "manifest version {}",
                 self.version
@@ -206,9 +244,9 @@ impl Manifest {
             return Err(Error::malformed("message too long"));
         }
         let mut chunks: u64 = 0;
-        for f in &self.files {
+        for (n, f) in self.files.iter().enumerate() {
             validate_rel_path(&f.path)?;
-            chunks += chunk_count(f.size, self.chunk_size);
+            chunks = chunks.saturating_add(self.most_chunks(n));
             if chunks > MAX_CHUNKS {
                 return Err(Error::malformed("more data than one transfer can have"));
             }
@@ -317,16 +355,6 @@ pub fn chunk_count(size: u64, chunk_size: u32) -> u64 {
     size.div_ceil(chunk_size as u64)
 }
 
-/// The chunk size to send this much with: `usual`, or for terabytes a larger
-/// one, so that their hashes take less than a gigabyte.
-pub fn chunk_size_for(total: u64, usual: u32) -> u32 {
-    let mut size = usual;
-    while size < MAX_CHUNK_SIZE && total / size as u64 > MAX_CHUNKS / 8 {
-        size *= 2;
-    }
-    size.min(MAX_CHUNK_SIZE)
-}
-
 pub fn chunk_len(size: u64, chunk_size: u32, index: u64) -> u32 {
     let start = index * chunk_size as u64;
     debug_assert!(start < size || (size == 0 && index == 0));
@@ -339,8 +367,30 @@ pub fn chunk_hash(data: &[u8]) -> Hash {
     *h.finalize().as_bytes()
 }
 
+/// What stands for a file in an offer: it leaves no doubt about any of its chunks.
+/// In version 4, one that's a single chunk is that chunk's hash.
+pub fn root(version: u16, chunk_size: u32, size: u64, chunks: &[(u32, Hash)]) -> Hash {
+    match (version, chunks) {
+        (PROTOCOL_VERSION, _) => {
+            let hashes: Vec<Hash> = chunks.iter().map(|c| c.1).collect();
+            file_root(chunk_size, size, &hashes)
+        }
+        (PROTOCOL_VERSION_CDC, _) => cdc::cdc_file_root(chunks),
+        (_, [(_, hash)]) if size <= chunk_size as u64 => *hash,
+        _ => {
+            let mut h = blake3::Hasher::new_derive_key("fileshare v4 file");
+            h.update(&size.to_le_bytes());
+            for (len, hash) in chunks {
+                h.update(&len.to_le_bytes());
+                h.update(hash);
+            }
+            *h.finalize().as_bytes()
+        }
+    }
+}
+
 /// Root committing to (chunk size, file size, every chunk hash in order).
-pub fn file_root(chunk_size: u32, size: u64, hashes: &[Hash]) -> Hash {
+fn file_root(chunk_size: u32, size: u64, hashes: &[Hash]) -> Hash {
     let mut h = blake3::Hasher::new_derive_key("fileshare v2 root");
     h.update(&chunk_size.to_le_bytes());
     h.update(&size.to_le_bytes());
@@ -502,13 +552,13 @@ impl Manifest {
     /// receiver to know of them, but nothing can be sent of them. That's only for
     /// those that are out of reach by themselves, of what's `picked`: the others
     /// may just have to wait.
-    pub fn add<H: Default + Send>(
+    pub fn add(
         &mut self,
         sources: &[SourceFile],
         progress: &HashProgress,
         mut unread: Option<(&mut BTreeMap<u32, String>, &[PathBuf], bool)>,
-        hash: impl Fn(&Path, &Metadata) -> Result<(u64, Hash, H)> + Sync,
-    ) -> Result<Vec<H>> {
+        hash: impl Fn(&Path, &Metadata) -> Result<Hashed> + Sync,
+    ) -> Result<Vec<Arc<Chunks>>> {
         self.files.reserve(sources.len());
         let mut all = Vec::with_capacity(sources.len());
         let read = |(s, meta): &(&SourceFile, std::io::Result<Metadata>)| {
@@ -537,7 +587,7 @@ impl Manifest {
         };
         for ((s, meta), read) in found {
             let meta = meta.ok();
-            let (size, root, hashes) = match (read, &mut unread) {
+            let (size, root, chunks) = match (read, &mut unread) {
                 (Ok(read), _) => read,
                 (Err(Error::Io(e)), Some((unread, picked, anyway)))
                     if itself(picked, *anyway, &s.path, &e) =>
@@ -546,7 +596,7 @@ impl Manifest {
                     unread.insert(self.files.len() as u32, why);
                     // One without content would need nothing, and be complete.
                     let size = meta.as_ref().map_or(1, |m| m.len().max(1));
-                    (size, UNREAD, H::default())
+                    (size, UNREAD, Arc::default())
                 }
                 (Err(Error::Io(e)), _) => return Err(Error::Unreadable(s.path.clone(), e)),
                 (Err(e), _) => return Err(e),
@@ -570,7 +620,7 @@ impl Manifest {
                 mtime,
                 mime: None,
             });
-            all.push(hashes);
+            all.push(chunks);
         }
         Ok(all)
     }
@@ -1003,11 +1053,6 @@ mod tests {
 
     #[test]
     fn chunk_math() {
-        let most = MAX_CHUNKS * MAX_CHUNK_SIZE as u64;
-        for (total, size) in [(0, 1), (4 << 40, 1), (4 << 41, 2), (most, 4), (u64::MAX, 4)] {
-            let usual = DEFAULT_CHUNK_SIZE;
-            assert_eq!(chunk_size_for(total, usual), size * usual, "{total}");
-        }
         assert_eq!(chunk_count(0, 4096), 0);
         assert_eq!(chunk_count(1, 4096), 1);
         assert_eq!(chunk_count(4096, 4096), 1);

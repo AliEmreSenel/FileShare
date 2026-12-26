@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use fileshare_core::{
+    cdc::How,
     discovery::MemDiscovery,
     engine::{AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions, TransferSummary},
     interface::Interface,
@@ -223,7 +224,7 @@ async fn sending_in_chunks(
     let disc = MemDiscovery::default();
     let node = |name: &'static str, dir: &Path| {
         let mut c = NodeConfig::new(dir.join(name), dir.join("got"));
-        c.chunk_size = chunk_size;
+        c.cut = How::Each(chunk_size);
         c.dedup = false;
         c.interfaces = ethernet_and_wifi;
         let mut node = NodeBuilder::new(Identity::generate(), c)

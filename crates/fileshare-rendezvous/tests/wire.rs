@@ -4,7 +4,7 @@
 
 use fileshare_core::{
     discovery::PeerRecord,
-    manifest::{chunk_hash, file_root, FileEntry, Manifest, TransferId},
+    manifest::{chunk_hash, root, FileEntry, Manifest, TransferId},
     wire::{ChunkRange, Control, ErrorCode, Msg, OfferReply, Role},
     Identity, PROTOCOL_VERSION,
 };
@@ -54,8 +54,9 @@ fn wire() -> Value {
     let file_data: Vec<u8> = (0..5000u32).map(|i| ((i * 37) % 256) as u8).collect();
     let h0 = chunk_hash(&file_data[..4096]);
     let h1 = chunk_hash(&file_data[4096..]);
-    let root0 = file_root(chunk_size, file_data.len() as u64, &[h0, h1]);
-    let root1 = file_root(chunk_size, 0, &[]);
+    let root_of = |size: usize, list: &[_]| root(PROTOCOL_VERSION, chunk_size, size as u64, list);
+    let root0 = root_of(file_data.len(), &[(4096, h0), (904, h1)]);
+    let root1 = root_of(0, &[]);
 
     let manifest = Manifest {
         version: PROTOCOL_VERSION,

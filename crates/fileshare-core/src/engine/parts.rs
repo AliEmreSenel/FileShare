@@ -88,13 +88,8 @@ pub(super) struct Ready {
     pub rec: TransferRecord,
     pub manifest: Manifest,
     pub signed: SignedManifest,
-    pub hashes: Prepared,
+    pub chunks: Vec<Arc<Chunks>>,
     pub walk: Option<Sources>,
-}
-
-pub(super) enum Prepared {
-    Fixed(Vec<Vec<Hash>>),
-    Cdc(Vec<Vec<(u32, Hash)>>),
 }
 
 impl Ready {
@@ -102,22 +97,12 @@ impl Ready {
     pub fn save(self, store: &dyn StateStore) -> Result<Transfer> {
         let id = self.rec.id;
         store.save_manifest(&id, &self.signed)?;
+        store.save_all_chunks(&id, &self.chunks)?;
         let mut t = Transfer::new(self.rec, self.manifest, self.signed);
-        match self.hashes {
-            Prepared::Fixed(hashes) => {
-                store.save_all_hashes(&id, &hashes)?;
-                t.hashes = hashes.into_iter().map(|h| Some(Arc::new(h))).collect();
-            }
-            Prepared::Cdc(maps) => {
-                store.save_all_chunk_maps(&id, &maps)?;
-                let layout = |pairs: &Vec<_>| {
-                    let layout = super::pairs_to_layout(pairs);
-                    let layout = layout.ok_or(Error::Integrity("invalid CDC chunk map".into()))?;
-                    Ok(Some(Arc::new(layout)))
-                };
-                t.chunk_maps = maps.iter().map(layout).collect::<Result<_>>()?;
-            }
-        }
+        // There's none of those that couldn't be read.
+        let there = |(chunks, f): (_, &FileEntry)| (!f.is_unread()).then_some(chunks);
+        let chunks = self.chunks.into_iter().zip(&t.manifest.files);
+        t.chunks = chunks.map(there).collect();
         t.walk = self.walk;
         Ok(t)
     }
@@ -347,13 +332,11 @@ impl Node {
     pub(super) fn first_files(
         &self,
         paths: &[PathBuf],
-        chunk: Option<u32>,
         anyway: bool,
     ) -> Result<(Vec<(SourceFile, u64)>, Ahead)> {
         let mut walk = Sources::new(paths, None)?;
         walk.lenient = anyway.then_some(true);
-        let (room, most) = self.part_size(chunk);
-        let found = walk.part(room, most)?;
+        let found = walk.part(self.inner.cfg.part_list, manifest::MAX_CHUNKS)?;
         let passed = walk.passed;
         let ahead = Ahead {
             found: found.files.len() as u64,
@@ -364,13 +347,6 @@ impl Node {
             ..Ahead::default()
         };
         Ok((found.files, ahead))
-    }
-
-    /// How much goes into a part: of the list of files, and of their bytes.
-    fn part_size(&self, chunk: Option<u32>) -> (usize, u64) {
-        let chunk = chunk.unwrap_or(manifest::MAX_CHUNK_SIZE) as u64;
-        // As many chunks again, for the last one of each file.
-        (self.inner.cfg.part_list, manifest::MAX_CHUNKS / 2 * chunk)
     }
 
     /// Get the next parts ready of what's on its way.
@@ -454,7 +430,7 @@ impl Node {
             let before = part.before().and_then(|id| st.transfers.get_mut(&id));
             (before.and_then(|t| t.walk.take()), anyway)
         };
-        let (room, most) = self.part_size(next.chunk_size);
+        let room = self.inner.cfg.part_list;
         let paths = next.paths.clone();
         let (found, walk) = tokio::task::spawn_blocking(move || -> Result<(Found, Sources)> {
             let mut walk = match walk {
@@ -463,7 +439,7 @@ impl Node {
             };
             // Folders that can be read at the start can't always be later.
             walk.lenient = Some(anyway);
-            Ok((walk.part(room, most)?, walk))
+            Ok((walk.part(room, manifest::MAX_CHUNKS)?, walk))
         })
         .await
         .map_err(|e| Error::Other(e.to_string()))??;

@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use fileshare_core::{
+    cdc::How,
     discovery::MemDiscovery,
     engine::{AcceptOptions, Node, NodeBuilder, NodeConfig, SendOptions, TransferSummary},
     manifest::TransferId,
@@ -131,7 +132,7 @@ impl SimPeer {
 
 pub fn fast_node_config(root: &Path) -> NodeConfig {
     let mut c = NodeConfig::new(root.join("state"), root.join("downloads"));
-    c.chunk_size = DEFAULT_CHUNK_SIZE;
+    c.cut = How::Each(DEFAULT_CHUNK_SIZE);
     c.max_inflight = 16;
     c.request_timeout = Duration::from_secs(4);
     c.idle_timeout = Duration::from_secs(12);
@@ -141,7 +142,7 @@ pub fn fast_node_config(root: &Path) -> NodeConfig {
     c.reconnect_base = Duration::from_millis(40);
     c.reconnect_max = Duration::from_millis(800);
     c.tick = Duration::from_millis(50);
-    c.flush_every = 4;
+    c.flush_every = 64 << 10;
     c
 }
 
@@ -369,7 +370,6 @@ pub async fn send_and_accept(
             vec![src_path.to_path_buf()],
             SendOptions {
                 message: Some("netsim".into()),
-                chunk_size: None,
                 ..Default::default()
             },
         )

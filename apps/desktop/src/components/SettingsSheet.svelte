@@ -403,21 +403,6 @@
             <span></span>
           </span>
         </label>
-        <label class="cell">
-          <span class="cell-main">
-            <span class="cell-title">Chunking mode</span>
-            <span class="cell-sub">FastCDC deduplicates shifted inserts</span>
-          </span>
-          <select
-            class="input"
-            style="width:auto"
-            value={cfg.node?.chunking ?? 'fixed'}
-            onchange={(e) => set('node.chunking', e.currentTarget.value, true)}
-          >
-            <option value="fixed">Fixed (v2)</option>
-            <option value="cdc">FastCDC (v3)</option>
-          </select>
-        </label>
       </div>
       <div class="group">
         <div class="cell column">

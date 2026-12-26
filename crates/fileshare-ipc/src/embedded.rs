@@ -47,7 +47,6 @@ impl ConfigHandler for DefaultConfigHandler {
             "display_name": cfg.display_name,
             "state_dir": cfg.state_dir,
             "download_dir": cfg.download_dir,
-            "chunk_size": cfg.chunk_size,
             "max_inflight": cfg.max_inflight,
             "keep_partial_on_cancel": cfg.keep_partial_on_cancel,
         });
@@ -530,11 +529,7 @@ impl Backend for EmbeddedBackend {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| contact.as_ref().and_then(|c| c.preferred_identity.clone()));
-        let opts = SendOptions {
-            message,
-            chunk_size: None,
-            modules,
-        };
+        let opts = SendOptions { message, modules };
         if let Some(ref idb) = self.identity_backend {
             if let Some(res) = idb
                 .send_as(

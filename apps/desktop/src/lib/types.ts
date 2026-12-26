@@ -47,7 +47,6 @@ export interface RateLimits {
  */
 export interface TransferMap {
   total_bytes: number;
-  chunk_size: number;
   chunks: number;
   /** Per cell: share of its chunks verified, 0..255. */
   done: number[];
@@ -198,13 +197,11 @@ export interface AppConfig {
     display_name: string | null;
     state_dir?: string | null;
     download_dir: string | null;
-    chunk_size: number;
     max_inflight: number;
     keep_partial_on_cancel: boolean;
     max_sessions_per_peer: number;
     compress?: boolean;
     dedup?: boolean;
-    chunking?: 'fixed' | 'cdc';
     /** App-wide speed limits, bytes per second (null = none). */
     upload_limit?: number | null;
     download_limit?: number | null;

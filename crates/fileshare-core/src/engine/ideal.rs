@@ -19,8 +19,7 @@ mod liar;
 #[derive(Default, Clone)]
 struct Saved {
     transfers: BTreeMap<TransferId, (Option<TransferRecord>, Option<SignedManifest>)>,
-    hashes: BTreeMap<(TransferId, u32), Vec<Hash>>,
-    maps: BTreeMap<(TransferId, u32), Vec<(u32, Hash)>>,
+    chunks: BTreeMap<(TransferId, u32), Chunks>,
     bitmaps: BTreeMap<(TransferId, u32), Bitmap>,
     peers: Vec<PeerEntry>,
     sending: BTreeMap<TransferId, PendingSend>,
@@ -36,6 +35,34 @@ struct MemStore(Arc<Mutex<Saved>>, Dies, Arc<Hangs>, Arc<AtomicU64>);
 /// A disk that does nothing while this is locked, and whether it's waited for.
 #[derive(Default)]
 struct Hangs(Mutex<()>, std::sync::atomic::AtomicBool);
+
+impl Saved {
+    /// It had to do with this one before, or its first Hello would be written
+    /// down.
+    fn of(who: &Identity) -> Self {
+        let mut saved = Self::default();
+        saved.peers.push(PeerEntry {
+            peer: Some(who.peer_id()),
+            cuts: true,
+            ..Default::default()
+        });
+        saved
+    }
+}
+
+/// How they send: each file in a part of its own, and small chunks in one message.
+#[derive(Clone, Copy, Debug, Default)]
+struct Sends {
+    parts: bool,
+    together: bool,
+}
+
+impl std::convert::From<bool> for Sends {
+    fn from(parts: bool) -> Self {
+        let together = false;
+        Self { parts, together }
+    }
+}
 
 /// When its device dies, if it's about to: 1 is before its next write to disk,
 /// 2 right after that, 3 before the one that follows, and so on.
@@ -82,23 +109,17 @@ impl StateStore for MemStore {
         let all = self.0.lock().unwrap().transfers.clone();
         Ok(all.into_values().filter_map(|(r, m)| r.zip(m)).collect())
     }
-    fn save_hashes(&self, id: &TransferId, file: u32, hashes: &[Hash]) -> Result<()> {
-        self.write(|s| _ = s.hashes.insert((*id, file), hashes.to_vec()))
+    fn save_chunks(&self, id: &TransferId, file: u32, chunks: &Chunks) -> Result<()> {
+        self.write(|s| _ = s.chunks.insert((*id, file), chunks.clone()))
     }
-    fn save_all_hashes(&self, id: &TransferId, files: &[Vec<Hash>]) -> Result<()> {
+    fn save_all_chunks(&self, id: &TransferId, files: &[Arc<Chunks>]) -> Result<()> {
         // They can be large.
         disk::waits();
         let mut all = (0..).zip(files);
-        all.try_for_each(|(file, hashes)| self.save_hashes(id, file, hashes))
+        all.try_for_each(|(file, chunks)| self.save_chunks(id, file, chunks))
     }
-    fn load_hashes(&self, id: &TransferId, file: u32) -> Result<Option<Vec<Hash>>> {
-        Ok(self.0.lock().unwrap().hashes.get(&(*id, file)).cloned())
-    }
-    fn save_chunk_map(&self, id: &TransferId, file: u32, map: &[(u32, Hash)]) -> Result<()> {
-        self.write(|s| _ = s.maps.insert((*id, file), map.to_vec()))
-    }
-    fn load_chunk_map(&self, id: &TransferId, file: u32) -> Result<Option<Vec<(u32, Hash)>>> {
-        Ok(self.0.lock().unwrap().maps.get(&(*id, file)).cloned())
+    fn load_chunks(&self, id: &TransferId, file: u32) -> Result<Option<Chunks>> {
+        Ok(self.0.lock().unwrap().chunks.get(&(*id, file)).cloned())
     }
     fn save_bitmap(&self, id: &TransferId, file: u32, bm: &Bitmap) -> Result<()> {
         self.2 .1.store(true, Ordering::Relaxed);
@@ -112,8 +133,7 @@ impl StateStore for MemStore {
     fn delete_transfer(&self, id: &TransferId) -> Result<()> {
         self.free(|s| {
             s.transfers.remove(id);
-            s.hashes.retain(|(t, _), _| t != id);
-            s.maps.retain(|(t, _), _| t != id);
+            s.chunks.retain(|(t, _), _| t != id);
             s.bitmaps.retain(|(t, _), _| t != id);
         })
     }
@@ -157,7 +177,7 @@ struct End {
 struct Device {
     id: Identity,
     /// Each file is a part of its own.
-    parts: bool,
+    sends: Sends,
     dir: PathBuf,
     store: MemStore,
     node: Node,
@@ -426,7 +446,7 @@ struct World {
     /// How long the files are.
     sizes: Vec<usize>,
     /// Each is a part of its own.
-    parts: bool,
+    sends: Sends,
     /// Nobody gives up on a file before its user says so.
     sound: bool,
     /// Only the last file is in trouble, and whether that may be so at the
@@ -489,6 +509,14 @@ fn runtime() -> tokio::runtime::Runtime {
     rt.enable_all().start_paused(true).build().unwrap()
 }
 
+/// A day ahead of the real time: a device that starts again gets a new one,
+/// whose clock is behind and can be set to what it was here.
+fn ahead() -> tokio::runtime::Runtime {
+    let rt = runtime();
+    rt.block_on(tokio::time::advance(24 * LONG));
+    rt
+}
+
 const LONG: Duration = Duration::from_secs(3600);
 
 /// What was received.
@@ -520,12 +548,16 @@ fn content(file: usize, size: usize) -> Vec<u8> {
 }
 
 impl Device {
-    fn start(id: &Identity, parts: bool, dir: &Path, store: &MemStore) -> Node {
+    fn start(id: &Identity, sends: Sends, dir: &Path, store: &MemStore) -> Node {
         let mut cfg = NodeConfig::new(dir.join("state"), dir.join("got"));
-        cfg.chunk_size = manifest::MIN_CHUNK_SIZE;
+        cfg.cut = How::Each(manifest::MIN_CHUNK_SIZE);
         cfg.pause_on_metered = true;
-        if parts {
+        if sends.parts {
             cfg.part_list = 0;
+        }
+        // Or it'd never be seen what happens between two chunks.
+        if !sends.together {
+            cfg.together = 1;
         }
         let builder = NodeBuilder::new(id.clone(), cfg)
             .store(Arc::new(store.clone()))
@@ -554,17 +586,18 @@ impl Device {
         later.map(|(name, _)| name.clone()).collect()
     }
 
-    fn new(id: &Identity, parts: bool, dir: PathBuf, saved: Saved) -> Self {
+    fn new(id: &Identity, sends: impl Into<Sends>, dir: PathBuf, saved: Saved) -> Self {
+        let sends = sends.into();
         let store = MemStore(
             Arc::new(Mutex::new(saved)),
             Dies::default(),
             Arc::default(),
             Arc::default(),
         );
-        let node = Self::start(id, parts, &dir, &store);
+        let node = Self::start(id, sends, &dir, &store);
         Self {
             id: id.clone(),
-            parts,
+            sends,
             app: App::open(&node),
             node,
             dir,
@@ -642,14 +675,12 @@ impl Device {
         for end in self.ends.iter_mut().flatten() {
             while let Ok(req) = end.ctx.asked.next(|_| Duration::ZERO) {
                 let (peer, asked) = (end.ctx.peer, &end.ctx.asked);
-                let served = self.node.serve(peer, &req, &end.ctx.feats, asked);
+                let served = self.node.serve(peer, req, &end.ctx.feats, asked);
                 let served = futures::FutureExt::now_or_never(served).expect("nothing to wait for");
-                match served {
-                    Ok(Some((m, _))) | Err(m) => {
-                        end.ctx.ctl.send(m);
-                    }
-                    Ok(None) => {}
-                }
+                let chunks = served.chunks.map(|(m, _)| m);
+                served.said.into_iter().chain(chunks).for_each(|m| {
+                    end.ctx.ctl.send(m);
+                });
             }
             let mut said = Vec::new();
             while let Ok((m, _)) = end.ctl.try_recv() {
@@ -659,7 +690,7 @@ impl Device {
             }
             // Which file it asks for first is up to chance.
             let asks = |m: &Msg| match m {
-                Msg::Request { file, .. } | Msg::GetHashes { file, .. } => Some(*file),
+                Msg::Request { file, .. } | Msg::GetChunkMap { file, .. } => Some(*file),
                 _ => None,
             };
             for run in said.chunk_by_mut(|a, b| asks(a).is_some() && asks(b).is_some()) {
@@ -758,6 +789,13 @@ impl Device {
         let mail = (mail, st.ended.contains(id));
         out += &format!(" over {over:?} links {links:?} next {ready:?} mail {mail:?}");
         out += &format!(" busy {:?} left {:?}", self.busy(), st.left);
+        let cuts = st.peers.values().filter(|p| !p.cuts).count();
+        let saved = self.store.0.lock().unwrap();
+        out += &format!(
+            " new {cuts} {}",
+            saved.peers.iter().filter(|p| !p.cuts).count()
+        );
+        drop(saved);
         if self.node.inner.policy.metered() {
             out += " metered";
         }
@@ -840,8 +878,7 @@ impl Device {
             digest: _,
             place: _,
             // As they're saved.
-            hashes: _,
-            chunk_maps: _,
+            chunks,
             // Only the speed, or for people to read.
             zstats: _,
             bucket: _,
@@ -948,28 +985,26 @@ impl Device {
         for (f, file) in files.iter().enumerate() {
             let Some(file) = file else { continue };
             let RecvFile {
-                hashes,
-                alone,
                 partial,
-                chunk_map: _,
-                partial_chunks,
-                partial_chunk_bytes: _,
+                listed: _,
                 bitmap,
                 // Each job of the disk notes what it's done with itself.
                 noted: _,
                 handle,
                 fresh,
+                // Never enough.
+                came: _,
                 again,
                 lost,
                 since,
             } = file;
             let long = unsaved.contains(&(f as u32)) && since.elapsed() > Duration::from_secs(2);
-            let part = partial.len() + partial_chunks.len();
+            let known = chunks[f].is_some();
             let open = handle.as_ref().map(|to| (Arc::as_ptr(to), to.state()));
             let ones: Vec<_> = bitmap.ones().collect();
             out += &format!(
-                " [{} {alone} {part} {ones:?} {fresh:?} {again} {lost} {long} {open:?}]",
-                hashes.is_some()
+                " [{known} {} {ones:?} {fresh:?} {again} {lost} {long} {open:?}]",
+                partial.len()
             );
         }
         out
@@ -990,7 +1025,7 @@ impl Device {
                 out += &format!(" {part} {f}:{:?}", b.ones().collect::<Vec<_>>());
             }
         }
-        for (t, f) in saved.hashes.keys() {
+        for (t, f) in saved.chunks.keys() {
             out += &nth(id, t).map_or(String::new(), |part| format!(" #{part} {f}"));
         }
         let closed = saved.closed.iter();
@@ -1025,6 +1060,18 @@ impl Device {
             " folders {:?}",
             staging.iter().map(parts).collect::<Vec<_>>()
         )
+    }
+
+    /// What the files on its drives are called: the next one with the same name
+    /// is called something else.
+    fn names(&self) -> String {
+        let of = |dir| {
+            let there = std::fs::read_dir(self.dir.join(dir)).into_iter().flatten();
+            let there = there.map(|e| e.unwrap());
+            let files = there.filter(|e| e.file_type().unwrap().is_file());
+            std::collections::BTreeSet::from_iter(files.map(|e| e.file_name()))
+        };
+        format!(" named {:?}", ["got", "away"].map(of))
     }
 
     /// The folder with what hasn't got its place yet.
@@ -1089,7 +1136,9 @@ impl Device {
             let id = t.rec.id;
             let files = (0..).zip(&t.files).zip(&t.rec.finished);
             let here = files.flat_map(move |((f, rf), at)| {
-                let all = 0..t.manifest.chunk_count(f as usize);
+                // It needn't know the list of a file it has.
+                let each = u64::from(manifest::MIN_CHUNK_SIZE);
+                let all = 0..t.manifest.files[f as usize].size.div_ceil(each);
                 let some = rf.iter().flat_map(|rf| rf.bitmap.ones());
                 let here: Vec<_> = match at {
                     Some(_) => all.collect(),
@@ -1118,13 +1167,14 @@ impl Device {
                 let (Some(noted), Some(there)) = (noted, there) else {
                     continue;
                 };
+                let nth = t.manifest.part.as_ref().map_or(0, |p| p.nth) as usize;
+                let size = t.manifest.files[f as usize].size as usize;
+                let all = content(nth + f as usize, size);
+                let each = manifest::MIN_CHUNK_SIZE as usize;
                 for i in noted.ones() {
-                    let (at, len) = t.chunk_span(f as usize, i).unwrap();
-                    let is = there.get(at as usize..at as usize + len as usize);
-                    let nth = t.manifest.part.as_ref().map_or(0, |p| p.nth) as usize;
-                    let size = t.manifest.files[f as usize].size as usize;
-                    let all = content(nth + f as usize, size);
-                    let same = is == Some(&all[at as usize..at as usize + len as usize]);
+                    let (at, should) = (i as usize * each, all.chunks(each).nth(i as usize));
+                    let is = there.get(at..(at + each).min(size));
+                    let same = is.is_some() && is == should;
                     assert!(
                         same,
                         "chunk {i} of {f} is noted as safe, and isn't there, after {did:?}"
@@ -1255,7 +1305,7 @@ impl Device {
                     Arc::default(),
                     Arc::default(),
                 );
-                Self::start(&self.id, self.parts, &self.dir, &store)
+                Self::start(&self.id, self.sends, &self.dir, &store)
             }
             false => self.node.clone(),
         };
@@ -1320,10 +1370,11 @@ fn brief(first: &TransferId, m: &Msg) -> String {
     let id = match m {
         Msg::Offer { manifest } => Some(manifest.open().unwrap().transfer_id),
         Msg::OfferReply { id, .. }
-        | Msg::GetHashes { id, .. }
-        | Msg::Hashes { id, .. }
+        | Msg::GetChunkMap { id, .. }
+        | Msg::ChunkMap { id, .. }
         | Msg::Request { id, .. }
         | Msg::Chunk { id, .. }
+        | Msg::Several { id, .. }
         | Msg::Control { id, .. }
         | Msg::Resume { id, .. }
         | Msg::Done { id }
@@ -1337,11 +1388,15 @@ fn brief(first: &TransferId, m: &Msg) -> String {
     let said = match m {
         Msg::Offer { .. } => "Offer".into(),
         Msg::Chunk { file, index, .. } => format!("Chunk {file} {index}"),
-        Msg::Hashes { file, hashes, .. } => format!("Hashes {file} {}", hashes.len()),
+        Msg::Several { chunks, .. } => {
+            let all: Vec<_> = chunks.iter().map(|c| (c.file, c.index)).collect();
+            format!("Several {all:?}")
+        }
+        Msg::ChunkMap { file, chunks, .. } => format!("Chunks {file} {}", chunks.len()),
         Msg::Resume { role, paused, .. } => format!("Resume {role:?} {paused}"),
         Msg::OfferReply { reply, .. } => format!("{reply:?}"),
         Msg::Control { control, .. } => format!("{control:?}"),
-        Msg::GetHashes { file, .. } => format!("GetHashes {file}"),
+        Msg::GetChunkMap { file, .. } => format!("GetChunks {file}"),
         Msg::Request { file, ranges, .. } => format!("Request {file} {ranges:?}"),
         Msg::Have { file, ranges, .. } => format!("Have {file} {ranges:?}"),
         Msg::Error { code, .. } => format!("Error {code:?}"),
@@ -1358,8 +1413,9 @@ fn brief(first: &TransferId, m: &Msg) -> String {
 const ON_THE_WAY: usize = 2;
 
 impl World {
-    fn new(dir: PathBuf, sizes: &[usize], parts: bool) -> Self {
-        let rt = runtime();
+    fn new(dir: PathBuf, sizes: &[usize], sends: impl Into<Sends>) -> Self {
+        let sends = sends.into();
+        let rt = ahead();
         let _in = rt.enter();
         let ids = [Identity::generate(), Identity::generate()];
         let paths: Vec<_> = (0..sizes.len())
@@ -1369,20 +1425,20 @@ impl World {
         for (f, path) in paths.iter().enumerate() {
             put(path, content(f, sizes[f]));
         }
-        let from = Device::new(&ids[0], parts, dir.join("from"), Saved::default());
+        let from = Device::new(&ids[0], sends, dir.join("from"), Saved::of(&ids[1]));
         let sent = from
             .node
             .send(ids[1].peer_id(), paths, SendOptions::default());
         let id = rt.block_on(sent).unwrap();
         let first = from.store.0.lock().unwrap().clone();
-        let boxed = match parts {
+        let boxed = match sends.parts {
             true => Vec::new(),
             false => rt.block_on(from.node.seal_outgoing(id, 1 << 20)).unwrap(),
         };
         drop(_in);
         let to = {
             let _in = rt.enter();
-            Device::new(&ids[1], parts, dir.join("to"), Saved::default())
+            Device::new(&ids[1], sends, dir.join("to"), Saved::of(&ids[0]))
         };
         Self {
             rt,
@@ -1401,7 +1457,7 @@ impl World {
             drive: false,
             off: false,
             sizes: sizes.to_vec(),
-            parts,
+            sends,
             sound: true,
             one: false,
             bars: false,
@@ -1415,12 +1471,12 @@ impl World {
     fn copy(
         dir: PathBuf,
         sizes: &[usize],
-        parts: bool,
+        sends: Sends,
         id: TransferId,
         (first, boxed): (Saved, Vec<u8>),
         ids: [Identity; 2],
     ) -> Self {
-        let rt = runtime();
+        let rt = ahead();
         let _in = rt.enter();
         std::fs::create_dir_all(dir.join("from")).unwrap();
         // The files to send, by their new place.
@@ -1438,8 +1494,8 @@ impl World {
                 next.paths = paths.clone();
             }
         }
-        let from = Device::new(&ids[0], parts, dir.join("from"), first.clone());
-        let to = Device::new(&ids[1], parts, dir.join("to"), Saved::default());
+        let from = Device::new(&ids[0], sends, dir.join("from"), first.clone());
+        let to = Device::new(&ids[1], sends, dir.join("to"), Saved::of(&ids[0]));
         drop(_in);
         Self {
             rt,
@@ -1458,7 +1514,7 @@ impl World {
             drive: false,
             off: false,
             sizes: sizes.to_vec(),
-            parts,
+            sends,
             sound: true,
             one: false,
             bars: false,
@@ -1482,7 +1538,7 @@ impl World {
         self.bars = has(&[Do::Lock, Do::Bar]) && (bad || self.drive || self.swept || self.cuts);
         // Of many files, those that can't be read or saved are left out.
         let some = self.one || has(&[Do::Files, Do::First]);
-        self.sound = !(self.parts && some) && !has(&[Do::Skip]);
+        self.sound = !(self.sends.parts && some) && !has(&[Do::Skip]);
         self.fails = self.cuts || self.swept || self.drive || bad;
         self.restart();
     }
@@ -1510,9 +1566,10 @@ impl World {
         for (f, size) in self.sizes.iter().enumerate() {
             put(&self.dir.join(format!("from/{f}")), content(f, *size));
         }
-        let (parts, first) = (self.parts, self.first.clone());
-        self.from = Device::new(&self.from.id, parts, self.dir.join("from"), first);
-        self.to = Device::new(&self.to.id, parts, self.dir.join("to"), Saved::default());
+        let (sends, first) = (self.sends, self.first.clone());
+        self.from = Device::new(&self.from.id, sends, self.dir.join("from"), first);
+        let to = Saved::of(&self.from.id);
+        self.to = Device::new(&self.to.id, sends, self.dir.join("to"), to);
         self.got = Got::default();
         self.ghost = Ghost::new();
         self.did.clear();
@@ -1611,6 +1668,11 @@ impl World {
                 } else {
                     String::new()
                 }
+                + &if self.ghost.without {
+                    self.to.names()
+                } else {
+                    String::new()
+                }
                 + match (self.to.unplugged(), self.to.dir.join("got").exists()) {
                     (true, true) if self.to.is_empty() => " unmounted",
                     (true, true) => " two drives",
@@ -1653,6 +1715,7 @@ impl World {
             busy: self.to.busy().len(),
             held_up: self.one
                 && self.ghost.yes > 1
+                && self.ghost.no.is_none()
                 && !self.to.has_first(&self.sizes)
                 && !self.to.skips(&self.id),
             given_up,
@@ -1692,7 +1755,8 @@ impl World {
         let asked = self.to.asks();
         self.ghost.anyway |= match what {
             Do::Resume(From) => self.from.waits(&self.id),
-            Do::Resume(To) => self.bars && self.to.waits(&self.id),
+            // Of parts, those before aren't sent again.
+            Do::Resume(To) => (self.bars || self.sends.parts) && self.to.waits(&self.id),
             _ => false,
         };
         let unsaved = self.to.unsaved();
@@ -1906,7 +1970,7 @@ impl World {
         let _in = runtime.enter();
         let d = self.device(who);
         d.off = false;
-        d.node = Device::start(&d.id, d.parts, &d.dir, &d.store);
+        d.node = Device::start(&d.id, d.sends, &d.dir, &d.store);
         d.node.recheck(None);
         d.app = App::open(&d.node);
     }
@@ -1915,8 +1979,10 @@ impl World {
         let id = self.id;
         match what {
             Do::Hear(link, who) => {
-                let end = self.device(who).ends[link].as_mut().unwrap();
-                let m = end.said.pop_front().unwrap();
+                let end = self.device(who).ends[link].as_mut();
+                let Some(m) = end.and_then(|end| end.said.pop_front()) else {
+                    panic!("nothing to hear, after {:?}", self.did);
+                };
                 let there = self.device(who.other());
                 let end = there.ends[link].as_ref().unwrap();
                 // Nothing an honest device says ends a connection.
@@ -2244,7 +2310,11 @@ fn always(s: &Seen) -> std::result::Result<(), &'static str> {
             ghost.no != Some(To) || refused(to),
             "the receiver's no is gone",
         )?;
-        let all = s.got.files + to.failed == ghost.yes;
+        // What's on a drive they went on without counts as failed.
+        let all = match s.got.files + to.failed {
+            all if ghost.without => all >= ghost.yes,
+            all => all == ghost.yes,
+        };
         is(
             to.status != Status::Completed || all,
             "completed without all files",
@@ -2540,7 +2610,17 @@ fn explore_parts(sizes: &[usize], what: &[Do]) {
     explore_over(false, true, sizes, what);
 }
 
-fn explore_over(two: bool, parts: bool, sizes: &[usize], what: &[Do]) {
+/// With all that's asked for at once in one message.
+fn explore_together(sizes: &[usize], what: &[Do]) {
+    let sends = Sends {
+        parts: false,
+        together: true,
+    };
+    explore_over(false, sends, sizes, what);
+}
+
+fn explore_over(two: bool, sends: impl Into<Sends>, sizes: &[usize], what: &[Do]) {
+    let sends = sends.into();
     // Only one of a test's, if that's asked for.
     static NTH: AtomicU64 = AtomicU64::new(0);
     let nth = NTH.fetch_add(1, Ordering::Relaxed).to_string();
@@ -2557,7 +2637,7 @@ fn explore_over(two: bool, parts: bool, sizes: &[usize], what: &[Do]) {
     let secs = std::env::var("IDEAL_SECS").ok();
     let short = secs.is_some();
     let secs = secs.map_or(7200, |n| n.parse().unwrap());
-    let first = World::new(tmp.path().join("first"), sizes, parts);
+    let first = World::new(tmp.path().join("first"), sizes, sends);
     let stop = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
         for n in 0..threads {
@@ -2570,7 +2650,7 @@ fn explore_over(two: bool, parts: bool, sizes: &[usize], what: &[Do]) {
             );
             let ids = ids.map(Clone::clone);
             scope.spawn(move || {
-                let mut world = World::copy(dir, sizes, parts, id, saved, ids);
+                let mut world = World::copy(dir, sizes, sends, id, saved, ids);
                 world.prepare(two, what);
                 place(graph, &world, what, None);
                 let mut at = 0;
@@ -2765,7 +2845,10 @@ fn a_removed_drive() {
 #[ignore = "see formal/check.sh"]
 fn a_broken_file() {
     use Do::*;
-    explore(&[SMALL, SMALL], &[Accept, Broken, Resume(From), Crash(From)]);
+    explore(
+        &[SMALL, SMALL],
+        &[Accept, Broken, Resume(From), Crash(From)],
+    );
     explore_parts(&[SMALL, SMALL], &[Accept, Broken, Resume(From), Crash(To)]);
 }
 
@@ -3073,7 +3156,7 @@ fn what_is_checked_after_a_restart() {
             part.set_modified(at).unwrap();
         }
         let d = &mut world.to;
-        d.node = Device::start(&d.id, d.parts, &d.dir, &d.store);
+        d.node = Device::start(&d.id, d.sends, &d.dir, &d.store);
         let had = |d: &Device| {
             let had = all.iter().map(|t| d.node.transfer(t).unwrap().bytes_done);
             had.collect::<Vec<_>>()
@@ -3204,25 +3287,29 @@ fn a_file_that_was_never_read() {
     node.on_msg(ctx, Msg::Have { id, file, ranges }).unwrap();
     let (index, feats) = (0, &ctx.feats);
     let req = ServeReq { id, file, index };
-    let served = node.serve(ctx.peer, &req, feats, &ctx.asked);
+    let served = node.serve(ctx.peer, req, feats, &ctx.asked);
     let served = futures::FutureExt::now_or_never(served).unwrap();
-    assert!(!matches!(served, Ok(Some(_))), "{served:?}");
+    assert!(served.chunks.is_none(), "{served:?}");
 }
 
-/// If the sender lost what it knew of the chunks, the files fail, and both know.
+/// If the sender lost what it knew of the chunks, those fail that are more than
+/// one, and both know.
 #[test]
 fn lost_lists() {
     let tmp = tempfile::tempdir().unwrap();
     let mut world = World::new(tmp.path().join("w"), &[SMALL, LARGE], false);
     world.all_said();
     let saved = world.from.store.0.clone();
-    std::mem::take(&mut saved.lock().unwrap().hashes);
+    std::mem::take(&mut saved.lock().unwrap().chunks);
     world.act(Step(Do::Crash(From), None));
     world.act(Step(Do::Accept, None));
     let seen = world.all_said();
     for of in [seen.from.unwrap(), seen.to.unwrap()] {
-        assert_eq!(of.failed, 2, "{of:?}");
-        assert!(matches!(of.status, Status::Failed { .. }), "{of:?}");
+        assert_eq!(
+            (of.failed, of.status.clone()),
+            (1, Status::Completed),
+            "{of:?}"
+        );
     }
 }
 
@@ -3459,6 +3546,18 @@ fn chunks() {
     explore(&[LARGE], &what);
 }
 
+/// What was asked for at once comes in one message.
+#[test]
+#[ignore = "see formal/check.sh"]
+fn several_together() {
+    use Do::*;
+    let what = [Accept, File, Cancel(To), Crash(From), Crash(To)];
+    explore_together(&[SMALL, LARGE], &what);
+    explore_together(&[SMALL, LARGE], &[Accept, DiskFails, Resume(To)]);
+    explore_together(&[TWINS, TWIN], &[Accept, PowerCut(To), DiskFull]);
+    explore_together(&[SMALL, SMALL, SMALL], &[Accept, Files, Resume(From)]);
+}
+
 /// One that needs nothing from the sender.
 #[test]
 #[ignore = "see formal/check.sh"]
@@ -3562,7 +3661,7 @@ fn dying_before_the_offer() {
         );
         for t in st.transfers.going_mut() {
             assert_eq!(t.rec.status, Status::Offered);
-            assert_eq!(t.sender_hashes(0, &store).unwrap().len(), 2, "{dies}");
+            assert_eq!(t.chunks(0, &store).unwrap().count(), 2, "{dies}");
         }
         !died
     });

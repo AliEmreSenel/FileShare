@@ -1,7 +1,7 @@
 //! The files of a send, found one after the other: there can be millions.
 
 use super::{sent_name, Names, MAX_PATH_BYTES};
-use crate::{Error, Result};
+use crate::{cdc, Error, Result, PROTOCOL_VERSION_CDC, PROTOCOL_VERSION_CUTS};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -263,16 +263,17 @@ impl Sources {
         Ok(())
     }
 
-    /// The next ones: as many as an offer has `room` for, and with no more
-    /// than so many bytes, but at least one.
+    /// The next ones: as many as an offer has `room` for, and that surely have no
+    /// more chunks than `most`, but at least one.
     pub fn part(&mut self, room: usize, most: u64) -> Result<Found> {
-        let (mut list, mut bytes) = (0, 0u64);
+        let (mut list, mut chunks) = (0, 0u64);
         let mut found = Found::default();
         while let Some((file, place)) = self.find()? {
             let size = std::fs::metadata(&file.path).map_or(0, |m| m.len());
             list += listed(&file.rel);
-            bytes = bytes.saturating_add(size);
-            if !found.files.is_empty() && (list > room || bytes > most) {
+            let some = [PROTOCOL_VERSION_CDC, PROTOCOL_VERSION_CUTS].map(|v| cdc::most(v, size));
+            chunks = chunks.saturating_add(some[0].max(some[1]));
+            if !found.files.is_empty() && (list > room || chunks > most) {
                 found.more = Some(place.clone());
                 self.next = Some((file, place));
                 break;
@@ -440,7 +441,7 @@ mod tests {
         }
         let sizes = Sources::new(&picked, None)
             .unwrap()
-            .part(1 << 20, 13)
+            .part(1 << 20, 3)
             .unwrap();
         assert_eq!(sizes.files.iter().map(|f| f.1).sum::<u64>(), 1 + 5 + 7);
     }

@@ -7,19 +7,24 @@ use proptest::prelude::*;
 
 const SIZE: u32 = manifest::MIN_CHUNK_SIZE;
 
+/// The list of a file's chunks came.
+fn listed(t: &mut Transfer, file: usize, all: Arc<Chunks>) {
+    t.files[file].as_mut().unwrap().bitmap = Bitmap::new(all.count());
+    t.chunks[file] = Some(all);
+}
+
 /// Something to receive: one file of so many chunks, where the last `new` are
 /// each something else and all others the same.
 fn mostly_the_same(chunks: u64, new: u64) -> (Transfer, tempfile::TempDir) {
     let (dir, me) = (tempfile::tempdir().unwrap(), Identity::generate());
     let hash = |i: u64| manifest::chunk_hash(&i.to_le_bytes());
-    let hashes: Vec<_> = (0..chunks)
-        .map(|i| hash(i.saturating_sub(chunks - new - 1)))
-        .collect();
-    let mut m = Manifest::new(&me, PROTOCOL_VERSION, None, SIZE, None);
+    let all = (0..chunks).map(|i| (SIZE, hash(i.saturating_sub(chunks - new - 1))));
+    let (all, size) = (Chunks::new(all.collect()), chunks * SIZE as u64);
+    let mut m = Manifest::new(&me, PROTOCOL_VERSION_CUTS, None, SIZE, None);
     m.files.push(FileEntry {
         path: "image".into(),
-        size: chunks * SIZE as u64,
-        root: manifest::file_root(SIZE, chunks * SIZE as u64, &hashes),
+        size,
+        root: manifest::root(PROTOCOL_VERSION_CUTS, SIZE, size, all.list()),
         mode: None,
         mtime: None,
         mime: None,
@@ -28,8 +33,7 @@ fn mostly_the_same(chunks: u64, new: u64) -> (Transfer, tempfile::TempDir) {
     let mut t = Transfer::new(TransferRecord::incoming(&m), m, signed);
     let store = FsStore::open(dir.path()).unwrap();
     t.take(vec![0], (dir.path().into(), true), &store);
-    let rf = t.files[0].as_mut().unwrap();
-    rf.hashes = Some(hashes);
+    listed(&mut t, 0, Arc::new(all));
     (t, dir)
 }
 
@@ -43,7 +47,7 @@ fn get_all(chunks: u64, new: u64) -> (u64, u64, u64) {
         let mut lanes = [Lane::new(0, &Speed::default(), Instant::now(), 0, 0)];
         lanes[0].rate = Some(1e9);
         let (mut room, mut asked) = (usize::MAX, 0);
-        t.pump(&cfg, true, &mut lanes, None, &mut room, &mut asked);
+        t.pump(&cfg, &mut lanes, None, &mut room, &mut asked);
         (rounds, looked) = (rounds + 1, looked + t.looked);
         assert!(t.looked <= 2 * LOOK as u64 + 1024, "{}", t.looked);
         let came = std::mem::take(&mut t.inflight).into_keys();
@@ -51,7 +55,7 @@ fn get_all(chunks: u64, new: u64) -> (u64, u64, u64) {
         for (_, i) in came {
             let rf = t.files[0].as_mut().unwrap();
             rf.bitmap.set(i);
-            let hash = rf.hashes.as_ref().unwrap()[i as usize];
+            let hash = t.chunk(0, i).unwrap().2;
             t.have_at.entry(hash).or_insert((0, i));
         }
         let rf = t.files[0].as_ref().unwrap();
@@ -75,11 +79,17 @@ fn much_of_the_same() {
     assert!(many.1 < 3 * some.1, "{some:?} {many:?}");
 }
 
+/// The chunks of a file that's this large.
+fn all_of(size: u64) -> Arc<Chunks> {
+    let lens = (0..size.div_ceil(SIZE as u64)).map(|i| (size - i * SIZE as u64).min(SIZE as u64));
+    Arc::new(Chunks::new(lens.map(|len| (len as u32, [0; 32])).collect()))
+}
+
 /// Files of so many bytes to receive, with some of the chunks here and on their
 /// way.
 fn some_of(files: &[(u64, u8)], seed: u64) -> Transfer {
     let me = Identity::generate();
-    let mut m = Manifest::new(&me, PROTOCOL_VERSION, None, SIZE, None);
+    let mut m = Manifest::new(&me, PROTOCOL_VERSION_CUTS, None, SIZE, None);
     m.files.extend(files.iter().map(|&(size, _)| FileEntry {
         path: "file".into(),
         size,
@@ -94,9 +104,12 @@ fn some_of(files: &[(u64, u8)], seed: u64) -> Transfer {
     let store = FsStore::open(dir.path()).unwrap();
     let all = (0..files.len() as u32).collect();
     t.take(all, (dir.path().into(), true), &store);
+    for (f, &(size, _)) in files.iter().enumerate() {
+        listed(&mut t, f, all_of(size));
+    }
     let pick = |f: u32, i: u64| manifest::chunk_hash(format!("{seed} {f} {i}").as_bytes());
     for (f, &(_, how)) in (0..).zip(files) {
-        let count = t.manifest.chunk_count(f as usize);
+        let count = t.file_chunk_count(f as usize).unwrap();
         match how {
             0 => t.rec.finished[f as usize] = Some("there".into()),
             1 => _ = t.rec.failed.insert(f, "gone".into()),
@@ -113,7 +126,7 @@ fn some_of(files: &[(u64, u8)], seed: u64) -> Transfer {
             } else if comes % 7 == 0 {
                 let at = Instant::now();
                 let (sess, until) = (0, at);
-                let len = t.chunk_span(f as usize, i).unwrap().1 as u64;
+                let len = t.chunk(f as usize, i).unwrap().1 as u64;
                 t.inflight.insert(
                     (f, i),
                     InFlight {
@@ -133,16 +146,13 @@ fn some_of(files: &[(u64, u8)], seed: u64) -> Transfer {
 /// is in.
 fn drawn(t: &Transfer) -> (Vec<u8>, Vec<u8>) {
     let sizes = || t.manifest.files.iter().map(|f| f.size);
-    let (total, counts) = (sizes().sum::<u64>(), 0..t.manifest.files.len());
-    let n = counts
-        .map(|f| t.manifest.chunk_count(f))
-        .sum::<u64>()
-        .min(512);
+    let total: u64 = sizes().sum();
+    let n = total.div_ceil(64 << 10).min(512);
     let mut cells = vec![(0, 0, 0); n as usize];
     let mut off = 0;
     for (f, size) in sizes().enumerate() {
-        for i in 0..t.manifest.chunk_count(f) {
-            let (at, len) = t.chunk_span(f, i).unwrap();
+        for i in 0..t.file_chunk_count(f).unwrap() {
+            let (at, len, _) = t.chunk(f, i).unwrap();
             let cell = |at: u64| (at as u128 * n as u128 / total as u128) as usize;
             let (key, whole) = ((f as u32, i), t.rec.finished[f].is_some());
             let is = |all: &Option<Bitmap>| all.as_ref().is_some_and(|b| b.get(i));
@@ -180,7 +190,7 @@ proptest! {
 /// It's drawn again and again while someone looks, and all else waits for it.
 #[test]
 fn a_map_takes_no_longer_for_more() {
-    let t = some_of(&[(1 << 37, 1)], 0);
+    let t = some_of(&[(1 << 34, 1)], 0);
     let began = std::time::Instant::now();
     let map = t.map();
     let took = began.elapsed();

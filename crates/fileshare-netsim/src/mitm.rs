@@ -11,10 +11,10 @@ use async_trait::async_trait;
 use fileshare_core::{
     crypto::{self, HandshakeParams, SecureChannel, SecureSuite},
     id::PeerId,
-    manifest::{chunk_hash, file_root, FileEntry, Manifest, SignedManifest, TransferId},
+    manifest::{chunk_hash, root, FileEntry, Manifest, SignedManifest, TransferId},
     transport::{Address, AsyncLink, Link, Listener, Transport},
     wire::{Msg, OfferReply},
-    Identity, PROTOCOL_VERSION,
+    Identity, PROTOCOL_VERSION, PROTOCOL_VERSION_CUTS,
 };
 use std::{
     collections::VecDeque,
@@ -397,7 +397,7 @@ pub enum MaliciousAttack {
     /// Send a signed manifest with a path-traversal filename (`../escape.txt`).
     PathTraversalManifest,
     /// Send a valid signed manifest, wait for `OfferReply::Accept`, then reply
-    /// to `GetHashes` with substituted chunk hashes that fail `file_root`.
+    /// to `GetChunkMap` with substituted chunk hashes that aren't those of the root.
     SubstituteChunkHashes,
     /// Send a valid signed manifest and valid chunk hashes, wait for
     /// `Msg::Request`, then reply with forged chunk bytes (`0xDEADBEEF...`).
@@ -466,14 +466,16 @@ impl MaliciousServerPeer {
         let real_data = b"verified-authentic-payload-bytes-for-test".repeat(160);
         let chunk_size = 4096u32;
         let real_chunks: Vec<_> = real_data.chunks(chunk_size as usize).collect();
-        let real_hashes: Vec<_> = real_chunks.iter().map(|c| chunk_hash(c)).collect();
-        let real_root = file_root(chunk_size, real_data.len() as u64, &real_hashes);
+        let real_list = real_chunks.iter().map(|c| (c.len() as u32, chunk_hash(c)));
+        let real_list: Vec<_> = real_list.collect();
+        let size = real_data.len() as u64;
+        let real_root = root(PROTOCOL_VERSION_CUTS, chunk_size, size, &real_list);
         let tid = TransferId::random();
 
         let (signed_manifest, effective_tid) = match &attack {
             MaliciousAttack::WrongSenderSignedManifest { other_sender } => {
                 let m = Manifest {
-                    version: PROTOCOL_VERSION,
+                    version: PROTOCOL_VERSION_CUTS,
                     transfer_id: tid,
                     sender: other_sender.peer_id(),
                     recipient: Some(victim_peer),
@@ -494,7 +496,7 @@ impl MaliciousServerPeer {
             }
             MaliciousAttack::TamperedManifestBytes => {
                 let m = Manifest {
-                    version: PROTOCOL_VERSION,
+                    version: PROTOCOL_VERSION_CUTS,
                     transfer_id: tid,
                     sender: self.identity.peer_id(),
                     recipient: Some(victim_peer),
@@ -518,7 +520,7 @@ impl MaliciousServerPeer {
             }
             MaliciousAttack::PathTraversalManifest => {
                 let m = Manifest {
-                    version: PROTOCOL_VERSION,
+                    version: PROTOCOL_VERSION_CUTS,
                     transfer_id: tid,
                     sender: self.identity.peer_id(),
                     recipient: Some(victim_peer),
@@ -544,7 +546,7 @@ impl MaliciousServerPeer {
             }
             MaliciousAttack::SubstituteChunkHashes | MaliciousAttack::SubstituteChunkData => {
                 let m = Manifest {
-                    version: PROTOCOL_VERSION,
+                    version: PROTOCOL_VERSION_CUTS,
                     transfer_id: tid,
                     sender: self.identity.peer_id(),
                     recipient: Some(victim_peer),
@@ -593,34 +595,34 @@ impl MaliciousServerPeer {
             };
             observed.push(msg.clone());
             match (&attack, msg) {
-                (MaliciousAttack::SubstituteChunkHashes, Msg::GetHashes { id, file, .. })
+                (MaliciousAttack::SubstituteChunkHashes, Msg::GetChunkMap { id, file, .. })
                     if id == effective_tid =>
                 {
-                    let bogus_hash = [0xAAu8; 32];
+                    let bogus = real_list.iter().map(|c| (c.0, [0xAA; 32]));
                     let _ = ch
                         .tx
                         .send(
-                            &Msg::Hashes {
+                            &Msg::ChunkMap {
                                 id,
                                 file,
                                 start: 0,
-                                hashes: vec![bogus_hash; real_hashes.len()],
+                                chunks: bogus.collect(),
                             }
                             .encode()?,
                         )
                         .await;
                 }
-                (MaliciousAttack::SubstituteChunkData, Msg::GetHashes { id, file, .. })
+                (MaliciousAttack::SubstituteChunkData, Msg::GetChunkMap { id, file, .. })
                     if id == effective_tid =>
                 {
                     let _ = ch
                         .tx
                         .send(
-                            &Msg::Hashes {
+                            &Msg::ChunkMap {
                                 id,
                                 file,
                                 start: 0,
-                                hashes: real_hashes.clone(),
+                                chunks: real_list.clone(),
                             }
                             .encode()?,
                         )

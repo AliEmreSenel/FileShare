@@ -12,7 +12,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Largest encoded message accepted (a chunk of [`crate::manifest::MAX_CHUNK_SIZE`] plus headroom).
+/// Largest encoded message accepted (a chunk of [`crate::MAX_CHUNK_SIZE`] plus headroom).
 pub const MAX_MESSAGE: usize = 2 * 1024 * 1024;
 /// Most hashes per `Hashes` message.
 pub const MAX_HASHES_PER_MSG: u32 = 16 * 1024;
@@ -225,6 +225,23 @@ pub enum Msg {
         id: TransferId,
         file: u32,
     },
+    /// Small chunks of a transfer, one after the other in `data`, which `zstd`
+    /// made smaller or not. Sent only to peers whose Hello lists "cuts".
+    Several {
+        id: TransferId,
+        chunks: Vec<OneOf>,
+        zstd: bool,
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
+}
+
+/// Which chunk, and how long it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OneOf {
+    pub file: u32,
+    pub index: u64,
+    pub len: u32,
 }
 
 impl Msg {
@@ -304,6 +321,11 @@ impl Msg {
             }
             Msg::Packed { data, by, .. } => {
                 data.len() <= MAX_PACKED && (1..=32).contains(&by.len())
+            }
+            Msg::Several { chunks, data, .. } => {
+                let most = MAX_CHUNK_SIZE as u64;
+                let all: u64 = chunks.iter().map(|c| c.len as u64).sum();
+                data.len() as u64 <= most && all <= most && chunks.len() <= MAX_RANGES
             }
             Msg::Signal { data } => data.len() <= MAX_SIGNAL,
             _ => true,
@@ -471,6 +493,19 @@ mod tests {
                 by: vec!["a".into()],
                 data: vec![7; MAX_PACKED + over],
             });
+            let len = MAX_CHUNK_SIZE / MAX_RANGES as u32;
+            for (chunks, len, more) in [
+                (MAX_RANGES + over, 1, 0),
+                (MAX_RANGES, len, over),
+                (MAX_RANGES, len + over as u32, 0),
+            ] {
+                add(Msg::Several {
+                    id,
+                    chunks: vec![OneOf { file, index, len }; chunks],
+                    zstd: false,
+                    data: vec![7; MAX_CHUNK_SIZE as usize + more],
+                });
+            }
             // Texts always arrive, if not all of it.
             for text in ["x", "\u{e9}", "\u{1f980}", "\u{202e}", "\u{1b}[31m\n"] {
                 let text = text.repeat(5000);

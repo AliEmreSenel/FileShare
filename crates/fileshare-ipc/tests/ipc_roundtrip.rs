@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use fileshare_core::{
+    cdc::How,
     discovery::{Discovery, DiscoverySet, MemDiscovery, PeerRecord, SignedPeerRecord},
     engine::{Event, NodeBuilder, NodeConfig},
     id::PeerId,
@@ -19,7 +20,7 @@ use tokio::sync::watch;
 fn test_cfg(dir: &Path, name: &str) -> NodeConfig {
     let mut c = NodeConfig::new(dir.join("state"), dir.join("downloads"));
     c.display_name = Some(name.to_string());
-    c.chunk_size = 4096;
+    c.cut = How::Each(4096);
     c.max_inflight = 16;
     c.request_timeout = Duration::from_millis(1500);
     c.idle_timeout = Duration::from_secs(5);
@@ -29,7 +30,7 @@ fn test_cfg(dir: &Path, name: &str) -> NodeConfig {
     c.reconnect_base = Duration::from_millis(20);
     c.reconnect_max = Duration::from_millis(200);
     c.tick = Duration::from_millis(25);
-    c.flush_every = 8;
+    c.flush_every = 32 << 10;
     c
 }
 

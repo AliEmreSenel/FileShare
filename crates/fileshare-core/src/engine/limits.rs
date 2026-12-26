@@ -9,10 +9,7 @@
 //! through, and the time to pay the debt back is the wait before the next
 //! one. That keeps the long-run rate exact whatever the chunk size.
 
-use crate::{
-    manifest::{Hash, Shared},
-    store::RateLimits,
-};
+use crate::{manifest::Shared, store::RateLimits};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -31,9 +28,8 @@ pub struct SharedPolicy {
     pub(crate) buckets: Mutex<(Bucket, Bucket)>,
     metered: AtomicBool,
     pause_on_metered: AtomicBool,
-    /// The files being read for sends, in chunks of one size, and cut.
-    pub(crate) hashing: Shared<Vec<Hash>>,
-    pub(crate) cutting: Shared<Vec<(u32, Hash)>>,
+    /// The files being read for sends.
+    pub(crate) hashing: Shared,
 }
 
 impl SharedPolicy {

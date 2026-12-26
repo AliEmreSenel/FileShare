@@ -32,14 +32,22 @@ enum Act {
 /// What it's about.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Which {
-    /// It offers files, in chunks of the same length or not. Of those with
-    /// more than one chunk there are too many states if they're also paused.
-    Sends { cdc: bool },
+    /// It offers files, with a manifest of this version. Of those with more
+    /// than one chunk there are too many states if they're also paused.
+    Sends(u16),
     /// It's offered some.
     Gets,
 }
 
+impl Which {
+    fn several(self) -> bool {
+        matches!(self, Self::Sends(version) if version != PROTOCOL_VERSION_CDC)
+    }
+}
+
 const FILES: [usize; 2] = [LARGE, SMALL];
+/// What's offered now.
+const VERSION: u16 = PROTOCOL_VERSION_CUTS;
 const NOTHING: TransferId = TransferId([7; 16]);
 
 /// The device that's told all this, and what it should be like.
@@ -68,20 +76,28 @@ struct Side {
     theirs: Vec<u32>,
 }
 
+/// How long its chunks are: as short as they can be.
+fn each(version: u16) -> usize {
+    cdc::least(version, 1) as usize
+}
+
+fn listed(version: u16, content: &[u8]) -> Vec<(u32, Hash)> {
+    let chunks = content.chunks(each(version));
+    chunks
+        .map(|c| (c.len() as u32, manifest::chunk_hash(c)))
+        .collect()
+}
+
 /// All that can be said about one transfer: whose files are these, with this
 /// digest?
-fn about(id: TransferId, digest: Hash, files: &[Vec<u8>], cdc: bool) -> Vec<Msg> {
+fn about(id: TransferId, digest: Hash, files: &[Vec<u8>], version: u16) -> Vec<Msg> {
     let (far, many) = (u64::MAX, u32::MAX);
-    let cut = |f: &Vec<u8>| -> Vec<Vec<u8>> {
-        let size = manifest::MIN_CHUNK_SIZE as usize;
-        f.chunks(size).map(<[u8]>::to_vec).collect()
-    };
-    let hash = |c: &Vec<u8>| manifest::chunk_hash(c);
     let changed = |c: &Vec<u8>| -> Vec<u8> {
         let mut c = c.clone();
         c[0] ^= 1;
         c
     };
+    let one = |file, index, len| OneOf { file, index, len };
     let mut out = Vec::new();
 
     for (f, start) in [(0, 0), (0, 1), (1, 0), (0, far), (many, 0)] {
@@ -100,53 +116,45 @@ fn about(id: TransferId, digest: Hash, files: &[Vec<u8>], cdc: bool) -> Vec<Msg>
         });
     }
     for (f, content) in (0..).zip(files) {
-        let chunks = if cdc {
-            vec![content.clone()]
-        } else {
-            cut(content)
-        };
-        let hashes: Vec<_> = chunks.iter().map(hash).collect();
-        let maps: Vec<_> = chunks.iter().map(|c| (c.len() as u32, hash(c))).collect();
-        let mut lists = vec![(0, hashes.clone())];
+        let chunks: Vec<_> = content.chunks(each(version)).map(<[u8]>::to_vec).collect();
+        let right = listed(version, content);
+        let mut lists = vec![(0, right.clone())];
         if f == 0 {
             // A part, the rest, something else, too many, none.
-            lists.push((0, hashes[..1].to_vec()));
-            lists.push((1, hashes[1..].to_vec()));
+            lists.push((0, right[..1].to_vec()));
+            lists.push((1, right[1..].to_vec()));
             // What fits the wrong chunks below, but not what was offered.
-            let wrong = chunks.iter().map(|c| hash(&changed(c)));
+            let wrong = chunks.iter().map(|c| listed(version, &changed(c))[0]);
             lists.push((0, wrong.collect()));
-            lists.push((0, vec![[7; 32]; 9]));
+            lists.push((0, vec![(1, [7; 32]); 9]));
             lists.push((0, Vec::new()));
-            lists.push((far, hashes.clone()));
-            for chunks in [
-                vec![(1, [7; 32]); 9],
-                vec![(cdc::CDC_MAX_SIZE, [7; 32]); 9],
-                vec![(content.len() as u32, hash(&changed(content)))],
-                vec![(cdc::CDC_MIN_SIZE, [7; 32])],
-                Vec::new(),
-            ] {
-                out.push(Msg::ChunkMap {
-                    id,
-                    file: f,
-                    start: 0,
-                    chunks,
-                });
-            }
+            lists.push((far, right));
         }
-        for (start, hashes) in lists {
+        // Not as it's asked for in this version.
+        let other = lists[..1].to_vec();
+        if version != PROTOCOL_VERSION && f == 0 {
+            lists.push((1, lists[0].1.clone()));
+            lists.push((0, vec![(manifest::MAX_CHUNK_SIZE, [7; 32]); 9]));
+            lists.push((0, vec![(each(version) as u32, [7; 32])]));
+        }
+        let (hashes, maps) = match version {
+            PROTOCOL_VERSION => (lists, other),
+            _ => (other, lists),
+        };
+        for (start, list) in hashes {
             out.push(Msg::Hashes {
                 id,
                 file: f,
                 start,
-                hashes,
+                hashes: list.into_iter().map(|c| c.1).collect(),
             });
         }
-        for start in [0, 1, far] {
+        for (start, chunks) in maps {
             out.push(Msg::ChunkMap {
                 id,
                 file: f,
                 start,
-                chunks: maps.clone(),
+                chunks,
             });
         }
         for (index, data) in (0..).zip(chunks) {
@@ -182,6 +190,36 @@ fn about(id: TransferId, digest: Hash, files: &[Vec<u8>], cdc: bool) -> Vec<Msg>
                 });
             }
         }
+    }
+    let both = files.iter().map(|content| listed(version, content)[0].0);
+    let both: Vec<_> = (0..)
+        .zip(both)
+        .map(|(file, len)| one(file, 0, len))
+        .collect();
+    let first = |f: u32| &files[f as usize][..both[f as usize].len as usize];
+    let data = [first(0), first(1)].concat();
+    let small = zstd::bulk::compress(&data, 3).unwrap();
+    for (chunks, zstd, data) in [
+        (both.clone(), false, data.clone()),
+        (both.clone(), true, small),
+        // The first one wrong, nothing that can be undone, too much of it, and
+        // what nobody asked for.
+        (both.clone(), false, changed(&data)),
+        (both.clone(), true, data.clone()),
+        (both, false, vec![7; 9]),
+        (
+            vec![one(many, 0, 9), one(0, far, 9), one(0, 0, 0)],
+            false,
+            vec![7; 18],
+        ),
+        (Vec::new(), false, Vec::new()),
+    ] {
+        out.push(Msg::Several {
+            id,
+            chunks,
+            zstd,
+            data,
+        });
     }
     for (file, index) in [(0, far), (many, 0)] {
         out.push(Msg::Chunk {
@@ -285,8 +323,13 @@ fn about(id: TransferId, digest: Hash, files: &[Vec<u8>], cdc: bool) -> Vec<Msg>
 }
 
 /// An offer of these.
-fn offer(from: &Identity, to: Option<PeerId>, files: Vec<FileEntry>, cdc: bool) -> SignedManifest {
-    offer_as(TransferId::random(), from, to, files, cdc)
+fn offer(
+    from: &Identity,
+    to: Option<PeerId>,
+    files: Vec<FileEntry>,
+    version: u16,
+) -> SignedManifest {
+    offer_as(TransferId::random(), from, to, files, version)
 }
 
 fn offer_as(
@@ -294,25 +337,15 @@ fn offer_as(
     from: &Identity,
     to: Option<PeerId>,
     files: Vec<FileEntry>,
-    cdc: bool,
+    version: u16,
 ) -> SignedManifest {
-    let version = if cdc {
-        PROTOCOL_VERSION_CDC
-    } else {
-        PROTOCOL_VERSION
-    };
-    let chunk_size = if cdc {
-        cdc::CDC_MAX_SIZE
-    } else {
-        manifest::MIN_CHUNK_SIZE
-    };
     let m = Manifest {
         version,
         transfer_id,
         sender: from.peer_id(),
         recipient: to,
         created_at: 0,
-        chunk_size,
+        chunk_size: manifest::MIN_CHUNK_SIZE,
         files,
         message: None,
         part: None,
@@ -333,18 +366,12 @@ fn entry(path: &str, size: u64, root: Hash) -> FileEntry {
 }
 
 /// As [`content`] is offered.
-fn entries(cdc: bool) -> Vec<FileEntry> {
+fn entries(version: u16) -> Vec<FileEntry> {
     let entry = |(f, size): (usize, &usize)| {
         let data = content(f, *size);
-        let hashes: Vec<_> = data
-            .chunks(manifest::MIN_CHUNK_SIZE as usize)
-            .map(manifest::chunk_hash)
-            .collect();
-        let root = match cdc {
-            true => cdc::cdc_file_root_from_pairs(&[(*size as u32, manifest::chunk_hash(&data))]),
-            false => manifest::file_root(manifest::MIN_CHUNK_SIZE, *size as u64, &hashes),
-        };
-        entry(&f.to_string(), *size as u64, root)
+        let (each, size) = (manifest::MIN_CHUNK_SIZE, *size as u64);
+        let root = manifest::root(version, each, size, &listed(version, &data));
+        entry(&f.to_string(), size, root)
     };
     FILES.iter().enumerate().map(entry).collect()
 }
@@ -368,7 +395,7 @@ impl Side {
 
         // Something is on its way from a friend, and something to them.
         let mut d = Device::new(&me, false, dir.clone(), Saved::default());
-        let theirs = offer(&friend, None, entries(false), false);
+        let theirs = offer(&friend, None, entries(VERSION), VERSION);
         let get = theirs.open().unwrap().transfer_id;
         d.join(0, friend.peer_id());
         d.hear(
@@ -383,11 +410,11 @@ impl Side {
             files: None,
         };
         d.node.accept(get, opts).unwrap();
-        let true_ones = about(get, theirs.digest(), &files, false);
+        let true_ones = about(get, theirs.digest(), &files, VERSION);
         for m in &true_ones {
             let first = matches!(m, Msg::Chunk { file: 0, index: 0, data, .. } if *data == files[0][..data.len()] && !data.is_empty());
             if first
-                || matches!(m, Msg::Hashes { file: 0, start: 0, hashes, .. } if hashes.len() == 2 && hashes[0] != [7; 32])
+                || matches!(m, Msg::ChunkMap { file: 0, start: 0, chunks, .. } if *chunks == listed(VERSION, &files[0]))
             {
                 d.hear(&rt, m.clone()).unwrap();
             }
@@ -407,13 +434,16 @@ impl Side {
         let digest = |id: &TransferId| d.node.inner.st.lock().unwrap().transfers[id].digest;
 
         // What it can say, first of all what it could say anyway.
-        let cdc = which == Which::Sends { cdc: true };
+        let version = match which {
+            Which::Sends(version) => version,
+            Which::Gets => PROTOCOL_VERSION_CUTS,
+        };
         let to = Some(me.peer_id());
-        let own = offer(&liar, to, entries(cdc), cdc);
+        let own = offer(&liar, to, entries(version), version);
         let id = told.unwrap_or(own.open().unwrap().transfer_id);
         let mut lies = match told {
-            Some(id) => about(id, digest(&id), &files, false),
-            None => about(id, own.digest(), &files, cdc),
+            Some(id) => about(id, digest(&id), &files, VERSION),
+            None => about(id, own.digest(), &files, version),
         };
         let hello = |version, features: &[&str]| Msg::Hello {
             version,
@@ -424,7 +454,8 @@ impl Side {
             PROTOCOL_VERSION,
             &[
                 "have",
-                FEATURE_CDC,
+                crate::FEATURE_CDC,
+                FEATURE_CUTS,
                 "pause-why",
                 "pause-failed",
                 "zstd",
@@ -450,13 +481,13 @@ impl Side {
             let bad = |path: &str, size| vec![entry(path, size, [7; 32])];
             lies.push(Msg::Offer { manifest: own });
             for signed in [
-                offer(&liar, to, bad("../x", 1), false),
-                offer(&liar, to, bad("x", 1 << 60), false),
-                offer(&liar, to, vec![], false),
-                offer(&liar, Some(friend.peer_id()), entries(false), false),
-                offer(&friend, to, entries(false), false),
-                offer_as(get, &liar, to, entries(false), false),
-                offer_as(give, &liar, to, entries(false), false),
+                offer(&liar, to, bad("../x", 1), VERSION),
+                offer(&liar, to, bad("x", 1 << 60), VERSION),
+                offer(&liar, to, vec![], VERSION),
+                offer(&liar, Some(friend.peer_id()), entries(VERSION), VERSION),
+                offer(&friend, to, entries(VERSION), VERSION),
+                offer_as(get, &liar, to, entries(VERSION), VERSION),
+                offer_as(give, &liar, to, entries(VERSION), VERSION),
                 SignedManifest {
                     bytes: vec![7; 9],
                     sig: vec![7; 64],
@@ -465,7 +496,7 @@ impl Side {
                 lies.push(Msg::Offer { manifest: signed });
             }
         }
-        if which == (Which::Sends { cdc: false }) {
+        if which.several() {
             let pauses = |c: &Control| !matches!(c, Control::Cancel { .. });
             lies.retain(|m| !matches!(m, Msg::Control { control, .. } if pauses(control)));
             lies.retain(|m| !matches!(m, Msg::Resume { paused: true, .. }));
@@ -474,7 +505,7 @@ impl Side {
         let own_lies = lies.len();
         for id in [NOTHING, get, give, over] {
             let digest = if id == NOTHING { [7; 32] } else { digest(&id) };
-            lies.extend(about(id, digest, &files, false));
+            lies.extend(about(id, digest, &files, VERSION));
         }
 
         let first = d.store.0.lock().unwrap().clone();
@@ -525,9 +556,8 @@ impl Side {
             let st = self.me.node.inner.st.lock().unwrap();
             let t = st.transfers.get(&self.id);
             t.map(|t| {
-                let files = t.files.iter().flatten();
-                let hashes = files.map(|f| f.hashes.as_ref().map(|h| h.concat()));
-                let hashes = hashes.map(|h| h.map(|h| manifest::chunk_hash(&h)[0]));
+                let of = |c: &Arc<Chunks>| c.list().iter().map(|c| c.1[0]).collect::<Vec<_>>();
+                let hashes = t.chunks.iter().map(|c| c.as_ref().map(of));
                 (t.bad, hashes.collect::<Vec<_>>())
             })
         };
@@ -558,7 +588,7 @@ impl Side {
         if is(&|v| !v.status.is_terminal()) {
             let paused = is(&|v| v.paused);
             out.push(Act::Cancel);
-            if self.which != (Which::Sends { cdc: false }) {
+            if !self.which.several() {
                 out.push(if paused { Act::Resume } else { Act::Pause });
             }
         }
@@ -619,7 +649,7 @@ impl Side {
                 self.me.lose(0);
                 flush_all(&self.me.node);
                 self.me.node =
-                    Device::start(&self.me.id, self.me.parts, &self.me.dir, &self.me.store);
+                    Device::start(&self.me.id, self.me.sends, &self.me.dir, &self.me.store);
                 self.me.node.recheck(None);
             }
         }
@@ -719,12 +749,7 @@ impl Side {
         let t = &st.transfers[&self.id];
         assert!(t.inflight.len() <= 3 && t.bad <= MAX_BAD);
         let lists = t.files.iter().flatten();
-        assert!(
-            lists
-                .map(|f| f.partial.len() + f.partial_chunks.len())
-                .sum::<usize>()
-                < 3
-        );
+        assert!(lists.map(|f| f.partial.len()).sum::<usize>() < 3);
     }
 
     /// It gets only what it was offered and wants, and only while the user
@@ -746,7 +771,35 @@ impl Side {
                 self.theirs.dedup();
             }
         }
+        let mut all = Vec::new();
         for m in heard {
+            let Msg::Several {
+                id,
+                chunks,
+                zstd,
+                data,
+            } = m
+            else {
+                all.push(m);
+                continue;
+            };
+            let data = match zstd {
+                true => Zstd::unpack_now(&data).unwrap(),
+                false => data,
+            };
+            let mut rest = &data[..];
+            for OneOf { file, index, len } in chunks {
+                let data = rest.split_off(..len as usize).unwrap().to_vec();
+                all.push(Msg::Chunk {
+                    id,
+                    file,
+                    index,
+                    data,
+                });
+            }
+            assert!(rest.is_empty());
+        }
+        for m in all {
             let (file, index, data) = match m {
                 Msg::Chunk {
                     id,
@@ -910,20 +963,27 @@ fn listen(which: Which, most: usize) {
 /// The first few things it says or the user does, with every test run.
 #[test]
 fn in_short() {
-    listen(Which::Sends { cdc: false }, 5);
+    listen(Which::Sends(VERSION), 5);
     listen(Which::Gets, 3);
 }
 
 #[test]
 #[ignore = "see formal/check.sh"]
 fn it_sends() {
-    listen(Which::Sends { cdc: false }, usize::MAX);
+    listen(Which::Sends(VERSION), usize::MAX);
 }
 
 #[test]
 #[ignore = "see formal/check.sh"]
 fn it_sends_pieces() {
-    listen(Which::Sends { cdc: true }, usize::MAX);
+    listen(Which::Sends(PROTOCOL_VERSION_CDC), usize::MAX);
+}
+
+/// As an older version offers them.
+#[test]
+#[ignore = "see formal/check.sh"]
+fn it_sends_hashes() {
+    listen(Which::Sends(PROTOCOL_VERSION), usize::MAX);
 }
 
 #[test]
@@ -1016,13 +1076,13 @@ fn who_never_listens() {
         agent: String::new(),
         features: vec![],
     };
-    let ask = Msg::GetHashes {
+    let ask = Msg::GetChunkMap {
         id,
         file: 0,
         start: 0,
         count: 2,
     };
-    let lost = Msg::GetHashes {
+    let lost = Msg::GetChunkMap {
         id: NOTHING,
         file: 0,
         start: 0,
@@ -1068,20 +1128,18 @@ fn who_never_listens() {
 /// comes twice, as it does when it's asked for again, changes nothing.
 #[test]
 fn hashes_are_asked_for_bit_by_bit() {
-    [false, true].into_iter().for_each(answer_twice);
+    let all = [PROTOCOL_VERSION, PROTOCOL_VERSION_CDC, VERSION];
+    all.into_iter().for_each(answer_twice);
 }
 
-fn answer_twice(cdc: bool) {
+fn answer_twice(version: u16) {
     let tmp = tempfile::tempdir_in("/dev/shm").unwrap();
     let rt = runtime();
     let _in = rt.enter();
     let [me, liar] = [(); 2].map(|_| Identity::generate());
     let mut d = Device::new(&me, false, tmp.path().into(), Saved::default());
     let page = MAX_HASHES_PER_MSG as usize;
-    let len = match cdc {
-        true => cdc::CDC_MIN_SIZE,
-        false => manifest::MIN_CHUNK_SIZE,
-    };
+    let len = each(version) as u32;
     let size = (2 * page as u64 - 1) * len as u64;
     // Few different ones: what's asked for of the files is something else.
     let map = |f: u32| -> Vec<(u32, Hash)> {
@@ -1089,14 +1147,11 @@ fn answer_twice(cdc: bool) {
         (0..2 * page - 1).map(hash).collect()
     };
     let only = |map: &[(u32, Hash)]| -> Vec<Hash> { map.iter().map(|c| c.1).collect() };
-    let root = |f| match cdc {
-        true => cdc::cdc_file_root_from_pairs(&map(f)),
-        false => manifest::file_root(len, size, &only(&map(f))),
-    };
+    let root = |f| manifest::root(version, manifest::MIN_CHUNK_SIZE, size, &map(f));
     let files = (0..10)
         .map(|f| entry(&f.to_string(), size, root(f)))
         .collect();
-    let signed = offer(&liar, None, files, cdc);
+    let signed = offer(&liar, None, files, version);
     let id = signed.open().unwrap().transfer_id;
     d.join(0, liar.peer_id());
     d.hear(&rt, Msg::Offer { manifest: signed }).unwrap();
@@ -1129,7 +1184,7 @@ fn answer_twice(cdc: bool) {
             let all = map(file);
             let chunks: Vec<_> = all[start as usize..].iter().take(count).copied().collect();
             let hashes = only(&chunks);
-            let m = match cdc {
+            let m = match version != PROTOCOL_VERSION {
                 true => Msg::ChunkMap {
                     id,
                     file,
@@ -1150,8 +1205,7 @@ fn answer_twice(cdc: bool) {
     assert_eq!(answered, 20);
     let st = d.node.inner.st.lock().unwrap();
     let t = &st.transfers[&id];
-    let known = t.files.iter().flatten().filter(|f| f.hashes.is_some());
-    assert_eq!((known.count(), t.bad), (10, 0));
+    assert_eq!((t.chunks.iter().flatten().count(), t.bad), (10, 0));
 }
 
 /// What the strangers in [`a_crowd_of_strangers`] want.
@@ -1177,7 +1231,7 @@ fn a_crowd_of_strangers() {
         let one = |n: u64| {
             let files = (0..files).map(|f| entry(&format!("{n} {f:0200}"), 9, [7; 32]));
             Msg::Offer {
-                manifest: offer(who, None, files.collect(), false),
+                manifest: offer(who, None, files.collect(), VERSION),
             }
         };
         (0..n as u64).map(one).collect()
