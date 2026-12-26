@@ -2,10 +2,10 @@
   import Avatar from './Avatar.svelte';
   import Confetti from './Confetti.svelte';
   import Icon from './Icon.svelte';
-  import { describeFiles, formatBytes, formatSpeed, hashingPct, missingCount, transferStatus } from '../lib/format';
+  import { describeFiles, formatBytes, formatSpeed, hashingPct, inLine, missingCount, OFFLINE, transferStatus } from '../lib/format';
   import { isMobile, isWeb } from '../lib/api';
   import type { TransferSummary } from '../lib/types';
-  import { canPause, peerLabel, modules, seedOf, transferVia } from '../lib/via';
+  import { canPause, canRetry, peerLabel, modules, saving, seedOf, transferVia } from '../lib/via';
 
   export let t: TransferSummary;
   export let speed = 0;
@@ -60,7 +60,8 @@
     }
     if (active && hashing && !info.isPaused) return `${what} · checking saved data ${Math.floor(pct)}%`;
     if (active || t.preparing) {
-      if (info.isPaused) return `${what} · ${info.label.toLowerCase()}${t.paused_reason ? `: ${t.paused_reason}` : ''}`;
+      if (info.isPaused) return `${what} · ${inLine(info.label)}${t.paused_reason ? `: ${t.paused_reason}` : ''}`;
+      if (info.label === OFFLINE) return `${what} · ${formatBytes(t.bytes_done)} of ${size} · not connected. It goes on by itself`;
       const rate = speed > 0 ? ` · ${formatSpeed(speed)}` : '';
       return `${what} · ${formatBytes(t.bytes_done)} of ${size}${rate}`;
     }
@@ -69,7 +70,7 @@
       const note = missed ? ` · ${missed.toLocaleString()} ${missed === 1 ? 'file' : 'files'} couldn't be sent` : '';
       return `${incoming ? 'Received' : 'Sent'} ${what} · ${size}${note}`;
     }
-    return `${what} · ${info.label.toLowerCase()}${info.reason ? `: ${info.reason}` : ''}`;
+    return `${what} · ${inLine(info.label)}${info.reason ? `: ${info.reason}` : ''}`;
   }
 </script>
 
@@ -93,7 +94,7 @@
     <span class="main">
       <span class="head">
         <span class="title">
-        {#if needsDecision}{name}{:else}{incoming ? 'From' : 'To'} {name}{/if}<span class="via"> · {via}</span>
+        {#if !needsDecision}{incoming ? 'From' : 'To'} {/if}<bdi>{name}</bdi><span class="via"> · {via}</span>
         </span>
         {#if active || t.preparing}<span class="pct">{Math.floor(pct)}%</span>{/if}
       </span>
@@ -119,10 +120,12 @@
         <Icon name="close" size={18} />
       </button>
     {:else if info.isTerminal}
-      {#if onSave && incoming && t.status === 'Completed'}
+      {#if $saving.has(t.id)}
+        <span class="muted" role="status">Getting it ready to save…</span>
+      {:else if onSave && incoming && t.status === 'Completed'}
         <button type="button" class="btn plain" onclick={() => onSave(t)}>Save</button>
       {/if}
-      {#if t.status !== 'Completed' && (!incoming || failed)}
+      {#if t.status !== 'Completed' && (!incoming || failed) && canRetry(t, $modules)}
         <button type="button" class="icon-btn" aria-label="Try again" onclick={() => onRetry(t.id)}>
           <Icon name="retry" size={18} />
         </button>

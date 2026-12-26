@@ -858,6 +858,9 @@ impl Device {
             staged,
             unplaced,
             went_on,
+            asked,
+            // As it was from the start.
+            picked: _,
             before,
             next,
         } = r;
@@ -872,6 +875,7 @@ impl Device {
             (*there, " there"),
             (*allow_metered, " anywhere"),
             (*went_on, " went on"),
+            (*asked, " asked"),
         ] {
             out += if is { what } else { "" };
         }
@@ -956,7 +960,8 @@ impl Device {
             lost,
             cut,
             check_progress,
-            asked,
+            // Only while its user tries it once more.
+            again: _,
             later,
             unsaved,
             keeping,
@@ -986,7 +991,7 @@ impl Device {
             there,
             drives,
         } = &**staging;
-        let mut out = format!("asked {asked} lost {lost:?} {} ", Self::rec(rec));
+        let mut out = format!("lost {lost:?} {} ", Self::rec(rec));
         out += &format!("drives {:?}", drives.all());
         let with = check_progress.as_ref().map(|(with, ..)| Arc::as_ptr(with));
         let anyway = (anyway, told_unread, away, save_at.is_some());
@@ -1350,7 +1355,7 @@ impl Device {
         let yes = !t.rec.accepted.is_empty() || before.files > 0;
         let skips = t.to_get().is_empty() && t.live_files().next().is_some();
         Some(View {
-            unheard: t.rec.status == Status::Offered && !t.asked,
+            unheard: t.rec.status == Status::Offered && !t.rec.asked,
             status: t.shown_status(),
             paused: t.local_paused(),
             theirs: t.rec.paused_remote,
@@ -3347,6 +3352,59 @@ fn a_file_nobody_can_read() {
         assert_eq!(from.failed, usize::from(anyway));
         assert_eq!(seen.got.files, 2 - from.failed);
     }
+}
+
+/// What waits for a file goes on by itself, but not if its user paused it while
+/// somebody was looking whether that's back.
+#[cfg(unix)]
+#[test]
+fn a_look_doesnt_end_a_pause() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let world = World::new(tmp.path().join("w"), &[SMALL], false);
+    let (node, path) = (
+        &world.from.node,
+        tmp.path().canonicalize().unwrap().join("a"),
+    );
+    std::fs::write(&path, "a").unwrap();
+    let set = |mode| std::fs::set_permissions(&path, PermissionsExt::from_mode(mode)).unwrap();
+    set(0);
+    if std::fs::File::open(&path).is_ok() {
+        return; // As root.
+    }
+    let picked = path.clone();
+    world.rt.block_on(async {
+        let to = world.to.node.peer_id();
+        let sent =
+            node.register_send(node.pending_send(to, vec![picked.clone()], SendOptions::default()));
+        let id = sent.await.unwrap();
+        assert!(node.prepare(id).await.is_err());
+        let pending = node.inner.st.lock().unwrap().preparing[&id].pending.clone();
+        set(0o644);
+        node.pause(id).unwrap();
+        node.look_again(id, Missing::Picked(picked, pending));
+        assert!(node.transfer(&id).unwrap().paused_local);
+        // It's looked at less and less often, as it can be a lot.
+        let mut st = node.inner.st.lock().unwrap();
+        let p = st.preparing.get_mut(&id).unwrap();
+        let mut gap = |_: &i32| p.next_look() - Instant::now();
+        let looks = (0..99).take_while(|n| gap(n) < Duration::from_secs(599));
+        assert!(looks.count() < 10);
+    });
+}
+
+/// They were asked: the sender knows that after a restart too, also if it
+/// doesn't reach them.
+#[test]
+fn who_was_asked_stays_asked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut world = World::new(tmp.path().join("w"), &[SMALL], false);
+    let unheard = |seen: Seen| seen.from.unwrap().unheard;
+    assert!(!unheard(world.all_said()));
+    for what in [Do::Off(To), Do::Crash(From)] {
+        world.act(Step(what, None));
+    }
+    assert!(!unheard(world.all_said()));
 }
 
 /// When their drive is gone, going on without the files is said once for all.

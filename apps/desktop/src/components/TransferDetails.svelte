@@ -104,7 +104,12 @@
     <span><b>Paused.</b> {t.paused_reason}</span>
     <button type="button" class="btn plain" onclick={() => run(() => api.resumeTransfer(t.id))}>Resume</button>
   </div>
-{:else if t.preparing && !t.paused_local}
+{:else if t.preparing && t.paused_local}
+  <div class="notice" role="status">
+    <span><b>Paused.</b> Nothing was sent yet.</span>
+    <button type="button" class="btn plain" onclick={() => run(() => api.resumeTransfer(t.id))}>Resume</button>
+  </div>
+{:else if t.preparing}
   <div class="notice quiet" role="status">
     <span><b>Preparing.</b> Reading and hashing the files so the other side can verify every piece: {hashingText(t.preparing)}. The offer goes out when this is done.</span>
   </div>
@@ -135,7 +140,7 @@
     <span class="muted">{formatBytes(t.bytes_done)} of {formatBytes(t.bytes_total)}</span>
   </div>
   <span class="bar"><span style="width:{Math.min(100, pct)}%"></span></span>
-  {#if active}
+  {#if active && t.paths.length > 0}
     <div class="stats">
       <span><b>{formatSpeed(speed)}</b> speed</span>
       <span><b>{formatEta(left)}</b> left</span>

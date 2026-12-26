@@ -1328,7 +1328,11 @@ async fn handle_id(b: Arc<dyn Backend>, cmd: IdCmd, json: bool) -> Result<(), Un
                 )
                 .await
                 .map_err(|e| e.to_string())?;
-            print_ok(json, &res, &format!("Default identity set to {slug}."))
+            print_ok(
+                json,
+                &res,
+                &format!("{slug} is the default once FileShare starts again."),
+            )
         }
     }
 }
@@ -1785,7 +1789,26 @@ async fn handle_daemon(
     state_dir: Option<&Path>,
     download_dir: Option<&Path>,
 ) -> Result<(), Undone> {
-    let endpoint = resolve_endpoint(socket, state_dir);
+    // Where it is may be in the settings it's started with.
+    let config = match &cmd.sub {
+        DaemonSub::Start { config, .. } => config.as_deref(),
+        _ => None,
+    };
+    let folder = match state_dir {
+        Some(dir) => Ok(dir.to_path_buf()),
+        None => lock::state_dir(config),
+    };
+    let folder = match (folder, socket) {
+        // It's reached all the same.
+        (Err(_), Some(_)) => PathBuf::new(),
+        (folder, _) => folder.map_err(|e| e.to_string())?,
+    };
+    // That changes with each start.
+    let find = || match socket {
+        Some(s) => Endpoint::from_user_arg(s),
+        None => endpoint_of(&folder),
+    };
+    let endpoint = find();
     match cmd.sub {
         DaemonSub::Status => match IpcBackend::connect(endpoint.clone()).await {
             Ok(client) => {
@@ -1819,10 +1842,9 @@ async fn handle_daemon(
             let client = IpcBackend::connect(endpoint.clone())
                 .await
                 .map_err(|e| format!("cannot connect to daemon at {endpoint}: {e}"))?;
-            let folder = client.status().await.map_err(|e| e.to_string())?.folder;
-            // An older one doesn't say.
-            let usual = || state_dir.map_or_else(|| lock::state_dir(None), Path::to_path_buf);
-            let folder = folder.unwrap_or_else(usual);
+            let says = client.status().await.map_err(|e| e.to_string())?.folder;
+            // An older one doesn't.
+            let folder = says.unwrap_or_else(|| folder.clone());
             client.shutdown().await.map_err(|e| e.to_string())?;
             // It still has to save and to let go of the folder, for another to start.
             let since = Instant::now();
@@ -1850,11 +1872,6 @@ async fn handle_daemon(
 
             let bin = find_daemon_binary();
             let mut proc_cmd = std::process::Command::new(&bin);
-            // Where it is changes with each start, and with its settings.
-            let folder = match state_dir {
-                Some(dir) => dir.to_path_buf(),
-                None => lock::state_dir(config.as_deref()),
-            };
             if let Some(c) = config {
                 proc_cmd.arg("--config").arg(c);
             }
@@ -1889,7 +1906,7 @@ async fn handle_daemon(
             // A long history takes a while to read.
             let since = Instant::now();
             while since.elapsed() < Duration::from_secs(60) {
-                let endpoint = resolve_endpoint(socket, Some(&folder));
+                let endpoint = find();
                 if IpcBackend::connect(endpoint.clone()).await.is_ok() {
                     return print_ok(
                         json,
@@ -1925,14 +1942,6 @@ fn find_daemon_binary() -> PathBuf {
         }
     }
     PathBuf::from("fileshared")
-}
-
-fn resolve_endpoint(socket: Option<&str>, state_dir: Option<&Path>) -> Endpoint {
-    match (socket, state_dir) {
-        (Some(s), _) => Endpoint::from_user_arg(s),
-        (None, Some(dir)) => endpoint_of(dir),
-        (None, None) => endpoint_of(&lock::state_dir(None)),
-    }
 }
 
 fn progress_style() -> ProgressStyle {

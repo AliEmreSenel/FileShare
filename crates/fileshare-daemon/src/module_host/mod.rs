@@ -259,7 +259,7 @@ pub(crate) fn host(setup: &mut Setup, bundled: Option<PathBuf>) {
         shared: Arc::new(Shared {
             host: host.clone(),
             changers: setup.changers.clone(),
-            place: Place::new(setup.state_dir.join("modules")),
+            place: Place::new(setup.config().resolve_dirs().0.join("modules")),
             backend: setup.backend.clone(),
             cfg: setup.config.clone(),
             events: broadcast::channel(4096).0,

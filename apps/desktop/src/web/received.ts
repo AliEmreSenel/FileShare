@@ -4,6 +4,7 @@
 // says no), nor when it's done copying. So FileShare's own copy stays for a
 // while, and the user can save it again.
 import type { TransferSummary } from '../lib/types';
+import { saving } from '../lib/via';
 import type { Saved, ToSave } from './received.worker';
 
 const MINUTE = 60_000;
@@ -131,26 +132,38 @@ function hasMore(t: TransferSummary): boolean {
  * closed. */
 export const handing = new Map<string, TransferSummary>();
 
+/** Reading all of it for that can take minutes. `asked`: also what the browser
+ * already has. */
+async function hand(t: TransferSummary, asked: boolean) {
+  const show = () => saving.set(new Set(handing.keys()));
+  let there = true;
+  try {
+    // What else came meanwhile may not be in it.
+    for (let now = t; there && (asked || hasMore(now)); now = handing.get(t.id)!) {
+      asked = false;
+      handing.set(t.id, now);
+      show();
+      there = await give(now);
+    }
+  } finally {
+    handing.delete(t.id);
+    show();
+  }
+  return there;
+}
+
 /** Hand it over, if it's here and that wasn't done yet. */
 export async function handOver(t: TransferSummary) {
   if (t.role !== 'Receiver') return;
   if (handing.has(t.id)) return void handing.set(t.id, t);
-  try {
-    // What else came meanwhile may not be in it.
-    for (let now = t; hasMore(now); now = handing.get(t.id)!) {
-      handing.set(t.id, now);
-      if (!(await give(now))) break;
-    }
-  } catch (e) {
-    console.error('FileShare:', e);
-  } finally {
-    handing.delete(t.id);
-  }
+  await hand(t, false);
 }
 
 /** The user asks for it, so the browser does it. */
 export async function save(t: TransferSummary) {
-  if (!(await give(t))) throw GONE;
+  // It's on its way.
+  if (handing.has(t.id)) return;
+  if (!(await hand(t, true))) throw GONE;
 }
 
 /** One file of it. */
@@ -202,6 +215,8 @@ async function unlisted(all: TransferSummary[]): Promise<string[]> {
  * list. `all` are listed. */
 export async function tidy(there: string[], all: TransferSummary[]) {
   const listed = new Set(all.flatMap((t) => [t.dest_dir, ...t.files.map((f) => f.destination)]));
+  // It may have been taken off the list while it's still read.
+  for (const t of handing.values()) pathsOf(t).forEach((path) => listed.add(path));
   const before = kept();
   if (there.some((path) => !listed.has(path) && !(path in before))) {
     // If one can't be read, any of these could be its.

@@ -18,8 +18,11 @@ use crate::{
     commands::{AppState, BackendService},
 };
 use fileshare_app::BackendMode;
-use fileshare_core::{engine::Event, store::Status};
-use std::{path::PathBuf, sync::Arc};
+use fileshare_core::{
+    engine::{Event, TransferSummary},
+    store::Status,
+};
+use std::{collections::HashSet, path::PathBuf, sync::Arc};
 use tauri::{Emitter, Manager};
 use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_notification::NotificationExt;
@@ -181,12 +184,13 @@ fn spawn_event_stream(
         };
 
         // Offers whose notification may still be on screen.
-        let mut notified = std::collections::HashSet::new();
+        let mut notified = HashSet::new();
         let mut news = fileshare_daemon::notify::News::default();
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         let mut tray_says = String::new();
         // What was there before this heard of anything.
         let mut next = Some(Event::Missed);
+        let mut missed = Vec::new().into_iter();
         loop {
             match next {
                 Some(ev) => {
@@ -195,14 +199,14 @@ fn spawn_event_stream(
                         Event::Missed => match service.list_transfers().await {
                             Ok(all) => {
                                 background::catch_up(&all);
-                                news.known(&all);
-                                for t in &all {
-                                    if t.status != Status::AwaitingDecision
-                                        && notified.remove(&t.id)
-                                    {
-                                        offer_notice::clear(&app, &t.id);
-                                    }
+                                let asks =
+                                    |t: &&TransferSummary| t.status == Status::AwaitingDecision;
+                                let asks: HashSet<_> =
+                                    all.iter().filter(asks).map(|t| t.id).collect();
+                                for id in notified.extract_if(|id| !asks.contains(id)) {
+                                    offer_notice::clear(&app, &id);
                                 }
+                                missed = news.missed(all).into_iter();
                             }
                             Err(e) => tracing::warn!("asking for the transfers: {e}"),
                         },
@@ -220,7 +224,7 @@ fn spawn_event_stream(
                                 offer_notice::clear(&app, &transfer.id);
                             }
                             if transfer.role == fileshare_core::wire::Role::Sender
-                                && transfer.status.is_terminal()
+                                && transfer.status == Status::Completed
                             {
                                 service.prune_picked().await;
                             }
@@ -231,8 +235,11 @@ fn spawn_event_stream(
                                 let _ = show.title(title).body(body).show();
                             }
                         }
-                        Event::TransferRemoved { id, .. } if notified.remove(id) => {
-                            offer_notice::clear(&app, id);
+                        Event::TransferRemoved { id, .. } => {
+                            if notified.remove(id) {
+                                offer_notice::clear(&app, id);
+                            }
+                            service.prune_picked().await;
                         }
                         _ => {}
                     }
@@ -264,7 +271,10 @@ fn spawn_event_stream(
                     break;
                 }
             }
-            next = Event::next(&mut rx).await;
+            next = match missed.next() {
+                Some(ev) => Some(ev),
+                None => Event::next(&mut rx).await,
+            };
         }
     });
 }

@@ -11,7 +11,7 @@
 
 ## Prerequisites
 
-- Rust stable toolchain (`rustc >= 1.94` recommended by Tauri 2 plugins) + Cargo
+- Rust stable toolchain (`rustc >= 1.98`) + Cargo
 - [Bun](https://bun.sh/) (or Node 22+)
 - Install frontend packages:
   ```sh

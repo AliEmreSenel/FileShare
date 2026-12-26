@@ -379,6 +379,20 @@ fn put_changes(file: &mut dyn toml_edit::TableLike, before: &toml::Table, after:
                 continue;
             }
         }
+        // Of a list, too, only what's changed.
+        let texts = |list: &toml::Value| -> Option<Vec<String>> {
+            let list = list.as_array()?.iter();
+            list.map(|it| it.as_str().map(String::from)).collect()
+        };
+        let there = file.get_mut(key).and_then(|there| there.as_array_mut());
+        if let (Some(now), Some(was), Some(there)) = (texts(value), was.and_then(texts), there) {
+            let stays = |it: &String| now.contains(it) || !was.contains(it);
+            there.retain(|it| it.as_str().is_none_or(|it| stays(&it.into())));
+            for new in now.iter().filter(|it| !was.contains(it)) {
+                there.push(new);
+            }
+            continue;
+        }
         let new = value.to_string().parse::<toml_edit::Value>();
         let mut new = new.expect("it's how a value is written");
         // What's said about it behind it stays.
@@ -582,6 +596,13 @@ impl ConfigHandler for DaemonConfigHandler {
             for part in key.split('.') {
                 at = at.get_mut(part).ok_or_else(unknown)?;
             }
+            if key == "node.state_dir" {
+                return Err(IpcError::InvalidParams(
+                    "Everything FileShare knows is in this folder: end FileShare, move it, and \
+                     then change `state_dir` in the settings file."
+                        .into(),
+                ));
+            }
             *at = value;
             let invalid = |e: &dyn std::fmt::Display| {
                 IpcError::InvalidParams(format!("invalid value for {key:?}: {e}"))
@@ -638,6 +659,24 @@ mod tests {
         assert!(handler
             .set("node.nonexistent", serde_json::json!(123))
             .is_err());
+    }
+
+    /// Someone adds to a list by hand while FileShare adds something, too.
+    #[test]
+    fn a_list_keeps_what_was_added_by_hand() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.toml");
+        std::fs::write(&path, "[relay]\nuse_relays = [\"ws://a\", \"ws://b\"]").unwrap();
+        let cfg = RwLock::new(DaemonConfig::load_or_default(&path).unwrap());
+        let by_hand = "[relay]\nuse_relays = [\"ws://a\", # mine\n 'ws://b', \"ws://c\"]";
+        std::fs::write(&path, by_hand).unwrap();
+        DaemonConfig::change(&cfg, Some(&path), None, |c| {
+            c.relay.use_relays = vec!["ws://b".into(), "ws://d".into()];
+            Ok(())
+        })
+        .unwrap();
+        let now = DaemonConfig::load_or_default(&path).unwrap();
+        assert_eq!(now.relay.use_relays, ["ws://b", "ws://c", "ws://d"]);
     }
 
     /// What the apps change without a word of a restart is so at once.

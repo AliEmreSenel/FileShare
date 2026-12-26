@@ -10,7 +10,7 @@ mod peer;
 mod socket;
 
 use fileshare_app::{App, BackendMode};
-use fileshare_core::{engine::Event, store::Status};
+use fileshare_core::engine::Event;
 use fileshare_daemon::{config::DaemonConfig, notify, DaemonOptions};
 use host::Out;
 use serde::Deserialize;
@@ -98,10 +98,24 @@ async fn up(around: Around) -> Result<(), Box<dyn std::error::Error + Send + Syn
     let mut events = app.backend().subscribe().await?;
     let app = APP.get_or_init(|| Arc::new(app));
     tokio::spawn(async move {
-        while let Some(event) = Event::next(&mut events).await {
-            tell_user(app, &event);
+        let mut news = notify::News::default();
+        let mut missed = Vec::new().into_iter();
+        // What was there before this heard of anything.
+        let mut next = Some(Event::Missed);
+        while let Some(event) = next {
+            if let Event::Missed = event {
+                match app.list_transfers().await {
+                    Ok(all) => missed = news.missed(all).into_iter(),
+                    Err(e) => tracing::warn!("asking for the transfers: {e}"),
+                }
+            }
+            tell_user(app, &mut news, &event);
             let event = serde_json::to_vec(&event).unwrap_or_default();
             host::tell(Out::Event, 0, &event);
+            next = match missed.next() {
+                Some(event) => Some(event),
+                None => Event::next(&mut events).await,
+            };
         }
     });
     // It's there as long as the page is.
@@ -109,16 +123,17 @@ async fn up(around: Around) -> Result<(), Box<dyn std::error::Error + Send + Syn
     Ok(())
 }
 
-/// Offers and results, for the page to show as notifications.
-fn tell_user(app: &App, event: &Event) {
+/// Offers, results and what waits, for the page to show as notifications.
+fn tell_user(app: &App, news: &mut notify::News, event: &Event) {
     let (transfer, text) = match event {
-        Event::OfferReceived { transfer } if app.should_notify_offer() => {
-            (transfer, Some(notify::offer_text(transfer)))
+        Event::OfferReceived { transfer } => {
+            news.of(transfer);
+            let offer = || notify::offer_text(transfer);
+            (transfer, app.should_notify_offer().then(offer))
         }
-        Event::TransferUpdated { transfer }
-            if transfer.status == Status::Completed && app.should_notify_completion() =>
-        {
-            (transfer, notify::outcome_text(transfer))
+        Event::TransferUpdated { transfer } => {
+            let news = news.of(transfer);
+            (transfer, news.filter(|_| app.should_notify_completion()))
         }
         _ => return,
     };

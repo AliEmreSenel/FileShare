@@ -97,8 +97,8 @@ fsh send --to 123456-word-word-word ./photos ./notes.txt
 fsh ls; fsh pause <id>; fsh resume <id>; fsh cancel <id>
 ```
 
-Without a daemon, `fsh` runs an embedded node for a single command
-(`--one-shot`).
+`fsh` works with the FileShare that runs: `fsh daemon start` starts it. Only
+with `--one-shot` it does without, for a single command.
 
 Client configuration (`~/.config/fileshare/daemon.toml` on Linux, the
 platform config dir elsewhere, or `fileshared --config <path>`; `fsh config

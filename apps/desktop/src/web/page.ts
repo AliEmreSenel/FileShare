@@ -180,9 +180,19 @@ let latest: Running | null = null;
 window.addEventListener('pagehide', (e) => e.persisted && latest?.stop('This page was left.'));
 window.addEventListener('pageshow', (e) => e.persisted && location.reload());
 
+/** Another tab took it from this one: what's pressed here now isn't to happen
+ * once it's back, hours later. */
+let taken = false;
+
+/** FileShare in this tab, once it's this one's turn. */
+async function here(): Promise<Running> {
+  if (taken) throw new Error('FileShare is open in another tab.');
+  return (running ??= start());
+}
+
 async function call<T>(name: string, args: object = {}): Promise<T> {
   try {
-    return (await (await (running ??= start())).call(name, args)) as T;
+    return (await (await here()).call(name, args)) as T;
   } catch (e) {
     // As the desktop app says it.
     throw e instanceof Error ? e.message : e;
@@ -236,11 +246,13 @@ async function onlyTab() {
     async () => {
       const ours = running;
       running = null;
+      taken = true;
       (await ours?.catch(() => null))?.stop('FileShare is open in another tab.');
       // Behind the one that asked.
       setTimeout(() => (running ??= start()));
     },
   );
+  taken = false;
   sessionStorage.removeItem(WANTED);
   clearTimeout(noAnswer);
   if (!waited || !(await outdated())) return;
@@ -254,6 +266,7 @@ let noAnswer: ReturnType<typeof setTimeout> | undefined;
 /** The user wants it in this tab. */
 function useHere() {
   void turns.here();
+  clearTimeout(noAnswer);
   // Phones stop tabs in the background, which hear nothing then.
   noAnswer = setTimeout(() => emit('connection', 'asleep'), 5_000);
 }
@@ -273,7 +286,7 @@ const mine = crypto.getRandomValues(new Uint32Array(2)).join('');
 
 /** Paths for the program to files that stay where they are. */
 async function pathsOf(files: Picked[]): Promise<string[]> {
-  const it = await (running ??= start());
+  const it = await here();
   const paths: string[] = [];
   for (const together of apart(files)) {
     const at = `picked/${mine}-${++picks}`;
@@ -286,9 +299,12 @@ async function pathsOf(files: Picked[]): Promise<string[]> {
 const asPicked = (files: Iterable<File>) =>
   [...files].map((file) => ({ path: file.webkitRelativePath || file.name, file }));
 
+/** Held on to while it's open: the browser may drop it with what's picked. */
+let picker: HTMLInputElement;
+
 function pickFiles(directory: boolean): Promise<string[] | null> {
   return new Promise((resolve, reject) => {
-    const input = document.createElement('input');
+    const input = (picker = document.createElement('input'));
     input.type = 'file';
     input.multiple = true;
     input.webkitdirectory = directory;
@@ -314,10 +330,13 @@ async function listenDrops(cb: (p: DragDrop) => void) {
     if (!e.dataTransfer?.types.includes('Files')) return;
     e.preventDefault();
     const at = position(e);
-    const [paths, failed] = await dropped(e.dataTransfer)
-      .then(pathsOf)
-      .then((paths) => [paths, 0] as const, () => [[], 1] as const);
-    cb({ type: 'drop', paths: [...paths], position: at, failed });
+    const all = dropped(e.dataTransfer);
+    // A large folder takes a while.
+    cb({ type: 'reading', position: at });
+    let failed = 0;
+    const files = await all.catch(() => ((failed = 1), []));
+    const said = await pathsOf(files).then((paths) => ({ paths }), (e: Error) => ({ paths: [], error: e.message }));
+    cb({ type: 'drop', position: at, failed, ...said });
   };
   window.addEventListener('dragover', over);
   window.addEventListener('dragleave', leave);
@@ -342,15 +361,24 @@ async function takeShared(): Promise<SharedBatch[]> {
     asked.onsuccess = () => resolve(asked.result);
     asked.onerror = () => reject(asked.error);
   });
-  const batches = await new Promise<{ files: { name: string; blob: Blob }[] }[]>((resolve, reject) => {
-    const change = db.transaction('batches', 'readwrite');
-    const all = change.objectStore('batches').getAll();
-    change.objectStore('batches').clear();
-    change.oncomplete = () => resolve(all.result);
-    change.onerror = () => reject(change.error);
-  }).finally(() => db.close());
-  const files = batches.flatMap((b) => b.files).map(({ name, blob }) => ({ path: name, file: new File([blob], name) }));
-  return files.length + failed > 0 ? [{ paths: await pathsOf(files), to: null, failed }] : [];
+  const ask = <T>(what: (all: IDBObjectStore) => IDBRequest<T>) =>
+    new Promise<T>((resolve, reject) => {
+      const change = db.transaction('batches', 'readwrite');
+      const asked = what(change.objectStore('batches'));
+      change.oncomplete = () => resolve(asked.result);
+      change.onerror = () => reject(change.error);
+    });
+  try {
+    const keys = await ask((all) => all.getAllKeys());
+    const batches: { files: { name: string; blob: Blob }[] }[] = await ask((all) => all.getAll());
+    const files = batches.flatMap((b) => b.files).map(({ name, blob }) => ({ path: name, file: new File([blob], name) }));
+    const paths = await pathsOf(files);
+    // Not before: FileShare may not run here.
+    for (const key of keys) await ask((all) => all.delete(key));
+    return files.length + failed > 0 ? [{ paths, to: null, failed }] : [];
+  } finally {
+    db.close();
+  }
 }
 
 /** What came in and isn't handed over yet, and what needs no room any more. */
@@ -372,8 +400,19 @@ async function catchUp(it: Running) {
   const all = await list(it);
   busy.clear();
   all.forEach(note);
-  for (const t of all) await handOver(t);
+  for (const t of all) await give(t);
 }
+
+/** Hand it over, if there's something to. */
+const give = (t: TransferSummary) =>
+  handOver(t).catch((e) =>
+    emit('event', {
+      type: 'warning',
+      id: t.id,
+      peer: null,
+      message: `${typeof e === 'string' ? e : `Couldn't save it: ${(e as Error).message}`}. Press "Save" to try again.`,
+    }),
+  );
 
 // ---- Events -------------------------------------------------------------------
 
@@ -390,7 +429,7 @@ function note({ id, status }: TransferSummary) {
 function heard(event: BackendEvent) {
   if (event.type === 'transfer_updated') {
     note(event.transfer);
-    void handOver(event.transfer);
+    void give(event.transfer);
   }
   if (event.type === 'transfer_removed') busy.delete(event.id);
   if (event.type === 'missed') void running?.then(catchUp).catch(() => {});

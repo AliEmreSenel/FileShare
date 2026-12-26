@@ -54,7 +54,7 @@ pub fn default_endpoint_with_state(state_dir: &Path) -> Endpoint {
     }
     #[cfg(not(windows))]
     {
-        let mine = state_dir == crate::lock::state_dir(None);
+        let mine = crate::lock::state_dir(None).is_ok_and(|own| own == state_dir);
         let name = match mine {
             true => "daemon.sock".into(),
             false => {

@@ -4,7 +4,9 @@
 
 use crate::{
     engine::fsio::on_all_processors,
-    manifest::{chunk_hash, read_full, Hash, DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE},
+    manifest::{
+        chunk_hash, read_full, Hash, DEFAULT_CHUNK_SIZE, MAX_CHUNKS, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE,
+    },
     store::Bitmap,
     PROTOCOL_VERSION, PROTOCOL_VERSION_CDC, PROTOCOL_VERSION_CUTS,
 };
@@ -15,6 +17,9 @@ use std::io::{self, Read};
 pub enum How {
     /// As FileShare 0.2 can take it.
     Old,
+    /// That too: all as long as they can be, for files that would have too many
+    /// chunks otherwise.
+    Equal,
     BySize,
     /// All are this long: for tests, where a few bytes are many chunks then.
     Each(u32),
@@ -34,15 +39,31 @@ const KIB: usize = 1 << 10;
 impl How {
     pub fn version(self) -> u16 {
         match self {
+            Self::Equal => PROTOCOL_VERSION,
             Self::Old => PROTOCOL_VERSION_CDC,
             _ => PROTOCOL_VERSION_CUTS,
         }
+    }
+
+    /// For someone who may not know version 4, and files up to this size.
+    pub fn for_whom(self, knows: bool, largest: u64) -> Self {
+        match self {
+            Self::BySize if !knows && largest > LARGE => Self::Equal,
+            Self::BySize if !knows => Self::Old,
+            how => how,
+        }
+    }
+
+    /// Whether a file of this size can be offered.
+    pub fn fits(self, size: u64) -> bool {
+        most(self.version(), self.alone(), size) <= MAX_CHUNKS
     }
 
     /// Files up to this long are a single chunk.
     pub fn alone(self) -> u32 {
         match self {
             Self::Each(len) => len,
+            Self::Equal => MAX_CHUNK_SIZE,
             _ => DEFAULT_CHUNK_SIZE,
         }
     }
@@ -57,10 +78,15 @@ impl How {
             Self::BySize if size <= SMALL => [16, 64, 256].map(|n| n * KIB),
             Self::BySize if size <= LARGE => [256, 512, 1024].map(|n| n * KIB),
             // Or their hashes would fill the memory.
-            Self::BySize => [MAX_CHUNK_SIZE as usize; 3],
+            Self::BySize | Self::Equal => [MAX_CHUNK_SIZE as usize; 3],
         };
         Cut { least, aim, most }
     }
+}
+
+/// How it's cut makes little difference then.
+pub fn is_small(size: u64) -> bool {
+    size <= SMALL
 }
 
 const SMALL: u64 = 1 << 30;
@@ -78,9 +104,14 @@ pub fn least(version: u16, size: u64) -> u32 {
     }
 }
 
-/// So a file of this size has no more than so many.
-pub fn most(version: u16, size: u64) -> u64 {
-    size.div_ceil(least(version, size) as u64)
+/// So a file of this size has no more than so many. In version 2 all are `each`
+/// long.
+pub fn most(version: u16, each: u32, size: u64) -> u64 {
+    let least = match version {
+        PROTOCOL_VERSION => each,
+        _ => least(version, size),
+    };
+    size.div_ceil(least as u64)
 }
 
 /// Whether the next chunks of a file of this `size`, of which `known` bytes are
@@ -349,7 +380,7 @@ mod proofs {
         let least = least(version, size) as u64;
         assert!(then == size || then - known >= least * lens.len() as u64);
         assert!(then - known > least * (lens.len() as u64 - 1));
-        assert!(known > 0 || lens.len() as u64 <= most(version, size));
+        assert!(known > 0 || lens.len() as u64 <= most(version, MIN_CHUNK_SIZE, size));
     }
 }
 
@@ -367,6 +398,21 @@ mod tests {
             (s >> 32) as u8
         };
         (0..len).map(next).collect()
+    }
+
+    /// What can be offered to one that knows version 4 can be to all.
+    #[test]
+    fn any_file_can_be_offered_to_all() {
+        let sizes = [0, 1, SMALL, LARGE, LARGE + 1, 2 * LARGE + 1, 128 * LARGE];
+        for size in sizes {
+            for knows in [true, false] {
+                let how = How::BySize.for_whom(knows, size);
+                assert!(how.fits(size), "{how:?} {size}");
+            }
+        }
+        for knows in [true, false] {
+            assert!(!How::BySize.for_whom(knows, u64::MAX).fits(u64::MAX));
+        }
     }
 
     fn lens(chunks: &Chunks) -> Vec<u32> {

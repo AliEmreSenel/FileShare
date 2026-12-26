@@ -2,7 +2,7 @@
 // answers, and an answer can overtake events that are older, or be overtaken.
 // Each says when it was so (`as_of`): what's shown never goes back. Where
 // events were lost, all are asked for again.
-import type { Hashing, TransferSummary } from './types';
+import type { Hashing, SpeedSample, TransferSummary } from './types';
 
 /** Do it again once it's done, if it was asked for meanwhile: what it finds
  * is then from after the last time it was asked for. */
@@ -21,6 +21,13 @@ export function again(once: () => Promise<void>): () => Promise<void> {
     };
     return (next ??= running.then(after, after));
   };
+}
+
+/** Nothing has come for a while: then that's how fast it is. */
+export function slowed(speeds: Record<string, SpeedSample>, now: number): Record<string, SpeedSample> {
+  const stands = (s: SpeedSample) => s.bytesPerSec > 0 && now - s.lastAtMs > 5_000;
+  if (!Object.values(speeds).some(stands)) return speeds;
+  return Object.fromEntries(Object.entries(speeds).map(([id, s]) => [id, stands(s) ? { ...s, bytesPerSec: 0 } : s]));
 }
 
 export class Transfers {

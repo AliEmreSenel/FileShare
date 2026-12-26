@@ -77,6 +77,7 @@ impl Ahead {
                 from,
                 found: self.found,
             }),
+            anyway: false,
             ..pending.clone()
         };
         (Some(part), Some(next))
@@ -162,6 +163,8 @@ impl TransferRecord {
             staged: Some(false),
             unplaced: Default::default(),
             went_on: false,
+            asked: false,
+            picked: None,
             before: None,
             next: None,
         }
@@ -181,7 +184,7 @@ impl Transfer {
         match self.rec.status {
             Status::PartDone => Status::Active,
             // Nobody has to answer, unless they're asked again.
-            Status::Offered if later && !self.asked => Status::Active,
+            Status::Offered if later && !self.rec.asked => Status::Active,
             ref other => other.clone(),
         }
     }

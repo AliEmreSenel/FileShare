@@ -80,7 +80,7 @@ socket.
 | `identities.list` | – | `{default, identities: [{slug, label, fingerprint, is_default}]}` |
 | `identities.create` | `{label, slug?}` | identity info |
 | `identities.rename` | `{slug, label}` | identity info |
-| `identities.delete` | `{slug}` | `{deleted}`; erases the key for good |
+| `identities.delete` | `{slug}` | `{deleted}`; cancels its transfers, and erases the key for good |
 | `identities.set_default` | `{slug}` | `{default}` (applies at the next start) |
 | `relay.list` / `relay.discover` / `relay.star` / `relay.add` / `relay.remove` / `relay.groups.set` | see `crates/fileshare-daemon/src/modules/relay/` | relay directory management |
 

@@ -6,8 +6,13 @@
 //! connected to it leaves them to it. Elsewhere the app shows offers and
 //! results, with the same words ([`offer_text`], [`News`]).
 
-use fileshare_core::{engine::TransferSummary, manifest::TransferId, store::Status, wire::Role};
-use std::collections::HashMap;
+use fileshare_core::{
+    engine::{Event, TransferSummary},
+    manifest::TransferId,
+    store::Status,
+    wire::Role,
+};
+use std::collections::{HashMap, HashSet};
 
 /// Title and body of an offer's notification.
 pub fn offer_text(t: &TransferSummary) -> (String, String) {
@@ -67,26 +72,74 @@ pub fn waits_text(t: &TransferSummary, why: &str) -> (String, String) {
 /// wait.
 #[derive(Default)]
 pub struct News {
-    /// Those that go on, and whether they wait.
-    going: HashMap<TransferId, bool>,
+    seen: HashMap<TransferId, Seen>,
+    begun: bool,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Is {
+    Going,
+    Waiting,
+    Over,
+}
+
+/// How it was, and when.
+type Seen = (Is, u64);
+
 impl News {
-    /// This is how it is, and none of it is news.
-    pub fn known(&mut self, all: &[TransferSummary]) {
-        self.going.clear();
-        all.iter().for_each(|t| _ = self.of(t));
+    /// Something may not have been heard, and this is how it is: what's to be
+    /// taken as if it happened now. The first time nothing is.
+    pub fn missed(&mut self, all: Vec<TransferSummary>) -> Vec<Event> {
+        if !std::mem::replace(&mut self.begun, true) {
+            all.iter().for_each(|t| _ = self.of(t));
+            return Vec::new();
+        }
+        let there: HashSet<_> = all.iter().map(|t| t.id).collect();
+        self.seen.retain(|id, _| there.contains(id));
+        let new = all.into_iter().filter_map(|transfer| {
+            let was = self.seen.get(&transfer.id).map(|(is, _)| *is);
+            if transfer.status.is_terminal() && was.is_none_or(|is| is == Is::Over) {
+                return None;
+            }
+            Some(match was {
+                None if transfer.status == Status::AwaitingDecision => {
+                    Event::OfferReceived { transfer }
+                }
+                _ => Event::TransferUpdated { transfer },
+            })
+        });
+        new.collect()
     }
 
     /// Title and body, if there's something new.
     pub fn of(&mut self, t: &TransferSummary) -> Option<(String, String)> {
-        if t.status.is_terminal() {
-            return self.going.remove(&t.id).and_then(|_| outcome_text(t));
+        let was = self.seen.get(&t.id).copied();
+        // An event from before what `missed` was told.
+        if was.is_some_and(|(_, at)| at > t.as_of) {
+            return None;
         }
-        let why = t.paused_reason.as_ref();
-        let known = self.going.insert(t.id, why.is_some());
-        let why = why.filter(|_| known != Some(true))?;
-        Some(waits_text(t, why))
+        let was = was.map(|(is, _)| is);
+        let is = match &t.paused_reason {
+            _ if t.status.is_terminal() => Is::Over,
+            Some(_) => Is::Waiting,
+            None => Is::Going,
+        };
+        self.seen.insert(t.id, (is, t.as_of));
+        match is {
+            _ if was == Some(is) => None,
+            Is::Over => was.and_then(|_| outcome_text(t)),
+            Is::Waiting => Some(waits_text(t, t.paused_reason.as_ref()?)),
+            Is::Going => None,
+        }
+    }
+}
+
+/// A name as a piece of its own: one that's written from right to left would
+/// take what's beside it along.
+fn apart(name: &str) -> String {
+    match name.is_ascii() {
+        true => name.to_string(),
+        false => format!("\u{2068}{name}\u{2069}"),
     }
 }
 
@@ -98,13 +151,11 @@ fn name(t: &TransferSummary) -> Option<&str> {
 /// The other side, inside a sentence.
 fn who(t: &TransferSummary) -> String {
     match name(t) {
-        Some(name) => name.to_string(),
+        Some(name) => apart(name),
         None if t.peer_fingerprint.starts_with("bluetooth://") => "a Bluetooth device".to_string(),
         None if t.peer_fingerprint.contains("://") => "a device".to_string(),
-        None => format!(
-            "device {}",
-            t.peer_fingerprint.get(..6).unwrap_or(&t.peer_fingerprint)
-        ),
+        // As the app has them in the list of people.
+        None => format!("device {:.6}", t.peer.to_string()),
     }
 }
 
@@ -122,10 +173,10 @@ fn what(t: &TransferSummary) -> String {
     match t.files.as_slice() {
         [one] if t.parts.is_none() => {
             let file = one.path.rsplit(['/', '\\']).next();
-            file.unwrap_or(&one.path).to_string()
+            apart(file.unwrap_or(&one.path))
         }
         [first, rest @ ..] if rest.iter().all(|f| root(&f.path) == root(&first.path)) => {
-            format!("{} ({} files)", root(&first.path), t.file_count())
+            format!("{} ({} files)", apart(&root(&first.path)), t.file_count())
         }
         _ => format!("{} files", t.file_count()),
     }
@@ -946,9 +997,54 @@ mod tests {
         };
         assert_eq!(news.of(&t).unwrap().0, "Ann declined your files");
         assert_eq!(news.of(&t), None);
-        // Nor is what was so when the app started.
-        t.status = Status::Offered;
-        news.known(&[t.clone()]);
-        assert_eq!(news.of(&t), None);
+    }
+
+    /// Nothing is told of what was so when the app started, and all of what
+    /// happened while it couldn't hear.
+    #[test]
+    fn what_was_missed_is_told() {
+        let mut all: Vec<_> = (0..4).map(|_| to_ann()).collect();
+        for (i, t) in all.iter_mut().enumerate() {
+            t.id = TransferId([i as u8; 16]);
+        }
+        all[0].paused_reason = Some("a.txt was moved".into());
+        let mut news = News::default();
+        let new = all.pop().unwrap();
+        assert!(news.missed(all.clone()).is_empty());
+        assert!(all.iter().all(|t| news.of(t).is_none()));
+
+        all[1].status = Status::Completed;
+        all[2].paused_reason = Some("a.txt was moved".into());
+        all.push(TransferSummary {
+            status: Status::AwaitingDecision,
+            role: Role::Receiver,
+            ..new
+        });
+        let before = all[1].clone();
+        all.iter_mut().for_each(|t| t.as_of = 2);
+        let mut told = Vec::new();
+        for event in news.missed(all.clone()) {
+            match event {
+                Event::OfferReceived { transfer: t } => {
+                    assert_eq!((t.id, news.of(&t)), (all[3].id, None));
+                }
+                Event::TransferUpdated { transfer } => told.extend(news.of(&transfer)),
+                other => panic!("{other:?}"),
+            }
+        }
+        let titles: Vec<_> = told.iter().map(|(title, _)| title.as_str()).collect();
+        assert_eq!(titles, ["Sent to Ann", "Files to Ann are waiting"]);
+        // What was still on its way is from before that.
+        let going = TransferSummary {
+            status: Status::Active,
+            as_of: 1,
+            ..before.clone()
+        };
+        for t in [going, before] {
+            assert_eq!(news.of(&t), None);
+        }
+        assert!(!news.missed(all.clone()).iter().any(
+            |e| matches!(e, Event::TransferUpdated { transfer } if transfer.status.is_terminal())
+        ));
     }
 }

@@ -370,7 +370,13 @@ async fn run_loop(
                     )
                     .await
                 {
-                    Ok(_) => load_identities(&mut app, &b).await,
+                    Ok(_) => {
+                        load_identities(&mut app, &b).await;
+                        if let Some(Modal::Identities(ref mut id_state)) = app.modal {
+                            let when = "is the default once FileShare starts again";
+                            id_state.status_line = Some(format!("{slug} {when}"));
+                        }
+                    }
                     Err(e) => {
                         if let Some(Modal::Identities(ref mut id_state)) = app.modal {
                             id_state.status_line = Some(format!("Set default failed: {e}"));

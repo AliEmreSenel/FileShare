@@ -17,11 +17,9 @@ use crate::{
 };
 use async_trait::async_trait;
 use fileshare_core::{
-    discovery::PeerRecord,
-    engine::{Event, Node, NodeBuilder, SendOptions},
+    engine::{Event, Node, NodeBuilder},
     id::PeerId,
-    manifest::TransferId,
-    store::{now_secs, write_atomic, FsStore, PeerEntry, StateStore},
+    store::{now_secs, write_atomic, FsStore, StateStore, PEERS_FILE},
     Identity,
 };
 use fileshare_ipc::{IdentityBackend, IpcError, MethodHandler, Result};
@@ -29,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
 };
@@ -52,6 +51,9 @@ struct IdentitiesFile {
     /// for whichever is the default.
     #[serde(default)]
     sorted: bool,
+    /// Something of these may still be on disk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deleted: Vec<String>,
 }
 
 pub fn validate_slug(raw: &str) -> std::result::Result<String, String> {
@@ -184,6 +186,31 @@ fn sort_transfers(
     Ok(())
 }
 
+/// Delete all there is of an identity that's not on the list any more. What
+/// can't be deleted now is at the next start.
+fn clear(state_dir: &Path, keychain: bool, list: &mut IdentitiesFile, slug: &str) {
+    if keychain {
+        delete_identity_keychain(&keychain_account_for(slug));
+    }
+    let transfers = transfers_of(state_dir, slug);
+    let dirs = ["transfers", "sending", "sealed", "made"].map(|dir| transfers.join(dir));
+    let own = state_dir.join("identities").join(slug);
+    let mut done = vec![std::fs::remove_file(key_path_for(state_dir, slug))];
+    done.extend(dirs.iter().chain([&own]).map(std::fs::remove_dir_all));
+    let left = |e: &std::io::Error| e.kind() != std::io::ErrorKind::NotFound;
+    let mut left = done.into_iter().flat_map(|done| done.err().filter(left));
+    match left.next() {
+        Some(e) => tracing::warn!(%slug, "some of this identity is still there: {e}"),
+        None => {
+            let mut new = list.clone();
+            new.deleted.retain(|s| s != slug);
+            if save_identities_file(state_dir, &new).is_ok() {
+                *list = new;
+            }
+        }
+    }
+}
+
 fn keychain_account_for(slug: &str) -> String {
     if slug == "default" {
         "default".to_string()
@@ -242,6 +269,7 @@ fn load_identities_file(state_dir: &Path) -> std::io::Result<IdentitiesFile> {
     };
     Ok(IdentitiesFile {
         sorted: false,
+        deleted: Vec::new(),
         default: slugs[0].clone(),
         identities: slugs.into_iter().map(record).collect(),
     })
@@ -298,6 +326,9 @@ pub fn load_default_identity_for_daemon(
     if let Err(e) = sort_transfers(state_dir, &keys) {
         tracing::warn!("some transfers may be missing: {e}");
     }
+    for slug in file.deleted.clone() {
+        clear(state_dir, keychain, &mut file, &slug);
+    }
     let def_slug = file.default.clone();
     let def_id = keys[&def_slug].clone();
     Ok((
@@ -319,11 +350,43 @@ pub struct IdentityCatalog {
     keys: HashMap<String, Identity>,
 }
 
+/// Those that this identity knew before it was the default one: from now on
+/// they're with all others.
+pub fn take_contacts(state_dir: &Path, slug: &str, common: &FsStore) -> Result<()> {
+    let own = own_dir(state_dir, slug).join(PEERS_FILE);
+    if !own.exists() {
+        return Ok(());
+    }
+    let before = FsStore::open(transfers_of(state_dir, slug))?.peers_in(own_dir(state_dir, slug));
+    let mut all = common.load_peers()?;
+    let known: HashSet<_> = all.iter().map(|p| p.peer).collect();
+    let new = before.load_peers()?.into_iter();
+    all.extend(new.filter(|p| !known.contains(&p.peer)).map(|mut p| {
+        // Whoever is the default after this one, that's whom they know.
+        if !p.is_stranger() {
+            p.preferred_identity.get_or_insert_with(|| slug.into());
+        }
+        p
+    }));
+    common.save_peers(&all)?;
+    Ok(std::fs::remove_file(own)?)
+}
+
 /// An identity that isn't the default one.
 struct Other {
     node: Node,
     /// The user's settings, except for what's only the default one's.
     cfg: Arc<RwLock<DaemonConfig>>,
+    #[cfg(feature = "rendezvous")]
+    relays: Option<fileshare_rendezvous::pool::RelayPool>,
+    shut: watch::Sender<bool>,
+}
+
+impl Other {
+    fn shutdown(&self) {
+        self.shut.send_replace(true);
+        self.node.shutdown();
+    }
 }
 
 /// Manages local identities, lazy secondary `Node` instances, and `identities.*` IPC.
@@ -364,6 +427,7 @@ impl IdentityManager {
             shut: shut.clone(),
         });
         let all = mgr.clone();
+        // `Self::shutdown` ends the others.
         let mut heard = all.primary_node.subscribe();
         tokio::spawn(async move {
             loop {
@@ -377,17 +441,26 @@ impl IdentityManager {
                     }
                 }
             }
-            for n in all.nodes() {
-                n.shutdown();
-            }
         });
         mgr
+    }
+
+    /// End all others, and save what they have. `shut` was sent before.
+    pub fn shutdown(&self) {
+        let others = std::mem::take(&mut *self.others.lock().unwrap());
+        others.values().for_each(Other::shutdown);
+    }
+
+    /// Whether this device is this one.
+    pub fn is_me(&self, peer: &PeerId) -> bool {
+        let list = self.file.lock().unwrap();
+        list.identities.iter().any(|r| r.peer_id == *peer)
     }
 
     /// The contacts are the default identity's: what's decided about one there
     /// (or about any of them) counts for all others.
     fn follow(&self, only: Option<PeerId>) {
-        for node in self.nodes() {
+        for (_, node) in self.nodes() {
             if let Err(e) = self.contacts_for(&node, only) {
                 tracing::warn!("a contact may not be the same for every identity: {e}");
             }
@@ -410,15 +483,24 @@ impl IdentityManager {
         let others = self.others.lock().unwrap();
         let cfg = self.cfg.read().unwrap().clone();
         for (slug, other) in others.iter() {
-            *other.cfg.write().unwrap() = self.settings_of(slug, &cfg);
+            let new = self.settings_of(slug, &cfg);
+            let _was = std::mem::replace(&mut *other.cfg.write().unwrap(), new);
             apply_live(&cfg, &other.node);
+            #[cfg(feature = "rendezvous")]
+            if let Some(pool) = &other.relays {
+                modules::relay::follow(pool, &other.node, &_was.relay, &cfg.relay);
+            }
         }
     }
 
     fn settings_of(&self, slug: &str, cfg: &DaemonConfig) -> DaemonConfig {
         let mut cfg = cfg.clone();
         cfg.node.state_dir = Some(transfers_of(&self.state_dir, slug));
-        cfg.transports.tcp_bind = "0.0.0.0:0".to_string();
+        // On a port of its own.
+        let on = cfg.transports.tcp_bind.parse::<SocketAddr>();
+        let on = on.map_or(Ipv4Addr::UNSPECIFIED.into(), |at| at.ip());
+        cfg.transports.tcp_bind = SocketAddr::new(on, 0).to_string();
+        cfg.node.advertise_addresses.clear();
         cfg.transports.quic = false;
         cfg.transports.webrtc = false;
         cfg.discovery.lan = false;
@@ -463,7 +545,7 @@ impl IdentityManager {
         let raw = requested
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(&g.default);
+            .unwrap_or(&self.primary_slug);
         if g.identities.iter().any(|r| r.slug == raw) {
             return Ok(raw.to_string());
         }
@@ -511,15 +593,22 @@ impl IdentityManager {
             .store(Arc::new(store.peers_in(&sec_state)))
             .policy(self.primary_node.policy());
         let cfg = Arc::new(RwLock::new(cfg));
-        let mut setup = Setup::new(cfg.clone(), None, identity, sec_state, self.shut.clone());
+        let (stop, mut shut) = watch::channel(false);
+        let mut setup = Setup::new(cfg.clone(), None, identity, transfers, shut.clone());
         // What there's one of per device.
         setup.changers = self.primary_node.changers().clone();
         setup.add(modules::connections()).await?;
         let (node, _) = setup.start(builder).await?;
+        let other = Other {
+            node: node.clone(),
+            cfg,
+            #[cfg(feature = "rendezvous")]
+            relays: setup.shared(),
+            shut: stop,
+        };
 
         let mut rx = node.subscribe();
         let tx = self.events.clone();
-        let mut shut = self.shut.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -533,39 +622,16 @@ impl IdentityManager {
         });
 
         let mut others = self.others.lock().unwrap();
-        // It may have been deleted meanwhile.
-        if !self.keys.lock().unwrap().contains_key(slug) {
-            node.shutdown();
-            self.clear(slug)?;
-            return Err(IpcError::NotFound(format!("unknown identity {slug:?}")));
+        if *self.shut.borrow() {
+            other.shutdown();
+            return Err(fileshare_core::Error::Closed.into());
         }
-        let other = Other {
-            node: node.clone(),
-            cfg,
-        };
         others.insert(slug.to_string(), other);
         drop(others);
         // They may have changed while it started, or while it wasn't running.
         self.apply_settings();
         self.contacts_for(&node, None)?;
         Ok(node)
-    }
-
-    fn seed_contact_on(&self, node: &Node, peer: PeerId, contact: Option<PeerEntry>) {
-        if let Some(c) = contact {
-            if !c.addresses.is_empty() || c.name.is_some() {
-                node.add_peer_record(&PeerRecord {
-                    peer,
-                    seq: 0,
-                    expires_at: u64::MAX,
-                    name: c.name.clone(),
-                    handle: c.handle.clone(),
-                    addresses: c.addresses,
-                });
-            }
-            let _ = node.set_peer(peer, |_| {});
-            let _ = self.contacts_for(node, Some(peer));
-        }
     }
 
     fn list_json(&self) -> Value {
@@ -601,25 +667,6 @@ impl IdentityManager {
         Ok(done)
     }
 
-    /// Delete all there is of an identity that's not on the list.
-    fn clear(&self, slug: &str) -> std::io::Result<()> {
-        if self.keychain {
-            delete_identity_keychain(&keychain_account_for(slug));
-        }
-        let gone = |done: std::io::Result<()>| match done {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        };
-        gone(std::fs::remove_file(key_path_for(&self.state_dir, slug)))?;
-        let transfers = transfers_of(&self.state_dir, slug);
-        for dir in ["transfers", "sending", "sealed", "made"] {
-            gone(std::fs::remove_dir_all(transfers.join(dir)))?;
-        }
-        gone(std::fs::remove_dir_all(
-            self.state_dir.join("identities").join(slug),
-        ))
-    }
-
     fn create(&self, slug: Option<String>, label: String) -> Result<Value> {
         let label = label.trim().to_string();
         if label.is_empty() || label.chars().count() > 64 {
@@ -637,8 +684,8 @@ impl IdentityManager {
                 "identity {slug:?} already exists"
             )));
         }
-        // One that was deleted doesn't come back, also if that was cut short.
-        self.clear(&slug)?;
+        // One that was deleted doesn't come back.
+        clear(&self.state_dir, self.keychain, &mut g, &slug);
         let key_path = key_path_for(&self.state_dir, &slug);
         let id = load_identity_named(&key_path, &keychain_account_for(&slug), self.keychain)?;
         let rec = IdentityRecord {
@@ -686,8 +733,10 @@ impl IdentityManager {
         }))
     }
 
-    fn delete(&self, slug: String) -> Result<Value> {
+    async fn delete(&self, slug: String) -> Result<Value> {
         let slug = validate_slug(&slug).map_err(IpcError::InvalidParams)?;
+        // It isn't started, or made anew, meanwhile.
+        let _guard = self.sec_lock.lock().await;
         {
             let mut g = self.file.lock().unwrap();
             if g.identities.len() <= 1 {
@@ -710,24 +759,28 @@ impl IdentityManager {
                 .iter()
                 .position(|r| r.slug == slug)
                 .ok_or_else(|| IpcError::NotFound(format!("unknown identity {slug:?}")))?;
-            self.change(&mut g, |g| g.identities.remove(pos))?;
+            self.change(&mut g, |g| {
+                g.identities.remove(pos);
+                g.deleted.push(slug.clone());
+            })?;
             self.keys.lock().unwrap().remove(&slug);
-            // Stop its node before deleting its folder, or its last save
-            // would recreate files in it.
-            if let Some(other) = self.others.lock().unwrap().remove(&slug) {
-                other.node.shutdown();
-            }
-            if let Err(e) = self.clear(&slug) {
-                tracing::warn!(%slug, "some of this identity is still there: {e}");
-            }
-            // Nothing can be sent as this one any more.
-            for contact in self.primary_node.peers() {
-                let theirs = contact.preferred_identity.as_deref() == Some(slug.as_str());
-                if let Some(peer) = contact.peer.filter(|_| theirs) {
-                    let _ = self
-                        .primary_node
-                        .set_peer(peer, |c| c.preferred_identity = None);
-                }
+        }
+        // Its last save would make files anew in what's deleted.
+        let other = self.others.lock().unwrap().remove(&slug);
+        if let Some(other) = other {
+            other.node.cancel_all().await;
+            other.shutdown();
+        }
+        let mut list = self.file.lock().unwrap();
+        clear(&self.state_dir, self.keychain, &mut list, &slug);
+        drop(list);
+        // Nothing can be sent as this one any more.
+        for contact in self.primary_node.peers() {
+            let theirs = contact.preferred_identity.as_deref() == Some(slug.as_str());
+            if let Some(peer) = contact.peer.filter(|_| theirs) {
+                let _ = self
+                    .primary_node
+                    .set_peer(peer, |c| c.preferred_identity = None);
             }
         }
         // Its transfers are gone too.
@@ -752,36 +805,14 @@ impl IdentityBackend for IdentityManager {
         self.events.subscribe()
     }
 
-    fn nodes(&self) -> Vec<Node> {
+    fn nodes(&self) -> Vec<(String, Node)> {
         let all = self.others.lock().unwrap();
-        all.values().map(|o| o.node.clone()).collect()
+        let all = all.iter().map(|(slug, o)| (slug.clone(), o.node.clone()));
+        all.collect()
     }
 
-    async fn send_as(
-        &self,
-        from_identity: Option<&str>,
-        to_peer: PeerId,
-        contact: Option<PeerEntry>,
-        paths: Vec<PathBuf>,
-        opts: SendOptions,
-    ) -> Option<Result<TransferId>> {
-        let slug = match self.resolve_target_slug(from_identity) {
-            Ok(s) => s,
-            Err(e) => return Some(Err(e)),
-        };
-        if slug == self.primary_slug {
-            return None;
-        }
-        let node = match self.ensure_node(&slug).await {
-            Ok(n) => n,
-            Err(e) => return Some(Err(e)),
-        };
-        self.seed_contact_on(&node, to_peer, contact);
-        Some(
-            node.start_send(to_peer, paths, opts)
-                .await
-                .map_err(IpcError::from),
-        )
+    async fn node_as(&self, who: Option<&str>) -> Result<Node> {
+        self.ensure_node(&self.resolve_target_slug(who)?).await
     }
 }
 
@@ -801,7 +832,9 @@ impl MethodHandler for IdentityManager {
                     }
                 };
                 let slug = field("slug").as_str().map(str::to_string);
+                let guard = self.sec_lock.lock().await;
                 let made = self.create(slug, label)?;
+                drop(guard);
                 self.start_other(made["slug"].as_str().unwrap_or_default())
                     .await;
                 Ok(made)
@@ -813,7 +846,7 @@ impl MethodHandler for IdentityManager {
                 )),
             },
             "identities.delete" => match field("slug") {
-                Value::String(slug) => self.delete(slug),
+                Value::String(slug) => self.delete(slug).await,
                 _ => Err(IpcError::InvalidParams(
                     "expected {\"slug\": \"...\"}".into(),
                 )),
@@ -832,7 +865,12 @@ impl MethodHandler for IdentityManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fileshare_core::engine::NodeConfig;
+    use crate::{modules::testing::hub, start_embedded, DaemonOptions, EmbeddedDaemon};
+    use fileshare_core::{
+        engine::{AcceptOptions, NodeConfig, SendOptions},
+        store::{PeerEntry, RateLimits, Status},
+        transport::Address,
+    };
     use fileshare_ipc::{Backend, EmbeddedBackend};
     use std::time::Duration;
 
@@ -890,17 +928,9 @@ mod tests {
         let src_file = dir.path().join("hello.txt");
         std::fs::write(&src_file, b"hello multi-identity").unwrap();
         let target = Identity::generate().peer_id();
-        let tid = mgr
-            .send_as(
-                Some("work"),
-                target,
-                None,
-                vec![src_file],
-                SendOptions::default(),
-            )
-            .await
-            .expect("handled by secondary node")
-            .unwrap();
+        let work = mgr.node_as(Some("work")).await.unwrap();
+        let sent = work.start_send(target, vec![src_file], SendOptions::default());
+        let tid = sent.await.unwrap();
 
         assert!(primary.transfer(&tid).is_none());
         let holder = mgr.owner_node(tid).unwrap();
@@ -975,26 +1005,27 @@ mod tests {
         .unwrap();
         let new = json!({ "slug": "work", "label": "Work" });
         mgr.call("identities.create", new).await.unwrap();
-        // It can be reached at once, and knows nobody yet.
+        // It can be reached at once, and she may be the one who does.
         let work = mgr.running("work").unwrap();
-        assert!(work.peers().is_empty());
-        let file = dir.path().join("hello.txt");
-        std::fs::write(&file, b"hello").unwrap();
-        let send = mgr.send_as(
-            Some("work"),
-            ann,
-            of(&node, ann),
-            vec![file],
-            SendOptions::default(),
-        );
-        let sent = send.await.unwrap().unwrap();
         let known = of(&work, ann).unwrap();
         assert!(known.verified && known.name.as_deref() == Some("Ann"));
+        let file = dir.path().join("hello.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let send = |to: &str, from: Option<&str>| {
+            let what = json!({ "to": to, "from_identity": from, "paths": [&file] });
+            app.send_as(serde_json::from_value(what).unwrap())
+        };
+        let sent = send("Ann", Some("work")).await.unwrap();
+        assert!(work.transfer(&sent).is_some());
 
         // Bob only ever met the other one, and is in the list all the same.
         work.set_peer(bob, |p| p.name = Some("Bob".into())).unwrap();
         let listed = app.peers_list().await.unwrap();
-        assert!(listed.iter().any(|p| p.peer == Some(bob)));
+        let listed = listed.iter().find(|p| p.peer == Some(bob)).unwrap();
+        // That's whom he knows.
+        assert_eq!(listed.preferred_identity.as_deref(), Some("work"));
+        let to_bob = send("Bob", None).await.unwrap();
+        assert!(work.transfer(&to_bob).is_some());
         let verify = json!({ "peer": bob, "verified": true });
         app.peers_update(serde_json::from_value(verify).unwrap())
             .await
@@ -1030,6 +1061,223 @@ mod tests {
         }
         app.peers_remove(bob).await.unwrap();
         assert!(of(&node, bob).is_none() && of(&work, bob).is_none());
+    }
+
+    /// All of FileShare, with this server.
+    async fn whole(dir: &Path, server: &str) -> EmbeddedDaemon {
+        let config = dir.join("config.toml");
+        let settings = format!(
+            "[discovery]
+            lan = false
+            bluetooth = false
+            rendezvous_servers = [{server:?}]
+            [transports]
+            webrtc = false
+            tcp_bind = \"127.0.0.1:0\""
+        );
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(&config, settings).unwrap();
+        let options = DaemonOptions {
+            config_path: config,
+            state_dir: Some(dir.join("state")),
+            download_dir: Some(dir.join("got")),
+            socket: Some(dir.join("socket").to_str().unwrap().into()),
+            tcp_bind: None,
+            display_name: None,
+            keychain: false,
+            bundled_modules: None,
+        };
+        start_embedded(options).await.unwrap()
+    }
+
+    async fn until(what: &str, is: impl Fn() -> bool) {
+        for _ in 0..1000 {
+            if is() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{what}");
+    }
+
+    async fn new_work(daemon: &EmbeddedDaemon) -> Node {
+        let new = json!({ "slug": "work", "label": "Work" });
+        let new = daemon.backend.call_ext("identities.create", new);
+        new.await.unwrap();
+        daemon.others.running("work").unwrap()
+    }
+
+    async fn a_server() -> String {
+        let at = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/v2/ws", at.local_addr().unwrap());
+        hub(at, Default::default());
+        url
+    }
+
+    /// It's gone from everywhere, and who was sending something to it hears so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deleted_identity_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, dir) = (a_server().await, dir.path());
+        let me = whole(&dir.join("me"), &url).await;
+        let ann = whole(&dir.join("ann"), &url).await;
+        let work = new_work(&me).await;
+        // Its own port, but where the user wants it.
+        let listens = work.listen_addresses();
+        let tcp = listens.iter().find(|a| a.scheme() == "tcp").unwrap();
+        assert!(tcp.to_string().starts_with("tcp://127.0.0.1:"));
+        let relays = me.others.others.lock().unwrap()["work"].relays.clone();
+        let client = relays.unwrap().home_clients().remove(0);
+        until("it isn't at the server", || client.is_connected()).await;
+
+        let file = dir.join("file");
+        std::fs::write(&file, vec![7; 20 << 20]).unwrap();
+        let slowly = RateLimits {
+            upload: Some(2 << 20),
+            download: None,
+        };
+        ann.node.set_rate_limits(slowly);
+        for at in listens {
+            ann.node.add_peer_address(work.peer_id(), at);
+        }
+        let id = ann
+            .node
+            .send(work.peer_id(), vec![file], SendOptions::default());
+        let id = id.await.unwrap();
+        until("no offer", || work.transfer(&id).is_some()).await;
+        work.accept(id, AcceptOptions::default()).unwrap();
+        until("nothing comes", || {
+            work.transfer(&id).unwrap().bytes_done > 0
+        })
+        .await;
+        let got = || {
+            let all = std::fs::read_dir(dir.join("me/got")).unwrap();
+            all.map(|f| f.unwrap().file_name()).collect::<Vec<_>>()
+        };
+        assert_eq!(got().len(), 1, "{:?}", got());
+
+        let gone = json!({ "slug": "work" });
+        let gone = me.backend.call_ext("identities.delete", gone);
+        gone.await.unwrap();
+        assert_eq!(got(), [""; 0]);
+        assert!(matches!(
+            ann.node.transfer(&id).unwrap().status,
+            Status::Cancelled { .. }
+        ));
+        until("it's still at the server", || !client.is_connected()).await;
+        let own = dir.join("me/state/identities");
+        assert_eq!(std::fs::read_dir(&own).unwrap().count(), 0);
+        for one in [&me, &ann] {
+            one.shutdown();
+        }
+        // If that was cut short, it's done at the next start.
+        drop((me, work));
+        let list = dir.join("me/state").join(IDENTITIES_FILE);
+        let mut all: Value = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+        all["deleted"] = json!(["work"]);
+        std::fs::write(&list, all.to_string()).unwrap();
+        std::fs::write(own.join("work.key"), "left").unwrap();
+        std::fs::create_dir_all(own.join("work/state")).unwrap();
+        whole(&dir.join("me"), &url).await.shutdown();
+        assert_eq!(std::fs::read_dir(&own).unwrap().count(), 0);
+        let all = std::fs::read_to_string(&list).unwrap();
+        assert!(!all.contains("deleted"), "{all}");
+    }
+
+    /// Whoever uses someone's code is who that one hears from.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn who_uses_a_code_is_who_sends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, dir) = (a_server().await, dir.path());
+        let me = whole(&dir.join("me"), &url).await;
+        let bob = whole(&dir.join("bob"), &url).await;
+        let work = new_work(&me).await;
+        let file = dir.join("file");
+        std::fs::write(&file, "file").unwrap();
+        let code = bob.backend.code_create(None).await.unwrap().code;
+        let what = json!({ "to": code, "from_identity": "work", "paths": [&file] });
+        let what = serde_json::from_value(what).unwrap();
+        let id = me.backend.send_as(what).await.unwrap();
+        until("no offer", || bob.node.transfer(&id).is_some()).await;
+        assert_eq!(bob.node.transfer(&id).unwrap().peer, work.peer_id());
+        let verified = |node: &Node, who| {
+            let all = node.peers().into_iter();
+            all.filter(|p| p.peer == Some(who)).any(|p| p.verified)
+        };
+        assert!(verified(&bob.node, work.peer_id()));
+        // To me he's one of my contacts, and that's what I am to him.
+        assert!(verified(&me.node, bob.node.peer_id()));
+        let again = json!({ "to": bob.node.peer_id(), "paths": [&file] });
+        let again = serde_json::from_value(again).unwrap();
+        let again = me.backend.send_as(again).await.unwrap();
+        assert!(work.transfer(&again).is_some());
+        for one in [&me, &bob] {
+            one.shutdown();
+        }
+    }
+
+    /// Whichever is the default, all have the same contacts, and each is
+    /// reached where it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_default_keeps_all_contacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, dir) = (a_server().await, dir.path());
+        let of = |node: &Node, who| node.peers().into_iter().find(|p| p.peer == Some(who));
+        let [ann, bob, zoe] = [(); 3].map(|_| Identity::generate().peer_id());
+        let at = Address::new("tcp://10.1.2.3:4").unwrap();
+        let port = |node: &Node| {
+            let all = node.listen_addresses();
+            all.into_iter().find(|a| a.scheme() == "tcp").unwrap()
+        };
+
+        let me = whole(dir, &url).await;
+        let work = new_work(&me).await;
+        let ports = [&me.node, &work].map(port);
+        let known = |p: &mut PeerEntry| (p.verified, p.addresses) = (true, vec![at.clone()]);
+        me.node.set_peer(ann, known).unwrap();
+        // They only ever met Work, one of them without the user knowing.
+        work.set_peer(bob, |p| p.verified = true).unwrap();
+        work.set_peer(zoe, |p| p.last_seen = 1).unwrap();
+        for _ in 0..2 {
+            let default = json!({ "slug": "work" });
+            let default = me.backend.call_ext("identities.set_default", default);
+            default.await.unwrap();
+        }
+        // Until FileShare starts again, it's the same for everything.
+        let file = dir.join("file");
+        std::fs::write(&file, "file").unwrap();
+        let what = json!({ "to": ann, "paths": [&file] });
+        let what = serde_json::from_value(what).unwrap();
+        let sent = me.backend.send_as(what).await.unwrap();
+        assert!(me.node.transfer(&sent).is_some());
+        let as_work = work.peer_id();
+        me.shutdown();
+        for which in ["work", "default"] {
+            let own = transfers_of(&dir.join("state"), which);
+            assert!(own.join("closed").exists(), "{which} didn't save");
+        }
+        drop((me, work));
+
+        let me = whole(dir, &url).await;
+        assert_eq!(me.node.peer_id(), as_work);
+        let old = me.others.running("default").unwrap();
+        assert_eq!([&old, &me.node].map(port), ports);
+        let all = me.backend.peers_list().await.unwrap();
+        assert_eq!(all.len(), 3);
+        for node in [&me.node, &old] {
+            let ann = of(node, ann).unwrap();
+            assert!(ann.verified && ann.addresses.contains(&at));
+        }
+        let bob = of(&me.node, bob).unwrap();
+        assert!(bob.verified && bob.preferred_identity.as_deref() == Some("work"));
+        assert!(of(&me.node, zoe).unwrap().is_stranger() && of(&old, zoe).is_none());
+        // It's taken over once: whom I remove stays away.
+        me.backend.peers_remove(zoe).await.unwrap();
+        me.shutdown();
+        drop((me, old));
+        let me = whole(dir, &url).await;
+        assert!(of(&me.node, zoe).is_none());
+        me.shutdown();
     }
 
     /// FileShare, as it starts with this folder.
@@ -1091,7 +1339,7 @@ mod tests {
         std::fs::remove_file(&list).unwrap();
         std::fs::create_dir(&list).unwrap();
         assert!(mgr.create(Some("home".into()), "Home".into()).is_err());
-        assert!(mgr.delete("work".into()).is_err());
+        assert!(mgr.delete("work".into()).await.is_err());
         assert!(mgr.rename("work".into(), "Other".into()).is_err());
         assert!(mgr.set_default("work".into()).is_err());
         assert_eq!((mgr.has("home"), mgr.has("work")), (None, Some(work)));
@@ -1101,7 +1349,7 @@ mod tests {
 
         // The power goes out right after it was taken off the list.
         let old = std::fs::read(&key).unwrap();
-        mgr.delete("work".into()).unwrap();
+        mgr.delete("work".into()).await.unwrap();
         assert!(!key.exists());
         std::fs::write(&key, old).unwrap();
         let sent = state.join("identities/work/state/transfers/1");

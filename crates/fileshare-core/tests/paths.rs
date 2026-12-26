@@ -545,7 +545,7 @@ async fn a_lost_connection_is_made_again_at_once() {
     let line = Net::new(40_000);
     let hole = Arc::new(Hole::default());
     let nets = [("lan", vec![("eth", line.clone())])];
-    let p = sending_with(&nets, 1_500_000, 16 * 1024, &[hole.clone()]).await;
+    let p = sending_with(&nets, 1_500_000, 16 * 1024, std::slice::from_ref(&hole)).await;
     for (node, other) in [(&p.a, &p.b), (&p.b, &p.a)] {
         let nowhere = Address::new("hole://there").unwrap();
         node.set_peer(other.peer_id(), |e| e.addresses.push(nowhere))

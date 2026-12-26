@@ -633,7 +633,15 @@ async fn fsh_finds_the_one_that_runs() {
     let runs = fsh(&["daemon", "status"]).await;
     assert_eq!(runs.status.code(), Some(3));
     drop(lock);
-    assert!(fsh(&["status"]).await.status.success());
+    // Nobody could find it without the service, so it doesn't pretend.
+    let says = fsh(&["status"]).await;
+    let says = String::from_utf8(says.stderr).unwrap();
+    assert!(says.contains("fsh daemon start"), "{says}");
+    assert!(fsh(&["--one-shot", "status"]).await.status.success());
+    // It's someone else for a moment, but never a new device.
+    let list = state.join("identities.json");
+    std::fs::write(list, r#"{"default": "work"}"#).unwrap();
+    assert!(!fsh(&["--one-shot", "status"]).await.status.success());
 }
 
 /// A script goes on after `fsh` as if it's done only if it is.
@@ -717,7 +725,7 @@ async fn stop_and_start() {
 }
 
 /// The service says where it's reached once it's up, and that can be somewhere
-/// else each time.
+/// else each time. The user's own may be running as well.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fsh_finds_what_it_starts() {
@@ -728,28 +736,40 @@ async fn fsh_finds_what_it_starts() {
     // It starts the one next to it.
     let (fsh, service) = (bin.join("fsh"), bin.join("fileshared"));
     std::fs::copy(env!("CARGO_BIN_EXE_fsh"), &fsh).unwrap();
-    std::fs::write(&service, "#!/bin/sh\n: > \"$2/started\"; exec sleep 20\n").unwrap();
+    std::fs::write(&service, "#!/bin/sh\n: > \"$0-started\"; exec sleep 20\n").unwrap();
     std::fs::set_permissions(&service, PermissionsExt::from_mode(0o755)).unwrap();
-    let me = node(dir.path(), "me").await;
+    let up = async |name: &str, state: &Path| {
+        let lock = InstanceLock::acquire(state).unwrap();
+        let at = dir
+            .path()
+            .join(format!("{name}.sock"))
+            .display()
+            .to_string();
+        let served = serve(&node(dir.path(), name).await, &at).await;
+        lock.listens_at(&Endpoint::from_user_arg(&at));
+        (at, lock, served)
+    };
+    let _usual = up("usual", &dir.path().join("states/fileshare")).await;
     let state = dir.path().join("me");
-    let mut start = tokio::process::Command::new(&fsh);
-    start.arg("--state-dir").arg(&state);
-    start.args(["--json", "daemon", "start"]);
-    start.stdout(std::process::Stdio::piped());
-    let start = start.spawn().unwrap();
-    until("it's started", || state.join("started").exists()).await;
-
-    let lock = InstanceLock::acquire(&state).unwrap();
-    let at = Endpoint::from_user_arg(&socket(dir.path()));
-    let (_stop, stopped) = watch::channel(false);
-    let backend = Arc::new(EmbeddedBackend::new(me));
-    let server = IpcServer::bind(at.clone(), backend).await.unwrap();
-    tokio::spawn(server.serve(stopped));
-    lock.listens_at(&at);
-    let out = start.wait_with_output().await.unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let said: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(said["endpoint"], at.to_string());
-    let pid = said["pid"].to_string();
-    let _ = std::process::Command::new("kill").arg(pid).status();
+    let config = dir.path().join("other.toml");
+    std::fs::write(&config, format!("[node]\nstate_dir = {state:?}")).unwrap();
+    let ways = [("--state-dir", &state), ("--config", &config)];
+    for (i, (how, what)) in ways.into_iter().enumerate() {
+        let mut start = tokio::process::Command::new(&fsh);
+        start.env("XDG_STATE_HOME", dir.path().join("states"));
+        start.env("XDG_CONFIG_HOME", dir.path().join("none"));
+        start.args(["--json", "daemon", "start"]).arg(how).arg(what);
+        start.stdout(std::process::Stdio::piped());
+        let start = start.spawn().unwrap();
+        let started = bin.join("fileshared-started");
+        until("it's started", || started.exists()).await;
+        std::fs::remove_file(started).unwrap();
+        let (at, _lock, _served) = up(&format!("me{i}"), &state).await;
+        let out = start.wait_with_output().await.unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let said: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(said["endpoint"], at);
+        let pid = said["pid"].to_string();
+        let _ = std::process::Command::new("kill").arg(pid).status();
+    }
 }

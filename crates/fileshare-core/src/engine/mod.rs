@@ -71,7 +71,7 @@ use crate::{
     retry::Backoff,
     sealed,
     store::{
-        Bitmap, FilePriority, FsStore, Partial, PeerEntry, PendingSend, RateLimits, Stamp,
+        Bitmap, FilePriority, FsStore, Partial, PeerEntry, PendingSend, Picked, RateLimits, Stamp,
         StateStore, Status, TransferRecord,
     },
     transport::{Address, Link, LinkInfo, Signals, Transport, TransportSet},
@@ -674,6 +674,14 @@ impl Prep {
         }
     }
 
+    /// When to look at all of it again, as that came to nothing. It may be a lot,
+    /// and for days.
+    fn next_look(&mut self) -> Instant {
+        let gap = Duration::from_secs(5 << self.tries.min(7));
+        self.tries += 1;
+        Instant::now() + gap.min(Duration::from_secs(600))
+    }
+
     /// Nothing comes of it, unless the user tries again.
     fn fail(&mut self, reason: String) {
         self.pending.failed = Some(reason.clone());
@@ -737,6 +745,8 @@ const TOLD_PING: u64 = 1 << 62;
 /// waiting, and remembered.
 const MAX_STRANGERS: usize = 64;
 const MAX_STRANGERS_KNOWN: usize = 256;
+/// Of one device. The oldest are forgotten.
+const MAX_ADDRESSES: usize = 32;
 /// How much the offers of a device that the user knows take while they wait for
 /// an answer: tens of thousands of them. Each has more to it than its list.
 const MAX_WAITING_OFFERS: usize = if cfg!(test) { 4 << 20 } else { 256 << 20 };
@@ -1254,6 +1264,37 @@ impl Node {
         st.preparing.clear();
     }
 
+    /// End all that's still going, as its user would, before this identity is
+    /// deleted: whoever is there hears of it, and nothing half-received is left.
+    /// Not longer than a few seconds, though.
+    pub async fn cancel_all(&self) {
+        let ids: Vec<_> = {
+            let st = self.inner.st.lock().unwrap();
+            let going = st.transfers.going();
+            let going = going.filter(|t| !t.rec.status.is_terminal());
+            let going = going.map(|t| t.rec.id);
+            going.chain(st.preparing.keys().copied()).collect()
+        };
+        for id in &ids {
+            let _ = self.cancel(*id, "cancelled by user");
+        }
+        let is_done = |id: &TransferId| {
+            let mut st = self.inner.st.lock().unwrap();
+            let Some(t) = st.transfers.get_mut(id) else {
+                return !self.made(id).exists();
+            };
+            let left = self.left(t).dirs.iter().any(|dir| dir.exists());
+            let (peer, owes) = (t.rec.peer, t.rec.notify_pending);
+            !left && !(owes && !st.sessions(&peer).is_empty())
+        };
+        let done = async {
+            while !ids.iter().all(is_done) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), done).await;
+    }
+
     fn emit(&self, e: Event) {
         let shown = self.inner.shown.read().unwrap();
         let _ = self.inner.events.send(e.of(|id| shown.first(id)));
@@ -1314,7 +1355,7 @@ impl Node {
         // The latest first: those it no longer has are the ones to forget.
         e.addresses.retain(|a| !rec.addresses.contains(a));
         e.addresses.splice(0..0, rec.addresses.iter().cloned());
-        e.addresses.truncate(32);
+        e.addresses.truncate(MAX_ADDRESSES);
         if before != known(e) {
             let _ = self.save_peers(&mut st);
             drop(st);
@@ -1347,8 +1388,16 @@ impl Node {
     /// Update the user's trust settings for a peer. An error means that they
     /// count, but aren't saved yet.
     pub fn set_peer(&self, peer: PeerId, f: impl FnOnce(&mut PeerEntry)) -> Result<()> {
+        self.change_peer(peer, true, f)
+    }
+
+    /// If it's not known, only `make` makes an entry for it.
+    fn change_peer(&self, peer: PeerId, make: bool, f: impl FnOnce(&mut PeerEntry)) -> Result<()> {
         let mut st = self.inner.st.lock().unwrap();
         let new = !st.peers.contains_key(&peer);
+        if new && !make {
+            return Ok(());
+        }
         let e = st.peers.entry(peer).or_insert_with(|| PeerEntry {
             peer: Some(peer),
             ..Default::default()
@@ -1425,16 +1474,19 @@ impl Node {
     }
 
     /// Another identity of the same user has this contact, or doesn't: what was
-    /// decided there counts here as well. Whom it doesn't have is a stranger.
+    /// decided there counts here as well, also before they've met this one. Whom
+    /// it doesn't have is a stranger.
     pub fn follow_contact(&self, peer: PeerId, theirs: Option<PeerEntry>) -> Result<()> {
+        let known = theirs.as_ref().is_some_and(|p| !p.is_stranger());
         let is = theirs.unwrap_or_default();
         if is.blocked && !self.is_blocked(&peer) {
             self.block_peer(peer, true)?;
         }
-        if !self.inner.st.lock().unwrap().peers.contains_key(&peer) {
-            return Ok(());
-        }
-        self.set_peer(peer, |e| {
+        self.change_peer(peer, known, |e| {
+            let new = is.addresses.iter().filter(|a| !e.addresses.contains(a));
+            let new: Vec<_> = new.cloned().collect();
+            e.addresses.extend(new);
+            e.addresses.truncate(MAX_ADDRESSES);
             if is.nickname || e.nickname || e.name.is_none() {
                 e.name = is.name;
             }
@@ -2308,11 +2360,21 @@ impl Node {
         }
         // Look for a replacement soon.
         st.widen.remove(&peer);
+        let away = !st.sessions.contains_key(&peer);
+        let waits = |t: &&Transfer| away && t.rec.peer == peer && t.rec.status == Status::Active;
+        let wait: Vec<_> = st
+            .transfers
+            .going()
+            .filter(waits)
+            .map(|t| t.rec.id)
+            .collect();
         drop(st);
         self.inner.wake.notify_one();
         tracing::debug!("session {sid} to {peer:?} down: {reason}");
         self.emit(Event::SessionDown { peer, reason });
         self.pump_peer(&peer);
+        // They have no path now.
+        wait.iter().for_each(|id| self.emit_update(id));
     }
 
     // ----- message handling -------------------------------------------------
@@ -2668,7 +2730,9 @@ impl Node {
             let open = t.rec.status == Status::Offered;
             match reply {
                 OfferReply::Pending => {
-                    t.asked = open;
+                    if open && !std::mem::replace(&mut t.rec.asked, true) {
+                        t.touch(self.inner.store.as_ref());
+                    }
                     return open;
                 }
                 // Also after a cancel here, which may have come too late.
@@ -3252,7 +3316,15 @@ impl Node {
                 }
             }
             Missing::Picked(path, pending) => match reads(&path) {
-                Ok(()) => self.is_the_same(&pending),
+                Ok(()) => {
+                    let same = self.is_the_same(&pending);
+                    let mut st = self.inner.st.lock().unwrap();
+                    if let Some(p) = st.preparing.get_mut(&id).filter(|_| same != Ok(true)) {
+                        let next = p.next_look();
+                        p.waits.iter_mut().for_each(|w| w.look_at = Some(next));
+                    }
+                    same
+                }
                 Err(_) => Ok(false),
             },
         };
@@ -4724,6 +4796,7 @@ impl Node {
             failed: None,
             had: None,
             paused: false,
+            anyway: false,
         }
     }
 
@@ -4747,13 +4820,8 @@ impl Node {
                 "You blocked this device: unblock it to send to it.".into(),
             ));
         }
-        let (paths, had) = (pending.paths.clone(), pending.had);
+        let (paths, had, anyway) = (pending.paths.clone(), pending.had, pending.anyway);
         let node = self.clone();
-        let anyway = listed.is_some_and(|progress| {
-            let mut st = self.inner.st.lock().unwrap();
-            st.prep(&pending.id, progress)
-                .is_some_and(|p| p.ahead.anyway)
-        });
         let (paths, files, ahead) = tokio::task::spawn_blocking(move || -> Result<_> {
             let mut out = Vec::with_capacity(paths.len());
             for p in paths {
@@ -4845,22 +4913,44 @@ impl Node {
         done
     }
 
+    /// How they can take the files. They're being connected meanwhile, and say
+    /// it then: with much to read that's worth waiting for.
+    async fn how_to_cut(
+        &self,
+        id: &TransferId,
+        progress: &Arc<manifest::HashProgress>,
+    ) -> Result<How> {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            {
+                let mut st = self.inner.st.lock().unwrap();
+                let p = st.prep(id, progress).ok_or_else(stopped)?;
+                let (peer, sizes) = (p.pending.peer, p.files.iter().map(|f| f.2));
+                let (all, largest) = (sizes.clone().sum(), sizes.max().unwrap_or(0));
+                let knows = st.peers.get(&peer).is_some_and(|p| p.cuts);
+                let said = knows || st.sessions(&peer).iter().any(|s| s.feats.has(FEAT_KNOWN));
+                if said || cdc::is_small(all) || Instant::now() > until {
+                    let how = self.inner.cfg.cut.for_whom(knows, largest);
+                    return how.fits(largest).then_some(how).ok_or_else(|| {
+                        Error::Other("One of the files is too large to be sent.".into())
+                    });
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     async fn hash_and_offer(
         &self,
         tid: TransferId,
         progress: &Arc<manifest::HashProgress>,
     ) -> Result<()> {
         let modules = self.change_first(tid, progress).await?;
-        let (pending, sources, how) = {
+        let how = self.how_to_cut(&tid, progress).await?;
+        let (pending, sources) = {
             let mut st = self.inner.st.lock().unwrap();
-            let peer = st.prep(&tid, progress).ok_or_else(stopped)?.pending.peer;
-            let knows = st.peers.get(&peer).is_some_and(|p| p.cuts);
-            let how = match self.inner.cfg.cut {
-                How::BySize if !knows => How::Old,
-                how => how,
-            };
-            let p = &st.preparing[&tid];
-            (p.pending.clone(), p.sources.clone(), how)
+            let p = st.prep(&tid, progress).ok_or_else(stopped)?;
+            (p.pending.clone(), p.sources.clone())
         };
         let peer = pending.peer;
         let id = self.inner.identity.clone();
@@ -4931,6 +5021,10 @@ impl Node {
             created_at: pending.created_at,
             modules,
             made: Some(self.made(&tid)).filter(|d| d.exists()),
+            picked: Some(Picked {
+                paths: pending.paths.clone(),
+                modules: pending.modules.clone(),
+            }),
             next,
             ..TransferRecord::incoming(&m)
         };
@@ -5053,15 +5147,13 @@ impl Node {
                     };
                     let reason = format!("{e}. Nothing was sent yet. Paused: it goes on by itself once that's over.{resume}");
                     // It may be readable, but not all of it.
-                    let wait =
-                        Duration::from_secs(5 << p.tries.min(7)).min(Duration::from_secs(600));
-                    p.tries += 1;
+                    let next = p.next_look();
                     // Then all of them are read again.
                     p.progress = Arc::default();
                     p.waits = Some(Wait {
                         path: Some(path),
                         why: Some(reason.clone()),
-                        look_at: Some(Instant::now() + wait),
+                        look_at: Some(next),
                     });
                     reason
                 }
@@ -5163,27 +5255,34 @@ impl Node {
         let mut st = self.inner.st.lock().unwrap();
         let p = st.preparing.get_mut(id)?;
         let over = matches!(p.status, Status::Failed { .. } | Status::Cancelled { .. });
+        // By itself it doesn't end what its user paused.
+        let lacks = p.waits.as_ref().is_some_and(|w| w.path.is_some());
         let is = match waits {
-            Some(_) => !over && p.waits.is_some(),
+            Some(true) => !over && p.waits.is_some(),
+            Some(false) => !over && lacks,
             None => over,
         };
         if !is {
             return None;
         }
         let (tries, told) = (p.tries, p.told.take());
-        let anyway = waits == Some(true) && p.waits.as_ref().is_some_and(|w| w.path.is_some());
+        let anyway = !over && (p.pending.anyway || waits == Some(true) && lacks);
         let had = p.pending.had.filter(|_| !over);
         *p = Prep::new(PendingSend {
             failed: None,
             paused: false,
             had,
+            anyway,
             ..p.pending.clone()
         });
         // The user may know that by now.
         if waits == Some(false) {
             (p.tries, p.told) = (tries, told);
         }
-        p.ahead.anyway = anyway;
+        // What its user said stays said.
+        if let Err(e) = self.inner.store.save_pending_send(&p.pending) {
+            tracing::warn!("noting that {id} goes on: {e}");
+        }
         Some(p.pending.clone())
     }
 
@@ -6380,15 +6479,27 @@ impl Node {
         let Some((peer, paths, how)) = self.picked_for(&id)? else {
             return self.retry(id).map(|()| id);
         };
-        let new = self.start_send(peer, paths, how).await?;
+        let new = self.start_send(peer, paths, how).await;
+        if new.is_err() {
+            self.with(&self.now(id), |t| t.again = false);
+        }
+        let new = new?;
         let _ = self.remove(id);
         Ok(new)
     }
 
-    /// What was sent with one that's over, and nobody failed at.
+    /// What was sent with one that's over, and nobody failed at. Only for one:
+    /// it takes a while to list that, and nobody wants it twice.
     fn picked_for(&self, id: &TransferId) -> Result<Option<(PeerId, Vec<PathBuf>, SendOptions)>> {
-        let st = self.inner.st.lock().unwrap();
-        let Some(Transfer { rec, manifest, .. }) = st.transfers.get(&self.now(*id)) else {
+        let mut st = self.inner.st.lock().unwrap();
+        let t = st.transfers.get_mut(&self.now(*id));
+        let Some(Transfer {
+            rec,
+            manifest,
+            again,
+            ..
+        }) = t
+        else {
             return Ok(None);
         };
         let ended = matches!(
@@ -6398,17 +6509,25 @@ impl Node {
         if rec.role != Role::Sender || !ended {
             return Ok(None);
         }
+        // An older version only noted what became of it.
+        let whole = rec.before.is_none() && rec.next.is_none();
+        let as_it_was = whole && rec.made.is_none() && rec.modules.is_empty();
+        let picks = || Picked {
+            paths: picks(manifest, &rec.sources),
+            modules: Some(Vec::new()),
+        };
+        let picked = rec.picked.clone().or_else(|| as_it_was.then(picks));
+        let Some(Picked { paths, modules }) = picked else {
+            let why = "It isn't known any more what was picked. Send it again.";
+            return Err(Error::Other(why.into()));
+        };
+        if std::mem::replace(again, true) {
+            return Err(Error::Other("It's being sent again already.".into()));
+        }
+        let paths = paths.into_iter().map(fsio::relocated).collect();
         let how = SendOptions {
             message: manifest.message.clone(),
-            modules: Some(rec.modules.clone()),
-        };
-        let paths = match &rec.next {
-            Some(next) => next.paths.clone(),
-            None if rec.before.is_some() => {
-                let why = "Not all that it was is known any more. Send it again.";
-                return Err(Error::Other(why.into()));
-            }
-            None => picks(manifest, &rec.sources),
+            modules,
         };
         Ok(Some((rec.peer, paths, how)))
     }
@@ -6520,7 +6639,7 @@ impl Node {
             })
             .collect();
         Some(TransferSummary {
-            unheard: t.rec.status == Status::Offered && !t.asked,
+            unheard: t.rec.status == Status::Offered && !t.rec.asked,
             id: t.shown(),
             as_of: events::now(),
             role: t.rec.role,
@@ -6997,8 +7116,8 @@ struct Transfer {
     cut: Vec<PathBuf>,
     /// How far that check has got: (progress, bytes to check, files to check).
     check_progress: Option<(Arc<manifest::HashProgress>, u64, u32)>,
-    /// Sender: the user there is being asked.
-    asked: bool,
+    /// Sender: it's being sent once more, as a new one.
+    again: bool,
     /// Sender: finds the files of the next part.
     walk: Option<manifest::Sources>,
     /// Sender: when to prepare the next part again.
@@ -7324,7 +7443,7 @@ impl Transfer {
             held: false,
             checking: HashSet::new(),
             check_progress: None,
-            asked: false,
+            again: false,
             walk: None,
             later: None,
             place: None,

@@ -192,11 +192,7 @@ impl Manifest {
 
     /// The most chunks that a file can have.
     pub fn most_chunks(&self, file: usize) -> u64 {
-        let size = self.files[file].size;
-        match self.version {
-            PROTOCOL_VERSION => chunk_count(size, self.chunk_size),
-            version => cdc::most(version, size),
-        }
+        cdc::most(self.version, self.chunk_size, self.files[file].size)
     }
 
     /// Whether that's what it's cut into.

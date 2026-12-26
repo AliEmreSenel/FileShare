@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use fileshare_core::{
     engine::Node,
     manifest::TransferId,
-    store::{now_secs, write_atomic, Status, ENDED_FOR},
+    store::{now_secs, write_atomic, PeerEntry, Status, ENDED_FOR},
     wire::Role,
     Error, Result,
 };
@@ -124,10 +124,13 @@ async fn fetch(node: &Node, c: &RendezvousClient, cfg: &MailboxSection, held: &m
         }
     };
     for item in items {
+        let they = |p: &PeerEntry| p.peer == Some(item.from);
+        let they = node.peers().into_iter().find(they);
+        let known = they.is_some_and(|p| !p.blocked && !p.is_stranger());
         if later.contains_key(&item.mid) {
             continue;
         }
-        if item.size > cfg.max_bytes {
+        if item.size > cfg.max_bytes && known {
             // It stays there: they'll send it when both are online, or the user
             // takes larger ones.
             if large.insert(item.mid) {
@@ -140,6 +143,10 @@ async fn fetch(node: &Node, c: &RendezvousClient, cfg: &MailboxSection, held: &m
                 );
                 node.warn(item.from, message);
             }
+            continue;
+        }
+        if item.size > cfg.max_bytes {
+            let _ = c.mailbox_delete(&item.mid).await;
             continue;
         }
         let data = match c.mailbox_get(&item.mid).await {
@@ -325,6 +332,7 @@ mod tests {
         // What the server has thrown away by now is left there again.
         assert!(deposit(&node, &mine, &cfg, &mut old).await);
         assert!(!deposit(&node, &mine, &cfg, &mut old).await);
+        let sender = node;
 
         // Who can't take it now doesn't lose it.
         let start = |name: &str, most| {
@@ -355,16 +363,25 @@ mod tests {
             ..cfg.clone()
         };
         let (mut held, mut events) = (Held::default(), node.subscribe());
+        let mut told = || {
+            let all = std::iter::from_fn(|| events.try_recv().ok());
+            all.filter(|e| matches!(e, fileshare_core::engine::Event::Warning { .. }))
+                .count()
+        };
+        let known = |p: &mut PeerEntry| (p.verified, p.last_seen) = (true, 1);
+        node.set_peer(me.peer_id(), known).unwrap();
         for _ in 0..2 {
             fetch(&node, there, &small, &mut held).await;
         }
-        let told = std::iter::from_fn(|| events.try_recv().ok());
-        let told = told
-            .filter(|e| matches!(e, fileshare_core::engine::Event::Warning { .. }))
-            .count();
-        assert_eq!((count().await, told), (2, 2));
+        assert_eq!((count().await, told()), (2, 2));
         fetch(&node, there, &cfg, &mut held).await;
         assert_eq!(count().await, 0);
         assert_eq!(node.transfers().len(), 1);
+        // Of a stranger's the user hears nothing.
+        node.set_peer(me.peer_id(), |p| p.verified = false).unwrap();
+        assert!(deposit(&sender, &mine, &cfg, &mut Sent::new()).await);
+        assert_eq!(count().await, 1);
+        fetch(&node, there, &small, &mut held).await;
+        assert_eq!((count().await, told()), (0, 0));
     }
 }

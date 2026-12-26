@@ -15,7 +15,13 @@ export const isForeign = (t: Address) => t.peer_fingerprint.includes('://');
 const moduleOf = (t: Address, modules: Module[]) =>
   modules.find((p) => t.peer_fingerprint.startsWith(`${p.id}://`));
 
-export const canPause = (t: Address, modules: Module[]) => !isForeign(t) || !!moduleOf(t, modules)?.capabilities.includes('pause');
+const can = (what: 'pause' | 'retry') => (t: Address, modules: Module[]) =>
+  !isForeign(t) || !!moduleOf(t, modules)?.capabilities.includes(what);
+export const canPause = can('pause');
+export const canRetry = can('retry');
+
+/** Transfers whose files the browser is about to get. */
+export const saving = writable<ReadonlySet<string>>(new Set());
 
 /** The module through which a FileShare device is reached. */
 export const linkedBy = (peer: string, modules: Module[]) =>
@@ -37,11 +43,15 @@ export function seedOf(t: Pick<TransferSummary, 'peer' | 'peer_fingerprint'>, mo
   return linkedBy(t.peer, modules)?.view.people.find((d) => d.peers.includes(t.peer))?.to ?? t.peer;
 }
 
-/** Who's on the other end of a transfer, for people to read. */
-export function peerLabel(t: Pick<TransferSummary, 'peer_name' | 'peer_fingerprint'>, modules: Module[]): string {
+/** A device that has no name. */
+export const unnamed = (peer: string | null) => `Device ${(peer ?? '').slice(0, 6)}`;
+
+/** Who's on the other end of a transfer, for people to read: the same as in
+ * the list of people. */
+export function peerLabel(t: Pick<TransferSummary, 'peer' | 'peer_name' | 'peer_fingerprint'>, modules: Module[]): string {
   const name = t.peer_name?.trim();
   if (name) return name;
-  return isForeign(t) ? `${nameOf(t, modules)} device` : `Device ${t.peer_fingerprint.slice(0, 6)}`;
+  return isForeign(t) ? `${nameOf(t, modules)} device` : unnamed(t.peer);
 }
 
 /** The modules that change what's sent to someone, besides FileShare's own.

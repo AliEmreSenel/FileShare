@@ -1,4 +1,5 @@
 import type { Hashing, LinkInfo, TransferStatus, TransferSummary } from './types';
+import { isForeign } from './via';
 
 /** Last component of a path, for showing files by name. */
 export function baseName(path: string): string {
@@ -220,7 +221,7 @@ export function getStatusInfo(
   if (status === 'AwaitingDecision') {
     return { label: 'Needs approval', tone: 'warning', isTerminal: false, isPaused: false };
   }
-  if (status === 'Offered') {
+  if (status === 'Offered' && !pausedLocal) {
     return { label: 'Waiting for peer', tone: 'accent', isTerminal: false, isPaused: false };
   }
   if (pausedLocal && pausedRemote) {
@@ -248,10 +249,20 @@ export function missingCount(t: TransferSummary): number {
 export function describeFiles(t: TransferSummary): string {
   const count = `${fileCount(t).toLocaleString()} files`;
   const roots = [...new Set(t.files.map((f) => f.path.split(/[\\/]/)[0]))];
-  if (roots.length > 1) return t.parts ? count : `${roots[0]} and ${roots.length - 1} more`;
-  const first = roots[0] || 'files';
+  if (roots.length > 1) return t.parts ? count : `${apart(roots[0])} and ${roots.length - 1} more`;
+  const first = roots[0] ? apart(roots[0]) : 'files';
   return fileCount(t) <= 1 ? first : `${first} (${count})`;
 }
+
+/** A name as a piece of its own: one that's written from right to left would
+ * take the numbers beside it along. */
+export const apart = (name: string) => (/^[ -~]*$/.test(name) ? name : `\u2068${name}\u2069`);
+
+/** In the middle of a line. Names stay as they are. */
+export const inLine = (label: string) => label.charAt(0).toLowerCase() + label.slice(1);
+
+/** They aren't connected at the moment, though something is going. */
+export const OFFLINE = 'Not connected';
 
 /** Status of a transfer, including why it isn't moving when it isn't. */
 export function transferStatus(t: TransferSummary): StatusInfo {
@@ -279,8 +290,8 @@ export function transferStatus(t: TransferSummary): StatusInfo {
     };
   }
   if (t.paused_remote && !t.paused_local && t.remote_pause) {
-    const who = t.peer_name || 'The other device';
-    const whom = t.peer_name || 'the other device';
+    const who = t.peer_name ? apart(t.peer_name) : 'The other device';
+    const whom = t.peer_name ? apart(t.peer_name) : 'the other device';
     const why = {
       user: { label: `Paused by ${whom}`, reason: `${who} paused this transfer. It continues when they resume it.` },
       metered: {
@@ -304,6 +315,9 @@ export function transferStatus(t: TransferSummary): StatusInfo {
     }[t.remote_pause];
     const danger = t.remote_pause === 'cant_save' || t.remote_pause === 'failed';
     return { ...base, tone: danger ? 'danger' : 'warning', ...why };
+  }
+  if (t.status === 'Active' && !base.isPaused && !t.checking && t.paths.length === 0 && !isForeign(t)) {
+    return { ...base, label: OFFLINE, tone: 'warning', reason: 'Not connected right now. It goes on by itself.' };
   }
   if (t.checking && !base.isPaused) {
     const p = t.checking_progress;

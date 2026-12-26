@@ -1187,8 +1187,8 @@ async fn files_that_are_gone_after_a_restart_are_waited_for() {
 async fn preparing_waits_for_a_file_that_cant_be_read() {
     use std::os::unix::fs::PermissionsExt;
     for goes_on in [false, true] {
-        let sizes = [("locked.bin", 1000), ("ok.bin", 1000)];
-        let (_n, _d, a, b, src, mut files) = setup(&sizes).await;
+        let sizes = [("locked.bin", 1000), ("ok.bin", 3_000_000)];
+        let (net, disc, mut a, b, src, mut files) = setup(&sizes).await;
         let locked = src.join("locked.bin");
         let set = |mode| std::fs::set_permissions(&locked, PermissionsExt::from_mode(mode));
         set(0).unwrap();
@@ -1207,6 +1207,8 @@ async fn preparing_waits_for_a_file_that_cant_be_read() {
         if goes_on {
             a.node.resume(id).unwrap();
             files.remove(0);
+            // It was said once, whatever happens then.
+            a.restart(&net, &disc).await;
         } else {
             set(0o644).unwrap();
         }

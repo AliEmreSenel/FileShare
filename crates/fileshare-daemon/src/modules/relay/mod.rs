@@ -15,8 +15,8 @@ mod serve;
 
 use super::discovery::LanHandle;
 use crate::{
-    config::{DaemonConfig, RelayServe},
-    module::{Module, NodeSlot, Setup},
+    config::{DaemonConfig, RelaySection, RelayServe},
+    module::{Module, NodeSlot, OthersSlot, Setup},
 };
 use async_trait::async_trait;
 use fileshare_core::{engine::Node, id::PeerId, store::now_secs, Identity};
@@ -35,7 +35,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::{Arc, RwLock, Weak},
 };
 
 /// Serving as a relay for others (`relay.serve`), using other people's
@@ -82,6 +82,7 @@ impl Module for Relay {
             serving: Some(status.clone()),
             node: setup.node.clone(),
             lan: lan.clone(),
+            others: setup.others.clone(),
         };
         setup.methods("relay.", Arc::new(methods));
         if let Some(pool) = pool {
@@ -91,15 +92,13 @@ impl Module for Relay {
     }
 }
 
-/// Parse configured passes, keeping valid ones issued to `identity` or common passes (`subject: None`).
-pub fn parse_passes(raw: &[String], identity: &Identity) -> Vec<SignedRelayPass> {
-    let me = identity.peer_id();
+/// Parse configured passes, keeping valid ones issued to one that `is_me`, and
+/// common ones (`subject: None`).
+pub fn parse_passes(raw: &[String], is_me: impl Fn(&PeerId) -> bool) -> Vec<SignedRelayPass> {
     raw.iter()
         .filter_map(|s| match s.parse::<SignedRelayPass>() {
-            Ok(p) if p.body.subject.is_some_and(|sub| sub != me) => {
-                tracing::warn!(issuer = %p.body.issuer, "ignoring relay pass issued to another device");
-                None
-            }
+            // Another identity's, if anyone's.
+            Ok(p) if p.body.subject.is_some_and(|sub| !is_me(&sub)) => None,
             Ok(p) if p.verify_signature().is_err() => {
                 tracing::warn!(issuer = %p.body.issuer, "ignoring relay pass with a bad signature");
                 None
@@ -243,6 +242,49 @@ struct RelayMethods {
     serving: Option<find::ServeStatus>,
     node: NodeSlot,
     lan: Option<LanHandle>,
+    others: OthersSlot,
+}
+
+/// The settings of another identity have changed. ([`RelayMethods`] does this
+/// for the default one.)
+pub fn follow(pool: &RelayPool, node: &Node, was: &RelaySection, now: &RelaySection) {
+    let missing = |all: &[String], from: &[String]| -> Vec<String> {
+        all.iter().filter(|s| !from.contains(s)).cloned().collect()
+    };
+    let gone = missing(&was.use_relays, &now.use_relays);
+    let new = missing(&now.use_relays, &was.use_relays);
+    let passes = parse_passes(&now.passes, |who| *who == node.peer_id());
+    let passes = (was.passes != now.passes).then_some(passes);
+    if passes.is_none() && gone.is_empty() && new.is_empty() {
+        return;
+    }
+    let (pool, node) = (pool.clone(), node.clone());
+    tokio::spawn(async move {
+        if let Some(passes) = passes {
+            pool.set_passes(passes).await;
+        }
+        for (url, pin) in new.iter().filter_map(|s| parse_relay_spec(s).ok()) {
+            if let Ok(client) = pool.add_home(&url, pin) {
+                node.add_advertised_address(pool.address_via(&client));
+            }
+        }
+        for (url, pin) in gone.iter().filter_map(|s| parse_relay_spec(s).ok()) {
+            pool.remove(&url, pin);
+            if !pool.has_home(&url, None) {
+                unadvertise(&node, &norm_relay_key(&url));
+            }
+        }
+        node.announce().await;
+    });
+}
+
+/// It's no longer reached through this relay.
+fn unadvertise(node: &Node, key: &str) {
+    for addr in node.listen_addresses() {
+        if RelayTarget::parse(&addr).is_ok_and(|t| norm_relay_key(&t.ws_url()) == key) {
+            node.remove_advertised_address(&addr);
+        }
+    }
 }
 
 impl RelayMethods {
@@ -253,15 +295,26 @@ impl RelayMethods {
             .unwrap_or_default()
     }
 
+    /// Those of all the user's identities.
     fn passes(&self) -> Vec<SignedRelayPass> {
-        parse_passes(&self.cfg.read().unwrap().relay.passes, &self.identity)
+        let all = self.cfg.read().unwrap().relay.passes.clone();
+        parse_passes(&all, |who| self.is_me(who))
+    }
+
+    fn is_me(&self, who: &PeerId) -> bool {
+        let others = self.others.get().and_then(Weak::upgrade);
+        *who == self.identity.peer_id() || others.is_some_and(|all| all.is_me(who))
     }
 
     fn update_cfg<F, R>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&mut DaemonConfig) -> std::result::Result<R, IpcError>,
     {
-        DaemonConfig::change(&self.cfg, self.path.as_deref(), None, f)
+        let done = DaemonConfig::change(&self.cfg, self.path.as_deref(), None, f)?;
+        if let Some(others) = self.others.get().and_then(Weak::upgrade) {
+            others.apply_settings();
+        }
+        Ok(done)
     }
 
     /// Takes `pass` out, and puts it at the end if it's to be there. The others
@@ -273,9 +326,11 @@ impl RelayMethods {
             all.extend(there.then(|| pass.to_string()));
             Ok(())
         })?;
-        let now = self.passes();
+        let mut now = self.passes();
         let count = now.len();
         if let Some(pool) = &self.pool {
+            let me = self.identity.peer_id();
+            now.retain(|p| p.body.subject.is_none_or(|who| who == me));
             pool.set_passes(now).await;
         }
         Ok(count)
@@ -529,20 +584,11 @@ impl RelayMethods {
         self.forget_relays(before);
         if let (Some(pool), Some(client), Some(node)) = (&self.pool, client, self.node.get()) {
             // With the relay's old key, maybe.
-            self.unadvertise(node, &key);
+            unadvertise(node, &key);
             node.add_advertised_address(pool.address_via(&client));
             node.announce().await;
         }
         Ok(json!({ "spec": normalized_spec, "url": url, "peer_id": pin }))
-    }
-
-    /// We're no longer reached through this relay.
-    fn unadvertise(&self, node: &Node, key: &str) {
-        for addr in node.listen_addresses() {
-            if RelayTarget::parse(&addr).is_ok_and(|t| norm_relay_key(&t.ws_url()) == key) {
-                node.remove_advertised_address(&addr);
-            }
-        }
     }
 
     /// These are no longer in the settings.
@@ -567,7 +613,7 @@ impl RelayMethods {
         // It may also be a server in the settings, or one that was found.
         let used = self.pool.as_ref().is_some_and(|p| p.has_home(&url, None));
         if let Some(node) = self.node.get().filter(|_| !used) {
-            self.unadvertise(node, &key);
+            unadvertise(node, &key);
             node.announce().await;
         }
         Ok(json!({ "removed": removed }))
@@ -615,7 +661,7 @@ impl RelayMethods {
             .parse()
             .map_err(|e| IpcError::InvalidParams(format!("{e}")))?;
         if let Some(sub) = pass.body.subject {
-            if sub != self.identity.peer_id() {
+            if !self.is_me(&sub) {
                 return Err(IpcError::InvalidParams(format!(
                     "this pass is for device {sub}, not this one ({})",
                     self.identity.peer_id()
@@ -721,6 +767,7 @@ mod tests {
             serving: None,
             node: NodeSlot::default(),
             lan: None,
+            others: OthersSlot::default(),
         };
         let holder_methods = methods(
             Arc::new(RwLock::new(DaemonConfig::default())),

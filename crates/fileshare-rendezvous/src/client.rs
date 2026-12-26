@@ -952,7 +952,14 @@ impl RendezvousClient {
         })
     }
 
-    async fn connection_loop(self, mut active_task: tokio::task::JoinHandle<()>, mut epoch: u64) {
+    async fn connection_loop(self, active_task: tokio::task::JoinHandle<()>, epoch: u64) {
+        self.reconnect(active_task, epoch).await;
+        // It may have been let in just as it was shut down.
+        self.cleanup_session_state();
+    }
+
+    /// Until it's shut down.
+    async fn reconnect(&self, mut active_task: tokio::task::JoinHandle<()>, mut epoch: u64) {
         let mut backoff = Backoff::new(self.inner.cfg.reconnect_base, self.inner.cfg.reconnect_max);
         let mut shut = self.inner.shutdown.subscribe();
 
@@ -977,7 +984,11 @@ impl RendezvousClient {
                     _ = self.inner.hurry.notified() => {}
                     _ = shut.wait_for(|s| *s) => return,
                 }
-                match self.open_and_auth_session().await {
+                let session = tokio::select! {
+                    session = self.open_and_auth_session() => session,
+                    _ = shut.wait_for(|s| *s) => return,
+                };
+                match session {
                     Ok(sess) => {
                         epoch += 1;
                         active_task = self.spawn_session_tasks(sess, epoch);

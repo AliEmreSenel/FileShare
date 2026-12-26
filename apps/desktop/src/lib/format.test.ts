@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  apart, OFFLINE,
   hashingPct, hashingText,
   classifyFileType,
   computeEtaSeconds,
@@ -137,10 +138,10 @@ describe('transferStatus', () => {
 
   it('says why the other device paused', () => {
     const named = { ...base, peer_name: 'Ada', paused_remote: true };
-    expect(transferStatus({ ...named, remote_pause: 'metered' })).toMatchObject({ label: 'Ada is waiting for Wi-Fi', isPaused: true });
+    expect(transferStatus({ ...named, remote_pause: 'metered' })).toMatchObject({ label: `${apart('Ada')} is waiting for Wi-Fi`, isPaused: true });
     expect(transferStatus({ ...named, remote_pause: 'cant_save' })).toMatchObject({ tone: 'danger', isPaused: true });
     expect(transferStatus({ ...base, paused_remote: true, remote_pause: 'user' }).label).toBe('Paused by the other device');
-    expect(transferStatus({ ...named, remote_pause: 'failed' })).toMatchObject({ label: 'Failed on Ada', tone: 'danger', isPaused: true });
+    expect(transferStatus({ ...named, remote_pause: 'failed' })).toMatchObject({ label: `Failed on ${apart('Ada')}`, tone: 'danger', isPaused: true });
     // Older peers don't say why.
     expect(transferStatus({ ...named }).label).toBe('Paused by peer');
   });
@@ -168,17 +169,27 @@ describe('transferStatus', () => {
     expect(s.reason).toContain('25%');
   });
 
+  it('says that they are away, and that a pause is one', () => {
+    const path = { transport: 'quic' } as unknown as TransferSummary['paths'][0];
+    expect(transferStatus({ ...base, paths: [] }).label).toBe(OFFLINE);
+    expect(transferStatus({ ...base, paths: [path] }).label).not.toBe(OFFLINE);
+    expect(transferStatus({ ...base, paths: [], peer_fingerprint: 'mail://a' }).label).not.toBe(OFFLINE);
+    expect(transferStatus({ ...base, paths: [], paused_local: true }).isPaused).toBe(true);
+    expect(transferStatus({ ...base, status: 'Offered', paused_local: true }).isPaused).toBe(true);
+  });
+
   it('keeps finished states as they are', () => {
     expect(transferStatus({ ...base, status: 'Completed', waiting_for_unmetered: true }).label).toBe('Completed');
   });
 
   it('counts all files of a transfer, not only those it is at', () => {
+    const trip = apart('trip');
     const files = ['trip/a.jpg', 'trip/b.jpg'].map((path, index) => ({ path, index }));
     const t = { ...base, files } as TransferSummary;
-    expect(describeFiles(t)).toBe('trip (2 files)');
-    expect(describeFiles({ ...t, files: t.files.slice(1) })).toBe('trip');
+    expect(describeFiles(t)).toBe(`${trip} (2 files)`);
+    expect(describeFiles({ ...t, files: t.files.slice(1) })).toBe(trip);
     const parts = { files: 10_000_000, done: 5, failed: 2, gone: 1, which: [] };
-    expect(describeFiles({ ...t, files: t.files.slice(1), parts })).toBe(`trip (${(10_000_000).toLocaleString()} files)`);
+    expect(describeFiles({ ...t, files: t.files.slice(1), parts })).toBe(`${trip} (${(10_000_000).toLocaleString()} files)`);
     expect([missingCount(t), missingCount({ ...t, parts })]).toEqual([0, 3]);
   });
 

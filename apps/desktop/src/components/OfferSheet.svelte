@@ -102,6 +102,10 @@
     {count.toLocaleString()} {count === 1 ? 'file' : 'files'} · {formatBytes(offer.bytes_total)}
     {#if !deciding}· {info.label}{/if}
   </h3>
+  <!-- What's below says these two. -->
+  {#if info.reason && !offer.paused_reason && !offer.preparing}
+    <p class="hint" class:bad={info.tone === 'danger'}>{info.reason}</p>
+  {/if}
   {#if offer.parts}
     <p class="hint">
       {#if deciding}

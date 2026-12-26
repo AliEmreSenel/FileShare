@@ -956,6 +956,23 @@ async fn start_while_server_offline_then_connects() {
     server.stop().await;
 }
 
+/// Whatever it's doing when it's shut down: nothing is left of it after that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn it_ends_while_it_connects() {
+    let server = ServerGuard::start(HubConfig::default()).await;
+    let mut all = Vec::new();
+    for n in 0..200 {
+        let cfg = ClientConfig::new(server.ws_url());
+        let client = RendezvousClient::start(cfg, Identity::generate()).unwrap();
+        tokio::time::sleep(Duration::from_micros(25 * n)).await;
+        client.shutdown();
+        all.push(client);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(all.iter().filter(|c| c.is_connected()).count(), 0);
+    server.stop().await;
+}
+
 /// A scanned code opens the app or wakes the phone, so it's asked for before
 /// there's a connection, or over one that died while nobody looked.
 #[tokio::test]

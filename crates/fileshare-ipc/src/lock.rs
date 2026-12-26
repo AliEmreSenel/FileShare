@@ -38,13 +38,26 @@ pub fn default_config_path() -> PathBuf {
 }
 
 /// The folder of the user's FileShare, or of the one with these settings: they
-/// may say that it's elsewhere.
-pub fn state_dir(config: Option<&Path>) -> PathBuf {
+/// may say that it's elsewhere. An error if they can't be understood: the usual
+/// folder would be someone else's.
+pub fn state_dir(config: Option<&Path>) -> io::Result<PathBuf> {
     let config = config.map_or_else(default_config_path, Path::to_path_buf);
-    let set = std::fs::read_to_string(config).ok();
-    let set = set.and_then(|text| text.parse::<toml::Table>().ok());
-    let set = set.and_then(|t| Some(t.get("node")?.get("state_dir")?.as_str()?.into()));
-    set.unwrap_or_else(|| fileshare_core::engine::default_dirs("fileshare").0)
+    let bad = |what: &str| {
+        let what = format!("{}: {what}", config.display());
+        io::Error::new(io::ErrorKind::InvalidData, what)
+    };
+    let text = match std::fs::read_to_string(&config) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        text => text.map_err(|e| bad(&e.to_string()))?,
+    };
+    let set: toml::Table = text.parse().map_err(|e| bad(&format!("{e}")))?;
+    match set.get("node").and_then(|node| node.get("state_dir")) {
+        None => Ok(fileshare_core::engine::default_dirs("fileshare").0),
+        Some(dir) => match dir.as_str() {
+            Some(dir) => Ok(dir.into()),
+            None => Err(bad("node.state_dir isn't a folder")),
+        },
+    }
 }
 
 /// Where the FileShare of this folder is reached, or would be.
@@ -116,12 +129,19 @@ mod tests {
     fn each_folder_is_someone_else() {
         let dir = tempfile::tempdir().unwrap();
         let [a, b] = ["a", "b"].map(|name| dir.path().join(name).join("x".repeat(100)));
-        let all = [&state_dir(None), dir.path(), &a, &b].map(endpoint_of);
+        let all = [&*state_dir(None).unwrap(), dir.path(), &a, &b].map(endpoint_of);
         for (i, at) in all.iter().enumerate() {
             assert!(!all[..i].contains(at), "{at}");
         }
         let config = dir.path().join("daemon.toml");
         std::fs::write(&config, format!("[node]\nstate_dir = {a:?}")).unwrap();
-        assert_eq!(state_dir(Some(&config)), a);
+        assert_eq!(state_dir(Some(&config)).unwrap(), a);
+        // And nobody takes one for the other because of a slip.
+        for damaged in ["[node]\nstate_dir = \"/srv", "[node]\nstate_dir = 1"] {
+            std::fs::write(&config, damaged).unwrap();
+            assert!(state_dir(Some(&config)).is_err());
+        }
+        std::fs::remove_file(&config).unwrap();
+        assert!(state_dir(Some(&config)).is_ok());
     }
 }

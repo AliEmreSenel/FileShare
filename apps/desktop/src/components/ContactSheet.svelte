@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import Sheet from './Sheet.svelte';
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
@@ -45,6 +45,9 @@
       identities = idRes?.identities ?? [];
     }
   });
+
+  // Closed with the keyboard, say: the field doesn't lose the focus first.
+  onDestroy(saveName);
 
   async function saveName() {
     const n = name.trim();
@@ -95,6 +98,8 @@
     try {
       if (peerId && block) await api.blockPeer(peerId, true);
       else if (peerId) await api.removePeer(peerId);
+      // Or saving it would bring them back.
+      name = person.name;
       await onChanged();
       if (block) onNotify('info', `Blocked ${person.name}. Unblock in Settings.`);
       onClose();

@@ -784,6 +784,14 @@ async fn names_travel_only_inside_the_session() {
             .as_deref(),
         Some("Alice's phone")
     );
+    // Found on this network, it's told like any other change.
+    let mut told = b.node.subscribe();
+    let near = a.node.signed_local_record().unwrap().verify(now).unwrap();
+    b.node.add_peer_record(&near);
+    b.node.add_peer_record(&near);
+    let updates = std::iter::from_fn(|| told.try_recv().ok())
+        .filter(|e| matches!(e, Event::PeerUpdated { peer } if *peer == a.node.peer_id()));
+    assert_eq!(updates.count(), 1);
     // The peer still learns it, from the encrypted session.
     let id = offer_and_accept(&a, &b, &src).await;
     let t = wait(&b.node, id, 10, "name over the session", |t| {
@@ -981,7 +989,7 @@ async fn custom_peer(
 /// those who cut them as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_shifted_file_is_mostly_copied() {
-    for how in [How::Old, How::BySize] {
+    for how in [How::Old, How::BySize, How::Equal] {
         let (net, disc) = (MemNetwork::new(), MemDiscovery::default());
         let a = custom_peer(&net, &disc, "a", |c| c.cut = how).await;
         let b = custom_peer(&net, &disc, "b", |_| {}).await;
@@ -1012,7 +1020,7 @@ async fn a_shifted_file_is_mostly_copied() {
             assert_eq!(std::fs::read(got).unwrap(), *what);
         }
         let copied = b.node.transfer_map(&id).unwrap().dedup_bytes;
-        assert!(copied > 300_000, "{how:?}: {copied}");
+        assert!(copied > 300_000 || how == How::Equal, "{how:?}: {copied}");
     }
 }
 
@@ -1191,6 +1199,45 @@ async fn with_changers(strict: bool) -> (Peer, Peer, Arc<Mask>, PathBuf, Vec<u8>
     std::fs::write(dir.join("a.txt"), "hello ".repeat(5000)).unwrap();
     std::fs::write(dir.join("b.jpg"), &noise).unwrap();
     (a, b, mask, dir, noise)
+}
+
+/// Tried again, the same is offered: what was picked, changed by the same
+/// module. And once, however often that's pressed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trying_again_offers_the_same() {
+    let (a, b, mask, dir, _) = with_changers(true).await;
+    b.node.changers().add(mask);
+    let how = SendOptions {
+        modules: Some(vec!["mask".into()]),
+        ..Default::default()
+    };
+    let to = b.node.peer_id();
+    let mut id = a.node.send(to, vec![dir], how).await.unwrap();
+    let asked = |t: &TransferSummary| t.status == Status::AwaitingDecision;
+    let ended = |t: &TransferSummary| t.status.is_final();
+    let names = |t: TransferSummary| -> Vec<_> {
+        let all = t.files.into_iter();
+        all.map(|f| (f.path, f.size)).collect()
+    };
+    let first = names(wait(&b.node, id, 10, "the offer", asked).await);
+    for declined in [true, false] {
+        match declined {
+            true => b.node.reject(id, "no").unwrap(),
+            false => a.node.cancel(id, "no").unwrap(),
+        }
+        wait(&a.node, id, 10, "the end", ended).await;
+        let (one, two) = tokio::join!(a.node.try_again(id), a.node.try_again(id));
+        assert_ne!(one.is_ok(), two.is_ok(), "{one:?} {two:?}");
+        id = one.or(two).unwrap();
+        let again = wait(&b.node, id, 10, "the offer", asked).await;
+        assert_eq!(names(again), first);
+        assert_eq!(a.node.transfers().len(), 1);
+    }
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    wait(&b.node, id, 10, "the files", |t| {
+        t.status == Status::Completed
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

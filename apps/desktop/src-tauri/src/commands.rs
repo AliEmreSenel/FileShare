@@ -177,16 +177,11 @@ impl BackendService {
         let Ok(all) = self.list_transfers().await else {
             return;
         };
-        // A failed send keeps its files: it can be retried.
+        // One that ended otherwise can be tried again.
         let sources: Vec<PathBuf> = all
             .iter()
             .filter(|t| t.role == Role::Sender)
-            .filter(|t| {
-                !matches!(
-                    t.status,
-                    Status::Completed | Status::Cancelled { .. } | Status::Rejected { .. }
-                )
-            })
+            .filter(|t| t.status != Status::Completed)
             .flat_map(|t| {
                 let picked = t.parts.iter().flat_map(|p| p.picked.clone());
                 let files = t.files.iter().filter_map(|f| f.destination.clone());

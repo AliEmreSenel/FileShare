@@ -293,7 +293,7 @@ impl Sources {
         while let Some((file, place)) = self.find()? {
             let size = std::fs::metadata(&file.path).map_or(0, |m| m.len());
             list += listed(&file.rel);
-            let some = [PROTOCOL_VERSION_CDC, PROTOCOL_VERSION_CUTS].map(|v| cdc::most(v, size));
+            let some = [PROTOCOL_VERSION_CDC, PROTOCOL_VERSION_CUTS].map(|v| cdc::most(v, 0, size));
             chunks = chunks.saturating_add(some[0].max(some[1]));
             if !found.files.is_empty() && (list > room || chunks > most) {
                 found.more = Some(place.clone());

@@ -399,7 +399,10 @@ pub async fn find(
         tokio::select! {
             _ = shut.changed() => return,
             _ = tokio::time::sleep_until(next) => {}
-            Ok(()) = networks.changed() => searches.reset(),
+            Ok(()) = networks.changed() => {
+                searches.reset();
+                search_at = Instant::now();
+            }
         }
         let cfg = cfg.read().unwrap().clone();
         let max = cfg.relay.max_relays;
@@ -420,7 +423,7 @@ pub async fn find(
         if too_few(&using, false) && Instant::now() >= search_at {
             let mut found =
                 std::pin::pin!(relays(&cfg, &identity, Some(&node), lan.as_ref(), &status));
-            let passes = super::parse_passes(&cfg.relay.passes, &identity);
+            let passes = super::parse_passes(&cfg.relay.passes, |who| *who == identity.peer_id());
             while let Some((entry, limits)) = found.next().await {
                 if !too_few(&using, false) {
                     break;

@@ -9,6 +9,7 @@
 
   export let paths: string[];
   export let recipient: Person | null;
+  export let message = '';
   export let people: Person[];
   export let onSend: (
     to: Person,
@@ -20,7 +21,6 @@
   export let onAdd: () => void;
   export let onClose: () => void;
 
-  let message = '';
   let sending = false;
   let choosing = false;
   $: if (!recipient) choosing = true;

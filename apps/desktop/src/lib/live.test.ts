@@ -1,6 +1,6 @@
 // @ts-nocheck: there are no types for Node here, only for the page.
 import { expect, test } from 'vitest';
-import { again, Transfers } from './live';
+import { again, slowed, Transfers } from './live';
 import type { Hashing, TransferSummary } from './types';
 
 type Told = { put: TransferSummary } | { removed: string; at: number } | 'missed';
@@ -128,6 +128,13 @@ test('what is asked for while it runs is done once more', async () => {
   waiting.shift()!();
   await Promise.all(calls);
   expect([shown, waiting.length]).toEqual([2, 0]);
+});
+
+test('a speed ends when nothing comes any more', () => {
+  const at = (lastAtMs: number, bytesPerSec = 9) => ({ lastAtMs, bytesPerSec, lastBytes: 1 });
+  const all = { old: at(1_000), now: at(7_000) };
+  expect(slowed(all, 6_000)).toBe(all);
+  expect(slowed(all, 8_000)).toEqual({ old: at(1_000, 0), now: at(7_000) });
 });
 
 test('how far reading its files is counts only while it does', async () => {

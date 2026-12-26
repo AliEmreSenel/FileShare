@@ -17,6 +17,7 @@ pub mod notify;
 
 use crate::{
     config::{DaemonConfig, DaemonConfigHandler},
+    identities::IdentityManager,
     module::{Module, Setup},
 };
 use fileshare_core::{engine::NodeBuilder, store::FsStore};
@@ -61,6 +62,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub struct EmbeddedDaemon {
     pub backend: Arc<EmbeddedBackend>,
     pub node: fileshare_core::engine::Node,
+    others: Arc<IdentityManager>,
     endpoint: Endpoint,
     shut_tx: watch::Sender<bool>,
     #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
@@ -71,6 +73,7 @@ impl EmbeddedDaemon {
     /// Stop background tasks and the node.
     pub fn shutdown(&self) {
         let _ = self.shut_tx.send(true);
+        self.others.shutdown();
         self.node.shutdown();
     }
 
@@ -111,6 +114,7 @@ pub async fn start_embedded_with(
     Ok(EmbeddedDaemon {
         backend: started.backend,
         node: started.node,
+        others: started.others,
         endpoint: started.endpoint,
         shut_tx: started.shut_tx,
         lock: started.lock,
@@ -120,6 +124,7 @@ pub async fn start_embedded_with(
 struct Started {
     backend: Arc<EmbeddedBackend>,
     node: fileshare_core::engine::Node,
+    others: Arc<IdentityManager>,
     endpoint: Endpoint,
     shut_tx: watch::Sender<bool>,
     shut_rx: watch::Receiver<bool>,
@@ -137,6 +142,7 @@ pub async fn run_daemon_with(
     let Started {
         backend,
         node,
+        others,
         endpoint,
         shut_tx,
         shut_rx,
@@ -186,6 +192,7 @@ pub async fn run_daemon_with(
     let finished = futures::future::join_all(tasks);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), finished).await;
     tracing::info!("shutting down node and flushing transfer progress");
+    others.shutdown();
     node.shutdown();
     Ok(())
 }
@@ -200,8 +207,13 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
     let mut cfg = DaemonConfig::load_or_default(&opts.config_path)?;
     // Another folder is another device, with a key of its own.
     let keychain = opts.keychain && (opts.state_dir.is_some() || cfg.node.state_dir.is_none());
+    let own_folder = opts.state_dir.is_some();
     if let Some(s) = opts.state_dir {
         cfg.node.state_dir = Some(s);
+    }
+    if let Some(dir) = &mut cfg.node.state_dir {
+        // Others are told where it is, and may be somewhere else.
+        *dir = std::path::absolute(&*dir)?;
     }
     if let Some(d) = opts.download_dir {
         cfg.node.download_dir = Some(d);
@@ -225,13 +237,18 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
         identities::load_default_identity_for_daemon(&state_dir, keychain)?;
     let mut node_cfg = cfg.to_node_config();
     node_cfg.state_dir = identities::transfers_of(&state_dir, &primary_slug);
-    let store = FsStore::open(&node_cfg.state_dir)?.peers_in(&state_dir);
+    let own_dir = node_cfg.state_dir.clone();
+    let store = FsStore::open(&own_dir)?.peers_in(&state_dir);
+    if let Err(e) = identities::take_contacts(&state_dir, &primary_slug, &store) {
+        tracing::warn!("some contacts may be missing: {e}");
+    }
     let cfg_shared = Arc::new(RwLock::new(cfg));
     let endpoint = {
         let cfg_guard = cfg_shared.read().unwrap();
         if let Some(ref sock) = opts.socket {
             Endpoint::from_user_arg(sock)
-        } else if let Some(ref sock_path) = cfg_guard.ipc.socket_path {
+        } else if let Some(sock_path) = cfg_guard.ipc.socket_path.as_ref().filter(|_| !own_folder) {
+            // It's for the FileShare that has these settings.
             Endpoint::unix(sock_path.clone())
         } else {
             default_endpoint_with_state(&state_dir)
@@ -244,7 +261,7 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
         cfg_shared.clone(),
         Some(opts.config_path.clone()),
         identity.clone(),
-        state_dir.clone(),
+        own_dir,
         shut_rx.clone(),
     );
     setup.add(modules::connections()).await?;
@@ -270,6 +287,7 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
         cfg_shared.clone(),
         shut_rx.clone(),
     );
+    let _ = setup.others.set(Arc::downgrade(&id_mgr));
     // Whoever asks for the transfers is to hear of theirs as well.
     id_mgr.start_others().await;
     let cfg_handler = Arc::new(
@@ -282,7 +300,7 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
         .with_discovery(setup.discovery_set())
         .with_config_handler(cfg_handler)
         .with_identity_backend(id_mgr.clone())
-        .with_method_handler("identities.", id_mgr)
+        .with_method_handler("identities.", id_mgr.clone())
         .with_version(env!("CARGO_PKG_VERSION"))
         .with_folder(state_dir.clone())
         .with_shutdown_hook(move || {
@@ -302,6 +320,7 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
     Ok(Started {
         backend,
         node,
+        others: id_mgr,
         endpoint,
         shut_tx,
         shut_rx,

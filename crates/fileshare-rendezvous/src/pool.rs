@@ -277,6 +277,13 @@ impl RelayPool {
         });
     }
 
+    /// Leave all relays for good.
+    pub fn shutdown(&self) {
+        self.all_clients()
+            .iter()
+            .for_each(RendezvousClient::shutdown);
+    }
+
     fn accept_from(&self, client: &RendezvousClient) {
         let (c, tx) = (client.clone(), self.inner.inbound_tx.clone());
         tokio::spawn(async move {

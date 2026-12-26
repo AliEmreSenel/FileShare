@@ -29,7 +29,9 @@ fn app_ipc_config() -> IpcClientConfig {
 /// Connect to `fileshared` the way the app stays connected to it.
 /// Where it is can change with each start.
 async fn connect_daemon() -> fileshare_ipc::Result<IpcBackend> {
-    IpcBackend::connect_with_config(endpoint_of(&state_dir(None)), app_ipc_config()).await
+    // Without readable settings none runs.
+    let at = endpoint_of(&state_dir(None)?);
+    IpcBackend::connect_with_config(at, app_ipc_config()).await
 }
 
 pub struct ConnectedBackend {

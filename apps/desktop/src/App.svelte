@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
-  import { plain } from './lib/format';
+  import { apart, describeFiles, plain } from './lib/format';
   import Avatar from './components/Avatar.svelte';
   import Icon from './components/Icon.svelte';
   import DropTray from './components/DropTray.svelte';
@@ -17,8 +17,8 @@
   import Onboarding from './components/Onboarding.svelte';
   import { ONBOARDED_KEY, shouldOnboard } from './lib/onboarding';
   import ModuleActions from './components/ModuleActions.svelte';
-  import { again, Transfers } from './lib/live';
-  import { linkedBy, modules } from './lib/via';
+  import { again, slowed, Transfers } from './lib/live';
+  import { linkedBy, modules, peerLabel, unnamed } from './lib/via';
   import {
     api,
     baseName,
@@ -57,8 +57,11 @@
   /** The connection to `fileshared`, when it isn't fine. */
   let connection: Exclude<ConnectionState, 'back'> | null = null;
 
+  /** What the user picked. `going`: some of it is being sent. */
+  type Unsent = { paths: string[]; to: Person | null; message?: string; going?: object };
+
   let sheet:
-    | { kind: 'send'; paths: string[]; to: Person | null }
+    | ({ kind: 'send' } & Unsent)
     | { kind: 'add'; start?: 'menu' | 'mycode' | 'enter' | 'nearby' }
     | { kind: 'settings' }
     | { kind: 'relays' }
@@ -70,6 +73,13 @@
   let onboarding = false;
   /** What's wrong is more important. */
   $: setup = onboarding && !connection;
+  /** It doesn't run here, so nothing can be done here. */
+  $: away = connection !== null && connection !== 'lost';
+  $: if (away) {
+    if (sheet?.kind === 'send') unsent = sheet;
+    sheet = null;
+    dragging = false;
+  }
   /** Something lies over the page: it can't be reached, also not with the
    * keyboard or a screen reader. Then the focus goes back to where it was. */
   $: covered = sheet !== null || setup;
@@ -112,7 +122,7 @@
   // ---- people -------------------------------------------------------------
 
   function deviceName(p: PeerEntry): string {
-    return p.name?.trim() || p.handle || `Device ${(p.peer ?? '').slice(0, 6)}`;
+    return p.name?.trim() || p.handle || unnamed(p.peer);
   }
 
   $: fromModules = $modules.flatMap((of) =>
@@ -196,6 +206,8 @@
   // ---- transfers ----------------------------------------------------------
 
   $: live = transfers.filter((t) => t.status === 'AwaitingDecision' || t.status === 'Active' || t.status === 'Offered');
+  /** For who can't see the row that appears. */
+  $: asks = live.filter((t) => t.status === 'AwaitingDecision').map((t) => `${apart(peerLabel(t, $modules))} wants to send you ${describeFiles(t)}.`);
   $: over = transfers.filter((t) => !live.includes(t)).sort((a, b) => b.created_at - a.created_at);
   let most = 8;
   $: recent = over.slice(0, most);
@@ -383,7 +395,8 @@
   }
 
   async function send(to: Person, paths: string[], message: string | null, fromId?: string | null, picked?: string[] | null) {
-    const from = sheet;
+    const going = {};
+    if (sheet?.kind === 'send') sheet.going = going;
     try {
       if (to.module) {
         await api.sendFiles(to.module.to, paths, null, null, picked);
@@ -398,8 +411,17 @@
       notify('error', `Could not send: ${String(e)}`);
       return;
     }
-    // Not one that was opened meanwhile.
-    if (sheet === from) sheet = null;
+    // What was added meanwhile is still to be sent.
+    const rest = (all: Unsent) => {
+      const paths = all.paths.filter((p) => !sent.has(p));
+      return paths.length > 0 ? { paths, to: all.to } : null;
+    };
+    const sent = new Set(paths);
+    if (sheet?.kind === 'send' && sheet.going === going) {
+      const left = rest(sheet);
+      sheet = left && { kind: 'send', ...left };
+    }
+    if (unsent?.going === going) unsent = rest(unsent);
     await loadTransfers().catch(() => {});
   }
 
@@ -452,7 +474,12 @@
   /** Show an offer still waiting for an answer (from its notification). */
   async function openOffer(id: string) {
     await loadTransfers().catch(() => {});
-    if (transfers.some((t) => t.id === id)) sheet = { kind: 'offer', id };
+    const offer = transfers.find((t) => t.id === id);
+    if (!offer) return;
+    // A code that's on screen would no longer be good.
+    if (sheet?.kind === 'add') return notify('info', `${apart(peerLabel(offer, $modules))} wants to send you ${describeFiles(offer)}.`);
+    if (sheet?.kind === 'send') unsent = sheet;
+    sheet = { kind: 'offer', id };
   }
 
   async function handleLink(uri: string) {
@@ -500,16 +527,16 @@
   /** Choose who gets these too, beside those that nobody was chosen for yet. */
   function toSend(paths: string[], to: Person | null) {
     const before = sheet?.kind === 'send' ? sheet : unsent;
-    const all = { paths: [...new Set([...(before?.paths ?? []), ...paths])], to: to ?? before?.to ?? null };
+    const all = { ...before, paths: [...new Set([...(before?.paths ?? []), ...paths])], to: to ?? before?.to ?? null };
     // First the setup, the incoming offer, or whom to add.
-    if (onboarding || sheet?.kind === 'offer' || sheet?.kind === 'add') unsent = all;
-    else sheet = { kind: 'send', ...all };
+    if (onboarding || away || sheet?.kind === 'offer' || sheet?.kind === 'add') unsent = all;
+    else sheet = { ...all, kind: 'send' };
   }
 
   /** What to send, once nothing else is open. */
-  let unsent: { paths: string[]; to: Person | null } | null = null;
-  $: if (sheet === null && !onboarding && unsent) {
-    sheet = { kind: 'send', ...unsent };
+  let unsent: Unsent | null = null;
+  $: if (sheet === null && !onboarding && !away && unsent) {
+    sheet = { ...unsent, kind: 'send' };
     unsent = null;
   }
 
@@ -532,17 +559,26 @@
     void openShared();
     unsubs.push(await listenTraySend(() => void pickAndSend(null)));
     unsubs.push(await listenOpenOffer((id) => void openOffer(id)));
+    // Only whom the window said it goes to. If something moved after all, ask.
+    const aim = (at: { x: number; y: number }) => {
+      const key = personAt(at);
+      const to = key === dragOver ? shown.everyone.find((x) => x.key === key) : null;
+      dragging = false;
+      dragOver = null;
+      return to ?? null;
+    };
+    let aimed: Person | null | undefined;
     unsubs.push(
       await listenDragDrop((p) => {
         if (p.type === 'leave') {
           dragging = false;
           dragOver = null;
+        } else if (p.type === 'reading') {
+          aimed = aim(p.position);
         } else if (p.type === 'drop') {
-          const key = personAt(p.position);
-          // Only whom the window said it goes to. If something moved after all, ask.
-          const to = key === dragOver ? (shown.everyone.find((x) => x.key === key) ?? null) : null;
-          dragging = false;
-          dragOver = null;
+          const to = aimed === undefined ? aim(p.position) : aimed;
+          aimed = undefined;
+          if (p.error) notify('error', p.error);
           leftOut(p.failed ?? 0);
           if (p.paths.length === 0) return;
           // On a person: send right away. Anywhere else: choose who.
@@ -560,6 +596,7 @@
     let ticks = 0;
     timer = setInterval(async () => {
       ticks += 1;
+      speeds = slowed(speeds, Date.now());
       await loadNearby();
       if (sheet?.kind === 'settings' || ticks % 4 === 0) await loadModules();
     }, 2000);
@@ -599,7 +636,8 @@
 {/snippet}
 
 <div class="app" class:dragging inert={covered}>
-  <header class="top" data-tauri-drag-region>
+  <p class="unseen" role="status">{asks[0] ?? ''}</p>
+  <header class="top" data-tauri-drag-region inert={away}>
     <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
       <rect x="3" y="3" width="17" height="21" rx="5" fill="var(--pop)" transform="rotate(-8 11 13)" />
       <rect x="10" y="7" width="18" height="22" rx="5" fill="var(--stage)" />
@@ -638,7 +676,7 @@
     </div>
   {/if}
 
-  <main>
+  <main inert={away}>
     <div class="content">
       {#if live.length > 0}
         <div class="transfers narrow-only">
@@ -754,7 +792,7 @@
   </main>
 
   {#if everyone.length > 0}
-    <div class="send-bar">
+    <div class="send-bar" inert={away}>
       <button type="button" class="btn primary" onclick={() => pickAndSend(null)}>
         <Icon name="send" size={18} /> Send files
       </button>
@@ -771,6 +809,7 @@
   <SendSheet
     bind:paths={sheet.paths}
     bind:recipient={sheet.to}
+    bind:message={sheet.message}
     people={everyone}
     onAdd={() => {
       if (sheet?.kind === 'send') unsent = sheet;
@@ -1028,6 +1067,16 @@
   .module p {
     margin: 12px 16px;
     font-size: 14px;
+  }
+
+  /** Only for screen readers. */
+  .unseen {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
   }
 
   .hint {

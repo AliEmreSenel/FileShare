@@ -417,12 +417,26 @@ pub struct TransferRecord {
     /// another file then, the one that was sent may still be on its way back.
     #[serde(default)]
     pub went_on: bool,
+    /// Sender: they have been asked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asked: bool,
+    /// Sender: what its user picked. Nothing if an older version sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picked: Option<Picked>,
     /// Of a transfer in parts: what came before this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<Before>,
     /// Sender: the part that comes next.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<PendingSend>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Picked {
+    #[serde(with = "path::all")]
+    pub paths: Vec<PathBuf>,
+    /// Those that were to change it.
+    pub modules: Option<Vec<String>>,
 }
 
 /// The parts of a transfer that are over, all together.
@@ -622,6 +636,10 @@ pub struct PendingSend {
     /// Its user stopped it, until they resume it.
     #[serde(default)]
     pub paused: bool,
+    /// Its user goes on without what can't be read, and with what's something
+    /// else by now.
+    #[serde(default)]
+    pub anyway: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -632,6 +650,8 @@ pub struct NextPart {
     /// How many files were found before that.
     pub found: u64,
 }
+
+pub const PEERS_FILE: &str = "peers.json";
 
 /// Directory-backed store: `<root>/transfers/<id>/...`, `<root>/peers.json`.
 pub struct FsStore {
@@ -827,10 +847,10 @@ impl StateStore for FsStore {
     }
     fn save_peers(&self, peers: &[PeerEntry]) -> Result<()> {
         let j = serde_json::to_vec_pretty(peers).map_err(|e| Error::Other(e.to_string()))?;
-        self.write(&self.peers.join("peers.json"), &j, true)
+        self.write(&self.peers.join(PEERS_FILE), &j, true)
     }
     fn load_peers(&self) -> Result<Vec<PeerEntry>> {
-        let at = self.peers.join("peers.json");
+        let at = self.peers.join(PEERS_FILE);
         let Some(b) = read_opt(&at)? else {
             return Ok(Vec::new());
         };

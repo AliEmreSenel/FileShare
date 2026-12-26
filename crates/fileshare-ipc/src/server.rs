@@ -51,6 +51,42 @@ impl Out {
             Err(_) => false,
         }
     }
+
+    /// These events, for as long as it's connected. What happens while there's
+    /// too much already isn't kept for them: they're told that they missed it.
+    async fn tell(&self, mut events: broadcast::Receiver<Event>) {
+        // Not before there's room for more, or it would miss the next at once.
+        let gap = async || {
+            let half = self.room.acquire_many(MAX_WAITING as u32 / 2).await;
+            drop(half);
+            self.say(&RpcNotification::event(Event::Missed)).await
+        };
+        let mut missed = false;
+        loop {
+            let event = tokio::select! {
+                told = gap(), if missed => {
+                    if !told {
+                        return;
+                    }
+                    missed = false;
+                    continue;
+                }
+                event = Event::next(&mut events) => event,
+            };
+            let Some(event) = event else { return };
+            if missed {
+                continue;
+            }
+            let event = RpcNotification::event(event);
+            tokio::select! {
+                biased;
+                said = self.say(&event) => if !said {
+                    return;
+                },
+                () = std::future::ready(()) => missed = true,
+            }
+        }
+    }
 }
 
 /// Read a single `\n`-terminated line up to `max_bytes`. Returns `Ok(None)` on clean EOF.
@@ -393,21 +429,13 @@ where
         if req.method == methods::SUBSCRIBE {
             if event_task.is_none() {
                 match backend.subscribe().await {
-                    Ok(mut rx) => {
+                    Ok(rx) => {
                         let tx = out.clone();
                         let mut ev_shut = shutdown.clone();
                         event_task = Some(tokio::spawn(async move {
-                            loop {
-                                let ev = tokio::select! {
-                                    _ = ev_shut.changed() => break,
-                                    ev = Event::next(&mut rx) => ev,
-                                };
-                                let Some(ev) = ev else { break };
-                                // While they don't read, the events wait; if
-                                // there are too many, they're told so.
-                                if !tx.say(&RpcNotification::event(ev)).await {
-                                    break;
-                                }
+                            tokio::select! {
+                                _ = ev_shut.changed() => {}
+                                () = tx.tell(rx) => {}
                             }
                         }));
                         let resp = RpcResponse::ok(req.id, serde_json::Value::Bool(true));
@@ -538,5 +566,34 @@ mod tests {
         assert!(next().await.is_err());
         drop(waiting);
         assert!(!out.say(&half).await);
+    }
+
+    /// What it can't take isn't kept for it, and it hears that there was more.
+    #[tokio::test]
+    async fn who_doesnt_read_holds_nothing_up() {
+        let (out, mut waiting) = Out::new();
+        let (tell, events) = broadcast::channel(10_000);
+        let task = tokio::spawn(async move { out.tell(events).await });
+        let event = || Event::Warning {
+            id: None,
+            peer: None,
+            message: "x".repeat(MAX_WAITING / 4),
+        };
+        for _ in 0..10 {
+            tell.send(event()).unwrap();
+            tokio::task::yield_now().await;
+        }
+        while !tell.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let mut next = async || waiting.recv().await.unwrap().0;
+        for _ in 0..3 {
+            assert!(next().await.contains("xx"));
+        }
+        assert!(next().await.contains("missed"));
+        tell.send(event()).unwrap();
+        assert!(next().await.contains("xx"));
+        drop(tell);
+        task.await.unwrap();
     }
 }

@@ -1,11 +1,11 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import Sheet from './Sheet.svelte';
   import Avatar from './Avatar.svelte';
   import ModuleSettings from './ModuleSettings.svelte';
   import { api, askToNotify, baseName, isMac, isMobile, isWeb, mayNotify, pickDestinationFolder } from '../lib/api';
   import type { MayNotify } from '../lib/host';
-  import { modules, waysToConnect } from '../lib/via';
+  import { modules, unnamed, waysToConnect } from '../lib/via';
   import { formatBytes, formatLimit, LIMIT_PRESETS } from '../lib/format';
   import type {
     AppConfig,
@@ -84,6 +84,9 @@
     await set(key, v ? Number(v) : null);
     await onStatusChanged();
   }
+
+  // Closed with the keyboard, say: the field doesn't lose the focus first.
+  onDestroy(saveName);
 
   async function saveName() {
     const n = name.trim();
@@ -311,7 +314,7 @@
       {#each blocked as p (p.peer)}
         <div class="cell">
           <span class="cell-main">
-            <span class="cell-title">{p.name?.trim() || `Device ${(p.peer ?? '').slice(0, 6)}`}</span>
+            <span class="cell-title">{p.name?.trim() || unnamed(p.peer)}</span>
             <span class="cell-sub">Can't connect or send you anything</span>
           </span>
           <button type="button" class="btn plain" onclick={() => unblock(p.peer!)}>Unblock</button>
