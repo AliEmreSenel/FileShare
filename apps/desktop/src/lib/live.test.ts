@@ -1,7 +1,7 @@
 // @ts-nocheck: there are no types for Node here, only for the page.
 import { expect, test } from 'vitest';
 import { again, Transfers } from './live';
-import type { TransferSummary } from './types';
+import type { Hashing, TransferSummary } from './types';
 
 type Told = { put: TransferSummary } | { removed: string; at: number } | 'missed';
 type Answer = { all: TransferSummary[]; to: number } | { one: TransferSummary };
@@ -128,4 +128,20 @@ test('what is asked for while it runs is done once more', async () => {
   waiting.shift()!();
   await Promise.all(calls);
   expect([shown, waiting.length]).toEqual([2, 0]);
+});
+
+test('how far reading its files is counts only while it does', async () => {
+  const page = new Transfers(async () => []);
+  const now = (bytes_done: number) => ({ bytes_done }) as Hashing;
+  const put = (id: string, as_of: number, rest: object) =>
+    page.put({ id, as_of, created_at: 0, ...rest } as unknown as TransferSummary);
+  put('sends', 1, { preparing: now(0) });
+  put('checks', 2, { checking_progress: now(0) });
+  for (const id of ['sends', 'checks', 'gone']) page.hashing(id, now(5));
+  const seen = () => Object.fromEntries(page.all.map((t) => [t.id, (t.preparing ?? t.checking_progress)?.bytes_done]));
+  expect(seen()).toEqual({ sends: 5, checks: 5 });
+  // This was on its way when that was over.
+  put('sends', 3, { preparing: null });
+  page.hashing('sends', now(6));
+  expect(seen()).toEqual({ sends: undefined, checks: 5 });
 });

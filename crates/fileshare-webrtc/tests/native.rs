@@ -260,7 +260,9 @@ async fn agreed_over_the_connection_there_is() {
         let signals = Arc::new(Signals::new(move |to, what: Value| {
             said.lock().unwrap().push((me, to, what.clone()));
             let others: MutexGuard<HashMap<PeerId, Arc<Signals>>> = others.lock().unwrap();
-            others.get(&to).map(|to| to.heard(me, what));
+            if let Some(to) = others.get(&to) {
+                to.heard(me, what);
+            }
             Ok(())
         }));
         rtc.agree_over(signals.clone());
