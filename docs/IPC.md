@@ -44,10 +44,11 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | `shutdown` | – | `true` |
 
 Events (`params` of `"event"` notifications) are `offer_received`,
-`transfer_updated`, `transfer_removed` (`{id}`), `progress`, `file_completed`, `session_up`,
+`transfer_updated`, `transfer_removed` (`{id}`), `progress`, `hashing`, `file_completed`, `session_up`,
 `session_down`, `peer_updated`, `warning`, `code_used` (`{nameplate, peer}`:
 someone paired with our code, which is now withdrawn) and `code_burned`
-(`{nameplate}`: three wrong tries disabled it).
+(`{nameplate}`: three wrong tries disabled it). `hashing` (`{id, hashing}`) is
+how far `preparing` or `checking_progress` of that transfer is by now.
 
 `TransferSummary.remote_pause` says why the other side paused:
 `"user"`, `"metered"`, `"cant_save"` (or, if it's the sender, it can't read

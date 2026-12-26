@@ -17,6 +17,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     io::{Seek, Write},
     path::{Path, PathBuf},
+    sync::{RwLock, RwLockReadGuard},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -496,10 +497,8 @@ pub trait StateStore: Send + Sync + 'static {
     fn load_ended(&self) -> Result<Vec<TransferId>> {
         Ok(Vec::new())
     }
-    /// Note that all is saved, and that nothing is written from now on.
-    fn close(&self) -> Result<()> {
-        Ok(())
-    }
+    /// Nothing is written from now on. Note whether `all` is saved.
+    fn close(&self, _all: bool) {}
     /// Forget that, and say when it was, if nothing has been written since.
     fn reopen(&self) -> Option<SystemTime> {
         None
@@ -544,6 +543,7 @@ pub struct NextPart {
 pub struct FsStore {
     root: PathBuf,
     peers: PathBuf,
+    closed: RwLock<bool>,
 }
 
 impl FsStore {
@@ -553,6 +553,7 @@ impl FsStore {
         Ok(Self {
             peers: root.clone(),
             root,
+            closed: RwLock::new(false),
         })
     }
     /// The known devices are in `dir` instead.
@@ -566,6 +567,18 @@ impl FsStore {
         self.root.join("transfers").join(id.to_string())
     }
 
+    /// While this is held it isn't closed. Then someone else may have the
+    /// folder, or it's deleted.
+    fn open_still(&self) -> Result<RwLockReadGuard<'_, bool>> {
+        let closed = self.closed.read().unwrap();
+        (!*closed).then_some(closed).ok_or(Error::Closed)
+    }
+
+    fn write(&self, path: &Path, data: &[u8], durable: bool) -> Result<()> {
+        let _open = self.open_still()?;
+        write(path, data, durable)
+    }
+
     /// `lists`, one for each file, in one: where each begins, and they.
     fn save_lists(&self, at: &Path, lists: impl Iterator<Item = Vec<u8>>) -> Result<()> {
         let (mut ends, mut all) = (Vec::new(), Vec::new());
@@ -574,7 +587,7 @@ impl FsStore {
             ends.extend((all.len() as u64).to_le_bytes());
         }
         let count = (ends.len() as u64 / 8).to_le_bytes();
-        write_atomic(at, &[&count[..], &ends, &all].concat())
+        self.write(at, &[&count[..], &ends, &all].concat(), true)
     }
 
     /// The list of `file`, from its own file or that of all.
@@ -637,10 +650,14 @@ fn read_opt(p: &Path) -> Result<Option<Vec<u8>>> {
 impl StateStore for FsStore {
     fn save_transfer(&self, rec: &TransferRecord) -> Result<()> {
         let j = serde_json::to_vec(rec).map_err(|e| Error::Other(e.to_string()))?;
-        write_atomic(&self.dir(&rec.id).join("record.json"), &j)
+        self.write(&self.dir(&rec.id).join("record.json"), &j, true)
     }
     fn save_manifest(&self, id: &TransferId, m: &SignedManifest) -> Result<()> {
-        write_atomic(&self.dir(id).join("manifest.bin"), &postcard::to_stdvec(m)?)
+        self.write(
+            &self.dir(id).join("manifest.bin"),
+            &postcard::to_stdvec(m)?,
+            true,
+        )
     }
     fn load_all(&self) -> Result<Vec<(TransferRecord, SignedManifest)>> {
         let mut out = Vec::new();
@@ -657,7 +674,7 @@ impl StateStore for FsStore {
     }
     fn save_hashes(&self, id: &TransferId, file: u32, hashes: &[Hash]) -> Result<()> {
         let at = self.dir(id).join(format!("hashes-{file}.bin"));
-        write(&at, &hashes.concat(), false)
+        self.write(&at, &hashes.concat(), false)
     }
     fn save_all_hashes(&self, id: &TransferId, files: &[Vec<Hash>]) -> Result<()> {
         let lists = files.iter().map(|hashes| hashes.concat());
@@ -674,7 +691,7 @@ impl StateStore for FsStore {
     }
     fn save_chunk_map(&self, id: &TransferId, file: u32, chunks: &[(u32, Hash)]) -> Result<()> {
         let at = self.dir(id).join(format!("chunkmap-{file}.bin"));
-        write(&at, &chunk_map_bytes(chunks), false)
+        self.write(&at, &chunk_map_bytes(chunks), false)
     }
     fn save_all_chunk_maps(&self, id: &TransferId, files: &[Vec<(u32, Hash)>]) -> Result<()> {
         let lists = files.iter().map(|chunks| chunk_map_bytes(chunks));
@@ -699,9 +716,10 @@ impl StateStore for FsStore {
             }))
     }
     fn save_bitmap(&self, id: &TransferId, file: u32, bm: &Bitmap) -> Result<()> {
-        write_atomic(
+        self.write(
             &self.dir(id).join(format!("bitmap-{file}.bin")),
             &bm.to_bytes(),
+            true,
         )
     }
     fn load_bitmap(&self, id: &TransferId, file: u32, len: u64) -> Result<Option<Bitmap>> {
@@ -709,6 +727,7 @@ impl StateStore for FsStore {
             .and_then(|b| Bitmap::from_bytes(&b, len).ok()))
     }
     fn delete_transfer(&self, id: &TransferId) -> Result<()> {
+        let _open = self.open_still()?;
         match std::fs::remove_dir_all(self.dir(id)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
@@ -716,7 +735,7 @@ impl StateStore for FsStore {
     }
     fn save_peers(&self, peers: &[PeerEntry]) -> Result<()> {
         let j = serde_json::to_vec_pretty(peers).map_err(|e| Error::Other(e.to_string()))?;
-        write_atomic(&self.peers.join("peers.json"), &j)
+        self.write(&self.peers.join("peers.json"), &j, true)
     }
     fn load_peers(&self) -> Result<Vec<PeerEntry>> {
         let at = self.peers.join("peers.json");
@@ -737,9 +756,10 @@ impl StateStore for FsStore {
     }
     fn save_pending_send(&self, p: &PendingSend) -> Result<()> {
         let j = serde_json::to_vec_pretty(p).map_err(|e| Error::Other(e.to_string()))?;
-        write_atomic(
+        self.write(
             &self.root.join("sending").join(format!("{}.json", p.id)),
             &j,
+            true,
         )
     }
     fn load_pending_sends(&self) -> Result<Vec<PendingSend>> {
@@ -764,8 +784,13 @@ impl StateStore for FsStore {
         }
         Ok(out)
     }
-    fn close(&self) -> Result<()> {
-        write_atomic(&self.root.join("closed"), b"")
+    fn close(&self, all: bool) {
+        let mut closed = self.closed.write().unwrap();
+        if all && !*closed {
+            // If this fails, all that's there is only read again.
+            let _ = write_atomic(&self.root.join("closed"), b"");
+        }
+        *closed = true;
     }
     fn reopen(&self) -> Option<SystemTime> {
         let at = self.root.join("closed");
@@ -774,6 +799,7 @@ impl StateStore for FsStore {
         Some(closed)
     }
     fn delete_pending_send(&self, id: &TransferId) -> Result<()> {
+        let _open = self.open_still()?;
         match std::fs::remove_file(self.root.join("sending").join(format!("{id}.json"))) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
@@ -781,6 +807,7 @@ impl StateStore for FsStore {
     }
     // One after the other in a file: each the id and when, in seconds.
     fn save_ended(&self, id: &TransferId) -> Result<()> {
+        let _open = self.open_still()?;
         let mut f = std::fs::OpenOptions::new();
         let f = f.create(true).write(true).truncate(false);
         let mut f = f.open(self.root.join("ended"))?;
@@ -799,7 +826,7 @@ impl StateStore for FsStore {
         recent.retain(|line| when(line) >= since);
         // Also what a crash left half written.
         if recent.len() * 24 != all.len() {
-            write_atomic(&path, &recent.concat())?;
+            self.write(&path, &recent.concat(), true)?;
         }
         let id = |line: [u8; 24]| TransferId(line[..16].try_into().unwrap());
         Ok(recent.into_iter().map(id).collect())
@@ -883,6 +910,35 @@ mod tests {
         store.save_ended(&ids[2]).unwrap();
         assert_eq!(store.load_ended().unwrap(), ids[1..]);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 48);
+    }
+
+    /// Once it's shut down, someone else may use the folder, or delete it.
+    #[test]
+    fn nothing_is_written_once_it_is_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FsStore::open(tmp.path().join("state")).unwrap();
+        let id = TransferId([1; 16]);
+        let write = || -> Vec<Result<()>> {
+            vec![
+                store.save_bitmap(&id, 0, &Bitmap::new(3)),
+                store.save_hashes(&id, 0, &[]),
+                store.save_all_hashes(&id, &[]),
+                store.save_chunk_map(&id, 0, &[]),
+                store.save_all_chunk_maps(&id, &[]),
+                store.save_peers(&[]),
+                store.save_ended(&id),
+                store.delete_transfer(&id),
+                store.delete_pending_send(&id),
+            ]
+        };
+        assert!(write().iter().all(|r| r.is_ok()));
+        assert_eq!(store.reopen(), None);
+        store.close(true);
+        store.close(false);
+        assert!(store.reopen().is_some() && store.reopen().is_none());
+        std::fs::remove_dir_all(tmp.path().join("state")).unwrap();
+        assert!(write().iter().all(|r| r.is_err()));
+        assert!(!tmp.path().join("state").exists());
     }
 
     /// Whatever happens to the list of devices on disk, we start, forget none

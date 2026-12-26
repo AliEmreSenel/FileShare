@@ -1576,7 +1576,7 @@ async fn wait_one_shot_transfer(
     // Events tell everything, unless some were missed.
     let mut ask = true;
     let mut up = b.connection_state();
-    let mut lost = None;
+    let (mut lost, mut known) = (None, None::<TransferSummary>);
     loop {
         let t = tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -1631,6 +1631,11 @@ async fn wait_one_shot_transfer(
                     }
                     continue;
                 }
+                Some(Event::Hashing { id: eid, hashing }) if eid == id => {
+                    let Some(mut t) = known.take() else { continue };
+                    t.hashed(hashing);
+                    t
+                }
                 Some(Event::TransferUpdated { transfer }) if transfer.id == id => transfer,
                 Some(Event::TransferRemoved { id: gone, .. }) if gone == id => return Err(removed()),
                 Some(Event::Missed) => {
@@ -1648,6 +1653,7 @@ async fn wait_one_shot_transfer(
             pb.set_message(transfer_pb_msg(&t));
         }
         if !t.status.is_terminal() {
+            known = Some(t);
             continue;
         }
         if let Some(ref pb) = pb {
@@ -1671,7 +1677,7 @@ async fn wait_one_shot_transfer(
 struct Bars {
     only: Option<TransferId>,
     all: MultiProgress,
-    of: HashMap<TransferId, ProgressBar>,
+    of: HashMap<TransferId, (ProgressBar, TransferSummary)>,
 }
 
 impl Bars {
@@ -1684,11 +1690,12 @@ impl Bars {
         if !self.watched(Some(t.id)) || (ended && !self.of.contains_key(&t.id)) {
             return;
         }
-        let bar = self.of.entry(t.id).or_insert_with(|| {
+        let (bar, known) = self.of.entry(t.id).or_insert_with(|| {
             let bar = self.all.add(ProgressBar::new(1));
             bar.set_style(progress_style());
-            bar
+            (bar, t.clone())
         });
+        *known = t.clone();
         let (len, pos) = bar_position(t);
         bar.set_length(len);
         bar.set_position(pos);
@@ -1746,9 +1753,16 @@ async fn handle_watch(
                 bytes_done,
                 bytes_total,
             } => {
-                if let Some(bar) = bars.of.get(&id) {
+                if let Some((bar, _)) = bars.of.get(&id) {
                     bar.set_length(bytes_total.max(1));
                     bar.set_position(bytes_done);
+                }
+            }
+            Event::Hashing { id, hashing } => {
+                if let Some((_, known)) = bars.of.get(&id) {
+                    let mut t = known.clone();
+                    t.hashed(hashing);
+                    bars.show(&t);
                 }
             }
             Event::FileCompleted { path, .. } => {
@@ -1926,9 +1940,10 @@ fn progress_style() -> ProgressStyle {
 /// Wait until a send's files are hashed (its offer is saved), showing
 /// progress.
 async fn wait_prepared(b: Arc<dyn Backend>, id: TransferId, json: bool) -> Result<(), Undone> {
+    let mut events = b.subscribe().await.map_err(|e| e.to_string())?;
+    let mut t = b.transfers_get(id).await.map_err(|e| e.to_string())?;
     let mut pb: Option<ProgressBar> = None;
     loop {
-        let t = b.transfers_get(id).await.map_err(|e| e.to_string())?;
         let Some(h) = &t.preparing else {
             if let Some(pb) = pb {
                 pb.finish_and_clear();
@@ -1949,14 +1964,22 @@ async fn wait_prepared(b: Arc<dyn Backend>, id: TransferId, json: bool) -> Resul
             bar.set_position(h.bytes_done);
             bar.set_message(transfer_pb_msg(&t));
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        match Event::next(&mut events).await {
+            Some(Event::Hashing { id: which, hashing }) if which == id => t.hashed(hashing),
+            Some(Event::TransferUpdated { transfer }) if transfer.id == id => t = transfer,
+            Some(e) if e.transfer() == Some(id) || matches!(e, Event::Missed) => {
+                t = b.transfers_get(id).await.map_err(|e| e.to_string())?;
+            }
+            Some(_) => {}
+            None => return Err(IpcError::Closed.to_string().into()),
+        }
     }
 }
 
 /// What a progress bar shows: hashing while the files are prepared (or
 /// checked after a restart), the transfer itself otherwise.
 fn bar_position(t: &TransferSummary) -> (u64, u64) {
-    match t.preparing.as_ref().or(t.checking_progress.as_ref()) {
+    match t.hashing() {
         Some(h) => (h.bytes_total.max(1), h.bytes_done),
         None => (t.bytes_total.max(1), t.bytes_done),
     }

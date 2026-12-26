@@ -443,7 +443,7 @@ impl Node {
     /// What changes the chunks of a transfer from here.
     pub(super) async fn chain(&self, id: &TransferId) -> Result<Vec<Arc<dyn Changer>>> {
         let changed = self.inner.changers.watch();
-        let (about, names) = {
+        let (about, names, anew) = {
             let st = self.inner.st.lock().unwrap();
             let gone = || Error::NotFound(format!("transfer {id}"));
             let t = st.transfers.get(id).ok_or_else(gone)?;
@@ -451,12 +451,13 @@ impl Node {
                 return Ok(chain.clone());
             }
             let about = About::of(&t.manifest, Role::Sender, t.rec.peer);
-            (about, t.rec.modules.clone())
+            (about, t.rec.modules.clone(), t.anew)
         };
         let chain = self.agree(about, &names).await?;
         if let Some(t) = self.inner.st.lock().unwrap().transfers.get_mut(id) {
             // Unless it's out of date again.
-            t.chain = matches!(changed.has_changed(), Ok(false)).then(|| chain.clone());
+            let same = t.anew == anew && matches!(changed.has_changed(), Ok(false));
+            t.chain = same.then(|| chain.clone());
         }
         Ok(chain)
     }
@@ -470,14 +471,28 @@ impl Node {
         };
         for t in st.transfers.going_mut().filter(ours) {
             t.chain = None;
-            if !there || t.rec.modules.is_empty() {
+            t.anew += 1;
+            if !there || t.rec.modules.is_empty() || std::mem::replace(&mut t.agreeing, true) {
                 continue;
             }
-            // Say so before it's accepted there, or as soon as possible.
+            // Say so before it's accepted there, or as soon as possible. Once
+            // at a time: the other device can change its mind as it likes.
             let (node, id) = (self.clone(), t.rec.id);
             tokio::spawn(async move {
-                if let Err(e) = node.chain(&id).await {
-                    node.fail(&id, e.to_string());
+                loop {
+                    let anew = node.with(&id, |t| t.anew);
+                    let agreed = node.chain(&id).await;
+                    let again = node.with(&id, |t| {
+                        t.agreeing = Some(t.anew) != anew;
+                        t.agreeing
+                    });
+                    if again == Some(true) {
+                        continue;
+                    }
+                    if let Err(e) = agreed {
+                        node.fail(&id, e.to_string());
+                    }
+                    return;
                 }
             });
         }

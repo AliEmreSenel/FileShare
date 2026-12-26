@@ -739,6 +739,10 @@ impl Shared {
                         summary.bytes_done = *bytes_done;
                         summary.bytes_total = *bytes_total;
                     }
+                    (Event::Hashing { hashing, .. }, Some(summary)) => {
+                        hashing.current = hashing.current.as_deref().map(said);
+                        summary.hashed(hashing.clone());
+                    }
                     (Event::FileCompleted { path, .. }, _) => match put(path) {
                         Some(there) => *path = there,
                         None => return,

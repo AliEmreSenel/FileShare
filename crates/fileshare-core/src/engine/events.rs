@@ -160,6 +160,19 @@ impl TransferSummary {
         let all = self.parts.as_ref().map(|p| p.failed + p.gone);
         all.unwrap_or_else(here)
     }
+
+    /// What's read of its files, before they're sent or after a restart.
+    pub fn hashing(&self) -> Option<&Hashing> {
+        self.preparing.as_ref().or(self.checking_progress.as_ref())
+    }
+
+    /// Take over what an [`Event::Hashing`] says, unless that's over by now.
+    pub fn hashed(&mut self, now: Hashing) {
+        let was = self.preparing.as_mut();
+        if let Some(was) = was.or(self.checking_progress.as_mut()) {
+            *was = now;
+        }
+    }
 }
 
 /// Progress of reading and hashing files (before sending, or checking
@@ -189,6 +202,12 @@ pub enum Event {
         id: TransferId,
         bytes_done: u64,
         bytes_total: u64,
+    },
+    /// How far it is with [`preparing`](TransferSummary::preparing), or
+    /// [checking](TransferSummary::checking_progress).
+    Hashing {
+        id: TransferId,
+        hashing: Hashing,
     },
     FileCompleted {
         id: TransferId,
@@ -261,6 +280,7 @@ impl Event {
     pub(super) fn of(mut self, shown: impl Fn(TransferId) -> TransferId) -> Self {
         match &mut self {
             Self::Progress { id, .. }
+            | Self::Hashing { id, .. }
             | Self::FileCompleted { id, .. }
             | Self::TransferRemoved { id, .. }
             | Self::Warning { id: Some(id), .. } => *id = shown(*id),
@@ -276,6 +296,7 @@ impl Event {
                 Some(transfer.id)
             }
             Self::Progress { id, .. }
+            | Self::Hashing { id, .. }
             | Self::FileCompleted { id, .. }
             | Self::TransferRemoved { id, .. } => Some(*id),
             Self::Warning { id, .. } => *id,

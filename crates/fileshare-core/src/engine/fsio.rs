@@ -9,6 +9,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
+    thread::available_parallelism,
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -129,18 +130,27 @@ pub fn placing() -> MutexGuard<'static, ()> {
 /// Do `it` with each, many at once: the disk takes hardly longer to make many
 /// files durable than one.
 pub fn at_once<T: Sync, R: Send>(all: &[T], it: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    in_threads(64, all, it)
+}
+
+/// Do `it` with each, as many at once as there are processors.
+pub fn on_all_processors<T: Sync, R: Send>(all: &[T], it: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    in_threads(available_parallelism().map_or(1, |n| n.get()), all, it)
+}
+
+fn in_threads<T: Sync, R: Send>(n: usize, all: &[T], it: impl Fn(&T) -> R + Sync) -> Vec<R> {
     // A thread costs more than it saves in a browser. Tests that go through
     // all there is need one order.
     let alone = cfg!(any(test, target_os = "wasi")) || all.len() == 1;
-    let at_once = if alone { 1 } else { 64 };
+    let n = if alone { 1 } else { n };
     let each = |some: &[T]| -> Vec<R> { some.iter().map(&it).collect() };
     std::thread::scope(|s| {
         let start = |some| {
             let own = std::thread::Builder::new();
-            let own = (at_once > 1).then(|| own.spawn_scoped(s, move || each(some)));
+            let own = (n > 1).then(|| own.spawn_scoped(s, move || each(some)));
             (some, own.and_then(|t| t.ok()))
         };
-        let parts = all.chunks(all.len().div_ceil(at_once).max(1));
+        let parts = all.chunks(all.len().div_ceil(n).max(1));
         let parts: Vec<_> = parts.map(start).collect();
         let done = |(some, own): (&[T], Option<std::thread::ScopedJoinHandle<_>>)| {
             own.and_then(|own| own.join().ok())

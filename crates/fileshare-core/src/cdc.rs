@@ -6,11 +6,7 @@
 //! deduplicable.
 
 use crate::manifest::{chunk_hash, read_full, Hash};
-use std::{
-    fs::File,
-    io::{self, Read},
-    path::Path,
-};
+use std::io::{self, Read};
 
 pub const CDC_MIN_SIZE: u32 = 16 * 1024;
 pub const CDC_AVG_SIZE: u32 = 64 * 1024;
@@ -148,19 +144,6 @@ pub fn chunk_reader<R: Read>(
         buf.drain(..len);
     }
     Ok(out)
-}
-
-/// Convenience wrapper for chunking an on-disk file.
-pub fn chunk_file(
-    path: &Path,
-    min: usize,
-    avg: usize,
-    max: usize,
-) -> io::Result<(u64, Vec<ChunkDesc>)> {
-    let f = File::open(path)?;
-    let size = f.metadata()?.len();
-    let chunks = chunk_reader(f, min, avg, max)?;
-    Ok((size, chunks))
 }
 
 /// Domain-separated root hash committing to every `(len, hash)` pair in order.

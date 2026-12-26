@@ -21,7 +21,7 @@ pub mod activity;
 mod all;
 pub mod change;
 pub mod events;
-mod fsio;
+pub(crate) mod fsio;
 // It syncs to disk many thousands of times: only where that can be in memory.
 #[cfg(all(test, target_os = "linux"))]
 mod ideal;
@@ -541,6 +541,17 @@ impl Prep {
         }
     }
 
+    fn hashing(&self) -> Option<Hashing> {
+        if self.status != Status::Offered {
+            return None;
+        }
+        let bytes = self.files.iter().map(|f| f.2).sum();
+        let mut hashing = self.progress.of(bytes, self.files.len() as u32);
+        let at = self.files.get(hashing.files_done as usize);
+        hashing.current = at.map(|f| f.0.clone());
+        Some(hashing)
+    }
+
     fn list(&mut self, files: Vec<(manifest::SourceFile, u64)>) {
         let shown =
             |(f, size): &(manifest::SourceFile, u64)| (f.rel.clone(), f.path.clone(), *size);
@@ -932,18 +943,16 @@ impl Node {
     /// the identity being deleted), and two writers would race, e.g. both
     /// finishing the same file under two names.
     pub fn shutdown(&self) {
-        let mut all = !self.inner.shutdown.send_replace(true);
+        let _ = self.inner.shutdown.send(true);
         // Whoever was writing is done with it then.
         drop(self.inner.writing.write().unwrap());
         let mut st = self.inner.st.lock().unwrap();
         let store = self.inner.store.as_ref();
+        let mut all = true;
         for t in st.transfers.going_mut() {
             all &= t.save(store);
         }
-        if all {
-            // If not, all that's here is only read again.
-            let _ = store.close();
-        }
+        store.close(all);
         for ss in st.sessions.values() {
             for s in ss {
                 let _ = s.close.send(true);
@@ -1005,7 +1014,12 @@ impl Node {
     pub fn add_peer_record(&self, rec: &PeerRecord) {
         let mut st = self.inner.st.lock().unwrap();
         let e = st.remember(rec.peer);
-        let before = (e.name.clone(), e.addresses.clone());
+        let known = |e: &PeerEntry| {
+            // In another order they aren't news.
+            let addresses: HashSet<_> = e.addresses.iter().cloned().collect();
+            (e.name.clone(), addresses)
+        };
+        let before = known(e);
         if e.name.is_none() {
             // Not every record comes signed and checked: a QR code, say.
             e.name = rec.name.as_deref().and_then(manifest::shown_name);
@@ -1014,7 +1028,7 @@ impl Node {
         e.addresses.retain(|a| !rec.addresses.contains(a));
         e.addresses.splice(0..0, rec.addresses.iter().cloned());
         e.addresses.truncate(32);
-        if before != (e.name.clone(), e.addresses.clone()) {
+        if before != known(e) {
             let _ = self.save_peers(&mut st);
             drop(st);
             self.emit(Event::PeerUpdated { peer: rec.peer });
@@ -1984,10 +1998,16 @@ impl Node {
                 if features.iter().any(|f| f == "signals") {
                     bits |= FEAT_SIGNALS;
                 }
-                let there = features.iter().filter_map(|f| change::feature(f));
-                *ctx.feats.changers.lock().unwrap() = there.collect();
+                let there: HashMap<_, _> =
+                    features.iter().filter_map(|f| change::feature(f)).collect();
+                let mut changers = ctx.feats.changers.lock().unwrap();
+                let same = *changers == there;
+                *changers = there;
+                drop(changers);
                 let known = ctx.feats.bits.swap(bits, Ordering::Relaxed) & FEAT_KNOWN != 0;
-                self.agree_anew(ctx.peer);
+                if !known || !same {
+                    self.agree_anew(ctx.peer);
+                }
                 let st = self.inner.st.lock().unwrap();
                 st.explain(&ctx.peer, &ctx.feats, |m| match known {
                     false => ctx.ctl.send(m),
@@ -3606,23 +3626,16 @@ impl Node {
         if self.is_shut_down() {
             return;
         }
-        // Hashing progress has no events of its own: report it here.
-        let hashing: Vec<TransferId> = {
+        let hashing: Vec<_> = {
             let st = self.inner.st.lock().unwrap();
-            st.preparing
-                .iter()
-                .filter(|(_, p)| p.status == Status::Offered && !p.pending.later())
-                .map(|(id, _)| *id)
-                .chain(
-                    st.transfers
-                        .going()
-                        .filter(|t| !t.checking.is_empty())
-                        .map(|t| t.rec.id),
-                )
-                .collect()
+            let sends = st.preparing.iter().filter(|(_, p)| !p.pending.later());
+            let sends = sends.filter_map(|(id, p)| Some((*id, p.hashing()?)));
+            let checks = st.transfers.going();
+            let checks = checks.filter_map(|t| Some((t.rec.id, t.hashing()?)));
+            sends.chain(checks).collect()
         };
-        for id in hashing {
-            self.emit_update(&id);
+        for (id, hashing) in hashing {
+            self.emit(Event::Hashing { id, hashing });
         }
         let now = Instant::now();
         let mut to_dial = Vec::new();
@@ -3657,15 +3670,17 @@ impl Node {
                 }
                 let before = t.inflight.len() + t.hash_inflight.len();
                 let paths = st.sessions.get(&t.rec.peer).map_or(&[][..], |s| s);
-                t.inflight.retain(|_, c| {
-                    now < c.until
-                        || paths.iter().any(|s| {
-                            let speed = s.speed.lock().unwrap();
-                            s.id == c.sess && speed.is_coming(now, c.at, timeout)
-                        })
+                let is_coming = |sess: u64, at: Instant| {
+                    paths.iter().any(|s| {
+                        let speed = s.speed.lock().unwrap();
+                        s.id == sess && speed.is_coming(now, at, timeout)
+                    })
+                };
+                t.inflight
+                    .retain(|_, c| now < c.until || is_coming(c.sess, c.at));
+                t.hash_inflight.retain(|_, (at, sess, _)| {
+                    now.duration_since(*at) < timeout || is_coming(*sess, *at)
                 });
-                t.hash_inflight
-                    .retain(|_, (at, ..)| now.duration_since(*at) < timeout);
                 // Requests timed out, or an active download has nothing in
                 // flight (e.g. after a retry or a lost reply): ask again.
                 let idle = t.rec.role == Role::Receiver
@@ -3864,11 +3879,6 @@ impl Node {
     /// List the files, remember the send (so it starts over after a
     /// restart) and show it as preparing.
     async fn register_send(&self, mut pending: PendingSend) -> Result<TransferId> {
-        if self.is_shut_down() {
-            return Err(Error::Other(
-                "FileShare is shutting down; send again once it has restarted.".into(),
-            ));
-        }
         if pending.peer == self.peer_id() {
             return Err(Error::Other("That's this device itself.".into()));
         }
@@ -3899,6 +3909,11 @@ impl Node {
         let id = pending.id;
         {
             let mut st = self.inner.st.lock().unwrap();
+            if self.is_shut_down() {
+                return Err(Error::Other(
+                    "FileShare is shutting down; send again once it has restarted.".into(),
+                ));
+            }
             // A resumed send the user cancelled while its files were listed.
             if st
                 .preparing
@@ -3983,6 +3998,7 @@ impl Node {
             p.is_some_and(|p| p.ahead.parts(&p.pending).0.is_some())
         };
         let (msg, paths) = (pending.message.clone(), pending.paths.clone());
+        let policy = self.inner.policy.clone();
         let hashing = tokio::task::spawn_blocking(move || -> Result<_> {
             let mut unread = BTreeMap::new();
             // Of so many files, one that can't be read doesn't stop the others.
@@ -3992,13 +4008,16 @@ impl Node {
                 false => (PROTOCOL_VERSION, chunk),
             };
             let mut m = Manifest::new(&id, version, Some(peer), chunk, msg);
-            let hashes = match use_cdc {
-                true => Prepared::Cdc(m.add(&sources, &progress, failed, |path| {
-                    manifest::cut_file(path, &progress)
-                })?),
-                false => Prepared::Fixed(m.add(&sources, &progress, failed, |path| {
-                    manifest::hash_file_with(path, chunk, &progress)
-                })?),
+            let hashes = if use_cdc {
+                let shared = policy.cutting.reader(progress.clone());
+                Prepared::Cdc(m.add(&sources, &progress, failed, |path, meta| {
+                    shared.read((path, meta, chunk), |p| manifest::cut_file(path, p))
+                })?)
+            } else {
+                let shared = policy.hashing.reader(progress.clone());
+                Prepared::Fixed(m.add(&sources, &progress, failed, |path, meta| {
+                    shared.read((path, meta, chunk), |p| manifest::hash_file(path, chunk, p))
+                })?)
             };
             // But it does if all that was picked is out of reach.
             if !unread.is_empty() && !paths.iter().any(|p| p.exists()) {
@@ -4495,6 +4514,12 @@ impl Node {
             }
         }
         self.save_chunks(*id, true);
+    }
+
+    /// Do this to a transfer, if it's still there.
+    fn with<R>(&self, id: &TransferId, what: impl FnOnce(&mut Transfer) -> R) -> Option<R> {
+        let mut st = self.inner.st.lock().unwrap();
+        st.transfers.get_mut(id).map(what)
     }
 
     /// Do this to a transfer, unless it's paused here, or over by now.
@@ -5279,22 +5304,7 @@ impl Node {
             allow_metered: t.rec.allow_metered,
             rate_limit: t.rec.rate_limit,
             checking: !t.checking.is_empty(),
-            checking_progress: t
-                .check_progress
-                .as_ref()
-                .filter(|_| !t.checking.is_empty())
-                .map(|(p, bytes, files)| Hashing {
-                    bytes_done: p.bytes.load(Ordering::Relaxed).min(*bytes),
-                    bytes_total: *bytes,
-                    files_done: p.files_done.load(Ordering::Relaxed).min(*files),
-                    files_total: *files,
-                    current: t
-                        .checking
-                        .iter()
-                        .min()
-                        .and_then(|&f| t.manifest.files.get(f as usize))
-                        .map(|e| e.path.clone()),
-                }),
+            checking_progress: t.hashing(),
             preparing: None,
         })
     }
@@ -5303,13 +5313,7 @@ impl Node {
     fn prep_summary(&self, st: &State, id: &TransferId, p: &Prep) -> TransferSummary {
         let peer_id = p.pending.peer;
         let peer = st.peers.get(&peer_id);
-        let running = p.status == Status::Offered;
-        let bytes_total: u64 = p.files.iter().map(|f| f.2).sum();
-        let files_done = p
-            .progress
-            .files_done
-            .load(Ordering::Relaxed)
-            .min(p.files.len() as u32);
+        let bytes_total = p.files.iter().map(|f| f.2).sum();
         TransferSummary {
             id: *id,
             as_of: events::now(),
@@ -5354,13 +5358,7 @@ impl Node {
             rate_limit: None,
             checking: false,
             checking_progress: None,
-            preparing: running.then(|| Hashing {
-                bytes_done: p.progress.bytes.load(Ordering::Relaxed).min(bytes_total),
-                bytes_total,
-                files_done,
-                files_total: p.files.len() as u32,
-                current: p.files.get(files_done as usize).map(|f| f.0.clone()),
-            }),
+            preparing: p.hashing(),
         }
     }
 }
@@ -5634,6 +5632,9 @@ struct Transfer {
     zstats: Vec<ZStats>,
     /// Sender: what changes its chunks, once that's agreed on.
     chain: Option<Vec<Arc<dyn Changer>>>,
+    /// How often that had to be agreed on anew, and whether it is right now.
+    anew: u64,
+    agreeing: bool,
     /// Receiver: the changers that were told of it.
     begun: HashSet<String>,
     /// Receiver: chunks that weren't what was offered.
@@ -5846,6 +5847,8 @@ impl Transfer {
             sent: (0..n).map(|_| None).collect(),
             zstats: (0..n).map(|_| ZStats::default()).collect(),
             chain: None,
+            anew: 0,
+            agreeing: false,
             begun: HashSet::new(),
             bad: 0,
             ready: 0,
@@ -6946,6 +6949,16 @@ impl Transfer {
                 }
             }
         }
+    }
+
+    /// How much of what was here before a restart has been checked.
+    fn hashing(&self) -> Option<Hashing> {
+        let at = self.checking.iter().min()?;
+        let (progress, bytes, files) = self.check_progress.as_ref()?;
+        let mut hashing = progress.of(*bytes, *files);
+        let at = self.manifest.files.get(*at as usize);
+        hashing.current = at.map(|e| e.path.clone());
+        Some(hashing)
     }
 
     /// Save which chunks are here, right now. Whether that worked for all.

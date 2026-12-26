@@ -360,6 +360,7 @@ export type BackendEvent =
   /** Some events were lost: ask for everything again. */
   | { type: 'missed' }
   | { type: 'progress'; id: string; bytes_done: number; bytes_total: number }
+  | { type: 'hashing'; id: string; hashing: Hashing }
   | { type: 'file_completed'; id: string; index: number; path: string }
   | { type: 'session_up'; peer: string; info: LinkInfo; suite: string }
   | { type: 'peer_updated'; peer: string }

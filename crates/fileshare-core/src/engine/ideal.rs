@@ -120,8 +120,8 @@ impl StateStore for MemStore {
     fn load_ended(&self) -> Result<Vec<TransferId>> {
         Ok(self.0.lock().unwrap().ended.clone())
     }
-    fn close(&self) -> Result<()> {
-        self.write(|s| s.closed = Some(std::time::SystemTime::now()))
+    fn close(&self, all: bool) {
+        self.0.lock().unwrap().closed = all.then(std::time::SystemTime::now);
     }
     fn reopen(&self) -> Option<std::time::SystemTime> {
         self.0.lock().unwrap().closed.take()
@@ -194,6 +194,11 @@ impl App {
                     self.shows.insert(transfer.id, transfer);
                 }
                 Event::TransferRemoved { id, .. } => _ = self.shows.remove(&id),
+                Event::Hashing { id, hashing } => {
+                    if let Some(t) = self.shows.get_mut(&id) {
+                        t.hashed(hashing);
+                    }
+                }
                 Event::Progress { id, .. } | Event::FileCompleted { id, .. } => {
                     if let (Some(t), true) = (node.transfer(&id), self.shows.contains_key(&id)) {
                         self.shows.insert(id, t);
@@ -1744,6 +1749,119 @@ fn a_removed_drive() {
     let what = [Accept, Drive, Resume(From), Crash(From)];
     explore(&[SMALL, 0], &what);
     explore(&[SMALL], &[Accept, Drive, Pause(From), Resume(From), File]);
+}
+
+/// While files are read, the apps are only told how far that is: there may be
+/// thousands of them.
+#[test]
+fn reading_is_told_in_a_few_words() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut world = World::new(tmp.path().join("w"), &[SMALL; 2], false);
+    let runtime = world.rt.handle().clone();
+    let _in = runtime.enter();
+    let (node, to) = (world.from.node.clone(), world.to.id.peer_id());
+    let files = vec![world.dir.join("from")];
+    let sent = node.register_send(node.pending_send(to, files, SendOptions::default()));
+    let id = world.rt.block_on(sent).unwrap();
+    let (app, mut told) = (&mut world.from.app, node.subscribe());
+    app.listen(&node);
+    let progress = node.inner.st.lock().unwrap().preparing[&id]
+        .progress
+        .clone();
+    for (bytes, files) in [(50, 0), (150, 1), (200, 2)] {
+        progress.bytes.store(bytes, Ordering::Relaxed);
+        progress.files_done.store(files, Ordering::Relaxed);
+        node.tick();
+        app.listen(&node);
+        assert_eq!(app.compare(&node).0, Shows::Right);
+        assert_eq!(app.shows[&id].hashing().unwrap().bytes_done, bytes);
+        assert!(matches!(told.try_recv(), Ok(Event::Hashing { .. })));
+        assert!(told.try_recv().is_err());
+    }
+}
+
+/// The other device may say as often as it likes what it can do. Modules are
+/// asked what that means only if it's something else, and once at a time.
+#[test]
+fn modules_are_asked_once_at_a_time() {
+    struct Slow(Arc<AtomicU8>);
+    #[async_trait::async_trait]
+    impl Changer for Slow {
+        fn name(&self) -> &str {
+            "slow"
+        }
+        fn does(&self) -> change::Does {
+            change::Does {
+                pack: true,
+                ..Default::default()
+            }
+        }
+        async fn begin(&self, _: &About) -> Result<bool> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok(true)
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let mut world = World::new(tmp.path().join("w"), &[SMALL], false);
+    let runtime = world.rt.handle().clone();
+    let _in = runtime.enter();
+    let (node, id, asked) = (world.from.node.clone(), world.id, Arc::default());
+    node.inner.changers.add(Arc::new(Slow(Arc::clone(&asked))));
+    node.with(&id, |t| t.rec.modules = vec!["slow".into()]);
+    world.act(Step(Do::Join(0), None));
+    let hear = |with: String| {
+        let mut hello = world.to.node.hello();
+        let Msg::Hello { features, .. } = &mut hello else {
+            unreachable!()
+        };
+        features.push(with);
+        let end = world.from.ends[0].as_ref().unwrap();
+        node.on_msg(&end.ctx, hello).unwrap();
+        world
+            .rt
+            .block_on(tokio::time::sleep(Duration::from_millis(1)));
+    };
+    for n in 0..100 {
+        hear(format!("pack:slow={n}"));
+    }
+    assert_eq!(asked.load(Ordering::Relaxed), 1);
+    world
+        .rt
+        .block_on(tokio::time::sleep(Duration::from_secs(5)));
+    assert_eq!(asked.load(Ordering::Relaxed), 2);
+    assert_eq!(node.with(&id, |t| t.chain.as_ref().unwrap().len()), Some(1));
+    for _ in 0..100 {
+        hear("pack:slow=99".into());
+    }
+    world
+        .rt
+        .block_on(tokio::time::sleep(Duration::from_secs(5)));
+    assert_eq!(asked.load(Ordering::Relaxed), 2);
+}
+
+/// Someone who's found in two ways, which name their addresses in another
+/// order, isn't news each time.
+#[test]
+fn the_same_addresses_are_no_news() {
+    let tmp = tempfile::tempdir().unwrap();
+    let world = World::new(tmp.path().join("w"), &[SMALL], false);
+    let (node, peer) = (&world.from.node, world.to.id.peer_id());
+    let mut told = node.subscribe();
+    let mut addresses = ["tcp://1.2.3.4:5", "tcp://1.2.3.4:6"].map(|a| a.parse().unwrap());
+    for _ in 0..5 {
+        node.add_peer_record(&PeerRecord {
+            peer,
+            seq: 0,
+            expires_at: u64::MAX,
+            name: None,
+            handle: None,
+            addresses: addresses.to_vec(),
+        });
+        addresses.reverse();
+    }
+    let news = std::iter::from_fn(|| told.try_recv().ok());
+    assert_eq!(news.count(), 1);
 }
 
 /// One transfer for each of these, that many chunks long, and a bit.

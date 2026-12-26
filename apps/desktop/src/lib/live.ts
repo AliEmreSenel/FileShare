@@ -2,7 +2,7 @@
 // answers, and an answer can overtake events that are older, or be overtaken.
 // Each says when it was so (`as_of`): what's shown never goes back. Where
 // events were lost, all are asked for again.
-import type { TransferSummary } from './types';
+import type { Hashing, TransferSummary } from './types';
 
 /** Do it again once it's done, if it was asked for meanwhile: what it finds
  * is then from after the last time it was asked for. */
@@ -73,6 +73,13 @@ export class Transfers {
 
   progress(id: string, bytes_done: number, bytes_total: number) {
     this.all = this.all.map((t) => (t.id === id && t.status === 'Active' ? { ...t, bytes_done, bytes_total } : t));
+  }
+
+  /** How far it is with reading its files, unless that's over by now. */
+  hashing(id: string, now: Hashing) {
+    const take = (t: TransferSummary) =>
+      t.preparing ? { ...t, preparing: now } : t.checking_progress ? { ...t, checking_progress: now } : t;
+    this.all = this.all.map((t) => (t.id === id ? take(t) : t));
   }
 
   /** All that are there: what the answer lacks isn't, unless an event told of

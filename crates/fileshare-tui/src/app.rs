@@ -494,6 +494,11 @@ impl App {
                     t.bytes_total = bytes_total;
                 }
             }
+            Event::Hashing { id, hashing } => {
+                if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
+                    t.hashed(hashing);
+                }
+            }
             Event::FileCompleted { path, .. } => {
                 self.set_toast(format!("Completed file: {}", path.display()), false);
             }

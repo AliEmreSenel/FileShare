@@ -293,6 +293,10 @@
         // Its files are shown, each with how much of it is there.
         if (offerOpen?.id === ev.id) void refresh(ev.id);
         break;
+      case 'hashing':
+        held.hashing(ev.id, ev.hashing);
+        transfers = held.all;
+        break;
       case 'file_completed':
         void refresh(ev.id);
         break;

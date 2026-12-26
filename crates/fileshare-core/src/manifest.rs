@@ -8,19 +8,22 @@
 //! hashes: every byte written to disk is verified against a chunk hash, and
 //! every chunk hash against the signed root.
 
-use crate::{id::PeerId, Error, Identity, Result};
+use crate::{engine::fsio::at_once, id::PeerId, Error, Identity, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
     ffi::OsStr,
     fmt,
+    fs::Metadata,
     hash::{Hash as _, Hasher},
-    io::Read,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::Ordering,
 };
 
+mod hashing;
 mod sources;
+pub(crate) use hashing::read_full;
+pub use hashing::{cut_file, hash_file, HashProgress, Shared};
 pub use sources::{collect_sources, Found, Place, SourceFile, Sources};
 
 pub const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;
@@ -336,91 +339,6 @@ pub fn file_root(chunk_size: u32, size: u64, hashes: &[Hash]) -> Hash {
     *h.finalize().as_bytes()
 }
 
-/// How far hashing files has got, readable while it runs, and a way to
-/// stop it.
-#[derive(Debug, Default)]
-pub struct HashProgress {
-    /// Bytes read so far, all files together.
-    pub bytes: AtomicU64,
-    /// Files finished; also the index of the one being read.
-    pub files_done: AtomicU32,
-    /// Set to stop: reading fails with [`Error::Cancelled`].
-    pub cancel: AtomicBool,
-}
-
-/// Counts what goes through a reader, and stops it when cancelled.
-struct Counting<'a, R> {
-    inner: R,
-    progress: &'a HashProgress,
-}
-
-impl<R: Read> Read for Counting<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.progress.cancel.load(Ordering::Relaxed) {
-            return Err(std::io::Error::other(CANCELLED));
-        }
-        let n = self.inner.read(buf)?;
-        self.progress.bytes.fetch_add(n as u64, Ordering::Relaxed);
-        crate::engine::activity::meter().add(crate::engine::activity::Io::DiskRead, n);
-        Ok(n)
-    }
-}
-
-const CANCELLED: &str = "stopped while hashing";
-
-fn cancelled_or(e: std::io::Error) -> Error {
-    if e.kind() == std::io::ErrorKind::Other && e.to_string() == CANCELLED {
-        Error::Cancelled("stopped while preparing".into())
-    } else {
-        e.into()
-    }
-}
-
-/// Hash a file on disk, returning (size, root, chunk hashes).
-pub fn hash_file(path: &Path, chunk_size: u32) -> Result<(u64, Hash, Vec<Hash>)> {
-    hash_file_with(path, chunk_size, &HashProgress::default())
-}
-
-/// [`hash_file`], reporting into `progress`.
-pub fn hash_file_with(
-    path: &Path,
-    chunk_size: u32,
-    progress: &HashProgress,
-) -> Result<(u64, Hash, Vec<Hash>)> {
-    let mut f = Counting {
-        inner: std::fs::File::open(path)?,
-        progress,
-    };
-    let mut buf = vec![0u8; chunk_size as usize];
-    let mut hashes = Vec::new();
-    let mut size = 0u64;
-    loop {
-        let n = read_full(&mut f, &mut buf).map_err(cancelled_or)?;
-        if n == 0 {
-            break;
-        }
-        hashes.push(chunk_hash(&buf[..n]));
-        size += n as u64;
-        if n < buf.len() {
-            break;
-        }
-    }
-    Ok((size, file_root(chunk_size, size, &hashes), hashes))
-}
-
-pub(crate) fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
-    let mut n = 0;
-    while n < buf.len() {
-        match r.read(&mut buf[n..]) {
-            Ok(0) => break,
-            Ok(k) => n += k,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(n)
-}
-
 /// Not seen itself, but in what's around it: some characters make a name look
 /// like another one, `gpj.exe` like `exe.jpg`.
 pub fn hidden(c: char) -> bool {
@@ -560,91 +478,6 @@ pub fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
-/// Build (and hash) a manifest for the given sources.
-pub fn build_manifest(
-    identity: &Identity,
-    sources: &[SourceFile],
-    recipient: Option<PeerId>,
-    chunk_size: u32,
-    message: Option<String>,
-) -> Result<(Manifest, Vec<Vec<Hash>>)> {
-    build_manifest_with(
-        identity,
-        sources,
-        recipient,
-        chunk_size,
-        message,
-        &HashProgress::default(),
-    )
-}
-
-/// [`build_manifest`], reporting into `progress`.
-pub fn build_manifest_with(
-    identity: &Identity,
-    sources: &[SourceFile],
-    recipient: Option<PeerId>,
-    chunk_size: u32,
-    message: Option<String>,
-    progress: &HashProgress,
-) -> Result<(Manifest, Vec<Vec<Hash>>)> {
-    let hash = |path: &Path| hash_file_with(path, chunk_size, progress);
-    let version = crate::PROTOCOL_VERSION;
-    let mut m = Manifest::new(identity, version, recipient, chunk_size, message);
-    let hashes = m.add(sources, progress, None, hash)?;
-    m.validate()?;
-    Ok((m, hashes))
-}
-
-/// Build (and FastCDC-chunk) a `v3` manifest for the given sources.
-pub fn build_cdc_manifest(
-    identity: &Identity,
-    sources: &[SourceFile],
-    recipient: Option<PeerId>,
-    message: Option<String>,
-) -> Result<(Manifest, Vec<Vec<(u32, Hash)>>)> {
-    build_cdc_manifest_with(
-        identity,
-        sources,
-        recipient,
-        message,
-        &HashProgress::default(),
-    )
-}
-
-/// [`build_cdc_manifest`], reporting into `progress`.
-pub fn build_cdc_manifest_with(
-    identity: &Identity,
-    sources: &[SourceFile],
-    recipient: Option<PeerId>,
-    message: Option<String>,
-    progress: &HashProgress,
-) -> Result<(Manifest, Vec<Vec<(u32, Hash)>>)> {
-    let (version, size) = (crate::PROTOCOL_VERSION_CDC, crate::cdc::CDC_MAX_SIZE);
-    let mut m = Manifest::new(identity, version, recipient, size, message);
-    let chunks = m.add(sources, progress, None, |path| cut_file(path, progress))?;
-    m.validate()?;
-    Ok((m, chunks))
-}
-
-/// As [`hash_file_with`], in chunks that depend on the content.
-pub fn cut_file(path: &Path, progress: &HashProgress) -> Result<(u64, Hash, Vec<(u32, Hash)>)> {
-    let f = Counting {
-        inner: std::fs::File::open(path)?,
-        progress,
-    };
-    let descs = crate::cdc::chunk_reader(
-        f,
-        crate::cdc::CDC_MIN_SIZE as usize,
-        crate::cdc::CDC_AVG_SIZE as usize,
-        crate::cdc::CDC_MAX_SIZE as usize,
-    )
-    .map_err(cancelled_or)?;
-    let size: u64 = descs.iter().map(|c| c.len as u64).sum();
-    let root = crate::cdc::cdc_file_root(&descs);
-    let pairs = descs.into_iter().map(|c| (c.len, c.hash)).collect();
-    Ok((size, root, pairs))
-}
-
 impl Manifest {
     /// One without files yet.
     pub fn new(
@@ -670,21 +503,36 @@ impl Manifest {
     /// Read and `hash` these files, and list them. If there's a place for them,
     /// `unread` are those that can't be, and why: they're listed too, for the
     /// receiver to know of them, but nothing can be sent of them.
-    pub fn add<H: Default>(
+    pub fn add<H: Default + Send>(
         &mut self,
         sources: &[SourceFile],
         progress: &HashProgress,
         mut unread: Option<&mut BTreeMap<u32, String>>,
-        hash: impl Fn(&Path) -> Result<(u64, Hash, H)>,
+        hash: impl Fn(&Path, &Metadata) -> Result<(u64, Hash, H)> + Sync,
     ) -> Result<Vec<H>> {
         self.files.reserve(sources.len());
         let mut all = Vec::with_capacity(sources.len());
-        for s in sources {
-            let meta = std::fs::metadata(&s.path);
-            let read = match &meta {
-                Ok(_) => hash(&s.path),
+        let read = |(s, meta): &(&SourceFile, std::io::Result<Metadata>)| {
+            let read = match meta {
+                Ok(meta) => hash(&s.path, meta),
                 Err(e) => Err(std::io::Error::new(e.kind(), e.to_string()).into()),
             };
+            progress.files_done.fetch_add(1, Ordering::Relaxed);
+            read
+        };
+        let found = sources.chunks(1024).flat_map(|some| {
+            let metas = at_once(some, |s| std::fs::metadata(&s.path));
+            let some: Vec<_> = some.iter().zip(metas).collect();
+            // Of small files, many are read at once. A large one keeps all
+            // processors busy.
+            let small = |(_, meta): &(_, std::io::Result<Metadata>)| {
+                meta.as_ref().is_ok_and(|m| m.len() < 1 << 20)
+            };
+            let groups = some.chunk_by(|a, b| small(a) && small(b));
+            let read: Vec<_> = groups.flat_map(|group| at_once(group, read)).collect();
+            some.into_iter().zip(read)
+        });
+        for ((s, meta), read) in found {
             let meta = meta.ok();
             let (size, root, hashes) = match (read, &mut unread) {
                 (Ok(read), _) => read,
@@ -696,7 +544,6 @@ impl Manifest {
                 }
                 (Err(e), _) => return Err(e),
             };
-            progress.files_done.fetch_add(1, Ordering::Relaxed);
             #[cfg(unix)]
             let mode = {
                 use std::os::unix::fs::PermissionsExt;

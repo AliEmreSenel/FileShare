@@ -9,7 +9,10 @@
 //! through, and the time to pay the debt back is the wait before the next
 //! one. That keeps the long-run rate exact whatever the chunk size.
 
-use crate::store::RateLimits;
+use crate::{
+    manifest::{Hash, Shared},
+    store::RateLimits,
+};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -19,7 +22,7 @@ use std::{
 };
 use tokio::time::Instant;
 
-/// Network rules for the whole app: one per process, shared by every node
+/// What the whole app has in common: one per process, shared by every node
 /// it runs (one per identity), so app-wide limits hold across all of them.
 #[derive(Debug, Default)]
 pub struct SharedPolicy {
@@ -28,6 +31,9 @@ pub struct SharedPolicy {
     pub(crate) buckets: Mutex<(Bucket, Bucket)>,
     metered: AtomicBool,
     pause_on_metered: AtomicBool,
+    /// The files being read for sends, in chunks of one size, and cut.
+    pub(crate) hashing: Shared<Vec<Hash>>,
+    pub(crate) cutting: Shared<Vec<(u32, Hash)>>,
 }
 
 impl SharedPolicy {
