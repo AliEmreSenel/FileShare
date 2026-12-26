@@ -530,8 +530,9 @@ impl HubQuicStream {
         conn: Option<Connection>,
         endpoint: Option<Endpoint>,
     ) -> Self {
-        let (in_tx, in_rx) = mpsc::channel(128);
-        let (out_tx, mut out_rx) = fmpsc::channel::<HubFrame>(128);
+        // QUIC itself holds what's on its way.
+        let (in_tx, in_rx) = mpsc::channel(1);
+        let (out_tx, mut out_rx) = fmpsc::channel::<HubFrame>(1);
 
         let reader = tokio::spawn(async move {
             loop {

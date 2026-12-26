@@ -2,8 +2,9 @@
 //!
 //! Outgoing: an offer whose peer has been unreachable for a while, and that
 //! fits the configured size, is sealed to the peer's device key
-//! ([`Node::seal_outgoing`]) and deposited in every reachable mailbox. The
-//! offer stays live, so a later direct connection still completes it.
+//! ([`Node::seal_outgoing`]) and deposited on every server: which of them the
+//! peer looks at isn't known. The offer stays live, so a later direct
+//! connection still completes it.
 //!
 //! Incoming: our mailbox is polled; each box is imported as a normal offer
 //! ([`Node::import_sealed`]) that needs the user's consent (or a trusted
@@ -25,7 +26,7 @@ use fileshare_core::{
 use fileshare_ipc::module::{Capability, Kind, Manifest};
 use fileshare_rendezvous::client::RendezvousClient;
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, RwLock},
     time::Duration,
@@ -52,8 +53,7 @@ impl Module for Mailbox {
         true
     }
     async fn register(&self, setup: &mut Setup) -> Result<()> {
-        let Servers(servers) = setup.shared().unwrap_or_default();
-        let clients = servers.into_iter().map(|(_, c)| c).collect();
+        let Servers(clients) = setup.shared().unwrap_or_default();
         let (cfg, state_dir) = (setup.config.clone(), setup.state_dir.clone());
         setup.run(move |node, shut| run(node, clients, cfg, state_dir, shut));
         Ok(())
@@ -65,15 +65,14 @@ impl Module for Mailbox {
 /// takes effect without a restart.
 async fn run(
     node: Node,
-    clients: Vec<RendezvousClient>,
+    clients: Vec<(String, RendezvousClient)>,
     cfg: Arc<RwLock<DaemonConfig>>,
     state_dir: PathBuf,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let sent_path = state_dir.join("mailbox-sent.json");
-    let mut sent: HashSet<TransferId> = std::fs::read(&sent_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
+    let mut sent = std::fs::read(&sent_path)
+        .map(|b| read_sent(&b, &clients))
         .unwrap_or_default();
     let mut warned = false;
     loop {
@@ -83,7 +82,7 @@ async fn run(
             warned = true;
         }
         if mb.enabled && !clients.is_empty() {
-            for c in &clients {
+            for (_, c) in &clients {
                 fetch(&node, c, &mb).await;
             }
             if deposit(&node, &clients, &mb, &mut sent).await {
@@ -143,29 +142,46 @@ async fn fetch(node: &Node, c: &RendezvousClient, cfg: &MailboxSection) {
     }
 }
 
-/// Seal and deposit stale offers to unreachable peers. Returns whether the
-/// set of sealed transfers changed.
+/// Which servers have each transfer, by their addresses.
+type Sent = HashMap<TransferId, BTreeSet<String>>;
+
+/// Older versions took one server's word for all.
+fn read_sent(file: &[u8], clients: &[(String, RendezvousClient)]) -> Sent {
+    let all = || clients.iter().map(|(url, _)| url.clone()).collect();
+    let old = |ids: HashSet<TransferId>| ids.into_iter().map(|id| (id, all())).collect();
+    serde_json::from_slice(file)
+        .or_else(|_| serde_json::from_slice(file).map(old))
+        .unwrap_or_default()
+}
+
+/// Seal and deposit stale offers to unreachable peers. Returns whether
+/// `sent` changed.
 async fn deposit(
     node: &Node,
-    clients: &[RendezvousClient],
+    clients: &[(String, RendezvousClient)],
     cfg: &MailboxSection,
-    sent: &mut HashSet<TransferId>,
+    sent: &mut Sent,
 ) -> bool {
     let now = fileshare_core::store::now_secs();
     let mut changed = false;
     let live: HashSet<TransferId> = node.transfers().iter().map(|t| t.id).collect();
     let before = sent.len();
-    sent.retain(|id| live.contains(id));
+    sent.retain(|id, _| live.contains(id));
     changed |= sent.len() != before;
     for t in node.transfers() {
         if t.role != Role::Sender
             || t.status != Status::Offered
             || t.preparing.is_some()
-            || sent.contains(&t.id)
             || t.bytes_total as usize > cfg.max_bytes
             || now.saturating_sub(t.created_at) < cfg.offline_after_secs
             || node.is_connected(&t.peer)
         {
+            continue;
+        }
+        let there = sent.get(&t.id);
+        let lacks = |url: &String| there.is_none_or(|all| !all.contains(url));
+        let left: Vec<_> = clients.iter().filter(|(url, _)| lacks(url)).collect();
+        if left.is_empty() {
             continue;
         }
         let boxed = match node.seal_outgoing(t.id, cfg.max_bytes).await {
@@ -175,27 +191,110 @@ async fn deposit(
                 continue;
             }
         };
-        if put_any(clients, &t, &boxed, cfg.ttl_secs).await {
-            tracing::info!(id = %t.id, peer = %t.peer, bytes = boxed.len(), "deposited sealed transfer in mailbox");
-            sent.insert(t.id);
-            changed = true;
+        for (url, c) in left {
+            match c.mailbox_put(t.peer, &boxed, cfg.ttl_secs).await {
+                Ok(()) => {
+                    tracing::info!(id = %t.id, peer = %t.peer, %url, bytes = boxed.len(), "deposited sealed transfer in mailbox");
+                    sent.entry(t.id).or_default().insert(url.clone());
+                    changed = true;
+                }
+                // It may have room, or be there, the next time.
+                Err(e) => tracing::debug!(id = %t.id, %url, "mailbox put failed: {e}"),
+            }
         }
     }
     changed
 }
 
-async fn put_any(
-    clients: &[RendezvousClient],
-    t: &fileshare_core::engine::TransferSummary,
-    boxed: &[u8],
-    ttl: u64,
-) -> bool {
-    let mut ok = false;
-    for c in clients {
-        match c.mailbox_put(t.peer, boxed, ttl).await {
-            Ok(()) => ok = true,
-            Err(e) => tracing::debug!(id = %t.id, "mailbox put failed: {e}"),
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{serve, Router};
+    use fileshare_core::{
+        engine::{NodeBuilder, NodeConfig, SendOptions},
+        transport::MemNetwork,
+        Identity,
+    };
+    use fileshare_rendezvous::{
+        client::ClientConfig,
+        server::{axum_handler, Hub, HubConfig},
+    };
+    use std::net::SocketAddr;
+    use tokio::net::TcpListener;
+
+    fn open(at: TcpListener) -> tokio::task::JoinHandle<()> {
+        let hub = Hub::new(Identity::generate(), HubConfig::default());
+        let app = Router::new().route("/v2/ws", axum_handler(hub));
+        let app = app.into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move { serve(at, app).await.unwrap() })
     }
-    ok
+
+    /// Ideally something left for a device is wherever that may look, as soon
+    /// as that's there, and once. Here one of two servers comes late.
+    #[tokio::test]
+    async fn every_server_gets_it_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (me, friend) = (Identity::generate(), Identity::generate());
+        let config = NodeConfig::new(dir.path().join("state"), dir.path().join("in"));
+        let node = NodeBuilder::new(me.clone(), config)
+            .transport(Arc::new(MemNetwork::new().transport("a")))
+            .start()
+            .await
+            .unwrap();
+        let file = dir.path().join("a");
+        std::fs::write(&file, "a").unwrap();
+        let to = friend.peer_id();
+        let id = node.send(to, vec![file], SendOptions::default()).await;
+        let id = id.unwrap();
+
+        let (one, late) = (
+            TcpListener::bind("127.0.0.1:0"),
+            TcpListener::bind("127.0.0.1:0"),
+        );
+        let (one, late) = (one.await.unwrap(), late.await.unwrap());
+        let at = [&one, &late].map(|l| l.local_addr().unwrap());
+        let urls = at.map(|at| format!("ws://{at}/v2/ws"));
+        let client = |who: &Identity| {
+            urls.clone().map(|url| {
+                let mut config = ClientConfig::new(&url);
+                config.reconnect_base = Duration::from_millis(20);
+                config.reconnect_max = Duration::from_millis(50);
+                (url, RendezvousClient::start(config, who.clone()).unwrap())
+            })
+        };
+        drop(late);
+        let _one = open(one);
+        let (mine, theirs) = (client(&me), client(&friend));
+        let cfg = MailboxSection {
+            enabled: true,
+            offline_after_secs: 0,
+            ..Default::default()
+        };
+        let mut sent = Sent::new();
+        let mut rounds = 0;
+        let mut _late = None;
+        while sent.get(&id).is_none_or(|all| all.len() < 2) {
+            deposit(&node, &mine, &cfg, &mut sent).await;
+            if _late.is_none() && sent.contains_key(&id) {
+                assert_eq!(sent[&id], BTreeSet::from([urls[0].clone()]));
+                _late = Some(open(TcpListener::bind(at[1]).await.unwrap()));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            rounds += 1;
+            assert!(rounds < 200);
+        }
+        assert!(!deposit(&node, &mine, &cfg, &mut sent).await);
+        for (url, client) in &theirs {
+            while !client.is_connected() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(client.mailbox_list().await.unwrap().len(), 1, "{url}");
+        }
+
+        // It's remembered, and so is what older versions wrote.
+        let file = serde_json::to_vec(&sent).unwrap();
+        assert_eq!(read_sent(&file, &mine), sent);
+        let old = serde_json::to_vec(&[id]).unwrap();
+        assert_eq!(read_sent(&old, &mine), sent);
+    }
 }

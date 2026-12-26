@@ -397,8 +397,8 @@ async fn modules_are_added_run_restarted_and_removed() {
     shows("1 runs").await;
     it_extends_fileshare(&**b).await;
 
-    // It has the files it's told to send, the folder for received ones, and
-    // nothing else.
+    // It has the files it's told to send while it does that, the folder for
+    // received ones, and nothing else.
     let act = |action: &'static str, text: String| {
         call(
             "module.act",
@@ -410,9 +410,9 @@ async fn modules_are_added_run_restarted_and_removed() {
     let id = send().await.unwrap();
     completes(&**b, id).await;
     let copy = dir.path().join("downloads/a file.txt");
-    assert_eq!(std::fs::read_to_string(copy).unwrap(), "hello");
-    act("look", path(&file)).await.unwrap();
-    for hidden in [&package, dir.path(), &dir.path().join("state")] {
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "hello");
+    act("look", path(&copy)).await.unwrap();
+    for hidden in [&file, &package, dir.path(), &dir.path().join("state")] {
         assert!(act("look", path(hidden)).await.is_err(), "{hidden:?}");
     }
 

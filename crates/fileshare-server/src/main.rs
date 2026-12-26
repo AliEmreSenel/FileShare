@@ -93,6 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             nameplate_misses_per_ip: cfg.rendezvous.nameplate_misses_per_ip,
             trust_proxy_headers: cfg.rendezvous.trust_proxy_headers,
             relay,
+            mailbox_dir: Some(cfg.data_dir.join("mailbox")),
             turn: cfg.turn_issuer(),
             ..HubConfig::default()
         };

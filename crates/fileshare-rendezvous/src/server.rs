@@ -26,6 +26,7 @@ use std::{
     collections::{HashMap, HashSet},
     convert::Infallible,
     net::{IpAddr, SocketAddr},
+    path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -35,17 +36,23 @@ use tokio::sync::{mpsc, watch};
 
 #[cfg(test)]
 mod ideal;
+mod mail;
 #[cfg(not(test))]
 use fileshare_core::store::now_secs;
 #[cfg(test)]
 use ideal::now_secs;
+use mail::{Item, Mail};
 
 const MAX_TTL_SECS: u64 = 30 * 86_400;
 const OUTBOUND_CTL_CAP: usize = 256;
-const OUTBOUND_DATA_CAP: usize = 256;
-/// What an item in a mailbox takes up besides what's in it.
-const MAILBOX_ITEM_BYTES: usize = 512;
+const OUTBOUND_DATA_CAP: usize = 64;
 const RELAY_FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
+/// While this much waits for a connection, nothing it asks for is done.
+const MOST_WAITING: usize = 1 << 20;
+/// A connection that takes nothing for this long is over. What it's sent may
+/// take longer at so many bytes a second.
+const STUCK_AFTER: Duration = Duration::from_secs(30);
+const SLOWEST: u64 = 8 * 1024;
 
 /// Configuration for [`Hub`].
 #[derive(Clone, Debug)]
@@ -59,6 +66,8 @@ pub struct HubConfig {
     pub names: Vec<String>,
     pub relay_enabled: bool,
     pub mailbox_enabled: bool,
+    /// Where mailboxes are kept. Without it they end with the server.
+    pub mailbox_dir: Option<PathBuf>,
     pub auth_timeout: Duration,
     pub max_connections_per_peer: usize,
     pub max_total_records: usize,
@@ -131,6 +140,7 @@ impl Default for HubConfig {
             names: Vec::new(),
             relay_enabled: true,
             mailbox_enabled: true,
+            mailbox_dir: None,
             auth_timeout: Duration::from_secs(10),
             max_connections_per_peer: 16,
             max_total_records: 100_000,
@@ -320,6 +330,8 @@ struct ConnHandle {
     addr: SocketAddr,
     ctl_tx: mpsc::Sender<HubFrame>,
     data_tx: mpsc::Sender<HubFrame>,
+    /// How many bytes wait in `ctl_tx`.
+    waiting: Arc<watch::Sender<usize>>,
     close_tx: watch::Sender<bool>,
     next_even_chan: u32,
 }
@@ -328,7 +340,16 @@ impl ConnHandle {
     /// Whether it can be told what others want of it. They get half of the
     /// queue, so they can't keep it from the rest.
     fn has_room(&self) -> bool {
-        self.ctl_tx.capacity() > OUTBOUND_CTL_CAP / 2
+        self.ctl_tx.capacity() > OUTBOUND_CTL_CAP / 2 && *self.waiting.borrow() <= MOST_WAITING
+    }
+}
+
+impl ConnHandle {
+    fn send_ctl(&self, json: String) {
+        self.waiting.send_modify(|n| *n += json.len());
+        if self.ctl_tx.try_send(HubFrame::Text(json)).is_err() {
+            self.close_tx.send_replace(true);
+        }
     }
 }
 
@@ -360,21 +381,6 @@ struct RelayPair {
     target_chan: u32,
     target_peer: PeerId,
     state: RelayState,
-}
-
-struct StoredMailboxItem {
-    mid: String,
-    from: PeerId,
-    /// The address it came from, as in [`ip_key`].
-    ip: IpAddr,
-    blob: Vec<u8>,
-    expires: u64,
-}
-
-impl StoredMailboxItem {
-    fn size(&self) -> usize {
-        self.blob.len() + MAILBOX_ITEM_BYTES
-    }
 }
 
 struct TokenBucket {
@@ -431,14 +437,15 @@ struct HubState {
     relays: HashMap<u64, RelayPair>,
     relay_index: HashMap<(u64, u32), u64>,
     buckets: HashMap<PeerId, Arc<Mutex<TokenBucket>>>,
-    mailboxes: HashMap<PeerId, Vec<StoredMailboxItem>>,
-    total_mailbox_bytes: usize,
+    mail: Mail,
     grants: HashMap<PeerId, Grant>,
     usage: HashMap<PeerId, Usage>,
     open_sessions: usize,
     sessions_per_ip: HashMap<IpAddr, usize>,
     /// Failed code lookups per source IP: (window start, misses).
     nameplate_misses: HashMap<IpAddr, (u64, u32)>,
+    /// When what expires was last looked through.
+    purged: u64,
 }
 
 /// What a connected peer may do on the relay, fixed at authentication.
@@ -518,21 +525,13 @@ fn ip_key(ip: IpAddr) -> IpAddr {
 
 impl HubState {
     fn purge_expired(&mut self, now: u64) {
+        // Times are whole seconds: nothing expires twice in one.
+        if std::mem::replace(&mut self.purged, now) == now {
+            return;
+        }
         self.records.retain(|_, r| r.expires_at > now);
         self.nameplates.retain(|_, n| n.expires_at > now);
-        let mut removed_bytes = 0usize;
-        self.mailboxes.retain(|_, items| {
-            items.retain(|it| {
-                if it.expires <= now {
-                    removed_bytes += it.size();
-                    false
-                } else {
-                    true
-                }
-            });
-            !items.is_empty()
-        });
-        self.total_mailbox_bytes = self.total_mailbox_bytes.saturating_sub(removed_bytes);
+        self.mail.purge(now);
         let month = month_index(now);
         self.usage
             .retain(|_, u| u.month == month && u.month_bytes > 0);
@@ -622,9 +621,7 @@ impl HubState {
     fn send_ctl(&self, conn_id: u64, msg: ServerMsg) {
         let conn = self.conns.get(&conn_id);
         if let (Some(conn), Ok(json)) = (conn, msg.encode_json()) {
-            if conn.ctl_tx.try_send(HubFrame::Text(json)).is_err() {
-                conn.close_tx.send_replace(true);
-            }
+            conn.send_ctl(json);
         }
     }
 
@@ -726,10 +723,18 @@ impl Hub {
         let (shutdown, _) = watch::channel(false);
         let global_bucket = (config.relay.global_bytes_per_sec > 0)
             .then(|| Mutex::new(TokenBucket::new(config.relay.global_bytes_per_sec)));
+        let mail = config
+            .mailbox_dir
+            .clone()
+            .filter(|_| config.mailbox_enabled);
+        let state = HubState {
+            mail: Mail::open(mail),
+            ..HubState::default()
+        };
         Arc::new(Self {
             identity,
             config,
-            state: Mutex::new(HubState::default()),
+            state: Mutex::new(state),
             shutdown,
             global_bucket,
             probing: Arc::default(),
@@ -995,8 +1000,11 @@ impl Hub {
         let (ctl_tx, mut ctl_rx) = mpsc::channel::<HubFrame>(OUTBOUND_CTL_CAP);
         let (data_tx, mut data_rx) = mpsc::channel::<HubFrame>(OUTBOUND_DATA_CAP);
         let (close_tx, mut close_rx) = watch::channel(false);
+        let (waiting, mut waits) = watch::channel(0);
+        let waiting = Arc::new(waiting);
 
         let handle = ConnHandle {
+            waiting: waiting.clone(),
             peer: authed_peer,
             addr: peer_addr,
             ctl_tx: ctl_tx.clone(),
@@ -1023,28 +1031,44 @@ impl Hub {
         let (mut sink, mut source) = stream.split();
         let mut shut_rx = self.shutdown.subscribe();
         let mut writer_close = close_rx.clone();
-        let writer = tokio::spawn(async move {
+        let mut writer = tokio::spawn(async move {
             loop {
-                let out = tokio::select! {
+                let (out, counted) = tokio::select! {
                     biased;
                     _ = shut_rx.changed() => break,
                     _ = writer_close.changed() => break,
-                    m = ctl_rx.recv() => match m { Some(m) => m, None => break },
-                    m = data_rx.recv() => match m { Some(m) => m, None => break },
+                    m = ctl_rx.recv() => match m { Some(m) => (m, true), None => break },
+                    m = data_rx.recv() => match m { Some(m) => (m, false), None => break },
                 };
-                if sink.send(out).await.is_err() {
+                let len = match &out {
+                    HubFrame::Text(text) => text.len(),
+                    HubFrame::Binary(data) => data.len(),
+                    HubFrame::Ping => 0,
+                };
+                let within = STUCK_AFTER + Duration::from_secs(len as u64 / SLOWEST);
+                let sent = tokio::time::timeout(within, sink.send(out)).await;
+                if !matches!(sent, Ok(Ok(()))) {
                     break;
                 }
+                if counted {
+                    waiting.send_modify(|n| *n = n.saturating_sub(len));
+                }
             }
-            let _ = sink.close().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), sink.close()).await;
         });
 
         let mut reader_shut = self.shutdown.subscribe();
         loop {
+            // One that doesn't take its answers gets no more of them.
+            let next = async {
+                let _ = waits.wait_for(|n| *n <= MOST_WAITING).await;
+                source.next().await
+            };
             let item = tokio::select! {
                 _ = reader_shut.changed() => break,
                 _ = close_rx.changed() => break,
-                next = source.next() => next,
+                _ = &mut writer => break,
+                next = next => next,
             };
             match item {
                 Some(Ok(HubFrame::Text(text))) => {
@@ -1155,6 +1179,38 @@ impl Hub {
                 st.set_grant(peer, grant);
                 self.answer(&mut st, conn_id, peer, ClientMsg::RelayUsage { id }, now)
             }
+            ClientMsg::MailboxPut { id, to, blob, ttl } if self.config.mailbox_enabled => {
+                let left = self.leave_mail(conn_id, peer, to, blob.0, ttl, now);
+                st = self.state.lock().unwrap();
+                Some(match left {
+                    Ok(()) => ServerMsg::Ok { id },
+                    Err((code, why)) => refused(Some(id), code, why),
+                })
+            }
+            ClientMsg::MailboxGet { id, mid } if self.config.mailbox_enabled => {
+                let found = {
+                    let mut st = self.state.lock().unwrap();
+                    st.purge_expired(now);
+                    st.mail.get(&peer, &mid)
+                };
+                // It's large: read and put into words while nobody waits.
+                let found = found.and_then(|(from, blob)| Some((from, B64Bytes(blob.read()?))));
+                let answer = match found {
+                    Some((from, blob)) => ServerMsg::MailboxItem {
+                        id,
+                        mid,
+                        from,
+                        blob,
+                    },
+                    None => refused(Some(id), "not_found", "mailbox item not found"),
+                };
+                let json = answer.encode_json();
+                st = self.state.lock().unwrap();
+                if let (Some(conn), Ok(json)) = (st.conns.get(&conn_id), json) {
+                    conn.send_ctl(json);
+                }
+                None
+            }
             msg => {
                 st = self.state.lock().unwrap();
                 self.answer(&mut st, conn_id, peer, msg, now)
@@ -1163,6 +1219,53 @@ impl Hub {
         if let Some(answer) = answer {
             st.send_ctl(conn_id, answer);
         }
+    }
+
+    /// Keep something for a device until it comes. Nobody waits for the disk
+    /// meanwhile.
+    fn leave_mail(
+        &self,
+        conn_id: u64,
+        from: PeerId,
+        to: PeerId,
+        blob: Vec<u8>,
+        ttl: u64,
+        now: u64,
+    ) -> Result<(), (&'static str, &'static str)> {
+        if blob.len() > self.config.limits.mailbox_max_bytes {
+            let why = "mailbox blob exceeds mailbox_max_bytes";
+            return Err(("mailbox_too_large", why));
+        }
+        if ttl == 0 {
+            return Err(("invalid_ttl", "ttl must be positive"));
+        }
+        let failed = ("mailbox_storage_full", "the server can't store it");
+        let room = |st: &HubState, it: &Item| st.mail.full(it, &self.config).map_or(Ok(()), Err);
+        let expires = now.saturating_add(ttl.min(MAX_TTL_SECS));
+        let (mut it, dir) = {
+            let mut st = self.state.lock().unwrap();
+            st.purge_expired(now);
+            let ip = st.address(conn_id).ok_or(failed)?;
+            let nth = st.mail.next();
+            let it = Item::new(nth, to, from, ip, blob, expires).ok_or(failed)?;
+            room(&st, &it)?;
+            (it, st.mail.dir())
+        };
+        if let Some(dir) = &dir {
+            Mail::write(dir, &mut it).map_err(|e| {
+                tracing::warn!("can't keep mail in {}: {e}", dir.display());
+                failed
+            })?;
+        }
+        let mut st = self.state.lock().unwrap();
+        // Others may have left something meanwhile.
+        let room = room(&st, &it);
+        let mid = it.mid.clone();
+        st.mail.add(it);
+        if room.is_err() {
+            st.mail.delete(&to, &mid);
+        }
+        room
     }
 
     fn publish(
@@ -1184,7 +1287,10 @@ impl Hub {
             }
         }
         let known = st.records.get(&record.peer);
-        if known.is_none_or(|known| record.seq >= known.seq) {
+        let newest = known.is_none_or(|known| record.seq >= known.seq);
+        if newest && record.expires_at <= now {
+            st.records.remove(&record.peer);
+        } else if newest {
             let ttl = self.config.limits.record_ttl_secs;
             st.records.insert(
                 record.peer,
@@ -1388,89 +1494,24 @@ impl Hub {
                 let why = "mailbox is disabled on this server";
                 Some(refused(Some(id), "mailbox_disabled", why))
             }
-            ClientMsg::MailboxPut { id, to, blob, ttl } => {
-                let no = |code, why| Some(refused(Some(id), code, why));
-                if blob.0.len() > limits.mailbox_max_bytes {
-                    return no(
-                        "mailbox_too_large",
-                        "mailbox blob exceeds mailbox_max_bytes",
-                    );
-                }
-                if ttl == 0 {
-                    return no("invalid_ttl", "ttl must be positive");
-                }
-                st.purge_expired(now);
-                let ip = st.address(conn_id)?;
-                let known = !ip.is_unspecified();
-                let max = limits.mailbox_max_items;
-                let there = st.mailboxes.get(&to).map_or(&[][..], Vec::as_slice);
-                let its = there.iter().filter(|it| it.ip == ip).count();
-                // Nor may one address keep others from reaching someone.
-                if there.len() >= max || (known && its >= max.div_ceil(2)) {
-                    return no("mailbox_full", "recipient mailbox item limit reached");
-                }
-                let mut rand_id = [0u8; 16];
-                getrandom::fill(&mut rand_id).ok()?;
-                let item = StoredMailboxItem {
-                    mid: hex_lower(&rand_id),
-                    from: peer,
-                    ip,
-                    blob: blob.0,
-                    expires: now.saturating_add(ttl.min(MAX_TTL_SECS)),
-                };
-                let max = self.config.max_total_mailbox_bytes;
-                let its = st.mailboxes.values().flatten().filter(|it| it.ip == ip);
-                let its: usize = its.map(StoredMailboxItem::size).sum();
-                if st.total_mailbox_bytes + item.size() > max
-                    || beyond_share(ip, its + item.size(), max)
-                {
-                    return no(
-                        "mailbox_storage_full",
-                        "server mailbox storage limit reached",
-                    );
-                }
-                st.total_mailbox_bytes += item.size();
-                st.mailboxes.entry(to).or_default().push(item);
-                Some(ServerMsg::Ok { id })
-            }
+            // See `handle_client_msg`.
+            ClientMsg::MailboxPut { .. } | ClientMsg::MailboxGet { .. } => None,
             ClientMsg::MailboxList { id } => {
                 st.purge_expired(now);
-                let items = st.mailboxes.get(&peer).into_iter().flatten();
-                let items = items.map(|it| MailboxEntry {
+                let items = st.mail.of(&peer).iter().map(|it| MailboxEntry {
                     mid: it.mid.clone(),
                     from: it.from,
-                    size: it.blob.len(),
+                    size: it.len,
                     expires: it.expires,
                 });
                 let items = items.collect();
                 Some(ServerMsg::Mailbox { id, items })
             }
-            ClientMsg::MailboxGet { id, mid } => {
-                st.purge_expired(now);
-                let mut items = st.mailboxes.get(&peer).into_iter().flatten();
-                Some(match items.find(|it| it.mid == mid) {
-                    Some(it) => ServerMsg::MailboxItem {
-                        id,
-                        mid,
-                        from: it.from,
-                        blob: B64Bytes(it.blob.clone()),
-                    },
-                    None => refused(Some(id), "not_found", "mailbox item not found"),
-                })
-            }
             ClientMsg::MailboxDelete { id, mid } => {
                 st.purge_expired(now);
-                let items = st.mailboxes.get_mut(&peer);
-                let removed = items.and_then(|items| {
-                    let at = items.iter().position(|it| it.mid == mid)?;
-                    Some(items.remove(at).size())
-                });
-                Some(match removed {
-                    Some(size) => {
-                        st.total_mailbox_bytes -= size;
-                        ServerMsg::Ok { id }
-                    }
-                    None => refused(Some(id), "not_found", "mailbox item not found"),
+                Some(match st.mail.delete(&peer, &mid) {
+                    true => ServerMsg::Ok { id },
+                    false => refused(Some(id), "not_found", "mailbox item not found"),
                 })
             }
         }

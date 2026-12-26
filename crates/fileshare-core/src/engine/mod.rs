@@ -2135,7 +2135,9 @@ impl Node {
             Follows::New => (None, false),
             Follows::On(before, agreed) => (Some(before), agreed),
             Follows::No(answer) => {
-                answer.map(|m| ctx.ctl.reply(m));
+                if let Some(m) = answer {
+                    ctx.ctl.reply(m);
+                }
                 return Ok(());
             }
         };

@@ -11,6 +11,7 @@
 //! time (forwarding data) and full queues have tests of their own at the end.
 
 use super::*;
+use crate::quic::TungsteniteHubAdapter;
 use std::{
     cell::Cell,
     collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet, HashSet},
@@ -18,6 +19,7 @@ use std::{
     hash::{Hash, Hasher},
     sync::OnceLock,
 };
+use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
 
 /// 100 seconds before a new year (and month, and day) begins.
 const START: u64 = 1_798_761_500;
@@ -147,6 +149,8 @@ enum Step {
     /// Of all items there are, whoever's they are.
     Get(usize, usize),
     Delete(usize, usize),
+    /// The server ends and starts again.
+    Restart,
 }
 use Step::*;
 
@@ -245,6 +249,23 @@ struct Ideal {
 }
 
 impl Ideal {
+    fn new(rules: &'static Scenario) -> Self {
+        Self {
+            rules,
+            now: START,
+            here: vec![],
+            shown: BTreeMap::new(),
+            channels: vec![],
+            relayed: vec![],
+            records: BTreeMap::new(),
+            codes: BTreeMap::new(),
+            names: CODES.map(String::from).into(),
+            misses: BTreeMap::new(),
+            mail: vec![],
+            told: BTreeMap::new(),
+        }
+    }
+
     fn who(&self, line: usize) -> usize {
         self.rules.lines[line].0
     }
@@ -359,6 +380,7 @@ impl Ideal {
     fn possible(&self, step: Step) -> bool {
         let line = match step {
             Wait(_) => return true,
+            Restart => return self.rules.disk,
             Come(line, _) => return !self.here.contains(&line),
             Go(line) | Read(line) | Show(line, _) | Signal(line, _) => line,
             Open(line, number, _) => {
@@ -389,6 +411,16 @@ impl Ideal {
         let config = self.rules.config();
         match step {
             Wait(secs) => self.now += secs,
+            // Only what others were told that it keeps is still there.
+            Restart => {
+                let mail = std::mem::take(&mut self.mail);
+                *self = Self {
+                    mail,
+                    now: self.now,
+                    names: std::mem::take(&mut self.names),
+                    ..Self::new(self.rules)
+                };
+            }
             Come(line, pass) => {
                 let who = self.who(line);
                 if self.lines_of(who).count() < config.max_connections_per_peer {
@@ -518,7 +550,7 @@ impl Ideal {
             }
             Put(line, to, size, lasts) => {
                 let from = self.from(line);
-                let cost = |size: usize| size + MAILBOX_ITEM_BYTES;
+                let cost = |size: usize| size + mail::ITEM_BYTES;
                 let its = |m: &&Mail| m.by == from;
                 let box_max = config.limits.mailbox_max_items;
                 let in_box = self.mail.iter().filter(|m| m.to == to);
@@ -729,6 +761,7 @@ fn come(hub: &Hub, who: usize, addr: SocketAddr, pass: Pass) -> Option<Line> {
         addr,
         ctl_tx,
         data_tx,
+        waiting: Arc::new(watch::channel(0).0),
         close_tx,
         next_even_chan: 2,
     };
@@ -758,7 +791,7 @@ impl Real {
 
     fn last_item(&self, to: PeerId) -> String {
         let st = self.hub.state.lock().unwrap();
-        st.mailboxes[&to].last().unwrap().mid.clone()
+        st.mail.of(&to).last().unwrap().mid.clone()
     }
 
     fn ask(&self, line: usize, who: usize, msg: ClientMsg) {
@@ -779,6 +812,12 @@ impl Real {
                 return if secs % 2 == 1 {
                     self.hub.purge_expired()
                 };
+            }
+            Restart => {
+                self.lines.clear();
+                let config = self.hub.config().clone();
+                self.hub = Hub::new(Identity::from_seed([8; 32]), config);
+                return;
             }
             Come(line, pass) => {
                 let (who, addr) = ideal.rules.lines[line];
@@ -1005,12 +1044,16 @@ fn keeps(ideal: &Ideal, real: &Real) -> Result<usize, String> {
     let should = should.map(|(&n, c)| (ideal.names[n].clone(), (Some(c.0), c.1)));
     check("codes", codes == should.collect());
 
-    let mail = st.mailboxes.values().flatten();
-    let size: usize = mail
-        .clone()
-        .map(|m| m.blob.len() + MAILBOX_ITEM_BYTES)
-        .sum();
-    check("size of the mail", st.total_mailbox_bytes == size);
+    let mail = st.mail.all();
+    check("size of the mail", st.mail.counted());
+    if let Some(dir) = st.mail.dir() {
+        let files = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap());
+        let files: BTreeSet<_> = files
+            .map(|f| f.file_name().into_string().unwrap())
+            .collect();
+        let should = st.mail.all().map(|m| m.mid.clone());
+        check("files of mail", files == should.collect());
+    }
     let mail = mail.filter(|m| m.expires > now);
     let mail: BTreeMap<_, _> = mail.map(|m| (m.mid.clone(), m.expires)).collect();
     let should = ideal.mail.iter().map(|m| (m.mid.clone(), m.until));
@@ -1022,7 +1065,7 @@ fn keeps(ideal: &Ideal, real: &Real) -> Result<usize, String> {
     let old = |all: usize, now: usize| all - now;
     Ok(old(st.records.len(), ideal.records.len())
         + 10 * old(st.nameplates.len(), ideal.codes.len())
-        + 100 * old(st.mailboxes.values().flatten().count(), ideal.mail.len()))
+        + 100 * old(st.mail.all().count(), ideal.mail.len()))
 }
 
 /// Ask everything there is to know. Nothing after this is as it was.
@@ -1103,6 +1146,11 @@ fn ask_all(ideal: &mut Ideal, real: &mut Real) -> Result<(), String> {
 
 /// Codes a scenario can name.
 const CODES: [&str; 2] = ["111111", "222222"];
+const RAM: &str = if cfg!(target_os = "linux") {
+    "/dev/shm"
+} else {
+    "."
+};
 
 struct Scenario {
     name: &'static str,
@@ -1120,6 +1168,8 @@ struct Scenario {
     quota: (u64, u64),
     records: usize,
     mail: (usize, usize),
+    /// Mail is on the disk.
+    disk: bool,
     begin: &'static [Step],
     steps: &'static [Step],
 }
@@ -1136,6 +1186,7 @@ const PLAIN: Scenario = Scenario {
     quota: (0, 0),
     records: 100,
     mail: (32, 1 << 20),
+    disk: false,
     begin: &[],
     steps: &[],
 };
@@ -1191,22 +1242,12 @@ impl Scenario {
 /// this state.
 async fn run(rules: &'static Scenario, path: &[Step]) -> Result<(Ideal, u64), String> {
     NOW.set(START);
-    let mut ideal = Ideal {
-        rules,
-        now: START,
-        here: vec![],
-        shown: BTreeMap::new(),
-        channels: vec![],
-        relayed: vec![],
-        records: BTreeMap::new(),
-        codes: BTreeMap::new(),
-        names: CODES.map(String::from).into(),
-        misses: BTreeMap::new(),
-        mail: vec![],
-        told: BTreeMap::new(),
-    };
+    let mut ideal = Ideal::new(rules);
+    let dir = rules.disk.then(|| tempfile::tempdir_in(RAM).unwrap());
+    let mut config = rules.config();
+    config.mailbox_dir = dir.as_ref().map(|d| d.path().into());
     let mut real = Real {
-        hub: Hub::new(Identity::from_seed([8; 32]), rules.config()),
+        hub: Hub::new(Identity::from_seed([8; 32]), config),
         lines: BTreeMap::new(),
     };
     for &step in rules.begin.iter().chain(path) {
@@ -1473,6 +1514,7 @@ const MAIL: Scenario = Scenario {
     name: "mail",
     lines: &[(A, ONE), (B, OTHER), (M, THIRD), (M, UNKNOWN), (M, ONE)],
     mail: (4, 1 << 20),
+    disk: true,
     begin: &[
         Come(0, Pass::No),
         Come(1, Pass::No),
@@ -1505,13 +1547,15 @@ const MAIL: Scenario = Scenario {
         Delete(1, 1),
         Delete(2, 0),
         Delete(2, 1),
+        Restart,
     ],
     ..PLAIN
 };
 
 const LITTLE_MAIL: Scenario = Scenario {
     name: "little room for mail",
-    mail: (8, 4 * (10 + MAILBOX_ITEM_BYTES) + 1),
+    mail: (8, 4 * (10 + mail::ITEM_BYTES) + 1),
+    disk: false,
     ..MAIL
 };
 
@@ -1684,43 +1728,94 @@ async fn numbers() {
     assert_eq!(new, [Some(u32::MAX - 1), Some(4), Some(6)]);
 }
 
+type Device = TungsteniteHubAdapter<tokio::io::DuplexStream>;
+
+/// A real connection of `A`'s, and what serves it.
+async fn connected(hub: &Arc<Hub>) -> (Device, tokio::task::JoinHandle<()>) {
+    let (one, other) = tokio::io::duplex(1 << 16);
+    let ws = WebSocketStream::from_raw_socket(one, Role::Server, None).await;
+    let served = tokio::spawn({
+        let hub = hub.clone();
+        let addr = ONE.parse().unwrap();
+        async move {
+            let ws = TungsteniteHubAdapter::new(ws);
+            hub.serve_stream(ws, addr, "x".into()).await;
+        }
+    });
+    let ws = WebSocketStream::from_raw_socket(other, Role::Client, None).await;
+    let mut device = TungsteniteHubAdapter::new(ws);
+    let Some(Ok(HubFrame::Text(text))) = device.next().await else {
+        panic!("no challenge");
+    };
+    let Ok(ServerMsg::Challenge { nonce, server, .. }) = ServerMsg::decode_json(&text, usize::MAX)
+    else {
+        panic!("{text}");
+    };
+    let input = key_login_signing_input(&nonce.0.try_into().unwrap(), &server);
+    let auth = ClientMsg::Auth {
+        peer: id_of(A),
+        sig: B64Bytes(cast().ids[A].sign(&input).to_vec()),
+        passes: vec![],
+    };
+    let auth = HubFrame::Text(auth.encode_json().unwrap());
+    device.send(auth).await.unwrap();
+    assert!(matches!(device.next().await, Some(Ok(HubFrame::Text(_)))));
+    (device, served)
+}
+
+/// One that asks for a lot and takes none of it doesn't make the server keep
+/// it all, and is gone after a while. One that's just slow gets everything.
+#[tokio::test(start_paused = true)]
+async fn asking_without_reading() {
+    for reads in [false, true] {
+        let hub = Hub::new(Identity::from_seed([8; 32]), HubConfig::default());
+        let (mut device, served) = connected(&hub).await;
+        let large = hub.config().limits.mailbox_max_bytes;
+        let blob = vec![0; large];
+        hub.leave_mail(1, id_of(A), id_of(A), blob, 60, now_secs())
+            .unwrap();
+        let mid = hub.state.lock().unwrap().mail.of(&id_of(A))[0].mid.clone();
+        for id in 0..200 {
+            let mid = mid.clone();
+            let ask = ClientMsg::MailboxGet { id, mid }.encode_json().unwrap();
+            device.send(HubFrame::Text(ask)).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let waits = {
+            let st = hub.state.lock().unwrap();
+            let conn = st.conns.values().next().unwrap();
+            let waits = *conn.waiting.borrow();
+            waits
+        };
+        assert!(waits < 2 * MOST_WAITING + 2 * large, "{waits}");
+        if reads {
+            for id in 0..200 {
+                let text = loop {
+                    match device.next().await {
+                        Some(Ok(HubFrame::Text(text))) => break text,
+                        Some(Ok(HubFrame::Ping)) => device.send(HubFrame::Ping).await.unwrap(),
+                        other => panic!("no answer to {id}: {other:?}"),
+                    }
+                };
+                assert!(text.contains(&format!("\"id\":{id},")));
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            continue;
+        }
+        let start = tokio::time::Instant::now();
+        served.await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(300));
+        assert!(hub.state.lock().unwrap().conns.is_empty());
+    }
+}
+
 /// A device that's gone without a word is noticed, and one that has nothing
 /// to say isn't taken for one.
 #[tokio::test(start_paused = true)]
 async fn gone() {
-    use crate::quic::TungsteniteHubAdapter;
-    use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
     for silent in [true, false] {
         let hub = Hub::new(Identity::from_seed([8; 32]), HubConfig::default());
-        let (one, other) = tokio::io::duplex(1 << 16);
-        let ws = WebSocketStream::from_raw_socket(one, Role::Server, None).await;
-        let served = tokio::spawn({
-            let hub = hub.clone();
-            let addr = ONE.parse().unwrap();
-            async move {
-                let ws = TungsteniteHubAdapter::new(ws);
-                hub.serve_stream(ws, addr, "x".into()).await;
-            }
-        });
-        let ws = WebSocketStream::from_raw_socket(other, Role::Client, None).await;
-        let mut device = TungsteniteHubAdapter::new(ws);
-        let Some(Ok(HubFrame::Text(text))) = device.next().await else {
-            panic!("no challenge");
-        };
-        let Ok(ServerMsg::Challenge { nonce, server, .. }) =
-            ServerMsg::decode_json(&text, usize::MAX)
-        else {
-            panic!("{text}");
-        };
-        let input = key_login_signing_input(&nonce.0.try_into().unwrap(), &server);
-        let auth = ClientMsg::Auth {
-            peer: id_of(A),
-            sig: B64Bytes(cast().ids[A].sign(&input).to_vec()),
-            passes: vec![],
-        };
-        let auth = HubFrame::Text(auth.encode_json().unwrap());
-        device.send(auth).await.unwrap();
-        assert!(matches!(device.next().await, Some(Ok(HubFrame::Text(_)))));
+        let (mut device, served) = connected(&hub).await;
         let hour = tokio::time::sleep(Duration::from_secs(3600));
         tokio::pin!(hour);
         if !silent {
