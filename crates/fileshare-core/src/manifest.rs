@@ -197,10 +197,17 @@ impl Manifest {
 
     /// Whether that's what it's cut into.
     pub fn is_list_of(&self, file: usize, chunks: &Chunks) -> bool {
+        self.checks_list_of(file)(chunks)
+    }
+
+    /// The same, for later: of millions that takes a while.
+    pub fn checks_list_of(&self, file: usize) -> impl Fn(&Chunks) -> bool + Send + 'static {
         let FileEntry { size, root, .. } = self.files[file];
-        let list = chunks.list();
-        let right = || self::root(self.version, self.chunk_size, size, list) == root;
-        chunks.bytes() == size && (size == 0 || right())
+        let (version, each) = (self.version, self.chunk_size);
+        move |chunks| {
+            let right = || self::root(version, each, size, chunks.list()) == root;
+            chunks.bytes() == size && (size == 0 || right())
+        }
     }
 
     /// Version 2 says only what chunks hash to: these are those from `start` on.

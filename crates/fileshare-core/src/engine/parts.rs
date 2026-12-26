@@ -95,7 +95,7 @@ pub(super) struct Ready {
 
 impl Ready {
     /// All but the record: that comes last, with it it's there after a crash.
-    pub fn save(self, store: &dyn StateStore, drives: &Arc<Drives>) -> Result<Transfer> {
+    pub fn save(self, store: &dyn StateStore, drives: &Drives) -> Result<Transfer> {
         let id = self.rec.id;
         store.save_manifest(&id, &self.signed)?;
         store.save_all_chunks(&id, &self.chunks)?;
@@ -165,6 +165,9 @@ impl TransferRecord {
             went_on: false,
             asked: false,
             picked: None,
+            drives: Vec::new(),
+            lost: Vec::new(),
+            away: None,
             before: None,
             next: None,
         }
@@ -337,10 +340,11 @@ impl Node {
         &self,
         paths: &[PathBuf],
         anyway: bool,
+        drives: &Arc<Drives>,
     ) -> Result<(Vec<(SourceFile, u64)>, Ahead)> {
         let mut walk = Sources::new(paths, None)?;
         walk.lenient = anyway.then_some(true);
-        walk.drives = self.inner.drives.clone();
+        walk.drives = drives.clone();
         let found = walk.part(self.inner.cfg.part_list, manifest::MAX_CHUNKS)?;
         let passed = walk.passed;
         let ahead = Ahead {
@@ -436,15 +440,19 @@ impl Node {
             (before.and_then(|t| t.walk.take()), anyway)
         };
         let room = self.inner.cfg.part_list;
-        let (paths, drives) = (next.paths.clone(), self.inner.drives.clone());
+        let paths = next.paths.clone();
+        let drives = self.inner.drives.only(&next.drives);
         let (found, walk) = tokio::task::spawn_blocking(move || -> Result<(Found, Sources)> {
             let mut walk = match walk {
                 Some(walk) => walk,
-                None => Sources::new(&paths, Some(&from))?,
+                None => {
+                    let mut walk = Sources::new(&paths, Some(&from))?;
+                    walk.drives = drives;
+                    walk
+                }
             };
             // Folders that can be read at the start can't always be later.
             walk.lenient = Some(anyway);
-            walk.drives = drives;
             Ok((walk.part(room, manifest::MAX_CHUNKS)?, walk))
         })
         .await
@@ -452,6 +460,7 @@ impl Node {
         let mut st = self.inner.st.lock().unwrap();
         let p = st.preparing.get_mut(&next.id);
         let p = p.ok_or_else(|| Error::Cancelled("the transfer is over".into()))?;
+        p.pending.drives = walk.drives.waited();
         p.ahead = Ahead {
             walk: found.more.is_some().then_some(walk),
             more: found.more,
@@ -470,7 +479,7 @@ impl Node {
         id: &TransferId,
         progress: &Arc<manifest::HashProgress>,
     ) -> Result<()> {
-        let (paths, more, mut all, anyway) = {
+        let (paths, more, mut all, anyway, drives) = {
             let mut st = self.inner.st.lock().unwrap();
             let p = st.prep(id, progress).ok_or_else(stopped)?;
             let Some(more) = p.ahead.more.clone().filter(|_| !p.pending.later()) else {
@@ -478,9 +487,10 @@ impl Node {
             };
             let bytes = p.files.iter().map(|f| f.2).sum::<u64>();
             let all = (p.ahead.found, bytes);
-            (p.pending.paths.clone(), more, all, p.ahead.anyway)
+            let drives = self.inner.drives.only(&p.pending.drives);
+            (p.pending.paths.clone(), more, all, p.ahead.anyway, drives)
         };
-        let (reads, drives) = (progress.clone(), self.inner.drives.clone());
+        let reads = progress.clone();
         let counted = tokio::task::spawn_blocking(move || -> Result<_> {
             let mut walk = Sources::new(&paths, Some(&more))?;
             walk.lenient = anyway.then_some(true);
@@ -493,11 +503,12 @@ impl Node {
                 all.0 += 1;
                 all.1 += size;
             }
-            Ok((all, walk.passed))
+            Ok((all, walk.passed, walk.drives.waited()))
         })
         .await;
-        let (all, passed) = joined(counted)?;
+        let (all, passed, drives) = joined(counted)?;
         if let Some(p) = self.inner.st.lock().unwrap().prep(id, progress) {
+            p.pending.drives = drives;
             p.ahead.all = all;
             p.ahead.passed += passed;
         }
@@ -593,6 +604,7 @@ impl Node {
     ) {
         let b = &st.transfers[before];
         b.hand_over(&mut t.rec);
+        t.is_on(b.staging.drives.clone());
         t.pause_reassert = b.pause_reassert;
         if agreed {
             let all = (0..t.manifest.files.len() as u32).collect();

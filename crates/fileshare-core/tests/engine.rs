@@ -1240,6 +1240,44 @@ async fn trying_again_offers_the_same() {
     .await;
 }
 
+/// What a module made for a send isn't kept while that waits: it's made anew.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_made_isnt_kept_while_it_waits() {
+    let (a, b, mask, dir, _) = with_changers(true).await;
+    b.node.changers().add(mask);
+    let locked = dir.join("z.txt");
+    let set = |mode| {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(&locked, mode).unwrap();
+    };
+    std::fs::write(&locked, "hello").unwrap();
+    set(0);
+    if std::fs::read(&locked).is_ok() {
+        return; // running as root: permissions don't apply
+    }
+    let how = SendOptions {
+        modules: Some(vec!["mask".into()]),
+        ..Default::default()
+    };
+    let to = b.node.peer_id();
+    let id = a.node.start_send(to, vec![dir], how).await.unwrap();
+    wait(&a.node, id, 10, "a reason", |t| t.paused_reason.is_some()).await;
+    let made = a.dir.join(format!("downloads/.fileshare-made-{id}"));
+    for _ in 0..200 {
+        if !made.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!made.exists());
+    set(0o644);
+    a.node.resume(id).unwrap();
+    let asked = |t: &TransferSummary| t.status == Status::AwaitingDecision;
+    wait(&b.node, id, 10, "the offer", asked).await;
+    assert!(made.exists());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn modules_change_files_before_and_on_the_way_and_spare_chunks() {
     let (a, b, mask, dir, noise) = with_changers(true).await;

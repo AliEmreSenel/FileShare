@@ -253,11 +253,17 @@ impl Cut {
     }
 
     fn read_by(self, mut read: impl Read, room: usize) -> io::Result<Chunks> {
-        let mut buf = vec![0; room.max(2 * self.most)];
+        let mut buf = vec![0; room];
         let (mut held, mut all) = (0, Vec::new());
         loop {
             let end = held + read_full(&mut read, &mut buf[held..])?;
             let last = end < buf.len();
+            if !last && end < 2 * self.most {
+                // A small one, that has grown.
+                buf.resize(2 * self.most, 0);
+                held = end;
+                continue;
+            }
             let mut rest = &buf[..end];
             let lens = self.pick(&self.places(rest), end, last);
             let take = |len| rest.split_off(..len).unwrap();

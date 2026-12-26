@@ -1,7 +1,11 @@
 //! The files of a send, found one after the other: there can be millions.
 
 use super::{sent_name, Names, MAX_PATH_BYTES};
-use crate::{cdc, drives::Drives, Error, Result, PROTOCOL_VERSION_CDC, PROTOCOL_VERSION_CUTS};
+use crate::{
+    cdc,
+    drives::{self, Drives},
+    Error, Result, PROTOCOL_VERSION_CDC, PROTOCOL_VERSION_CUTS,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -22,7 +26,8 @@ pub struct SourceFile {
 pub enum Unread {
     /// It isn't what was offered any more.
     Other,
-    /// It's about this one only: it was moved, or nobody lets us read it.
+    /// It's about this one only: it was moved, nobody lets us read it, or the
+    /// disk can't.
     Itself,
     /// This isn't there, nor is anything in it.
     Away(PathBuf),
@@ -42,6 +47,16 @@ impl Unread {
     /// Asks the disk, where `place` is what they're all in.
     pub fn of(drives: &Drives, place: &Path, path: &Path, e: &std::io::Error) -> Self {
         use std::io::ErrorKind::*;
+        // Of different folders, it's about the one this is in.
+        let all = match place.as_os_str().is_empty() {
+            true => path.parent().unwrap_or(place),
+            false => place,
+        };
+        // One may be closed to us or damaged, or all are.
+        let whole = || match all.metadata() {
+            Ok(m) if m.is_dir() => std::fs::read_dir(all).is_err(),
+            m => m.is_err(),
+        };
         let away = || {
             let gone = || !place.as_os_str().is_empty() && !place.exists();
             let there = path.parent().is_some_and(|dir| dir.exists());
@@ -49,14 +64,11 @@ impl Unread {
                 .away(path)
                 .or_else(|| (!there && gone()).then(|| place.into()))
         };
-        // One may be closed to us, or all are.
-        let open = || !place.is_dir() || std::fs::read_dir(place).is_ok();
         match e.kind() {
             UnexpectedEof | IsADirectory | NotADirectory => Self::Other,
             NotFound if drives.once(path) => Self::Gone,
             NotFound => away().map_or(Self::Itself, Self::Away),
-            PermissionDenied if open() => Self::Itself,
-            _ if in_use(e) => Self::Itself,
+            _ if in_use(e) || !whole() => Self::Itself,
             _ => Self::Else,
         }
     }
@@ -164,6 +176,7 @@ pub struct Sources {
 struct Folder {
     path: PathBuf,
     rel: String,
+    disk: Option<u64>,
     left: std::vec::IntoIter<(OsString, bool)>,
     names: Names,
     passed: Passed,
@@ -185,6 +198,7 @@ impl Folder {
         passed.empty = u64::from(left.is_empty() && passed == Passed::default());
         left.sort_unstable();
         Ok(Self {
+            disk: drives::disk(&path),
             path,
             rel,
             left: left.into_iter(),
@@ -232,6 +246,22 @@ impl Sources {
         }
     }
 
+    /// The same for one that's in there: it may be a drive of its own.
+    fn is_on(&self, path: &Path) -> Result<bool> {
+        match self.drives.is_left(path) {
+            true if self.lenient != Some(true) => Err(Error::Away(path.into())),
+            left => Ok(!left),
+        }
+    }
+
+    fn enter(&mut self, folder: Folder) {
+        let within = self.open.last();
+        if within.is_some_and(|within| within.disk != folder.disk) {
+            self.drives.add([folder.path.clone()]);
+        }
+        self.open.push(folder);
+    }
+
     fn go_to(&mut self, from: &Place) -> Result<()> {
         if from.below.as_os_str().is_empty() {
             return Ok(());
@@ -247,7 +277,7 @@ impl Sources {
         let mut there = self.is_there(&root)?;
         if there {
             match Folder::open(path.clone(), rel.clone()) {
-                Ok(f) => self.open.push(f),
+                Ok(f) => self.enter(f),
                 Err(_) if anyway => there = false,
                 Err(e) => return Err(Error::Unreadable(root.clone(), e)),
             }
@@ -269,9 +299,10 @@ impl Sources {
             };
             path.push(part);
             rel = format!("{rel}/{}", sent_name(part, names));
+            there = there && self.is_on(&path)?;
             if there {
                 match Folder::open(path.clone(), rel.clone()) {
-                    Ok(f) => self.open.push(f),
+                    Ok(f) => self.enter(f),
                     Err(e) if of(&path, &e).passes(anyway) => there = false,
                     Err(e) => return Err(Error::Unreadable(path, e)),
                 }
@@ -324,7 +355,11 @@ impl Sources {
         loop {
             let (path, rel, dir) = match self.open.last_mut() {
                 Some(folder) => match folder.next() {
-                    Some(next) => next,
+                    // Listed, for both users to know that it's gone.
+                    Some((path, rel, dir)) => {
+                        let there = !dir || self.is_on(&path)?;
+                        (path, rel, dir && there)
+                    }
                     None => {
                         self.open.pop();
                         continue;
@@ -364,7 +399,7 @@ impl Sources {
             match Folder::open(path.clone(), rel.clone()) {
                 Ok(f) => {
                     self.passed += f.passed;
-                    self.open.push(f);
+                    self.enter(f);
                 }
                 // Listed like a file, for both users to know of it.
                 Err(e) if self.passes(&path, &e) => {
@@ -428,6 +463,47 @@ mod tests {
         std::fs::remove_dir(at("a/empty")).unwrap();
         let mut walk = Sources::new(&[at("a")], None).unwrap();
         assert_eq!(((&mut walk).count(), walk.passed.told()), (1, None));
+    }
+
+    /// A drive inside of what was picked is waited for as well, not taken for an
+    /// empty folder. If nobody waits, both users hear of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_drive_in_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |path: &str| dir.path().canonicalize().unwrap().join(path);
+        std::fs::create_dir_all(at("a/nas/photos")).unwrap();
+        for path in ["a/1", "a/nas.drive", "a/nas/2", "a/nas/photos/3", "a/z"] {
+            std::fs::write(at(path), path).unwrap();
+        }
+        let picked = [at("a")];
+        let mut walk = Sources::new(&picked, None).unwrap();
+        let place = |walk: &mut Sources| walk.find().unwrap().unwrap().1;
+        assert!(walk.drives.all().is_empty());
+        place(&mut walk);
+        let (inside, deeper) = (place(&mut walk), place(&mut walk));
+        assert_eq!(inside.below, Path::new("nas/2"));
+        assert_eq!(walk.drives.waited(), [at("a/nas")]);
+        let drives = walk.drives;
+        std::fs::rename(at("a/nas"), at("a/away")).unwrap();
+        std::fs::create_dir(at("a/nas")).unwrap();
+        for from in [None, Some(&inside), Some(&deeper)] {
+            for lenient in [None, Some(false), Some(true)] {
+                let mut walk = Sources::new(&picked, from).unwrap();
+                (walk.drives, walk.lenient) = (drives.clone(), lenient);
+                let all: Result<Vec<_>> = walk.collect();
+                if lenient != Some(true) {
+                    assert!(matches!(all, Err(Error::Away(on)) if on == at("a/nas")));
+                    continue;
+                }
+                let all: Vec<_> = all.unwrap().into_iter().map(|f| f.rel).collect();
+                let told = from.map_or(Path::new("nas"), |from| &from.below);
+                let told = all
+                    .iter()
+                    .filter(|f| Path::new(f) == Path::new("a").join(told));
+                assert_eq!((told.count(), all.last().unwrap().as_str()), (1, "a/z"));
+            }
+        }
     }
 
     /// Whichever file it goes on from, the same ones follow under the same

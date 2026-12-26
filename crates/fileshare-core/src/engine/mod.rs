@@ -489,6 +489,8 @@ struct Left {
     recent: bool,
     /// It's off the list, and only noted until they're gone.
     forget: bool,
+    /// What modules made for it: they start over once it's tried again.
+    anew: bool,
 }
 
 impl std::fmt::Debug for Left {
@@ -506,6 +508,7 @@ impl Left {
             cancelled: false,
             recent: false,
             forget: false,
+            anew: true,
         }
     }
 }
@@ -2351,7 +2354,8 @@ impl Node {
         // Requests outstanding on the dead session are re-issued at once.
         for t in st.transfers.going_mut().filter(|t| t.rec.peer == peer) {
             t.inflight.retain(|_, c| c.sess != sid);
-            t.hash_inflight.retain(|_, (_, s, _)| *s != sid);
+            t.hash_inflight
+                .retain(|_, (_, s, size)| *s != sid || *size == KEPT);
         }
         // What was said on it may be lost: say where we are on another.
         if let Some(s) = st.sessions(&peer).first().cloned() {
@@ -2835,13 +2839,67 @@ impl Node {
     ) {
         let r = self.with_transfer(&ctx.peer, &id, |st, id| {
             let t = st.transfers.get_mut(&id).unwrap();
-            t.on_list(file, start, list, self.inner.store.as_ref())
+            let Some(all) = t.on_page(file, start, list)? else {
+                return Ok(None);
+            };
+            // It's here, however long the disk takes.
+            t.hash_inflight
+                .insert(file, (Instant::now(), ctx.sid, KEPT));
+            let is_right = t.manifest.checks_list_of(file as usize);
+            Ok(Some((all, is_right, t.nth())))
         });
-        match r {
-            Some(Err(e)) => self.on_metadata_error(&id, file, e),
-            Some(Ok(())) => self.pump_peer(&ctx.peer),
-            None => {}
+        let (all, is_right, nth) = match r {
+            Some(Ok(Some(all))) => all,
+            Some(Ok(None)) => return self.pump_peer(&ctx.peer),
+            Some(Err(e)) => return self.on_metadata_error(&id, file, e),
+            None => return,
+        };
+        let peer = ctx.peer;
+        self.apart(("list", nth, file), move |node, (_, nth, file)| {
+            let Some(all) = node.keep_list(&id, file, all, is_right) else {
+                return;
+            };
+            let name = ("listed", nth, file, all.is_ok());
+            node.then(name, move |node, _| {
+                let (all, e) = match all {
+                    Ok(all) => (Some(all), None),
+                    Err(e) => (None, Some(e)),
+                };
+                if node.with(&id, |t| t.listed(file, all)).is_none() {
+                    // Taken off the list meanwhile, with all that was saved.
+                    let _ = node.inner.store.delete_transfer(&id);
+                    return;
+                }
+                match e {
+                    Some(e) => node.on_metadata_error(&id, file, e),
+                    None => node.pump_peer(&peer),
+                }
+            });
+        });
+    }
+
+    /// Nothing if FileShare ends.
+    fn keep_list(
+        &self,
+        id: &TransferId,
+        file: u32,
+        all: Chunks,
+        is_right: impl Fn(&Chunks) -> bool,
+    ) -> Option<Result<Chunks>> {
+        if !is_right(&all) {
+            return Some(Err(not_its_list()));
         }
+        // The only one of a small file is asked for again just as fast.
+        if all.count() > 1 {
+            let _writing = self.inner.writing.read().unwrap();
+            if self.is_shut_down() {
+                return None;
+            }
+            if let Err(e) = self.inner.store.save_chunks(id, file, &all) {
+                return Some(Err(e));
+            }
+        }
+        Some(Ok(all))
     }
 
     fn on_request(&self, ctx: &SessCtx, id: TransferId, file: u32, ranges: Vec<ChunkRange>) {
@@ -3161,11 +3219,14 @@ impl Node {
         e: &std::io::Error,
         later: bool,
     ) -> Option<Option<Msg>> {
-        let Some((place, back)) = self.with(&req.id, |t| (t.place().to_owned(), t.rec.went_on))
-        else {
+        let of = self.with(&req.id, |t| {
+            let place = t.place().to_owned();
+            (place, t.rec.went_on, t.staging.drives.clone())
+        });
+        let Some((place, back, drives)) = of else {
             return Some(None);
         };
-        let unread = waiting(|| Unread::of(&self.inner.drives, &place, path, e));
+        let unread = waiting(|| Unread::of(&drives, &place, path, e));
         let why = match &unread {
             // It may still be on its way back.
             Unread::Other if back => different(path),
@@ -3175,7 +3236,7 @@ impl Node {
         };
         let waits = match unread {
             Unread::Away(at) => at,
-            Unread::Else => path.into(),
+            Unread::Else => place,
             Unread::Itself | Unread::Other if later => {
                 let said = self.with(&req.id, |t| {
                     let first = t.aside.unread.is_empty();
@@ -3207,7 +3268,8 @@ impl Node {
                 t.away.insert(waits, true);
                 return None;
             }
-            t.lost = Some((req.file, req.index));
+            t.rec.lost = vec![(req.file, req.index)];
+            t.rec.away = Some(waits.clone());
             self.pause_now(&mut st, &req.id, &reason)
         };
         self.paused(req.id, reason, new);
@@ -3249,10 +3311,10 @@ impl Node {
             let all = t.aside.told_unread().map(|(f, (index, _))| (*f, *index));
             let mut all: Vec<_> = all.collect();
             if all.is_empty() {
-                all.extend(t.lost);
+                all.clone_from(&t.rec.lost);
             }
             if all.is_empty() {
-                // After a restart nobody knows any more: any will do.
+                // An older version didn't note it: any will do.
                 return Some((id, Missing::Any(one(t, (0, 0))?)));
             }
             if all.len() > 1000 {
@@ -3291,9 +3353,9 @@ impl Node {
                 Ok(false)
             }
             Missing::Any((path, ..)) => {
-                let place = self.with(&id, |t| t.place().to_owned());
-                let place = place.unwrap_or_default();
-                let of = |e| Unread::of(&self.inner.drives, &place, &path, &e);
+                let of = self.with(&id, |t| (t.place().to_owned(), t.staging.drives.clone()));
+                let (place, drives) = of.unwrap_or_default();
+                let of = |e| Unread::of(&drives, &place, &path, &e);
                 let read = reads(&path).map_err(of);
                 Ok(!matches!(read, Err(Unread::Away(_) | Unread::Else)))
             }
@@ -3365,13 +3427,16 @@ impl Node {
         self.apart("look", move |node, _| {
             let of = node.with(&id, |t| {
                 let without = t.folder == Folder::Without;
-                Some((t.staging_dir()?, t.nth(), t.placed(), without))
+                let at = (t.staging_dir()?, t.nth(), t.placed());
+                Some((at, without, t.staging.drives.clone()))
             });
-            let Some((dir, nth, placed, without)) = of.flatten() else {
+            let Some(((dir, nth, placed), without, drives)) = of.flatten() else {
                 return;
             };
-            let found = Found::at(&node.inner.drives, (&dir, nth), placed);
+            let found = Found::at(&drives, (&dir, nth), placed);
             if without {
+                // Nor do those that come from now on, until it's back.
+                drives.forget(&dir);
                 node.forget_drive(&dir);
             }
             node.then(("found", found), move |node, (_, found)| {
@@ -3607,6 +3672,8 @@ impl Node {
                 ctx.ctl.reply(Msg::Control { id, control });
                 return None;
             };
+            let lost = t.aside.told_unread().map(|(f, (index, _))| (*f, *index));
+            t.rec.lost = lost.collect();
             let new = self.pause_now(st, &id, &why);
             Some(Some((why, new)))
         });
@@ -3813,6 +3880,7 @@ impl Node {
             cancelled,
             recent: t.rec.updated_at + crate::store::ENDED_FOR > crate::store::now_secs(),
             forget: false,
+            anew: false,
         }
     }
 
@@ -3824,13 +3892,13 @@ impl Node {
         self.apart(("clear", left), move |node, (_, left)| {
             for left in left {
                 let id = left.id;
+                let _alone = left.anew.then(|| node.inner.making.lock().unwrap());
                 // It may have been offered or tried once more meanwhile.
                 let again = {
                     let st = node.inner.st.lock().unwrap();
                     let t = st.transfers.get(&id);
                     let p = st.preparing.get(&id);
-                    t.is_some_and(|t| !t.rec.status.is_final())
-                        || p.is_some_and(|p| p.status == Status::Offered)
+                    t.is_some_and(|t| !t.rec.status.is_final()) || p.is_some_and(|p| p.is_coming())
                 };
                 if again {
                     continue;
@@ -4614,8 +4682,8 @@ impl Node {
                 };
                 t.inflight
                     .retain(|_, c| now < c.until || is_coming(c.sess, c.at));
-                t.hash_inflight.retain(|_, (at, sess, _)| {
-                    now.duration_since(*at) < timeout || is_coming(*sess, *at)
+                t.hash_inflight.retain(|_, (at, sess, size)| {
+                    *size == KEPT || now.duration_since(*at) < timeout || is_coming(*sess, *at)
                 });
                 // Requests timed out, or an active download has nothing in
                 // flight (e.g. after a retry or a lost reply): ask again. Or
@@ -4797,6 +4865,7 @@ impl Node {
             had: None,
             paused: false,
             anyway: false,
+            drives: Vec::new(),
         }
     }
 
@@ -4822,18 +4891,28 @@ impl Node {
         }
         let (paths, had, anyway) = (pending.paths.clone(), pending.had, pending.anyway);
         let node = self.clone();
+        let on = self.inner.drives.only(&pending.drives);
+        let drives = on.clone();
         let (paths, files, ahead) = tokio::task::spawn_blocking(move || -> Result<_> {
             let mut out = Vec::with_capacity(paths.len());
             for p in paths {
                 match std::fs::canonicalize(&p) {
-                    Ok(real) => out.push(real),
+                    Ok(real) => {
+                        node.note_drive(&real);
+                        // Its user picked what's there now, whatever was before.
+                        let new = had.is_none() && holds(&real);
+                        match new && node.inner.drives.away(&real).is_some() {
+                            true => _ = on.note(&real),
+                            false => on.add(node.inner.drives.of(&real)),
+                        }
+                        out.push(real);
+                    }
                     // Listed, for both users to know of it.
                     Err(_) if anyway => out.push(p),
-                    Err(e) => return Err(node.unreadable(p, e)),
+                    Err(e) => return Err(node.unreadable(&on, p, e)),
                 }
             }
-            let (files, ahead) = node.first_files(&out, anyway)?;
-            out.iter().for_each(|p| node.note_drive(p));
+            let (files, ahead) = node.first_files(&out, anyway, &on)?;
             let first = out.first().filter(|_| !anyway);
             let had = had.filter(|had| *had != Prep::count(&files));
             if let Some(first) = had.and(first) {
@@ -4850,6 +4929,7 @@ impl Node {
         .await
         .map_err(|e| Error::Other(e.to_string()))??;
         pending.paths = paths;
+        pending.drives = drives.waited();
         // Also if some of them are left out now.
         pending.had.get_or_insert(Prep::count(&files));
         let id = pending.id;
@@ -4963,6 +5043,7 @@ impl Node {
             p.filter(some).map(|p| p.ahead.anyway)
         };
         let (msg, paths) = (pending.message.clone(), pending.paths.clone());
+        let drives = self.inner.drives.only(&pending.drives);
         let (policy, reading) = (self.inner.policy.clone(), progress.clone());
         let (node, whole) = (self.clone(), !pending.later());
         let hashing = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -4970,7 +5051,7 @@ impl Node {
             let passes = |path: &Path, e: &std::io::Error| {
                 let place = paths.iter().find(|p| path.starts_with(p));
                 let place = place.map_or(Path::new(""), |p| p);
-                Unread::of(&node.inner.drives, place, path, e).passes(leaves == Some(true))
+                Unread::of(&drives, place, path, e).passes(leaves == Some(true))
             };
             let failed: Option<manifest::Unreadable> = leaves.map(|_| (&mut unread, &passes as _));
             let mut m = Manifest::new(&id, how.version(), Some(peer), how.alone(), msg);
@@ -4988,7 +5069,7 @@ impl Node {
                     || (paths[0].clone(), std::io::ErrorKind::NotFound.into()),
                     |(s, e)| (s.path.clone(), e),
                 );
-                return Err(node.unreadable(path, e));
+                return Err(node.unreadable(&drives, path, e));
             }
             Ok((m, chunks, unread))
         });
@@ -4996,12 +5077,20 @@ impl Node {
         let ((mut m, chunks, failed), ()) =
             tokio::try_join!(hashing, self.count_all(&tid, progress))?;
         m.transfer_id = tid;
-        let (part, next, walk, sources, passed) = {
+        let (part, next, walk, sources, passed, drives) = {
             let mut st = self.inner.st.lock().unwrap();
             let p = st.prep(&tid, progress).ok_or_else(stopped)?;
             let (part, next) = p.ahead.parts(&p.pending);
             let sources = p.sources.iter().map(|s| s.path.clone()).collect();
-            (part, next, p.ahead.walk.take(), sources, p.ahead.passed)
+            let drives = p.pending.drives.clone();
+            (
+                part,
+                next,
+                p.ahead.walk.take(),
+                sources,
+                p.ahead.passed,
+                drives,
+            )
         };
         m.part = part;
         m.validate()?;
@@ -5026,6 +5115,7 @@ impl Node {
                 modules: pending.modules.clone(),
             }),
             next,
+            drives,
             ..TransferRecord::incoming(&m)
         };
         let ready = Ready {
@@ -5177,8 +5267,9 @@ impl Node {
     }
 
     /// If it's the drive that's away, that's why.
-    fn unreadable(&self, path: PathBuf, e: std::io::Error) -> Error {
-        match self.inner.drives.away(&path) {
+    fn unreadable(&self, drives: &Drives, path: PathBuf, e: std::io::Error) -> Error {
+        let away = drives.away(&path);
+        match away.or_else(|| self.inner.drives.away(&path)) {
             Some(at) => Error::Away(at),
             None if e.kind() == std::io::ErrorKind::NotFound && self.inner.drives.once(&path) => {
                 Error::NotFound(pick_again(&path))
@@ -5190,7 +5281,8 @@ impl Node {
     /// Whether what was picked is there as it was. If it isn't, it may be on its
     /// way back, or another drive is there.
     fn is_the_same(&self, pending: &PendingSend) -> Result<bool, String> {
-        let Ok((files, _)) = self.first_files(&pending.paths, false) else {
+        let drives = self.inner.drives.only(&pending.drives);
+        let Ok((files, _)) = self.first_files(&pending.paths, false, &drives) else {
             return Ok(false);
         };
         let same = pending.had.is_none_or(|had| had == Prep::count(&files));
@@ -5268,11 +5360,13 @@ impl Node {
         let (tries, told) = (p.tries, p.told.take());
         let anyway = !over && (p.pending.anyway || waits == Some(true) && lacks);
         let had = p.pending.had.filter(|_| !over);
+        let drives = p.pending.drives.clone();
         *p = Prep::new(PendingSend {
             failed: None,
             paused: false,
             had,
             anyway,
+            drives: if over { Vec::new() } else { drives },
             ..p.pending.clone()
         });
         // The user may know that by now.
@@ -5339,6 +5433,7 @@ impl Node {
         // Or it was. A link leads to where that is.
         let there = dest.exists() || dest.is_symlink() || self.inner.drives.away(&dest).is_some();
         self.note_drive(&dest);
+        let drives = self.inner.drives.only(&self.inner.drives.of(&dest));
         let dest = (dest, there);
         let (id, peer) = {
             let mut st = self.inner.st.lock().unwrap();
@@ -5365,6 +5460,7 @@ impl Node {
                 // Asked again, there's more than they first said.
                 *agreed = Some(agreed.map_or((p.files, p.bytes), |_| (u64::MAX, u64::MAX)));
             }
+            t.is_on(drives);
             t.take(files.clone(), dest, self.inner.store.as_ref());
             t.touch(self.inner.store.as_ref());
             // Held from the start on a metered network, before anything is
@@ -5780,7 +5876,6 @@ impl Node {
                     return Ok(());
                 }
                 t.away.clear();
-                t.lost = None;
                 t.aside.unread.clear();
                 if t.rec.role == Role::Sender {
                     t.aside.told.clear();
@@ -5788,6 +5883,8 @@ impl Node {
                 }
             }
             t.later = None;
+            t.rec.lost.clear();
+            t.rec.away = None;
             if paused && t.rec.role == Role::Sender {
                 // What they were told of isn't on the screen any more.
                 t.away.retain(|_, without| *without);
@@ -7010,6 +7107,12 @@ impl RecvFile {
         self.again |= !self.fresh.is_empty();
         self.handle.take()
     }
+
+    /// Enough came to save which chunks are here. With millions of them that's a
+    /// lot to write each time, and little of what comes until the next.
+    fn is_much(&self, every: u64) -> bool {
+        self.came >= every.max(256 * self.bitmap.len() / 8)
+    }
 }
 
 struct Transfer {
@@ -7110,7 +7213,6 @@ struct Transfer {
     /// that an older device can't wait for.
     away: BTreeMap<PathBuf, bool>,
     /// Sender: one that it's paused for, and which chunk.
-    lost: Option<(u32, u64)>,
     /// Receiver: what a move to another disk may have left when it was cut
     /// short.
     cut: Vec<PathBuf>,
@@ -7351,6 +7453,13 @@ fn describe_write_error(e: &Error, file: &str, dir: &Path, doing: &str) -> Strin
     }
 }
 
+/// Instead of the size of a list that was asked for: it's here, and being saved.
+const KEPT: usize = 0;
+
+fn not_its_list() -> Error {
+    Error::Integrity("the list of chunks isn't the one that was signed".into())
+}
+
 /// Whether that can be read: a folder too, as far as that is known without
 /// reading all of it.
 fn reads(path: &Path) -> std::io::Result<()> {
@@ -7358,6 +7467,11 @@ fn reads(path: &Path) -> std::io::Result<()> {
         true => std::fs::read_dir(path).map(drop),
         false => manifest::open(path).map(drop),
     }
+}
+
+/// Whether there's a file, or something in the folder.
+fn holds(path: &Path) -> bool {
+    std::fs::read_dir(path).map_or(true, |mut all| all.next().is_some())
 }
 
 /// Whether it's there, and what was offered.
@@ -7394,9 +7508,10 @@ impl Transfer {
         rec: TransferRecord,
         manifest: Manifest,
         signed: SignedManifest,
-        drives: &Arc<Drives>,
+        drives: &Drives,
     ) -> Self {
         let n = manifest.files.len();
+        let staging = Staging::on(&drives.only(&rec.drives));
         Self {
             digest: signed.digest(),
             rec,
@@ -7457,12 +7572,11 @@ impl Transfer {
             folder: Folder::default(),
             anyway: false,
             away: BTreeMap::new(),
-            lost: None,
             told_unread: false,
             cut: Vec::new(),
             save_at: None,
             tried: false,
-            staging: Staging::on(drives),
+            staging,
             copying: false,
             stale: false,
         }
@@ -7473,7 +7587,7 @@ impl Transfer {
         signed: SignedManifest,
         store: &dyn StateStore,
         me: &PeerId,
-        drives: &Arc<Drives>,
+        drives: &Drives,
     ) -> Result<Self> {
         let m = signed.verify()?;
         if rec.owner(&m).is_some_and(|owner| owner != *me) {
@@ -7483,6 +7597,24 @@ impl Transfer {
             return Err(Error::Integrity("record/manifest id mismatch".into()));
         }
         let mut t = Self::new(rec, m, signed, drives);
+        if t.rec.drives.is_empty() && !t.rec.status.is_final() {
+            // Older versions didn't note them.
+            let at = match t.rec.role {
+                Role::Receiver => t.rec.dest_dir.clone().unwrap_or_default(),
+                Role::Sender => t.place().to_owned(),
+            };
+            drives.note(&at);
+            t.is_on(drives.only(&drives.of(&at)));
+        }
+        // What its user was told, and may answer now.
+        match &t.rec.away {
+            Some(at) => _ = t.away.insert(at.clone(), false),
+            None => {
+                let unread = t.rec.lost.iter();
+                t.aside.unread = unread.map(|(f, i)| (*f, (*i, String::new()))).collect();
+                t.aside.told = t.aside.unread.keys().copied().collect();
+            }
+        }
         // Older versions took one part for all of it.
         let more = t.manifest.part.as_ref().is_some_and(|p| p.last.is_none());
         if more && t.rec.role == Role::Receiver && t.rec.status == Status::Completed {
@@ -7491,7 +7623,8 @@ impl Transfer {
         if t.rec.role == Role::Receiver && !t.rec.accepted.is_empty() {
             let going = t.staging_dir().filter(|_| t.rec.status == Status::Active);
             if let Some(staging) = going {
-                t.find(&Found::at(drives, (&staging, t.nth()), Vec::new()), store);
+                let drives = t.staging.drives.clone();
+                t.find(&Found::at(&drives, (&staging, t.nth()), Vec::new()), store);
                 if let (Some(_), Folder::There) = (&t.rec.paused_reason, &t.folder) {
                     t.folder = Folder::New;
                     t.checking.clear();
@@ -7508,6 +7641,12 @@ impl Transfer {
             }
         }
         Ok(t)
+    }
+
+    /// From now on it waits for these.
+    fn is_on(&mut self, drives: Arc<Drives>) {
+        self.rec.drives = drives.waited();
+        self.staging = Staging::on(&drives);
     }
 
     fn staging_dir(&self) -> Option<PathBuf> {
@@ -7760,6 +7899,7 @@ impl Transfer {
             self.rec.finished[f as usize] = None;
         }
         self.rec.there = false;
+        self.rec.drives = self.staging.drives.waited();
         // All that came before was there too, and only this part comes again.
         if let Some(before) = self.rec.before.as_mut().filter(|_| !found.within) {
             before.failed = before.files;
@@ -8121,27 +8261,26 @@ impl Transfer {
 
     /// More of what a file is cut into. In version 2 all chunks are equally long,
     /// and only their hashes are said.
-    fn on_list(
+    fn on_page(
         &mut self,
         file: u32,
         start: u64,
         list: std::result::Result<Vec<(u32, Hash)>, Vec<Hash>>,
-        store: &dyn StateStore,
-    ) -> Result<()> {
+    ) -> Result<Option<Chunks>> {
         let (fi, version) = (file as usize, self.manifest.version);
         let equal = version == PROTOCOL_VERSION;
         let going = self.rec.role == Role::Receiver && self.rec.status == Status::Active;
         if !going || list.is_err() != equal {
-            return Ok(());
+            return Ok(None);
         }
         let Some(Some(rf)) = self.files.get_mut(fi) else {
-            return Ok(());
+            return Ok(None);
         };
         if self.chunks[fi].is_some() || start != rf.partial.len() as u64 {
-            return Ok(()); // not the page that's asked for now
+            return Ok(None); // not the page that's asked for now
         }
         self.hash_inflight.remove(&file);
-        let FileEntry { size, path, .. } = &self.manifest.files[fi];
+        let FileEntry { size, .. } = &self.manifest.files[fi];
         let list = match list {
             Ok(list) => Some(list),
             Err(hashes) => self.manifest.equal(fi, start, hashes),
@@ -8158,23 +8297,25 @@ impl Transfer {
         rf.listed = listed;
         rf.partial.extend(list);
         if listed < *size {
-            return Ok(());
+            return Ok(None);
         }
         rf.listed = 0;
-        let chunks = Chunks::new(std::mem::take(&mut rf.partial));
-        if !self.manifest.is_list_of(fi, &chunks) {
-            return Err(Error::Integrity(format!(
-                "the list of chunks of {path} does not match the signed manifest"
-            )));
+        Ok(Some(Chunks::new(std::mem::take(&mut rf.partial))))
+    }
+
+    /// That's what a file is made of, if it's right.
+    fn listed(&mut self, file: u32, all: Option<Chunks>) {
+        self.hash_inflight.remove(&file);
+        let (fi, going) = (file as usize, self.rec.status == Status::Active);
+        let rf = self.files.get_mut(fi).and_then(|rf| rf.as_mut());
+        let (Some(rf), Some(all), true) = (rf, all, going) else {
+            return;
+        };
+        if self.chunks[fi].is_none() {
+            rf.bitmap = Bitmap::new(all.count());
+            self.chunks[fi] = Some(Arc::new(all));
+            self.seek.insert(file);
         }
-        // The only one of a small file is asked for again just as fast.
-        if chunks.count() > 1 {
-            store.save_chunks(&self.rec.id, file, &chunks)?;
-        }
-        rf.bitmap = Bitmap::new(chunks.count());
-        self.chunks[fi] = Some(Arc::new(chunks));
-        self.seek.insert(file);
-        Ok(())
     }
 
     /// All pieces of a file at once, whatever was known of them so far.
@@ -8188,7 +8329,17 @@ impl Transfer {
             true => Err(list.iter().map(|c| c.1).collect()),
             false => Ok(list.to_vec()),
         };
-        self.on_list(file, 0, list, store)
+        let Some(all) = self.on_page(file, 0, list)? else {
+            return Ok(());
+        };
+        if !self.manifest.is_list_of(file as usize, &all) {
+            return Err(not_its_list());
+        }
+        if all.count() > 1 {
+            store.save_chunks(&self.rec.id, file, &all)?;
+        }
+        self.listed(file, Some(all));
+        Ok(())
     }
 
     /// Decide what to request next, highest priority files first, and from
@@ -8494,7 +8645,7 @@ impl Transfer {
             rf.since = Instant::now();
         }
         let full = rf.bitmap.is_full();
-        out.keep = !full && rf.came >= cfg.flush_every && !self.keeping;
+        out.keep = !full && rf.is_much(cfg.flush_every) && !self.keeping;
         self.unreported.push((file, index));
         let hash = w.what.hash;
         self.have_at.entry(hash).or_insert((file, index));
@@ -8529,7 +8680,7 @@ impl Transfer {
             };
             let waits = finishes && rf.bitmap.is_full();
             let long = rf.since.elapsed() > Duration::from_secs(2);
-            all || !waits && (long || rf.came >= every)
+            all || !waits && (long || rf.is_much(every))
         })
     }
 

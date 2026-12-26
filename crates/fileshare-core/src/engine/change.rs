@@ -6,7 +6,7 @@
 //! None of this can damage a file: what arrives is checked against the signed
 //! manifest after everything was undone.
 
-use super::{fsio, meter, place, stopped, Io, Node, SessCtx, FEAT_KNOWN};
+use super::{fsio, meter, place, stopped, Drives, Io, Node, SessCtx, FEAT_KNOWN};
 use crate::{
     id::PeerId,
     manifest::{
@@ -614,7 +614,11 @@ impl Node {
             (p.pending.clone(), p.sources.clone())
         };
         let made = self.made(&id);
-        let _ = std::fs::remove_dir_all(&made);
+        {
+            // What was made before may be on its way out.
+            let _alone = self.inner.making.lock().unwrap();
+            let _ = std::fs::remove_dir_all(&made);
+        }
         let chosen = pending.modules;
         let mut packs = Vec::new();
         let mut changed = false;
@@ -646,7 +650,10 @@ impl Node {
             };
             let new = match new {
                 Ok(new) => new,
-                Err(e) => return Err(self.if_unread(given, e).await),
+                Err(e) => {
+                    let drives = self.inner.drives.only(&pending.drives);
+                    return Err(self.if_unread(drives, given, e).await);
+                }
             };
             changed = true;
             sources = new;
@@ -669,12 +676,12 @@ impl Node {
     }
 
     /// A module failed with `e`. If one of the files can't be read, that's why.
-    async fn if_unread(&self, files: Vec<SourceFile>, e: Error) -> Error {
+    async fn if_unread(&self, drives: Arc<Drives>, files: Vec<SourceFile>, e: Error) -> Error {
         let node = self.clone();
         let read = tokio::task::spawn_blocking(move || {
             let why = |s: SourceFile| super::reads(&s.path).err().map(|e| (s.path, e));
             let first = files.into_iter().find_map(why);
-            first.map(|(path, e)| node.unreadable(path, e))
+            first.map(|(path, e)| node.unreadable(&drives, path, e))
         });
         read.await.ok().flatten().unwrap_or(e)
     }

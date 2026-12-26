@@ -170,6 +170,10 @@ pub mod path {
 pub struct Bitmap {
     len: u64,
     words: Vec<u64>,
+    /// How many are set: asked for with every chunk, of which there can be
+    /// millions.
+    #[serde(skip)]
+    ones: u64,
 }
 
 impl Bitmap {
@@ -177,6 +181,7 @@ impl Bitmap {
         Self {
             len,
             words: vec![0; len.div_ceil(64) as usize],
+            ones: 0,
         }
     }
     pub fn len(&self) -> u64 {
@@ -190,10 +195,17 @@ impl Bitmap {
     }
     pub fn set(&mut self, i: u64) {
         assert!(i < self.len, "bitmap index out of range");
-        self.words[(i / 64) as usize] |= 1 << (i % 64);
+        self.set_in((i / 64) as usize, 1 << (i % 64));
+    }
+    fn set_in(&mut self, word: usize, bits: u64) {
+        let ones = |w: u64| w.count_ones() as u64;
+        let (was, is) = (self.words[word], self.words[word] | bits);
+        self.ones = self.ones - ones(was) + ones(is);
+        self.words[word] = is;
     }
     pub fn clear(&mut self, i: u64) {
-        if i < self.len {
+        if self.get(i) {
+            self.ones -= 1;
             self.words[(i / 64) as usize] &= !(1 << (i % 64));
         }
     }
@@ -231,7 +243,7 @@ impl Bitmap {
     /// Set all from `start` up to, not including, `end`.
     pub fn set_range(&mut self, start: u64, end: u64) {
         for (w, bits) in self.within(start, end) {
-            self.words[w] |= bits;
+            self.set_in(w, bits);
         }
     }
     /// How many there are from `start` up to, not including, `end`.
@@ -251,10 +263,10 @@ impl Bitmap {
         self.words.iter().copied()
     }
     pub fn count(&self) -> u64 {
-        self.words.iter().map(|w| w.count_ones() as u64).sum()
+        self.ones
     }
     pub fn is_full(&self) -> bool {
-        self.count() == self.len
+        self.ones == self.len
     }
     /// First unset index at or after `from`.
     pub fn next_missing(&self, from: u64) -> Option<u64> {
@@ -282,6 +294,7 @@ impl Bitmap {
             let last = bm.words.len() - 1;
             bm.words[last] &= (1u64 << (bm.len % 64)) - 1;
         }
+        bm.ones = bm.count_in(0, bm.len);
         Ok(bm)
     }
 }
@@ -423,6 +436,19 @@ pub struct TransferRecord {
     /// Sender: what its user picked. Nothing if an older version sent it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picked: Option<Picked>,
+    /// Those it waits for when they're away.
+    #[serde(default, with = "path::all", skip_serializing_if = "Vec::is_empty")]
+    pub drives: Vec<PathBuf>,
+    /// Sender: a chunk of each file it's paused for, as that couldn't be read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost: Vec<(u32, u64)>,
+    /// The drive or folder this is about, if it's about all that's in there.
+    #[serde(
+        default,
+        with = "path::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub away: Option<PathBuf>,
     /// Of a transfer in parts: what came before this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<Before>,
@@ -640,6 +666,9 @@ pub struct PendingSend {
     /// else by now.
     #[serde(default)]
     pub anyway: bool,
+    /// As in [`TransferRecord`].
+    #[serde(default, with = "path::all", skip_serializing_if = "Vec::is_empty")]
+    pub drives: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -970,8 +999,16 @@ mod proofs {
         let len = kani::any_where(|len: &u64| (65..=128).contains(len));
         let (first, mut last): (u64, u64) = kani::any();
         last &= u64::MAX >> (128 - len);
-        let words = vec![first, last];
-        Bitmap { len, words }
+        let (words, ones) = (vec![first, last], ones([first, last]));
+        Bitmap { len, words, ones }
+    }
+
+    fn ones(words: [u64; 2]) -> u64 {
+        words.map(|w| w.count_ones() as u64).iter().sum()
+    }
+
+    fn is_counted(b: &Bitmap) -> bool {
+        b.count() == ones([b.words[0], b.words[1]])
     }
 
     /// Setting and clearing one changes that one only.
@@ -989,6 +1026,7 @@ mod proofs {
             b.clear(i);
             assert_eq!(b.get(other), was && other != i);
         }
+        assert!(is_counted(&b));
     }
 
     /// The next missing one is missing, and there's none before it.
@@ -1018,6 +1056,7 @@ mod proofs {
         assert_eq!(b.get(i), was || has);
         let all = end.min(b.len()).saturating_sub(start);
         assert_eq!(b.count_in(start, end), all);
+        assert!(is_counted(&b));
     }
 
     #[kani::proof]

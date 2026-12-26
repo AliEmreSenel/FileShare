@@ -111,6 +111,8 @@ impl StateStore for MemStore {
         Ok(all.into_values().filter_map(|(r, m)| r.zip(m)).collect())
     }
     fn save_chunks(&self, id: &TransferId, file: u32, chunks: &Chunks) -> Result<()> {
+        self.2 .1.store(true, Ordering::Relaxed);
+        drop(self.2 .0.lock());
         self.write(|s| _ = s.chunks.insert((*id, file), chunks.clone()))
     }
     fn save_all_chunks(&self, id: &TransferId, files: &[Arc<Chunks>]) -> Result<()> {
@@ -861,6 +863,9 @@ impl Device {
             asked,
             // As it was from the start.
             picked: _,
+            drives,
+            lost,
+            away,
             before,
             next,
         } = r;
@@ -880,6 +885,7 @@ impl Device {
             out += if is { what } else { "" };
         }
         out += &staged.map_or(String::new(), |s| format!(" staged {s}"));
+        out += &format!(" waits for {drives:?} {lost:?} {away:?}");
         if !unplaced.is_empty() {
             out += &format!(" unplaced {unplaced:?}");
         }
@@ -957,7 +963,6 @@ impl Device {
             anyway,
             told_unread,
             away,
-            lost,
             cut,
             check_progress,
             // Only while its user tries it once more.
@@ -991,8 +996,8 @@ impl Device {
             there,
             drives,
         } = &**staging;
-        let mut out = format!("lost {lost:?} {} ", Self::rec(rec));
-        out += &format!("drives {:?}", drives.all());
+        let mut out = Self::rec(rec);
+        out += &format!(" drives {:?}", drives.all());
         let with = check_progress.as_ref().map(|(with, ..)| Arc::as_ptr(with));
         let anyway = (anyway, told_unread, away, save_at.is_some());
         out += &format!(" checks {with:?} {anyway:?} writes {:?}", sorted(writing));
@@ -1011,7 +1016,7 @@ impl Device {
             t.finishes_now(),
             (is(made), is(there), is(over), tried, stale),
             last_progress.is_some_and(|p| p.elapsed() < TELL_EVERY),
-            sorted(hash_inflight.keys()),
+            sorted(hash_inflight.iter().map(|(f, of)| (f, of.2 == KEPT))),
             pause_reassert.is_some(),
             sorted(checking),
             sorted(unreported),
@@ -1579,7 +1584,7 @@ impl World {
         self.share = has(&[Do::Share]);
         self.off = has(&[Do::Off(From), Do::Off(To)]);
         let bad = has(&[Do::DiskFails, Do::DiskFull, Do::Bar, Do::QuitIn]);
-        self.one = has(&[Do::Lock, Do::Bar, Do::File]);
+        self.one = has(&[Do::Lock, Do::Bar, Do::File, Do::Broken]);
         self.bars = has(&[Do::Lock, Do::Bar]) && (bad || self.drive || self.swept || self.cuts);
         // Of many files, those that can't be read or saved are left out.
         let some = self.one || has(&[Do::Files, Do::First]);
@@ -2948,8 +2953,8 @@ fn others_come_back() {
     explore(&[SMALL, SMALL], &[Accept, File, Another, Resume(From)]);
 }
 
-/// One file can't be read for a reason that may be about any of them: it's waited
-/// for, until the user goes on without it.
+/// One file can't be read, as the disk is damaged there: it's waited for, until
+/// the user goes on without it.
 #[test]
 #[ignore = "see formal/check.sh"]
 fn a_broken_file() {
@@ -3281,9 +3286,15 @@ fn what_is_checked_after_a_restart() {
     assert_eq!(found(Some(all[2])), [all[2]]);
 }
 
-/// Everything else goes on while the disk hangs.
+/// Everything else goes on while the disk hangs, whatever it's doing.
 #[test]
 fn a_disk_that_hangs() {
+    for lists in [false, true] {
+        hangs_with(lists);
+    }
+}
+
+fn hangs_with(lists: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let mut world = World::new(tmp.path().join("w"), &[LARGE], false);
     world.to.slow = true;
@@ -3296,15 +3307,27 @@ fn a_disk_that_hangs() {
         world.act(Step(hears(&world.seen().on_the_way[0]), None));
     }
     world.act(Step(Do::Accept, None));
-    while !world.to.busy().iter().any(|b| b.contains("write")) {
-        world.act(Step(hears(&world.seen().on_the_way[0]), None));
+    let until = |world: &mut World, what: &str| loop {
+        let next = match &world.to.busy()[..] {
+            [first, ..] if first.contains(what) => break,
+            [] => hears(&world.seen().on_the_way[0]),
+            _ => Do::Disk(0),
+        };
+        world.act(Step(next, None));
+    };
+    until(&mut world, "list");
+    if !lists {
+        until(&mut world, "write");
+        // It's written, and that's noted.
+        world.act(Step(Do::Disk(0), None));
+        world.act(Step(Do::Disk(0), None));
     }
-    // It's written, and that's noted.
-    world.act(Step(Do::Disk(0), None));
-    world.act(Step(Do::Disk(0), None));
     let (id, node, disk) = (world.id, world.to.node.clone(), world.to.store.2.clone());
     let hangs = disk.0.lock().unwrap();
-    node.save_chunks(id, true);
+    disk.1.store(false, Ordering::Relaxed);
+    if !lists {
+        node.save_chunks(id, true);
+    }
     let to = &world.to;
     std::thread::scope(|scope| {
         let saves = scope.spawn(|| while to.work(0) {});
@@ -3326,7 +3349,11 @@ fn a_disk_that_hangs() {
         asks.join().unwrap();
         saves.join().unwrap();
     });
-    assert_eq!(world.to.store.0.lock().unwrap().bitmaps.len(), 1);
+    let saved = world.to.store.0.lock().unwrap();
+    assert_eq!(
+        (saved.chunks.len(), saved.bitmaps.len()),
+        (1, usize::from(!lists))
+    );
 }
 
 /// A file that can't be read is waited for, unless the user goes on anyway:
@@ -3352,6 +3379,83 @@ fn a_file_nobody_can_read() {
         assert_eq!(from.failed, usize::from(anyway));
         assert_eq!(seen.got.files, 2 - from.failed);
     }
+}
+
+/// A damaged disk can't read some of them: the others come first, then the user
+/// is asked once for all of these. And it's known after a restart which they are.
+#[cfg(unix)]
+#[test]
+fn some_nobody_can_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut world = World::new(tmp.path().join("w"), &[SMALL; 5], false);
+    world.all_said();
+    for f in [0, 2] {
+        let path = world.dir.join(format!("from/{f}"));
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+    }
+    for what in [Do::Accept, Do::Crash(From)] {
+        world.act(Step(what, None));
+        let seen = world.all_said();
+        assert!(seen.from.unwrap().paused);
+        assert_eq!(seen.got.files, 3);
+    }
+    let lost = |t: &mut Transfer| t.rec.lost.clone();
+    let lost = world.from.node.with(&world.id, lost);
+    assert_eq!(lost.unwrap(), [(0, 0), (2, 0)]);
+    world.act(Step(Do::Resume(From), None));
+    let from = world.all_said().from.unwrap();
+    assert_eq!((from.status, from.failed), (Status::Completed, 2));
+}
+
+/// That one goes on without its drive is no answer for the others. What comes
+/// after that doesn't wait for it either, until it's back.
+#[cfg(unix)]
+#[test]
+fn each_waits_for_its_drive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut world = World::new(tmp.path().join("w"), &[SMALL], false);
+    world.prepare(false, &[Do::Unmount]);
+    world.all_said();
+    let send = |world: &World| {
+        let (node, to) = (&world.from.node, world.to.node.peer_id());
+        let paths = vec![world.dir.join("from/0")];
+        let sent = node.send(to, paths, SendOptions::default());
+        world.rt.block_on(sent).unwrap()
+    };
+    let waits = |world: &World, id| {
+        let t = world.to.node.transfer(&id).unwrap();
+        assert!(t.paused_local || t.status == Status::Completed, "{t:?}");
+        t.paused_local
+    };
+    let (a, b) = (world.id, send(&world));
+    world.all_said();
+    // One that an older version accepted.
+    let old = |t: &mut Transfer| (t.rec.drives, t.staging) = Default::default();
+    for id in [a, b] {
+        let yes = AcceptOptions::default();
+        world.to.node.accept(id, yes).unwrap();
+    }
+    world.to.node.with(&b, old);
+    world.to.node.with(&b, |t| t.touch(&world.to.store));
+    world.act(Step(Do::Crash(To), None));
+    world.act(Step(Do::Unmount, None));
+    world.all_said();
+    assert!(waits(&world, a) && waits(&world, b));
+    world.to.node.resume(a).unwrap();
+    world.all_said();
+    assert!(!waits(&world, a) && waits(&world, b));
+    let c = send(&world);
+    world.all_said();
+    world.to.node.accept(c, AcceptOptions::default()).unwrap();
+    world.act(Step(Do::Crash(To), None));
+    world.all_said();
+    assert!(!waits(&world, c) && waits(&world, b));
+    // Two have been saved to its folder meanwhile.
+    std::fs::remove_dir_all(world.to.dir.join("got")).unwrap();
+    world.act(Step(Do::Unmount, None));
+    world.all_said();
+    assert!(!waits(&world, b));
 }
 
 /// What waits for a file goes on by itself, but not if its user paused it while
@@ -3416,8 +3520,12 @@ fn a_drive_is_asked_about_once() {
     for what in [Do::Accept, Do::Drive] {
         world.act(Step(what, None));
     }
-    let from = world.all_said().from.unwrap();
-    assert!(from.paused && from.failed == 0, "{from:?}");
+    // Also after a restart.
+    for _ in 0..2 {
+        let from = world.all_said().from.unwrap();
+        assert!(from.paused && from.failed == 0, "{from:?}");
+        world.act(Step(Do::Crash(From), None));
+    }
     world.act(Step(Do::Resume(From), None));
     let from = world.all_said().from.unwrap();
     assert!(!from.paused && from.failed == 3, "{from:?}");
