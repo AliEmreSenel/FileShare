@@ -68,9 +68,11 @@
     | null = null;
 
   let onboarding = false;
+  /** What's wrong is more important. */
+  $: setup = onboarding && !connection;
   /** Something lies over the page: it can't be reached, also not with the
    * keyboard or a screen reader. Then the focus goes back to where it was. */
-  $: covered = sheet !== null || onboarding;
+  $: covered = sheet !== null || setup;
   let focused: HTMLElement | null = null;
   $: cover(covered);
   async function cover(covered: boolean) {
@@ -822,7 +824,7 @@
   />
 {/if}
 
-{#if onboarding}
+{#if setup}
   <Onboarding
     {status}
     onStatusChanged={async () => {

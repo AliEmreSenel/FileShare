@@ -19,6 +19,10 @@ const PORT = Number(process.env.PORT ?? 18081);
 const SIZE = Number(process.env.SIZE_MB ?? 60) * 1_000_000;
 const base = resolve(process.env.E2E_DIR ?? 'target/e2e-web');
 
+const server = `127.0.0.1:${PORT}`;
+const serverSays = (dir) => `http_bind = "${server}"\ndata_dir = "${join(dir, 'data')}"
+[stun]\nenabled = false\n[rendezvous.limits]\nrelay_bytes_per_sec = 200000000\n`;
+
 const unpack = (zip, to) => promisify(execFile)('python3', ['-m', 'zipfile', '-e', zip, to]);
 
 async function over(way) {
@@ -27,9 +31,7 @@ async function over(way) {
   for (const d of ['src/folder/sub', 'native/dl', 'browser']) mkdirSync(join(dir, d), { recursive: true });
   process.env.E2E_DIR = dir;
   const at = (...p) => join(dir, ...p);
-  const server = `127.0.0.1:${PORT}`;
-  writeFileSync(at('server.toml'), `http_bind = "${server}"\ndata_dir = "${at('data')}"
-[stun]\nenabled = false\n[rendezvous.limits]\nrelay_bytes_per_sec = 200000000\n`);
+  writeFileSync(at('server.toml'), serverSays(dir));
   writeFileSync(at('native/config.toml'), `[transports]\ntcp = false\nquic = false\n${{ webrtc: 'relay = false', 'relay-ws': 'webrtc = false', both: '' }[way]}
 [discovery]\nlan = false\nbluetooth = false\nrendezvous_servers = ["ws://${server}/v2/ws"]\n`);
   const big = randomBytes(SIZE);
@@ -84,6 +86,10 @@ async function over(way) {
     let since = Date.now();
     const id = await send(me.peer, at('src/big.bin'));
     await page.sees('Accept');
+    // As its notification opens it.
+    await page.run((id) => void (location.hash = `#offer=${id}`), id);
+    await page.sees('From Native');
+    await until('the focus in it', () => page.run(() => !!document.activeElement?.closest('[role=dialog]')));
     await page.click('Accept');
     const { paths } = await until('half of it', async () => {
       const t = await native(id);
@@ -127,4 +133,53 @@ async function over(way) {
   }
 }
 
+/** One tab has FileShare, and it's the one where it was wanted last. Without the
+ * server, the page still opens. */
+async function tabs() {
+  const dir = join(base, 'tabs');
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  process.env.E2E_DIR = dir;
+  writeFileSync(join(dir, 'server.toml'), serverSays(dir));
+  const child = spawn(join(BIN, 'fileshare-server'), ['--config', join(dir, 'server.toml')], { stdio: 'ignore' });
+  await sleep(500);
+  const browser = await chromium();
+  try {
+    const open = [];
+    for (let i = 0; i < 3; i++) {
+      open.push(await browser.tab(`http://${server}/`));
+      await open[i].sees(i ? 'open in another tab' : 'Welcome to FileShare', 30);
+    }
+    const here = async (tab) => (await tab.text()).length > 0 && !(await tab.text()).includes('open in another tab');
+    const only = (i) =>
+      until(`only tab ${i} to have it`, async () => (await Promise.all(open.map(here))).every((has, n) => has === (n === i)));
+    await only(0);
+    for (const i of [2, 0, 1]) {
+      await open[i].click('Use it here');
+      await only(i);
+    }
+    await open[1].close();
+    open.splice(1, 1);
+    await until('another to have it', async () => (await Promise.all(open.map(here))).filter(Boolean).length === 1);
+    await until('all of it to be kept', () =>
+      open[0].run(async () => {
+        const kept = await Promise.all((await caches.keys()).map(async (name) => (await (await caches.open(name)).keys()).map((r) => r.url)));
+        return ['.wasm', 'jsQR', 'thread.worker'].every((part) => kept.flat().some((url) => url.includes(part)));
+      }),
+    );
+    child.kill();
+    await sleep(300);
+    const page = await browser.tab(`http://${server}/`);
+    await page.sees('open in another tab', 30);
+    await page.click('Use it here');
+    await until('it to run without the server', () => here(page));
+    console.log('tabs: one at a time, also without the server');
+  } finally {
+    await browser.close();
+    child.kill();
+    await sleep(300);
+  }
+}
+
+if (process.argv.length === 2) await tabs();
 for (const way of process.argv.length > 2 ? process.argv.slice(2) : ['webrtc', 'relay-ws', 'both']) await over(way);
