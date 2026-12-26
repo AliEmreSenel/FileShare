@@ -530,13 +530,13 @@ impl Side {
                 (t.bad, hashes.collect::<Vec<_>>())
             })
         };
-        format!(
+        same(&format!(
             "{} feats {feats:?} bad {bad:?} {} {} {:?}",
             self.me.state(&self.id),
             self.yes,
             self.no,
             self.theirs
-        )
+        ))
     }
 
     fn possible(&self) -> Vec<Act> {
@@ -684,7 +684,8 @@ impl Side {
             assert_eq!(
                 v.paused,
                 matches!(act, Act::Pause)
-                    || before.as_ref().is_some_and(|b| b.paused) && act != Act::Resume
+                    || before.as_ref().is_some_and(|b| b.paused)
+                        && !matches!(act, Act::Resume | Act::Retry)
             );
             if let Some(b) = before.filter(|b| b.status.is_final()) {
                 assert!(b.status == v.status || late, "{b:?} became {v:?}");
@@ -822,13 +823,16 @@ fn listen(which: Which, most: usize) {
     been.lock().unwrap().todo.push_back(Vec::new());
     let stop = std::sync::atomic::AtomicBool::new(false);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    // Only a look, if that's asked for.
+    let secs = std::env::var("IDEAL_SECS").ok();
+    let secs = secs.map_or(u64::MAX, |n| n.parse().unwrap());
     std::thread::scope(|scope| {
         for n in 0..threads {
             let (been, stop, dir) = (&been, &stop, tmp.path().join(n.to_string()));
             scope.spawn(move || {
                 let _stop = Stop(stop);
                 let mut side = Side::new(dir, which);
-                while !stop.load(Ordering::Relaxed) {
+                while !stop.load(Ordering::Relaxed) && began.elapsed().as_secs() < secs {
                     let next = {
                         let mut b = been.lock().unwrap();
                         let next = b.todo.pop_front();
@@ -892,9 +896,9 @@ fn listen(which: Which, most: usize) {
         }
     });
     let been = been.into_inner().unwrap();
-    let (n, steps) = (been.ways.len(), been.steps);
+    let (n, left, steps) = (been.ways.len(), been.todo.len(), been.steps);
     println!(
-        "{which:?}: {n} states, {steps} steps, {:?}",
+        "{which:?}: {n} states, {left} unfinished, {steps} steps, {:?}",
         began.elapsed()
     );
 }
@@ -1093,7 +1097,7 @@ fn answer_twice(cdc: bool) {
     d.join(0, liar.peer_id());
     d.hear(&rt, Msg::Offer { manifest: signed }).unwrap();
     d.node.accept(id, AcceptOptions::default()).unwrap();
-    let (mut asked, mut answered) = (VecDeque::new(), 0);
+    let (mut asked, mut answered, mut looks) = (VecDeque::new(), 0, 200);
     loop {
         d.settle();
         let said = d.ends[0].as_mut().unwrap().said.drain(..);
@@ -1109,7 +1113,13 @@ fn answer_twice(cdc: bool) {
         let waiting: usize = asked.iter().map(|(.., n)| 64 + n * 36).sum();
         assert!(waiting <= MAX_ASKED + (1 << 20) && waiting * 3 / 2 < MAX_DUE);
         let Some((file, start, count)) = asked.pop_front() else {
-            break;
+            // Of what's the same everywhere, only some is looked at each time.
+            if looks == 0 {
+                break;
+            }
+            looks -= 1;
+            d.node.tick();
+            continue;
         };
         for _ in 0..2 {
             let all = map(file);

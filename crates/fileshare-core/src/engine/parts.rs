@@ -12,6 +12,25 @@ use crate::{
     store::{Before, NextPart, PendingSend},
 };
 
+/// The next part couldn't be prepared. That concerns nobody as long as there's
+/// still something on its way.
+pub(super) struct Later {
+    fails: u32,
+    /// When to try again.
+    pub at: Instant,
+}
+
+impl Later {
+    /// Once more, after a while that gets longer each time: up to ten minutes.
+    fn after(before: Option<&Self>) -> Self {
+        let fails = before.map_or(0, |l| l.fails);
+        Self {
+            fails: fails.saturating_add(1),
+            at: Instant::now() + Duration::from_secs(10 << fails.min(6)),
+        }
+    }
+}
+
 /// The files that a part is to have, while they're prepared.
 #[derive(Default)]
 pub(super) struct Ahead {
@@ -124,6 +143,9 @@ impl TransferRecord {
             modules: Vec::new(),
             made: None,
             owed: Vec::new(),
+            there: false,
+            staged: Some(false),
+            unplaced: Default::default(),
             before: None,
             next: None,
         }
@@ -162,6 +184,18 @@ impl Transfer {
         before
     }
 
+    /// It has nothing more to do itself, and is paused only because the next part
+    /// can't be prepared.
+    fn waits_for_next(&self) -> bool {
+        self.rec.status == Status::PartDone && self.rec.paused_reason.is_some()
+    }
+
+    /// Whether the next part may be prepared now, if there is one.
+    pub(super) fn prepares(&self) -> bool {
+        let due = |l: &Later| l.at <= Instant::now();
+        (!self.rec.paused_local || self.waits_for_next()) && self.later.as_ref().is_none_or(due)
+    }
+
     /// Goes on as `rec`, with all that the users said of this one.
     fn hand_over(&self, rec: &mut TransferRecord) {
         rec.before = Some(self.behind());
@@ -173,6 +207,8 @@ impl Transfer {
         rec.rate_limit = self.rec.rate_limit;
         rec.allow_metered = self.rec.allow_metered;
         rec.dest_dir = self.rec.dest_dir.clone();
+        rec.there = self.rec.there || self.rec.finished.iter().any(|at| at.is_some());
+        rec.staged = self.rec.staged;
     }
 
     /// All files of all parts, their bytes, and how many are there.
@@ -234,7 +270,7 @@ impl State {
             .filter(|t| t.rec.role == Role::Sender);
         let due = ours.filter(|t| matches!(t.rec.status, Status::Active | Status::PartDone));
         let due: Vec<_> = due
-            .filter_map(|t| Some((t.rec.paused_local, t.rec.next.clone()?)))
+            .filter_map(|t| Some((t.prepares(), t.rec.next.clone()?)))
             .collect();
         let going: HashSet<_> = due.iter().map(|(_, next)| next.id).collect();
         let mut over = Vec::new();
@@ -246,8 +282,8 @@ impl State {
             }
             keep
         });
-        let new = |(paused, next): &(bool, PendingSend)| {
-            !paused && !self.preparing.contains_key(&next.id)
+        let new = |(now, next): &(bool, PendingSend)| {
+            *now && !self.preparing.contains_key(&next.id)
         };
         let due: Vec<_> = due.into_iter().filter(new).map(|(_, next)| next).collect();
         for next in &due {
@@ -331,16 +367,23 @@ impl Node {
         self.stuck(&before, &id, e);
     }
 
-    /// The part after `before` can't be prepared: that's for the user to know,
-    /// and to say when to try again.
+    /// The part after `before` can't be prepared: it's tried again. If that's all
+    /// there's left to do, it's for the user to know.
     fn stuck(&self, before: &TransferId, id: &TransferId, e: Error) {
         let gone = self.inner.st.lock().unwrap().preparing.remove(id);
         let _ = std::fs::remove_dir_all(self.made(id));
         if gone.is_none() || self.is_shut_down() || matches!(e, Error::Cancelled(_)) {
             return;
         }
-        let why = format!("The next files can't be sent yet: {e}. Resume this to try again.");
-        self.pause_with_reason(*before, why);
+        tracing::warn!("the part {id} can't be prepared: {e}");
+        let tell = self.with(before, |t| {
+            t.later = Some(Later::after(t.later.as_ref()));
+            t.rec.status == Status::PartDone && (!t.rec.paused_local || t.waits_for_next())
+        });
+        if tell == Some(true) {
+            let why = format!("The next files can't be sent yet: {e}. Paused: it's tried again now and then. Resume to do that at once.");
+            self.pause_with_reason(*before, why);
+        }
     }
 
     async fn find_part(&self, next: PendingSend) -> Result<()> {
@@ -423,7 +466,7 @@ impl Node {
         let mut guard = self.inner.st.lock().unwrap();
         let st = &mut *guard;
         let done = |t: &&Transfer| t.rec.role == Role::Sender && t.rec.status == Status::PartDone;
-        let Some(t) = st.transfers.get(id).filter(done) else {
+        let Some(t) = st.transfers.get_mut(id).filter(|t| done(&&**t)) else {
             return;
         };
         let Some(next) = t.rec.next.as_ref().map(|n| n.id) else {
@@ -433,6 +476,10 @@ impl Node {
         let Some(mut ready) = ready else {
             return;
         };
+        if t.waits_for_next() {
+            t.rec.paused_local = false;
+            t.rec.paused_reason = None;
+        }
         t.hand_over(&mut ready.rec);
         let again = t.pause_reassert;
         let offered = match st.transfers.contains_key(&next) {
@@ -448,7 +495,7 @@ impl Node {
         let (peer, why) = (t.rec.peer, t.pause_why());
         // What it knows of a pause is of the part before.
         st.send_pause(&peer, next, why);
-        if let Err(e) = self.forget(st, id) {
+        if let Err(e) = self.forget(st, id, true) {
             tracing::warn!("forgetting the part {id}: {e}");
         }
         drop(guard);
@@ -514,7 +561,8 @@ impl Node {
                 .dest_dir
                 .clone()
                 .unwrap_or_else(|| self.download_dir());
-            t.take(all, dest, self.inner.store.as_ref());
+            let there = t.rec.there;
+            t.take(all, (dest, there), self.inner.store.as_ref());
             t.held = self.inner.policy.holding() && !t.rec.allow_metered;
         }
     }

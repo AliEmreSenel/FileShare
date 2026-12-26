@@ -93,14 +93,28 @@ impl Changing {
     async fn ask(&self, call: ChunkCall, data: &[u8]) -> Result<Option<Vec<u8>>> {
         let _busy = InUse::new(&self.live);
         let mut held = self.chunks.lock().await;
+        // The whole transfer depends on it: once more before that fails.
+        let mut answer = self.ask_once(&mut held, &call, data).await;
+        if answer.is_err() {
+            answer = self.ask_once(&mut held, &call, data).await;
+        }
+        answer?.map_err(Error::Other)
+    }
+
+    async fn ask_once(
+        &self,
+        held: &mut Option<Stream>,
+        call: &ChunkCall,
+        data: &[u8],
+    ) -> Result<std::result::Result<Option<Vec<u8>>, String>> {
         let mut stream = match held.take() {
             Some(stream) => stream,
             None => open(&self.live).await.map_err(error)?.1,
         };
-        let answer = timeout(CHUNK_WITHIN, chunks::ask(&mut stream, &call, data)).await;
+        let answer = timeout(CHUNK_WITHIN, chunks::ask(&mut stream, call, data)).await;
         let answer = answer.map_err(|_| Error::Other("it doesn't answer".into()))??;
         *held = Some(stream);
-        answer.map_err(Error::Other)
+        Ok(answer)
     }
 
     /// Have it do what takes as long as it takes. It's told if nobody waits

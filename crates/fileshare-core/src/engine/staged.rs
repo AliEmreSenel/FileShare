@@ -50,12 +50,15 @@ pub(super) struct Span {
 }
 
 impl Span {
-    /// Whether it's in this file.
-    pub fn is_in(&self, file: &File, buf: &mut Vec<u8>) -> bool {
+    /// Whether it's in this file, as far as that can be read.
+    pub fn is_in(&self, file: &File, buf: &mut Vec<u8>) -> io::Result<bool> {
         buf.resize(self.len as usize, 0);
-        let read = fsio::read_at(file, buf, self.at).is_ok();
+        let read = fsio::read_at(file, buf, self.at);
         meter().add(Io::DiskRead, buf.len());
-        read && self.known.is(buf)
+        match read {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+            read => read.map(|()| self.known.is(buf)),
+        }
     }
 }
 
@@ -67,6 +70,8 @@ pub(super) struct Staging {
     /// Its folder has been made. If that isn't there, neither is what was in
     /// it: it's not to be made again before that's settled.
     pub made: AtomicBool,
+    /// The same for the one that's in.
+    pub there: AtomicBool,
 }
 
 /// What there is of a transfer on the disk it's received on.
@@ -77,24 +82,36 @@ pub(super) struct Found {
     pub within: bool,
     /// Files that aren't in their place yet.
     pub parts: BTreeSet<u32>,
+    /// Those that were, and aren't any more.
+    pub moved: Vec<u32>,
 }
 
 impl Found {
-    pub fn at(staging: &Path) -> Self {
+    /// Also whether these are still in their places.
+    pub fn at(staging: &Path, placed: Vec<(u32, PathBuf)>) -> Self {
         #[cfg(all(test, target_os = "linux"))]
         super::disk::waits();
-        let Ok(all) = std::fs::read_dir(staging) else {
-            return Self {
-                within: staging.parent().is_some_and(|dir| dir.exists()),
-                ..Self::default()
-            };
-        };
+        let within = || staging.parent().is_some_and(|dir| dir.exists());
+        let moved = placed.into_iter().filter(|(_, at)| !at.exists());
+        let moved = moved.map(|(f, _)| f).collect();
+        let all = std::fs::read_dir(staging).and_then(|all| {
+            // Nothing if only some of them can be seen.
+            all.map(|e| Ok(e?.file_name()))
+                .collect::<io::Result<Vec<_>>>()
+        });
         let part = |name: &str| name.strip_suffix(".part")?.parse::<u32>().ok();
-        let parts = all.flatten().filter_map(|e| part(e.file_name().to_str()?));
-        Self {
-            folder: true,
-            within: true,
-            parts: parts.collect(),
+        match all {
+            Err(_) => Self {
+                within: within(),
+                moved,
+                ..Self::default()
+            },
+            Ok(all) => Self {
+                folder: true,
+                within: true,
+                parts: all.iter().filter_map(|e| part(e.to_str()?)).collect(),
+                moved,
+            },
         }
     }
 }
@@ -151,7 +168,9 @@ impl Staged {
             return Ok(file);
         }
         let dir = self.at.parent().unwrap_or(&self.at);
-        let made = self.staging.made.load(Ordering::SeqCst);
+        let made = self.staging.made.load(Ordering::SeqCst)
+            || self.staging.there.load(Ordering::SeqCst)
+                && dir.parent().is_some_and(|within| !within.exists());
         let mut how = File::options();
         how.read(true).write(true).create(!self.old);
         let file = how.open(&self.at).or_else(|e| {
@@ -273,7 +292,12 @@ impl std::fmt::Debug for Kept {
         let Self {
             file, count, how, ..
         } = self;
-        write!(f, "{count} of {file} {how:?} {}", self.noted)
+        let to = Arc::as_ptr(&self.to);
+        write!(
+            f,
+            "{count} of {file} {how:?} {} {} {to:?}",
+            self.noted, self.lost
+        )
     }
 }
 
@@ -285,6 +309,15 @@ impl Unsafe {
             return Ok(Vec::new());
         }
         let file = self.to.open()?;
+        // It's moved by its name, and another disk may be there by now.
+        #[cfg(unix)]
+        if self.whole.is_some() {
+            use std::os::unix::fs::MetadataExt;
+            let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+            if id(file.metadata()?) != id(std::fs::metadata(&self.to.at)?) {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+        }
         if let Some(size) = self.whole {
             let there = file.metadata()?.len();
             if there < size {
@@ -299,7 +332,9 @@ impl Unsafe {
         let mut bad = Vec::new();
         if self.again {
             let mut buf = Vec::new();
-            let gone = self.chunks.iter().filter(|c| !c.is_in(file, &mut buf));
+            // If it can't be read now it's not here either.
+            let is_in = |c: &Span, buf: &mut _| c.is_in(file, buf).unwrap_or(false);
+            let gone = self.chunks.iter().filter(|c| !is_in(c, &mut buf));
             bad.extend(gone.map(|c| c.index));
         }
         Ok(bad)

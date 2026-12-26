@@ -16,6 +16,43 @@ pub struct SourceFile {
     pub rel: String,
 }
 
+/// Why a file to send can't be read.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unread {
+    /// It's about this one only: it isn't what was offered any more, or nobody
+    /// lets us read it.
+    Itself,
+    /// The place that all are in isn't there.
+    Away,
+    /// It may help to wait.
+    Else,
+}
+
+impl Unread {
+    /// Asks the disk, where `place` is what they're all in.
+    pub fn of(place: &Path, path: &Path, e: &std::io::Error) -> Self {
+        use std::io::ErrorKind::*;
+        let gone = || !place.as_os_str().is_empty() && !place.exists();
+        // One may be closed to us, or all are.
+        let open = || !place.is_dir() || std::fs::read_dir(place).is_ok();
+        match e.kind() {
+            UnexpectedEof | IsADirectory | NotADirectory => Self::Itself,
+            NotFound if path.parent().is_some_and(|dir| dir.exists()) => Self::Itself,
+            NotFound if gone() => Self::Away,
+            NotFound => Self::Itself,
+            PermissionDenied if open() => Self::Itself,
+            _ if in_use(e) => Self::Itself,
+            _ => Self::Else,
+        }
+    }
+}
+
+/// Another program keeps everyone else from reading it.
+pub fn in_use(e: &std::io::Error) -> bool {
+    // ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+    cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))
+}
+
 /// Where a file is among those of a send, to go on from there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Place {
@@ -72,20 +109,16 @@ struct Folder {
 }
 
 impl Folder {
-    fn open(path: PathBuf, rel: String) -> Result<Self> {
-        let read = || {
-            let mut all = Vec::new();
-            for e in std::fs::read_dir(&path)? {
-                let e = e?;
-                let ft = e.file_type()?;
-                // Symlinks and specials are skipped deliberately.
-                if ft.is_dir() || ft.is_file() {
-                    all.push((e.file_name(), ft.is_dir()));
-                }
+    fn open(path: PathBuf, rel: String) -> std::io::Result<Self> {
+        let mut left = Vec::new();
+        for e in std::fs::read_dir(&path)? {
+            let e = e?;
+            let ft = e.file_type()?;
+            // Symlinks and specials are skipped deliberately.
+            if ft.is_dir() || ft.is_file() {
+                left.push((e.file_name(), ft.is_dir()));
             }
-            Ok(all)
-        };
-        let mut left = read().map_err(|e| not_sendable(&path, e))?;
+        }
         left.sort_unstable();
         Ok(Self {
             path,
@@ -137,7 +170,9 @@ impl Sources {
             return Ok(());
         };
         self.at = (n, path.clone());
-        self.open.push(Folder::open(path.clone(), rel.clone())?);
+        let root = path.clone();
+        let first = Folder::open(path.clone(), rel.clone());
+        self.open.push(first.map_err(|e| not_sendable(&root, e))?);
         // Whether all folders on the way are still there.
         let mut there = true;
         for part in &from.below {
@@ -157,11 +192,11 @@ impl Sources {
             };
             path.push(part);
             rel = format!("{rel}/{}", sent_name(part, names));
-            there = there && path.is_dir();
             if there {
                 match Folder::open(path.clone(), rel.clone()) {
                     Ok(f) => self.open.push(f),
-                    Err(_) => there = false,
+                    Err(e) if Unread::of(&root, &path, &e) == Unread::Itself => there = false,
+                    Err(e) => return Err(not_sendable(&path, e)),
                 }
             }
         }
@@ -190,6 +225,15 @@ impl Sources {
             found.files.push((file, size));
         }
         Ok(found)
+    }
+
+    fn file(&self, path: PathBuf, rel: String) -> (SourceFile, Place) {
+        let below = path.strip_prefix(&self.at.1).unwrap_or(Path::new(""));
+        let place = Place {
+            picked: self.at.0,
+            below: below.to_path_buf(),
+        };
+        (SourceFile { path, rel }, place)
     }
 
     fn find(&mut self) -> Result<Option<(SourceFile, Place)>> {
@@ -228,17 +272,15 @@ impl Sources {
                 }
             };
             if !dir {
-                let below = path.strip_prefix(&self.at.1).unwrap_or(Path::new(""));
-                let place = Place {
-                    picked: self.at.0,
-                    below: below.to_path_buf(),
-                };
-                return Ok(Some((SourceFile { path, rel }, place)));
+                return Ok(Some(self.file(path, rel)));
             }
-            match Folder::open(path, rel) {
+            match Folder::open(path.clone(), rel.clone()) {
                 Ok(f) => self.open.push(f),
-                Err(e) if !self.lenient => return Err(e),
-                Err(e) => tracing::warn!("a folder is left out: {e}"),
+                // Listed like a file, for both users to know of it.
+                Err(e) if self.lenient && Unread::of(&self.at.1, &path, &e) == Unread::Itself => {
+                    return Ok(Some(self.file(path, rel)));
+                }
+                Err(e) => return Err(not_sendable(&path, e)),
             }
         }
     }

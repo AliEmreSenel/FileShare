@@ -1046,6 +1046,10 @@ struct Mask {
     steals: Option<PathBuf>,
     /// It says it has every chunk, and gives wrong ones, of the right length.
     lies: bool,
+    /// It never answers for chunks of this file.
+    hangs: Option<&'static str>,
+    /// How often it was told of a transfer, and chunks were changed by it.
+    told: std::sync::atomic::AtomicUsize,
     packed: std::sync::atomic::AtomicUsize,
     kept: std::sync::Mutex<std::collections::HashMap<[u8; 32], Vec<u8>>>,
 }
@@ -1101,6 +1105,7 @@ impl Changer for Mask {
         Ok(moved.collect::<std::io::Result<_>>()?)
     }
     async fn begin(&self, about: &About) -> fileshare_core::Result<bool> {
+        self.told.fetch_add(1, Ordering::Relaxed);
         match about.theirs.as_deref() {
             Some("key 7") => Ok(true),
             _ if self.strict => Err(Error::Other("it needs Mask too".into())),
@@ -1111,7 +1116,10 @@ impl Changer for Mask {
         self.packed.fetch_add(1, Ordering::Relaxed);
         Ok(Some(data.iter().map(|b| b ^ 7).collect()))
     }
-    async fn unpack(&self, _: &Piece, data: &[u8]) -> fileshare_core::Result<Vec<u8>> {
+    async fn unpack(&self, piece: &Piece, data: &[u8]) -> fileshare_core::Result<Vec<u8>> {
+        if self.hangs == Some(&*piece.name) {
+            std::future::pending::<()>().await;
+        }
         let key = if self.lies { 8 } else { 7 };
         Ok(data.iter().map(|b| b ^ key).collect())
     }
@@ -1227,6 +1235,33 @@ async fn modules_change_files_before_and_on_the_way_and_spare_chunks() {
         panic!("{:?}", t.status)
     };
     assert!(reason.contains("mask"), "{reason}");
+}
+
+/// A module that doesn't answer for one transfer holds up no other, and is told
+/// of each only once, however many chunks come at the same time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_module_that_hangs_holds_up_only_its_transfer() {
+    let (a, b, _, dir, noise) = with_changers(true).await;
+    let there = Arc::new(Mask {
+        hangs: Some("slow.jpg"),
+        ..Mask::default()
+    });
+    b.node.changers().add(there.clone());
+    std::fs::write(dir.join("slow.jpg"), &noise[1..]).unwrap();
+    let slow = offer_and_accept(&a, &b, &dir.join("slow.jpg")).await;
+    while there.told.load(Ordering::Relaxed) == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let quick = offer_and_accept(&a, &b, &dir.join("b.jpg")).await;
+    for n in [&b.node, &a.node] {
+        wait(n, quick, 20, "complete", |t| t.status == Status::Completed).await;
+    }
+    assert_eq!(there.told.load(Ordering::Relaxed), 2);
+    assert_eq!(b.node.transfer(&slow).unwrap().status, Status::Active);
+    // It can still be stopped.
+    a.node.cancel(slow, "enough").unwrap();
+    let over = |t: &TransferSummary| t.status.is_terminal();
+    wait(&b.node, slow, 10, "the end", over).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

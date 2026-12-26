@@ -529,46 +529,44 @@ impl Node {
     ) {
         let wire = data.len();
         let undone = async {
-            let (mut about, mut piece) = {
+            let (piece, begins) = {
                 let st = self.inner.st.lock().unwrap();
                 let wanted = |t: &&super::Transfer| t.rec.peer == ctx.peer && t.misses(file, index);
                 let Some(t) = st.transfers.get(&id).filter(wanted) else {
                     return Ok(false);
                 };
-                let about = About::of(&t.manifest, Role::Receiver, ctx.peer);
-                (
-                    about,
-                    Piece {
-                        id,
-                        file,
-                        index,
-                        name: String::new(),
-                    },
-                )
+                let Some(named) = t.manifest.files.get(file as usize) else {
+                    return Ok(false);
+                };
+                let name = named.path.clone();
+                let piece = Piece {
+                    id,
+                    file,
+                    index,
+                    name,
+                };
+                (piece, t.begins.clone())
             };
-            let Some(named) = about.files.get(file as usize) else {
-                return Ok(false);
-            };
-            piece.name = named.name.clone();
             for name in by.iter().rev() {
                 let c = match name.as_str() {
                     ZSTD => Arc::new(Zstd),
                     name => self.changer(name).await?,
                 };
-                let begun = {
-                    let st = self.inner.st.lock().unwrap();
-                    st.transfers
-                        .get(&id)
-                        .is_some_and(|t| t.begun.contains(name))
-                };
-                if !begun {
-                    about.theirs = self.theirs(&ctx.peer).remove(name);
-                    if !c.begin(&about).await.map_err(of(&*c))? {
-                        let why = "it doesn't take part here".into();
-                        return Err(of(&*c)(Error::Unsupported(why)));
-                    }
-                    if let Some(t) = self.inner.st.lock().unwrap().transfers.get_mut(&id) {
-                        t.begun.insert(name.clone());
+                // Told only once of all the files, before the first chunk.
+                let begun = || self.with(&id, |t| t.begun.contains(name)) == Some(true);
+                if !begun() {
+                    let _one = begins.lock().await;
+                    let about = self.with(&id, |t| {
+                        let new = !t.begun.contains(name);
+                        new.then(|| About::of(&t.manifest, Role::Receiver, ctx.peer))
+                    });
+                    if let Some(mut about) = about.flatten() {
+                        about.theirs = self.theirs(&ctx.peer).remove(name);
+                        if !c.begin(&about).await.map_err(of(&*c))? {
+                            let why = "it doesn't take part here".into();
+                            return Err(of(&*c)(Error::Unsupported(why)));
+                        }
+                        self.with(&id, |t| t.begun.insert(name.clone()));
                     }
                 }
                 data = c.unpack(&piece, &data).await.map_err(of(&*c))?;
@@ -948,9 +946,10 @@ fn check(new: &[SourceFile], given: &[SourceFile], out: &Path) -> Result<()> {
         return Err(Error::NotFound("nothing is left to send".into()));
     }
     let out = std::fs::canonicalize(out)?;
+    let given: super::HashSet<_> = given.iter().map(|g| &g.path).collect();
     for f in new {
         validate_rel_path(&f.rel)?;
-        if given.iter().any(|g| g.path == f.path) {
+        if given.contains(&f.path) {
             continue;
         }
         let real = std::fs::canonicalize(&f.path)?;

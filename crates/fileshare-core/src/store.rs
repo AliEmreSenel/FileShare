@@ -15,10 +15,11 @@ use crate::{
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
+    collections::BTreeSet,
     io::{Seek, Write},
     path::{Path, PathBuf},
     sync::{RwLock, RwLockReadGuard},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub fn now_secs() -> u64 {
@@ -195,6 +196,23 @@ impl Bitmap {
     pub fn ones(&self) -> impl Iterator<Item = u64> + '_ {
         (0..self.len).filter(|&i| self.get(i))
     }
+    /// Those next to each other in one: where they start, and how many they are.
+    pub fn runs(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let mut at = 0;
+        std::iter::from_fn(move || {
+            while at < self.len {
+                let zeros = (self.words[(at / 64) as usize] >> (at % 64)).trailing_zeros() as u64;
+                if zeros == 0 {
+                    let end = self.next_missing(at).unwrap_or(self.len);
+                    let run = (at, end - at);
+                    at = end;
+                    return Some(run);
+                }
+                at += zeros.min(64 - at % 64);
+            }
+            None
+        })
+    }
     /// Set all from `start` up to, not including, `end`.
     pub fn set_range(&mut self, start: u64, end: u64) {
         let mut next = start;
@@ -356,6 +374,16 @@ pub struct TransferRecord {
     /// Modules that are still to have the files that arrived, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owed: Vec<String>,
+    /// Receiver: `dest_dir` was there. If it isn't, its drive is away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub there: bool,
+    /// Receiver: there's a folder with what hasn't got its place yet, to be
+    /// deleted once it's over. Older versions didn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged: Option<bool>,
+    /// Receiver: files that couldn't be saved here. Sender: there.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unplaced: BTreeSet<u32>,
     /// Of a transfer in parts: what came before this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<Before>,
@@ -500,13 +528,29 @@ pub trait StateStore: Send + Sync + 'static {
     fn load_ended(&self) -> Result<Vec<TransferId>> {
         Ok(Vec::new())
     }
-    /// Nothing is written from now on. Note whether `all` is saved.
-    fn close(&self, _all: bool) {}
-    /// Forget that, and say when it was, if nothing has been written since.
-    fn reopen(&self) -> Option<SystemTime> {
-        None
+    /// Nothing is written from now on. If all is saved, these are the files
+    /// that aren't all here yet, as they are now.
+    fn close(&self, _all: Option<&[Partial]>) {}
+    /// Forget that, and say which they were.
+    fn reopen(&self) -> Vec<Partial> {
+        Vec::new()
     }
 }
+
+/// How long a file is, and when it was last written to. Nobody has touched it
+/// as long as that's the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stamp(u64, Duration);
+
+impl Stamp {
+    pub fn of(file: &std::fs::Metadata) -> Option<Self> {
+        let at = file.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        Some(Self(file.len(), at))
+    }
+}
+
+/// A file that isn't all here yet: which one, of which transfer.
+pub type Partial = (TransferId, u32, Stamp);
 
 /// How long it matters that something ended: nothing's taken from a mailbox that
 /// was offered longer ago than this.
@@ -793,19 +837,23 @@ impl StateStore for FsStore {
         }
         Ok(out)
     }
-    fn close(&self, all: bool) {
+    fn close(&self, all: Option<&[Partial]>) {
         let mut closed = self.closed.write().unwrap();
-        if all && !*closed {
+        if let (Some(all), false) = (all, *closed) {
             // If this fails, all that's there is only read again.
-            let _ = write_atomic(&self.root.join("closed"), b"");
+            let all = postcard::to_stdvec(all).unwrap_or_default();
+            let _ = write_atomic(&self.root.join("closed"), &all);
         }
         *closed = true;
     }
-    fn reopen(&self) -> Option<SystemTime> {
+    fn reopen(&self) -> Vec<Partial> {
         let at = self.root.join("closed");
-        let closed = at.metadata().and_then(|m| m.modified()).ok()?;
-        std::fs::remove_file(at).ok()?;
-        Some(closed)
+        let all = std::fs::read(&at).unwrap_or_default();
+        match std::fs::remove_file(at) {
+            Ok(()) => postcard::from_bytes(&all).unwrap_or_default(),
+            // They'd still be taken for right next time.
+            Err(_) => Vec::new(),
+        }
     }
     fn delete_pending_send(&self, id: &TransferId) -> Result<()> {
         let _open = self.open_still()?;
@@ -941,10 +989,13 @@ mod tests {
             ]
         };
         assert!(write().iter().all(|r| r.is_ok()));
-        assert_eq!(store.reopen(), None);
-        store.close(true);
-        store.close(false);
-        assert!(store.reopen().is_some() && store.reopen().is_none());
+        assert_eq!(store.reopen(), []);
+        let here = Stamp::of(&std::fs::metadata(tmp.path()).unwrap());
+        let here = [(id, 0, here.unwrap())];
+        store.close(Some(&here));
+        store.close(None);
+        assert_eq!(store.reopen(), here);
+        assert_eq!(store.reopen(), []);
         std::fs::remove_dir_all(tmp.path().join("state")).unwrap();
         assert!(write().iter().all(|r| r.is_err()));
         assert!(!tmp.path().join("state").exists());

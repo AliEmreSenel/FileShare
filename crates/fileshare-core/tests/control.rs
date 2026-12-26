@@ -597,11 +597,9 @@ async fn damaged_staging_data_is_found_and_refetched_after_restart() {
     }
     std::fs::write(&staged, &data).unwrap();
 
-    // Next to nothing comes for now.
-    a.node.set_rate_limits(RateLimits {
-        upload: Some(1),
-        download: None,
-    });
+    // It doesn't come again before that was seen.
+    a.node.pause(id).unwrap();
+    a.node.set_rate_limits(RateLimits::default());
     let state = FsStore::open(b.dir.join("state")).unwrap();
     let had = state.load_bitmap(&id, 0, 600_000u64.div_ceil(4096));
     let had = had.unwrap().unwrap().count() * 4096;
@@ -610,7 +608,7 @@ async fn damaged_staging_data_is_found_and_refetched_after_restart() {
         t.bytes_done < had
     })
     .await;
-    a.node.set_rate_limits(RateLimits::default());
+    a.node.resume(id).unwrap();
     wait(&b.node, id, 30, "complete", |t| {
         t.status == Status::Completed
     })
@@ -757,6 +755,60 @@ async fn unwritable(folder: &str) {
     .await;
     assert!(t.paused_reason.is_none());
     check_received(&b, &files);
+}
+
+/// One file that can't be read, or not be saved, holds up none of the others, and
+/// both users learn which it is. If it can't be saved, they're asked first.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_bad_file_holds_up_no_others() {
+    use std::os::unix::fs::PermissionsExt;
+    let failed = |p: &Peer, id: &TransferId| -> Vec<_> {
+        let files = p.node.transfer(id).unwrap().files;
+        files.into_iter().filter_map(|f| f.failed).collect()
+    };
+    for (saved, helped) in [(false, false), (true, false), (true, true)] {
+        let (_n, _d, a, b, src, mut files) = setup(&[("a", 9000), ("z", 300_000)]).await;
+        let (from, to) = (src.join("sub/b"), b.dir.join("downloads/set/sub"));
+        std::fs::create_dir(src.join("sub")).unwrap();
+        std::fs::write(&from, noise(70_000, 7)).unwrap();
+        let id = offer(&a, &b, &src).await;
+        if saved {
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::write(&to, "in the way").unwrap();
+        } else {
+            std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o0)).unwrap();
+            if std::fs::read(&from).is_ok() {
+                return; // As root.
+            }
+        }
+        b.node.accept(id, AcceptOptions::default()).unwrap();
+        if saved {
+            let asks = |t: &TransferSummary| t.paused_reason.is_some();
+            let t = wait(&b.node, id, 20, "a question", asks).await;
+            let why = t.paused_reason.unwrap();
+            assert!(why.contains("\"set/sub/b\" can't be saved here"), "{why}");
+            check_received(&b, &files);
+            if helped {
+                std::fs::remove_file(&to).unwrap();
+                files.push(("set/sub/b".into(), noise(70_000, 7)));
+            }
+            b.node.resume(id).unwrap();
+        }
+        let done = |t: &TransferSummary| t.status == Status::Completed;
+        for p in [&a, &b] {
+            wait(&p.node, id, 20, "the end", done).await;
+            let why = failed(p, &id);
+            assert_eq!(why.len(), usize::from(!helped), "{why:?}");
+            let is = |why: &String| match saved {
+                true => why.contains("a file where its folder belongs"),
+                false => why.contains("can't be read on the sending device"),
+            };
+            assert!(why.iter().all(is), "{why:?}");
+        }
+        check_received(&b, &files);
+        assert_nothing_left(&b.dir.join("downloads"));
+    }
 }
 
 /// Where a folder leads to another disk, files get there too.

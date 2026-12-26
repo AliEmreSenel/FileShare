@@ -24,7 +24,8 @@ mod hashing;
 mod sources;
 pub(crate) use hashing::read_full;
 pub use hashing::{cut_file, hash_file, HashProgress, Shared};
-pub use sources::{collect_sources, Found, Place, SourceFile, Sources};
+use sources::in_use;
+pub use sources::{collect_sources, Found, Place, SourceFile, Sources, Unread};
 
 pub const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;
 pub const MIN_CHUNK_SIZE: u32 = 4 * 1024;
@@ -502,12 +503,14 @@ impl Manifest {
 
     /// Read and `hash` these files, and list them. If there's a place for them,
     /// `unread` are those that can't be, and why: they're listed too, for the
-    /// receiver to know of them, but nothing can be sent of them.
+    /// receiver to know of them, but nothing can be sent of them. That's only for
+    /// those that are out of reach by themselves, of what's `picked`: the others
+    /// may just have to wait.
     pub fn add<H: Default + Send>(
         &mut self,
         sources: &[SourceFile],
         progress: &HashProgress,
-        mut unread: Option<&mut BTreeMap<u32, String>>,
+        mut unread: Option<(&mut BTreeMap<u32, String>, &[PathBuf])>,
         hash: impl Fn(&Path, &Metadata) -> Result<(u64, Hash, H)> + Sync,
     ) -> Result<Vec<H>> {
         self.files.reserve(sources.len());
@@ -532,17 +535,21 @@ impl Manifest {
             let read: Vec<_> = groups.flat_map(|group| at_once(group, read)).collect();
             some.into_iter().zip(read)
         });
+        let itself = |picked: &[PathBuf], path: &Path, e: &std::io::Error| {
+            let place = picked.iter().find(|p| path.starts_with(p));
+            Unread::of(place.map_or(Path::new(""), |p| p), path, e) == Unread::Itself
+        };
         for ((s, meta), read) in found {
             let meta = meta.ok();
             let (size, root, hashes) = match (read, &mut unread) {
                 (Ok(read), _) => read,
-                (Err(Error::Io(e)), Some(unread)) => {
+                (Err(Error::Io(e)), Some((unread, picked))) if itself(picked, &s.path, &e) => {
                     unread.insert(self.files.len() as u32, unreadable(&s.path, &e));
                     // One without content would need nothing, and be complete.
                     let size = meta.as_ref().map_or(1, |m| m.len().max(1));
                     (size, Hash::default(), H::default())
                 }
-                (Err(Error::Io(e)), None) => return Err(Error::Unreadable(s.rel.clone(), e)),
+                (Err(Error::Io(e)), _) => return Err(Error::Unreadable(s.rel.clone(), e)),
                 (Err(e), _) => return Err(e),
             };
             #[cfg(unix)]
@@ -577,6 +584,12 @@ pub fn unreadable(path: &Path, e: &std::io::Error) -> String {
     match e.kind() {
         std::io::ErrorKind::NotFound => {
             format!("{name} was moved or deleted on the sending device, so it can't be sent.")
+        }
+        _ if in_use(e) => {
+            format!("{name} is in use by another program on the sending device, so it can't be sent.")
+        }
+        _ if path.is_dir() => {
+            format!("The files in {name} can't be read on the sending device, so none of them can be sent.")
         }
         _ => format!("{name} can't be read on the sending device: {e}."),
     }

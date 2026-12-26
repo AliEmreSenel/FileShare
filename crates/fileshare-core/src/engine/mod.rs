@@ -19,8 +19,11 @@
 
 pub mod activity;
 mod all;
+mod aside;
 mod asked;
 pub mod change;
+#[cfg(test)]
+mod cost;
 #[cfg(all(test, target_os = "linux"))]
 mod disk;
 #[cfg(all(test, target_os = "linux"))]
@@ -62,12 +65,12 @@ use crate::{
     discovery::{Discovery, DiscoverySet, PeerRecord, SignedPeerRecord},
     id::PeerId,
     interface::Interface,
-    manifest::{self, FileEntry, Hash, Manifest, SignedManifest, TransferId},
+    manifest::{self, FileEntry, Hash, Manifest, SignedManifest, TransferId, Unread},
     retry::Backoff,
     sealed,
     store::{
-        Bitmap, FilePriority, FsStore, PeerEntry, PendingSend, RateLimits, StateStore, Status,
-        TransferRecord,
+        Bitmap, FilePriority, FsStore, Partial, PeerEntry, PendingSend, RateLimits, Stamp,
+        StateStore, Status, TransferRecord,
     },
     transport::{Address, Link, LinkInfo, Signals, Transport, TransportSet},
     wire::{
@@ -88,7 +91,7 @@ use std::{
         atomic::{AtomicU64, AtomicU8, Ordering},
         Arc, Mutex, OnceLock, RwLock, Weak,
     },
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 use tokio::{
     sync::{broadcast, mpsc, watch, Semaphore},
@@ -326,7 +329,12 @@ impl NodeBuilder {
                 state.peers.insert(id, p);
             }
         }
-        let closed = store.reopen();
+        let closed = store.reopen().into_iter();
+        let closed = Mutex::new(
+            closed
+                .map(|(id, f, as_it_was)| ((id, f), as_it_was))
+                .collect(),
+        );
         for (mut rec, signed) in store.load_all()? {
             // Saved paths may name the app's container before an update (iOS).
             rec.sources = rec.sources.into_iter().map(fsio::relocated).collect();
@@ -411,7 +419,7 @@ struct Inner {
     discovery: RwLock<DiscoverySet>,
     store: Arc<dyn StateStore>,
     /// When this was shut down before, if nothing has been written since.
-    closed: Option<SystemTime>,
+    closed: Mutex<HashMap<(TransferId, u32), Stamp>>,
     events: broadcast::Sender<Event>,
     st: Locked<State>,
     /// Changes only together with it.
@@ -444,38 +452,34 @@ struct NetWatch {
     probe: Option<Probe>,
 }
 
-/// `None` if this error means that a file isn't what was offered any more. For the
-/// others it may help to wait, for the `place` they're all in if that's what is
-/// missing. Asks the disk.
-fn away<'a>(place: &'a Path, path: &Path, e: &std::io::Error) -> Option<Option<&'a Path>> {
-    use std::io::ErrorKind::*;
-    match e.kind() {
-        UnexpectedEof | IsADirectory | NotADirectory => None,
-        NotFound if path.parent().is_some_and(|dir| dir.exists()) => None,
-        NotFound => {
-            let away = !place.as_os_str().is_empty() && !place.exists();
-            away.then_some(Some(place))
-        }
-        _ => Some(None),
-    }
-}
-
 /// What's left on the disk of a transfer that's over.
 struct Left {
     id: TransferId,
-    dirs: Vec<PathBuf>,
+    /// And whether it's known that they were there: if one isn't, its drive is
+    /// away.
+    dirs: Vec<(PathBuf, bool)>,
     /// There may be a lot in them.
     cancelled: bool,
+    /// Its drive may be back soon.
+    recent: bool,
     /// It's off the list, and only noted until they're gone.
     forget: bool,
+}
+
+impl std::fmt::Debug for Left {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let again = self.cancelled || self.recent;
+        write!(f, "{} {again} {}", self.dirs.len(), self.forget)
+    }
 }
 
 impl Left {
     fn made(id: TransferId, dir: PathBuf) -> Self {
         Self {
             id,
-            dirs: vec![dir],
+            dirs: vec![(dir, false)],
             cancelled: false,
+            recent: false,
             forget: false,
         }
     }
@@ -848,7 +852,11 @@ impl State {
                 true => t.last_word(feats),
                 false => Vec::new(),
             };
+            if t.rec.status == Status::Active && feats.has(FEAT_HAVE) {
+                said.extend(t.have());
+            }
             if !t.rec.status.is_final() {
+                said.extend(t.unplaced());
                 said.push(t.hold(feats));
             }
             said.into_iter().for_each(&say);
@@ -1026,11 +1034,15 @@ impl Node {
         drop(self.inner.writing.write().unwrap());
         let mut st = self.inner.st.lock().unwrap();
         let store = self.inner.store.as_ref();
-        let mut all = true;
+        let mut all = !st.unsaved_peers || self.save_peers(&mut st).is_ok();
+        let mut parts = Vec::new();
+        let closed = self.inner.closed.lock().unwrap();
         for t in st.transfers.going_mut() {
             all &= t.save(store);
+            t.close();
+            parts.extend(t.partial(&closed));
         }
-        store.close(all);
+        store.close(all.then_some(&parts));
         for ss in st.sessions.values() {
             for s in ss {
                 let _ = s.close.send(true);
@@ -1189,7 +1201,9 @@ impl Node {
             for s in st.sessions(&peer) {
                 let _ = s.close.send(true);
             }
-            let made = st.preparing.iter().filter(|(_, p)| p.pending.peer == peer);
+            let made = st.preparing.iter();
+            // Later parts go with the one that's on its way.
+            let made = made.filter(|(_, p)| p.pending.peer == peer && !p.pending.later());
             let made: Vec<_> = made.map(|(id, _)| *id).collect();
             let mut over = Vec::new();
             for t in st.transfers.going_mut().filter(|t| t.rec.peer == peer) {
@@ -1779,10 +1793,6 @@ impl Node {
         self.dial_any(addrs, from, &p).await
     }
 
-    fn is_beside(&self, peer: &PeerId, id: &TransferId) -> bool {
-        self.inner.st.lock().unwrap().beside(peer, id).is_some()
-    }
-
     fn is_shut_down(&self) -> bool {
         *self.inner.shutdown.borrow()
     }
@@ -1935,7 +1945,7 @@ impl Node {
                         continue;
                     }
                 };
-                match node.serve(remote, &req, &f2).await {
+                match node.serve(remote, &req, &f2, &asked2).await {
                     Ok(Some((msg, wire))) => {
                         // What comes next waits for it.
                         node.upload_wait(remote, &req.id, wire);
@@ -1965,6 +1975,7 @@ impl Node {
                 feats,
                 probe_ack,
                 writes: Arc::new(Semaphore::new(WRITES)),
+                packed: Arc::new(Semaphore::new(WAITING as usize)),
             };
             node.on_session_up(&ctx);
             let reason = loop {
@@ -1993,7 +2004,6 @@ impl Node {
                 if node.is_shut_down() {
                     break "shut down".to_string();
                 }
-                // One at a time: a slow module slows down who sends.
                 if let Msg::Packed {
                     id,
                     file,
@@ -2002,7 +2012,15 @@ impl Node {
                     data,
                 } = msg
                 {
-                    node.on_packed(&ctx, id, file, index, by, data).await;
+                    // A slow module slows down who sends, but not before a lot
+                    // waits for it: it's not to blame for other transfers.
+                    let size = (data.len() as u32).div_ceil(1024).min(WAITING);
+                    let room = ctx.packed.clone().acquire_many_owned(size).await;
+                    let (node, ctx) = (node.clone(), ctx.clone());
+                    tokio::spawn(async move {
+                        node.on_packed(&ctx, id, file, index, by, data).await;
+                        drop(room);
+                    });
                 } else if let Err(e) = node.on_msg(&ctx, msg) {
                     break format!("protocol error: {e}");
                 }
@@ -2224,7 +2242,7 @@ impl Node {
             };
             all -= bytes;
             self.emit(Event::removed(id));
-            if let Err(e) = self.forget(st, &id) {
+            if let Err(e) = self.forget(st, &id, true) {
                 tracing::warn!("forgetting transfer {id}: {e}");
             }
         }
@@ -2258,7 +2276,9 @@ impl Node {
         }
         let me = self.peer_id();
         let mut st = self.inner.st.lock().unwrap();
-        if self.is_shut_down() {
+        // They may just have been blocked.
+        let blocked = st.peers.get(&ctx.peer).is_some_and(|p| p.blocked);
+        if self.is_shut_down() || blocked {
             return Ok(());
         }
         if let Some(t) = st.transfers.get(&m.transfer_id) {
@@ -2306,7 +2326,8 @@ impl Node {
         let _ = t.save_record(store);
         self.keep(&mut st, t);
         if let Some(before) = before {
-            if let Err(e) = self.forget(&mut st, &before) {
+            let saved = !st.transfers[&id].stale;
+            if let Err(e) = self.forget(&mut st, &before, saved) {
                 tracing::warn!("forgetting the part {before}: {e}");
             }
         }
@@ -2350,6 +2371,7 @@ impl Node {
     }
 
     fn on_offer_reply(&self, ctx: &SessCtx, id: TransferId, reply: OfferReply) {
+        let no = matches!(reply, OfferReply::Reject { .. });
         let changed = self.with_transfer(&ctx.peer, &id, |st, id| {
             let t = st.transfers.get_mut(&id).unwrap();
             if t.rec.role != Role::Sender {
@@ -2377,6 +2399,9 @@ impl Node {
             t.touch(self.inner.store.as_ref());
             true
         });
+        if changed.is_none() && !no {
+            self.not_here(ctx, id);
+        }
         if changed == Some(true) {
             self.emit_update(&id);
         }
@@ -2547,9 +2572,14 @@ impl Node {
         peer: PeerId,
         req: &ServeReq,
         feats: &Feats,
+        asked: &Asked,
     ) -> std::result::Result<Option<(Msg, u64)>, Msg> {
         let ServeReq { id, file, index } = *req;
-        let Some((mut data, name, worth)) = self.read_chunk(peer, req, feats)? else {
+        let read = self.read_chunk(peer, req, feats).inspect_err(|_| {
+            // Said once, not for each chunk that was asked for.
+            asked.withdraw(|other| (other.id, other.file) == (id, file));
+        });
+        let Some((mut data, name, worth)) = read? else {
             return Ok(None);
         };
         let raw = data.len();
@@ -2678,15 +2708,15 @@ impl Node {
         let Some(place) = self.with(&req.id, |t| t.place().to_owned()) else {
             return true;
         };
-        let why = match away(&place, path, e) {
-            None => return false,
-            Some(Some(place)) => {
+        let why = match Unread::of(&place, path, e) {
+            Unread::Itself => return false,
+            Unread::Away => {
                 format!(
                     "{} isn't there right now (a removed drive?)",
                     place.display()
                 )
             }
-            Some(None) => {
+            Unread::Else => {
                 let name = path.file_name().unwrap_or(path.as_os_str());
                 format!("{} can't be read right now: {e}", name.to_string_lossy())
             }
@@ -2758,7 +2788,7 @@ impl Node {
             let read = read_source(&path, &mut vec![0; len as usize], off);
             let away = read.is_err_and(|e| {
                 let place = self.with(&id, |t| t.place().to_owned());
-                place.is_some_and(|place| away(&place, &path, &e).is_some())
+                place.is_some_and(|place| Unread::of(&place, &path, &e) != Unread::Itself)
             });
             if !away {
                 let _ = self.set_paused(id, false, true);
@@ -2771,8 +2801,8 @@ impl Node {
     /// doesn't want to wait for it.
     fn look_for(&self, id: TransferId) {
         self.apart("look", move |node, _| {
-            let staging = node.with(&id, |t| t.staging_dir()).flatten();
-            let Some(found) = staging.map(|dir| Found::at(&dir)) else {
+            let of = node.with(&id, |t| Some((t.staging_dir()?, t.placed())));
+            let Some(found) = of.flatten().map(|(dir, placed)| Found::at(&dir, placed)) else {
                 return;
             };
             node.then(("found", found), move |node, (_, found)| {
@@ -2781,6 +2811,8 @@ impl Node {
                 match how {
                     Some((peer, Some(Ok(())))) => {
                         node.recheck(Some(id));
+                        // Some of it is being read again.
+                        node.emit_update(&id);
                         let _ = node.set_paused(id, false, true);
                         node.go_on(&id, &peer);
                     }
@@ -2802,6 +2834,7 @@ impl Node {
     fn stop(&self, id: TransferId, stop: Stop, save: bool) {
         match stop {
             Stop::Look => self.look_for(id),
+            Stop::State(file, e) => self.on_metadata_error(&id, file, e),
             Stop::Pause(why) if save => self.pause_with_reason(id, why),
             Stop::Pause(why) => self.pause_for(id, why),
         }
@@ -2915,12 +2948,11 @@ impl Node {
             let done = t.settle(&self.inner.changers);
             t.touch(self.inner.store.as_ref());
             // Not before it's saved: we'd take it for sent after a crash.
-            if t.rec.role == Role::Sender {
-                let t = &st.transfers[id];
-                if let Some(s) = st.sessions(&t.rec.peer).first() {
-                    for m in files.iter().filter_map(|f| t.unlisted(*id, *f)) {
-                        s.ctl.send(m);
-                    }
+            let t = &st.transfers[id];
+            let tells = |f: &&u32| t.rec.role == Role::Sender || t.rec.unplaced.contains(f);
+            if let Some(s) = st.sessions(&t.rec.peer).first() {
+                for m in files.iter().filter(tells).filter_map(|f| t.unlisted(*id, *f)) {
+                    s.ctl.send(m);
                 }
             }
             if done == Some(true) {
@@ -2976,14 +3008,25 @@ impl Node {
     }
 
     fn on_file_failed(&self, ctx: &SessCtx, id: TransferId, file: u32, reason: String) {
-        // What's all here needs nothing more of them.
-        let misses = self.with_transfer(&ctx.peer, &id, |st, id| {
-            let t = &st.transfers[&id];
+        let reason = self.with_transfer(&ctx.peer, &id, |st, id| {
+            let t = st.transfers.get_mut(&id).unwrap();
+            if t.rec.role == Role::Sender {
+                // They can't save it.
+                let ours = t.rec.wants(file) && t.rec.status == Status::Active;
+                return ours.then(|| {
+                    t.rec.unplaced.insert(file);
+                    format!("The other device says: {reason}")
+                });
+            }
+            // What's all here needs nothing more of them.
             let rf = t.files.get(file as usize).and_then(|rf| rf.as_ref());
             let all = rf.is_some_and(|rf| rf.hashes.is_some() && rf.bitmap.is_full());
-            t.rec.role == Role::Receiver && !all
+            if !all && !t.given_up(file) {
+                t.rec.unplaced.remove(&file);
+            }
+            (!all).then_some(reason)
         });
-        if misses == Some(true) {
+        if let Some(reason) = reason.flatten() {
             self.fail_file(&id, file, reason);
             self.pump_peer(&ctx.peer);
         }
@@ -3096,8 +3139,7 @@ impl Node {
             let kept = unsaved.and_then(|all| node.make_safe(&id, all));
             node.then(("saved", kept), move |node, (_, kept)| {
                 if let Some(kept) = kept {
-                    node.with(&id, |t| t.keeping = false);
-                    node.kept(&id, kept);
+                    node.kept(&id, kept, true);
                 }
                 // Or its drive couldn't be taken out.
                 drop(node.with(&id, |t| t.local_paused().then(|| t.close())));
@@ -3112,8 +3154,9 @@ impl Node {
         (!self.is_shut_down()).then(|| staged::keep(all, id, store))
     }
 
-    /// Those that have all of a file, for good now.
-    fn kept(&self, id: &TransferId, kept: Vec<Kept>) -> Vec<u32> {
+    /// Those that have all of a file, for good now. `saved`: that's what
+    /// `keeping` was about.
+    fn kept(&self, id: &TransferId, kept: Vec<Kept>, saved: bool) -> Vec<u32> {
         let (peer, secured) = {
             let mut st = self.inner.st.lock().unwrap();
             let Some(t) = st.transfers.get_mut(id) else {
@@ -3123,6 +3166,7 @@ impl Node {
                 }
                 return Vec::new();
             };
+            t.keeping &= !saved;
             (t.rec.peer, t.kept(kept))
         };
         if let Some(stop) = secured.stop {
@@ -3144,25 +3188,33 @@ impl Node {
 
     /// The folders that are no longer needed, as it's over.
     fn left(&self, t: &mut Transfer) -> Left {
+        t.is_staged();
         t.over();
         let cancelled = matches!(t.rec.status, Status::Cancelled { .. });
         let keep = cancelled && self.inner.cfg.keep_partial_on_cancel;
         let staging = t.staging_dir();
         let staging = staging.filter(|_| t.rec.role == Role::Receiver && !keep);
+        let staging = staging.filter(|_| t.rec.staged != Some(false));
+        // The next part needs it.
+        let staging = staging.filter(|_| t.rec.status != Status::PartDone);
+        let made = t.rec.made.clone().map(|dir| (dir, false));
         Left {
             id: t.rec.id,
-            dirs: t.rec.made.take().into_iter().chain(staging).collect(),
+            dirs: (made.into_iter())
+                .chain(staging.map(|dir| (dir, t.rec.staged.is_some())))
+                .collect(),
             cancelled,
+            recent: t.rec.updated_at + crate::store::ENDED_FOR > crate::store::now_secs(),
             forget: false,
         }
     }
 
     fn delete(&self, mut left: Vec<Left>) {
-        left.retain(|left| !left.dirs.is_empty());
+        left.retain(|left| !left.dirs.is_empty() || left.forget);
         if left.is_empty() {
             return;
         }
-        self.apart("clear", move |node, _| {
+        self.apart(("clear", left), move |node, (_, left)| {
             for left in left {
                 let id = left.id;
                 // It may have been offered or tried once more meanwhile.
@@ -3177,20 +3229,29 @@ impl Node {
                     continue;
                 }
                 // Not if its drive is away.
-                let gone = |dir: &PathBuf| match std::fs::remove_dir_all(dir) {
+                let gone = |(dir, was): &(PathBuf, bool)| match std::fs::remove_dir_all(dir) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        dir.parent().is_some_and(|within| within.exists())
+                        !was && dir.parent().is_some_and(|within| within.exists())
                     }
                     done => done.is_ok(),
                 };
+                let store = node.inner.store.as_ref();
+                let made = |t: &mut Transfer| t.rec.made.is_some();
+                let noted = |t: &mut Transfer| made(t) || t.rec.staged == Some(true);
                 if left.dirs.iter().filter(|dir| !gone(dir)).count() > 0 {
-                    if left.cancelled {
+                    if left.cancelled || left.recent || node.with(&id, made) == Some(true) {
                         node.inner.st.lock().unwrap().left.push(left);
                     }
                 } else if left.forget {
-                    if let Err(e) = node.inner.store.delete_transfer(&id) {
+                    if let Err(e) = store.delete_transfer(&id) {
                         tracing::warn!("forgetting transfer {id}: {e}");
                     }
+                } else if node.with(&id, noted) == Some(true) {
+                    node.with(&id, |t| {
+                        t.rec.made = None;
+                        t.rec.staged = Some(false);
+                        let _ = t.save_record(store);
+                    });
                 }
             }
         });
@@ -3217,7 +3278,7 @@ impl Node {
             Err(e @ Error::Io(_)) => {
                 // Disk full, folder gone, no permission: nothing received so
                 // far is lost, so pause with the reason instead of failing.
-                if let Some(stop) = self.with(&id, |t| t.stop(file, &e, "save into")).flatten() {
+                if let Some(stop) = self.with(&id, |t| t.not_saved(file, &e, false)).flatten() {
                     self.stop(id, stop, true);
                 }
                 return false;
@@ -3373,6 +3434,28 @@ impl Node {
         }
     }
 
+    /// The peer goes on with a transfer that we don't have.
+    fn not_here(&self, ctx: &SessCtx, id: TransferId) {
+        // Not "unknown": cleared by our shutdown. A cancel here would end a
+        // transfer that resumes fine after the restart.
+        if self.is_shut_down() {
+            return;
+        }
+        let next = {
+            let st = self.inner.st.lock().unwrap();
+            let next = st.beside(&ctx.peer, &id);
+            next.map(|next| st.transfers[&next].rec.status.clone())
+        };
+        let reason = match next {
+            Some(Status::Cancelled { reason, .. } | Status::Rejected { reason }) => reason,
+            // Of the part before: it took longer to get here than the rest.
+            Some(_) => return,
+            None => "unknown transfer".into(),
+        };
+        let control = Control::Cancel { reason };
+        ctx.ctl.reply(Msg::Control { id, control });
+    }
+
     fn on_resume(&self, ctx: &SessCtx, id: TransferId, role: Role, digest: Hash, paused: bool) {
         let mut changed = false;
         let r = self.with_transfer(&ctx.peer, &id, |st, id| {
@@ -3421,19 +3504,7 @@ impl Node {
             None
         });
         match r {
-            // Not "unknown": cleared by our shutdown. A cancel here would
-            // end a transfer that resumes fine after the restart.
-            None if self.is_shut_down() => {}
-            // Of the part before: it took longer to get here than the rest.
-            None if self.is_beside(&ctx.peer, &id) => {}
-            None => {
-                ctx.ctl.reply(Msg::Control {
-                    id,
-                    control: Control::Cancel {
-                        reason: "unknown transfer".into(),
-                    },
-                });
-            }
+            None => self.not_here(ctx, id),
             Some(Some(m)) => {
                 ctx.ctl.reply(m);
                 if changed {
@@ -3464,7 +3535,7 @@ impl Node {
         t.rec.notify_pending = false;
         if !t.rec.removed {
             let _ = t.save_record(self.inner.store.as_ref());
-        } else if let Err(e) = self.forget(st, id) {
+        } else if let Err(e) = self.forget(st, id, true) {
             tracing::warn!("forgetting transfer {id}: {e}");
         }
     }
@@ -3477,7 +3548,8 @@ impl Node {
         }
     }
 
-    fn forget(&self, st: &mut State, id: &TransferId) -> Result<()> {
+    /// But not on the disk before what takes its place is `saved`.
+    fn forget(&self, st: &mut State, id: &TransferId, saved: bool) -> Result<()> {
         let mut forgets = true;
         if let Some(mut t) = st.transfers.remove(id) {
             if t.rec.role == Role::Receiver && t.manifest.part.is_none() {
@@ -3501,7 +3573,7 @@ impl Node {
             }
         }
         let _ = std::fs::remove_file(self.sealed_path(id));
-        match forgets {
+        match forgets && saved {
             true => self.inner.store.delete_transfer(id),
             false => Ok(()),
         }
@@ -3521,6 +3593,7 @@ impl Node {
             if t.rec.role != Role::Sender || known {
                 return false;
             }
+            t.rec.failed.append(&mut t.unsettled);
             // They've said which are there.
             let known = t.peer_acks && !t.acked.is_empty();
             let here = |f: u32| t.acked[f as usize].as_ref().is_some_and(|b| b.is_full());
@@ -3533,6 +3606,8 @@ impl Node {
                 true => Status::PartDone,
                 false => Status::Completed,
             };
+            // Now it has to be ready.
+            t.later = None;
             t.rec.updated_at = crate::store::now_secs();
             self.clear(t);
             self.told(st, &id);
@@ -3886,7 +3961,7 @@ impl Node {
                 s.speed.lock().unwrap().look(now);
             }
             for t in st.transfers.going_mut() {
-                if t.stale {
+                if t.stale && t.save_at.is_none_or(|at| at <= now) {
                     let _ = t.save_record(self.inner.store.as_ref());
                 }
                 // A download held back by a speed limit asks for more as its
@@ -3914,7 +3989,8 @@ impl Node {
                     now.duration_since(*at) < timeout || is_coming(*sess, *at)
                 });
                 // Requests timed out, or an active download has nothing in
-                // flight (e.g. after a retry or a lost reply): ask again.
+                // flight (e.g. after a retry or a lost reply): ask again. Or
+                // not all of it was looked at yet for what to ask for.
                 let idle = t.rec.role == Role::Receiver
                     && t.rec.status == Status::Active
                     && !t.local_paused()
@@ -3924,7 +4000,8 @@ impl Node {
                 // Several paths: see whether one has gone silent.
                 let several = !t.inflight.is_empty()
                     && st.sessions.get(&t.rec.peer).is_some_and(|s| s.len() > 1);
-                if idle || several || before != t.inflight.len() + t.hash_inflight.len() {
+                let fewer = before != t.inflight.len() + t.hash_inflight.len();
+                if idle || several || fewer || t.far.is_some() {
                     peers_to_pump.insert(t.rec.peer);
                 }
                 if t.is_due(false, self.inner.cfg.flush_every).next().is_some() {
@@ -3939,6 +4016,11 @@ impl Node {
                 if !t.unsettled.is_empty() && t.settles_now() {
                     failed.push(t.rec.id);
                 }
+                if t.only_aside() {
+                    t.try_aside();
+                    ready.push(t.rec.id);
+                    peers_to_pump.insert(t.rec.peer);
+                }
             }
             // Tell senders which chunks arrived (peers that understand it).
             for t in st
@@ -3952,7 +4034,8 @@ impl Node {
                     .map(|v| v.as_slice())
                     .unwrap_or(&[]);
                 if sessions.is_empty() {
-                    t.unreported.truncate(1 << 16);
+                    // They're told of all of it on connecting.
+                    t.unreported.clear();
                     continue;
                 }
                 let batch = std::mem::take(&mut t.unreported);
@@ -4251,7 +4334,7 @@ impl Node {
         let hashing = tokio::task::spawn_blocking(move || -> Result<_> {
             let mut unread = BTreeMap::new();
             // Of so many files, one that can't be read doesn't stop the others.
-            let failed = in_parts.then_some(&mut unread);
+            let failed = in_parts.then_some((&mut unread, &*paths));
             let (version, chunk) = match use_cdc {
                 true => (PROTOCOL_VERSION_CDC, cdc::CDC_MAX_SIZE),
                 false => (PROTOCOL_VERSION, chunk),
@@ -4505,10 +4588,17 @@ impl Node {
     }
 
     fn accept_inner(&self, id: TransferId, opts: AcceptOptions) -> Result<()> {
+        let dest = opts.dest_dir.or_else(|| {
+            let st = self.inner.st.lock().unwrap();
+            let t = st.transfers.get(&self.now(id));
+            t.map(|t| self.dest_of(&st, &t.rec))
+        });
+        let dest = dest.ok_or_else(no_transfer)?;
+        let there = dest.exists();
+        let dest = (dest, there);
         let (id, peer) = {
             let mut st = self.inner.st.lock().unwrap();
             let id = self.now(id);
-            let dest = st.transfers.get(&id).map(|t| self.dest_of(&st, &t.rec));
             let t = st.transfers.get_mut(&id).ok_or_else(no_transfer)?;
             if t.rec.status != Status::AwaitingDecision {
                 return Err(Error::Other(
@@ -4531,7 +4621,6 @@ impl Node {
                 // Asked again, there's more than they first said.
                 *agreed = Some(agreed.map_or((p.files, p.bytes), |_| (u64::MAX, u64::MAX)));
             }
-            let dest = opts.dest_dir.or(dest).ok_or_else(no_transfer)?;
             t.take(files.clone(), dest, self.inner.store.as_ref());
             t.touch(self.inner.store.as_ref());
             // Held from the start on a metered network, before anything is
@@ -4813,7 +4902,7 @@ impl Node {
                 return;
             };
             node.then(("kept", kept), move |node, (_, kept)| {
-                whole.extend(node.kept(&id, kept));
+                whole.extend(node.kept(&id, kept, false));
                 match more {
                     true => node.secure(id, last, whole),
                     false => node.give_places(id, whole),
@@ -4835,6 +4924,8 @@ impl Node {
                 if let Some(dir) = to.parent() {
                     std::fs::create_dir_all(dir)?;
                 }
+                #[cfg(all(test, target_os = "linux"))]
+                disk::takes(&to)?;
                 Ok(Spot::at(&to))
             });
             (f, from, spot)
@@ -4852,11 +4943,14 @@ impl Node {
             if node.is_shut_down() {
                 return;
             }
-            let over = || staging.over.load(Ordering::SeqCst);
+            let over = || staging.over.load(Ordering::SeqCst) || node.is_shut_down();
             let moved = moves.into_iter().map(|m| {
                 let mut there = match over() {
                     true => Ok(false),
-                    false => m.to.fill(&m.from).map(|there| there.is_some()),
+                    false => match m.to.fill(&m.from, &over) {
+                        Err(_) if over() => Ok(false),
+                        there => there.map(|there| there.is_some()),
+                    },
                 };
                 // To another disk that takes a while.
                 if matches!(there, Ok(true)) && over() {
@@ -4887,6 +4981,10 @@ impl Node {
             (t.rec.peer, out)
         });
         if let Some((peer, out)) = done {
+            if out.failed {
+                self.inner.st.lock().unwrap().tell_failed(&id);
+                self.emit_update(&id);
+            }
             self.apply_outcome(id, out);
             self.pump_peer(&peer);
         }
@@ -4906,6 +5004,8 @@ impl Node {
             t.rec.status = Status::Rejected { reason };
             t.rec.notify_pending = true;
             t.touch(self.inner.store.as_ref());
+            // Of the parts before.
+            self.clear(t);
             let _ = std::fs::remove_file(self.sealed_path(&id));
             st.tell_end(&id);
         }
@@ -4936,25 +5036,31 @@ impl Node {
                 }
                 t.unread.clear();
             }
+            t.later = None;
+            if !paused && !t.aside.told.is_empty() {
+                t.try_aside();
+            }
             match (&t.folder, paused) {
                 (Folder::There, _) => t.tried = false,
                 // It isn't known yet whether that's possible.
                 (folder, false) => {
-                    let why = t.rec.paused_reason.clone();
-                    let knows = why.is_some_and(|why| *folder == Folder::Unknown(why));
+                    let away = Some(t.is_away());
+                    let knows = t.rec.paused_reason == away;
+                    let knows = knows && *folder == Folder::Unknown(t.is_away());
                     t.folder = if knows || *folder == Folder::Without {
                         Folder::Without
                     } else {
                         Folder::Unknown(t.is_away())
                     };
-                    t.rec.paused_reason = Some(t.is_away());
+                    t.anyway |= std::mem::take(&mut t.told_unread);
+                    t.rec.paused_reason = away;
                     drop(st);
                     self.emit_update(&id);
                     self.look_for(id);
                     return Ok(());
                 }
                 (Folder::Without, true) => t.folder = Folder::Unknown(t.is_away()),
-                (Folder::Unknown(_), true) => {}
+                (Folder::Unknown(_) | Folder::New, true) => {}
             }
             let was = t.local_paused();
             t.rec.paused_local = paused;
@@ -4986,6 +5092,9 @@ impl Node {
     /// which may be here already.
     fn go_on(&self, id: &TransferId, peer: &PeerId) {
         let id = self.now(*id);
+        if self.with(&id, |t| t.folder != Folder::There) == Some(true) {
+            self.look_for(id);
+        }
         self.finish_ready(id);
         self.fill_from_sealed(&id);
         self.pump_peer(peer);
@@ -5239,6 +5348,7 @@ impl Node {
     /// drive is back.
     fn recheck(&self, only: Option<TransferId>) {
         let mut open = Vec::new();
+        let mut cut = Vec::new();
         let jobs: Vec<Check> = {
             let mut st = self.inner.st.lock().unwrap();
             let mut jobs = Vec::new();
@@ -5246,9 +5356,14 @@ impl Node {
                 if only.is_some_and(|id| t.rec.id != id) {
                     continue;
                 }
+                cut.append(&mut t.cut);
+                if t.folder != Folder::There {
+                    continue;
+                }
                 if t.rec.role == Role::Receiver && t.rec.status == Status::Active {
                     open.push(t.rec.id);
                 }
+                t.uncheck();
                 let progress = Arc::new(manifest::HashProgress::default());
                 let mut todo = Vec::new();
                 let mut nothing = Vec::new();
@@ -5263,7 +5378,14 @@ impl Node {
                     let chunks: Vec<_> = rf.bitmap.ones().collect();
                     let chunks = chunks.into_iter().filter_map(|i| t.span(fi, i));
                     let chunks: Vec<_> = chunks.collect();
-                    todo.push((t.rec.id, f, path, chunks, progress.clone()));
+                    todo.push(Check {
+                        id: t.rec.id,
+                        file: f,
+                        at: path,
+                        chunks,
+                        with: progress.clone(),
+                        anyway: t.anyway,
+                    });
                 }
                 // Nothing to read for these: don't hold them back.
                 for f in nothing {
@@ -5272,7 +5394,7 @@ impl Node {
                 if !todo.is_empty() {
                     let bytes = todo
                         .iter()
-                        .flat_map(|j| j.3.iter())
+                        .flat_map(|j| j.chunks.iter())
                         .map(|c| c.len as u64)
                         .sum();
                     t.check_progress = Some((progress, bytes, todo.len() as u32));
@@ -5280,7 +5402,7 @@ impl Node {
                 // The least first: large ones would hold the others up for long.
                 let paused = t.local_paused();
                 jobs.extend(todo.into_iter().map(|job| {
-                    let bytes: u64 = job.3.iter().map(|c| c.len as u64).sum();
+                    let bytes: u64 = job.chunks.iter().map(|c| c.len as u64).sum();
                     ((paused, bytes), job)
                 }));
             }
@@ -5318,14 +5440,19 @@ impl Node {
             drop(st);
             self.delete(left);
         }
+        if !cut.is_empty() {
+            self.apart(("cut", cut), |_, (_, cut)| {
+                cut.iter().for_each(|at| _ = std::fs::remove_file(at));
+            });
+        }
         self.check(jobs.into(), open);
     }
 
     /// Read these, one after the other, and then look for what else is here of
     /// the transfers in `open`.
-    fn check(&self, mut jobs: VecDeque<Check>, open: Vec<TransferId>) {
-        self.apart(("check", jobs.len()), move |node, _| {
-            let Some((id, f, path, chunks, progress)) = jobs.pop_front() else {
+    fn check(&self, jobs: VecDeque<Check>, open: Vec<TransferId>) {
+        self.apart(("check", jobs), move |node, (_, mut jobs)| {
+            let Some(job) = jobs.pop_front() else {
                 for id in &open {
                     node.fill_from_sealed(id);
                 }
@@ -5334,25 +5461,81 @@ impl Node {
             if node.is_shut_down() {
                 return;
             }
-            let file = File::open(&path);
-            let touched = file.as_ref().map(|f| f.metadata()?.modified());
-            let touched = touched.ok().and_then(|at| at.ok());
-            let closed = node.inner.closed.zip(touched);
-            let same = closed.is_some_and(|(closed, touched)| touched < closed);
-            let mut buf = Vec::new();
-            let is_bad = |c: &&Span| {
-                let file = file.as_ref();
-                let there = same || file.is_ok_and(|file| c.is_in(file, &mut buf));
-                progress.bytes.fetch_add(c.len as u64, Ordering::Relaxed);
-                !there
+            let bad = match job.with.cancel.load(Ordering::Relaxed) {
+                true => Err(std::io::ErrorKind::Interrupted.into()),
+                false => node.read_again(&job),
             };
-            let bad: Vec<u64> = chunks.iter().filter(is_bad).map(|c| c.index).collect();
-            progress.files_done.fetch_add(1, Ordering::Relaxed);
-            node.then(("checked", bad), move |node, (_, bad)| {
-                node.finish_recheck(id, f, bad);
+            node.then(("checked", job, bad), move |node, (_, job, bad)| {
+                node.checked(&job, bad);
                 node.check(jobs, open);
             });
         });
+    }
+
+    /// Those that aren't there after all.
+    fn read_again(&self, job: &Check) -> std::io::Result<Vec<u64>> {
+        #[cfg(all(test, target_os = "linux"))]
+        disk::waits();
+        let read = |n: u64| _ = job.with.bytes.fetch_add(n, Ordering::Relaxed);
+        let open = || {
+            #[cfg(all(test, target_os = "linux"))]
+            disk::reads(&job.at)?;
+            File::open(&job.at)
+        };
+        let file = match open() {
+            Err(_) if job.anyway => return Ok(job.chunks.iter().map(|c| c.index).collect()),
+            file => file?,
+        };
+        let of = (job.id, job.file);
+        let closed = self.inner.closed.lock().unwrap().get(&of).copied();
+        if closed.is_some() && closed == Stamp::of(&file.metadata()?) {
+            read(job.chunks.iter().map(|c| c.len as u64).sum());
+            return Ok(Vec::new());
+        }
+        let mut bad = Vec::new();
+        let mut buf = Vec::new();
+        for c in &job.chunks {
+            if job.with.cancel.load(Ordering::Relaxed) {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            match c.is_in(&file, &mut buf) {
+                Ok(true) => {}
+                Err(e) if !job.anyway => return Err(e),
+                _ => bad.push(c.index),
+            }
+            read(c.len as u64);
+        }
+        Ok(bad)
+    }
+
+    fn checked(&self, job: &Check, bad: std::io::Result<Vec<u64>>) {
+        // It has been looked for again since, or it's over.
+        let is_still = |t: &mut Transfer| {
+            let with = t.check_progress.as_ref().map(|(with, ..)| with);
+            with.is_some_and(|with| Arc::ptr_eq(with, &job.with))
+        };
+        if self.with(&job.id, is_still) != Some(true) {
+            return;
+        }
+        match bad {
+            Ok(bad) => {
+                job.with.files_done.fetch_add(1, Ordering::Relaxed);
+                let mut closed = self.inner.closed.lock().unwrap();
+                closed.remove(&(job.id, job.file));
+                drop(closed);
+                self.finish_recheck(job.id, job.file, bad);
+            }
+            // That says nothing of what's there.
+            Err(e) => {
+                let stop = self.with(&job.id, |t| {
+                    t.uncheck();
+                    t.unread_here(job.file, &e.into())
+                });
+                if let Some(stop) = stop.flatten() {
+                    self.stop(job.id, stop, true);
+                }
+            }
+        }
     }
 
     fn finish_recheck(&self, id: TransferId, f: u32, bad: Vec<u64>) {
@@ -5364,6 +5547,7 @@ impl Node {
             t.checking.remove(&f);
             if t.checking.is_empty() {
                 t.check_progress = None;
+                t.anyway = false;
             }
             let name = t
                 .manifest
@@ -5447,7 +5631,7 @@ impl Node {
         } else if t.rec.notify_pending {
             let _ = t.save_record(self.inner.store.as_ref());
         } else {
-            self.forget(&mut st, &id)?;
+            self.forget(&mut st, &id, true)?;
         }
         self.emit(Event::removed(shown));
         Ok(())
@@ -5488,7 +5672,7 @@ impl Node {
             tokio::spawn(async move { node.run_send(pending).await });
             return Ok(());
         }
-        let peer = {
+        let (peer, paused) = {
             let mut st = self.inner.st.lock().unwrap();
             let id = self.now(id);
             let t = st.transfers.get_mut(&id).ok_or_else(no_transfer)?;
@@ -5499,12 +5683,16 @@ impl Node {
             }
             t.retry();
             t.touch(self.inner.store.as_ref());
-            let (peer, why) = (t.rec.peer, t.pause_why());
+            let (peer, why, paused) = (t.rec.peer, t.pause_why(), t.rec.paused_local);
             // Release the hold the failure put on the other side, unless
             // there's another.
             st.send_pause(&peer, id, why);
-            peer
+            (peer, paused)
         };
+        // It may have been paused before it failed, for whatever reason.
+        if paused {
+            return self.resume(id);
+        }
         self.emit_update(&id);
         self.go_on(&id, &peer);
         Ok(())
@@ -5738,8 +5926,13 @@ struct InFlight {
 const MAX_DUE: usize = 4 << 20;
 /// How many chunks are on their way for one transfer at most, however small.
 const MAX_INFLIGHT: usize = 512;
+/// How many chunks that can't be asked for are looked at each time, from the start
+/// and from where that got to.
+const LOOK: usize = 1 << 14;
 /// Chunks of one connection that are checked and written side by side.
 const WRITES: usize = 4;
+/// Kilobytes of chunks of one connection that may wait for modules.
+const WAITING: u32 = 32 << 10;
 /// How much of hashes to ask a peer for at once, give or take a message.
 const MAX_ASKED: usize = 2 << 20;
 
@@ -5801,6 +5994,7 @@ impl Ctl {
     }
 }
 
+#[derive(Clone)]
 struct SessCtx {
     peer: PeerId,
     sid: u64,
@@ -5811,6 +6005,8 @@ struct SessCtx {
     probe_ack: Arc<AtomicU64>,
     /// Chunks on their way to the disk.
     writes: Arc<Semaphore>,
+    /// Kilobytes of chunks that wait for a module.
+    packed: Arc<Semaphore>,
 }
 
 #[derive(Default)]
@@ -6001,6 +6197,8 @@ struct Transfer {
     agreeing: bool,
     /// Receiver: the changers that were told of it.
     begun: HashSet<String>,
+    /// Receiver: one of them is being told.
+    begins: Arc<tokio::sync::Mutex<()>>,
     /// Receiver: chunks that weren't what was offered.
     bad: u32,
     /// Files that are all here, and wait to be finished together.
@@ -6009,6 +6207,8 @@ struct Transfer {
     finished_at: Option<Instant>,
     /// Files that failed since that was last saved and told.
     unsettled: BTreeMap<u32, String>,
+    /// Receiver: files that can't be saved.
+    aside: aside::Aside,
     settled_at: Option<Instant>,
     /// Receiver: the files [`to_get`](Self::to_get), as long as that's what
     /// they are. Asking for each chunk would take long with many.
@@ -6029,6 +6229,11 @@ struct Transfer {
     unreported: Vec<(u32, u64)>,
     /// Receiver: where a verified copy of each chunk hash is stored.
     have_at: HashMap<Hash, (u32, u64)>,
+    /// Receiver: where `pump` got to, which looks at so many at a time.
+    far: Option<(u32, u64)>,
+    /// How many chunks that took.
+    #[cfg(test)]
+    looked: u64,
     /// Receiver: chunks to copy from an identical one, found by `pump`.
     copies: Vec<(u32, u64, u32, u64)>,
     /// Receiver: when it last asked for chunks.
@@ -6056,12 +6261,21 @@ struct Transfer {
     /// Receiver: files whose stored chunks are being re-checked after a
     /// restart; they are not finalised until that is done.
     checking: HashSet<u32>,
+    /// Receiver: what of them can't be read isn't there, says the user, who
+    /// was told of it.
+    anyway: bool,
+    told_unread: bool,
+    /// Receiver: what a move to another disk may have left when it was cut
+    /// short.
+    cut: Vec<PathBuf>,
     /// How far that check has got: (progress, bytes to check, files to check).
     check_progress: Option<(Arc<manifest::HashProgress>, u64, u32)>,
     /// Sender: the user there is being asked.
     asked: bool,
     /// Sender: finds the files of the next part.
     walk: Option<manifest::Sources>,
+    /// Sender: when to prepare the next part again.
+    later: Option<parts::Later>,
     /// Sender: files, and which chunk, that it's paused for because they can't
     /// be read for the moment. If the user goes on with it anyway, those are
     /// given up on.
@@ -6078,7 +6292,7 @@ struct Transfer {
     /// Receiver: files are being finished.
     finishing: bool,
     /// Receiver: some are on their way to their place.
-    moving: bool,
+    moving: Vec<u32>,
     folder: Folder,
     /// Receiver: what was wrong with it wasn't cured by looking at what's there
     /// and opening it again.
@@ -6089,6 +6303,8 @@ struct Transfer {
     copying: bool,
     /// What's saved of it isn't what's so.
     stale: bool,
+    /// When to try that again.
+    save_at: Option<Instant>,
 }
 
 /// Whether what was received so far is there, in a folder of its own.
@@ -6096,6 +6312,9 @@ struct Transfer {
 enum Folder {
     #[default]
     There,
+    /// Nobody has looked since the start, and whatever was wrong then may be
+    /// over.
+    New,
     /// Something's wrong with it, and it has to be looked at. This is what it
     /// was.
     Unknown(String),
@@ -6105,13 +6324,24 @@ enum Folder {
 
 /// A file to check: of which transfer, which one, where it is, and its chunks
 /// that should be there.
-type Check = (
-    TransferId,
-    u32,
-    PathBuf,
-    Vec<Span>,
-    Arc<manifest::HashProgress>,
-);
+struct Check {
+    id: TransferId,
+    file: u32,
+    at: PathBuf,
+    chunks: Vec<Span>,
+    /// It's only for this. If that's something else by now, it's no longer
+    /// needed.
+    with: Arc<manifest::HashProgress>,
+    /// What can't be read isn't there: its user said so.
+    anyway: bool,
+}
+
+impl std::fmt::Debug for Check {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let (n, with) = (self.chunks.len(), Arc::as_ptr(&self.with));
+        write!(f, "{n} of {} {} for {with:?}", self.file, self.anyway)
+    }
+}
 
 /// A chunk to be written.
 struct Write {
@@ -6179,6 +6409,8 @@ enum Stop {
     Pause(String),
     /// Before that's settled: see [`Node::look_for`].
     Look,
+    /// This couldn't be noted of a file.
+    State(u32, Error),
 }
 
 /// Adaptive compression for one file: a file that keeps failing to shrink
@@ -6193,6 +6425,8 @@ struct ZStats {
 struct ChunkOutcome {
     files_completed: Vec<(u32, PathBuf)>,
     transfer_completed: bool,
+    /// Nothing of it could be received.
+    failed: bool,
     /// As in [`Transfer::more`].
     progress: Option<(u64, u64)>,
     /// Received data can't be stored right now.
@@ -6259,10 +6493,12 @@ impl Transfer {
             anew: 0,
             agreeing: false,
             begun: HashSet::new(),
+            begins: Arc::default(),
             bad: 0,
             ready: 0,
             finished_at: None,
             unsettled: BTreeMap::new(),
+            aside: Default::default(),
             settled_at: None,
             seek: Vec::new(),
             kept: HashSet::new(),
@@ -6272,6 +6508,9 @@ impl Transfer {
             peer_acks: false,
             unreported: Vec::new(),
             have_at: HashMap::new(),
+            far: None,
+            #[cfg(test)]
+            looked: 0,
             copies: Vec::new(),
             deduped: (0..n).map(|_| None).collect(),
             dedup_bytes: 0,
@@ -6288,6 +6527,7 @@ impl Transfer {
             check_progress: None,
             asked: false,
             walk: None,
+            later: None,
             unread: Vec::new(),
             place: None,
             handing: false,
@@ -6296,8 +6536,12 @@ impl Transfer {
             turn: None,
             keeping: false,
             finishing: false,
-            moving: false,
+            moving: Vec::new(),
             folder: Folder::default(),
+            anyway: false,
+            told_unread: false,
+            cut: Vec::new(),
+            save_at: None,
             tried: false,
             staging: Arc::default(),
             copying: false,
@@ -6327,10 +6571,9 @@ impl Transfer {
         if t.rec.role == Role::Receiver && !t.rec.accepted.is_empty() {
             let going = t.staging_dir().filter(|_| t.rec.status == Status::Active);
             if let Some(staging) = going {
-                t.find(&Found::at(&staging), store);
-                if let (Some(why), Folder::There) = (&t.rec.paused_reason, &t.folder) {
-                    // Whatever it was, it may be over by now.
-                    t.folder = Folder::Unknown(why.clone());
+                t.find(&Found::at(&staging, Vec::new()), store);
+                if let (Some(_), Folder::There) = (&t.rec.paused_reason, &t.folder) {
+                    t.folder = Folder::New;
                     t.checking.clear();
                 } else if t.folder != Folder::There && !t.rec.paused_local {
                     t.rec.paused_local = true;
@@ -6339,6 +6582,9 @@ impl Transfer {
             } else if !t.rec.status.is_final() {
                 t.init_receiver(store, None);
                 t.checking.clear();
+                if matches!(t.rec.status, Status::Failed { .. }) {
+                    t.folder = Folder::New;
+                }
             }
         }
         Ok(t)
@@ -6348,7 +6594,7 @@ impl Transfer {
         self.rec
             .dest_dir
             .as_ref()
-            .map(|d| d.join(format!(".fileshare-{}", self.rec.id)))
+            .map(|d| d.join(format!(".fileshare-{}", self.shown())))
     }
 
     /// What a chunk of a file is known by, if that is known.
@@ -6561,17 +6807,24 @@ impl Transfer {
         // (a crash in between) is still where it was, whatever else is at its
         // place by now. That's put right on disk too, before it can go.
         let mut again = false;
+        let near = self.staging_dir().unwrap_or_default();
         for &f in &found.parts {
             let at = self.rec.finished.get_mut(f as usize);
-            again |= at.is_some_and(|at| at.take().is_some());
+            if let Some(at) = at.and_then(|at| at.take()) {
+                self.cut
+                    .push(fsio::near(&near.join(format!("{f}.part")), &at));
+                again = true;
+            }
         }
         if again {
             self.touch(store);
         }
+        self.uncheck();
         self.inflight.clear();
         self.writing.clear();
         self.init_receiver(store, Some(found));
         self.staging.made.store(found.folder, Ordering::SeqCst);
+        self.is_staged();
         self.folder = Folder::There;
         if self.is_gone(found) {
             self.checking.clear();
@@ -6582,11 +6835,65 @@ impl Transfer {
     /// Receiver: something of it was there, and more is to come, but where that
     /// was isn't.
     fn is_gone(&self, found: &Found) -> bool {
-        let mut files = self.files.iter().flatten();
-        let some = files.any(|rf| rf.bitmap.count() > 0);
+        let here = |f: &u32| {
+            let rf = self.files.get(*f as usize).and_then(|rf| rf.as_ref());
+            rf.is_some_and(|rf| rf.bitmap.count() > 0)
+        };
+        // It's there until all is in its place, and that's noted.
         let placed = self.rec.finished.iter().any(|at| at.is_some());
-        let gone = some && !found.folder || placed && !found.within;
-        gone && !self.to_get().is_empty()
+        let some = placed || self.rec.staged == Some(true) || self.to_get().iter().any(here);
+        some && !found.folder || self.rec.there && !found.within
+    }
+
+    /// Receiver: note whether there's a folder of its own to be deleted.
+    fn is_staged(&mut self) {
+        if self.staging.made.load(Ordering::SeqCst) {
+            self.rec.staged = Some(true);
+        }
+    }
+
+    /// Receiver: where files are that have got their place, if it matters
+    /// whether they're still there.
+    fn placed(&self) -> Vec<(u32, PathBuf)> {
+        if self.folder != Folder::Without {
+            return Vec::new();
+        }
+        let placed = (0..).zip(&self.rec.finished);
+        placed
+            .filter_map(|(f, at)| Some((f, at.clone()?)))
+            .collect()
+    }
+
+    /// Receiver: files that aren't all here, as they are now. Not those that
+    /// weren't checked, unless they're as they were when they were `closed`.
+    fn partial(&self, closed: &HashMap<(TransferId, u32), Stamp>) -> Vec<Partial> {
+        let id = self.rec.id;
+        if self.rec.role != Role::Receiver || self.rec.status.is_final() {
+            return Vec::new();
+        }
+        let away = self.folder != Folder::There;
+        let (sure, unsure): (Vec<u32>, Vec<u32>) =
+            (self.rec.accepted.iter()).partition(|f| !away && !self.checking.contains(f));
+        let unsure = unsure.into_iter();
+        let as_before = unsure.filter_map(|f| Some((id, f, *closed.get(&(id, f))?)));
+        let here = |f: &u32| {
+            let rf = self.files.get(*f as usize).and_then(|rf| rf.as_ref());
+            let placed = self.rec.finished.get(*f as usize);
+            placed.is_some_and(|at| at.is_none()) && rf.is_some_and(|rf| rf.bitmap.count() > 0)
+        };
+        let here = sure.into_iter().filter(here);
+        let here: Vec<_> = here.filter_map(|f| Some((f, self.part_path(f)?))).collect();
+        let now = fsio::at_once(&here, |(_, at)| Stamp::of(&std::fs::metadata(at).ok()?));
+        let now = here.iter().zip(now);
+        let now = now.filter_map(|((f, _), now)| Some((id, *f, now?)));
+        now.chain(as_before).collect()
+    }
+
+    /// Whatever is being read again, it's no longer about that.
+    fn uncheck(&mut self) {
+        if let Some((with, ..)) = self.check_progress.take() {
+            with.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Receiver: something was wrong with its folder, or it's paused because it
@@ -6597,47 +6904,52 @@ impl Transfer {
         if self.rec.status != Status::Active || waits && self.rec.paused_reason.is_none() {
             return None;
         }
-        if self.is_busy() {
+        if self.is_busy() || self.folder == Folder::There {
             return None;
         }
+        let (gone, away) = (self.is_gone(&found), self.is_away());
+        let waits_for_it = self.rec.paused_reason.as_ref() == Some(&away);
+        let without = self.folder == Folder::Without;
+        if gone && !without {
+            self.folder = Folder::Unknown(away.clone());
+            return (!waits || !waits_for_it).then_some(Err(away));
+        }
+        if let Folder::Unknown(why) = &self.folder {
+            // Only its user can say whether that's over.
+            if waits && !waits_for_it {
+                return None;
+            }
+            if !waits && self.tried && *why != away {
+                let why = why.clone();
+                self.find(&found, store);
+                return Some(Err(why));
+            }
+        }
+        self.tried = !waits;
+        if !gone {
+            self.find(&found, store);
+            return Some(Ok(()));
+        }
+        // All of it once more.
+        for &f in &found.moved {
+            self.rec.finished[f as usize] = None;
+        }
+        self.rec.there = false;
         let empty = Found {
             folder: true,
             within: true,
             ..Found::default()
         };
-        let gone = self.is_gone(&found);
-        match &self.folder {
-            Folder::There => return None,
-            // That's not what it waits for.
-            Folder::Unknown(why) if waits && self.rec.paused_reason.as_ref() != Some(why) => {
-                return None
-            }
-            Folder::Unknown(why) if !gone && !waits && self.tried => {
-                let why = why.clone();
-                self.find(&found, store);
-                return Some(Err(why));
-            }
-            Folder::Unknown(_) if gone && waits => return None,
-            Folder::Unknown(_) if gone => {
-                let why = self.is_away();
-                self.folder = Folder::Unknown(why.clone());
-                return Some(Err(why));
-            }
-            Folder::Without if gone => {
-                self.find(&empty, store);
-                self.staging.made.store(false, Ordering::SeqCst);
-            }
-            _ => {
-                self.tried = !waits;
-                self.find(&found, store);
-            }
-        }
+        self.find(&empty, store);
+        self.staging.made.store(false, Ordering::SeqCst);
+        self.rec.staged = Some(false);
+        self.touch(store);
         Some(Ok(()))
     }
 
     /// Receiver: some of it is being made safe, or put where it belongs.
     fn is_busy(&self) -> bool {
-        self.keeping || self.finishing || self.moving || self.copying
+        self.keeping || self.finishing || !self.moving.is_empty() || self.copying
     }
 
     /// Why nothing can be saved while its folder is away.
@@ -6659,6 +6971,10 @@ impl Transfer {
         self.deduped.fill(None);
         self.dedup_bytes = 0;
         let is_cdc = self.is_cdc();
+        let there = &self.staging.there;
+        there.store(self.rec.there, Ordering::SeqCst);
+        let made = &self.staging.made;
+        made.store(self.rec.staged == Some(true), Ordering::SeqCst);
         for &f in &self.rec.accepted.clone() {
             let fi = f as usize;
             if self.rec.finished.get(fi).cloned().flatten().is_some() {
@@ -6730,15 +7046,22 @@ impl Transfer {
 
     /// If that isn't possible it's tried again with each tick.
     fn save_record(&mut self, store: &dyn StateStore) -> Result<()> {
+        self.is_staged();
         let id = &self.rec.id;
         // Of a new one there's nothing yet.
         let new = self.stale.then(|| store.save_manifest(id, &self.signed));
         let saved = new.unwrap_or(Ok(()));
         let saved = saved.and_then(|()| store.save_transfer(&self.rec));
         if let Err(e) = &saved {
-            tracing::warn!("persisting transfer {id}: {e}");
+            if self.save_at.is_none() {
+                tracing::warn!("persisting transfer {id}: {e}");
+            }
+        } else if let Some(part) = self.manifest.part.as_ref().filter(|_| self.stale) {
+            // Not needed any more, now that this one is there.
+            part.before().map(|before| store.delete_transfer(&before));
         }
         self.stale = saved.is_err();
+        self.save_at = (self.stale).then(|| Instant::now() + Duration::from_secs(10));
         saved
     }
 
@@ -6796,15 +7119,41 @@ impl Transfer {
             self.rec.status,
             Status::Offered | Status::Active | Status::PartDone
         );
-        let owes = self.rec.notify_pending;
-        going && !self.local_paused()
-            || owes && crate::store::now_secs() < self.rec.updated_at + TELL_FOR
+        // Nobody waits for the next part for ever either.
+        let lately = || crate::store::now_secs() < self.rec.updated_at + TELL_FOR;
+        let waits = self.rec.role == Role::Receiver && self.rec.status == Status::PartDone;
+        going && !self.local_paused() && (!waits || lately())
+            || self.rec.notify_pending && lately()
     }
 
     /// How it ended, for the peer, and the ping whose answer shows that it
     /// knows.
     fn told_ping(&self) -> u64 {
         told_ping(&self.rec.id, self.rec.status == Status::PartDone)
+    }
+
+    /// Receiver: all that's here, for a sender that may have been restarted.
+    fn have(&self) -> Vec<Msg> {
+        let mut out = Vec::new();
+        let ours = self.rec.accepted.iter();
+        for &f in ours.filter(|_| self.rec.role == Role::Receiver) {
+            let whole = self.rec.finished[f as usize].is_some();
+            let some = self.files[f as usize].as_ref().filter(|_| !whole);
+            let some = some.into_iter().flat_map(|rf| rf.bitmap.runs());
+            let runs: Vec<_> = whole.then_some((0, u32::MAX as u64)).into_iter().chain(some).collect();
+            for some in runs.chunks(MAX_RANGES) {
+                let range = |&(start, n): &(u64, u64)| ChunkRange {
+                    start,
+                    count: n.min(u32::MAX as u64) as u32,
+                };
+                out.push(Msg::Have {
+                    id: self.rec.id,
+                    file: f,
+                    ranges: some.iter().map(range).collect(),
+                });
+            }
+        }
+        out
     }
 
     fn last_word(&self, feats: &Feats) -> Vec<Msg> {
@@ -6823,16 +7172,10 @@ impl Transfer {
                     files: self.rec.accepted.clone(),
                 },
             });
-            let there = self.rec.finished.iter().zip(0u32..);
-            let there = there.filter(|(at, _)| at.is_some() && feats.has(FEAT_HAVE));
-            out.extend(there.map(|(_, file)| Msg::Have {
-                id,
-                file,
-                ranges: vec![ChunkRange {
-                    start: 0,
-                    count: u32::MAX,
-                }],
-            }));
+            if feats.has(FEAT_HAVE) {
+                out.extend(self.have());
+            }
+            out.extend(self.unplaced());
         }
         out.push(word);
         out.push(Msg::Ping {
@@ -6848,7 +7191,8 @@ impl Transfer {
             (Status::Offered, Role::Sender) => out.push(Msg::Offer {
                 manifest: self.signed.clone(),
             }),
-            (Status::Active, _) => out.push(Msg::Resume {
+            // Or it would wait for ever, if there's no next part any more.
+            (Status::Active, _) | (Status::PartDone, Role::Receiver) => out.push(Msg::Resume {
                 id,
                 role: self.rec.role,
                 manifest_digest: self.digest,
@@ -6923,7 +7267,9 @@ impl Transfer {
 
     /// Whether it won't come any more, even if that isn't settled yet.
     fn given_up(&self, file: u32) -> bool {
-        self.rec.failed.contains_key(&file) || self.unsettled.contains_key(&file)
+        self.rec.failed.contains_key(&file)
+            || self.unsettled.contains_key(&file)
+            || self.aside.which.contains_key(&file)
     }
 
     /// Whether files that failed are settled at once.
@@ -7149,7 +7495,22 @@ impl Transfer {
         let order = self.open.take().unwrap_or_else(|| self.to_get());
         let mut bytes = 0u64;
         let over = |bytes: u64| bytes >= byte_budget.map_or(ahead, |b| b.min(ahead));
-        for &f in &order {
+        // Of much that's the same, most can't be asked for: it's copied. That it
+        // doesn't go through all of it each time, it looks at some from the start,
+        // and at some more from where it got to the last time.
+        let (mut far, mut looked) = (self.far.take(), 0);
+        #[cfg(test)]
+        {
+            self.looked = 0;
+        }
+        let (mut n, mut from) = (0, 0);
+        'files: while let Some(&f) = order.get(n) {
+            if wanted.len() >= budget || over(bytes) {
+                self.far = far.filter(|_| looked < LOOK).or(Some((f, 0)));
+                break;
+            }
+            let first = std::mem::take(&mut from);
+            n += 1;
             // Nobody here was asked yet for the chunks of those to `seek`.
             if self.seek.contains(&f) {
                 continue;
@@ -7170,6 +7531,7 @@ impl Transfer {
                 };
                 // The hashes that are on their way will do for now.
                 if *room == 0 {
+                    self.far = far.filter(|_| looked < LOOK).or(Some((f, 0)));
                     break;
                 }
                 let si = lanes.iter().position(|l| !l.benched).unwrap_or(0);
@@ -7205,12 +7567,26 @@ impl Transfer {
             let Some(Some(rf)) = self.files.get(fi) else {
                 continue;
             };
-            let mut i = rf.bitmap.next_missing(0);
+            let mut i = rf.bitmap.next_missing(first);
             while let Some(idx) = i {
-                if wanted.len() >= budget || over(bytes) {
-                    break;
+                #[cfg(test)]
+                {
+                    self.looked += 1;
                 }
                 let at = (f, idx);
+                let full = wanted.len() >= budget || over(bytes);
+                if full || looked == 2 * LOOK {
+                    self.far = far.filter(|_| looked < LOOK).or(Some(at));
+                    break 'files;
+                }
+                if let Some((f, on)) = far.take_if(|_| looked == LOOK) {
+                    let place = order.iter().position(|o| *o == f).map(|n| (n, on));
+                    if let Some(on) = place.filter(|on| *on > (n - 1, idx)) {
+                        (n, from) = on;
+                        continue 'files;
+                    }
+                }
+                looked += 1;
                 let comes = self.inflight.contains_key(&at) || self.writing.contains(&at);
                 if !comes && !self.kept.contains(&at) {
                     let h = rf
@@ -7236,12 +7612,10 @@ impl Transfer {
                     if fetch {
                         wanted.push((f, idx, len));
                         bytes += len;
+                        looked -= 1;
                     }
                 }
                 i = rf.bitmap.next_missing(idx + 1);
-            }
-            if wanted.len() >= budget || over(bytes) {
-                break;
             }
         }
         // Hand them to the paths that have them here soonest.
@@ -7517,7 +7891,7 @@ impl Transfer {
 
     /// Nothing can be saved for now, because of this. A folder may be gone, or
     /// back, and what was open no longer works: that's looked at first. If it
-    /// doesn't help it's up to the user.
+    /// doesn't help it's up to the user, unless it goes yet.
     fn stop(&mut self, f: u32, e: &Error, doing: &str) -> Option<Stop> {
         let path = &self.manifest.files[f as usize].path;
         tracing::warn!("{path}: {e}");
@@ -7525,6 +7899,9 @@ impl Transfer {
         let why = describe_write_error(e, path, dest, doing);
         let full = matches!(e, Error::Io(io) if fsio::is_storage_full(io));
         let gone = matches!(e, Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound);
+        if !full && (self.folder == Folder::There || !self.rec.paused_local) {
+            self.folder = Folder::Unknown(why.clone());
+        }
         // More of it may have been on its way.
         if self.rec.paused_local {
             return None;
@@ -7533,8 +7910,20 @@ impl Transfer {
             self.tried = true;
             return Some(Stop::Pause(why));
         }
-        self.folder = Folder::Unknown(why);
         Some(Stop::Look)
+    }
+
+    /// What's here of a file can't be read, which doesn't mean that it isn't.
+    fn unread_here(&mut self, f: u32, e: &Error) -> Option<Stop> {
+        let stop = self.stop(f, e, "read");
+        let Some(Stop::Pause(_)) = stop else {
+            return stop;
+        };
+        self.told_unread = true;
+        let path = &self.manifest.files[f as usize].path;
+        let why = format!("What had arrived of \"{path}\" can't be read: {e}. Paused: resume to get once more what can't be read by then.");
+        self.folder = Folder::Unknown(why.clone());
+        Some(Stop::Pause(why))
     }
 
     /// These chunks of a file aren't there after all.
@@ -7575,8 +7964,9 @@ impl Transfer {
     /// Save which chunks are here, right now. Whether that worked for all.
     fn save(&mut self, store: &dyn StateStore) -> bool {
         self.keeping = false;
+        let noted = !self.stale || self.save_record(store).is_ok();
         let Some(all) = self.take_unsaved(true, 0) else {
-            return true;
+            return noted;
         };
         let keep = || staged::keep(all, &self.rec.id, store);
         // Nobody needs anything else any more.
@@ -7586,7 +7976,7 @@ impl Transfer {
         let kept = keep();
         self.keeping = false;
         let all = kept.iter().all(|k| k.noted) && !self.kept(kept).lost;
-        all && self.unsaved.is_empty()
+        noted && all && self.unsaved.is_empty()
     }
 
     /// Whether files that are ready should be finished now, rather than wait for
@@ -7684,7 +8074,7 @@ impl Transfer {
                     mtime: entry.mtime,
                 }),
                 Ok(None) => self.ready += 1,
-                Err(e) => stop = self.stop(file, &e, "move it into"),
+                Err(e) => stop = self.not_saved(file, &e, true).or(stop),
             }
         }
         if let Some(first) = moves.first().map(|m| m.file) {
@@ -7696,11 +8086,11 @@ impl Transfer {
                 for m in moves.drain(..) {
                     self.rec.finished[m.file as usize] = None;
                 }
-                stop = self.stop(first, &e, "move it into");
+                stop = (!self.rec.paused_local).then_some(Stop::State(first, e));
             }
         }
         self.open = None;
-        self.moving = !moves.is_empty();
+        self.moving = moves.iter().map(|m| m.file).collect();
         (moves, stop)
     }
 
@@ -7718,7 +8108,7 @@ impl Transfer {
             ..Default::default()
         };
         self.finishing = false;
-        self.moving = false;
+        self.moving.clear();
         self.open = None;
         let mut failed = false;
         for (f, to, there) in moved {
@@ -7732,14 +8122,16 @@ impl Transfer {
             failed = true;
             self.rec.finished[f as usize] = None;
             match there {
-                Err(e) => out.stop = self.stop(f, &e.into(), "move it into"),
+                Err(e) => out.stop = self.not_saved(f, &e.into(), true).or(out.stop),
                 // Another of these has this name by now, where capitals make
                 // no difference. It gets one of its own next time.
                 _ => self.ready += 1,
             }
         }
+        out.stop = self.leave_aside().or(out.stop);
         let settled = self.settle(changers);
         out.transfer_completed = settled == Some(true);
+        out.failed = settled == Some(false);
         if settled.is_some() || failed {
             self.touch(store);
         }
@@ -7759,7 +8151,10 @@ impl Transfer {
     /// learns that files arrived from the receiver's Done, so on its own it
     /// can only end the transfer as Failed.
     fn settle(&mut self, changers: &Changers) -> Option<bool> {
-        if self.rec.status != Status::Active || self.rec.accepted.is_empty() || self.moving {
+        if self.rec.status != Status::Active
+            || self.rec.accepted.is_empty()
+            || !self.moving.is_empty()
+        {
             return None;
         }
         let here = |f: u32| {
@@ -7818,10 +8213,12 @@ impl Transfer {
     }
 
     /// The user wants these files, in this folder.
-    fn take(&mut self, files: Vec<u32>, dest: PathBuf, store: &dyn StateStore) {
+    /// Whether that's there.
+    fn take(&mut self, files: Vec<u32>, (dest, there): (PathBuf, bool), store: &dyn StateStore) {
         self.rec.dest_dir = Some(dest);
         self.rec.accepted = files;
         self.rec.status = Status::Active;
+        self.rec.there |= there;
         self.init_receiver(store, None);
     }
 
@@ -7832,7 +8229,9 @@ impl Transfer {
             Status::Active
         };
         self.rec.failed.clear();
+        self.rec.unplaced.clear();
         self.unsettled.clear();
+        self.aside = Default::default();
         self.open = None;
         self.bad = 0;
         self.hashes.iter_mut().for_each(|h| *h = None);
@@ -7843,17 +8242,31 @@ impl Transfer {
     /// for that reason goes on too.
     fn goes_on(&mut self) -> bool {
         let failed = matches!(self.rec.status, Status::Failed { .. });
-        if self.rec.role == Role::Sender || !(failed || self.rec.status == Status::Active) {
+        if self.rec.role == Role::Sender {
+            // They try once more to save what they couldn't.
+            let again = failed && !self.rec.unplaced.is_empty();
+            if again {
+                self.retry();
+            }
+            return again;
+        }
+        if !failed && self.rec.status != Status::Active {
             return false;
         }
-        if self.live_files().all(|f| self.unsettled.contains_key(&f)) {
+        // What can't be saved here is not for them to say.
+        let ours = &self.rec.unplaced;
+        let theirs = |f: &u32| !ours.contains(f);
+        let mut lost = self.rec.failed.keys().peekable();
+        let some = lost.peek().is_none() || lost.any(theirs);
+        let given_up = |f: u32| self.unsettled.contains_key(&f) && theirs(&f);
+        if some && self.live_files().all(given_up) {
             self.retry();
             return true;
         }
-        let again = !self.unsettled.is_empty();
-        self.unsettled.clear();
+        let n = self.unsettled.len();
+        self.unsettled.retain(|f, _| ours.contains(f));
         self.open = None;
-        again
+        self.unsettled.len() < n
     }
 
     /// The user has had enough, and the peer has to know.
@@ -7878,12 +8291,22 @@ impl Transfer {
         staging.over.store(true, Ordering::SeqCst);
         self.inflight.clear();
         self.hash_inflight.clear();
-        self.close();
+        self.unsaved.clear();
+        self.checking.clear();
+        self.uncheck();
+        for rf in self.files.iter_mut().flatten() {
+            rf.close();
+            rf.fresh.clear();
+        }
     }
 
     fn file_complete(&self, i: usize) -> bool {
         match self.rec.role {
-            Role::Receiver => self.rec.finished.get(i).is_some_and(|f| f.is_some()),
+            // Not as long as it's only on its way there.
+            Role::Receiver => {
+                let placed = self.rec.finished.get(i).is_some_and(|f| f.is_some());
+                placed && !self.moving.contains(&(i as u32))
+            }
             Role::Sender => {
                 matches!(self.rec.status, Status::Completed | Status::PartDone)
                     && self.rec.wants(i as u32)

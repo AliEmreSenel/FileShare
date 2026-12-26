@@ -22,6 +22,8 @@ struct Disk {
     full: bool,
     /// How often it was pulled out: what was open then fails from there on.
     pulled: usize,
+    /// It doesn't take a file with this name.
+    barred: Option<String>,
 }
 
 thread_local! {
@@ -121,6 +123,14 @@ pub fn works(at: &Path) -> io::Result<()> {
     done.unwrap_or(Ok(()))
 }
 
+/// Whether a file can be read.
+pub fn reads(at: &Path) -> io::Result<()> {
+    match on(at, |d| d.fails) {
+        Some(true) => Err(io::Error::other("the disk failed")),
+        _ => Ok(()),
+    }
+}
+
 /// A file is to be kept as it is.
 pub fn synced(at: &Path) {
     on(at, |d| _ = d.written.remove(at));
@@ -168,9 +178,25 @@ pub fn fill(dir: &Path) {
     on(dir, |d| d.full = !d.full);
 }
 
+/// It doesn't take a file with this name from now on, or does again.
+pub fn bar(dir: &Path, name: &str) {
+    on(dir, |d| {
+        d.barred = d.barred.is_none().then(|| name.into())
+    });
+}
+
+/// Whether it takes a file with this name.
+pub fn takes(at: &Path) -> io::Result<()> {
+    let name = at.file_name().and_then(|n| n.to_str());
+    match on(at, |d| name.is_some() && d.barred.as_deref() == name) {
+        Some(true) => Err(io::ErrorKind::InvalidFilename.into()),
+        _ => Ok(()),
+    }
+}
+
 /// Whether something's wrong with it.
 pub fn trouble(dir: &Path) -> bool {
-    on(dir, |d| d.fails || d.full).unwrap_or(false)
+    on(dir, |d| d.fails || d.full || d.barred.is_some()).unwrap_or(false)
 }
 
 /// Someone else deletes all of this.
@@ -189,6 +215,7 @@ pub fn power_cut(dir: &Path) {
             pulled: d.pulled,
             fails: d.fails,
             full: d.full,
+            barred: d.barred.take(),
             ..Disk::default()
         };
         let d = std::mem::replace(d, new);
@@ -204,7 +231,9 @@ pub fn power_cut(dir: &Path) {
 pub fn state(dir: &Path) -> String {
     let state = |d: &mut Disk| {
         d.written.retain(|at, _| at.exists());
-        format!(" {:?} {:?} {} {}", d.written, d.moved, d.fails, d.full)
+        let barred = d.barred.as_ref().map_or("", |_| " barred");
+        let bad = format!("{} {}{barred}", d.fails, d.full);
+        format!(" {:?} {:?} {bad}", d.written, d.moved)
     };
     on(dir, state).unwrap_or_default()
 }

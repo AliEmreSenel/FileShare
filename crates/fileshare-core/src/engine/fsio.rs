@@ -9,7 +9,7 @@ use crate::{
 use std::{
     collections::{btree_map::Entry, BTreeMap},
     fs::File,
-    io,
+    io::{self, Read as _},
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
     thread::available_parallelism,
@@ -133,11 +133,11 @@ impl Spot {
     }
 
     /// Move a file there. Nothing if there's something after all.
-    pub fn fill(&self, from: &Path) -> io::Result<Option<&Path>> {
+    pub fn fill(&self, from: &Path, over: &dyn Fn() -> bool) -> io::Result<Option<&Path>> {
         if taken(&self.0) {
             return Ok(None);
         }
-        match rename(from, &self.0) {
+        match rename(from, &self.0, over) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
             done => done.map(|()| Some(&*self.0)),
         }
@@ -159,7 +159,7 @@ impl Drop for Spot {
 pub fn place(from: &Path, path: &Path) -> Result<PathBuf> {
     loop {
         if let Some(spot) = Spot::at(path) {
-            if let Some(at) = spot.fill(from)? {
+            if let Some(at) = spot.fill(from, &|| false)? {
                 return Ok(at.to_path_buf());
             }
         }
@@ -167,9 +167,30 @@ pub fn place(from: &Path, path: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Where a file is on its way from one disk to `to`, on another: the same place
+/// each time, so that one that's cut short can be found.
+pub fn near(from: &Path, to: &Path) -> PathBuf {
+    let name = |p: &Path| p.file_name().unwrap_or_default().to_os_string();
+    let mut near = from.parent().map(name).unwrap_or_default();
+    near.push(name(from));
+    to.with_file_name(near)
+}
+
+/// A bit at a time, unless it's `over`.
+fn copy(from: &Path, to: &Path, over: &dyn Fn() -> bool) -> io::Result<()> {
+    let (from, mut to) = (File::open(from)?, File::create(to)?);
+    while io::copy(&mut (&from).take(64 << 20), &mut to)? > 0 {
+        if over() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+    }
+    to.sync_all()
+}
+
 /// Move a file, also to another disk: a folder can be a link to one. It's not
 /// there under its name before all of it is, and it's never in neither place.
-fn rename(from: &Path, to: &Path) -> io::Result<()> {
+/// Unless it's `over` before that.
+fn rename(from: &Path, to: &Path, over: &dyn Fn() -> bool) -> io::Result<()> {
     #[cfg(all(test, target_os = "linux"))]
     disk::waits();
     match std::fs::rename(from, to) {
@@ -180,13 +201,8 @@ fn rename(from: &Path, to: &Path) -> io::Result<()> {
             return done;
         }
     }
-    // The same one each time, so that nothing is left of one cut short.
-    let name = |p: &Path| p.file_name().unwrap_or_default().to_os_string();
-    let mut near = from.parent().map(name).unwrap_or_default();
-    near.push(name(from));
-    let near = to.with_file_name(near);
-    let moved = std::fs::copy(from, &near)
-        .and_then(|_| File::options().write(true).open(&near)?.sync_all())
+    let near = near(from, to);
+    let moved = copy(from, &near, over)
         // That may have taken minutes.
         .and_then(|()| match taken(to) {
             true => Err(io::ErrorKind::AlreadyExists.into()),
@@ -375,7 +391,7 @@ mod tests {
         let (from, to) = (here.path().join("0.part"), there.path().join("a.txt"));
         std::fs::write(&from, "new").unwrap();
         std::fs::write(&to, "old").unwrap();
-        let taken = rename(&from, &to).unwrap_err();
+        let taken = rename(&from, &to, &|| false).unwrap_err();
         assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&to).unwrap(), b"old");
         assert_eq!(std::fs::read(&from).unwrap(), b"new");

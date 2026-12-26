@@ -25,13 +25,13 @@ struct Saved {
     peers: Vec<PeerEntry>,
     sending: BTreeMap<TransferId, PendingSend>,
     ended: Vec<TransferId>,
-    closed: Option<std::time::SystemTime>,
+    closed: Vec<Partial>,
     /// Nothing more can be saved.
     full: bool,
 }
 
 #[derive(Default, Clone)]
-struct MemStore(Arc<Mutex<Saved>>, Dies, Arc<Hangs>);
+struct MemStore(Arc<Mutex<Saved>>, Dies, Arc<Hangs>, Arc<AtomicU64>);
 
 /// A disk that does nothing while this is locked, and whether it's waited for.
 #[derive(Default)]
@@ -63,6 +63,7 @@ impl MemStore {
 
     /// That's also possible when it's full.
     fn free(&self, what: impl FnOnce(&mut Saved)) -> Result<()> {
+        self.3.fetch_add(1, Ordering::Relaxed);
         self.1.now();
         what(&mut self.0.lock().unwrap());
         self.1.now();
@@ -131,11 +132,11 @@ impl StateStore for MemStore {
     fn load_ended(&self) -> Result<Vec<TransferId>> {
         Ok(self.0.lock().unwrap().ended.clone())
     }
-    fn close(&self, all: bool) {
-        self.0.lock().unwrap().closed = all.then(std::time::SystemTime::now);
+    fn close(&self, all: Option<&[Partial]>) {
+        self.0.lock().unwrap().closed = all.unwrap_or_default().to_vec();
     }
-    fn reopen(&self) -> Option<std::time::SystemTime> {
-        self.0.lock().unwrap().closed.take()
+    fn reopen(&self) -> Vec<Partial> {
+        std::mem::take(&mut self.0.lock().unwrap().closed)
     }
 }
 
@@ -159,6 +160,8 @@ struct Device {
     ends: [Option<End>; 2],
     /// Its disk takes its time.
     slow: bool,
+    /// It died, and hasn't started again yet.
+    off: bool,
 }
 
 /// An app that shows its user the transfers, as it was told of them.
@@ -226,6 +229,7 @@ impl App {
                 t.paths.clear();
                 t.as_of = 0;
                 if !late {
+                    t.checking_progress = None;
                     t.bytes_done = 0;
                     t.files.iter_mut().for_each(|f| f.bytes_done = 0);
                 }
@@ -248,8 +252,9 @@ impl App {
             let files = t.files.iter();
             let files = files.map(|f| (f.accepted, f.complete, f.bytes_done, &f.failed));
             format!(
-                "{:?} {} {} {:?} {:?} {} {} {:?}",
+                "{how:?} {:?} {} {} {} {:?} {:?} {} {} {:?}",
                 t.status,
+                t.checking,
                 t.paused_local,
                 t.paused_remote,
                 t.remote_pause,
@@ -307,6 +312,9 @@ enum Do {
     /// It ends properly and starts again. Someone may have changed what it has
     /// of the files meanwhile.
     Quit(Who),
+    /// It ends without warning, and only starts again once that's asked for.
+    Off(Who),
+    On(Who),
     /// Its computer has no power any more: what the disk hadn't been asked to
     /// keep is lost. Then it starts again. With this, it dies like that too.
     PowerCut(Who),
@@ -325,11 +333,20 @@ enum Do {
     Drive,
     /// The one that they're received on is pulled out, or is back.
     Unplug,
+    /// The same, but there's an empty folder where it was.
+    Unmount,
     /// Nothing more fits on the receiver's disk, or it does again.
     DiskFull,
+    /// The last file can't be read any more, as nobody but its owner may. Or it
+    /// can again.
+    Lock,
+    /// It can't be saved at the receiver, as its name is too long. Or it can.
+    Bar,
     /// Someone deletes the folder with what hasn't got its place yet, or only
     /// one of the files in it.
     Swept(bool),
+    /// The sender loses all it has noted: FileShare is installed anew there.
+    Forget,
     /// The sender has got the next part ready.
     Prepare,
     /// The receiver looks into its mailbox, where the sender left all of it.
@@ -387,10 +404,18 @@ struct World {
     cuts: bool,
     /// Someone may delete what it's receiving.
     swept: bool,
+    /// They're received on a drive, which is there at the start.
+    drive: bool,
+    /// Devices that die stay off for a while.
+    off: bool,
     /// How long the files are.
     sizes: Vec<usize>,
     /// Each is a part of its own.
     parts: bool,
+    /// Nothing happens that would make a file one that can't be sent.
+    sound: bool,
+    /// Only the last file is in trouble.
+    one: bool,
     got: Got,
     ghost: Ghost,
     /// All that happened in it.
@@ -417,6 +442,8 @@ struct Ghost {
     fine: bool,
     /// The receiver died with something there was no room to note.
     lost: bool,
+    /// The sender knows nothing of it any more.
+    forgot: bool,
 }
 
 impl Ghost {
@@ -474,18 +501,27 @@ impl Device {
         let mut later = self.node.inner.apart.lock().unwrap();
         let next = later.as_mut().unwrap().remove(n);
         drop(later);
+        self.store.3.fetch_add(1, Ordering::Relaxed);
         next.map(|(_, what)| what(&self.node)).is_some()
     }
 
     /// What of that is still to be done.
     fn busy(&self) -> Vec<String> {
+        if self.off {
+            return Vec::new();
+        }
         let later = self.node.inner.apart.lock().unwrap();
         let later = later.as_ref().unwrap().iter();
         later.map(|(name, _)| name.clone()).collect()
     }
 
     fn new(id: &Identity, parts: bool, dir: PathBuf, saved: Saved) -> Self {
-        let store = MemStore(Arc::new(Mutex::new(saved)), Dies::default(), Arc::default());
+        let store = MemStore(
+            Arc::new(Mutex::new(saved)),
+            Dies::default(),
+            Arc::default(),
+            Arc::default(),
+        );
         let node = Self::start(id, parts, &dir, &store);
         Self {
             id: id.clone(),
@@ -496,6 +532,7 @@ impl Device {
             store,
             ends: [None, None],
             slow: false,
+            off: false,
         }
     }
 
@@ -511,6 +548,7 @@ impl Device {
             feats: feats.clone(),
             probe_ack: Arc::default(),
             writes: Arc::new(Semaphore::new(WRITES)),
+            packed: Arc::new(Semaphore::new(0)),
         };
         let sess = Sess {
             id: link as u64,
@@ -553,6 +591,9 @@ impl Device {
 
     /// Do what it does by itself at once, and see what it said.
     fn settle(&mut self) {
+        if self.off {
+            return;
+        }
         for n in 0.. {
             if self.slow || !self.work(0) {
                 break;
@@ -561,7 +602,8 @@ impl Device {
         }
         for end in self.ends.iter_mut().flatten() {
             while let Ok(req) = end.ctx.asked.next(|_| Duration::ZERO) {
-                let served = self.node.serve(end.ctx.peer, &req, &end.ctx.feats);
+                let (peer, asked) = (end.ctx.peer, &end.ctx.asked);
+                let served = self.node.serve(peer, &req, &end.ctx.feats, asked);
                 let served = futures::FutureExt::now_or_never(served).expect("nothing to wait for");
                 match served {
                     Ok(Some((m, _))) | Err(m) => {
@@ -606,38 +648,44 @@ impl Device {
         }
     }
 
+    fn has_first(&self, sent: &[usize]) -> bool {
+        let first = std::fs::read(self.dir.join("got/0"));
+        first.is_ok_and(|is| is == content(0, sent[0]))
+    }
+
     /// What's in the folder for received files, when these were `sent`.
     fn got(&self, sent: &[usize]) -> Got {
         let mut got = Got::default();
-        let mut left: Vec<_> = sent
-            .iter()
-            .enumerate()
-            .map(|(f, n)| content(f, *n))
-            .collect();
-        let [there, away] = ["got", "away"].map(|dir| std::fs::read_dir(self.dir.join(dir)));
-        let there = there.into_iter().flatten().map(|entry| (true, entry));
-        let away = away.into_iter().flatten().map(|entry| (false, entry));
-        for (there, entry) in there.chain(away) {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                got.partial |= there;
-                continue;
-            }
-            let there = std::fs::read(path).unwrap();
-            // None of them twice.
-            match left.iter().position(|sent| *sent == there) {
-                Some(n) => {
-                    left.remove(n);
-                    got.files += 1;
+        let sent: Vec<_> = sent.iter().enumerate().map(|(f, n)| content(f, *n)).collect();
+        let mut here = vec![false; sent.len()];
+        for dir in ["got", "away"] {
+            let mut twice = vec![false; sent.len()];
+            for entry in std::fs::read_dir(self.dir.join(dir)).into_iter().flatten() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    got.partial |= dir == "got";
+                    continue;
                 }
-                None => got.wrong = true,
+                let is = std::fs::read(path).unwrap();
+                // None of them twice, unless the user went on without the drive.
+                match (0..sent.len()).find(|&n| !twice[n] && sent[n] == is) {
+                    Some(n) => {
+                        twice[n] = true;
+                        here[n] = true;
+                    }
+                    None => got.wrong = true,
+                }
             }
         }
+        got.files = here.into_iter().filter(|h| *h).count();
         got
     }
 
     /// All that decides what it does next, in words.
     fn state(&self, id: &TransferId) -> String {
+        if self.off {
+            return " off".to_owned() + &self.saved(id);
+        }
         let mut out = self.about(id);
         let st = self.node.inner.st.lock().unwrap();
         let over = st.over.values().flatten().map(|over| nth(id, over));
@@ -650,7 +698,7 @@ impl Device {
         let mail = self.node.sealed_path(id).exists();
         let mail = (mail, st.ended.contains(id));
         out += &format!(" over {over:?} links {links:?} next {ready:?} mail {mail:?}");
-        out += &format!(" busy {:?} left {}", self.busy(), st.left.len());
+        out += &format!(" busy {:?} left {:?}", self.busy(), st.left);
         if self.node.inner.policy.metered() {
             out += " metered";
         }
@@ -658,12 +706,9 @@ impl Device {
         out + &self.app.compare(&self.node).1
     }
 
-    /// The part of it that's about one transfer.
-    fn about(&self, id: &TransferId) -> String {
-        let mut out = String::new();
-        let rec = |r: &TransferRecord| {
-            let finished: Vec<_> = r.finished.iter().map(|f| f.is_some()).collect();
-            format!(
+    fn rec(r: &TransferRecord) -> String {
+        let finished: Vec<_> = r.finished.iter().map(|f| f.is_some()).collect();
+        format!(
                 "{:?} pause {} {} {:?} {:?} accepted {:?} {:?} finished {finished:?} failed {:?} owes {} removed {}",
                 r.status,
                 r.paused_local,
@@ -675,10 +720,24 @@ impl Device {
                 r.failed,
                 r.notify_pending,
                 r.removed
-            )
-        };
-        // How often doesn't matter to anyone else.
-        let busy = !self.busy().is_empty();
+            ) + if r.there { " there" } else { "" }
+            + &r.staged.map_or(String::new(), |s| format!(" staged {s}"))
+            + &match r.unplaced.is_empty() {
+                true => String::new(),
+                false => format!(" unplaced {:?}", r.unplaced),
+            }
+    }
+
+    /// The part of it that's about one transfer.
+    fn about(&self, id: &TransferId) -> String {
+        let mut out = String::new();
+        let rec = |r: &TransferRecord| Self::rec(r);
+        // How often it was lost doesn't matter then.
+        if self.busy().is_empty() {
+            let mut st = self.node.inner.st.lock().unwrap();
+            let files = st.transfers.values_mut().flat_map(|t| &mut t.files);
+            files.flatten().for_each(|f| f.lost = 0);
+        }
         let st = self.node.inner.st.lock().unwrap();
         for t in st.transfers.values().filter(|t| t.shown() == *id) {
             let part = nth(id, &t.rec.id);
@@ -691,6 +750,22 @@ impl Device {
             asked.sort();
             let mut unreported = t.unreported.clone();
             unreported.sort();
+            let checking = std::collections::BTreeSet::from_iter(&t.checking);
+            let checks = t
+                .check_progress
+                .as_ref()
+                .map(|(with, ..)| Arc::as_ptr(with));
+            let mut writing: Vec<_> = t.writing.iter().collect();
+            writing.sort();
+            let anyway = (t.anyway, t.told_unread, t.save_at.is_some());
+            out += &format!(" checks {checks:?} {anyway:?} writes {writing:?}");
+            if t.later.is_some() {
+                out += if t.prepares() { " later due" } else { " later" };
+            }
+            let aside = &t.aside;
+            if *aside != Default::default() {
+                out += &format!(" aside {:?} {:?} {}", aside.which.keys(), aside.told, aside.last);
+            }
             let bits = |b: &Option<Bitmap>| b.as_ref().map(|b| b.ones().collect::<Vec<_>>());
             out += &format!(
                 " ready {} new {:?} copy {:?} {} {} {} {} {:?} {:?} held {} told {} {} inflight {inflight:?} {asked:?} again {} checking {:?} unreported {unreported:?} sent {:?} acks {} {:?} unsettled {:?} {}",
@@ -700,14 +775,14 @@ impl Device {
                 t.keeping,
                 t.finishing,
                 t.copying,
-                t.moving,
+                !t.moving.is_empty(),
                 t.folder,
                 (t.staging.made.load(Ordering::SeqCst), t.tried, t.stale),
                 t.held,
                 t.last_progress.is_some_and(|p| p.elapsed() < TELL_EVERY),
                 t.untold,
                 t.pause_reassert.is_some(),
-                t.checking,
+                checking,
                 t.sent.iter().map(bits).collect::<Vec<_>>(),
                 t.peer_acks,
                 t.acked.iter().map(bits).collect::<Vec<_>>(),
@@ -718,15 +793,21 @@ impl Device {
                 let ones: Vec<_> = f.bitmap.ones().collect();
                 let part = f.partial.len() + f.partial_chunks.len();
                 let known = f.hashes.is_some();
-                let open = f.handle.as_ref().and_then(|to| to.state());
+                let open = f.handle.as_ref().map(|to| (Arc::as_ptr(to), to.state()));
                 out += &format!(
                     " [{known} {part} {ones:?} {:?} {} {} {open:?}]",
-                    f.fresh,
-                    f.again,
-                    if busy { f.lost } else { 0 }
+                    f.fresh, f.again, f.lost
                 );
             }
         }
+        drop(st);
+        out + &self.saved(id)
+    }
+
+    /// What there will be of it after a restart.
+    fn saved(&self, id: &TransferId) -> String {
+        let mut out = String::new();
+        let rec = |r: &TransferRecord| Self::rec(r);
         let saved = self.store.0.lock().unwrap();
         for (t, (r, m)) in &saved.transfers {
             if let (Some(part), Some(r)) = (nth(id, t), r) {
@@ -739,32 +820,41 @@ impl Device {
                 out += &format!(" {part} {f}:{:?}", b.ones().collect::<Vec<_>>());
             }
         }
+        for (t, f) in saved.hashes.keys() {
+            out += &nth(id, t).map_or(String::new(), |part| format!(" #{part} {f}"));
+        }
+        let closed = saved.closed.iter();
+        let closed = closed.filter_map(|(t, f, _)| Some((nth(id, t)?, f)));
+        out += &format!(" closed {:?}", closed.collect::<Vec<_>>());
         out += &format!(" ended {:?}", saved.ended.contains(id));
         out
     }
 
     /// What there is of files that aren't in their place, on a disk that loses
     /// some of it.
-    fn parts_there(&self) -> String {
-        let mut folders = ["got", "away"].map(|dir| std::fs::read_dir(self.dir.join(dir)));
-        let there = folders.iter_mut().find_map(|dir| dir.as_mut().ok());
-        let staging = there.into_iter().flatten().map(|e| e.unwrap().path());
-        let parts = staging
-            .filter_map(|dir| std::fs::read_dir(dir).ok())
-            .flatten();
-        let parts = parts.map(|part| {
-            let part = part.unwrap();
-            let there = std::fs::read(part.path()).unwrap();
-            format!(
-                " {:?} {:?}",
-                part.file_name(),
-                &manifest::chunk_hash(&there)[..4]
-            )
-        });
-        parts
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect()
+    fn parts_there(&self, id: &TransferId) -> String {
+        let folders = ["got", "away"].map(|dir| self.dir.join(dir));
+        let there = folders.iter().filter_map(|dir| std::fs::read_dir(dir).ok());
+        let staging = there.flatten().map(|e| e.unwrap().path());
+        let staging: std::collections::BTreeSet<_> = staging.filter(|at| at.is_dir()).collect();
+        // Whose it is, and on which drive.
+        let of = |at: &PathBuf| {
+            let name = at.file_name().unwrap().to_string_lossy().into_owned();
+            let is = |n: &u32| name.ends_with(&Part::id(*id, *n).to_string());
+            (at.starts_with(&folders[0]), (0..4).find(is))
+        };
+        let parts = |at: &PathBuf| {
+            let parts = std::fs::read_dir(at).unwrap().map(|part| {
+                let part = part.unwrap();
+                let there = std::fs::read(part.path()).unwrap();
+                (part.file_name(), manifest::chunk_hash(&there)[..4].to_vec())
+            });
+            (of(at), std::collections::BTreeSet::from_iter(parts))
+        };
+        format!(
+            " folders {:?}",
+            staging.iter().map(parts).collect::<Vec<_>>()
+        )
     }
 
     /// The folder with what hasn't got its place yet.
@@ -788,6 +878,9 @@ impl Device {
 
     /// It couldn't save something yet that should be.
     fn unsaved(&self) -> bool {
+        if self.off {
+            return false;
+        }
         let st = self.node.inner.st.lock().unwrap();
         let mut all = st.transfers.values();
         all.any(|t| t.stale)
@@ -795,10 +888,14 @@ impl Device {
 
     /// What it has said that only its user can do something about.
     fn asks(&self) -> Vec<TransferId> {
+        if self.off {
+            return Vec::new();
+        }
         let st = self.node.inner.st.lock().unwrap();
         let asks = st.transfers.values().filter(|t| {
             let paused = t.rec.paused_local && t.rec.paused_reason.is_some();
-            t.rec.role == Role::Receiver && paused && t.folder == Folder::There
+            let waits = t.folder == Folder::New || t.rec.paused_reason == Some(t.is_away());
+            t.rec.role == Role::Receiver && paused && !waits
         });
         asks.map(|t| t.rec.id).collect()
     }
@@ -810,6 +907,9 @@ impl Device {
 
     /// Chunks that are here, as far as it knows.
     fn here(&self) -> std::collections::BTreeSet<(TransferId, u32, u64)> {
+        if self.off {
+            return Default::default();
+        }
         let st = self.node.inner.st.lock().unwrap();
         let gets = st.transfers.values();
         let gets = gets.filter(|t| t.rec.role == Role::Receiver && !t.rec.status.is_final());
@@ -831,7 +931,7 @@ impl Device {
     }
 
     /// What's noted as safe is there, and isn't asked for again.
-    fn keeps(&self) {
+    fn keeps(&self, did: &[Step]) {
         let st = self.node.inner.st.lock().unwrap();
         let saved = self.store.0.lock().unwrap();
         for t in st
@@ -848,14 +948,50 @@ impl Device {
                 for i in noted.ones() {
                     let (at, len) = t.chunk_span(f as usize, i).unwrap();
                     let is = there.get(at as usize..at as usize + len as usize);
-                    let all = content(f as usize, t.manifest.files[f as usize].size as usize);
+                    let nth = t.manifest.part.as_ref().map_or(0, |p| p.nth) as usize;
+                    let size = t.manifest.files[f as usize].size as usize;
+                    let all = content(nth + f as usize, size);
                     let same = is == Some(&all[at as usize..at as usize + len as usize]);
-                    assert!(same, "chunk {i} of {f} is noted as safe, and isn't there");
+                    assert!(
+                        same,
+                        "chunk {i} of {f} is noted as safe, and isn't there, after {did:?}"
+                    );
                     let asked = t.inflight.contains_key(&(f, i));
-                    assert!(!asked, "chunk {i} of {f} is there, and asked for again");
+                    assert!(
+                        !asked,
+                        "chunk {i} of {f} is there, and asked for again, after {did:?}"
+                    );
                 }
             }
         }
+    }
+
+    /// Nothing has been put where the drive was.
+    fn is_empty(&self) -> bool {
+        let there = std::fs::read_dir(self.dir.join("got"));
+        there.is_ok_and(|mut there| there.next().is_none())
+    }
+
+    /// Its user goes on without something that was there.
+    fn goes_without(&self) -> bool {
+        if self.off {
+            return false;
+        }
+        let st = self.node.inner.st.lock().unwrap();
+        let mut all = st.transfers.values();
+        all.any(|t| t.folder == Folder::Without || t.anyway)
+    }
+
+    /// Why it's paused, if that's not what its user wanted.
+    fn reason(&self) -> Option<String> {
+        if self.off {
+            let saved = self.store.0.lock().unwrap();
+            let mut all = saved.transfers.values().filter_map(|(rec, _)| rec.as_ref());
+            return all.find_map(|rec| rec.paused_reason.clone());
+        }
+        let st = self.node.inner.st.lock().unwrap();
+        let mut all = st.transfers.values();
+        all.find_map(|t| t.rec.paused_reason.clone().filter(|_| t.rec.paused_local))
     }
 
     /// The drive with what it received is somewhere else.
@@ -863,8 +999,32 @@ impl Device {
         self.dir.join("away").exists()
     }
 
+    /// Chunks that are noted as safe, and really there, wherever their drive is.
+    fn noted(&self, first: &TransferId) -> std::collections::BTreeSet<(TransferId, u32, u64)> {
+        let saved = self.store.0.lock().unwrap();
+        let mut all = std::collections::BTreeSet::new();
+        for ((id, f), here) in &saved.bitmaps {
+            let of = saved.transfers.get(id).and_then(|(rec, _)| rec.as_ref());
+            let Some(rec) = of.filter(|rec| !rec.status.is_final()) else {
+                continue;
+            };
+            let part = format!(".fileshare-{first}/{f}.part");
+            let mut at = ["got", "away"]
+                .map(|dir| self.dir.join(dir).join(&part))
+                .into_iter();
+            let placed = rec.finished.get(*f as usize).is_some_and(|at| at.is_some());
+            if placed || at.any(|at| at.exists()) {
+                all.extend(here.ones().map(|i| (*id, *f, i)));
+            }
+        }
+        all
+    }
+
     /// It's paused because it can't do what it should.
     fn waits(&self, id: &TransferId) -> bool {
+        if self.off {
+            return false;
+        }
         let st = self.node.inner.st.lock().unwrap();
         let t = st.transfers.get(&self.node.now(*id));
         t.is_some_and(|t| !t.rec.status.is_terminal() && t.rec.paused_reason.is_some())
@@ -872,6 +1032,9 @@ impl Device {
 
     /// It looks for the other one.
     fn wants(&self, id: &TransferId) -> bool {
+        if self.off {
+            return false;
+        }
         let st = self.node.inner.st.lock().unwrap();
         let t = st.transfers.get(&self.node.now(*id));
         t.is_some_and(|t| t.wants_connection())
@@ -879,18 +1042,35 @@ impl Device {
 
     /// There's a next part, and it isn't being prepared.
     fn due(&self) -> bool {
+        if self.off {
+            return false;
+        }
         let st = self.node.inner.st.lock().unwrap();
         let mut all = st.transfers.values();
         all.any(|t| {
             let going = matches!(t.rec.status, Status::Active | Status::PartDone);
-            let next = t.rec.next.as_ref().filter(|_| going && !t.rec.paused_local);
+            let next = t.rec.next.as_ref().filter(|_| going && t.prepares());
             next.is_some_and(|n| !st.preparing.contains_key(&n.id))
         })
     }
 
+    /// If it's off, what it would be if it started now.
     fn view(&self, id: &TransferId) -> Option<View> {
-        let st = self.node.inner.st.lock().unwrap();
-        let t = st.transfers.get(&self.node.now(*id));
+        let node = match self.off {
+            true => {
+                let saved = self.store.0.lock().unwrap().clone();
+                let store = MemStore(
+                    Arc::new(Mutex::new(saved)),
+                    Dies::default(),
+                    Arc::default(),
+                    Arc::default(),
+                );
+                Self::start(&self.id, self.parts, &self.dir, &store)
+            }
+            false => self.node.clone(),
+        };
+        let st = node.inner.st.lock().unwrap();
+        let t = st.transfers.get(&node.now(*id));
         let t = t.filter(|t| !t.rec.removed)?;
         let before = t.rec.before.clone().unwrap_or_default();
         let yes = !t.rec.accepted.is_empty() || before.files > 0;
@@ -908,6 +1088,23 @@ impl Device {
             skips,
         })
     }
+}
+
+/// Where something is doesn't matter, but whether it's the same.
+fn same(state: &str) -> String {
+    let mut all = Vec::new();
+    let mut parts = state.split("0x");
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let end = part.find(|c: char| !c.is_ascii_hexdigit());
+        let (at, rest) = part.split_at(end.unwrap_or(part.len()));
+        let nth = all.iter().position(|a| *a == at).unwrap_or(all.len());
+        if nth == all.len() {
+            all.push(at);
+        }
+        out += &format!("#{nth}{rest}");
+    }
+    out
 }
 
 /// Which part of a transfer this is, if it's one.
@@ -1010,8 +1207,12 @@ impl World {
             fails: false,
             cuts: false,
             swept: false,
+            drive: false,
+            off: false,
             sizes: sizes.to_vec(),
             parts,
+            sound: true,
+            one: false,
             got: Got::default(),
             ghost: Ghost::new(),
             did: Vec::new(),
@@ -1062,20 +1263,46 @@ impl World {
             fails: false,
             cuts: false,
             swept: false,
+            drive: false,
+            off: false,
             sizes: sizes.to_vec(),
             parts,
+            sound: true,
+            one: false,
             got: Got::default(),
             ghost: Ghost::new(),
             did: Vec::new(),
         }
     }
 
+    /// For all of `what`, over one connection or `two`.
+    fn prepare(&mut self, two: bool, what: &[Do]) {
+        let has = |some: &[Do]| some.iter().any(|d| what.contains(d));
+        self.two = two;
+        self.slow = has(&[Do::Disk(0)]);
+        self.cuts = has(&[Do::PowerCut(To)]);
+        self.swept = has(&[Do::Swept(true), Do::Swept(false)]);
+        self.drive = has(&[Do::Unplug, Do::Unmount]);
+        self.off = has(&[Do::Off(From), Do::Off(To)]);
+        let bad = has(&[Do::DiskFails, Do::DiskFull, Do::Bar]);
+        self.one = has(&[Do::Lock, Do::Bar]);
+        self.sound = !self.one && !has(&[Do::File, Do::Files, Do::Skip, Do::Resume(From)]);
+        self.fails = self.cuts || self.swept || self.drive || bad;
+        self.restart();
+    }
+
     /// As it was when the files were just sent.
     fn restart(&mut self) {
         let _in = self.rt.enter();
         let _ = std::fs::remove_dir_all(self.dir.join("to"));
+        if self.drive {
+            std::fs::create_dir_all(self.dir.join("to/got")).unwrap();
+        }
         if self.away() {
             self.happen(Do::Drive);
+        }
+        if self.locked() {
+            self.happen(Do::Lock);
         }
         for (f, size) in self.sizes.iter().enumerate() {
             std::fs::write(self.dir.join(format!("from/{f}")), content(f, *size)).unwrap();
@@ -1104,6 +1331,32 @@ impl World {
         !self.last().1.exists()
     }
 
+    /// Whether the sender knows of all that's at the receiver while it's still
+    /// going.
+    fn knows(&self) -> bool {
+        if self.from.off || self.to.off {
+            return true;
+        }
+        let (from, to) = [&self.from, &self.to].map(|d| d.node.inner.st.lock().unwrap()).into();
+        let known = from.transfers.values().all(|t| {
+            let going = |t: &&Transfer| t.rec.status == Status::Active;
+            let Some(to) = to.transfers.get(&t.rec.id).filter(going) else {
+                return true;
+            };
+            let acked = |f: usize, i| t.acked[f].as_ref().is_some_and(|b| b.get(i));
+            !going(&t)
+                || (0..t.manifest.files.len()).all(|f| {
+                    let here = to.files[f].iter().flat_map(|rf| rf.bitmap.ones());
+                    here.into_iter().all(|i| acked(f, i))
+                })
+        });
+        known
+    }
+
+    fn locked(&self) -> bool {
+        self.last().1.exists() && std::fs::File::open(self.last().1).is_err()
+    }
+
     fn away(&self) -> bool {
         self.dir.join("away").exists()
     }
@@ -1124,24 +1377,26 @@ impl World {
             };
             d.ends.each_ref().map(|e| e.as_ref().map(said))
         };
-        format!(
+        let state = format!(
             "{}{}\n{:?}\n{}{}\n{:?}\n{:?} {:?} {}",
             self.from.state(&self.id),
             match (self.away(), self.gone()) {
                 (true, true) => " away gone",
                 (true, false) => " away",
                 (false, true) => " gone",
+                _ if self.locked() => " locked",
                 _ => "",
             },
             said(&self.from),
             self.to.state(&self.id),
             disk::state(&self.to.dir)
                 + &if self.fails {
-                    self.to.parts_there()
+                    self.to.parts_there(&self.id)
                 } else {
                     String::new()
                 }
                 + match (self.to.unplugged(), self.to.dir.join("got").exists()) {
+                    (true, true) if self.to.is_empty() => " unmounted",
                     (true, true) => " two drives",
                     (true, false) => " pulled out",
                     // Whether something's been deleted can't be told without it.
@@ -1154,22 +1409,35 @@ impl World {
             self.second
         )
         // Reasons name folders.
-        .replace(&*self.dir.to_string_lossy(), "")
+        .replace(&*self.dir.to_string_lossy(), "");
+        same(&state)
     }
 
     fn seen(&self) -> Seen {
+        let _in = self.rt.enter();
         let said = |d: &Device, link: usize| d.ends[link].as_ref().map(|e| e.said.len());
+        let (from, to) = (self.from.view(&self.id), self.to.view(&self.id));
+        let gives_up = |v: &View| v.failed > 0 || matches!(v.status, Status::Failed { .. });
+        let given_up = self.sound && [&from, &to].into_iter().flatten().any(gives_up);
         Seen {
-            from: self.from.view(&self.id),
-            to: self.to.view(&self.id),
+            from,
+            to,
             on_the_way: [0, 1].map(|n| said(&self.from, n).zip(said(&self.to, n))),
             wanted: self.from.wants(&self.id) || self.to.wants(&self.id),
             due: self.from.due(),
             got: self.got,
-            shown: [&self.from, &self.to].map(|d| d.app.compare(&d.node).0),
+            shown: [&self.from, &self.to].map(|d| match d.off {
+                true => Shows::Right,
+                false => d.app.compare(&d.node).0,
+            }),
+            off: [&self.from, &self.to].map(|d| d.off),
             waits: !self.away() && self.from.waits(&self.id),
             stuck: self.ghost.fine && self.to.waits(&self.id),
             busy: self.to.busy().len(),
+            held_up: self.one && self.ghost.yes > 1 && !self.to.has_first(&self.sizes),
+            given_up,
+            bars: self.one && self.fails,
+            unknown: !self.knows(),
             ghost: self.ghost.clone(),
         }
     }
@@ -1178,6 +1446,15 @@ impl World {
     fn act(&mut self, Step(what, dies): Step) -> bool {
         self.did.push(Step(what, dies));
         let (before, trouble, here) = (self.seen(), self.to.trouble(), self.to.here());
+        let (noted, without) = (self.to.noted(&self.id), self.to.goes_without());
+        let unplugged = self.to.unplugged();
+        let mut reasons: Vec<_> = self.to.reason().into_iter().collect();
+        {
+            // What it would say after a crash.
+            let saved = self.to.store.0.lock().unwrap();
+            let all = saved.transfers.values().filter_map(|(rec, _)| rec.as_ref());
+            reasons.extend(all.filter_map(|rec| rec.paused_reason.clone()));
+        }
         let asked = self.to.asks();
         let unsaved = self.to.unsaved();
         let runtime = self.rt.handle().clone();
@@ -1198,15 +1475,43 @@ impl World {
         }
         self.got = self.to.got(&self.sizes);
         // What's changed behind its back it can't know.
-        if self.fails && !self.swept {
-            self.to.keeps();
+        if self.fails && !self.swept && !self.to.off {
+            self.to.keeps(&self.did);
         }
         if matches!(what, Do::Quit(To) | Do::TurnOff(To)) && !dead && !trouble && !self.swept {
             let (was, is) = (here, self.to.here());
             assert!(is.is_superset(&was), "{was:?} were here, now only {is:?}");
         }
+        // What's safe stays, wherever it is, as long as someone wants it.
+        let gives_up = without || self.to.goes_without() || matches!(what, Do::Swept(_));
+        // The user was told that it means that.
+        let told = reasons.iter().any(|why| why.contains("get once more"));
+        let gives_up = gives_up || what == Do::Resume(To) && (unplugged || told);
+        if self.fails && !gives_up {
+            let now = self.to.noted(&self.id);
+            let saved = self.to.store.0.lock().unwrap();
+            let of = |id: &TransferId| saved.transfers.get(id)?.0.clone();
+            let still = |(id, ..): &&(TransferId, u32, u64)| {
+                of(id).is_some_and(|rec| !rec.status.is_final())
+            };
+            let gone: Vec<_> = noted.difference(&now).filter(still).collect();
+            assert!(gone.is_empty(), "{gone:?} were safe: {:?}", self.did);
+        }
+        // It says what's so. Later that may be over.
+        let new = self.to.reason().filter(|why| !reasons.contains(why));
+        if let Some(why) = new.filter(|_| !self.slow) {
+            // Or it was deleted, which there was no room to note.
+            let away = unplugged || self.to.unplugged() || self.swept;
+            let away = away || unsaved || self.ghost.lost;
+            let is = away || !why.contains("isn't there");
+            assert!(is, "{why:?} after {:?}", self.did);
+            let full = trouble || self.to.trouble() || !why.contains("Not enough");
+            assert!(full, "{why:?} after {:?}", self.did);
+        }
         // Nobody else answers that, nor what was still on its way.
         let ends = [
+            Do::Off(To),
+            Do::On(To),
             Do::Crash(To),
             Do::Quit(To),
             Do::PowerCut(To),
@@ -1224,11 +1529,13 @@ impl World {
         }
         let now = self.seen();
         let waits = self.to.waits(&self.id);
-        if self.to.trouble() || matches!(what, Do::Swept(_)) {
+        // It gets one file again by itself.
+        if self.to.trouble() || what == Do::Swept(true) {
             self.ghost.fine = false;
         } else if what == Do::Resume(To) || trouble {
             self.ghost.fine = what == Do::Resume(To) || !waits;
         }
+        self.ghost.forgot |= what == Do::Forget;
         self.ghost.asked |= matches!(&now.to, Some(v) if v.status == Status::AwaitingDecision);
         self.ghost.done |= matches!(&now.to, Some(v) if v.status == Status::Completed);
         // What a mailbox brought needs nobody else.
@@ -1269,7 +1576,13 @@ impl World {
             }
             _ => {}
         }
-        let ended = matches!(what, Do::Crash(To) | Do::Quit(To) | Do::TurnOff(To));
+        let ended = matches!(
+            what,
+            Do::Crash(To) | Do::Off(To) | Do::Quit(To) | Do::TurnOff(To)
+        );
+        // It tries once more before it ends properly.
+        let quits = matches!(what, Do::Quit(To) | Do::TurnOff(To)) && !dead;
+        let ended = ended && (!quits || self.to.store.0.lock().unwrap().full);
         self.ghost.lost |= unsaved && (ended || dead && matches!(dies, Some((To, _))));
         dead
     }
@@ -1298,6 +1611,13 @@ impl World {
     }
 
     fn crash(&mut self, who: Who) {
+        self.ends(who);
+        if !self.off {
+            self.starts(who);
+        }
+    }
+
+    fn ends(&mut self, who: Who) {
         (0..2).for_each(|link| self.device(who.other()).lose(link));
         // All it was still doing dies with it.
         let now = Instant::now();
@@ -1313,6 +1633,14 @@ impl World {
             disk::power_cut(&d.dir);
         }
         d.ends = [None, None];
+        d.off = true;
+    }
+
+    fn starts(&mut self, who: Who) {
+        let runtime = self.rt.handle().clone();
+        let _in = runtime.enter();
+        let d = self.device(who);
+        d.off = false;
         d.node = Device::start(&d.id, d.parts, &d.dir, &d.store);
         d.node.recheck(None);
         d.app = App::open(&d.node);
@@ -1347,9 +1675,9 @@ impl World {
             }
             Do::Wait => {
                 self.rt.block_on(tokio::time::advance(LONG));
-                self.from.node.tick();
-                self.to.node.tick();
-                for node in [&self.from.node, &self.to.node] {
+                let on = [&self.from, &self.to].into_iter().filter(|d| !d.off);
+                for node in on.map(|d| &d.node) {
+                    node.tick();
                     node.look_again(node.missing());
                 }
             }
@@ -1375,10 +1703,15 @@ impl World {
             Do::Retry(who) => self.device(who).node.retry(id).unwrap(),
             // Always possible, whoever knows what.
             Do::Remove(who) => self.device(who).node.remove(id).unwrap(),
-            Do::Crash(who) => self.crash(who),
+            Do::Crash(who) | Do::Off(who) => self.crash(who),
+            Do::On(who) => self.starts(who),
+            Do::Forget => {
+                *self.from.store.0.lock().unwrap() = Saved::default();
+                self.crash(From);
+            }
             Do::Quit(who) => {
                 self.device(who).node.shutdown();
-                self.device(who).store.0.lock().unwrap().closed = None;
+                self.device(who).store.0.lock().unwrap().closed.clear();
                 self.crash(who);
             }
             Do::PowerCut(who) => self.crash(who),
@@ -1387,6 +1720,12 @@ impl World {
                 self.crash(who);
             }
             Do::DiskFails => disk::fail(&self.to.dir),
+            Do::Lock => {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if self.locked() { 0o600 } else { 0 };
+                std::fs::set_permissions(self.last().1, PermissionsExt::from_mode(mode)).unwrap();
+            }
+            Do::Bar => disk::bar(&self.to.dir, &self.last().0.to_string()),
             Do::Metered(who) => {
                 let node = &self.device(who).node;
                 node.set_metered(!node.is_metered());
@@ -1422,6 +1761,17 @@ impl World {
                     false => disk::pull(&got, &away),
                 }
             }
+            Do::Unmount => {
+                let [got, away] = ["got", "away"].map(|dir| self.to.dir.join(dir));
+                match self.to.unplugged() {
+                    // An empty one is replaced.
+                    true => std::fs::rename(away, got).unwrap(),
+                    false => {
+                        disk::pull(&got, &away);
+                        std::fs::create_dir(got).unwrap();
+                    }
+                }
+            }
             Do::DiskFull => {
                 let mut saved = self.to.store.0.lock().unwrap();
                 saved.full = !saved.full;
@@ -1453,7 +1803,10 @@ impl World {
     fn possible(&self, what: &[Do]) -> Vec<Step> {
         let dies = [From, To].into_iter();
         let dies = dies.filter(|who| {
-            let how = [Do::Crash(*who), Do::PowerCut(*who)];
+            if [&self.from, &self.to][(*who == To) as usize].off {
+                return false;
+            }
+            let how = [Do::Crash(*who), Do::Off(*who), Do::PowerCut(*who)];
             how.iter().any(|how| what.contains(how))
         });
         let how: Vec<_> = dies.map(|who| Some((who, 1))).chain([None]).collect();
@@ -1466,17 +1819,20 @@ impl World {
     fn could(&self, what: &[Do]) -> Vec<Do> {
         let now = self.seen();
         let view = |who| if who == From { &now.from } else { &now.to };
-        let is = |who, f: &dyn Fn(&View) -> bool| view(who).as_ref().is_some_and(f);
+        let is_off = |who| now.off[(who == To) as usize];
+        let is = |who, f: &dyn Fn(&View) -> bool| !is_off(who) && view(who).as_ref().is_some_and(f);
         let ended = |v: &View| v.status.is_terminal();
         let going = |v: &View| !v.status.is_terminal();
         let busy = self.to.busy();
         let mut out: Vec<_> = (0..busy.len()).map(Do::Disk).collect();
         for (link, on_the_way) in now.on_the_way.into_iter().enumerate() {
             let Some((from, to)) = on_the_way else {
-                let may = match link {
-                    0 => now.on_the_way[1].is_none(),
-                    _ => now.on_the_way[0].is_some() && self.second,
-                };
+                let may = !now.off[0] && !now.off[1];
+                let may = may
+                    && match link {
+                        0 => now.on_the_way[1].is_none(),
+                        _ => now.on_the_way[0].is_some() && self.second,
+                    };
                 out.extend(may.then_some(Do::Join(link)));
                 continue;
             };
@@ -1494,6 +1850,11 @@ impl World {
         out.extend(now.due.then_some(Do::Prepare));
         let what = what.iter().filter(|d| !matches!(d, Do::Disk(_)));
         out.extend(what.copied().filter(|d| match *d {
+            Do::On(who) => is_off(who),
+            Do::Forget => now.from.is_some(),
+            Do::Mail if is_off(To) => false,
+            Do::Crash(who) | Do::Off(who) | Do::Quit(who) if is_off(who) => false,
+            Do::Metered(who) | Do::PowerCut(who) | Do::TurnOff(who) if is_off(who) => false,
             Do::Accept | Do::AcceptLast | Do::Reject => {
                 is(To, &|v| v.status == Status::AwaitingDecision)
             }
@@ -1506,11 +1867,12 @@ impl World {
             Do::DiskFull => true,
             Do::Swept(true) => self.to.staging().is_some(),
             Do::Swept(false) => self.to.part().is_some(),
-            Do::Crash(_) | Do::Quit(_) | Do::Metered(_) | Do::Mail | Do::Drive => true,
-            Do::PowerCut(_) | Do::TurnOff(_) | Do::DiskFails => true,
+            Do::Crash(_) | Do::Off(_) | Do::Quit(_) | Do::Metered(_) | Do::Mail | Do::Drive => true,
+            Do::PowerCut(_) | Do::TurnOff(_) | Do::DiskFails | Do::Lock | Do::Bar => true,
             Do::File | Do::Files => !self.away(),
             // Nothing's back once they went on without it.
             Do::Unplug => self.to.unplugged() != self.to.dir.join("got").exists(),
+            Do::Unmount => !self.to.unplugged() || self.to.is_empty(),
             _ => unreachable!(),
         }));
         out
@@ -1532,8 +1894,18 @@ struct Seen {
     waits: bool,
     /// The receiver waits for the user, who has seen to it already.
     stuck: bool,
+    /// The first file isn't there, and only the last one is in trouble.
+    held_up: bool,
+    /// The sender doesn't know of all that has arrived.
+    unknown: bool,
+    /// The receiver may be the one that can't save it.
+    bars: bool,
+    /// Files were given up on that are as they were.
+    given_up: bool,
     /// How much the receiver's disk still has to do.
     busy: usize,
+    /// Whether the sender or the receiver is off.
+    off: [bool; 2],
     got: Got,
     /// What the apps of both show.
     shown: [Shows; 2],
@@ -1558,6 +1930,7 @@ fn always(s: &Seen) -> std::result::Result<(), &'static str> {
         "an app shows something that isn't so",
     )?;
     is(!s.got.wrong, "something came that wasn't sent, or twice")?;
+    is(!s.given_up, "a file was given up on that's only away")?;
     // What was said while there was no room to note it may be forgotten.
     if ghost.lost {
         return Ok(());
@@ -1609,6 +1982,7 @@ fn at_rest(s: &Seen) -> std::result::Result<(), &'static str> {
     )?;
     is(!s.waits, "it waits for files that are there")?;
     is(!s.stuck, "it waits for something that's over")?;
+    is(!s.held_up, "one file holds up the others")?;
     if ghost.lost {
         return Ok(());
     }
@@ -1637,6 +2011,14 @@ fn at_rest(s: &Seen) -> std::result::Result<(), &'static str> {
             "the receiver doesn't know of the no",
         );
     }
+    // If neither wants to go on, they don't look for each other to say so.
+    let apart = s.on_the_way == [None, None];
+    if ghost.forgot {
+        // It hears of that once its user says yes.
+        let asked = |v: &View| v.status == Status::AwaitingDecision;
+        let over = to.is_none_or(|v| v.status.is_final() || apart && asked(v));
+        return is(over, "the receiver waits for a sender that knows nothing of it");
+    }
     let from = from.ok_or("gone from the sender's list, and nobody said no")?;
     let Some(to) = to else {
         is(
@@ -1649,13 +2031,15 @@ fn at_rest(s: &Seen) -> std::result::Result<(), &'static str> {
         !refused(from) && !refused(to),
         "it ended, and nobody said no",
     )?;
-    // If neither wants to go on, they don't look for each other to say so.
-    let apart = s.on_the_way == [None, None];
+    is(
+        apart || !s.unknown,
+        "the sender doesn't know how much is there",
+    )?;
     if failed(from) || failed(to) {
-        // Only the sender's files go missing here. It doesn't know that the
-        // others aren't wanted.
+        // It's the sender's file that's missing, unless the receiver can't save
+        // it. It doesn't know that the others aren't wanted.
         is(
-            apart || failed(from) || to.skips,
+            apart || failed(from) || to.skips || s.bars,
             "the sender tries again, and the receiver doesn't",
         )?;
         let knows = |v: &View| failed(v) || (v.theirs && v.why == Some(PauseWhy::Failed));
@@ -1800,6 +2184,8 @@ impl Graph {
         };
         let apart = s.seen.on_the_way == [None, None];
         let step = match s.seen.on_the_way.iter().enumerate().find_map(hear) {
+            _ if s.seen.off[0] => Do::On(From),
+            _ if s.seen.off[1] => Do::On(To),
             _ if s.seen.busy > 0 => Do::Disk(0),
             Some(hear) => hear,
             None if s.seen.due => Do::Prepare,
@@ -1891,17 +2277,7 @@ fn explore_over(two: bool, parts: bool, sizes: &[usize], what: &[Do]) {
             let ids = ids.map(Clone::clone);
             scope.spawn(move || {
                 let mut world = World::copy(dir, sizes, parts, id, saved, ids);
-                (world.two, world.second) = (two, two);
-                world.slow = what.contains(&Do::Disk(0));
-                world.to.slow = world.slow;
-                world.cuts = what.contains(&Do::PowerCut(To));
-                world.swept = what.iter().any(|d| matches!(d, Do::Swept(_)));
-                let bad = [Do::Unplug, Do::DiskFails, Do::DiskFull];
-                let bad = bad.iter().any(|d| what.contains(d));
-                world.fails = world.cuts || world.swept || bad;
-                if world.fails {
-                    disk::put(&world.to.dir);
-                }
+                world.prepare(two, what);
                 place(graph, &world, what, None);
                 let mut at = 0;
                 let _stop = Stop(stop);
@@ -2081,6 +2457,41 @@ fn a_removed_drive() {
     let what = [Accept, Drive, Resume(From), Crash(From)];
     explore(&[SMALL, 0], &what);
     explore(&[SMALL], &[Accept, Drive, Pause(From), Resume(From), File]);
+}
+
+/// One file can't be read any more, or not be saved: all others arrive, and both
+/// know which didn't.
+#[test]
+#[ignore = "see formal/check.sh"]
+fn one_bad_file() {
+    use Do::*;
+    let what = [Accept, Lock, Crash(From)];
+    explore(&[SMALL, SMALL], &what);
+    explore_parts(&[SMALL, SMALL], &what);
+    explore(&[SMALL, SMALL], &[Accept, Bar, Resume(To), Crash(To)]);
+    let what = [Accept, Bar, Resume(To), Retry(To), Retry(From)];
+    explore(&[SMALL], &what);
+    explore_parts(&[SMALL, SMALL], &[Accept, Bar, Crash(To)]);
+}
+
+/// The sender loses its notes, at any time.
+#[test]
+#[ignore = "see formal/check.sh"]
+fn a_sender_that_forgets() {
+    use Do::*;
+    let what = [Accept, Forget, Remove(To), Crash(To)];
+    explore(&[SMALL], &what);
+    explore_parts(&[SMALL, 0], &what);
+}
+
+/// The drive with the files is removed while there are still parts to prepare.
+#[test]
+#[ignore = "see formal/check.sh"]
+fn parts_from_a_drive() {
+    use Do::*;
+    explore_parts(&[SMALL, SMALL], &[Accept, Drive, Crash(From)]);
+    let what = [Accept, Drive, Pause(From), Resume(From)];
+    explore_parts(&[SMALL, SMALL], &what);
 }
 
 /// While files are read, the apps are only told how far that is: there may be
@@ -2335,18 +2746,18 @@ fn what_is_checked_after_a_restart() {
     order.dedup();
     assert_eq!(order, all);
 
-    // Who reads it finds that it isn't what it was.
-    let mut found = |touched: Option<TransferId>| {
+    // Who reads it finds that it isn't what it was. An older one, from a
+    // backup, say, has to be read, but not one that nobody has touched.
+    let mut found = |older: Option<TransferId>| {
         world.to.node.shutdown();
         for id in &all {
             let part = world.dir.join(format!("to/got/.fileshare-{id}/0.part"));
             let part = File::options().write(true).open(part).unwrap();
+            let mut at = part.metadata().unwrap().modified().unwrap();
             fsio::write_at(&part, b"not this", 0).unwrap();
-            let hour = Duration::from_secs(3600);
-            let at = match touched == Some(*id) {
-                true => SystemTime::now() + hour,
-                false => SystemTime::now() - hour,
-            };
+            if older == Some(*id) {
+                at -= Duration::from_secs(3600);
+            }
             part.set_modified(at).unwrap();
         }
         let d = &mut world.to;
@@ -2573,6 +2984,32 @@ fn a_drive_that_comes_and_goes() {
     );
 }
 
+/// It isn't there yet when FileShare starts, as after most starts of a
+/// computer, or an empty folder is where it was.
+#[test]
+#[ignore = "see formal/check.sh"]
+fn a_drive_that_is_late() {
+    use Do::*;
+    explore(&[SMALL, 0], &[Accept, Unplug, Off(To), On(To)]);
+    explore(&[LARGE], &[Accept, Unplug, Resume(To), Off(To), On(To)]);
+    explore(&[SMALL, 0], &[Accept, Unmount, Off(To), On(To)]);
+    let what = [Accept, Disk(0), Unplug, Off(To), On(To)];
+    explore(&[SMALL], &what);
+    let what = [Accept, Disk(0), Unmount, Crash(To)];
+    explore(&[LARGE], &what);
+}
+
+/// Many files, a part at a time, to a drive that comes and goes, or while
+/// nothing can be noted.
+#[test]
+#[ignore = "see formal/check.sh"]
+fn parts_to_a_drive() {
+    use Do::*;
+    explore_parts(&[SMALL, SMALL], &[Accept, Unplug, Resume(To)]);
+    explore_parts(&[SMALL, 0], &[Accept, Unplug, Off(To), On(To)]);
+    explore_parts(&[SMALL, 0], &[Accept, DiskFull, Quit(To), Resume(To)]);
+}
+
 /// And while it does, anything else goes on.
 #[test]
 #[ignore = "see formal/check.sh"]
@@ -2634,7 +3071,7 @@ fn one_after_the_other() {
     explore_parts(&[SMALL, SMALL], &what);
     let what = [Accept, Pause(From), Pause(To), Resume(From), Resume(To)];
     explore_parts(&[SMALL, 0], &what);
-    explore_parts(&[0, SMALL], &[Accept, File, Retry(From), Retry(To)]);
+    explore_parts(&[0, SMALL], &[Accept, File, Crash(To)]);
     let what = [Accept, Cancel(From), Cancel(To)];
     explore_over(true, true, &[SMALL, 0], &what);
 }
