@@ -174,6 +174,21 @@ fn received(b: &Peer, rel: &str) -> Option<Vec<u8>> {
     std::fs::read(b.dir.join("downloads").join(rel)).ok()
 }
 
+/// What's left of a transfer is deleted a moment after it's over.
+fn assert_nothing_left(folder: &std::path::Path) {
+    let left = || {
+        let mut all = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        all.find(|e| e.file_name().to_string_lossy().starts_with(".fileshare-"))
+    };
+    for _ in 0..500 {
+        if left().is_none() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("staging left behind: {:?}", left());
+}
+
 fn check_received(b: &Peer, files: &[(String, Vec<u8>)]) {
     for (rel, data) in files {
         let got = received(b, rel).unwrap_or_else(|| panic!("{rel} missing"));
@@ -678,12 +693,7 @@ async fn repeated_receiver_crashes_at_random_points() {
     .await;
     check_received(&b, &files);
     assert_no_duplicates(&b);
-    let leftovers = std::fs::read_dir(b.dir.join("downloads"))
-        .unwrap()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with(".fileshare-"))
-        .count();
-    assert_eq!(leftovers, 0, "staging left behind");
+    assert_nothing_left(&b.dir.join("downloads"));
 }
 
 // -- Clear reasons ----------------------------------------------------------

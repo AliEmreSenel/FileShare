@@ -1,10 +1,13 @@
 //! Positional file I/O and destination helpers.
 
+#[cfg(all(test, target_os = "linux"))]
+use super::disk;
 use crate::{
     manifest::{shorten, MAX_COMPONENT_BYTES},
     Result,
 };
 use std::{
+    collections::{btree_map::Entry, BTreeMap},
     fs::File,
     io,
     path::{Path, PathBuf},
@@ -19,6 +22,8 @@ use std::{
 static SEEKING: Mutex<()> = Mutex::new(());
 
 pub fn write_at(f: &File, buf: &[u8], off: u64) -> io::Result<()> {
+    #[cfg(all(test, target_os = "linux"))]
+    disk::waits();
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
@@ -48,6 +53,8 @@ pub fn write_at(f: &File, buf: &[u8], off: u64) -> io::Result<()> {
 }
 
 pub fn read_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
+    #[cfg(all(test, target_os = "linux"))]
+    disk::waits();
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
@@ -76,34 +83,100 @@ pub fn read_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
     }
 }
 
-/// `path`, or `name (1).ext`, `name (2).ext` ... — the first that doesn't exist.
-/// To put something there, use [`place`]: someone else may get there first.
-pub fn unique_path(path: &Path) -> PathBuf {
-    // Links that lead nowhere are something too.
-    let free = |p: &Path| std::fs::symlink_metadata(p).is_err();
-    if free(path) {
-        return path.to_path_buf();
+/// Something is there. Links that lead nowhere are something too.
+fn taken(path: &Path) -> bool {
+    #[cfg(all(test, target_os = "linux"))]
+    disk::waits();
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// A name for a received file, where nothing is yet. Nobody else is given it as
+/// long as this is held, however long the disk takes to move the file there.
+#[derive(Debug)]
+pub struct Spot(PathBuf);
+
+/// Those that are held, by what they're called where capitals make no
+/// difference.
+static GIVEN: Mutex<BTreeMap<String, PathBuf>> = Mutex::new(BTreeMap::new());
+
+impl Spot {
+    fn given() -> MutexGuard<'static, BTreeMap<String, PathBuf>> {
+        GIVEN.lock().unwrap_or_else(|e| e.into_inner())
     }
-    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-    let nth = |i: u64| path.with_file_name(shorten(name, &format!(" ({i})"), MAX_COMPONENT_BYTES));
-    (1..).map(nth).find(|p| free(p)).unwrap()
+
+    fn key(at: &Path) -> String {
+        at.to_string_lossy().to_lowercase()
+    }
+
+    /// At `path`, or `name (1).ext`, `name (2).ext` ..., the first that's free.
+    /// Nothing for the moment, if another differs only in capitals: whether
+    /// that's the same here shows once it's there.
+    pub fn at(path: &Path) -> Option<Self> {
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+        let nth = |i: u64| match i {
+            0 => path.to_path_buf(),
+            _ => path.with_file_name(shorten(name, &format!(" ({i})"), MAX_COMPONENT_BYTES)),
+        };
+        for at in (0..).map(nth).filter(|at| !taken(at)) {
+            match Self::given().entry(Self::key(&at)) {
+                Entry::Occupied(other) if *other.get() == at => continue,
+                Entry::Occupied(_) => return None,
+                Entry::Vacant(free) => free.insert(at.clone()),
+            };
+            let spot = Self(at);
+            // Whoever had it before may be there by now.
+            if !taken(&spot.0) {
+                return Some(spot);
+            }
+        }
+        unreachable!("there's always a next number")
+    }
+
+    /// Move a file there. Nothing if there's something after all.
+    pub fn fill(&self, from: &Path) -> io::Result<Option<&Path>> {
+        if taken(&self.0) {
+            return Ok(None);
+        }
+        rename(from, &self.0)?;
+        Ok(Some(&self.0))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Spot {
+    fn drop(&mut self) {
+        Self::given().remove(&Self::key(&self.0));
+    }
 }
 
 /// Move the file `from` to `path`, or the first name like it that's free:
 /// received files never overwrite anything.
 pub fn place(from: &Path, path: &Path) -> Result<PathBuf> {
-    let _turn = placing();
-    let to = unique_path(path);
-    rename(from, &to)?;
-    Ok(to)
+    loop {
+        if let Some(spot) = Spot::at(path) {
+            if let Some(at) = spot.fill(from)? {
+                return Ok(at.to_path_buf());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Move a file, also to another disk: a folder can be a link to one. It's not
 /// there under its name before all of it is.
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(all(test, target_os = "linux"))]
+    disk::waits();
     match std::fs::rename(from, to) {
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
-        done => return done,
+        done => {
+            #[cfg(all(test, target_os = "linux"))]
+            disk::moved(from, to);
+            return done;
+        }
     }
     // The same one each time, so that nothing is left of one cut short.
     let name = |p: &Path| p.file_name().unwrap_or_default().to_os_string();
@@ -118,13 +191,6 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     }
     moved?;
     std::fs::remove_file(from)
-}
-
-/// Two transfers can finish files of the same name at the same time: only who
-/// holds this may move something to a [`unique_path`].
-pub fn placing() -> MutexGuard<'static, ()> {
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-    ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Do `it` with each, many at once: the disk takes hardly longer to make many
@@ -163,6 +229,8 @@ fn in_threads<T: Sync, R: Send>(n: usize, all: &[T], it: impl Fn(&T) -> R + Sync
 /// Apply advisory metadata. Never sets setuid/setgid/sticky, never makes a
 /// file group/world-writable.
 pub fn apply_metadata(path: &Path, mode: Option<u32>, mtime: Option<i64>) {
+    #[cfg(all(test, target_os = "linux"))]
+    disk::waits();
     #[cfg(unix)]
     if let Some(m) = mode {
         use std::os::unix::fs::PermissionsExt;
@@ -181,6 +249,10 @@ pub fn apply_metadata(path: &Path, mode: Option<u32>, mtime: Option<i64>) {
 
 /// Make a rename or create in `dir` durable (no-op where unsupported).
 pub fn sync_dir(dir: &Path) {
+    #[cfg(all(test, target_os = "linux"))]
+    disk::waits();
+    #[cfg(all(test, target_os = "linux"))]
+    disk::dir_synced(dir);
     #[cfg(unix)]
     if let Ok(d) = File::open(dir) {
         let _ = d.sync_all();

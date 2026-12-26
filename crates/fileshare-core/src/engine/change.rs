@@ -6,19 +6,20 @@
 //! None of this can damage a file: what arrives is checked against the signed
 //! manifest after everything was undone.
 
-use super::{meter, place, Io, Node, SessCtx, FEAT_KNOWN};
+use super::{meter, place, stopped, Io, Node, SessCtx, FEAT_KNOWN};
 use crate::{
     id::PeerId,
     manifest::{
-        chunk_hash, validate_rel_path, Hash, Manifest, SourceFile, TransferId, MAX_CHUNK_SIZE,
+        chunk_hash, validate_rel_path, Hash, HashProgress, Manifest, SourceFile, TransferId, MAX_CHUNK_SIZE,
     },
+    store::Status,
     wire::{Msg, Role},
     Error, Result, FEATURE_CDC, PROTOCOL_VERSION,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{atomic::Ordering, Arc, RwLock},
     time::Duration,
@@ -169,6 +170,8 @@ pub trait Changer: Send + Sync {
 /// Those there are now. Shared by all of a device's identities.
 pub struct Changers {
     all: RwLock<Vec<Arc<dyn Changer>>>,
+    /// Whether those get what's received that may not be there right now.
+    expected: RwLock<BTreeMap<String, bool>>,
     /// Counts what came and went.
     changed: watch::Sender<u64>,
 }
@@ -177,6 +180,7 @@ impl Default for Changers {
     fn default() -> Self {
         Self {
             all: RwLock::default(),
+            expected: RwLock::default(),
             changed: watch::channel(0).0,
         }
     }
@@ -196,6 +200,31 @@ impl Changers {
     pub fn remove(&self, name: &str) {
         self.all.write().unwrap().retain(|c| c.name() != name);
         self.changed.send_modify(|n| *n += 1);
+    }
+
+    /// This one gets what's received from now on, or no longer: also what comes
+    /// while it isn't there.
+    pub fn expect(&self, name: &str, gets: bool) {
+        let before = self.expected.write().unwrap().insert(name.into(), gets);
+        if before == Some(true) && !gets {
+            self.changed.send_modify(|n| *n += 1);
+        }
+    }
+
+    /// It isn't to get anything any more.
+    fn refuses(&self, name: &str) -> bool {
+        self.expected.read().unwrap().get(name) == Some(&false)
+    }
+
+    /// Who gets files that arrived.
+    pub(super) fn getters(&self) -> Vec<String> {
+        let there = self.all();
+        let gets = |c: &&Arc<dyn Changer>| c.does().keep || c.does().after && c.always();
+        let there = there.iter().filter(gets).map(|c| c.name().to_string());
+        let expected = self.expected.read().unwrap();
+        let expected = expected.iter().filter(|(_, gets)| **gets);
+        let all = expected.map(|(name, _)| name.clone()).chain(there);
+        BTreeSet::from_iter(all).into_iter().collect()
     }
 
     pub fn all(&self) -> Vec<Arc<dyn Changer>> {
@@ -563,12 +592,15 @@ impl Node {
 
     /// Have the chosen changers change the files of a send. The names of those
     /// that will change its chunks as well.
-    pub(super) async fn change_first(&self, id: TransferId) -> Result<Vec<String>> {
-        let (pending, mut sources, progress) = {
-            let st = self.inner.st.lock().unwrap();
-            let gone = || Error::NotFound(format!("transfer {id}"));
-            let p = st.preparing.get(&id).ok_or_else(gone)?;
-            (p.pending.clone(), p.sources.clone(), p.progress.clone())
+    pub(super) async fn change_first(
+        &self,
+        id: TransferId,
+        progress: &Arc<HashProgress>,
+    ) -> Result<Vec<String>> {
+        let (pending, mut sources) = {
+            let mut st = self.inner.st.lock().unwrap();
+            let p = st.prep(&id, progress).ok_or_else(stopped)?;
+            (p.pending.clone(), p.sources.clone())
         };
         let made = self.made(&id);
         let _ = std::fs::remove_dir_all(&made);
@@ -597,16 +629,14 @@ impl Node {
             };
             let new = tokio::select! {
                 new = before(&*c, &mut about, sources, &made) => new?,
-                () = cancelled => {
-                    let _ = std::fs::remove_dir_all(&made);
-                    return Err(Error::Cancelled("cancelled while preparing".into()));
-                }
+                // What it made went with that.
+                () = cancelled => return Err(stopped()),
             };
             changed = true;
             sources = new;
         }
         let _ = std::fs::remove_dir(&made);
-        if let Some(p) = self.inner.st.lock().unwrap().preparing.get_mut(&id) {
+        if let Some(p) = self.inner.st.lock().unwrap().prep(&id, progress) {
             if changed {
                 let listed = |s: &SourceFile| {
                     let size = std::fs::metadata(&s.path).map_or(0, |m| m.len());
@@ -622,37 +652,32 @@ impl Node {
         Ok(packs)
     }
 
-    /// All files of a transfer arrived: changers may have them now. Part of
-    /// the same step, as the next part may take its place right after.
-    pub(super) fn received(&self, st: &mut super::State, id: &TransferId) {
-        let mut all = self.inner.changers.all();
-        all.retain(|c| c.does().keep || c.does().after && c.always());
-        let Some(t) = st.transfers.get_mut(id).filter(|_| !all.is_empty()) else {
-            return;
-        };
-        t.rec.owed = all.iter().map(|c| c.name().to_string()).collect();
-        t.touch(self.inner.store.as_ref());
-        self.hand_over(t, all);
-    }
-
     /// Those that weren't there when files arrived, or weren't done with them
     /// before the end, may have them now.
     pub(super) fn hand_over_owed(&self) {
-        let all = self.inner.changers.all();
         let mut st = self.inner.st.lock().unwrap();
-        let owed = st.transfers.going_mut().filter(|t| !t.handing);
-        for t in owed.filter(|t| t.rec.status.is_final()) {
-            let who = all
-                .iter()
-                .filter(|c| t.rec.owed.iter().any(|n| n == c.name()));
-            let who: Vec<_> = who.cloned().collect();
-            if !who.is_empty() {
-                self.hand_over(t, who);
-            }
-        }
+        let owed = st.transfers.going_mut().filter(|t| !t.rec.owed.is_empty());
+        owed.for_each(|t| self.hand_over(t));
     }
 
-    fn hand_over(&self, t: &mut super::Transfer, who: Vec<Arc<dyn Changer>>) {
+    /// All files of a transfer arrived: those who are to get them may have them
+    /// now. Part of the same step, as the next part may take its place right
+    /// after.
+    pub(super) fn hand_over(&self, t: &mut super::Transfer) {
+        let over = t.rec.status.is_final() || t.rec.status == Status::PartDone;
+        if t.handing || !over || t.rec.role != Role::Receiver {
+            return;
+        }
+        let owed = t.rec.owed.len();
+        t.rec.owed.retain(|n| !self.inner.changers.refuses(n));
+        if t.rec.owed.len() < owed {
+            t.touch(self.inner.store.as_ref());
+        }
+        let mut who = self.inner.changers.all();
+        who.retain(|c| t.rec.owed.iter().any(|n| n == c.name()));
+        if who.is_empty() {
+            return;
+        }
         t.handing = true;
         let store = self.inner.store.as_ref();
         let mut about = About::of(&t.manifest, Role::Receiver, t.rec.peer);
@@ -697,9 +722,16 @@ impl Node {
                     message,
                 });
             }
+            // One that stopped meanwhile gets them again. But if that's what
+            // makes it stop, not forever.
+            let there = node.inner.changers.all();
+            let stopped = |c: &Arc<dyn Changer>| !there.iter().any(|t| Arc::ptr_eq(t, c));
             node.with(&about.id, |t| {
                 t.handing = false;
-                t.rec.owed.retain(|n| !who.iter().any(|c| c.name() == n));
+                t.handed += 1;
+                let again = |c| t.handed < 3 && stopped(c);
+                let done = |n: &str| who.iter().any(|c| c.name() == n && !again(c));
+                t.rec.owed.retain(|n| !done(n));
                 for (&i, path) in at.iter().zip(&now) {
                     t.rec.finished[i] = Some(path.clone());
                 }

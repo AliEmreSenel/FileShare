@@ -384,11 +384,14 @@ impl Node {
     }
 
     /// Count the files that follow the first part, unless there are none.
-    pub(super) async fn count_all(&self, id: &TransferId) -> Result<()> {
-        let (paths, more, progress, mut all) = {
-            let st = self.inner.st.lock().unwrap();
-            let gone = || Error::NotFound(format!("transfer {id}"));
-            let p = st.preparing.get(id).ok_or_else(gone)?;
+    pub(super) async fn count_all(
+        &self,
+        id: &TransferId,
+        progress: &Arc<manifest::HashProgress>,
+    ) -> Result<()> {
+        let (paths, more, mut all) = {
+            let mut st = self.inner.st.lock().unwrap();
+            let p = st.prep(id, progress).ok_or_else(stopped)?;
             let Some(more) = p.ahead.more.clone().filter(|_| !p.pending.later()) else {
                 return Ok(());
             };
@@ -396,14 +399,14 @@ impl Node {
             (
                 p.pending.paths.clone(),
                 more,
-                p.progress.clone(),
                 (p.ahead.found, bytes),
             )
         };
+        let reads = progress.clone();
         let all = tokio::task::spawn_blocking(move || -> Result<(u64, u64)> {
             for file in Sources::new(&paths, Some(&more))? {
-                if progress.cancel.load(Ordering::Relaxed) {
-                    return Err(Error::Cancelled("cancelled while preparing".into()));
+                if reads.cancel.load(Ordering::Relaxed) {
+                    return Err(stopped());
                 }
                 let size = std::fs::metadata(&file?.path).map_or(0, |m| m.len());
                 all.0 += 1;
@@ -413,7 +416,7 @@ impl Node {
         })
         .await
         .map_err(|e| Error::Other(e.to_string()))??;
-        if let Some(p) = self.inner.st.lock().unwrap().preparing.get_mut(id) {
+        if let Some(p) = self.inner.st.lock().unwrap().prep(id, progress) {
             p.ahead.all = all;
         }
         Ok(())

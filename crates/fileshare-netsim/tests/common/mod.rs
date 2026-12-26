@@ -396,6 +396,21 @@ pub async fn send_and_accept(
     id
 }
 
+/// What's left of a transfer is deleted a moment after it's over.
+pub fn assert_nothing_left(folder: &std::path::Path) {
+    let left = || {
+        let mut all = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        all.find(|e| e.file_name().to_string_lossy().starts_with(".fileshare-"))
+    };
+    for _ in 0..500 {
+        if left().is_none() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("staging left behind: {:?}", left());
+}
+
 /// Assert byte-exact output, zero staging leftovers, and zero unexpected files
 /// inside `dest_dir`.
 pub fn assert_received_tree_exact(dest_dir: &Path, expected: &[(String, Vec<u8>)]) {
@@ -404,6 +419,7 @@ pub fn assert_received_tree_exact(dest_dir: &Path, expected: &[(String, Vec<u8>)
         expected_map.insert(rel.clone(), data);
     }
 
+    assert_nothing_left(dest_dir);
     let mut found_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     collect_dir_files(dest_dir, dest_dir, &mut found_files);
 
@@ -431,15 +447,6 @@ pub fn assert_received_tree_exact(dest_dir: &Path, expected: &[(String, Vec<u8>)
             .filter(|k| !expected_map.contains_key(*k))
             .collect::<Vec<_>>()
     );
-
-    // Ensure no `.fileshare-*` staging entries remain anywhere under dest_dir.
-    for entry in std::fs::read_dir(dest_dir).unwrap() {
-        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-        assert!(
-            !name.starts_with(".fileshare-"),
-            "staging directory left behind: {name}"
-        );
-    }
 }
 
 fn collect_dir_files(base: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {

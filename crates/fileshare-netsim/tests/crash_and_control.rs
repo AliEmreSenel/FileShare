@@ -315,7 +315,7 @@ async fn cancel_from_either_side_during_chaos_cleans_staging() {
         rb1.status,
         Status::Cancelled { by_local: false, ref reason } if reason == "sender-abort"
     ));
-    assert!(!b.download_dir().join(format!(".fileshare-{id1}")).exists());
+    common::assert_nothing_left(&b.download_dir());
 
     // Case 2: Receiver cancels mid-transfer while partitioned, then heals!
     let id2 = send_and_accept(&a, &b, &big_only, Duration::from_secs(60)).await;
@@ -329,7 +329,7 @@ async fn cancel_from_either_side_during_chaos_cleans_staging() {
     .await;
     net.partition(a.host, b.host);
     b.node.cancel(id2, "receiver-abort").unwrap();
-    assert!(!b.download_dir().join(format!(".fileshare-{id2}")).exists());
+    common::assert_nothing_left(&b.download_dir());
     tokio::time::sleep(Duration::from_secs(5)).await;
     net.heal(a.host, b.host);
 

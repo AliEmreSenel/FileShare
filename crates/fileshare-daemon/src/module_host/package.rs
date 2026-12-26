@@ -162,6 +162,23 @@ impl Modules {
         }
     }
 
+    /// Files that the last start left unfinished may be all there before any
+    /// module runs.
+    pub(super) fn expect_all(&self) {
+        let runs = self.built_in.iter().filter(|b| b.runs.is_some());
+        let mut all: Vec<_> = runs.map(|b| b.module.about()).collect();
+        all.extend(packages(self.bundled.as_deref()).map(|(m, _)| m));
+        let place = &self.shared.place;
+        if !cfg!(feature = "app-store") {
+            let kept = place.all().unwrap_or_default().into_values();
+            let kept = kept.filter(|k| !k.gone).filter_map(|k| k.package);
+            all.extend(kept.filter_map(|package| about(&place.dir.join(package))));
+        }
+        for m in all {
+            self.expect(&m, place.of(&m.id).ok().as_ref());
+        }
+    }
+
     fn launch_kept(&self) -> Result<()> {
         let place = &self.shared.place;
         let tidied = |did: Result<()>| {
@@ -452,6 +469,7 @@ impl Modules {
             look_again(all);
         })?;
         self.halt(id).await;
+        self.shared.changers.expect(id, false);
         self.shared.forget(id);
         blocking(move || place.tidy()).await
     }

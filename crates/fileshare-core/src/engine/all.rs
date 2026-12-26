@@ -43,6 +43,10 @@ impl Transfers {
         self.going.values().chain(self.over.values())
     }
 
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Transfer> {
+        self.going.values_mut().chain(self.over.values_mut())
+    }
+
     pub fn keys(&self) -> impl Iterator<Item = &TransferId> {
         self.going.keys().chain(self.over.keys())
     }

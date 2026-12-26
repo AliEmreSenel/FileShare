@@ -294,6 +294,14 @@ enum Do {
     /// It ends properly and starts again. Someone may have changed what it has
     /// of the files meanwhile.
     Quit(Who),
+    /// Its computer has no power any more: what the disk hadn't been asked to
+    /// keep is lost. Then it starts again. With this, it dies like that too.
+    PowerCut(Who),
+    /// It ends properly, only then the power is cut, and it starts again.
+    TurnOff(Who),
+    /// The receiver's disk couldn't write what it was given since it was last
+    /// asked to keep it, and says so the next time it is.
+    DiskFails,
     /// It's on mobile data now, or no longer, and waits for something better.
     Metered(Who),
     /// The last file to send disappears, or is back.
@@ -355,6 +363,10 @@ struct World {
     second: bool,
     /// The receiver's disk takes its time.
     slow: bool,
+    /// It can fail, or lose its power.
+    fails: bool,
+    /// What dies loses its power.
+    cuts: bool,
     /// How long the files are.
     sizes: Vec<usize>,
     /// Each is a part of its own.
@@ -547,7 +559,7 @@ impl Device {
         for t in st.transfers.values() {
             let mut files = t.files.iter().zip(&t.rec.finished);
             let saves =
-                files.any(|(f, at)| at.is_some() && f.as_ref().is_some_and(|f| f.dirty > 0));
+                files.any(|(f, at)| at.is_some() && f.as_ref().is_some_and(|f| !f.fresh.is_empty()));
             assert!(!saves, "there's more to save of a file that's in its place");
             let known = t.open.as_ref().is_none_or(|open| *open == t.to_get());
             assert!(known, "it looks for the wrong files");
@@ -638,13 +650,15 @@ impl Device {
             unreported.sort();
             let bits = |b: &Option<Bitmap>| b.as_ref().map(|b| b.ones().collect::<Vec<_>>());
             out += &format!(
-                " ready {} new {:?} copy {:?} {} {} {} held {} told {} {} inflight {inflight:?} {asked:?} again {} checking {:?} unreported {unreported:?} sent {:?} acks {} {:?} unsettled {:?} {}",
+                " ready {} new {:?} copy {:?} {} {} {} {} {:?} held {} told {} {} inflight {inflight:?} {asked:?} again {} checking {:?} unreported {unreported:?} sent {:?} acks {} {:?} unsettled {:?} {}",
                 t.ready,
                 t.unsaved,
                 t.copies,
                 t.keeping,
                 t.finishing,
                 t.copying,
+                t.moving,
+                t.folder,
                 t.held,
                 t.last_progress.is_some_and(|p| p.elapsed() < TELL_EVERY),
                 t.untold,
@@ -659,7 +673,8 @@ impl Device {
             for f in t.files.iter().flatten() {
                 let ones: Vec<_> = f.bitmap.ones().collect();
                 let part = f.partial.len() + f.partial_chunks.len();
-                out += &format!(" [{} {part} {ones:?} {}]", f.hashes.is_some(), f.dirty);
+                let known = f.hashes.is_some();
+                out += &format!(" [{known} {part} {ones:?} {:?} {} {}]", f.fresh, f.again, f.lost);
             }
         }
         let saved = self.store.0.lock().unwrap();
@@ -817,6 +832,8 @@ impl World {
             two: false,
             second: false,
             slow: false,
+            fails: false,
+            cuts: false,
             sizes: sizes.to_vec(),
             parts,
             got: Got::default(),
@@ -866,6 +883,8 @@ impl World {
             two: false,
             second: false,
             slow: false,
+            fails: false,
+            cuts: false,
             sizes: sizes.to_vec(),
             parts,
             got: Got::default(),
@@ -892,6 +911,9 @@ impl World {
         self.did.clear();
         self.second = self.two;
         self.to.slow = self.slow;
+        if self.fails {
+            disk::put(&self.to.dir);
+        }
     }
 
     /// The last of the files to send.
@@ -926,7 +948,7 @@ impl World {
             d.ends.each_ref().map(|e| e.as_ref().map(said))
         };
         format!(
-            "{}{}\n{:?}\n{}\n{:?}\n{:?} {:?} {}",
+            "{}{}\n{:?}\n{}{}\n{:?}\n{:?} {:?} {}",
             self.from.state(&self.id),
             match (self.away(), self.gone()) {
                 (true, true) => " away gone",
@@ -936,6 +958,7 @@ impl World {
             },
             said(&self.from),
             self.to.state(&self.id),
+            disk::state(&self.to.dir),
             said(&self.to),
             self.got,
             self.ghost,
@@ -1059,7 +1082,11 @@ impl World {
         // It's later there, not earlier, and it takes a moment.
         let late = now.saturating_duration_since(Instant::now());
         runtime.block_on(tokio::time::advance(late + Duration::from_secs(1)));
+        let cuts = self.cuts;
         let d = self.device(who);
+        if cuts {
+            disk::power_cut(&d.dir);
+        }
         d.ends = [None, None];
         d.node = Device::start(&d.id, d.parts, &d.dir, &d.store);
         d.node.recheck();
@@ -1120,6 +1147,12 @@ impl World {
                 self.device(who).store.0.lock().unwrap().closed = None;
                 self.crash(who);
             }
+            Do::PowerCut(who) => self.crash(who),
+            Do::TurnOff(who) => {
+                self.device(who).node.shutdown();
+                self.crash(who);
+            }
+            Do::DiskFails => disk::fail_next(&self.to.dir),
             Do::Metered(who) => {
                 let node = &self.device(who).node;
                 node.set_metered(!node.is_metered());
@@ -1168,7 +1201,10 @@ impl World {
     /// What can happen next, of `what` is looked at.
     fn possible(&self, what: &[Do]) -> Vec<Step> {
         let dies = [From, To].into_iter();
-        let dies = dies.filter(|who| what.contains(&Do::Crash(*who)));
+        let dies = dies.filter(|who| {
+            let how = [Do::Crash(*who), Do::PowerCut(*who)];
+            how.iter().any(|how| what.contains(how))
+        });
         let how: Vec<_> = dies.map(|who| Some((who, 1))).chain([None]).collect();
         let could = self.could(what).into_iter();
         could
@@ -1219,6 +1255,8 @@ impl World {
             Do::Remove(who) => is(who, &ended),
             Do::DiskFull => is(To, &|v| v.status == Status::Active),
             Do::Crash(_) | Do::Quit(_) | Do::Metered(_) | Do::Mail | Do::Drive => true,
+            Do::PowerCut(_) | Do::TurnOff(_) => true,
+            Do::DiskFails => !disk::fails(&self.to.dir),
             Do::File | Do::Files => !self.away(),
             _ => unreachable!(),
         }));
@@ -1579,6 +1617,11 @@ fn explore_over(two: bool, parts: bool, sizes: &[usize], what: &[Do]) {
                 (world.two, world.second) = (two, two);
                 world.slow = what.contains(&Do::Disk(0));
                 world.to.slow = world.slow;
+                world.cuts = what.contains(&Do::PowerCut(To));
+                world.fails = world.cuts || what.contains(&Do::DiskFails);
+                if world.fails {
+                    disk::put(&world.to.dir);
+                }
                 place(graph, &world, what, None);
                 let mut at = 0;
                 let _stop = Stop(stop);
@@ -1783,6 +1826,37 @@ fn reading_is_told_in_a_few_words() {
         assert!(matches!(told.try_recv(), Ok(Event::Hashing { .. })));
         assert!(told.try_recv().is_err());
     }
+}
+
+/// Cancelled and tried again at once: whoever still reads the files for the
+/// first time has nothing to do with that any more.
+#[test]
+fn trying_again_is_something_new() {
+    let tmp = tempfile::tempdir().unwrap();
+    let world = World::new(tmp.path().join("w"), &[SMALL; 2], false);
+    let runtime = world.rt.handle().clone();
+    let _in = runtime.enter();
+    let (node, to) = (world.from.node.clone(), world.to.id.peer_id());
+    let files = vec![world.dir.join("from")];
+    let pending = node.pending_send(to, files, SendOptions::default());
+    let id = world.rt.block_on(node.register_send(pending)).unwrap();
+    let progress = || {
+        let st = node.inner.st.lock().unwrap();
+        st.preparing.get(&id).map(|p| p.progress.clone())
+    };
+    let first = progress().unwrap();
+    node.cancel(id, "").unwrap();
+    let again = node.retry_prep(&id).unwrap();
+    node.prep_failed(&id, &first, &stopped());
+    let old = world.rt.block_on(node.hash_and_offer(id, &first));
+    assert!(matches!(old, Err(Error::Cancelled(_))));
+    assert_eq!(node.transfer(&id).unwrap().status, Status::Offered);
+    // Its files are only listed when it was cancelled, or they're gone.
+    let old = world.rt.block_on(node.list_send(again.clone(), Some(&first)));
+    assert!(matches!(old, Err(Error::Cancelled(_))));
+    world.rt.block_on(node.run_send(again));
+    assert!(progress().is_none(), "it's offered");
+    assert_eq!(node.transfer(&id).unwrap().files.len(), 2);
 }
 
 /// The other device may say as often as it likes what it can do. Modules are
@@ -2121,6 +2195,26 @@ fn a_slow_disk() {
 #[ignore = "see formal/check.sh"]
 fn a_slow_disk_after_a_restart() {
     explore(&[SMALL], &[Do::Accept, Do::Disk(0), Do::Quit(To)]);
+}
+
+/// The disk can fail, or lose its power: what's received is right all the
+/// same, and nothing that's needed for that is ever taken for safe too early.
+#[test]
+#[ignore = "see formal/check.sh"]
+fn a_bad_disk() {
+    use Do::*;
+    let what = [Accept, DiskFails, Resume(To), PowerCut(To), TurnOff(To)];
+    explore(&[SMALL], &what);
+    explore(&[LARGE], &what);
+}
+
+/// And while it does, anything else goes on.
+#[test]
+#[ignore = "see formal/check.sh"]
+fn a_bad_disk_that_takes_its_time() {
+    use Do::*;
+    explore(&[SMALL], &[Accept, Disk(0), DiskFails, Resume(To)]);
+    explore(&[SMALL], &[Accept, Disk(0), PowerCut(To)]);
 }
 
 /// Some of it can fail, or not be wanted.

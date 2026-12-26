@@ -165,19 +165,28 @@ async fn offer_and_accept(a: &Peer, b: &Peer, src: &Path) -> TransferId {
     id
 }
 
+/// What's left of a transfer is deleted a moment after it's over.
+fn assert_nothing_left(folder: &std::path::Path) {
+    let left = || {
+        let mut all = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        all.find(|e| e.file_name().to_string_lossy().starts_with(".fileshare-"))
+    };
+    for _ in 0..500 {
+        if left().is_none() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("staging left behind: {:?}", left());
+}
+
 fn check_received(b: &Peer, files: &[(String, Vec<u8>)]) {
     for (rel, data) in files {
         let got = std::fs::read(b.dir.join("downloads").join(rel))
             .unwrap_or_else(|e| panic!("{rel}: {e}"));
         assert!(got == *data, "content mismatch in {rel}");
     }
-    // No staging leftovers.
-    let leftovers: Vec<_> = std::fs::read_dir(b.dir.join("downloads"))
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().starts_with(".fileshare-"))
-        .collect();
-    assert!(leftovers.is_empty(), "staging dir left behind");
+    assert_nothing_left(&b.dir.join("downloads"));
 }
 
 async fn setup() -> (
@@ -341,11 +350,7 @@ async fn cancel_propagates_and_cleans_up() {
     assert!(
         matches!(t.status, Status::Cancelled { by_local: false, ref reason } if reason == "changed my mind")
     );
-    assert!(!b
-        .dir
-        .join("downloads")
-        .join(format!(".fileshare-{id}"))
-        .exists());
+    assert_nothing_left(&b.dir.join("downloads"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1181,10 +1186,7 @@ async fn modules_change_files_before_and_on_the_way_and_spare_chunks() {
     // The sender's own file is as it was, and the changed one is gone.
     let own = std::fs::read_to_string(dir.join("a.txt")).unwrap();
     assert!(!own.contains("mask"));
-    assert_eq!(
-        std::fs::read_dir(a.dir.join("downloads")).map_or(0, |d| d.count()),
-        0
-    );
+    assert_nothing_left(&a.dir.join("downloads"));
     // First it was compressed.
     let map = b.node.transfer_map(&id).unwrap();
     assert!(map.wire_bytes < map.raw_bytes);
@@ -1507,10 +1509,12 @@ async fn a_device_is_reached_as_soon_as_that_is_possible() {
     .await;
 }
 
-/// Notes what arrived, and of how many chunks, unless it takes forever.
+/// Notes what arrived, and of how many chunks, unless it takes forever, or
+/// stops when it gets something.
 #[derive(Default)]
 struct Keeper {
     hangs: bool,
+    stops: Option<Arc<fileshare_core::engine::change::Changers>>,
     asked: std::sync::atomic::AtomicUsize,
     got: std::sync::Mutex<HashMap<String, usize>>,
 }
@@ -1536,6 +1540,10 @@ impl Changer for Keeper {
         self.asked.fetch_add(1, Ordering::Relaxed);
         if self.hangs {
             std::future::pending::<()>().await;
+        }
+        if let Some(changers) = &self.stops {
+            changers.remove(self.name());
+            return Err(fileshare_core::Error::Other("it stopped".into()));
         }
         let name = file.file_name().unwrap().to_str().unwrap().to_string();
         self.got.lock().unwrap().insert(name, chunks.len());
@@ -1594,4 +1602,31 @@ async fn modules_get_all_that_arrived() {
             assert_eq!(keeper.asked.load(Ordering::Relaxed), 0);
         }
     }
+
+    // One that isn't there when they come, and then stops on them once. Of the
+    // three one can't be read any more, and it's the last one that's missing.
+    let changers = b.node.changers().clone();
+    changers.remove("keeper");
+    changers.expect("keeper", true);
+    let three = a.dir.join("three");
+    std::fs::create_dir_all(&three).unwrap();
+    for name in ["one", "two", "three"] {
+        std::fs::write(three.join(name), name).unwrap();
+    }
+    a.node.changers().remove("zstd");
+    let sent = a.node.send(b.node.peer_id(), vec![three.clone()], SendOptions::default());
+    let id = sent.await.unwrap();
+    std::fs::remove_file(three.join("three")).unwrap();
+    wait(&b.node, id, 30, "offer", |t| t.status == Status::AwaitingDecision).await;
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    let t = wait(&b.node, id, 30, "complete", done).await;
+    assert_eq!(t.files.iter().filter(|f| f.failed.is_some()).count(), 1);
+    changers.add(Arc::new(Keeper {
+        stops: Some(changers.clone()),
+        ..Keeper::default()
+    }));
+    until("it stopped", &|| changers.get("keeper").is_none()).await;
+    let keeper = Arc::new(Keeper::default());
+    changers.add(keeper.clone());
+    until("the two", &|| keeper.got.lock().unwrap().len() == 2).await;
 }

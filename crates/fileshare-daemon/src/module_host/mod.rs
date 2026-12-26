@@ -264,6 +264,7 @@ pub(crate) fn host(setup: &mut Setup, bundled: Option<PathBuf>) {
         fetched: Default::default(),
         helped: Mutex::default(),
     });
+    modules.expect_all();
     setup.transport(link::ThroughModules(modules.clone()));
     setup.discovery(Arc::new(link::ThroughModules(modules.clone())));
     setup.methods("module.", modules.clone());
@@ -296,6 +297,7 @@ impl Modules {
             why = why.or(Some("it wants more than you allowed. Add it again".into()));
         }
         let gets = why.is_none().then(|| choice.allows(&manifest));
+        self.expect(&manifest, gets.is_some().then_some(&choice));
         let chosen = Arc::new(RwLock::new(choice));
         let id = manifest.id.clone();
         let task = if let Some(allowed) = gets.clone() {
@@ -324,6 +326,14 @@ impl Modules {
             task,
         };
         self.all.lock().unwrap().insert(id, entry);
+    }
+
+    /// Whether a module gets files that arrive while it isn't running, or was
+    /// removed or can't be used.
+    fn expect(&self, manifest: &Manifest, choice: Option<&Choice>) {
+        let does = manifest.changes();
+        let gets = choice.is_some_and(|c| does.keep || does.after && c.always);
+        self.shared.changers.expect(&manifest.id, gets);
     }
 
     /// Whether the connections of module `id` go straight to other devices.
@@ -418,6 +428,7 @@ impl Modules {
         })?;
         if let Some(p) = self.all.lock().unwrap().get(id) {
             *p.chosen.write().unwrap() = now.clone();
+            self.expect(&p.manifest, p.gets.is_some().then_some(&now));
         }
         Ok(now)
     }
