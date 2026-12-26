@@ -2095,11 +2095,10 @@ impl Node {
             {
                 return None;
             }
-            let hs = t.sender_hashes(file, self.inner.store.as_ref())?;
-            if let Some(reason) = t.rec.failed.get(&file).filter(|_| hs.is_empty()) {
-                let reason = reason.clone();
-                return Some(Msg::FileFailed { id, file, reason });
-            }
+            let hs = t.sender_hashes(file, self.inner.store.as_ref());
+            let Some(hs) = hs.filter(|hs| !hs.is_empty() || !t.given_up(file)) else {
+                return t.unlisted(id, file);
+            };
             let s = start.min(hs.len() as u64) as usize;
             let e = (s + count.min(MAX_HASHES_PER_MSG) as usize).min(hs.len());
             Some(Msg::Hashes {
@@ -2109,8 +2108,16 @@ impl Node {
                 hashes: hs[s..e].to_vec(),
             })
         });
+        self.answer(ctx, id, reply);
+    }
+
+    /// What a device asks for of a transfer, if there is one and it's for them.
+    fn answer(&self, ctx: &SessCtx, id: TransferId, reply: Option<Option<Msg>>) {
         match reply {
             Some(Some(m)) => {
+                if let Msg::FileFailed { id, file, reason } = &m {
+                    self.fail_file(id, *file, reason.clone());
+                }
                 ctx.ctl.reply(m);
             }
             // Gone because we are shutting down: say nothing, the peer
@@ -2151,11 +2158,10 @@ impl Node {
             {
                 return None;
             }
-            let map = t.sender_chunk_map(file, self.inner.store.as_ref())?;
-            if let Some(reason) = t.rec.failed.get(&file).filter(|_| map.is_empty()) {
-                let reason = reason.clone();
-                return Some(Msg::FileFailed { id, file, reason });
-            }
+            let map = t.sender_chunk_map(file, self.inner.store.as_ref());
+            let Some(map) = map.filter(|m| !m.is_empty() || !t.given_up(file)) else {
+                return t.unlisted(id, file);
+            };
             let s = start.min(map.len() as u64) as usize;
             let e = (s + count.min(MAX_HASHES_PER_MSG) as usize).min(map.len());
             let chunks = map[s..e].iter().map(|&(_, len, h)| (len, h)).collect();
@@ -2166,20 +2172,7 @@ impl Node {
                 chunks,
             })
         });
-        match reply {
-            Some(Some(m)) => {
-                ctx.ctl.reply(m);
-            }
-            None if self.is_shut_down() => {}
-            None => {
-                ctx.ctl.reply(Msg::Error {
-                    id: Some(id),
-                    code: ErrorCode::UnknownTransfer,
-                    message: "unknown transfer".into(),
-                });
-            }
-            _ => {}
-        }
+        self.answer(ctx, id, reply);
     }
 
     fn on_chunk_map(
@@ -2353,12 +2346,8 @@ impl Node {
             {
                 return Ok(None);
             }
-            if let Some(reason) = t.rec.failed.get(&req.file) {
-                return Err(Msg::FileFailed {
-                    id: req.id,
-                    file: req.file,
-                    reason: reason.clone(),
-                });
+            if t.given_up(req.file) {
+                return t.unlisted(req.id, req.file).map_or(Ok(None), Err);
             }
             let f = req.file as usize;
             let Some((off, len, expect)) =
@@ -2392,12 +2381,8 @@ impl Node {
         match problem {
             None => Ok(Some((buf, offered, worth))),
             Some(reason) => {
-                self.fail_file(&req.id, req.file, reason.clone());
-                Err(Msg::FileFailed {
-                    id: req.id,
-                    file: req.file,
-                    reason,
-                })
+                self.fail_file(&req.id, req.file, reason);
+                Ok(None)
             }
         }
     }
@@ -2450,8 +2435,9 @@ impl Node {
         Some(st.transfers.get(&self.now(*id))?.map())
     }
 
-    /// Give up on one file of a transfer. Completes (or fails) the transfer
-    /// if nothing else is left.
+    /// Give up on one file of a transfer. Of a folder that disappears it's one
+    /// after the other: what follows from the first is done at once, for the
+    /// others together a little later (see [`Self::settle_failed`]).
     fn fail_file(&self, id: &TransferId, file: u32, reason: String) {
         {
             let mut st = self.inner.st.lock().unwrap();
@@ -2461,7 +2447,7 @@ impl Node {
             if t.rec.status.is_terminal()
                 || t.rec.status == Status::PartDone
                 || !t.rec.wants(file)
-                || t.rec.failed.contains_key(&file)
+                || t.given_up(file)
                 || t.rec
                     .finished
                     .get(file as usize)
@@ -2469,23 +2455,62 @@ impl Node {
             {
                 return;
             }
-            t.rec.failed.insert(file, reason.clone());
+            t.unsettled.insert(file, reason);
             t.open = None;
             t.inflight.retain(|(f, _), _| *f != file);
             t.hash_inflight.remove(&file);
             if let Some(Some(rf)) = t.files.get_mut(file as usize) {
                 rf.handle = None;
             }
+            if !t.settles_now() {
+                return;
+            }
+        }
+        self.settle_failed(id);
+    }
+
+    /// Save which files were given up on, and tell the user and the peer.
+    /// Completes (or fails) the transfer if nothing else is left.
+    fn settle_failed(&self, id: &TransferId) {
+        let message = {
+            let mut st = self.inner.st.lock().unwrap();
+            let Some(t) = st.transfers.get_mut(id) else {
+                return;
+            };
+            let which = std::mem::take(&mut t.unsettled);
+            t.open = None;
+            if t.rec.status.is_terminal() || t.rec.status == Status::PartDone {
+                return;
+            }
+            let Some(mut message) = which.values().next().cloned() else {
+                return;
+            };
+            if which.len() > 1 {
+                message = format!("{message} The same goes for {} more.", which.len() - 1);
+            }
+            let files = Vec::from_iter(which.keys().copied());
+            t.rec.failed.extend(which);
+            t.settled_at = Some(Instant::now());
             let done = t.settle();
             t.touch(self.inner.store.as_ref());
+            // Not before it's saved: we'd take it for sent after a crash.
+            if t.rec.role == Role::Sender {
+                let t = &st.transfers[id];
+                if let Some(s) = st.sessions(&t.rec.peer).first() {
+                    for m in files.iter().filter_map(|f| t.unlisted(*id, *f)) {
+                        s.ctl.send(m);
+                    }
+                }
+            }
             if done == Some(true) {
                 st.tell_end(id);
             }
-        }
+            message
+        };
         self.emit(Event::Warning {
             id: Some(*id),
             peer: None,
-            message: reason,
+            message,
         });
         self.emit_update(id);
     }
@@ -2526,12 +2551,14 @@ impl Node {
     }
 
     fn on_file_failed(&self, ctx: &SessCtx, id: TransferId, file: u32, reason: String) {
-        let ours = self.with_transfer(&ctx.peer, &id, |st, id| {
-            st.transfers
-                .get(&id)
-                .is_some_and(|t| t.rec.role == Role::Receiver)
+        // What's all here needs nothing more of them.
+        let misses = self.with_transfer(&ctx.peer, &id, |st, id| {
+            let t = &st.transfers[&id];
+            let rf = t.files.get(file as usize).and_then(|rf| rf.as_ref());
+            let all = rf.is_some_and(|rf| rf.hashes.is_some() && rf.bitmap.is_full());
+            t.rec.role == Role::Receiver && !all
         });
-        if ours == Some(true) {
+        if misses == Some(true) {
             self.fail_file(&id, file, reason);
             self.pump_peer(&ctx.peer);
         }
@@ -2644,7 +2671,11 @@ impl Node {
             }
             t.peer_acks = true;
             // It had arrived already when it couldn't be read here any more.
-            let arrived = bm.is_full() && t.rec.failed.remove(&file).is_some();
+            let full = bm.is_full();
+            if full {
+                t.unsettled.remove(&file);
+            }
+            let arrived = full && t.rec.failed.remove(&file).is_some();
             if arrived {
                 t.touch(self.inner.store.as_ref());
             }
@@ -2678,7 +2709,7 @@ impl Node {
                 return false;
             }
             let failed = matches!(t.rec.status, Status::Failed { .. });
-            let again = failed && c == Control::Resume && t.goes_on();
+            let again = c == Control::Resume && t.goes_on();
             let knows = matches!(
                 c,
                 Control::Cancel { .. }
@@ -2740,7 +2771,7 @@ impl Node {
                 });
             }
             let failed = matches!(t.rec.status, Status::Failed { .. });
-            let again = failed && t.goes_on();
+            let again = t.goes_on();
             if (t.rec.paused_remote != paused || again) && !t.rec.status.is_final() {
                 t.rec.paused_remote = paused;
                 if !paused {
@@ -3145,6 +3176,7 @@ impl Node {
         let mut peers_to_pump = HashSet::new();
         let mut ready = Vec::new();
         let mut more = Vec::new();
+        let mut failed = Vec::new();
         {
             let mut st = self.inner.st.lock().unwrap();
             let timeout = self.inner.cfg.request_timeout;
@@ -3196,6 +3228,9 @@ impl Node {
                 }
                 if t.untold {
                     more.push((t.rec.id, t.more()));
+                }
+                if !t.unsettled.is_empty() && t.settles_now() {
+                    failed.push(t.rec.id);
                 }
             }
             // Tell senders which chunks arrived (peers that understand it).
@@ -3251,6 +3286,9 @@ impl Node {
         }
         for (id, more) in more {
             self.emit_progress(id, more);
+        }
+        for id in failed {
+            self.settle_failed(&id);
         }
         self.update_holds();
         for id in ready {
@@ -3494,12 +3532,10 @@ impl Node {
                     manifest::hash_file_with(path, chunk, &progress)
                 })?),
             };
-            if !unread.is_empty() {
-                // But it does if all that was picked is out of reach.
-                if let Some(gone) = paths.iter().find(|p| !p.exists()) {
-                    let gone = gone.display();
-                    return Err(Error::NotFound(format!("{gone} (it was moved or deleted)")));
-                }
+            // But it does if all that was picked is out of reach.
+            if !unread.is_empty() && !paths.iter().any(|p| p.exists()) {
+                let gone = paths[0].display();
+                return Err(Error::NotFound(format!("{gone} (it was moved or deleted)")));
             }
             Ok((m, hashes, unread))
         });
@@ -5079,6 +5115,9 @@ struct Transfer {
     ready: usize,
     /// When that was done last.
     finished_at: Option<Instant>,
+    /// Files that failed since that was last saved and told.
+    unsettled: BTreeMap<u32, String>,
+    settled_at: Option<Instant>,
     /// Receiver: the files [`to_get`](Self::to_get), as long as that's what
     /// they are. Asking for each chunk would take long with many.
     open: Option<Vec<u32>>,
@@ -5196,6 +5235,8 @@ impl Transfer {
             bad: 0,
             ready: 0,
             finished_at: None,
+            unsettled: BTreeMap::new(),
+            settled_at: None,
             seek: Vec::new(),
             kept: HashSet::new(),
             wire_bytes: 0,
@@ -5531,7 +5572,7 @@ impl Transfer {
         let all = self.rec.accepted.iter().copied().filter(|&f| {
             let finished = self.rec.finished.get(f as usize);
             finished.is_some_and(|at| at.is_none())
-                && !self.rec.failed.contains_key(&f)
+                && !self.given_up(f)
                 && self.priority(f) != FilePriority::Skip
         });
         let mut all: Vec<_> = all.collect();
@@ -5681,11 +5722,34 @@ impl Transfer {
         self.hashes[fi].clone()
     }
 
+    /// Whether it won't come any more, even if that isn't settled yet.
+    fn given_up(&self, file: u32) -> bool {
+        self.rec.failed.contains_key(&file) || self.unsettled.contains_key(&file)
+    }
+
+    /// Whether files that failed are settled at once.
+    fn settles_now(&self) -> bool {
+        let at = self.settled_at;
+        at.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+    }
+
+    /// What to say of a file that can't be sent, or whose hashes there are
+    /// none of. Later, if it isn't settled yet.
+    fn unlisted(&self, id: TransferId, file: u32) -> Option<Msg> {
+        self.manifest.files.get(file as usize)?;
+        if self.unsettled.contains_key(&file) {
+            return None;
+        }
+        let reason = self.rec.failed.get(&file).cloned();
+        let reason = reason.unwrap_or_else(|| "What's in it was lost. Send it again.".into());
+        Some(Msg::FileFailed { id, file, reason })
+    }
+
     /// It's to be received, its hash is known, and it isn't there yet.
     fn misses(&self, file: u32, index: u64) -> bool {
         self.rec.role == Role::Receiver
             && self.rec.status == Status::Active
-            && !self.rec.failed.contains_key(&file)
+            && !self.given_up(file)
             && self.files.get(file as usize).is_some_and(|rf| {
                 let rf = rf.as_ref().filter(|rf| rf.hashes.is_some());
                 rf.is_some_and(|rf| index < rf.bitmap.len() && !rf.bitmap.get(index))
@@ -6067,10 +6131,7 @@ impl Transfer {
             return Ok(out);
         }
         let fi = file as usize;
-        if !self.rec.wants(file)
-            || self.rec.failed.contains_key(&file)
-            || fi >= self.manifest.files.len()
-        {
+        if !self.rec.wants(file) || self.given_up(file) || fi >= self.manifest.files.len() {
             return Ok(out);
         }
         let Some((off, expect_len_u32)) = self.chunk_span(fi, index) else {
@@ -6193,7 +6254,7 @@ impl Transfer {
         let ready = self.rec.accepted.iter().copied().filter(|&f| {
             let rf = &self.files[f as usize];
             self.rec.finished[f as usize].is_none()
-                && !self.rec.failed.contains_key(&f)
+                && !self.given_up(f)
                 && !self.checking.contains(&f)
                 && matches!(rf, Some(rf) if rf.hashes.is_some() && rf.bitmap.is_full())
         });
@@ -6413,22 +6474,28 @@ impl Transfer {
             Status::Active
         };
         self.rec.failed.clear();
+        self.unsettled.clear();
         self.open = None;
         self.bad = 0;
         self.hashes.iter_mut().for_each(|h| *h = None);
     }
 
-    /// Whether this goes on now that the peer does. If it only failed because
-    /// none of the files could be read there, they can be again.
+    /// The peer goes on: what it couldn't read before, it may read now. Says
+    /// whether there's more to do here because of that. A transfer failed only
+    /// for that reason goes on too.
     fn goes_on(&mut self) -> bool {
-        if !matches!(self.rec.status, Status::Failed { .. }) {
+        let failed = matches!(self.rec.status, Status::Failed { .. });
+        if self.rec.role == Role::Sender || !(failed || self.rec.status == Status::Active) {
+            return false;
+        }
+        if self.live_files().all(|f| self.unsettled.contains_key(&f)) {
+            self.retry();
             return true;
         }
-        let gone = self.rec.role == Role::Receiver && self.live_files().next().is_none();
-        if gone {
-            self.retry();
-        }
-        gone
+        let again = !self.unsettled.is_empty();
+        self.unsettled.clear();
+        self.open = None;
+        again
     }
 
     /// The user has had enough, and the peer has to know.

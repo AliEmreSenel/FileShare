@@ -255,6 +255,8 @@ enum Do {
     Metered(Who),
     /// The last file to send disappears, or is back.
     File,
+    /// All of them do.
+    Files,
     /// Nothing can be saved for the moment.
     DiskFull,
     /// The sender has got the next part ready.
@@ -516,7 +518,8 @@ impl Device {
         over.sort();
         over.dedup();
         let links: Vec<_> = st.sessions.values().flatten().map(|s| s.id).collect();
-        let ready: Vec<_> = st.preparing.values().map(|p| p.ready.is_some()).collect();
+        let ready = |p: &Prep| p.ready.as_ref().map(|r| r.rec.failed.clone());
+        let ready: Vec<_> = st.preparing.values().map(ready).collect();
         out += &format!(" over {over:?} links {links:?} next {ready:?}");
         if self.node.inner.policy.metered() {
             out += " metered";
@@ -556,7 +559,7 @@ impl Device {
             unreported.sort();
             let bits = |b: &Option<Bitmap>| b.as_ref().map(|b| b.ones().collect::<Vec<_>>());
             out += &format!(
-                " held {} told {} {} inflight {inflight:?} {asked:?} again {} checking {:?} unreported {unreported:?} sent {:?} acks {} {:?}",
+                " held {} told {} {} inflight {inflight:?} {asked:?} again {} checking {:?} unreported {unreported:?} sent {:?} acks {} {:?} unsettled {:?} {}",
                 t.held,
                 t.last_progress.is_some_and(|p| p.elapsed() < TELL_EVERY),
                 t.untold,
@@ -565,6 +568,8 @@ impl Device {
                 t.sent.iter().map(bits).collect::<Vec<_>>(),
                 t.peer_acks,
                 t.acked.iter().map(bits).collect::<Vec<_>>(),
+                t.unsettled,
+                t.settles_now(),
             );
             for f in t.files.iter().flatten() {
                 let ones: Vec<_> = f.bitmap.ones().collect();
@@ -772,8 +777,8 @@ impl World {
     fn restart(&mut self) {
         let _in = self.rt.enter();
         let _ = std::fs::remove_dir_all(self.dir.join("to"));
-        if self.gone() {
-            self.happen(Do::File);
+        for (f, size) in self.sizes.iter().enumerate() {
+            std::fs::write(self.dir.join(format!("from/{f}")), content(f, *size)).unwrap();
         }
         let (parts, first) = (self.parts, self.first.clone());
         self.from = Device::new(&self.from.id, parts, self.dir.join("from"), first);
@@ -989,6 +994,16 @@ impl World {
                     false => std::fs::remove_file(path).unwrap(),
                 }
             }
+            Do::Files => {
+                let gone = self.gone();
+                for (f, size) in self.sizes.iter().enumerate() {
+                    let path = self.dir.join(format!("from/{f}"));
+                    match gone {
+                        true => std::fs::write(path, content(f, *size)).unwrap(),
+                        false => std::fs::remove_file(path).unwrap(),
+                    }
+                }
+            }
             Do::DiskFull => {
                 let node = &self.to.node;
                 node.pause_with_reason(node.now(id), "full".into())
@@ -1050,7 +1065,7 @@ impl World {
             Do::Retry(who) => is(who, &|v| matches!(v.status, Status::Failed { .. })),
             Do::Remove(who) => is(who, &ended),
             Do::DiskFull => is(To, &|v| v.status == Status::Active),
-            Do::Crash(_) | Do::Metered(_) | Do::File => true,
+            Do::Crash(_) | Do::Metered(_) | Do::File | Do::Files => true,
             _ => unreachable!(),
         }));
         out
@@ -1623,6 +1638,17 @@ fn one_after_the_other() {
     explore_parts(&[0, SMALL], &[Accept, File, Retry(From), Retry(To)]);
     let what = [Accept, Cancel(From), Cancel(To)];
     explore_over(true, true, &[SMALL, 0], &what);
+}
+
+/// Files can't be read any more, one or all of them, and a device dies.
+#[test]
+#[ignore = "see formal/check.sh"]
+fn unreadable_and_dying() {
+    use Do::*;
+    explore_parts(&[0, SMALL], &[Accept, File, Crash(From)]);
+    explore(&[SMALL], &[Accept, Files, Crash(From)]);
+    explore(&[SMALL, SMALL], &[Accept, Files, Crash(From)]);
+    explore(&[SMALL, SMALL], &[Accept, Files, Crash(To)]);
 }
 
 /// Over two connections, where one's messages overtake the other's.
