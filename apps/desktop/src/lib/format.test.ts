@@ -151,6 +151,9 @@ describe('transferStatus', () => {
     const s = transferStatus(t);
     expect(s.label).toBe('Preparing');
     expect(s.reason).toContain('25% of 2.00 KB · file 2 of 3: b.mov');
+    // Unless it waits for one that isn't there.
+    const waits = transferStatus({ ...t, paused_local: true, paused_reason: 'In /x, b.mov was moved.' });
+    expect(waits).toMatchObject({ label: 'Paused', isPaused: true, reason: 'In /x, b.mov was moved.' });
     expect(hashingPct({ bytes_done: 0, bytes_total: 0, files_done: 0, files_total: 0, current: null })).toBe(100);
   });
 

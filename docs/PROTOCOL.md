@@ -92,7 +92,8 @@ per direction, and any AEAD failure closes the session.
 
 Messages are postcard-encoded `wire::Msg`: Hello, Offer, OfferReply,
 GetHashes, Hashes, Request, Chunk, Control, Resume, Done, Error, Ping,
-Pong, FileFailed, Profile, ChunkZ, Have, GetChunkMap, ChunkMap and Packed.
+Pong, FileFailed, Profile, ChunkZ, Have, GetChunkMap, ChunkMap, Packed,
+Signal and Later.
 Both ends keep to the same bounds, and one that doesn't loses the session:
 
 * A message is at most 2 MiB. The list of files of a transfer goes in one, so
@@ -235,17 +236,33 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
   side, and a retry on the failed side resumes both. A failed transfer still
   hears the other side's cancels and pauses. Older peers get a plain pause.
 * **Source changes.** The sender re-hashes every chunk it reads. If a
-  source file was deleted or no longer matches what was offered, the sender gives up on that file alone and sends
-  `FileFailed { id, file, reason }` (again for every later request for it).
-  The receiver stops asking for that file, discards its partial data and
-  finishes the others. Nothing unverified is ever written to the
-  destination. The transfer ends `Completed` if any file arrived, or
+  source file no longer matches what was offered, the sender gives up on that
+  file alone and sends `FileFailed { id, file, reason }` (again for every later
+  request for it). The receiver stops asking for that file, discards its
+  partial data and finishes the others. Nothing unverified is ever written to
+  the destination. The transfer ends `Completed` if any file arrived, or
   `Failed` if none could (partial data is then kept, so a retry after the
   file is restored resumes). A retry at the sender is enough: the receiver
-  goes on when it hears of it. For anything else that keeps a file from being
-  read (the drive or network share it's on is gone, a read error), the sender
-  pauses, looks every 10 seconds whether it can be read again, and then goes
-  on. If its user resumes before that, only what still can't be read is given
+  goes on when it hears of it.
+* **Missing files.** What can't be read for now is waited for, and nobody gives
+  up on it before the sender's user, who is told what it is:
+  * If all of the files may be away (the drive or network share they're on is
+    gone, a read error), the sender pauses.
+  * If it's only one file (it was moved or deleted, nobody may read it, another
+    program is using it), the others come first. The sender answers a request
+    for it with `Later { id, file }`, and the receiver asks for all others. Once
+    it has those, it says `Later` itself. Then the sender pauses, or, if it
+    isn't waiting for any file by now, says `Resume`. After a `Later` of its own
+    and a `Resume`, the receiver asks for those files again. If it wants
+    another one while the sender waits, it says `Later` for that one, and the
+    sender goes on. Only peers that
+    list `later` are told that: others get `FileFailed` at once. So do all if
+    the transfer is in parts, where the next part would have to wait.
+  * While the files of a send are still being read, before it's offered, it
+    waits in the same way.
+
+  The sender looks every 10 seconds whether it can read them again, and then
+  goes on. If its user resumes before that, what still can't be read is given
   up on.
 * **Dedup.** The receiver knows every chunk's hash before it asks for
   it. A chunk identical to one it already stored (in any file of the

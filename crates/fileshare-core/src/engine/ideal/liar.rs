@@ -257,6 +257,7 @@ fn about(id: TransferId, digest: Hash, files: &[Vec<u8>], cdc: bool) -> Vec<Msg>
     }
     out.push(Msg::Done { id });
     for file in [0, 1, many] {
+        out.push(Msg::Later { id, file });
         out.push(Msg::FileFailed {
             id,
             file,

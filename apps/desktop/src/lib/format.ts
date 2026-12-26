@@ -257,7 +257,7 @@ export function describeFiles(t: TransferSummary): string {
 export function transferStatus(t: TransferSummary): StatusInfo {
   const base = getStatusInfo(t.status, t.paused_local, t.paused_remote);
   if (base.isTerminal) return base;
-  if (t.preparing) {
+  if (t.preparing && !t.paused_local) {
     return {
       label: 'Preparing',
       tone: 'accent',
@@ -291,7 +291,7 @@ export function transferStatus(t: TransferSummary): StatusInfo {
         t.role === 'Receiver'
           ? {
               label: `${who} can't send files`,
-              reason: `${who} can't read the files right now (for example, a drive isn't connected). It continues once they fix it and resume.`,
+              reason: `${who} can't read some of the files right now (for example, a drive isn't connected). It continues once that's over, or if they go on without those.`,
             }
           : {
               label: `${who} can't save files`,

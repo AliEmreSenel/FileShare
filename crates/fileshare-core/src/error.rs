@@ -1,4 +1,5 @@
 use std::io;
+use std::path::PathBuf;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -6,9 +7,9 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub enum Error {
     #[error("File error: {0}")]
     Io(#[from] io::Error),
-    /// A file that was to be sent.
-    #[error("{0} can't be read: {1}")]
-    Unreadable(String, io::Error),
+    /// Something that was to be sent.
+    #[error("{}", crate::manifest::unreadable_at(.0, .1))]
+    Unreadable(PathBuf, io::Error),
     #[error("malformed message: {0}")]
     Malformed(String),
     #[error("protocol violation: {0}")]

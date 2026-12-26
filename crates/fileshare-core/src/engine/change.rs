@@ -362,6 +362,7 @@ impl Node {
             "profile",
             "have",
             "signals",
+            "later",
             FEATURE_CDC,
         ];
         let mut features = ours.map(String::from).to_vec();
@@ -684,11 +685,11 @@ impl Node {
         let store = self.inner.store.as_ref();
         let mut about = About::of(&t.manifest, Role::Receiver, t.rec.peer);
         let keepers: Vec<_> = who.iter().filter(|c| c.does().keep).cloned().collect();
+        let (keeps, chunk) = (!keepers.is_empty(), t.manifest.chunk_size as u64);
         let finished = t.rec.finished.iter().enumerate();
         let mut files: Vec<_> = finished
             .filter_map(|(i, at)| {
                 let at = at.clone()?;
-                let keeps = !keepers.is_empty();
                 let chunks = keeps.then(|| t.made_of(i as u32, store));
                 Some((i, at, chunks.unwrap_or_default()))
             })
@@ -698,7 +699,17 @@ impl Node {
         tokio::spawn(async move {
             // It may be a while since they came.
             let there = tokio::task::spawn_blocking(move || {
-                files.retain(|(_, at, _)| at.exists());
+                files.retain_mut(|(_, at, chunks)| {
+                    let Ok(size) = std::fs::metadata(&at).map(|m| m.len()) else {
+                        return false;
+                    };
+                    // Nobody has asked for the hash of a file's only chunk.
+                    let one = keeps && chunks.is_empty() && size > 0 && size <= chunk;
+                    if let Some(data) = one.then(|| std::fs::read(&at).ok()).flatten() {
+                        chunks.push((0, data.len() as u32, chunk_hash(&data)));
+                    }
+                    true
+                });
                 files
             });
             let Ok(there) = there.await else { return };

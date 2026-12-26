@@ -1,19 +1,34 @@
-//! Files that can't be saved for a reason that's about nothing else: a name too
-//! long for the disk, say. They're put aside until all others are there, and
-//! tried once more. Then their user is asked, as someone may do something about
-//! it. If more parts follow, they do without waiting for that.
+//! Files that can't be saved, or read, for a reason that's about nothing else: a
+//! name too long for the disk, say, or it was moved. They're put aside until all
+//! others are there, and tried once more. Then their user is asked, as someone
+//! may do something about it. If more parts follow, they do without waiting for
+//! that.
 
 use super::*;
 use std::io::ErrorKind;
 
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Aside {
-    /// And why.
+    /// Receiver: those that can't be saved, and why.
     pub which: BTreeMap<u32, String>,
+    /// Sender: those that can't be read, from which chunk on, and why. The
+    /// receiver knows.
+    pub unread: BTreeMap<u32, (u64, String)>,
+    /// Receiver: the same, as the sender says.
+    pub theirs: BTreeSet<u32>,
+    /// It was told that nothing else is left.
+    pub said: bool,
     /// Those that the user knows of, and wanted to be tried once more.
     pub told: BTreeSet<u32>,
     /// All others are there, and these are being tried.
     pub last: bool,
+}
+
+impl Aside {
+    /// Sender: those that its user knows of, and that it's paused for.
+    pub fn told_unread(&self) -> impl Iterator<Item = (&u32, &(u64, String))> {
+        self.unread.iter().filter(|(f, _)| self.told.contains(f))
+    }
 }
 
 impl Transfer {
@@ -59,20 +74,23 @@ impl Transfer {
         }
     }
 
-    /// Nothing else is left to do.
-    pub(super) fn only_aside(&self) -> bool {
+    /// Nothing but these is left to do.
+    fn only(&self, these: impl Fn(u32) -> bool) -> bool {
         let done = |f: u32| {
             self.rec.finished[f as usize].is_some()
                 || self.priority(f) == FilePriority::Skip
                 || self.aside.which.contains_key(&f)
         };
-        !self.aside.which.is_empty()
-            && self.rec.status == Status::Active
+        self.rec.status == Status::Active
             && !self.rec.paused_local
             && self.folder == Folder::There
             && !self.finishing
             && self.unsettled.is_empty()
-            && self.live_files().all(done)
+            && self.live_files().all(|f| done(f) || these(f))
+    }
+
+    pub(super) fn only_aside(&self) -> bool {
+        !self.aside.which.is_empty() && self.only(|_| false)
     }
 
     /// All else is there: try these once more.
@@ -102,6 +120,92 @@ impl Transfer {
         Some(Stop::Pause(format!(
             "{why} Paused: resume to try once more, and to go on without what still can't be."
         )))
+    }
+
+    /// Sender: a file can't be read, and it may be over later. What to say.
+    /// Nothing if its user knows, and wants to go on without it.
+    pub(super) fn not_read(&mut self, file: u32, index: u64, why: String) -> Option<Msg> {
+        if self.aside.told.contains(&file) {
+            return None;
+        }
+        self.aside.unread.insert(file, (index, why));
+        let id = self.rec.id;
+        Some(Msg::Later { id, file })
+    }
+
+    /// Receiver: the sender can't read that one for now.
+    pub(super) fn later(&mut self, file: u32) {
+        self.aside.theirs.insert(file);
+        self.open = None;
+        self.inflight.retain(|(f, _), _| *f != file);
+        self.hash_inflight.remove(&file);
+    }
+
+    /// Sender: those that can't be read, for one who may not know it.
+    pub(super) fn not_now(&self) -> impl Iterator<Item = Msg> + '_ {
+        let id = self.rec.id;
+        let unread = self.aside.told_unread();
+        unread.map(move |(&file, _)| Msg::Later { id, file })
+    }
+
+    /// Sender: it's paused for others only, and this one could be sent.
+    pub(super) fn waits_without(&self, file: u32) -> bool {
+        let Aside { unread, .. } = &self.aside;
+        self.rec.paused_reason.is_some()
+            && self.aside.told_unread().next().is_some()
+            && !unread.contains_key(&file)
+    }
+
+    /// Receiver: the sender waits for files it can't read. If one is wanted (by
+    /// now) that isn't one of those, it has to know.
+    pub(super) fn wants_another(&self) -> Option<Msg> {
+        if self.rec.role != Role::Receiver || self.rec.status != Status::Active {
+            return None;
+        }
+        let here = |f: u32| self.files[f as usize].as_ref();
+        let more = |f: &u32| here(*f).is_none_or(|rf| !rf.bitmap.is_full());
+        let file = self.to_get().into_iter().find(more)?;
+        let id = self.rec.id;
+        (!self.local_paused()).then_some(Msg::Later { id, file })
+    }
+
+    /// Receiver: if only those are left the sender has to know, once.
+    pub(super) fn only_theirs(&mut self) -> Option<Msg> {
+        let Aside { theirs, said, .. } = &self.aside;
+        if theirs.is_empty() || *said || self.local_paused() || self.rec.paused_remote {
+            return None;
+        }
+        if !self.only(|f| theirs.contains(&f)) {
+            return None;
+        }
+        let (id, file) = (self.rec.id, *theirs.first()?);
+        self.aside.said = true;
+        Some(Msg::Later { id, file })
+    }
+
+    /// Sender: they have all but those that can't be read. What to tell its
+    /// user, unless they only have to ask once more.
+    pub(super) fn only_unread(&mut self) -> Option<String> {
+        let Aside { unread, told, .. } = &mut self.aside;
+        let new = unread.iter().filter(|(f, _)| !told.contains(f));
+        let new: BTreeMap<u32, String> = new.map(|(f, (_, why))| (*f, why.clone())).collect();
+        let (f, why) = new.first_key_value()?;
+        if self.manifest.part.is_some() {
+            unread.clear();
+            let new = new
+                .into_iter()
+                .map(|(f, why)| (f, manifest::not_sent(&why)));
+            self.unsettled.extend(new);
+            return None;
+        }
+        let dir = self.rec.sources[*f as usize].parent()?.display();
+        let more = match new.len() {
+            1 => String::new(),
+            n => format!(" The same goes for {} more.", n - 1),
+        };
+        let why = format!("In {dir}, {why}.{more} Paused: it goes on by itself once that's over. Resume to go on without what can't be read.");
+        *told = new.into_keys().collect();
+        Some(why)
     }
 
     /// For the sender: what will never be there, though all of it was sent.

@@ -757,8 +757,8 @@ async fn unwritable(folder: &str) {
     check_received(&b, &files);
 }
 
-/// One file that can't be read, or not be saved, holds up none of the others, and
-/// both users learn which it is. If it can't be saved, they're asked first.
+/// One file that can't be read, or not be saved, holds up none of the others.
+/// Whose it is gets asked, and then both users learn which it is.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_bad_file_holds_up_no_others() {
@@ -767,7 +767,7 @@ async fn one_bad_file_holds_up_no_others() {
         let files = p.node.transfer(id).unwrap().files;
         files.into_iter().filter_map(|f| f.failed).collect()
     };
-    for (saved, helped) in [(false, false), (true, false), (true, true)] {
+    for (saved, helped) in [(false, false), (false, true), (true, false), (true, true)] {
         let (_n, _d, a, b, src, mut files) = setup(&[("a", 9000), ("z", 300_000)]).await;
         let (from, to) = (src.join("sub/b"), b.dir.join("downloads/set/sub"));
         std::fs::create_dir(src.join("sub")).unwrap();
@@ -783,17 +783,30 @@ async fn one_bad_file_holds_up_no_others() {
             }
         }
         b.node.accept(id, AcceptOptions::default()).unwrap();
-        if saved {
-            let asks = |t: &TransferSummary| t.paused_reason.is_some();
-            let t = wait(&b.node, id, 20, "a question", asks).await;
-            let why = t.paused_reason.unwrap();
-            assert!(why.contains("\"set/sub/b\" can't be saved here"), "{why}");
-            check_received(&b, &files);
-            if helped {
-                std::fs::remove_file(&to).unwrap();
-                files.push(("set/sub/b".into(), noise(70_000, 7)));
+        let asks = |t: &TransferSummary| t.paused_reason.is_some();
+        let whose = if saved { &b } else { &a };
+        let t = wait(&whose.node, id, 20, "a question", asks).await;
+        let why = t.paused_reason.unwrap();
+        let is = match saved {
+            true => why.contains("\"set/sub/b\" can't be saved here"),
+            false => why.contains("b can't be read") && why.contains(src.to_str().unwrap()),
+        };
+        assert!(is, "{why}");
+        check_received(&b, &files);
+        assert_eq!(b.node.transfer(&id).unwrap().status, Status::Active);
+        if helped {
+            match saved {
+                true => std::fs::remove_file(&to).unwrap(),
+                false => {
+                    let open = std::fs::Permissions::from_mode(0o644);
+                    std::fs::set_permissions(&from, open).unwrap()
+                }
             }
-            b.node.resume(id).unwrap();
+            files.push(("set/sub/b".into(), noise(70_000, 7)));
+        }
+        // If it can be read again, that's seen.
+        if saved || !helped {
+            whose.node.resume(id).unwrap();
         }
         let done = |t: &TransferSummary| t.status == Status::Completed;
         for p in [&a, &b] {
@@ -802,7 +815,7 @@ async fn one_bad_file_holds_up_no_others() {
             assert_eq!(why.len(), usize::from(!helped), "{why:?}");
             let is = |why: &String| match saved {
                 true => why.contains("a file where its folder belongs"),
-                false => why.contains("can't be read on the sending device"),
+                false => why.contains("On the sending device, b can't be read"),
             };
             assert!(why.iter().all(is), "{why:?}");
         }
@@ -1094,10 +1107,14 @@ async fn a_send_still_being_prepared_starts_over_after_a_restart() {
     check_received(&b, &files);
 }
 
-/// What a send that starts over doesn't find any more is named, and can be
-/// sent once it's back.
+fn waits(t: &TransferSummary) -> bool {
+    t.status == Status::Offered && t.paused_local && t.paused_reason.is_some()
+}
+
+/// A send that starts over waits for what isn't there any more, says what that
+/// is, and goes on once it's back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn files_that_are_gone_after_a_restart_are_named() {
+async fn files_that_are_gone_after_a_restart_are_waited_for() {
     let (net, disc, mut a, b, src, files) = setup(&[("one.bin", 3_000_000)]).await;
     let sent = a
         .node
@@ -1106,25 +1123,21 @@ async fn files_that_are_gone_after_a_restart_are_named() {
     a.node.shutdown();
     let away = src.with_file_name("away");
     std::fs::rename(&src, &away).unwrap();
-    a.restart(&net, &disc).await;
-    let failed = |t: &TransferSummary| matches!(t.status, Status::Failed { .. });
-    let t = wait(&a.node, id, 30, "failed", failed).await;
-    let name = src.file_name().unwrap().to_str().unwrap();
-    assert_eq!(t.files[0].path, name);
-    let Status::Failed { reason } = t.status else {
-        unreachable!()
-    };
-    assert!(
-        reason.contains(name) && !reason.contains("os error"),
-        "{reason}"
-    );
     // The user may not have looked by then.
-    a.restart(&net, &disc).await;
-    let t = a.node.transfer(&id).unwrap();
-    assert_eq!(t.status, Status::Failed { reason });
-    assert_eq!(t.files[0].path, name);
+    for _ in 0..2 {
+        a.restart(&net, &disc).await;
+        let t = wait(&a.node, id, 30, "a reason", waits).await;
+        let name = src.file_name().unwrap().to_str().unwrap();
+        assert_eq!(t.files[0].path, name);
+        assert!(t.preparing.is_some());
+        let why = t.paused_reason.unwrap();
+        assert!(why.contains(name) && !why.contains("os error"), "{why}");
+        assert!(why.contains("by itself") && !why.contains("esume"), "{why}");
+    }
+    // Nothing would be left without it.
+    a.node.resume(id).unwrap();
+    wait(&a.node, id, 30, "the same", waits).await;
     std::fs::rename(&away, &src).unwrap();
-    a.node.retry(id).unwrap();
     let asked = |t: &TransferSummary| t.status == Status::AwaitingDecision;
     wait(&b.node, id, 30, "offered", asked).await;
     b.node.accept(id, AcceptOptions::default()).unwrap();
@@ -1133,55 +1146,47 @@ async fn files_that_are_gone_after_a_restart_are_named() {
     check_received(&b, &files);
 }
 
-/// A file that can't be read while preparing fails the send with a reason
-/// that names it; retrying once it's readable sends it.
+/// If one of the files can't be read while they're prepared, that waits: until it
+/// can be, or its user wants to send the others.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_unreadable_file_fails_preparing_with_a_clear_reason() {
+async fn preparing_waits_for_a_file_that_cant_be_read() {
     use std::os::unix::fs::PermissionsExt;
-    let (_n, _d, a, b, src, files) = setup(&[("ok.bin", 1000), ("locked.bin", 1000)]).await;
-    let locked = src.join("locked.bin");
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-    if std::fs::File::open(&locked).is_ok() {
-        return; // running as root: permissions don't apply
-    }
-    let id = a
-        .node
-        .start_send(b.node.peer_id(), vec![src.clone()], SendOptions::default())
-        .await
-        .unwrap();
-    let t = wait(&a.node, id, 10, "failed", |t| t.status.is_terminal()).await;
-    let Status::Failed { reason } = &t.status else {
-        panic!("{:?}", t.status)
-    };
-    assert!(
-        reason.contains("isn't allowed to read")
-            && reason.contains("locked.bin")
-            && reason.contains("nothing was sent"),
-        "{reason}"
-    );
-    assert_eq!(pending_sends(&a), 1, "until the user has seen it");
-
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let mut ev = b.node.subscribe();
-    a.node.retry(id).unwrap();
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            if let Ok(Event::OfferReceived { transfer }) = ev.recv().await {
-                if transfer.id == id {
-                    return;
-                }
-            }
+    for goes_on in [false, true] {
+        let sizes = [("locked.bin", 1000), ("ok.bin", 1000)];
+        let (_n, _d, a, b, src, mut files) = setup(&sizes).await;
+        let locked = src.join("locked.bin");
+        let set = |mode| std::fs::set_permissions(&locked, PermissionsExt::from_mode(mode));
+        set(0).unwrap();
+        if std::fs::File::open(&locked).is_ok() {
+            return; // running as root: permissions don't apply
         }
-    })
-    .await
-    .expect("offer not received after retry");
-    b.node.accept(id, AcceptOptions::default()).unwrap();
-    wait(&b.node, id, 20, "complete", |t| {
-        t.status == Status::Completed
-    })
-    .await;
-    check_received(&b, &files);
+        let sent = a
+            .node
+            .start_send(b.node.peer_id(), vec![src.clone()], SendOptions::default());
+        let id = sent.await.unwrap();
+        let t = wait(&a.node, id, 10, "a reason", waits).await;
+        let why = t.paused_reason.unwrap();
+        let says = ["locked.bin", "can't be read", "Nothing was sent", "Resume"];
+        assert!(says.iter().all(|part| why.contains(part)), "{why}");
+        assert_eq!(pending_sends(&a), 1, "also after a restart");
+        if goes_on {
+            a.node.resume(id).unwrap();
+            files.remove(0);
+        } else {
+            set(0o644).unwrap();
+        }
+        let asked = |t: &TransferSummary| t.status == Status::AwaitingDecision;
+        wait(&b.node, id, 30, "offered", asked).await;
+        b.node.accept(id, AcceptOptions::default()).unwrap();
+        let done = |t: &TransferSummary| t.status == Status::Completed;
+        for p in [&a, &b] {
+            let t = wait(&p.node, id, 20, "complete", done).await;
+            let failed = t.files.iter().filter(|f| f.failed.is_some());
+            assert_eq!(failed.count(), usize::from(goes_on));
+        }
+        check_received(&b, &files);
+    }
 }
 
 // -- Activity monitor --------------------------------------------------------

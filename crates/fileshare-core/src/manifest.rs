@@ -97,6 +97,16 @@ pub struct FileEntry {
     pub mime: Option<String>,
 }
 
+/// Instead of a root: this file couldn't be read when it was offered. It's
+/// listed for the receiver to know of it.
+const UNREAD: Hash = [0; 32];
+
+impl FileEntry {
+    pub fn is_unread(&self) -> bool {
+        self.root == UNREAD
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub version: u16,
@@ -455,20 +465,6 @@ pub fn validate_rel_path(p: &str) -> Result<()> {
     Ok(())
 }
 
-/// Why a file that was picked can't be sent.
-pub(crate) fn not_sendable(path: &Path, e: std::io::Error) -> Error {
-    let path = path.display();
-    match e.kind() {
-        std::io::ErrorKind::NotFound => {
-            Error::NotFound(format!("{path} (it was moved or deleted)"))
-        }
-        std::io::ErrorKind::PermissionDenied => {
-            Error::Other(format!("FileShare isn't allowed to read {path}."))
-        }
-        _ => Error::Other(format!("{path} can't be read: {e}")),
-    }
-}
-
 /// Join a validated relative path onto `base`.
 pub fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
     validate_rel_path(rel)?;
@@ -510,7 +506,7 @@ impl Manifest {
         &mut self,
         sources: &[SourceFile],
         progress: &HashProgress,
-        mut unread: Option<(&mut BTreeMap<u32, String>, &[PathBuf])>,
+        mut unread: Option<(&mut BTreeMap<u32, String>, &[PathBuf], bool)>,
         hash: impl Fn(&Path, &Metadata) -> Result<(u64, Hash, H)> + Sync,
     ) -> Result<Vec<H>> {
         self.files.reserve(sources.len());
@@ -535,21 +531,24 @@ impl Manifest {
             let read: Vec<_> = groups.flat_map(|group| at_once(group, read)).collect();
             some.into_iter().zip(read)
         });
-        let itself = |picked: &[PathBuf], path: &Path, e: &std::io::Error| {
+        let itself = |picked: &[PathBuf], anyway: bool, path: &Path, e: &std::io::Error| {
             let place = picked.iter().find(|p| path.starts_with(p));
-            Unread::of(place.map_or(Path::new(""), |p| p), path, e) == Unread::Itself
+            Unread::of(place.map_or(Path::new(""), |p| p), path, e).passes(anyway)
         };
         for ((s, meta), read) in found {
             let meta = meta.ok();
             let (size, root, hashes) = match (read, &mut unread) {
                 (Ok(read), _) => read,
-                (Err(Error::Io(e)), Some((unread, picked))) if itself(picked, &s.path, &e) => {
-                    unread.insert(self.files.len() as u32, unreadable(&s.path, &e));
+                (Err(Error::Io(e)), Some((unread, picked, anyway)))
+                    if itself(picked, *anyway, &s.path, &e) =>
+                {
+                    let why = not_sent(&unreadable(&s.path, &e));
+                    unread.insert(self.files.len() as u32, why);
                     // One without content would need nothing, and be complete.
                     let size = meta.as_ref().map_or(1, |m| m.len().max(1));
-                    (size, Hash::default(), H::default())
+                    (size, UNREAD, H::default())
                 }
-                (Err(Error::Io(e)), _) => return Err(Error::Unreadable(s.rel.clone(), e)),
+                (Err(Error::Io(e)), _) => return Err(Error::Unreadable(s.path.clone(), e)),
                 (Err(e), _) => return Err(e),
             };
             #[cfg(unix)]
@@ -587,23 +586,35 @@ pub fn open(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
 }
 
-/// Why a file can't be sent, for the receiver too.
+/// For both users.
+pub fn not_sent(why: &str) -> String {
+    format!("On the sending device, {why}, so it can't be sent.")
+}
+
+/// Also where that is, for whoever can do something about it.
+pub fn unreadable_at(path: &Path, e: &std::io::Error) -> String {
+    let why = unreadable(path, e);
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => format!("In {}, {why}", dir.display()),
+        _ => why,
+    }
+}
+
+/// Why a file can't be read.
 pub fn unreadable(path: &Path, e: &std::io::Error) -> String {
     let name = path.file_name().unwrap_or(path.as_os_str());
     let name = name.to_string_lossy();
     match e.kind() {
         std::io::ErrorKind::NotFound => {
-            format!("{name} was moved or deleted on the sending device, so it can't be sent.")
+            format!("{name} was moved or deleted")
         }
         _ if in_use(e) => {
-            format!(
-                "{name} is in use by another program on the sending device, so it can't be sent."
-            )
+            format!("{name} is in use by another program")
         }
         _ if path.is_dir() => {
-            format!("The files in {name} can't be read on the sending device, so none of them can be sent.")
+            format!("the files in {name} can't be read")
         }
-        _ => format!("{name} can't be read on the sending device: {e}."),
+        _ => format!("{name} can't be read ({e})"),
     }
 }
 

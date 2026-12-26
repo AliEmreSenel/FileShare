@@ -86,9 +86,19 @@ pub(super) struct Found {
     pub moved: Vec<u32>,
 }
 
+/// What a file is called until it has its place. All parts of a transfer have
+/// the same folder: what's still written for one can't get into another's file.
+pub(super) fn part_name(nth: u32, file: u32) -> String {
+    match nth {
+        0 => format!("{file}.part"),
+        _ => format!("{nth}-{file}.part"),
+    }
+}
+
 impl Found {
-    /// Also whether these are still in their places.
-    pub fn at(staging: &Path, placed: Vec<(u32, PathBuf)>) -> Self {
+    /// What's there of the `nth` part, and whether these are still in their
+    /// places.
+    pub fn at((staging, nth): (&Path, u32), placed: Vec<(u32, PathBuf)>) -> Self {
         #[cfg(all(test, target_os = "linux"))]
         super::disk::waits();
         let within = || staging.parent().is_some_and(|dir| dir.exists());
@@ -99,7 +109,11 @@ impl Found {
             all.map(|e| Ok(e?.file_name()))
                 .collect::<io::Result<Vec<_>>>()
         });
-        let part = |name: &str| name.strip_suffix(".part")?.parse::<u32>().ok();
+        let part = |name: &str| {
+            let file = name.strip_suffix(".part")?.rsplit('-').next()?;
+            let file = file.parse::<u32>().ok()?;
+            (part_name(nth, file) == name).then_some(file)
+        };
         match all {
             Err(_) => Self {
                 within: within(),

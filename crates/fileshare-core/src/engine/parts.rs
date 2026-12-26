@@ -44,6 +44,8 @@ pub(super) struct Ahead {
     all: (u64, u64),
     /// What was come across that isn't sent.
     pub passed: Passed,
+    /// The user doesn't want to wait for what can't be read right now.
+    pub anyway: bool,
 }
 
 impl Ahead {
@@ -214,7 +216,7 @@ impl Transfer {
 
     /// It has nothing more to do itself, and is paused only because the next part
     /// can't be prepared.
-    fn waits_for_next(&self) -> bool {
+    pub(super) fn waits_for_next(&self) -> bool {
         self.rec.status == Status::PartDone && self.rec.paused_reason.is_some()
     }
 
@@ -290,33 +292,37 @@ impl State {
     }
 
     /// Parts that are to be prepared: not for the parts of one that's over, and
-    /// those that are being prepared for one are let go.
-    fn parts_due(&mut self) -> (Vec<PendingSend>, Vec<TransferId>) {
+    /// those that are being prepared for one are let go. Also whether they're
+    /// saved already.
+    fn parts_due(&mut self) -> (Vec<PendingSend>, Vec<(TransferId, bool)>) {
         let ours = self
             .transfers
             .going()
             .filter(|t| t.rec.role == Role::Sender);
         let due = ours.filter(|t| matches!(t.rec.status, Status::Active | Status::PartDone));
         let due: Vec<_> = due
-            .filter_map(|t| Some((t.prepares(), t.rec.next.clone()?)))
+            .filter_map(|t| Some((t.prepares(), t.rec.next.clone()?, t.anyway)))
             .collect();
-        let going: HashSet<_> = due.iter().map(|(_, next)| next.id).collect();
+        let going: HashSet<_> = due.iter().map(|(_, next, _)| next.id).collect();
         let mut over = Vec::new();
         self.preparing.retain(|id, p| {
             let keep = !p.pending.later() || going.contains(id);
             if !keep {
                 p.progress.cancel.store(true, Ordering::Relaxed);
-                over.push(*id);
+                over.push((*id, p.ready.is_some()));
             }
             keep
         });
-        let new =
-            |(now, next): &(bool, PendingSend)| *now && !self.preparing.contains_key(&next.id);
-        let due: Vec<_> = due.into_iter().filter(new).map(|(_, next)| next).collect();
-        for next in &due {
-            self.preparing.insert(next.id, Prep::new(next.clone()));
+        let mut new = Vec::new();
+        for (now, next, anyway) in due {
+            if now && !self.preparing.contains_key(&next.id) {
+                let mut p = Prep::new(next.clone());
+                p.ahead.anyway = anyway;
+                self.preparing.insert(next.id, p);
+                new.push(next);
+            }
         }
-        (due, over)
+        (new, over)
     }
 }
 
@@ -342,8 +348,10 @@ impl Node {
         &self,
         paths: &[PathBuf],
         chunk: Option<u32>,
+        anyway: bool,
     ) -> Result<(Vec<(SourceFile, u64)>, Ahead)> {
         let mut walk = Sources::new(paths, None)?;
+        walk.lenient = anyway.then_some(true);
         let (room, most) = self.part_size(chunk);
         let found = walk.part(room, most)?;
         let passed = walk.passed;
@@ -351,8 +359,9 @@ impl Node {
             found: found.files.len() as u64,
             walk: found.more.is_some().then_some(walk),
             more: found.more,
-            all: (0, 0),
             passed,
+            anyway,
+            ..Ahead::default()
         };
         Ok((found.files, ahead))
     }
@@ -377,8 +386,11 @@ impl Node {
             return Vec::new();
         }
         let (due, over) = self.inner.st.lock().unwrap().parts_due();
-        for id in over {
+        for (id, saved) in over {
             let _ = std::fs::remove_dir_all(self.made(&id));
+            if saved {
+                let _ = self.inner.store.delete_transfer(&id);
+            }
         }
         due
     }
@@ -407,10 +419,22 @@ impl Node {
         tracing::warn!("the part {id} can't be prepared: {e}");
         let tell = self.with(before, |t| {
             t.later = Some(Later::after(t.later.as_ref()));
-            t.rec.status == Status::PartDone && (!t.rec.paused_local || t.waits_for_next())
+            let done = t.rec.status == Status::PartDone;
+            let tell = done && (!t.rec.paused_local || t.waits_for_next());
+            t.rec
+                .next
+                .as_ref()
+                .filter(|_| tell)
+                .map(|n| n.paths.clone())
         });
-        if tell == Some(true) {
-            let why = format!("The next files can't be sent yet: {e}. Paused: it's tried again now and then. Resume to do that at once.");
+        if let Some(paths) = tell.flatten() {
+            let unread = matches!(e, Error::Unreadable(..));
+            let passes = unread && paths.iter().any(|p| p.exists());
+            let resume = match passes {
+                true => "go on without what can't be read by then",
+                false => "do that at once",
+            };
+            let why = format!("The next files can't be sent yet: {e}. Paused: it's tried again now and then. Resume to {resume}.");
             self.pause_with_reason(*before, why);
         }
     }
@@ -424,10 +448,11 @@ impl Node {
         else {
             return Ok(());
         };
-        let walk = {
+        let (walk, anyway) = {
             let mut st = self.inner.st.lock().unwrap();
+            let anyway = st.preparing.get(&next.id).is_some_and(|p| p.ahead.anyway);
             let before = part.before().and_then(|id| st.transfers.get_mut(&id));
-            before.and_then(|t| t.walk.take())
+            (before.and_then(|t| t.walk.take()), anyway)
         };
         let (room, most) = self.part_size(next.chunk_size);
         let paths = next.paths.clone();
@@ -437,7 +462,7 @@ impl Node {
                 None => Sources::new(&paths, Some(&from))?,
             };
             // Folders that can be read at the start can't always be later.
-            walk.lenient = true;
+            walk.lenient = Some(anyway);
             Ok((walk.part(room, most)?, walk))
         })
         .await
@@ -451,6 +476,7 @@ impl Node {
             found: past + found.files.len() as u64,
             all: (part.files, part.bytes),
             passed: Passed::default(),
+            anyway,
         };
         p.list(found.files);
         Ok(())
@@ -462,18 +488,20 @@ impl Node {
         id: &TransferId,
         progress: &Arc<manifest::HashProgress>,
     ) -> Result<()> {
-        let (paths, more, mut all) = {
+        let (paths, more, mut all, anyway) = {
             let mut st = self.inner.st.lock().unwrap();
             let p = st.prep(id, progress).ok_or_else(stopped)?;
             let Some(more) = p.ahead.more.clone().filter(|_| !p.pending.later()) else {
                 return Ok(());
             };
             let bytes = p.files.iter().map(|f| f.2).sum::<u64>();
-            (p.pending.paths.clone(), more, (p.ahead.found, bytes))
+            let all = (p.ahead.found, bytes);
+            (p.pending.paths.clone(), more, all, p.ahead.anyway)
         };
         let reads = progress.clone();
         let counted = tokio::task::spawn_blocking(move || -> Result<_> {
             let mut walk = Sources::new(&paths, Some(&more))?;
+            walk.lenient = anyway.then_some(true);
             for file in &mut walk {
                 if reads.cancel.load(Ordering::Relaxed) {
                     return Err(stopped());

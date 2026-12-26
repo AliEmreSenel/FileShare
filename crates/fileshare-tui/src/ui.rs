@@ -231,7 +231,8 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
                 let path_str = format_path_summary(t);
                 let (mut st_label, st_color) =
                     status_badge(&t.status, t.paused_local, t.paused_remote);
-                if let Some(h) = t.preparing.as_ref().or(t.checking_progress.as_ref()) {
+                let reads = t.preparing.as_ref().filter(|_| !t.paused_local);
+                if let Some(h) = reads.or(t.checking_progress.as_ref()) {
                     let pct = (h.bytes_done * 100)
                         .checked_div(h.bytes_total)
                         .unwrap_or(100);

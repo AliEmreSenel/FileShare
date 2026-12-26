@@ -31,6 +31,24 @@ thread_local! {
     static DISKS: RefCell<BTreeMap<PathBuf, Disk>> = RefCell::default();
     /// How much is locked that others need.
     static LOCKED: Cell<usize> = const { Cell::new(0) };
+    /// What happens as soon as something was written or moved.
+    static THEN: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::default();
+}
+
+/// Have this happen while the disk is at something.
+pub fn then(what: impl FnOnce() + 'static) {
+    THEN.set(Some(Box::new(what)));
+}
+
+/// Whether it didn't happen.
+pub fn never() -> bool {
+    THEN.take().is_some()
+}
+
+fn now() {
+    if let Some(what) = THEN.take() {
+        what();
+    }
 }
 
 /// Nobody may wait for the disk while they have this.
@@ -107,6 +125,7 @@ pub fn wrote(at: &Path, off: u64, len: usize) {
     on(at, |d| {
         d.written.entry(at.into()).or_default().insert((off, len))
     });
+    now();
 }
 
 /// Whether a file can be written. If not, what wasn't safe of it is gone too:
@@ -142,6 +161,7 @@ pub fn moved(from: &Path, to: &Path) {
         assert!(safe, "{} moved before it was safe", from.display());
         d.moved.push((from.into(), to.into()));
     });
+    now();
 }
 
 pub fn dir_synced(dir: &Path) {

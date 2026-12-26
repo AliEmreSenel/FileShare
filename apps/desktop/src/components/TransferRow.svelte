@@ -50,10 +50,10 @@
     const incoming = t.role === 'Receiver';
     const size = formatBytes(t.bytes_total);
     if (needsDecision) return `wants to send ${what} · ${size}`;
-    if (t.preparing) return `${what} · preparing ${Math.floor(pct)}% of ${size}`;
-    if (t.status === 'Offered') return `${what} · waiting for them to accept`;
+    if (t.preparing && !info.isPaused) return `${what} · preparing ${Math.floor(pct)}% of ${size}`;
+    if (t.status === 'Offered' && !t.preparing) return `${what} · waiting for them to accept`;
     if (active && hashing && !info.isPaused) return `${what} · checking saved data ${Math.floor(pct)}%`;
-    if (active) {
+    if (active || t.preparing) {
       if (info.isPaused) return `${what} · ${info.label.toLowerCase()}${t.paused_reason ? `: ${t.paused_reason}` : ''}`;
       const rate = speed > 0 ? ` · ${formatSpeed(speed)}` : '';
       return `${what} · ${formatBytes(t.bytes_done)} of ${size}${rate}`;
@@ -103,6 +103,11 @@
         <Icon name="close" size={18} />
       </button>
     {:else if t.status === 'Offered'}
+      {#if t.preparing && t.paused_local}
+        <button type="button" class="icon-btn" aria-label="Resume" onclick={() => onResume(t.id)}>
+          <Icon name="play" size={18} />
+        </button>
+      {/if}
       <button type="button" class="icon-btn" aria-label="Cancel" onclick={() => onCancel(t.id)}>
         <Icon name="close" size={18} />
       </button>

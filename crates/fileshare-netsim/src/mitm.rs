@@ -462,10 +462,12 @@ impl MaliciousServerPeer {
             )
             .await?;
 
-        let real_data = b"verified-authentic-payload-bytes-for-test".repeat(32);
+        // Two chunks: the hash of a single one is known by the offer.
+        let real_data = b"verified-authentic-payload-bytes-for-test".repeat(160);
         let chunk_size = 4096u32;
-        let real_hash = chunk_hash(&real_data);
-        let real_root = file_root(chunk_size, real_data.len() as u64, &[real_hash]);
+        let real_chunks: Vec<_> = real_data.chunks(chunk_size as usize).collect();
+        let real_hashes: Vec<_> = real_chunks.iter().map(|c| chunk_hash(c)).collect();
+        let real_root = file_root(chunk_size, real_data.len() as u64, &real_hashes);
         let tid = TransferId::random();
 
         let (signed_manifest, effective_tid) = match &attack {
@@ -602,7 +604,7 @@ impl MaliciousServerPeer {
                                 id,
                                 file,
                                 start: 0,
-                                hashes: vec![bogus_hash],
+                                hashes: vec![bogus_hash; real_hashes.len()],
                             }
                             .encode()?,
                         )
@@ -618,7 +620,7 @@ impl MaliciousServerPeer {
                                 id,
                                 file,
                                 start: 0,
-                                hashes: vec![real_hash],
+                                hashes: real_hashes.clone(),
                             }
                             .encode()?,
                         )
@@ -629,14 +631,18 @@ impl MaliciousServerPeer {
                 {
                     for r in ranges {
                         for i in 0..r.count {
-                            let forged = vec![0xDEu8; real_data.len()];
+                            let index = r.start + i as u64;
+                            let Some(real) = real_chunks.get(index as usize) else {
+                                continue;
+                            };
+                            let forged = vec![0xDEu8; real.len()];
                             let _ = ch
                                 .tx
                                 .send(
                                     &Msg::Chunk {
                                         id,
                                         file,
-                                        index: r.start + i as u64,
+                                        index,
                                         data: forged,
                                     }
                                     .encode()?,

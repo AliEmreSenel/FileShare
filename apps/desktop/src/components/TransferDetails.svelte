@@ -99,7 +99,9 @@
   const allowMetered = (allow: boolean) => run(() => api.allowMetered(t.id, allow));
 </script>
 
-{#if t.preparing}
+{#if t.preparing && t.paused_reason}
+  <div class="notice bad" role="alert"><b>Paused.</b> {t.paused_reason}</div>
+{:else if t.preparing}
   <div class="notice quiet" role="status">
     <span><b>Preparing.</b> Reading and hashing the files so the other side can verify every piece: {hashingText(t.preparing)}. The offer goes out when this is done.</span>
   </div>

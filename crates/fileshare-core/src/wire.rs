@@ -217,6 +217,14 @@ pub enum Msg {
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
     },
+    /// Sender: this file can't be read right now, and may be later. The
+    /// receiver gets all others first. Receiver: it has all others. Or, once
+    /// the sender waits for those: this is another one, and wanted. Sent only to
+    /// peers whose Hello lists "later".
+    Later {
+        id: TransferId,
+        file: u32,
+    },
 }
 
 impl Msg {

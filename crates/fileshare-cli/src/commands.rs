@@ -1943,6 +1943,7 @@ async fn wait_prepared(b: Arc<dyn Backend>, id: TransferId, json: bool) -> Resul
     let mut events = b.subscribe().await.map_err(|e| e.to_string())?;
     let mut t = b.transfers_get(id).await.map_err(|e| e.to_string())?;
     let mut pb: Option<ProgressBar> = None;
+    let mut told = None;
     loop {
         let Some(h) = &t.preparing else {
             if let Some(pb) = pb {
@@ -1963,6 +1964,10 @@ async fn wait_prepared(b: Arc<dyn Backend>, id: TransferId, json: bool) -> Resul
             bar.set_length(h.bytes_total.max(1));
             bar.set_position(h.bytes_done);
             bar.set_message(transfer_pb_msg(&t));
+            if let Some(why) = t.paused_reason.as_ref().filter(|_| told != t.paused_reason) {
+                bar.suspend(|| eprintln!("{why}"));
+            }
+            told.clone_from(&t.paused_reason);
         }
         match Event::next(&mut events).await {
             Some(Event::Hashing { id: which, hashing }) if which == id => t.hashed(hashing),
@@ -1986,6 +1991,9 @@ fn bar_position(t: &TransferSummary) -> (u64, u64) {
 }
 
 fn transfer_pb_msg(t: &TransferSummary) -> String {
+    if t.preparing.is_some() && t.paused_local {
+        return format!("{} [paused]", t.id);
+    }
     if let Some(h) = &t.preparing {
         return format!("{} [preparing: {}]", t.id, crate::format::hashing_text(h));
     }

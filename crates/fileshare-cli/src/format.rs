@@ -93,7 +93,7 @@ pub fn transfer_state(t: &TransferSummary) -> String {
             s.push_str(&format!(" [{}]", remote_pause_text(why, t)));
         }
     }
-    if let Some(h) = &t.preparing {
+    if let Some(h) = t.preparing.as_ref().filter(|_| !t.paused_local) {
         s = format!(
             "Preparing [reading and hashing the files before offering them: {}]",
             hashing_text(h)

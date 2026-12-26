@@ -94,6 +94,7 @@ impl IpcError {
 fn core_error_code(e: &CoreError) -> i64 {
     match e {
         CoreError::NotFound(_) => codes::NOT_FOUND,
+        CoreError::Unreadable(_, e) if e.kind() == std::io::ErrorKind::NotFound => codes::NOT_FOUND,
         CoreError::Auth(_) => codes::AUTH,
         CoreError::Protocol(_) | CoreError::Handshake(_) => codes::PROTOCOL,
         CoreError::Unsupported(_) => codes::UNSUPPORTED,

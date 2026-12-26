@@ -579,7 +579,7 @@ async fn source_modified_after_offer_fails_only_that_file() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn source_deleted_mid_transfer_does_not_stall() {
+async fn a_deleted_file_holds_up_no_others() {
     let (_net, _d, a, b, src, files) = setup().await;
     let id = a
         .node
@@ -592,7 +592,19 @@ async fn source_deleted_mid_transfer_does_not_stall() {
     .await;
     std::fs::remove_file(src.join("sub/dir/f5.bin")).unwrap();
     b.node.accept(id, AcceptOptions::default()).unwrap();
-    let t = wait(&b.node, id, 30, "the rest to arrive", |t| {
+    // Once the others are there, its user is asked.
+    let waits = |t: &TransferSummary| t.paused_reason.is_some();
+    let t = wait(&a.node, id, 30, "a reason", waits).await;
+    let why = t.paused_reason.unwrap();
+    assert!(why.contains("f5.bin was moved or deleted"), "{why}");
+    let knows =
+        |t: &TransferSummary| t.remote_pause == Some(fileshare_core::wire::PauseWhy::CantSave);
+    let t = wait(&b.node, id, 10, "to hear of it", knows).await;
+    assert_eq!(t.status, Status::Active);
+    let missing = |f: &fileshare_core::engine::FileSummary| f.path.ends_with("f5.bin");
+    assert!(t.files.iter().all(|f| f.complete != missing(f)));
+    a.node.resume(id).unwrap();
+    let t = wait(&b.node, id, 30, "the end", |t| {
         t.status == Status::Completed
     })
     .await;
@@ -613,42 +625,50 @@ async fn source_deleted_mid_transfer_does_not_stall() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn all_sources_gone_fails_and_retry_recovers() {
-    let (_net, _d, a, b, src, files) = setup().await;
-    let file = src.join("f6.bin");
-    let backup = a.dir.join("f6.backup");
-    let id = a
-        .node
-        .send(b.node.peer_id(), vec![file.clone()], SendOptions::default())
-        .await
-        .unwrap();
-    wait(&b.node, id, 10, "offer arrives", |t| {
-        t.status == Status::AwaitingDecision
-    })
-    .await;
-    std::fs::rename(&file, &backup).unwrap();
-    b.node.accept(id, AcceptOptions::default()).unwrap();
-    wait(&b.node, id, 30, "receiver fails", |t| {
-        matches!(t.status, Status::Failed { .. })
-    })
-    .await;
-    wait(&a.node, id, 30, "sender fails", |t| {
-        matches!(t.status, Status::Failed { .. })
-    })
-    .await;
-    // The user puts the files back. Nothing was wrong at the other end, so
-    // nobody has to do anything there.
-    std::fs::rename(&backup, &file).unwrap();
-    a.node.retry(id).unwrap();
-    wait(&b.node, id, 30, "completion after retry", |t| {
-        t.status == Status::Completed
-    })
-    .await;
-    let (_, data) = files.iter().find(|(p, _)| p.ends_with("f6.bin")).unwrap();
-    assert_eq!(
-        &std::fs::read(b.dir.join("downloads/f6.bin")).unwrap(),
-        data
-    );
+async fn a_file_that_is_gone_is_waited_for() {
+    for gives_up in [false, true] {
+        let (_net, _d, a, b, src, files) = setup().await;
+        let file = src.join("f6.bin");
+        let backup = a.dir.join("f6.backup");
+        let id = a
+            .node
+            .send(b.node.peer_id(), vec![file.clone()], SendOptions::default())
+            .await
+            .unwrap();
+        wait(&b.node, id, 10, "offer arrives", |t| {
+            t.status == Status::AwaitingDecision
+        })
+        .await;
+        std::fs::rename(&file, &backup).unwrap();
+        b.node.accept(id, AcceptOptions::default()).unwrap();
+        let waits = |t: &TransferSummary| t.paused_reason.is_some();
+        wait(&a.node, id, 30, "a reason", waits).await;
+        assert_eq!(b.node.transfer(&id).unwrap().status, Status::Active);
+        if gives_up {
+            a.node.resume(id).unwrap();
+            for p in [&a, &b] {
+                wait(&p.node, id, 30, "failure", |t| {
+                    matches!(t.status, Status::Failed { .. })
+                })
+                .await;
+            }
+        }
+        // The user puts the file back. Nothing was wrong at the other end, so
+        // nobody has to do anything there.
+        std::fs::rename(&backup, &file).unwrap();
+        if gives_up {
+            a.node.retry(id).unwrap();
+        }
+        wait(&b.node, id, 30, "completion", |t| {
+            t.status == Status::Completed
+        })
+        .await;
+        let (_, data) = files.iter().find(|(p, _)| p.ends_with("f6.bin")).unwrap();
+        assert_eq!(
+            &std::fs::read(b.dir.join("downloads/f6.bin")).unwrap(),
+            data
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1661,6 +1681,9 @@ async fn modules_get_all_that_arrived() {
     })
     .await;
     b.node.accept(id, AcceptOptions::default()).unwrap();
+    let waits = |t: &TransferSummary| t.paused_reason.is_some();
+    wait(&a.node, id, 30, "a question", waits).await;
+    a.node.resume(id).unwrap();
     let t = wait(&b.node, id, 30, "complete", done).await;
     assert_eq!(t.files.iter().filter(|f| f.failed.is_some()).count(), 1);
     changers.add(Arc::new(Keeper {

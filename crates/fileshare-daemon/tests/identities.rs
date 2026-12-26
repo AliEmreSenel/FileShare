@@ -73,7 +73,8 @@ async fn each_goes_on_with_its_own_transfers() {
         // Until it's read, only what was asked for is on disk.
         for _ in 0..200 {
             let dirs = ["", "identities/work/state"].map(|dir| state.join(dir));
-            let made = |dir: &PathBuf| dir.join("transfers").join(id.to_string()).exists();
+            let record = |dir: &PathBuf| dir.join("transfers").join(id.to_string());
+            let made = |dir: &PathBuf| record(dir).join("record.json").exists();
             if dirs.iter().any(made) {
                 break;
             }
