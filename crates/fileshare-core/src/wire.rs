@@ -234,6 +234,34 @@ pub enum Msg {
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
     },
+    /// About passing on what several are sent (see `Share`). Between those `id`
+    /// is the one they have in common, also in `Request`, `Several`,
+    /// `GetChunkMap`, `ChunkMap` and `FileFailed`. Sent only to peers whose Hello
+    /// lists "shares".
+    Shares {
+        id: TransferId,
+        what: Sharing,
+    },
+}
+
+/// Where there are ranges, they're of the chunks of all files one after the
+/// other, each with as many as a file of its size can have at most. After its
+/// last chunk comes the first of the next file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Sharing {
+    /// The sender: of so many who take part, you're this one, counted from 0.
+    /// Each gets another piece of everything first. If it's 0 of 0, nobody needs
+    /// anything of you any more.
+    Turn { nth: u32, of: u32 },
+    /// To each other: say what you have, now and as more comes. `new`: I wasn't
+    /// here before, so if you've asked me that, I didn't hear it.
+    Here { new: bool },
+    /// These are here. You can ask me for them.
+    Has { ranges: Vec<ChunkRange> },
+    /// These I've just asked someone for. Soon you can have them of me.
+    Asked { ranges: Vec<ChunkRange> },
+    /// Nothing more comes from me.
+    Gone,
 }
 
 /// Which chunk, and how long it is.
@@ -315,7 +343,12 @@ impl Msg {
                         .iter()
                         .all(|&(len, _)| (1..=MAX_CHUNK_SIZE).contains(&len))
             }
-            Msg::Request { ranges, .. } | Msg::Have { ranges, .. } => ranges.len() <= MAX_RANGES,
+            Msg::Request { ranges, .. }
+            | Msg::Have { ranges, .. }
+            | Msg::Shares {
+                what: Sharing::Has { ranges } | Sharing::Asked { ranges },
+                ..
+            } => ranges.len() <= MAX_RANGES,
             Msg::Chunk { data, .. } | Msg::ChunkZ { data, .. } => {
                 data.len() <= MAX_CHUNK_SIZE as usize
             }

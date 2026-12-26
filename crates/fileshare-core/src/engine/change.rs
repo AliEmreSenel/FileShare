@@ -15,7 +15,7 @@ use crate::{
     },
     store::Status,
     wire::{Msg, OneOf, Role},
-    Error, Result, FEATURE_CDC, FEATURE_CUTS, PROTOCOL_VERSION,
+    Error, Result, FEATURE_CDC, FEATURE_CUTS, FEATURE_SHARES, PROTOCOL_VERSION,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -369,6 +369,7 @@ impl Node {
             "later",
             FEATURE_CDC,
             FEATURE_CUTS,
+            FEATURE_SHARES,
         ];
         let mut features = ours.map(String::from).to_vec();
         features.extend(self.inner.changers.features());

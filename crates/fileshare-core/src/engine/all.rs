@@ -8,6 +8,9 @@ use super::*;
 pub(super) struct Transfers {
     going: HashMap<TransferId, Transfer>,
     over: HashMap<TransferId, Transfer>,
+    /// Of what others are sent too: which one it is here, by what it's called
+    /// among them.
+    shared: HashMap<TransferId, TransferId>,
 }
 
 impl Transfers {
@@ -27,12 +30,19 @@ impl Transfers {
     }
 
     pub fn insert(&mut self, id: TransferId, t: Transfer) {
+        let swarm = t.swarm.as_ref().filter(|_| t.rec.role == Role::Receiver);
+        self.shared.extend(swarm.map(|s| (s.id, id)));
         self.over.remove(&id);
         self.going.insert(id, t);
     }
 
     pub fn remove(&mut self, id: &TransferId) -> Option<Transfer> {
+        self.shared.retain(|_, own| own != id);
         self.going.remove(id).or_else(|| self.over.remove(id))
+    }
+
+    pub fn shared(&self, id: &TransferId) -> Option<TransferId> {
+        self.shared.get(id).copied()
     }
 
     pub fn clear(&mut self) {

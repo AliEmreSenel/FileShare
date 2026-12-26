@@ -47,3 +47,5 @@ pub const PROTOCOL_VERSION_CUTS: u16 = 4;
 /// What a device says in its Hello if it takes version 3, and 4.
 pub const FEATURE_CDC: &str = "cdc";
 pub const FEATURE_CUTS: &str = "cuts";
+/// And if it passes on what it's sent to others who are sent the same.
+pub const FEATURE_SHARES: &str = "shares";

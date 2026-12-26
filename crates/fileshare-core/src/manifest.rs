@@ -132,6 +132,19 @@ pub struct Manifest {
     /// transfer of its own.
     #[serde(skip)]
     pub part: Option<Part>,
+    /// Set if others are sent the same files. It comes after that.
+    #[serde(skip)]
+    pub share: Option<Share>,
+}
+
+/// Several people are sent the same files at once, and all have agreed to pass
+/// on to each other what they have. So nobody has to send all of it to everyone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Share {
+    /// Random, and the same for all of them.
+    pub id: TransferId,
+    /// Everyone it's sent to.
+    pub with: Vec<PeerId>,
 }
 
 /// A transfer with more files than fit into one offer goes in parts. Each is a
@@ -177,6 +190,17 @@ impl Part {
 impl Manifest {
     pub fn total_size(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
+    }
+
+    /// What it's called among those who are sent the same: only the same files,
+    /// cut into the same chunks, have the same name.
+    pub fn shared(&self) -> Option<TransferId> {
+        let share = self.share.as_ref()?;
+        let files = (&share.id, self.version, self.chunk_size, &self.files);
+        let mut h = blake3::Hasher::new_derive_key("fileshare v2 share");
+        h.update(&postcard::to_stdvec(&files).ok()?);
+        let id = h.finalize();
+        Some(TransferId(id.as_bytes()[..16].try_into().unwrap()))
     }
 
     /// The chunks of a file, if nobody has to be asked for them.
@@ -268,8 +292,8 @@ impl Manifest {
             ));
         }
         let mut bytes = postcard::to_stdvec(self)?;
-        if let Some(part) = &self.part {
-            bytes.extend(postcard::to_stdvec(part)?);
+        if self.part.is_some() || self.share.is_some() {
+            bytes.extend(postcard::to_stdvec(&(&self.part, &self.share))?);
         }
         if bytes.len() > MAX_MANIFEST_BYTES {
             return Err(too_many_files(self.files.len()));
@@ -305,7 +329,7 @@ impl SignedManifest {
         }
         let (mut m, rest) = postcard::take_from_bytes::<Manifest>(&self.bytes)?;
         if !rest.is_empty() {
-            m.part = Some(postcard::from_bytes(rest)?);
+            (m.part, m.share) = postcard::from_bytes(rest)?;
         }
         let sig: [u8; 64] = self
             .sig
@@ -547,6 +571,7 @@ impl Manifest {
             files: Vec::new(),
             message,
             part: None,
+            share: None,
         }
     }
 
@@ -863,6 +888,7 @@ mod tests {
             }],
             message: None,
             part: None,
+            share: None,
         };
         let s = m.sign(&id).unwrap();
         assert_eq!(s.verify().unwrap(), m);
@@ -901,6 +927,7 @@ mod tests {
                 .collect(),
             message: None,
             part: None,
+            share: None,
         };
         // Any four of these, in any order: ideally no two are the same, and none
         // is a folder that another is in, whatever the case.
@@ -1035,6 +1062,7 @@ mod tests {
                 .collect(),
             message: None,
             part: None,
+            share: None,
         };
         let mut hides = m(&[1]);
         for (mime, good) in [("text/plain", true), ("a\u{1b}[2J", false)] {

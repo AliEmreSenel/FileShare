@@ -1590,6 +1590,7 @@ async fn the_rest_can_go_to_another_folder() {
     }
     let mut files = 0;
     for folder in [first, other] {
+        assert_nothing_left(&folder);
         let all = std::fs::read_dir(folder).unwrap();
         let names: Vec<_> = all.map(|f| f.unwrap().file_name()).collect();
         assert_eq!(names, ["src"]);

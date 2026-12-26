@@ -349,6 +349,7 @@ fn offer_as(
         files,
         message: None,
         part: None,
+        share: None,
     };
     m.sign(from).unwrap()
 }

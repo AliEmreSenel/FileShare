@@ -12,6 +12,7 @@
 use crate::{manifest::Shared, store::RateLimits, PeerId};
 use async_trait::async_trait;
 use std::{
+    collections::HashSet,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock, RwLock,
@@ -39,6 +40,8 @@ pub struct SharedPolicy {
     pause_on_metered: AtomicBool,
     accept_from_contacts: AtomicBool,
     trust: OnceLock<Arc<dyn Trust>>,
+    /// Devices that have agreed to pass on what one of them sends the others.
+    groups: RwLock<Vec<HashSet<PeerId>>>,
     /// The files being read for sends.
     pub(crate) hashing: Shared,
 }
@@ -86,6 +89,15 @@ impl SharedPolicy {
     /// long as this lasts.
     pub fn set_trust(&self, t: Arc<dyn Trust>) {
         let _ = self.trust.set(t);
+    }
+    /// Who has agreed to pass on what one of them sends the others. Each node has
+    /// to be told: `groups_changed`.
+    pub fn set_groups(&self, groups: Vec<HashSet<PeerId>>) {
+        *self.groups.write().unwrap() = groups;
+    }
+    pub(crate) fn share(&self, all: &[&PeerId]) -> bool {
+        let groups = self.groups.read().unwrap();
+        groups.iter().any(|g| all.iter().all(|p| g.contains(p)))
     }
     /// Metered and set to wait for an unmetered network.
     pub(crate) fn holding(&self) -> bool {

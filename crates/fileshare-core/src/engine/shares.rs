@@ -1,0 +1,1057 @@
+//! Several people who are sent the same files pass on to each other what they
+//! have, if all of them have agreed to that. The sender then sends each piece
+//! only once or so, however many they are.
+//!
+//! To each it stays a transfer from the sender, who decides what's in it: every
+//! chunk is checked against what they signed, whoever it came from. Nobody
+//! depends on the others either. What one of them has and doesn't send is asked
+//! of someone else, in the end of the sender.
+//!
+//! Each begins with other pieces (see [`rank`]), says what it has as it comes,
+//! and asks the sender only for what none of those it's connected to has.
+
+use super::*;
+use crate::wire::Sharing;
+
+/// So many chunks that follow each other are one piece: about 1 MiB.
+const PIECE: u64 = 16;
+/// To how many of the others a device connects by itself. Each has others, so
+/// everything gets to everyone.
+const NEAR: usize = 8;
+/// How long someone isn't asked for anything after the first time that nothing
+/// came. Each time it's twice as long.
+const REST: Duration = Duration::from_secs(10);
+/// How long the others wait for what someone has asked for already, or twice
+/// that. And how often it may take longer until nobody waits for them any more.
+const SOON: Duration = Duration::from_secs(5);
+const LATE: u32 = 3;
+/// How long what's all here is kept for the others if nobody says that they have
+/// it too.
+const KEEP: Duration = Duration::from_secs(24 * 3600);
+/// How long nobody looks again for something to ask someone for, unless they
+/// have more.
+const DRY: Duration = Duration::from_secs(1);
+/// How much later than it should something may come.
+const PATIENCE: Duration = Duration::from_secs(2);
+
+/// The others who are sent the same as in one transfer.
+pub(super) struct Swarm {
+    /// What it's called among them.
+    pub id: TransferId,
+    me: PeerId,
+    /// In order, with this device but without the sender.
+    with: Vec<PeerId>,
+    /// Which of so many this device is, as the sender said last. For the
+    /// sender: what it said to this one.
+    turn: Option<(u32, u32)>,
+    /// How far it got with what to ask the sender for: see [`takes`].
+    round: u8,
+    others: HashMap<PeerId, Other>,
+    /// Where each file's chunks begin in what the others have, and the end.
+    base: Vec<u64>,
+    /// Files whose chunks one of the others lists, while the sender is away.
+    lists: HashMap<u32, PeerId>,
+    /// Whether the others know that this device takes part.
+    here: bool,
+    /// When what they've asked for was looked through last.
+    looked: Instant,
+    /// Bytes that came from the others, and went to them.
+    pub got: u64,
+    pub given: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Other {
+    /// The chunks they have.
+    has: Bitmap,
+    /// Those they've asked someone for: lately, and before that.
+    asked: [Bitmap; 2],
+    /// How often those didn't come soon.
+    late: u32,
+    /// How far it got with what to ask them for: see [`takes`].
+    round: u8,
+    /// They want to know what comes.
+    here: bool,
+    /// How far looking for something to ask them for got.
+    far: Option<(u32, u64)>,
+    /// There was nothing to ask them for: when to look again.
+    dry: Option<Instant>,
+    /// How often nothing came, and until when they aren't asked because of it.
+    fails: u32,
+    rest: Option<Instant>,
+}
+
+impl Other {
+    fn is_there(&self, now: Instant) -> bool {
+        self.has.count() > 0 && self.rest.is_none_or(|at| at <= now)
+    }
+
+    fn is_dry(&self, now: Instant) -> bool {
+        self.dry.is_some_and(|at| at > now)
+    }
+}
+
+/// When it's this one's turn to be asked for: first those that are all one's
+/// own, then a share of what the others have left. The last ones are anyone's.
+fn rank(piece: u64, (nth, of): (u32, u32)) -> u8 {
+    let (nth, of) = (nth as u64, of.max(1) as u64);
+    match piece {
+        p if p % of == nth => 0,
+        p if p / of % of == nth => 1,
+        _ => 2,
+    }
+}
+
+/// Whether to ask the sender for a chunk in this round, or one of the others who
+/// has it. First that it gets to everyone who takes part, sent once by those who
+/// have it: each asks for another piece, and nobody for what someone else has
+/// `asked` for, and will have soon. Then that nobody waits: the sender is asked
+/// for what others `have` only once there's nothing else to ask it for.
+fn takes(sender: bool, round: u8, rank: u8, have: bool, asked: bool) -> bool {
+    match (sender, round) {
+        (true, 0..=2) => !asked && !have && rank <= round,
+        (true, _) => !asked && rank + 3 <= round,
+        (false, 0..=2) => !asked && rank <= round,
+        (false, _) => true,
+    }
+}
+
+/// The last round for the sender, and for the others.
+const LAST: [u8; 2] = [5, 3];
+
+/// Also these, of files whose chunks begin at `base`.
+fn note(to: &mut Bitmap, base: &[u64], ranges: &[ChunkRange]) {
+    if to.is_empty() {
+        *to = Bitmap::new(*base.last().unwrap());
+    }
+    for r in ranges {
+        let start = r.start.min(to.len());
+        let end = start.saturating_add(r.count.into()).min(to.len());
+        to.set_range(start, end);
+    }
+}
+
+/// As much as fits into a message each.
+fn split(all: Vec<(u64, u64)>) -> Vec<Vec<ChunkRange>> {
+    let range = |&(start, end): &(u64, u64)| ChunkRange {
+        start,
+        count: (end - start) as u32,
+    };
+    let all = all.chunks(MAX_RANGES);
+    all.map(|some| some.iter().map(range).collect()).collect()
+}
+
+/// What to ask someone for.
+pub(super) enum Choice<'a> {
+    All,
+    Some {
+        swarm: &'a Swarm,
+        /// One of the others, and not the sender.
+        other: Option<&'a Other>,
+        who: Option<&'a PeerId>,
+        /// The sender is away.
+        alone: bool,
+        /// What those that are there have, and what they've asked for.
+        have: Vec<&'a Bitmap>,
+        asked: Vec<&'a Bitmap>,
+    },
+}
+
+impl Choice<'_> {
+    pub fn is(&self, file: u32, index: u64) -> bool {
+        let Self::Some {
+            swarm: s,
+            other,
+            have,
+            asked,
+            ..
+        } = self
+        else {
+            return true;
+        };
+        let at = s.at(file, index);
+        if other.is_some_and(|o| !o.has.get(at)) {
+            return false;
+        }
+        let one = |all: &[&Bitmap]| all.iter().any(|some| some.get(at));
+        let (rank, round) = (
+            rank(at / PIECE, s.turn()),
+            other.map_or(s.round, |o| o.round),
+        );
+        takes(other.is_none(), round, rank, one(have), one(asked))
+    }
+
+    /// Whether they're asked for what a file is made of.
+    pub fn lists(&self, file: u32) -> bool {
+        let Self::Some {
+            swarm: s,
+            other: Some(o),
+            who,
+            alone,
+            ..
+        } = self
+        else {
+            return true;
+        };
+        let f = file as usize;
+        let free = s.lists.get(&file).is_none_or(|p| Some(p) == *who);
+        *alone && free && o.has.count_in(s.base[f], s.base[f + 1]) > 0
+    }
+}
+
+impl Swarm {
+    pub fn new(m: &Manifest, me: PeerId) -> Option<Box<Self>> {
+        let (id, share) = (m.shared()?, m.share.as_ref()?);
+        let mut with = share.with.clone();
+        with.push(me);
+        with.retain(|p| *p != m.sender);
+        with.sort_unstable();
+        with.dedup();
+        let mut at = 0;
+        let ends = (0..m.files.len()).map(|f| {
+            at += m.most_chunks(f);
+            at
+        });
+        let base = [0].into_iter().chain(ends).collect();
+        Some(Box::new(Self::of(id, me, with, base)))
+    }
+
+    fn of(id: TransferId, me: PeerId, with: Vec<PeerId>, base: Vec<u64>) -> Self {
+        Self {
+            id,
+            me,
+            with,
+            turn: None,
+            round: 0,
+            others: HashMap::new(),
+            base,
+            lists: HashMap::new(),
+            here: false,
+            looked: Instant::now(),
+            got: 0,
+            given: 0,
+        }
+    }
+
+    /// Until the sender has said who takes part, that's everyone.
+    fn turn(&self) -> (u32, u32) {
+        let mine = || self.with.binary_search(&self.me).unwrap_or(0) as u32;
+        self.turn
+            .unwrap_or_else(|| (mine(), self.with.len() as u32))
+    }
+
+    fn at(&self, file: u32, index: u64) -> u64 {
+        self.base[file as usize] + index
+    }
+
+    pub fn has(&self, who: &PeerId) -> bool {
+        self.others.contains_key(who)
+    }
+
+    /// Everyone but this device that something of it may be on its way from.
+    pub fn others(&self) -> impl Iterator<Item = &PeerId> {
+        self.others.keys()
+    }
+
+    /// Those to connect to: if there are many, some on both sides, each further
+    /// away than the last.
+    fn near(&self) -> Vec<PeerId> {
+        let n = self.with.len();
+        let Ok(at) = self.with.binary_search(&self.me) else {
+            return Vec::new();
+        };
+        let away = |by: usize| self.with[(at + by) % n];
+        if n <= NEAR + 1 {
+            return (1..n).map(away).collect();
+        }
+        let steps = (0..NEAR / 2).map(|i| 1usize << i);
+        let mut all: Vec<_> = steps.flat_map(|by| [by % n, n - by % n]).collect();
+        all.sort_unstable();
+        all.dedup();
+        all.into_iter().map(away).collect()
+    }
+
+    /// What to ask one of them for, or the sender. `alone`: they're away.
+    pub fn choice<'a>(&'a self, who: Option<&'a PeerId>, alone: bool, now: Instant) -> Choice<'a> {
+        let there = self.others.values().filter(|o| o.is_there(now));
+        let soon = self.others.values().filter(|o| o.late < LATE);
+        let asked = soon.flat_map(|o| &o.asked).filter(|a| a.count() > 0);
+        Choice::Some {
+            swarm: self,
+            other: who.and_then(|who| self.others.get(who)),
+            who,
+            alone,
+            have: there.map(|o| &o.has).collect(),
+            asked: asked.collect(),
+        }
+    }
+
+    pub fn far(&mut self, who: &PeerId) -> Option<&mut Option<(u32, u64)>> {
+        self.others.get_mut(who).map(|o| &mut o.far)
+    }
+
+    /// Nothing is left to ask them for. Whether to look once more.
+    pub fn found_nothing(&mut self, who: Option<&PeerId>, now: Instant) -> bool {
+        let Some(who) = who else {
+            let more = self.round < LAST[0];
+            self.round += u8::from(more);
+            return more;
+        };
+        let Some(o) = self.others.get_mut(who) else {
+            return false;
+        };
+        let more = o.round < LAST[1];
+        o.round = if more { o.round + 1 } else { 0 };
+        o.dry = (!more).then_some(now + DRY);
+        more
+    }
+
+    /// What someone asked for should be there by now.
+    fn look(&mut self, now: Instant) {
+        if now.duration_since(self.looked) < SOON {
+            return;
+        }
+        self.looked = now;
+        for o in self.others.values_mut() {
+            let [lately, before] = std::mem::take(&mut o.asked);
+            let end = before.len();
+            // Who says that without end isn't believed any more.
+            o.late = match before.has_more_in(Some(&o.has), 0, end) {
+                true => (o.late + 1).min(2 * LATE),
+                false => o.late.saturating_sub(1),
+            };
+            o.asked[1] = lately;
+        }
+    }
+
+    /// These chunks, for the others. `count`: how many a file has.
+    fn ranges(
+        &self,
+        mut chunks: Vec<(u32, u64)>,
+        count: impl Fn(usize) -> Option<u64>,
+    ) -> Vec<Vec<ChunkRange>> {
+        chunks.sort_unstable();
+        chunks.dedup();
+        let mut all: Vec<(u64, u64)> = Vec::new();
+        for (file, index) in chunks {
+            let (f, at) = (file as usize, self.at(file, index));
+            let end = match count(f) == Some(index + 1) {
+                true => self.base[f + 1],
+                false => at + 1,
+            };
+            match all.last_mut() {
+                Some(last) if last.1 == at => last.1 = end,
+                _ => all.push((at, end)),
+            }
+        }
+        split(all)
+    }
+
+    /// Something that was on its way has to be asked for again.
+    pub fn lost_some(&mut self) {
+        self.others.values_mut().for_each(|o| o.dry = None);
+    }
+}
+
+/// What's all here of a transfer that's over, for the others.
+pub(super) struct Keeps {
+    /// The transfer, as its user knows it, and as the sender does.
+    shown: TransferId,
+    own: TransferId,
+    sender: PeerId,
+    files: Vec<(Option<PathBuf>, Option<Arc<Chunks>>)>,
+    has: Vec<Vec<ChunkRange>>,
+    until: Instant,
+}
+
+/// Where a chunk is that was asked for.
+struct Gives {
+    at: Vec<(PathBuf, u64)>,
+    len: u32,
+    hash: Hash,
+}
+
+impl Transfer {
+    /// Whether the others can have what's here.
+    fn gives(&self) -> bool {
+        self.swarm.is_some()
+            && self.rec.role == Role::Receiver
+            && self.rec.status == Status::Active
+            && !self.local_paused()
+    }
+
+    /// Nothing comes from them for now.
+    pub(super) fn rests(&mut self, who: &PeerId, sessions: &[Sess]) {
+        self.inflight
+            .retain(|_, c| sessions.iter().all(|s| s.id != c.sess));
+        self.hash_inflight
+            .retain(|_, (_, sess, size)| *size == KEPT || sessions.iter().all(|s| s.id != *sess));
+        let Some(s) = &mut self.swarm else { return };
+        s.lost_some();
+        if let Some(o) = s.others.get_mut(who) {
+            o.rest = Some(Instant::now() + REST * (1 << o.fails.min(8)));
+            o.fails += 1;
+        }
+        self.unlist(who);
+    }
+
+    /// What they said of what files are made of doesn't count any more.
+    fn unlist(&mut self, who: &PeerId) {
+        let Some(s) = &mut self.swarm else { return };
+        for (f, _) in s.lists.extract_if(|_, p| p == who) {
+            if let Some(Some(rf)) = self.files.get_mut(f as usize) {
+                (rf.partial, rf.listed) = Default::default();
+            }
+        }
+    }
+
+    /// They're gone, or don't take part any more. `wrong`: they never do again.
+    pub(super) fn leaves(&mut self, who: &PeerId, wrong: bool) {
+        self.unlist(who);
+        let Some(s) = &mut self.swarm else { return };
+        s.lost_some();
+        if wrong {
+            s.with.retain(|p| p != who);
+            s.others.remove(who);
+        } else if let Some(o) = s.others.get_mut(who) {
+            *o = Other {
+                fails: o.fails,
+                rest: o.rest,
+                ..Default::default()
+            };
+        }
+    }
+
+    /// The others needn't ask for what was just asked for.
+    pub(super) fn tells_asked(&self, asks: &[(usize, Msg)], say: impl Fn(&PeerId, Msg)) {
+        let Some(s) = &self.swarm else { return };
+        let mut who = s.others.iter().filter(|(_, o)| o.here).peekable();
+        if who.peek().is_none() {
+            return;
+        }
+        let chunks = asks.iter().filter_map(|(_, m)| match m {
+            Msg::Request { file, ranges, .. } => Some((*file, ranges)),
+            _ => None,
+        });
+        let chunks = chunks.flat_map(|(f, ranges)| {
+            let all = ranges
+                .iter()
+                .flat_map(|r| r.start..r.start + r.count as u64);
+            all.map(move |i| (f, i))
+        });
+        let ranges = s.ranges(chunks.collect(), |f| self.file_chunk_count(f));
+        for (p, _) in who {
+            for ranges in ranges.clone() {
+                let what = Sharing::Asked { ranges };
+                say(p, Msg::Shares { id: s.id, what });
+            }
+        }
+    }
+
+    /// All that's here, for the others.
+    fn has(&self, s: &Swarm) -> Vec<Vec<ChunkRange>> {
+        let mut all: Vec<(u64, u64)> = Vec::new();
+        for f in 0..self.manifest.files.len() {
+            let (from, to) = (s.base[f], s.base[f + 1]);
+            let whole = self.rec.finished.get(f).is_some_and(|at| at.is_some());
+            let some = self.files[f]
+                .as_ref()
+                .filter(|_| !whole)
+                .map(|rf| &rf.bitmap);
+            let runs = some
+                .into_iter()
+                .flat_map(|b| b.runs().map(|(i, n)| (i, i + n, b.len())));
+            let runs = runs.map(|(start, end, len)| match end == len {
+                true => (from + start, to),
+                false => (from + start, from + end),
+            });
+            for (start, end) in whole.then_some((from, to)).into_iter().chain(runs) {
+                match all.last_mut() {
+                    Some(last) if last.1 == start => last.1 = end,
+                    _ => all.push((start, end)),
+                }
+            }
+        }
+        split(all)
+    }
+
+    /// Whether something from there on isn't here yet, but wanted.
+    fn lacks(&self, from: u64, to: u64) -> bool {
+        let Some(s) = &self.swarm else { return false };
+        let first = s.base.partition_point(|at| *at <= from).saturating_sub(1);
+        let files = (first..self.files.len()).take_while(|f| s.base[*f] < to);
+        let lacks = |f: usize| {
+            let open = self.rec.finished[f].is_none().then_some(());
+            let rf = open.and(self.files[f].as_ref());
+            let [from, to] = [from, to].map(|at| at.saturating_sub(s.base[f]));
+            rf.is_some_and(|rf| {
+                let to = to.min(rf.bitmap.len());
+                let here = rf.bitmap.count_in(from, to) == to.saturating_sub(from);
+                self.chunks[f].is_none() || !here
+            })
+        };
+        files.into_iter().any(lacks)
+    }
+
+    /// Whom to ask for something besides the sender.
+    pub(super) fn asks(&self, now: Instant) -> Vec<PeerId> {
+        let s = self.swarm.iter().flat_map(|s| &s.others);
+        let some = s.filter(|(_, o)| o.is_there(now) && !o.is_dry(now));
+        some.map(|(p, _)| *p).collect()
+    }
+
+    /// Who may list a file's chunks, as one of the others.
+    pub(super) fn lists(&self, who: &PeerId, file: u32) -> bool {
+        let s = self.swarm.as_ref();
+        s.is_some_and(|s| s.lists.get(&file) == Some(who))
+    }
+
+    /// Whether a chunk of it is here.
+    fn is_here(&self, file: u32, index: u64) -> bool {
+        let f = file as usize;
+        let whole = self.rec.finished.get(f).is_some_and(|at| at.is_some());
+        let rf = self.files.get(f).and_then(|rf| rf.as_ref());
+        whole || rf.is_some_and(|rf| rf.bitmap.get(index))
+    }
+
+    /// The sender is there: what the others said of what files are made of isn't
+    /// needed.
+    pub(super) fn sender_lists(&mut self) {
+        let who: Vec<_> = self
+            .swarm
+            .iter()
+            .flat_map(|s| s.lists.values())
+            .copied()
+            .collect();
+        who.iter().for_each(|p| self.unlist(p));
+    }
+
+    /// One of the others was asked for what these files are made of.
+    pub(super) fn asked_lists(&mut self, who: &PeerId, files: impl Iterator<Item = u32>) {
+        if let Some(s) = &mut self.swarm {
+            s.lists.extend(files.map(|f| (f, *who)));
+        }
+    }
+
+    /// These went to one of the others.
+    pub(super) fn gave(&mut self, chunks: &[OneOf], wire: usize, compressed: Option<bool>) {
+        if let Some(s) = &mut self.swarm {
+            s.given += wire as u64;
+        }
+        for of in chunks.chunk_by(|a, b| a.file == b.file) {
+            if let Some(z) = self.zstats.get_mut(of[0].file as usize) {
+                z.note(compressed);
+            }
+        }
+    }
+
+    /// Chunks that come from someone else, but later than they would from here.
+    pub(super) fn late(
+        &self,
+        lanes: &[Lane],
+        of: Option<&PeerId>,
+        now: Instant,
+    ) -> Vec<((u32, u64), u64)> {
+        let Some(s) = &self.swarm else {
+            return Vec::new();
+        };
+        let choice = s.choice(of, false, now);
+        let theirs = |c: &InFlight| lanes.iter().all(|l| l.sess != c.sess);
+        let late = |c: &InFlight| {
+            let here = lanes.iter().filter(|l| !l.benched);
+            let here = here.filter_map(|l| l.finish(c.len)).reduce(f64::min);
+            let wait = match now.duration_since(c.due) {
+                over if over > PATIENCE => f64::INFINITY,
+                _ => c.due.duration_since(now).as_secs_f64(),
+            };
+            here.is_some_and(|here| here * 2.0 < wait)
+        };
+        let all = self.inflight.iter().filter(|(at, c)| {
+            theirs(c) && !self.writing.contains(at) && choice.is(at.0, at.1) && late(c)
+        });
+        let mut all: Vec<_> = all.map(|(at, c)| (*at, c.len)).collect();
+        all.sort_unstable();
+        all
+    }
+
+    fn keeps(&self) -> Keeps {
+        let files = self.rec.finished.iter().cloned();
+        Keeps {
+            shown: self.shown(),
+            own: self.rec.id,
+            sender: self.rec.peer,
+            files: files.zip(self.chunks.iter().cloned()).collect(),
+            has: self.swarm.iter().flat_map(|s| self.has(s)).collect(),
+            until: Instant::now() + KEEP,
+        }
+    }
+}
+
+impl State {
+    /// What one of the others has. Whether that's something to ask them for now:
+    /// with enough on its way that can wait.
+    fn others_have(&mut self, own: &TransferId, ctx: &SessCtx, ranges: &[ChunkRange]) -> bool {
+        let Some(t) = self.transfers.get_mut(own) else {
+            return false;
+        };
+        let end = |r: &ChunkRange| r.start.saturating_add(r.count.into());
+        let new = ranges.iter().any(|r| t.lacks(r.start, end(r)));
+        let idle = t.inflight.values().all(|c| c.sess != ctx.sid);
+        let Some(s) = t.swarm.as_mut() else {
+            return false;
+        };
+        let o = s.others.entry(ctx.peer).or_default();
+        note(&mut o.has, &s.base, ranges);
+        if new {
+            (o.dry, o.round) = (None, 0);
+        }
+        idle && new
+    }
+
+    fn others_asked(&mut self, own: &TransferId, who: &PeerId, ranges: &[ChunkRange]) {
+        let s = self.transfers.get_mut(own).and_then(|t| t.swarm.as_mut());
+        if let Some((s, o)) = s.and_then(|s| Some((&s.base, s.others.get_mut(who)?))) {
+            note(&mut o.asked[0], s, ranges);
+        }
+    }
+
+    /// It's all here: from now on it's only for the others.
+    pub(super) fn keep_for_others(&mut self, id: &TransferId) {
+        let t = self.transfers.get_mut(id);
+        let Some(t) = t.filter(|t| t.rec.role == Role::Receiver) else {
+            return;
+        };
+        let (keeps, chunks) = (t.keeps(), &t.chunks);
+        let last = t.unreported.clone();
+        let Some(s) = t.swarm.as_mut().filter(|s| s.with.len() > 1) else {
+            return;
+        };
+        // They needn't know that anything changed.
+        let here = std::mem::replace(&mut s.here, false);
+        let who = s.others.iter().filter(|(_, o)| here && o.here);
+        let who: Vec<_> = who.map(|(p, _)| *p).collect();
+        let (id, last) = (s.id, s.ranges(last, |f| Some(chunks[f].as_ref()?.count())));
+        self.keeps.insert(id, keeps);
+        for p in who {
+            for ranges in last.clone() {
+                let what = Sharing::Has { ranges };
+                self.say_to(&p, Msg::Shares { id, what });
+            }
+        }
+    }
+
+    pub(super) fn keep_no_more(&mut self, shown: &TransferId) {
+        self.keeps.retain(|_, k| k.shown != *shown);
+    }
+
+    fn say_to(&self, who: &PeerId, m: Msg) {
+        let mut all = self.sessions(who).iter();
+        if let Some(s) = all.find(|s| s.feats.has(FEAT_SHARES)) {
+            s.ctl.send(m);
+        }
+    }
+
+    /// Which of so many they are, unless they know.
+    fn say_turn(&mut self, who: &PeerId, id: TransferId, (nth, of): (u32, u32)) {
+        let s = self.transfers.get_mut(&id).and_then(|t| t.swarm.as_mut());
+        if s.is_some_and(|s| s.turn.replace((nth, of)) != Some((nth, of))) {
+            let what = Sharing::Turn { nth, of };
+            self.say_to(who, Msg::Shares { id, what });
+        }
+    }
+}
+
+impl Node {
+    /// The transfer that `peer` may speak of with this id, as one of the others
+    /// who are sent the same: both have agreed to that, with the sender.
+    pub(super) fn shared(&self, st: &State, peer: &PeerId, id: &TransferId) -> Option<TransferId> {
+        let own = st.transfers.shared(id)?;
+        let t = st.transfers.get(&own)?;
+        let one = t.swarm.as_ref()?.with.contains(peer);
+        (one && self.agreed(&t.rec.peer, peer)).then_some(own)
+    }
+
+    /// Whether this device takes from `other` what `sender` sends, and gives.
+    fn agreed(&self, sender: &PeerId, other: &PeerId) -> bool {
+        let me = self.peer_id();
+        *other != me && self.inner.policy.share(&[&me, sender, other])
+    }
+
+    /// Where a chunk is that one of the others asks for.
+    fn gives(&self, st: &State, peer: &PeerId, req: &ServeReq) -> Option<Gives> {
+        let (id, f) = (&req.id, req.file as usize);
+        if let Some(k) = st.keeps.get(id) {
+            let (at, chunks) = k.files.get(f).filter(|_| self.agreed(&k.sender, peer))?;
+            let (from, len, hash) = chunks.as_ref()?.get(req.index)?;
+            let at = at.iter().map(|at| (at.clone(), from)).collect();
+            return Some(Gives { at, len, hash });
+        }
+        let own = self.shared(st, peer, id)?;
+        let t = st.transfers.get(&own).filter(|t| t.gives())?;
+        let here = t.is_here(req.file, req.index);
+        let (_, len, hash) = t.chunk(f, req.index).filter(|_| here)?;
+        let at = t.stored(req.file, req.index);
+        Some(Gives { at, len, hash })
+    }
+
+    /// The same, if that's how it was meant.
+    pub(super) fn is_others(&self, ctx: &SessCtx, id: &TransferId) -> Option<TransferId> {
+        let st = self.inner.st.lock().unwrap();
+        self.shared(&st, &ctx.peer, id)
+    }
+
+    /// Like `with_transfer`, or also for one of the `others`.
+    pub(super) fn with_any<R>(
+        &self,
+        peer: &PeerId,
+        id: &TransferId,
+        others: bool,
+        f: impl FnOnce(&mut State, TransferId) -> R,
+    ) -> Option<R> {
+        if !others {
+            return self.with_transfer(peer, id, f);
+        }
+        let mut st = self.inner.st.lock().unwrap();
+        st.transfers.get(id)?;
+        Some(f(&mut st, *id))
+    }
+
+    /// A file's list of chunks can't be right, or couldn't be saved. If one of
+    /// the others said it, the sender may still say the right one.
+    pub(super) fn on_wrong_list(&self, id: &TransferId, file: u32, from: Option<PeerId>, e: Error) {
+        match (from, e) {
+            (Some(who), Error::Integrity(_)) => {
+                self.gone(&mut self.inner.st.lock().unwrap(), id, &who, true);
+                self.pump_of(id);
+            }
+            (_, e) => self.on_metadata_error(id, file, e),
+        }
+    }
+
+    /// Some of what a file is made of, for one of the others.
+    pub(super) fn shares_list(
+        &self,
+        ctx: &SessCtx,
+        id: TransferId,
+        file: u32,
+        some: impl Fn(usize) -> std::ops::Range<usize>,
+    ) -> Option<Vec<(u32, Hash)>> {
+        let st = self.inner.st.lock().unwrap();
+        let f = file as usize;
+        let chunks = match st.keeps.get(&id) {
+            Some(k) => {
+                let agreed = self.agreed(&k.sender, &ctx.peer);
+                k.files.get(f).filter(|_| agreed).map(|(_, chunks)| chunks)
+            }
+            None => {
+                let own = self.shared(&st, &ctx.peer, &id)?;
+                let t = st.transfers.get(&own).filter(|t| t.gives())?;
+                t.chunks.get(f)
+            }
+        };
+        let list = chunks?.as_ref()?.list();
+        Some(list[some(list.len())].to_vec())
+    }
+
+    /// The chunk one of the others asked for, if it's still there. If not, what
+    /// to say.
+    pub(super) fn read_shared(
+        &self,
+        peer: PeerId,
+        req: &ServeReq,
+    ) -> std::result::Result<Option<(Vec<u8>, String, bool)>, Msg> {
+        let st = self.inner.st.lock().unwrap();
+        let gives = self.gives(&st, &peer, req);
+        let own = st.transfers.shared(&req.id);
+        let t = own.and_then(|own| st.transfers.get(&own));
+        let worth = t.is_some_and(|t| t.worth_compressing(req.file as usize));
+        drop(st);
+        let lost = |reason: &str| Msg::FileFailed {
+            id: req.id,
+            file: req.file,
+            reason: reason.into(),
+        };
+        let gives = gives.ok_or_else(|| lost("It isn't here."))?;
+        let mut read = gives.at.iter().filter_map(|(path, at)| {
+            let mut buf = vec![0; gives.len as usize];
+            waiting(|| read_source(path, &mut buf, *at)).ok()?;
+            (manifest::chunk_hash(&buf) == gives.hash).then_some(buf)
+        });
+        let read = read.next().ok_or_else(|| lost("It isn't what it was."))?;
+        Ok(Some((read, String::new(), worth)))
+    }
+
+    /// It's about something several are sent.
+    pub(super) fn is_shared(&self, id: &TransferId) -> bool {
+        let st = self.inner.st.lock().unwrap();
+        st.transfers.shared(id).is_some() || st.keeps.contains_key(id)
+    }
+
+    pub(super) fn on_shares(&self, ctx: &SessCtx, id: TransferId, what: Sharing) {
+        let mut guard = self.inner.st.lock().unwrap();
+        let st = &mut *guard;
+        let (nth, of) = match what {
+            Sharing::Turn { nth, of } => (nth, of),
+            Sharing::Here { new } => return self.on_here(ctx, st, id, new),
+            Sharing::Has { ranges } => {
+                let own = self.shared(st, &ctx.peer, &id);
+                let new = own.filter(|own| st.others_have(own, ctx, &ranges));
+                drop(guard);
+                return new.iter().for_each(|own| self.pump_of(own));
+            }
+            Sharing::Asked { ranges } => {
+                if let Some(own) = self.shared(st, &ctx.peer, &id) {
+                    st.others_asked(&own, &ctx.peer, &ranges);
+                }
+                return;
+            }
+            Sharing::Gone => {
+                if let Some(own) = self.shared(st, &ctx.peer, &id) {
+                    self.gone(st, &own, &ctx.peer, false);
+                }
+                return;
+            }
+        };
+        if of == 0 {
+            let theirs = |k: &Keeps| k.own == id && k.sender == ctx.peer;
+            st.keeps.retain(|_, k| !theirs(k));
+            return;
+        }
+        let ours = |t: &&mut Transfer| t.rec.peer == ctx.peer && t.rec.role == Role::Receiver;
+        let t = st.transfers.get_mut(&id).filter(ours);
+        if let Some(s) = t.and_then(|t| t.swarm.as_mut()) {
+            if nth < of && s.turn.replace((nth, of)) != Some((nth, of)) {
+                s.round = 0;
+            }
+        }
+    }
+
+    /// One of the others takes part, and asks what's here.
+    fn on_here(&self, ctx: &SessCtx, st: &mut State, id: TransferId, new: bool) {
+        if let Some(k) = st.keeps.get(&id) {
+            if self.agreed(&k.sender, &ctx.peer) {
+                for ranges in k.has.clone() {
+                    let what = Sharing::Has { ranges };
+                    ctx.ctl.reply(Msg::Shares { id, what });
+                }
+            }
+            return;
+        }
+        let Some(own) = self.shared(st, &ctx.peer, &id) else {
+            return;
+        };
+        let t = st.transfers.get_mut(&own).filter(|t| t.gives());
+        let Some(t) = t else { return };
+        for ranges in t.has(t.swarm.as_ref().unwrap()) {
+            let what = Sharing::Has { ranges };
+            ctx.ctl.reply(Msg::Shares { id, what });
+        }
+        let s = t.swarm.as_mut().unwrap();
+        s.others.entry(ctx.peer).or_default().here = true;
+        if new {
+            let what = Sharing::Here { new: false };
+            ctx.ctl.reply(Msg::Shares { id, what });
+        }
+    }
+
+    /// They don't take part any more, or are gone. If they sent something else
+    /// than what was asked for, for good.
+    pub(super) fn gone(&self, st: &mut State, own: &TransferId, who: &PeerId, wrong: bool) {
+        let theirs: Vec<_> = st.sessions(who).iter().map(|s| s.id).collect();
+        let Some(t) = st.transfers.get_mut(own) else {
+            return;
+        };
+        t.inflight.retain(|_, c| !theirs.contains(&c.sess));
+        t.hash_inflight
+            .retain(|_, (_, sess, size)| *size == KEPT || !theirs.contains(sess));
+        t.leaves(who, wrong);
+    }
+
+    /// They don't have a file any more, or not as it was.
+    pub(super) fn others_lost(&self, own: &TransferId, who: &PeerId, file: u32) {
+        let mut st = self.inner.st.lock().unwrap();
+        let st = &mut *st;
+        let Some(t) = st.transfers.get_mut(own) else {
+            return;
+        };
+        let theirs: Vec<_> = match st.sessions.get(who) {
+            Some(all) => all.iter().map(|s| s.id).collect(),
+            None => Vec::new(),
+        };
+        t.inflight
+            .retain(|(f, _), c| *f != file || !theirs.contains(&c.sess));
+        let Some(s) = &mut t.swarm else { return };
+        s.lost_some();
+        let f = file as usize;
+        if let (Some(o), Some(&[from, to])) = (s.others.get_mut(who), s.base.get(f..f + 2)) {
+            (from..to).for_each(|at| o.has.clear(at));
+        }
+    }
+
+    /// Someone new is there who understands this.
+    pub(super) fn share_with(&self, st: &mut State, ctx: &SessCtx) {
+        let mut say = Vec::new();
+        for t in st.transfers.going_mut() {
+            let Some(s) = &mut t.swarm else { continue };
+            let theirs = s.with.contains(&ctx.peer);
+            if t.rec.role == Role::Sender && t.rec.peer == ctx.peer {
+                // They may not have heard it.
+                s.turn = None;
+            } else if s.here && theirs && self.agreed(&t.rec.peer, &ctx.peer) {
+                let what = Sharing::Here { new: false };
+                say.push(Msg::Shares { id: s.id, what });
+            }
+        }
+        say.into_iter().for_each(|m| ctx.ctl.send(m));
+    }
+
+    /// Every now and then: say what's new to the others, and to those this device
+    /// sends to who is the how manieth. Whom to connect to.
+    pub(super) fn share_tick(&self, st: &mut State, now: Instant) -> Vec<PeerId> {
+        st.keeps.retain(|_, k| k.until > now);
+        let (mut say, mut wanted) = (Vec::new(), Vec::new());
+        let mut sends: HashMap<TransferId, Sends> = HashMap::new();
+        for t in st.transfers.going_mut() {
+            let (peer, own, gives) = (t.rec.peer, t.rec.id, t.gives());
+            let Some((s, share)) = t.swarm.as_mut().zip(t.manifest.share.as_ref()) else {
+                continue;
+            };
+            if t.rec.role == Role::Sender {
+                let all = sends.entry(s.id).or_default();
+                all.of = Some(share.id);
+                all.open |= !t.rec.status.is_final() && t.rec.status != Status::PartDone;
+                let paused = t.rec.paused_local || t.held || t.rec.paused_remote;
+                let shares = |s: &Sess| s.feats.has(FEAT_SHARES);
+                let there = st.sessions.get(&peer);
+                let there = there.is_some_and(|all| all.iter().any(shares));
+                if there && t.rec.status == Status::Active && !paused {
+                    all.to.push((peer, own));
+                }
+                continue;
+            }
+            let agreed = |p: &&PeerId| self.agreed(&peer, p);
+            if gives {
+                wanted.extend(s.near().iter().filter(agreed));
+            }
+            if gives != std::mem::replace(&mut s.here, gives) {
+                let what = match gives {
+                    true => Sharing::Here { new: true },
+                    false => Sharing::Gone,
+                };
+                let all = s.with.iter().filter(agreed);
+                say.extend(all.map(|p| {
+                    let what = what.clone();
+                    (*p, Msg::Shares { id: s.id, what })
+                }));
+            }
+            s.look(now);
+            if gives && !t.unreported.is_empty() {
+                let count = |f: usize| Some(t.chunks[f].as_ref()?.count());
+                let said = s.ranges(t.unreported.clone(), count);
+                for (p, _) in s.others.iter().filter(|(_, o)| o.here) {
+                    say.extend(said.iter().cloned().map(|ranges| {
+                        let what = Sharing::Has { ranges };
+                        (*p, Msg::Shares { id: s.id, what })
+                    }));
+                }
+            }
+        }
+        for (p, m) in say {
+            st.say_to(&p, m);
+        }
+        for (swarm, mut all) in sends {
+            all.to.sort_unstable();
+            let of = all.to.len() as u32;
+            for (nth, (who, id)) in (0..).zip(all.to) {
+                st.say_turn(&who, id, (nth, of));
+            }
+            let share = |p: &Prep| p.pending.share.as_ref().map(|s| s.id);
+            let mut coming = st.preparing.values().filter(|p| p.is_coming());
+            if !all.open && !coming.any(|p| share(p) == all.of) {
+                let ours = |t: &&Transfer| t.swarm.as_ref().is_some_and(|s| s.id == swarm);
+                let ours = st.transfers.values().filter(ours);
+                let ours: Vec<_> = ours.map(|t| (t.rec.peer, t.rec.id)).collect();
+                for (who, id) in ours {
+                    st.say_turn(&who, id, (0, 0));
+                }
+            }
+        }
+        wanted
+    }
+
+    /// Who may share with whom has changed.
+    pub fn groups_changed(&self) {
+        let mut st = self.inner.st.lock().unwrap();
+        let mut gone = Vec::new();
+        for t in st.transfers.going_mut() {
+            let (sender, own) = (t.rec.peer, t.rec.id);
+            let Some(s) = t.swarm.as_mut().filter(|s| s.here) else {
+                continue;
+            };
+            // Said once more, to those who may only now.
+            s.here = false;
+            let no = s.with.iter().filter(|p| !self.agreed(&sender, p));
+            gone.extend(no.map(|p| (own, s.id, *p)));
+        }
+        for (own, id, p) in gone {
+            let what = Sharing::Gone;
+            st.say_to(&p, Msg::Shares { id, what });
+            self.gone(&mut st, &own, &p, false);
+        }
+        drop(st);
+        self.inner.wake.notify_one();
+    }
+}
+
+/// What this device sends to several.
+#[derive(Default)]
+struct Sends {
+    /// Who takes part, and which transfer it is to them.
+    to: Vec<(PeerId, TransferId)>,
+    /// Someone still needs something of it.
+    open: bool,
+    of: Option<TransferId>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each piece is one's own for exactly one of them, and the next in turn for
+    /// at most one, who in the long run get as much of it as the others.
+    #[test]
+    fn everyone_begins_with_something_else() {
+        for of in 1..=12u32 {
+            let mut first = vec![0; of as usize];
+            for piece in 0..of as u64 * of as u64 * 3 {
+                let ranks: Vec<_> = (0..of).map(|nth| rank(piece, (nth, of))).collect();
+                let all = |r| ranks.iter().filter(|x| **x == r).count();
+                assert!(all(0) == 1 && all(1) <= 1, "{piece} of {of}: {ranks:?}");
+                first[ranks.iter().position(|r| *r == 0).unwrap()] += 1;
+            }
+            assert!(first.iter().all(|n| *n == first[0]), "{first:?}");
+        }
+    }
+
+    /// What one has gets to everyone over the connections each makes by itself.
+    #[test]
+    fn everyone_is_reached() {
+        for n in 2..=70u8 {
+            let id = |i: u8| Identity::from_seed([i; 32]).peer_id();
+            let mut with: Vec<_> = (0..n).map(id).collect();
+            with.sort_unstable();
+            let near =
+                |me: PeerId| Swarm::of(TransferId([0; 16]), me, with.clone(), Vec::new()).near();
+            let (mut there, mut steps) = (HashSet::from([with[0]]), 0);
+            while there.len() < n as usize {
+                let next: Vec<_> = there.iter().flat_map(|p| near(*p)).collect();
+                there.extend(next);
+                steps += 1;
+                assert!(steps <= 6, "{n}: {} after {steps}", there.len());
+            }
+            assert!(with
+                .iter()
+                .all(|p| near(*p).len() <= NEAR && !near(*p).contains(p)));
+        }
+    }
+}

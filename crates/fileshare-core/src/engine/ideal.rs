@@ -1010,6 +1010,7 @@ impl Device {
             copying,
             stale,
             save_at,
+            swarm: _,
         } = t;
         if let Some(open) = open {
             let all = t.to_get();

@@ -9,7 +9,7 @@
 use crate::{
     cdc::Chunks,
     id::PeerId,
-    manifest::{Hash, Manifest, Part, Place, SignedManifest, TransferId},
+    manifest::{Hash, Manifest, Part, Place, Share, SignedManifest, TransferId},
     transport::Address,
     wire::Role,
     Error, Result,
@@ -166,7 +166,7 @@ pub mod path {
 }
 
 /// A fixed-size bitset of verified chunks.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bitmap {
     len: u64,
     words: Vec<u64>,
@@ -686,6 +686,9 @@ pub struct PendingSend {
     /// As in [`TransferRecord`].
     #[serde(default, with = "path::all", skip_serializing_if = "Vec::is_empty")]
     pub drives: Vec<PathBuf>,
+    /// Others are sent the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<Share>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
