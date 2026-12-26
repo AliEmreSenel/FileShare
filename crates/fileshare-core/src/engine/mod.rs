@@ -472,6 +472,8 @@ struct State {
     backoff: HashMap<PeerId, (Backoff, Instant)>,
     /// Why someone doesn't let us through to a device, as the user was told.
     refused: HashMap<PeerId, String>,
+    /// When to look whether files to send can be read again.
+    look_at: Option<Instant>,
     /// When to try again for more paths to a connected device.
     widen: HashMap<PeerId, (Backoff, Instant)>,
     next_sess: u64,
@@ -2533,29 +2535,99 @@ impl Node {
             t.peer_acks |= feats.has(FEAT_HAVE);
             (t.rec.sources[f].clone(), off, len, expect, offered, worth)
         };
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string());
         let mut buf = vec![0u8; len as usize];
-        let problem = match File::open(&path) {
-            Err(e) => Some(manifest::unreadable(&path, &e)),
-            Ok(file) => match fsio::read_at(&file, &mut buf, off)
-                .inspect(|_| meter().add(Io::DiskRead, buf.len()))
-            {
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Some(changed(&name)),
-                Err(e) => Some(manifest::unreadable(&path, &e)),
-                Ok(()) if manifest::chunk_hash(&buf) != expect => Some(changed(&name)),
-                Ok(()) => None,
-            },
+        let reason = match read_source(&path, &mut buf, off) {
+            Ok(()) if manifest::chunk_hash(&buf) == expect => {
+                return Ok(Some((buf, offered, worth)))
+            }
+            Ok(()) => changed(&path),
+            Err(e) if self.waits_for(req, &path, &e) => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => changed(&path),
+            Err(e) => manifest::unreadable(&path, &e),
         };
-        match problem {
-            None => Ok(Some((buf, offered, worth))),
-            Some(reason) => {
-                self.fail_file(&req.id, req.file, reason);
-                Ok(None)
+        self.fail_file(&req.id, req.file, reason);
+        Ok(None)
+    }
+
+    /// Sender: whether a file that can't be read is still there, as far as one
+    /// can tell: a network drive is away for a moment, say. Then nothing is
+    /// given up on, and all of it waits for that.
+    fn waits_for(&self, req: &ServeReq, path: &Path, e: &std::io::Error) -> bool {
+        let reason = {
+            let mut st = self.inner.st.lock().unwrap();
+            let Some(t) = st.transfers.get_mut(&req.id) else {
+                return true;
+            };
+            let why = match t.away(path, e) {
+                None => return false,
+                Some(Some(place)) => {
+                    format!(
+                        "{} isn't there right now (a removed drive?)",
+                        place.display()
+                    )
+                }
+                Some(None) => {
+                    let name = path.file_name().unwrap_or(path.as_os_str());
+                    format!("{} can't be read right now: {e}", name.to_string_lossy())
+                }
+            };
+            // Others may have found the same.
+            if t.rec.paused_local {
+                return true;
+            }
+            if t.unread.iter().any(|(f, _)| *f == req.file) {
+                return false;
+            }
+            t.unread.push((req.file, req.index));
+            format!("{why}. Paused: it goes on by itself once that's over. Resume to go on without what can't be read.")
+        };
+        self.pause_with_reason(req.id, reason);
+        true
+    }
+
+    /// What's paused because it can't be read, unless someone has looked lately:
+    /// a file, and where in it.
+    fn unread(&self) -> Vec<(TransferId, PathBuf, u64, u32)> {
+        let mut st = self.inner.st.lock().unwrap();
+        let now = Instant::now();
+        if st.look_at.is_some_and(|at| at > now) {
+            return Vec::new();
+        }
+        let store = self.inner.store.as_ref();
+        let waits = st.transfers.values_mut().filter(|t| {
+            let sends = t.rec.role == Role::Sender && t.rec.status == Status::Active;
+            sends && t.rec.paused_local && t.rec.paused_reason.is_some()
+        });
+        let all: Vec<_> = waits
+            .filter_map(|t| {
+                // After a restart nobody knows any more: any file will do.
+                let (file, index) = t.unread.last().copied().unwrap_or_default();
+                let path = t.rec.sources.get(file as usize)?.clone();
+                let (off, len, _) = t.sender_chunk_spec(file, index, store).unwrap_or_default();
+                Some((t.rec.id, path, off, len))
+            })
+            .collect();
+        // A disk may take its time: not twice at once.
+        if !all.is_empty() {
+            st.look_at = Some(now + Duration::from_secs(3600));
+        }
+        all
+    }
+
+    /// Whether these can be read now, and then on with it.
+    fn look_again(&self, unread: Vec<(TransferId, PathBuf, u64, u32)>) {
+        for (id, path, off, len) in unread {
+            let read = read_source(&path, &mut vec![0; len as usize], off);
+            let away = read.is_err_and(|e| {
+                let mut st = self.inner.st.lock().unwrap();
+                let t = st.transfers.get_mut(&id);
+                t.is_some_and(|t| t.away(&path, &e).is_some())
+            });
+            if !away {
+                let _ = self.set_paused(id, false, true);
             }
         }
+        self.inner.st.lock().unwrap().look_at = Some(Instant::now() + Duration::from_secs(10));
     }
 
     /// Sender: remember a chunk went out, and report progress now and then
@@ -2576,6 +2648,7 @@ impl Node {
             };
             t.raw_bytes += raw as u64;
             t.wire_bytes += wire as u64;
+            t.unread.retain(|(f, _)| *f != file);
             if let Some(z) = t.zstats.get_mut(file as usize) {
                 z.tries += 1;
                 match compressed {
@@ -3241,6 +3314,11 @@ impl Node {
                     node.network_changed();
                 }
                 node.tick();
+                let unread = node.unread();
+                if !unread.is_empty() {
+                    let node = node.clone();
+                    tokio::task::spawn_blocking(move || node.look_again(unread));
+                }
                 node.prepare_parts();
                 node.watch_network();
                 if last_announce.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
@@ -4276,20 +4354,27 @@ impl Node {
     }
 
     pub fn pause(&self, id: TransferId) -> Result<()> {
-        self.set_paused(id, true)
+        self.set_paused(id, true, false)
     }
 
     pub fn resume(&self, id: TransferId) -> Result<()> {
-        self.set_paused(id, false)
+        self.set_paused(id, false, false)
     }
 
-    fn set_paused(&self, id: TransferId, paused: bool) -> Result<()> {
+    /// `over`: only if it's still for the reason given, which is over.
+    fn set_paused(&self, id: TransferId, paused: bool, over: bool) -> Result<()> {
         let peer = {
             let mut st = self.inner.st.lock().unwrap();
             let id = self.now(id);
             let t = st.transfers.get_mut(&id).ok_or_else(no_transfer)?;
             if t.rec.status.is_terminal() {
                 return Err(Error::Other("This transfer has already finished.".into()));
+            }
+            if over {
+                if t.rec.paused_reason.is_none() {
+                    return Ok(());
+                }
+                t.unread.clear();
             }
             let was = t.local_paused();
             t.rec.paused_local = paused;
@@ -5374,6 +5459,12 @@ struct Transfer {
     asked: bool,
     /// Sender: finds the files of the next part.
     walk: Option<manifest::Sources>,
+    /// Sender: files, and which chunk, that it's paused for because they can't
+    /// be read for the moment. If the user goes on with it anyway, those are
+    /// given up on.
+    unread: Vec<(u32, u64)>,
+    /// Sender: the folder all files are in, once that's asked for.
+    place: Option<PathBuf>,
 }
 
 /// Adaptive compression for one file: a file that keeps failing to shrink
@@ -5395,7 +5486,9 @@ struct ChunkOutcome {
 }
 
 /// A source file edited after it was offered can't be sent as offered.
-fn changed(name: &str) -> String {
+fn changed(path: &Path) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    let name = name.to_string_lossy();
     format!("{name} was changed on the sending device after it was offered, so it can't be sent as offered. Send it again to share the new version.")
 }
 
@@ -5423,6 +5516,12 @@ fn describe_write_error(e: &Error, file: &str, dir: &Path, doing: &str) -> Strin
             format!("Couldn't {doing} {dir} for \"{file}\": {other}. Paused: resume to try again.")
         }
     }
+}
+
+fn read_source(path: &Path, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+    fsio::read_at(&File::open(path)?, buf, off)?;
+    meter().add(Io::DiskRead, buf.len());
+    Ok(())
 }
 
 impl Transfer {
@@ -5468,6 +5567,8 @@ impl Transfer {
             check_progress: None,
             asked: false,
             walk: None,
+            unread: Vec::new(),
+            place: None,
         }
     }
 
@@ -5582,6 +5683,33 @@ impl Transfer {
             let _ = self.sender_chunk_map(file, store);
         } else {
             let _ = self.sender_hashes(file, store);
+        }
+    }
+
+    /// Sender: `None` if this error means that a file isn't what was offered
+    /// any more. For the others it may help to wait, for the folder all of
+    /// them are in if that's what is missing.
+    fn away(&mut self, path: &Path, e: &std::io::Error) -> Option<Option<&Path>> {
+        use std::io::ErrorKind::*;
+        match e.kind() {
+            UnexpectedEof | IsADirectory | NotADirectory => None,
+            NotFound if path.parent().is_some_and(|dir| dir.exists()) => None,
+            NotFound => {
+                let place = self.place.get_or_insert_with(|| {
+                    let all = &self.rec.sources;
+                    let mut dir = all.first().and_then(|p| p.parent()).unwrap_or(path);
+                    for p in all {
+                        while !p.starts_with(dir) {
+                            // Of different drives, there's none.
+                            dir = dir.parent().unwrap_or(Path::new(""));
+                        }
+                    }
+                    dir.to_owned()
+                });
+                let away = !place.as_os_str().is_empty() && !place.exists();
+                away.then_some(Some(place))
+            }
+            _ => Some(None),
         }
     }
 

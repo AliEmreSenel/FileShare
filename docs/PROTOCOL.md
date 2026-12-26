@@ -228,21 +228,25 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
   neither side has paused it. Cancel is terminal for both sides, and the
   receiver deletes its staging data. To peers that list `pause-why`, a
   pause says why (`PauseWhy`): its user paused it, it waits for an
-  unmetered network, or it can't save files. To peers that also list
+  unmetered network, or it can't save files (or read them, if it's the
+  sender). To peers that also list
   `pause-failed`, a side where the transfer *failed* says so with a pause
   (`Failed`) rather than a cancel: the transfer stays alive on the other
   side, and a retry on the failed side resumes both. A failed transfer still
   hears the other side's cancels and pauses. Older peers get a plain pause.
 * **Source changes.** The sender re-hashes every chunk it reads. If a
-  source file was deleted, can't be read, or no longer matches what was
-  offered, the sender gives up on that file alone and sends
+  source file was deleted or no longer matches what was offered, the sender gives up on that file alone and sends
   `FileFailed { id, file, reason }` (again for every later request for it).
   The receiver stops asking for that file, discards its partial data and
   finishes the others. Nothing unverified is ever written to the
   destination. The transfer ends `Completed` if any file arrived, or
   `Failed` if none could (partial data is then kept, so a retry after the
   file is restored resumes). A retry at the sender is enough: the receiver
-  goes on when it hears of it.
+  goes on when it hears of it. For anything else that keeps a file from being
+  read (the drive or network share it's on is gone, a read error), the sender
+  pauses, looks every 10 seconds whether it can be read again, and then goes
+  on. If its user resumes before that, only what still can't be read is given
+  up on.
 * **Dedup.** The receiver knows every chunk's hash before it asks for
   it. A chunk identical to one it already stored (in any file of the
   transfer) is copied locally from disk, re-checked against its hash, and

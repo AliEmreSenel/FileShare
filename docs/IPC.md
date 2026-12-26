@@ -50,8 +50,9 @@ someone paired with our code, which is now withdrawn) and `code_burned`
 (`{nameplate}`: three wrong tries disabled it).
 
 `TransferSummary.remote_pause` says why the other side paused:
-`"user"`, `"metered"`, `"cant_save"` or `"failed"` (it failed there and
-continues if they retry it).
+`"user"`, `"metered"`, `"cant_save"` (or, if it's the sender, it can't read
+the files for the moment) or `"failed"` (it failed there and continues if they
+retry it).
 
 ### Reconnecting
 

@@ -250,7 +250,10 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
                             st_label = "Peer waits for Wi-Fi".into()
                         }
                         Some(fileshare_core::wire::PauseWhy::CantSave) => {
-                            st_label = "Peer can't save".into()
+                            st_label = match t.role {
+                                Role::Sender => "Peer can't save".into(),
+                                Role::Receiver => "Peer can't read".into(),
+                            }
                         }
                         Some(fileshare_core::wire::PauseWhy::Failed) => {
                             st_label = "Failed on peer".into()

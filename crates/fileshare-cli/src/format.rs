@@ -90,10 +90,7 @@ pub fn transfer_state(t: &TransferSummary) -> String {
     }
     if t.paused_remote {
         if let Some(why) = t.remote_pause {
-            s.push_str(&format!(
-                " [{}]",
-                remote_pause_text(why, t.peer_name.as_deref())
-            ));
+            s.push_str(&format!(" [{}]", remote_pause_text(why, t)));
         }
     }
     if let Some(h) = &t.preparing {
@@ -227,13 +224,16 @@ pub fn format_activity(s: &fileshare_core::engine::activity::ActivitySnapshot) -
 }
 
 /// Why the other device holds a transfer, in words.
-pub fn remote_pause_text(why: fileshare_core::wire::PauseWhy, peer: Option<&str>) -> String {
-    use fileshare_core::wire::PauseWhy;
-    let who = peer.unwrap_or("the other device");
+fn remote_pause_text(why: fileshare_core::wire::PauseWhy, t: &TransferSummary) -> String {
+    use fileshare_core::wire::{PauseWhy, Role};
+    let who = t.peer_name.as_deref().unwrap_or("the other device");
     match why {
         PauseWhy::User => format!("paused on {who}"),
         PauseWhy::Metered => {
             format!("{who} is on a metered network (mobile data) and waits for Wi-Fi")
+        }
+        PauseWhy::CantSave if t.role == Role::Receiver => {
+            format!("{who} can't read the files right now (a removed drive?); it continues once they fix it")
         }
         PauseWhy::CantSave => {
             format!("{who} can't save the files right now (disk full or folder not writable); it continues once they fix it")

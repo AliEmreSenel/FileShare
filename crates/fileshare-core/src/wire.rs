@@ -67,7 +67,8 @@ pub enum PauseWhy {
     User,
     /// It waits for a network that isn't metered (mobile data).
     Metered,
-    /// It can't save the files right now (disk full, folder not writable ...).
+    /// It can't save the files right now (disk full, folder not writable ...),
+    /// or can't read them if it's the one that sends them.
     CantSave,
     /// It failed there and waits for its user to retry. Only sent to peers
     /// that list the `pause-failed` feature.

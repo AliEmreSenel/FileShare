@@ -278,6 +278,8 @@ enum Do {
     File,
     /// All of them do.
     Files,
+    /// The drive they're on is removed, or is back.
+    Drive,
     /// Nothing can be saved for the moment.
     DiskFull,
     /// The sender has got the next part ready.
@@ -578,6 +580,7 @@ impl Device {
         for t in st.transfers.values().filter(|t| t.shown() == *id) {
             let part = nth(id, &t.rec.id);
             out += &format!("{part:?} asked {} {:?} ", t.asked, t.rec.before);
+            out += &format!("unread {:?} ", t.unread);
             out += &rec(&t.rec);
             let mut inflight: Vec<_> = t.inflight.iter().map(|(at, c)| (at, c.sess)).collect();
             inflight.sort();
@@ -618,6 +621,13 @@ impl Device {
         }
         out += &format!(" ended {:?}", saved.ended.contains(id));
         out
+    }
+
+    /// It's paused because it can't do what it should.
+    fn waits(&self, id: &TransferId) -> bool {
+        let st = self.node.inner.st.lock().unwrap();
+        let t = st.transfers.get(&self.node.now(*id));
+        t.is_some_and(|t| !t.rec.status.is_terminal() && t.rec.paused_reason.is_some())
     }
 
     /// It looks for the other one.
@@ -812,6 +822,9 @@ impl World {
     fn restart(&mut self) {
         let _in = self.rt.enter();
         let _ = std::fs::remove_dir_all(self.dir.join("to"));
+        if self.away() {
+            self.happen(Do::Drive);
+        }
         for (f, size) in self.sizes.iter().enumerate() {
             std::fs::write(self.dir.join(format!("from/{f}")), content(f, *size)).unwrap();
         }
@@ -827,11 +840,16 @@ impl World {
     /// The last of the files to send.
     fn last(&self) -> (usize, PathBuf) {
         let last = self.sizes.len() - 1;
-        (last, self.dir.join(format!("from/{last}")))
+        let on = if self.away() { "away" } else { "from" };
+        (last, self.dir.join(on).join(last.to_string()))
     }
 
     fn gone(&self) -> bool {
         !self.last().1.exists()
+    }
+
+    fn away(&self) -> bool {
+        self.dir.join("away").exists()
     }
 
     fn device(&mut self, who: Who) -> &mut Device {
@@ -853,7 +871,12 @@ impl World {
         format!(
             "{}{}\n{:?}\n{}\n{:?}\n{:?} {:?} {}",
             self.from.state(&self.id),
-            if self.gone() { " gone" } else { "" },
+            match (self.away(), self.gone()) {
+                (true, true) => " away gone",
+                (true, false) => " away",
+                (false, true) => " gone",
+                _ => "",
+            },
             said(&self.from),
             self.to.state(&self.id),
             said(&self.to),
@@ -861,6 +884,8 @@ impl World {
             self.ghost,
             self.second
         )
+        // Reasons name folders.
+        .replace(&*self.dir.to_string_lossy(), "")
     }
 
     fn seen(&self) -> Seen {
@@ -873,6 +898,7 @@ impl World {
             due: self.from.due(),
             got: self.got,
             shown: [&self.from, &self.to].map(|d| d.app.compare(&d.node).0),
+            waits: !self.away() && self.from.waits(&self.id),
             ghost: self.ghost.clone(),
         }
     }
@@ -1010,6 +1036,7 @@ impl World {
                 self.rt.block_on(tokio::time::advance(LONG));
                 self.from.node.tick();
                 self.to.node.tick();
+                self.from.node.look_again(self.from.node.unread());
             }
             Do::Accept => self.to.node.accept(id, AcceptOptions::default()).unwrap(),
             Do::AcceptLast => {
@@ -1046,6 +1073,13 @@ impl World {
                         true => std::fs::write(path, content(f, *size)).unwrap(),
                         false => std::fs::remove_file(path).unwrap(),
                     }
+                }
+            }
+            Do::Drive => {
+                let [from, away] = ["from", "away"].map(|dir| self.dir.join(dir));
+                match self.away() {
+                    true => std::fs::rename(away, from).unwrap(),
+                    false => std::fs::rename(from, away).unwrap(),
                 }
             }
             Do::DiskFull => {
@@ -1113,7 +1147,8 @@ impl World {
             Do::Retry(who) => is(who, &|v| matches!(v.status, Status::Failed { .. })),
             Do::Remove(who) => is(who, &ended),
             Do::DiskFull => is(To, &|v| v.status == Status::Active),
-            Do::Crash(_) | Do::Metered(_) | Do::File | Do::Files | Do::Mail => true,
+            Do::Crash(_) | Do::Metered(_) | Do::Mail | Do::Drive => true,
+            Do::File | Do::Files => !self.away(),
             _ => unreachable!(),
         }));
         out
@@ -1131,6 +1166,8 @@ struct Seen {
     wanted: bool,
     /// The sender has a part to prepare.
     due: bool,
+    /// The sender waits for files that are there.
+    waits: bool,
     got: Got,
     /// What the apps of both show.
     shown: [Shows; 2],
@@ -1200,6 +1237,7 @@ fn at_rest(s: &Seen) -> std::result::Result<(), &'static str> {
         s.shown == [Shows::Right; 2],
         "an app doesn't show all that's there",
     )?;
+    is(!s.waits, "it waits for files that are there")?;
     is(
         !s.got.partial || to.is_some_and(|v| !v.status.is_final()),
         "parts of files are left lying around",
@@ -1570,7 +1608,7 @@ fn in_short() {
     explore(&[SMALL], &[Accept, Cancel(From), Crash(To)]);
     explore(&[SMALL], &[Accept, Pause(From)]);
     explore(&[SMALL], &[Accept, File]);
-    explore(&[SMALL], &[Mail, Accept, Cancel(From), Remove(To)]);
+    explore(&[SMALL], &[Mail, Reject, Remove(To)]);
     explore_parts(&[0, 0], &[Accept, Cancel(To)]);
 }
 
@@ -1630,6 +1668,59 @@ fn failures() {
         Crash(From),
     ];
     explore(&[SMALL], &what);
+}
+
+/// The drive with the files is removed, and may be put back.
+#[test]
+#[ignore = "see formal/check.sh"]
+fn a_removed_drive() {
+    use Do::*;
+    let what = [Accept, Drive, Resume(From), Crash(From)];
+    explore(&[SMALL, 0], &what);
+    explore(&[SMALL], &[Accept, Drive, Pause(From), Resume(From), File]);
+}
+
+/// A file that can't be read is waited for, unless the user goes on anyway:
+/// then only that one is missing.
+#[cfg(unix)]
+#[test]
+fn a_file_nobody_can_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    for anyway in [false, true] {
+        let mut world = World::new(tmp.path().join(anyway.to_string()), &[SMALL; 2], false);
+        let left = |w: &mut World| {
+            for _ in 0..40 {
+                let what = match w.seen().on_the_way[0] {
+                    None => Do::Join(0),
+                    Some((1.., _)) => Do::Hear(0, From),
+                    Some((_, 1..)) => Do::Hear(0, To),
+                    Some(_) => Do::Wait,
+                };
+                w.act(Step(what, None));
+            }
+            w.seen()
+        };
+        left(&mut world);
+        let (last, path) = world.last();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        world.act(Step(Do::Accept, None));
+        let seen = left(&mut world);
+        let [from, to] = [seen.from.unwrap(), seen.to.unwrap()];
+        assert!(from.paused && from.failed == 0, "{from:?}");
+        assert_eq!(to.why, Some(PauseWhy::CantSave));
+        if anyway {
+            world.act(Step(Do::Resume(From), None));
+        } else {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, content(last, SMALL)).unwrap();
+        }
+        let seen = left(&mut world);
+        let from = seen.from.unwrap();
+        assert_eq!(from.status, Status::Completed);
+        assert_eq!(from.failed, usize::from(anyway));
+        assert_eq!(seen.got.files, 2 - from.failed);
+    }
 }
 
 /// It's also in the receiver's mailbox, which can be looked into at any time,
