@@ -112,7 +112,6 @@ fn mainline_config() -> fileshare_discovery::MainlineConfig {
         request_timeout_secs: 1,
         lookup_timeout_secs: 5,
         publish_timeout_secs: 5,
-        refresh_interval_secs: 0,
         ..Default::default()
     }
 }
@@ -193,7 +192,6 @@ async fn kad_two_local_nodes_put_and_get() {
         bootstrap_peers: Vec::new(),
         listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".to_string()],
         server_mode: true,
-        refresh_interval_secs: 0,
         query_timeout_secs: 5,
         max_records: 64,
         max_connections: 16,
@@ -307,7 +305,8 @@ async fn nostr_local_mock_relay_publish_and_lookup() {
                                 .get(&d_filter)
                                 .cloned()
                                 .unwrap_or_default();
-                            for ev in matches {
+                            let limit = arr[2]["limit"].as_u64().unwrap();
+                            for ev in matches.into_iter().take(limit as usize) {
                                 let msg = serde_json::json!(["EVENT", sub_id, ev]);
                                 let _ = ws.send(Message::Text(msg.to_string().into())).await;
                             }
@@ -362,8 +361,15 @@ async fn nostr_local_mock_relay_publish_and_lookup() {
         let expired_ev = build_peer_event(&id_a, &expired_rec, 34250, now_secs()).unwrap();
         let mut g = stored.lock().unwrap();
         let list = g.entry(id_a.peer_id().to_string()).or_default();
-        list.push(forged);
-        list.push(expired_ev);
+        // Newer ones come first, and anyone can publish some about it.
+        let mut false_ones = vec![forged, expired_ev];
+        for _ in 0..100 {
+            let of_someone = Identity::generate();
+            let mut event = build_peer_event(&of_someone, &rec_a, 34250, now_secs()).unwrap();
+            event.content = "nothing".into();
+            false_ones.push(event);
+        }
+        list.splice(0..0, false_ones);
     }
 
     let found = nostr_b.lookup(&id_a.peer_id()).await.unwrap();

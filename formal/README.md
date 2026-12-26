@@ -175,10 +175,10 @@ What they're told and what the server keeps is compared with what
 
 | Goes through | States | Steps after they connected |
 | --- | --- | --- |
-| Channels, with quotas over the end of a day and a month | 133,000 | 6 |
+| Channels, with quotas over the end of a day and a month | 177,800 | 6 |
 | Passes that end or are replaced, those of others, and what an operator allows | 48,900 | 6 |
-| Records and codes, also with hardly any room | 51,300 | 5 and 7 |
-| Mailboxes, also with hardly any room | 116,000 | 6 |
+| Records and codes, also with hardly any room | 124,300 | 5 and 7 |
+| Mailboxes, also with hardly any room | 144,000 | 6 |
 
 A message is handled in one piece, so an order of messages is all there is to
 devices that do things at the same time. What isn't, and what doesn't fit, has
@@ -187,8 +187,8 @@ too much to read, and one that's gone without a word. Another shows every kind
 of login to every kind of server.
 
 Limits: anyone can make up any number of devices. From enough addresses they
-can still fill a mailbox, what the server has room for, or the channels another
-device may have.
+can still fill a mailbox, what the server has room for, or the channels to
+another device, of which each address keeps an equal share.
 
 ## The server for direct connections: every state
 
@@ -250,7 +250,8 @@ a pairing code. The checks don't run them.
   the same network can announce a code as their own and make many devices up,
   and on public servers others can crowd out what a device says about itself.
   They only keep devices from finding each other: nobody passes for another.
-* That devices find each other when their clocks differ by more than an hour.
+* That devices find each other over the DHT or Nostr when their clocks differ by
+  more than 15 hours. On the same network and at a server the clock is no matter.
 * What happens when the disk loses what it had saved.
 * That it always finishes with modules: one can always make a transfer fail.
 * More than one transfer at a time, relays, dedup and compression are only

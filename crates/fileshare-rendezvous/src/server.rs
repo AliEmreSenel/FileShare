@@ -17,14 +17,11 @@ use axum::{
     routing::MethodRouter,
 };
 use fileshare_core::{
-    discovery::{PeerRecord, SignedPeerRecord},
-    id::PeerId,
-    interface::network,
-    store::write_atomic,
-    Identity,
+    discovery::SignedPeerRecord, id::PeerId, interface::network, store::write_atomic, Identity,
 };
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, HashMap, HashSet},
     convert::Infallible,
     net::{IpAddr, SocketAddr},
@@ -48,6 +45,10 @@ use mail::{Item, Mail};
 const MAX_TTL_SECS: u64 = 30 * 86_400;
 const OUTBOUND_CTL_CAP: usize = 256;
 const OUTBOUND_DATA_CAP: usize = 64;
+/// How many channels one device may open to the same other one: as many as it
+/// uses ways there.
+const MAX_TO_ONE: usize = 4;
+
 const RELAY_FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 /// While this much waits for a connection, nothing it asks for is done.
 const MOST_WAITING: usize = 1 << 20;
@@ -117,8 +118,9 @@ impl TurnIssuer {
     /// A login that ends by `until`, when what allows it does.
     pub fn credential(&self, peer: &PeerId, now: u64, until: Option<u64>) -> TurnCredential {
         use hmac::{Hmac, Mac};
-        let expires = now.saturating_add(self.ttl.as_secs().max(60));
-        let expires = until.map_or(expires, |until| expires.min(until));
+        let lasts = self.ttl.as_secs().max(60);
+        let lasts = until.map_or(lasts, |until| lasts.min(until.saturating_sub(now)));
+        let expires = now.saturating_add(lasts);
         let username = format!("{expires}:{peer}");
         let mut mac =
             Hmac::<sha1::Sha1>::new_from_slice(&self.secret).expect("HMAC takes any key length");
@@ -132,6 +134,7 @@ impl TurnIssuer {
             username,
             password,
             expires,
+            lasts: Some(lasts),
         }
     }
 }
@@ -385,7 +388,6 @@ struct StoredRecord {
     wire: Vec<u8>,
     /// The address it came from, as in [`network`].
     ip: IpAddr,
-    seq: u64,
     expires_at: u64,
 }
 
@@ -595,11 +597,46 @@ impl HubState {
         }
     }
 
-    fn peer_channel_count(&self, peer: &PeerId) -> usize {
-        self.relays
-            .values()
-            .filter(|r| r.opener_peer == *peer || r.target_peer == *peer)
-            .count()
+    /// Whether a device may open another channel to that one. What others opened
+    /// to it is no fault of its own.
+    fn may_open(&self, peer: &PeerId, to: &PeerId) -> bool {
+        let max = self.grants.get(peer).map_or(0, |g| g.max_channels);
+        let its = self.relays.values().filter(|r| r.opener_peer == *peer);
+        let same = its.clone().filter(|r| r.target_peer == *to).count();
+        its.count() < max && same < MAX_TO_ONE
+    }
+
+    /// Make room for a channel from a connection to that device, unless there's
+    /// some. If someone else would still have more of its channels than this one,
+    /// the oldest of who has most is closed: nobody can have them all. Keys cost
+    /// nothing, so that's by address.
+    fn make_room(&mut self, from: u64, to: &PeerId) -> bool {
+        let max = self.grants.get(to).map_or(0, |g| g.max_channels);
+        let mut all: HashMap<_, (usize, Reverse<u64>)> = HashMap::new();
+        for (&rid, r) in self.relays.iter().filter(|(_, r)| r.target_peer == *to) {
+            let (count, oldest) = all.entry(self.whose(r.opener_conn)).or_default();
+            *count += 1;
+            oldest.0 = if *count == 1 { rid } else { rid.min(oldest.0) };
+        }
+        if all.values().map(|(count, _)| count).sum::<usize>() < max {
+            return true;
+        }
+        let own = all.get(&self.whose(from)).map_or(0, |its| its.0) + 1;
+        match all.into_values().max() {
+            Some((most, Reverse(oldest))) if most > own => {
+                let why = "someone else needs one of its channels";
+                self.close_relay(oldest, None, Some(("relay_limit", why)));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Who a connection belongs to, as far as that costs something.
+    fn whose(&self, conn_id: u64) -> (Option<IpAddr>, Option<PeerId>) {
+        let known = self.address(conn_id).filter(|ip| !ip.is_unspecified());
+        let peer = || self.conns.get(&conn_id).map(|c| c.peer);
+        (known, if known.is_none() { peer() } else { None })
     }
 
     fn alloc_even_chan(&mut self, target_conn: u64) -> Option<u32> {
@@ -1280,10 +1317,10 @@ impl Hub {
         let answer = match msg {
             // Signatures are checked before that, so nobody waits for it.
             ClientMsg::Publish { record } => {
-                let checked = check_record(&record.0, &peer, now);
+                let checked = check_record(&record.0, &peer);
                 st = self.state.lock().unwrap();
                 match checked {
-                    Ok(parsed) => self.publish(&mut st, conn_id, record.0, parsed, now),
+                    Ok(()) => self.publish(&mut st, conn_id, record.0, peer, now),
                     Err((code, why)) => Some(refused(None, code, &why)),
                 }
             }
@@ -1390,35 +1427,27 @@ impl Hub {
         st: &mut HubState,
         conn_id: u64,
         wire: Vec<u8>,
-        record: PeerRecord,
+        peer: PeerId,
         now: u64,
     ) -> Option<ServerMsg> {
         st.purge_expired(now);
         let ip = st.address(conn_id)?;
         let max = self.config.max_total_records;
-        if !st.records.contains_key(&record.peer) {
+        if !st.records.contains_key(&peer) {
             let its = st.records.values().filter(|r| r.ip == ip).count();
             if st.records.len() >= max || beyond_share(ip, its + 1, max) {
                 let why = "record store capacity reached";
                 return Some(refused(None, "store_full", why));
             }
         }
-        let known = st.records.get(&record.peer);
-        let newest = known.is_none_or(|known| record.seq >= known.seq);
-        if newest && record.expires_at <= now {
-            st.records.remove(&record.peer);
-        } else if newest {
-            let ttl = self.config.limits.record_ttl_secs;
-            st.records.insert(
-                record.peer,
-                StoredRecord {
-                    wire,
-                    ip,
-                    seq: record.seq,
-                    expires_at: record.expires_at.min(now.saturating_add(ttl)),
-                },
-            );
-        }
+        // What it said last counts from now on, whatever its clock says.
+        let expires_at = now.saturating_add(self.config.limits.record_ttl_secs);
+        let record = StoredRecord {
+            wire,
+            ip,
+            expires_at,
+        };
+        st.records.insert(peer, record);
         None
     }
 
@@ -1670,15 +1699,11 @@ impl Hub {
         if [for_opener, for_target].iter().any(|p| st.over(p, now)) {
             return Err(("relay_quota", "relay quota exhausted for this period"));
         }
-        let full = |who: &PeerId| {
-            let max = st.grants.get(who).map_or(0, |g| g.max_channels);
-            st.peer_channel_count(who) >= max
-        };
-        if full(&peer) {
+        if !st.may_open(&peer, &to) {
             return Err(("relay_limit", "per-peer relay channel limit exceeded"));
         }
         let reads = st.conns.get(&target_conn).is_some_and(ConnHandle::has_room);
-        if full(&to) || !reads {
+        if !reads || !st.make_room(conn_id, &to) {
             return Err(("relay_limit", "target peer relay channel limit exceeded"));
         }
         let Some(target_chan) = st.alloc_even_chan(target_conn) else {
@@ -1810,22 +1835,18 @@ fn refused(id: Option<u64>, code: &str, message: &str) -> ServerMsg {
 }
 
 /// What `peer` publishes about itself, or why it can't.
-fn check_record(
-    wire: &[u8],
-    peer: &PeerId,
-    now: u64,
-) -> Result<PeerRecord, (&'static str, String)> {
+fn check_record(wire: &[u8], peer: &PeerId) -> Result<(), (&'static str, String)> {
     let signed: SignedPeerRecord = postcard::from_bytes(wire).map_err(|_| {
         let why = "invalid SignedPeerRecord postcard";
         ("malformed_record", why.into())
     })?;
-    let record = signed.verify(now);
+    let record = signed.verify(0);
     let record = record.map_err(|e| ("invalid_record", e.to_string()))?;
     if record.peer != *peer {
         let why = "record peer does not match authenticated peer";
         return Err(("forbidden", why.into()));
     }
-    Ok(record)
+    Ok(())
 }
 
 /// Whether `used` is more than one address may have of the `max` there is for

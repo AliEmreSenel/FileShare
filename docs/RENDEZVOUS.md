@@ -22,7 +22,7 @@ S→C {"t":"challenge","nonce":"<b64 32>","server":"<server peer id>","limits":{
 C→S {"t":"auth","peer":"<peer id>","sig":"<b64 sig>",
      "passes":["fsrp1.…"]}                       // optional, see "Relay access"
 S→C {"t":"welcome","observed":"<ip:port as seen by server>",
-     "turn":[{"urls":["turn:host:3479"],"username":"<expiry>:<peer id>","password":"<b64>","expires":<unix>}]}
+     "turn":[{"urls":["turn:host:3479"],"username":"<expiry>:<peer id>","password":"<b64>","expires":<unix>,"lasts":<seconds>}]}
 ```
 
 The signature says which server is meant. Clients use servers of strangers too
@@ -71,8 +71,9 @@ A client that lost its connection claims its code again
 (`{"t":"claim_nameplate","id":8,"nameplate":"482913"}`), and gets it even if the
 server still has the old connection. Nobody else does.
 
-One client address (IPv6 per /64) can have at most a quarter of the records a
-server has room for.
+What a device says last about itself counts, for `record_ttl_secs` from then on:
+its clock may be wrong. One client address (IPv6 per /64) can have at most a
+quarter of the records a server has room for.
 
 ## Signalling (hole punching, WebRTC SDP and candidates)
 
@@ -95,6 +96,9 @@ S→C {"t":"relay_close","chan":...,"code":"<why>","message":"..."}
 
 The server applies per-peer bandwidth and concurrency limits (`limits` in the
 challenge), plus optional server-wide caps on relay bandwidth and channels.
+Only the channels a device opens count against its own limit, at most four of
+them to the same device. If a device has as many from others as it may, someone
+new still gets one, in place of the oldest of the address that has most of them.
 If the server itself refuses or closes a channel, it says why: `relay_limit`,
 `relay_forbidden`, `relay_quota`, `peer_offline` or `relay_disabled` (older
 servers send that in an error next to it). When a channel closes, the other end
@@ -178,15 +182,16 @@ and on request:
 
 ```
 C→S {"t":"turn_credentials","id":8}
-S→C {"t":"turn_credentials","id":8,"turn":[{"urls":[...],"username":"...","password":"...","expires":...}]}
+S→C {"t":"turn_credentials","id":8,"turn":[{"urls":[...],"username":"...","password":"...","expires":...,"lasts":...}]}
 ```
 
 This is the TURN REST scheme: `username = "<expiry>:<peer id>"` and
 `password = base64(HMAC-SHA1(secret, username))`, so the TURN relay checks a
 login with the secret alone and refuses it after `expiry`. Logins follow the
 relay policy: under `access = "pass"` or `"allowlist"`, peers that may not
-open relay channels get none. Clients renew a login when it has less than ten
-minutes left, and ask only servers that gave one at authentication (older
+open relay channels get none. `lasts` says how many seconds a login is good for
+from then on, for those with another clock. Clients renew a login after half of
+that time, and ask only servers that gave one at authentication (older
 servers do not know the request). Native ICE (QUIC over TURN/UDP) and WebRTC,
 including browsers, use the logins as their last-resort path.
 

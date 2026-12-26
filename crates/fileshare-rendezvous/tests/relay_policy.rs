@@ -33,7 +33,18 @@ impl Server {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let hub = Hub::new(id.clone(), config);
-        let app = Router::new().route("/v2/ws", axum_handler(hub.clone()));
+        // As behind a proxy, for a device from another address.
+        let from = |mut req: axum::extract::Request| async {
+            if let Some(ip) = req.uri().path().strip_prefix("/from/") {
+                let ip = ip.parse().unwrap();
+                req.headers_mut().insert("x-forwarded-for", ip);
+            }
+            req
+        };
+        let app = Router::new()
+            .route("/v2/ws", axum_handler(hub.clone()))
+            .route("/from/{ip}", axum_handler(hub.clone()))
+            .layer(axum::middleware::map_request(from));
         tokio::spawn(async move {
             let _ = axum::serve(
                 listener,
@@ -324,6 +335,73 @@ async fn global_channel_cap() {
         connect_pair(&cs[2], &cs[3]).await.is_none(),
         "second channel exceeds the global cap"
     );
+}
+
+/// A stranger who opens all the channels to a device keeps nobody else from it,
+/// nor it from opening its own.
+#[tokio::test]
+async fn nobody_takes_all_channels_to_a_device() {
+    let mut cfg = HubConfig::default();
+    cfg.limits.relay_max_channels = 4;
+    cfg.trust_proxy_headers = true;
+    let srv = Server::start(cfg).await;
+    let from = |ip: &'static str| {
+        let cfg = ClientConfig::new(format!("ws://{}/from/{ip}", srv.addr));
+        RendezvousClient::connect_with_config(cfg, Identity::generate())
+    };
+    let bob = from("198.51.100.1").await.unwrap();
+    let ann = from("198.51.100.2").await.unwrap();
+    let _listens = (bob.listen().await.unwrap(), ann.listen().await.unwrap());
+    let to_bob = bob.relay_address();
+    let mut open = Vec::new();
+    for _ in 0..4 {
+        // Another key each time costs nothing.
+        let stranger = from("203.0.113.9").await.unwrap();
+        open.push((stranger.dial(&to_bob).await.unwrap(), stranger));
+    }
+    let more = from("203.0.113.9").await.unwrap();
+    assert!(more.dial(&to_bob).await.is_err());
+    let _anns = ann.dial(&to_bob).await.unwrap();
+    let _his = bob.dial(&ann.relay_address()).await.unwrap();
+    // The first of the stranger's is closed.
+    let first = &mut open[0].0.io;
+    let ended = tokio::time::timeout(Duration::from_secs(3), first.read_u8());
+    ended.await.expect("it's still open").unwrap_err();
+}
+
+/// A link works as long as someone has it, and no longer does its connection.
+#[tokio::test]
+async fn a_link_keeps_its_connection() {
+    let srv = Server::start(HubConfig {
+        max_total_connections: 2,
+        ..Default::default()
+    })
+    .await;
+    let connect = || async {
+        let id = Identity::generate();
+        let cfg = ClientConfig::new(srv.url());
+        RendezvousClient::connect_with_config(cfg, id).await
+    };
+    let (a, b) = (connect().await.unwrap(), connect().await.unwrap());
+    let (mut out, mut arrived) = connect_pair(&a, &b).await.unwrap();
+    drop((a, b));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut got = [0; 5];
+    out.io.write_all(b"hello").await.unwrap();
+    out.io.flush().await.unwrap();
+    arrived.io.read_exact(&mut got).await.unwrap();
+    assert!(connect().await.is_err(), "both are still there");
+
+    // The last words arrive.
+    out.io.write_all(b"later").await.unwrap();
+    out.io.shutdown().await.unwrap();
+    drop(out);
+    arrived.io.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"later");
+    assert_eq!(arrived.io.read(&mut got).await.unwrap(), 0);
+    drop(arrived);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (_a, _b) = (connect().await.unwrap(), connect().await.unwrap());
 }
 
 async fn first_frame(url: &str) -> ServerMsg {

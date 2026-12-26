@@ -13,7 +13,6 @@ use crate::link;
 use async_trait::async_trait;
 use fileshare_core::{
     discovery::{Discovery, PeerRecord, SignedPeerRecord},
-    store::now_secs,
     Identity, PeerId, Result,
 };
 use std::{
@@ -92,7 +91,7 @@ impl Shared {
     /// was a valid record.
     pub fn found(&self, address: &str, value: &[u8]) -> Option<PeerId> {
         let signed: SignedPeerRecord = postcard::from_bytes(value).ok()?;
-        let record = signed.verify(now_secs()).ok()?;
+        let record = signed.verify(0).ok()?;
         self.due
             .lock()
             .unwrap()
@@ -105,9 +104,7 @@ impl Shared {
         // An older record than the one we have (from another address, say)
         // still says the device is here.
         let newest = match seen.remove(&record.peer) {
-            Some(old) if (old.record.verify(now_secs())).is_ok_and(|o| o.seq > record.seq) => {
-                old.record
-            }
+            Some(old) if (old.record.verify(0)).is_ok_and(|o| o.seq > record.seq) => old.record,
             _ => signed,
         };
         seen.insert(
@@ -313,7 +310,7 @@ impl Discovery for BleDiscovery {
     }
 
     async fn publish(&self, record: &SignedPeerRecord) -> Result<()> {
-        let record = record.verify(now_secs())?;
+        let record = record.verify(0)?;
         self.published.lock().unwrap().0 = Some(record);
         self.serve()
     }
@@ -337,7 +334,7 @@ impl Discovery for BleDiscovery {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fileshare_core::transport::Address;
+    use fileshare_core::{store::now_secs, transport::Address};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
     fn record(id: &Identity, addresses: usize) -> PeerRecord {

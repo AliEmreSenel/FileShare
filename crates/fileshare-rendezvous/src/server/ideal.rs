@@ -12,6 +12,7 @@
 
 use super::*;
 use crate::quic::TungsteniteHubAdapter;
+use fileshare_core::discovery::PeerRecord;
 use std::{
     cell::Cell,
     collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet, HashSet},
@@ -59,10 +60,11 @@ enum Pass {
 
 const SHORT: u64 = 150;
 
-/// What a device says about itself: how new it is, and until when it's true.
+/// What a device says about itself: how new it is, and until when it's true, by
+/// its own clock, which may be wrong.
 const RECORDS: [(usize, u64, u64); 5] = [
     (A, 5, 1000),
-    (A, 7, 50),
+    (A, 7, 0),
     (A, 3, 9000),
     (B, 1, 1000),
     (M, 1, 1000),
@@ -343,9 +345,31 @@ impl Ideal {
         (day_max > 0 && today >= day_max) || (month_max > 0 && month >= month_max)
     }
 
-    fn channels_of(&self, who: usize) -> usize {
-        let has = |c: &&Channel| c.ends.iter().any(|e| self.who(e.0) == who);
-        self.channels.iter().filter(has).count()
+    /// Whether nothing stands in the way of one more channel to that device. If
+    /// all are taken, but one address has more of them than this one would, that
+    /// one loses its first: with any number of keys nobody keeps others from it.
+    fn room_at(&self, to: usize, line: usize) -> Result<Option<usize>, ()> {
+        let to = (0..self.channels.len()).filter(|&n| self.who(self.channels[n].ends[1].0) == to);
+        // Behind an address the server doesn't know may be anyone.
+        let whose = |line: usize| {
+            let unknown = self.address(line).is_unspecified();
+            (self.from(line), unknown.then(|| self.who(line)))
+        };
+        let whose: Vec<_> = to
+            .map(|n| (n, whose(self.channels[n].ends[0].0)))
+            .chain([(usize::MAX, whose(line))])
+            .collect();
+        let has = |who| whose.iter().filter(|w| w.1 == who).count();
+        let (last, there) = whose.split_last().unwrap();
+        if there.len() < self.rules.channels {
+            return Ok(None);
+        }
+        let most = there.iter().map(|w| has(w.1)).max().unwrap_or(0);
+        let first = there.iter().find(|w| has(w.1) == most);
+        first
+            .filter(|_| most > has(last.1))
+            .map(|w| Some(w.0))
+            .ok_or(())
     }
 
     /// The channels a connection has, in the order it got them.
@@ -492,11 +516,9 @@ impl Ideal {
                 }
             }
             Publish(line, record) => {
-                let (of, seq, lasts) = RECORDS[record];
-                // Only what a device says about itself, and while it's true.
-                if START + lasts < self.now {
-                    return self.tell(line, no("invalid_record"));
-                }
+                let of = RECORDS[record].0;
+                // Only what a device says about itself. That's true now,
+                // whatever time it is there.
                 if of != self.who(line) {
                     return self.tell(line, no("forbidden"));
                 }
@@ -508,11 +530,8 @@ impl Ideal {
                 if known.is_none() && full {
                     return self.tell(line, no("store_full"));
                 }
-                if known.is_none_or(|known| RECORDS[known.0].1 <= seq) {
-                    let until = START + lasts;
-                    let until = until.min(self.now + config.limits.record_ttl_secs);
-                    self.records.insert(of, (record, until, from));
-                }
+                let until = self.now + config.limits.record_ttl_secs;
+                self.records.insert(of, (record, until, from));
             }
             Find(line, who) => {
                 let found = self.records.get(&who).map(|r| r.0);
@@ -628,8 +647,16 @@ impl Ideal {
         no(number % 2 == 0, "invalid_channel");
         no(there.is_none(), "peer_offline");
         no(total > 0 && self.channels.len() >= total, "relay_limit");
-        no(self.channels_of(who) >= channels, "relay_limit");
-        no(self.channels_of(to) >= channels, "relay_limit");
+        // What others open is no fault of its own.
+        let its = self
+            .channels
+            .iter()
+            .filter(|c| self.who(c.ends[0].0) == who);
+        no(its.clone().count() >= channels, "relay_limit");
+        let same = its.filter(|c| self.who(c.ends[1].0) == to);
+        no(same.count() >= 4, "relay_limit");
+        let room = self.room_at(to, line);
+        no(room.is_err(), "relay_limit");
         match (self.payer(who, to), self.payer(to, who)) {
             (Some(a), Some(b)) => no(self.over(a) || self.over(b), "relay_quota"),
             _ => no(true, "relay_forbidden"),
@@ -637,6 +664,9 @@ impl Ideal {
         let Some(there) = there.filter(|_| why.is_empty()) else {
             return self.tell(line, Told::Cut(number, why));
         };
+        if let Ok(Some(n)) = room {
+            self.close(n, None, Some("relay_limit"));
+        }
         // Its number there is the server's to choose: one not in use.
         let new = real.last_number(there);
         let known = self.ends_of(there).into_iter();
@@ -1224,6 +1254,7 @@ impl Scenario {
         };
         config.limits.relay_bytes_per_sec = 1 << 40;
         config.limits.relay_max_channels = self.channels;
+        config.limits.record_ttl_secs = 1000;
         config.limits.mailbox_max_items = self.mail.0;
         config.limits.mailbox_max_bytes = 100;
         config.relay = RelayPolicy {

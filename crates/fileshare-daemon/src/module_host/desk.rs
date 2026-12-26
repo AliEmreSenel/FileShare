@@ -2,7 +2,7 @@
 
 use super::{files::Allowed, helper, wasm::may_reach, Modules};
 use crate::module::BackendSlot;
-use fileshare_core::engine::change::MADE;
+use fileshare_core::{engine::change::MADE, interface::first_of};
 use fileshare_ipc::{
     module::{
         doors, read_line, serve_fileshare, Manifest, Need, Open, ProgramSays, Stream, BUFFER,
@@ -229,14 +229,17 @@ impl Desk {
     }
 
     async fn connect(&self, host: &str, port: u16, segment: Option<u16>) -> io::Result<TcpStream> {
-        let mut last = no(format!("{} may not connect to {host}.", self.manifest.name));
+        let may_not = || no(format!("{} may not connect to {host}.", self.manifest.name));
         if !self.manifest.needs.contains(&Need::Internet) && !stays_here(host) {
-            return Err(last);
+            return Err(may_not());
         }
-        for addr in tokio::net::lookup_host((host, port)).await? {
-            if !may_reach(&self.manifest.needs, addr.ip()) {
-                continue;
-            }
+        let all = tokio::net::lookup_host((host, port)).await?;
+        let may = |a: &SocketAddr| may_reach(&self.manifest.needs, a.ip());
+        let all: Vec<_> = all.filter(may).collect();
+        if all.is_empty() {
+            return Err(may_not());
+        }
+        let one = |addr| async move {
             let socket = match addr {
                 SocketAddr::V4(_) => TcpSocket::new_v4()?,
                 SocketAddr::V6(_) => TcpSocket::new_v6()?,
@@ -248,13 +251,9 @@ impl Desk {
             #[cfg(not(unix))]
             let _ = segment;
             let _ = socket.set_nodelay(true);
-            match timeout(CONNECT_WITHIN, socket.connect(addr)).await {
-                Ok(Ok(stream)) => return Ok(stream),
-                Ok(Err(e)) => last = e,
-                Err(_) => last = io::ErrorKind::TimedOut.into(),
-            }
-        }
-        Err(last)
+            timeout(CONNECT_WITHIN, socket.connect(addr)).await?
+        };
+        first_of(all, one).await
     }
 
     #[cfg(unix)]

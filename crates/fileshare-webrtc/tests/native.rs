@@ -242,6 +242,7 @@ async fn ways_found_late_hold_up_nothing() {
 async fn agreed_over_the_connection_there_is() {
     type Said = Arc<Mutex<Vec<(PeerId, PeerId, Value)>>>;
     let (said, all) = (Said::default(), Arc::new(Mutex::new(HashMap::new())));
+    let friends = Arc::new(Mutex::new(Vec::new()));
     let device = || {
         let me = Identity::generate().peer_id();
         let config = Config {
@@ -250,19 +251,23 @@ async fn agreed_over_the_connection_there_is() {
         };
         let rtc = WebRtcTransport::new(me, vec![], config).unwrap();
         let (said, others) = (said.clone(), all.clone());
-        let signals = Arc::new(Signals::new(move |to, what: Value| {
+        let say = move |to, what: Value| {
             said.lock().unwrap().push((me, to, what.clone()));
             let others: MutexGuard<HashMap<PeerId, Arc<Signals>>> = others.lock().unwrap();
             if let Some(to) = others.get(&to) {
                 to.heard(me, what);
             }
             Ok(())
-        }));
+        };
+        let friends = friends.clone();
+        let knows = move |who: &PeerId| friends.lock().unwrap().contains(who);
+        let signals = Arc::new(Signals::new(say, knows));
         rtc.agree_over(signals.clone());
         all.lock().unwrap().insert(me, signals);
         (rtc, me)
     };
-    let ((a, _), (b, to), (_, loud)) = (device(), device(), device());
+    let ((a, from), (b, to), (_, loud)) = (device(), device(), device());
+    friends.lock().unwrap().extend([from, to, loud]);
     let mut incoming = b.listen().await.unwrap();
     let to_b = a.address_over_signals(&to).unwrap();
 
@@ -282,6 +287,21 @@ async fn agreed_over_the_connection_there_is() {
     assert!(out.is_ok() && came.is_ok());
     let answer = |s: &&(PeerId, PeerId, Value)| s.1 == loud && s.2["signal"]["answer"].is_object();
     assert_eq!(said.lock().unwrap().iter().filter(answer).count(), 4);
+
+    // Strangers have as much together, however many there are.
+    for n in 10..99 {
+        offer["signal"]["offer"]["id"] = format!("{}{n}", &id[2..]).into();
+        let stranger = Identity::generate().peer_id();
+        all.lock().unwrap()[&to].heard(stranger, offer.clone());
+    }
+    sleep(Duration::from_millis(100)).await;
+    let both = async { tokio::join!(a.dial(&to_b), incoming.accept()) };
+    let (out, came) = timeout(Duration::from_secs(2), both).await.unwrap();
+    assert!(out.is_ok() && came.is_ok());
+    let said = said.lock().unwrap();
+    let to_strangers = said.iter().filter(|s| s.2["signal"]["answer"].is_object());
+    let to_strangers = to_strangers.filter(|s| ![from, to, loud].contains(&s.1));
+    assert_eq!(to_strangers.count(), 4);
 }
 
 struct DropFirst {

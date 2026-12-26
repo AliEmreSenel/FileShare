@@ -16,7 +16,7 @@ use crate::{
 use async_trait::async_trait;
 use data_encoding::{BASE64, BASE64_NOPAD};
 use fileshare_core::{
-    discovery::{Discovery, PeerRecord, SignedPeerRecord},
+    discovery::{first_answers, Discovery, PeerRecord, SignedPeerRecord},
     store::now_secs,
     Error, Identity, PeerId, Result,
 };
@@ -361,39 +361,19 @@ impl Discovery for NostrDiscovery {
             return Ok(Vec::new());
         }
 
-        let connect_to = self.connect_timeout();
-        let req_to = self.request_timeout();
-        let ws_cfg = Self::ws_config();
+        let within = (self.connect_timeout(), self.request_timeout());
         let kind = self.config.kind;
-        let max_events = self.config.max_events_per_lookup.clamp(1, 64);
-
-        let futs = self.config.relays.iter().map(|relay| async move {
-            lookup_on_relay(relay, peer, kind, max_events, ws_cfg, connect_to, req_to).await
+        let most = self.config.max_events_per_lookup.max(1);
+        let now = now_secs();
+        let take = |event: &NostrEvent| {
+            let found = verify_and_extract_record(event, Some(peer), kind, now);
+            found.ok().map(|(signed, _)| signed)
+        };
+        let asked = self.config.relays.iter().map(|url| async move {
+            let what = (kind, "d", peer.to_string());
+            ask_server(url, what, most, within, take).await
         });
-        let results = futures::future::join_all(futs).await;
-
-        let mut any_ok = false;
-        let mut out = Vec::new();
-        let mut last_err = None;
-        for res in results {
-            match res {
-                Ok(recs) => {
-                    any_ok = true;
-                    for r in recs {
-                        if !out.contains(&r) {
-                            out.push(r);
-                        }
-                    }
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-
-        if any_ok || !out.is_empty() {
-            Ok(out)
-        } else {
-            Err(last_err.unwrap_or_else(|| Error::Other("all nostr relays failed".into())))
-        }
+        Ok(first_answers(asked, Some(*peer)).await)
     }
 }
 
@@ -466,99 +446,67 @@ async fn publish_to_relay(
     res
 }
 
-async fn lookup_on_relay(
-    relay_url: &str,
-    peer: &PeerId,
-    kind: u16,
-    max_events: usize,
-    ws_cfg: WebSocketConfig,
-    connect_timeout: Duration,
-    request_timeout: Duration,
-) -> Result<Vec<SignedPeerRecord>> {
-    let (mut ws, _) = tokio::time::timeout(
-        connect_timeout,
-        connect_async_with_config(relay_url, Some(ws_cfg), false),
-    )
-    .await
-    .map_err(|_| Error::Timeout)?
-    .map_err(|e| Error::Other(format!("nostr connect to {relay_url} failed: {e}")))?;
+/// How many events a server is asked for. Anyone can publish some that claim to
+/// be about a device, and newer ones come first: a few shouldn't hide the true
+/// one.
+const EVENTS_AT_ONCE: usize = 500;
+
+/// Ask a server for the newest events of a kind with that tag, until `most` of
+/// them are what `take` is looking for.
+async fn ask_server<T: PartialEq>(
+    url: &str,
+    (kind, tag, value): (u16, &str, String),
+    most: usize,
+    (connect_within, answer_within): (Duration, Duration),
+    take: impl Fn(&NostrEvent) -> Option<T>,
+) -> Result<Vec<T>> {
+    let config = NostrDiscovery::ws_config();
+    let connecting = connect_async_with_config(url, Some(config), false);
+    let (mut ws, _) = tokio::time::timeout(connect_within, connecting)
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(|e| Error::Other(format!("nostr connect to {url} failed: {e}")))?;
 
     let sub_id = format!("fs2-{}", SUB_COUNTER.fetch_add(1, Ordering::Relaxed));
-    let req = serde_json::json!([
-        "REQ",
-        sub_id,
-        {
-            "kinds": [kind],
-            "#d": [peer.to_string()],
-            "limit": max_events
-        }
-    ]);
-    let req_str = serde_json::to_string(&req).map_err(|e| Error::Other(e.to_string()))?;
-    tokio::time::timeout(request_timeout, ws.send(Message::Text(req_str.into())))
+    let mut filter = serde_json::json!({ "kinds": [kind], "limit": EVENTS_AT_ONCE });
+    filter[format!("#{tag}")] = serde_json::json!([value]);
+    let req = serde_json::json!(["REQ", sub_id, filter]).to_string();
+    let deadline = tokio::time::Instant::now() + answer_within;
+    tokio::time::timeout_at(deadline, ws.send(Message::Text(req.into())))
         .await
         .map_err(|_| Error::Timeout)?
         .map_err(|e| Error::Other(format!("nostr REQ send failed: {e}")))?;
 
     let mut out = Vec::new();
-    let mut events_seen = 0usize;
-    let deadline = tokio::time::Instant::now() + request_timeout;
-    let now = now_secs();
-
-    loop {
-        if events_seen >= max_events {
-            break;
-        }
-        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if rem.is_zero() {
-            break;
-        }
-        match tokio::time::timeout(rem, ws.next()).await {
+    while out.len() < most {
+        match tokio::time::timeout_at(deadline, ws.next()).await {
             Ok(Some(Ok(Message::Text(txt)))) => {
-                if txt.len() > MAX_RELAY_MSG_BYTES {
-                    continue;
-                }
-                let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&txt) else {
+                let Ok(mut arr) = serde_json::from_str::<Vec<serde_json::Value>>(&txt) else {
                     continue;
                 };
-                let kind_str = arr.first().and_then(|v| v.as_str()).unwrap_or("");
-                let sid = arr.get(1).and_then(|v| v.as_str()).unwrap_or("");
-                if sid != sub_id {
+                if arr.get(1).and_then(|v| v.as_str()) != Some(sub_id.as_str()) {
                     continue;
                 }
-                match kind_str {
-                    "EVENT" => {
-                        events_seen += 1;
-                        if let Some(ev_val) = arr.get(2) {
-                            if let Ok(event) = serde_json::from_value::<NostrEvent>(ev_val.clone())
-                            {
-                                if let Ok((signed, _)) =
-                                    verify_and_extract_record(&event, Some(peer), kind, now)
-                                {
-                                    if !out.contains(&signed) {
-                                        out.push(signed);
-                                    }
-                                }
-                            }
-                        }
+                match arr[0].as_str() {
+                    Some("EVENT") if arr.len() > 2 => {
+                        let event = serde_json::from_value(arr.swap_remove(2));
+                        let found = event.ok().and_then(|event| take(&event));
+                        out.extend(found.filter(|found| !out.contains(found)));
                     }
-                    "EOSE" | "CLOSED" => break,
+                    Some("EOSE" | "CLOSED") => break,
                     _ => {}
                 }
             }
             Ok(Some(Ok(Message::Ping(p)))) => {
                 let _ = ws.send(Message::Pong(p)).await;
             }
-            Ok(Some(Ok(Message::Close(_)))) | Ok(None) => break,
+            Ok(Some(Ok(Message::Close(_)) | Err(_)) | None) | Err(_) => break,
             Ok(Some(Ok(_))) => {}
-            Ok(Some(Err(_))) | Err(_) => break,
         }
     }
-
-    if let Ok(close_sub) = serde_json::to_string(&serde_json::json!(["CLOSE", sub_id])) {
-        let _ = ws.send(Message::Text(close_sub.into())).await;
-    }
+    let close = serde_json::json!(["CLOSE", sub_id]).to_string();
+    let _ = ws.send(Message::Text(close.into())).await;
     let _ = ws.send(Message::Close(None)).await;
-
     Ok(out)
 }
 
@@ -576,9 +524,7 @@ pub async fn publish_relay_announcement(
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
     let ev = build_relay_event(identity, signed, now_secs())?;
-    let mut ws_cfg = WebSocketConfig::default();
-    ws_cfg.max_message_size = Some(MAX_RELAY_MSG_BYTES);
-    ws_cfg.max_frame_size = Some(MAX_RELAY_MSG_BYTES);
+    let ws_cfg = NostrDiscovery::ws_config();
     let results = futures::future::join_all(relays.iter().map(|r| {
         publish_to_relay(
             r,
@@ -612,19 +558,28 @@ pub async fn query_relay_announcements(
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
-    let mut ws_cfg = WebSocketConfig::default();
-    ws_cfg.max_message_size = Some(MAX_RELAY_MSG_BYTES);
-    ws_cfg.max_frame_size = Some(MAX_RELAY_MSG_BYTES);
-    let tag_filter = match group {
+    let tag = match group {
         Some(g) => format!("fileshare-relay-group:{}", g.trim()),
         None => "fileshare-relay".to_string(),
     };
-    let futs = relays
-        .iter()
-        .map(|r| query_relay_announcements_on(r, &tag_filter, limit, ws_cfg));
+    let now = now_secs();
+    let take = |event: &NostrEvent| {
+        let found = verify_and_extract_relay_announcement(event, None, now);
+        found.ok().map(|(_, announcement)| announcement)
+    };
+    let within = (Duration::from_secs(4), Duration::from_secs(4));
+    let futs = relays.iter().map(|url| {
+        let what = (RELAY_ANNOUNCE_NOSTR_KIND, "t", tag.clone());
+        async move { ask_server(url, what, limit, within, take).await }
+    });
     let mut seen: std::collections::HashMap<PeerId, RelayAnnouncement> =
         std::collections::HashMap::new();
-    for ann in futures::future::join_all(futs).await.into_iter().flatten() {
+    for ann in futures::future::join_all(futs)
+        .await
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
         let replace = seen.get(&ann.peer).is_none_or(|prev| ann.ts > prev.ts);
         if replace {
             seen.insert(ann.peer, ann);
@@ -633,90 +588,10 @@ pub async fn query_relay_announcements(
     seen.into_values().take(limit).collect()
 }
 
-async fn query_relay_announcements_on(
-    relay_url: &str,
-    tag_filter: &str,
-    limit: usize,
-    ws_cfg: WebSocketConfig,
-) -> Vec<RelayAnnouncement> {
-    let connect = tokio::time::timeout(
-        Duration::from_secs(4),
-        connect_async_with_config(relay_url, Some(ws_cfg), false),
-    )
-    .await;
-    let Ok(Ok((mut ws, _))) = connect else {
-        return Vec::new();
-    };
-    let sub_id = format!("fsr-{}", SUB_COUNTER.fetch_add(1, Ordering::Relaxed));
-    let req = serde_json::json!([
-        "REQ",
-        sub_id,
-        {
-            "kinds": [RELAY_ANNOUNCE_NOSTR_KIND],
-            "#t": [tag_filter],
-            "limit": limit.clamp(1, 64),
-        }
-    ]);
-    let Ok(req_str) = serde_json::to_string(&req) else {
-        return Vec::new();
-    };
-    if ws.send(Message::Text(req_str.into())).await.is_err() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
-    let now = now_secs();
-    loop {
-        if out.len() >= limit {
-            break;
-        }
-        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if rem.is_zero() {
-            break;
-        }
-        match tokio::time::timeout(rem, ws.next()).await {
-            Ok(Some(Ok(Message::Text(txt)))) if txt.len() <= MAX_RELAY_MSG_BYTES => {
-                let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&txt) else {
-                    continue;
-                };
-                if arr.get(1).and_then(|v| v.as_str()) != Some(sub_id.as_str()) {
-                    continue;
-                }
-                match arr.first().and_then(|v| v.as_str()) {
-                    Some("EVENT") => {
-                        if let Some(ev_val) = arr.get(2) {
-                            if let Ok(event) = serde_json::from_value::<NostrEvent>(ev_val.clone())
-                            {
-                                if let Ok((_, ann)) =
-                                    verify_and_extract_relay_announcement(&event, None, now)
-                                {
-                                    out.push(ann);
-                                }
-                            }
-                        }
-                    }
-                    Some("EOSE" | "CLOSED") => break,
-                    _ => {}
-                }
-            }
-            Ok(Some(Ok(Message::Ping(p)))) => {
-                let _ = ws.send(Message::Pong(p)).await;
-            }
-            Ok(Some(Ok(_))) => {}
-            _ => break,
-        }
-    }
-    if let Ok(close) = serde_json::to_string(&serde_json::json!(["CLOSE", sub_id])) {
-        let _ = ws.send(Message::Text(close.into())).await;
-    }
-    let _ = ws.send(Message::Close(None)).await;
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fileshare_core::transport::Address;
+    use fileshare_core::{discovery::CLOCK_SLACK_SECS, transport::Address};
 
     fn sample_record(id: &Identity, expires_at: u64) -> SignedPeerRecord {
         PeerRecord {
@@ -781,7 +656,13 @@ mod tests {
         assert!(verify_and_extract_record(&bad_id, Some(&id.peer_id()), 34250, now).is_err());
 
         // Reject expired SignedPeerRecord inside a valid Nostr event.
-        assert!(verify_and_extract_record(&ev, Some(&id.peer_id()), 34250, now + 700).is_err());
+        assert!(verify_and_extract_record(
+            &ev,
+            Some(&id.peer_id()),
+            34250,
+            now + 601 + CLOCK_SLACK_SECS
+        )
+        .is_err());
 
         // Attacker wraps a forged/other-peer SignedPeerRecord inside a validly-signed Nostr event
         // claiming `d = victim_peer_id`: must be rejected because inner FileShare sig binds to peer!

@@ -193,9 +193,8 @@ impl KadDiscovery {
 
         let (cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAP);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let refresh_secs = config.refresh_interval_secs;
 
-        tokio::spawn(run_swarm_task(swarm, cmd_rx, shutdown_rx, refresh_secs));
+        tokio::spawn(run_swarm_task(swarm, cmd_rx, shutdown_rx));
 
         Ok(Self {
             config,
@@ -288,32 +287,14 @@ async fn run_swarm_task(
     mut swarm: Swarm<KadBehaviour>,
     mut cmd_rx: mpsc::Receiver<KadCommand>,
     mut shutdown_rx: watch::Receiver<bool>,
-    refresh_interval_secs: u64,
 ) {
     let mut pending_puts: HashMap<QueryId, oneshot::Sender<Result<()>>> = HashMap::new();
     let mut pending_gets: HashMap<QueryId, PendingGet> = HashMap::new();
-    let mut latest_record: Option<(RecordKey, Vec<u8>)> = None;
     let mut listen_addrs: Vec<Multiaddr> = Vec::new();
-
-    let refresh_period = if refresh_interval_secs > 0 {
-        Duration::from_secs(refresh_interval_secs.max(10))
-    } else {
-        Duration::from_secs(3600 * 24 * 365)
-    };
-    let mut refresh_tick = tokio::time::interval(refresh_period);
-    refresh_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // Consume immediate initial tick.
-    refresh_tick.tick().await;
 
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => break,
-            _ = refresh_tick.tick(), if refresh_interval_secs > 0 => {
-                if let Some((ref key, ref value)) = latest_record {
-                    let rec = Record::new(key.clone(), value.clone());
-                    let _ = swarm.behaviour_mut().kad.put_record(rec, Quorum::One);
-                }
-            }
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
                     KadCommand::Publish { key, value, reply } => {
@@ -321,7 +302,6 @@ async fn run_swarm_task(
                             let _ = reply.send(Err(Error::Other("kad query queue full".into())));
                             continue;
                         }
-                        latest_record = Some((key.clone(), value.clone()));
                         let rec = Record::new(key, value);
                         match swarm.behaviour_mut().kad.put_record(rec, Quorum::One) {
                             Ok(qid) => {

@@ -87,11 +87,7 @@ impl RelayTarget {
     }
 
     pub fn ws_url(&self) -> String {
-        match self.scheme.as_str() {
-            "relay+wss" => format!("wss://{}/v2/ws", self.authority),
-            "relay+quic" => format!("quic://{}", self.authority),
-            _ => format!("ws://{}/v2/ws", self.authority),
-        }
+        url_of(&self.key())
     }
 
     pub fn to_address(&self) -> Address {
@@ -269,7 +265,12 @@ impl RelayPool {
                 tokio::time::sleep(IDLE / 10).await;
                 let Some(pool) = pool.upgrade() else { return };
                 let mut book = pool.clients.lock().unwrap();
-                if !book.sweep(Instant::now()) {
+                let more = book.sweep(Instant::now());
+                // Anyone can name any number of relays.
+                let used = |host: &String| book.all().iter().any(|e| e.host == *host);
+                let mut health = pool.health.lock().unwrap();
+                health.retain(|host, h| h.starred || used(host));
+                if !more {
                     pool.sweeping.store(false, Ordering::Release);
                     return;
                 }
@@ -285,9 +286,13 @@ impl RelayPool {
     }
 
     fn accept_from(&self, client: &RendezvousClient) {
-        let (c, tx) = (client.clone(), self.inner.inbound_tx.clone());
+        let (client, tx) = (client.clone(), self.inner.inbound_tx.clone());
         tokio::spawn(async move {
-            let Ok(mut l) = c.listen().await else { return };
+            let Ok(mut l) = client.listen().await else {
+                return;
+            };
+            // It ends when nobody uses it any more.
+            drop(client);
             while let Ok(link) = l.accept().await {
                 if tx.send(link).await.is_err() {
                     break;
@@ -517,6 +522,19 @@ pub async fn describe_relay_pinned(
         .map_err(|_| Error::Timeout)?
 }
 
+/// Where the relay is that `url` leads to, and nothing else that's in it.
+pub fn only_host(url: &str) -> Result<String> {
+    Ok(url_of(&url_key(url)?))
+}
+
+fn url_of(key: &str) -> String {
+    let there = key.trim_start_matches("relay+");
+    match there.starts_with("quic") {
+        true => there.into(),
+        false => format!("{there}/v2/ws"),
+    }
+}
+
 fn url_key(url: &str) -> Result<String> {
     let u = url::Url::parse(url).map_err(|e| Error::malformed(e.to_string()))?;
     let scheme = match u.scheme() {
@@ -599,11 +617,8 @@ impl Transport for RelayPool {
             self.accept_from(&client);
         }
         let plain = RelayTarget { relay: None, ..t };
-        let link = client.dial(&plain.to_address()).await;
-        if link.is_err() {
-            client.shutdown();
-        }
-        link
+        // From now on only what goes over it keeps it.
+        client.dial(&plain.to_address()).await
     }
 
     async fn listen(&self) -> Result<Box<dyn Listener>> {

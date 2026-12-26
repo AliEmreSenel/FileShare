@@ -163,19 +163,29 @@ pub const BLE: &str = "ble";
 /// they have, to agree on a better one. It needs nobody else for that.
 pub struct Signals {
     say: Box<Say>,
+    knows: Box<Knows>,
     heard: Mutex<Vec<mpsc::Sender<(PeerId, serde_json::Value)>>>,
 }
 
 type Say = dyn Fn(PeerId, serde_json::Value) -> Result<()> + Send + Sync;
+type Knows = dyn Fn(&PeerId) -> bool + Send + Sync;
 
 impl Signals {
     pub fn new(
         say: impl Fn(PeerId, serde_json::Value) -> Result<()> + Send + Sync + 'static,
+        knows: impl Fn(&PeerId) -> bool + Send + Sync + 'static,
     ) -> Self {
         Self {
             say: Box::new(say),
+            knows: Box::new(knows),
             heard: Mutex::default(),
         }
+    }
+
+    /// Whether the user has dealt with this device. There can be any number of
+    /// others, and they may all be the same one.
+    pub fn knows(&self, peer: &PeerId) -> bool {
+        (self.knows)(peer)
     }
 
     /// Fails if there's no connection to `to`, or it doesn't know of these.

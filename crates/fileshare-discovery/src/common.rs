@@ -11,7 +11,7 @@
 )]
 
 use fileshare_core::{
-    discovery::{PeerRecord, SignedPeerRecord, MAX_RECORD_BYTES},
+    discovery::{PeerRecord, SignedPeerRecord, CLOCK_SLACK_SECS, MAX_RECORD_BYTES},
     store::now_secs,
     Error, Identity, PeerId, Result,
 };
@@ -43,7 +43,7 @@ pub struct SignedRelayAnnouncement {
 
 impl RelayAnnouncement {
     pub fn validate(&self, now: u64) -> Result<()> {
-        if self.expires_at <= now {
+        if self.expires_at.saturating_add(CLOCK_SLACK_SECS) <= now {
             return Err(Error::malformed("relay announcement expired"));
         }
         if self.urls.is_empty() || self.urls.len() > MAX_RELAY_URLS {
@@ -203,7 +203,9 @@ mod tests {
         };
         let signed = ann.sign(&id).unwrap();
         assert_eq!(signed.verify(now).unwrap(), ann);
-        assert!(signed.verify(now + 4000).is_err());
+        // A clock may be wrong.
+        assert!(signed.verify(now + 4000).is_ok());
+        assert!(signed.verify(now + 3600 + CLOCK_SLACK_SECS).is_err());
 
         let mut forged = signed.clone();
         forged.bytes[0] ^= 1;

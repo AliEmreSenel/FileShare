@@ -30,7 +30,7 @@ use std::{
     str::FromStr,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
     task::{Context, Poll},
     time::Duration,
@@ -54,6 +54,8 @@ const SIGNAL_BROADCAST_CAP: usize = 256;
 const RELAY_WRITE_CHUNK: usize = 32 * 1024;
 /// How long a channel may take nothing before it counts as dead.
 const STALL: Duration = Duration::from_secs(20);
+/// How long what was still to be sent may take once the client ends.
+const LAST_WORDS: Duration = Duration::from_secs(1);
 
 /// Configuration for [`RendezvousClient`].
 #[derive(Clone)]
@@ -68,8 +70,7 @@ pub struct ClientConfig {
     /// Refuse the server unless its challenge carries this identity. Used for
     /// peer relays, whose addresses name the relay's key.
     pub expected_server: Option<PeerId>,
-    /// Connect over this interface, and only for links opened by dialling:
-    /// the connection ends with the last of them.
+    /// Connect over this interface.
     pub interface: Option<Interface>,
 }
 
@@ -200,14 +201,27 @@ struct Inner {
     conn_tx: watch::Sender<ConnState>,
     signals_tx: broadcast::Sender<(PeerId, serde_json::Value)>,
     shutdown: watch::Sender<bool>,
+    held: Weak<Held>,
     /// Someone needs the server: don't wait to try it again.
     hurry: Notify,
 }
 
-/// Client handle to a v2 rendezvous/relay/mailbox server.
+/// Once nobody has the client any more, nor a link through it, it ends.
+struct Held(watch::Sender<bool>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
+}
+
+/// Client handle to a v2 rendezvous/relay/mailbox server. The connection ends
+/// with the last of them, and of the links opened with it.
 #[derive(Clone)]
 pub struct RendezvousClient {
     inner: Arc<Inner>,
+    /// Its own tasks have none: they don't keep it going.
+    _held: Option<Arc<Held>>,
 }
 
 impl RendezvousClient {
@@ -219,12 +233,20 @@ impl RendezvousClient {
 
     /// Connect with custom [`ClientConfig`].
     pub async fn connect_with_config(cfg: ClientConfig, identity: Identity) -> Result<Self> {
+        let (client, own) = Self::new(cfg, identity)?;
+        let initial = own.open_and_auth_session().await?;
+        let epoch = 1u64;
+        let run_handle = own.spawn_session_tasks(initial, epoch);
+        tokio::spawn(own.connection_loop(run_handle, epoch));
+        Ok(client)
+    }
+
+    /// Not connected yet: for others, and for its own tasks.
+    fn new(cfg: ClientConfig, identity: Identity) -> Result<(Self, Self)> {
         ensure_crypto_provider();
         let (ws_url, relay_scheme, authority) = normalize_ws_url(&cfg.url)?;
-        let (conn_tx, _) = watch::channel(ConnState::Disconnected);
-        let (signals_tx, _) = broadcast::channel(SIGNAL_BROADCAST_CAP);
         let (shutdown, _) = watch::channel(false);
-
+        let held = Arc::new(Held(shutdown.clone()));
         let inner = Arc::new(Inner {
             ws_url,
             relay_scheme,
@@ -235,57 +257,29 @@ impl RendezvousClient {
             state: Mutex::new(ClientState::default()),
             next_id: AtomicU64::new(1),
             next_odd_chan: AtomicU32::new(1),
-            conn_tx,
-            signals_tx,
+            conn_tx: watch::channel(ConnState::Disconnected).0,
+            signals_tx: broadcast::channel(SIGNAL_BROADCAST_CAP).0,
             shutdown,
+            held: Arc::downgrade(&held),
             hurry: Notify::new(),
         });
-
-        let client = Self { inner };
-        let initial = client.open_and_auth_session().await?;
-        let epoch = 1u64;
-        let run_handle = client.spawn_session_tasks(initial, epoch);
-
-        let mgr = client.clone();
-        tokio::spawn(async move {
-            mgr.connection_loop(run_handle, epoch).await;
-        });
-
-        Ok(client)
+        let own = Self {
+            inner: inner.clone(),
+            _held: None,
+        };
+        let _held = Some(held);
+        Ok((Self { inner, _held }, own))
     }
 
     /// Like [`connect`](Self::connect) but never fails on an unreachable
     /// server: the client starts disconnected and keeps retrying in the
     /// background (daemons must start while offline).
     pub fn start(cfg: ClientConfig, identity: Identity) -> Result<Self> {
-        ensure_crypto_provider();
-        let (ws_url, relay_scheme, authority) = normalize_ws_url(&cfg.url)?;
-        let (conn_tx, _) = watch::channel(ConnState::Disconnected);
-        let (signals_tx, _) = broadcast::channel(SIGNAL_BROADCAST_CAP);
-        let (shutdown, _) = watch::channel(false);
-        let inner = Arc::new(Inner {
-            ws_url,
-            relay_scheme,
-            authority,
-            identity,
-            passes: Mutex::new(cfg.passes.clone()),
-            cfg,
-            state: Mutex::new(ClientState::default()),
-            next_id: AtomicU64::new(1),
-            next_odd_chan: AtomicU32::new(1),
-            conn_tx,
-            signals_tx,
-            shutdown,
-            hurry: Notify::new(),
-        });
-        let client = Self { inner };
+        let (client, own) = Self::new(cfg, identity)?;
         client.inner.hurry.notify_one();
-        let mgr = client.clone();
-        tokio::spawn(async move {
-            // An already-finished "session" sends the loop straight into its
-            // reconnect path.
-            mgr.connection_loop(tokio::spawn(async {}), 0).await;
-        });
+        // An already-finished "session" sends the loop straight into its
+        // reconnect path.
+        tokio::spawn(own.connection_loop(tokio::spawn(async {}), 0));
         Ok(client)
     }
 
@@ -508,7 +502,10 @@ impl RendezvousClient {
             let st = self.inner.state.lock().unwrap();
             (st.turn.clone(), st.turn_since)
         };
-        let young = |c: &TurnCredential| now.saturating_sub(since) < c.expires.saturating_sub(now);
+        let young = |c: &TurnCredential| {
+            let lasts = c.lasts.unwrap_or(c.expires.saturating_sub(since));
+            now.saturating_sub(since) < lasts.div_ceil(2)
+        };
         if cached.iter().all(young) {
             return Ok(cached);
         }
@@ -903,18 +900,29 @@ impl RendezvousClient {
         let (mut sink, mut source) = sess.stream.split();
         let mut shut_w = self.inner.shutdown.subscribe();
         let writer = tokio::spawn(async move {
-            loop {
-                let msg = tokio::select! {
-                    biased;
-                    _ = shut_w.wait_for(|s| *s) => break,
-                    m = ctl_rx.recv() => match m { Some(m) => m, None => break },
-                    m = data_rx.recv() => match m { Some(m) => m, None => break },
-                };
-                if sink.send(msg).await.is_err() {
-                    break;
+            let all = async {
+                loop {
+                    let msg = tokio::select! {
+                        biased;
+                        Some(m) = ctl_rx.recv() => m,
+                        Some(m) = data_rx.recv() => m,
+                        else => break,
+                    };
+                    if sink.send(msg).await.is_err() {
+                        break;
+                    }
                 }
+                let _ = sink.close().await;
+            };
+            // What was said before the end still goes out, if it's quick.
+            let ended = async {
+                let _ = shut_w.wait_for(|s| *s).await;
+                tokio::time::sleep(LAST_WORDS).await;
+            };
+            tokio::select! {
+                _ = all => {}
+                _ = ended => {}
             }
-            let _ = sink.close().await;
         });
 
         let client = self.clone();
@@ -947,7 +955,9 @@ impl RendezvousClient {
                     Some(Err(_)) | None => break,
                 }
             }
-            writer.abort();
+            if !*client.inner.shutdown.borrow() {
+                writer.abort();
+            }
             client.cleanup_session_state();
         })
     }
@@ -955,7 +965,7 @@ impl RendezvousClient {
     async fn connection_loop(self, active_task: tokio::task::JoinHandle<()>, epoch: u64) {
         self.reconnect(active_task, epoch).await;
         // It may have been let in just as it was shut down.
-        self.cleanup_session_state();
+        self.shutdown();
     }
 
     /// Until it's shut down.
@@ -1140,6 +1150,9 @@ impl RendezvousClient {
     }
 
     fn create_channel_link(&self, chan: u32, remote: String) -> Result<Link> {
+        // A link is as good as having the client.
+        let held = self.inner.held.upgrade().ok_or(Error::Closed)?;
+        let inner = self.inner.clone();
         let (data_tx, via) = {
             let st = self.inner.state.lock().unwrap();
             let session = st.session.as_ref().ok_or(Error::Closed)?;
@@ -1150,8 +1163,6 @@ impl RendezvousClient {
         let (out_tx, mut out_rx) = fmpsc::channel::<Vec<u8>>(DEFAULT_CHANNEL_OUT_FRAMES);
         let closed = Arc::new(AtomicBool::new(false));
         let closed_fwd = closed.clone();
-        let client_fwd = self.clone();
-
         let forwarder = tokio::spawn(async move {
             while let Some(frame) = out_rx.next().await {
                 if closed_fwd.load(Ordering::Acquire) {
@@ -1169,8 +1180,8 @@ impl RendezvousClient {
                     let _ = data_tx.send(HubFrame::Text(json)).await;
                 }
             }
-            let mut st = client_fwd.inner.state.lock().unwrap();
-            st.forget(chan, &closed_fwd);
+            inner.state.lock().unwrap().forget(chan, &closed_fwd);
+            drop(held);
         });
 
         {
@@ -1195,7 +1206,6 @@ impl RendezvousClient {
             current: Bytes::new(),
             out_tx,
             closed,
-            client: self.clone(),
         };
         let transport_name = if self.inner.relay_scheme == "relay+quic" {
             "relay-quic"
@@ -1239,11 +1249,11 @@ impl RendezvousClient {
 
     /// Give a channel what came for it. One that has enough for the moment, as
     /// its disk is slow for example, keeps the server waiting, and with it the
-    /// sender. Whether it took it.
+    /// sender. Whether it took it, or takes no more: its end is on its way then.
     async fn hand_over(&self, channel: &mpsc::Sender<Bytes>, data: Bytes) -> bool {
         let mut data = match channel.try_send(data) {
             Ok(()) => return true,
-            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            Err(mpsc::error::TrySendError::Closed(_)) => return true,
             Err(mpsc::error::TrySendError::Full(data)) => data,
         };
         let since = Instant::now();
@@ -1251,7 +1261,7 @@ impl RendezvousClient {
             let brief = Duration::from_millis(500);
             data = match channel.send_timeout(data, brief).await {
                 Ok(()) => return true,
-                Err(mpsc::error::SendTimeoutError::Closed(_)) => return false,
+                Err(mpsc::error::SendTimeoutError::Closed(_)) => return true,
                 Err(mpsc::error::SendTimeoutError::Timeout(data)) => data,
             };
             // The server isn't silent: it's us who don't listen.
@@ -1491,41 +1501,14 @@ impl Listener for RelayListener {
     }
 }
 
+/// What was written goes out even if it's dropped right after that: only then
+/// the relay is told that the channel ends.
 struct RelayStream {
     chan: u32,
     in_rx: mpsc::Receiver<Bytes>,
     current: Bytes,
     out_tx: fmpsc::Sender<Vec<u8>>,
     closed: Arc<AtomicBool>,
-    client: RendezvousClient,
-}
-
-impl Drop for RelayStream {
-    fn drop(&mut self) {
-        let was_closed = self.closed.swap(true, Ordering::AcqRel);
-        let for_links = self.client.inner.cfg.interface.is_some();
-        if !was_closed || for_links {
-            let client = self.client.clone();
-            let (chan, closed) = (self.chan, self.closed.clone());
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let (entry, last) = {
-                        let mut st = client.inner.state.lock().unwrap();
-                        (st.forget(chan, &closed), st.channels.is_empty())
-                    };
-                    if let Some(e) = entry {
-                        e.forwarder.abort();
-                    }
-                    if !was_closed {
-                        let _ = client.send_ctl(ClientMsg::RelayClose { chan }).await;
-                    }
-                    if for_links && last {
-                        client.shutdown();
-                    }
-                });
-            }
-        }
-    }
 }
 
 impl AsyncRead for RelayStream {

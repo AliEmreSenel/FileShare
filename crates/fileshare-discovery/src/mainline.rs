@@ -41,7 +41,6 @@ use std::{
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
-use tokio::sync::watch;
 
 /// BEP-44 maximum mutable item value size in bytes.
 pub const BEP44_MAX_VALUE_BYTES: usize = 1000;
@@ -180,7 +179,6 @@ pub(crate) fn node(config: &MainlineConfig) -> Arc<Node> {
     let config = MainlineConfig {
         lookup_timeout_secs: 0,
         publish_timeout_secs: 0,
-        refresh_interval_secs: 0,
         enabled: true,
         ..config.clone()
     };
@@ -204,61 +202,17 @@ pub struct MainlineDiscovery {
     identity: Identity,
     dht: Arc<Node>,
     last_peer_seq: Mutex<i64>,
-    latest_record: Arc<Mutex<Option<SignedPeerRecord>>>,
-    shutdown_tx: watch::Sender<bool>,
 }
 
 impl MainlineDiscovery {
     /// Start a Mainline DHT node according to `config` for `identity`.
     pub fn new(config: MainlineConfig, identity: &Identity) -> Result<Self> {
         let dht = node(&config);
-        let latest_record = Arc::new(Mutex::new(None::<SignedPeerRecord>));
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-
-        if config.refresh_interval_secs > 0 {
-            let dht_bg = dht.clone();
-            let id_bg = identity.clone();
-            let latest_bg = latest_record.clone();
-            let timeout = Duration::from_secs(config.publish_timeout_secs.max(1));
-            let interval_secs = config.refresh_interval_secs.max(10);
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_secs(interval_secs));
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                tick.tick().await;
-                loop {
-                    tokio::select! {
-                        _ = shutdown_rx.changed() => break,
-                        _ = tick.tick() => {
-                            let rec = latest_bg.lock().unwrap().clone();
-                            if let Some(record) = rec {
-                                if verify_now(&record, Some(&id_bg.peer_id())).is_ok() {
-                                    if let Ok(value) = compact_record_for_bep44(&record, Some(&id_bg)) {
-                                        let key = SigningKey::from_bytes(&id_bg.seed());
-                                        let seq = (now_millis() as i64).max(1);
-                                        let _ = put_mutable_with_retry(
-                                            &dht_bg,
-                                            key,
-                                            &value,
-                                            seq,
-                                            PEER_SALT,
-                                            timeout,
-                                        ).await;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-        }
-
         Ok(Self {
             config,
             identity: identity.clone(),
             dht,
             last_peer_seq: Mutex::new(0),
-            latest_record,
-            shutdown_tx,
         })
     }
 
@@ -283,12 +237,6 @@ impl MainlineDiscovery {
     }
 }
 
-impl Drop for MainlineDiscovery {
-    fn drop(&mut self) {
-        let _ = self.shutdown_tx.send(true);
-    }
-}
-
 #[async_trait]
 impl Discovery for MainlineDiscovery {
     fn name(&self) -> &'static str {
@@ -309,10 +257,7 @@ impl Discovery for MainlineDiscovery {
             PEER_SALT,
             self.publish_timeout(),
         )
-        .await?;
-
-        *self.latest_record.lock().unwrap() = Some(record.clone());
-        Ok(())
+        .await
     }
 
     async fn lookup(&self, peer: &PeerId) -> Result<Vec<SignedPeerRecord>> {
@@ -449,7 +394,10 @@ async fn get_mutable_records(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fileshare_core::{discovery::PeerRecord, transport::Address};
+    use fileshare_core::{
+        discovery::{PeerRecord, CLOCK_SLACK_SECS},
+        transport::Address,
+    };
 
     #[test]
     fn nameplate_key_derivation_and_salt_deterministic() {
@@ -525,6 +473,7 @@ mod tests {
         assert!(decode_and_verify_record(&forged, now, Some(&id.peer_id())).is_err());
 
         // Expired record rejected on decode.
-        assert!(decode_and_verify_record(&compacted, now + 4000, Some(&id.peer_id())).is_err());
+        let late = now + 3601 + CLOCK_SLACK_SECS;
+        assert!(decode_and_verify_record(&compacted, late, Some(&id.peer_id())).is_err());
     }
 }

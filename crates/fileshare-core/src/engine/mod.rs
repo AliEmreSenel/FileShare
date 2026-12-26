@@ -366,13 +366,22 @@ impl NodeBuilder {
         state.transfers.values().for_each(|t| shown.add(t));
         state.transfers.sort();
         let inner = Arc::new_cyclic(|inner: &Weak<Inner>| Inner {
-            signals: Arc::new(Signals::new({
-                let inner = inner.clone();
-                move |to, what| {
-                    let inner = inner.upgrade().ok_or(Error::Closed)?;
-                    Node { inner }.signal(to, &what)
-                }
-            })),
+            signals: Arc::new(Signals::new(
+                {
+                    let inner = inner.clone();
+                    move |to, what| {
+                        let inner = inner.upgrade().ok_or(Error::Closed)?;
+                        Node { inner }.signal(to, &what)
+                    }
+                },
+                {
+                    let inner = inner.clone();
+                    move |peer| {
+                        let inner = inner.upgrade();
+                        inner.is_some_and(|i| i.st.lock().unwrap().familiar().contains(peer))
+                    }
+                },
+            )),
             display_name: RwLock::new(self.cfg.display_name.clone()),
             download_dir: RwLock::new(self.cfg.download_dir.clone()),
             policy: self.policy.unwrap_or_else(|| {

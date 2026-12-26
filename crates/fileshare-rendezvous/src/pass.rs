@@ -16,7 +16,7 @@
 //! ```
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine as _};
-use fileshare_core::{id::PeerId, Identity};
+use fileshare_core::{discovery::CLOCK_SLACK_SECS, id::PeerId, Identity};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
@@ -174,7 +174,7 @@ impl RelayPassBody {
             subject: Some(subject),
             group: None,
             relay: None,
-            not_before: now.saturating_sub(300), // tolerate clock skew
+            not_before: now.saturating_sub(CLOCK_SLACK_SECS),
             not_after: now.saturating_add(secs),
             bytes_per_sec: None,
             daily_bytes: None,
@@ -199,7 +199,7 @@ impl RelayPassBody {
             subject,
             group,
             relay: None,
-            not_before: now.saturating_sub(300),
+            not_before: now.saturating_sub(CLOCK_SLACK_SECS),
             not_after: now.saturating_add(secs),
             bytes_per_sec: None,
             daily_bytes: None,
@@ -481,7 +481,7 @@ mod tests {
             Err(PassError::Expired)
         );
         assert_eq!(
-            pass.verify_for(&alice, &relay, &trusted, now - 3_600),
+            pass.verify_for(&alice, &relay, &trusted, now - CLOCK_SLACK_SECS - 1),
             Err(PassError::NotYetValid)
         );
 

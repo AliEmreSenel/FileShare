@@ -21,6 +21,9 @@ pub const MAX_RECORD_BYTES: usize = 8 * 1024;
 const MAX_SENT_BYTES: usize = 6 * 1024;
 const MAX_ADDRESSES: usize = 64;
 const MAX_NAME_BYTES: usize = 128;
+/// How wrong a clock may be. One that has the local time where UTC should be,
+/// as computers with two systems often have, is up to 14 hours off.
+pub const CLOCK_SLACK_SECS: u64 = 15 * 3600;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerRecord {
@@ -110,6 +113,10 @@ impl PeerRecord {
 }
 
 impl SignedPeerRecord {
+    /// What it says, if that device signed it, and it isn't out of date at
+    /// `now`. That only keeps out what's of no use: addresses are hints, and
+    /// who answers there has to prove who they are. So what comes from the
+    /// device itself counts whatever its clock says: `verify(0)`.
     pub fn verify(&self, now: u64) -> Result<PeerRecord> {
         if self.bytes.len() > MAX_RECORD_BYTES {
             return Err(Error::malformed("peer record too large"));
@@ -123,7 +130,7 @@ impl SignedPeerRecord {
         let mut input = RECORD_CONTEXT.to_vec();
         input.extend_from_slice(&self.bytes);
         r.peer.verify(&input, &sig)?;
-        if r.expires_at < now {
+        if r.expires_at.saturating_add(CLOCK_SLACK_SECS) < now {
             return Err(Error::Auth("peer record expired".into()));
         }
         r.check()?;
@@ -272,9 +279,8 @@ impl DiscoverySet {
         let asked = backends.map(|b| async move { b.lookup(&peer).await });
         let answers = asked.collect::<FuturesUnordered<_>>();
         answers.flat_map(move |found| {
-            let now = crate::store::now_secs();
             let records = found.unwrap_or_default().into_iter();
-            let valid = records.filter_map(move |r| r.verify(now).ok());
+            let valid = records.filter_map(|r| r.verify(0).ok());
             stream::iter(valid.filter(move |r| r.peer == peer))
         })
     }
@@ -338,9 +344,8 @@ where
         let Some(res) = next else { break };
         if let Ok(mut recs) = res {
             // One that answers with something else has found nothing.
-            let now = crate::store::now_secs();
             let right = |r: PeerRecord| only.is_none_or(|p| p == r.peer);
-            recs.retain(|r| r.verify(now).is_ok_and(right));
+            recs.retain(|r| r.verify(0).is_ok_and(right));
             if !recs.is_empty() && deadline.is_none() {
                 deadline = Some(tokio::time::Instant::now() + GRACE);
             }
@@ -350,12 +355,12 @@ where
     found
 }
 
-/// Verify, filter to `only` (if given) and merge records per peer.
+/// Verify, filter to `only` (if given) and merge records per peer. What's too
+/// old to be of use is for each way to know that found them.
 pub fn merge(records: Vec<SignedPeerRecord>, only: Option<PeerId>) -> Vec<PeerRecord> {
-    let now = crate::store::now_secs();
     let mut by_peer: HashMap<PeerId, PeerRecord> = HashMap::new();
     for s in records {
-        let Ok(r) = s.verify(now) else { continue };
+        let Ok(r) = s.verify(0) else { continue };
         if only.is_some_and(|p| p != r.peer) {
             continue;
         }
@@ -553,7 +558,8 @@ mod tests {
             assert_eq!(taken.is_ok(), good, "{name} {addresses}");
         }
         let signed = sign(&record(5, 2));
-        assert!(signed.verify(1000).is_ok() && signed.verify(1001).is_err());
+        let last = 1000 + CLOCK_SLACK_SECS;
+        assert!(signed.verify(last).is_ok() && signed.verify(last + 1).is_err());
         for bit in 0..(signed.bytes.len() + 64) * 8 {
             let mut other = signed.clone();
             let mut all = other.bytes.iter_mut().chain(&mut other.sig);
@@ -575,7 +581,6 @@ mod tests {
         /// Its record, changed.
         Forges,
         FindsAnother,
-        FindsAnOldOne,
         FindsNothing,
         Fails,
         NeverAnswers,
@@ -620,16 +625,16 @@ mod tests {
             };
             record.sign(id).unwrap()
         };
-        let good = signed(&id, now_secs() + 600);
+        // Its clock may be years behind: how old a record is, is for those to
+        // know that have it.
+        let good = signed(&id, 1);
         let mut forged = good.clone();
         *forged.bytes.last_mut().unwrap() ^= 1;
         let others = signed(&another, now_secs() + 600);
-        let old = signed(&id, 1);
         let backend = |way| {
             let record = match way {
                 Forges => &forged,
                 FindsAnother => &others,
-                FindsAnOldOne => &old,
                 _ => &good,
             };
             Arc::new(Backend(way, record.clone())) as Arc<dyn Discovery>
@@ -639,13 +644,12 @@ mod tests {
             FindsLate,
             Forges,
             FindsAnother,
-            FindsAnOldOne,
             FindsNothing,
             Fails,
             NeverAnswers,
         ];
         for case in 0..ways.len().pow(3) {
-            let three = [case % 8, case / 8 % 8, case / 64];
+            let three = [case % 7, case / 7 % 7, case / 49];
             // Their order makes no difference.
             if !three.is_sorted() {
                 continue;

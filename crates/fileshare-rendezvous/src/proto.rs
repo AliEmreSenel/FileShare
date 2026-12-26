@@ -178,6 +178,9 @@ pub struct TurnCredential {
     pub password: String,
     /// Unix seconds after which the TURN server refuses the login.
     pub expires: u64,
+    /// How many seconds that is from now on, for those with another clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lasts: Option<u64>,
 }
 
 impl std::fmt::Debug for TurnCredential {

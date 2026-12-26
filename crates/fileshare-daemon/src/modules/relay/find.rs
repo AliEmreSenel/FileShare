@@ -215,7 +215,14 @@ async fn in_directory(cfg: &DaemonConfig) -> Vec<Candidate> {
         found.into_iter().map(candidate)
     });
     let all = all.into_iter().map(|at| candidate(at, Vec::new()));
-    of_groups.chain(all).collect()
+    // One that only reaches this device knows of nothing else.
+    let bound = crate::modules::discovery::settings(cfg)
+        .mainline
+        .bind_address;
+    let bound = bound.and_then(|at| at.parse::<std::net::IpAddr>().ok());
+    let here = bound.is_some_and(|ip| ip.is_loopback());
+    let found = of_groups.chain(all);
+    found.filter(|c| here || !is_near(&c.url)).collect()
 }
 
 /// Announcements on Nostr (`kind: 30079`): all, and those of our groups.
@@ -234,12 +241,18 @@ async fn on_nostr(cfg: &DaemonConfig) -> Vec<Candidate> {
     found.flat_map(|a| announced(a, "nostr")).collect()
 }
 
+/// Anyone can announce anything: only the host and port count, and those in our
+/// own network only if we heard of them there.
 #[cfg(any(feature = "discovery-lan", feature = "discovery-nostr"))]
 fn announced(
     a: fileshare_discovery::RelayAnnouncement,
     source: &'static str,
 ) -> impl Iterator<Item = Candidate> {
-    a.urls.into_iter().map(move |url| Candidate {
+    let urls = a.urls.into_iter().filter_map(move |url| {
+        let there = fileshare_rendezvous::pool::only_host(&url).ok()?;
+        (source == "lan" || !is_near(&url)).then_some(there)
+    });
+    urls.map(move |url| Candidate {
         url,
         fallback: None,
         expected: Some(a.peer),
@@ -341,7 +354,6 @@ impl InUse {
         out.io.write_all(&sent).await?;
         out.io.flush().await?;
         arrived.io.read_exact(&mut came).await?;
-        other.shutdown();
         match came == sent {
             true => Ok(()),
             false => Err(Error::protocol("something else came out of it")),
@@ -507,6 +519,43 @@ mod tests {
     use crate::modules::testing::hub;
     use fileshare_rendezvous::server::HubConfig;
     use tokio::net::TcpListener;
+
+    /// What anyone can say makes nobody ask for more than whether there's a
+    /// relay, nor for anything at home.
+    #[cfg(any(feature = "discovery-lan", feature = "discovery-nostr"))]
+    #[test]
+    fn an_announcement_is_only_a_place() {
+        let asked = |url: &str, source| {
+            let a = fileshare_discovery::RelayAnnouncement {
+                peer: Identity::generate().peer_id(),
+                urls: vec![url.into()],
+                groups: Vec::new(),
+                access: "open".into(),
+                ts: 0,
+                expires_at: 0,
+            };
+            let all: Vec<_> = announced(a, source).map(|c| c.url).collect();
+            all.join(" ")
+        };
+        for (url, elsewhere, here) in [
+            ("wss://r.example/v2/ws", "wss://r.example/v2/ws", true),
+            ("wss://r.example:81", "wss://r.example:81/v2/ws", true),
+            ("wss://u:p@r.example/x?y=1#z", "wss://r.example/v2/ws", true),
+            ("quic://r.example:4433/x?y", "quic://r.example:4433", true),
+            ("ws://192.168.1.1/reboot.cgi?now=1", "", true),
+            ("ws://127.0.0.1:631/", "", true),
+            ("ws://[fe80::1]/", "", true),
+            ("ws://printer.local/", "", true),
+            ("ws://localhost/", "", true),
+            ("http://r.example/", "", false),
+            ("ws:///", "", false),
+        ] {
+            assert_eq!(asked(url, "nostr"), elsewhere, "{url}");
+            let near = asked(url, "lan");
+            assert_eq!(!near.is_empty(), here, "{url}");
+            assert!(!near.contains(['?', '@', '#']) && !near.contains(".cgi"));
+        }
+    }
 
     /// A relay is one that relays, whatever it says.
     #[tokio::test]

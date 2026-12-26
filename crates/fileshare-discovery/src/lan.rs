@@ -43,6 +43,9 @@ pub const MAX_BEACON_BYTES: usize = 10 * 1024;
 const TXT_CHUNK_LEN: usize = 235;
 /// Maximum number of TXT chunks allowed for a single peer record.
 const MAX_TXT_CHUNKS: usize = 36;
+/// What a device said is good for this long while mDNS has it. It says so
+/// again well before.
+const LISTED_SECS: u64 = 3600;
 
 /// UDP multicast/broadcast beacon messages.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,7 +130,6 @@ pub fn encode_txt_pairs(
 /// Decode and verify a [`SignedPeerRecord`] (and optional nameplate) from TXT pairs.
 pub fn decode_txt_pairs<'a>(
     pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
-    now: u64,
 ) -> Result<(SignedPeerRecord, PeerRecord, Option<String>)> {
     let mut map: HashMap<&'a str, &'a str> = HashMap::new();
     for (k, v) in pairs {
@@ -176,7 +178,7 @@ pub fn decode_txt_pairs<'a>(
     let raw = BASE64URL_NOPAD
         .decode(b64.as_bytes())
         .map_err(|_| Error::malformed("invalid base64 in TXT record"))?;
-    let (signed, verified) = decode_and_verify_record(&raw, now, None)?;
+    let (signed, verified) = decode_and_verify_record(&raw, 0, None)?;
     Ok((signed, verified, nameplate))
 }
 
@@ -197,8 +199,9 @@ pub fn encode_beacon(msg: &LanBeaconMsg) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Parse and cryptographically verify a UDP beacon packet.
-pub fn decode_beacon(data: &[u8], now: u64) -> Result<DecodedBeacon> {
+/// Parse and cryptographically verify a UDP beacon packet. It was said just now,
+/// whatever time it was there.
+pub fn decode_beacon(data: &[u8]) -> Result<DecodedBeacon> {
     if data.len() < BEACON_MAGIC.len() || data.len() > MAX_BEACON_BYTES {
         return Err(Error::malformed("LAN beacon size out of bounds"));
     }
@@ -208,7 +211,7 @@ pub fn decode_beacon(data: &[u8], now: u64) -> Result<DecodedBeacon> {
     let msg: LanBeaconMsg = postcard::from_bytes(&data[BEACON_MAGIC.len()..])?;
     match msg {
         LanBeaconMsg::Announce { record } => {
-            let verified = record.verify(now)?;
+            let verified = record.verify(0)?;
             Ok(DecodedBeacon::Announce {
                 signed: record,
                 record: verified,
@@ -217,7 +220,7 @@ pub fn decode_beacon(data: &[u8], now: u64) -> Result<DecodedBeacon> {
         LanBeaconMsg::QueryPeer { peer } => Ok(DecodedBeacon::QueryPeer { peer }),
         LanBeaconMsg::AnnounceNameplate { nameplate, record } => {
             validate_nameplate(&nameplate)?;
-            let verified = record.verify(now)?;
+            let verified = record.verify(0)?;
             Ok(DecodedBeacon::AnnounceNameplate {
                 nameplate,
                 signed: record,
@@ -229,7 +232,7 @@ pub fn decode_beacon(data: &[u8], now: u64) -> Result<DecodedBeacon> {
             Ok(DecodedBeacon::QueryNameplate { nameplate })
         }
         LanBeaconMsg::AnnounceRelay { announcement } => {
-            let verified = announcement.verify(now)?;
+            let verified = announcement.verify(0)?;
             Ok(DecodedBeacon::AnnounceRelay {
                 signed: announcement,
                 announcement: verified,
@@ -337,7 +340,7 @@ impl LanState {
     fn list(&mut self, peer: PeerId, now: u64, max: usize) {
         self.listed.add(peer, (), now, u64::MAX, max);
         if let Some(known) = self.peers.0.get_mut(&peer) {
-            known.until = known.it.1.expires_at;
+            known.until = now.saturating_add(LISTED_SECS);
         }
     }
 
@@ -371,8 +374,8 @@ impl LanState {
                     let _ = self.appearing.send(record.peer);
                 }
                 let until = match self.listed.0.contains_key(&record.peer) {
-                    true => record.expires_at,
-                    false => (record.expires_at).min(now.saturating_add(cfg.peer_ttl_secs)),
+                    true => now.saturating_add(LISTED_SECS),
+                    false => now.saturating_add(cfg.peer_ttl_secs),
                 };
                 self.peers
                     .add(record.peer, (signed, record), now, until, max);
@@ -395,9 +398,7 @@ impl LanState {
                 if announcement.peer == me || known.is_some_and(|e| e.it.ts > announcement.ts) {
                     return (false, None);
                 }
-                // The first second it's no longer valid is `expires_at`.
-                let until =
-                    (announcement.expires_at.saturating_sub(1)).min(now + RELAY_ANNOUNCE_TTL_SECS);
+                let until = now.saturating_add(RELAY_ANNOUNCE_TTL_SECS);
                 self.relays
                     .add(announcement.peer, announcement, now, until, max);
                 return (true, None);
@@ -1044,7 +1045,7 @@ fn handle_txt<'a>(
     notify: &Arc<Notify>,
 ) {
     let now = now_secs();
-    let Ok((signed, record, nameplate)) = decode_txt_pairs(pairs, now) else {
+    let Ok((signed, record, nameplate)) = decode_txt_pairs(pairs) else {
         return;
     };
     let mut g = state.lock().unwrap();
@@ -1074,7 +1075,7 @@ async fn handle_beacon_datagram(
     mcast: Option<Ipv4Addr>,
 ) {
     let now = now_secs();
-    let Ok(decoded) = decode_beacon(data, now) else {
+    let Ok(decoded) = decode_beacon(data) else {
         return;
     };
 
@@ -1203,35 +1204,25 @@ mod tests {
         assert!(pairs.iter().any(|(k, _)| k == "r1"));
 
         let refs = pairs.iter().map(|(k, v)| (k.as_str(), v.as_str()));
-        let (dec_signed, dec_rec, dec_np) = decode_txt_pairs(refs, now).unwrap();
+        let (dec_signed, dec_rec, dec_np) = decode_txt_pairs(refs).unwrap();
         assert_eq!(dec_signed, signed);
         assert_eq!(dec_rec.peer, id.peer_id());
         assert_eq!(dec_np.as_deref(), Some("482913"));
-
-        // Reject expired record.
-        assert!(decode_txt_pairs(
-            pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-            now + 4000
-        )
-        .is_err());
 
         // Reject forged signature.
         let mut forged = signed.clone();
         forged.sig[0] ^= 0xff;
         let forged_pairs = encode_txt_pairs(&forged, None).unwrap();
-        assert!(decode_txt_pairs(
-            forged_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-            now
-        )
-        .is_err());
+        let refs = forged_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+        assert!(decode_txt_pairs(refs).is_err());
 
         // Reject oversized chunk count.
         let bad_n = vec![("v", "2"), ("n", "99"), ("r0", "AAAA")];
-        assert!(decode_txt_pairs(bad_n, now).is_err());
+        assert!(decode_txt_pairs(bad_n).is_err());
     }
 
     #[test]
-    fn beacon_roundtrip_forged_and_expired_rejection() {
+    fn beacon_roundtrip_and_forged_rejection() {
         let id = Identity::generate();
         let now = now_secs();
         let signed = make_record(&id, 3, now + 600);
@@ -1240,7 +1231,7 @@ mod tests {
             record: signed.clone(),
         })
         .unwrap();
-        match decode_beacon(&pkt, now).unwrap() {
+        match decode_beacon(&pkt).unwrap() {
             DecodedBeacon::Announce { signed: s, record } => {
                 assert_eq!(s, signed);
                 assert_eq!(record.peer, id.peer_id());
@@ -1255,22 +1246,19 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(
-            decode_beacon(&np_pkt, now).unwrap(),
+            decode_beacon(&np_pkt).unwrap(),
             DecodedBeacon::AnnounceNameplate { nameplate, .. } if nameplate == "918273"
         ));
-
-        // Expired rejected.
-        assert!(decode_beacon(&pkt, now + 700).is_err());
 
         // Tampered record rejected.
         let mut bad_rec = signed.clone();
         bad_rec.bytes[0] ^= 1;
         let bad_pkt = encode_beacon(&LanBeaconMsg::Announce { record: bad_rec }).unwrap();
-        assert!(decode_beacon(&bad_pkt, now).is_err());
+        assert!(decode_beacon(&bad_pkt).is_err());
 
         // Oversized packet rejected.
         let giant = vec![0u8; MAX_BEACON_BYTES + 1];
-        assert!(decode_beacon(&giant, now).is_err());
+        assert!(decode_beacon(&giant).is_err());
 
         // Invalid nameplate rejected.
         assert!(encode_beacon(&LanBeaconMsg::QueryNameplate {
@@ -1341,6 +1329,8 @@ mod tests {
         };
         let ids: Vec<_> = (1..5).map(|i| Identity::from_seed([i; 32])).collect();
         let me = ids[0].peer_id();
+        // By its own clock it may be out of date already: only for a code that
+        // makes a difference.
         let record = |who: usize, seq, expires_at| {
             let record = PeerRecord {
                 peer: ids[who].peer_id(),
@@ -1401,7 +1391,7 @@ mod tests {
             device(1, 1, START + 30),
             device(1, 2, long),
             device(1, 3, long),
-            device(2, 1, long),
+            device(2, 1, 5),
             device(3, 1, long),
             Act::Wait(30_000),
             Act::Wait(61_000),
@@ -1419,7 +1409,7 @@ mod tests {
             relay(0, 9, long),
             relay(1, 1, START + 30),
             relay(1, 2, long),
-            relay(2, 1, long),
+            relay(2, 1, 5),
             relay(3, 1, long),
             Act::Wait(30_000),
             Act::Wait(7_201_000),
@@ -1476,21 +1466,6 @@ mod tests {
                 for act in &acts {
                     let (mut state, mut past, mut ms) = (state.clone(), before.clone(), ms);
                     let now = START + ms / 1000;
-                    // Decoding refuses what has expired.
-                    let valid = match act {
-                        Act::Heard(DecodedBeacon::Announce { record, .. })
-                        | Act::Listed(DecodedBeacon::Announce { record, .. })
-                        | Act::Heard(DecodedBeacon::AnnounceNameplate { record, .. }) => {
-                            record.expires_at >= now
-                        }
-                        Act::Heard(DecodedBeacon::AnnounceRelay { announcement, .. }) => {
-                            announcement.expires_at > now
-                        }
-                        _ => true,
-                    };
-                    if !valid {
-                        continue;
-                    }
                     state.prune(now);
                     let there = state.peers.clone();
                     let at = clock + Duration::from_millis(ms);
@@ -1569,8 +1544,8 @@ mod tests {
                     // How long what a device said is of use: for a minute,
                     // and while mDNS has it.
                     let until = |said_at: u64, record: &PeerRecord| {
-                        let alone = record.expires_at.min(said_at + 60);
-                        let (mut until, mut has_it) = (0, false);
+                        let alone = said_at + 60;
+                        let (mut until, mut has_it) = (0, None);
                         for (at, act) in &past {
                             let at = START + at / 1000;
                             if at > said_at && at > until {
@@ -1580,14 +1555,14 @@ mod tests {
                                 Act::Listed(DecodedBeacon::Announce { record: by, .. })
                                     if by.peer == record.peer =>
                                 {
-                                    has_it = true
+                                    has_it = Some(at)
                                 }
-                                Act::Gone(peer) if *peer == record.peer => has_it = false,
+                                Act::Gone(peer) if *peer == record.peer => has_it = None,
                                 _ => {}
                             }
                             until = match has_it {
-                                true => record.expires_at,
-                                false => alone,
+                                Some(listed) => said_at.max(listed) + 3600,
+                                None => alone,
                             };
                         }
                         until
@@ -1611,8 +1586,7 @@ mod tests {
                             DecodedBeacon::AnnounceRelay { announcement, .. }
                                 if announcement.peer != me =>
                             {
-                                let until = (announcement.expires_at - 1).min(at + 7200);
-                                let told = (at, announcement.ts, until, announcement);
+                                let told = (at, announcement.ts, at + 7200, announcement);
                                 of_relays.push((announcement.peer, told));
                             }
                             _ => {}

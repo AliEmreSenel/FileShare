@@ -28,7 +28,7 @@ fn ways(id: &Identity, now: u64) -> Vec<(&'static str, To, From)> {
                 let record = r.clone();
                 lan::encode_beacon(&lan::LanBeaconMsg::Announce { record })
             }),
-            Box::new(move |b| match lan::decode_beacon(b, now)? {
+            Box::new(move |b| match lan::decode_beacon(b)? {
                 lan::DecodedBeacon::Announce { signed, .. } => Ok(signed),
                 _ => Err(Error::malformed("something else")),
             }),
@@ -43,7 +43,7 @@ fn ways(id: &Identity, now: u64) -> Vec<(&'static str, To, From)> {
             Box::new(move |b| {
                 let text = std::str::from_utf8(b).map_err(|_| Error::malformed("not text"))?;
                 let pairs = text.lines().filter_map(|l| l.split_once('='));
-                lan::decode_txt_pairs(pairs, now).map(|(signed, ..)| signed)
+                lan::decode_txt_pairs(pairs).map(|(signed, ..)| signed)
             }),
         ),
         (

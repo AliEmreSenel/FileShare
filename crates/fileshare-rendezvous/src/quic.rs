@@ -7,7 +7,7 @@ use crate::proto::{
 use crate::server::Hub;
 use fileshare_core::{
     id::PeerId,
-    interface::{name_of, route_to},
+    interface::{first_of, name_of, route_to},
     Error, Identity, Result,
 };
 use futures::{channel::mpsc as fmpsc, Sink, Stream, StreamExt};
@@ -754,31 +754,6 @@ pub(crate) async fn connect_quic(to: To<'_>) -> Result<Opened> {
         .host_str()
         .ok_or_else(|| Error::malformed("quic URL missing host"))?;
     let host_clean = host_str.trim_start_matches('[').trim_end_matches(']');
-    let target = tokio::net::lookup_host((host_clean, port))
-        .await?
-        .next()
-        .ok_or_else(|| Error::NotFound(format!("cannot resolve {host_clean}:{port}")))?;
-
-    let mut endpoint = match to.from {
-        Some(from) => Endpoint::new(
-            quinn::EndpointConfig::default(),
-            None,
-            from.socket(target, socket2::Type::DGRAM)?.into(),
-            Arc::new(quinn::TokioRuntime),
-        )?,
-        None if target.is_ipv6() => Endpoint::client((Ipv6Addr::UNSPECIFIED, 0).into())?,
-        None => Endpoint::client((Ipv4Addr::UNSPECIFIED, 0).into())?,
-    };
-
-    let key = Arc::new(Mutex::new(None));
-    let tls = client_tls_config(to.expected, Some(key.clone()), Some(QUIC_ALPN))?;
-    let mut quic_cfg = quinn::ClientConfig::new(Arc::new(
-        QuicClientConfig::try_from((*tls).clone())
-            .map_err(|e| Error::Other(format!("quinn client config: {e}")))?,
-    ));
-    quic_cfg.transport_config(quic_transport_config());
-    endpoint.set_default_client_config(quic_cfg);
-
     let server_name = ServerName::try_from(host_clean.to_string())
         .or_else(|_| ServerName::try_from("fileshare.invalid".to_string()))
         .map_err(|_| Error::malformed("invalid QUIC server name"))?;
@@ -788,18 +763,42 @@ pub(crate) async fn connect_quic(to: To<'_>) -> Result<Opened> {
         _ => "fileshare.invalid".to_string(),
     };
 
-    let connecting = endpoint
-        .connect(target, &sni)
-        .map_err(|e| Error::Io(std::io::Error::other(e)))?;
-    let conn = tokio::time::timeout(to.timeout, connecting)
-        .await
-        .map_err(|_| Error::Timeout)?
-        .map_err(|e| {
-            Error::Io(std::io::Error::new(
-                std::io::ErrorKind::ConnectionRefused,
-                e,
-            ))
-        })?;
+    let connect = |target: SocketAddr| {
+        let sni = &sni;
+        async move {
+            let mut endpoint = match to.from {
+                Some(from) => Endpoint::new(
+                    quinn::EndpointConfig::default(),
+                    None,
+                    from.socket(target, socket2::Type::DGRAM)?.into(),
+                    Arc::new(quinn::TokioRuntime),
+                )?,
+                None if target.is_ipv6() => Endpoint::client((Ipv6Addr::UNSPECIFIED, 0).into())?,
+                None => Endpoint::client((Ipv4Addr::UNSPECIFIED, 0).into())?,
+            };
+            let key = Arc::new(Mutex::new(None));
+            let tls = client_tls_config(to.expected, Some(key.clone()), Some(QUIC_ALPN))?;
+            let mut quic_cfg = quinn::ClientConfig::new(Arc::new(
+                QuicClientConfig::try_from((*tls).clone())
+                    .map_err(|e| Error::Other(format!("quinn client config: {e}")))?,
+            ));
+            quic_cfg.transport_config(quic_transport_config());
+            endpoint.set_default_client_config(quic_cfg);
+            let connecting = endpoint
+                .connect(target, sni)
+                .map_err(|e| Error::Io(std::io::Error::other(e)))?;
+            let refused = |e| std::io::Error::new(std::io::ErrorKind::ConnectionRefused, e);
+            let conn = connecting.await.map_err(refused)?;
+            let key = *key.lock().unwrap();
+            Ok::<_, Error>((endpoint, conn, key, target))
+        }
+    };
+    let connected = async {
+        let all = tokio::net::lookup_host((host_clean, port)).await?;
+        first_of(all, connect).await
+    };
+    let connected = tokio::time::timeout(to.timeout, connected).await;
+    let (endpoint, conn, key, target) = connected.map_err(|_| Error::Timeout)??;
 
     let (mut send, recv) = tokio::time::timeout(to.timeout, conn.open_bi())
         .await
@@ -817,7 +816,6 @@ pub(crate) async fn connect_quic(to: To<'_>) -> Result<Opened> {
         .await
         .map_err(|e| Error::Io(std::io::Error::other(e)))?;
 
-    let key = *key.lock().unwrap();
     Ok(Opened {
         stream: Box::pin(HubQuicStream::new(send, recv, Some(conn), Some(endpoint))),
         key,

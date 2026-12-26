@@ -25,7 +25,7 @@ use fileshare_core::{
     Error, PeerId, Result,
 };
 use fileshare_rendezvous::client::RendezvousClient;
-use futures::{stream::unfold, Stream, StreamExt};
+use futures::{future::join_all, stream::unfold, Stream, StreamExt};
 use peer::Peer;
 use signal::{Candidate, Description, Signal, MAX_CANDIDATES};
 use std::{
@@ -41,6 +41,8 @@ use tokio::{
 };
 const SCHEME: &str = "webrtc";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long a server may take for a new login at its relay.
+const LOGIN: Duration = Duration::from_secs(1);
 /// How long to look for ways to reach us before saying which there are. Most
 /// are known at once. The others, which can take seconds where some adapter
 /// leads nowhere, are said when they're found.
@@ -48,7 +50,8 @@ pub const GATHER: Duration = Duration::from_millis(100);
 /// How many connections are made at the same time. Others wait.
 const MAX_CONNECTING: usize = 32;
 const MAX_INCOMING: usize = 16;
-/// How many of them one device may ask for, so that there's room for others.
+/// How many of them one device may ask for, and all strangers together, so that
+/// there's room for others.
 const MAX_OF_ONE: usize = 4;
 
 #[derive(Clone)]
@@ -97,6 +100,8 @@ struct Inner {
     incoming: Mutex<Option<mpsc::Sender<Link>>>,
     routes: Mutex<HashMap<Key, mpsc::Sender<Signal>>>,
     permits: Arc<Semaphore>,
+    /// For those that strangers ask for.
+    strangers: Arc<Semaphore>,
     readers: Mutex<Vec<AbortHandle>>,
 }
 
@@ -158,6 +163,7 @@ impl WebRtcTransport {
             incoming: Mutex::new(None),
             routes: Mutex::new(HashMap::new()),
             permits: Arc::new(Semaphore::new(MAX_CONNECTING)),
+            strangers: Arc::new(Semaphore::new(MAX_OF_ONE)),
             readers: Mutex::new(Vec::new()),
         });
         for (index, server) in inner.servers.iter().enumerate() {
@@ -246,6 +252,11 @@ impl Inner {
             if self.routes.lock().unwrap().keys().filter(of_one).count() >= MAX_OF_ONE {
                 return;
             }
+            let known = self.sessions.get().is_none_or(|s| s.knows(&peer));
+            let place = (!known).then(|| self.strangers.clone().try_acquire_owned());
+            let Ok(place) = place.transpose() else {
+                return;
+            };
             let Some(incoming) = self.incoming.lock().unwrap().clone() else {
                 return;
             };
@@ -261,7 +272,7 @@ impl Inner {
             let inner = self.clone();
             tokio::spawn(async move {
                 let made = inner.connect(route, rx, Some(offer)).await;
-                drop(permit);
+                drop((permit, place));
                 match made {
                     Ok(link) => {
                         delivery.send(link);
@@ -286,8 +297,16 @@ impl Inner {
             (key.server).map_or_else(|| s.client.is_connected(), |server| server == *n)
         });
         let mut ways = ice::servers(&self.config, None, &[]);
-        for (_, Rendezvous { client, .. }) in servers {
-            let issued = client.turn_credentials().await.unwrap_or_default();
+        // One that doesn't answer has no say in how long this takes.
+        let asked = servers.map(|(_, Rendezvous { client, .. })| async move {
+            let issued = timeout(LOGIN, client.turn_credentials()).await;
+            let known = || client.cached_turn_credentials();
+            (
+                client,
+                issued.map_or_else(|_| known(), |i| i.unwrap_or_else(|_| known())),
+            )
+        });
+        for (client, issued) in join_all(asked).await {
             for way in ice::servers(&self.config, client.limits(), &issued) {
                 ice::add(&mut ways, way);
             }

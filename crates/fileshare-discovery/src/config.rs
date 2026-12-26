@@ -102,8 +102,6 @@ pub struct MainlineConfig {
     /// first walks to the closest nodes and then stores on each of them,
     /// which on the public DHT takes 10-20 s.
     pub publish_timeout_secs: u64,
-    /// Periodic record refresh interval in seconds (`0` disables background refresh).
-    pub refresh_interval_secs: u64,
 }
 
 impl Default for MainlineConfig {
@@ -117,7 +115,6 @@ impl Default for MainlineConfig {
             request_timeout_secs: 2,
             lookup_timeout_secs: 15,
             publish_timeout_secs: 60,
-            refresh_interval_secs: 900,
         }
     }
 }
@@ -135,8 +132,6 @@ pub struct KadConfig {
     pub listen_addrs: Vec<String>,
     /// Run Kademlia in server mode when true (or client mode when false).
     pub server_mode: bool,
-    /// Interval in seconds for refreshing our published peer record (`0` disables).
-    pub refresh_interval_secs: u64,
     /// Timeout in seconds for Kademlia queries.
     pub query_timeout_secs: u64,
     /// Maximum records held in the local Kademlia `MemoryStore`.
@@ -153,7 +148,6 @@ impl Default for KadConfig {
             bootstrap_peers: default_ipfs_bootstrap(),
             listen_addrs: Vec::new(),
             server_mode: false,
-            refresh_interval_secs: 900,
             query_timeout_secs: 15,
             max_records: 1024,
             max_connections: 64,

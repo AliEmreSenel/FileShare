@@ -56,17 +56,23 @@ pub fn interfaces() -> Vec<Interface> {
 }
 
 #[cfg(all(feature = "tcp", not(target_os = "wasi")))]
-pub use with_sockets::{broadcasts, connect, interfaces, name_of, route_to};
+pub use with_sockets::{broadcasts, connect, first_of, interfaces, name_of, route_to};
 
 #[cfg(all(feature = "tcp", not(target_os = "wasi")))]
 mod with_sockets {
     use super::*;
+    use futures::stream::{FuturesUnordered, StreamExt};
     use socket2::{Domain, Socket, Type};
     use std::{
+        future::Future,
         io,
         net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+        time::Duration,
     };
     use tokio::net::{lookup_host, TcpSocket, TcpStream, ToSocketAddrs};
+
+    /// How long one address of a name has before the next is tried as well.
+    const NEXT_AFTER: Duration = Duration::from_millis(250);
 
     /// The interfaces to open paths over, the one the system prefers first.
     pub fn interfaces() -> Vec<Interface> {
@@ -179,26 +185,109 @@ mod with_sockets {
     }
 
     async fn reach(to: impl ToSocketAddrs, from: Option<&Interface>) -> io::Result<TcpStream> {
-        let Some(from) = from else {
-            return TcpStream::connect(to).await;
+        let one = |a| async move {
+            match from {
+                None => TcpStream::connect(a).await,
+                Some(from) => {
+                    let socket = from.socket(a, Type::STREAM)?;
+                    TcpSocket::from_std_stream(socket.into()).connect(a).await
+                }
+            }
         };
-        let mut last = io::ErrorKind::AddrNotAvailable.into();
-        for a in lookup_host(to).await? {
-            let made = from.socket(a, Type::STREAM);
-            match made.map(|s| TcpSocket::from_std_stream(s.into())) {
-                Ok(s) => match s.connect(a).await {
-                    Ok(s) => return Ok(s),
+        first_of(lookup_host(to).await?, one).await
+    }
+
+    /// The first of a name's addresses that `connect` gets to. A network may
+    /// have IPv6 (or IPv4) that leads nowhere, without a word: each has only a
+    /// moment before one of the other kind is tried at the same time.
+    pub async fn first_of<T, E, F>(
+        all: impl IntoIterator<Item = SocketAddr>,
+        connect: impl Fn(SocketAddr) -> F,
+    ) -> Result<T, E>
+    where
+        E: From<io::Error>,
+        F: Future<Output = Result<T, E>>,
+    {
+        let mut all = all.into_iter().peekable();
+        let kind = all.peek().map(SocketAddr::is_ipv6);
+        let (same, other): (Vec<_>, Vec<_>) = all.partition(|a| Some(a.is_ipv6()) == kind);
+        let (mut same, mut other) = (same.into_iter(), other.into_iter());
+        let mut next = move || {
+            std::mem::swap(&mut same, &mut other);
+            other.next().or_else(|| same.next())
+        };
+        let mut going = FuturesUnordered::new();
+        let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable).into();
+        loop {
+            let more = next().map(|a| going.push(connect(a))).is_some();
+            tokio::select! {
+                Some(done) = going.next() => match done {
+                    Ok(done) => return Ok(done),
                     Err(e) => last = e,
                 },
-                Err(e) => last = e,
+                _ = tokio::time::sleep(NEXT_AFTER), if more => {}
+                else => return Err(last),
             }
         }
-        Err(last)
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// Whichever of a name's addresses lead nowhere, or fail: one that
+        /// works is found soon, and if there's none, that's said.
+        #[tokio::test(start_paused = true)]
+        async fn one_that_works_is_found() {
+            #[derive(Clone, Copy, PartialEq)]
+            enum Way {
+                Works,
+                Fails,
+                Silent,
+            }
+            use Way::*;
+            let ways = [Works, Fails, Silent];
+            for case in 0..81 * 16 {
+                let (what, kinds) = (case / 16, case % 16);
+                let all: Vec<_> = (0..4u16)
+                    .map(|n| match kinds >> n & 1 {
+                        0 => SocketAddr::new(Ipv4Addr::LOCALHOST.into(), n),
+                        _ => SocketAddr::new(Ipv6Addr::LOCALHOST.into(), n),
+                    })
+                    .collect();
+                let way = |a: SocketAddr| ways[what / 3usize.pow(a.port().into()) % 3];
+                let connect = |a| async move {
+                    match way(a) {
+                        Works => Ok(a),
+                        Fails => Err(io::Error::from(io::ErrorKind::ConnectionRefused)),
+                        Silent => std::future::pending().await,
+                    }
+                };
+                let began = tokio::time::Instant::now();
+                let found = first_of(all.clone(), connect);
+                let found = tokio::time::timeout(Duration::from_secs(60), found).await;
+                let took = began.elapsed();
+                let any = |way_: Way| all.iter().any(|a| way(*a) == way_);
+                match found {
+                    Ok(Ok(a)) => assert!(way(a) == Works && took < NEXT_AFTER * 4),
+                    Ok(Err(e)) => {
+                        assert!(!any(Works) && !any(Silent));
+                        assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused);
+                    }
+                    Err(_) => assert!(any(Silent) && !any(Works)),
+                }
+                // If all of one kind lead nowhere, one of the other is next.
+                let first = all[0].is_ipv6();
+                if let Some(other) = all.iter().find(|a| a.is_ipv6() != first) {
+                    if way(*other) == Works {
+                        assert!(took <= NEXT_AFTER, "{all:?} {what}");
+                    }
+                }
+            }
+            let none = first_of([], |_| async { Ok::<(), _>(()) }).await;
+            let none: io::Error = none.unwrap_err();
+            assert_eq!(none.kind(), io::ErrorKind::AddrNotAvailable);
+        }
 
         #[tokio::test]
         async fn sockets_stay_on_their_interface() {

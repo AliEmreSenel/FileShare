@@ -14,7 +14,7 @@
 
 use crate::common::{decode_and_verify_record, encode_signed_record};
 use fileshare_core::{
-    discovery::{PeerRecord, SignedPeerRecord},
+    discovery::{PeerRecord, SignedPeerRecord, CLOCK_SLACK_SECS},
     Error, Identity, PeerId, Result,
 };
 
@@ -60,7 +60,8 @@ fn wrap(identity: &Identity, record: &SignedPeerRecord, parsed: &PeerRecord) -> 
     put_varint(&mut cid, inner.len() as u64);
     cid.extend_from_slice(&inner);
     let value = format!("{VALUE_PREFIX}{}", base32_lower(&cid)).into_bytes();
-    let validity = rfc3339(parsed.expires_at).into_bytes();
+    // Those who keep it refuse what's out of date by their clock.
+    let validity = rfc3339(parsed.expires_at.saturating_add(CLOCK_SLACK_SECS)).into_bytes();
     let seq = parsed.seq;
 
     // DAG-CBOR map, keys in length-then-bytewise order.
@@ -267,7 +268,7 @@ mod tests {
         let raw = encode(&id, &rec, &parsed).unwrap();
         assert_eq!(decode(&raw, now, &id.peer_id()).unwrap(), rec);
         assert!(decode(&raw, now, &Identity::generate().peer_id()).is_err());
-        assert!(decode(&raw, now + 700, &id.peer_id()).is_err());
+        assert!(decode(&raw, now + 601 + CLOCK_SLACK_SECS, &id.peer_id()).is_err());
 
         // The V2 signature verifies against the key libp2p derives from the
         // record key, as DHT nodes check it.

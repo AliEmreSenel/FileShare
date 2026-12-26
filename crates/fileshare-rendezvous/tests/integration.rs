@@ -295,8 +295,8 @@ async fn record_signature_enforcement() {
     tokio::time::sleep(Duration::from_millis(60)).await;
     assert!(client_a.lookup(&id_a.peer_id()).await.unwrap().is_empty());
 
-    // Expired record must be rejected.
-    let expired = PeerRecord {
+    // What it says of itself counts, even if its clock is years behind.
+    let behind = PeerRecord {
         peer: id_a.peer_id(),
         seq: 2,
         expires_at: 1,
@@ -306,14 +306,15 @@ async fn record_signature_enforcement() {
     }
     .sign(&id_a)
     .unwrap();
-    client_a.publish(&expired).await.unwrap();
+    client_a.publish(&behind).await.unwrap();
     tokio::time::sleep(Duration::from_millis(60)).await;
-    assert!(client_a.lookup(&id_a.peer_id()).await.unwrap().is_empty());
+    let looked_up = client_a.lookup(&id_a.peer_id()).await.unwrap();
+    assert_eq!(looked_up, [behind]);
 
-    // Valid signed record succeeds.
+    // What it says last counts, also after its clock went back.
     let valid = PeerRecord {
         peer: id_a.peer_id(),
-        seq: 3,
+        seq: 1,
         expires_at: u64::MAX / 2,
         name: Some("alice".into()),
         handle: None,
@@ -868,6 +869,57 @@ async fn a_server_that_does_not_listen() {
     let there = client.relay_address();
     let dialled = tokio::time::timeout(brief, client.dial(&there)).await;
     assert!(dialled.expect("it's over").is_err());
+}
+
+/// A connection that nobody has any more, nor a link through it, is over: also
+/// if whoever made it stopped waiting for something.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn what_nobody_has_ends() {
+    let (open, count) = tokio::sync::watch::channel(0);
+    let open = Arc::new(open);
+    let url = odd_server(move |mut ws| {
+        let open = open.clone();
+        open.send_modify(|n| *n += 1);
+        // It takes everything, and answers nothing.
+        async move {
+            tokio::spawn(async move {
+                while let Some(Ok(_)) = ws.next().await {}
+                open.send_modify(|n| *n -= 1);
+            });
+        }
+    });
+    let url = url.await;
+    let are = |n: usize| {
+        let mut count = count.clone();
+        async move {
+            let limit = Duration::from_secs(3);
+            let there = tokio::time::timeout(limit, count.wait_for(|open| *open == n));
+            there.await.expect("how many there are").unwrap();
+        }
+    };
+    let cfg = ClientConfig::new(&url);
+    let client = RendezvousClient::start(cfg.clone(), Identity::generate()).unwrap();
+    let mut listener = client.listen().await.unwrap();
+    are(1).await;
+    drop(client);
+    are(0).await;
+    assert!(listener.accept().await.is_err());
+
+    let pool = fileshare_rendezvous::pool::RelayPool::new(Identity::generate(), cfg);
+    let relay = url.strip_suffix("/v2/ws").unwrap();
+    let to = Address::new(format!("relay+{relay}/{}", Identity::generate().peer_id())).unwrap();
+    let lo = fileshare_core::interface::Interface {
+        name: "lo".into(),
+        index: None,
+        ips: vec![[127, 0, 0, 1].into()],
+        metered: false,
+    };
+    tokio::select! {
+        link = pool.dial_from(&to, &lo) => panic!("{link:?}"),
+        _ = are(1) => {}
+    }
+    are(0).await;
 }
 
 /// The server numbers the channels it opens anew on every connection. What's
