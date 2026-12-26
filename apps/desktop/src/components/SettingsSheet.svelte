@@ -278,7 +278,7 @@
       <label class="cell">
         <span class="cell-main">
           <span class="cell-title">Accept files from contacts</span>
-          <span class="cell-sub">Without asking, once you've done the safety check with them. You can leave someone out on their page.</span>
+          <span class="cell-sub">Without asking: from devices you've verified, and from contacts of modules that receive files. You can leave someone out on their page.</span>
         </span>
         <span class="switch">
           <input type="checkbox" checked={cfg.node.accept_from_contacts} onchange={(e) => setAccept(e.currentTarget.checked)} />

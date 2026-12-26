@@ -614,7 +614,7 @@ impl Node {
                 .clone()
                 .unwrap_or_else(|| self.download_dir());
             let there = t.rec.there;
-            t.take(all, (dest, there), self.inner.store.as_ref());
+            t.take(all, (dest, there));
             t.held = self.inner.policy.holding() && !t.rec.allow_metered;
         }
     }

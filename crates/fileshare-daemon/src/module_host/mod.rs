@@ -12,7 +12,7 @@
 use crate::{
     config::DaemonConfig,
     module::{BackendSlot, BuiltIn, Main, NodeSlot, Setup},
-    people::{self, People},
+    people::{Networks, People},
 };
 use async_trait::async_trait;
 use fileshare_core::{
@@ -29,7 +29,8 @@ use fileshare_core::{
 use fileshare_ipc::{
     codes, ledger, methods,
     module::{
-        self, doors, Capability, Guest, GuestLink, Manifest, ModuleSettings, Need, Stream, View,
+        self, doors, Capability, Guest, GuestLink, Manifest, ModuleSettings, Need, Person, Stream,
+        View,
     },
     AcceptParams, IpcError, MethodHandler, Result, SendParams, TransferBridge, TransferIdParams,
 };
@@ -129,6 +130,8 @@ struct Live {
     uses: Mutex<Uses>,
     /// What it said about itself: since when, and how often.
     said: Mutex<Option<(Instant, u32)>>,
+    /// What it showed last, and when.
+    showed: Mutex<Option<(Instant, View)>>,
 }
 
 /// How it's used for transfers that aren't its own.
@@ -168,6 +171,35 @@ impl Live {
         tokio::task::spawn_blocking(all)
             .await
             .map_err(std::io::Error::other)?
+    }
+
+    /// What it shows now.
+    async fn view(&self, id: &str, within: Duration) -> Result<View> {
+        let view = timeout(within, self.call::<View>(module::VIEW, ()));
+        let mut view = view.await.unwrap_or(Err(IpcError::Timeout))?;
+        // Whom others reach isn't for it to say.
+        let its = format!("{id}://");
+        view.people.retain(|p| p.to.starts_with(&its));
+        *self.showed.lock().unwrap() = Some((Instant::now(), view.clone()));
+        Ok(view)
+    }
+
+    /// Whom it reaches, for those who can't wait long and ask often: as it said
+    /// a moment ago, or before it stopped answering.
+    async fn people(&self, id: &str) -> Vec<Person> {
+        let showed = self.showed.lock().unwrap().clone();
+        let new = |(at, _): &(Instant, View)| at.elapsed() < Duration::from_secs(5);
+        if !showed.as_ref().is_some_and(new) {
+            match self.view(id, Duration::from_secs(1)).await {
+                Ok(view) => return view.people,
+                Err(IpcError::Timeout) => {
+                    let view = showed.clone().map(|(_, view)| view).unwrap_or_default();
+                    *self.showed.lock().unwrap() = Some((Instant::now(), view));
+                }
+                Err(_) => return Vec::new(),
+            }
+        }
+        showed.map(|(_, view)| view.people).unwrap_or_default()
     }
 
     /// Returns once it doesn't answer any more. One that works on files may
@@ -278,6 +310,8 @@ pub(crate) fn host(setup: &mut Setup, bundled: Option<PathBuf>, people: Arc<Peop
         fetched: Default::default(),
         helped: Mutex::default(),
     });
+    let it: Arc<dyn Networks> = modules.clone();
+    modules.shared.people.ask(Arc::downgrade(&it));
     modules.expect_all();
     setup.transport(link::ThroughModules(modules.clone()));
     setup.discovery(Arc::new(link::ThroughModules(modules.clone())));
@@ -296,6 +330,31 @@ pub(crate) fn host(setup: &mut Setup, bundled: Option<PathBuf>, people: Arc<Peop
             modules.keep_up_to_date().await;
         }
     });
+}
+
+#[async_trait]
+impl Networks for Modules {
+    async fn contacts(&self, wait: bool) -> Vec<(Person, bool)> {
+        let all: Vec<_> = {
+            let all = self.all.lock().unwrap();
+            let gets = |p: &Running| p.gets.as_ref().is_some_and(|g| g.can(Capability::Receive));
+            all.iter().map(|(id, p)| (id.clone(), gets(p))).collect()
+        };
+        let ask = all.into_iter().map(|(id, gets)| async move {
+            let live = match wait {
+                true => timeout(Duration::from_secs(5), self.ready(&id)).await,
+                false => Ok(self.link(&id)),
+            };
+            let people = match live {
+                Ok(Ok(live)) => live.people(&id).await,
+                _ => Vec::new(),
+            };
+            let contacts = people.into_iter().filter(|p| p.contact);
+            // It could put what it likes there itself.
+            contacts.map(move |p| (p, gets)).collect::<Vec<_>>()
+        });
+        futures::future::join_all(ask).await.concat()
+    }
 }
 
 impl Modules {
@@ -489,8 +548,7 @@ impl Modules {
 
     async fn view(&self, module: &str) -> Result<View> {
         let link = self.link(module)?;
-        let view = timeout(Duration::from_secs(5), link.call(module::VIEW, ()));
-        view.await.unwrap_or(Err(IpcError::Timeout))
+        link.view(module, Duration::from_secs(5)).await
     }
 
     // ---- IPC ----------------------------------------------------------------
@@ -785,38 +843,31 @@ impl Shared {
             }
         }
         if let Event::OfferReceived { transfer } = &ev {
-            if self.take_unasked(module, transfer) {
+            if self.take_unasked(transfer) {
                 return;
             }
         }
         let _ = self.events.send(ev);
     }
 
-    /// Accept what one offers whose files are taken without asking. `false` if
-    /// the user is to be asked; else they are if it turns out that way.
-    fn take_unasked(self: &Arc<Self>, module: &str, t: &TransferSummary) -> bool {
-        let all = self.cfg.read().unwrap().node.accept_from_contacts;
-        let decided = self.people.accepts(&t.peer_fingerprint);
-        let host = self.host.upgrade().filter(|_| decided.unwrap_or(all));
+    /// Accept what one offers whose files are taken without asking, or ask the
+    /// user, once that's known. `false` if there's nothing to find out.
+    fn take_unasked(self: &Arc<Self>, t: &TransferSummary) -> bool {
+        let host = self.host.upgrade();
         let Some(host) = host.filter(|_| t.status == Status::AwaitingDecision) else {
             return false;
         };
         let (me, id, address) = (self.clone(), t.id, t.peer_fingerprint.clone());
-        let module = module.to_string();
         tokio::spawn(async move {
-            let yes = decided.is_some() || {
-                let view = host.view(&module).await.unwrap_or_default();
-                let mut contacts = view.people.iter().filter(|p| p.contact);
-                contacts.any(|p| people::leads_to(&p.to, &address))
-            };
-            if yes {
+            if me.people.takes(&address).await {
                 match host.accept(id, None).await {
                     Ok(()) => return,
-                    Err(e) => tracing::warn!(module, "can't accept by itself: {e}"),
+                    Err(e) => tracing::warn!(address, "can't accept by itself: {e}"),
                 }
             }
             let all = me.transfers.lock().unwrap();
-            if let Some(transfer) = all.get(&id).and_then(|its| its.summary.clone()) {
+            let its = all.get(&id).and_then(|its| its.summary.clone());
+            if let Some(transfer) = its.filter(|t| t.status == Status::AwaitingDecision) {
                 let _ = me.events.send(Event::OfferReceived { transfer });
             }
         });
@@ -884,9 +935,7 @@ fn all_its_own(module: &str, t: &mut TransferSummary) -> bool {
     t.peer = ledger::display_peer(&t.peer_fingerprint);
     t.peer_verified = false;
     let names = t.files.iter_mut().map(|f| &mut f.path);
-    let names = names
-        .chain(&mut t.peer_name)
-        .chain([&mut t.peer_fingerprint]);
+    let names = names.chain(&mut t.peer_name);
     names.for_each(|n| n.retain(|c| !hidden(c)));
     let why = match &mut t.status {
         Status::Rejected { reason } | Status::Cancelled { reason, .. } => Some(reason),
@@ -896,7 +945,9 @@ fn all_its_own(module: &str, t: &mut TransferSummary) -> bool {
     let texts = why.into_iter().chain(&mut t.message);
     let texts = texts.chain(&mut t.paused_reason);
     texts.for_each(|text| *text = said(text));
-    t.peer_fingerprint.starts_with(&format!("{module}://"))
+    // Taking those characters out could make it somebody else's.
+    let at = &t.peer_fingerprint;
+    at.starts_with(&format!("{module}://")) && !at.contains(hidden)
 }
 
 /// Run a module until told to stop, again whenever it ends. `manifest` has
@@ -1074,6 +1125,7 @@ async fn attend(
         desk,
         uses: Mutex::default(),
         said: Mutex::default(),
+        showed: Mutex::default(),
     });
     let does = manifest.changes();
     let _part = tokio::select! {
@@ -1169,6 +1221,11 @@ impl TransferBridge for Modules {
         let module = module.map(|(id, _)| id.to_ascii_lowercase());
         let module = module.unwrap_or_default();
         self.link(&module)?;
+        if p.message.is_some() || p.from_identity.is_some() {
+            return Err(IpcError::InvalidParams(format!(
+                "{module}:// takes neither a note nor who it's from"
+            )));
+        }
         let downloads = self.shared.settings().download_dir;
         let (paths, made) = change::change_first(&self.shared.changers, &p, &downloads).await?;
         let link = self.link(&module)?;
@@ -1307,7 +1364,9 @@ impl MethodHandler for Modules {
             "module.interface" => Ok(module::interface()),
             module::ACT => {
                 let Act { id, act } = params(p)?;
-                self.link(&id)?.call::<bool>(module::ACT, act).await?;
+                let link = self.link(&id)?;
+                link.call::<bool>(module::ACT, act).await?;
+                *link.showed.lock().unwrap() = None;
                 Ok(serde_json::Value::Null)
             }
             module::CALL => {
@@ -1318,7 +1377,10 @@ impl MethodHandler for Modules {
                     call: module::Call,
                 }
                 let Call { id, call } = params(p)?;
-                self.ready(&id).await?.call(module::CALL, call).await
+                let link = self.ready(&id).await?;
+                let said = link.call(module::CALL, call).await;
+                *link.showed.lock().unwrap() = None;
+                said
             }
             "module.choose" => {
                 #[derive(Deserialize)]

@@ -60,7 +60,7 @@ const data: Record<string, unknown> = {
   'plugin:dialog|open': ['/Users/ali/Pictures/Holiday/IMG_2041.jpg', 'file:///private/var/mobile/tmp/My%20Notes.txt'],
 };
 
-const who = { people: empty ? [] : [['p1', 'p2']], accept: ['p1'] };
+const who = { people: empty ? [] : [['p1', 'p2']], accept: ['p1', 'p2'] };
 
 const action = (o: Partial<ModuleAction>): ModuleAction => ({
   id: '', title: '', detail: '', busy: false, settings: false, on: null, input: null, ...o,
@@ -125,13 +125,25 @@ let cb = 0;
     if (cmd === 'call_ext') {
       const method = args?.method;
       if (method === 'module.list') return modules;
-      if (method === 'people.list') return who;
+      if (method === 'people.list') {
+        const peers = data.list_peers as { peer: string; verified: boolean }[];
+        const out = who.people.flat();
+        const alone = [...peers.map((p) => p.peer), ...modules.flatMap((m) => m.view.people.map((p) => p.to))].filter((w) => !out.includes(w));
+        const checked = (to: string) => !peers.some((p) => p.peer === to && !p.verified);
+        return [...who.people, ...alone.map((w) => [w])].map((ways) => ({
+          accepts: ways.some((w) => who.accept.includes(w)),
+          ways: ways.map((to) => ({ to, sure: checked(to) })),
+        }));
+      }
       if (method.startsWith('people.')) {
         const { ways, way } = args?.params as { ways?: string[]; way?: string };
         const own = ways ?? [way!];
         const others = who.people.map((p) => p.filter((w) => !own.includes(w))).filter((p) => p.length > 0);
         if (method !== 'people.accept') who.people = [own, ...others];
-        else who.accept = who.accept.includes(way!) ? who.accept.filter((w) => w !== way) : [...who.accept, way!];
+        else {
+          const they = who.people.find((p) => p.includes(way!)) ?? [way!];
+          who.accept = [...who.accept.filter((w) => !they.includes(w)), ...((args?.params as { accept: boolean }).accept ? they : [])];
+        }
         return true;
       }
       if (method === 'module.can_add') return true;

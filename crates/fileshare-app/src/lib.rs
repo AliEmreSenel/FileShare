@@ -461,6 +461,7 @@ impl App {
             dest_dir,
             preferred_identity: input.preferred_identity,
             limits: input.limits,
+            asks: None,
         };
         self.backend
             .peers_update(params)

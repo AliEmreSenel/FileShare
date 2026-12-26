@@ -19,7 +19,7 @@
   import ModuleActions from './components/ModuleActions.svelte';
   import { again, slowed, Transfers } from './lib/live';
   import { linkedBy, modules, peerLabel, unnamed } from './lib/via';
-  import { isKeyed, named, networks, people as known, together } from './lib/people';
+  import { isKeyed, named, networks, people as known, through, together } from './lib/people';
   import {
     api,
     baseName,
@@ -40,17 +40,17 @@
     PeerEntry,
     PeerRecord,
     Person,
+    Known,
     ModuleAction,
     SpeedSample,
     ToastItem,
     TransferSummary,
-    Who,
   } from './lib/types';
 
   let status: GuiStatus | null = null;
   let peers: PeerEntry[] = [];
   let nearby: PeerRecord[] = [];
-  let who: Who = { people: [], accept: [] };
+  let who: Known[] = [];
   let moduleTimer: ReturnType<typeof setTimeout> | undefined;
   const held = new Transfers(() => api.listTransfers());
   let listed: TransferSummary[] = [];
@@ -149,7 +149,7 @@
     nearby: PeerRecord[],
     fromModules: Person[],
     online: Set<string>,
-    who: Who
+    who: Known[]
   ): Person[] {
     const near = new Set(nearby.map((r) => r.peer));
     const out = fromModules.filter((p) => p.module?.contact);
@@ -166,8 +166,6 @@
         peer: p,
       });
     }
-    const taken = new Set(who.accept);
-    for (const p of out) p.accepts = taken.has(p.way);
     return together(out, who).sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
   }
 
@@ -498,11 +496,7 @@
     if (offer) return openOffer(offer);
     notify('info', 'Adding who that code is from…');
     try {
-      const checked = new Set(peers.filter((p) => p.verified).map((p) => p.peer));
-      const peer = await api.addBy(uri);
-      // Scanned with the camera, or clicked on a page or in a chat, where
-      // anyone could have put it: only the safety words can tell.
-      if (uri.startsWith('fileshare://peer/') && !checked.has(peer)) await api.updatePeer({ peer, verified: false });
+      const { peer } = await api.openLink(uri);
       await loadPeers();
       const name = peers.find((p) => p.peer === peer)?.name;
       notify('success', name ? `${name} was added.` : 'Contact added.');
@@ -531,8 +525,10 @@
     const paths = batches.flatMap((b) => b.paths);
     if (paths.length === 0) return;
     const key = [...batches].reverse().find((b) => b.to)?.to ?? null;
-    const to = key ? (everyone.find(isKeyed(key)) ?? null) : null;
-    toSend(paths, to);
+    const to = key ? everyone.find(isKeyed(key)) : null;
+    // The way that was picked there, if it's one of several.
+    const way = to?.key === key ? null : to?.ways?.find((w) => w.key === key || w.way === key);
+    toSend(paths, to && way ? through(to, way) : (to ?? null));
   }
 
   /** Choose who gets these too, beside those that nobody was chosen for yet. */

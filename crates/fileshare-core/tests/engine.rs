@@ -1507,6 +1507,99 @@ async fn a_module_that_lies_cannot_change_what_arrives() {
     assert!(!b.dir.join("downloads/b.jpg").exists());
 }
 
+/// With more parts to come nobody is asked about a file that can't be read. But
+/// if it can be by the time the others are there, it's sent.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_that_was_in_use_comes_last() {
+    use std::os::unix::fs::PermissionsExt;
+    let (net, disc) = (MemNetwork::new(), MemDiscovery::default());
+    let a = custom_peer(&net, &disc, "a", |c| c.part_list = 400).await;
+    let b = custom_peer(&net, &disc, "b", |c| c.part_list = 400).await;
+    let src = a.dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    for n in 0..20u8 {
+        std::fs::write(src.join(format!("{n:02}")), vec![n; 50_000]).unwrap();
+    }
+    let to = b.node.peer_id();
+    let id = a.node.send(to, vec![src.clone()], SendOptions::default());
+    let id = id.await.unwrap();
+    let asked = |t: &TransferSummary| t.status == Status::AwaitingDecision;
+    wait(&b.node, id, 20, "the offer", asked).await;
+    let may = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(src.join("00"), mode).unwrap()
+    };
+    may(0o000);
+    a.node.set_transfer_rate_limit(id, Some(100_000)).unwrap();
+    let mut heard = a.node.subscribe();
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    let noticed = async {
+        while !matches!(heard.recv().await, Ok(Event::Warning { message, .. }) if message.contains("All others are sent first"))
+        {
+        }
+    };
+    let noticed = tokio::time::timeout(Duration::from_secs(20), noticed).await;
+    noticed.expect("nobody noticed");
+    may(0o644);
+    a.node.set_transfer_rate_limit(id, None).unwrap();
+    for node in [&a.node, &b.node] {
+        let done = |t: &TransferSummary| t.status == Status::Completed;
+        let parts = wait(node, id, 30, "the end", done).await.parts.unwrap();
+        assert_eq!((parts.done, parts.failed + parts.gone), (20, 0));
+    }
+}
+
+/// When there's much more than they agreed to they're asked once more, and may
+/// want the rest elsewhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rest_can_go_to_another_folder() {
+    let (net, disc) = (MemNetwork::new(), MemDiscovery::default());
+    let a = custom_peer(&net, &disc, "a", |c| c.part_list = 400).await;
+    let b = custom_peer(&net, &disc, "b", |c| c.part_list = 400).await;
+    let src = a.dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let write = |from: u8, size: usize| {
+        for n in from..60 {
+            std::fs::write(src.join(format!("{n:02}")), vec![n; size]).unwrap();
+        }
+    };
+    write(0, 2_000);
+    let to = b.node.peer_id();
+    let id = a.node.send(to, vec![src.clone()], SendOptions::default());
+    let id = id.await.unwrap();
+    let asked = |t: &TransferSummary| t.status == Status::AwaitingDecision;
+    wait(&b.node, id, 20, "the offer", asked).await;
+    write(30, 20_000);
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    wait(&b.node, id, 20, "another question", asked).await;
+    let (first, other) = (b.dir.join("downloads"), b.dir.join("other"));
+    let how = AcceptOptions {
+        dest_dir: Some(other.clone()),
+        ..Default::default()
+    };
+    b.node.accept(id, how).unwrap();
+    let mut heard = b.node.subscribe();
+    let done = |t: &TransferSummary| t.status == Status::Completed;
+    let parts = wait(&b.node, id, 30, "the end", done).await.parts.unwrap();
+    assert_eq!((parts.done, parts.failed + parts.gone), (60, 0));
+    while let Ok(e) = heard.try_recv() {
+        if let Event::TransferUpdated { transfer } = e {
+            assert_eq!(transfer.paused_reason, None);
+        }
+    }
+    let mut files = 0;
+    for folder in [first, other] {
+        let all = std::fs::read_dir(folder).unwrap();
+        let names: Vec<_> = all.map(|f| f.unwrap().file_name()).collect();
+        assert_eq!(names, ["src"]);
+    }
+    for folder in ["downloads/src", "other/src"] {
+        files += std::fs::read_dir(b.dir.join(folder)).unwrap().count();
+    }
+    assert_eq!(files, 60);
+}
+
 /// More files than fit into an offer: to both users it's one transfer, whatever
 /// happens to it on the way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

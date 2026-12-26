@@ -111,7 +111,7 @@
           <span class="cell-main"><span class="cell-title">Over</span></span>
           <select class="input way" value={recipient.way} onchange={(e) => choose(through(recipient!, recipient!.ways!.find((w) => w.way === e.currentTarget.value)!))}>
             {#each recipient.ways as w (w.way)}
-              <option value={w.way}>{wayLabel(w)}</option>
+              <option value={w.way}>{wayLabel(w, recipient.ways)}{w.online ? ' (online)' : ''}</option>
             {/each}
           </select>
         </label>

@@ -209,19 +209,18 @@ impl Transfer {
     }
 
     /// Sender: they have all but those that can't be read. What to tell its
-    /// user, unless they only have to ask once more.
+    /// user, unless they have to ask once more.
     pub(super) fn only_unread(&mut self) -> Option<String> {
         let Aside { unread, told, .. } = &mut self.aside;
         let new = unread.iter().filter(|(f, _)| !told.contains(f));
         let new: BTreeMap<u32, String> = new.map(|(f, (_, why))| (*f, why.clone())).collect();
         let (f, why) = new.first_key_value()?;
         if self.manifest.part.is_some() {
+            // Others had their turn meanwhile: only one that still can't be
+            // read is given up.
+            *told = new.into_keys().collect();
             unread.clear();
             self.others_wait = true;
-            let new = new
-                .into_iter()
-                .map(|(f, why)| (f, manifest::not_sent(&why)));
-            self.unsettled.extend(new);
             return None;
         }
         let dir = self.rec.sources[*f as usize].parent()?.display();

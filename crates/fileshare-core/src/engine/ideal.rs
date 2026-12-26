@@ -685,7 +685,7 @@ impl Device {
     fn lose(&mut self, link: usize) {
         if let Some(end) = self.ends[link].take() {
             self.node
-                .on_session_down(end.ctx.peer, end.ctx.sid, "lost".into());
+                .on_session_down(end.ctx.peer, end.ctx.sid, "lost".into(), true);
         }
     }
 

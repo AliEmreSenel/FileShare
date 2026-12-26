@@ -1,22 +1,27 @@
 //! What the user decided about people, whatever network reaches them: which of
-//! the ways to reach someone lead to the same person, and which modules'
-//! contacts may send without asking.
+//! the ways to reach someone lead to the same person, and whose files are taken
+//! without asking.
 //!
-//! A way is what `transfers.send` takes as `to`: a device's key, or what a
-//! module calls someone (`module::Person::to`).
+//! A way is what `send` takes as `to`: a device's key, or what a module calls
+//! someone (`module::Person::to`).
 
 use crate::{config::DaemonConfig, module::BackendSlot};
 use async_trait::async_trait;
-use fileshare_core::{engine::Vouch, store::write_atomic, PeerId};
+use fileshare_core::{engine::Trust, store::write_atomic, PeerId};
 use fileshare_ipc::{
-    codes, module::View, protocol::PeersUpdateParams, Backend, IpcError, MethodHandler, Result,
+    codes,
+    embedded::Who,
+    module::Person,
+    protocol::{Known, PeersUpdateParams, Way},
+    Backend, IpcError, MethodHandler, Result,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, OnceLock, RwLock, Weak},
+    time::Duration,
 };
 
 /// Longer ones aren't anyone's.
@@ -31,61 +36,81 @@ struct Saved {
     /// Whom the user put together or apart. One with a single way isn't who a
     /// module says.
     people: Vec<Ways>,
-    /// Modules' contacts whose files are taken without asking, or never.
+    /// Modules' contacts whose files are taken without asking, or never. The
+    /// same for devices is in their `PeerEntry`.
     accept: BTreeMap<String, bool>,
 }
 
-/// Someone who can be sent to now.
+/// One way to someone who can be sent to now.
+#[derive(Clone, Default)]
 struct Contact {
     way: String,
-    /// What the user knows them as.
     name: Option<String>,
+    /// The user gave them that name.
+    nickname: bool,
     /// The devices that are theirs too, a module says.
     devices: Vec<String>,
-    /// Their files are taken without asking.
-    accepts: bool,
+    /// It's sure that it's them: a device that was checked, or a module's
+    /// contact, if the user lets that module take files.
+    sure: bool,
+    /// A device that isn't a stranger.
+    known: bool,
+    /// Take their files without asking, or never, the user said.
+    accept: Option<bool>,
+}
+
+/// Those who know whom modules reach.
+#[async_trait]
+pub trait Networks: Send + Sync {
+    /// The user's contacts there, and whether their files may be taken for it.
+    /// `wait` for those that are starting.
+    async fn contacts(&self, wait: bool) -> Vec<(Person, bool)>;
 }
 
 pub struct People {
     at: PathBuf,
     saved: Mutex<Saved>,
+    /// As it was last.
+    now: Mutex<Vec<Known>>,
     cfg: Arc<RwLock<DaemonConfig>>,
     backend: BackendSlot,
+    modules: OnceLock<Weak<dyn Networks>>,
+    /// What was saved can't be read any more.
+    pub lost: bool,
 }
 
 impl People {
-    /// Those in the FileShare whose files are in `state_dir`.
+    /// Those in the FileShare whose files are in `state_dir`. If that's lost,
+    /// so is whom the user wants to be asked about: they are about everyone.
     pub fn open(state_dir: &Path, cfg: Arc<RwLock<DaemonConfig>>, backend: BackendSlot) -> Self {
         let at = state_dir.join("people.json");
-        let saved = match std::fs::read(&at) {
-            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
+        let saved = std::fs::read(&at).and_then(|b| Ok(serde_json::from_slice(&b)?));
+        let mut lost = false;
+        let saved = saved.unwrap_or_else(|e| {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                lost = true;
                 let kept = at.with_extension("json.damaged");
                 tracing::warn!("who's who can't be read ({e}), see {}", kept.display());
-                let _ = std::fs::copy(&at, &kept);
-                Saved::default()
-            }),
-            Err(e) => {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!("who's who can't be read: {e}");
+                if let Err(e) = std::fs::rename(&at, &kept) {
+                    tracing::warn!("nor moved there: {e}");
                 }
-                Saved::default()
+                cfg.write().unwrap().node.accept_from_contacts = false;
             }
-        };
+            Saved::default()
+        });
         Self {
             at,
             saved: Mutex::new(saved),
+            now: Mutex::default(),
             cfg,
             backend,
+            modules: OnceLock::new(),
+            lost,
         }
     }
 
-    /// Whether files of the one at a module's `address` are taken without
-    /// asking, if the user decided that.
-    pub fn accepts(&self, address: &str) -> Option<bool> {
-        let saved = self.saved.lock().unwrap();
-        let mut all = saved.accept.iter();
-        all.find(|(way, _)| leads_to(way, address))
-            .map(|(_, on)| *on)
+    pub fn ask(&self, modules: Weak<dyn Networks>) {
+        let _ = self.modules.set(modules);
     }
 
     fn change<T>(&self, change: impl FnOnce(&mut Saved) -> T) -> Result<T> {
@@ -99,84 +124,223 @@ impl People {
         Ok(done)
     }
 
+    /// Nobody of this module's: another one is called the same by now.
+    pub fn forget_all_of(&self, module: &str) -> Result<()> {
+        let its = format!("{module}://");
+        self.change(|all| all.forget(|way| way.starts_with(&its)))
+    }
+
     fn backend(&self) -> Result<Arc<dyn Backend>> {
         let there = self.backend.get().and_then(|b| b.upgrade());
         there.ok_or(IpcError::Closed)
     }
 
-    async fn contacts(&self) -> Result<Vec<Contact>> {
-        #[derive(Deserialize)]
-        struct Listed {
-            view: View,
-        }
-        let b = self.backend()?;
-        let modules = b.call_ext("module.list", json!({}));
-        let (devices, modules) = futures::join!(b.peers_list(), modules);
-        let all = self.cfg.read().unwrap().node.accept_from_contacts;
-        let modules: Vec<Listed> = serde_json::from_value(modules?)?;
-        let people = modules.into_iter().flat_map(|m| m.view.people);
-        let people = people.filter(|p| p.contact).map(|p| Contact {
-            accepts: self.accepts(&p.to).unwrap_or(all),
+    async fn contacts(&self, wait: bool) -> Result<Vec<Contact>> {
+        let modules = self.modules.get().and_then(Weak::upgrade);
+        let people = async {
+            match modules {
+                Some(all) => all.contacts(wait).await,
+                None => Vec::new(),
+            }
+        };
+        // They may be asked for a while: what's true of devices is so after it.
+        let people = people.await;
+        let devices = self.backend()?.peers_list().await?;
+        let saved = self.saved.lock().unwrap();
+        let people = people.into_iter().map(|(p, sure)| Contact {
+            accept: saved.accept.get(&p.to).copied(),
             devices: p.peers.iter().map(PeerId::to_string).collect(),
             way: p.to,
             name: Some(p.name),
+            sure,
+            ..Contact::default()
         });
-        let mut contacts: Vec<_> = people.collect();
-        // What someone sends from there is from them.
-        let theirs = contacts.iter().filter(|c| c.accepts);
-        let theirs: HashSet<_> = theirs.flat_map(|c| c.devices.clone()).collect();
-        let devices = devices?.into_iter().filter(|p| !p.blocked);
+        let devices = devices.into_iter().filter(|p| !p.blocked);
         let devices = devices.filter_map(|p| {
-            let way = p.peer?.to_string();
             Some(Contact {
+                way: p.peer?.to_string(),
+                known: !p.is_stranger(),
                 // Strangers call themselves what they like.
                 name: p.name.clone().filter(|_| !p.is_stranger()),
+                nickname: p.nickname,
                 devices: Vec::new(),
-                accepts: p.auto_accept || !p.asks && theirs.contains(&way),
-                way,
+                sure: p.verified,
+                accept: match (p.asks, p.auto_accept) {
+                    (true, _) => Some(false),
+                    (_, on) => on.then_some(true),
+                },
             })
         });
-        contacts.extend(devices);
-        Ok(contacts)
+        Ok(people.chain(devices).collect())
+    }
+
+    /// Everyone who can be sent to.
+    pub async fn everyone(&self, wait: bool) -> Result<Vec<Known>> {
+        let contacts = self.contacts(wait).await?;
+        let all = self.cfg.read().unwrap().node.accept_from_contacts;
+        let now = self.saved.lock().unwrap().known(&contacts, all);
+        *self.now.lock().unwrap() = now.clone();
+        Ok(now)
+    }
+
+    /// Whether files from there, a device's key or a module's address, are taken
+    /// without asking: if at this moment the user is told so.
+    pub async fn takes(&self, at: &str) -> bool {
+        // What waited for this device comes while it's still starting.
+        let starting = async {
+            while self.backend().is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(30), starting).await;
+        let all = self.everyone(true).await.unwrap_or_default();
+        Known::taken(&all, at)
     }
 }
 
-/// Whose device it is, modules say.
-#[async_trait]
-impl Vouch for People {
-    async fn vouches(&self, peer: &PeerId) -> bool {
-        let saved = self.saved.lock().unwrap().accept.values().any(|on| *on);
-        if !saved && !self.cfg.read().unwrap().node.accept_from_contacts {
-            return false;
+impl People {
+    /// Take the files of whoever `of` leads to without asking, or never. That's
+    /// for all ways to them, or they'd be asked about after all.
+    async fn accept(&self, of: String, accept: bool) -> Result<()> {
+        let contacts = self.contacts(false).await?;
+        let mut all = self.saved.lock().unwrap().everyone(&contacts).into_iter();
+        let ways = all.find(|p| p.contains(&of)).unwrap_or(vec![of]);
+        let (modules, devices): (Vec<_>, Vec<_>) = ways.into_iter().partition(|w| w.contains("://"));
+        self.change(|all| all.accept.extend(modules.into_iter().map(|w| (w, accept))))?;
+        for device in contacts.iter().filter(|c| devices.contains(&c.way)) {
+            let p = PeersUpdateParams {
+                // Nothing's taken from one that wasn't checked for its own sake.
+                auto_accept: (device.sure || !accept).then_some(accept),
+                asks: Some(!accept),
+                ..PeersUpdateParams::of(device.way.parse()?)
+            };
+            self.backend()?.peers_update(p).await?;
         }
-        let peer = peer.to_string();
-        let contacts = self.contacts().await.unwrap_or_default();
-        let theirs = |c: &Contact| c.accepts && c.devices.contains(&peer);
-        contacts.iter().any(theirs)
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Trust for People {
+    async fn takes(&self, peer: &PeerId) -> bool {
+        People::takes(self, &peer.to_string()).await
+    }
+}
+
+#[async_trait]
+impl Who for People {
+    fn name(&self, at: &str) -> Option<String> {
+        Known::at(&self.now.lock().unwrap(), at)?.0.name.clone()
+    }
+
+    async fn way_to(&self, name: &str) -> Result<Option<String>> {
+        let all = self.everyone(false).await?;
+        let named = |n: &Option<String>| n.as_deref() == Some(name);
+        // Someone, or one of the ways to them.
+        let they = all.iter().filter(|p| named(&p.name));
+        let mut found: Vec<_> = they.filter_map(|p| p.ways.first()).collect();
+        if found.is_empty() {
+            found = all.iter().flat_map(|p| &p.ways).collect();
+            found.retain(|w| named(&w.name));
+        }
+        // Who was checked rather than who just says so.
+        if found.iter().any(|w| w.sure) {
+            found.retain(|w| w.sure);
+        }
+        match found[..] {
+            [] => Ok(None),
+            [one] => Ok(Some(one.to.clone())),
+            _ => {
+                let ways: Vec<_> = found.iter().map(|w| w.to.as_str()).collect();
+                Err(IpcError::InvalidParams(format!(
+                    "{name:?} may be any of these: {}",
+                    ways.join(", ")
+                )))
+            }
+        }
+    }
+
+    fn forget(&self, way: &str) -> Result<()> {
+        self.change(|all| all.forget(|w| w == way))
     }
 }
 
 impl Saved {
-    /// Everyone: as the user has it, and else as the modules say. A module's
-    /// contacts come before devices in `contacts`.
+    /// Everyone: as the user has it, and else as the modules say.
     fn everyone(&self, contacts: &[Contact]) -> Vec<Ways> {
+        let there = contacts.iter().map(|c| (c.way.as_str(), c.known));
+        let there: HashMap<_, _> = there.collect();
         let mut all = self.people.clone();
-        let there: HashSet<&String> = contacts.iter().map(|c| &c.way).collect();
-        let of = |all: &[Ways], way: &String| all.iter().position(|ways| ways.contains(way));
+        let mut whose = HashMap::new();
+        for (n, ways) in self.people.iter().enumerate() {
+            whose.extend(ways.iter().map(|w| (w.as_str(), n)));
+        }
         for c in contacts {
-            for device in c.devices.iter().filter(|d| there.contains(d)) {
-                match (of(&all, &c.way), of(&all, device)) {
-                    (Some(_), Some(_)) => {}
-                    (Some(they), None) => all[they].push(device.clone()),
-                    (None, Some(they)) => all[they].push(c.way.clone()),
-                    (None, None) => all.push(vec![c.way.clone(), device.clone()]),
+            let devices = c.devices.iter().filter(|d| there.contains_key(d.as_str()));
+            let pairs = devices.flat_map(|d| [(&c.way, d), (d, &c.way)]);
+            // Each belongs to whoever the other one does, if it's nobody's yet.
+            for (way, other) in pairs.chain([(&c.way, &c.way)]) {
+                if whose.contains_key(way.as_str()) {
+                    continue;
                 }
-            }
-            if of(&all, &c.way).is_none() {
-                all.push(vec![c.way.clone()]);
+                let they = whose.get(other.as_str()).copied().unwrap_or(all.len());
+                if they == all.len() {
+                    all.push(Vec::new());
+                }
+                all[they].push(way.clone());
+                whose.insert(way, they);
             }
         }
+        // Whatever a module says, files go where they did for a known device.
+        for ways in &mut all[self.people.len()..] {
+            ways.sort_by_key(|w| there.get(w.as_str()) != Some(&true));
+        }
         all
+    }
+
+    /// What the user is told about everyone. With `all`, files are taken from
+    /// those too of whom nothing was said.
+    ///
+    /// They're taken from a way that's `sure`, of someone who `accepts`: from
+    /// nobody by a way that wasn't checked, unless it's a device that a contact
+    /// of the same person names and nobody's else who is to be asked about, and
+    /// from nobody at all when the user said no to any way to them.
+    fn known(&self, contacts: &[Contact], all: bool) -> Vec<Known> {
+        let of: HashMap<_, _> = contacts.iter().map(|c| (c.way.as_str(), c)).collect();
+        let people = self.everyone(contacts);
+        // A no counts even when the module that has them is away.
+        let no = |w: &String| match of.get(w.as_str()) {
+            Some(c) => c.accept == Some(false),
+            None => self.accept.get(w) == Some(&false),
+        };
+        let people = people.iter().map(|ways| {
+            let there = ways.iter().filter_map(|w| of.get(w.as_str()).copied());
+            (there.collect::<Vec<&Contact>>(), ways.iter().any(no))
+        });
+        let people: Vec<_> = people.filter(|(they, _)| !they.is_empty()).collect();
+        // Who has a contact that a device belongs to.
+        let mut theirs = HashMap::<&str, Vec<usize>>::new();
+        for (n, (they, _)) in people.iter().enumerate() {
+            let devices = they.iter().filter(|c| c.sure).flat_map(|c| &c.devices);
+            devices.for_each(|d| theirs.entry(d.as_str()).or_default().push(n));
+        }
+        let told = |(n, (they, no)): (usize, &(Vec<&Contact>, bool))| {
+            let way = |c: &&Contact| {
+                let of = theirs.get(c.way.as_str()).map_or(&[][..], |of| of);
+                let mut others = of.iter().filter(|o| **o != n);
+                Way {
+                    to: c.way.clone(),
+                    name: c.name.clone(),
+                    sure: c.sure || of.contains(&n) && !others.any(|o| people[*o].1),
+                }
+            };
+            Known {
+                name: name_of(they),
+                accepts: !no && (all || they.iter().any(|c| c.accept == Some(true))),
+                ways: they.iter().map(way).collect(),
+            }
+        };
+        people.iter().enumerate().map(told).collect()
     }
 
     /// `ways` lead to one person, and so does whatever leads to the same as any
@@ -207,13 +371,25 @@ impl Saved {
         self.people
             .extend(people.into_iter().filter(|p| !p.is_empty()));
     }
+
+    /// As if nothing had been said about these.
+    fn forget(&mut self, which: impl Fn(&str) -> bool) {
+        self.accept.retain(|way, _| !which(way));
+        self.people.retain_mut(|ways| {
+            let before = ways.len();
+            ways.retain(|w| !which(w));
+            // Nobody said that the last one left is someone else.
+            ways.len() > 1 || ways.len() == before
+        });
+    }
 }
 
-/// Whether the one a module calls `way` is at `address`: an account may have
-/// several devices.
-pub fn leads_to(way: &str, address: &str) -> bool {
-    let rest = address.strip_prefix(way);
-    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+/// What someone goes by, whichever way is used: the name the user gave them, or
+/// else that of an account rather than a device's.
+fn name_of(they: &[&Contact]) -> Option<String> {
+    let named = they.iter().filter(|c| c.name.is_some());
+    let first = |c: &&&Contact| (!c.nickname, !c.way.contains("://"), c.way.clone());
+    named.min_by_key(first)?.name.clone()
 }
 
 fn way(way: &str) -> Result<String> {
@@ -251,52 +427,21 @@ fn params<T: DeserializeOwned>(params: Value) -> Result<T> {
 impl MethodHandler for People {
     async fn call(&self, method: &str, p: Value) -> Result<Value> {
         match method {
-            "people.list" => {
-                let contacts = self.contacts().await?;
-                let mut people = self.saved.lock().unwrap().everyone(&contacts);
-                let there: HashSet<&String> = contacts.iter().map(|c| &c.way).collect();
-                people
-                    .iter_mut()
-                    .for_each(|p| p.retain(|w| there.contains(w)));
-                people.retain(|p| !p.is_empty());
-                let accept = contacts.iter().filter(|c| c.accepts).map(|c| &c.way);
-                let names = contacts
-                    .iter()
-                    .flat_map(|c| Some((&c.way, c.name.as_ref()?)));
-                return Ok(json!({
-                    "people": people,
-                    "names": names.collect::<BTreeMap<_, _>>(),
-                    "accept": accept.collect::<Vec<_>>(),
-                }));
-            }
+            "people.list" => return Ok(serde_json::to_value(self.everyone(false).await?)?),
             "people.join" => {
                 let ways = params::<Join>(p)?.ways;
                 let ways: Ways = ways.iter().map(|w| way(w)).collect::<Result<_>>()?;
-                let contacts = self.contacts().await?;
+                let contacts = self.contacts(false).await?;
                 self.change(|all| all.join(&contacts, ways))?;
             }
             "people.split" => {
                 let way = way(&params::<Split>(p)?.way)?;
-                let contacts = self.contacts().await?;
+                let contacts = self.contacts(false).await?;
                 self.change(|all| all.split(&contacts, &way))?;
             }
             "people.accept" => {
                 let Accept { way: of, accept } = params(p)?;
-                let of = way(&of)?;
-                if let Ok(peer) = of.parse() {
-                    let p = PeersUpdateParams {
-                        peer,
-                        auto_accept: Some(accept),
-                        name: None,
-                        verified: None,
-                        dest_dir: None,
-                        preferred_identity: None,
-                        limits: None,
-                    };
-                    self.backend()?.peers_update(p).await?;
-                } else {
-                    self.change(|all| all.accept.insert(of, accept))?;
-                }
+                self.accept(way(&of)?, accept).await?;
             }
             other => {
                 return Err(IpcError::Rpc {
@@ -339,11 +484,11 @@ mod tests {
                 let there = (0..ways.len()).filter(|i| away >> i & 1 == 0);
                 let contact = |i: usize| Contact {
                     way: ways[i].clone(),
-                    name: None,
                     devices: (l.get(i).into_iter().copied().flatten())
                         .map(|d| ways[*d].clone())
                         .collect(),
-                    accepts: false,
+                    known: i == 2,
+                    ..Contact::default()
                 };
                 there.map(contact).collect()
             })
@@ -373,6 +518,12 @@ mod tests {
                 // What the user said stays, whatever modules say.
                 for p in &saved.people {
                     assert!(before.iter().any(|now| now.starts_with(p)));
+                }
+                // And a module doesn't change where files go.
+                for p in &before[saved.people.len()..] {
+                    let device = p.iter().position(|w| *w == ways[2]);
+                    let there = contacts.iter().any(|c| c.way == ways[2]);
+                    assert!(!there || matches!(device, None | Some(0)), "{p:?}");
                 }
                 for (a, b) in ways.iter().flat_map(|a| ways.iter().map(move |b| (a, b))) {
                     let mut new = saved.clone();
@@ -407,35 +558,129 @@ mod tests {
         assert!(seen.len() > 100, "{}", seen.len());
     }
 
+    /// Ideally files are taken without asking from exactly those the user said
+    /// so of, and only when it's sure that it's them, whoever is the same as
+    /// whom and whatever is said, sure and there.
+    #[test]
+    fn files_are_only_taken_from_whom_the_user_wants_and_when_its_sure() {
+        const ANN: usize = 0;
+        const BOB: usize = 1;
+        const PHONE: usize = 2;
+        let ways = ["x://ann", "y://bob", "phone"].map(String::from);
+        let who = [None, Some(true), Some(false)];
+        // Who's the same, the user says: as it's saved.
+        let people: [&[&[usize]]; 7] = [
+            &[],
+            &[&[ANN], &[PHONE]],
+            &[&[PHONE]],
+            &[&[ANN, PHONE]],
+            &[&[PHONE, BOB]],
+            &[&[ANN, BOB]],
+            &[&[ANN, BOB, PHONE]],
+        ];
+        let mut took = 0;
+        for n in 0..people.len() * 27 * 8 * 8 * 4 * 2 {
+            let mut left = n;
+            let mut one = |of: usize| {
+                let it = left % of;
+                left /= of;
+                it
+            };
+            let people = people[one(people.len())];
+            let all = one(2) == 1;
+            let names = [one(2) == 1, one(2) == 1];
+            let said = [(); 3].map(|()| who[one(3)]);
+            let checked = [(); 3].map(|()| one(2) == 1);
+            let there = [(); 3].map(|()| one(2) == 1);
+            let saved = Saved {
+                people: (people.iter())
+                    .map(|p| p.iter().map(|w| ways[*w].clone()).collect())
+                    .collect(),
+                accept: ([ANN, BOB].into_iter())
+                    .filter_map(|w| Some((ways[w].clone(), said[w]?)))
+                    .collect(),
+            };
+            let contacts = (0..3).filter(|w| there[*w]).map(|w| Contact {
+                way: ways[w].clone(),
+                devices: match names.get(w) {
+                    Some(true) => vec![ways[PHONE].clone()],
+                    _ => Vec::new(),
+                },
+                sure: checked[w],
+                accept: said[w],
+                ..Contact::default()
+            });
+            let contacts: Vec<_> = contacts.collect();
+            let known = saved.known(&contacts, all);
+            let everyone = saved.everyone(&contacts);
+            let same = |a: usize, b: usize| {
+                let mut they = everyone.iter();
+                a == b || they.any(|p| p.contains(&ways[a]) && p.contains(&ways[b]))
+            };
+            for w in 0..3 {
+                let is = Known::at(&known, &ways[w]);
+                assert_eq!(is.is_some(), there[w]);
+                let is = is.is_some_and(|(p, way)| p.accepts && way.sure);
+                // A device that's gone says nothing any more.
+                let no = |o: usize| said[o] == Some(false) && (there[o] || o != PHONE);
+                let never = |a: usize| (0..3).any(|o| same(a, o) && no(o));
+                let wanted = all || (0..3).any(|o| same(w, o) && there[o] && said[o] == Some(true));
+                let names = |c: usize| w == PHONE && there[c] && checked[c] && names[c];
+                let vouched = [ANN, BOB].into_iter().any(|c| names(c) && same(c, w))
+                    && ![ANN, BOB].into_iter().any(|c| names(c) && never(c));
+                let ideal = there[w] && wanted && !never(w) && (checked[w] || vouched);
+                assert_eq!(is, ideal, "{}: {saved:?} {known:?} {all}", ways[w]);
+                took += usize::from(is);
+            }
+        }
+        assert!(took > 1000);
+    }
+
     #[test]
     fn what_was_said_is_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let all = at(dir.path());
-        assert_eq!(all.accepts("x://ann/phone"), None);
+        let accept = |all: &People, way: &str| {
+            let all = all.saved.lock().unwrap();
+            all.accept.get(way).copied()
+        };
         for on in [true, false] {
             let ways = ["x://ann", "x://bob"].map(String::from);
             let say = |all: &mut Saved| {
                 all.accept.insert(ways[0].clone(), on);
                 all.join(&[], ways[usize::from(on)..].to_vec());
             };
-            all.change(say).unwrap();
+            at(dir.path()).change(say).unwrap();
             let all = at(dir.path());
-            assert_eq!(all.accepts("x://ann/phone"), Some(on));
-            assert_eq!(all.accepts("x://ann"), Some(on));
-            assert_eq!(all.accepts("x://anna"), None);
+            assert!(!all.lost);
+            assert_eq!(accept(&all, "x://ann"), Some(on));
             let people = all.saved.lock().unwrap().people.clone();
             assert_eq!(people, [ways[usize::from(on)..].to_vec()]);
         }
 
-        // Nor is what can't be read written over.
+        // Another module with the same name is somebody else.
+        let all = at(dir.path());
+        all.change(|all| all.join(&[], ["x://ann", "phone", "xy://c"].map(String::from).into()))
+            .unwrap();
+        all.forget_all_of("x").unwrap();
+        let left = at(dir.path());
+        assert_eq!(accept(&left, "x://ann"), None);
+        assert_eq!(left.saved.lock().unwrap().people, [["phone", "xy://c"]]);
+        left.forget("phone").unwrap();
+        assert!(left.saved.lock().unwrap().people.is_empty());
+
+        // What can't be read isn't written over, and who was to be asked about
+        // is: so is everyone.
         let there = dir.path().join("people.json");
         std::fs::write(&there, "{").unwrap();
-        let all = at(dir.path());
+        let cfg = Arc::<RwLock<DaemonConfig>>::default();
+        cfg.write().unwrap().node.accept_from_contacts = true;
+        let all = People::open(dir.path(), cfg.clone(), Arc::default());
+        assert!(all.lost && !cfg.read().unwrap().node.accept_from_contacts);
         all.change(|all| all.accept.insert("x://ann".into(), true))
             .unwrap();
         let kept = std::fs::read(there.with_extension("json.damaged")).unwrap();
         assert_eq!(kept, b"{");
-        assert_eq!(at(dir.path()).accepts("x://ann"), Some(true));
+        assert_eq!(accept(&at(dir.path()), "x://ann"), Some(true));
     }
 
     #[test]

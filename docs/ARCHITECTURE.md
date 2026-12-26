@@ -72,8 +72,9 @@ secure-channel suites and user interfaces.
 4. Received paths are sanitised (no traversal, reserved names, or
    case-collisions) and files never overwrite existing ones.
 5. Nothing is accepted without consent, except from whom the user said so:
-   one contact, or all of them. A device must be verified for that, or be
-   someone's a module knows and the user takes files from.
+   one contact, or all of them. A device must be verified for that, or belong
+   to a contact of a module that the user lets take files
+   ([IPC.md](IPC.md#people)).
 
 Added modules are part of what the user trusts, as far as the user let them
 (MODULES.md):

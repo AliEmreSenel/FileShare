@@ -6,7 +6,7 @@ use crossterm::{
 };
 use fileshare_cli::session::connect_or_embedded;
 use fileshare_core::engine::Event;
-use fileshare_ipc::Backend;
+use fileshare_ipc::{Backend, Known, PeersUpdateParams};
 use fileshare_tui::{
     app::{Action, App, Modal},
     ui::render,
@@ -126,7 +126,7 @@ async fn refresh_all(app: &mut App, b: &Arc<dyn Backend>) {
     if let Ok(st) = b.status().await {
         app.status = Some(st);
     }
-    let peers = b.peers_list().await.unwrap_or_default();
+    let peers = Known::devices(&**b).await.unwrap_or_default();
     let nearby = b.peers_nearby().await.unwrap_or_default();
     app.update_peers(peers, nearby);
     if let Ok(transfers) = b.transfers_list().await {
@@ -266,18 +266,27 @@ async fn run_loop(
                 });
             }
             Action::ToggleVerify { peer, verified } => {
-                let params = app.apply_update_params(peer, Some(verified), None);
+                let params = PeersUpdateParams {
+                    verified: Some(verified),
+                    ..PeersUpdateParams::of(peer)
+                };
                 if let Err(e) = b.peers_update(params).await {
                     app.set_toast(format!("Update peer failed: {e}"), true);
                 }
                 refresh_all(&mut app, &b).await;
             }
             Action::ToggleAutoAccept { peer, auto_accept } => {
-                let params = app.apply_update_params(peer, None, Some(auto_accept));
-                if let Err(e) = b.peers_update(params).await {
-                    app.set_toast(format!("Update peer failed: {e}"), true);
-                }
+                let params = serde_json::json!({ "way": peer, "accept": auto_accept });
+                let done = b.call_ext("people.accept", params).await;
                 refresh_all(&mut app, &b).await;
+                let is = app.peers.iter().any(|p| p.peer == Some(peer) && p.auto_accept);
+                match done {
+                    Err(e) => app.set_toast(format!("Update peer failed: {e}"), true),
+                    Ok(_) if auto_accept && !is => {
+                        app.set_toast("Verify the device first (v)", true)
+                    }
+                    Ok(_) => {}
+                }
             }
             Action::CreateCode => match b.code_create(Some(600)).await {
                 Ok(res) => {

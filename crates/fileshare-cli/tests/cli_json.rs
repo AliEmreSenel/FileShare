@@ -323,10 +323,13 @@ impl fileshare_ipc::MethodHandler for Mock {
         }
         if method == "people.list" {
             // Bob is reached here, with a phone or a laptop. There are two Anns.
-            return Ok(json!({
-                "people": [["mock://bob", "phone", "laptop"], ["mock://ann"], ["ann2"]],
-                "names": { "mock://bob": "Bob", "phone": "Bob", "laptop": "Work", "mock://ann": "Ann", "ann2": "Ann" },
-            }));
+            let way = |(to, name): (&str, &str)| json!({ "to": to, "name": name, "sure": to != "laptop" });
+            let bob = [("mock://bob", "Bob"), ("phone", "Bob"), ("laptop", "Work")].map(way);
+            return Ok(json!([
+                { "name": "Bob", "accepts": true, "ways": bob },
+                { "name": "Ann", "accepts": false, "ways": [way(("mock://ann", "Ann"))] },
+                { "name": "Ann", "accepts": false, "ways": [way(("ann2", "Ann"))] },
+            ]));
         }
         let code = json!({ "id": "code", "title": "Sign in", "input": { "hint": "Code" } });
         Ok(json!([{ "id": "mock", "name": "Mock", "version": "1", "view": { "actions": [code] } }]))
@@ -403,22 +406,21 @@ async fn fsh_controls_a_module_and_its_transfers() {
         let send_json: Value = serde_json::from_slice(&send_out).unwrap();
         assert_eq!(send_json["id"], "77777777777777777777777777777777");
 
-        // Whoever is called so is sent to the way that's first.
         let fsh = |args: &[&str]| {
             let mut fsh = Command::cargo_bin("fsh").unwrap();
             fsh.args(["--socket", &sock_str]).args(args).assert()
         };
         let file = send_file.to_str().unwrap();
-        for bob in ["Bob", "Work"] {
-            fsh(&["send", file, "--to", bob, "--no-wait"]).success();
-        }
-        for nobody in ["phone", "Ann", "Eve"] {
-            let sent = fsh(&["send", file, "--to", nobody, "--no-wait"]).failure();
-            sent.stderr(predicate::str::contains("cannot resolve"));
-        }
+        let sent = fsh(&["send", file, "--to", "mock://bob", "--no-wait"]).success();
+        sent.stdout(predicate::str::contains("Transfer created"));
+        let sent = fsh(&["send", file, "--to", "Eve", "--no-wait"]).failure();
+        sent.stderr(predicate::str::contains("cannot resolve"));
         fsh(&["peers", "people"])
             .success()
-            .stdout("Bob  mock://bob\n    or: Bob  phone\n    or: Work  laptop\nAnn  mock://ann\nAnn  ann2\n");
+            .stdout(
+                "Bob  mock://bob  [auto-accept]\n    or: Bob  phone  [auto-accept]\n    \
+                 or: Work  laptop\nAnn  mock://ann\nAnn  ann2\n",
+            );
         fsh(&["peers", "join", "Work", "mock://bob"]).success();
         fsh(&["peers", "split", "Work"]).success();
         fsh(&["peers", "accept", "mock://ann", "on"]).success();

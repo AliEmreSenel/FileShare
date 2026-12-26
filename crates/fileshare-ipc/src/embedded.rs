@@ -3,7 +3,7 @@
 use crate::{
     backend::Backend,
     error::{IpcError, Result},
-    protocol::{CodeCreateResult, PeersUpdateParams, SendParams, StatusResult},
+    protocol::{CodeCreateResult, PeersUpdateParams, QrImportParams, SendParams, StatusResult},
     qr::{format_code_qr, format_peer_qr, parse_qr_uri, ParsedQr},
 };
 use async_trait::async_trait;
@@ -22,7 +22,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
@@ -143,6 +143,35 @@ pub trait IdentityBackend: Send + Sync + 'static {
 }
 
 /// [`Backend`] backed directly by an in-process [`Node`].
+/// Who's who, as the user has it.
+#[async_trait]
+pub trait Who: Send + Sync + 'static {
+    /// What the user knows them as who are there: at a device's key, or a
+    /// module's address.
+    fn name(&self, at: &str) -> Option<String>;
+    /// How to reach the one with this name.
+    async fn way_to(&self, name: &str) -> Result<Option<String>>;
+    /// The user removed this one: it's nobody they know.
+    fn forget(&self, way: &str) -> Result<()>;
+}
+
+/// A slot for that, which is there when everything else is.
+#[derive(Clone, Default)]
+struct Names(Arc<OnceLock<Arc<dyn Who>>>);
+
+impl Names {
+    /// Show a transfer as with whom the user knows.
+    fn put(&self, t: &mut TransferSummary) {
+        let at = match t.peer_fingerprint.contains("://") {
+            true => t.peer_fingerprint.clone(),
+            false => t.peer.to_string(),
+        };
+        if let Some(name) = self.0.get().and_then(|who| who.name(&at)) {
+            t.peer_name = Some(name);
+        }
+    }
+}
+
 pub struct EmbeddedBackend {
     node: Node,
     config_handler: Arc<dyn ConfigHandler>,
@@ -158,6 +187,9 @@ pub struct EmbeddedBackend {
     shutdown_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     version: String,
     folder: Option<PathBuf>,
+    names: Names,
+    /// Those checked before a link was opened that is being used right now.
+    linking: Mutex<Option<HashSet<PeerId>>>,
 }
 
 impl Drop for EmbeddedBackend {
@@ -288,6 +320,8 @@ impl EmbeddedBackend {
             shutdown_hook: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
             folder: None,
+            names: Names::default(),
+            linking: Mutex::default(),
         }
     }
 
@@ -321,6 +355,7 @@ impl EmbeddedBackend {
         mut stop: watch::Receiver<bool>,
         // Of another transfer, which is the one shown (see `holder`).
         hidden: impl Fn(TransferId) -> bool + Send + 'static,
+        names: Names,
     ) {
         handle.spawn(async move {
             loop {
@@ -328,7 +363,10 @@ impl EmbeddedBackend {
                     _ = stop.changed() => break,
                     ev = Event::next(&mut rx) => match ev {
                         Some(ev) if ev.transfer().is_some_and(&hidden) => {}
-                        Some(ev) => { let _ = tx.send(ev); }
+                        Some(mut ev) => {
+                            ev.summary().into_iter().for_each(|t| names.put(t));
+                            let _ = tx.send(ev);
+                        }
                         None => break,
                     }
                 }
@@ -350,6 +388,7 @@ impl EmbeddedBackend {
                 self.merged_events.clone(),
                 self.bridge_stop_tx.subscribe(),
                 |_| false,
+                self.names.clone(),
             );
         }
         let started = self
@@ -369,6 +408,7 @@ impl EmbeddedBackend {
                         || others.as_ref().is_some_and(|o| o.owner_node(id).is_some())
                         || before.iter().any(|b| b.owns(id))
                 },
+                self.names.clone(),
             );
         }
         if let Some(ref idb) = self.identity_backend {
@@ -382,6 +422,7 @@ impl EmbeddedBackend {
                         let node = self.node.clone();
                         move |id| node.transfer(&id).is_some()
                     },
+                    self.names.clone(),
                 );
             }
         }
@@ -409,6 +450,11 @@ impl EmbeddedBackend {
 
     pub fn with_shutdown_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
         self.shutdown_hook = Some(Arc::new(hook));
+        self
+    }
+
+    pub fn with_who(self, who: Arc<dyn Who>) -> Self {
+        let _ = self.names.0.set(who);
         self
     }
 
@@ -446,9 +492,7 @@ impl EmbeddedBackend {
         }
 
         // 3. Someone the user knows.
-        let mut known = self.node.peers();
-        known.extend(self.met_elsewhere().into_iter().map(|(_, p)| p));
-        if let Some(peer) = known_as(&known, trimmed)? {
+        if let Some(peer) = known_as(&self.known(), trimmed)? {
             return Ok((peer, None));
         }
 
@@ -477,6 +521,28 @@ impl EmbeddedBackend {
         Err(IpcError::NotFound(format!(
             "cannot resolve peer, handle, or code {trimmed:?}"
         )))
+    }
+
+    fn known(&self) -> Vec<PeerEntry> {
+        let mut all = self.node.peers();
+        all.extend(self.met_elsewhere().into_iter().map(|(_, p)| p));
+        all
+    }
+
+    /// Whose link that is which the user opened. On a page or in a chat anyone
+    /// can have put it there: only the safety words tell whether it's theirs.
+    async fn open_link(&self, uri: &str) -> Result<PeerId> {
+        let checked = self.known().into_iter().filter(|p| p.verified);
+        let checked: HashSet<_> = checked.filter_map(|p| p.peer).collect();
+        *self.linking.lock().unwrap() = Some(checked.clone());
+        let peer = self.import(uri, None).await.and_then(|(peer, _)| {
+            if !checked.contains(&peer) {
+                self.node.set_peer(peer, |e| e.verified = false)?;
+            }
+            Ok(peer)
+        });
+        *self.linking.lock().unwrap() = None;
+        peer
     }
 
     /// Whose card or code this is. If it's a code, also which identity (`from`,
@@ -589,6 +655,7 @@ impl Backend for EmbeddedBackend {
                 }
             }
         }
+        list.iter_mut().for_each(|t| self.names.put(t));
         Ok(list)
     }
 
@@ -600,12 +667,14 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn transfers_get(&self, id: TransferId) -> Result<TransferSummary> {
-        match self.holder(id) {
+        let mut t = match self.holder(id) {
             Holder::Node(node) => node
                 .transfer(&id)
-                .ok_or_else(|| IpcError::NotFound("This transfer isn't there any more.".into())),
-            Holder::Bridge(bridge) => bridge.get(id).await,
-        }
+                .ok_or_else(|| IpcError::NotFound("This transfer isn't there any more.".into()))?,
+            Holder::Bridge(bridge) => bridge.get(id).await?,
+        };
+        self.names.put(&mut t);
+        Ok(t)
     }
 
     async fn send(
@@ -628,6 +697,14 @@ impl Backend for EmbeddedBackend {
             return Err(IpcError::InvalidParams("paths cannot be empty".into()));
         }
         p.to = p.to.trim().into();
+        let itself = p.to.parse::<PeerId>().is_ok() || p.to.contains("://");
+        if let Some(who) = self.names.0.get().filter(|_| !itself) {
+            // Nobody else can have a handle, and anyone can have a name.
+            let handle = |e: &PeerEntry| e.handle.as_ref() == Some(&p.to) && !e.is_stranger();
+            if !self.known().iter().any(handle) {
+                p.to = who.way_to(&p.to).await?.unwrap_or(p.to);
+            }
+        }
         if let Some(bridge) = self.bridges.iter().find(|b| b.handles(&p.to)) {
             return bridge.send_as(p).await;
         }
@@ -736,14 +813,18 @@ impl Backend for EmbeddedBackend {
             they.preferred_identity = Some(who);
             they
         }));
-        // As it is, whatever the reason.
-        for p in &mut all {
-            p.auto_accept = p.accepts(self.node.accept_from_contacts());
+        if let Some(checked) = &*self.linking.lock().unwrap() {
+            for p in &mut all {
+                p.verified &= p.peer.is_some_and(|p| checked.contains(&p));
+            }
         }
         Ok(all)
     }
 
     async fn peers_remove(&self, peer: PeerId) -> Result<()> {
+        if let Some(who) = self.names.0.get() {
+            who.forget(&peer.to_string())?;
+        }
         let mut known = self.node.remove_peer(&peer)?;
         for (_, node) in self.identity_backend.iter().flat_map(|all| all.nodes()) {
             known |= node.remove_peer(&peer)?;
@@ -797,13 +878,17 @@ impl Backend for EmbeddedBackend {
             }
             if let Some(verified) = params.verified {
                 e.verified = verified;
-                // Distrusting a device also stops accepting its files unasked.
-                e.auto_accept &= verified;
+                // Distrusting a device also stops accepting its files unasked,
+                // whoever says that it's theirs.
+                if !verified {
+                    e.set_accepts(false);
+                }
             }
             let auto_accept = params.auto_accept.filter(|on| e.verified || !on);
             if let Some(auto_accept) = auto_accept {
                 e.set_accepts(auto_accept);
             }
+            e.asks = params.asks.unwrap_or(e.asks);
             if let Some(dest_dir) = params.dest_dir {
                 e.dest_dir = dest_dir;
             }
@@ -909,6 +994,10 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn call_ext(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+        if method == crate::protocol::methods::LINK_OPEN {
+            let QrImportParams { uri } = serde_json::from_value(params)?;
+            return Ok(serde_json::json!({ "peer": self.open_link(&uri).await? }));
+        }
         match self
             .method_handlers
             .iter()

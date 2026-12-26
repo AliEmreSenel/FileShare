@@ -890,6 +890,15 @@ async fn blocking_ends_what_was_going() {
         assert!(!a.node.transfer(&id).unwrap().status.is_terminal());
     }
     assert!(b.node.accept(came, AcceptOptions::default()).is_err());
+
+    // It tries to go on with that for days: now and then, not all the time.
+    let mut heard = a.node.subscribe();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let mut tries = 0;
+    while let Ok(e) = heard.try_recv() {
+        tries += usize::from(matches!(e, Event::SessionUp { .. }));
+    }
+    assert!((1..30).contains(&tries), "connected {tries} times");
     b.node.block_peer(them, false).unwrap();
     a.node.connect(me).await.unwrap();
     for id in [came, sent] {

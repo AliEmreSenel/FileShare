@@ -164,6 +164,7 @@ pub mod methods {
     pub const CODE_REVOKE: &str = "code.revoke";
     pub const QR_MINE: &str = "qr.mine";
     pub const QR_IMPORT: &str = "qr.import";
+    pub const LINK_OPEN: &str = "link.open";
     pub const CONFIG_GET: &str = "config.get";
     pub const CONFIG_SET: &str = "config.set";
     pub const SHUTDOWN: &str = "shutdown";
@@ -363,6 +364,82 @@ pub struct PeersUpdateParams {
     /// Speed limits for this device (replaces the previous ones).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<RateLimits>,
+    /// Always ask about its files, whatever else lets them be taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<bool>,
+}
+
+impl PeersUpdateParams {
+    /// Nothing changes about this one yet.
+    pub fn of(peer: PeerId) -> Self {
+        Self {
+            peer,
+            name: None,
+            verified: None,
+            auto_accept: None,
+            dest_dir: None,
+            preferred_identity: None,
+            limits: None,
+            asks: None,
+        }
+    }
+}
+
+/// Someone who can be sent to, as the user has it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Known {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Their files are taken without asking, from where it's sure that it's them.
+    pub accepts: bool,
+    /// All that lead to them. The first is the one to use.
+    pub ways: Vec<Way>,
+}
+
+/// One way to reach someone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Way {
+    /// What `send` takes: a device's key, or `<module>://...`.
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub sure: bool,
+}
+
+impl Known {
+    /// Everyone who can be sent to, as a FileShare that has them says.
+    pub async fn all(of: &dyn crate::Backend) -> crate::Result<Vec<Self>> {
+        let all = of.call_ext("people.list", serde_json::Value::Null).await?;
+        Ok(serde_json::from_value(all)?)
+    }
+
+    /// The devices, of which only those have `auto_accept` whose files are
+    /// taken without asking, whyever.
+    pub async fn devices(of: &dyn crate::Backend) -> crate::Result<Vec<PeerEntry>> {
+        let mut devices = of.peers_list().await?;
+        if let Ok(all) = Self::all(of).await {
+            for p in &mut devices {
+                p.auto_accept = p.peer.is_some_and(|id| Self::taken(&all, &id.to_string()));
+            }
+        }
+        Ok(devices)
+    }
+
+    /// Who's at `at`, and the way to it. An account may have several devices,
+    /// which may be somebody's too.
+    pub fn at<'a>(all: &'a [Self], at: &str) -> Option<(&'a Self, &'a Way)> {
+        let ways = all.iter().flat_map(|p| p.ways.iter().map(move |w| (p, w)));
+        let leads = ways.filter(|(_, w)| {
+            let rest = at.strip_prefix(&w.to);
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        });
+        leads.max_by_key(|(_, w)| w.to.len())
+    }
+
+    /// Whether what's sent from there is taken without asking.
+    pub fn taken(all: &[Self], at: &str) -> bool {
+        Self::at(all, at).is_some_and(|(they, way)| they.accepts && way.sure)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -478,6 +555,7 @@ mod tests {
                 dest_dir,
                 preferred_identity: None,
                 limits: None,
+                asks: None,
             };
             same(update(Some(dir.clone())));
             same(update(None));

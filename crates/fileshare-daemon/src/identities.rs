@@ -867,12 +867,18 @@ mod tests {
     use super::*;
     use crate::{modules::testing::hub, start_embedded, DaemonOptions, EmbeddedDaemon};
     use fileshare_core::{
-        engine::{AcceptOptions, NodeConfig, SendOptions},
+        engine::{
+            change::{About, Changer, Does, Piece},
+            AcceptOptions, NodeConfig, SendOptions,
+        },
         store::{PeerEntry, RateLimits, Status},
         transport::Address,
     };
     use fileshare_ipc::{Backend, EmbeddedBackend};
-    use std::time::Duration;
+    use std::{
+        sync::atomic::{AtomicU32, Ordering},
+        time::Duration,
+    };
 
     #[tokio::test]
     async fn migrates_default_creates_secondary_and_routes_send() {
@@ -1114,6 +1120,33 @@ mod tests {
         url
     }
 
+    /// A module that what's sent with it can't do without, and that breaks.
+    #[derive(Default)]
+    struct Needed(AtomicU32);
+
+    #[async_trait::async_trait]
+    impl Changer for Needed {
+        fn name(&self) -> &str {
+            "needed"
+        }
+        fn does(&self) -> Does {
+            Does {
+                pack: true,
+                ..Does::default()
+            }
+        }
+        async fn begin(&self, _: &About) -> fileshare_core::Result<bool> {
+            Ok(true)
+        }
+        async fn pack(&self, _: &Piece, data: &[u8]) -> fileshare_core::Result<Option<Vec<u8>>> {
+            match self.0.fetch_add(1, Ordering::Relaxed) {
+                0..10 => Ok(None),
+                // Which it can't undo.
+                _ => Ok(Some(data.into())),
+            }
+        }
+    }
+
     /// It's gone from everywhere, and who was sending something to it hears so.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_deleted_identity_leaves_nothing() {
@@ -1131,7 +1164,18 @@ mod tests {
         until("it isn't at the server", || client.is_connected()).await;
 
         let file = dir.join("file");
-        std::fs::write(&file, vec![7; 20 << 20]).unwrap();
+        // What's the same all over would be sent once.
+        let noise = |mut x: u64| {
+            let mut next = || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x
+            };
+            (0..1 << 20).flat_map(|_| next().to_le_bytes()).collect()
+        };
+        let noise: [Vec<u8>; 2] = [noise(7), noise(8)];
+        std::fs::write(&file, &noise[0]).unwrap();
         let slowly = RateLimits {
             upload: Some(2 << 20),
             download: None,
@@ -1155,6 +1199,23 @@ mod tests {
             all.map(|f| f.unwrap().file_name()).collect::<Vec<_>>()
         };
         assert_eq!(got().len(), 1, "{:?}", got());
+
+        // One that failed keeps what came, for another try.
+        let other = dir.join("other");
+        std::fs::write(&other, &noise[1]).unwrap();
+        for node in [&ann.node, &work] {
+            node.changers().add(Arc::new(Needed::default()));
+        }
+        let to = work.peer_id();
+        let sent = ann.node.send(to, vec![other.clone()], Default::default());
+        let failed = sent.await.unwrap();
+        until("no offer", || work.transfer(&failed).is_some()).await;
+        work.accept(failed, AcceptOptions::default()).unwrap();
+        let of = |id| work.transfer(&id).unwrap();
+        until("it doesn't fail", || of(failed).status.is_terminal()).await;
+        let how = of(failed).status;
+        assert!(matches!(how, Status::Failed { .. }), "{how:?}");
+        assert_eq!(got().len(), 2, "{:?}", got());
 
         let gone = json!({ "slug": "work" });
         let gone = me.backend.call_ext("identities.delete", gone);

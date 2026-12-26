@@ -336,8 +336,15 @@ impl Modules {
                 return Err(IpcError::Protocol(why));
             }
         }
-        let place = self.shared.place.clone();
+        let (place, people) = (self.shared.place.clone(), self.shared.people.clone());
         let put = blocking(move || {
+            // Whom the user knew through another maker's isn't who that one says.
+            for new in &all {
+                let id = &new.manifest.id;
+                if !place.of(id)?.is_from(&new.link) {
+                    people.forget_all_of(id)?;
+                }
+            }
             let mut put = Vec::new();
             for new in all.into_iter().rev() {
                 put.push((place.put(&new.manifest.id, &new.at)?, new));

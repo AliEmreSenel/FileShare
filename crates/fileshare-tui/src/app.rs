@@ -8,7 +8,7 @@ use fileshare_core::{
     manifest::{safe_join, TransferId},
     store::{PeerEntry, Status},
 };
-use fileshare_ipc::{PeersUpdateParams, StatusResult};
+use fileshare_ipc::StatusResult;
 use qrcode::{render::unicode, QrCode};
 use std::{
     collections::{HashMap, HashSet},
@@ -1013,23 +1013,6 @@ impl App {
         let len = self.devices().len();
         if self.device_idx >= len && len > 0 {
             self.device_idx = len - 1;
-        }
-    }
-
-    pub fn apply_update_params(
-        &self,
-        peer: PeerId,
-        verified: Option<bool>,
-        auto_accept: Option<bool>,
-    ) -> PeersUpdateParams {
-        PeersUpdateParams {
-            peer,
-            name: None,
-            verified,
-            auto_accept,
-            dest_dir: None,
-            preferred_identity: None,
-            limits: None,
         }
     }
 }

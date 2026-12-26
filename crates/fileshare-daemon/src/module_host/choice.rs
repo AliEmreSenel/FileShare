@@ -100,10 +100,15 @@ impl Choice {
         }
     }
 
+    /// Whether it was made for a module from there.
+    pub fn is_from(&self, link: &Option<String>) -> bool {
+        self.from.is_some() && self.from == *link
+    }
+
     /// As much of this as counts for a module from there: another maker isn't
     /// trusted for the first one's sake.
     pub fn for_one_from(self, link: &Option<String>) -> Self {
-        if self.from.is_some() && self.from == *link {
+        if self.is_from(link) {
             return self;
         }
         Self {

@@ -308,6 +308,14 @@ impl Event {
         self
     }
 
+    /// All there is to say of a transfer, if it says that.
+    pub fn summary(&mut self) -> Option<&mut TransferSummary> {
+        match self {
+            Self::OfferReceived { transfer } | Self::TransferUpdated { transfer } => Some(transfer),
+            _ => None,
+        }
+    }
+
     /// The transfer it's about.
     pub fn transfer(&self) -> Option<TransferId> {
         match self {

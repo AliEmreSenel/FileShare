@@ -16,6 +16,7 @@ use fileshare_daemon::{
 use fileshare_ipc::{
     ledger::{self, Ledger},
     module::{Act, Capability, Guest, Kind, Manifest, ModuleSettings, Person, View},
+    protocol::{Known, PeersUpdateParams},
     Backend, IpcError, SendParams, TransferBridge,
 };
 use serde_json::{json, Value};
@@ -534,20 +535,44 @@ async fn what_a_modules_contacts_send_is_taken_without_asking() {
 
     // Who she is goes by what the module says, unless the user knows better.
     let hers = node.peer_id().to_string();
-    let refused = accept(&hers, true).await.unwrap_err();
-    assert!(refused.contains("Verify"), "{refused}");
-    let all = ask(b, "people.list", json!({})).await.unwrap();
-    assert_eq!(all["people"], json!([["x://ann", hers], ["x://bob"]]));
-    assert_eq!(all["accept"], json!(["x://ann", hers]));
+    let everyone = async || -> Vec<(Vec<String>, bool, Vec<bool>)> {
+        let all = ask(b, "people.list", json!({})).await.unwrap();
+        let all: Vec<Known> = serde_json::from_value(all).unwrap();
+        let ways = |p: &Known| p.ways.iter().map(|w| w.to.clone()).collect();
+        let sure = |p: &Known| p.ways.iter().map(|w| w.sure).collect();
+        let who = |p: &Known| (ways(p), p.accepts, sure(p));
+        all.iter().map(who).collect()
+    };
+    let is = |ways: &[&str], accepts, sure: &[bool]| {
+        let ways = ways.iter().map(|w| w.to_string()).collect();
+        (ways, accepts, sure.to_vec())
+    };
+    let bob = is(&["x://bob"], false, &[true]);
+    let ann = is(&["x://ann", &hers], true, &[true, true]);
+    assert_eq!(everyone().await, [ann, bob.clone()]);
     let join = ask(b, "people.join", json!({ "ways": [hers, "x://ann"] }));
     join.await.unwrap();
-    let all = ask(b, "people.list", json!({})).await.unwrap();
-    assert_eq!(all["people"], json!([[hers, "x://ann"], ["x://bob"]]));
+    let ann = is(&[&hers, "x://ann"], true, &[true, true]);
+    assert_eq!(everyone().await, [ann, bob.clone()]);
+    assert!(!asked(device).await);
+
+    // There's one answer for all ways to her.
     accept(&hers, false).await.unwrap();
-    assert!(asked(device).await && !asked("ann/phone").await);
-    let split = ask(b, "people.split", json!({ "way": "x://ann" }));
+    assert!(asked(device).await && asked("ann/phone").await);
+    accept("x://ann", true).await.unwrap();
+    assert!(!asked(device).await && !asked("ann/phone").await);
+
+    // Nobody says any more that it's hers, and it was never checked.
+    let split = ask(b, "people.split", json!({ "way": hers }));
     split.await.unwrap();
-    let all = ask(b, "people.list", json!({})).await.unwrap();
-    assert_eq!(all["people"], json!([["x://ann"], [hers], ["x://bob"]]));
+    let (ann, device_) = (is(&["x://ann"], true, &[true]), is(&[&hers], true, &[false]));
+    assert_eq!(everyone().await, [device_, ann, bob]);
+    assert!(asked(device).await && !asked("ann/phone").await);
+    let check = PeersUpdateParams {
+        verified: Some(true),
+        ..PeersUpdateParams::of(node.peer_id())
+    };
+    b.peers_update(check).await.unwrap();
+    assert!(!asked(device).await);
     d.shutdown();
 }

@@ -22,10 +22,10 @@ use tokio::time::Instant;
 
 /// Knows more than the user's list of contacts about whose a device is.
 #[async_trait]
-pub trait Vouch: Send + Sync {
-    /// Whether what this device sends is to be taken without asking. The user
-    /// isn't asked before this answers.
-    async fn vouches(&self, peer: &PeerId) -> bool;
+pub trait Trust: Send + Sync {
+    /// Whether what this device sends is taken without asking. The user isn't
+    /// asked before this answers.
+    async fn takes(&self, peer: &PeerId) -> bool;
 }
 
 /// What the whole app has in common: one per process, shared by every node
@@ -38,7 +38,7 @@ pub struct SharedPolicy {
     metered: AtomicBool,
     pause_on_metered: AtomicBool,
     accept_from_contacts: AtomicBool,
-    vouch: OnceLock<Arc<dyn Vouch>>,
+    trust: OnceLock<Arc<dyn Trust>>,
     /// The files being read for sends.
     pub(crate) hashing: Shared,
 }
@@ -79,12 +79,13 @@ impl SharedPolicy {
     pub fn set_accept_from_contacts(&self, on: bool) {
         self.accept_from_contacts.store(on, Ordering::Relaxed)
     }
-    pub(crate) fn vouch(&self) -> Option<&Arc<dyn Vouch>> {
-        self.vouch.get()
+    pub(crate) fn trust(&self) -> Option<&Arc<dyn Trust>> {
+        self.trust.get()
     }
-    /// Once, as long as this lasts.
-    pub fn set_vouch(&self, v: Arc<dyn Vouch>) {
-        let _ = self.vouch.set(v);
+    /// From now on it says whose files are taken, whatever is set here. Once, as
+    /// long as this lasts.
+    pub fn set_trust(&self, t: Arc<dyn Trust>) {
+        let _ = self.trust.set(t);
     }
     /// Metered and set to wait for an unmetered network.
     pub(crate) fn holding(&self) -> bool {

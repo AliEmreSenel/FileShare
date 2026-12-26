@@ -3,7 +3,7 @@
 use crate::{
     format::{
         format_full_offer, format_interface, format_module, format_module_details, format_modules,
-        format_nearby, format_peers, format_status, format_transfer_row, peer_entry_to_json,
+        format_nearby, format_peers, format_person, format_status, format_transfer_row, peer_entry_to_json,
         peer_record_to_json, render_qr_unicode, status_to_json, transfer_to_json,
     },
     session::connect_or_embedded,
@@ -20,7 +20,7 @@ use fileshare_core::{
 use fileshare_ipc::{
     error::codes,
     lock::{self, endpoint_of, InstanceLock},
-    Backend, Endpoint, IpcBackend, IpcError, PeersUpdateParams, SendParams,
+    Backend, Endpoint, IpcBackend, IpcError, Known, PeersUpdateParams, SendParams,
 };
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use std::{
@@ -568,16 +568,23 @@ async fn execute(cli: Cli) -> Result<(), Undone> {
             without,
             no_wait,
         } => {
-            let known = People::ask(&*b).await.unwrap_or_default();
             let p = SendParams {
-                // Whom it doesn't know, FileShare may find.
-                to: known.way_to(&to).map_or(to, String::from),
+                to: to.clone(),
                 paths: resolve_abs_paths(&paths)?,
                 message,
                 from_identity: from,
                 modules: picked(&*b, with, without).await?,
             };
             let tid = b.send_as(p).await.map_err(|e| e.to_string())?;
+            if !cli.json {
+                // Someone may be reached another way than by the one named.
+                if let Ok(t) = b.transfers_get(tid).await {
+                    let by = &t.peer_fingerprint;
+                    if *by != to {
+                        println!("To {} ({by})", t.peer_name.as_deref().unwrap_or(&to));
+                    }
+                }
+            }
             let wait_for_done = !no_wait;
             if !wait_for_done && session.embedded {
                 // Without a daemon nothing runs after we exit: hash the
@@ -856,6 +863,7 @@ async fn execute(cli: Cli) -> Result<(), Undone> {
                 dest_dir,
                 preferred_identity: None,
                 limits: None,
+                asks: None,
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -1133,51 +1141,20 @@ async fn handle_module(b: Arc<dyn Backend>, cmd: ModuleCmd, json: bool) -> Resul
     Ok(())
 }
 
-/// Everyone the user knows, as `people.list` says.
-#[derive(Default, serde::Deserialize)]
-struct People {
-    /// Each with every way to them, the one to use first.
-    people: Vec<Vec<String>>,
-    names: HashMap<String, String>,
-}
-
-impl People {
-    async fn ask(b: &dyn Backend) -> Result<Self, String> {
-        let all = b.call_ext("people.list", serde_json::Value::Null).await;
-        serde_json::from_value(all.map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+/// The one way that `who` means: one itself, or the only one with that name.
+fn the_way(all: &[Known], who: &str) -> Result<String, String> {
+    let ways = || all.iter().flat_map(|p| &p.ways);
+    if ways().any(|w| w.to == who) {
+        return Ok(who.into());
     }
-
-    /// The ways that `who` may mean: one itself, or all with that name.
-    fn called(&self, who: &str) -> Vec<&str> {
-        let all = || self.people.iter().flatten().map(String::as_str);
-        let named = |w: &&str| self.names.get(*w).is_some_and(|n| n == who);
-        let itself = all().filter(|w| *w == who);
-        match itself.collect::<Vec<_>>() {
-            none if none.is_empty() => all().filter(named).collect(),
-            itself => itself,
-        }
-    }
-
-    /// How to reach the one with this name, if there's only one.
-    fn way_to(&self, name: &str) -> Option<&str> {
-        let called = self.called(name);
-        let mut they = (self.people.iter()).filter(|p| p.iter().any(|w| called.contains(&&**w)));
-        let one = they
-            .next()
-            .filter(|_| they.next().is_none() && !called.contains(&name))?;
-        one.first().map(String::as_str)
-    }
-
-    /// The one way that `who` means.
-    fn one(&self, who: &str) -> Result<String, String> {
-        match self.called(who)[..] {
-            [] => Err(format!("no contact {who:?}; see `fsh peers people`")),
-            [one] => Ok(one.into()),
-            ref all => Err(format!(
-                "{who:?} may be any of {}; say which",
-                all.join(", ")
-            )),
-        }
+    let named = ways().filter(|w| w.name.as_deref() == Some(who));
+    match named.map(|w| w.to.as_str()).collect::<Vec<_>>()[..] {
+        [] => Err(format!("no contact {who:?}; see `fsh peers people`")),
+        [one] => Ok(one.into()),
+        ref all => Err(format!(
+            "{who:?} may be any of {}; say which",
+            all.join(", ")
+        )),
     }
 }
 
@@ -1186,27 +1163,19 @@ async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<
         let done = b.call_ext(method, params).await;
         done.map(drop).map_err(|e| e.to_string())
     };
+    let everyone = async || Known::all(&*b).await.map_err(|e| e.to_string());
     match cmd.sub.unwrap_or(PeersSub::List) {
         PeersSub::People => {
-            let all = People::ask(&*b).await?;
-            let shown = |way: &String| match all.names.get(way) {
-                Some(name) => format!("{name}  {way}"),
-                None => way.clone(),
-            };
-            let people = all.people.iter();
-            let people: Vec<Vec<_>> = people.map(|p| p.iter().map(shown).collect()).collect();
+            let all = everyone().await?;
             if json {
-                print_json(&all.people)?;
-                return Ok(());
+                return print_json(&all);
             }
-            people
-                .iter()
-                .for_each(|p| println!("{}", p.join("\n    or: ")));
+            all.iter().for_each(|p| println!("{}", format_person(p)));
             Ok(())
         }
         PeersSub::Join { ways } => {
-            let all = People::ask(&*b).await?;
-            let ways: Result<Vec<_>, _> = ways.iter().map(|w| all.one(w)).collect();
+            let all = everyone().await?;
+            let ways: Result<Vec<_>, _> = ways.iter().map(|w| the_way(&all, w)).collect();
             let ways = ways?;
             say("people.join", serde_json::json!({ "ways": ways })).await?;
             let done = serde_json::json!({ "ok": true, "ways": ways });
@@ -1217,13 +1186,13 @@ async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<
             )
         }
         PeersSub::Split { way } => {
-            let way = People::ask(&*b).await?.one(&way)?;
+            let way = the_way(&everyone().await?, &way)?;
             say("people.split", serde_json::json!({ "way": way })).await?;
             let done = serde_json::json!({ "ok": true, "way": way });
             print_ok(json, &done, &format!("{way} is a person of its own."))
         }
         PeersSub::Accept { who, on } => {
-            let way = People::ask(&*b).await?.one(&who)?;
+            let way = the_way(&everyone().await?, &who)?;
             let accept = serde_json::json!({ "way": way, "accept": on });
             say("people.accept", accept).await?;
             let done = serde_json::json!({ "ok": true, "way": way, "accept": on });
@@ -1235,7 +1204,7 @@ async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<
             print_ok(json, &done, &format!("Files from {who} are {how}."))
         }
         PeersSub::List => {
-            let list = b.peers_list().await.map_err(|e| e.to_string())?;
+            let list = Known::devices(&*b).await.map_err(|e| e.to_string())?;
             if json {
                 let mapped: Vec<_> = list.iter().map(peer_entry_to_json).collect();
                 print_json(&mapped)?;
@@ -1327,6 +1296,7 @@ async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<
                 dest_dir,
                 preferred_identity,
                 limits,
+                asks: None,
             })
             .await
             .map_err(|e| e.to_string())?;

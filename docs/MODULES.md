@@ -413,8 +413,9 @@ app:
 ```
 
 A `contact` is listed with FileShare's own, as one person with the devices in
-`peers`; the user may see it differently ([IPC.md](IPC.md#people)). What a contact
-sends is taken without asking if the user wants that. It's from them if its address
+`peers`; the user may see it differently ([IPC.md](IPC.md#people)). `to` has to begin
+with `<id>://`. What a contact or one of these devices sends is taken without asking
+if the user wants that, and lets the module `receive`. It's from the contact if its address
 (`peer_fingerprint`) is their `to`, or begins with that and a `/`. So say `contact`
 only of whom the user has chosen, and only what's sure of whose a transfer or a
 device is.

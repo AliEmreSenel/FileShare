@@ -45,7 +45,7 @@ mod parts;
 mod paths;
 mod staged;
 pub use fsio::place;
-pub use limits::{SharedPolicy, Vouch};
+pub use limits::{SharedPolicy, Trust};
 
 pub use events::{
     Event, FileSpan, FileSummary, Hashing, PartsSummary, TransferMap, TransferSummary, MAP_DEDUP,
@@ -1207,6 +1207,16 @@ impl Node {
         dial.tasks.push(task.abort_handle());
     }
 
+    /// Don't try to reach `peer` for a while, and for longer each time.
+    fn put_off(&self, st: &mut State, peer: PeerId) -> Duration {
+        let (base, max) = (self.inner.cfg.reconnect_base, self.inner.cfg.reconnect_max);
+        let new = || (Backoff::new(base, max), Instant::now());
+        let (backoff, at) = st.backoff.entry(peer).or_insert_with(new);
+        let d = backoff.next_delay();
+        *at = Instant::now() + d;
+        d
+    }
+
     /// What this task came to.
     fn dialed(&self, peer: PeerId, done: Result<()>) {
         let mut st = self.inner.st.lock().unwrap();
@@ -1224,13 +1234,7 @@ impl Node {
             self.inner.wake.notify_one();
             return;
         }
-        let (base, max) = (self.inner.cfg.reconnect_base, self.inner.cfg.reconnect_max);
-        let entry = st
-            .backoff
-            .entry(peer)
-            .or_insert_with(|| (Backoff::new(base, max), Instant::now()));
-        let d = entry.0.next_delay();
-        entry.1 = Instant::now() + d;
+        let d = self.put_off(&mut st, peer);
         tracing::debug!("reconnect to {peer:?} failed ({e}); retry in {d:?}");
         if let Error::Refused(why) = e {
             let told = st.refused.insert(peer, why.clone());
@@ -1285,12 +1289,17 @@ impl Node {
         let ids: Vec<_> = {
             let st = self.inner.st.lock().unwrap();
             let going = st.transfers.going();
-            let going = going.filter(|t| !t.rec.status.is_terminal());
+            let going = going.filter(|t| !t.rec.status.is_final());
             let going = going.map(|t| t.rec.id);
             going.chain(st.preparing.keys().copied()).collect()
         };
         for id in &ids {
-            let _ = self.cancel(*id, "cancelled by user");
+            let failed = |t: &mut Transfer| t.rec.status.is_terminal();
+            let _ = match self.with(id, failed) {
+                // It has what came so far until then.
+                Some(true) => self.remove(*id),
+                _ => self.cancel(*id, "cancelled by user").map(drop),
+            };
         }
         let is_done = |id: &TransferId| {
             let mut st = self.inner.st.lock().unwrap();
@@ -2175,7 +2184,6 @@ impl Node {
             // Best kind first: control messages take the first. Of two alike
             // the older one may be dead, and the other side have moved on.
             list.sort_by_key(|s| (Kind::of(&s.info), std::cmp::Reverse(s.id)));
-            st.backoff.remove(&remote);
             st.refused.remove(&remote);
             let e = st.remember(remote);
             e.last_seen = crate::store::now_secs();
@@ -2341,7 +2349,8 @@ impl Node {
             };
             writer.abort();
             server.abort();
-            node.on_session_down(remote, sid, reason);
+            let met = ctx.feats.bits.load(Ordering::Relaxed) & FEAT_KNOWN != 0;
+            node.on_session_down(remote, sid, reason, met);
         });
     }
 
@@ -2353,7 +2362,8 @@ impl Node {
         self.pump_peer(&peer);
     }
 
-    fn on_session_down(&self, peer: PeerId, sid: u64, reason: String) {
+    /// `met` if they said anything on it.
+    fn on_session_down(&self, peer: PeerId, sid: u64, reason: String, met: bool) {
         let mut st = self.inner.st.lock().unwrap();
         if let Some(v) = st.sessions.get_mut(&peer) {
             v.retain(|s| s.id != sid);
@@ -2376,6 +2386,11 @@ impl Node {
         // Look for a replacement soon.
         st.widen.remove(&peer);
         let away = !st.sessions.contains_key(&peer);
+        // One that doesn't want us closes it right after the handshake. That's
+        // no better than not being there.
+        if away && !met {
+            self.put_off(&mut st, peer);
+        }
         let waits = |t: &&Transfer| away && t.rec.peer == peer && t.rec.status == Status::Active;
         let wait: Vec<_> = st
             .transfers
@@ -2434,6 +2449,7 @@ impl Node {
                     self.agree_anew(ctx.peer);
                 }
                 let mut st = self.inner.st.lock().unwrap();
+                st.backoff.remove(&ctx.peer);
                 // For what's sent to it while it isn't there.
                 let cuts = bits & FEAT_CUTS != 0;
                 let peer = st.peers.get_mut(&ctx.peer).filter(|p| p.cuts != cuts);
@@ -2721,23 +2737,19 @@ impl Node {
     /// Take what `peer` offers, or ask the user. `false` if it isn't taken yet.
     fn take_or_ask(&self, st: Guard<'_, State>, peer: &PeerId, id: TransferId) -> Result<bool> {
         let policy = &self.inner.policy;
-        let p = st.peers.get(peer);
-        let how = AcceptOptions {
-            files: None,
-            dest_dir: p.and_then(|p| p.dest_dir.clone()),
-        };
-        if p.is_some_and(|p| p.accepts(policy.accept_from_contacts())) {
-            drop(st);
-            return self.accept_inner(id, how).map(|_| true);
-        }
-        let vouch = policy.vouch().filter(|_| !p.is_some_and(|p| p.asks));
-        let Some(vouch) = vouch.cloned() else {
+        let how = AcceptOptions::default();
+        let Some(trust) = policy.trust().cloned() else {
+            let p = st.peers.get(peer);
+            if p.is_some_and(|p| p.accepts(policy.accept_from_contacts())) {
+                drop(st);
+                return self.accept_inner(id, how).map(|_| true);
+            }
             self.emit_offer(&st, &id);
             return Ok(false);
         };
         let (me, peer) = (self.clone(), *peer);
         tokio::spawn(async move {
-            if vouch.vouches(&peer).await && me.accept_inner(id, how).is_ok() {
+            if trust.takes(&peer).await && me.accept_inner(id, how).is_ok() {
                 return;
             }
             let st = me.inner.st.lock().unwrap();
@@ -4867,9 +4879,11 @@ impl Node {
         paths: Vec<PathBuf>,
         opts: SendOptions,
     ) -> Result<TransferId> {
-        let id = self
-            .register_send(self.pending_send(peer, paths, opts))
-            .await?;
+        self.start(self.pending_send(peer, paths, opts)).await
+    }
+
+    async fn start(&self, pending: PendingSend) -> Result<TransferId> {
+        let id = self.register_send(pending).await?;
         let node = self.clone();
         tokio::spawn(async move {
             let _ = node.prepare(id).await;
@@ -4917,6 +4931,8 @@ impl Node {
         let (paths, had, anyway) = (pending.paths.clone(), pending.had, pending.anyway);
         let node = self.clone();
         let on = self.inner.drives.only(&pending.drives);
+        // What's sent once more was picked before.
+        let picked = pending.drives.is_empty();
         let drives = on.clone();
         let (paths, files, ahead) = tokio::task::spawn_blocking(move || -> Result<_> {
             let mut out = Vec::with_capacity(paths.len());
@@ -4925,7 +4941,7 @@ impl Node {
                     Ok(real) => {
                         node.note_drive(&real);
                         // Its user picked what's there now, whatever was before.
-                        let new = had.is_none() && holds(&real);
+                        let new = had.is_none() && picked && holds(&real);
                         match new && node.inner.drives.away(&real).is_some() {
                             true => _ = on.note(&real),
                             false => on.add(node.inner.drives.of(&real)),
@@ -5455,12 +5471,14 @@ impl Node {
             t.map(|t| self.dest_of(&st, &t.rec))
         });
         let dest = dest.ok_or_else(no_transfer)?;
-        // Or it was. A link leads to where that is.
-        let there = dest.exists() || dest.is_symlink() || self.inner.drives.away(&dest).is_some();
-        self.note_drive(&dest);
-        let drives = self.inner.drives.only(&self.inner.drives.of(&dest));
-        let dest = (dest, there);
-        let (id, peer) = {
+        let (there, drives) = waiting(|| {
+            // Or it was. A link leads to where that is.
+            let drives = &self.inner.drives;
+            let there = dest.exists() || dest.is_symlink() || drives.away(&dest).is_some();
+            self.note_drive(&dest);
+            (there, drives.only(&drives.of(&dest)))
+        });
+        let (id, peer, unused) = {
             let mut st = self.inner.st.lock().unwrap();
             let id = self.now(id);
             let t = st.transfers.get_mut(&id).ok_or_else(no_transfer)?;
@@ -5485,8 +5503,14 @@ impl Node {
                 // Asked again, there's more than they first said.
                 *agreed = Some(agreed.map_or((p.files, p.bytes), |_| (u64::MAX, u64::MAX)));
             }
+            // The parts before went elsewhere, and are where they belong.
+            let elsewhere = t.rec.dest_dir.as_ref().is_some_and(|was| *was != dest);
+            let unused = t.staging_dir().filter(|_| elsewhere);
+            if elsewhere {
+                (t.rec.there, t.rec.staged) = (false, None);
+            }
             t.is_on(drives);
-            t.take(files.clone(), dest, self.inner.store.as_ref());
+            t.take(files.clone(), (dest, there));
             t.touch(self.inner.store.as_ref());
             // Held from the start on a metered network, before anything is
             // asked for; the tick would only catch it up to 500 ms later.
@@ -5503,8 +5527,11 @@ impl Node {
             if let Some(why) = held {
                 st.send_pause(&peer, id, why);
             }
-            (id, peer)
+            (id, peer, unused)
         };
+        if let Some(unused) = unused {
+            let _ = waiting(|| std::fs::remove_dir_all(unused));
+        }
         // Zero-length-only transfers may already be complete, and data that
         // arrived in a sealed mailbox box needs no network.
         self.recheck(Some(id));
@@ -6597,10 +6624,10 @@ impl Node {
     /// Try one again that failed. One that wasn't wanted, or that was cancelled,
     /// is sent once more instead, as a new one: this is its number.
     pub async fn try_again(&self, id: TransferId) -> Result<TransferId> {
-        let Some((peer, paths, how)) = self.picked_for(&id)? else {
+        let Some(once_more) = self.picked_for(&id)? else {
             return self.retry(id).map(|()| id);
         };
-        let new = self.start_send(peer, paths, how).await;
+        let new = self.start(once_more).await;
         if new.is_err() {
             self.with(&self.now(id), |t| t.again = false);
         }
@@ -6611,7 +6638,7 @@ impl Node {
 
     /// What was sent with one that's over, and nobody failed at. Only for one:
     /// it takes a while to list that, and nobody wants it twice.
-    fn picked_for(&self, id: &TransferId) -> Result<Option<(PeerId, Vec<PathBuf>, SendOptions)>> {
+    fn picked_for(&self, id: &TransferId) -> Result<Option<PendingSend>> {
         let mut st = self.inner.st.lock().unwrap();
         let t = st.transfers.get_mut(&self.now(*id));
         let Some(Transfer {
@@ -6650,7 +6677,10 @@ impl Node {
             message: manifest.message.clone(),
             modules,
         };
-        Ok(Some((rec.peer, paths, how)))
+        Ok(Some(PendingSend {
+            drives: rec.drives.clone(),
+            ..self.pending_send(rec.peer, paths, how)
+        }))
     }
 
     // ----- queries ---------------------------------------------------------
@@ -7661,7 +7691,7 @@ impl Transfer {
                     t.rec.paused_reason = Some(t.is_away());
                 }
             } else if !t.rec.status.is_final() {
-                t.init_receiver(store, None);
+                t.init_receiver(Some(store), None);
                 t.checking.clear();
                 if matches!(t.rec.status, Status::Failed { .. }) {
                     t.folder = Folder::New;
@@ -7741,15 +7771,15 @@ impl Transfer {
 
     /// The chunks of a file as the offer says, or as they were saved, if they're
     /// right.
-    fn saved(&self, file: u32, store: &dyn StateStore) -> Option<Arc<Chunks>> {
+    fn saved(&self, file: u32, store: Option<&dyn StateStore>) -> Option<Arc<Chunks>> {
         let (fi, id) = (file as usize, &self.rec.id);
         if self.manifest.files.get(fi)?.is_unread() {
             return None;
         }
-        let saved = || store.load_chunks(id, file).ok()?;
+        let saved = || store?.load_chunks(id, file).ok()?;
         // Version 0.2 saved those of version 2 as hashes only.
         let old = || {
-            let hashes = store.load_hashes(id, file).ok()??;
+            let hashes = store?.load_hashes(id, file).ok()??;
             let equal = self.manifest.version == PROTOCOL_VERSION;
             let list = equal.then(|| self.manifest.equal(fi, 0, hashes));
             list?.map(Chunks::new)
@@ -7769,7 +7799,7 @@ impl Transfer {
     fn chunks(&mut self, file: u32, store: &dyn StateStore) -> Option<Arc<Chunks>> {
         let fi = file as usize;
         if self.chunks.get(fi)?.is_none() {
-            self.chunks[fi] = self.saved(file, store);
+            self.chunks[fi] = self.saved(file, Some(store));
         }
         self.chunks[fi].clone()
     }
@@ -7813,7 +7843,7 @@ impl Transfer {
         self.uncheck();
         self.inflight.clear();
         self.writing.clear();
-        self.init_receiver(store, Some(found));
+        self.init_receiver(Some(store), Some(found));
         self.staging.made.store(found.folder, Ordering::SeqCst);
         self.is_staged();
         self.folder = Folder::There;
@@ -7966,7 +7996,7 @@ impl Transfer {
         format!("What had arrived in {dir} isn't there right now (a removed drive?). Paused: it goes on by itself once that's back. Resume to {resume}.")
     }
 
-    fn init_receiver(&mut self, store: &dyn StateStore, found: Option<&Found>) {
+    fn init_receiver(&mut self, store: Option<&dyn StateStore>, found: Option<&Found>) {
         self.open = None;
         self.have_at.clear();
         self.unreported.clear();
@@ -7986,7 +8016,7 @@ impl Transfer {
             let count = chunks.as_ref().map_or(0, |c| c.count());
             // Without a list nobody could check what's there now.
             let bitmap = chunks.as_ref().and_then(|_| {
-                let saved = store.load_bitmap(&self.rec.id, f, count);
+                let saved = store?.load_bitmap(&self.rec.id, f, count);
                 saved.ok().flatten()
             });
             // The staging file vanished (user deleted it?): start over.
@@ -9132,14 +9162,15 @@ impl Transfer {
 
     /// The user wants these files, in this folder.
     /// Whether that's there.
-    fn take(&mut self, files: Vec<u32>, (dest, there): (PathBuf, bool), store: &dyn StateStore) {
+    fn take(&mut self, files: Vec<u32>, (dest, there): (PathBuf, bool)) {
         self.rec.dest_dir = Some(dest);
         self.rec.accepted = files;
         self.rec.status = Status::Active;
         self.rec.there |= there;
         // A folder for it may be made from now on, and a crash follow.
         self.rec.staged = self.rec.staged.filter(|staged| *staged);
-        self.init_receiver(store, None);
+        // Nothing of it is saved yet.
+        self.init_receiver(None, None);
     }
 
     fn retry(&mut self) {

@@ -7,7 +7,6 @@ import type {
   ActivitySnapshot,
   AppConfig,
   Module,
-  Who,
   ModuleOffer,
   ModuleWords,
   CodeWithQr,
@@ -15,6 +14,7 @@ import type {
   IdentitiesListResponse,
   FilePriority,
   IdentityInfo,
+  Known,
   PeerEntry,
   RateLimits,
   PeerRecord,
@@ -109,7 +109,9 @@ export const api = {
   previewOfferPaths: (destDir: string, relPaths: string[]) =>
     call<string[]>('preview_offer_paths', { destDir, relPaths }),
   callExt,
-  peopleList: () => callExt<Who>('people.list'),
+  /** Add who a link is from that was opened: anyone may have put it there. */
+  openLink: (uri: string) => callExt<{ peer: string }>('link.open', { uri }),
+  peopleList: () => callExt<Known[]>('people.list'),
   /** They're one person, reached the first way. */
   peopleJoin: (ways: string[]) => callExt<true>('people.join', { ways }),
   /** This one is someone else. */

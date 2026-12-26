@@ -348,12 +348,13 @@ export interface ModuleOffered extends Pick<Module, 'id' | 'name' | 'version' | 
 /** What the names in a `Module` mean (`module.interface`). */
 export type ModuleWords = Record<'types' | 'capabilities' | 'needs', { name: string; says: string }[]>;
 
-/** Which ways to reach people belong together (`people.list`). */
-export interface Who {
-  /** Each is one person: the first way is the one to use. */
-  people: string[][];
-  /** Files from these are taken without asking. */
-  accept: string[];
+/** Someone who can be sent to, as the service has them (`people.list`). */
+export interface Known {
+  name?: string;
+  /** Their files are taken without asking, from the ways that are `sure`. */
+  accepts: boolean;
+  /** All that lead to them: the first is the one to use. */
+  ways: { to: string; name?: string; sure: boolean }[];
 }
 
 /** Anyone the user can send to, whatever network reaches them. */
@@ -368,8 +369,9 @@ export interface Person {
   peer?: PeerEntry;
   record?: PeerRecord;
   module?: ModulePerson & { of: Module };
-  /** Their files are taken without asking. */
+  /** Their files are taken without asking, where it's `sure` that it's them. */
   accepts?: boolean;
+  sure?: boolean;
   /** Set if there are several ways to reach them. The rest is about the first,
    * which is used unless the user says otherwise. */
   ways?: Person[];

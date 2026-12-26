@@ -5,7 +5,7 @@
   import ContactSheet from './ContactSheet.svelte';
   import Sheet from './Sheet.svelte';
   import { api } from '../lib/api';
-  import { namesake, networks } from '../lib/people';
+  import { nameOf, networks } from '../lib/people';
   import type { Person } from '../lib/types';
 
   export let person: Person;
@@ -40,9 +40,9 @@
     change(async () => {
       const all = [...ways, ...(p.ways ?? [p])];
       await api.peopleJoin(all.map((w) => w.way));
-      const { name, peer } = namesake(all);
-      const device = peer ?? all.find((w) => w.peer)?.peer;
-      if (name !== person.name && device?.peer) await api.updatePeer({ peer: device.peer, name: person.name });
+      const now = (await api.peopleList()).find((k) => k.ways.some((w) => w.to === person.way));
+      const peer = nameOf(all);
+      if (peer && now?.name !== person.name) await api.updatePeer({ peer, name: person.name });
     });
 </script>
 
@@ -69,6 +69,7 @@
       {onSend}
       {onNotify}
       {onClose}
+      among={ways}
       onBack={one && (() => (opened = null))}
       onOpen={(w) => (opened = w.way)}
       onUse={(w) => join([w, ...ways.filter((o) => o !== w)])}

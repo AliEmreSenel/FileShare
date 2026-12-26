@@ -7,7 +7,7 @@ use fileshare_core::{
     store::{PeerEntry, Status},
     wire::Role,
 };
-use fileshare_ipc::StatusResult;
+use fileshare_ipc::{Known, StatusResult, Way};
 use qrcode::{render::unicode, QrCode};
 use std::path::Path;
 
@@ -516,6 +516,21 @@ fn resolved_destination(f: &FileSummary, base_dest: Option<&Path>) -> String {
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| f.path.clone())
+}
+
+/// Someone with every way to reach them, the one that's used first.
+pub fn format_person(p: &Known) -> String {
+    let way = |w: &Way| {
+        let name = w.name.as_ref().map(|n| format!("{n}  "));
+        let auto = if p.accepts && w.sure {
+            "  [auto-accept]"
+        } else {
+            ""
+        };
+        format!("{}{}{auto}", name.unwrap_or_default(), w.to)
+    };
+    let ways: Vec<_> = p.ways.iter().map(way).collect();
+    ways.join("\n    or: ")
 }
 
 pub fn format_peers(peers: &[PeerEntry]) -> String {

@@ -31,7 +31,7 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | `cancel` | `{id, reason?}` | `true` |
 | `remove` | `{id}` | `true` |
 | `peers.list` | – | `[PeerEntry]` (includes blocked devices, `blocked: true`) |
-| `peers.update` | `{peer, name?, verified?, auto_accept?, dest_dir?, preferred_identity?, limits?}` | `true`. `auto_accept: true` needs a verified device (`InvalidParams` otherwise); `verified: false` also turns auto-accept off. In `peers.list` it's how it is, also because of `node.accept_from_contacts`; what's set here counts more than that |
+| `peers.update` | `{peer, name?, verified?, auto_accept?, asks?, dest_dir?, preferred_identity?, limits?}` | `true`. `auto_accept: true` needs a verified device (`InvalidParams` otherwise), `asks` is never to accept without asking; `verified: false` turns the one off and the other on. Both are what was said about this device alone: [`people.list`](#people) tells whose files are taken in the end, and `people.accept` changes that |
 | `peers.add` | `{peer, addresses: [addr], name?}` | `true` |
 | `peers.remove` | `{peer}` | `true`; forgets the device, its name, trust and settings (it can reach us again as a new device) |
 | `peers.block` | `{peer, blocked?}` (default `true`) | `true`; a blocked device can't connect, send offers or mailbox deliveries; blocking drops its trust and auto-accept and closes its sessions |
@@ -41,6 +41,7 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | `code.revoke` | `{code}` | `true`; withdraws an unused code |
 | `qr.mine` | – | `{uri}`: `fileshare://peer/<peer id>?a=<addr>&a=...&n=<name>` |
 | `qr.import` | `{uri}` | `{peer}` (pins the key as verified) |
+| `link.open` | `{uri}` | `{peer}`; as `qr.import`, for a link that was opened: anyone may have put it there, so who isn't verified already isn't then either |
 | `config.get` / `config.set` | `{key?, value?}` | config object. `mailbox.enabled`, `node.accept_from_contacts`, `bluetooth.receive`, `discovery.bluetooth` and the `node` limits apply at once; most others at the next start |
 | `shutdown` | – | `true` |
 
@@ -97,14 +98,21 @@ what `send` takes: a peer id, or a module's `to`.
 
 | method | params | result |
 | --- | --- | --- |
-| `people.list` | – | `{people: [[way]], names: {way: name}, accept: [way]}`: everyone who can be sent to now, each with all ways to them. The first is the one to use. `accept` are those whose files are taken without asking |
+| `people.list` | – | `[{name?, accepts, ways: [{to, name?, sure}]}]`: everyone who can be sent to now, with all ways to them. The first is the one to use. If they're `accepts`, files that come by a way that's `sure` are taken without asking |
 | `people.join` | `{ways: [way]}` | `true`; they're one person, with everything that leads to the same as any of them, and reached the first way. With one of someone's ways it's the one to use from now on |
-| `people.split` | `{way}` | `true`; it's a person of its own, whatever a module says |
-| `people.accept` | `{way, accept}` | `true`; take their files without asking, or ask. For a device it's `auto_accept` of `peers.update` |
+| `people.split` | `{way}` | `true`; it's a person of its own, whatever a module says, and isn't sure for the other one's sake |
+| `people.accept` | `{way, accept}` | `true`; take their files without asking, or ask. It's for the person, with all ways to them |
 
-With `node.accept_from_contacts` all contacts' files are taken without asking,
-except from those with whom that's switched off: verified devices', modules'
-contacts', and their devices'.
+Someone `accepts` who was said so of, or anyone with `node.accept_from_contacts`,
+unless it's switched off for any way to them. A way is `sure` that's a verified
+device, a contact of a module that may `receive`, or a device that such a contact of
+the same person has in `peers`. It isn't for that last reason if someone else's
+contact has it there too, of whom it's switched off.
+
+Who is known by a device that runs FileShare is still reached there when a module
+names it: another way comes first once the user says so (`people.join`). A person
+goes by the name the user gave to one of their devices, or else a module's. All
+transfers have it as `peer_name`, and `send` takes it as `to` if it's only one's.
 
 ## Identities and accounts
 

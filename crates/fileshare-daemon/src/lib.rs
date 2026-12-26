@@ -21,8 +21,12 @@ use crate::{
     identities::IdentityManager,
     module::{Module, Setup},
 };
-use fileshare_core::{engine::NodeBuilder, store::FsStore};
+use fileshare_core::{
+    engine::{NodeBuilder, SharedPolicy},
+    store::FsStore,
+};
 use fileshare_ipc::{
+    embedded::ConfigHandler,
     endpoint::default_endpoint_with_state,
     lock::{self, InstanceLock},
     Backend, EmbeddedBackend, Endpoint,
@@ -272,12 +276,11 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
     let people = Arc::new(people);
     setup.methods("people.", people.clone());
     module_host::host(&mut setup, opts.bundled_modules.clone(), people.clone());
+    // For all identities, and there before anyone can offer something.
+    let policy = SharedPolicy::new(node_cfg.limits, node_cfg.pause_on_metered);
+    policy.set_trust(people.clone());
     let builder = NodeBuilder::new(identity, node_cfg).store(Arc::new(store));
-    let (node, tasks) = setup.start(builder).await?;
-    // For all identities.
-    let policy = node.policy();
-    policy.set_accept_from_contacts(cfg_shared.read().unwrap().node.accept_from_contacts);
-    policy.set_vouch(people);
+    let (node, tasks) = setup.start(builder.policy(Arc::new(policy))).await?;
     tracing::info!(
         peer_id = %node.peer_id(),
         fingerprint = %node.peer_id().fingerprint(),
@@ -303,6 +306,9 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
             .with_node(node.clone())
             .with_others(id_mgr.clone()),
     );
+    if people.lost {
+        ConfigHandler::set(&*cfg_handler, "node.accept_from_contacts", false.into())?;
+    }
 
     let mut embedded = EmbeddedBackend::new(node.clone())
         .with_discovery(setup.discovery_set())
@@ -311,6 +317,7 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
         .with_method_handler("identities.", id_mgr.clone())
         .with_version(env!("CARGO_PKG_VERSION"))
         .with_folder(state_dir.clone())
+        .with_who(people.clone())
         .with_shutdown_hook(move || {
             let _ = shut_tx_ipc.send(true);
         });
@@ -325,6 +332,8 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
     let backend = Arc::new(embedded);
     let up: Arc<dyn Backend> = backend.clone();
     let _ = setup.backend.set(Arc::downgrade(&up));
+    // What's told from now on has the names the user knows.
+    tokio::spawn(async move { people.everyone(true).await.map(drop) });
     Ok(Started {
         backend,
         node,

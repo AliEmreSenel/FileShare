@@ -176,6 +176,7 @@ async fn full_transfer_and_methods_over_ipc() {
         dest_dir: None,
         preferred_identity: None,
         limits: None,
+        asks: None,
     })
     .await
     .unwrap();
@@ -493,6 +494,7 @@ async fn transfer_controls_over_ipc() {
             upload: Some(64_000),
             download: None,
         }),
+        asks: None,
     })
     .await
     .unwrap();

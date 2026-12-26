@@ -6,7 +6,7 @@
   import ModuleActions from './ModuleActions.svelte';
   import { api } from '../lib/api';
   import { formatLimit, LIMIT_PRESETS, splitSasWords } from '../lib/format';
-  import { namesake, networks, wayLabel } from '../lib/people';
+  import { nameOf, networks, wayLabel } from '../lib/people';
   import type { IdentityInfo, Person, RateLimits } from '../lib/types';
 
   export let person: Person;
@@ -15,6 +15,8 @@
   export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
   export let onClose: () => void;
   export let onBack: (() => void) | null = null;
+  /** All ways to them, if `person` is only one of those. */
+  export let among: Person[] = [];
   /** Show one of the ways to reach them. */
   export let onOpen: (way: Person) => void = () => {};
   /** From now on they're reached this way. */
@@ -33,7 +35,9 @@
   $: ways = person.ways ?? [person];
   $: peerId = person.ways ? null : (person.peer?.peer ?? null);
   /** Only devices can be given a name. */
-  $: renamed = (namesake(ways).peer ?? ways.find((w) => w.peer)?.peer)?.peer ?? null;
+  $: renamed = nameOf(ways);
+  /** What this is about, where it isn't about all of them. */
+  $: label = among.length > 1 && !person.ways ? wayLabel(person, among) : person.name;
   // It may change while this is open, on their device too. What the user writes
   // here stays.
   let known = name;
@@ -73,15 +77,12 @@
     }
   }
 
-  /** Whose files can be taken without asking: who's sure to be them. */
-  $: sure = ways.filter((w) => w.module?.contact || (w.peer && w.verified));
-  /** A module says that it's theirs: it goes with that. */
-  const vouched = (d: Person, ways: Person[]) => ways.some((w) => w.module?.contact && w.module.peers.includes(d.way));
-  $: unsure = ways.filter((w) => !sure.includes(w) && !vouched(w, ways));
+  /** From where files aren't taken without asking, whatever is said here. */
+  $: unsure = ways.filter((w) => !w.sure);
 
   async function setAccept(on: boolean) {
     try {
-      for (const w of sure) await api.peopleAccept(w.way, on);
+      await api.peopleAccept(person.way, on);
       await onChanged();
     } catch (e) {
       refused++;
@@ -129,7 +130,7 @@
       // Or saving it would bring them back.
       name = person.name;
       await onChanged();
-      if (block) onNotify('info', `Blocked ${person.name}. Unblock in Settings.`);
+      if (block) onNotify('info', `Blocked ${label}. Unblock in Settings.`);
       onClose();
     } catch (e) {
       onNotify('error', String(e));
@@ -170,11 +171,11 @@
           <label class="way">
             <input type="radio" name="way" checked={i === 0} onchange={() => onUse(w)} />
             <span class="cell-main">
-              <span class="cell-title">{wayLabel(w)}</span>
+              <span class="cell-title">{wayLabel(w, ways)}</span>
               <span class="cell-sub">{[i === 0 && 'Your files go here', w.online && 'online'].filter(Boolean).join(', ')}</span>
             </span>
           </label>
-          <button type="button" class="icon-btn" aria-label="About {wayLabel(w)}" onclick={() => onOpen(w)}>
+          <button type="button" class="icon-btn" aria-label="About {wayLabel(w, ways)}" onclick={() => onOpen(w)}>
             <Icon name="more" size={18} />
           </button>
         </div>
@@ -197,16 +198,17 @@
   {/if}
 
   {#key refused}
-  {#if sure.length + ways.filter((w) => w.peer).length > 0}
+    {#if !onBack || (peerId && identities.length > 1)}
     <div class="group" style="margin-top:16px">
+      {#if !onBack}
       <label class="cell">
         <span class="cell-main">
           <span class="cell-title">Accept files automatically</span>
           <span class="cell-sub">
-            {#if sure.length === 0 && !person.accepts}
-              Only for verified devices: do the safety check first
+            {#if unsure.length === ways.length}
+              {person.module ? `Not possible through ${networks(person)}` : 'Only for verified devices: do the safety check first'}
             {:else if unsure.length > 0}
-              Not from {unsure.map(wayLabel).join(', ')}: do the safety check first
+              Not from {unsure.map((w) => wayLabel(w, ways)).join(', ')}, which isn’t verified
             {:else}
               Skip the question when {person.name} sends
             {/if}
@@ -215,13 +217,14 @@
         <span class="switch">
           <input
             type="checkbox"
-            disabled={sure.length === 0}
-            checked={ways.some((w) => w.accepts) && sure.every((w) => w.accepts)}
+            disabled={unsure.length === ways.length}
+            checked={ways[0].accepts && unsure.length < ways.length}
             onchange={(e) => setAccept(e.currentTarget.checked)}
           />
           <span></span>
         </span>
       </label>
+      {/if}
       {#if peerId && identities.length > 1}
         <label class="cell">
           <span class="cell-main">
@@ -245,7 +248,7 @@
         </label>
       {/if}
     </div>
-  {/if}
+    {/if}
   {/key}
 
   {#if peerId}
@@ -283,7 +286,7 @@
         <button type="button" class="cell" onclick={onSplit}>
           <span class="cell-main">
             <span class="cell-title">Not the same person</span>
-            <span class="cell-sub">Show {wayLabel(person)} on its own</span>
+            <span class="cell-sub">Show {label} on its own</span>
           </span>
         </button>
       {/if}
@@ -303,7 +306,7 @@
     {#if confirmRemove}
       <div class="cell confirm">
         <span class="cell-main">
-          <span class="cell-title">Remove {person.name}?</span>
+          <span class="cell-title">Remove {label}?</span>
           {#if peerId}
             <span class="cell-sub">Removed, they can still reach you as a new device. Blocked, they can't connect or send, and what's still going on with them ends.</span>
           {/if}
@@ -316,7 +319,7 @@
       </div>
     {:else}
       <button type="button" class="cell danger-text" onclick={() => (confirmRemove = true)}>
-        Remove contact
+        {among.length > 1 ? 'Remove this device' : 'Remove contact'}
       </button>
     {/if}
   </div>
