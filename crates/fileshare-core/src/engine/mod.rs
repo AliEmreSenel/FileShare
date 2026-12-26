@@ -507,7 +507,7 @@ struct Left {
 impl std::fmt::Debug for Left {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let again = self.cancelled || self.recent;
-        write!(f, "{} {again} {}", self.dirs.len(), self.forget)
+        write!(f, "{} {} {again} {}", self.id, self.dirs.len(), self.forget)
     }
 }
 
@@ -2880,7 +2880,7 @@ impl Node {
             None => return,
         };
         let peer = ctx.peer;
-        self.apart(("list", nth, file), move |node, (_, nth, file)| {
+        self.apart(("list", id, nth, file), move |node, (_, id, nth, file)| {
             let Some(all) = node.keep_list(&id, file, all, is_right) else {
                 return;
             };
@@ -3449,7 +3449,7 @@ impl Node {
     /// Receiver: go on if the folder it's for is there again, or if the user
     /// doesn't want to wait for it.
     fn look_for(&self, id: TransferId) {
-        self.apart("look", move |node, _| {
+        self.apart(("look", id), move |node, (_, id)| {
             let of = node.with(&id, |t| {
                 let without = t.folder == Folder::Without;
                 let at = (t.staging_dir()?, t.nth(), t.placed());
@@ -3464,7 +3464,7 @@ impl Node {
                 drives.forget(&dir);
                 node.forget_drive(&dir);
             }
-            node.then(("found", found), move |node, (_, found)| {
+            node.then(("found", id, found), move |node, (_, id, found)| {
                 let store = node.inner.store.as_ref();
                 let how = node.with(&id, |t| (t.rec.peer, t.back(found, store)));
                 match how {
@@ -3749,14 +3749,14 @@ impl Node {
         }
         // There is one: nothing more is read while there isn't.
         let slot = ctx.writes.clone().try_acquire_owned();
-        self.apart(("write", expected), move |node, (_, expected)| {
+        self.apart(("write", id, expected), move |node, (_, id, expected)| {
             let mut rest = &data[..];
             let write = |(file, len, expected)| {
                 let chunk = rest.split_off(..len).unwrap_or_default();
                 (file, node.write(expected, chunk))
             };
             let wrote: Vec<_> = expected.into_iter().map(write).collect();
-            node.then(("wrote", wrote), move |node, (_, wrote)| {
+            node.then(("wrote", id, wrote), move |node, (.., wrote)| {
                 done(node, wrote);
                 drop(slot);
             });
@@ -3835,11 +3835,11 @@ impl Node {
 
     /// Make sure that what's here stays, and save which chunks that is.
     fn save_chunks(&self, id: TransferId, all: bool) {
-        self.apart(("save", all), move |node, (_, all)| {
+        self.apart(("save", id, all), move |node, (_, id, all)| {
             let every = node.inner.cfg.flush_every;
             let unsaved = node.with(&id, |t| t.take_unsaved(all, every)).flatten();
             let kept = unsaved.and_then(|all| node.make_safe(&id, all));
-            node.then(("saved", kept), move |node, (_, kept)| {
+            node.then(("saved", id, kept), move |node, (_, id, kept)| {
                 if let Some(kept) = kept {
                     node.kept(&id, kept, true);
                 }
@@ -4447,7 +4447,7 @@ impl Node {
         let peer = *peer;
         seeks.iter().for_each(|id| self.seek(id));
         for (id, copies) in copies {
-            self.apart(("copy", copies), move |node, (_, copies)| {
+            self.apart(("copy", id, copies), move |node, (_, id, copies)| {
                 for copy in copies {
                     node.copy(&id, copy);
                 }
@@ -5721,33 +5721,36 @@ impl Node {
     /// Make sure that what was written of the files that are all here stays,
     /// and then give those their place. Not all are open at once: some systems
     /// allow only 256.
-    fn secure(&self, id: TransferId, from: Option<u32>, mut whole: Vec<u32>) {
-        self.apart(("finish", from), move |node, (_, from)| {
-            let ready = node.with(&id, |t| {
-                if from.is_none() && std::mem::replace(&mut t.finishing, true) {
-                    // There may be one more since that looked: with the next
-                    // tick.
-                    t.ready = t.ready.max(1);
-                    return None;
-                }
-                Some(t.take_ready(from))
-            });
-            let Some(ready) = ready.flatten() else {
-                return;
-            };
-            let last = ready.last().map(|of| of.file);
-            let more = ready.len() == FINISH_TOGETHER;
-            let Some(kept) = node.make_safe(&id, ready) else {
-                return;
-            };
-            node.then(("kept", kept), move |node, (_, kept)| {
-                whole.extend(node.kept(&id, kept, false));
-                match more {
-                    true => node.secure(id, last, whole),
-                    false => node.give_places(id, whole),
-                }
-            });
-        });
+    fn secure(&self, id: TransferId, from: Option<u32>, whole: Vec<u32>) {
+        self.apart(
+            ("finish", id, from, whole),
+            move |node, (_, id, from, mut whole)| {
+                let ready = node.with(&id, |t| {
+                    if from.is_none() && std::mem::replace(&mut t.finishing, true) {
+                        // There may be one more since that looked: with the next
+                        // tick.
+                        t.ready = t.ready.max(1);
+                        return None;
+                    }
+                    Some(t.take_ready(from))
+                });
+                let Some(ready) = ready.flatten() else {
+                    return;
+                };
+                let last = ready.last().map(|of| of.file);
+                let more = ready.len() == FINISH_TOGETHER;
+                let Some(kept) = node.make_safe(&id, ready) else {
+                    return;
+                };
+                node.then(("kept", id, kept), move |node, (_, id, kept)| {
+                    whole.extend(node.kept(&id, kept, false));
+                    match more {
+                        true => node.secure(id, last, whole),
+                        false => node.give_places(id, whole),
+                    }
+                });
+            },
+        );
     }
 
     /// Move these to where they belong. The disk may take its time for that:
@@ -5777,43 +5780,49 @@ impl Node {
         let Some(((moves, stop), staging)) = noted else {
             return;
         };
-        self.then(("move", moves, stop), move |node, (_, moves, stop)| {
-            let writing = node.inner.writing.read().unwrap();
-            if node.is_shut_down() {
-                return;
-            }
-            let over = || staging.over.load(Ordering::SeqCst) || node.is_shut_down();
-            let moved = moves.into_iter().map(|m| {
-                let mut there = match over() {
-                    true => Ok(false),
-                    false => match m.to.fill(&m.from, &over) {
-                        Err(_) if over() => Ok(false),
-                        Err(e) => Err(aside::if_its_folder(e, &m.from, m.to.path())),
-                        Ok(there) => Ok(there.is_some()),
+        self.then(
+            ("move", id, moves, stop),
+            move |node, (_, id, moves, stop)| {
+                let writing = node.inner.writing.read().unwrap();
+                if node.is_shut_down() {
+                    return;
+                }
+                let over = || staging.over.load(Ordering::SeqCst) || node.is_shut_down();
+                let moved = moves.into_iter().map(|m| {
+                    let mut there = match over() {
+                        true => Ok(false),
+                        false => match m.to.fill(&m.from, &over) {
+                            Err(_) if over() => Ok(false),
+                            Err(e) => Err(aside::if_its_folder(e, &m.from, m.to.path())),
+                            Ok(there) => Ok(there.is_some()),
+                        },
+                    };
+                    // To another disk that takes a while. Only what nobody wants any
+                    // more: at the end of FileShare it's noted as being there.
+                    let cancelled = staging.over.load(Ordering::SeqCst);
+                    if matches!(there, Ok(true)) && cancelled {
+                        let _ = std::fs::remove_file(m.to.path());
+                        there = Ok(false);
+                    }
+                    if let Ok(true) = there {
+                        fsio::apply_metadata(m.to.path(), m.mode, m.mtime);
+                    }
+                    (m.file, m.to, there)
+                });
+                let moved: Vec<Moved> = moved.collect();
+                // Before it's said that they're there.
+                let dirs = moved.iter().filter_map(|(_, to, _)| to.path().parent());
+                let dirs = Vec::from_iter(HashSet::<_>::from_iter(dirs));
+                fsio::at_once(&dirs, |dir| fsio::sync_dir(dir));
+                drop(writing);
+                node.then(
+                    ("moved", id, moved, stop),
+                    move |node, (_, id, moved, stop)| {
+                        node.moved(id, moved, stop);
                     },
-                };
-                // To another disk that takes a while. Only what nobody wants any
-                // more: at the end of FileShare it's noted as being there.
-                let cancelled = staging.over.load(Ordering::SeqCst);
-                if matches!(there, Ok(true)) && cancelled {
-                    let _ = std::fs::remove_file(m.to.path());
-                    there = Ok(false);
-                }
-                if let Ok(true) = there {
-                    fsio::apply_metadata(m.to.path(), m.mode, m.mtime);
-                }
-                (m.file, m.to, there)
-            });
-            let moved: Vec<Moved> = moved.collect();
-            // Before it's said that they're there.
-            let dirs = moved.iter().filter_map(|(_, to, _)| to.path().parent());
-            let dirs = Vec::from_iter(HashSet::<_>::from_iter(dirs));
-            fsio::at_once(&dirs, |dir| fsio::sync_dir(dir));
-            drop(writing);
-            node.then(("moved", moved, stop), move |node, (_, moved, stop)| {
-                node.moved(id, moved, stop);
-            });
-        });
+                );
+            },
+        );
     }
 
     fn moved(&self, id: TransferId, moved: Vec<Moved>, stop: Option<Stop>) {
@@ -6333,7 +6342,7 @@ impl Node {
     /// Read these, one after the other, and then look for what else is here of
     /// the transfers in `open`.
     fn check(&self, jobs: VecDeque<Check>, open: Vec<TransferId>) {
-        self.apart(("check", jobs), move |node, (_, mut jobs)| {
+        self.apart(("check", jobs, open), move |node, (_, mut jobs, open)| {
             let Some(job) = jobs.pop_front() else {
                 for id in &open {
                     node.fill_from_sealed(id);
@@ -6347,10 +6356,13 @@ impl Node {
                 true => Err(std::io::ErrorKind::Interrupted.into()),
                 false => node.read_again(&job),
             };
-            node.then(("checked", job, bad), move |node, (_, job, bad)| {
-                node.checked(&job, bad);
-                node.check(jobs, open);
-            });
+            node.then(
+                ("checked", job, bad, jobs),
+                move |node, (_, job, bad, jobs)| {
+                    node.checked(&job, bad);
+                    node.check(jobs, open);
+                },
+            );
         });
     }
 
@@ -7309,7 +7321,11 @@ struct Check {
 impl std::fmt::Debug for Check {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let (n, with) = (self.chunks.len(), Arc::as_ptr(&self.with));
-        write!(f, "{n} of {} {} for {with:?}", self.file, self.anyway)
+        write!(
+            f,
+            "{n} of {} {} for {with:?} {}",
+            self.file, self.anyway, self.id
+        )
     }
 }
 

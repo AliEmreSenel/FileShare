@@ -56,12 +56,17 @@ impl Saved {
 struct Sends {
     parts: bool,
     together: bool,
+    /// What has happened already. What's far from the start isn't come across
+    /// for a long time otherwise.
+    after: &'static [Do],
 }
 
 impl std::convert::From<bool> for Sends {
     fn from(parts: bool) -> Self {
-        let together = false;
-        Self { parts, together }
+        Self {
+            parts,
+            ..Default::default()
+        }
     }
 }
 
@@ -741,6 +746,28 @@ impl Device {
         }
     }
 
+    /// A chunk counts as here, but something else is in its place.
+    fn lacks(&self, id: &TransferId) -> bool {
+        let st = self.node.inner.st.lock().unwrap();
+        let t = st.transfers.get(id).filter(|_| !self.off);
+        t.is_some_and(|t| {
+            let mut files = t.files.iter().enumerate();
+            files.any(|(f, file)| {
+                let there = t.part_path(f as u32).and_then(|at| std::fs::read(at).ok());
+                let (Some(file), Some(there)) = (file, there) else {
+                    return false;
+                };
+                let mut here = file.bitmap.ones();
+                here.any(|n| {
+                    t.span(f, n).is_some_and(|s| {
+                        let is = there.get(s.at as usize..s.at as usize + s.len as usize);
+                        is.is_none_or(|is| manifest::chunk_hash(is) != s.hash)
+                    })
+                })
+            })
+        })
+    }
+
     fn has_first(&self, sent: &[usize]) -> bool {
         let first = std::fs::read(self.dir.join("got/0"));
         first.is_ok_and(|is| is == content(0, sent[0]))
@@ -811,7 +838,12 @@ impl Device {
         let mail = self.node.sealed_path(id).exists();
         let mail = (mail, st.ended.contains(id));
         out += &format!(" over {over:?} links {links:?} next {ready:?} mail {mail:?}");
-        out += &format!(" busy {:?} left {:?}", self.busy(), st.left);
+        // Whose they are too: one for the last part does nothing to the next.
+        let mut busy = format!(" busy {:?} left {:?}", self.busy(), st.left);
+        for n in 0..4 {
+            busy = busy.replace(&Part::id(*id, n).to_string(), &n.to_string());
+        }
+        out += &busy;
         let cuts = st.peers.values().filter(|p| !p.cuts).count();
         let saved = self.store.0.lock().unwrap();
         out += &format!(
@@ -1593,7 +1625,7 @@ impl World {
         self.restart();
     }
 
-    /// As it was when the files were just sent.
+    /// As it was when the files were just sent, or after what comes first.
     fn restart(&mut self) {
         // Nothing of what came before goes on.
         self.ends(From);
@@ -1632,6 +1664,10 @@ impl World {
         if self.fails {
             disk::put(&self.to.dir);
         }
+        for what in self.sends.after {
+            self.act(Step(*what, None));
+        }
+        self.did.clear();
     }
 
     /// The last of the files to send.
@@ -1775,6 +1811,8 @@ impl World {
             wanted: self.from.wants(&self.id) || self.to.wants(&self.id),
             due: self.from.due(),
             got: self.got,
+            // A disk may lose what was there.
+            lacks: !self.fails && self.to.lacks(&self.id),
             shown: [&self.from, &self.to].map(|d| match d.off {
                 true => Shows::Right,
                 false => d.app.compare(&d.node).0,
@@ -2343,6 +2381,8 @@ struct Seen {
     waits: bool,
     /// The receiver waits for the user, who has seen to it already.
     stuck: bool,
+    /// The receiver counts a chunk that is not there.
+    lacks: bool,
     /// The first file isn't there, and only the last one is in trouble.
     held_up: bool,
     /// The sender doesn't know of all that has arrived.
@@ -2379,6 +2419,7 @@ fn always(s: &Seen) -> std::result::Result<(), &'static str> {
         "an app shows something that isn't so",
     )?;
     is(!s.got.wrong, "something came that wasn't sent, or twice")?;
+    is(!s.lacks, "a chunk counts as here that isn't")?;
     is(!s.given_up, "a file was given up on, and nobody was asked")?;
     is(
         ghost.asked
@@ -2716,8 +2757,8 @@ fn explore_parts(sizes: &[usize], what: &[Do]) {
 /// With all that's asked for at once in one message.
 fn explore_together(sizes: &[usize], what: &[Do]) {
     let sends = Sends {
-        parts: false,
         together: true,
+        ..Default::default()
     };
     explore_over(false, sends, sizes, what);
 }
@@ -3694,7 +3735,24 @@ fn the_same_twice() {
 #[ignore = "see formal/check.sh"]
 fn parts_on_a_bad_disk() {
     use Do::*;
-    explore_parts(&[LARGE, LARGE], &[Accept, Disk(0), First]);
+    // A piece of the first waits for the disk, as the rest of it is gone, and
+    // then one of the second waits too.
+    const F: Do = Hear(0, From);
+    const T: Do = Hear(0, To);
+    const D: Do = Disk(0);
+    let first = [Join(0), F, Accept, D, D, D, D, D, F, T, T, T, F, D, D, T, F];
+    const W: Do = Wait;
+    let gone = [Lose(0), First, Join(0), F, F, T, T, T, F, T, Prepare];
+    let next = [W, T, F, T, W, F, T, F, T, T];
+    let second = [F, Disk(1), D, D, D, F, T, F, T, T, T, F];
+    let after = [&first[..], &gone, &next, &second].concat().leak();
+    let parts = true;
+    let sends = Sends {
+        parts,
+        after,
+        ..Default::default()
+    };
+    explore_over(false, sends, &[LARGE, SMALL], &[Accept, Disk(0), First]);
     explore_parts(&[SMALL, SMALL], &[Accept, DiskFails, Resume(To)]);
     explore_parts(&[SMALL, SMALL], &[Accept, PowerCut(To), Crash(From)]);
     explore_parts(&[SMALL, SMALL], &[Accept, Swept(true), Resume(To)]);
