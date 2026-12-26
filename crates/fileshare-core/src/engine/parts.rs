@@ -282,9 +282,8 @@ impl State {
             }
             keep
         });
-        let new = |(now, next): &(bool, PendingSend)| {
-            *now && !self.preparing.contains_key(&next.id)
-        };
+        let new =
+            |(now, next): &(bool, PendingSend)| *now && !self.preparing.contains_key(&next.id);
         let due: Vec<_> = due.into_iter().filter(new).map(|(_, next)| next).collect();
         for next in &due {
             self.preparing.insert(next.id, Prep::new(next.clone()));

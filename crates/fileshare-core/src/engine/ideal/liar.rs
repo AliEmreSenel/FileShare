@@ -624,7 +624,10 @@ impl Side {
         }
         self.me.settle();
         if act == Act::Remove {
-            assert!(!self.me.got(&FILES).partial, "parts of files are left");
+            assert!(
+                !self.me.got(&FILES, false).partial,
+                "parts of files are left"
+            );
             // What was received is the user's now, who puts it elsewhere.
             let _ = std::fs::remove_dir_all(self.dir.join("got"));
         }
@@ -698,7 +701,7 @@ impl Side {
     }
 
     fn check_got(&self, now: Option<View>) {
-        let got = self.me.got(&FILES);
+        let got = self.me.got(&FILES, false);
         assert!(!got.wrong, "something else is there");
         assert!(got.files <= self.yes, "files without a yes");
         assert!(!got.partial || self.yes > 0, "a folder without a yes");

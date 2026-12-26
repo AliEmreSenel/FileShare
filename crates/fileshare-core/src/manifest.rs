@@ -586,7 +586,9 @@ pub fn unreadable(path: &Path, e: &std::io::Error) -> String {
             format!("{name} was moved or deleted on the sending device, so it can't be sent.")
         }
         _ if in_use(e) => {
-            format!("{name} is in use by another program on the sending device, so it can't be sent.")
+            format!(
+                "{name} is in use by another program on the sending device, so it can't be sent."
+            )
         }
         _ if path.is_dir() => {
             format!("The files in {name} can't be read on the sending device, so none of them can be sent.")

@@ -99,7 +99,9 @@ impl Transfer {
             why += &format!(" Nor can {} more.", which.len() - 1);
         }
         self.aside.told = which.into_keys().collect();
-        Some(Stop::Pause(format!("{why} Paused: resume to try once more, and to go on without what still can't be.")))
+        Some(Stop::Pause(format!(
+            "{why} Paused: resume to try once more, and to go on without what still can't be."
+        )))
     }
 
     /// For the sender: what will never be there, though all of it was sent.

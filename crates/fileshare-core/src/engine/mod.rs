@@ -852,7 +852,9 @@ impl State {
                 true => t.last_word(feats),
                 false => Vec::new(),
             };
-            if t.rec.status == Status::Active && feats.has(FEAT_HAVE) {
+            // Also of one that failed: it may be tried again.
+            let tried = matches!(t.rec.status, Status::Active | Status::Failed { .. });
+            if tried && feats.has(FEAT_HAVE) {
                 said.extend(t.have());
             }
             if !t.rec.status.is_final() {
@@ -2951,7 +2953,11 @@ impl Node {
             let t = &st.transfers[id];
             let tells = |f: &&u32| t.rec.role == Role::Sender || t.rec.unplaced.contains(f);
             if let Some(s) = st.sessions(&t.rec.peer).first() {
-                for m in files.iter().filter(tells).filter_map(|f| t.unlisted(*id, *f)) {
+                for m in files
+                    .iter()
+                    .filter(tells)
+                    .filter_map(|f| t.unlisted(*id, *f))
+                {
                     s.ctl.send(m);
                 }
             }
@@ -7122,8 +7128,7 @@ impl Transfer {
         // Nobody waits for the next part for ever either.
         let lately = || crate::store::now_secs() < self.rec.updated_at + TELL_FOR;
         let waits = self.rec.role == Role::Receiver && self.rec.status == Status::PartDone;
-        going && !self.local_paused() && (!waits || lately())
-            || self.rec.notify_pending && lately()
+        going && !self.local_paused() && (!waits || lately()) || self.rec.notify_pending && lately()
     }
 
     /// How it ended, for the peer, and the ping whose answer shows that it
@@ -7140,7 +7145,11 @@ impl Transfer {
             let whole = self.rec.finished[f as usize].is_some();
             let some = self.files[f as usize].as_ref().filter(|_| !whole);
             let some = some.into_iter().flat_map(|rf| rf.bitmap.runs());
-            let runs: Vec<_> = whole.then_some((0, u32::MAX as u64)).into_iter().chain(some).collect();
+            let runs: Vec<_> = whole
+                .then_some((0, u32::MAX as u64))
+                .into_iter()
+                .chain(some)
+                .collect();
             for some in runs.chunks(MAX_RANGES) {
                 let range = |&(start, n): &(u64, u64)| ChunkRange {
                     start,

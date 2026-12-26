@@ -180,9 +180,7 @@ pub fn fill(dir: &Path) {
 
 /// It doesn't take a file with this name from now on, or does again.
 pub fn bar(dir: &Path, name: &str) {
-    on(dir, |d| {
-        d.barred = d.barred.is_none().then(|| name.into())
-    });
+    on(dir, |d| d.barred = d.barred.is_none().then(|| name.into()));
 }
 
 /// Whether it takes a file with this name.
@@ -227,10 +225,14 @@ pub fn power_cut(dir: &Path) {
     });
 }
 
+/// Nothing gets lost of a file that was deleted.
+pub fn tidy(dir: &Path) {
+    on(dir, |d| d.written.retain(|at, _| at.exists()));
+}
+
 /// What could still get lost, in words.
 pub fn state(dir: &Path) -> String {
     let state = |d: &mut Disk| {
-        d.written.retain(|at, _| at.exists());
         let barred = d.barred.as_ref().map_or("", |_| " barred");
         let bad = format!("{} {}{barred}", d.fails, d.full);
         format!(" {:?} {:?} {bad}", d.written, d.moved)
