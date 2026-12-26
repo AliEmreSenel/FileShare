@@ -107,7 +107,7 @@ goes over TURN counts towards the same quotas as other relayed bytes.
 
 Once a minute, if there's something to say, the server logs how many devices
 and relay channels there are, how much was relayed and what was refused how
-often. `/data` keeps the server's key, mailboxes and what was relayed for whom.
+often. `./data` keeps the server's key, mailboxes and what was relayed for whom.
 
 ## Settings
 
