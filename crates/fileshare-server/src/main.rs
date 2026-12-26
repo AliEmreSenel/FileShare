@@ -6,6 +6,7 @@ use axum::{
     http::{header, HeaderName, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
+    serve::ListenerExt,
     Router,
 };
 use config::ServerConfig;
@@ -196,6 +197,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = build_app(hub.clone());
 
     let listener = tokio::net::TcpListener::bind(cfg.http_bind).await?;
+    // Small messages don't wait for the last one to have arrived.
+    let listener = listener.tap_io(|tcp| drop(tcp.set_nodelay(true)));
     tracing::info!(bind = %cfg.http_bind, "HTTP/WebSocket server listening");
 
     let hub_shut = hub.clone();

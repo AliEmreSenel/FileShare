@@ -275,7 +275,8 @@ pub mod noise {
 
     const MAX_NOISE: usize = 65535;
     const TAG: usize = 16;
-    const MAX_RECORD_PLAIN: usize = MAX_NOISE - TAG - 1;
+    /// With its length before it, a whole record is two frames of a relay.
+    const MAX_RECORD_PLAIN: usize = MAX_NOISE - 1 - TAG - 1;
     const IDENTITY_CONTEXT: &[u8] = b"fileshare v2 noise identity\0";
     const CONFIRM: &[u8] = b"fileshare v2 confirm";
 
@@ -369,8 +370,9 @@ pub mod noise {
     }
 
     async fn write_rec(io: &mut Box<dyn AsyncLink>, b: &[u8]) -> Result<()> {
-        io.write_u16(b.len() as u16).await?;
-        io.write_all(b).await?;
+        // At once, as a system may send each write on its own.
+        io.write_all(&[&(b.len() as u16).to_be_bytes(), b].concat())
+            .await?;
         io.flush().await?;
         Ok(())
     }
@@ -557,7 +559,7 @@ pub mod noise {
                 io: Waited(w, false, taken.clone()),
                 ts: ts.clone(),
                 nonce: tx_nonce,
-                buf: vec![0u8; MAX_NOISE],
+                buf: vec![0u8; 2 + MAX_NOISE],
             }),
             rx: Box::new(NoiseRx {
                 io: Counted(r, received.clone()),
@@ -621,13 +623,15 @@ pub mod noise {
                 plain.clear();
                 plain.push(pieces.peek().is_some() as u8);
                 plain.extend_from_slice(piece);
+                let (len, record) = self.buf.split_at_mut(2);
                 let n = self
                     .ts
-                    .write_message(self.nonce, &plain, &mut self.buf)
+                    .write_message(self.nonce, &plain, record)
                     .map_err(|e| Error::Other(e.to_string()))?;
                 self.nonce += 1;
-                self.io.write_u16(n as u16).await?;
-                self.io.write_all(&self.buf[..n]).await?;
+                len.copy_from_slice(&(n as u16).to_be_bytes());
+                // At once: a relay sends each write on its own.
+                self.io.write_all(&self.buf[..2 + n]).await?;
             }
             self.io.flush().await?;
             Ok(())
@@ -716,6 +720,65 @@ mod tests {
 
     fn suites() -> Vec<Arc<dyn SecureSuite>> {
         vec![Arc::new(noise::NoiseXx), Arc::new(noise::NoiseXxAesGcm)]
+    }
+
+    /// Notes how long each write is.
+    struct Notes(Box<dyn AsyncLink>, Arc<std::sync::Mutex<Vec<usize>>>);
+
+    impl AsyncRead for Notes {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for Notes {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.1.lock().unwrap().push(data.len());
+            Pin::new(&mut self.0).poll_write(cx, data)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    /// A relay sends every write on its own, and some systems wait with the
+    /// second until the first has arrived.
+    #[tokio::test]
+    async fn each_message_goes_out_at_once() {
+        let (mut a, b) = pair();
+        let wrote = Arc::<std::sync::Mutex<Vec<usize>>>::default();
+        a.io = Box::new(Notes(a.io, wrote.clone()));
+        let (ia, ib) = (Identity::generate(), Identity::generate());
+        let params = HandshakeParams::default();
+        let (all, theirs) = (suites(), suites());
+        let (mut a, mut b) = tokio::try_join!(
+            connect(&all, a, &ia, &params),
+            accept(&theirs, b, &ib, |_| Ok(HandshakeParams::default())),
+        )
+        .unwrap();
+        for (len, writes) in [(0, 1), (100, 1), (65_517, 1), (65_518, 2), (200_000, 4)] {
+            wrote.lock().unwrap().clear();
+            let sent = vec![7; len];
+            a.tx.send(&sent).await.unwrap();
+            assert_eq!(b.rx.recv().await.unwrap(), sent);
+            let wrote = wrote.lock().unwrap();
+            assert_eq!(wrote.len(), writes, "{len}");
+            assert!(wrote.iter().all(|n| *n <= 65_536), "{wrote:?}");
+        }
     }
 
     #[tokio::test]

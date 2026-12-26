@@ -456,6 +456,7 @@ pub async fn serve_tls_ws_listener(
                 continue;
             }
         };
+        let _ = tcp.set_nodelay(true);
         let acceptor = acceptor.clone();
         let hub = hub.clone();
         tokio::spawn(async move {

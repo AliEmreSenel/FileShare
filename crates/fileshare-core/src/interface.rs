@@ -158,11 +158,18 @@ mod with_sockets {
         }
     }
 
-    /// Connect to `to`, over interface `from` if there is one.
+    /// Connect to `to`, over interface `from` if there is one. What's written
+    /// is sent at once.
     pub async fn connect(
         to: impl ToSocketAddrs,
         from: Option<&Interface>,
     ) -> io::Result<TcpStream> {
+        let stream = reach(to, from).await?;
+        stream.set_nodelay(true)?;
+        Ok(stream)
+    }
+
+    async fn reach(to: impl ToSocketAddrs, from: Option<&Interface>) -> io::Result<TcpStream> {
         let Some(from) = from else {
             return TcpStream::connect(to).await;
         };

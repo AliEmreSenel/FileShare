@@ -2,6 +2,7 @@
 
 use super::{files::Allowed, helper, wasm::may_reach, Modules};
 use crate::module::BackendSlot;
+use fileshare_core::engine::change::MADE;
 use fileshare_ipc::{
     module::{
         doors, read_line, serve_fileshare, Manifest, Need, Open, ProgramSays, Stream, BUFFER,
