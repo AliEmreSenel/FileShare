@@ -7,17 +7,13 @@
 Run the standard suite (uses Tokio's paused virtual time; most suites finish in a few seconds):
 
 ```bash
-mkdir -p /mnt/data/fs-scratch/tmp-netsim
-export TMPDIR=/mnt/data/fs-scratch/tmp-netsim
-CARGO_BUILD_JOBS=3 CARGO_TARGET_DIR=/mnt/data/cargo-target/fs-netsim \
-  cargo test -p fileshare-netsim
+cargo test -p fileshare-netsim
 ```
 
 Run a single test binary:
 
 ```bash
-CARGO_BUILD_JOBS=3 CARGO_TARGET_DIR=/mnt/data/cargo-target/fs-netsim \
-  cargo test -p fileshare-netsim --test nat_and_relay
+cargo test -p fileshare-netsim --test nat_and_relay
 ```
 
 ### Slow Tests (`#[ignore]`)
@@ -29,15 +25,13 @@ Tests that exceed ~60 s of wall time in debug builds even under virtual time are
 Run ignored tests explicitly:
 
 ```bash
-CARGO_BUILD_JOBS=3 CARGO_TARGET_DIR=/mnt/data/cargo-target/fs-netsim \
-  cargo test -p fileshare-netsim --test mobility_and_partitions -- --ignored
+cargo test -p fileshare-netsim --test mobility_and_partitions -- --ignored
 ```
 
 Or in release mode for faster CPU execution during long virtual-time outages:
 
 ```bash
-CARGO_BUILD_JOBS=3 CARGO_TARGET_DIR=/mnt/data/cargo-target/fs-netsim \
-  cargo test --release -p fileshare-netsim --test mobility_and_partitions -- --ignored
+cargo test --release -p fileshare-netsim --test mobility_and_partitions -- --ignored
 ```
 
 ## Replaying a Seed
@@ -54,9 +48,7 @@ FILESHARE_NETSIM_SEED=1234567890 cargo test -p fileshare-netsim --test chaos_fuz
 Every deterministic scenario in `tests/` also respects `FILESHARE_NETSIM_SEED=<u64>` to override its default seed:
 
 ```bash
-FILESHARE_NETSIM_SEED=1234567890 \
-  CARGO_BUILD_JOBS=3 CARGO_TARGET_DIR=/mnt/data/cargo-target/fs-netsim \
-  cargo test -p fileshare-netsim --test chaos_fuzz chaos_schedule_fuzz_suite
+FILESHARE_NETSIM_SEED=1234567890 cargo test -p fileshare-netsim --test chaos_fuzz chaos_schedule_fuzz_suite
 ```
 
 To replay a single `proptest_random_chaos_seed` failure, pass the same `FILESHARE_NETSIM_SEED=<seed>` to `chaos_schedule_fuzz_suite` (both call `run_fuzz_schedule(seed)`).
@@ -76,7 +68,7 @@ To replay a single `proptest_random_chaos_seed` failure, pass the same `FILESHAR
 
 ## Scenario Coverage
 
-Across all integration tests, transfers use trees containing sizes `0`, `1`, `chunk_size - 1`, `chunk_size`, `chunk_size + 1`, multi-MB payloads (`~2.2 MiB`), and nested subdirectories of small files. Every completion test asserts:
+Across all integration tests, transfers use trees containing sizes `0`, `1`, one byte less than a chunk, a chunk, one more, multi-MB payloads (`~2.2 MiB`), and nested subdirectories of small files. Every completion test asserts:
 1. Byte-exact output for every file.
 2. Zero leftover `.fileshare-*` staging files or unexpected files in the destination directory.
 3. Consistent terminal states (`Completed` / `Cancelled` / `Failed`) on both peers.

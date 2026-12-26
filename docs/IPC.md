@@ -14,7 +14,7 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 
 | method | params | result |
 | --- | --- | --- |
-| `status` | – | `{peer_id, fingerprint, name, listen: [addr], discovery: [name], version, metered, pause_on_metered, limits}` |
+| `status` | – | `{peer_id, fingerprint, name, listen: [addr], discovery: [name], version, folder, metered, pause_on_metered, limits}`; `folder` is where its key, contacts and transfers are |
 | `subscribe` | – | `true`; events stream on this connection from now on |
 | `transfers.list` | – | `[TransferSummary]` |
 | `transfers.get` | `{id}` | `TransferSummary` |
@@ -26,7 +26,8 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | `send` | `{to: peer id or handle or code, paths: [abs path], message?, from_identity?, modules?: [id]}` | `{id}`; `modules` are those that may change what's sent, instead of the ones that always do |
 | `accept` | `{id, files?: [u32], dest_dir?}` | `true` |
 | `reject` | `{id, reason?}` | `true` |
-| `pause` / `resume` / `retry` | `{id}` | `true` |
+| `pause` / `resume` | `{id}` | `true` |
+| `retry` | `{id}` | `true`; one that was declined or cancelled is sent again as a new one, with what was picked then |
 | `cancel` | `{id, reason?}` | `true` |
 | `remove` | `{id}` | `true` |
 | `peers.list` | – | `[PeerEntry]` (includes blocked devices, `blocked: true`) |
@@ -48,12 +49,24 @@ Events (`params` of `"event"` notifications) are `offer_received`,
 `session_down`, `peer_updated`, `warning`, `code_used` (`{nameplate, peer}`:
 someone paired with our code, which is now withdrawn) and `code_burned`
 (`{nameplate}`: three wrong tries disabled it). `hashing` (`{id, hashing}`) is
-how far `preparing` or `checking_progress` of that transfer is by now.
+how far `preparing` or `checking_progress` of that transfer is by now. `missed`
+means that there was more to say than this client has read: it asks for the lists
+again.
+
+An answer and an event can overtake each other. `TransferSummary.as_of` says when
+it was so, and `transfer_removed` too: what's greater is later.
 
 `TransferSummary.remote_pause` says why the other side paused:
 `"user"`, `"metered"`, `"cant_save"` (or, if it's the sender, it can't read
 the files for the moment) or `"failed"` (it failed there and continues if they
 retry it).
+
+What a transfer waits for on this side is in `paused_reason`, for its user to
+read: a drive or files that aren't there, no space. It goes on by itself once
+that's over, or with `resume` without them. That's also so while it's `preparing`.
+For a file that comes after all others, since something is wrong with it, `waits`
+says what. `unheard` means that nobody has been asked yet: the other device may be
+off.
 
 ### Reconnecting
 
@@ -74,6 +87,8 @@ where `fileshared` can't be started does the same, and also serves the usual
 socket.
 
 ## People
+
+What the user says about someone, and all settings, count for all identities.
 
 Someone may be reached as several devices, and through modules. Which of these
 ways lead to the same person is the user's to say; until they do, a module's

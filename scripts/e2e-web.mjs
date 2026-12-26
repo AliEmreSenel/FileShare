@@ -83,6 +83,8 @@ async function over(way) {
     console.log(`${way}: paired, and a folder came in`);
 
     const me = JSON.parse(await fsh('--json', 'peers', 'list')).find((p) => p.name === 'Web browser');
+    // They're listed by the second they began in: it's to be the first of them.
+    await sleep(1000);
     let since = Date.now();
     const id = await send(me.peer, at('src/big.bin'));
     await page.sees('Accept');

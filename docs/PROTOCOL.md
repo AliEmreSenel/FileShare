@@ -93,14 +93,15 @@ per direction, and any AEAD failure closes the session.
 Messages are postcard-encoded `wire::Msg`: Hello, Offer, OfferReply,
 GetHashes, Hashes, Request, Chunk, Control, Resume, Done, Error, Ping,
 Pong, FileFailed, Profile, ChunkZ, Have, GetChunkMap, ChunkMap, Packed,
-Signal and Later.
+Signal, Later and Several.
 Both ends keep to the same bounds, and one that doesn't loses the session:
 
 * A message is at most 2 MiB. The list of files of a transfer goes in one, so
   it has room for some 14,000 files with long names, up to 37,000 with short
   ones. More go in parts (see below).
-* All files on such a list have at most 2^27 chunks together. Chunks are larger
-  from 4 TiB on, so that's 128 TiB. More go in parts too.
+* All files on such a list have at most 2^27 chunks together, each counted as
+  short as it can be (see below). A file that wouldn't fit is cut into chunks of
+  1 MiB, so that's 128 TiB. More go in parts too.
 * Hashes and chunk maps come in lists of at most 16,384, `Request` and `Have`
   with at most 1,024 ranges.
 * A reason or error is at most 4,096 bytes, a device's name 128. The sender
@@ -135,10 +136,36 @@ keys and addresses only, and the name is added solely to records on the
 local network (the Nearby list). A received name is display-only and never
 replaces a nickname the user gave the contact.
 
+To peers that list `cuts`, chunks of up to 256 KiB that were asked for one after
+the other go together, as `Several { id, chunks, zstd, data }`: at most 1,024 of
+them and 1 MiB, also of several files. They're compressed as one, which makes up
+for what short chunks cost otherwise. The receiver checks each one's hash.
+
 ## Manifest and hashing
 
+A file is cut into chunks where its content says so (FastCDC). What's the same in
+two files or two places, or was there before something was put in ahead of it,
+gives the same chunks then, and is sent once. `version` in the manifest says how:
+
+| version | chunks | for |
+| --- | --- | --- |
+| 4 | Up to 1 GiB 16 to 256 KiB, most around 64. Up to 1 TiB 256 KiB to 1 MiB, most around 512 KiB. Above that all 1 MiB. | peers that list `cuts` |
+| 3 | 16 to 256 KiB, most around 64 | peers that don't (0.2) |
+| 2 | all of `chunk_size`, but for the last | the same peers, for files above 1 TiB |
+
+How long they are is up to the sender. A receiver only sees to it that a list has
+an end: none is above 1 MiB, and but for the last one none is below 4 KiB in
+version 4 (64 KiB from 1 GiB on, and 1 MiB from 1 TiB on), or 16 KiB in version 3.
+
 * `chunk_hash = BLAKE3-derive-key("fileshare v2 chunk", data)`
-* `root = BLAKE3-derive-key("fileshare v2 root", chunk_size u32le ‖ size u64le ‖ chunk_hash*)`
+* What stands for a file in the manifest is its `root`:
+  * version 4: `BLAKE3-derive-key("fileshare v4 file", size u64le ‖ (len u32le ‖ chunk_hash)*)`.
+    For a file of at most `chunk_size` (256 KiB) it's the hash of its only chunk,
+    so nobody has to ask for its list.
+  * version 3: `BLAKE3-derive-key("fileshare v3 cdc file root\0", (len u32le ‖ chunk_hash)*)`
+  * version 2: `BLAKE3-derive-key("fileshare v2 root", chunk_size u32le ‖ size u64le ‖ chunk_hash*)`
+* The list of a file comes with `GetChunkMap` and `ChunkMap`, or in version 2,
+  where all lengths are known, with `GetHashes` and `Hashes`.
 * The manifest is postcard bytes, and the signature covers
   `"fileshare v2 manifest\0" ‖ bytes`. The canonical bytes travel with the
   signature. The receiver requires `manifest.sender == session peer` and, if
@@ -186,8 +213,8 @@ sender:   Offered ──Accept──▶ Active ──Done──▶ Completed
 receiver: AwaitingDecision ──user accept──▶ Active ──all files verified──▶ Completed
 ```
 
-* **Pull.** The receiver fetches each file's hash list (`GetHashes`, in pages)
-  and checks it against the root. It then keeps requests outstanding for as
+* **Pull.** The receiver fetches the list of each file's chunks, in pages, and
+  checks it against the root. It then keeps requests outstanding for as
   many bytes as `max_inflight` full chunks have, up to 512 chunks of small
   files. The sender drops requests beyond 1024 per session. Requests time out
   and are re-issued. Duplicates are ignored.
@@ -247,17 +274,21 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
 * **Missing files.** What can't be read for now is waited for, and nobody gives
   up on it before the sender's user, who is told what it is:
   * If all of the files may be away (the drive or network share they're on is
-    gone, a read error), the sender pauses.
+    gone), the sender pauses.
   * If it's only one file (it was moved or deleted, nobody may read it, another
-    program is using it), the others come first. The sender answers a request
-    for it with `Later { id, file }`, and the receiver asks for all others. Once
-    it has those, it says `Later` itself. Then the sender pauses, or, if it
-    isn't waiting for any file by now, says `Resume`. After a `Later` of its own
-    and a `Resume`, the receiver asks for those files again. If it wants
-    another one while the sender waits, it says `Later` for that one, and the
-    sender goes on. Only peers that
-    list `later` are told that: others get `FileFailed` at once. So do all if
-    the transfer is in parts, where the next part would have to wait.
+    program is using it, a read error), the others come first. The sender
+    answers a request for it with `Later { id, file }`, and the receiver asks for
+    all others. Once it has those, it says `Later` itself. Then the sender
+    pauses, or, if it isn't waiting for any file by now, says `Resume`. After a
+    `Later` of its own and a `Resume`, the receiver asks for those files again.
+    If it wants another one while the sender waits, it says `Later` for that one,
+    and the sender goes on. Only peers that list `later` are told that: others
+    get `FileFailed` at once.
+  * In parts, the next one would have to wait for that. So instead of pausing,
+    the sender gives up on such files with `FileFailed`, and tells its user which.
+  * A file that the receiver can't save comes last in the same way. Then its user
+    is asked, and if it still can't be saved the receiver gives up on it, with a
+    `FileFailed` of its own that says why.
   * While the files of a send are still being read, before it's offered, it
     waits in the same way.
 
@@ -317,8 +348,10 @@ Tiny transfers can travel through a rendezvous server's mailbox while the
 recipient is offline. This is opt-in on both clients (`[mailbox] enabled`),
 and the server enforces its own size limit.
 
-- Payload: `postcard(SealedPayload { manifest: SignedManifest, files: Vec<bytes> })`,
-  containing every file in full.
+- Payload: `postcard(Payload { manifest: SignedManifest, files: Vec<bytes> })`,
+  containing every file in full. For version 4 of a manifest
+  `postcard(Vec<Vec<u32>>)` follows: how long the chunks of each file are. For
+  the others, whoever opens it finds out how they were cut.
 - Box: `"FSB1" || eph_pub || ChaCha20-Poly1305(key, nonce = 0, aad = "FSB1" || eph_pub || recipient, payload)`.
   - `shared = X25519(eph, montgomery(recipient_ed25519))`.
   - `key = BLAKE3-derive_key("fileshare v2 sealed box", shared || eph_pub || recipient)`.

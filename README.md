@@ -98,13 +98,17 @@ fsh ls; fsh pause <id>; fsh resume <id>; fsh cancel <id>
 ```
 
 `fsh` works with the FileShare that runs: `fsh daemon start` starts it. Only
-with `--one-shot` it does without, for a single command.
+with `--one-shot` it does without, for a single command. `fsh send` and
+`fsh receive` end with 0 only if everything arrived.
 
 Client configuration (`~/.config/fileshare/daemon.toml` on Linux, the
 platform config dir elsewhere, or `fileshared --config <path>`; `fsh config
 get`/`set` edit it through the daemon):
 
 ```toml
+[node]
+accept_from_contacts = false   # take files from people you know without asking
+
 [transports]
 tcp = true            # direct connections
 quic = true           # QUIC + NAT traversal
