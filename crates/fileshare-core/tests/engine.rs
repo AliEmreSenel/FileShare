@@ -740,6 +740,14 @@ async fn names_travel_only_inside_the_session() {
             .as_deref(),
         Some("Alice's phone")
     );
+    // Found on this network, it's told like any other change.
+    let mut told = b.node.subscribe();
+    let near = a.node.signed_local_record().unwrap().verify(now).unwrap();
+    b.node.add_peer_record(&near);
+    b.node.add_peer_record(&near);
+    let updates = std::iter::from_fn(|| told.try_recv().ok())
+        .filter(|e| matches!(e, Event::PeerUpdated { peer } if *peer == a.node.peer_id()));
+    assert_eq!(updates.count(), 1);
     // The peer still learns it, from the encrypted session.
     let id = offer_and_accept(&a, &b, &src).await;
     let t = wait(&b.node, id, 10, "name over the session", |t| {

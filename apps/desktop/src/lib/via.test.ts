@@ -42,9 +42,9 @@ describe('via', () => {
   });
 
   it('never shows an address as a name', () => {
-    expect(peerLabel({ peer_name: null, peer_fingerprint: 'fax://12' }, modules)).toBe('Fax device');
-    expect(peerLabel({ peer_name: 'My Phone', peer_fingerprint: 'fax://12' }, modules)).toBe('My Phone');
-    expect(peerLabel({ peer_name: '', peer_fingerprint: 'AB12CD34' }, modules)).toBe('Device AB12CD');
+    expect(peerLabel({ peer: '', peer_name: null, peer_fingerprint: 'fax://12' }, modules)).toBe('Fax device');
+    expect(peerLabel({ peer: '', peer_name: 'My Phone', peer_fingerprint: 'fax://12' }, modules)).toBe('My Phone');
+    expect(peerLabel({ peer: 'sftic4xy', peer_name: '', peer_fingerprint: 'AB12CD34' }, modules)).toBe('Device sftic4');
   });
 
   it('knows which modules change what is sent', () => {

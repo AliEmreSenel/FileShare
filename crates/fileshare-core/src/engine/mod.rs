@@ -848,8 +848,13 @@ impl Node {
         e.addresses.retain(|a| !rec.addresses.contains(a));
         e.addresses.splice(0..0, rec.addresses.iter().cloned());
         e.addresses.truncate(32);
-        if before != (e.name.clone(), e.addresses.clone()) {
+        let named = before.0 != e.name;
+        if named || before.1 != e.addresses {
             self.save_peers(&st);
+        }
+        drop(st);
+        if named {
+            self.emit(Event::PeerUpdated { peer: rec.peer });
         }
     }
 
