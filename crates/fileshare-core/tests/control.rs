@@ -1007,6 +1007,29 @@ async fn retry_works_after_the_other_side_reconnected() {
 
 // -- Preparing (hashing before the offer) -----------------------------------
 
+/// What someone declined by mistake, or was cancelled, is sent once more: the
+/// folder that was picked, not each file in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trying_again_after_a_no_sends_it_once_more() {
+    let (_net, _disc, a, b, src, files) = setup(&[("one", 3000), ("two", 3000)]).await;
+    std::fs::create_dir(src.join("in")).unwrap();
+    std::fs::rename(src.join("two"), src.join("in/two")).unwrap();
+    let id = offer(&a, &b, &src).await;
+    b.node.reject(id, "no").unwrap();
+    let ended = |t: &TransferSummary| t.status.is_final();
+    wait(&a.node, id, 10, "the no", ended).await;
+    let new = a.node.try_again(id).await.unwrap();
+    assert!(a.node.transfer(&id).is_none());
+    let asked = |t: &TransferSummary| t.status == Status::AwaitingDecision;
+    wait(&b.node, new, 10, "the offer", asked).await;
+    let heard = |t: &TransferSummary| t.status == Status::Offered && !t.unheard;
+    wait(&a.node, new, 10, "hearing of that", heard).await;
+    b.node.accept(new, AcceptOptions::default()).unwrap();
+    wait(&b.node, new, 10, "the files", ended).await;
+    assert_eq!(received(&b, "set/one"), Some(files[0].1.clone()));
+    assert_eq!(received(&b, "set/in/two"), Some(files[1].1.clone()));
+}
+
 fn pending_sends(p: &Peer) -> usize {
     std::fs::read_dir(p.dir.join("state").join("sending"))
         .map(|d| d.count())

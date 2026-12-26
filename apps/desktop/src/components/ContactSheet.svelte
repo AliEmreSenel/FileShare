@@ -33,10 +33,13 @@
    * a switch stays as it was clicked otherwise. */
   let refused = 0;
 
+  /** They depend on which of the user's identities they know. */
+  async function loadWords() {
+    words = splitSasWords(await api.peerSas(peerId!).catch(() => ''));
+  }
+
   onMount(async () => {
-    if (peerId && !person.verified) {
-      words = splitSasWords(await api.peerSas(peerId).catch(() => ''));
-    }
+    if (peerId && !person.verified) await loadWords();
     if (peerId) {
       const idRes = await api.identitiesList().catch(() => null);
       identities = idRes?.identities ?? [];
@@ -64,6 +67,7 @@
       await api.updatePeer({ peer: peerId, ...patch });
       await onChanged();
       if (patch.verified) person = { ...person, verified: true };
+      if (patch.preferred_identity !== undefined) await loadWords();
     } catch (e) {
       preferredIdentity = person.peer?.preferred_identity ?? '';
       refused++;

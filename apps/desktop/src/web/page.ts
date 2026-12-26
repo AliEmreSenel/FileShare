@@ -208,7 +208,7 @@ async function run(): Promise<Running> {
   ) {
     throw new Error(
       isSecureContext
-        ? "This browser is too old for it, or keeps nothing in private windows."
+        ? 'This browser is too old for it, or keeps nothing in private windows. Open this page in the one you usually use.'
         : 'It needs a secure connection. Open this page with https.',
     );
   }
@@ -382,7 +382,8 @@ const busy = new Set<string>();
 window.addEventListener('beforeunload', (e) => busy.size + handing.size > 0 && e.preventDefault());
 
 function note({ id, status }: TransferSummary) {
-  if (status === 'Active') busy.add(id);
+  // What's offered is only here as long as the page is.
+  if (status === 'Active' || status === 'Offered') busy.add(id);
   else busy.delete(id);
 }
 
@@ -421,6 +422,8 @@ function takeLink(): string[] {
   const url = new URL(location.href);
   const offer = url.hash.match(/^#offer=(\w+)$/)?.[1];
   const link = offer ? `fileshare://offer/${offer}` : codeLink(url);
+  // It stays in the address for the browser that this is opened in next.
+  if (typeof connection === 'object') return [];
   if (link) history.replaceState(null, '', location.pathname);
   return link ? [link] : [];
 }

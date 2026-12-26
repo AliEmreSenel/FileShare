@@ -23,8 +23,8 @@ mod tcp;
 #[cfg(feature = "webrtc")]
 mod webrtc;
 
-/// Reaching and finding other devices, for every identity. Some use what an
-/// earlier one shares.
+/// Reaching and finding other devices, and what's left for those that are
+/// offline: each identity has its own. Some use what an earlier one shares.
 pub fn connections() -> Vec<Arc<dyn Module>> {
     vec![
         #[cfg(not(target_os = "wasi"))]
@@ -45,6 +45,8 @@ pub fn connections() -> Vec<Arc<dyn Module>> {
         Arc::new(discovery::Backend("nostr")),
         #[cfg(feature = "webrtc")]
         Arc::new(webrtc::WebRtc),
+        #[cfg(feature = "rendezvous")]
+        Arc::new(mailbox::Mailbox),
     ]
 }
 
@@ -53,8 +55,6 @@ pub fn services() -> Vec<Arc<dyn Module>> {
     vec![
         Arc::new(changes::Compression),
         Arc::new(changes::Dedup),
-        #[cfg(feature = "rendezvous")]
-        Arc::new(mailbox::Mailbox),
         #[cfg(feature = "rendezvous")]
         Arc::new(relay::Relay),
         #[cfg(feature = "bluetooth")]

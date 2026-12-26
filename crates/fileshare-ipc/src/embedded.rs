@@ -18,6 +18,7 @@ use fileshare_core::{
     Error as CoreError,
 };
 use std::{
+    collections::HashSet,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -121,8 +122,14 @@ fn not_for(bridge: &str, what: &str) -> IpcError {
 #[async_trait]
 pub trait IdentityBackend: Send + Sync + 'static {
     fn subscribe(&self) -> broadcast::Receiver<Event>;
-    fn transfers_list(&self) -> Vec<TransferSummary>;
-    fn connected(&self) -> Vec<PeerId>;
+    /// Those of the identities that run, without the default one.
+    fn nodes(&self) -> Vec<Node>;
+    fn transfers_list(&self) -> Vec<TransferSummary> {
+        self.nodes().iter().flat_map(Node::transfers).collect()
+    }
+    fn connected(&self) -> Vec<PeerId> {
+        self.nodes().iter().flat_map(Node::connected).collect()
+    }
     async fn send_as(
         &self,
         from_identity: Option<&str>,
@@ -132,7 +139,10 @@ pub trait IdentityBackend: Send + Sync + 'static {
         opts: SendOptions,
     ) -> Option<Result<TransferId>>;
     /// The node holding transfer `id`, if it is one of these identities'.
-    fn owner_node(&self, id: TransferId) -> Option<Node>;
+    fn owner_node(&self, id: TransferId) -> Option<Node> {
+        let mut all = self.nodes().into_iter();
+        all.find(|n| n.transfer(&id).is_some())
+    }
 }
 
 /// [`Backend`] backed directly by an in-process [`Node`].
@@ -150,6 +160,7 @@ pub struct EmbeddedBackend {
     bridge_stop_tx: watch::Sender<bool>,
     shutdown_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     version: String,
+    folder: Option<PathBuf>,
 }
 
 impl Drop for EmbeddedBackend {
@@ -194,6 +205,24 @@ impl EmbeddedBackend {
         Holder::Node(self.node.clone())
     }
 
+    /// Contacts are the user's, not one identity's: they're all kept here, but
+    /// someone may have met only another one so far.
+    fn met_elsewhere(&self) -> Vec<PeerEntry> {
+        let mut seen: HashSet<_> = self.node.peers().into_iter().map(|p| p.peer).collect();
+        let others = self.identity_backend.iter().flat_map(|all| all.nodes());
+        let theirs = others.flat_map(|node| node.peers());
+        theirs.filter(|p| seen.insert(p.peer)).collect()
+    }
+
+    /// The user decides something about them, so they're to be kept here.
+    fn keep(&self, peer: PeerId) -> Result<()> {
+        let mut others = self.met_elsewhere().into_iter();
+        if let Some(they) = others.find(|p| p.peer == Some(peer)) {
+            self.node.set_peer(peer, |e| *e = they)?;
+        }
+        Ok(())
+    }
+
     /// The node holding `id`, for what bridges don't do.
     fn node_of(&self, id: TransferId, what: &str) -> Result<Node> {
         match self.holder(id) {
@@ -219,6 +248,7 @@ impl EmbeddedBackend {
             bridge_stop_tx,
             shutdown_hook: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
+            folder: None,
         }
     }
 
@@ -343,6 +373,12 @@ impl EmbeddedBackend {
         self
     }
 
+    /// See [`StatusResult::folder`].
+    pub fn with_folder(mut self, folder: PathBuf) -> Self {
+        self.folder = Some(folder);
+        self
+    }
+
     pub fn with_version(mut self, version: impl Into<String>) -> Self {
         self.version = version.into();
         self
@@ -420,6 +456,7 @@ impl Backend for EmbeddedBackend {
                 .map(str::to_string)
                 .collect(),
             version: self.version.clone(),
+            folder: self.folder.clone(),
             metered: self.node.is_metered(),
             pause_on_metered: self.node.pause_on_metered(),
             limits: self.node.rate_limits(),
@@ -606,7 +643,7 @@ impl Backend for EmbeddedBackend {
 
     async fn retry(&self, id: TransferId) -> Result<()> {
         match self.holder(id) {
-            Holder::Node(node) => Ok(node.retry(id)?),
+            Holder::Node(node) => Ok(node.try_again(id).await.map(|_| ())?),
             Holder::Bridge(bridge) => bridge.retry(id).await,
         }
     }
@@ -627,11 +664,17 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn peers_list(&self) -> Result<Vec<PeerEntry>> {
-        Ok(self.node.peers())
+        let mut all = self.node.peers();
+        all.extend(self.met_elsewhere());
+        Ok(all)
     }
 
     async fn peers_remove(&self, peer: PeerId) -> Result<()> {
-        if !self.node.remove_peer(&peer)? {
+        let mut known = self.node.remove_peer(&peer)?;
+        for node in self.identity_backend.iter().flat_map(|all| all.nodes()) {
+            known |= node.remove_peer(&peer)?;
+        }
+        if !known {
             return Err(IpcError::NotFound(format!(
                 "no contact {}",
                 peer.fingerprint()
@@ -641,6 +684,7 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn peers_block(&self, peer: PeerId, blocked: bool) -> Result<()> {
+        self.keep(peer)?;
         Ok(self.node.block_peer(peer, blocked)?)
     }
 
@@ -675,6 +719,7 @@ impl Backend for EmbeddedBackend {
             params.auto_accept = Some(false);
         }
         let (peer, limits) = (params.peer, params.limits.take());
+        self.keep(peer)?;
         self.node.set_peer(params.peer, |e| {
             if let Some(name) = params.name {
                 e.nickname = !name.is_empty();
@@ -911,14 +956,11 @@ mod tests {
 
     #[async_trait]
     impl IdentityBackend for Other {
-        fn connected(&self) -> Vec<PeerId> {
-            Vec::new()
-        }
         fn subscribe(&self) -> broadcast::Receiver<Event> {
             self.1.subscribe()
         }
-        fn transfers_list(&self) -> Vec<TransferSummary> {
-            self.0.iter().flat_map(Node::transfers).collect()
+        fn nodes(&self) -> Vec<Node> {
+            self.0.iter().cloned().collect()
         }
         async fn send_as(
             &self,
@@ -929,9 +971,6 @@ mod tests {
             _: SendOptions,
         ) -> Option<Result<TransferId>> {
             None
-        }
-        fn owner_node(&self, id: TransferId) -> Option<Node> {
-            self.0.clone().filter(|n| n.transfer(&id).is_some())
         }
     }
 

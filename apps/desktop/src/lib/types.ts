@@ -100,6 +100,9 @@ export interface TransferSummary {
   checking_progress?: Hashing | null;
   /** Sending: the files are being read and hashed before the offer goes out. */
   preparing?: Hashing | null;
+  /** Sending: the other device hasn't said yet that its user is asked. It may
+   * be off. */
+  unheard?: boolean;
 }
 
 /** A transfer with too many files for a single list, as a whole. */
@@ -412,6 +415,7 @@ export interface RelayListResponse {
 
 export interface RelayPassInfo {
   index: number;
+  id: string;
   version: number;
   issuer: string;
   issuer_fingerprint: string;

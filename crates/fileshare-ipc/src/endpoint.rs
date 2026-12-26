@@ -42,7 +42,8 @@ pub const MAX_UNIX_SOCKET_PATH: usize = 100;
 /// Where the service listens, unless it's told where. Others find it by
 /// [`crate::lock::endpoint_of`].
 ///
-/// - Unix: `$XDG_RUNTIME_DIR/fileshare/daemon.sock`, or `<state dir>/daemon.sock`
+/// - Unix: `$XDG_RUNTIME_DIR/fileshare/daemon.sock` for the user's own, and
+///   `<state dir>/daemon.sock` for any other: that's someone else
 /// - Windows: a pipe with a name nobody else can guess, and so not take
 pub fn default_endpoint_with_state(state_dir: &Path) -> Endpoint {
     #[cfg(windows)]
@@ -53,16 +54,27 @@ pub fn default_endpoint_with_state(state_dir: &Path) -> Endpoint {
     }
     #[cfg(not(windows))]
     {
+        let mine = state_dir == crate::lock::state_dir(None);
+        let name = match mine {
+            true => "daemon.sock".into(),
+            false => {
+                use std::hash::{Hash, Hasher};
+                let mut name = std::hash::DefaultHasher::new();
+                state_dir.hash(&mut name);
+                format!("{:016x}.sock", name.finish())
+            }
+        };
+        let folder = |var, sub: &str| {
+            let dir = std::env::var_os(var).filter(|x| !x.is_empty())?;
+            Some(PathBuf::from(dir).join(sub).join(&name))
+        };
         // sockaddr_un paths are limited to ~104 bytes (macOS) / 108 (Linux):
         // take the first candidate that fits.
-        let mut candidates = Vec::new();
-        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|x| !x.is_empty()) {
-            candidates.push(PathBuf::from(xdg).join("fileshare").join("daemon.sock"));
+        let mut candidates = vec![state_dir.join("daemon.sock")];
+        if let Some(xdg) = folder("XDG_RUNTIME_DIR", "fileshare") {
+            candidates.insert(usize::from(!mine), xdg);
         }
-        candidates.push(state_dir.join("daemon.sock"));
-        if let Some(home) = std::env::var_os("HOME").filter(|x| !x.is_empty()) {
-            candidates.push(PathBuf::from(home).join(".fileshare").join("daemon.sock"));
-        }
+        candidates.extend(folder("HOME", ".fileshare"));
         let first = candidates[0].clone();
         Endpoint::Unix(
             candidates

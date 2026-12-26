@@ -94,7 +94,7 @@ reach them with `Backend::call_ext`, and unknown methods fall through to it.
 | `relay.status` | – | `{device, passes: [pass info], servers: [{url, connected, server, access, usage? \| error?}]}` |
 | `relay.pass.issue` | `{subject, days?, relay?, bytes_per_sec?, daily_bytes?, monthly_bytes?, max_channels?, label?}` | `{pass: "fsrp1.…", info}`, signed with this device's key |
 | `relay.pass.add` | `{pass}` | pass info. Must be issued to this device. Saved to `[relay] passes` and presented to connected servers at once |
-| `relay.pass.remove` | `{index}` | the removed pass info (1-based, as listed) |
+| `relay.pass.remove` | `{index, id?}` | the removed pass info (1-based, as listed; with its `id`, only if that's still the one there) |
 
 `usage` is the server's `relay_usage` answer (see `RENDEZVOUS.md`).
 

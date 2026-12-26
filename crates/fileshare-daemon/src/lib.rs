@@ -21,7 +21,9 @@ use crate::{
 };
 use fileshare_core::{engine::NodeBuilder, store::FsStore};
 use fileshare_ipc::{
-    endpoint::default_endpoint_with_state, lock::InstanceLock, Backend, EmbeddedBackend, Endpoint,
+    endpoint::default_endpoint_with_state,
+    lock::{self, InstanceLock},
+    Backend, EmbeddedBackend, Endpoint,
 };
 use std::{
     path::PathBuf,
@@ -214,11 +216,9 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
     let (state_dir, _download_dir) = cfg.resolve_dirs();
     std::fs::create_dir_all(&state_dir)?;
 
-    let lock = InstanceLock::acquire(&state_dir).map_err(|e| {
-        format!(
-            "another fileshared instance is already running in {} ({e})",
-            state_dir.display()
-        )
+    let lock = InstanceLock::acquire(&state_dir).map_err(|e| match lock::is_taken(&e) {
+        true => format!("FileShare is already running in {}", state_dir.display()),
+        false => format!("{}: {e}", state_dir.display()),
     })?;
 
     let (id_catalog, primary_slug, identity) =
@@ -262,10 +262,6 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
     );
 
     let shut_tx_ipc = shut_tx.clone();
-    let cfg_handler = Arc::new(
-        DaemonConfigHandler::new(cfg_shared.clone(), Some(opts.config_path.clone()))
-            .with_node(node.clone()),
-    );
     config::spawn_metered_watch(cfg_shared.clone(), node.clone(), shut_rx.clone());
     let id_mgr = identities::IdentityManager::new(
         id_catalog,
@@ -274,10 +270,13 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
         cfg_shared.clone(),
         shut_rx.clone(),
     );
-    let id_resume = id_mgr.clone();
-    tokio::spawn(async move {
-        id_resume.resume_secondary_transfers().await;
-    });
+    // Whoever asks for the transfers is to hear of theirs as well.
+    id_mgr.start_others().await;
+    let cfg_handler = Arc::new(
+        DaemonConfigHandler::new(cfg_shared.clone(), Some(opts.config_path.clone()))
+            .with_node(node.clone())
+            .with_others(id_mgr.clone()),
+    );
 
     let mut embedded = EmbeddedBackend::new(node.clone())
         .with_discovery(setup.discovery_set())
@@ -285,6 +284,7 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
         .with_identity_backend(id_mgr.clone())
         .with_method_handler("identities.", id_mgr)
         .with_version(env!("CARGO_PKG_VERSION"))
+        .with_folder(state_dir.clone())
         .with_shutdown_hook(move || {
             let _ = shut_tx_ipc.send(true);
         });

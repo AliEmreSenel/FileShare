@@ -27,7 +27,6 @@ use fileshare_ipc::module::{Capability, Kind, Manifest};
 use fileshare_rendezvous::client::RendezvousClient;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::PathBuf,
     sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
@@ -54,8 +53,8 @@ impl Module for Mailbox {
     }
     async fn register(&self, setup: &mut Setup) -> Result<()> {
         let Servers(clients) = setup.shared().unwrap_or_default();
-        let (cfg, state_dir) = (setup.config.clone(), setup.state_dir.clone());
-        setup.run(move |node, shut| run(node, clients, cfg, state_dir, shut));
+        let cfg = setup.config.clone();
+        setup.run(move |node, shut| run(node, clients, cfg, shut));
         Ok(())
     }
 }
@@ -67,14 +66,14 @@ async fn run(
     node: Node,
     clients: Vec<(String, RendezvousClient)>,
     cfg: Arc<RwLock<DaemonConfig>>,
-    state_dir: PathBuf,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let sent_path = state_dir.join("mailbox-sent.json");
+    // Next to its transfers: another identity can be the default one by now.
+    let sent_path = node.state_dir().join("mailbox-sent.json");
     let mut sent = std::fs::read(&sent_path)
         .map(|b| read_sent(&b, &clients))
         .unwrap_or_default();
-    let mut held = Held::new();
+    let mut held = Held::default();
     let mut warned = false;
     loop {
         let mb: MailboxSection = cfg.read().unwrap().mailbox.clone();
@@ -105,11 +104,18 @@ async fn run(
     }
 }
 
-/// What can't be taken yet, and since when: it stays where it is.
-type Held = HashMap<String, Instant>;
+/// What stays where it is.
+#[derive(Default)]
+struct Held {
+    /// It can't be taken yet, and since when.
+    later: HashMap<String, Instant>,
+    /// It's too large for the user's settings, and they were told.
+    large: HashSet<String>,
+}
 
 async fn fetch(node: &Node, c: &RendezvousClient, cfg: &MailboxSection, held: &mut Held) {
-    held.retain(|_, since| since.elapsed() < Duration::from_secs(600));
+    let Held { later, large } = held;
+    later.retain(|_, since| since.elapsed() < Duration::from_secs(600));
     let items = match c.mailbox_list().await {
         Ok(items) => items,
         Err(e) => {
@@ -118,12 +124,22 @@ async fn fetch(node: &Node, c: &RendezvousClient, cfg: &MailboxSection, held: &m
         }
     };
     for item in items {
-        if held.contains_key(&item.mid) {
+        if later.contains_key(&item.mid) {
             continue;
         }
         if item.size > cfg.max_bytes {
-            tracing::warn!(mid = %item.mid, size = item.size, "dropping oversized mailbox item");
-            let _ = c.mailbox_delete(&item.mid).await;
+            // It stays there: they'll send it when both are online, or the user
+            // takes larger ones.
+            if large.insert(item.mid) {
+                let mb = |bytes: usize| format!("{:.1} MB", bytes as f64 / 1e6);
+                let message = format!(
+                    "Something waits for you on the server that's larger ({}) than what this \
+                     device takes from there ({}). It comes once both devices are online.",
+                    mb(item.size),
+                    mb(cfg.max_bytes)
+                );
+                node.warn(item.from, message);
+            }
             continue;
         }
         let data = match c.mailbox_get(&item.mid).await {
@@ -140,7 +156,7 @@ async fn fetch(node: &Node, c: &RendezvousClient, cfg: &MailboxSection, held: &m
             Ok(None) => {}
             Err(e @ (Error::Io(_) | Error::Closed | Error::Refused(_))) => {
                 tracing::warn!(mid = %item.mid, "cannot take mailbox item yet: {e}");
-                held.insert(item.mid, Instant::now());
+                later.insert(item.mid, Instant::now());
                 continue;
             }
             Err(e) => {
@@ -323,17 +339,31 @@ mod tests {
         let count = async || there.mailbox_list().await.unwrap().len();
         assert_eq!(count().await, 2);
         let full = start("full", 0).await.unwrap();
-        fetch(&full, there, &cfg, &mut Held::new()).await;
+        fetch(&full, there, &cfg, &mut Held::default()).await;
         assert_eq!(count().await, 2);
         let node = start("friend", 16).await.unwrap();
         node.shutdown();
-        let mut held = Held::new();
+        let mut held = Held::default();
         fetch(&node, there, &cfg, &mut held).await;
-        assert_eq!((count().await, held.len()), (2, 2));
+        assert_eq!((count().await, held.later.len()), (2, 2));
         let node = start("friend", 16).await.unwrap();
         fetch(&node, there, &cfg, &mut held).await;
         assert_eq!(count().await, 2, "not at once again");
-        fetch(&node, there, &cfg, &mut Held::new()).await;
+        // One that's too large isn't thrown away, and the user is told once.
+        let small = MailboxSection {
+            max_bytes: 10,
+            ..cfg.clone()
+        };
+        let (mut held, mut events) = (Held::default(), node.subscribe());
+        for _ in 0..2 {
+            fetch(&node, there, &small, &mut held).await;
+        }
+        let told = std::iter::from_fn(|| events.try_recv().ok());
+        let told = told
+            .filter(|e| matches!(e, fileshare_core::engine::Event::Warning { .. }))
+            .count();
+        assert_eq!((count().await, told), (2, 2));
+        fetch(&node, there, &cfg, &mut held).await;
         assert_eq!(count().await, 0);
         assert_eq!(node.transfers().len(), 1);
     }

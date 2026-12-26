@@ -135,6 +135,10 @@ pub struct TransferSummary {
     /// when this is done.
     #[serde(default)]
     pub preparing: Option<Hashing>,
+    /// Sender: the other device hasn't said yet that its user is asked. It may
+    /// be off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unheard: bool,
 }
 
 /// A transfer in parts, as a whole.

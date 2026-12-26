@@ -464,6 +464,17 @@ struct NetWatch {
     probe: Option<Probe>,
 }
 
+/// The files and folders that were picked, from the files in them.
+fn picks(m: &Manifest, sources: &[PathBuf]) -> Vec<PathBuf> {
+    let mut known = HashSet::new();
+    let of = |(f, at): (&FileEntry, &PathBuf)| {
+        let up = f.path.split('/').count() - 1;
+        at.ancestors().nth(up).map(|p| p.to_path_buf())
+    };
+    let all = m.files.iter().zip(sources).filter_map(of);
+    all.filter(|at| known.insert(at.clone())).collect()
+}
+
 /// What's left on the disk of a transfer that's over.
 struct Left {
     id: TransferId,
@@ -1318,6 +1329,45 @@ impl Node {
             self.emit_update(id);
         }
         saved
+    }
+
+    /// Another identity of the same user has this contact, or doesn't: what was
+    /// decided there counts here as well. Whom it doesn't have is a stranger.
+    pub fn follow_contact(&self, peer: PeerId, theirs: Option<PeerEntry>) -> Result<()> {
+        let is = theirs.unwrap_or_default();
+        if is.blocked && !self.is_blocked(&peer) {
+            self.block_peer(peer, true)?;
+        }
+        if !self.inner.st.lock().unwrap().peers.contains_key(&peer) {
+            return Ok(());
+        }
+        self.set_peer(peer, |e| {
+            if is.nickname || e.nickname || e.name.is_none() {
+                e.name = is.name;
+            }
+            e.nickname = is.nickname;
+            e.verified = is.verified;
+            e.auto_accept = is.auto_accept;
+            e.dest_dir = is.dest_dir;
+            e.limits = is.limits;
+            e.blocked = is.blocked;
+        })?;
+        self.pump_peer(&peer);
+        Ok(())
+    }
+
+    /// Tell the user something about this device.
+    pub fn warn(&self, peer: PeerId, message: String) {
+        self.emit(Event::Warning {
+            id: None,
+            peer: Some(peer),
+            message,
+        });
+    }
+
+    /// Where it keeps its transfers.
+    pub fn state_dir(&self) -> &Path {
+        &self.inner.cfg.state_dir
     }
 
     fn is_blocked(&self, peer: &PeerId) -> bool {
@@ -6236,6 +6286,45 @@ impl Node {
         Ok(())
     }
 
+    /// Try one again that failed. One that wasn't wanted, or that was cancelled,
+    /// is sent once more instead, as a new one: this is its number.
+    pub async fn try_again(&self, id: TransferId) -> Result<TransferId> {
+        let Some((peer, paths, how)) = self.picked_for(&id)? else {
+            return self.retry(id).map(|()| id);
+        };
+        let new = self.start_send(peer, paths, how).await?;
+        let _ = self.remove(id);
+        Ok(new)
+    }
+
+    /// What was sent with one that's over, and nobody failed at.
+    fn picked_for(&self, id: &TransferId) -> Result<Option<(PeerId, Vec<PathBuf>, SendOptions)>> {
+        let st = self.inner.st.lock().unwrap();
+        let Some(Transfer { rec, manifest, .. }) = st.transfers.get(&self.now(*id)) else {
+            return Ok(None);
+        };
+        let ended = matches!(
+            rec.status,
+            Status::Rejected { .. } | Status::Cancelled { .. }
+        );
+        if rec.role != Role::Sender || !ended {
+            return Ok(None);
+        }
+        let how = SendOptions {
+            message: manifest.message.clone(),
+            modules: Some(rec.modules.clone()),
+        };
+        let paths = match &rec.next {
+            Some(next) => next.paths.clone(),
+            None if rec.before.is_some() => {
+                let why = "Not all that it was is known any more. Send it again.";
+                return Err(Error::Other(why.into()));
+            }
+            None => picks(manifest, &rec.sources),
+        };
+        Ok(Some((rec.peer, paths, how)))
+    }
+
     // ----- queries ---------------------------------------------------------
 
     pub fn transfers(&self) -> Vec<TransferSummary> {
@@ -6343,6 +6432,7 @@ impl Node {
             })
             .collect();
         Some(TransferSummary {
+            unheard: t.rec.status == Status::Offered && !t.asked,
             id: t.shown(),
             as_of: events::now(),
             role: t.rec.role,
@@ -6387,6 +6477,7 @@ impl Node {
         let peer = st.peers.get(&peer_id);
         let bytes_total = p.files.iter().map(|f| f.2).sum();
         TransferSummary {
+            unheard: true,
             id: *id,
             as_of: events::now(),
             role: Role::Sender,

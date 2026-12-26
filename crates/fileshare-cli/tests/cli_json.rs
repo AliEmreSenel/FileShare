@@ -715,3 +715,41 @@ async fn stop_and_start() {
         assert!(service.is_finished() || InstanceLock::acquire(Path::new(state)).is_ok());
     }
 }
+
+/// The service says where it's reached once it's up, and that can be somewhere
+/// else each time.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fsh_finds_what_it_starts() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    // It starts the one next to it.
+    let (fsh, service) = (bin.join("fsh"), bin.join("fileshared"));
+    std::fs::copy(env!("CARGO_BIN_EXE_fsh"), &fsh).unwrap();
+    std::fs::write(&service, "#!/bin/sh\n: > \"$2/started\"; exec sleep 20\n").unwrap();
+    std::fs::set_permissions(&service, PermissionsExt::from_mode(0o755)).unwrap();
+    let me = node(dir.path(), "me").await;
+    let state = dir.path().join("me");
+    let mut start = tokio::process::Command::new(&fsh);
+    start.arg("--state-dir").arg(&state);
+    start.args(["--json", "daemon", "start"]);
+    start.stdout(std::process::Stdio::piped());
+    let start = start.spawn().unwrap();
+    until("it's started", || state.join("started").exists()).await;
+
+    let lock = InstanceLock::acquire(&state).unwrap();
+    let at = Endpoint::from_user_arg(&socket(dir.path()));
+    let (_stop, stopped) = watch::channel(false);
+    let backend = Arc::new(EmbeddedBackend::new(me));
+    let server = IpcServer::bind(at.clone(), backend).await.unwrap();
+    tokio::spawn(server.serve(stopped));
+    lock.listens_at(&at);
+    let out = start.wait_with_output().await.unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let said: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(said["endpoint"], at.to_string());
+    let pid = said["pid"].to_string();
+    let _ = std::process::Command::new("kill").arg(pid).status();
+}

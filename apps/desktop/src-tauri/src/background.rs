@@ -197,6 +197,7 @@ mod tests {
 
     fn summary(id: TransferId, status: Status, done: u64, total: u64) -> TransferSummary {
         TransferSummary {
+            unheard: false,
             id,
             as_of: 0,
             role: Role::Sender,

@@ -327,6 +327,7 @@ impl Ledger {
     ) -> TransferSummary {
         let address = format!("{}{address}", self.scheme);
         TransferSummary {
+            unheard: false,
             id,
             as_of: events::now(),
             role,

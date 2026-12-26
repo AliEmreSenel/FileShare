@@ -31,6 +31,7 @@ fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
 
 fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> TransferSummary {
     TransferSummary {
+        unheard: false,
         as_of: 0,
         id: TransferId([0x42; 16]),
         role: Role::Receiver,
@@ -116,6 +117,7 @@ fn renders_dashboard_with_devices_transfers_speed_eta_and_paths() {
         listen: vec![Address::new("tcp://0.0.0.0:7000").unwrap()],
         discovery: vec!["lan".into(), "rendezvous".into()],
         version: "0.2.0".into(),
+        folder: None,
         metered: false,
         pause_on_metered: false,
         limits: Default::default(),

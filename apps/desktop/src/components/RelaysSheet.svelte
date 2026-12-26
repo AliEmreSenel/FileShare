@@ -123,9 +123,9 @@
     }
   }
 
-  async function removePass(index: number) {
+  async function removePass(pass: RelayPassInfo) {
     try {
-      await api.relayPassRemove(index);
+      await api.relayPassRemove(pass);
       await refresh();
     } catch (e) {
       onNotify('error', String(e));
@@ -240,7 +240,7 @@
             </span>
             <span class="cell-sub">{p.expired ? 'Expired' : `v${p.version} active`}{p.label ? ` · ${p.label}` : ''}</span>
           </span>
-          <button type="button" class="btn plain" onclick={() => removePass(p.index)}>Remove</button>
+          <button type="button" class="btn plain" onclick={() => removePass(p)}>Remove</button>
         </div>
       {/each}
     {/if}

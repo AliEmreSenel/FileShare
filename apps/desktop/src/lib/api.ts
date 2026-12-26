@@ -141,7 +141,8 @@ export const api = {
     label?: string | null;
   }) => callExt<{ pass: string; info: RelayPassInfo }>('relay.pass.issue', params),
   relayPassAdd: (pass: string) => callExt<RelayPassInfo>('relay.pass.add', { pass }),
-  relayPassRemove: (index: number) => callExt<RelayPassInfo>('relay.pass.remove', { index }),
+  relayPassRemove: ({ index, id }: RelayPassInfo) =>
+    callExt<RelayPassInfo>('relay.pass.remove', { index, id }),
   identitiesList: () => callExt<IdentitiesListResponse>('identities.list'),
   identitiesCreate: (label: string, slug?: string | null) =>
     callExt<IdentityInfo>('identities.create', { label, slug: slug ?? null }),

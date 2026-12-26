@@ -155,6 +155,8 @@ fn take_relays(cfg: &mut DaemonConfig, key: &str) -> Vec<String> {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PassInfo {
     pub index: usize,
+    /// Which one it is, wherever it is in the list.
+    pub id: String,
     pub version: u8,
     pub issuer: PeerId,
     pub issuer_fingerprint: String,
@@ -179,11 +181,17 @@ pub struct PassInfo {
     pub max_channels: Option<u32>,
 }
 
+fn pass_id(p: &SignedRelayPass) -> String {
+    let name = blake3::hash(p.to_string().as_bytes());
+    name.to_hex()[..16].to_string()
+}
+
 impl PassInfo {
     pub fn new(index: usize, p: &SignedRelayPass, now: u64) -> Self {
         let b = &p.body;
         Self {
             index,
+            id: pass_id(p),
             version: b.version,
             issuer: b.issuer,
             issuer_fingerprint: b.issuer.fingerprint(),
@@ -256,17 +264,21 @@ impl RelayMethods {
         DaemonConfig::change(&self.cfg, self.path.as_deref(), None, f)
     }
 
-    fn save_passes(&self, passes: &[SignedRelayPass]) -> Result<()> {
+    /// Takes `pass` out, and puts it at the end if it's to be there. The others
+    /// stay as they are: they may be another identity's, or a newer version's.
+    async fn change_passes(&self, pass: &SignedRelayPass, there: bool) -> Result<usize> {
         self.update_cfg(|updated| {
-            updated.relay.passes = passes.iter().map(|p| p.to_string()).collect();
+            let all = &mut updated.relay.passes;
+            all.retain(|p| p.parse::<SignedRelayPass>().ok().as_ref() != Some(pass));
+            all.extend(there.then(|| pass.to_string()));
             Ok(())
-        })
-    }
-
-    async fn present(&self, passes: &[SignedRelayPass]) {
+        })?;
+        let now = self.passes();
+        let count = now.len();
         if let Some(pool) = &self.pool {
-            pool.set_passes(passes.to_vec()).await;
+            pool.set_passes(now).await;
         }
+        Ok(count)
     }
 
     async fn status(&self) -> Result<Value> {
@@ -616,29 +628,24 @@ impl RelayMethods {
         if now >= pass.body.not_after {
             return Err(IpcError::InvalidParams("this pass has expired".into()));
         }
-        let mut passes = self.passes();
-        passes.retain(|p| p != &pass);
-        passes.push(pass.clone());
-        self.save_passes(&passes)?;
-        self.present(&passes).await;
-        Ok(serde_json::to_value(PassInfo::new(
-            passes.len(),
-            &pass,
-            now,
-        ))?)
+        let count = self.change_passes(&pass, true).await?;
+        Ok(serde_json::to_value(PassInfo::new(count, &pass, now))?)
     }
 
-    async fn remove(&self, index: usize) -> Result<Value> {
-        let mut passes = self.passes();
-        if index == 0 || index > passes.len() {
-            return Err(IpcError::NotFound(format!("no relay pass #{index}")));
-        }
-        let removed = passes.remove(index - 1);
-        self.save_passes(&passes)?;
-        self.present(&passes).await;
+    /// The one at this place in the list, if it's still the one the user saw there.
+    async fn remove(&self, index: usize, seen: Option<&str>) -> Result<Value> {
+        let passes = self.passes();
+        let pass = index.checked_sub(1).and_then(|i| passes.get(i));
+        let pass = pass.filter(|p| seen.is_none_or(|id| id == pass_id(p)));
+        let pass = pass.ok_or_else(|| {
+            IpcError::NotFound(format!(
+                "Relay pass {index} is another one by now: look again."
+            ))
+        })?;
+        self.change_passes(pass, false).await?;
         Ok(serde_json::to_value(PassInfo::new(
             index,
-            &removed,
+            pass,
             now_secs(),
         ))?)
     }
@@ -687,7 +694,7 @@ impl MethodHandler for RelayMethods {
                 )),
             },
             "relay.pass.remove" => match field("index").as_u64() {
-                Some(i) => self.remove(i as usize).await,
+                Some(i) => self.remove(i as usize, field("id").as_str()).await,
                 None => Err(IpcError::InvalidParams("expected {\"index\": n}".into())),
             },
             other => Err(IpcError::NotFound(format!("unknown method {other:?}"))),
@@ -760,6 +767,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(st["passes"].as_array().unwrap().len(), 2);
+
+        // Those it can't use are another identity's, or a newer version's.
+        let theirs = json!({ "subject": Identity::generate().peer_id() });
+        let theirs = methods.call("relay.pass.issue", theirs).await.unwrap();
+        let theirs = theirs["pass"].as_str().unwrap().to_string();
+        let kept = [theirs, "fsrp9.newer".to_string()];
+        let all = || holder_methods.cfg.read().unwrap().relay.passes.clone();
+        {
+            let mut mine = holder_methods.cfg.write().unwrap();
+            mine.relay.passes.splice(1..1, kept.clone());
+        }
+        let seen = |i: usize| json!({ "index": i, "id": st["passes"][i - 1]["id"] });
+        let remove = |which| holder_methods.call("relay.pass.remove", which);
+        let gone = remove(seen(1)).await.unwrap();
+        assert_eq!(gone["id"], st["passes"][0]["id"]);
+        assert_eq!(all(), [&kept[..], std::slice::from_ref(&v2_str)].concat());
+        // Another app shows the list as it was.
+        assert!(remove(seen(1)).await.is_err() && remove(seen(2)).await.is_err());
+        let v1_again = json!({ "pass": v1_str });
+        holder_methods
+            .call("relay.pass.add", v1_again)
+            .await
+            .unwrap();
+        assert_eq!(all().len(), 4);
+        assert_eq!(all()[..2], kept);
 
         // Star + groups persist and reflect in relay.list
         methods

@@ -1350,6 +1350,7 @@ impl Device {
         let yes = !t.rec.accepted.is_empty() || before.files > 0;
         let skips = t.to_get().is_empty() && t.live_files().next().is_some();
         Some(View {
+            unheard: t.rec.status == Status::Offered && !t.asked,
             status: t.shown_status(),
             paused: t.local_paused(),
             theirs: t.rec.paused_remote,
@@ -1390,6 +1391,8 @@ fn nth(first: &TransferId, id: &TransferId) -> Option<u32> {
 #[derive(Clone, Debug, PartialEq)]
 struct View {
     status: Status,
+    /// The sender doesn't know that anyone was asked.
+    unheard: bool,
     paused: bool,
     theirs: bool,
     why: Option<PauseWhy>,
@@ -2367,6 +2370,13 @@ fn always(s: &Seen) -> std::result::Result<(), &'static str> {
     )?;
     is(!s.got.wrong, "something came that wasn't sent, or twice")?;
     is(!s.given_up, "a file was given up on, and nobody was asked")?;
+    is(
+        ghost.asked
+            || s.from
+                .as_ref()
+                .is_none_or(|v| v.unheard || v.status != Status::Offered),
+        "the sender takes someone for asked who wasn't",
+    )?;
     // What was said while there was no room to note it may be forgotten.
     if ghost.lost {
         return Ok(());
@@ -2501,7 +2511,11 @@ fn at_rest(s: &Seen) -> std::result::Result<(), &'static str> {
     )?;
     if ghost.yes == 0 {
         let asking = from.status == Status::Offered && to.status == Status::AwaitingDecision;
-        return is(asking, "the receiver isn't asked");
+        is(asking, "the receiver isn't asked")?;
+        return is(
+            apart || !from.unheard,
+            "the sender doesn't know that they're asked",
+        );
     }
     is(
         from.paused || to.paused || to.skips && s.got.files == 0,

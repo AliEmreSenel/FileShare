@@ -6,7 +6,11 @@
 #![cfg_attr(any(target_os = "ios", target_os = "android"), allow(unused))]
 
 use fileshare_app::BackendMode;
-use fileshare_ipc::{lock::endpoint_of, Backend, IpcBackend, IpcClientConfig};
+use fileshare_daemon::EmbeddedDaemon;
+use fileshare_ipc::{
+    lock::{endpoint_of, state_dir},
+    Backend, IpcBackend, IpcClientConfig,
+};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -24,14 +28,16 @@ fn app_ipc_config() -> IpcClientConfig {
 
 /// Connect to `fileshared` the way the app stays connected to it.
 /// Where it is can change with each start.
-async fn connect_daemon(state_dir: &Path) -> fileshare_ipc::Result<IpcBackend> {
-    IpcBackend::connect_with_config(endpoint_of(state_dir), app_ipc_config()).await
+async fn connect_daemon() -> fileshare_ipc::Result<IpcBackend> {
+    IpcBackend::connect_with_config(endpoint_of(&state_dir(None)), app_ipc_config()).await
 }
 
 pub struct ConnectedBackend {
     pub backend: Arc<dyn Backend>,
     pub mode: BackendMode,
     pub download_dir: PathBuf,
+    /// If it runs in here: it's to save everything before the app ends.
+    pub daemon: Option<EmbeddedDaemon>,
 }
 
 /// On a computer: connect to `fileshared`, starting it if it isn't running,
@@ -43,15 +49,17 @@ pub async fn connect_backend(
 ) -> Result<ConnectedBackend, String> {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
-        if let Some(client) = connect_or_autostart(&state_dir).await {
+        let _ = state_dir;
+        if let Some(client) = connect_or_autostart().await {
             let resolved_dl = resolve_backend_download_dir(&client, &download_dir).await;
             return Ok(ConnectedBackend {
                 backend: Arc::new(client),
                 mode: BackendMode::Daemon,
                 download_dir: resolved_dl,
+                daemon: None,
             });
         }
-        start_in_app(&state_dir, download_dir).await
+        start_in_app(download_dir).await
     }
     #[cfg(any(target_os = "ios", target_os = "android"))]
     {
@@ -64,7 +72,7 @@ pub async fn connect_backend(
 /// config, relays and discovery, runs in the app and serves the usual IPC
 /// endpoint, so it behaves as if `fileshared` were running.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-async fn start_in_app(state_dir: &Path, download_dir: PathBuf) -> Result<ConnectedBackend, String> {
+async fn start_in_app(download_dir: PathBuf) -> Result<ConnectedBackend, String> {
     let opts = fileshare_daemon::DaemonOptions {
         config_path: fileshare_daemon::config::default_config_path(),
         state_dir: None,
@@ -83,12 +91,11 @@ async fn start_in_app(state_dir: &Path, download_dir: PathBuf) -> Result<Connect
             let backend: Arc<dyn Backend> = daemon.backend.clone();
             let resolved_dl = resolve_backend_download_dir(backend.as_ref(), &download_dir).await;
             tracing::info!("running FileShare inside the app");
-            // The app owns the daemon for its whole life.
-            std::mem::forget(daemon);
             Ok(ConnectedBackend {
                 backend,
                 mode: BackendMode::Embedded,
                 download_dir: resolved_dl,
+                daemon: Some(daemon),
             })
         }
         Err(e) => {
@@ -97,12 +104,13 @@ async fn start_in_app(state_dir: &Path, download_dir: PathBuf) -> Result<Connect
             tracing::warn!("could not start FileShare in the app: {e}");
             for _ in 0..50 {
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                if let Ok(client) = connect_daemon(state_dir).await {
+                if let Ok(client) = connect_daemon().await {
                     let resolved_dl = resolve_backend_download_dir(&client, &download_dir).await;
                     return Ok(ConnectedBackend {
                         backend: Arc::new(client),
                         mode: BackendMode::Daemon,
                         download_dir: resolved_dl,
+                        daemon: None,
                     });
                 }
             }
@@ -139,12 +147,11 @@ pub async fn start_embedded_backend(
         .await
         .map_err(|e| format!("failed to start FileShare: {e}"))?;
     let backend: Arc<dyn Backend> = daemon.backend.clone();
-    // The app owns the daemon for its whole life.
-    std::mem::forget(daemon);
     Ok(ConnectedBackend {
         backend,
         mode: BackendMode::Embedded,
         download_dir,
+        daemon: Some(daemon),
     })
 }
 
@@ -162,11 +169,11 @@ async fn resolve_backend_download_dir(backend: &dyn Backend, fallback: &Path) ->
 /// How long a `fileshared` we started may take to open its endpoint. The
 /// first start creates the device key and opens every listener.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-pub const AUTOSTART_WAIT: Duration = Duration::from_secs(20);
+pub const AUTOSTART_WAIT: Duration = Duration::from_secs(60);
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-async fn connect_or_autostart(state_dir: &Path) -> Option<IpcBackend> {
-    match connect_daemon(state_dir).await {
+async fn connect_or_autostart() -> Option<IpcBackend> {
+    match connect_daemon().await {
         Ok(client) => return Some(client),
         Err(e) if e.is_not_running() => {
             tracing::info!("fileshared isn't running; attempting auto-start");
@@ -183,7 +190,7 @@ async fn connect_or_autostart(state_dir: &Path) -> Option<IpcBackend> {
     while waited < AUTOSTART_WAIT {
         tokio::time::sleep(step).await;
         waited += step;
-        if let Ok(client) = connect_daemon(state_dir).await {
+        if let Ok(client) = connect_daemon().await {
             tracing::info!("connected to auto-started fileshared");
             return Some(client);
         }

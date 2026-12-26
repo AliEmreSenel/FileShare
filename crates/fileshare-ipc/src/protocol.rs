@@ -181,6 +181,10 @@ pub struct StatusResult {
     pub listen: Vec<Address>,
     pub discovery: Vec<String>,
     pub version: String,
+    /// The folder with its key, its contacts and its transfers. Whoever stops it
+    /// waits for its lock there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
     /// The network is metered (mobile data ...), as far as we can tell.
     #[serde(default)]
     pub metered: bool,

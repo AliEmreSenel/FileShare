@@ -436,6 +436,16 @@ pub fn run() {
             ));
 
             app.manage(AppState(service.clone()));
+            if let Some(daemon) = connected.daemon {
+                // `fsh daemon stop`: nothing works without it.
+                let (app_, mut stop) = (app.handle().clone(), daemon.shutdown_signal());
+                tauri::async_runtime::spawn(async move {
+                    if stop.changed().await.is_ok() {
+                        app_.exit(0);
+                    }
+                });
+                app.manage(daemon);
+            }
             offer_notice::install(app.handle(), service.clone());
 
             service.set_share_inbox(share_inbox(app));
@@ -534,6 +544,10 @@ pub fn run() {
                     }
                 }
             }
-            let _ = (app, event);
+            if let tauri::RunEvent::Exit = event {
+                if let Some(daemon) = app.try_state::<fileshare_daemon::EmbeddedDaemon>() {
+                    daemon.shutdown();
+                }
+            }
         });
 }

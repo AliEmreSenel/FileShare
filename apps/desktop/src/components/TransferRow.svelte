@@ -3,6 +3,7 @@
   import Confetti from './Confetti.svelte';
   import Icon from './Icon.svelte';
   import { describeFiles, formatBytes, formatSpeed, hashingPct, missingCount, transferStatus } from '../lib/format';
+  import { isMobile, isWeb } from '../lib/api';
   import type { TransferSummary } from '../lib/types';
   import { canPause, peerLabel, modules, seedOf, transferVia } from '../lib/via';
 
@@ -28,6 +29,7 @@
   $: incoming = t.role === 'Receiver';
   $: needsDecision = t.status === 'AwaitingDecision';
   $: active = t.status === 'Active';
+  $: failed = typeof t.status === 'object' && 'Failed' in t.status;
   // Reading and hashing (before sending, or checking after a restart).
   $: hashing = t.preparing ?? (t.checking ? t.checking_progress : null) ?? null;
   $: pct = hashing ? hashingPct(hashing) : t.bytes_total > 0 ? Math.min(100, (t.bytes_done / t.bytes_total) * 100) : 0;
@@ -51,7 +53,11 @@
     const size = formatBytes(t.bytes_total);
     if (needsDecision) return `wants to send ${what} · ${size}`;
     if (t.preparing && !info.isPaused) return `${what} · ${t.bytes_total ? `preparing ${Math.floor(pct)}% of ${size}` : 'looking for the files'}`;
-    if (t.status === 'Offered' && !t.preparing) return `${what} · waiting for them to accept`;
+    if (t.status === 'Offered' && !t.preparing) {
+      const waits = t.unheard ? "they'll be asked when their device is online" : 'waiting for them to accept';
+      // It can't send from there otherwise.
+      return `${what} · ${waits}${isWeb ? '. Keep this page open' : isMobile ? '. Keep FileShare open' : ''}`;
+    }
     if (active && hashing && !info.isPaused) return `${what} · checking saved data ${Math.floor(pct)}%`;
     if (active || t.preparing) {
       if (info.isPaused) return `${what} · ${info.label.toLowerCase()}${t.paused_reason ? `: ${t.paused_reason}` : ''}`;
@@ -116,7 +122,7 @@
       {#if onSave && incoming && t.status === 'Completed'}
         <button type="button" class="btn plain" onclick={() => onSave(t)}>Save</button>
       {/if}
-      {#if t.status !== 'Completed' && !incoming}
+      {#if t.status !== 'Completed' && (!incoming || failed)}
         <button type="button" class="icon-btn" aria-label="Try again" onclick={() => onRetry(t.id)}>
           <Icon name="retry" size={18} />
         </button>

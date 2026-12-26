@@ -2,12 +2,12 @@
 //! or falls back to an in-process one-shot `EmbeddedBackend`.
 
 use fileshare_core::{
-    engine::NodeBuilder,
+    engine::{default_dirs, NodeBuilder},
     transport::{tcp::TcpTransport, Transport},
     Identity,
 };
 use fileshare_ipc::{
-    lock::{endpoint_of, InstanceLock},
+    lock::{self, endpoint_of, InstanceLock},
     Backend, EmbeddedBackend, Endpoint, IpcBackend, IpcClientConfig, IpcError,
 };
 use std::{path::PathBuf, sync::Arc};
@@ -34,9 +34,8 @@ pub async fn connect_or_embedded(
     download_dir: Option<PathBuf>,
     force_one_shot: bool,
 ) -> Result<BackendSession, IpcError> {
-    let (def_state, def_dl) = fileshare_core::engine::default_dirs("fileshare");
-    let state = state_dir.unwrap_or(def_state);
-    let download = download_dir.unwrap_or(def_dl);
+    let state = state_dir.unwrap_or_else(|| lock::state_dir(None));
+    let download = download_dir.unwrap_or_else(|| default_dirs("fileshare").1);
     let endpoint = match socket {
         Some(s) => Endpoint::from_user_arg(s),
         None => endpoint_of(&state),
@@ -70,12 +69,13 @@ pub async fn connect_or_embedded(
 
     let lock = InstanceLock::acquire(&state).map_err(|e| {
         IpcError::Protocol(match force_one_shot {
+            _ if !lock::is_taken(&e) => format!("{}: {e}", state.display()),
             true => format!(
                 "FileShare is running with {}: use it without --one-shot, or another --state-dir.",
                 state.display()
             ),
             false => format!(
-                "FileShare is running with {}, but it doesn't answer at {endpoint} ({e}).",
+                "FileShare is running with {}, but it doesn't answer at {endpoint}.",
                 state.display()
             ),
         })

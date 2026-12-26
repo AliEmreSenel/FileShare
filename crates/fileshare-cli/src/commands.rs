@@ -19,7 +19,7 @@ use fileshare_core::{
 };
 use fileshare_ipc::{
     error::codes,
-    lock::{endpoint_of, InstanceLock},
+    lock::{self, endpoint_of, InstanceLock},
     Backend, Endpoint, IpcBackend, IpcError, PeersUpdateParams, SendParams,
 };
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
@@ -1819,16 +1819,17 @@ async fn handle_daemon(
             let client = IpcBackend::connect(endpoint.clone())
                 .await
                 .map_err(|e| format!("cannot connect to daemon at {endpoint}: {e}"))?;
+            let folder = client.status().await.map_err(|e| e.to_string())?.folder;
+            // An older one doesn't say.
+            let usual = || state_dir.map_or_else(|| lock::state_dir(None), Path::to_path_buf);
+            let folder = folder.unwrap_or_else(usual);
             client.shutdown().await.map_err(|e| e.to_string())?;
             // It still has to save and to let go of the folder, for another to start.
-            let folder = match state_dir {
-                Some(dir) => dir.to_path_buf(),
-                None => fileshare_core::engine::default_dirs("fileshare").0,
-            };
             let since = Instant::now();
-            while let Err(e) = InstanceLock::acquire(&folder) {
+            let taken = |e| lock::is_taken(&e);
+            while InstanceLock::acquire(&folder).is_err_and(taken) {
                 if since.elapsed() > Duration::from_secs(15) {
-                    return Err(format!("it was told to stop, but is still running: {e}").into());
+                    return Err("It was told to stop, but is still running.".into());
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -1849,6 +1850,11 @@ async fn handle_daemon(
 
             let bin = find_daemon_binary();
             let mut proc_cmd = std::process::Command::new(&bin);
+            // Where it is changes with each start, and with its settings.
+            let folder = match state_dir {
+                Some(dir) => dir.to_path_buf(),
+                None => lock::state_dir(config.as_deref()),
+            };
             if let Some(c) = config {
                 proc_cmd.arg("--config").arg(c);
             }
@@ -1880,9 +1886,10 @@ async fn handle_daemon(
                 .spawn()
                 .map_err(|e| format!("failed to start {bin:?}: {e}"))?;
 
-            // Wait up to 3s for IPC socket to come up.
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            while tokio::time::Instant::now() < deadline {
+            // A long history takes a while to read.
+            let since = Instant::now();
+            while since.elapsed() < Duration::from_secs(60) {
+                let endpoint = resolve_endpoint(socket, Some(&folder));
                 if IpcBackend::connect(endpoint.clone()).await.is_ok() {
                     return print_ok(
                         json,
@@ -1898,11 +1905,8 @@ async fn handle_daemon(
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            Err(format!(
-                "launched fileshared (pid {}), but IPC did not become ready at {endpoint}",
-                child.id()
-            )
-            .into())
+            let pid = child.id();
+            Err(format!("fileshared was started (pid {pid}), but doesn't answer yet.").into())
         }
     }
 }
@@ -1924,10 +1928,10 @@ fn find_daemon_binary() -> PathBuf {
 }
 
 fn resolve_endpoint(socket: Option<&str>, state_dir: Option<&Path>) -> Endpoint {
-    let default = || fileshare_core::engine::default_dirs("fileshare").0;
-    match socket {
-        Some(s) => Endpoint::from_user_arg(s),
-        None => endpoint_of(&state_dir.map_or_else(default, Path::to_path_buf)),
+    match (socket, state_dir) {
+        (Some(s), _) => Endpoint::from_user_arg(s),
+        (None, Some(dir)) => endpoint_of(dir),
+        (None, None) => endpoint_of(&lock::state_dir(None)),
     }
 }
 
@@ -2132,6 +2136,7 @@ mod tests {
         let sender = Identity::generate().peer_id();
         let me = Identity::generate().peer_id();
         let t = TransferSummary {
+            unheard: false,
             as_of: 0,
             id: TransferId([0xAB; 16]),
             role: Role::Receiver,

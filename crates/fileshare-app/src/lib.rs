@@ -14,7 +14,7 @@ use fileshare_core::{
     transport::Address,
     wire::Role,
 };
-use fileshare_ipc::{Backend, PeersUpdateParams, SendParams, StatusResult};
+use fileshare_ipc::{Backend, IpcError, PeersUpdateParams, SendParams, StatusResult};
 use prefs::GuiPrefs;
 use qr_svg::render_qr_svg;
 use serde::{Deserialize, Serialize};
@@ -539,8 +539,28 @@ impl App {
 
     pub async fn peer_sas(&self, peer: String) -> Result<String, String> {
         let peer_id = parse_peer_id(&peer)?;
-        let status = self.backend.status().await.map_err(|e| e.to_string())?;
-        Ok(PeerId::sas(&status.peer_id, &peer_id))
+        let err = |e: IpcError| e.to_string();
+        let contacts = self.backend.peers_list().await.map_err(err)?;
+        let contact = contacts.into_iter().find(|p| p.peer == Some(peer_id));
+        // They know this one of the user's identities.
+        let me = match contact.and_then(|p| p.preferred_identity) {
+            Some(slug) => {
+                let all = self
+                    .backend
+                    .call_ext("identities.list", serde_json::Value::Null)
+                    .await;
+                let all = all.map_err(err)?;
+                let mut all = all["identities"].as_array().into_iter().flatten();
+                let it = all.find(|i| i["slug"] == slug.as_str());
+                it.and_then(|i| i["peer_id"].as_str()?.parse().ok())
+            }
+            None => None,
+        };
+        let me = match me {
+            Some(me) => me,
+            None => self.backend.status().await.map_err(err)?.peer_id,
+        };
+        Ok(PeerId::sas(&me, &peer_id))
     }
 
     pub async fn create_code(&self, ttl_secs: Option<u64>) -> Result<CodeWithQr, String> {

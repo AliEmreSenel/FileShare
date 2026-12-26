@@ -99,6 +99,9 @@ pub fn transfer_state(t: &TransferSummary) -> String {
             hashing_text(h)
         );
     }
+    if t.unheard && t.preparing.is_none() {
+        s.push_str(" [they'll be asked when their device is online]");
+    }
     if t.waiting_for_unmetered {
         s.push_str(" [waiting for an unmetered network: `fsh use-metered` to continue anyway]");
     }

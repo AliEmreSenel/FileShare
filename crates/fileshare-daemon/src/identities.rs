@@ -1,16 +1,16 @@
-//! Multi-identity key storage, lazy secondary nodes, and `identities.*` IPC.
+//! Multi-identity key storage, a node for each identity, and `identities.*` IPC.
 //!
 //! Each identity has a human label, a unique URL-safe `slug`, and its own Ed25519
 //! [`Identity`] keypair stored in `<state_dir>/identity.key` (for `"default"`)
 //! or `<state_dir>/identities/<slug>.key` (and optionally the system keychain).
 //!
 //! Existing installs with a lone `identity.key` auto-migrate on startup into
-//! `<state_dir>/identities.json` with slug `"default"`. Sending under a non-primary
-//! identity lazily spins up a secondary [`Node`] bound to an ephemeral port so its
-//! Noise static key matches that identity.
+//! `<state_dir>/identities.json` with slug `"default"`. Every other identity has a
+//! [`Node`] with its key, on a port of its own: contacts reach it as well. The
+//! contacts and the settings are the user's, and count for all of them.
 
 use crate::{
-    config::{DaemonConfig, RelayServe},
+    config::{apply_live, DaemonConfig, RelayServe},
     identity::{delete_identity_keychain, load_identity_named},
     module::Setup,
     modules,
@@ -18,7 +18,7 @@ use crate::{
 use async_trait::async_trait;
 use fileshare_core::{
     discovery::PeerRecord,
-    engine::{Event, Node, NodeBuilder, SendOptions, TransferSummary},
+    engine::{Event, Node, NodeBuilder, SendOptions},
     id::PeerId,
     manifest::TransferId,
     store::{now_secs, write_atomic, FsStore, PeerEntry, StateStore},
@@ -28,7 +28,7 @@ use fileshare_ipc::{IdentityBackend, IpcError, MethodHandler, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
 };
@@ -127,12 +127,30 @@ fn own_dir(state_dir: &Path, slug: &str) -> PathBuf {
     state_dir.join("identities").join(slug).join("state")
 }
 
+/// Everything in the first folder, if there is one, to what's in the second.
+fn move_all(from: &Path, to: &Path) -> std::io::Result<()> {
+    let all = match std::fs::read_dir(from) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        all => all?.collect::<std::io::Result<Vec<_>>>()?,
+    };
+    std::fs::create_dir_all(to)?;
+    let each = all.into_iter().map(|it| {
+        // Its name is a random number: what has it already is the same.
+        std::fs::rename(it.path(), to.join(it.file_name()))
+    });
+    // One that fails doesn't keep the others.
+    each.fold(Ok(()), Result::and)
+}
+
 /// Older versions kept transfers where those of the default identity were,
 /// even after another one became that. Put each where it's looked for.
 fn sort_transfers(
     state_dir: &Path,
     keys: &HashMap<String, Identity>,
 ) -> fileshare_core::Result<()> {
+    if keys.len() < 2 {
+        return Ok(());
+    }
     let owners: HashMap<_, _> = keys.iter().map(|(slug, id)| (id.peer_id(), slug)).collect();
     for slug in keys.keys() {
         let from = transfers_of(state_dir, slug);
@@ -154,8 +172,11 @@ fn sort_transfers(
             ] {
                 let from = from.join(dir).join(&name);
                 if from.exists() {
-                    std::fs::create_dir_all(to.join(dir))?;
-                    std::fs::rename(from, to.join(dir).join(name))?;
+                    let moved = std::fs::create_dir_all(to.join(dir))
+                        .and_then(|()| std::fs::rename(from, to.join(dir).join(name)));
+                    if let Err(e) = moved {
+                        tracing::warn!(id = %rec.id, "this transfer may be missing: {e}");
+                    }
                 }
             }
         }
@@ -262,12 +283,14 @@ pub fn load_default_identity_for_daemon(
     }
     if !file.sorted {
         let [from, to] = ["default", &file.default].map(|slug| transfers_of(state_dir, slug));
-        let from = from.join("sending");
-        if from.exists() && file.default != "default" {
-            std::fs::create_dir_all(&to)?;
-            std::fs::rename(from, to.join("sending"))?;
+        let moved = match file.default.as_str() {
+            "default" => Ok(()),
+            _ => move_all(&from.join("sending"), &to.join("sending")),
+        };
+        if let Err(e) = &moved {
+            tracing::warn!("some files may not be sent: {e}");
         }
-        file.sorted = true;
+        file.sorted = moved.is_ok();
     }
     if file != was || !state_dir.join(IDENTITIES_FILE).exists() {
         save_identities_file(state_dir, &file)?;
@@ -296,6 +319,13 @@ pub struct IdentityCatalog {
     keys: HashMap<String, Identity>,
 }
 
+/// An identity that isn't the default one.
+struct Other {
+    node: Node,
+    /// The user's settings, except for what's only the default one's.
+    cfg: Arc<RwLock<DaemonConfig>>,
+}
+
 /// Manages local identities, lazy secondary `Node` instances, and `identities.*` IPC.
 pub struct IdentityManager {
     state_dir: PathBuf,
@@ -306,7 +336,7 @@ pub struct IdentityManager {
     file: Mutex<IdentitiesFile>,
     keys: Mutex<HashMap<String, Identity>>,
     sec_lock: AsyncMutex<()>,
-    secondary_nodes: Mutex<HashMap<String, Node>>,
+    others: Mutex<HashMap<String, Other>>,
     events: broadcast::Sender<Event>,
     shut: watch::Receiver<bool>,
 }
@@ -329,30 +359,83 @@ impl IdentityManager {
             file: Mutex::new(catalog.file),
             keys: Mutex::new(catalog.keys),
             sec_lock: AsyncMutex::new(()),
-            secondary_nodes: Mutex::new(HashMap::new()),
+            others: Mutex::new(HashMap::new()),
             events,
             shut: shut.clone(),
         });
-        let mgr_shut = mgr.clone();
+        let all = mgr.clone();
+        let mut heard = all.primary_node.subscribe();
         tokio::spawn(async move {
-            let _ = shut.changed().await;
-            let nodes: Vec<Node> = mgr_shut
-                .secondary_nodes
-                .lock()
-                .unwrap()
-                .values()
-                .cloned()
-                .collect();
-            for n in nodes {
+            loop {
+                tokio::select! {
+                    _ = shut.changed() => break,
+                    ev = Event::next(&mut heard) => match ev {
+                        Some(Event::PeerUpdated { peer }) => all.follow(Some(peer)),
+                        Some(Event::Missed) => all.follow(None),
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+            }
+            for n in all.nodes() {
                 n.shutdown();
             }
         });
         mgr
     }
 
-    /// Start any non-primary identity nodes that already have persisted transfers
-    /// so interrupted transfers can resume after daemon restart.
-    pub async fn resume_secondary_transfers(self: &Arc<Self>) {
+    /// The contacts are the default identity's: what's decided about one there
+    /// (or about any of them) counts for all others.
+    fn follow(&self, only: Option<PeerId>) {
+        for node in self.nodes() {
+            if let Err(e) = self.contacts_for(&node, only) {
+                tracing::warn!("a contact may not be the same for every identity: {e}");
+            }
+        }
+    }
+
+    fn contacts_for(&self, node: &Node, only: Option<PeerId>) -> Result<()> {
+        let ours = self.primary_node.peers().into_iter();
+        let mut ours: HashMap<_, _> = ours.filter_map(|p| Some((p.peer?, p))).collect();
+        let theirs = node.peers().into_iter().filter_map(|p| p.peer);
+        let all: HashSet<_> = theirs.chain(ours.keys().copied()).collect();
+        for peer in all.into_iter().filter(|p| only.is_none_or(|o| o == *p)) {
+            node.follow_contact(peer, ours.remove(&peer))?;
+        }
+        Ok(())
+    }
+
+    /// The settings may have changed: they're for all identities.
+    pub fn apply_settings(&self) {
+        let others = self.others.lock().unwrap();
+        let cfg = self.cfg.read().unwrap().clone();
+        for (slug, other) in others.iter() {
+            *other.cfg.write().unwrap() = self.settings_of(slug, &cfg);
+            apply_live(&cfg, &other.node);
+        }
+    }
+
+    fn settings_of(&self, slug: &str, cfg: &DaemonConfig) -> DaemonConfig {
+        let mut cfg = cfg.clone();
+        cfg.node.state_dir = Some(transfers_of(&self.state_dir, slug));
+        cfg.transports.tcp_bind = "0.0.0.0:0".to_string();
+        cfg.transports.quic = false;
+        cfg.transports.webrtc = false;
+        cfg.discovery.lan = false;
+        cfg.discovery.kad = false;
+        cfg.discovery.mainline = false;
+        cfg.relay.serve = RelayServe::Off;
+        cfg.relay.find_relays = false;
+        cfg
+    }
+
+    fn running(&self, slug: &str) -> Option<Node> {
+        Some(self.others.lock().unwrap().get(slug)?.node.clone())
+    }
+
+    /// Start all others: their contacts look for them, and what they were
+    /// sending or receiving goes on.
+    pub async fn start_others(&self) {
         let slugs: Vec<String> = {
             let g = self.file.lock().unwrap();
             g.identities
@@ -362,15 +445,13 @@ impl IdentityManager {
                 .collect()
         };
         for slug in slugs {
-            let state = transfers_of(&self.state_dir, &slug);
-            // On their way, or still being made ready.
-            let some =
-                |dir| std::fs::read_dir(state.join(dir)).is_ok_and(|mut d| d.next().is_some());
-            if some("transfers") || some("sending") {
-                if let Err(e) = self.ensure_node(&slug).await {
-                    tracing::warn!(%slug, "failed to resume secondary identity node: {e}");
-                }
-            }
+            self.start_other(&slug).await;
+        }
+    }
+
+    async fn start_other(&self, slug: &str) {
+        if let Err(e) = self.ensure_node(slug).await {
+            tracing::warn!(%slug, "this identity can't be reached: {e}");
         }
     }
 
@@ -401,13 +482,11 @@ impl IdentityManager {
         if slug == self.primary_slug {
             return Ok(self.primary_node.clone());
         }
-        {
-            if let Some(n) = self.secondary_nodes.lock().unwrap().get(slug).cloned() {
-                return Ok(n);
-            }
+        if let Some(n) = self.running(slug) {
+            return Ok(n);
         }
         let _guard = self.sec_lock.lock().await;
-        if let Some(n) = self.secondary_nodes.lock().unwrap().get(slug).cloned() {
+        if let Some(n) = self.running(slug) {
             return Ok(n);
         }
         let identity = self
@@ -418,35 +497,21 @@ impl IdentityManager {
             .cloned()
             .ok_or_else(|| IpcError::NotFound(format!("unknown identity {slug:?}")))?;
 
-        let mut sec_cfg = self.cfg.read().unwrap().clone();
-        let picked = sec_cfg.picked_dir();
+        let now = self.cfg.read().unwrap().clone();
+        let cfg = self.settings_of(slug, &now);
         let sec_state = own_dir(&self.state_dir, slug);
         std::fs::create_dir_all(&sec_state)?;
         let transfers = transfers_of(&self.state_dir, slug);
         let store = FsStore::open(&transfers).map_err(IpcError::from)?;
-        sec_cfg.node.state_dir = Some(transfers);
-        sec_cfg.transports.tcp_bind = "0.0.0.0:0".to_string();
-        sec_cfg.transports.quic = false;
-        sec_cfg.transports.webrtc = false;
-        sec_cfg.discovery.lan = false;
-        sec_cfg.discovery.kad = false;
-        sec_cfg.discovery.mainline = false;
-        sec_cfg.relay.serve = RelayServe::Off;
-        sec_cfg.relay.find_relays = false;
 
         // App-wide limits and the metered rule cover every identity.
-        let mut config = sec_cfg.to_node_config();
-        config.picked = Some(picked);
+        let mut config = cfg.to_node_config();
+        config.picked = Some(now.picked_dir());
         let builder = NodeBuilder::new(identity.clone(), config)
             .store(Arc::new(store.peers_in(&sec_state)))
             .policy(self.primary_node.policy());
-        let mut setup = Setup::new(
-            Arc::new(RwLock::new(sec_cfg)),
-            None,
-            identity,
-            sec_state,
-            self.shut.clone(),
-        );
+        let cfg = Arc::new(RwLock::new(cfg));
+        let mut setup = Setup::new(cfg.clone(), None, identity, sec_state, self.shut.clone());
         // What there's one of per device.
         setup.changers = self.primary_node.changers().clone();
         setup.add(modules::connections()).await?;
@@ -467,22 +532,29 @@ impl IdentityManager {
             }
         });
 
-        let mut nodes = self.secondary_nodes.lock().unwrap();
+        let mut others = self.others.lock().unwrap();
         // It may have been deleted meanwhile.
         if !self.keys.lock().unwrap().contains_key(slug) {
             node.shutdown();
             self.clear(slug)?;
             return Err(IpcError::NotFound(format!("unknown identity {slug:?}")));
         }
-        nodes.insert(slug.to_string(), node.clone());
-        drop(nodes);
+        let other = Other {
+            node: node.clone(),
+            cfg,
+        };
+        others.insert(slug.to_string(), other);
+        drop(others);
+        // They may have changed while it started, or while it wasn't running.
+        self.apply_settings();
+        self.contacts_for(&node, None)?;
         Ok(node)
     }
 
-    fn seed_contact_on(target_node: &Node, peer: PeerId, contact: Option<PeerEntry>) {
+    fn seed_contact_on(&self, node: &Node, peer: PeerId, contact: Option<PeerEntry>) {
         if let Some(c) = contact {
             if !c.addresses.is_empty() || c.name.is_some() {
-                target_node.add_peer_record(&PeerRecord {
+                node.add_peer_record(&PeerRecord {
                     peer,
                     seq: 0,
                     expires_at: u64::MAX,
@@ -491,31 +563,9 @@ impl IdentityManager {
                     addresses: c.addresses,
                 });
             }
-            let _ = target_node.set_peer(peer, |e| {
-                e.verified |= c.verified;
-                if e.name.is_none() {
-                    e.name = c.name;
-                }
-            });
+            let _ = node.set_peer(peer, |_| {});
+            let _ = self.contacts_for(node, Some(peer));
         }
-    }
-
-    fn snapshot_secondary_nodes(&self) -> Vec<Node> {
-        self.secondary_nodes
-            .lock()
-            .unwrap()
-            .values()
-            .cloned()
-            .collect()
-    }
-
-    fn find_owner(&self, id: &TransferId) -> Option<Node> {
-        self.secondary_nodes
-            .lock()
-            .unwrap()
-            .values()
-            .find(|n| n.transfer(id).is_some())
-            .cloned()
     }
 
     fn list_json(&self) -> Value {
@@ -664,8 +714,8 @@ impl IdentityManager {
             self.keys.lock().unwrap().remove(&slug);
             // Stop its node before deleting its folder, or its last save
             // would recreate files in it.
-            if let Some(n) = self.secondary_nodes.lock().unwrap().remove(&slug) {
-                n.shutdown();
+            if let Some(other) = self.others.lock().unwrap().remove(&slug) {
+                other.node.shutdown();
             }
             if let Err(e) = self.clear(&slug) {
                 tracing::warn!(%slug, "some of this identity is still there: {e}");
@@ -680,6 +730,8 @@ impl IdentityManager {
                 }
             }
         }
+        // Its transfers are gone too.
+        let _ = self.events.send(Event::Missed);
         Ok(json!({ "deleted": slug }))
     }
 
@@ -700,17 +752,9 @@ impl IdentityBackend for IdentityManager {
         self.events.subscribe()
     }
 
-    fn transfers_list(&self) -> Vec<TransferSummary> {
-        let mut out = Vec::new();
-        for n in self.snapshot_secondary_nodes() {
-            out.extend(n.transfers());
-        }
-        out
-    }
-
-    fn connected(&self) -> Vec<PeerId> {
-        let all = self.snapshot_secondary_nodes();
-        all.iter().flat_map(Node::connected).collect()
+    fn nodes(&self) -> Vec<Node> {
+        let all = self.others.lock().unwrap();
+        all.values().map(|o| o.node.clone()).collect()
     }
 
     async fn send_as(
@@ -732,16 +776,12 @@ impl IdentityBackend for IdentityManager {
             Ok(n) => n,
             Err(e) => return Some(Err(e)),
         };
-        Self::seed_contact_on(&node, to_peer, contact);
+        self.seed_contact_on(&node, to_peer, contact);
         Some(
             node.start_send(to_peer, paths, opts)
                 .await
                 .map_err(IpcError::from),
         )
-    }
-
-    fn owner_node(&self, id: TransferId) -> Option<Node> {
-        self.find_owner(&id)
     }
 }
 
@@ -761,7 +801,10 @@ impl MethodHandler for IdentityManager {
                     }
                 };
                 let slug = field("slug").as_str().map(str::to_string);
-                self.create(slug, label)
+                let made = self.create(slug, label)?;
+                self.start_other(made["slug"].as_str().unwrap_or_default())
+                    .await;
+                Ok(made)
             }
             "identities.rename" => match (field("slug"), field("label")) {
                 (Value::String(slug), Value::String(label)) => self.rename(slug, label),
@@ -790,6 +833,8 @@ impl MethodHandler for IdentityManager {
 mod tests {
     use super::*;
     use fileshare_core::engine::NodeConfig;
+    use fileshare_ipc::{Backend, EmbeddedBackend};
+    use std::time::Duration;
 
     #[tokio::test]
     async fn migrates_default_creates_secondary_and_routes_send() {
@@ -885,6 +930,106 @@ mod tests {
 
         let _ = shut_tx.send(true);
         primary.shutdown();
+    }
+
+    /// Someone the user blocks isn't to reach them as anyone else, and one they
+    /// checked is the same person whoever they write to.
+    #[tokio::test]
+    async fn what_the_user_decides_counts_for_all_identities() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let mut cfg = DaemonConfig::default();
+        cfg.transports.tcp_bind = "127.0.0.1:0".into();
+        cfg.discovery.lan = false;
+        cfg.discovery.rendezvous = false;
+        cfg.transports.relay = false;
+        cfg.node.state_dir = Some(state.clone());
+        cfg.node.download_dir = Some(dir.path().join("dl"));
+        let cfg = Arc::new(RwLock::new(cfg));
+        let run = async || {
+            let (catalog, slug, id) = load_default_identity_for_daemon(&state, false).unwrap();
+            let node = NodeBuilder::new(id, cfg.read().unwrap().to_node_config());
+            let node = node.start().await.unwrap();
+            let shut = watch::channel(false);
+            let mgr = IdentityManager::new(catalog, slug, node.clone(), cfg.clone(), shut.1);
+            let app = EmbeddedBackend::new(node.clone()).with_identity_backend(mgr.clone());
+            (node, mgr, app, shut.0)
+        };
+        let of = |node: &Node, who| node.peers().into_iter().find(|p| p.peer == Some(who));
+        let until = async |it: &dyn Fn() -> bool| {
+            for _ in 0..500 {
+                if it() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("not for every identity");
+        };
+        let [ann, bob, eve, zoe] = [(); 4].map(|_| Identity::generate().peer_id());
+
+        let (node, mgr, app, shut) = run().await;
+        node.set_peer(ann, |p| {
+            p.name = Some("Ann".into());
+            p.verified = true;
+        })
+        .unwrap();
+        let new = json!({ "slug": "work", "label": "Work" });
+        mgr.call("identities.create", new).await.unwrap();
+        // It can be reached at once, and knows nobody yet.
+        let work = mgr.running("work").unwrap();
+        assert!(work.peers().is_empty());
+        let file = dir.path().join("hello.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let send = mgr.send_as(
+            Some("work"),
+            ann,
+            of(&node, ann),
+            vec![file],
+            SendOptions::default(),
+        );
+        let sent = send.await.unwrap().unwrap();
+        let known = of(&work, ann).unwrap();
+        assert!(known.verified && known.name.as_deref() == Some("Ann"));
+
+        // Bob only ever met the other one, and is in the list all the same.
+        work.set_peer(bob, |p| p.name = Some("Bob".into())).unwrap();
+        let listed = app.peers_list().await.unwrap();
+        assert!(listed.iter().any(|p| p.peer == Some(bob)));
+        let verify = json!({ "peer": bob, "verified": true });
+        app.peers_update(serde_json::from_value(verify).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(of(&node, bob).unwrap().name.as_deref(), Some("Bob"));
+        until(&|| of(&work, bob).unwrap().verified).await;
+
+        app.peers_block(ann, true).await.unwrap();
+        app.peers_block(eve, true).await.unwrap();
+        until(&|| [ann, eve].map(|p| of(&work, p).is_some_and(|p| p.blocked)) == [true; 2]).await;
+        assert!(!of(&work, ann).unwrap().verified);
+        until(&|| work.transfer(&sent).unwrap().status.is_final()).await;
+
+        // Settings as well.
+        cfg.write().unwrap().node.download_dir = Some(dir.path().join("new"));
+        cfg.write().unwrap().node.display_name = Some("Mine".into());
+        mgr.apply_settings();
+        assert_eq!(work.download_dir(), dir.path().join("new"));
+        assert_eq!(work.display_name().as_deref(), Some("Mine"));
+
+        // What's decided while it isn't running counts too.
+        let _ = shut.send(true);
+        node.set_peer(bob, |p| p.verified = false).unwrap();
+        node.block_peer(zoe, true).unwrap();
+        node.shutdown();
+        drop((mgr, app));
+        let (node, mgr, app, _shut) = run().await;
+        mgr.start_others().await;
+        let work = mgr.running("work").unwrap();
+        assert!(!of(&work, bob).unwrap().verified);
+        for who in [ann, eve, zoe] {
+            assert!(of(&work, who).unwrap().blocked);
+        }
+        app.peers_remove(bob).await.unwrap();
+        assert!(of(&node, bob).is_none() && of(&work, bob).is_none());
     }
 
     /// FileShare, as it starts with this folder.
@@ -996,9 +1141,12 @@ mod tests {
             std::fs::write(at, "it").unwrap();
         };
         write(send("default"));
+        // It had sent something itself, too.
+        let own = send("work").with_file_name("2.json");
+        write(own.clone());
         let start = || load_default_identity_for_daemon(state, false).unwrap().1;
         assert_eq!(start(), "work");
-        assert!(send("work").exists() && !send("default").exists());
+        assert!(send("work").exists() && own.exists() && !send("default").exists());
         // From then on that's the other's own.
         write(send("default"));
         assert_eq!(start(), "work");

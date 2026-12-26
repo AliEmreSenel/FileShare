@@ -896,6 +896,7 @@ mod tests {
 
     fn to_ann() -> TransferSummary {
         TransferSummary {
+            unheard: false,
             id: TransferId([1; 16]),
             as_of: 0,
             role: Role::Sender,

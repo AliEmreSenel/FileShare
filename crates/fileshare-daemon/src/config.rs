@@ -1,5 +1,6 @@
 //! Daemon TOML configuration and `config.get` / `config.set` IPC handler.
 
+use crate::identities::IdentityManager;
 use fileshare_core::{
     engine::{
         change::{Zstd, ZSTD},
@@ -7,9 +8,11 @@ use fileshare_core::{
     },
     store::write_atomic,
 };
+pub use fileshare_ipc::lock::default_config_path;
 use fileshare_ipc::{ConfigHandler, IpcError, Result};
 use serde::{Deserialize, Serialize};
 use std::{
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::Duration,
@@ -328,37 +331,6 @@ impl Default for LoggingSection {
     }
 }
 
-/// Default OS config file path (`<config_dir>/fileshare/daemon.toml`).
-pub fn default_config_path() -> PathBuf {
-    let base = if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-        let p = PathBuf::from(xdg);
-        if !p.as_os_str().is_empty() {
-            p
-        } else {
-            fallback_config_base()
-        }
-    } else {
-        fallback_config_base()
-    };
-    base.join("fileshare").join("daemon.toml")
-}
-
-fn fallback_config_base() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    if cfg!(target_os = "macos") {
-        home.join("Library/Application Support")
-    } else if cfg!(windows) {
-        std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or(home)
-    } else {
-        home.join(".config")
-    }
-}
-
 /// Make `key` something it never is, so that it counts as changed.
 fn unset(table: &mut toml::Table, key: &str) {
     let (key, rest) = key.split_once('.').unwrap_or((key, ""));
@@ -506,6 +478,7 @@ pub struct DaemonConfigHandler {
     cfg: Arc<RwLock<DaemonConfig>>,
     path: Option<PathBuf>,
     node: Option<fileshare_core::engine::Node>,
+    others: Option<Arc<IdentityManager>>,
 }
 
 impl DaemonConfigHandler {
@@ -514,6 +487,7 @@ impl DaemonConfigHandler {
             cfg,
             path,
             node: None,
+            others: None,
         }
     }
 
@@ -521,6 +495,12 @@ impl DaemonConfigHandler {
     /// to every node sharing its policy).
     pub fn with_node(mut self, node: fileshare_core::engine::Node) -> Self {
         self.node = Some(node);
+        self
+    }
+
+    /// Settings are for all identities.
+    pub fn with_others(mut self, others: Arc<IdentityManager>) -> Self {
+        self.others = Some(others);
         self
     }
 }
@@ -603,12 +583,27 @@ impl ConfigHandler for DaemonConfigHandler {
                 at = at.get_mut(part).ok_or_else(unknown)?;
             }
             *at = value;
-            *cfg = serde_json::from_value(root)
-                .map_err(|e| IpcError::InvalidParams(format!("invalid value for {key:?}: {e}")))?;
+            let invalid = |e: &dyn std::fmt::Display| {
+                IpcError::InvalidParams(format!("invalid value for {key:?}: {e}"))
+            };
+            let new: DaemonConfig = serde_json::from_value(root).map_err(|e| invalid(&e))?;
+            let (now, was) = (&new.transports, &cfg.transports);
+            for (now, was) in [
+                (&now.tcp_bind, &was.tcp_bind),
+                (&now.quic_bind, &was.quic_bind),
+            ] {
+                if now != was {
+                    now.parse::<SocketAddr>().map_err(|e| invalid(&e))?;
+                }
+            }
+            *cfg = new;
             Ok(cfg.clone())
         })?;
         if let Some(node) = &self.node {
             apply_live(&updated, node);
+        }
+        if let Some(others) = &self.others {
+            others.apply_settings();
         }
         Ok(serde_json::to_value(updated)?)
     }
@@ -658,6 +653,11 @@ mod tests {
         cfg.node.state_dir = Some(at("state"));
         let handler = DaemonConfigHandler::new(Arc::new(RwLock::new(cfg)), Some(at("d.toml")));
         let handler = handler.with_node(node.clone());
+        // It wouldn't start with that.
+        for key in ["transports.tcp_bind", "transports.quic_bind"] {
+            assert!(handler.set(key, "0.0.0.0".into()).is_err());
+            handler.set(key, "0.0.0.0:0".into()).unwrap();
+        }
         let set = |key: &str, value| handler.set(key, value).unwrap();
         set("node.display_name", "Ann's phone".into());
         assert_eq!(node.display_name().as_deref(), Some("Ann's phone"));
