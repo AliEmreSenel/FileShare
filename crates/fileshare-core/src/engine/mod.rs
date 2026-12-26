@@ -5382,10 +5382,11 @@ impl Transfer {
                 if count == 0 {
                     hashes = Some(Vec::new());
                 }
-                let mut bitmap = store
-                    .load_bitmap(&self.rec.id, f, count)
-                    .ok()
-                    .flatten()
+                // Of one that was only a chunk they aren't saved. So nobody
+                // could check it now, or would know that it's all here.
+                let known = hashes.as_ref();
+                let mut bitmap = known
+                    .and_then(|_| store.load_bitmap(&self.rec.id, f, count).ok()?)
                     .unwrap_or_else(|| Bitmap::new(count));
                 // The staging file vanished (user deleted it?): start over.
                 if bitmap.count() > 0 && !self.part_path(f).is_some_and(|p| p.exists()) {
@@ -5663,13 +5664,6 @@ impl Transfer {
             }
             rf.hashes = Some(list);
             self.seek.push(file);
-            if let Some(hs) = rf.hashes.as_ref() {
-                for i in 0..hs.len() as u64 {
-                    if rf.bitmap.get(i) {
-                        self.have_at.entry(hs[i as usize]).or_insert((file, i));
-                    }
-                }
-            }
         }
         Ok(())
     }
@@ -5689,7 +5683,6 @@ impl Transfer {
             return Ok(());
         };
         let id = self.rec.id;
-        let part = self.part_path(file);
         let Some(Some(rf)) = self.files.get_mut(fi) else {
             return Ok(());
         };
@@ -5739,21 +5732,7 @@ impl Transfer {
                 store.save_chunk_map(&id, file, &pairs)?;
             }
             let hashes: Vec<Hash> = layout.iter().map(|&(_, _, h)| h).collect();
-            let count = hashes.len() as u64;
-            let mut bitmap = store
-                .load_bitmap(&id, file, count)
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| Bitmap::new(count));
-            if bitmap.count() > 0 && !part.is_some_and(|p| p.exists()) {
-                bitmap = Bitmap::new(count);
-            }
-            for i in 0..count {
-                if bitmap.get(i) {
-                    self.have_at.entry(hashes[i as usize]).or_insert((file, i));
-                }
-            }
-            rf.bitmap = bitmap;
+            rf.bitmap = Bitmap::new(hashes.len() as u64);
             rf.hashes = Some(hashes);
             rf.chunk_map = Some(layout);
             self.seek.push(file);

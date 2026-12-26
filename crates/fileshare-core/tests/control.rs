@@ -5,7 +5,7 @@ use fileshare_core::{
     discovery::MemDiscovery,
     engine::{AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions, TransferSummary},
     manifest::TransferId,
-    store::{FilePriority, RateLimits, Status},
+    store::{Bitmap, FilePriority, FsStore, RateLimits, StateStore, Status},
     transport::MemNetwork,
     wire::PauseWhy,
     Identity,
@@ -592,6 +592,40 @@ async fn damaged_staging_data_is_found_and_refetched_after_restart() {
         t.status == Status::Completed
     })
     .await;
+    check_received(&b, &files);
+}
+
+/// A small file can be all there, but not in its place yet, when FileShare
+/// ends. Then it gets there after the restart, if it's still what was sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn small_files_that_were_all_there_are_finished_after_a_restart() {
+    let (net, disc, a, mut b, src, files) = setup(&[("good", 1000), ("damaged", 1000)]).await;
+    let id = offer(&a, &b, &src).await;
+    a.node.pause(id).unwrap();
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    b.node.shutdown();
+    let state = FsStore::open(b.dir.join("state")).unwrap();
+    let staged = b.dir.join(format!("downloads/.fileshare-{id}"));
+    std::fs::create_dir_all(&staged).unwrap();
+    let mut there = Bitmap::new(1);
+    there.set(0);
+    for file in 0..2 {
+        let t = a.node.transfer(&id).unwrap();
+        let (_, data) = files
+            .iter()
+            .find(|f| f.0 == t.files[file as usize].path)
+            .unwrap();
+        let data = match t.files[file as usize].path.contains("good") {
+            true => data.clone(),
+            false => vec![1; data.len()],
+        };
+        std::fs::write(staged.join(format!("{file}.part")), data).unwrap();
+        state.save_bitmap(&id, file, &there).unwrap();
+    }
+    b.restart(&net, &disc).await;
+    a.node.resume(id).unwrap();
+    let done = |t: &TransferSummary| t.status == Status::Completed;
+    wait(&b.node, id, 10, "complete", done).await;
     check_received(&b, &files);
 }
 
