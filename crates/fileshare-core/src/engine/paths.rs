@@ -239,6 +239,10 @@ impl Speed {
         self.heard.is_some_and(|t| now.duration_since(t) > patience)
     }
 
+    pub fn is_benched(&self, now: Instant) -> bool {
+        self.benched.is_some_and(|t| t > now)
+    }
+
     pub fn bench(&mut self, now: Instant) {
         self.rate = None;
         self.benched = Some(now + BENCH);
@@ -265,7 +269,7 @@ impl Lane {
             rate: (speed.rate).or_else(|| speed.so_far(now).filter(|_| chunks > 0)),
             chunks,
             queued,
-            benched: speed.benched.is_some_and(|t| t > now),
+            benched: speed.is_benched(now),
             was_idle: chunks == 0,
             silent: chunks > 0 && speed.is_silent(now, queued / chunks as u64),
         }

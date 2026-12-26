@@ -220,6 +220,16 @@ async fn sending_in_chunks(
     size: usize,
     chunk_size: u32,
 ) -> Pair {
+    sending_with(plugs, size, chunk_size, &[]).await
+}
+
+/// Both have these transports as well.
+async fn sending_with(
+    plugs: &[(&'static str, Vec<(&'static str, Net)>)],
+    size: usize,
+    chunk_size: u32,
+    more: &[Arc<Hole>],
+) -> Pair {
     let dir = tempfile::tempdir().unwrap();
     let disc = MemDiscovery::default();
     let node = |name: &'static str, dir: &Path| {
@@ -236,6 +246,9 @@ async fn sending_in_chunks(
                 nets: nets.clone(),
                 device: name,
             }));
+        }
+        for transport in more {
+            node = node.transport(transport.clone());
         }
         node.start()
     };
@@ -482,23 +495,15 @@ impl Transport for Gate {
 /// Who waits for a device is told what's in the way, once.
 #[tokio::test]
 async fn a_refusal_is_told() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut config = NodeConfig::new(dir.path().join("state"), dir.path().join("in"));
-    config.reconnect_base = Duration::from_millis(10);
-    config.reconnect_max = Duration::from_millis(20);
-    config.tick = Duration::from_millis(10);
     let gate = Arc::new(Gate::default());
-    let node = NodeBuilder::new(Identity::generate(), config).transport(gate.clone());
-    let node = node.start().await.unwrap();
-    let friend = Identity::generate().peer_id();
-    let there = vec![Address::new("gate://friend").unwrap()];
-    node.set_peer(friend, |e| e.addresses = there).unwrap();
+    let quickly = |config: &mut NodeConfig| {
+        config.reconnect_base = Duration::from_millis(100);
+        config.reconnect_max = Duration::from_millis(100);
+        config.tick = Duration::from_millis(10);
+    };
+    let (node, _dir) = looking_for("gate://friend", gate.clone(), quickly).await;
+    let friend = node.peers()[0].peer.unwrap();
     let mut events = node.subscribe();
-    let file = dir.path().join("a");
-    std::fs::write(&file, "a").unwrap();
-    node.send(friend, vec![file], SendOptions::default())
-        .await
-        .unwrap();
     while gate.0.load(Relaxed) < 5 {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -510,4 +515,151 @@ async fn a_refusal_is_told() {
     }
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].0 == Some(friend) && told[0].1.contains("the gate is shut"));
+}
+
+/// It swallows everything, as addresses of a network that's gone do.
+#[derive(Default)]
+struct Hole(AtomicU64);
+
+#[async_trait]
+impl Transport for Hole {
+    fn name(&self) -> &'static str {
+        "hole"
+    }
+    fn schemes(&self) -> Vec<&'static str> {
+        vec!["hole"]
+    }
+    async fn dial(&self, _: &Address) -> Result<Link> {
+        self.0.fetch_add(1, Relaxed);
+        std::future::pending().await
+    }
+    async fn dial_from(&self, addr: &Address, _: &Interface) -> Result<Link> {
+        self.dial(addr).await
+    }
+}
+
+/// Looking for more paths doesn't keep a device from making the one again that
+/// it lost.
+#[tokio::test(start_paused = true)]
+async fn a_lost_connection_is_made_again_at_once() {
+    let line = Net::new(40_000);
+    let hole = Arc::new(Hole::default());
+    let nets = [("lan", vec![("eth", line.clone())])];
+    let p = sending_with(&nets, 1_500_000, 16 * 1024, &[hole.clone()]).await;
+    for (node, other) in [(&p.a, &p.b), (&p.b, &p.a)] {
+        let nowhere = Address::new("hole://there").unwrap();
+        node.set_peer(other.peer_id(), |e| e.addresses.push(nowhere))
+            .unwrap();
+    }
+    p.until("start", 30, |t| t.bytes_done > 100_000).await;
+    while hole.0.load(Relaxed) == 0 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // The connection is dead, but a new one works.
+    line.set_speed(0);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    line.set_speed(40_000);
+    p.a.network_changed();
+    p.b.network_changed();
+    let at = p.b.transfer(&p.id).unwrap().bytes_done;
+    // 4.5 s until it knows that it is, and 2 for the first chunks.
+    p.until("go on", 8, |t| t.bytes_done > at + 20_000).await;
+    p.completes_within(60).await;
+}
+
+/// A node that sends a file to a friend with this address.
+async fn looking_for(
+    there: &str,
+    transport: Arc<dyn Transport>,
+    set: impl FnOnce(&mut NodeConfig),
+) -> (Node, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = NodeConfig::new(dir.path().join("state"), dir.path().join("in"));
+    set(&mut config);
+    let node = NodeBuilder::new(Identity::generate(), config).transport(transport);
+    let node = node.start().await.unwrap();
+    let friend = Identity::generate().peer_id();
+    let there = vec![Address::new(there).unwrap()];
+    node.set_peer(friend, |e| e.addresses = there).unwrap();
+    let file = dir.path().join("a");
+    std::fs::write(&file, "a").unwrap();
+    // The first round is over by then.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    node.start_send(friend, vec![file], SendOptions::default())
+        .await
+        .unwrap();
+    (node, dir)
+}
+
+/// It doesn't wait for its next round, and however often something changes, it
+/// doesn't look for a device any number of times at once.
+#[tokio::test]
+async fn who_to_send_to_is_looked_for_at_once() {
+    let hole = Arc::new(Hole::default());
+    let rarely = |c: &mut NodeConfig| c.tick = Duration::from_secs(3600);
+    let (node, _dir) = looking_for("hole://friend", hole.clone(), rarely).await;
+    let until = async |n| {
+        let all = async {
+            while hole.0.load(Relaxed) < n {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let all = tokio::time::timeout(Duration::from_secs(10), all).await;
+        all.expect("nobody looks for it");
+    };
+    until(1).await;
+    for _ in 0..100 {
+        node.network_changed();
+    }
+    until(2).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(hole.0.load(Relaxed), 2);
+}
+
+/// Anyone can connect any number of times and say nothing.
+#[tokio::test]
+async fn who_says_nothing_keeps_nobody_out() {
+    let net = Net::new(10_000_000);
+    let nets = [("lan", vec![("eth", net.clone())])];
+    let p = sending_over(&nets, 1000).await;
+    let to = net.0.listeners.lock().unwrap().get("b").cloned().unwrap();
+    let mut held = Vec::new();
+    for i in 0..200 {
+        let (a, b) = tokio::io::duplex(1024);
+        let info = LinkInfo {
+            transport: "lan".into(),
+            remote: format!("lan://eth/{i}"),
+            relayed: false,
+            via: None,
+        };
+        to.send(Link {
+            io: Box::new(b),
+            info,
+        })
+        .unwrap();
+        held.push(a);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut open = 0;
+    for link in &mut held {
+        let end = tokio::time::timeout(Duration::from_millis(1), async {
+            let mut said = Vec::new();
+            link.read_to_end(&mut said).await
+        });
+        open += usize::from(end.await.is_err());
+    }
+    assert_eq!(open, 64);
+    // They're still there, and someone who has something to say gets in.
+    let [a, b] = [&p.a, &p.b].map(Node::peer_id);
+    let config = NodeConfig::new(p.dir.path().join("c"), p.dir.path().join("c"));
+    let c = NodeBuilder::new(Identity::generate(), config).transport(Arc::new(Plug {
+        scheme: "lan",
+        nets: nets[0].1.clone(),
+        device: "c",
+    }));
+    let c = c.start().await.unwrap();
+    let there = vec![Address::new("lan://b").unwrap()];
+    c.set_peer(b, |e| e.addresses = there).unwrap();
+    c.connect(b).await.unwrap();
+    assert!(p.b.is_connected(&c.peer_id()) && p.b.is_connected(&a));
 }

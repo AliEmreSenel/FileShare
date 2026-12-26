@@ -97,7 +97,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{broadcast, mpsc, watch, Semaphore},
+    sync::{broadcast, mpsc, watch, Notify, Semaphore},
+    task::AbortHandle,
     time::Instant,
 };
 
@@ -396,6 +397,7 @@ impl NodeBuilder {
             listeners: Mutex::new(Vec::new()),
             net: Mutex::new(NetWatch::default()),
             networks: watch::Sender::new(0),
+            wake: Notify::new(),
             epoch: Instant::now(),
             codes: Mutex::new(HashMap::new()),
             shutdown,
@@ -440,6 +442,8 @@ struct Inner {
     /// Network-change watch: last interface signature, pending probe.
     net: Mutex<NetWatch>,
     networks: watch::Sender<u64>,
+    /// Something may be due before the next tick.
+    wake: Notify,
     epoch: Instant,
     codes: Mutex<HashMap<String, CodeSlot>>,
     shutdown: watch::Sender<bool>,
@@ -506,6 +510,11 @@ impl Left {
     }
 }
 
+/// Connections of each kind that can be open before it's known whose they are.
+/// Anyone can start any number, and each takes a file handle: of more than this
+/// the oldest ends, as a handshake usually takes just a moment.
+const MAX_BEGUN: usize = 64;
+
 /// The network changed: sessions whose peer doesn't answer for `probe_timeout`
 /// are closed.
 struct Probe {
@@ -516,6 +525,20 @@ struct Probe {
     /// through after that: what was in flight when the network changed doesn't
     /// take so long.
     halfway: Option<HashMap<u64, u64>>,
+    /// It changed again since, and when. That's looked at next: networks that
+    /// come and go all the time don't put it off for ever.
+    then: Option<(Instant, u64)>,
+}
+
+impl Probe {
+    fn new((began, since_ms): (Instant, u64)) -> Self {
+        Self {
+            began,
+            since_ms,
+            halfway: None,
+            then: None,
+        }
+    }
 }
 
 fn whole() -> Error {
@@ -556,7 +579,10 @@ struct State {
     peers: HashMap<PeerId, PeerEntry>,
     /// They couldn't be saved the last time.
     unsaved_peers: bool,
-    dialing: HashSet<PeerId>,
+    /// Devices we try to reach, as there's no session.
+    dialing: HashMap<PeerId, Dial>,
+    /// Devices we look for more paths to.
+    widening: HashMap<PeerId, AbortHandle>,
     backoff: HashMap<PeerId, (Backoff, Instant)>,
     /// Why someone doesn't let us through to a device, as the user was told.
     refused: HashMap<PeerId, String>,
@@ -573,6 +599,13 @@ struct State {
     /// Sends whose files are still being hashed (or that failed or were
     /// cancelled while that ran).
     preparing: HashMap<TransferId, Prep>,
+}
+
+#[derive(Default)]
+struct Dial {
+    tasks: Vec<AbortHandle>,
+    /// They may have begun too early: if they fail, try again at once.
+    again: bool,
 }
 
 /// What came of work on another thread. In tests a device may have died there.
@@ -616,6 +649,11 @@ struct Wait {
 }
 
 impl Prep {
+    /// There will be something to send: whoever it's for can be connected by then.
+    fn is_coming(&self) -> bool {
+        self.status == Status::Offered && self.waits.is_none()
+    }
+
     fn new(pending: PendingSend) -> Self {
         // Until it's known what's in them.
         let name = |p: &PathBuf| {
@@ -755,6 +793,9 @@ impl State {
             }
         }
         self.widen.retain(|p, _| busy.contains_key(p));
+        for p in self.preparing.values().filter(|p| p.is_coming()) {
+            busy.entry(p.pending.peer).or_default();
+        }
         for (p, list) in &mut self.sessions {
             for s in list {
                 if busy.contains_key(p) || Kind::of(&s.info) != Kind::Nearby {
@@ -767,7 +808,8 @@ impl State {
         let mut out = Vec::new();
         for (p, _) in busy.into_iter().filter(|(_, moving)| *moving) {
             let has = self.sessions(&p).len();
-            if !(1..cfg.max_sessions_per_peer).contains(&has) || self.dialing.contains(&p) {
+            let looking = self.widening.contains_key(&p);
+            if looking || !(1..cfg.max_sessions_per_peer).contains(&has) {
                 continue;
             }
             // Both sides want this. One goes first, or there would be two of
@@ -781,7 +823,6 @@ impl State {
             });
             if *at <= now {
                 *at = now + backoff.next_delay();
-                self.dialing.insert(p);
                 out.push(p);
             }
         }
@@ -1111,16 +1152,68 @@ impl Node {
 
     /// `peer` has just been seen: don't wait for the next try to reach it.
     fn appeared(&self, peer: PeerId) {
-        let dialing = {
-            let mut st = self.inner.st.lock().unwrap();
-            st.backoff.remove(&peer);
-            st.dialing.contains(&peer)
+        let mut st = self.inner.st.lock().unwrap();
+        st.backoff.remove(&peer);
+        if st.dialing.contains_key(&peer) {
+            self.dial_again(&mut st, peer);
+        }
+        drop(st);
+        self.inner.wake.notify_one();
+    }
+
+    /// Where `peer` is, or where we are, isn't what it was when we began to look
+    /// for it. That may still lead there, so don't stop: a network can change
+    /// more often than it takes to connect. But don't wait for it either.
+    fn dial_again(&self, st: &mut State, peer: PeerId) {
+        let dial = st.dialing.entry(peer).or_default();
+        // There's no limit to how often this is called.
+        match dial.tasks.len() {
+            0 | 1 => self.dial(st, peer),
+            _ => dial.again = true,
+        }
+    }
+
+    fn dial(&self, st: &mut State, peer: PeerId) {
+        let node = self.clone();
+        let task = tokio::spawn(async move {
+            let done = node.connect(peer).await;
+            node.dialed(peer, done);
+        });
+        let dial = st.dialing.entry(peer).or_default();
+        dial.tasks.push(task.abort_handle());
+    }
+
+    /// What this task came to.
+    fn dialed(&self, peer: PeerId, done: Result<()>) {
+        let mut st = self.inner.st.lock().unwrap();
+        let Some(dial) = st.dialing.get_mut(&peer) else {
+            return;
         };
-        // That one may have looked for it before it was there. The rest is
-        // for the next tick.
-        if dialing {
-            let node = self.clone();
-            tokio::spawn(async move { node.connect(peer).await });
+        dial.tasks.retain(|t| t.id() != tokio::task::id());
+        if done.is_err() && !dial.tasks.is_empty() {
+            return;
+        }
+        let dial = st.dialing.remove(&peer).unwrap_or_default();
+        dial.tasks.iter().for_each(AbortHandle::abort);
+        let Err(e) = done else { return };
+        if dial.again {
+            self.inner.wake.notify_one();
+            return;
+        }
+        let (base, max) = (self.inner.cfg.reconnect_base, self.inner.cfg.reconnect_max);
+        let entry = st
+            .backoff
+            .entry(peer)
+            .or_insert_with(|| (Backoff::new(base, max), Instant::now()));
+        let d = entry.0.next_delay();
+        entry.1 = Instant::now() + d;
+        tracing::debug!("reconnect to {peer:?} failed ({e}); retry in {d:?}");
+        if let Error::Refused(why) = e {
+            let told = st.refused.insert(peer, why.clone());
+            drop(st);
+            if told.as_ref() != Some(&why) {
+                self.warn(peer, format!("Not connected yet: {why}"));
+            }
         }
     }
     pub fn remove_discovery(&self, name: &str) {
@@ -1595,6 +1688,8 @@ impl Node {
         let node = self.clone();
         let mut shut = self.inner.shutdown.subscribe();
         tokio::spawn(async move {
+            // Whose handshake isn't done yet, the first one first.
+            let mut begun = VecDeque::<AbortHandle>::new();
             loop {
                 let link = tokio::select! {
                     r = l.accept() => r,
@@ -1603,11 +1698,16 @@ impl Node {
                 match link {
                     Ok(link) => {
                         let n = node.clone();
-                        tokio::spawn(async move {
+                        let task = tokio::spawn(async move {
                             if let Err(e) = n.accept_link(link).await {
                                 tracing::debug!("inbound handshake failed: {e}");
                             }
                         });
+                        begun.retain(|t| !t.is_finished());
+                        begun.push_back(task.abort_handle());
+                        if begun.len() > MAX_BEGUN {
+                            begun.pop_front().inspect(AbortHandle::abort);
+                        }
                     }
                     Err(e) => {
                         tracing::warn!("listener error: {e}");
@@ -1985,7 +2085,12 @@ impl Node {
             sid = st.next_sess;
             let list = st.sessions.entry(remote).or_default();
             if list.len() >= self.inner.cfg.max_sessions_per_peer {
-                if let Some(i) = (0..list.len()).min_by_key(|&i| list[i].id) {
+                let now = Instant::now();
+                let worst = list.iter().enumerate().max_by_key(|(_, s)| {
+                    let silent = s.speed.lock().unwrap().is_benched(now);
+                    (silent, Kind::of(&s.info), std::cmp::Reverse(s.id))
+                });
+                if let Some(i) = worst.map(|(i, _)| i) {
                     let _ = list.remove(i).close.send(true);
                 }
             }
@@ -2204,6 +2309,7 @@ impl Node {
         // Look for a replacement soon.
         st.widen.remove(&peer);
         drop(st);
+        self.inner.wake.notify_one();
         tracing::debug!("session {sid} to {peer:?} down: {reason}");
         self.emit(Event::SessionDown { peer, reason });
         self.pump_peer(&peer);
@@ -4246,6 +4352,7 @@ impl Node {
             loop {
                 tokio::select! {
                     _ = iv.tick() => {},
+                    _ = node.inner.wake.notified() => {},
                     _ = shut.changed() => return,
                 }
                 // The device slept, or a phone froze the app: what was
@@ -4301,6 +4408,7 @@ impl Node {
                             let _ = s.close.send(true);
                         }
                     }
+                    w.probe = probe.then.map(Probe::new);
                 }
             }
             if w.checked
@@ -4325,11 +4433,11 @@ impl Node {
     /// are dropped and redialled.
     pub fn network_changed(&self) {
         let since_ms = self.inner.epoch.elapsed().as_millis() as u64;
-        self.inner.net.lock().unwrap().probe = Some(Probe {
-            began: Instant::now(),
-            since_ms,
-            halfway: None,
-        });
+        let at = (Instant::now(), since_ms);
+        match &mut self.inner.net.lock().unwrap().probe {
+            Some(probe) => probe.then = Some(at),
+            none => *none = Some(Probe::new(at)),
+        }
         tracing::info!("network changed; re-announcing and checking connections");
         {
             let mut ls = self.inner.listeners.lock().unwrap();
@@ -4350,6 +4458,12 @@ impl Node {
             let mut st = self.inner.st.lock().unwrap();
             st.backoff.clear();
             st.widen.clear();
+            for (_, looks) in st.widening.drain() {
+                looks.abort();
+            }
+            for peer in st.dialing.keys().copied().collect::<Vec<_>>() {
+                self.dial_again(&mut st, peer);
+            }
             for s in st.sessions.values().flatten() {
                 let n = PROBE_PING | since_ms;
                 s.ctl.send(Msg::Ping { n });
@@ -4385,8 +4499,6 @@ impl Node {
             self.emit(Event::Hashing { id, hashing });
         }
         let now = Instant::now();
-        let mut to_dial = Vec::new();
-        let to_widen;
         let mut peers_to_pump = HashSet::new();
         let mut ready = Vec::new();
         let mut more = Vec::new();
@@ -4510,24 +4622,34 @@ impl Node {
             for (peer, id, why) in reassert {
                 st.send_pause(&peer, id, why);
             }
-            let wanted: HashSet<PeerId> = st
-                .transfers
-                .going()
-                .filter(|t| t.wants_connection())
+            let wants = st.transfers.going().filter(|t| t.wants_connection());
+            let coming = st.preparing.values().filter(|p| p.is_coming());
+            let wanted: HashSet<PeerId> = wants
                 .map(|t| t.rec.peer)
+                .chain(coming.map(|p| p.pending.peer))
                 .collect();
             for p in wanted {
                 let blocked = st.peers.get(&p).is_some_and(|e| e.blocked);
-                if blocked || !st.sessions(&p).is_empty() || st.dialing.contains(&p) {
+                if blocked || !st.sessions(&p).is_empty() || st.dialing.contains_key(&p) {
                     continue;
                 }
                 let due = st.backoff.get(&p).is_none_or(|(_, at)| *at <= now);
                 if due {
-                    st.dialing.insert(p);
-                    to_dial.push(p);
+                    self.dial(st, p);
                 }
             }
-            to_widen = st.more_paths(self.peer_id(), now, &self.inner.cfg);
+            for p in st.more_paths(self.peer_id(), now, &self.inner.cfg) {
+                let node = self.clone();
+                let looks = tokio::spawn(async move {
+                    node.add_paths(p).await;
+                    let mut st = node.inner.st.lock().unwrap();
+                    let mine = |t: &AbortHandle| t.id() == tokio::task::id();
+                    if st.widening.get(&p).is_some_and(mine) {
+                        st.widening.remove(&p);
+                    }
+                });
+                st.widening.insert(p, looks.abort_handle());
+            }
             st.transfers.sort();
         }
         for (id, more) in more {
@@ -4548,43 +4670,6 @@ impl Node {
         }
         for p in peers_to_pump {
             self.pump_peer(&p);
-        }
-        for p in to_dial {
-            let n = self.clone();
-            tokio::spawn(async move {
-                let r = n.connect(p).await;
-                let mut st = n.inner.st.lock().unwrap();
-                st.dialing.remove(&p);
-                if let Err(e) = r {
-                    let (cfg_base, cfg_max) =
-                        (n.inner.cfg.reconnect_base, n.inner.cfg.reconnect_max);
-                    let entry = st
-                        .backoff
-                        .entry(p)
-                        .or_insert_with(|| (Backoff::new(cfg_base, cfg_max), Instant::now()));
-                    let d = entry.0.next_delay();
-                    entry.1 = Instant::now() + d;
-                    tracing::debug!("reconnect to {p:?} failed ({e}); retry in {d:?}");
-                    if let Error::Refused(why) = e {
-                        let told = st.refused.insert(p, why.clone());
-                        drop(st);
-                        if told.as_ref() != Some(&why) {
-                            n.emit(Event::Warning {
-                                id: None,
-                                peer: Some(p),
-                                message: format!("Not connected yet: {why}"),
-                            });
-                        }
-                    }
-                }
-            });
-        }
-        for p in to_widen {
-            let n = self.clone();
-            tokio::spawn(async move {
-                n.add_paths(p).await;
-                n.inner.st.lock().unwrap().dialing.remove(&p);
-            });
         }
     }
 
@@ -4721,6 +4806,7 @@ impl Node {
             }
             st.preparing.insert(id, prep);
         }
+        self.inner.wake.notify_one();
         self.emit_update(&id);
         Ok(id)
     }
@@ -4932,6 +5018,7 @@ impl Node {
             st.send_pause(&peer, tid, why);
         }
         st.backoff.remove(&peer);
+        self.inner.wake.notify_one();
         // The transfer is saved: no need to start over after a restart.
         // Under the lock, so whoever sees it offered finds nothing left.
         let _ = store.delete_pending_send(&tid);
@@ -5652,6 +5739,7 @@ impl Node {
             }
             if !paused {
                 st.backoff.remove(&peer);
+                self.inner.wake.notify_one();
             }
             peer
         };
