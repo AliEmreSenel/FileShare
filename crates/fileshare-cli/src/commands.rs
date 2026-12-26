@@ -3,8 +3,9 @@
 use crate::{
     format::{
         format_full_offer, format_interface, format_module, format_module_details, format_modules,
-        format_nearby, format_peers, format_person, format_status, format_transfer_row, peer_entry_to_json,
-        peer_record_to_json, render_qr_unicode, status_to_json, transfer_to_json,
+        format_nearby, format_peers, format_person, format_status, format_transfer_row,
+        peer_entry_to_json, peer_record_to_json, render_qr_unicode, status_to_json,
+        transfer_to_json,
     },
     session::connect_or_embedded,
 };
@@ -574,6 +575,7 @@ async fn execute(cli: Cli) -> Result<(), Undone> {
                 message,
                 from_identity: from,
                 modules: picked(&*b, with, without).await?,
+                share: None,
             };
             let tid = b.send_as(p).await.map_err(|e| e.to_string())?;
             if !cli.json {
@@ -2235,6 +2237,7 @@ mod tests {
         let me = Identity::generate().peer_id();
         let t = TransferSummary {
             unheard: false,
+            shared: None,
             as_of: 0,
             id: TransferId([0xAB; 16]),
             role: Role::Receiver,

@@ -415,12 +415,10 @@ async fn fsh_controls_a_module_and_its_transfers() {
         sent.stdout(predicate::str::contains("Transfer created"));
         let sent = fsh(&["send", file, "--to", "Eve", "--no-wait"]).failure();
         sent.stderr(predicate::str::contains("cannot resolve"));
-        fsh(&["peers", "people"])
-            .success()
-            .stdout(
-                "Bob  mock://bob  [auto-accept]\n    or: Bob  phone  [auto-accept]\n    \
+        fsh(&["peers", "people"]).success().stdout(
+            "Bob  mock://bob  [auto-accept]\n    or: Bob  phone  [auto-accept]\n    \
                  or: Work  laptop\nAnn  mock://ann\nAnn  ann2\n",
-            );
+        );
         fsh(&["peers", "join", "Work", "mock://bob"]).success();
         fsh(&["peers", "split", "Work"]).success();
         fsh(&["peers", "accept", "mock://ann", "on"]).success();

@@ -528,7 +528,10 @@ impl App {
             }
             Event::TransferRemoved { id, .. } => self.change(|all| all.retain(|t| t.id != id)),
             // Who runs this asks for all of it then.
-            Event::Missed | Event::PeerUpdated { .. } | Event::CodeBurned { .. } => {}
+            Event::Missed
+            | Event::PeerUpdated { .. }
+            | Event::CodeBurned { .. }
+            | Event::GroupsChanged => {}
         }
     }
 

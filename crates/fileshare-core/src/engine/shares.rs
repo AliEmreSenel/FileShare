@@ -55,6 +55,8 @@ pub(super) struct Swarm {
     here: bool,
     /// When what they've asked for was looked through last.
     looked: Instant,
+    /// How many of them are there, as the user was told.
+    told: u32,
     /// Bytes that came from the others, and went to them.
     pub got: u64,
     pub given: u64,
@@ -151,9 +153,10 @@ pub(super) enum Choice<'a> {
         who: Option<&'a PeerId>,
         /// The sender is away.
         alone: bool,
-        /// What those that are there have, and what they've asked for.
+        /// What those that are there have, and who has asked for something
+        /// that isn't there yet.
         have: Vec<&'a Bitmap>,
-        asked: Vec<&'a Bitmap>,
+        asked: Vec<&'a Other>,
     },
 }
 
@@ -173,12 +176,14 @@ impl Choice<'_> {
         if other.is_some_and(|o| !o.has.get(at)) {
             return false;
         }
-        let one = |all: &[&Bitmap]| all.iter().any(|some| some.get(at));
+        let have = have.iter().any(|has| has.get(at));
+        let comes = |o: &&Other| o.asked.iter().any(|a| a.get(at)) && !o.has.get(at);
+        let asked = asked.iter().any(comes);
         let (rank, round) = (
             rank(at / PIECE, s.turn()),
             other.map_or(s.round, |o| o.round),
         );
-        takes(other.is_none(), round, rank, one(have), one(asked))
+        takes(other.is_none(), round, rank, have, asked)
     }
 
     /// Whether they're asked for what a file is made of.
@@ -228,6 +233,7 @@ impl Swarm {
             lists: HashMap::new(),
             here: false,
             looked: Instant::now(),
+            told: 0,
             got: 0,
             given: 0,
         }
@@ -242,6 +248,12 @@ impl Swarm {
 
     fn at(&self, file: u32, index: u64) -> u64 {
         self.base[file as usize] + index
+    }
+
+    /// How many of the others are there.
+    fn count(&self) -> u32 {
+        let there = |o: &&Other| o.here || o.has.count() > 0;
+        self.others.values().filter(there).count() as u32
     }
 
     pub fn has(&self, who: &PeerId) -> bool {
@@ -275,7 +287,7 @@ impl Swarm {
     pub fn choice<'a>(&'a self, who: Option<&'a PeerId>, alone: bool, now: Instant) -> Choice<'a> {
         let there = self.others.values().filter(|o| o.is_there(now));
         let soon = self.others.values().filter(|o| o.late < LATE);
-        let asked = soon.flat_map(|o| &o.asked).filter(|a| a.count() > 0);
+        let asked = soon.filter(|o| o.asked.iter().any(|a| a.count() > 0));
         Choice::Some {
             swarm: self,
             other: who.and_then(|who| self.others.get(who)),
@@ -353,6 +365,18 @@ impl Swarm {
     }
 }
 
+impl Shared {
+    pub(super) fn of(share: &Share) -> Self {
+        Self {
+            id: share.id,
+            others: 0,
+            here: 0,
+            got: 0,
+            given: 0,
+        }
+    }
+}
+
 /// What's all here of a transfer that's over, for the others.
 pub(super) struct Keeps {
     /// The transfer, as its user knows it, and as the sender does.
@@ -372,6 +396,23 @@ struct Gives {
 }
 
 impl Transfer {
+    /// What its user is told about the others.
+    pub(super) fn sent_together(&self) -> Option<Shared> {
+        let picked = self.rec.picked.as_ref().and_then(|p| p.share.as_ref());
+        let shared = Shared::of(self.manifest.share.as_ref().or(picked)?);
+        let theirs = self.swarm.as_ref();
+        Some(match theirs.filter(|_| self.rec.role == Role::Receiver) {
+            None => shared,
+            Some(s) => Shared {
+                others: s.with.len().saturating_sub(1) as u32,
+                here: s.count(),
+                got: s.got,
+                given: s.given,
+                ..shared
+            },
+        })
+    }
+
     /// Whether the others can have what's here.
     fn gives(&self) -> bool {
         self.swarm.is_some()
@@ -564,7 +605,7 @@ impl Transfer {
                 over if over > PATIENCE => f64::INFINITY,
                 _ => c.due.duration_since(now).as_secs_f64(),
             };
-            here.is_some_and(|here| here * 2.0 < wait)
+            here.map_or(wait.is_infinite(), |here| here * 2.0 < wait)
         };
         let all = self.inflight.iter().filter(|(at, c)| {
             theirs(c) && !self.writing.contains(at) && choice.is(at.0, at.1) && late(c)
@@ -906,10 +947,15 @@ impl Node {
     }
 
     /// Every now and then: say what's new to the others, and to those this device
-    /// sends to who is the how manieth. Whom to connect to.
-    pub(super) fn share_tick(&self, st: &mut State, now: Instant) -> Vec<PeerId> {
+    /// sends to who is the how manieth. Whom to connect to, and which transfers
+    /// more or fewer of them have a part in.
+    pub(super) fn share_tick(
+        &self,
+        st: &mut State,
+        now: Instant,
+    ) -> (Vec<PeerId>, Vec<TransferId>) {
         st.keeps.retain(|_, k| k.until > now);
-        let (mut say, mut wanted) = (Vec::new(), Vec::new());
+        let (mut say, mut wanted, mut changed) = (Vec::new(), Vec::new(), Vec::new());
         let mut sends: HashMap<TransferId, Sends> = HashMap::new();
         for t in st.transfers.going_mut() {
             let (peer, own, gives) = (t.rec.peer, t.rec.id, t.gives());
@@ -945,6 +991,10 @@ impl Node {
                 }));
             }
             s.look(now);
+            let there = s.count();
+            if std::mem::replace(&mut s.told, there) != there {
+                changed.push(own);
+            }
             if gives && !t.unreported.is_empty() {
                 let count = |f: usize| Some(t.chunks[f].as_ref()?.count());
                 let said = s.ranges(t.unreported.clone(), count);
@@ -976,7 +1026,7 @@ impl Node {
                 }
             }
         }
-        wanted
+        (wanted, changed)
     }
 
     /// Who may share with whom has changed.

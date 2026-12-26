@@ -565,7 +565,10 @@ async fn what_a_modules_contacts_send_is_taken_without_asking() {
     // Nobody says any more that it's hers, and it was never checked.
     let split = ask(b, "people.split", json!({ "way": hers }));
     split.await.unwrap();
-    let (ann, device_) = (is(&["x://ann"], true, &[true]), is(&[&hers], true, &[false]));
+    let (ann, device_) = (
+        is(&["x://ann"], true, &[true]),
+        is(&[&hers], true, &[false]),
+    );
     assert_eq!(everyone().await, [device_, ann, bob]);
     assert!(asked(device).await && !asked("ann/phone").await);
     let check = PeersUpdateParams {

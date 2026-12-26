@@ -33,11 +33,12 @@ const UPDATE_EVERY: u64 = 24 * 3600;
 const REPAIR_EVERY: u64 = 3600;
 /// What isn't a module users can add: the built-in ones, also those this build
 /// doesn't have, and addresses that mean something else.
-const TAKEN: [&str; 19] = [
+const TAKEN: [&str; 20] = [
     "bluetooth",
     "dedup",
     "file",
     "fileshare",
+    "group",
     "http",
     "https",
     "ice",

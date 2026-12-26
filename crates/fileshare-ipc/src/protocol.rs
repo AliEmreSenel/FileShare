@@ -4,6 +4,7 @@ use fileshare_core::{
     discovery::PeerRecord,
     engine::{Event, TransferSummary},
     id::PeerId,
+    manifest::Share,
     manifest::TransferId,
     store::{path, FilePriority, PeerEntry, RateLimits},
     transport::Address,
@@ -250,6 +251,9 @@ pub struct SendParams {
     /// those that always do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modules: Option<Vec<String>>,
+    /// Who else is sent the same, and passes on what they have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<Share>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -439,6 +443,64 @@ impl Known {
     /// Whether what's sent from there is taken without asking.
     pub fn taken(all: &[Self], at: &str) -> bool {
         Self::at(all, at).is_some_and(|(they, way)| they.accepts && way.sure)
+    }
+}
+
+/// Several people who can be sent to at once.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    /// `group://...`: what [`Self::send`] takes.
+    pub to: String,
+    pub name: String,
+    /// Which of the user's identities is in it.
+    pub me: PeerId,
+    /// Who made it, and says who's in it. None if that's the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<GroupPerson>,
+    /// The user was asked to be in it, and hasn't answered.
+    #[serde(default)]
+    pub asks: bool,
+    /// Everyone else.
+    pub people: Vec<GroupPerson>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupPerson {
+    /// What `send` takes.
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// They pass on what's sent to the group, or don't want to. None: they
+    /// haven't said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shares: Option<bool>,
+    /// Their device doesn't know of the group yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unheard: bool,
+}
+
+/// What became of sending to one of a group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sent {
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<TransferId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl Group {
+    pub const SCHEME: &str = "group://";
+
+    pub async fn all(of: &dyn crate::Backend) -> crate::Result<Vec<Self>> {
+        let all = of.call_ext("groups.list", serde_json::Value::Null).await?;
+        Ok(serde_json::from_value(all)?)
+    }
+
+    /// Send to everyone in it, `p.to`. An error only if nobody's sent anything.
+    pub async fn send(of: &dyn crate::Backend, p: SendParams) -> crate::Result<Vec<Sent>> {
+        let sent = of.call_ext("groups.send", serde_json::to_value(p)?).await?;
+        Ok(serde_json::from_value(sent)?)
     }
 }
 

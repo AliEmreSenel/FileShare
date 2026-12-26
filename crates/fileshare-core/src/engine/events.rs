@@ -139,6 +139,23 @@ pub struct TransferSummary {
     /// be off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unheard: bool,
+    /// It's sent to several at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<Shared>,
+}
+
+/// About a transfer that several are sent at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shared {
+    /// The same for all that were sent together.
+    pub id: TransferId,
+    /// How many others can pass on what they have, and how many do now. None if
+    /// this one only has it from the sender.
+    pub others: u32,
+    pub here: u32,
+    /// Bytes that came from them, and went to them, since this device started.
+    pub got: u64,
+    pub given: u64,
 }
 
 /// A transfer in parts, as a whole.
@@ -269,6 +286,8 @@ pub enum Event {
     CodeBurned {
         nameplate: String,
     },
+    /// The groups, or what's known of someone in them.
+    GroupsChanged,
     /// Who hears this was too slow for some that came before: ask again for
     /// all that's shown.
     Missed,

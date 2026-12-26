@@ -339,6 +339,7 @@ impl App {
             message,
             from_identity,
             modules,
+            share: None,
         };
         let id = self.backend.send_as(what).await;
         let id = id.map_err(|e| e.to_string())?;

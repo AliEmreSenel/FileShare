@@ -279,7 +279,10 @@ async fn run_loop(
                 let params = serde_json::json!({ "way": peer, "accept": auto_accept });
                 let done = b.call_ext("people.accept", params).await;
                 refresh_all(&mut app, &b).await;
-                let is = app.peers.iter().any(|p| p.peer == Some(peer) && p.auto_accept);
+                let is = app
+                    .peers
+                    .iter()
+                    .any(|p| p.peer == Some(peer) && p.auto_accept);
                 match done {
                     Err(e) => app.set_toast(format!("Update peer failed: {e}"), true),
                     Ok(_) if auto_accept && !is => {

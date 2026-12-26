@@ -6,6 +6,7 @@
 #[cfg(not(target_os = "wasi"))]
 pub mod cli;
 pub mod config;
+pub mod groups;
 pub mod identities;
 pub mod identity;
 pub mod metered;
@@ -275,10 +276,16 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
     let people = people::People::open(&state_dir, cfg_shared.clone(), setup.backend.clone());
     let people = Arc::new(people);
     setup.methods("people.", people.clone());
+    let groups = groups::Groups::open(&state_dir, setup.backend.clone(), people.clone());
+    let groups = Arc::new(groups);
+    setup.methods("groups.", groups.clone());
+    let their = groups.clone();
+    setup.run(move |node, shut| their.run(node, shut));
     module_host::host(&mut setup, opts.bundled_modules.clone(), people.clone());
     // For all identities, and there before anyone can offer something.
     let policy = SharedPolicy::new(node_cfg.limits, node_cfg.pause_on_metered);
     policy.set_trust(people.clone());
+    policy.set_groups(groups.together());
     let builder = NodeBuilder::new(identity, node_cfg).store(Arc::new(store));
     let (node, tasks) = setup.start(builder.policy(Arc::new(policy))).await?;
     tracing::info!(
@@ -296,6 +303,7 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
         primary_slug,
         node.clone(),
         cfg_shared.clone(),
+        groups,
         shut_rx.clone(),
     );
     let _ = setup.others.set(Arc::downgrade(&id_mgr));

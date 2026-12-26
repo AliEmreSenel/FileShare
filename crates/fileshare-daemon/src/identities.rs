@@ -9,6 +9,7 @@
 //! [`Node`] with its key, on a port of its own: contacts reach it as well. The
 //! contacts and the settings are the user's, and count for all of them.
 
+use crate::groups::Groups;
 use crate::{
     config::{apply_live, DaemonConfig, RelayServe},
     identity::{delete_identity_keychain, load_identity_named},
@@ -401,6 +402,8 @@ pub struct IdentityManager {
     sec_lock: AsyncMutex<()>,
     others: Mutex<HashMap<String, Other>>,
     events: broadcast::Sender<Event>,
+    /// Theirs too.
+    groups: Arc<Groups>,
     shut: watch::Receiver<bool>,
 }
 
@@ -410,6 +413,7 @@ impl IdentityManager {
         primary_slug: String,
         primary_node: Node,
         cfg: Arc<RwLock<DaemonConfig>>,
+        groups: Arc<Groups>,
         mut shut: watch::Receiver<bool>,
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(1024);
@@ -424,6 +428,7 @@ impl IdentityManager {
             sec_lock: AsyncMutex::new(()),
             others: Mutex::new(HashMap::new()),
             events,
+            groups,
             shut: shut.clone(),
         });
         let all = mgr.clone();
@@ -598,6 +603,8 @@ impl IdentityManager {
         // What there's one of per device.
         setup.changers = self.primary_node.changers().clone();
         setup.add(modules::connections()).await?;
+        let groups = self.groups.clone();
+        setup.run(move |node, shut| groups.run(node, shut));
         let (node, _) = setup.start(builder).await?;
         let other = Other {
             node: node.clone(),
@@ -783,6 +790,7 @@ impl IdentityManager {
                     .set_peer(peer, |c| c.preferred_identity = None);
             }
         }
+        self.groups.only(|who| self.is_me(who))?;
         // Its transfers are gone too.
         let _ = self.events.send(Event::Missed);
         Ok(json!({ "deleted": slug }))
@@ -865,6 +873,7 @@ impl MethodHandler for IdentityManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::people::People;
     use crate::{modules::testing::hub, start_embedded, DaemonOptions, EmbeddedDaemon};
     use fileshare_core::{
         engine::{
@@ -879,6 +888,12 @@ mod tests {
         sync::atomic::{AtomicU32, Ordering},
         time::Duration,
     };
+
+    fn no_groups() -> Arc<Groups> {
+        let nowhere = Path::new("/nonexistent");
+        let people = People::open(nowhere, Arc::default(), Arc::default());
+        Arc::new(Groups::open(nowhere, Arc::default(), Arc::new(people)))
+    }
 
     #[tokio::test]
     async fn migrates_default_creates_secondary_and_routes_send() {
@@ -909,7 +924,14 @@ mod tests {
             .await
             .unwrap();
         let (shut_tx, shut_rx) = watch::channel(false);
-        let mgr = IdentityManager::new(catalog, def_slug, primary.clone(), shared_cfg, shut_rx);
+        let mgr = IdentityManager::new(
+            catalog,
+            def_slug,
+            primary.clone(),
+            shared_cfg,
+            no_groups(),
+            shut_rx,
+        );
 
         // Create secondary identity "work"
         let created = mgr
@@ -987,7 +1009,14 @@ mod tests {
             let node = NodeBuilder::new(id, cfg.read().unwrap().to_node_config());
             let node = node.start().await.unwrap();
             let shut = watch::channel(false);
-            let mgr = IdentityManager::new(catalog, slug, node.clone(), cfg.clone(), shut.1);
+            let mgr = IdentityManager::new(
+                catalog,
+                slug,
+                node.clone(),
+                cfg.clone(),
+                no_groups(),
+                shut.1,
+            );
             let app = EmbeddedBackend::new(node.clone()).with_identity_backend(mgr.clone());
             (node, mgr, app, shut.0)
         };
@@ -1348,7 +1377,7 @@ mod tests {
         let shut = watch::channel(false).1;
         let node = node.start().await.unwrap();
         node.shutdown();
-        let mgr = IdentityManager::new(catalog, slug, node, Default::default(), shut);
+        let mgr = IdentityManager::new(catalog, slug, node, Default::default(), no_groups(), shut);
         (mgr, id.peer_id())
     }
 

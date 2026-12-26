@@ -463,6 +463,9 @@ pub struct Picked {
     pub paths: Vec<PathBuf>,
     /// Those that were to change it.
     pub modules: Option<Vec<String>>,
+    /// Who else was sent the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<Share>,
 }
 
 /// The parts of a transfer that are over, all together.

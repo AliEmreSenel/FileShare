@@ -49,8 +49,8 @@ pub use fsio::place;
 pub use limits::{SharedPolicy, Trust};
 
 pub use events::{
-    Event, FileSpan, FileSummary, Hashing, PartsSummary, TransferMap, TransferSummary, MAP_DEDUP,
-    MAP_FAILED, MAP_IN_FLIGHT, MAP_SENT,
+    Event, FileSpan, FileSummary, Hashing, PartsSummary, Shared, TransferMap, TransferSummary,
+    MAP_DEDUP, MAP_FAILED, MAP_IN_FLIGHT, MAP_SENT,
 };
 
 use self::activity::{meter, Io};
@@ -202,7 +202,8 @@ pub struct SendOptions {
     /// The modules that may change what's sent; `None` for those that always
     /// do.
     pub modules: Option<Vec<String>>,
-    /// Others are sent the same files, and can pass on what they have.
+    /// Others are sent the same files. Those in it can pass on what they have,
+    /// this one too if it's among them.
     pub share: Option<Share>,
 }
 
@@ -599,6 +600,8 @@ struct State {
     peers: HashMap<PeerId, PeerEntry>,
     /// They couldn't be saved the last time.
     unsaved_peers: bool,
+    /// Devices to connect to, whether something's sent to them or not.
+    wanted: HashSet<PeerId>,
     /// Devices we try to reach, as there's no session.
     dialing: HashMap<PeerId, Dial>,
     /// Devices we look for more paths to.
@@ -1086,6 +1089,22 @@ impl Node {
         g.retain(|x| x != a);
         g.len() != before
     }
+    /// To agree on something with other devices: see [`Signals`].
+    pub fn signals(&self) -> &Signals {
+        &self.inner.signals
+    }
+
+    /// Keep trying to reach these, though nothing's sent to them.
+    pub fn want(&self, peers: HashSet<PeerId>) {
+        self.inner.st.lock().unwrap().wanted = peers;
+        self.inner.wake.notify_one();
+    }
+
+    /// Everyone who hears of the transfers here is to know this as well.
+    pub fn tell(&self, event: Event) {
+        self.emit(event);
+    }
+
     pub fn display_name(&self) -> Option<String> {
         self.inner.display_name.read().unwrap().clone()
     }
@@ -2487,6 +2506,10 @@ impl Node {
                     true => ctx.ctl.reply(m),
                 });
                 self.share_with(&mut st, ctx);
+                drop(st);
+                if !known && bits & FEAT_SIGNALS != 0 {
+                    self.inner.signals.heard(ctx.peer, serde_json::Value::Null);
+                }
             }
             Msg::Signal { data } => {
                 // One nobody here knows of isn't worth the session.
@@ -4929,7 +4952,8 @@ impl Node {
             for (peer, said) in only {
                 st.send_peer(&peer, said);
             }
-            let others = self.share_tick(st, now);
+            let (near, changed) = self.share_tick(st, now);
+            others.extend(changed);
             // Tell senders which chunks arrived (peers that understand it).
             for t in st
                 .transfers
@@ -4969,7 +4993,8 @@ impl Node {
             let wanted: HashSet<PeerId> = wants
                 .map(|t| t.rec.peer)
                 .chain(coming.map(|p| p.pending.peer))
-                .chain(others)
+                .chain(near)
+                .chain(st.wanted.iter().copied())
                 .collect();
             for p in wanted {
                 let blocked = st.peers.get(&p).is_some_and(|e| e.blocked);
@@ -5302,10 +5327,9 @@ impl Node {
         };
         m.part = part;
         // What a module makes of it only this one can read.
-        m.share = pending
-            .share
-            .clone()
-            .filter(|_| modules.iter().all(|m| m == ZSTD));
+        let same = modules.iter().all(|m| m == ZSTD);
+        let share = pending.share.as_ref();
+        m.share = share.filter(|s| same && s.with.contains(&peer)).cloned();
         m.validate()?;
         // Better now than once it was accepted there.
         if self.knows(&peer) {
@@ -5326,6 +5350,7 @@ impl Node {
             picked: Some(Picked {
                 paths: pending.paths.clone(),
                 modules: pending.modules.clone(),
+                share: pending.share.clone(),
             }),
             next,
             drives,
@@ -6837,9 +6862,15 @@ impl Node {
         let picks = || Picked {
             paths: picks(manifest, &rec.sources),
             modules: Some(Vec::new()),
+            share: None,
         };
         let picked = rec.picked.clone().or_else(|| as_it_was.then(picks));
-        let Some(Picked { paths, modules }) = picked else {
+        let Some(Picked {
+            paths,
+            modules,
+            share,
+        }) = picked
+        else {
             let why = "It isn't known any more what was picked. Send it again.";
             return Err(Error::Other(why.into()));
         };
@@ -6850,7 +6881,7 @@ impl Node {
         let how = SendOptions {
             message: manifest.message.clone(),
             modules,
-            share: None,
+            share,
         };
         Ok(Some(PendingSend {
             drives: rec.drives.clone(),
@@ -7001,6 +7032,7 @@ impl Node {
             checking: !t.checking.is_empty(),
             checking_progress: t.hashing(),
             preparing: None,
+            shared: t.sent_together(),
         })
     }
 
@@ -7057,6 +7089,7 @@ impl Node {
             checking: false,
             checking_progress: None,
             preparing: p.hashing(),
+            shared: p.pending.share.as_ref().map(|s| Shared::of(s)),
         }
     }
 }
@@ -8619,6 +8652,7 @@ impl Transfer {
             return out;
         }
         let shared = self.swarm.as_ref().map(|s| s.id);
+        lanes.iter_mut().for_each(|l| l.careful = shared.is_some());
         let id = of.and(shared).unwrap_or(self.rec.id);
         let equal = self.manifest.version == PROTOCOL_VERSION;
         let now = Instant::now();

@@ -205,7 +205,8 @@ impl People {
         let contacts = self.contacts(false).await?;
         let mut all = self.saved.lock().unwrap().everyone(&contacts).into_iter();
         let ways = all.find(|p| p.contains(&of)).unwrap_or(vec![of]);
-        let (modules, devices): (Vec<_>, Vec<_>) = ways.into_iter().partition(|w| w.contains("://"));
+        let (modules, devices): (Vec<_>, Vec<_>) =
+            ways.into_iter().partition(|w| w.contains("://"));
         self.change(|all| all.accept.extend(modules.into_iter().map(|w| (w, accept))))?;
         for device in contacts.iter().filter(|c| devices.contains(&c.way)) {
             let p = PeersUpdateParams {
@@ -392,7 +393,7 @@ fn name_of(they: &[&Contact]) -> Option<String> {
     named.min_by_key(first)?.name.clone()
 }
 
-fn way(way: &str) -> Result<String> {
+pub(crate) fn way(way: &str) -> Result<String> {
     let way = way.trim();
     let known = way.parse::<PeerId>().is_ok() || way.contains("://");
     match known && way.len() <= LONGEST {

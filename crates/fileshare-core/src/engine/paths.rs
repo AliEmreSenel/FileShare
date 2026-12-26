@@ -161,6 +161,8 @@ pub(super) struct Speed {
     received_since: u64,
     /// When the latest request that was answered was made.
     answered: Option<Instant>,
+    /// Bytes that came in about the last [`AHEAD`] seconds, as of then.
+    recent: Option<(f64, Instant)>,
 }
 
 impl Speed {
@@ -219,6 +221,7 @@ impl Speed {
         self.hear(now);
         self.answered = self.answered.max(asked);
         self.benched = None;
+        self.recent = Some((self.recent(now) + len as f64, now));
         self.bytes += len;
         let Some(since) = self.since else { return };
         let took = now.duration_since(since);
@@ -228,6 +231,12 @@ impl Speed {
         let measured = self.bytes as f64 / took.as_secs_f64().max(1e-3);
         self.rate = Some(self.rate.map_or(measured, |r| (r + measured) / 2.0));
         self.start(now);
+    }
+
+    fn recent(&self, now: Instant) -> f64 {
+        self.recent.map_or(0.0, |(bytes, at)| {
+            bytes * (-now.duration_since(at).as_secs_f64() / AHEAD).exp()
+        })
     }
 
     /// Whether a path that owes us chunks has gone quiet for too long.
@@ -260,6 +269,10 @@ pub(super) struct Lane {
     pub benched: bool,
     pub silent: bool,
     pub was_idle: bool,
+    pub recent: f64,
+    /// Whoever's there can have what isn't asked for yet from someone else: ask
+    /// for no more than what came lately, not for what a fast start promises.
+    pub careful: bool,
 }
 
 impl Lane {
@@ -272,6 +285,8 @@ impl Lane {
             benched: speed.is_benched(now),
             was_idle: chunks == 0,
             silent: chunks > 0 && speed.is_silent(now, queued / chunks as u64),
+            recent: speed.recent(now),
+            careful: false,
         }
     }
 
@@ -291,8 +306,9 @@ impl Lane {
     }
 
     fn has_room(&self, len: u64) -> bool {
-        self.chunks < PROBE
-            || self.chunks < super::MIN_SERVE_QUEUE && self.finish(len).is_some_and(|t| t <= AHEAD)
+        let ahead = self.finish(len).is_some_and(|t| t <= AHEAD)
+            && (!self.careful || self.queued as f64 <= self.recent);
+        self.chunks < PROBE || self.chunks < super::MIN_SERVE_QUEUE && ahead
     }
 }
 
@@ -375,6 +391,8 @@ mod tests {
             benched: false,
             silent: false,
             was_idle: true,
+            recent: 0.0,
+            careful: false,
         }
     }
 

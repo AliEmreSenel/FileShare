@@ -714,6 +714,7 @@ impl Backend for EmbeddedBackend {
             message,
             from_identity,
             modules,
+            share,
         } = p;
         let trimmed = to.as_str();
         if let Some((id, _)) = trimmed
@@ -731,7 +732,11 @@ impl Backend for EmbeddedBackend {
             Some(node) => node,
             None => self.node_for(from, peer).await?,
         };
-        let opts = SendOptions { message, modules };
+        let opts = SendOptions {
+            message,
+            modules,
+            share,
+        };
         // Returns once the transfer exists; it shows as preparing (with
         // progress) while its files are hashed.
         Ok(node.start_send(peer, paths, opts).await?)

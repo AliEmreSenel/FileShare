@@ -193,7 +193,8 @@ impl Signals {
         (self.say)(to, what)
     }
 
-    /// Everything that's said to us, by devices that are who they say.
+    /// Everything that's said to us, by devices that are who they say. `null`:
+    /// from now on they can be told something.
     pub fn listen(&self) -> mpsc::Receiver<(PeerId, serde_json::Value)> {
         let (tx, rx) = mpsc::channel(256);
         self.heard.lock().unwrap().push(tx);
