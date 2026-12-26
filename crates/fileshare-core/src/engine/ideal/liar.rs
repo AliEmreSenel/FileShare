@@ -948,10 +948,13 @@ impl crypto::FrameReceiver for Says {
 
 #[async_trait::async_trait]
 impl crypto::FrameSender for Reads {
-    async fn send(&mut self, _: &[u8]) -> Result<()> {
+    async fn put(&mut self, _: &[u8]) -> Result<()> {
         if self.1.fetch_add(1, Ordering::Relaxed).is_multiple_of(10) {
             tokio::time::sleep(self.0).await;
         }
+        Ok(())
+    }
+    async fn flush(&mut self) -> Result<()> {
         Ok(())
     }
 }

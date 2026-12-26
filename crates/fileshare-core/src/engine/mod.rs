@@ -91,7 +91,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 use tokio::{
-    sync::{broadcast, mpsc, watch},
+    sync::{broadcast, mpsc, watch, Semaphore},
     time::Instant,
 };
 
@@ -1881,15 +1881,26 @@ impl Node {
             let mut data_rx = data_rx;
             let mut ping = tokio::time::interval(keepalive);
             let mut n = 0u64;
+            // Held until they're sent.
+            let mut dues = Vec::new();
             loop {
-                // Held until it's sent.
-                let (m, _due) = tokio::select! {
+                let more = dues.len() < 64;
+                let (m, due) = tokio::select! {
                     biased;
                     _ = wclose.changed() => break,
-                    m = ctl_rx.recv() => match m { Some(m) => m, None => break },
-                    m = data_rx.recv() => match m { Some(m) => (m, None), None => break },
+                    m = ctl_rx.recv(), if more => match m { Some(m) => m, None => break },
+                    m = data_rx.recv(), if more => match m { Some(m) => (m, None), None => break },
+                    // What was there goes in one piece.
+                    _ = std::future::ready(()), if !dues.is_empty() => {
+                        if tx.flush().await.is_err() {
+                            break;
+                        }
+                        dues.clear();
+                        continue;
+                    }
                     _ = ping.tick() => { n += 1; (Msg::Ping { n }, None) }
                 };
+                dues.push(due);
                 let bytes = match m.encode() {
                     Ok(bytes) => bytes,
                     Err(e) => {
@@ -1897,7 +1908,7 @@ impl Node {
                         continue;
                     }
                 };
-                if tx.send(&bytes).await.is_err() {
+                if tx.put(&bytes).await.is_err() {
                     break;
                 }
                 meter().add(Io::NetOut, bytes.len());
@@ -1953,10 +1964,13 @@ impl Node {
                 asked,
                 feats,
                 probe_ack,
+                writes: Arc::new(Semaphore::new(WRITES)),
             };
             node.on_session_up(&ctx);
             let reason = loop {
                 let next = async {
+                    // Who sends has to wait for the disk.
+                    drop(ctx.writes.acquire().await);
                     match ctx.ctl.caught_up(idle).await {
                         true => next_message(rx.as_mut(), &received, idle).await,
                         false => None,
@@ -3003,11 +3017,22 @@ impl Node {
             return;
         };
         let peer = ctx.peer;
-        let wrote = self.write(expected, &data);
-        self.then((ctx.sid, "wrote", wrote), move |node, (.., wrote)| {
+        let done = move |node: &Node, wrote| {
             if node.wrote(id, file, wrote) {
                 node.pump_peer(&peer);
             }
+        };
+        if !matches!(expected, Ok(Some(_))) {
+            return done(self, expected.map(|_| None));
+        }
+        // There is one: nothing more is read while there isn't.
+        let slot = ctx.writes.clone().try_acquire_owned();
+        self.apart(("write", expected), move |node, (_, expected)| {
+            let wrote = node.write(expected, &data);
+            node.then(("wrote", wrote), move |node, (_, wrote)| {
+                done(node, wrote);
+                drop(slot);
+            });
         });
     }
 
@@ -3349,6 +3374,7 @@ impl Node {
     }
 
     fn on_resume(&self, ctx: &SessCtx, id: TransferId, role: Role, digest: Hash, paused: bool) {
+        let mut changed = false;
         let r = self.with_transfer(&ctx.peer, &id, |st, id| {
             let t = st.transfers.get_mut(&id).unwrap();
             if t.digest != digest || t.rec.role == role {
@@ -3366,6 +3392,7 @@ impl Node {
                     t.rec.remote_pause = None;
                 }
                 t.touch(self.inner.store.as_ref());
+                changed = true;
             }
             match &t.rec.status {
                 Status::Completed | Status::PartDone if t.rec.role == Role::Receiver => {
@@ -3409,6 +3436,9 @@ impl Node {
             }
             Some(Some(m)) => {
                 ctx.ctl.reply(m);
+                if changed {
+                    self.emit_update(&id);
+                }
             }
             Some(None) => {
                 self.emit_update(&id);
@@ -3581,6 +3611,7 @@ impl Node {
             let mut ids: Vec<_> = going.map(|t| (coming(t), t.turn, t.rec.id)).collect();
             ids.sort();
             let mut copies = Vec::new();
+            let keeps = self.inner.changers.all().iter().any(|c| c.does().keep);
             let limit = self.inner.policy.limits().download;
             let mut app = self.inner.policy.buckets.lock().unwrap();
             let peer_limit = st.peers.get(peer).and_then(|p| p.limits.download);
@@ -3604,6 +3635,7 @@ impl Node {
                 let mut requested = 0u64;
                 for (si, m) in t.pump(
                     &self.inner.cfg,
+                    keeps,
                     &mut lanes,
                     budget,
                     &mut room,
@@ -5706,6 +5738,8 @@ struct InFlight {
 const MAX_DUE: usize = 4 << 20;
 /// How many chunks are on their way for one transfer at most, however small.
 const MAX_INFLIGHT: usize = 512;
+/// Chunks of one connection that are checked and written side by side.
+const WRITES: usize = 4;
 /// How much of hashes to ask a peer for at once, give or take a message.
 const MAX_ASKED: usize = 2 << 20;
 
@@ -5775,6 +5809,8 @@ struct SessCtx {
     /// What the peer said it supports in its Hello (FEAT_* bits).
     feats: Arc<Feats>,
     probe_ack: Arc<AtomicU64>,
+    /// Chunks on their way to the disk.
+    writes: Arc<Semaphore>,
 }
 
 #[derive(Default)]
@@ -7058,10 +7094,12 @@ impl Transfer {
     /// Decide what to request next, highest priority files first, and from
     /// which path. Returns (session index, message) pairs. `byte_budget`
     /// caps the bytes requested (speed limits), and `room` the hashes; what was
-    /// asked for is added to `requested`.
+    /// asked for is added to `requested`. `known`: whether the hashes of small
+    /// files are needed too, for a module that may have them.
     fn pump(
         &mut self,
         cfg: &NodeConfig,
+        known: bool,
         lanes: &mut [Lane],
         byte_budget: Option<u64>,
         room: &mut usize,
@@ -7117,9 +7155,15 @@ impl Transfer {
                 continue;
             }
             let fi = f as usize;
-            let Some(Some(rf)) = self.files.get(fi) else {
+            let Some(Some(rf)) = self.files.get_mut(fi) else {
                 continue;
             };
+            // The offer says what's in it, if it's a single chunk.
+            let single = !is_cdc && !known && self.manifest.chunk_count(fi) == 1;
+            if single && rf.hashes.is_none() && !self.hash_inflight.contains_key(&f) {
+                rf.hashes = Some(vec![self.manifest.files[fi].root]);
+                rf.alone = true;
+            }
             if rf.hashes.is_none() {
                 let Entry::Vacant(asked) = self.hash_inflight.entry(f) else {
                     continue;
@@ -7158,12 +7202,17 @@ impl Transfer {
                 out.push((si, m));
                 continue;
             }
+            let Some(Some(rf)) = self.files.get(fi) else {
+                continue;
+            };
             let mut i = rf.bitmap.next_missing(0);
             while let Some(idx) = i {
                 if wanted.len() >= budget || over(bytes) {
                     break;
                 }
-                if !self.inflight.contains_key(&(f, idx)) && !self.kept.contains(&(f, idx)) {
+                let at = (f, idx);
+                let comes = self.inflight.contains_key(&at) || self.writing.contains(&at);
+                if !comes && !self.kept.contains(&at) {
                     let h = rf
                         .hashes
                         .as_ref()

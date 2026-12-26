@@ -33,7 +33,9 @@ use std::{
     },
     task::{Context, Poll},
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf, ReadHalf, WriteHalf,
+};
 
 const MAGIC: &[u8; 4] = b"FSV2";
 const FLAG_PAKE: u8 = 1;
@@ -41,7 +43,14 @@ const FLAG_BOUND: u8 = 2;
 
 #[async_trait]
 pub trait FrameSender: Send {
-    async fn send(&mut self, msg: &[u8]) -> Result<()>;
+    /// It may wait for more to go with it.
+    async fn put(&mut self, msg: &[u8]) -> Result<()>;
+    /// Nothing waits any more.
+    async fn flush(&mut self) -> Result<()>;
+    async fn send(&mut self, msg: &[u8]) -> Result<()> {
+        self.put(msg).await?;
+        self.flush().await
+    }
 }
 
 #[async_trait]
@@ -378,10 +387,15 @@ pub mod noise {
     }
 
     async fn read_rec(io: &mut (impl AsyncReadExt + Unpin)) -> Result<Vec<u8>> {
-        let n = io.read_u16().await? as usize;
-        let mut b = vec![0u8; n];
-        io.read_exact(&mut b).await?;
+        let mut b = Vec::new();
+        read_into(&mut b, io).await?;
         Ok(b)
+    }
+
+    async fn read_into(b: &mut Vec<u8>, io: &mut (impl AsyncReadExt + Unpin)) -> Result<()> {
+        b.resize(io.read_u16().await? as usize, 0);
+        io.read_exact(b).await?;
+        Ok(())
     }
 
     async fn pake(
@@ -560,11 +574,14 @@ pub mod noise {
                 ts: ts.clone(),
                 nonce: tx_nonce,
                 buf: vec![0u8; 2 + MAX_NOISE],
+                used: 0,
             }),
             rx: Box::new(NoiseRx {
-                io: Counted(r, received.clone()),
+                // Of a large one, only the start goes through this.
+                io: BufReader::with_capacity(16 << 10, Counted(r, received.clone())),
                 ts,
                 nonce: rx_nonce,
+                record: Vec::new(),
                 buf: vec![0u8; MAX_NOISE],
             }),
             received,
@@ -604,12 +621,24 @@ pub mod noise {
         io: Waited,
         ts: Arc<StatelessTransportState>,
         nonce: u64,
+        /// Records that aren't sent yet, each with its length before it, and
+        /// how much that is.
         buf: Vec<u8>,
+        used: usize,
+    }
+
+    impl NoiseTx {
+        /// At once: a relay sends each write on its own.
+        async fn write(&mut self) -> Result<()> {
+            let used = std::mem::take(&mut self.used);
+            self.io.write_all(&self.buf[..used]).await?;
+            Ok(())
+        }
     }
 
     #[async_trait]
     impl FrameSender for NoiseTx {
-        async fn send(&mut self, msg: &[u8]) -> Result<()> {
+        async fn put(&mut self, msg: &[u8]) -> Result<()> {
             if msg.len() > crate::wire::MAX_MESSAGE {
                 return Err(Error::protocol("frame too large"));
             }
@@ -623,16 +652,23 @@ pub mod noise {
                 plain.clear();
                 plain.push(pieces.peek().is_some() as u8);
                 plain.extend_from_slice(piece);
-                let (len, record) = self.buf.split_at_mut(2);
+                if self.used + 2 + plain.len() + TAG > self.buf.len() {
+                    self.write().await?;
+                }
+                let (len, record) = self.buf[self.used..].split_at_mut(2);
                 let n = self
                     .ts
                     .write_message(self.nonce, &plain, record)
                     .map_err(|e| Error::Other(e.to_string()))?;
                 self.nonce += 1;
                 len.copy_from_slice(&(n as u16).to_be_bytes());
-                // At once: a relay sends each write on its own.
-                self.io.write_all(&self.buf[..2 + n]).await?;
+                self.used += 2 + n;
             }
+            Ok(())
+        }
+
+        async fn flush(&mut self) -> Result<()> {
+            self.write().await?;
             self.io.flush().await?;
             Ok(())
         }
@@ -656,9 +692,11 @@ pub mod noise {
     }
 
     struct NoiseRx {
-        io: Counted,
+        io: BufReader<Counted>,
         ts: Arc<StatelessTransportState>,
         nonce: u64,
+        /// The last one, as it came, and what's in it.
+        record: Vec<u8>,
         buf: Vec<u8>,
     }
 
@@ -667,7 +705,8 @@ pub mod noise {
         async fn recv(&mut self) -> Result<Vec<u8>> {
             let mut out = Vec::new();
             loop {
-                let rec = read_rec(&mut self.io).await.map_err(|e| match e {
+                let read = read_into(&mut self.record, &mut self.io).await;
+                read.map_err(|e| match e {
                     Error::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => {
                         Error::Closed
                     }
@@ -675,7 +714,7 @@ pub mod noise {
                 })?;
                 let n = self
                     .ts
-                    .read_message(self.nonce, &rec, &mut self.buf)
+                    .read_message(self.nonce, &self.record, &mut self.buf)
                     .map_err(|_| Error::Integrity("record authentication failed".into()))?;
                 self.nonce += 1;
                 if n == 0 {
@@ -779,6 +818,17 @@ mod tests {
             assert_eq!(wrote.len(), writes, "{len}");
             assert!(wrote.iter().all(|n| *n <= 65_536), "{wrote:?}");
         }
+        // Those that are there at the same time go together.
+        wrote.lock().unwrap().clear();
+        for n in 0..100 {
+            a.tx.put(&[n; 100]).await.unwrap();
+        }
+        assert!(wrote.lock().unwrap().is_empty());
+        a.tx.flush().await.unwrap();
+        for n in 0..100 {
+            assert_eq!(b.rx.recv().await.unwrap(), [n; 100]);
+        }
+        assert_eq!(wrote.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

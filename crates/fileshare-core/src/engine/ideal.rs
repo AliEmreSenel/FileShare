@@ -510,6 +510,7 @@ impl Device {
             asked: asked.clone(),
             feats: feats.clone(),
             probe_ack: Arc::default(),
+            writes: Arc::new(Semaphore::new(WRITES)),
         };
         let sess = Sess {
             id: link as u64,
@@ -1211,7 +1212,8 @@ impl World {
             Do::PowerCut(To),
             Do::TurnOff(To),
         ];
-        if !dead && !ends.contains(&what) && what.by() != Some(To) {
+        let user = what.by() == Some(To) && !matches!(what, Do::Hear(..));
+        if !dead && !ends.contains(&what) && !user {
             let asks = self.to.asks();
             let forgot = |id: &TransferId| {
                 let st = self.to.node.inner.st.lock().unwrap();
@@ -1435,7 +1437,8 @@ impl World {
             }
             Do::Mail => {
                 let to = self.to.node.import_sealed(&self.boxed);
-                to.unwrap();
+                // It stays in the mailbox until there's room for it.
+                assert!(to.is_ok() || self.to.store.0.lock().unwrap().full);
             }
             Do::Disk(n) => _ = self.to.work(n),
             Do::Prepare => {
@@ -1478,9 +1481,7 @@ impl World {
                 continue;
             };
             out.push(Do::Lose(link));
-            // One connection's chunks are written one after the other.
-            let link_busy = busy.iter().any(|b| b.starts_with(&format!("({link}, ")));
-            out.extend((from > 0 && !link_busy).then_some(Do::Hear(link, From)));
+            out.extend((from > 0).then_some(Do::Hear(link, From)));
             out.extend((to > 0).then_some(Do::Hear(link, To)));
         }
         let all = now.on_the_way.into_iter().flatten();
@@ -2380,9 +2381,11 @@ fn a_disk_that_hangs() {
         world.act(Step(hears(&world.seen().on_the_way[0]), None));
     }
     world.act(Step(Do::Accept, None));
-    while !world.to.busy().iter().any(|b| b.contains("wrote")) {
+    while !world.to.busy().iter().any(|b| b.contains("write")) {
         world.act(Step(hears(&world.seen().on_the_way[0]), None));
     }
+    // It's written, and that's noted.
+    world.act(Step(Do::Disk(0), None));
     world.act(Step(Do::Disk(0), None));
     let (id, node, disk) = (world.id, world.to.node.clone(), world.to.store.2.clone());
     let hangs = disk.0.lock().unwrap();
