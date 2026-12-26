@@ -60,7 +60,7 @@ pub struct Sources {
     at: (usize, PathBuf),
     /// Found, and not taken yet.
     next: Option<(SourceFile, Place)>,
-    /// Go past folders that can't be read.
+    /// Go past what can't be read.
     pub lenient: bool,
 }
 
@@ -209,21 +209,22 @@ impl Sources {
                     let Some((n, path, rel)) = self.picked.next() else {
                         return Ok(None);
                     };
-                    let meta = std::fs::metadata(&path).map_err(|e| not_sendable(&path, e))?;
+                    self.at = (n, path.clone());
+                    let (dir, file) = match std::fs::metadata(&path) {
+                        Ok(meta) => (meta.is_dir(), meta.is_file()),
+                        // Listed, for both users to know that it's gone.
+                        Err(_) if self.lenient => (false, true),
+                        Err(e) => return Err(not_sendable(&path, e)),
+                    };
                     // A pipe would keep whoever opens it waiting, and a device
                     // never end.
-                    if !meta.is_dir() && !meta.is_file() {
+                    if !dir && !file {
                         return Err(Error::Other(format!(
                             "{} isn't a file or a folder.",
                             path.display()
                         )));
                     }
-                    self.at = (n, path.clone());
-                    if meta.is_dir() {
-                        self.open.push(Folder::open(path, rel)?);
-                        continue;
-                    }
-                    (path, rel, false)
+                    (path, rel, dir)
                 }
             };
             if !dir {
