@@ -65,8 +65,8 @@ class FakeFile {
     };
   };
 
-  /** What browsers differ in: whether they do it, also if `name` is there. */
-  move?: (dir: FakeFolder, name: string) => Promise<void> = async (dir, name) => {
+  /** Browsers differ in whether they do it if `name` is there. */
+  move = async (dir: FakeFolder, name: string) => {
     if (this.open || dir.has.get(name)?.open) throw new Failed('NoModificationAllowedError');
     if (browser === 'moves elsewhere' && dir.has.has(name)) throw new Failed('UnknownError');
     change(none, () => {
@@ -90,12 +90,7 @@ class FakeFolder {
     return there;
   }
   getFileHandle(name: string, how?: { create: boolean }) {
-    const make = () => {
-      const file = new FakeFile(this, name);
-      if (browser === 'never moves') delete file.move;
-      return file;
-    };
-    return this.get(name, 'file', make, how?.create);
+    return this.get(name, 'file', () => new FakeFile(this, name), how?.create);
   }
   getDirectoryHandle(name: string, how?: { create: boolean }) {
     return this.get(name, 'directory', () => new FakeFolder(), how?.create);
@@ -106,7 +101,7 @@ class FakeFolder {
   };
 }
 
-let browser: 'moves' | 'moves elsewhere' | 'never moves';
+let browser: 'moves' | 'moves elsewhere';
 let disk: FakeFolder;
 
 /** The program in a tab, with its files. */
@@ -171,7 +166,7 @@ const there = (name: string) => {
 // Settings, contacts and transfers are saved like this. In whichever moment the
 // tab is closed, and again while the next one starts, one of the two is there,
 // and it's the new one if the program was told so.
-test.each(['moves', 'moves elsewhere', 'never moves'] as const)(
+test.each(['moves', 'moves elsewhere'] as const)(
   "what's saved survives closing the tab, in a browser that %s",
   async (which) => {
     browser = which;

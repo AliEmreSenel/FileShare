@@ -309,12 +309,11 @@ fn watch_daemon(
             set_tray("Status: Reconnecting to fileshared…");
             // A restart (an update, `systemctl restart`) is back within a
             // few seconds; otherwise it stopped, so start it again.
-            let back = tokio::time::timeout(std::time::Duration::from_secs(4), up.wait_for(|u| *u))
-                .await
-                .is_ok();
-            if !back {
+            let mut back = async |within| tokio::time::timeout(within, up.wait_for(|u| *u)).await.is_ok();
+            if !back(std::time::Duration::from_secs(4)).await {
                 tracing::warn!("fileshared stopped; starting it again");
-                if !backend::restart_daemon() {
+                // Started isn't running: it may end at once, as before.
+                if !backend::restart_daemon() || !back(backend::AUTOSTART_WAIT).await {
                     let _ = app.emit(CONNECTION_EVENT, Connection::Unavailable);
                     set_tray("Status: fileshared stopped");
                 }

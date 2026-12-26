@@ -57,7 +57,7 @@
   async function openFile(path: string, reveal = false) {
     openError = '';
     try {
-      await (reveal ? api.revealPath(path) : api.openPath(path));
+      await (reveal ? api.revealPath(offer.id, path) : api.openPath(offer.id, path));
     } catch (e) {
       openError = String(e);
     }

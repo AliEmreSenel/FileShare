@@ -1,7 +1,8 @@
 // Keeps the app shell available offline and quick to open. The network
 // always wins when it answers, so a new server version shows up at once.
 const CACHE = 'fileshare-app-VERSION'; // vite.config.ts fills it in
-const SHELL = ['/', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
+const BUILT = []; // and here as well
+const SHELL = ['/', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png', ...BUILT];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -62,7 +63,7 @@ self.addEventListener('notificationclick', (e) => {
   e.notification.close();
   e.waitUntil(
     self.clients.matchAll({ type: 'window' }).then(async ([page]) => {
-      if (!page) return self.clients.openWindow('/');
+      if (!page) return self.clients.openWindow(`/#offer=${e.notification.tag}`);
       page.postMessage(e.notification.tag);
       return page.focus();
     })

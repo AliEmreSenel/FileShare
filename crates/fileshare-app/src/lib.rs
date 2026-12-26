@@ -160,7 +160,7 @@ calls! {
     remove_peer(peer: String);
     block_peer(peer: String, blocked: bool);
     revoke_code(code: String);
-    received_path(path: String);
+    received_path(id: String, path: String);
     peer_sas(peer: String);
     create_code(ttl_secs: Option<u64>);
     pair_code(code: String);
@@ -515,20 +515,23 @@ impl App {
             .map_err(|e| e.to_string())
     }
 
-    /// A file this device received, or the folder holding one: the only
-    /// paths the page may open or show.
-    pub async fn received_path(&self, path: String) -> Result<PathBuf, String> {
+    /// A file this device received with that transfer: the only paths the page
+    /// may open or show.
+    pub async fn received_path(&self, id: String, path: String) -> Result<PathBuf, String> {
         let path = PathBuf::from(path);
         let all = self.list_transfers().await?;
-        let ours = all.iter().filter(|t| t.role == Role::Receiver).any(|t| {
-            t.files
-                .iter()
-                .any(|f| f.complete && f.destination.as_deref() == Some(path.as_path()))
-        });
-        if !ours {
+        let came = |t: &&TransferSummary| {
+            t.role == Role::Receiver
+                && t.files
+                    .iter()
+                    .any(|f| f.complete && f.destination.as_deref() == Some(path.as_path()))
+        };
+        let Some(ours) = all.iter().filter(came).find(|t| t.id.to_string() == id) else {
             return Err("FileShare only opens files it received.".into());
-        }
-        if !path.exists() {
+        };
+        // Once a file is moved away, another can come to be in its place.
+        let later = |t: &TransferSummary| t.created_at > ours.created_at;
+        if !path.exists() || all.iter().filter(came).any(later) {
             return Err(format!("{} was moved or deleted.", path.display()));
         }
         Ok(path)
@@ -934,13 +937,14 @@ mod tests {
 
         // Only files it received can be opened from the page.
         let received = custom_dest.join("hello.txt").display().to_string();
+        let id = bob_svc.list_transfers().await.unwrap()[0].id.to_string();
         assert_eq!(
-            bob_svc.received_path(received.clone()).await.unwrap(),
+            bob_svc.received_path(id.clone(), received.clone()).await.unwrap(),
             custom_dest.join("hello.txt")
         );
-        assert!(bob_svc.received_path("/etc/passwd".into()).await.is_err());
+        assert!(bob_svc.received_path(id.clone(), "/etc/passwd".into()).await.is_err());
         assert!(
-            alice_svc.received_path(received.clone()).await.is_err(),
+            alice_svc.received_path(id.clone(), received.clone()).await.is_err(),
             "the sender didn't receive it"
         );
 

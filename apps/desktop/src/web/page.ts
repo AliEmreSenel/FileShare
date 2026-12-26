@@ -1,7 +1,7 @@
 // FileShare in a browser: the same program as everywhere else, compiled to
 // WebAssembly (crates/fileshare-web). It runs in workers; this is what it needs
 // a page for, and how the page asks it for things.
-import type { DragDrop, Host } from '../lib/host';
+import type { DragDrop, Host, MayNotify } from '../lib/host';
 import { codeLink } from '../lib/qr';
 import type { BackendEvent, ConnectionState, SharedBatch, TransferSummary } from '../lib/types';
 import type { EngineStart, FromEngine } from './engine.worker';
@@ -11,6 +11,7 @@ import { decode, encode, In, Out, type Message } from './messages';
 import { apart, dropped, tops, type Picked } from './picked';
 import { handing, handOver, save, saveFile, thereNow, tidy } from './received';
 import { makePeer, type Peer } from './rtc';
+import { Turns } from './turns';
 
 /** The server this page is from. */
 const server = () => `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/v2/ws`;
@@ -193,7 +194,12 @@ async function start(): Promise<Running> {
 }
 
 async function run(): Promise<Running> {
-  if (!globalThis.crossOriginIsolated || !navigator.storage?.getDirectory || !navigator.locks) {
+  if (
+    !globalThis.crossOriginIsolated ||
+    !navigator.storage?.getDirectory ||
+    !navigator.locks ||
+    !('move' in FileSystemFileHandle.prototype)
+  ) {
     throw new Error(
       isSecureContext
         ? "This browser is too old for it, or keeps nothing in private windows."
@@ -208,38 +214,40 @@ async function run(): Promise<Running> {
   return it;
 }
 
-// ---- One tab at a time: they would write to the same files --------------------
+// ---- One tab at a time ----------------------------------------------------------
 
-const tabs = new BroadcastChannel('fileshare');
-const NAME = 'fileshare';
+const turns = new Turns(new BroadcastChannel('fileshare'), navigator.locks);
+/** Kept while the page loads anew: FileShare was wanted in this tab. */
+const WANTED = 'fileshare.here';
 
 /** Wait until no other tab has it. */
 async function onlyTab() {
-  const have = await new Promise<boolean>((resolve) => {
-    void navigator.locks.request(NAME, { ifAvailable: true }, (lock) => {
-      resolve(!!lock);
-      return lock ? untilAsked() : undefined;
-    });
-  });
-  if (have) return;
-  emit('connection', 'elsewhere');
-  await new Promise<void>((resolve) => {
-    void navigator.locks.request(NAME, () => {
-      resolve();
-      return untilAsked();
-    });
-  });
+  const waited = await turns.turn(
+    () => {
+      emit('connection', 'elsewhere');
+      if (sessionStorage.getItem(WANTED)) void turns.here();
+    },
+    async () => {
+      const ours = running;
+      running = null;
+      (await ours?.catch(() => null))?.stop('FileShare is open in another tab.');
+      // Behind the one that asked.
+      setTimeout(() => (running ??= start()));
+    },
+  );
+  sessionStorage.removeItem(WANTED);
+  if (!waited || !(await outdated())) return;
+  // The others may have run a newer one by now, which keeps its files its way.
+  if (turns.mine) sessionStorage.setItem(WANTED, '1');
+  location.reload();
+  await new Promise(() => {});
 }
 
-/** Another tab wants it: leave it to that one, and wait in turn. */
-async function untilAsked() {
-  await new Promise((resolve) => (tabs.onmessage = resolve));
-  tabs.onmessage = null;
-  const ours = running;
-  running = null;
-  (await ours?.catch(() => null))?.stop('FileShare is open in another tab.');
-  // After the lock is let go.
-  setTimeout(() => (running ??= start()));
+/** Whether the server has another version than this page's. */
+async function outdated() {
+  const ours = document.querySelector<HTMLScriptElement>('script[type=module]')?.src ?? location.href;
+  const page = await fetch('/').then((r) => (r.ok ? r.text() : null), () => null);
+  return page !== null && !page.includes(new URL(ours).pathname);
 }
 
 // ---- Files --------------------------------------------------------------------
@@ -373,10 +381,12 @@ function heard(event: BackendEvent) {
   emit('event', event);
 }
 
-const canNotify = () => 'Notification' in window && Notification.permission === 'granted';
+/** iPhones have none until the page is on the Home Screen. */
+const mayNotify = (): MayNotify =>
+  'Notification' in window ? ({ granted: 'yes', denied: 'no', default: 'ask' } as const)[Notification.permission] : 'no';
 
 async function notify({ id, title, body }: { id: string; title: string; body: string }) {
-  if (!canNotify() || document.hasFocus()) return;
+  if (mayNotify() !== 'yes' || document.hasFocus()) return;
   // Phones only show those of a service worker.
   const worker = await navigator.serviceWorker?.getRegistration();
   if (worker) await worker.showNotification(title, { body, tag: id, icon: '/icon-192.png' });
@@ -384,13 +394,17 @@ async function notify({ id, title, body }: { id: string; title: string; body: st
 }
 navigator.serviceWorker?.addEventListener('message', ({ data }) => emit('offer', data));
 
-/** Links to this page with a code (`/#code=…`). What's after the # is never
- * sent to the server. */
+/** Links to this page with a code or an offer. */
 function takeLink(): string[] {
-  const link = codeLink(new URL(location.href));
+  const url = new URL(location.href);
+  const offer = url.hash.match(/^#offer=(\w+)$/)?.[1];
+  const link = offer ? `fileshare://offer/${offer}` : codeLink(url);
   if (link) history.replaceState(null, '', location.pathname);
   return link ? [link] : [];
 }
+
+// Unlike the app, a page can be zoomed.
+document.body.style.touchAction = 'manipulation';
 
 const never = async () => () => {};
 
@@ -401,10 +415,10 @@ export const host: Host = {
   canPickFolder: 'webkitdirectory' in HTMLInputElement.prototype,
   pickFilesOrFolders: pickFiles,
   pickDestinationFolder: async () => null,
-  openPath: async (path) => saveFile(await call('received_path', { path })),
+  openPath: async (id, path) => saveFile(await call('received_path', { id, path })),
   save,
   revealPath: async () => {},
-  restart: async () => (connection === 'elsewhere' ? tabs.postMessage(null) : location.reload()),
+  restart: async () => (connection === 'elsewhere' ? turns.here() : location.reload()),
   takeLinks: async () => takeLink(),
   takeShared,
   listenBackendEvents: listen('event'),
@@ -418,6 +432,6 @@ export const host: Host = {
   listenTraySend: never,
   listenOpenOffer: listen('offer'),
   listenDragDrop: listenDrops,
-  canNotify: async () => canNotify(),
-  askToNotify: async () => void (await Notification.requestPermission()),
+  mayNotify: async () => mayNotify(),
+  askToNotify: async () => (await Notification.requestPermission(), mayNotify()),
 };

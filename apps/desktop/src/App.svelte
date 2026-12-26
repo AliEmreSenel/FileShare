@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import { plain } from './lib/format';
   import Avatar from './components/Avatar.svelte';
   import Icon from './components/Icon.svelte';
@@ -68,6 +68,21 @@
     | null = null;
 
   let onboarding = false;
+  /** Something lies over the page: it can't be reached, also not with the
+   * keyboard or a screen reader. Then the focus goes back to where it was. */
+  $: covered = sheet !== null || onboarding;
+  let focused: HTMLElement | null = null;
+  $: cover(covered);
+  async function cover(covered: boolean) {
+    if (covered) {
+      focused ??= document.activeElement as HTMLElement | null;
+    } else if (focused) {
+      const back = focused;
+      focused = null;
+      await tick();
+      back.focus();
+    }
+  }
 
   function finishOnboarding(add: 'mycode' | 'enter' | 'nearby' | null) {
     try {
@@ -567,7 +582,7 @@
   </div>
 {/snippet}
 
-<div class="app" class:dragging>
+<div class="app" class:dragging inert={covered}>
   <header class="top" data-tauri-drag-region>
     <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
       <rect x="3" y="3" width="17" height="21" rx="5" fill="var(--pop)" transform="rotate(-8 11 13)" />

@@ -162,7 +162,7 @@ async fn resolve_backend_download_dir(backend: &dyn Backend, fallback: &Path) ->
 /// How long a `fileshared` we started may take to open its endpoint. The
 /// first start creates the device key and opens every listener.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-const AUTOSTART_WAIT: Duration = Duration::from_secs(20);
+pub const AUTOSTART_WAIT: Duration = Duration::from_secs(20);
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 async fn connect_or_autostart(state_dir: &Path) -> Option<IpcBackend> {

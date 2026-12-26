@@ -288,6 +288,8 @@ impl NodeBuilder {
 
     /// The node with what was saved, before it does anything by itself.
     fn build(mut self) -> Result<Node> {
+        // What it shows counts from here.
+        activity::meter();
         #[cfg(feature = "noise")]
         if self.suites.is_empty() {
             self.suites.push(Arc::new(crypto::noise::NoiseXx));

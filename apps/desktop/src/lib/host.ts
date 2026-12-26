@@ -12,6 +12,9 @@ export type DragDrop =
   | { type: 'drop'; paths: string[]; position: Position; failed?: number }
   | { type: 'leave' };
 
+/** Whether notifications show, or would after asking the user. */
+export type MayNotify = 'yes' | 'ask' | 'no';
+
 export interface Host {
   /** Ask FileShare: a method of `App` in crates/fileshare-app. Fails with a
    * text. */
@@ -24,12 +27,13 @@ export interface Host {
   pickFilesOrFolders(directory: boolean, title?: string): Promise<string[] | null>;
   /** Null as well where files can't be saved just anywhere. */
   pickDestinationFolder(defaultPath?: string): Promise<string | null>;
-  /** Open a received file with its usual app; a browser saves it again. */
-  openPath(path: string): Promise<void>;
+  /** Open a file received with this transfer with its usual app; a browser saves
+   * it again. */
+  openPath(id: string, path: string): Promise<void>;
   /** A browser: save all that came in with this transfer, again. */
   save?(t: TransferSummary): Promise<void>;
   /** Show a received file in the file manager. */
-  revealPath(path: string): Promise<void>;
+  revealPath(id: string, path: string): Promise<void>;
   /** Start again, or here instead of in another tab. */
   restart(): Promise<void>;
   /** `fileshare://` links the app was opened with. */
@@ -47,8 +51,7 @@ export interface Host {
   /** A tap on an incoming-offer notification: the offer's transfer ID. */
   listenOpenOffer(cb: (id: string) => void): Promise<Unlisten>;
   listenDragDrop(cb: (p: DragDrop) => void): Promise<Unlisten>;
-  /** Whether notifications show. */
-  canNotify(): Promise<boolean>;
+  mayNotify(): Promise<MayNotify>;
   /** Ask the user to let them. */
-  askToNotify(): Promise<void>;
+  askToNotify(): Promise<MayNotify>;
 }

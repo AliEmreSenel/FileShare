@@ -1,10 +1,18 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import Icon from './Icon.svelte';
 
   export let title: string;
   export let onClose: () => void;
   /** Show a back arrow instead of the close button. */
   export let onBack: (() => void) | null = null;
+
+  let sheet: HTMLElement;
+  // For who can't see it open. The rest of the page is out of reach meanwhile
+  // (App.svelte), and gets the focus back.
+  onMount(() => {
+    if (!sheet.contains(document.activeElement)) sheet.focus();
+  });
 
   function onKey(e: KeyboardEvent) {
     if (e.key === 'Escape') onClose();
@@ -14,7 +22,7 @@
 <svelte:window onkeydown={onKey} />
 
 <div class="backdrop" role="presentation" onclick={onClose}></div>
-<div class="sheet" role="dialog" aria-modal="true" aria-label={title}>
+<div class="sheet" role="dialog" aria-modal="true" aria-label={title} tabindex="-1" bind:this={sheet}>
   <header>
     {#if onBack}
       <button type="button" class="icon-btn" aria-label="Back" onclick={onBack}>
@@ -61,6 +69,7 @@
     border-radius: 28px 28px 0 0;
     box-shadow: 0 -8px 40px rgba(8, 14, 40, 0.28);
     animation: rise 0.3s var(--ease);
+    outline: none;
   }
 
   @media (min-width: 700px) and (min-height: 560px) {

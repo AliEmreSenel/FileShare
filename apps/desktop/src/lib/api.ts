@@ -157,7 +157,7 @@ export const isWeb = import.meta.env.MODE === 'web';
 
 export { baseName } from './format';
 export const {
-  canNotify,
+  mayNotify,
   askToNotify,
   isMac,
   isMobile,

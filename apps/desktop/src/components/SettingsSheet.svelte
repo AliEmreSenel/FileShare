@@ -3,7 +3,8 @@
   import Sheet from './Sheet.svelte';
   import Avatar from './Avatar.svelte';
   import ModuleSettings from './ModuleSettings.svelte';
-  import { api, baseName, isMac, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
+  import { api, askToNotify, baseName, isMac, isMobile, isWeb, mayNotify, pickDestinationFolder } from '../lib/api';
+  import type { MayNotify } from '../lib/host';
   import { modules, waysToConnect } from '../lib/via';
   import { formatBytes, formatLimit, LIMIT_PRESETS } from '../lib/format';
   import type {
@@ -50,7 +51,15 @@
     identities = res?.identities ?? [];
   }
 
+  let notifies: MayNotify = 'yes';
+  async function setNotify(key: 'gui.notify_offers' | 'gui.notify_completions', box: HTMLInputElement) {
+    if (box.checked && notifies === 'ask') notifies = await askToNotify().catch(() => 'no' as const);
+    await set(key, box.checked);
+    box.checked &&= notifies === 'yes';
+  }
+
   onMount(async () => {
+    void mayNotify().then((may) => (notifies = may), () => {});
     cfg = await api.getConfig().catch(() => null);
     await Promise.all([refreshIdentities(), refreshBlocked()]);
   });
@@ -252,16 +261,35 @@
     {/if}
     {#if cfg?.gui}
       <label class="cell">
-        <span class="cell-main"><span class="cell-title">Notify me of incoming files</span></span>
+        <span class="cell-main">
+          <span class="cell-title">Notify me of incoming files</span>
+          {#if notifies === 'no'}
+            <span class="cell-sub">
+              {isWeb && !('Notification' in window)
+                ? 'This browser only shows them for FileShare on the Home Screen.'
+                : `${isWeb ? 'This browser' : 'Your device'} doesn't let FileShare show them.`}
+            </span>
+          {/if}
+        </span>
         <span class="switch">
-          <input type="checkbox" checked={cfg.gui.notify_offers} onchange={(e) => set('gui.notify_offers', e.currentTarget.checked)} />
+          <input
+            type="checkbox"
+            disabled={notifies === 'no'}
+            checked={cfg.gui.notify_offers && notifies === 'yes'}
+            onchange={(e) => setNotify('gui.notify_offers', e.currentTarget)}
+          />
           <span></span>
         </span>
       </label>
       <label class="cell">
         <span class="cell-main"><span class="cell-title">Notify me about transfers</span></span>
         <span class="switch">
-          <input type="checkbox" checked={cfg.gui.notify_completions} onchange={(e) => set('gui.notify_completions', e.currentTarget.checked)} />
+          <input
+            type="checkbox"
+            disabled={notifies === 'no'}
+            checked={cfg.gui.notify_completions && notifies === 'yes'}
+            onchange={(e) => setNotify('gui.notify_completions', e.currentTarget)}
+          />
           <span></span>
         </span>
       </label>

@@ -59,7 +59,15 @@
     if (stopped) return stop();
     video.srcObject = stream;
     await video.play().catch(() => {});
-    const detect = await detector();
+    let detect: Detect;
+    try {
+      detect = await detector();
+    } catch {
+      // A part of the page that's only loaded now: the server has another version.
+      stop();
+      error = 'FileShare was updated. Reload the page to scan, or type their code instead.';
+      return;
+    }
     const loop = async () => {
       if (stopped) return;
       const text = await detect(video).catch(() => null);

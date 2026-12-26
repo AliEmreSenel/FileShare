@@ -262,15 +262,15 @@ pub async fn call(
 
 /// Open a received file with its usual app.
 #[tauri::command]
-pub async fn open_path(state: State<'_, AppState>, path: String) -> Result<(), String> {
-    let path = state.0.received_path(path).await?;
+pub async fn open_path(state: State<'_, AppState>, id: String, path: String) -> Result<(), String> {
+    let path = state.0.received_path(id, path).await?;
     crate::reveal::open(&path)
 }
 
 /// Show a received file in the file manager.
 #[tauri::command]
-pub async fn reveal_path(state: State<'_, AppState>, path: String) -> Result<(), String> {
-    let path = state.0.received_path(path).await?;
+pub async fn reveal_path(state: State<'_, AppState>, id: String, path: String) -> Result<(), String> {
+    let path = state.0.received_path(id, path).await?;
     crate::reveal::reveal(&path)
 }
 

@@ -215,7 +215,7 @@ async function removeFile(path: string) {
 }
 
 type Movable = FileSystemFileHandle & {
-  move?(to: FileSystemDirectoryHandle, name: string): Promise<void>;
+  move(to: FileSystemDirectoryHandle, name: string): Promise<void>;
 };
 
 function note(move: [string, string] | null) {
@@ -250,27 +250,10 @@ async function replace(from: string, to: string) {
   const handle = (await find(from)) as Movable;
   const [parent, name] = split(to);
   const dir = await folder(parent);
-  if (handle.move) {
-    await dir.removeEntry(name).catch((e) => {
-      if (codeOf(e) !== NOT_THERE) throw e;
-    });
-    await handle.move(dir, name);
-    return;
-  }
-  const whole = await handle.getFile();
-  const target = await dataOf(await dir.getFileHandle(name, { create: true }));
-  try {
-    target.truncate(0);
-    const EACH = 4 << 20;
-    for (let at = 0; at < whole.size; at += EACH) {
-      target.write(new Uint8Array(reader.readAsArrayBuffer(whole.slice(at, at + EACH))), { at });
-    }
-    target.flush();
-  } finally {
-    target.close();
-  }
-  const [before, was] = split(from);
-  await (await folder(before)).removeEntry(was);
+  await dir.removeEntry(name).catch((e) => {
+    if (codeOf(e) !== NOT_THERE) throw e;
+  });
+  await handle.move(dir, name);
 }
 
 async function moveFile(from: string, to: string) {
@@ -284,11 +267,10 @@ async function moveFile(from: string, to: string) {
   if (old) old.data = null;
   stored.delete(to);
   try {
-    if (!handle.move) throw new Error('not in this browser');
     await handle.move(dir, name);
   } catch {
-    // Some browsers don't move a file onto another, or not at all. If the tab
-    // is closed before it's done, the rest is done at the next start.
+    // Some browsers don't move a file onto another. If the tab is closed before
+    // it's done, the rest is done at the next start.
     note([from, to]);
     await replace(from, to);
     note(null);

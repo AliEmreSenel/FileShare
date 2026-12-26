@@ -96,6 +96,8 @@ extern "C" fn fileshare_hear(kind: u32, id: u32, data: *mut u8, len: usize) {
             let waiting = heard.len() + end.waiting.fetch_add(heard.len(), Ordering::Relaxed);
             if waiting > MAX_WAITING || end.heard.send(heard).is_err() {
                 all.as_mut().and_then(|all| all.remove(&id));
+                // The page's end would take more for ever.
+                tell(Out::Close, id, &[]);
             }
         }
     }

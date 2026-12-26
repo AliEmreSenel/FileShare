@@ -2,7 +2,7 @@
   import { onDestroy, onMount } from 'svelte';
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
-  import { api, askToNotify, baseName, canNotify, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
+  import { api, askToNotify, baseName, isMobile, isWeb, mayNotify, pickDestinationFolder } from '../lib/api';
   import { onboardingSteps, serverState, type ServerState, type Step } from '../lib/onboarding';
   import type { GuiStatus, RelayInfo } from '../lib/types';
 
@@ -17,7 +17,7 @@
   $: step = steps[index];
 
   onMount(async () => {
-    const notifications = !(await canNotify().catch(() => true));
+    const notifications = (await mayNotify().catch(() => 'no')) === 'ask';
     steps = onboardingSteps({
       web: isWeb,
       mobile: isMobile,
@@ -201,7 +201,7 @@
     {:else if step === 'notifications'}
       <div class="hero"><Icon name="inbox" size={34} /></div>
       <h1>Know when files arrive</h1>
-      <p class="lead">FileShare can tell you when someone wants to send you files, and you can accept or decline right from the notification.</p>
+      <p class="lead">FileShare can tell you when someone wants to send you files{isWeb ? '' : ', and you can accept or decline right from the notification'}.</p>
       <button type="button" class="btn primary block" onclick={allowNotifications}>Allow notifications</button>
       <button type="button" class="btn plain block" onclick={next}>Not now</button>
     {:else if step === 'people'}
