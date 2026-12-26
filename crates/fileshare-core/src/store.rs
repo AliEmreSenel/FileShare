@@ -15,7 +15,7 @@ use crate::{
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
-    io::Write,
+    io::{Seek, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -488,7 +488,18 @@ pub trait StateStore: Send + Sync + 'static {
     fn delete_pending_send(&self, _id: &TransferId) -> Result<()> {
         Ok(())
     }
+    /// It's over, and nothing else says so any more.
+    fn save_ended(&self, _id: &TransferId) -> Result<()> {
+        Ok(())
+    }
+    /// Those of the last [`ENDED_FOR`] seconds.
+    fn load_ended(&self) -> Result<Vec<TransferId>> {
+        Ok(Vec::new())
+    }
 }
+
+/// How long it matters that something ended: no mailbox keeps things longer.
+const ENDED_FOR: u64 = 30 * 86_400;
 
 /// What the user asked to send, before it becomes a transfer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -748,6 +759,31 @@ impl StateStore for FsStore {
             _ => Ok(()),
         }
     }
+    // One after the other in a file: each the id and when, in seconds.
+    fn save_ended(&self, id: &TransferId) -> Result<()> {
+        let mut f = std::fs::OpenOptions::new();
+        let f = f.create(true).write(true).truncate(false);
+        let mut f = f.open(self.root.join("ended"))?;
+        // Not all of one may be there, if the disk was full.
+        let end = f.metadata()?.len() / 24 * 24;
+        f.seek(std::io::SeekFrom::Start(end))?;
+        let line = [&id.0[..], &now_secs().to_le_bytes()].concat();
+        Ok(f.write_all(&line)?)
+    }
+    fn load_ended(&self) -> Result<Vec<TransferId>> {
+        let path = self.root.join("ended");
+        let all = read_opt(&path)?.unwrap_or_default();
+        let since = now_secs().saturating_sub(ENDED_FOR);
+        let when = |line: &[u8; 24]| u64::from_le_bytes(line[16..].try_into().unwrap());
+        let mut recent = all.as_chunks::<24>().0.to_vec();
+        recent.retain(|line| when(line) >= since);
+        // Also what a crash left half written.
+        if recent.len() * 24 != all.len() {
+            write_atomic(&path, &recent.concat())?;
+        }
+        let id = |line: [u8; 24]| TransferId(line[..16].try_into().unwrap());
+        Ok(recent.into_iter().map(id).collect())
+    }
 }
 
 /// What's proven of [`Bitmap`]: see `formal/README.md`.
@@ -806,6 +842,28 @@ mod proofs {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn what_ended() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FsStore::open(tmp.path()).unwrap();
+        let ids = [1, 2, 3].map(|n| TransferId([n; 16]));
+        assert!(store.load_ended().unwrap().is_empty());
+        store.save_ended(&ids[0]).unwrap();
+        // Half of one, from a full disk, and one from long ago.
+        let path = tmp.path().join("ended");
+        let mut all = std::fs::read(&path).unwrap();
+        all.extend([7; 10]);
+        std::fs::write(&path, &all).unwrap();
+        store.save_ended(&ids[1]).unwrap();
+        assert_eq!(store.load_ended().unwrap(), ids[..2]);
+        let mut all = std::fs::read(&path).unwrap();
+        all[16..24].copy_from_slice(&(now_secs() - ENDED_FOR - 1).to_le_bytes());
+        std::fs::write(&path, &all).unwrap();
+        store.save_ended(&ids[2]).unwrap();
+        assert_eq!(store.load_ended().unwrap(), ids[1..]);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 48);
+    }
 
     /// Whatever happens to the list of devices on disk, we start, forget none
     /// that can still be read, and keep the rest for whoever looks into it.

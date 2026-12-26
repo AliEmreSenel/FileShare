@@ -24,6 +24,7 @@ struct Saved {
     bitmaps: BTreeMap<(TransferId, u32), Bitmap>,
     peers: Vec<PeerEntry>,
     sending: BTreeMap<TransferId, PendingSend>,
+    ended: Vec<TransferId>,
 }
 
 #[derive(Default, Clone)]
@@ -105,6 +106,12 @@ impl StateStore for MemStore {
     }
     fn delete_pending_send(&self, id: &TransferId) -> Result<()> {
         self.write(|s| _ = s.sending.remove(id))
+    }
+    fn save_ended(&self, id: &TransferId) -> Result<()> {
+        self.write(|s| s.ended.push(*id))
+    }
+    fn load_ended(&self) -> Result<Vec<TransferId>> {
+        Ok(self.0.lock().unwrap().ended.clone())
     }
 }
 
@@ -275,6 +282,8 @@ enum Do {
     DiskFull,
     /// The sender has got the next part ready.
     Prepare,
+    /// The receiver looks into its mailbox, where the sender left all of it.
+    Mail,
 }
 
 impl Do {
@@ -309,6 +318,8 @@ struct World {
     rt: tokio::runtime::Runtime,
     id: TransferId,
     first: Saved,
+    /// All of it, as the sender leaves it in a mailbox.
+    boxed: Vec<u8>,
     dir: PathBuf,
     from: Device,
     to: Device,
@@ -535,7 +546,9 @@ impl Device {
         let links: Vec<_> = st.sessions.values().flatten().map(|s| s.id).collect();
         let ready = |p: &Prep| p.ready.as_ref().map(|r| r.rec.failed.clone());
         let ready: Vec<_> = st.preparing.values().map(ready).collect();
-        out += &format!(" over {over:?} links {links:?} next {ready:?}");
+        let mail = self.node.sealed_path(id).exists();
+        let mail = (mail, st.ended.contains(id));
+        out += &format!(" over {over:?} links {links:?} next {ready:?} mail {mail:?}");
         if self.node.inner.policy.metered() {
             out += " metered";
         }
@@ -603,6 +616,7 @@ impl Device {
                 out += &format!(" {part} {f}:{:?}", b.ones().collect::<Vec<_>>());
             }
         }
+        out += &format!(" ended {:?}", saved.ended.contains(id));
         out
     }
 
@@ -719,6 +733,10 @@ impl World {
             .send(ids[1].peer_id(), paths, SendOptions::default());
         let id = rt.block_on(sent).unwrap();
         let first = from.store.0.lock().unwrap().clone();
+        let boxed = match parts {
+            true => Vec::new(),
+            false => rt.block_on(from.node.seal_outgoing(id, 1 << 20)).unwrap(),
+        };
         drop(_in);
         let to = {
             let _in = rt.enter();
@@ -728,6 +746,7 @@ impl World {
             rt,
             id,
             first,
+            boxed,
             dir,
             from,
             to,
@@ -747,7 +766,7 @@ impl World {
         sizes: &[usize],
         parts: bool,
         id: TransferId,
-        first: Saved,
+        (first, boxed): (Saved, Vec<u8>),
         ids: [Identity; 2],
     ) -> Self {
         let rt = runtime();
@@ -775,6 +794,7 @@ impl World {
             rt,
             id,
             first,
+            boxed,
             dir,
             from,
             to,
@@ -881,6 +901,15 @@ impl World {
         let now = self.seen();
         self.ghost.asked |= matches!(&now.to, Some(v) if v.status == Status::AwaitingDecision);
         self.ghost.done |= matches!(&now.to, Some(v) if v.status == Status::Completed);
+        // What a mailbox brought needs nobody else.
+        let waits = |v: &View| v.status == Status::Active && !v.paused;
+        let boxed = self.to.node.sealed_path(&self.id).exists();
+        let boxed = boxed || what == Do::Mail && dies.is_none();
+        assert!(
+            !(boxed && now.to.as_ref().is_some_and(waits)),
+            "{:?}",
+            self.did
+        );
         // What a user said is said once it shows.
         let (was, is) = match what.by() {
             Some(To) => (&before.to, &now.to),
@@ -1023,6 +1052,10 @@ impl World {
                 let node = &self.to.node;
                 node.pause_with_reason(node.now(id), "full".into())
             }
+            Do::Mail => {
+                let to = self.to.node.import_sealed(&self.boxed);
+                to.unwrap();
+            }
             Do::Prepare => {
                 for next in self.from.node.parts_due() {
                     self.rt.block_on(self.from.node.prepare_part(next));
@@ -1080,7 +1113,7 @@ impl World {
             Do::Retry(who) => is(who, &|v| matches!(v.status, Status::Failed { .. })),
             Do::Remove(who) => is(who, &ended),
             Do::DiskFull => is(To, &|v| v.status == Status::Active),
-            Do::Crash(_) | Do::Metered(_) | Do::File | Do::Files => true,
+            Do::Crash(_) | Do::Metered(_) | Do::File | Do::Files | Do::Mail => true,
             _ => unreachable!(),
         }));
         out
@@ -1425,7 +1458,7 @@ fn explore_over(two: bool, parts: bool, sizes: &[usize], what: &[Do]) {
             let dir = tmp.path().join(n.to_string());
             let (id, saved, ids) = (
                 first.id,
-                first.first.clone(),
+                (first.first.clone(), first.boxed.clone()),
                 [&first.from.id, &first.to.id],
             );
             let ids = ids.map(Clone::clone);
@@ -1537,6 +1570,7 @@ fn in_short() {
     explore(&[SMALL], &[Accept, Cancel(From), Crash(To)]);
     explore(&[SMALL], &[Accept, Pause(From)]);
     explore(&[SMALL], &[Accept, File]);
+    explore(&[SMALL], &[Mail, Accept, Cancel(From), Remove(To)]);
     explore_parts(&[0, 0], &[Accept, Cancel(To)]);
 }
 
@@ -1595,6 +1629,26 @@ fn failures() {
         Remove(To),
         Crash(From),
     ];
+    explore(&[SMALL], &what);
+}
+
+/// It's also in the receiver's mailbox, which can be looked into at any time,
+/// and again: what's over by then stays over.
+#[test]
+#[ignore = "see formal/check.sh"]
+fn by_mail() {
+    use Do::*;
+    let what = [
+        Mail,
+        Accept,
+        Reject,
+        Cancel(From),
+        Cancel(To),
+        Remove(To),
+        Crash(To),
+    ];
+    explore(&[SMALL], &what);
+    let what = [Mail, Accept, DiskFull, Resume(To), Metered(To), Crash(To)];
     explore(&[SMALL], &what);
 }
 
@@ -1731,8 +1785,7 @@ fn from_the_mailbox() {
             let dir = tmp.path().join(format!("{taking} {dies}"));
             let mut world = World::new(dir, &[LARGE, SMALL], false);
             let (id, runtime) = (world.id, world.rt.handle().clone());
-            let boxed = runtime.block_on(world.from.node.seal_outgoing(id, 1 << 20));
-            let boxed = boxed.unwrap();
+            let boxed = world.boxed.clone();
             let _in = runtime.enter();
             let take = |w: &mut World| _ = w.to.node.import_sealed(&boxed).unwrap();
             let accept = |w: &mut World| w.to.node.accept(id, AcceptOptions::default()).unwrap();

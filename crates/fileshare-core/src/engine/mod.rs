@@ -304,7 +304,10 @@ impl NodeBuilder {
         };
         let (events, _) = broadcast::channel(4096);
         let (shutdown, _) = watch::channel(false);
-        let mut state = State::default();
+        let mut state = State {
+            ended: store.load_ended()?.into_iter().collect(),
+            ..State::default()
+        };
         for mut p in store.load_peers()? {
             p.dest_dir = p.dest_dir.map(fsio::relocated);
             if let Some(id) = p.peer {
@@ -458,6 +461,9 @@ struct State {
     /// Ended, by connected peer, and not among the `transfers`: an offer of
     /// one may still be on its way over a slower connection.
     over: HashMap<PeerId, VecDeque<TransferId>>,
+    /// Ended, and not among the `transfers` either: a copy left in a mailbox
+    /// can come weeks later.
+    ended: HashSet<TransferId>,
     sessions: HashMap<PeerId, Vec<Sess>>,
     peers: HashMap<PeerId, PeerEntry>,
     /// They couldn't be saved the last time.
@@ -2759,20 +2765,28 @@ impl Node {
                 self.inner.store.as_ref(),
             )
         });
-        let Some(r) = r else { return };
+        if r.is_some_and(|r| self.took(id, file, r)) {
+            self.pump_peer(&ctx.peer);
+        }
+    }
+
+    /// A chunk has been written, or couldn't be. Says whether it goes on.
+    fn took(&self, id: TransferId, file: u32, r: Result<ChunkOutcome>) -> bool {
         match r {
             Err(e @ Error::Integrity(_)) => {
+                let st = self.inner.st.lock().unwrap();
+                let t = st.transfers.get(&id);
+                let (peer, bad) = (t.map(|t| t.rec.peer), t.is_some_and(|t| t.bad >= MAX_BAD));
+                drop(st);
                 self.emit(Event::Warning {
                     id: Some(id),
-                    peer: Some(ctx.peer),
+                    peer,
                     message: e.to_string(),
                 });
-                let st = self.inner.st.lock().unwrap();
-                let bad = st.transfers.get(&id).is_some_and(|t| t.bad >= MAX_BAD);
-                drop(st);
                 if bad {
                     self.on_metadata_error(&id, file, e);
                 }
+                return false;
             }
             Err(e @ Error::Io(_)) => {
                 // Disk full, folder gone, no permission: nothing received so
@@ -2780,7 +2794,7 @@ impl Node {
                 let (name, dir) = {
                     let st = self.inner.st.lock().unwrap();
                     let Some(t) = st.transfers.get(&id) else {
-                        return;
+                        return false;
                     };
                     let name = t
                         .manifest
@@ -2797,13 +2811,15 @@ impl Node {
                     )
                 };
                 self.pause_with_reason(id, describe_write_error(&e, &name, &dir, "save into"));
+                return false;
             }
-            Err(e) => self.fail(&id, e.to_string()),
-            Ok(out) => {
-                self.apply_outcome(id, out);
-                self.pump_peer(&ctx.peer);
+            Err(e) => {
+                self.fail(&id, e.to_string());
+                return false;
             }
+            Ok(out) => self.apply_outcome(id, out),
         }
+        true
     }
 
     fn apply_outcome(&self, id: TransferId, out: ChunkOutcome) {
@@ -2815,6 +2831,7 @@ impl Node {
         }
         self.emit_progress(id, out.progress);
         if out.transfer_completed {
+            let _ = std::fs::remove_file(self.sealed_path(&id));
             self.inner.st.lock().unwrap().tell_end(&id);
             self.emit_update(&id);
             self.received(&id);
@@ -2865,6 +2882,10 @@ impl Node {
                 // while the next was on its way. That's all one to the users.
                 of = st.beside(&ctx.peer, &id).unwrap_or(id);
                 st.is_over(&ctx.peer, id);
+                // Others could say it of any number.
+                if st.peers.get(&ctx.peer).is_some_and(|p| !p.is_stranger()) {
+                    self.note_ended(&mut st, id);
+                }
             }
         }
         let id = of;
@@ -3019,8 +3040,19 @@ impl Node {
         }
     }
 
+    fn note_ended(&self, st: &mut State, id: TransferId) {
+        if st.ended.insert(id) {
+            if let Err(e) = self.inner.store.save_ended(&id) {
+                tracing::warn!("noting that {id} ended: {e}");
+            }
+        }
+    }
+
     fn forget(&self, st: &mut State, id: &TransferId) -> Result<()> {
         if let Some(mut t) = st.transfers.remove(id) {
+            if t.rec.role == Role::Receiver && t.manifest.part.is_none() {
+                self.note_ended(st, *id);
+            }
             t.forget_made();
             self.inner.shown.write().unwrap().forget(&t);
             st.is_over(&t.rec.peer, *id);
@@ -4021,7 +4053,7 @@ impl Node {
     /// changed since it was offered. The transfer stays `Offered`, so a
     /// direct connection later still works; whichever path finishes first wins.
     pub async fn seal_outgoing(&self, id: TransferId, max_bytes: usize) -> Result<Vec<u8>> {
-        let (peer, signed, sources, files, chunk, version) = {
+        let (peer, signed, sources, m) = {
             let st = self.inner.st.lock().unwrap();
             let t = st.transfers.get(&self.now(id)).ok_or_else(no_transfer)?;
             if t.rec.role != Role::Sender || t.rec.status != Status::Offered {
@@ -4044,24 +4076,22 @@ impl Node {
                 t.rec.peer,
                 t.signed.clone(),
                 t.rec.sources.clone(),
-                t.manifest.files.clone(),
-                t.manifest.chunk_size,
-                t.manifest.version,
+                t.manifest.clone(),
             )
         };
-        let total: u64 = files.iter().map(|f| f.size).sum::<u64>()
+        let total: u64 = m.files.iter().map(|f| f.size).sum::<u64>()
             + signed.bytes.len() as u64
-            + 256 * files.len() as u64;
+            + 256 * m.files.len() as u64;
         if total + sealed::SEAL_OVERHEAD as u64 > max_bytes as u64 {
             return Err(Error::Unsupported(format!(
                 "transfer too large for the mailbox ({total} > {max_bytes} bytes)"
             )));
         }
         let payload = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            let mut data = Vec::with_capacity(files.len());
-            for (f, path) in files.iter().zip(&sources) {
+            let mut data = Vec::with_capacity(m.files.len());
+            for (f, path) in m.files.iter().zip(&sources) {
                 let bytes = std::fs::read(path)?;
-                if bytes.len() as u64 != f.size || !verify_sealed_file(version, chunk, f, &bytes) {
+                if bytes.len() as u64 != f.size || !verify_sealed_file(&m, f, &bytes) {
                     return Err(Error::Integrity(format!(
                         "source file {} changed after it was offered",
                         path.display()
@@ -4088,7 +4118,8 @@ impl Node {
     /// Import a sealed transfer fetched from a mailbox. It becomes a normal
     /// incoming offer (consent rules apply; trusted peers auto-accept), and
     /// on acceptance its files are written without any network. Returns
-    /// `None` if the transfer is already known (e.g. it arrived directly).
+    /// `None` if that's nothing new: it came directly before, which it now
+    /// needs nobody to finish for, or it's over.
     pub fn import_sealed(&self, boxed: &[u8]) -> Result<Option<TransferId>> {
         let plain = sealed::open(&self.inner.identity, boxed)?;
         let p: SealedPayload = postcard::from_bytes(&plain)?;
@@ -4103,8 +4134,7 @@ impl Node {
             return Err(Error::malformed("sealed transfer file count mismatch"));
         }
         for (i, (f, data)) in m.files.iter().zip(&p.files).enumerate() {
-            if data.len() as u64 != f.size || !verify_sealed_file(m.version, m.chunk_size, f, data)
-            {
+            if data.len() as u64 != f.size || !verify_sealed_file(&m, f, data) {
                 return Err(Error::Integrity(format!(
                     "sealed file {i} does not match its manifest"
                 )));
@@ -4113,38 +4143,30 @@ impl Node {
         let id = m.transfer_id;
         let sender = m.sender;
         let mut st = self.inner.st.lock().unwrap();
-        if st.transfers.contains_key(&id) {
+        if st.ended.contains(&id) || self.is_shut_down() {
+            return Ok(None);
+        }
+        let known = st.transfers.get(&id);
+        let known = known.map(|t| t.signed.bytes == p.manifest.bytes && !t.rec.status.is_final());
+        if known == Some(false) {
             return Ok(None);
         }
         if st.peers.get(&sender).is_some_and(|p| p.blocked) {
             return Err(Error::Auth("sealed transfer from a blocked device".into()));
         }
-        if !self.make_room(&mut st, &sender, p.manifest.bytes.len()) {
+        if known.is_none() && !self.make_room(&mut st, &sender, p.manifest.bytes.len()) {
             return Err(Error::protocol("too many pending offers from this peer"));
         }
         let path = self.sealed_path(&id);
         std::fs::create_dir_all(path.parent().unwrap())?;
         crate::store::write_atomic(&path, boxed)?;
-        let store = self.inner.store.as_ref();
-        if m.version == PROTOCOL_VERSION_CDC {
-            let chunks = |data: &serde_bytes::ByteBuf| {
-                cdc::chunk_bytes(
-                    data,
-                    cdc::CDC_MIN_SIZE as usize,
-                    cdc::CDC_AVG_SIZE as usize,
-                    cdc::CDC_MAX_SIZE as usize,
-                )
-                .into_iter()
-                .map(|c| (c.len, c.hash))
-                .collect()
-            };
-            store.save_all_chunk_maps(&id, &p.files.iter().map(chunks).collect::<Vec<_>>())?;
-        } else {
-            let size = m.chunk_size as usize;
-            let hashes =
-                |data: &serde_bytes::ByteBuf| data.chunks(size).map(manifest::chunk_hash).collect();
-            store.save_all_hashes(&id, &p.files.iter().map(hashes).collect::<Vec<_>>())?;
+        if known.is_some() {
+            drop(st);
+            self.fill_from_sealed(&id);
+            self.emit_update(&id);
+            return Ok(None);
         }
+        let store = self.inner.store.as_ref();
         let rec = TransferRecord::incoming(&m);
         store.save_manifest(&id, &p.manifest)?;
         store.save_transfer(&rec)?;
@@ -4171,83 +4193,52 @@ impl Node {
         Ok(Some(id))
     }
 
-    /// Write the accepted files of a sealed transfer from its stored box.
+    /// Write the accepted files of a transfer from the box a mailbox had, if
+    /// there is one.
     fn fill_from_sealed(&self, id: &TransferId) {
         let path = self.sealed_path(id);
         let Ok(boxed) = std::fs::read(&path) else {
             return;
         };
-        let payload = sealed::open(&self.inner.identity, &boxed)
-            .and_then(|plain| Ok(postcard::from_bytes::<SealedPayload>(&plain)?));
-        let p = match payload {
+        let payload = sealed::open(&self.inner.identity, &boxed).and_then(|plain| {
+            let p: SealedPayload = postcard::from_bytes(&plain)?;
+            Ok((p.manifest.verify()?, p.files))
+        });
+        let (m, files) = match payload {
             Ok(p) => p,
             Err(e) => {
-                self.fail(id, format!("stored sealed transfer unreadable: {e}"));
+                tracing::warn!("what the mailbox had of {id} is damaged, the sender has to: {e}");
+                let _ = std::fs::remove_file(&path);
                 return;
             }
         };
-        let (mut files_done, mut completed, mut error) = (Vec::new(), false, None);
-        {
+        let store = self.inner.store.as_ref();
+        // What's paused, or over by now, isn't written to.
+        let with = |f: &dyn Fn(&mut Transfer) -> Result<ChunkOutcome>| {
             let mut st = self.inner.st.lock().unwrap();
-            let Some(t) = st.transfers.get_mut(id) else {
-                return;
-            };
-            if t.rec.role != Role::Receiver || t.rec.status != Status::Active {
-                return;
+            let t = st.transfers.get_mut(id)?;
+            (t.rec.status == Status::Active && !t.rec.paused_local).then(|| f(t))
+        };
+        for (f, data) in (0..).zip(&files) {
+            let pieces = pieces(&m, data);
+            let listed = with(&|t| t.on_pieces(f, &pieces, store).map(|_| Default::default()));
+            match listed {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return self.on_metadata_error(id, f, e),
+                None => return,
             }
-            let store = self.inner.store.as_ref();
-            'files: for f in t.rec.accepted.clone() {
-                let Some(data) = p.files.get(f as usize) else {
-                    continue;
-                };
-                let spans: Vec<(u64, u32)> = if t.is_cdc() {
-                    cdc::chunk_bytes(
-                        data,
-                        cdc::CDC_MIN_SIZE as usize,
-                        cdc::CDC_AVG_SIZE as usize,
-                        cdc::CDC_MAX_SIZE as usize,
-                    )
-                    .into_iter()
-                    .map(|c| (c.offset, c.len))
-                    .collect()
-                } else {
-                    let cs = t.manifest.chunk_size as usize;
-                    data.chunks(cs)
-                        .enumerate()
-                        .map(|(idx, s)| ((idx * cs) as u64, s.len() as u32))
-                        .collect()
-                };
-                for (index, (off, len)) in spans.into_iter().enumerate() {
-                    let chunk = &data[off as usize..off as usize + len as usize];
-                    match t.on_chunk(f, index as u64, chunk, &self.inner.cfg, store) {
-                        Ok(out) => {
-                            files_done.extend(out.files_completed);
-                            completed |= out.transfer_completed;
-                        }
-                        Err(e) => {
-                            error = Some(e.to_string());
-                            break 'files;
-                        }
-                    }
+            let mut rest = &data[..];
+            for (index, (len, _)) in (0..).zip(pieces) {
+                let (piece, after) = rest.split_at(len as usize);
+                rest = after;
+                let r = with(&|t| t.on_chunk(f, index, piece, &self.inner.cfg, store));
+                if !r.is_some_and(|r| self.took(*id, f, r)) {
+                    return;
                 }
             }
+        }
+        if let Some(t) = self.inner.st.lock().unwrap().transfers.get_mut(id) {
             t.maybe_flush(true, store);
-        }
-        for (index, path) in files_done {
-            self.emit(Event::FileCompleted {
-                id: *id,
-                index,
-                path,
-            });
-        }
-        if let Some(e) = error {
-            self.fail(id, e);
-            return;
-        }
-        if completed {
-            let _ = std::fs::remove_file(&path);
-            self.inner.st.lock().unwrap().tell_end(id);
-            self.received(id);
         }
     }
 
@@ -4329,7 +4320,9 @@ impl Node {
     /// After whatever stopped a transfer: also finish what couldn't be, all of
     /// which may be here already.
     fn go_on(&self, id: &TransferId, peer: &PeerId) {
-        self.finish_ready(self.now(*id));
+        let id = self.now(*id);
+        self.finish_ready(id);
+        self.fill_from_sealed(&id);
         self.pump_peer(peer);
     }
 
@@ -5200,22 +5193,28 @@ fn pause_control(why: PauseWhy, feats: u8) -> Control {
     }
 }
 
-fn verify_sealed_file(version: u16, chunk_size: u32, entry: &FileEntry, data: &[u8]) -> bool {
-    if version == PROTOCOL_VERSION_CDC {
-        let descs = cdc::chunk_bytes(
-            data,
-            cdc::CDC_MIN_SIZE as usize,
-            cdc::CDC_AVG_SIZE as usize,
-            cdc::CDC_MAX_SIZE as usize,
-        );
-        cdc::cdc_file_root(&descs) == entry.root
-    } else {
-        let hashes: Vec<Hash> = data
-            .chunks(chunk_size as usize)
-            .map(manifest::chunk_hash)
-            .collect();
-        manifest::file_root(chunk_size, entry.size, &hashes) == entry.root
+/// How a file is cut up.
+fn pieces(m: &Manifest, data: &[u8]) -> Vec<(u32, Hash)> {
+    if m.version == PROTOCOL_VERSION_CDC {
+        let [min, avg, max] = [cdc::CDC_MIN_SIZE, cdc::CDC_AVG_SIZE, cdc::CDC_MAX_SIZE];
+        let cut = cdc::chunk_bytes(data, min as usize, avg as usize, max as usize);
+        return cut.into_iter().map(|c| (c.len, c.hash)).collect();
     }
+    let cut = data.chunks(m.chunk_size as usize);
+    cut.map(|c| (c.len() as u32, manifest::chunk_hash(c)))
+        .collect()
+}
+
+fn verify_sealed_file(m: &Manifest, entry: &FileEntry, data: &[u8]) -> bool {
+    let pieces = pieces(m, data);
+    entry.root
+        == match m.version {
+            PROTOCOL_VERSION_CDC => cdc::cdc_file_root_from_pairs(&pieces),
+            _ => {
+                let hashes: Vec<Hash> = pieces.into_iter().map(|p| p.1).collect();
+                manifest::file_root(m.chunk_size, entry.size, &hashes)
+            }
+        }
 }
 
 fn pairs_to_layout(pairs: &[(u32, Hash)]) -> Option<Vec<(u64, u32, Hash)>> {
@@ -6025,6 +6024,19 @@ impl Transfer {
             }
         }
         Ok(())
+    }
+
+    /// All pieces of a file at once, whatever was known of them so far.
+    fn on_pieces(&mut self, file: u32, all: &[(u32, Hash)], store: &dyn StateStore) -> Result<()> {
+        if let Some(Some(rf)) = self.files.get_mut(file as usize) {
+            rf.partial.clear();
+            rf.partial_chunks.clear();
+            rf.partial_chunk_bytes = 0;
+        }
+        match self.is_cdc() {
+            true => self.on_chunk_map(file, 0, all.to_vec(), store),
+            false => self.on_hashes(file, 0, all.iter().map(|p| p.1).collect(), store),
+        }
     }
 
     fn on_chunk_map(
