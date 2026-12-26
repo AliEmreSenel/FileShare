@@ -60,9 +60,11 @@ function row(...parts: ([2 | 4 | 8, number] | Uint8Array)[]): Uint8Array<ArrayBu
   return all;
 }
 
-/** As old as the format: two seconds is the least, and 1980 the first year. */
+/** As old as the format: two seconds is the least, 1980 the first year and 2107
+ * the last. */
 function time(changed: Date): [[2, number], [2, number]] {
-  const t = changed.getFullYear() < 1980 ? new Date(1980, 0) : changed;
+  const year = changed.getFullYear();
+  const t = year >= 1980 && year < 2108 ? changed : new Date(1980, 0);
   return [
     [2, (t.getHours() << 11) | (t.getMinutes() << 5) | (t.getSeconds() >> 1)],
     [2, ((t.getFullYear() - 1980) << 9) | ((t.getMonth() + 1) << 5) | t.getDate()],

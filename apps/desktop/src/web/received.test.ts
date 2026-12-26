@@ -61,8 +61,11 @@ beforeEach(() => {
 
 const came = (id: string, more: Partial<TransferSummary> = {}) => {
   stored.add(`/downloads/${id}`);
-  return { id, role: 'Receiver', status: 'Completed', dest_dir: `/downloads/${id}`, files: [], ...more } as unknown as TransferSummary;
+  const dest_dir = `/downloads/${id}`;
+  return { id, role: 'Receiver', status: 'Completed', dest_dir, files: files(1), ...more } as unknown as TransferSummary;
 };
+const files = (n: number, missing = 0) =>
+  Array.from({ length: n + missing }, (_, i) => ({ complete: i < n })) as TransferSummary['files'];
 const hour = 3_600_000;
 
 test('each is handed over once, also when the page is opened again', async () => {
@@ -75,10 +78,52 @@ test('each is handed over once, also when the page is opened again', async () =>
   page = await open();
   await page.handOver(a);
   expect(given).toEqual(['/downloads/a']);
-  // One that goes on after it was over is handed over with the rest.
+  // One that goes on after it was over is handed over with the rest, whether or
+  // not that was heard. Nothing is if nothing else came.
   await page.handOver({ ...a, status: 'Active' });
   await page.handOver(a);
+  expect(given).toEqual(['/downloads/a']);
+  await page.handOver({ ...a, files: files(2) });
   expect(given).toEqual(['/downloads/a', '/downloads/a']);
+});
+
+test('what another tab handed over is not handed over again', async () => {
+  const [a, b, c] = ['a', 'b', 'c'].map((id) => came(id));
+  const [one, two] = [await open(), await open()];
+  await one.handOver(a);
+  await one.handOver(b);
+  await two.handOver(a);
+  await two.handOver(c);
+  await one.handOver(c);
+  expect(given).toEqual([a, b, c].map((t) => t.dest_dir));
+  // Nor is it forgotten that the browser may still copy it.
+  await two.tidy(await two.thereNow(), [a, c]);
+  expect(stored.size).toBe(3);
+});
+
+test('what comes while it is handed over follows', async () => {
+  const a = came('a', { status: { Failed: 'gone' } as never, files: files(1, 1) });
+  const page = await open();
+  const first = page.handOver(a);
+  void page.handOver({ ...a, status: 'Active' });
+  void page.handOver({ ...a, status: 'Completed', files: files(2) });
+  await first;
+  expect(given.length).toBe(2);
+  expect(page.handing.size).toBe(0);
+  await page.handOver({ ...a, status: 'Completed', files: files(2) });
+  expect(given.length).toBe(2);
+});
+
+test('what the last version noted counts', async () => {
+  const [a, b] = [came('a'), came('b')];
+  notes.set('fileshare.received', JSON.stringify({ '/downloads/a': Date.now() + hour, '/downloads/b': Date.now() + hour }));
+  const page = await open();
+  await page.handOver(came('c'));
+  for (const t of [a, b]) await page.handOver(t);
+  expect(given).toEqual(['/downloads/c']);
+  await page.handOver({ ...a, status: 'Active' });
+  await page.handOver(a);
+  expect(given).toEqual(['/downloads/c', '/downloads/a']);
 });
 
 test('without room for a note it is still handed over, and once while open', async () => {
@@ -104,12 +149,15 @@ test('it stays until the browser surely has it', async () => {
   await page.save(b);
   // c is taken off the list right away, and d was never handed over.
   expect(await after(0, a, b, d)).toBe('abcd');
-  expect(await after(hour, a, b, d)).toBe('ad');
+  expect(await after(hour, a, b, d)).toBe('abd');
   // Nobody knows of those: a transfer that was removed when it wasn't open.
   stored.add('/downloads/x');
-  expect(await after(0, a, b, d)).toBe('ad');
-  expect(await after(6 * 24 * hour, a, b, d)).toBe('ad');
-  expect(await after(24 * hour, a, b, d)).toBe('d');
+  expect(await after(0, a, b, d)).toBe('abd');
+  // b was saved again, as it wasn't there the first time.
+  await page.save(b);
+  expect(await after(6 * 24 * hour, a, b, d)).toBe('abd');
+  expect(await after(23 * hour, a, b, d)).toBe('bd');
+  expect(await after(2 * hour, a, b, d)).toBe('d');
   // Not again, and the user is told.
   await page.handOver(a);
   expect(given.filter((g) => g === '/downloads/a').length).toBe(1);

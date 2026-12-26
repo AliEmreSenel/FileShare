@@ -16,9 +16,9 @@ let instance: Promise<WebAssembly.Instance>;
 
 self.onmessage = async ({ data }: MessageEvent<ThreadStart | { thread: number; start: number }>) => {
   if ('module' in data) {
-    const { module, memory, threads, files } = data;
+    const { module, memory, together, files } = data;
     const say = (m: Message) => post(m, [m.data]);
-    const imports = system(memory, threads, files, {}, say, (spawn, start) => post({ spawn, start }));
+    const imports = system(memory, together, files, {}, say, (spawn, start) => post({ spawn, start }));
     instance = WebAssembly.instantiate(module, imports);
     return;
   }

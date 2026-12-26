@@ -123,10 +123,24 @@ function serve({ call, args, answer }: FileRequest) {
   try {
     const going = calls[call](...(args as never[]));
     if (!(going instanceof Promise)) return done(going);
-    return going.then(done, (e) => done(codeOf(e)));
+    return going.then(done, (e) => done(failed(e)));
   } catch (e) {
-    done(codeOf(e));
+    done(failed(e));
   }
+}
+
+function failed(e: unknown): number {
+  const code = codeOf(e);
+  if (code === IO) {
+    try {
+      moving.getSize();
+    } catch (e) {
+      // Safari's part that has the files may start anew. It knows none of those
+      // that are open then.
+      (self as unknown as Worker).postMessage(`The browser lost its files: ${e}`);
+    }
+  }
+  return code;
 }
 
 function codeOf(e: unknown): number {
@@ -171,10 +185,40 @@ function pickedAt(path: string): Folder | File | null {
   return at;
 }
 
+/** Those that were needed lately: each step to one is a question to another
+ * part of the browser. */
+const folders = new Map<string, FileSystemDirectoryHandle>();
+
 async function folder(path: string): Promise<FileSystemDirectoryHandle> {
-  let at = root;
-  for (const part of path ? path.split('/') : []) at = await at.getDirectoryHandle(part);
-  return at;
+  if (!path) return root;
+  const known = folders.get(path);
+  if (known) return known;
+  const [parent, name] = split(path);
+  return remember(path, await (await folder(parent)).getDirectoryHandle(name));
+}
+
+function remember(path: string, it: FileSystemDirectoryHandle) {
+  if (folders.size > 1000) folders.clear();
+  folders.set(path, it);
+  return it;
+}
+
+/** It's another one now, or none, and so are those in it. */
+function forget(path: string) {
+  for (const known of folders.keys()) if (`${known}/`.startsWith(`${path}/`)) folders.delete(known);
+}
+
+/** The page may have deleted what was there. */
+async function makeFolder(path: string) {
+  const [parent, name] = split(path);
+  forget(path);
+  remember(path, await (await folder(parent)).getDirectoryHandle(name, { create: true }));
+}
+
+async function removeFolder(path: string, how?: { recursive: boolean }) {
+  const [parent, name] = split(path);
+  forget(path);
+  await (await folder(parent)).removeEntry(name, how);
 }
 
 /** What's there: a file or a folder. */
@@ -190,13 +234,15 @@ async function find(path: string): Promise<FileSystemHandle> {
   }
 }
 
-/** A tab that was just closed may have its files open for a moment longer. */
+/** A tab that was just closed may have its files open for a moment longer.
+ * Browsers have different names for that. */
+const IN_USE = ['NoModificationAllowedError', 'InvalidStateError'];
 async function dataOf(handle: FileSystemFileHandle): Promise<FileSystemSyncAccessHandle> {
   for (let tries = 50; ; tries--) {
     try {
       return await handle.createSyncAccessHandle();
     } catch (e) {
-      if ((e as Error).name !== 'NoModificationAllowedError' || tries === 0) throw e;
+      if (!IN_USE.includes((e as Error).name) || tries === 0) throw e;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
   }
@@ -280,8 +326,8 @@ async function replace(from: string, to: string) {
   else await last?.move(dir, name);
 }
 
-async function moveFile(from: string, to: string) {
-  const handle = (await find(from)) as Movable;
+async function moveFile(it: FileSystemHandle, from: string, to: string) {
+  const handle = it as Movable;
   const [parent, name] = split(to);
   const dir = await folder(parent);
   const file = stored.get(from);
@@ -494,6 +540,8 @@ const calls: Record<FileCall, (...args: never[]) => number | Promise<number>> = 
       const entry = new Uint8Array(24 + encoded.length);
       const v = new DataView(entry.buffer);
       v.setBigUint64(0, BigInt(i + 1), true);
+      // With none, each is looked for.
+      v.setBigUint64(8, 1n, true);
       v.setUint32(16, encoded.length, true);
       v.setUint8(20, kind);
       entry.set(encoded, 24);
@@ -579,15 +627,13 @@ const calls: Record<FileCall, (...args: never[]) => number | Promise<number>> = 
     } catch (e) {
       if (codeOf(e) !== NOT_THERE) throw e;
     }
-    const [parent, name] = split(path);
-    await (await folder(parent)).getDirectoryHandle(name, { create: true });
+    await makeFolder(path);
     return OK;
   },
   path_remove_directory: async (fd: number, at: number, length: number) => {
     const path = named(fd, at, length);
     if ((await find(path)).kind !== 'directory') return NOT_FOLDER;
-    const [parent, name] = split(path);
-    await (await folder(parent)).removeEntry(name);
+    await removeFolder(path);
     return OK;
   },
   path_unlink_file: async (fd: number, at: number, length: number) => {
@@ -600,12 +646,11 @@ const calls: Record<FileCall, (...args: never[]) => number | Promise<number>> = 
     if (from === target) return OK;
     const what = await find(from);
     if (what.kind === 'file') {
-      await moveFile(from, target);
+      await moveFile(what, from, target);
       return OK;
     }
     // No browser moves folders.
-    const [parent, name] = split(target);
-    await (await folder(parent)).getDirectoryHandle(name, { create: true });
+    await makeFolder(target);
     const inside: [string, string][] = [[from, target]];
     for (let i = 0; i < inside.length; i++) {
       const [a, b] = inside[i];
@@ -615,15 +660,14 @@ const calls: Record<FileCall, (...args: never[]) => number | Promise<number>> = 
       const all: [string, FileSystemHandle][] = [];
       for await (const entry of dir.entries()) all.push(entry);
       for (const [name, what] of all) {
-        if (what.kind === 'file') await moveFile(`${a}/${name}`, `${b}/${name}`);
+        if (what.kind === 'file') await moveFile(what, `${a}/${name}`, `${b}/${name}`);
         else {
-          await (await folder(b)).getDirectoryHandle(name, { create: true });
+          await makeFolder(`${b}/${name}`);
           inside.push([`${a}/${name}`, `${b}/${name}`]);
         }
       }
     }
-    const [before, was] = split(from);
-    await (await folder(before)).removeEntry(was, { recursive: true });
+    await removeFolder(from, { recursive: true });
     return OK;
   },
 };

@@ -173,6 +173,12 @@ class Running {
 }
 
 let running: Promise<Running> | null = null;
+let latest: Running | null = null;
+
+// Safari keeps a page that one leaves, with all its workers and open files, for
+// when the user comes back: no other could start.
+window.addEventListener('pagehide', (e) => e.persisted && latest?.stop('This page was left.'));
+window.addEventListener('pageshow', (e) => e.persisted && location.reload());
 
 async function call<T>(name: string, args: object = {}): Promise<T> {
   try {
@@ -207,7 +213,7 @@ async function run(): Promise<Running> {
     );
   }
   await onlyTab();
-  const it = new Running((stopped) => emit('connection', { stopped }));
+  const it = (latest = new Running((stopped) => emit('connection', { stopped })));
   await it.started;
   void receivedBefore(it).catch(() => {});
   if (connection !== 'back') emit('connection', 'back');
@@ -225,7 +231,7 @@ async function onlyTab() {
   const waited = await turns.turn(
     () => {
       emit('connection', 'elsewhere');
-      if (sessionStorage.getItem(WANTED)) void turns.here();
+      if (sessionStorage.getItem(WANTED)) useHere();
     },
     async () => {
       const ours = running;
@@ -236,11 +242,20 @@ async function onlyTab() {
     },
   );
   sessionStorage.removeItem(WANTED);
+  clearTimeout(noAnswer);
   if (!waited || !(await outdated())) return;
   // The others may have run a newer one by now, which keeps its files its way.
   if (turns.mine) sessionStorage.setItem(WANTED, '1');
   location.reload();
   await new Promise(() => {});
+}
+
+let noAnswer: ReturnType<typeof setTimeout> | undefined;
+/** The user wants it in this tab. */
+function useHere() {
+  void turns.here();
+  // Phones stop tabs in the background, which hear nothing then.
+  noAnswer = setTimeout(() => emit('connection', 'asleep'), 5_000);
 }
 
 /** Whether the server has another version than this page's. */
@@ -253,13 +268,15 @@ async function outdated() {
 // ---- Files --------------------------------------------------------------------
 
 let picks = 0;
+/** Another page, or this one after a reload, may pick others with the same names. */
+const mine = crypto.getRandomValues(new Uint32Array(2)).join('');
 
 /** Paths for the program to files that stay where they are. */
 async function pathsOf(files: Picked[]): Promise<string[]> {
   const it = await (running ??= start());
   const paths: string[] = [];
   for (const together of apart(files)) {
-    const at = `picked/${++picks}`;
+    const at = `picked/${mine}-${++picks}`;
     await it.add(together, at);
     paths.push(...tops(together).map((name) => `/${at}/${name}`));
   }
@@ -392,7 +409,12 @@ async function notify({ id, title, body }: { id: string; title: string; body: st
   if (worker) await worker.showNotification(title, { body, tag: id, icon: '/icon-192.png' });
   else new Notification(title, { body, tag: id }).onclick = () => (window.focus(), emit('offer', id));
 }
-navigator.serviceWorker?.addEventListener('message', ({ data }) => emit('offer', data));
+navigator.serviceWorker?.addEventListener('message', ({ data, ports }) => {
+  // It's shown where FileShare runs.
+  if (connection === 'elsewhere' || connection === 'asleep') return;
+  ports[0]?.postMessage(null);
+  emit('offer', data);
+});
 
 /** Links to this page with a code or an offer. */
 function takeLink(): string[] {
@@ -418,7 +440,7 @@ export const host: Host = {
   openPath: async (id, path) => saveFile(await call('received_path', { id, path })),
   save,
   revealPath: async () => {},
-  restart: async () => (connection === 'elsewhere' ? turns.here() : location.reload()),
+  restart: async () => (connection === 'elsewhere' ? useHere() : location.reload()),
   takeLinks: async () => takeLink(),
   takeShared,
   listenBackendEvents: listen('event'),

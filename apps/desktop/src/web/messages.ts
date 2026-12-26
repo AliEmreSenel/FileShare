@@ -41,8 +41,8 @@ export const MEMORY = { initial: 8192, maximum: 8192, shared: true } as const;
 export interface ThreadStart {
   module: WebAssembly.Module;
   memory: WebAssembly.Memory;
-  /** The last thread's number. */
-  threads: SharedArrayBuffer;
+  /** What the threads agree on (`Together`). */
+  together: SharedArrayBuffer;
   /** Where the files are (files.worker.ts). */
   files: MessagePort;
 }

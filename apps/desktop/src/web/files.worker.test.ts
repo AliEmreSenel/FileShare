@@ -24,6 +24,13 @@ class Failed extends Error {
 
 const none = () => {};
 
+/** What this browser says of a file that's open. */
+let inUse = 'NoModificationAllowedError';
+/** The browser forgot what was open. */
+let lost = false;
+/** How often a folder was looked for. */
+let looks = 0;
+
 class FakeFile {
   readonly kind = 'file';
   data = new Uint8Array();
@@ -39,10 +46,13 @@ class FakeFile {
   });
 
   createSyncAccessHandle = async () => {
-    if (this.open) throw new Failed('NoModificationAllowedError');
+    if (this.open) throw new Failed(inUse);
     this.open = true;
     return {
-      getSize: () => this.data.length,
+      getSize: () => {
+        if (lost) throw new Failed('InvalidStateError');
+        return this.data.length;
+      },
       read: (to: Uint8Array, { at }: { at: number }) => {
         const part = this.data.subarray(at, at + to.length);
         to.set(part);
@@ -70,7 +80,8 @@ class FakeFile {
 
   /** Browsers differ in whether they do it if `name` is there. */
   move = async (dir: FakeFolder, name: string) => {
-    if (this.open || dir.has.get(name)?.open) throw new Failed('NoModificationAllowedError');
+    if (lost) throw new Failed('UnknownError');
+    if (this.open || dir.has.get(name)?.open) throw new Failed(inUse);
     if (browser === 'moves elsewhere' && dir.has.has(name)) throw new Failed('UnknownError');
     change(none, () => {
       this.dir.has.delete(this.name);
@@ -84,8 +95,10 @@ class FakeFolder {
   readonly kind = 'directory';
   readonly open = false;
   has = new Map<string, FakeFile | FakeFolder>();
+  gone = false;
 
   private async get(name: string, kind: string, make: () => FakeFile | FakeFolder, create = false) {
+    if (this.gone) throw new Failed('NotFoundError');
     if (!this.has.has(name) && create) change(none, () => this.has.set(name, make()));
     const there = this.has.get(name);
     if (!there) throw new Failed('NotFoundError');
@@ -96,6 +109,7 @@ class FakeFolder {
     return this.get(name, 'file', () => new FakeFile(this, name), how?.create);
   }
   getDirectoryHandle(name: string, how?: { create: boolean }) {
+    looks++;
     return this.get(name, 'directory', () => new FakeFolder(), how?.create);
   }
   removeEntry = async (name: string) => {
@@ -158,7 +172,7 @@ async function openTab() {
     await must(ask('fd_close', fd));
     await must(ask('path_rename', 3, ...put(100, temporary), 3, ...put(200, name)));
   };
-  return { save };
+  return { save, ask, put, said };
 }
 
 const there = (name: string) => {
@@ -207,3 +221,54 @@ test.each(['moves', 'moves elsewhere'] as const)(
     expect(times).toBeGreaterThan(10);
   },
 );
+
+test.each(['NoModificationAllowedError', 'InvalidStateError'])(
+  'it waits until a tab that was just closed let go of its files, where that is a %s',
+  async (name) => {
+    [disk, browser, inUse] = [new FakeFolder(), 'moves', name];
+    await (await openTab()).save('settings', 'old');
+    const next = openTab();
+    const moving = (disk.has.get('fileshare') as FakeFolder).has.get('.moving') as FakeFile;
+    moving.open = true;
+    setTimeout(() => (moving.open = false), 150);
+    await (await next).save('settings', 'new');
+    expect(there('settings')).toBe('new');
+  },
+);
+
+test('many files in a folder take no more looks for that folder than one', async () => {
+  [disk, browser] = [new FakeFolder(), 'moves'];
+  const { ask, put } = await openTab();
+  const [CREATE, NOT_THERE] = [1, 44];
+  const make = async (path: string) => expect(await ask('path_create_directory', 3, ...put(100, path))).toBe(0);
+  const open = (path: string) => ask('path_open', 3, 0, ...put(100, path), CREATE, 0n, 0n, 0, 0);
+  for (const path of ['downloads', 'downloads/a', 'downloads/a/deep']) await make(path);
+  looks = 0;
+  for (let i = 0; i < 100; i++) expect(await open(`downloads/a/deep/${i}`)).toBe(0);
+  expect(looks).toBeLessThan(5);
+  // The page deletes what it has handed over. It's a new one after that.
+  const downloads = (disk.has.get('fileshare') as FakeFolder).has.get('downloads') as FakeFolder;
+  const before = downloads.has.get('a') as FakeFolder;
+  downloads.has.delete('a');
+  before.gone = (before.has.get('deep') as FakeFolder).gone = true;
+  expect(await ask('path_create_directory', 3, ...put(100, 'downloads/a/deep'))).toBe(NOT_THERE);
+  await make('downloads/a');
+  await make('downloads/a/deep');
+  expect(await open('downloads/a/deep/new')).toBe(0);
+  expect([...((downloads.has.get('a') as FakeFolder).has.get('deep') as FakeFolder).has.keys()]).toEqual(['new']);
+});
+
+test('it says so if the browser lost what was open', async () => {
+  [disk, browser] = [new FakeFolder(), 'moves elsewhere'];
+  vi.spyOn(console, 'error').mockImplementation(none);
+  const { save, said } = await openTab();
+  // One thing that fails isn't that.
+  fails = 3;
+  await save('settings', 'new').catch(none);
+  fails = 0;
+  expect(said).toHaveBeenCalledTimes(1);
+  lost = true;
+  await expect(save('settings', 'new')).rejects.toThrow();
+  lost = false;
+  expect(said).toHaveBeenLastCalledWith(expect.stringContaining('lost its files'));
+});

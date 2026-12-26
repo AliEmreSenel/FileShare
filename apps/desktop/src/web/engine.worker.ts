@@ -1,7 +1,7 @@
 // Where the program starts, and where it hears from the page. This worker
 // never waits long: it also has the program's WebSockets, and starts its
 // threads.
-import { system } from './wasi';
+import { system, together as agree } from './wasi';
 import { encode, In, MEMORY, Out, sent, type Message, type ThreadStart } from './messages';
 import type { FromThread } from './thread.worker';
 
@@ -43,12 +43,13 @@ function tell(kind: number, id: number, data: ArrayBuffer) {
 
 async function start({ program, files, around, env }: EngineStart) {
   const memory = new WebAssembly.Memory(MEMORY);
-  const threads = new SharedArrayBuffer(4);
+  const together = agree();
   const module = await WebAssembly.compileStreaming(fetch(program));
 
   const store = new Worker(new URL('./files.worker.ts', import.meta.url), { type: 'module' });
-  const ready = new Promise((resolve, reject) => {
-    store.onmessage = ({ data }) => (data === null ? resolve(null) : reject(new Error(data)));
+  const ready = new Promise((resolve) => {
+    // It can't go on without its files, at the start or later.
+    store.onmessage = ({ data }) => (data === null ? resolve(null) : page.postMessage({ crashed: data }));
   });
   store.postMessage({ memory });
   store.postMessage({ port: files }, [files]);
@@ -73,14 +74,14 @@ async function start({ program, files, around, env }: EngineStart) {
         else page.postMessage(data);
       };
       worker.onerror = (e) => page.postMessage({ crashed: e.message });
-      worker.postMessage({ module, memory, threads, files } satisfies ThreadStart, [files]);
+      worker.postMessage({ module, memory, together, files } satisfies ThreadStart, [files]);
     }
     worker.postMessage({ thread, start });
   };
 
   // Not while the program is still busy telling.
   const later = (m: Message) => queueMicrotask(() => route(m));
-  const imports = system(memory, threads, filesPort(), env, later, spawn);
+  const imports = system(memory, together, filesPort(), env, later, spawn);
   const { exports } = await WebAssembly.instantiate(module, imports);
   const room = exports.fileshare_room as (length: number) => number;
   const hears = exports.fileshare_hear as (kind: number, id: number, at: number, length: number) => void;
