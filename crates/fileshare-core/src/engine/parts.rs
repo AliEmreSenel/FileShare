@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::{
-    manifest::{Found, Part, Place, SourceFile, Sources},
+    manifest::{Found, Part, Passed, Place, SourceFile, Sources},
     store::{Before, NextPart, PendingSend},
 };
 
@@ -42,6 +42,8 @@ pub(super) struct Ahead {
     found: u64,
     /// Of all parts, files and bytes.
     all: (u64, u64),
+    /// What was come across that isn't sent.
+    pub passed: Passed,
 }
 
 impl Ahead {
@@ -91,6 +93,32 @@ pub(super) struct Ready {
 pub(super) enum Prepared {
     Fixed(Vec<Vec<Hash>>),
     Cdc(Vec<Vec<(u32, Hash)>>),
+}
+
+impl Ready {
+    /// All but the record: that comes last, with it it's there after a crash.
+    pub fn save(self, store: &dyn StateStore) -> Result<Transfer> {
+        let id = self.rec.id;
+        store.save_manifest(&id, &self.signed)?;
+        let mut t = Transfer::new(self.rec, self.manifest, self.signed);
+        match self.hashes {
+            Prepared::Fixed(hashes) => {
+                store.save_all_hashes(&id, &hashes)?;
+                t.hashes = hashes.into_iter().map(|h| Some(Arc::new(h))).collect();
+            }
+            Prepared::Cdc(maps) => {
+                store.save_all_chunk_maps(&id, &maps)?;
+                let layout = |pairs: &Vec<_>| {
+                    let layout = super::pairs_to_layout(pairs);
+                    let layout = layout.ok_or(Error::Integrity("invalid CDC chunk map".into()))?;
+                    Ok(Some(Arc::new(layout)))
+                };
+                t.chunk_maps = maps.iter().map(layout).collect::<Result<_>>()?;
+            }
+        }
+        t.walk = self.walk;
+        Ok(t)
+    }
 }
 
 /// How many files that aren't there are remembered by name.
@@ -318,11 +346,13 @@ impl Node {
         let mut walk = Sources::new(paths, None)?;
         let (room, most) = self.part_size(chunk);
         let found = walk.part(room, most)?;
+        let passed = walk.passed;
         let ahead = Ahead {
             found: found.files.len() as u64,
             walk: found.more.is_some().then_some(walk),
             more: found.more,
             all: (0, 0),
+            passed,
         };
         Ok((found.files, ahead))
     }
@@ -420,6 +450,7 @@ impl Node {
             more: found.more,
             found: past + found.files.len() as u64,
             all: (part.files, part.bytes),
+            passed: Passed::default(),
         };
         p.list(found.files);
         Ok(())
@@ -441,8 +472,9 @@ impl Node {
             (p.pending.paths.clone(), more, (p.ahead.found, bytes))
         };
         let reads = progress.clone();
-        let all = tokio::task::spawn_blocking(move || -> Result<(u64, u64)> {
-            for file in Sources::new(&paths, Some(&more))? {
+        let counted = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut walk = Sources::new(&paths, Some(&more))?;
+            for file in &mut walk {
                 if reads.cancel.load(Ordering::Relaxed) {
                     return Err(stopped());
                 }
@@ -450,12 +482,13 @@ impl Node {
                 all.0 += 1;
                 all.1 += size;
             }
-            Ok(all)
+            Ok((all, walk.passed))
         })
-        .await
-        .map_err(|e| Error::Other(e.to_string()))??;
+        .await;
+        let (all, passed) = joined(counted)?;
         if let Some(p) = self.inner.st.lock().unwrap().prep(id, progress) {
             p.ahead.all = all;
+            p.ahead.passed += passed;
         }
         Ok(())
     }
@@ -481,11 +514,8 @@ impl Node {
         }
         t.hand_over(&mut ready.rec);
         let again = t.pause_reassert;
-        let offered = match st.transfers.contains_key(&next) {
-            true => Err(Error::protocol("the other device has its id already")),
-            false => self.offer(st, ready),
-        };
-        if let Err(e) = offered {
+        if let Err(e) = self.offer(st, ready) {
+            let _ = self.inner.store.delete_transfer(&next);
             drop(guard);
             return self.stuck(id, &next, e);
         }

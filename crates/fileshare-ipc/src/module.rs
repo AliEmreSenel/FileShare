@@ -1273,7 +1273,8 @@ async fn change(
 pub mod chunks {
     use super::*;
 
-    /// More than the hashes of the largest file FileShare can send at once.
+    /// More than any chunk, and than what's asked of the chunks of a large file at
+    /// once.
     const MAX: usize = 256 << 20;
     /// A place, a length and a hash.
     const ENTRY: usize = 8 + 4 + 32;

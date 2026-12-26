@@ -85,6 +85,12 @@ impl StateStore for MemStore {
     fn save_hashes(&self, id: &TransferId, file: u32, hashes: &[Hash]) -> Result<()> {
         self.write(|s| _ = s.hashes.insert((*id, file), hashes.to_vec()))
     }
+    fn save_all_hashes(&self, id: &TransferId, files: &[Vec<Hash>]) -> Result<()> {
+        // They can be large.
+        disk::waits();
+        let mut all = (0..).zip(files);
+        all.try_for_each(|(file, hashes)| self.save_hashes(id, file, hashes))
+    }
     fn load_hashes(&self, id: &TransferId, file: u32) -> Result<Option<Vec<Hash>>> {
         Ok(self.0.lock().unwrap().hashes.get(&(*id, file)).cloned())
     }
@@ -696,9 +702,10 @@ impl Device {
     /// Forget what makes no difference any more.
     fn tidy(&self) {
         disk::tidy(&self.dir);
-        // How often it was lost doesn't matter then.
-        if self.busy().is_empty() {
-            let mut st = self.node.inner.st.lock().unwrap();
+        // How often it was lost doesn't matter then. One that died with it in
+        // its hands is about to start again.
+        let st = self.busy().is_empty().then(|| self.node.inner.st.lock());
+        if let Some(Ok(mut st)) = st {
             let files = st.transfers.values_mut().flat_map(|t| &mut t.files);
             files.flatten().for_each(|f| f.lost = 0);
         }
@@ -1578,6 +1585,8 @@ impl World {
         if self.to.trouble() || what == Do::Swept(true) || again {
             self.ghost.fine = false;
         } else if what == Do::Resume(To) || trouble {
+            // What the disk is still at may have failed.
+            let waits = waits || !self.to.busy().is_empty();
             self.ghost.fine = what == Do::Resume(To) || !waits;
         }
         self.ghost.forgot |= what == Do::Forget;

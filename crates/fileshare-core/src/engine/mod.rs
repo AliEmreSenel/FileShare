@@ -392,6 +392,7 @@ impl NodeBuilder {
             codes: Mutex::new(HashMap::new()),
             shutdown,
             writing: RwLock::new(()),
+            making: Mutex::default(),
             #[cfg(test)]
             apart: Mutex::default(),
         });
@@ -436,6 +437,8 @@ struct Inner {
     /// Held by whoever writes files without holding `st`. Nobody does any
     /// more once this node is shut down.
     writing: RwLock<()>,
+    /// Held while the lists of a send are saved: see [`Node::prepared`].
+    making: Mutex<()>,
     /// What tests do [`apart`](Node::apart), when they want to.
     #[cfg(test)]
     apart: Mutex<Option<VecDeque<(String, Apart)>>>,
@@ -552,6 +555,14 @@ struct State {
     preparing: HashMap<TransferId, Prep>,
 }
 
+/// What came of work on another thread. In tests a device may have died there.
+fn joined<T>(done: std::result::Result<Result<T>, tokio::task::JoinError>) -> Result<T> {
+    done.unwrap_or_else(|e| match cfg!(test) && e.is_panic() {
+        true => std::panic::resume_unwind(e.into_panic()),
+        false => Err(Error::Other(e.to_string())),
+    })
+}
+
 fn stopped() -> Error {
     Error::Cancelled("cancelled while preparing".into())
 }
@@ -566,8 +577,8 @@ struct Prep {
     /// Offered while hashing runs; Failed or Cancelled after.
     status: Status,
     ahead: Ahead,
-    /// It only waits for the part before it.
-    ready: Option<Ready>,
+    /// It's saved, and only waits for the part before it.
+    ready: Option<Transfer>,
 }
 
 impl Prep {
@@ -3243,7 +3254,7 @@ impl Node {
                 };
                 let store = node.inner.store.as_ref();
                 let made = |t: &mut Transfer| t.rec.made.is_some();
-                let noted = |t: &mut Transfer| made(t) || t.rec.staged == Some(true);
+                let noted = |t: &mut Transfer| made(t) || t.rec.staged != Some(false);
                 if left.dirs.iter().filter(|dir| !gone(dir)).count() > 0 {
                     if left.cancelled || left.recent || node.with(&id, made) == Some(true) {
                         node.inner.st.lock().unwrap().left.push(left);
@@ -4220,9 +4231,9 @@ impl Node {
             }
             let (files, ahead) = node.first_files(&out, chunk)?;
             if files.is_empty() {
-                return Err(Error::NotFound(
-                    "nothing to send: the folders are empty".into(),
-                ));
+                let what = ahead.passed.told();
+                let what = what.unwrap_or_else(|| "nothing to send: the folders are empty".into());
+                return Err(Error::NotFound(what));
             }
             Ok((out, files, ahead))
         })
@@ -4364,16 +4375,16 @@ impl Node {
             }
             Ok((m, hashes, unread))
         });
-        let hashing = async { hashing.await.map_err(|e| Error::Other(e.to_string()))? };
+        let hashing = async { joined(hashing.await) };
         let ((mut m, hashes, failed), ()) =
             tokio::try_join!(hashing, self.count_all(&tid, progress))?;
         m.transfer_id = tid;
-        let (part, next, walk, sources) = {
+        let (part, next, walk, sources, passed) = {
             let mut st = self.inner.st.lock().unwrap();
             let p = st.prep(&tid, progress).ok_or_else(stopped)?;
             let (part, next) = p.ahead.parts(&p.pending);
             let sources = p.sources.iter().map(|s| s.path.clone()).collect();
-            (part, next, p.ahead.walk.take(), sources)
+            (part, next, p.ahead.walk.take(), sources, p.ahead.passed)
         };
         m.part = part;
         m.validate()?;
@@ -4403,75 +4414,79 @@ impl Node {
             hashes,
             walk,
         };
-        {
-            // Checked and saved under the lock: once cancelled or shut
-            // down, nothing of this send may reach the state folder.
-            let mut st = self.inner.st.lock().unwrap();
-            let going = st.prep(&tid, progress);
-            let going = going.filter(|p| p.status == Status::Offered && !self.is_shut_down());
-            let p = going.ok_or_else(stopped)?;
-            match pending.before() {
-                Some(before) => {
-                    p.ready = Some(ready);
-                    drop(st);
-                    self.turn(&before);
-                    return Ok(());
-                }
-                None => self.offer(&mut st, ready)?,
-            }
+        let (node, before, progress) = (self.clone(), pending.before(), progress.clone());
+        let offered = move || node.prepared(&progress, before, ready);
+        joined(tokio::task::spawn_blocking(offered).await)?;
+        if let Some(message) = passed.told() {
+            self.emit(Event::Warning {
+                id: Some(tid),
+                peer: None,
+                message,
+            });
         }
+        Ok(())
+    }
+
+    /// Save what was prepared, and offer it, or keep it until it's the turn of
+    /// this part. Large lists take the disk a while: nobody else waits for it.
+    fn prepared(
+        &self,
+        progress: &Arc<manifest::HashProgress>,
+        before: Option<TransferId>,
+        ready: Ready,
+    ) -> Result<()> {
+        let (tid, store) = (ready.rec.id, self.inner.store.as_ref());
+        // The one before a retry may still be at the same files.
+        let _alone = self.inner.making.lock().unwrap();
+        // Nothing stays of a send that was cancelled.
+        let going = |st: &mut State| {
+            let p = st.prep(&tid, progress);
+            p.is_some_and(|p| p.status == Status::Offered && !self.is_shut_down())
+        };
+        {
+            let mut st = self.inner.st.lock().unwrap();
+            if st.transfers.contains_key(&tid) {
+                return Err(Error::protocol("the other device has its id already"));
+            }
+            going(&mut st).then_some(()).ok_or_else(stopped)?;
+        }
+        let saved = ready.save(store);
+        let mut st = self.inner.st.lock().unwrap();
+        let saved = match going(&mut st) {
+            true => saved,
+            false => Err(stopped()),
+        };
+        let done = match (saved, before) {
+            (Ok(t), None) => self.offer(&mut st, t),
+            (Ok(t), Some(before)) => {
+                st.preparing.get_mut(&tid).unwrap().ready = Some(t);
+                drop(st);
+                self.turn(&before);
+                return Ok(());
+            }
+            (Err(e), _) => Err(e),
+        };
+        if done.is_err() {
+            let _ = store.delete_transfer(&tid);
+        }
+        drop(st);
+        done?;
         self.emit_update(&tid);
         Ok(())
     }
 
-    /// Save what was prepared, and offer it.
-    fn offer(&self, st: &mut State, ready: Ready) -> Result<()> {
-        let Ready {
-            rec,
-            manifest,
-            signed,
-            hashes,
-            walk,
-        } = ready;
-        let (tid, peer, store) = (rec.id, rec.peer, self.inner.store.as_ref());
-        let saved = (|| -> Result<Transfer> {
-            store.save_manifest(&tid, &signed)?;
-            let mut t = Transfer::new(rec, manifest, signed.clone());
-            match hashes {
-                Prepared::Fixed(hashes) => {
-                    store.save_all_hashes(&tid, &hashes)?;
-                    t.hashes = hashes.into_iter().map(|h| Some(Arc::new(h))).collect();
-                }
-                Prepared::Cdc(maps) => {
-                    store.save_all_chunk_maps(&tid, &maps)?;
-                    let mut layouts = Vec::with_capacity(maps.len());
-                    for pairs in &maps {
-                        layouts
-                            .push(Some(Arc::new(pairs_to_layout(pairs).ok_or_else(|| {
-                                Error::Integrity("invalid CDC chunk map".into())
-                            })?)));
-                    }
-                    t.chunk_maps = layouts;
-                }
-            }
-            // Last: from then on it doesn't start over after a crash.
-            store.save_transfer(&t.rec)?;
-            t.walk = walk;
-            Ok(t)
-        })();
-        let mut t = match saved {
-            Ok(t) => t,
-            Err(e) => {
-                let _ = store.delete_transfer(&tid);
-                return Err(e);
-            }
-        };
+    /// Offer what was prepared and saved.
+    fn offer(&self, st: &mut State, mut t: Transfer) -> Result<()> {
+        let (tid, peer, store) = (t.rec.id, t.rec.peer, self.inner.store.as_ref());
+        // Last: from then on it doesn't start over after a crash.
+        store.save_transfer(&t.rec)?;
         st.preparing.remove(&tid);
         // Held from the start on a metered network (see accept).
         t.held = self.inner.policy.holding() && !t.rec.allow_metered;
         let held = t.held.then(|| t.pause_why());
+        let manifest = t.signed.clone();
         self.keep(st, t);
-        st.send_peer(&peer, Msg::Offer { manifest: signed });
+        st.send_peer(&peer, Msg::Offer { manifest });
         if let Some(why) = held {
             st.send_pause(&peer, tid, why);
         }
@@ -4534,6 +4549,9 @@ impl Node {
                 reason: "Cancelled while its files were being prepared.".into(),
             };
             let _ = self.inner.store.delete_pending_send(id);
+            if p.ready.take().is_some() {
+                let _ = self.inner.store.delete_transfer(id);
+            }
             self.delete(vec![Left::made(*id, self.made(id))]);
         }
         true
@@ -6092,6 +6110,19 @@ fn pairs_to_layout(pairs: &[(u32, Hash)]) -> Option<Vec<(u64, u32, Hash)>> {
     Some(out)
 }
 
+/// The first up to `n` that `is` true for, as it is for all that follow.
+fn first(n: u64, is: impl Fn(u64) -> bool) -> u64 {
+    let (mut from, mut to) = (0, n);
+    while from < to {
+        let middle = from + (to - from) / 2;
+        match is(middle) {
+            true => to = middle,
+            false => from = middle + 1,
+        }
+    }
+    from
+}
+
 /// Group confirmed chunks into Have messages (sorted runs, bounded size).
 fn have_messages(id: TransferId, mut batch: Vec<(u32, u64)>) -> Vec<Msg> {
     batch.sort_unstable();
@@ -6477,7 +6508,7 @@ fn describe_write_error(e: &Error, file: &str, dir: &Path, doing: &str) -> Strin
 }
 
 fn read_source(path: &Path, buf: &mut [u8], off: u64) -> std::io::Result<()> {
-    fsio::read_at(&File::open(path)?, buf, off)?;
+    fsio::read_at(&manifest::open(path)?, buf, off)?;
     meter().add(Io::DiskRead, buf.len());
     Ok(())
 }
@@ -6948,7 +6979,8 @@ impl Transfer {
         };
         self.find(&empty, store);
         self.staging.made.store(false, Ordering::SeqCst);
-        self.rec.staged = Some(false);
+        // A new one may be made.
+        self.rec.staged = None;
         self.touch(store);
         Some(Ok(()))
     }
@@ -8228,6 +8260,8 @@ impl Transfer {
         self.rec.accepted = files;
         self.rec.status = Status::Active;
         self.rec.there |= there;
+        // A folder for it may be made from now on, and a crash follow.
+        self.rec.staged = self.rec.staged.filter(|staged| *staged);
         self.init_receiver(store, None);
     }
 
@@ -8370,6 +8404,8 @@ impl Transfer {
         let mut have = vec![0u64; n];
         let mut weight = vec![0u64; n];
         m.flags = vec![0; n];
+        // The cell that a byte is in.
+        let cell = |at: u64| ((at as u128 * n as u128 / total as u128) as usize).min(n - 1);
         let mut off = 0u64;
         for &f in &files {
             let fi = f as usize;
@@ -8384,51 +8420,58 @@ impl Transfer {
             }
             let complete = self.file_complete(fi);
             let failed = self.rec.failed.contains_key(&f);
-            let bm = self.progress_bitmap(fi);
+            let bm = self.progress_bitmap(fi).filter(|_| !complete);
             let sent = self.sent.get(fi).and_then(|b| b.as_ref());
+            let sent = sent.filter(|_| self.rec.role == Role::Sender && self.peer_acks);
             let dedup = self.deduped.get(fi).and_then(|b| b.as_ref());
             // Nobody may know its chunks: not yet, or not any more.
             let known = self.file_chunk_count(fi);
-            for i in 0..known.unwrap_or(1) {
-                let span = match known {
-                    Some(_) => self.chunk_span(fi, i).map(|(at, len)| (at, len as u64)),
-                    None => Some((0, size)),
+            // From which cell to which one of them goes.
+            let at = |i| {
+                let (from, len) = match known {
+                    Some(_) => self.chunk_span(fi, i).map_or((0, 0), |s| (s.0, s.1 as u64)),
+                    None => (0, size),
                 };
-                let Some((rel_off, len)) = span else {
-                    continue;
+                let from = off + from;
+                (cell(from), cell(from + len.max(1) - 1))
+            };
+            let count = known.unwrap_or(1);
+            if count == 0 {
+                continue;
+            }
+            // Cell by cell, not chunk by chunk: there are millions of those.
+            for c in at(0).0..=at(count - 1).1 {
+                let from = first(count, |i| at(i).1 >= c);
+                let to = first(count, |i| at(i).0 > c);
+                let done = match complete {
+                    true => to - from,
+                    false => bm.map_or(0, |b| b.count_in(from, to)),
                 };
-                let start = off + rel_off;
-                let done = complete || bm.is_some_and(|b| b.get(i));
-                let mut flag = 0;
-                if failed {
-                    flag |= MAP_FAILED;
+                weight[c] += to - from;
+                have[c] += done;
+                if failed && from < to {
+                    m.flags[c] |= MAP_FAILED;
                 }
-                if !done {
-                    match self.rec.role {
-                        Role::Receiver if self.inflight.contains_key(&(f, i)) => {
-                            flag |= MAP_IN_FLIGHT
-                        }
-                        Role::Sender if self.peer_acks && sent.is_some_and(|b| b.get(i)) => {
-                            flag |= MAP_SENT
-                        }
-                        _ => {}
-                    }
+                if !complete && sent.is_some_and(|b| b.has_more_in(bm, from, to)) {
+                    m.flags[c] |= MAP_SENT;
                 }
-                if dedup.is_some_and(|b| b.get(i)) {
-                    flag |= MAP_DEDUP;
-                }
-                let c0 = (start as u128 * n as u128 / total as u128) as usize;
-                let c1 = (((start + len.max(1) - 1) as u128 * n as u128 / total as u128) as usize)
-                    .min(n - 1);
-                for c in c0..=c1 {
-                    weight[c] += 1;
-                    if done {
-                        have[c] += 1;
-                    }
-                    m.flags[c] |= flag;
+                if dedup.is_some_and(|b| b.count_in(from, to) > 0) {
+                    m.flags[c] |= MAP_DEDUP;
                 }
             }
             off += size;
+        }
+        for &(f, i) in self.inflight.keys() {
+            let Ok(nth) = m.files.binary_search_by_key(&f, |file| file.index) else {
+                continue;
+            };
+            if let Some((at, len)) = self.chunk_span(f as usize, i).filter(|_| n > 0) {
+                let from = m.files[nth].offset + at;
+                let to = from + (len as u64).max(1) - 1;
+                m.flags[cell(from)..=cell(to)]
+                    .iter_mut()
+                    .for_each(|f| *f |= MAP_IN_FLIGHT);
+            }
         }
         m.done = have
             .iter()

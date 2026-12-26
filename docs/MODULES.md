@@ -332,7 +332,7 @@ With a chunk, on the stream from `chunks.open`:
 | `chunk.unpack` | Piece; the changed chunk | the chunk | `pack` | Undo it. FileShare checks the result |
 | `chunk.find` | hashes of chunks | a byte for each, 1 or 0 | `keep` | Which of these it has |
 | `chunk.read` | a chunk's hash | the chunk, or none | `keep` | Instead of having it sent |
-| `chunk.stored` | `{path}`; for each chunk its place, length and hash | none | `keep` | A file arrived |
+| `chunk.stored` | `{path}`; for each chunk its place, length and hash | none | `keep` | A file arrived. Its chunks come up to 16,384 at a time, so for a large one this is called several times |
 
 The module ends when the stream `calls` does. If it ends before, it's started again
 after a second, then after up to 5 minutes. What it writes to stderr goes to

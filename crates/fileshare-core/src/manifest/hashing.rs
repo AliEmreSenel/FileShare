@@ -10,7 +10,7 @@ use crate::{
 };
 use std::{
     collections::HashMap,
-    fs::{File, Metadata},
+    fs::Metadata,
     io::Read,
     path::{Path, PathBuf},
     sync::{
@@ -90,7 +90,7 @@ pub fn hash_file(
     chunk_size: u32,
     progress: &HashProgress,
 ) -> Result<(u64, Hash, Vec<Hash>)> {
-    let inner = File::open(path)?;
+    let inner = super::open(path)?;
     let len = inner.metadata()?.len().clamp(1, TOGETHER);
     let mut f = Counting { inner, progress };
     let chunk = chunk_size as usize;
@@ -125,7 +125,7 @@ pub(crate) fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<us
 /// As [`hash_file`], in chunks that depend on the content.
 pub fn cut_file(path: &Path, progress: &HashProgress) -> Result<(u64, Hash, Vec<(u32, Hash)>)> {
     let f = Counting {
-        inner: File::open(path)?,
+        inner: super::open(path)?,
         progress,
     };
     let descs = crate::cdc::chunk_reader(

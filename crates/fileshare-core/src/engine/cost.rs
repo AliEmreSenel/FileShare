@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::store::FsStore;
+use proptest::prelude::*;
 
 const SIZE: u32 = manifest::MIN_CHUNK_SIZE;
 
@@ -72,4 +73,117 @@ fn much_of_the_same() {
         assert!(found < rounds / 2);
     }
     assert!(many.1 < 3 * some.1, "{some:?} {many:?}");
+}
+
+/// Files of so many bytes to receive, with some of the chunks here and on their
+/// way.
+fn some_of(files: &[(u64, u8)], seed: u64) -> Transfer {
+    let me = Identity::generate();
+    let mut m = Manifest::new(&me, PROTOCOL_VERSION, None, SIZE, None);
+    m.files.extend(files.iter().map(|&(size, _)| FileEntry {
+        path: "file".into(),
+        size,
+        root: [0; 32],
+        mode: None,
+        mtime: None,
+        mime: None,
+    }));
+    let signed = m.sign(&me).unwrap();
+    let mut t = Transfer::new(TransferRecord::incoming(&m), m, signed);
+    let dir = tempfile::tempdir().unwrap();
+    let store = FsStore::open(dir.path()).unwrap();
+    let all = (0..files.len() as u32).collect();
+    t.take(all, (dir.path().into(), true), &store);
+    let pick = |f: u32, i: u64| manifest::chunk_hash(format!("{seed} {f} {i}").as_bytes());
+    for (f, &(_, how)) in (0..).zip(files) {
+        let count = t.manifest.chunk_count(f as usize);
+        match how {
+            0 => t.rec.finished[f as usize] = Some("there".into()),
+            1 => _ = t.rec.failed.insert(f, "gone".into()),
+            _ => {}
+        }
+        for i in (0..count).filter(|_| how > 1) {
+            let [here, copied, comes, ..] = pick(f, i);
+            if here % how == 0 {
+                t.files[f as usize].as_mut().unwrap().bitmap.set(i);
+                let all = t.deduped[f as usize].get_or_insert_with(|| Bitmap::new(count));
+                (0..count)
+                    .filter(|n| *n == i && copied % 9 == 0)
+                    .for_each(|n| all.set(n));
+            } else if comes % 7 == 0 {
+                let at = Instant::now();
+                let (sess, until) = (0, at);
+                let len = t.chunk_span(f as usize, i).unwrap().1 as u64;
+                t.inflight.insert(
+                    (f, i),
+                    InFlight {
+                        at,
+                        sess,
+                        until,
+                        len,
+                    },
+                );
+            }
+        }
+    }
+    t
+}
+
+/// What a map shows, as it's meant: each chunk is in all cells that some of it
+/// is in.
+fn drawn(t: &Transfer) -> (Vec<u8>, Vec<u8>) {
+    let sizes = || t.manifest.files.iter().map(|f| f.size);
+    let (total, counts) = (sizes().sum::<u64>(), 0..t.manifest.files.len());
+    let n = counts
+        .map(|f| t.manifest.chunk_count(f))
+        .sum::<u64>()
+        .min(512);
+    let mut cells = vec![(0, 0, 0); n as usize];
+    let mut off = 0;
+    for (f, size) in sizes().enumerate() {
+        for i in 0..t.manifest.chunk_count(f) {
+            let (at, len) = t.chunk_span(f, i).unwrap();
+            let cell = |at: u64| (at as u128 * n as u128 / total as u128) as usize;
+            let (key, whole) = ((f as u32, i), t.rec.finished[f].is_some());
+            let is = |all: &Option<Bitmap>| all.as_ref().is_some_and(|b| b.get(i));
+            let here = whole || t.files[f].as_ref().is_some_and(|rf| rf.bitmap.get(i));
+            for (have, all, flags) in &mut cells[cell(off + at)..=cell(off + at + len as u64 - 1)] {
+                *have += u64::from(here);
+                *all += 1;
+                *flags |= MAP_IN_FLIGHT * u8::from(t.inflight.contains_key(&key));
+                *flags |= MAP_DEDUP * u8::from(is(&t.deduped[f]));
+                *flags |= MAP_FAILED * u8::from(t.rec.failed.contains_key(&key.0));
+            }
+        }
+        off += size;
+    }
+    let share = |&(have, all, _): &(u64, u64, u8)| (have * 255).checked_div(all).unwrap_or(0) as u8;
+    (
+        cells.iter().map(share).collect(),
+        cells.iter().map(|c| c.2).collect(),
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(300))]
+    #[test]
+    fn a_map_shows_every_chunk(
+        files in prop::collection::vec((0u64..3_000_000, 0u8..5), 1..9),
+        seed in any::<u64>(),
+    ) {
+        let t = some_of(&files, seed);
+        let map = t.map();
+        prop_assert_eq!((map.done, map.flags), drawn(&t));
+    }
+}
+
+/// It's drawn again and again while someone looks, and all else waits for it.
+#[test]
+fn a_map_takes_no_longer_for_more() {
+    let t = some_of(&[(1 << 37, 1)], 0);
+    let began = std::time::Instant::now();
+    let map = t.map();
+    let took = began.elapsed();
+    println!("{} chunks: {took:?}", map.chunks);
+    assert!(took < Duration::from_secs(1), "{took:?}");
 }

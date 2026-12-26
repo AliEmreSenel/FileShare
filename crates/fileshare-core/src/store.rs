@@ -39,13 +39,17 @@ pub fn now_millis() -> u64 {
 /// Write via temp file + fsync + rename so readers never see a torn file, and
 /// other users of the computer see none of it.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    write(path, data, true)
+    write(path, true, |f| f.write_all(data))
 }
 
 /// Not `durable`, a crash may leave a torn file, or none: for what's checked
 /// when it's read and can be had again. Waiting for the disk takes longer than
 /// receiving a small file does.
-fn write(path: &Path, data: &[u8], durable: bool) -> Result<()> {
+fn write(
+    path: &Path,
+    durable: bool,
+    all: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     // A browser has a single program, without a number.
@@ -65,7 +69,7 @@ fn write(path: &Path, data: &[u8], durable: bool) -> Result<()> {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
         let written = how.open(&tmp).and_then(|mut f| {
-            f.write_all(data)?;
+            all(&mut f)?;
             if durable {
                 f.sync_all()?;
             }
@@ -213,13 +217,33 @@ impl Bitmap {
             None
         })
     }
+    /// The words with `start` up to, not including, `end`, and which bits of
+    /// each that is.
+    fn within(&self, start: u64, end: u64) -> impl Iterator<Item = (usize, u64)> {
+        let end = end.min(self.len);
+        (start / 64..end.div_ceil(64)).map(move |w| {
+            let [from, to] = [start, end].map(|at| at.clamp(w * 64, w * 64 + 64) - w * 64);
+            let below = |n: u64| u64::MAX.checked_shr(64 - n as u32).unwrap_or(0);
+            (w as usize, below(to) & !below(from))
+        })
+    }
     /// Set all from `start` up to, not including, `end`.
     pub fn set_range(&mut self, start: u64, end: u64) {
-        let mut next = start;
-        while let Some(i) = self.next_missing(next).filter(|i| *i < end) {
-            self.set(i);
-            next = i + 1;
+        for (w, bits) in self.within(start, end) {
+            self.words[w] |= bits;
         }
+    }
+    /// How many there are from `start` up to, not including, `end`.
+    pub fn count_in(&self, start: u64, end: u64) -> u64 {
+        let ones = |(w, bits): (usize, u64)| (self.words[w] & bits).count_ones() as u64;
+        self.within(start, end).map(ones).sum()
+    }
+    /// Whether one of those isn't in `other`.
+    pub fn has_more_in(&self, other: Option<&Self>, start: u64, end: u64) -> bool {
+        self.within(start, end).any(|(w, bits)| {
+            let there = other.and_then(|o| o.words.get(w)).copied().unwrap_or(0);
+            self.words[w] & bits & !there != 0
+        })
     }
     pub fn count(&self) -> u64 {
         self.words.iter().map(|w| w.count_ones() as u64).sum()
@@ -378,7 +402,7 @@ pub struct TransferRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub there: bool,
     /// Receiver: there's a folder with what hasn't got its place yet, to be
-    /// deleted once it's over. Older versions didn't say.
+    /// deleted once it's over. Nothing if there may be one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged: Option<bool>,
     /// Receiver: files that couldn't be saved here. Sender: there.
@@ -624,18 +648,32 @@ impl FsStore {
 
     fn write(&self, path: &Path, data: &[u8], durable: bool) -> Result<()> {
         let _open = self.open_still()?;
-        write(path, data, durable)
+        write(path, durable, |f| f.write_all(data))
     }
 
-    /// `lists`, one for each file, in one: where each begins, and they.
-    fn save_lists(&self, at: &Path, lists: impl Iterator<Item = Vec<u8>>) -> Result<()> {
-        let (mut ends, mut all) = (Vec::new(), Vec::new());
-        for list in lists {
-            all.extend(list);
-            ends.extend((all.len() as u64).to_le_bytes());
-        }
-        let count = (ends.len() as u64 / 8).to_le_bytes();
-        self.write(at, &[&count[..], &ends, &all].concat(), true)
+    /// `lists`, one for each file, in one: where each begins, and they. A list
+    /// has so many items `each` of this size, and is made with `bytes`.
+    fn save_lists<T>(
+        &self,
+        at: &Path,
+        lists: &[Vec<T>],
+        each: usize,
+        bytes: impl Fn(&[T]) -> Vec<u8>,
+    ) -> Result<()> {
+        let _open = self.open_still()?;
+        write(at, true, |f| {
+            let mut f = std::io::BufWriter::new(f);
+            f.write_all(&(lists.len() as u64).to_le_bytes())?;
+            let mut end = 0;
+            for list in lists {
+                end += (list.len() * each) as u64;
+                f.write_all(&end.to_le_bytes())?;
+            }
+            for some in lists.iter().flat_map(|list| list.chunks(1 << 15)) {
+                f.write_all(&bytes(some))?;
+            }
+            f.flush()
+        })
     }
 
     /// The list of `file`, from its own file or that of all.
@@ -727,8 +765,8 @@ impl StateStore for FsStore {
         self.write(&at, &hashes.concat(), false)
     }
     fn save_all_hashes(&self, id: &TransferId, files: &[Vec<Hash>]) -> Result<()> {
-        let lists = files.iter().map(|hashes| hashes.concat());
-        self.save_lists(&self.dir(id).join("hashes.bin"), lists)
+        let at = self.dir(id).join("hashes.bin");
+        self.save_lists(&at, files, 32, |hashes| hashes.concat())
     }
     fn load_hashes(&self, id: &TransferId, file: u32) -> Result<Option<Vec<Hash>>> {
         let dir = self.dir(id);
@@ -744,8 +782,8 @@ impl StateStore for FsStore {
         self.write(&at, &chunk_map_bytes(chunks), false)
     }
     fn save_all_chunk_maps(&self, id: &TransferId, files: &[Vec<(u32, Hash)>]) -> Result<()> {
-        let lists = files.iter().map(|chunks| chunk_map_bytes(chunks));
-        self.save_lists(&self.dir(id).join("chunkmaps.bin"), lists)
+        let at = self.dir(id).join("chunkmaps.bin");
+        self.save_lists(&at, files, 36, chunk_map_bytes)
     }
     fn load_chunk_map(&self, id: &TransferId, file: u32) -> Result<Option<Vec<(u32, Hash)>>> {
         let dir = self.dir(id);
@@ -932,6 +970,22 @@ mod proofs {
         }
         kani::assume(from <= other && other < next.unwrap_or(b.len()));
         assert!(b.get(other));
+    }
+
+    /// For every set, range and place in it.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn a_range_is_all_that_is_in_it() {
+        let (mut b, start, end, i): (_, u64, u64, u64) =
+            (any(), kani::any(), kani::any(), kani::any());
+        let (was, has) = (b.get(i), start <= i && i < end && i < b.len());
+        assert!(!(was && has) || b.count_in(start, end) > 0);
+        assert!(!(was && has) || b.has_more_in(None, start, end));
+        assert!(!b.has_more_in(Some(&b), start, end));
+        b.set_range(start, end);
+        assert_eq!(b.get(i), was || has);
+        let all = end.min(b.len()).saturating_sub(start);
+        assert_eq!(b.count_in(start, end), all);
     }
 
     #[kani::proof]

@@ -149,12 +149,23 @@ impl Live {
         })
     }
 
-    /// The same for all of these.
-    fn give_all(&self, paths: &[PathBuf], write: bool) -> Result<(Vec<PathBuf>, Vec<Leave>)> {
-        let given = paths.iter().map(|p| self.give(p, write));
-        let given = given.collect::<Result<Vec<_>>>()?;
-        let (at, leave): (_, Vec<_>) = given.into_iter().unzip();
-        Ok((at, leave.into_iter().flatten().collect()))
+    /// The same for all of these. They may be very many, and each is looked at
+    /// on the disk.
+    async fn give_all(
+        self: &Arc<Self>,
+        paths: Vec<PathBuf>,
+        write: bool,
+    ) -> Result<(Vec<PathBuf>, Vec<Leave>)> {
+        let me = self.clone();
+        let all = move || {
+            let given = paths.iter().map(|p| me.give(p, write));
+            let given = given.collect::<Result<Vec<_>>>()?;
+            let (at, leave): (_, Vec<_>) = given.into_iter().unzip();
+            Ok((at, leave.into_iter().flatten().collect()))
+        };
+        tokio::task::spawn_blocking(all)
+            .await
+            .map_err(std::io::Error::other)?
     }
 
     /// Returns once it doesn't answer any more. One that works on files may
@@ -1121,7 +1132,7 @@ impl TransferBridge for Modules {
         let downloads = self.shared.settings().download_dir;
         let (paths, made) = change::change_first(&self.shared.changers, &p, &downloads).await?;
         let link = self.link(&module)?;
-        let (paths, leave) = link.give_all(&paths, false)?;
+        let (paths, leave) = link.give_all(paths, false).await?;
         let params = SendParams {
             to: p.to,
             paths,

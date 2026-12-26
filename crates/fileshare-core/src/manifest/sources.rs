@@ -1,6 +1,6 @@
 //! The files of a send, found one after the other: there can be millions.
 
-use super::{not_sendable, sent_name, Names};
+use super::{not_sendable, sent_name, Names, MAX_PATH_BYTES};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -87,9 +87,51 @@ pub fn collect_sources(paths: &[PathBuf]) -> Result<Vec<SourceFile>> {
     Sources::new(paths, None)?.collect()
 }
 
+/// What's in the folders, and isn't sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Passed {
+    links: u64,
+    /// Neither files nor folders.
+    others: u64,
+    empty: u64,
+    /// Too deep down for any device.
+    deep: u64,
+}
+
+impl std::ops::AddAssign for Passed {
+    fn add_assign(&mut self, more: Self) {
+        self.links += more.links;
+        self.others += more.others;
+        self.empty += more.empty;
+        self.deep += more.deep;
+    }
+}
+
+impl Passed {
+    /// For the sender to know, if there's anything.
+    pub fn told(&self) -> Option<String> {
+        let all = [
+            (self.links, "link", "links"),
+            (self.empty, "empty folder", "empty folders"),
+            (self.others, "pipe or device", "pipes or devices"),
+            (
+                self.deep,
+                "file too deep in folders",
+                "files too deep in folders",
+            ),
+        ];
+        let some = all.into_iter().filter(|(n, ..)| *n > 0);
+        let some = some.map(|(n, one, more)| format!("{n} {}", if n == 1 { one } else { more }));
+        let some: Vec<_> = some.collect();
+        (!some.is_empty()).then(|| format!("Not sent, as it can't be: {}.", some.join(", ")))
+    }
+}
+
 /// Goes through them, in an order that stays the same.
 #[derive(Default)]
 pub struct Sources {
+    /// Of the folders it has come to.
+    pub passed: Passed,
     picked: std::vec::IntoIter<(usize, PathBuf, String)>,
     /// Folders it's in, from the outside in.
     open: Vec<Folder>,
@@ -106,25 +148,30 @@ struct Folder {
     rel: String,
     left: std::vec::IntoIter<(OsString, bool)>,
     names: Names,
+    passed: Passed,
 }
 
 impl Folder {
     fn open(path: PathBuf, rel: String) -> std::io::Result<Self> {
-        let mut left = Vec::new();
+        let (mut left, mut passed) = (Vec::new(), Passed::default());
         for e in std::fs::read_dir(&path)? {
             let e = e?;
             let ft = e.file_type()?;
-            // Symlinks and specials are skipped deliberately.
-            if ft.is_dir() || ft.is_file() {
-                left.push((e.file_name(), ft.is_dir()));
+            // A link may lead anywhere, and whoever opens a pipe waits.
+            match ft.is_dir() || ft.is_file() {
+                true => left.push((e.file_name(), ft.is_dir())),
+                false if ft.is_symlink() => passed.links += 1,
+                false => passed.others += 1,
             }
         }
+        passed.empty = u64::from(left.is_empty() && passed == Passed::default());
         left.sort_unstable();
         Ok(Self {
             path,
             rel,
             left: left.into_iter(),
             names: Names::new(),
+            passed,
         })
     }
 
@@ -271,11 +318,18 @@ impl Sources {
                     (path, rel, dir)
                 }
             };
+            if !dir && rel.len() > MAX_PATH_BYTES {
+                self.passed.deep += 1;
+                continue;
+            }
             if !dir {
                 return Ok(Some(self.file(path, rel)));
             }
             match Folder::open(path.clone(), rel.clone()) {
-                Ok(f) => self.open.push(f),
+                Ok(f) => {
+                    self.passed += f.passed;
+                    self.open.push(f);
+                }
                 // Listed like a file, for both users to know of it.
                 Err(e) if self.lenient && Unread::of(&self.at.1, &path, &e) == Unread::Itself => {
                     return Ok(Some(self.file(path, rel)));
@@ -297,6 +351,41 @@ impl Iterator for Sources {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What isn't sent of a folder is counted once, whichever file it goes on
+    /// from.
+    #[cfg(unix)]
+    #[test]
+    fn what_is_passed_over_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |path: &str| dir.path().join(path);
+        for path in ["a/b/c", "a/empty", "a/z/empty"] {
+            std::fs::create_dir_all(at(path)).unwrap();
+        }
+        for path in ["a/1", "a/b/2", "a/b/c/3", "a/z/4"] {
+            std::fs::write(at(path), path).unwrap();
+        }
+        for path in ["a/b/to", "a/z/to"] {
+            std::os::unix::fs::symlink("/", at(path)).unwrap();
+        }
+        let _pipe = std::os::unix::net::UnixListener::bind(at("a/b/c/pipe")).unwrap();
+        for stop in 0..4 {
+            let mut walk = Sources::new(&[at("a")], None).unwrap();
+            (0..stop).for_each(|_| assert!(walk.next().is_some()));
+            let (_, place) = walk.find().unwrap().unwrap();
+            let mut left = Sources::new(&[at("a")], Some(&place)).unwrap();
+            assert_eq!((&mut left).count(), 4 - stop);
+            let mut all = walk.passed;
+            all += left.passed;
+            let told = "Not sent, as it can't be: 2 links, 2 empty folders, 1 pipe or device.";
+            assert_eq!(all.told().unwrap(), told);
+        }
+        std::fs::remove_dir_all(at("a/b")).unwrap();
+        std::fs::remove_dir_all(at("a/z")).unwrap();
+        std::fs::remove_dir(at("a/empty")).unwrap();
+        let mut walk = Sources::new(&[at("a")], None).unwrap();
+        assert_eq!(((&mut walk).count(), walk.passed.told()), (1, None));
+    }
 
     /// Whichever file it goes on from, the same ones follow under the same
     /// names, and as many in each part as fit.

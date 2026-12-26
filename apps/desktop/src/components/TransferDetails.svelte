@@ -22,8 +22,13 @@
 
   let map: TransferMap | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
+  // One at a time: the next is asked for once the last one came.
+  let asked = false;
   async function refresh() {
+    if (asked) return;
+    asked = true;
     map = (await api.transferMap(t.id).catch(() => map)) ?? map;
+    asked = false;
   }
   $: active = t.status === 'Active';
   $: if (open && active && !timer) {

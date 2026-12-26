@@ -25,7 +25,7 @@ mod sources;
 pub(crate) use hashing::read_full;
 pub use hashing::{cut_file, hash_file, HashProgress, Shared};
 use sources::in_use;
-pub use sources::{collect_sources, Found, Place, SourceFile, Sources, Unread};
+pub use sources::{collect_sources, Found, Passed, Place, SourceFile, Sources, Unread};
 
 pub const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;
 pub const MIN_CHUNK_SIZE: u32 = 4 * 1024;
@@ -575,6 +575,16 @@ impl Manifest {
         }
         Ok(all)
     }
+}
+
+/// Open a file to send. By now it may be something else: a pipe would keep us
+/// waiting for ever.
+pub fn open(path: &Path) -> std::io::Result<std::fs::File> {
+    if !std::fs::metadata(path)?.is_file() {
+        let e = std::io::ErrorKind::UnexpectedEof;
+        return Err(std::io::Error::new(e, "it isn't a file any more"));
+    }
+    std::fs::File::open(path)
 }
 
 /// Why a file can't be sent, for the receiver too.

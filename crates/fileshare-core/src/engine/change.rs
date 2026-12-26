@@ -32,6 +32,8 @@ pub const MAX_PACKED: usize = MAX_CHUNK_SIZE as usize + 64 * 1024;
 /// How many a device tells others of, and how much of what each says.
 const MAX_CHANGERS: usize = 32;
 const MAX_SAYS: usize = 200;
+/// How many chunks a module is asked or told about in one call.
+const AT_ONCE: usize = 1 << 14;
 /// After this, chunks someone may have here come from the sender after all.
 const FOUND_WITHIN: Duration = Duration::from_secs(10);
 
@@ -161,8 +163,9 @@ pub trait Changer: Send + Sync {
     async fn read(&self, _chunk: &Hash) -> Result<Option<Vec<u8>>> {
         not_mine()
     }
-    /// A file arrived, made of these chunks: where each begins, how long it
-    /// is, and its hash. It may be moved or changed after this returns.
+    /// A file arrived, and these chunks are in it: where each begins, how long
+    /// it is, and its hash. Of a large file they come in several calls. It may
+    /// be moved or changed after the last of them returns.
     async fn stored(&self, _file: &Path, _chunks: &[(u64, u32, Hash)]) -> Result<()> {
         not_mine()
     }
@@ -712,9 +715,11 @@ impl Node {
             let done = async {
                 // As they were sent, before anything changes them.
                 for (path, chunks) in files.iter().zip(&chunks) {
-                    for k in &keepers {
-                        if let Err(e) = k.stored(path, chunks).await {
-                            tracing::warn!("{}: {e}", k.name());
+                    for some in chunks.chunks(AT_ONCE) {
+                        for k in &keepers {
+                            if let Err(e) = k.stored(path, some).await {
+                                tracing::warn!("{}: {e}", k.name());
+                            }
                         }
                     }
                 }
@@ -784,25 +789,28 @@ impl Node {
         };
         let node = self.clone();
         tokio::spawn(async move {
-            for (f, mut missing) in files {
+            for (f, missing) in files {
                 let mut found = Vec::new();
-                for k in &keepers {
-                    let hashes: Vec<Hash> = missing.iter().map(|(_, h)| *h).collect();
-                    let has = match timeout(FOUND_WITHIN, k.find(&hashes)).await {
-                        Ok(Ok(has)) if has.len() == hashes.len() => has,
-                        _ => continue,
-                    };
-                    let mut has = has.into_iter();
-                    missing.retain(|c| {
-                        let has = has.next() == Some(true);
-                        if has {
-                            found.push((k.clone(), *c));
-                        }
-                        !has
-                    });
+                for some in missing.chunks(AT_ONCE) {
+                    let mut missing = some.to_vec();
+                    for k in &keepers {
+                        let hashes: Vec<Hash> = missing.iter().map(|(_, h)| *h).collect();
+                        let has = match timeout(FOUND_WITHIN, k.find(&hashes)).await {
+                            Ok(Ok(has)) if has.len() == hashes.len() => has,
+                            _ => continue,
+                        };
+                        let mut has = has.into_iter();
+                        missing.retain(|c| {
+                            let has = has.next() == Some(true);
+                            if has {
+                                found.push((k.clone(), *c));
+                            }
+                            !has
+                        });
+                    }
+                    node.let_go(&id, f, missing.iter().map(|(i, _)| *i));
+                    node.pump_peer(&peer);
                 }
-                node.let_go(&id, f, missing.iter().map(|(i, _)| *i));
-                node.pump_peer(&peer);
                 for (k, (i, h)) in found {
                     let data = timeout(FOUND_WITHIN, k.read(&h)).await;
                     let data = data.ok().and_then(Result::ok).flatten();

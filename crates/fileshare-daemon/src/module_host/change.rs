@@ -15,7 +15,7 @@ use fileshare_ipc::{
 };
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -187,15 +187,11 @@ impl Changer for Changing {
         out: &Path,
     ) -> Result<Vec<SourceFile>> {
         // Where each is, by how the module sees it.
-        let mut real = HashMap::new();
-        let mut given = Vec::new();
-        let mut leave = Vec::new();
-        for f in files {
-            let (path, may) = self.live.give(&f.path, false).map_err(error)?;
-            leave.push(may);
-            real.insert(path.clone(), f.path);
-            given.push(Named { name: f.rel, path });
-        }
+        let (names, from): (Vec<_>, Vec<_>) = files.into_iter().map(|f| (f.rel, f.path)).unzip();
+        let (seen, _leave) = (self.live.give_all(from.clone(), false).await).map_err(error)?;
+        let real: HashMap<_, _> = seen.iter().cloned().zip(from).collect();
+        let given = names.into_iter().zip(seen);
+        let given = given.map(|(name, path)| Named { name, path }).collect();
         let (at, _may) = self.live.give(out, true).map_err(error)?;
         let what = Prepare {
             about: about.clone(),
@@ -211,15 +207,8 @@ impl Changer for Changing {
     }
 
     async fn after(&self, about: &About, files: Vec<PathBuf>, out: &Path) -> Result<Vec<PathBuf>> {
-        let mut real = HashMap::new();
-        let mut given = Vec::new();
-        let mut leave = Vec::new();
-        for f in files {
-            let (path, may) = self.live.give(&f, true).map_err(error)?;
-            leave.push(may);
-            real.insert(path.clone(), f);
-            given.push(path);
-        }
+        let (given, _leave) = (self.live.give_all(files.clone(), true).await).map_err(error)?;
+        let real: HashMap<_, _> = given.iter().cloned().zip(files).collect();
         let (at, _may) = self.live.give(out, true).map_err(error)?;
         let what = Finish {
             about: about.clone(),
@@ -326,7 +315,7 @@ pub async fn change_first(
 
 /// Paths that stand for these files, with the names they're to have.
 fn lay_out(files: &[SourceFile], to: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut all = Vec::new();
+    let (mut all, mut tops) = (Vec::new(), HashSet::new());
     for f in files {
         if f.path.file_name().and_then(|n| n.to_str()) == Some(&f.rel) {
             all.push(f.path.clone());
@@ -339,7 +328,7 @@ fn lay_out(files: &[SourceFile], to: &Path) -> std::io::Result<Vec<PathBuf>> {
         // On another disk there's no way around a copy.
         std::fs::hard_link(&f.path, &at).or_else(|_| std::fs::copy(&f.path, &at).map(drop))?;
         let top = to.join(f.rel.split('/').next().unwrap_or_default());
-        if !all.contains(&top) {
+        if tops.insert(top.clone()) {
             all.push(top);
         }
     }
