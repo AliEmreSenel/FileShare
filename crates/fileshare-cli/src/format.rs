@@ -7,7 +7,7 @@ use fileshare_core::{
     store::{PeerEntry, Status},
     wire::Role,
 };
-use fileshare_ipc::{Known, StatusResult, Way};
+use fileshare_ipc::{Group, GroupPerson, Known, StatusResult, Way};
 use qrcode::{render::unicode, QrCode};
 use std::path::Path;
 
@@ -531,6 +531,30 @@ pub fn format_person(p: &Known) -> String {
     };
     let ways: Vec<_> = p.ways.iter().map(way).collect();
     ways.join("\n    or: ")
+}
+
+pub fn format_group(g: &Group) -> String {
+    let named = |p: &GroupPerson| p.name.clone().unwrap_or_else(|| p.to.clone());
+    let whose = match &g.owner {
+        None => "yours".into(),
+        Some(who) => format!("by {}", named(who)),
+    };
+    let asks = match g.asks {
+        true => format!("  [join it with `fsh groups join {:?}`]", g.name),
+        false => String::new(),
+    };
+    let mut out = format!("{}  ({whose})  {}{asks}\n", g.name, g.to);
+    for p in &g.people {
+        let how = match p.shares {
+            Some(true) => "passes on what's sent",
+            _ if p.to.contains("://") => "only gets what's sent",
+            Some(false) => "said no: only gets what you send",
+            None if p.unheard => "hasn't heard of it yet",
+            None => "hasn't answered yet",
+        };
+        out.push_str(&format!("    {}  {how}\n", named(p)));
+    }
+    out
 }
 
 pub fn format_peers(peers: &[PeerEntry]) -> String {

@@ -2,10 +2,10 @@
 
 use crate::{
     format::{
-        format_full_offer, format_interface, format_module, format_module_details, format_modules,
-        format_nearby, format_peers, format_person, format_status, format_transfer_row,
-        peer_entry_to_json, peer_record_to_json, render_qr_unicode, status_to_json,
-        transfer_to_json,
+        format_full_offer, format_group, format_interface, format_module, format_module_details,
+        format_modules, format_nearby, format_peers, format_person, format_status,
+        format_transfer_row, peer_entry_to_json, peer_record_to_json, render_qr_unicode,
+        status_to_json, transfer_to_json,
     },
     session::connect_or_embedded,
 };
@@ -21,7 +21,7 @@ use fileshare_core::{
 use fileshare_ipc::{
     error::codes,
     lock::{self, endpoint_of, InstanceLock},
-    Backend, Endpoint, IpcBackend, IpcError, Known, PeersUpdateParams, SendParams,
+    Backend, Endpoint, Group, IpcBackend, IpcError, Known, PeersUpdateParams, SendParams,
 };
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use std::{
@@ -77,7 +77,7 @@ pub enum Command {
         /// Paths to files or directories to send.
         #[arg(required = true)]
         paths: Vec<PathBuf>,
-        /// Target peer ID, handle, contact name, QR URI, or transfer code.
+        /// Target peer ID, handle, contact or group name, QR URI, or transfer code.
         #[arg(long)]
         to: String,
         /// Optional message shown to the receiver.
@@ -189,6 +189,8 @@ pub enum Command {
     Rm { id: String },
     /// Manage known and nearby peers.
     Peers(PeersCmd),
+    /// Send to several people at once, who pass on to each other what they have.
+    Groups(GroupsCmd),
     /// Mark a peer as trusted/verified (optionally enabling auto-accept).
     Trust {
         peer: String,
@@ -310,6 +312,50 @@ pub enum PeersSub {
         /// Speed limit receiving from this device.
         #[arg(long)]
         download_limit: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct GroupsCmd {
+    #[command(subcommand)]
+    pub sub: Option<GroupsSub>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GroupsSub {
+    /// List the groups you're in, and those you're asked to join.
+    List,
+    /// Make a group. Everyone in it is asked whether they want to be.
+    Create {
+        name: String,
+        /// Contact names, peer IDs, or a module's addresses (blah://...).
+        #[arg(required = true)]
+        people: Vec<String>,
+    },
+    /// Add people to a group of yours, or ask those again who said no.
+    Add {
+        group: String,
+        #[arg(required = true)]
+        people: Vec<String>,
+    },
+    /// Remove people from a group of yours.
+    Remove {
+        group: String,
+        #[arg(required = true)]
+        people: Vec<String>,
+    },
+    Rename {
+        group: String,
+        name: String,
+    },
+    /// Say yes to being in a group: what's sent to it is passed on by everyone
+    /// who did, and they see that you're in it.
+    Join {
+        group: String,
+    },
+    /// Leave a group, or say no to being in it. One you made is gone for all.
+    Leave {
+        group: String,
     },
 }
 
@@ -577,6 +623,10 @@ async fn execute(cli: Cli) -> Result<(), Undone> {
                 modules: picked(&*b, with, without).await?,
                 share: None,
             };
+            if let Some(g) = group_called(&*b, &to).await {
+                let how = (!no_wait, session.embedded, cli.json);
+                return send_to_group(b.clone(), SendParams { to: g.to, ..p }, how).await;
+            }
             let tid = b.send_as(p).await.map_err(|e| e.to_string())?;
             if !cli.json {
                 // Someone may be reached another way than by the one named.
@@ -837,6 +887,7 @@ async fn execute(cli: Cli) -> Result<(), Undone> {
             )
         }
         Command::Peers(cmd) => handle_peers(b.clone(), cmd, cli.json).await,
+        Command::Groups(cmd) => handle_groups(b.clone(), cmd, cli.json).await,
         Command::Trust {
             peer,
             auto_accept,
@@ -1157,6 +1208,158 @@ fn the_way(all: &[Known], who: &str) -> Result<String, String> {
             "{who:?} may be any of {}; say which",
             all.join(", ")
         )),
+    }
+}
+
+/// The group `to` means, if that's not what a contact is called.
+async fn group_called(b: &dyn Backend, to: &str) -> Option<Group> {
+    let named = |n: &Option<String>| n.as_deref() == Some(to);
+    let known = Known::all(b).await.unwrap_or_default();
+    let mut ways = known.iter().flat_map(|p| &p.ways);
+    if known.iter().any(|p| named(&p.name)) || ways.any(|w| named(&w.name)) {
+        return None;
+    }
+    let mut all = Group::all(b).await.ok()?.into_iter();
+    all.find(|g| g.to == to || g.name == to && !g.asks)
+}
+
+/// The same to everyone in a group: `wait`, unless what's said is enough.
+async fn send_to_group(
+    b: Arc<dyn Backend>,
+    p: SendParams,
+    (wait, embedded, json): (bool, bool, bool),
+) -> Result<(), Undone> {
+    let sent = Group::send(&*b, p).await.map_err(|e| e.to_string())?;
+    let mut failed = None;
+    for one in &sent {
+        if let Some(why) = &one.error {
+            eprintln!("{}: {why}", one.to);
+            failed = Some(Undone::from(""));
+        }
+    }
+    let ids: Vec<_> = sent.iter().filter_map(|s| s.id).collect();
+    match json && !wait {
+        true => print_json(&sent)?,
+        false if !json => println!("To {} people.", ids.len()),
+        false => {}
+    }
+    for id in ids {
+        let done = match wait {
+            true => wait_one_shot_transfer(b.clone(), id, json, !embedded).await,
+            // Without a daemon nothing runs after we exit.
+            false if embedded => wait_prepared(b.clone(), id, json).await,
+            false => Ok(()),
+        };
+        match done {
+            Err(e) if e.code == STOPPED.code => return Err(e),
+            Err(e) => {
+                eprintln!("{}", e.why);
+                failed = Some(Undone {
+                    why: String::new(),
+                    ..e
+                });
+            }
+            Ok(()) => {}
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+async fn handle_groups(b: Arc<dyn Backend>, cmd: GroupsCmd, json: bool) -> Result<(), Undone> {
+    let say = async |method: &str, params: serde_json::Value| {
+        let done = b.call_ext(&format!("groups.{method}"), params).await;
+        done.map_err(|e| e.to_string())
+    };
+    let all = Group::all(&*b).await.map_err(|e| e.to_string())?;
+    let the = |called: &str| {
+        let which: Vec<_> = all
+            .iter()
+            .filter(|g| g.name == called || g.to == called)
+            .collect();
+        match which[..] {
+            [] => Err(format!("no group {called:?}; see `fsh groups`")),
+            [one] => Ok(one),
+            _ => Err(format!(
+                "{called:?} may be any of {}; say which",
+                which
+                    .iter()
+                    .map(|g| g.to.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+    };
+    let known = Known::all(&*b).await.map_err(|e| e.to_string())?;
+    let everyone = |people: Vec<String>| -> Result<Vec<String>, String> {
+        let one = |who: String| {
+            let named = known.iter().filter(|p| p.name.as_ref() == Some(&who));
+            match named.collect::<Vec<_>>()[..] {
+                [one] => Ok(one.in_groups().unwrap_or(&who).to_string()),
+                _ => the_way(&known, &who),
+            }
+        };
+        people.into_iter().map(one).collect()
+    };
+    let ok = serde_json::json!({ "ok": true });
+    match cmd.sub.unwrap_or(GroupsSub::List) {
+        GroupsSub::List if json => print_json(&all),
+        GroupsSub::List => {
+            all.iter().for_each(|g| print!("{}", format_group(g)));
+            if all.is_empty() {
+                println!("No groups. Make one with `fsh groups create <name> <people>`.");
+            }
+            Ok(())
+        }
+        GroupsSub::Create { name, people } => {
+            let new = serde_json::json!({ "name": name, "people": everyone(people)? });
+            let made = say("create", new).await?;
+            print_ok(
+                json,
+                &made,
+                &format!("{name}: everyone in it is asked now."),
+            )
+        }
+        GroupsSub::Add { group, people } => {
+            let add = serde_json::json!({ "group": the(&group)?.to, "add": everyone(people)? });
+            say("change", add).await?;
+            print_ok(json, &ok, &format!("They're asked to join {group} now."))
+        }
+        GroupsSub::Remove { group, people } => {
+            let g = the(&group)?;
+            // Some may not be contacts any more.
+            let one = |who: &String| {
+                let mut them = g.people.iter();
+                let they = them.find(|p| p.to == *who || p.name.as_ref() == Some(who));
+                they.map(|p| p.to.clone())
+                    .ok_or_else(|| format!("{who:?} isn't in {group}"))
+            };
+            let remove: Result<Vec<_>, _> = people.iter().map(one).collect();
+            say(
+                "change",
+                serde_json::json!({ "group": g.to, "remove": remove? }),
+            )
+            .await?;
+            print_ok(json, &ok, &format!("They aren't in {group} any more."))
+        }
+        GroupsSub::Rename { group, name } => {
+            let new = serde_json::json!({ "group": the(&group)?.to, "name": name });
+            say("change", new).await?;
+            print_ok(json, &ok, &format!("{group} is {name} now."))
+        }
+        GroupsSub::Join { group } => {
+            let yes = serde_json::json!({ "group": the(&group)?.to, "yes": true });
+            say("answer", yes).await?;
+            print_ok(json, &ok, &format!("You're in {group}."))
+        }
+        GroupsSub::Leave { group } => {
+            let g = the(&group)?;
+            say("leave", serde_json::json!({ "group": g.to })).await?;
+            let what = match g.owner {
+                Some(_) => format!("You aren't in {group}."),
+                None => format!("{group} is gone, for everyone."),
+            };
+            print_ok(json, &ok, &what)
+        }
     }
 }
 

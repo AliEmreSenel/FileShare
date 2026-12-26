@@ -14,7 +14,7 @@ use fileshare_core::{
     transport::Address,
     wire::Role,
 };
-use fileshare_ipc::{Backend, IpcError, PeersUpdateParams, SendParams, StatusResult};
+use fileshare_ipc::{Backend, Group, IpcError, PeersUpdateParams, SendParams, StatusResult};
 use prefs::GuiPrefs;
 use qr_svg::render_qr_svg;
 use serde::{Deserialize, Serialize};
@@ -341,6 +341,21 @@ impl App {
             modules,
             share: None,
         };
+        if what.to.starts_with(Group::SCHEME) {
+            let sent = Group::send(&*self.backend, what).await;
+            let sent = sent.map_err(|e| e.to_string())?;
+            let failed: Vec<_> = sent.iter().filter_map(|s| s.error.clone()).collect();
+            // Those who are sent it are listed; who isn't would go unnoticed.
+            return match failed.is_empty() {
+                true => Ok(String::new()),
+                false => Err(format!(
+                    "Sent to {} of {}. {}",
+                    sent.len() - failed.len(),
+                    sent.len(),
+                    failed.join(" ")
+                )),
+            };
+        }
         let id = self.backend.send_as(what).await;
         let id = id.map_err(|e| e.to_string())?;
         Ok(id.to_string())

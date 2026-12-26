@@ -124,7 +124,15 @@ fn render_devices(frame: &mut Frame, app: &App, area: Rect) {
             .enumerate()
             .map(|(i, d)| {
                 let selected = i == app.device_idx;
-                let badge = if d.verified {
+                let badge = if let DeviceRowKind::Group { asks } = d.kind {
+                    match asks {
+                        false => Span::raw(""),
+                        true => Span::styled(
+                            "Join? [v] yes  [x] no",
+                            Style::default().fg(Color::Yellow),
+                        ),
+                    }
+                } else if d.verified {
                     Span::styled(
                         "✓ Verified",
                         Style::default()
@@ -139,11 +147,12 @@ fn render_devices(frame: &mut Frame, app: &App, area: Rect) {
                 } else {
                     Span::raw("")
                 };
-                let kind = if d.kind == DeviceRowKind::Nearby {
-                    Span::styled(" [Nearby]", Style::default().fg(Color::Blue))
-                } else {
-                    Span::raw("")
+                let kind = match d.kind {
+                    DeviceRowKind::Nearby => " [Nearby]",
+                    DeviceRowKind::Group { .. } => " [Group]",
+                    DeviceRowKind::Contact => "",
                 };
+                let kind = Span::styled(kind, Style::default().fg(Color::Blue));
                 let label = d.name.as_deref().unwrap_or("<unnamed>");
                 let line1 = Line::from(vec![
                     Span::styled(
@@ -651,7 +660,11 @@ fn render_send_modal(frame: &mut Frame, app: &App, s: &SendFlowState) {
                 } else {
                     "  "
                 };
-                let badge = if d.verified { "✓" } else { "?" };
+                let badge = match d.kind {
+                    DeviceRowKind::Group { .. } => "group",
+                    _ if d.verified => "✓",
+                    _ => "?",
+                };
                 let label = d.name.as_deref().unwrap_or("<unnamed>");
                 let mut item =
                     ListItem::new(format!("{cursor}[{badge}] {label} ({})", d.fingerprint));
@@ -1035,7 +1048,7 @@ fn render_help_modal(frame: &mut Frame) {
         Line::from(Span::styled("FileShare TUI Keybindings", Style::default().add_modifier(Modifier::BOLD))),
         Line::from(""),
         Line::from("Global:   Tab switch pane | s Send | c Code/QR | L Relays | I Identities | R Refresh | ? Help | q Quit"),
-        Line::from("Devices:  j/k Navigate | v Verify/Unverify | A Toggle auto-accept | s Send to peer"),
+        Line::from("Devices:  j/k Navigate | v Verify/Unverify | A Toggle auto-accept | s Send | v/x Join a group or not"),
         Line::from("Transfer: j/k Navigate | a Open Offer | x Reject | p Pause | u Resume | r Retry | K Cancel | d Remove"),
         Line::from("Offer:    Space Toggle file | A/N All/None | d Edit dest | Enter/y Accept | x/n Reject"),
         Line::from("Relays:   j/k Navigate | s Star/Unstar | d Discover | r Refresh | Esc Close"),

@@ -243,6 +243,16 @@ fn spawn_event_stream(
                         }
                         _ => {}
                     }
+                    if matches!(ev, Event::Missed | Event::GroupsChanged) {
+                        let all = fileshare_ipc::Group::all(&**service.backend()).await;
+                        let all = all.unwrap_or_default();
+                        let asked = news.asked(&all).into_iter();
+                        for g in asked.filter(|_| service.should_notify_offer()) {
+                            let (title, body) = fileshare_daemon::notify::group_text(g);
+                            let show = app.notification().builder();
+                            let _ = show.title(title).body(body).show();
+                        }
+                    }
 
                     #[cfg(not(any(target_os = "ios", target_os = "android")))]
                     if let Some(ref item) = tray_status {

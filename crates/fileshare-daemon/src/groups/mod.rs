@@ -192,7 +192,7 @@ impl Groups {
             shares,
             unheard,
         };
-        let to = |id: &str| format!("{}{id}", Group::SCHEME);
+        let to = |id: &TransferId| format!("{}{id}", Group::SCHEME);
         let own = book.own.iter().map(|g| Group {
             to: to(&g.id),
             name: g.name.clone(),
@@ -296,7 +296,10 @@ fn wrong(what: &str) -> IpcError {
 #[async_trait]
 impl MethodHandler for Groups {
     async fn call(&self, method: &str, p: Value) -> Result<Value> {
-        let id = |group: &str| group.trim_start_matches(Group::SCHEME).to_string();
+        let id = |group: &str| {
+            let id = group.trim_start_matches(Group::SCHEME).parse();
+            id.map_err(|_| wrong("There's no such group."))
+        };
         let now = now_secs();
         match method {
             "groups.list" => return Ok(serde_json::to_value(self.list())?),
@@ -307,11 +310,11 @@ impl MethodHandler for Groups {
                 named(&name)?;
                 let backend = self.backend.get().and_then(|b| b.upgrade());
                 let me = backend.ok_or(IpcError::Closed)?.status().await?.peer_id;
-                let id = TransferId::random().to_string();
+                let id = TransferId::random();
                 let made = self.change(|book| {
                     let was = book.clone();
-                    book.make(id.clone(), me, &name);
-                    let room = book.change(&id, None, people, &[], now);
+                    book.make(id, me, &name);
+                    let room = book.change(id, None, people, &[], now);
                     if !room {
                         *book = was;
                     }
@@ -324,26 +327,27 @@ impl MethodHandler for Groups {
             }
             "groups.change" => {
                 let c: Change = params(p)?;
-                let (id, add) = (id(&c.group), self.reached(&c.add)?);
+                let (id, add) = (id(&c.group)?, self.reached(&c.add)?);
                 c.name.as_deref().map_or(Ok(()), named)?;
                 let own = |book: &Book| book.own.iter().any(|g| g.id == id);
                 if !own(&self.book.lock().unwrap()) {
                     return Err(wrong("Only who made a group can change it."));
                 }
                 let name = c.name.as_deref();
-                if !self.change(|book| book.change(&id, name, add, &c.remove, now))? {
+                if !self.change(|book| book.change(id, name, add, &c.remove, now))? {
                     return Err(full());
                 }
             }
             "groups.answer" => {
                 let Answer { group, yes } = params(p)?;
-                self.change(|book| book.answer(&id(&group), yes, now))?;
+                let id = id(&group)?;
+                self.change(|book| book.answer(id, yes, now))?;
             }
             "groups.leave" => {
-                let id = id(&params::<Leave>(p)?.group);
+                let id = id(&params::<Leave>(p)?.group)?;
                 self.change(|book| {
-                    book.answer(&id, false, now);
-                    book.end(&id, now);
+                    book.answer(id, false, now);
+                    book.end(id, now);
                 })?;
             }
             other => {

@@ -9,7 +9,7 @@ use fileshare_core::{
     wire::Role,
     Identity,
 };
-use fileshare_ipc::StatusResult;
+use fileshare_ipc::{Group, StatusResult};
 use fileshare_tui::{
     app::{Action, App, CodePairState, CodeTab, Modal, OfferModalState, Pane, SpeedStats},
     ui::render,
@@ -139,6 +139,7 @@ fn renders_dashboard_with_devices_transfers_speed_eta_and_paths() {
             handle: None,
             addresses: vec![Address::new("tcp://10.0.0.9:7000").unwrap()],
         }],
+        vec![],
     );
 
     let mut t1 = sample_transfer(alice, me, Status::Active, false);
@@ -238,7 +239,32 @@ fn renders_send_flow_and_code_pair_modals() {
             ..PeerEntry::default()
         }],
         vec![],
+        vec![Group {
+            to: "group://g".into(),
+            name: "Trip".into(),
+            me: alice,
+            owner: None,
+            asks: true,
+            people: vec![],
+        }],
     );
+
+    // A group is one of them: it can be joined, and sent to.
+    let press = |app: &mut App, key| app.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+    press(&mut app, KeyCode::Down);
+    let joins = Action::AnswerGroup {
+        group: "group://g".into(),
+        yes: true,
+    };
+    assert_eq!(press(&mut app, KeyCode::Char('v')), joins);
+    press(&mut app, KeyCode::Char('s'));
+    let to = match &app.modal {
+        Some(Modal::Send(flow)) => flow.manual_target.clone(),
+        _ => panic!("nothing's sent"),
+    };
+    assert_eq!(to, "group://g");
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Up);
 
     // Open Send flow with `s` while focused on Devices pane.
     app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));

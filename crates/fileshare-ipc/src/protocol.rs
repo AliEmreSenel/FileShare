@@ -440,6 +440,14 @@ impl Known {
         leads.max_by_key(|(_, w)| w.to.len())
     }
 
+    /// What someone's in a group as: only a FileShare device can pass on what
+    /// it's sent.
+    pub fn in_groups(&self) -> Option<&str> {
+        let device = |w: &&Way| w.to.parse::<PeerId>().is_ok();
+        let way = self.ways.iter().find(device).or(self.ways.first());
+        way.map(|w| w.to.as_str())
+    }
+
     /// Whether what's sent from there is taken without asking.
     pub fn taken(all: &[Self], at: &str) -> bool {
         Self::at(all, at).is_some_and(|(they, way)| they.accepts && way.sure)

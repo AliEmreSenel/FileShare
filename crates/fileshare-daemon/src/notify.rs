@@ -12,6 +12,7 @@ use fileshare_core::{
     store::Status,
     wire::Role,
 };
+use fileshare_ipc::Group;
 use std::collections::{HashMap, HashSet};
 
 /// Title and body of an offer's notification.
@@ -19,6 +20,19 @@ pub fn offer_text(t: &TransferSummary) -> (String, String) {
     (
         format!("{} wants to send you files", capital(who(t), t)),
         format!("{} · {}", what(t), human_bytes(t.bytes_total)),
+    )
+}
+
+/// Title and body of the question whether to be in a group.
+pub fn group_text(g: &Group) -> (String, String) {
+    let who = g.owner.as_ref().and_then(|p| p.name.as_deref());
+    (
+        format!(
+            "{} invites you to {}",
+            who.map_or("Someone".into(), apart),
+            apart(&g.name)
+        ),
+        "What's sent to the group arrives faster: everyone in it passes it on.".into(),
     )
 }
 
@@ -74,6 +88,8 @@ pub fn waits_text(t: &TransferSummary, why: &str) -> (String, String) {
 pub struct News {
     seen: HashMap<TransferId, Seen>,
     begun: bool,
+    /// Groups the user was asked about, once that's known.
+    asked: Option<HashSet<String>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -109,6 +125,16 @@ impl News {
             })
         });
         new.collect()
+    }
+
+    /// Which of these the user hasn't been told yet that they're asked about.
+    pub fn asked<'a>(&mut self, all: &'a [Group]) -> Vec<&'a Group> {
+        let asks = all.iter().filter(|g| g.asks);
+        let now: HashSet<_> = asks.clone().map(|g| g.to.clone()).collect();
+        let was = self.asked.replace(now);
+        was.map_or(Vec::new(), |was| {
+            asks.filter(|g| !was.contains(&g.to)).collect()
+        })
     }
 
     /// Title and body, if there's something new.
@@ -202,14 +228,14 @@ pub use linux::{run, Show};
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{human_bytes, offer_text, outcome_text, waits_text, what, who};
+    use super::{group_text, human_bytes, offer_text, outcome_text, waits_text, what, who};
     use fileshare_core::{
         engine::{Event, TransferSummary},
         manifest::TransferId,
         store::Status,
         wire::Role,
     };
-    use fileshare_ipc::Backend;
+    use fileshare_ipc::{Backend, Group};
     use futures::StreamExt;
     use std::{
         collections::{HashMap, HashSet},
@@ -230,6 +256,9 @@ mod linux {
     const CANCEL: &str = "cancel";
     const OPEN: &str = "open";
     const REVEAL: &str = "show";
+    /// These are about a group.
+    const JOIN: &str = "join";
+    const LEAVE: &str = "leave";
     /// The key of a click on the notification itself.
     const CLICK: &str = "default";
 
@@ -307,8 +336,10 @@ mod linux {
             markup: None,
             live: HashMap::new(),
             results: HashMap::new(),
+            groups: HashMap::new(),
         };
         cards.catch_up(show()).await;
+        cards.ask(show()).await;
         loop {
             tokio::select! {
                 _ = shut.changed() => break,
@@ -318,6 +349,8 @@ mod linux {
                     if owner.is_some() {
                         cards.markup = None;
                         cards.show_again(show()).await;
+                        cards.groups.clear();
+                        cards.ask(show()).await;
                     }
                 }
                 Some(signal) = signals.next() => {
@@ -347,15 +380,20 @@ mod linux {
                     Some(Event::TransferRemoved { id, .. }) => {
                         cards.close(&id).await;
                     }
-                    Some(Event::Missed) => cards.catch_up(show()).await,
+                    Some(Event::Missed) => {
+                        cards.catch_up(show()).await;
+                        cards.ask(show()).await;
+                    }
+                    Some(Event::GroupsChanged) => cards.ask(show()).await,
                     Some(_) => {}
                     None => break,
                 },
             }
         }
         // Nobody would answer the buttons any more.
-        for card in cards.live.values().filter(|c| c.number != 0) {
-            let _ = cards.server.close_notification(card.number).await;
+        let live = cards.live.values().map(|c| c.number);
+        for number in live.chain(cards.groups.into_values()).filter(|n| *n != 0) {
+            let _ = cards.server.close_notification(number).await;
         }
         Ok(())
     }
@@ -401,6 +439,8 @@ mod linux {
         /// Notifications of finished transfers still around, for their
         /// buttons.
         results: HashMap<TransferId, u32>,
+        /// Of groups the user is asked to be in.
+        groups: HashMap<TransferId, u32>,
     }
 
     impl Cards {
@@ -421,6 +461,37 @@ mod linux {
                 .collect();
             for id in gone {
                 self.close(&id).await;
+            }
+        }
+
+        /// Ask about groups, once each, and no more about those that were
+        /// answered.
+        async fn ask(&mut self, on: Show) {
+            let Ok(all) = Group::all(&*self.backend).await else {
+                return;
+            };
+            let id = |g: &Group| g.to.strip_prefix(Group::SCHEME)?.parse::<TransferId>().ok();
+            let asks = all.iter().filter(|g| g.asks && on.offers);
+            let asks: HashMap<_, _> = asks.filter_map(|g| Some((id(g)?, g))).collect();
+            for (_, number) in self.groups.extract_if(|id, _| !asks.contains_key(id)) {
+                let _ = self.server.close_notification(number).await;
+            }
+            for (id, g) in asks {
+                if self.groups.contains_key(&id) {
+                    continue;
+                }
+                let (title, body) = group_text(g);
+                let notice = Notice {
+                    title,
+                    body,
+                    buttons: vec![(JOIN, "Join"), (LEAVE, "No, thanks")],
+                    percent: None,
+                    stay: true,
+                };
+                match self.show(0, Some(&id), &notice).await {
+                    Ok(number) => _ = self.groups.insert(id, number),
+                    Err(e) => tracing::debug!("cannot show a notification: {e}"),
+                }
             }
         }
 
@@ -636,7 +707,8 @@ mod linux {
         fn pressed(&mut self, number: u32, key: &str) {
             if key == CLICK {
                 let shown = self.live.iter().map(|(id, c)| (id, c.number));
-                let mut shown = shown.chain(self.results.iter().map(|(id, n)| (id, *n)));
+                let shown = shown.chain(self.results.iter().map(|(id, n)| (id, *n)));
+                let mut shown = shown.chain(self.groups.iter().map(|(id, n)| (id, *n)));
                 if let Some((id, _)) = shown.find(|(_, n)| *n == number) {
                     tokio::spawn(launch(format!("fileshare://offer/{id}").into()));
                 }
@@ -649,6 +721,17 @@ mod linux {
                 return;
             };
             let backend = self.backend.clone();
+            if self.groups.get(&id) == Some(&number) && (verb == JOIN || verb == LEAVE) {
+                let answer = serde_json::json!({
+                    "group": format!("{}{id}", Group::SCHEME),
+                    "yes": verb == JOIN,
+                });
+                self.act("The group can't be answered", async move {
+                    let done = backend.call_ext("groups.answer", answer).await;
+                    done.map(drop).map_err(|e| e.to_string())
+                });
+                return;
+            }
             if self.results.get(&id) == Some(&number) {
                 let bus = self.bus.clone();
                 let reveal = verb == REVEAL;

@@ -5,7 +5,7 @@
 //! the other one has heard it, so whatever's lost, and whoever was away, in the
 //! end it's the same for both.
 
-use fileshare_core::PeerId;
+use fileshare_core::{manifest::TransferId, PeerId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -24,7 +24,7 @@ const LONG: u64 = 30 * 24 * 3600;
 pub(super) enum Note {
     /// Its maker: this is how it is.
     Is {
-        id: String,
+        id: TransferId,
         name: String,
         /// Greater with each change.
         seq: u64,
@@ -36,11 +36,11 @@ pub(super) enum Note {
         yes: Option<bool>,
     },
     /// Its maker: since this change you aren't in it, or there's no such group.
-    Not { id: String, seq: Option<u64> },
+    Not { id: TransferId, seq: Option<u64> },
     /// To its maker: I know of this change, and want to be in it, or don't. Or
     /// the user wasn't there yet.
     Said {
-        id: String,
+        id: TransferId,
         seq: u64,
         asked: u64,
         /// Greater with each answer, and which of them you've heard.
@@ -51,7 +51,7 @@ pub(super) enum Note {
         name: Option<String>,
     },
     /// To its maker: I know that I'm not in it, since then.
-    Bye { id: String, seq: Option<u64> },
+    Bye { id: TransferId, seq: Option<u64> },
 }
 
 /// Someone in a group of this device's user.
@@ -76,7 +76,7 @@ pub(super) struct Member {
 /// A group of this device's user.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) struct Own {
-    pub id: String,
+    pub id: TransferId,
     pub me: PeerId,
     pub name: String,
     seq: u64,
@@ -86,7 +86,7 @@ pub(super) struct Own {
 /// Someone else's.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) struct Theirs {
-    pub id: String,
+    pub id: TransferId,
     pub me: PeerId,
     pub owner: PeerId,
     pub name: String,
@@ -105,7 +105,7 @@ pub(super) struct Theirs {
 /// Someone who isn't in a group any more, and doesn't know.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct Gone {
-    id: String,
+    id: TransferId,
     me: PeerId,
     who: PeerId,
     seq: u64,
@@ -149,7 +149,7 @@ impl Own {
     fn is(&self, to: &Member) -> Note {
         let agreed = self.people.iter().filter(|p| p.yes == Some(true));
         Note::Is {
-            id: self.id.clone(),
+            id: self.id,
             name: self.name.clone(),
             seq: self.seq,
             people: agreed
@@ -165,7 +165,7 @@ impl Own {
 impl Theirs {
     fn said(&self) -> Note {
         Note::Said {
-            id: self.id.clone(),
+            id: self.id,
             seq: self.seq,
             asked: self.asked,
             n: self.n,
@@ -183,7 +183,7 @@ impl Theirs {
 impl Gone {
     fn not(&self) -> Note {
         Note::Not {
-            id: self.id.clone(),
+            id: self.id,
             seq: Some(self.seq),
         }
     }
@@ -270,10 +270,7 @@ impl Book {
                 yes,
                 name,
             } => {
-                let no = |seq| {
-                    let id = id.clone();
-                    Some(Note::Not { id, seq })
-                };
+                let no = |seq| Some(Note::Not { id, seq });
                 let Some(g) = self.own.iter_mut().find(|g| g.id == id && g.me == me) else {
                     return no(None);
                 };
@@ -360,7 +357,7 @@ impl Book {
         own.chain(theirs).collect()
     }
 
-    pub fn make(&mut self, id: String, me: PeerId, name: &str) {
+    pub fn make(&mut self, id: TransferId, me: PeerId, name: &str) {
         self.own.push(Own {
             id,
             me,
@@ -373,7 +370,7 @@ impl Book {
     /// Whether there's room for all of them.
     pub fn change(
         &mut self,
-        id: &str,
+        id: TransferId,
         name: Option<&str>,
         add: Vec<String>,
         remove: &[String],
@@ -408,10 +405,10 @@ impl Book {
         true
     }
 
-    fn leave_out(&mut self, id: &str, me: PeerId, seq: u64, people: Vec<Member>, at: u64) {
+    fn leave_out(&mut self, id: TransferId, me: PeerId, seq: u64, people: Vec<Member>, at: u64) {
         let gone = people.iter().filter_map(|p| {
             Some(Gone {
-                id: id.into(),
+                id,
                 me,
                 who: p.peer?,
                 seq,
@@ -422,7 +419,7 @@ impl Book {
     }
 
     /// The user wants to be in it, or doesn't.
-    pub fn answer(&mut self, id: &str, yes: bool, now: u64) {
+    pub fn answer(&mut self, id: TransferId, yes: bool, now: u64) {
         let g = self.theirs.iter_mut().find(|g| g.id == id);
         if let Some(g) = g.filter(|g| g.yes != Some(yes)) {
             (g.yes, g.n, g.at) = (Some(yes), g.n + 1, now);
@@ -430,7 +427,7 @@ impl Book {
     }
 
     /// There's no such group any more.
-    pub fn end(&mut self, id: &str, now: u64) {
+    pub fn end(&mut self, id: TransferId, now: u64) {
         if let Some(at) = self.own.iter().position(|g| g.id == id) {
             let g = self.own.remove(at);
             self.leave_out(id, g.me, g.seq + 1, g.people, now);
@@ -466,6 +463,7 @@ mod tests {
     };
 
     const N: usize = 3;
+    const G: TransferId = TransferId([1; 16]);
     fn key(i: usize) -> PeerId {
         static ALL: LazyLock<[PeerId; N]> =
             LazyLock::new(|| [1, 2, 3].map(|n| Identity::from_seed([n; 32]).peer_id()));
@@ -520,15 +518,15 @@ mod tests {
             };
             for i in 1..self.books.len() {
                 let who = vec![key(i).to_string()];
-                then(&|w| assert!(w.books[0].change("g", None, who.clone(), &[], 0) || w.none()));
-                then(&|w| assert!(w.books[0].change("g", None, vec![], &who, 0) || w.none()));
+                then(&|w| assert!(w.books[0].change(G, None, who.clone(), &[], 0) || w.none()));
+                then(&|w| assert!(w.books[0].change(G, None, vec![], &who, 0) || w.none()));
                 for yes in [true, false] {
-                    then(&|w| w.books[i].answer("g", yes, 0));
+                    then(&|w| w.books[i].answer(G, yes, 0));
                 }
                 // It lost everything.
                 then(&|w| (w.books[i], w.odd) = (Book::default(), true));
             }
-            then(&|w| w.books[0].end("g", 0));
+            then(&|w| w.books[0].end(G, 0));
             all
         }
 
@@ -597,7 +595,7 @@ mod tests {
                 left,
                 odd: false,
             };
-            first.books[0].make("g".into(), key(0), "G");
+            first.books[0].make(G, key(0), "G");
             let mut seen = HashSet::from([first.clone()]);
             let mut next = VecDeque::from([first]);
             while let Some(w) = next.pop_front() {
@@ -639,7 +637,7 @@ mod tests {
         let mut book = Book::default();
         for n in 0..500u32 {
             let is = Note::Is {
-                id: n.to_string(),
+                id: TransferId([n as u8, (n >> 8) as u8].repeat(8).try_into().unwrap()),
                 name: "\u{1f600}\n".repeat(500),
                 seq: 1,
                 people: Vec::new(),

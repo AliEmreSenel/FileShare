@@ -6,7 +6,7 @@ use crossterm::{
 };
 use fileshare_cli::session::connect_or_embedded;
 use fileshare_core::engine::Event;
-use fileshare_ipc::{Backend, Known, PeersUpdateParams};
+use fileshare_ipc::{Backend, Group, Known, PeersUpdateParams, SendParams};
 use fileshare_tui::{
     app::{Action, App, Modal},
     ui::render,
@@ -128,7 +128,8 @@ async fn refresh_all(app: &mut App, b: &Arc<dyn Backend>) {
     }
     let peers = Known::devices(&**b).await.unwrap_or_default();
     let nearby = b.peers_nearby().await.unwrap_or_default();
-    app.update_peers(peers, nearby);
+    let groups = Group::all(&**b).await.unwrap_or_default();
+    app.update_peers(peers, nearby, groups);
     if let Ok(transfers) = b.transfers_list().await {
         app.update_transfers(transfers);
     }
@@ -194,7 +195,7 @@ async fn run_loop(
             }
             ev = Event::next(&mut ev_rx) => {
                 match ev {
-                    Some(Event::Missed) => stale = true,
+                    Some(Event::Missed | Event::GroupsChanged) => stale = true,
                     Some(ev) => app.on_event(ev),
                     None => return Err("FileShare has ended.".into()),
                 }
@@ -258,6 +259,26 @@ async fn run_loop(
             Action::Send { to, paths, message } => {
                 let (b, done) = (b.clone(), done.clone());
                 tokio::spawn(async move {
+                    if to.starts_with(Group::SCHEME) {
+                        let what = SendParams {
+                            to,
+                            paths,
+                            message,
+                            ..Default::default()
+                        };
+                        let sent = Group::send(&*b, what).await;
+                        let _ = done.send(Box::new(move |app| match sent {
+                            Ok(all) => {
+                                let failed = all.iter().filter_map(|s| s.error.as_ref()).last();
+                                let sent = all.iter().filter(|s| s.id.is_some()).count();
+                                let why = failed.map_or(String::new(), |e| format!(": {e}"));
+                                let said = format!("Offered to {sent} of {}{why}", all.len());
+                                app.set_toast(said, failed.is_some());
+                            }
+                            Err(e) => app.set_toast(format!("Send failed: {e}"), true),
+                        }));
+                        return;
+                    }
                     let sent = b.send(to, paths, message).await;
                     let _ = done.send(Box::new(move |app| match sent {
                         Ok(id) => app.set_toast(format!("Offer sent: {id}"), false),
@@ -290,6 +311,13 @@ async fn run_loop(
                     }
                     Ok(_) => {}
                 }
+            }
+            Action::AnswerGroup { group, yes } => {
+                let answer = serde_json::json!({ "group": group, "yes": yes });
+                if let Err(e) = b.call_ext("groups.answer", answer).await {
+                    app.set_toast(format!("Group answer failed: {e}"), true);
+                }
+                refresh_all(&mut app, &b).await;
             }
             Action::CreateCode => match b.code_create(Some(600)).await {
                 Ok(res) => {

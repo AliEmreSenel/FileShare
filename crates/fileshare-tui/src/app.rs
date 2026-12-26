@@ -8,7 +8,7 @@ use fileshare_core::{
     manifest::{safe_join, TransferId},
     store::{PeerEntry, Status},
 };
-use fileshare_ipc::StatusResult;
+use fileshare_ipc::{Group, GroupPerson, StatusResult};
 use qrcode::{render::unicode, QrCode};
 use std::{
     collections::{HashMap, HashSet},
@@ -272,11 +272,17 @@ pub enum Modal {
 pub enum DeviceRowKind {
     Contact,
     Nearby,
+    /// `asks`: the user hasn't said yet whether to be in it.
+    Group {
+        asks: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
 pub struct DeviceRow {
-    pub peer: PeerId,
+    /// What `send` takes, and the device, if it's one.
+    pub to: String,
+    pub peer: Option<PeerId>,
     pub name: Option<String>,
     pub handle: Option<String>,
     pub fingerprint: String,
@@ -332,6 +338,10 @@ pub enum Action {
     PairCode {
         code: String,
     },
+    AnswerGroup {
+        group: String,
+        yes: bool,
+    },
     LoadMyQr,
     LoadRelays,
     DiscoverRelays,
@@ -358,6 +368,7 @@ pub struct App {
     pub focus: Pane,
     pub peers: Vec<PeerEntry>,
     pub nearby: Vec<PeerRecord>,
+    pub groups: Vec<Group>,
     pub transfers: Vec<TransferSummary>,
     pub speeds: HashMap<TransferId, SpeedStats>,
     pub device_idx: usize,
@@ -376,6 +387,7 @@ impl App {
             focus: Pane::Transfers,
             peers: Vec::new(),
             nearby: Vec::new(),
+            groups: Vec::new(),
             transfers: Vec::new(),
             speeds: HashMap::new(),
             device_idx: 0,
@@ -393,7 +405,8 @@ impl App {
             let Some(peer) = p.peer else { continue };
             seen.insert(peer);
             rows.push(DeviceRow {
-                peer,
+                to: peer.to_string(),
+                peer: Some(peer),
                 name: p.name.clone(),
                 handle: p.handle.clone(),
                 fingerprint: peer.fingerprint(),
@@ -406,7 +419,8 @@ impl App {
         for r in &self.nearby {
             if seen.insert(r.peer) {
                 rows.push(DeviceRow {
-                    peer: r.peer,
+                    to: r.peer.to_string(),
+                    peer: Some(r.peer),
                     name: r.name.clone(),
                     handle: r.handle.clone(),
                     fingerprint: r.peer.fingerprint(),
@@ -417,6 +431,21 @@ impl App {
                 });
             }
         }
+        rows.extend(self.groups.iter().map(|g| {
+            let named = |p: &GroupPerson| p.name.clone().unwrap_or_else(|| "?".into());
+            let people: Vec<_> = g.owner.iter().chain(&g.people).map(named).collect();
+            DeviceRow {
+                to: g.to.clone(),
+                peer: None,
+                name: Some(g.name.clone()),
+                handle: None,
+                fingerprint: people.join(", "),
+                verified: false,
+                auto_accept: false,
+                addresses: Vec::new(),
+                kind: DeviceRowKind::Group { asks: g.asks },
+            }
+        }));
         rows
     }
 
@@ -577,7 +606,7 @@ impl App {
                 let mut flow = SendFlowState::new(cwd);
                 if self.focus == Pane::Devices {
                     if let Some(d) = self.selected_device() {
-                        flow.manual_target = d.peer.to_string();
+                        flow.manual_target = d.to;
                     }
                 }
                 self.modal = Some(Modal::Send(flow));
@@ -627,22 +656,37 @@ impl App {
             }
             // Device actions
             KeyCode::Char('v') if self.focus == Pane::Devices => {
-                if let Some(d) = self.selected_device() {
-                    return Action::ToggleVerify {
-                        peer: d.peer,
+                let Some(d) = self.selected_device() else {
+                    return Action::None;
+                };
+                match (d.peer, d.kind) {
+                    (Some(peer), _) => Action::ToggleVerify {
+                        peer,
                         verified: !d.verified,
-                    };
+                    },
+                    (_, DeviceRowKind::Group { asks: true }) => Action::AnswerGroup {
+                        group: d.to,
+                        yes: true,
+                    },
+                    _ => Action::None,
                 }
-                Action::None
             }
             KeyCode::Char('A') if self.focus == Pane::Devices => {
-                if let Some(d) = self.selected_device() {
-                    return Action::ToggleAutoAccept {
-                        peer: d.peer,
-                        auto_accept: !d.auto_accept,
-                    };
+                let d = self.selected_device();
+                match d.and_then(|d| Some((d.peer?, !d.auto_accept))) {
+                    Some((peer, auto_accept)) => Action::ToggleAutoAccept { peer, auto_accept },
+                    None => Action::None,
                 }
-                Action::None
+            }
+            KeyCode::Char('x') if self.focus == Pane::Devices => {
+                let asks = |d: &DeviceRow| d.kind == DeviceRowKind::Group { asks: true };
+                match self.selected_device().filter(asks) {
+                    Some(d) => Action::AnswerGroup {
+                        group: d.to,
+                        yes: false,
+                    },
+                    None => Action::None,
+                }
             }
             // Transfer actions
             KeyCode::Char('a') | KeyCode::Enter if self.focus == Pane::Transfers => {
@@ -844,7 +888,7 @@ impl App {
                         let target = if !s.manual_target.trim().is_empty() {
                             s.manual_target.trim().to_string()
                         } else if let Some(d) = self.devices().get(s.peer_cursor) {
-                            d.peer.to_string()
+                            d.to.clone()
                         } else {
                             self.set_toast("Select a peer or press 'i' to enter a target", true);
                             self.modal = Some(Modal::Send(s));
@@ -1010,7 +1054,13 @@ impl App {
         }
     }
 
-    pub fn update_peers(&mut self, peers: Vec<PeerEntry>, nearby: Vec<PeerRecord>) {
+    pub fn update_peers(
+        &mut self,
+        peers: Vec<PeerEntry>,
+        nearby: Vec<PeerRecord>,
+        groups: Vec<Group>,
+    ) {
+        self.groups = groups;
         self.peers = peers;
         self.nearby = nearby;
         let len = self.devices().len();
