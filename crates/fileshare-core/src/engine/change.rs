@@ -365,7 +365,7 @@ impl Node {
                 }
                 let peers: Vec<PeerId> = {
                     let mut st = node.inner.st.lock().unwrap();
-                    st.transfers.values_mut().for_each(|t| t.begun.clear());
+                    st.transfers.going_mut().for_each(|t| t.begun.clear());
                     for s in st.sessions.values().flatten() {
                         s.ctl.send(node.hello());
                     }
@@ -468,7 +468,7 @@ impl Node {
         let ours = |t: &&mut super::Transfer| {
             t.rec.peer == peer && t.rec.role == Role::Sender && !t.rec.status.is_terminal()
         };
-        for t in st.transfers.values_mut().filter(ours) {
+        for t in st.transfers.going_mut().filter(ours) {
             t.chain = None;
             if !there || t.rec.modules.is_empty() {
                 continue;
@@ -621,10 +621,11 @@ impl Node {
     /// All files of a transfer arrived: changers may have them now.
     pub(super) fn received(&self, id: &TransferId) {
         let (about, files) = {
-            let st = self.inner.st.lock().unwrap();
-            let Some(t) = st.transfers.get(id) else {
+            let mut st = self.inner.st.lock().unwrap();
+            let Some(t) = st.transfers.get_mut(id) else {
                 return;
             };
+            t.telling = true;
             let finished = t.rec.finished.iter().enumerate();
             let files = finished.filter_map(|(i, p)| Some((i, p.clone()?)));
             let (at, files): (Vec<usize>, Vec<PathBuf>) = files.unzip();
@@ -644,6 +645,9 @@ impl Node {
                         tracing::warn!("{}: {e}", k.name());
                     }
                 }
+            }
+            if let Some(t) = node.inner.st.lock().unwrap().transfers.get_mut(&about.id) {
+                t.telling = false;
             }
             let (now, problems) = node.inner.changers.after(&about, files.clone()).await;
             for message in problems {

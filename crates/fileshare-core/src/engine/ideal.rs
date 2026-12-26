@@ -1854,8 +1854,12 @@ fn dying_before_the_offer() {
         assert!(store.load_pending_sends().unwrap().is_empty());
         let mut st = node.inner.st.lock().unwrap();
         // The one of this world, and this one unless nothing was saved of it.
-        assert_eq!(st.transfers.len(), 1 + usize::from(dies > 1), "{dies}");
-        for t in st.transfers.values_mut() {
+        assert_eq!(
+            st.transfers.values().count(),
+            1 + usize::from(dies > 1),
+            "{dies}"
+        );
+        for t in st.transfers.going_mut() {
             assert_eq!(t.rec.status, Status::Offered);
             assert_eq!(t.sender_hashes(0, &store).unwrap().len(), 2, "{dies}");
         }

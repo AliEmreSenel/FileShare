@@ -229,7 +229,7 @@ impl State {
     fn parts_due(&mut self) -> (Vec<PendingSend>, Vec<TransferId>) {
         let ours = self
             .transfers
-            .values()
+            .going()
             .filter(|t| t.rec.role == Role::Sender);
         let due = ours.filter(|t| matches!(t.rec.status, Status::Active | Status::PartDone));
         let due: Vec<_> = due
@@ -545,7 +545,7 @@ impl Shown {
 }
 
 /// Of the parts, only the last one that was offered is needed.
-pub(super) fn latest(all: &mut HashMap<TransferId, Transfer>) -> Vec<TransferId> {
+pub(super) fn latest(all: &mut Transfers) -> Vec<TransferId> {
     let before = |t: &Transfer| t.manifest.part.as_ref()?.before();
     let mut over: Vec<_> = all.values().filter_map(before).collect();
     over.retain(|id| all.remove(id).is_some());

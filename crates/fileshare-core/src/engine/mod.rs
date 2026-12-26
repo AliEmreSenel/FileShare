@@ -18,6 +18,7 @@
 //!   honoured by both ends and remembered across reconnects.
 
 pub mod activity;
+mod all;
 pub mod change;
 pub mod events;
 mod fsio;
@@ -36,6 +37,7 @@ pub use events::{
 };
 
 use self::activity::{meter, Io};
+use self::all::Transfers;
 use self::change::{About, Changer, Changers, Piece, Zstd, MAX_PACKED, ZSTD};
 
 use self::limits::{tightest, Bucket};
@@ -339,6 +341,7 @@ impl NodeBuilder {
         }
         let mut shown = Shown::default();
         state.transfers.values().for_each(|t| shown.add(t));
+        state.transfers.sort();
         let inner = Arc::new_cyclic(|inner: &Weak<Inner>| Inner {
             signals: Arc::new(Signals::new({
                 let inner = inner.clone();
@@ -457,7 +460,7 @@ const CODE_MAX_FAILURES: u32 = 3;
 
 #[derive(Default)]
 struct State {
-    transfers: HashMap<TransferId, Transfer>,
+    transfers: Transfers,
     /// Ended, by connected peer, and not among the `transfers`: an offer of
     /// one may still be on its way over a slower connection.
     over: HashMap<PeerId, VecDeque<TransferId>>,
@@ -598,7 +601,7 @@ impl State {
     /// would only drain batteries.
     fn more_paths(&mut self, me: PeerId, now: Instant, cfg: &NodeConfig) -> Vec<PeerId> {
         let mut busy: HashMap<PeerId, bool> = HashMap::new();
-        for t in self.transfers.values() {
+        for t in self.transfers.going() {
             if !t.rec.status.is_terminal() {
                 let moving = t.rec.status == Status::Active && !t.local_paused();
                 *busy.entry(t.rec.peer).or_default() |= moving && !t.rec.paused_remote;
@@ -641,7 +644,7 @@ impl State {
     /// silent, while another delivers, are up for asking again.
     fn lanes(&mut self, p: &PeerId, sessions: &[Sess], now: Instant) -> Vec<Lane> {
         let mut load: HashMap<u64, (usize, u64)> = HashMap::new();
-        let ours = || self.transfers.values().filter(|t| t.rec.peer == *p);
+        let ours = || self.transfers.going().filter(|t| t.rec.peer == *p);
         for c in ours().flat_map(|t| t.inflight.values()) {
             let l = load.entry(c.sess).or_default();
             l.0 += 1;
@@ -661,7 +664,7 @@ impl State {
             let mut speed = s.speed.lock().unwrap();
             speed.bench(now);
             *l = Lane::new(s.id, &speed, now, 0, 0);
-            for t in self.transfers.values_mut().filter(|t| t.rec.peer == *p) {
+            for t in self.transfers.going_mut().filter(|t| t.rec.peer == *p) {
                 t.inflight.retain(|_, c| c.sess != s.id);
             }
         }
@@ -714,7 +717,7 @@ impl State {
             return true;
         }
         let wants = |p: &PeerId| {
-            let mut theirs = self.transfers.values().filter(|t| t.rec.peer == *p);
+            let mut theirs = self.transfers.going().filter(|t| t.rec.peer == *p);
             theirs.any(|t| !t.rec.status.is_terminal())
         };
         let idle = strangers.iter().filter(|(p, _)| !wants(p));
@@ -737,7 +740,7 @@ impl State {
     }
     /// Say on a connection where we are with each transfer.
     fn greet(&self, p: &PeerId, ctl: &Ctl) {
-        let ours = self.transfers.values().filter(|t| t.rec.peer == *p);
+        let ours = self.transfers.going().filter(|t| t.rec.peer == *p);
         for m in ours.flat_map(|t| t.on_session_up()) {
             ctl.send(m);
         }
@@ -748,7 +751,7 @@ impl State {
         if !feats.has(FEAT_KNOWN) {
             return;
         }
-        for t in self.transfers.values().filter(|t| t.rec.peer == *p) {
+        for t in self.transfers.going().filter(|t| t.rec.peer == *p) {
             let mut said = match t.rec.notify_pending {
                 true => t.last_word(feats),
                 false => Vec::new(),
@@ -918,7 +921,7 @@ impl Node {
     pub fn shutdown(&self) {
         let _ = self.inner.shutdown.send(true);
         let mut st = self.inner.st.lock().unwrap();
-        for t in st.transfers.values_mut() {
+        for t in st.transfers.going_mut() {
             t.maybe_flush(true, self.inner.store.as_ref());
         }
         for ss in st.sessions.values() {
@@ -1916,7 +1919,7 @@ impl Node {
             }
         }
         // Requests outstanding on the dead session are re-issued at once.
-        for t in st.transfers.values_mut().filter(|t| t.rec.peer == peer) {
+        for t in st.transfers.going_mut().filter(|t| t.rec.peer == peer) {
             t.inflight.retain(|_, c| c.sess != sid);
             t.hash_inflight.retain(|_, (_, s, _)| *s != sid);
         }
@@ -2607,7 +2610,7 @@ impl Node {
             return Vec::new();
         }
         let store = self.inner.store.as_ref();
-        let waits = st.transfers.values_mut().filter(|t| {
+        let waits = st.transfers.going_mut().filter(|t| {
             let sends = t.rec.role == Role::Sender && t.rec.status == Status::Active;
             sends && t.rec.paused_local && t.rec.paused_reason.is_some()
         });
@@ -2928,7 +2931,8 @@ impl Node {
     fn on_have(&self, ctx: &SessCtx, id: TransferId, file: u32, ranges: Vec<ChunkRange>) {
         let progress = self.with_transfer(&ctx.peer, &id, |st, id| {
             let t = st.transfers.get_mut(&id).unwrap();
-            if t.rec.role != Role::Sender || (file as usize) >= t.manifest.files.len() {
+            let ours = t.rec.role == Role::Sender && !t.rec.status.is_final();
+            if !ours || (file as usize) >= t.manifest.files.len() {
                 return None;
             }
             t.ensure_sender_meta(file, self.inner.store.as_ref());
@@ -3104,11 +3108,11 @@ impl Node {
     /// The peer knows how one ended.
     fn on_told(&self, ctx: &SessCtx, n: u64) {
         let mut st = self.inner.st.lock().unwrap();
-        let mut owed = st
-            .transfers
-            .values()
-            .filter(|t| t.rec.peer == ctx.peer && t.rec.notify_pending);
-        if let Some(id) = owed.find(|t| t.told_ping() == n).map(|t| t.rec.id) {
+        let owed = |t: &&Transfer| t.rec.peer == ctx.peer && t.rec.notify_pending;
+        let mut owed = st.transfers.going().filter(owed);
+        let it = owed.find(|t| t.told_ping() == n).map(|t| t.rec.id);
+        drop(owed);
+        if let Some(id) = it {
             self.told(&mut st, &id);
         }
     }
@@ -3240,7 +3244,7 @@ impl Node {
                 if sessions.is_empty() {
                     return;
                 }
-                let going = st.transfers.values().filter(|t| {
+                let going = st.transfers.going().filter(|t| {
                     t.rec.peer == *peer
                         && t.rec.role == Role::Receiver
                         && t.rec.status == Status::Active
@@ -3258,7 +3262,7 @@ impl Node {
                 let now = Instant::now();
                 let st = &mut *st;
                 let mut lanes = st.lanes(peer, &sessions, now);
-                let asked = st.transfers.values().filter(|t| t.rec.peer == *peer);
+                let asked = st.transfers.going().filter(|t| t.rec.peer == *peer);
                 let asked = asked.flat_map(|t| t.hash_inflight.values());
                 let mut room = MAX_ASKED.saturating_sub(asked.map(|(.., size)| size).sum());
                 for (_, id) in ids {
@@ -3454,7 +3458,7 @@ impl Node {
                 .map(|(id, _)| *id)
                 .chain(
                     st.transfers
-                        .values()
+                        .going()
                         .filter(|t| !t.checking.is_empty())
                         .map(|t| t.rec.id),
                 )
@@ -3481,7 +3485,7 @@ impl Node {
             for s in st.sessions.values().flatten() {
                 s.speed.lock().unwrap().look(now);
             }
-            for t in st.transfers.values_mut() {
+            for t in st.transfers.going_mut() {
                 // A download held back by a speed limit asks for more as its
                 // allowance comes back.
                 let limited = node_limit
@@ -3532,7 +3536,7 @@ impl Node {
             // Tell senders which chunks arrived (peers that understand it).
             for t in st
                 .transfers
-                .values_mut()
+                .going_mut()
                 .filter(|t| !t.unreported.is_empty())
             {
                 let sessions = st
@@ -3553,7 +3557,7 @@ impl Node {
                 }
             }
             let mut reassert = Vec::new();
-            for t in st.transfers.values_mut() {
+            for t in st.transfers.going_mut() {
                 if !t.rec.status.is_terminal() && t.pause_reassert.is_some_and(|at| at <= now) {
                     t.pause_reassert = Some(now + self.inner.cfg.keepalive);
                     reassert.push((t.rec.peer, t.rec.id, t.pause_why()));
@@ -3564,7 +3568,7 @@ impl Node {
             }
             let wanted: HashSet<PeerId> = st
                 .transfers
-                .values()
+                .going()
                 .filter(|t| t.wants_connection())
                 .map(|t| t.rec.peer)
                 .collect();
@@ -3579,6 +3583,7 @@ impl Node {
                 }
             }
             to_widen = st.more_paths(self.peer_id(), now, &self.inner.cfg);
+            st.transfers.sort();
         }
         for (id, more) in more {
             self.emit_progress(id, more);
@@ -3635,7 +3640,7 @@ impl Node {
     /// Persist all dirty progress (called on shutdown and periodically).
     pub fn flush_all(&self) {
         let mut st = self.inner.st.lock().unwrap();
-        for t in st.transfers.values_mut() {
+        for t in st.transfers.going_mut() {
             t.maybe_flush(true, self.inner.store.as_ref());
         }
     }
@@ -4604,7 +4609,7 @@ impl Node {
             let mut st = self.inner.st.lock().unwrap();
             let st = &mut *st;
             let mut msgs = Vec::new();
-            for t in st.transfers.values_mut() {
+            for t in st.transfers.going_mut() {
                 let hold = holding && !t.rec.allow_metered && !t.rec.status.is_terminal();
                 if hold == t.held {
                     continue;
@@ -4677,7 +4682,7 @@ impl Node {
         let jobs: Vec<Job> = {
             let mut st = self.inner.st.lock().unwrap();
             let mut jobs = Vec::new();
-            for t in st.transfers.values_mut() {
+            for t in st.transfers.going_mut() {
                 if t.rec.role == Role::Receiver && t.rec.status == Status::Active {
                     open.push(t.rec.id);
                 }
@@ -5482,6 +5487,8 @@ struct Transfer {
     unread: Vec<(u32, u64)>,
     /// Sender: the folder all files are in, once that's asked for.
     place: Option<PathBuf>,
+    /// Receiver: modules are being told what came.
+    telling: bool,
 }
 
 /// Adaptive compression for one file: a file that keeps failing to shrink
@@ -5586,6 +5593,7 @@ impl Transfer {
             walk: None,
             unread: Vec::new(),
             place: None,
+            telling: false,
         }
     }
 
@@ -5621,7 +5629,9 @@ impl Transfer {
                     t.touch(store);
                 }
             }
-            t.init_receiver(store);
+            if !t.rec.status.is_final() {
+                t.init_receiver(store);
+            }
             if open {
                 // Chunks stored before the restart are checked again before
                 // their file is finalised (see `Node::recheck`).
@@ -5648,6 +5658,31 @@ impl Transfer {
 
     fn is_cdc(&self) -> bool {
         self.manifest.version == PROTOCOL_VERSION_CDC
+    }
+
+    /// Nothing is to be done about it any more.
+    fn is_over(&self) -> bool {
+        self.rec.status.is_final() && !self.rec.notify_pending && !self.telling
+    }
+
+    /// Only what's shown of it is needed from here on.
+    fn let_go(&mut self) {
+        self.hashes = Vec::new();
+        self.chunk_maps = Vec::new();
+        self.files = Vec::new();
+        self.sent = Vec::new();
+        self.acked = Vec::new();
+        self.zstats = Vec::new();
+        self.unreported = Vec::new();
+        self.have_at = HashMap::new();
+        self.inflight = HashMap::new();
+        self.hash_inflight = HashMap::new();
+        self.kept = HashSet::new();
+        self.open = None;
+        self.walk = None;
+        if self.dedup_bytes == 0 {
+            self.deduped = Vec::new();
+        }
     }
 
     fn file_chunk_count(&self, fi: usize) -> Option<u64> {
@@ -6984,7 +7019,7 @@ impl Transfer {
             .sum();
         let chunks: u64 = files
             .iter()
-            .map(|&f| self.file_chunk_count(f as usize).unwrap_or(0))
+            .map(|&f| self.file_chunk_count(f as usize).unwrap_or(1))
             .sum();
         let mut m = TransferMap {
             total_bytes: total,
@@ -7016,13 +7051,17 @@ impl Transfer {
             let bm = self.progress_bitmap(fi);
             let sent = self.sent.get(fi).and_then(|b| b.as_ref());
             let dedup = self.deduped.get(fi).and_then(|b| b.as_ref());
-            let fc = self.file_chunk_count(fi).unwrap_or(0);
-            for i in 0..fc {
-                let Some((rel_off, chunk_len)) = self.chunk_span(fi, i) else {
+            // Nobody may know its chunks: not yet, or not any more.
+            let known = self.file_chunk_count(fi);
+            for i in 0..known.unwrap_or(1) {
+                let span = match known {
+                    Some(_) => self.chunk_span(fi, i).map(|(at, len)| (at, len as u64)),
+                    None => Some((0, size)),
+                };
+                let Some((rel_off, len)) = span else {
                     continue;
                 };
                 let start = off + rel_off;
-                let len = chunk_len as u64;
                 let done = complete || bm.is_some_and(|b| b.get(i));
                 let mut flag = 0;
                 if failed {
