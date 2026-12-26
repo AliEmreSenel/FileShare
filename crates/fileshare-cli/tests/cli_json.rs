@@ -471,7 +471,10 @@ async fn node(dir: &Path, name: &str) -> Node {
     let cfg = NodeConfig::new(dir.join(name), dir.join(name).join("got"));
     let bind = "127.0.0.1:0".parse().unwrap();
     NodeBuilder::new(Identity::generate(), cfg)
-        .transport(Arc::new(TcpTransport { bind }))
+        .transport(Arc::new(TcpTransport {
+            bind,
+            port_in: None,
+        }))
         .start()
         .await
         .unwrap()

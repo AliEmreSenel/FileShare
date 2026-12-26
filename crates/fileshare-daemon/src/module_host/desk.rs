@@ -137,8 +137,7 @@ impl Desk {
             Open::Addresses => {
                 let any = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
                 let all = fileshare_core::transport::tcp::expand_unspecified(any);
-                let all = all.iter().map(SocketAddr::ip);
-                let all: Vec<_> = all.filter(|ip| !ip.is_loopback()).collect();
+                let all: Vec<_> = all.iter().map(SocketAddr::ip).collect();
                 let mut line = or_no!(serde_json::to_vec(&all));
                 line.push(b'\n');
                 yes(&mut stream).await.map_err(gone)?;

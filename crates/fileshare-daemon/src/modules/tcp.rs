@@ -28,7 +28,8 @@ impl Module for Tcp {
         let bind = bind
             .parse()
             .map_err(|e| Error::malformed(format!("invalid transports.tcp_bind {bind:?}: {e}")))?;
-        setup.transport(TcpTransport { bind });
+        let port_in = Some(setup.state_dir.join("tcp-port"));
+        setup.transport(TcpTransport { bind, port_in });
         Ok(())
     }
 }

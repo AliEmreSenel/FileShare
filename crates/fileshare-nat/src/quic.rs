@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -12,7 +12,7 @@ use std::{
 use async_trait::async_trait;
 use fileshare_core::{
     interface::{name_of, route_to, Interface},
-    transport::{Address, Link, LinkInfo, Listener, Transport},
+    transport::{Address, AddressSource, Link, LinkInfo, Listener, Transport},
     Error, Result,
 };
 use quinn::{
@@ -52,9 +52,14 @@ pub struct QuicTransport {
 }
 
 impl QuicTransport {
-    /// Bind one unconnected UDP socket. An IPv6 wildcard bind is dual-stack.
+    /// Bind one unconnected UDP socket. To all addresses there are if it's
+    /// `0.0.0.0`, also those of IPv6.
     pub fn bind(bind: SocketAddr) -> Result<Self> {
-        Self::from_socket(Arc::new(NativeSocket::bind(bind)?))
+        let all = SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), bind.port());
+        let any = bind.ip().is_unspecified();
+        let both = any.then(|| NativeSocket::bind(all).ok()).flatten();
+        let socket = both.map_or_else(|| NativeSocket::bind(bind), Ok)?;
+        Self::from_socket(Arc::new(socket))
     }
 
     /// Construct inside a Tokio runtime, using a real or simulated socket.
@@ -106,18 +111,23 @@ impl Transport for QuicTransport {
         if current.as_ref().is_some_and(|active| !active.is_closed()) {
             return Err(Error::protocol("QUIC listener already active"));
         }
-        let addresses = host_candidates(self.local_addr()?, self.path.hub.dual_stack())?
-            .into_iter()
-            .take(32)
-            .map(|host| Address::new(format!("quic://{}", host.address)))
-            .collect::<Result<_>>()?;
+        let (local, both) = (self.local_addr()?, self.path.hub.dual_stack());
         *current = Some(tx);
         Ok(Box::new(QuicListener {
             rx,
-            addresses,
+            addresses: Arc::new(move || addresses(local, both)),
             _path: self.path.clone(),
         }))
     }
+}
+
+/// Where one that listens there can be reached now.
+fn addresses(local: SocketAddr, both: bool) -> Vec<Address> {
+    let hosts = host_candidates(local, both).unwrap_or_default();
+    let hosts = hosts.iter().take(32).map(|host| host.address);
+    hosts
+        .filter_map(|at| Address::new(format!("quic://{at}")).ok())
+        .collect()
 }
 
 fn target(addr: &Address) -> Result<SocketAddr> {
@@ -130,7 +140,7 @@ fn target(addr: &Address) -> Result<SocketAddr> {
 
 struct QuicListener {
     rx: mpsc::Receiver<Link>,
-    addresses: Vec<Address>,
+    addresses: AddressSource,
     _path: Arc<QuicPath>,
 }
 
@@ -141,7 +151,11 @@ impl Listener for QuicListener {
     }
 
     fn addresses(&self) -> Vec<Address> {
-        self.addresses.clone()
+        (self.addresses)()
+    }
+
+    fn address_source(&self) -> Option<AddressSource> {
+        Some(self.addresses.clone())
     }
 }
 

@@ -292,11 +292,58 @@ impl TransportSet {
 pub mod tcp {
     use super::*;
     use crate::interface::{connect, name_of};
+    use socket2::{Domain, Socket, Type};
+    use std::{
+        io,
+        net::{Ipv6Addr, SocketAddr},
+        path::PathBuf,
+    };
     use tokio::net::{TcpListener, TcpStream};
 
     /// Plain TCP. Encryption is provided by the secure suite above it.
     pub struct TcpTransport {
-        pub bind: std::net::SocketAddr,
+        /// Where to listen: all addresses there are if it's `0.0.0.0`, also
+        /// those of IPv6.
+        pub bind: SocketAddr,
+        /// If any port will do: a file with the one it was the last time. Who
+        /// has saved it may have no other way to learn of a new one.
+        pub port_in: Option<PathBuf>,
+    }
+
+    impl TcpTransport {
+        fn bind(&self) -> io::Result<TcpListener> {
+            let last = self.port_in.as_ref().filter(|_| self.bind.port() == 0);
+            let port = last.and_then(|at| std::fs::read_to_string(at).ok()?.parse().ok());
+            let port = port.unwrap_or(self.bind.port());
+            let listener = listen_at(SocketAddr::new(self.bind.ip(), port));
+            let listener = listener.or_else(|_| listen_at(self.bind))?;
+            if let Some(at) = last {
+                let _ = std::fs::write(at, listener.local_addr()?.port().to_string());
+            }
+            Ok(listener)
+        }
+    }
+
+    fn listen_at(at: SocketAddr) -> io::Result<TcpListener> {
+        let all = SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), at.port());
+        let any = at.ip().is_unspecified();
+        // Some have no IPv6.
+        let both = any.then(|| listener(all).ok()).flatten();
+        both.map_or_else(|| listener(at), Ok)
+    }
+
+    fn listener(at: SocketAddr) -> io::Result<TcpListener> {
+        let socket = Socket::new(Domain::for_address(at), Type::STREAM, None)?;
+        if at.is_ipv6() {
+            socket.set_only_v6(!at.ip().is_unspecified())?;
+        }
+        // Elsewhere that would let others have it at the same time.
+        #[cfg(unix)]
+        socket.set_reuse_address(true)?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&at.into())?;
+        socket.listen(1024)?;
+        TcpListener::from_std(socket.into())
     }
 
     #[async_trait]
@@ -314,8 +361,7 @@ pub mod tcp {
             link(connect(addr.rest(), Some(from)).await?, addr.to_string())
         }
         async fn listen(&self) -> Result<Box<dyn Listener>> {
-            let l = TcpListener::bind(self.bind).await?;
-            Ok(Box::new(TcpL(l)))
+            Ok(Box::new(TcpL(self.bind()?)))
         }
     }
 
@@ -338,6 +384,7 @@ pub mod tcp {
     impl Listener for TcpL {
         async fn accept(&mut self) -> Result<Link> {
             let (s, peer) = self.0.accept().await?;
+            let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
             link(s, format!("tcp://{peer}"))
         }
         fn addresses(&self) -> Vec<Address> {
@@ -374,7 +421,8 @@ pub mod tcp {
     }
 
     /// Turn a wildcard bind address (`0.0.0.0:p`, `[::]:p`) into one
-    /// dialable address per local interface. Loopback goes last.
+    /// dialable address per local interface. None is of any use to others if
+    /// there's no network.
     pub fn expand_unspecified(local: std::net::SocketAddr) -> Vec<std::net::SocketAddr> {
         if !local.ip().is_unspecified() {
             return vec![local];
@@ -384,6 +432,7 @@ pub mod tcp {
             .unwrap_or_default()
             .into_iter()
             .map(|i| i.ip())
+            .filter(|ip| !ip.is_loopback())
             .filter(|ip| match ip {
                 // A `[::]` socket is usually dual-stack, so it can take v4 too.
                 std::net::IpAddr::V4(_) => true,
@@ -391,15 +440,53 @@ pub mod tcp {
             })
             .map(|ip| std::net::SocketAddr::new(ip, local.port()))
             .collect();
-        out.sort_by_key(|a| a.ip().is_loopback());
         out.dedup();
-        if out.is_empty() {
-            out.push(std::net::SocketAddr::new(
-                std::net::Ipv4Addr::LOCALHOST.into(),
-                local.port(),
-            ));
-        }
         out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::net::{Ipv4Addr, TcpStream};
+
+        fn at(port_in: Option<PathBuf>) -> TcpTransport {
+            let bind = (Ipv4Addr::UNSPECIFIED, 0).into();
+            TcpTransport { bind, port_in }
+        }
+
+        fn port(l: &TcpListener) -> u16 {
+            l.local_addr().unwrap().port()
+        }
+
+        #[tokio::test]
+        async fn it_listens_to_all_there_is() {
+            let port = port(&at(None).bind().unwrap());
+            let has_v6 = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok();
+            let mut l = TcpL(listen_at((Ipv4Addr::UNSPECIFIED, port).into()).unwrap());
+            let v4 = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            let link = l.accept().await.unwrap();
+            assert_eq!(
+                link.info.remote,
+                format!("tcp://{}", v4.local_addr().unwrap())
+            );
+            assert!(TcpStream::connect((Ipv6Addr::LOCALHOST, port)).is_ok() == has_v6);
+            let local = |a: &Address| a.rest().starts_with("127.") || a.rest().starts_with("[::1]");
+            assert!(!l.addresses().iter().any(local));
+        }
+
+        #[tokio::test]
+        async fn the_port_stays_unless_someone_has_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let it = at(Some(dir.path().join("port")));
+            let first = it.bind().unwrap();
+            let was = port(&first);
+            // As long as it's there nobody else gets it.
+            let second = it.bind().unwrap();
+            let is = port(&second);
+            assert_ne!(is, was);
+            drop((first, second));
+            assert_eq!(port(&it.bind().unwrap()), is);
+        }
     }
 }
 

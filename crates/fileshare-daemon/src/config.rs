@@ -232,6 +232,7 @@ pub struct IpcSection {
 #[serde(default)]
 pub struct TransportsSection {
     pub tcp: bool,
+    /// `0.0.0.0` is all addresses of this device, also those of IPv6.
     pub tcp_bind: String,
     pub quic: bool,
     pub quic_bind: String,

@@ -86,6 +86,7 @@ pub async fn connect_or_embedded(
 
     let tcp: Arc<dyn Transport> = Arc::new(TcpTransport {
         bind: "0.0.0.0:0".parse().expect("valid bind addr"),
+        port_in: None,
     });
     let node = NodeBuilder::new(identity, cfg)
         .transport(tcp)
