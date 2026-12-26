@@ -792,6 +792,16 @@ impl Device {
         all.any(|t| t.stale)
     }
 
+    /// What it has said that only its user can do something about.
+    fn asks(&self) -> Vec<TransferId> {
+        let st = self.node.inner.st.lock().unwrap();
+        let asks = st.transfers.values().filter(|t| {
+            let paused = t.rec.paused_local && t.rec.paused_reason.is_some();
+            t.rec.role == Role::Receiver && paused && t.folder == Folder::There
+        });
+        asks.map(|t| t.rec.id).collect()
+    }
+
     /// Something's wrong with the disk it receives on.
     fn trouble(&self) -> bool {
         disk::trouble(&self.dir) || self.unplugged()
@@ -1167,6 +1177,7 @@ impl World {
     fn act(&mut self, Step(what, dies): Step) -> bool {
         self.did.push(Step(what, dies));
         let (before, trouble, here) = (self.seen(), self.to.trouble(), self.to.here());
+        let asked = self.to.asks();
         let unsaved = self.to.unsaved();
         let runtime = self.rt.handle().clone();
         let _in = runtime.enter();
@@ -1192,6 +1203,22 @@ impl World {
         if matches!(what, Do::Quit(To) | Do::TurnOff(To)) && !dead && !trouble && !self.swept {
             let (was, is) = (here, self.to.here());
             assert!(is.is_superset(&was), "{was:?} were here, now only {is:?}");
+        }
+        // Nobody else answers that, nor what was still on its way.
+        let ends = [
+            Do::Crash(To),
+            Do::Quit(To),
+            Do::PowerCut(To),
+            Do::TurnOff(To),
+        ];
+        if !dead && !ends.contains(&what) && what.by() != Some(To) {
+            let asks = self.to.asks();
+            let forgot = |id: &TransferId| {
+                let st = self.to.node.inner.st.lock().unwrap();
+                let still = |t: &Transfer| t.rec.status == Status::Active;
+                !asks.contains(id) && st.transfers.get(id).is_some_and(still)
+            };
+            assert!(!asked.iter().any(forgot), "after {what:?}: {:?}", self.did);
         }
         let now = self.seen();
         let waits = self.to.waits(&self.id);
@@ -1801,11 +1828,15 @@ fn place(graph: &Mutex<Graph>, world: &World, what: &[Do], after: Option<(usize,
     if let Some(id) = graph.lock().unwrap().ids.get(&key) {
         return *id;
     }
+    // In another order everywhere: with less time than it takes, it gets around
+    // all the same.
+    let mut left = world.possible(what);
+    left.sort_by_cached_key(|step| manifest::chunk_hash(format!("{step:?}{key:?}").as_bytes()));
     let mut new = Place {
         state,
         seen: world.seen(),
         after,
-        left: world.possible(what),
+        left,
         then: Vec::new(),
     };
     let mut g = graph.lock().unwrap();
@@ -2469,6 +2500,7 @@ fn a_slow_disk_after_a_restart() {
 fn a_bad_disk() {
     use Do::*;
     let what = [Accept, DiskFails, Resume(To), PowerCut(To), TurnOff(To)];
+    explore(&[LARGE], &[Accept, DiskFails, Resume(To)]);
     explore(&[SMALL], &what);
     explore(&[LARGE], &what);
 }

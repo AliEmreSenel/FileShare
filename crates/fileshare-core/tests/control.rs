@@ -723,7 +723,8 @@ async fn unwritable(folder: &str) {
     }
     let id = offer(&a, &b, &src).await;
     b.node.accept(id, AcceptOptions::default()).unwrap();
-    let t = wait(&b.node, id, 10, "paused with a reason", |t| {
+    let mut events = b.node.subscribe();
+    let t = wait(&b.node, id, 5, "paused with a reason", |t| {
         t.paused_reason.is_some()
     })
     .await;
@@ -740,6 +741,14 @@ async fn unwritable(folder: &str) {
         t.remote_pause == Some(PauseWhy::CantSave)
     })
     .await;
+    // Nor does it try again, whatever else was on its way.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut said = 0;
+    while let Ok(event) = events.try_recv() {
+        said += usize::from(matches!(event, Event::Warning { .. }));
+    }
+    assert_eq!(said, 1);
+    assert!(b.node.transfer(&id).unwrap().paused_local);
     std::fs::set_permissions(&downloads, std::fs::Permissions::from_mode(0o755)).unwrap();
     b.node.resume(id).unwrap();
     let t = wait(&b.node, id, 20, "complete", |t| {

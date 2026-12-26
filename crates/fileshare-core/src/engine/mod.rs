@@ -2774,6 +2774,10 @@ impl Node {
                         node.recheck(Some(id));
                         node.pause_with_reason(id, why);
                     }
+                    // As soon as it's done with what it's doing.
+                    Some(_) if node.with(&id, |t| t.is_busy()) == Some(true) => {
+                        node.inner.st.lock().unwrap().look_at = None;
+                    }
                     _ => {}
                 }
             });
@@ -3188,7 +3192,7 @@ impl Node {
             Err(e @ Error::Io(_)) => {
                 // Disk full, folder gone, no permission: nothing received so
                 // far is lost, so pause with the reason instead of failing.
-                if let Some(stop) = self.with(&id, |t| t.stop(file, &e, "save into")) {
+                if let Some(stop) = self.with(&id, |t| t.stop(file, &e, "save into")).flatten() {
                     self.stop(id, stop, true);
                 }
                 return false;
@@ -4903,12 +4907,15 @@ impl Node {
             match (&t.folder, paused) {
                 (Folder::There, _) => t.tried = false,
                 // It isn't known yet whether that's possible.
-                (_, false) => {
-                    if t.rec.paused_reason.is_some() {
-                        t.folder = Folder::Without;
+                (folder, false) => {
+                    let why = t.rec.paused_reason.clone();
+                    let knows = why.is_some_and(|why| *folder == Folder::Unknown(why));
+                    t.folder = if knows || *folder == Folder::Without {
+                        Folder::Without
                     } else {
-                        t.rec.paused_reason = Some(t.is_away());
-                    }
+                        Folder::Unknown(t.is_away())
+                    };
+                    t.rec.paused_reason = Some(t.is_away());
                     drop(st);
                     self.emit_update(&id);
                     self.look_for(id);
@@ -6554,7 +6561,7 @@ impl Transfer {
         if self.rec.status != Status::Active || waits && self.rec.paused_reason.is_none() {
             return None;
         }
-        if self.keeping || self.finishing || self.moving || self.copying {
+        if self.is_busy() {
             return None;
         }
         let empty = Found {
@@ -6565,14 +6572,21 @@ impl Transfer {
         let gone = self.is_gone(&found);
         match &self.folder {
             Folder::There => return None,
+            // That's not what it waits for.
+            Folder::Unknown(why) if waits && self.rec.paused_reason.as_ref() != Some(why) => {
+                return None
+            }
             Folder::Unknown(why) if !gone && !waits && self.tried => {
                 let why = why.clone();
-                self.tried = false;
                 self.find(&found, store);
                 return Some(Err(why));
             }
             Folder::Unknown(_) if gone && waits => return None,
-            Folder::Unknown(_) if gone => return Some(Err(self.is_away())),
+            Folder::Unknown(_) if gone => {
+                let why = self.is_away();
+                self.folder = Folder::Unknown(why.clone());
+                return Some(Err(why));
+            }
             Folder::Without if gone => {
                 self.find(&empty, store);
                 self.staging.made.store(false, Ordering::SeqCst);
@@ -6583,6 +6597,11 @@ impl Transfer {
             }
         }
         Some(Ok(()))
+    }
+
+    /// Receiver: some of it is being made safe, or put where it belongs.
+    fn is_busy(&self) -> bool {
+        self.keeping || self.finishing || self.moving || self.copying
     }
 
     /// Why nothing can be saved while its folder is away.
@@ -7443,26 +7462,30 @@ impl Transfer {
                 out.whole.push(f);
             }
         }
-        out.stop = failed.map(|(f, e)| self.stop(f, &e, "save into"));
+        out.stop = failed.and_then(|(f, e)| self.stop(f, &e, "save into"));
         out
     }
 
     /// Nothing can be saved for now, because of this. A folder may be gone, or
     /// back, and what was open no longer works: that's looked at first. If it
     /// doesn't help it's up to the user.
-    fn stop(&mut self, f: u32, e: &Error, doing: &str) -> Stop {
+    fn stop(&mut self, f: u32, e: &Error, doing: &str) -> Option<Stop> {
         let path = &self.manifest.files[f as usize].path;
         tracing::warn!("{path}: {e}");
         let dest = self.rec.dest_dir.as_deref().unwrap_or(Path::new(""));
         let why = describe_write_error(e, path, dest, doing);
         let full = matches!(e, Error::Io(io) if fsio::is_storage_full(io));
         let gone = matches!(e, Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound);
+        // More of it may have been on its way.
+        if self.rec.paused_local {
+            return None;
+        }
         if full || self.tried && !gone {
-            self.tried = false;
-            return Stop::Pause(why);
+            self.tried = true;
+            return Some(Stop::Pause(why));
         }
         self.folder = Folder::Unknown(why);
-        Stop::Look
+        Some(Stop::Look)
     }
 
     /// These chunks of a file aren't there after all.
@@ -7612,7 +7635,7 @@ impl Transfer {
                     mtime: entry.mtime,
                 }),
                 Ok(None) => self.ready += 1,
-                Err(e) => stop = Some(self.stop(file, &e, "move it into")),
+                Err(e) => stop = self.stop(file, &e, "move it into"),
             }
         }
         if let Some(first) = moves.first().map(|m| m.file) {
@@ -7624,7 +7647,7 @@ impl Transfer {
                 for m in moves.drain(..) {
                     self.rec.finished[m.file as usize] = None;
                 }
-                stop = Some(self.stop(first, &e, "move it into"));
+                stop = self.stop(first, &e, "move it into");
             }
         }
         self.open = None;
@@ -7660,7 +7683,7 @@ impl Transfer {
             failed = true;
             self.rec.finished[f as usize] = None;
             match there {
-                Err(e) => out.stop = Some(self.stop(f, &e.into(), "move it into")),
+                Err(e) => out.stop = self.stop(f, &e.into(), "move it into"),
                 // Another of these has this name by now, where capitals make
                 // no difference. It gets one of its own next time.
                 _ => self.ready += 1,
