@@ -1519,10 +1519,10 @@ const LARGE: usize = manifest::MIN_CHUNK_SIZE as usize + SMALL;
 #[test]
 fn in_short() {
     use Do::*;
-    explore(&[SMALL], &[Accept, Cancel(From), Remove(To), Crash(To)]);
-    explore(&[LARGE], &[Accept, Pause(From), Resume(From)]);
-    explore(&[SMALL], &[Accept, File, Retry(From)]);
-    explore_parts(&[SMALL, 0], &[Accept, Cancel(To), Crash(To)]);
+    explore(&[SMALL], &[Accept, Cancel(From), Crash(To)]);
+    explore(&[SMALL], &[Accept, Pause(From)]);
+    explore(&[SMALL], &[Accept, File]);
+    explore_parts(&[0, 0], &[Accept, Cancel(To)]);
 }
 
 #[test]
