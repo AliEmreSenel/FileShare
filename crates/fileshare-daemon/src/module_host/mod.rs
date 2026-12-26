@@ -16,7 +16,7 @@ use crate::{
 use async_trait::async_trait;
 use fileshare_core::{
     engine::{
-        change::{About, Changers, Named},
+        change::{About, Changers, Named, MADE},
         events, Event, TransferSummary,
     },
     manifest::{hidden, shown_text, TransferId},
@@ -242,7 +242,7 @@ pub struct Modules {
 /// ones in the folder `bundled`, which came with the app, and added ones.
 pub(crate) fn host(setup: &mut Setup, bundled: Option<PathBuf>) {
     // Of transfers that were cut short.
-    let made = setup.config().resolve_dirs().1.join(change::MADE);
+    let made = setup.config().resolve_dirs().1.join(MADE);
     let _ = std::fs::remove_dir_all(made);
     let modules = Arc::new_cyclic(|host| Modules {
         shared: Arc::new(Shared {

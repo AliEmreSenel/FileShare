@@ -42,6 +42,21 @@ struct Entry {
     resend: Option<(String, Vec<PathBuf>)>,
 }
 
+impl Entry {
+    fn again(&self) -> Result<(String, Vec<PathBuf>)> {
+        let why = match &self.resend {
+            _ if !self.summary.status.is_terminal() => "This transfer is still going.",
+            None => "Only the sender can try again.",
+            Some(again) => return Ok(again.clone()),
+        };
+        Err(IpcError::Protocol(why.into()))
+    }
+}
+
+fn not_there() -> IpcError {
+    IpcError::NotFound("This transfer isn't there any more.".into())
+}
+
 pub struct Ledger {
     /// `bluetooth://`: what addresses start with in fingerprints.
     scheme: &'static str,
@@ -81,10 +96,7 @@ impl Ledger {
 
     fn entry<T>(&self, id: TransferId, f: impl FnOnce(&mut Entry) -> Result<T>) -> Result<T> {
         let mut map = self.transfers.lock().unwrap();
-        let e = map
-            .get_mut(&id)
-            .ok_or_else(|| IpcError::NotFound("This transfer isn't there any more.".into()))?;
-        f(e)
+        f(map.get_mut(&id).ok_or_else(not_there)?)
     }
 
     fn insert(
@@ -269,17 +281,18 @@ impl Ledger {
         Ok(())
     }
 
-    /// Take a finished outgoing transfer off the list, to send it again.
+    /// Where a finished outgoing transfer went and what it was, to send it
+    /// again.
+    pub fn resend(&self, id: TransferId) -> Result<(String, Vec<PathBuf>)> {
+        self.entry(id, |e| e.again())
+    }
+
+    /// And take it off the list.
     pub fn take_resend(&self, id: TransferId) -> Result<(String, Vec<PathBuf>)> {
-        let again = self.entry(id, |e| {
-            if !e.summary.status.is_terminal() {
-                return Err(IpcError::Protocol("This transfer is still going.".into()));
-            }
-            e.resend
-                .clone()
-                .ok_or_else(|| IpcError::Protocol("Only the sender can try again.".into()))
-        })?;
-        self.transfers.lock().unwrap().remove(&id);
+        let mut map = self.transfers.lock().unwrap();
+        let e = map.get(&id).ok_or_else(not_there)?;
+        let again = e.again()?;
+        map.remove(&id);
         Ok(again)
     }
 

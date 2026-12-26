@@ -269,7 +269,11 @@ pub async fn open_path(state: State<'_, AppState>, id: String, path: String) -> 
 
 /// Show a received file in the file manager.
 #[tauri::command]
-pub async fn reveal_path(state: State<'_, AppState>, id: String, path: String) -> Result<(), String> {
+pub async fn reveal_path(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+) -> Result<(), String> {
     let path = state.0.received_path(id, path).await?;
     crate::reveal::reveal(&path)
 }

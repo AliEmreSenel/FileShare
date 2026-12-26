@@ -1,6 +1,6 @@
 //! What a module asks FileShare for ([`Open`]), and whether it gets it.
 
-use super::{change::MADE, files::Allowed, helper, wasm::may_reach, Modules};
+use super::{files::Allowed, helper, wasm::may_reach, Modules};
 use crate::module::BackendSlot;
 use fileshare_ipc::{
     module::{

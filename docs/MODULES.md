@@ -212,7 +212,7 @@ can be a service that comes with the module:
 "service": {
   "says": "Runs a service that talks to your Wi-Fi card.",
   "setup": "setup.sh",
-  "socket": "/run/example.sock"
+  "socket": "/run/fileshare-example.sock"
 }
 ```
 
@@ -223,7 +223,8 @@ older one, `setup.sh --remove` undoes all of that. FileShare runs it as root
 when the user says so, or when they use something in the module that asks for it
 (`Open::Setup`), and the system asks for the password each time. A line it
 prints that starts with `NOTE:` is shown to the user. Removing the module
-removes its helper first. The module reaches the socket with `Open::Service`.
+removes its helper first. The module reaches the socket with `Open::Service`; its name
+has to be like this one, `/run/fileshare-NAME.sock`.
 Linux with systemd only.
 
 ### Working together
@@ -240,7 +241,8 @@ version that will do:
 
 They're added with it, all in one question to the user, and can't be removed
 while it needs them. A later version than `version` does as well, if its first
-number is the same: for `1.2`, any later `1.x`. A `2.0` is only installed once
+number is the same: for `1.2`, any later `1.x`. Two that need each other are refused, as
+neither could ever be removed; one of them can be `optional`. A `2.0` is only installed once
 no module needs `1.x`. `optional` ones are used if they're there. `from` is what
 one would type for `fsh module install`; next to a package that's a file, one
 named `<id>.tar.gz` is taken first. The built-in ones can be named too,

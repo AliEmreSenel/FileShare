@@ -423,6 +423,8 @@ pub struct Server<S> {
     ended: bool,
     /// How long the sender says the object is.
     length: Option<u64>,
+    /// Whether they said that they're done, and not just went away.
+    pub said_bye: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Server<S> {
@@ -432,6 +434,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Server<S> {
             pending: Vec::new(),
             ended: false,
             length: None,
+            said_bye: false,
         }
     }
 
@@ -440,7 +443,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Server<S> {
     }
 
     /// Wait for the next object, answering everything else on the way.
-    /// `None` once the other side disconnects. The object's PUT is left
+    /// `None` once the other side is done, or gone. The object's PUT is left
     /// unanswered: the sender waits until it is accepted or refused.
     pub async fn next(&mut self) -> Result<Option<Offer>> {
         self.pending.clear();
@@ -457,7 +460,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Server<S> {
                     write_packet(&mut self.io, &reply).await?;
                 }
                 DISCONNECT => {
-                    self.respond(code::SUCCESS).await?;
+                    self.said_bye = true;
+                    // They needn't wait for it.
+                    let _ = self.respond(code::SUCCESS).await;
                     return Ok(None);
                 }
                 ABORT => self.respond(code::SUCCESS).await?,

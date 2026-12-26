@@ -206,7 +206,8 @@ pub struct Bluez {
     conn: Connection,
     /// Object Push connections we asked for, by device path.
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<OwnedFd>>>>,
-    client_registered: tokio::sync::OnceCell<()>,
+    /// The service that knows us as one to send files.
+    client_registered: tokio::sync::Mutex<Option<String>>,
 }
 
 impl Bluez {
@@ -215,35 +216,45 @@ impl Bluez {
         Some(Arc::new(Self {
             conn,
             pending: Arc::default(),
-            client_registered: tokio::sync::OnceCell::new(),
+            client_registered: Default::default(),
         }))
     }
 
     async fn register_client(&self) -> io::Result<()> {
-        self.client_registered
-            .get_or_try_init(|| async {
-                let profile = Profile {
-                    to: ProfileTarget::Client(self.pending.clone()),
-                };
-                self.conn
-                    .object_server()
-                    .at(CLIENT_PATH, profile)
-                    .await
-                    .map_err(err)?;
-                let opts = HashMap::from([
-                    ("Name", Value::from("FileShare")),
-                    ("Role", Value::from("client")),
-                ]);
-                ProfileManager1Proxy::new(&self.conn)
-                    .await
-                    .map_err(err)?
-                    .register_profile(&ObjectPath::try_from(CLIENT_PATH).unwrap(), OPP_UUID, opts)
-                    .await
-                    .map_err(err)
-            })
+        let mut registered = self.client_registered.lock().await;
+        let now = self.service().await;
+        if now.is_some() && *registered == now {
+            return Ok(());
+        }
+        let profile = Profile {
+            to: ProfileTarget::Client(self.pending.clone()),
+        };
+        // It may be there from the last time.
+        self.conn
+            .object_server()
+            .at(CLIENT_PATH, profile)
             .await
-            .map(|_| ())
+            .map_err(err)?;
+        let opts = HashMap::from([
+            ("Name", Value::from("FileShare")),
+            ("Role", Value::from("client")),
+        ]);
+        ProfileManager1Proxy::new(&self.conn)
+            .await
+            .map_err(err)?
+            .register_profile(&ObjectPath::try_from(CLIENT_PATH).unwrap(), OPP_UUID, opts)
+            .await
+            .map_err(err)?;
+        *registered = now;
+        Ok(())
     }
+}
+
+/// Who runs Bluetooth now. It's another one after a restart.
+async fn service(conn: &Connection) -> Option<String> {
+    let bus = zbus::fdo::DBusProxy::new(conn).await.ok()?;
+    let owner = bus.get_name_owner("org.bluez".try_into().unwrap()).await;
+    owner.ok().map(|o| o.to_string())
 }
 
 #[async_trait]
@@ -256,6 +267,10 @@ impl Radio for Bluez {
             address: a.address().await.ok(),
             powered: a.powered().await.unwrap_or(false),
         })
+    }
+
+    async fn service(&self) -> Option<String> {
+        service(&self.conn).await
     }
 
     async fn devices(&self, scan: Option<Duration>) -> io::Result<Vec<Device>> {
@@ -732,18 +747,10 @@ async fn scan(
     shared: Arc<Shared>,
     mut seen: mpsc::UnboundedReceiver<Seen>,
 ) {
-    let (Ok(a), Ok(bus)) = (
-        adapter_proxy(&conn, &adapter).await,
-        zbus::fdo::DBusProxy::new(&conn).await,
-    ) else {
+    let Ok(a) = adapter_proxy(&conn, &adapter).await else {
         return;
     };
-    let owner = || async {
-        bus.get_name_owner("org.bluez".try_into().unwrap())
-            .await
-            .ok()
-    };
-    let started_with = owner().await;
+    let started_with = service(&conn).await;
     let filter = HashMap::from([
         ("UUIDs", Value::from(vec![SERVICE_UUID])),
         ("Transport", Value::from("le")),
@@ -770,7 +777,7 @@ async fn scan(
             },
             _ = tick.tick() => {
                 let on = a.powered().await.unwrap_or(false);
-                if !on || owner().await != started_with {
+                if !on || service(&conn).await != started_with {
                     return;
                 }
                 if since == LOOK_FOR {

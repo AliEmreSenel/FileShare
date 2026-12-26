@@ -3,7 +3,7 @@
 use super::{files, Chosen, Live, Shared};
 use async_trait::async_trait;
 use fileshare_core::{
-    engine::change::{self, About, Changer, Changers, Does, Piece},
+    engine::change::{self, About, Changer, Changers, Does, Piece, MADE},
     manifest::{collect_sources, Hash, SourceFile, TransferId},
     wire::Role,
     Error, Result,
@@ -25,9 +25,6 @@ use tokio::{sync::Mutex, time::timeout};
 /// How long whole files may take.
 const FILES_WITHIN: Duration = Duration::from_secs(24 * 3600);
 const CHUNK_WITHIN: Duration = Duration::from_secs(60);
-/// In the folder for received files, as these can be large: what was made for
-/// transfers of modules. Those don't outlive FileShare.
-pub const MADE: &str = ".fileshare-made-for-modules";
 
 pub struct Changing {
     id: String,

@@ -191,15 +191,9 @@ impl Manifest {
         {
             return Err(Error::malformed("message too long"));
         }
-        let mut seen = HashSet::new();
         let mut chunks: u64 = 0;
         for f in &self.files {
             validate_rel_path(&f.path)?;
-            // Case-folded uniqueness so the set is extractable on
-            // case-insensitive filesystems (macOS, Windows) too.
-            if !seen.insert(f.path.to_lowercase()) {
-                return Err(Error::malformed(format!("duplicate path {}", f.path)));
-            }
             chunks += chunk_count(f.size, self.chunk_size);
             if chunks > MAX_CHUNKS {
                 return Err(Error::malformed("more data than one transfer can have"));
@@ -209,29 +203,7 @@ impl Manifest {
                 return Err(Error::malformed("bad mime type"));
             }
         }
-        // A file must not also be used as a directory ("a" and "a/b").
-        for f in &self.files {
-            let mut prefix = String::new();
-            for comp in f
-                .path
-                .split('/')
-                .collect::<Vec<_>>()
-                .split_last()
-                .unwrap()
-                .1
-            {
-                if !prefix.is_empty() {
-                    prefix.push('/');
-                }
-                prefix.push_str(comp);
-                if seen.contains(&prefix.to_lowercase()) {
-                    return Err(Error::malformed(format!(
-                        "{prefix} is both file and directory"
-                    )));
-                }
-            }
-        }
-        Ok(())
+        apart(&self.files)
     }
 
     pub fn sign(&self, identity: &Identity) -> Result<SignedManifest> {
@@ -293,6 +265,27 @@ impl SignedManifest {
     pub fn digest(&self) -> Hash {
         *blake3::hash(&self.bytes).as_bytes()
     }
+}
+
+/// Whether all of them can be there: no path twice, and no file that's also a
+/// folder ("a" and "a/b"). Some systems don't tell upper from lower case.
+fn apart(files: &[FileEntry]) -> Result<()> {
+    // With what ends a name before all else, a folder's come right after it.
+    let key = |f: &FileEntry| f.path.to_lowercase().replace('/', "\0");
+    let mut all: Vec<_> = files.iter().map(|f| (key(f), &f.path)).collect();
+    all.sort_unstable();
+    for two in all.windows(2) {
+        let ((a, path), (b, _)) = (&two[0], &two[1]);
+        match b.strip_prefix(a.as_str()) {
+            Some("") => return Err(Error::malformed(format!("duplicate path {path}"))),
+            Some(rest) if rest.starts_with('\0') => {
+                let why = format!("{path} is both file and directory");
+                return Err(Error::malformed(why));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn too_many_files(n: usize) -> Error {
@@ -467,10 +460,9 @@ fn reserved(c: char) -> bool {
 /// Names that are taken, in a few bytes each: there can be millions in a folder.
 type Names = HashSet<u64>;
 
-/// The name a file or folder is sent under: its own, or one like it that every
-/// system can store and that nothing in `taken`, the ones next to it, has.
-fn sent_name(name: &OsStr, taken: &mut Names) -> String {
-    let mut name = name.to_string_lossy().into_owned();
+/// This name, or one like it that every system can store.
+pub fn storable(name: &str) -> String {
+    let mut name = name.to_string();
     if validate_rel_path(&name).is_err() {
         name = name.replace(reserved, "_");
         name = shorten(&name, "", MAX_COMPONENT_BYTES - 1);
@@ -483,6 +475,13 @@ fn sent_name(name: &OsStr, taken: &mut Names) -> String {
             name.insert(0, '_');
         }
     }
+    name
+}
+
+/// The name a file or folder is sent under: its own, or one like it that every
+/// system can store and that nothing in `taken`, the ones next to it, has.
+fn sent_name(name: &OsStr, taken: &mut Names) -> String {
+    let name = storable(&name.to_string_lossy());
     // Some systems don't tell upper from lower case.
     let mut free = |n: &str| {
         let mut h = std::hash::DefaultHasher::new();
@@ -966,9 +965,23 @@ mod tests {
             message: None,
             part: None,
         };
-        assert!(mk(&["a", "A"]).validate().is_err());
-        assert!(mk(&["a", "a/b"]).validate().is_err());
-        mk(&["a/x", "a/y", "b"]).validate().unwrap();
+        // Any four of these, in any order: ideally no two are the same, and none
+        // is a folder that another is in, whatever the case.
+        let all = [
+            "a", "A", "a-b", "a/b", "A/B/c", "a/b/C", "a b/c", "ab", "É", "é/x",
+        ];
+        let clash = |a: &str, b: &str| {
+            let (a, b) = (a.to_lowercase(), b.to_lowercase());
+            a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
+        };
+        for n in 0..all.len().pow(4) {
+            let some = [0, 1, 2, 3].map(|i| all[n / all.len().pow(i) % all.len()]);
+            for k in 1..=4 {
+                let some = &some[..k];
+                let clashes = (0..k).any(|i| (0..i).any(|j| clash(some[i], some[j])));
+                assert_eq!(mk(some).validate().is_err(), clashes, "{some:?}");
+            }
+        }
     }
 
     /// As many files as go into a part fit into an offer, whatever they are.

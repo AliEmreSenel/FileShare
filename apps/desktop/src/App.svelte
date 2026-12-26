@@ -455,9 +455,14 @@
     if (offer) return openOffer(offer);
     notify('info', 'Adding who that code is from…');
     try {
-      await api.addBy(uri);
+      const checked = new Set(peers.filter((p) => p.verified).map((p) => p.peer));
+      const peer = await api.addBy(uri);
+      // Scanned with the camera, or clicked on a page or in a chat, where
+      // anyone could have put it: only the safety words can tell.
+      if (uri.startsWith('fileshare://peer/') && !checked.has(peer)) await api.updatePeer({ peer, verified: false });
       await loadPeers();
-      notify('success', 'Contact added.');
+      const name = peers.find((p) => p.peer === peer)?.name;
+      notify('success', name ? `${name} was added.` : 'Contact added.');
     } catch (e) {
       notify('error', `Couldn't add who that code is from: ${String(e)}`);
     }

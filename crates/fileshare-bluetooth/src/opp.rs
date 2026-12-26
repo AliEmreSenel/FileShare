@@ -17,7 +17,7 @@ use crate::{
 use async_trait::async_trait;
 use fileshare_core::{
     engine::{place, Event, FileSummary, TransferSummary},
-    manifest::{collect_sources, hidden, validate_rel_path, SourceFile, TransferId},
+    manifest::{collect_sources, storable, SourceFile, TransferId},
     store::Status,
 };
 use fileshare_ipc::{
@@ -25,6 +25,7 @@ use fileshare_ipc::{
     Decision, IpcError, Ledger, Result, TransferBridge,
 };
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -38,6 +39,8 @@ use tokio::{
 /// Senders give up after a minute or two.
 const ANSWER_WITHIN: Duration = Duration::from_secs(100);
 pub(crate) const SCHEME: &str = "bluetooth://";
+/// The folder next to received files where they are until they're whole.
+const HALF: &str = ".fileshare-bluetooth";
 
 /// What the daemon's configuration says, read whenever it matters.
 #[derive(Clone, Debug)]
@@ -87,6 +90,8 @@ pub struct Bluetooth {
     /// Why receiving is off although it should be on.
     problem: Mutex<Option<String>>,
     receiving: Mutex<bool>,
+    /// Devices take one transfer at a time: whose turn it is, by address.
+    turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Bluetooth {
@@ -107,6 +112,7 @@ impl Bluetooth {
             looked: Mutex::default(),
             problem: Mutex::new(None),
             receiving: Mutex::new(false),
+            turns: Mutex::default(),
         })
     }
 
@@ -122,8 +128,12 @@ impl Bluetooth {
     /// Take incoming connections while the settings say so, until `shut`.
     pub async fn run(self: Arc<Self>, mut shut: watch::Receiver<bool>) {
         let Some(radio) = &self.radio else { return };
+        // Of transfers that were cut short.
+        let half = (self.settings)().download_dir.join(HALF);
+        let _ = tokio::fs::remove_dir_all(half).await;
         let (tx, mut rx) = mpsc::channel(8);
         let mut listening = None;
+        let mut service = None;
         let mut tick = tokio::time::interval(Duration::from_secs(3));
         loop {
             tokio::select! {
@@ -134,6 +144,10 @@ impl Bluetooth {
                 }
                 _ = tick.tick() => {
                     let want = (self.settings)().receive;
+                    let now = radio.service().await;
+                    if now != service {
+                        (service, listening) = (now, None);
+                    }
                     if want && listening.is_none() {
                         match radio.listen(tx.clone()).await {
                             Ok(guard) => {
@@ -175,7 +189,17 @@ impl Bluetooth {
             return;
         };
         let (status, code) = match end {
-            Ok(()) => return self.ledger.finish(id, Status::Completed),
+            Ok(()) => {
+                if !server.said_bye {
+                    let message = "The connection ended. If there were more files, they have to be sent again.";
+                    self.ledger.emit(Event::Warning {
+                        id: Some(id),
+                        peer: None,
+                        message: message.into(),
+                    });
+                }
+                return self.ledger.finish(id, Status::Completed);
+            }
             Err(_) if *stop.borrow() => (cancelled(), obex::code::FORBIDDEN),
             Err(reason) => (Status::Failed { reason }, obex::code::INTERNAL_ERROR),
         };
@@ -290,16 +314,19 @@ impl Bluetooth {
         file_name: &str,
     ) -> std::result::Result<PathBuf, String> {
         let (id, dir) = (session.id, session.dir.clone());
-        tokio::fs::create_dir_all(&dir)
-            .await
-            .map_err(|e| format!("Can't create {}: {e}", dir.display()))?;
-        let staging = dir.join(format!(".fileshare-{}-{index}.part", &id.to_string()[..8]));
-        let out = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staging)
-            .await
-            .map_err(|e| format!("Can't save into {}: {e}", dir.display()))?;
+        let half = dir.join(HALF);
+        let staging = half.join(format!("{id}-{index}"));
+        let out = loop {
+            tokio::fs::create_dir_all(&half)
+                .await
+                .map_err(|e| format!("Can't create {}: {e}", dir.display()))?;
+            match tokio::fs::File::create_new(&staging).await {
+                // It was just deleted, as nothing else was in it.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                out => break out,
+            }
+        };
+        let out = out.map_err(|e| format!("Can't save into {}: {e}", dir.display()))?;
         let mut out = BufWriter::new(out);
         let base = self.ledger.get(id).map_or(0, |s| s.bytes_done);
         let mut last = Instant::now();
@@ -323,13 +350,12 @@ impl Bluetooth {
             Ok::<_, String>((path.map_err(|e| e.to_string())?, size))
         }
         .await;
-        let (path, size) = match result {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&staging).await;
-                return Err(e);
-            }
-        };
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&staging).await;
+        }
+        // Unless another one is in there.
+        let _ = tokio::fs::remove_dir(&half).await;
+        let (path, size) = result?;
         self.ledger.update(id, |s| {
             if let Some(f) = s.files.get_mut(index as usize) {
                 f.size = size;
@@ -351,8 +377,8 @@ impl Bluetooth {
         id: TransferId,
         address: String,
         paths: Vec<PathBuf>,
-    ) -> Result<()> {
-        let (sources, files) = listed(&paths)?;
+        (sources, files): (Vec<SourceFile>, Vec<FileSummary>),
+    ) {
         let name = self.ledger.known_name(&address);
         let again = (address.clone(), paths);
         let stop = self
@@ -360,7 +386,6 @@ impl Bluetooth {
             .sending(id, &address, name.as_deref(), files, again);
         let me = self.clone();
         tokio::spawn(async move { me.push(id, address, sources, stop).await });
-        Ok(())
     }
 
     async fn push(
@@ -375,6 +400,11 @@ impl Bluetooth {
                 let no = "Files can't be sent over Bluetooth from here.";
                 ObexError::Io(std::io::Error::other(no))
             })?;
+            let turn = {
+                let mut turns = self.turns.lock().unwrap();
+                turns.entry(address.clone()).or_default().clone()
+            };
+            let _turn = turn.lock().await;
             let link = radio.connect(&address).await.map_err(|e| {
                 ObexError::Io(std::io::Error::other(format!("Couldn't connect: {e}")))
             })?;
@@ -460,7 +490,8 @@ impl TransferBridge for Bluetooth {
         }
         let address = parse_target(&to)?;
         let id = TransferId::random();
-        self.me()?.start_send(id, address, paths)?;
+        let found = listed(&paths)?;
+        self.me()?.start_send(id, address, paths, found);
         Ok(id)
     }
 
@@ -481,8 +512,12 @@ impl TransferBridge for Bluetooth {
     }
 
     async fn retry(&self, id: TransferId) -> Result<()> {
+        let me = self.me()?;
+        // If they aren't there now, they may be the next time.
+        let found = listed(&self.ledger.resend(id)?.1)?;
         let (address, paths) = self.ledger.take_resend(id)?;
-        self.me()?.start_send(id, address, paths)
+        me.start_send(id, address, paths, found);
+        Ok(())
     }
 }
 
@@ -541,23 +576,14 @@ fn base_name(rel: &str) -> String {
     rel.rsplit('/').next().unwrap_or(rel).to_string()
 }
 
-/// A safe file name from what the sender called it: no folders, nothing a
-/// file system would choke on, and something when it gave nothing.
+/// A safe file name from what the sender called it: no folders, not hidden,
+/// nothing a file system would choke on, and something when it gave nothing.
 fn safe_name(name: &str, mime: Option<&str>) -> String {
-    let last = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
-    let cleaned: String = last
-        .chars()
-        .map(|c| {
-            if hidden(c) || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let cleaned = cleaned.trim_end_matches(['.', ' ']).to_string();
-    if !cleaned.is_empty() && !cleaned.starts_with('.') && validate_rel_path(&cleaned).is_ok() {
-        return cleaned;
+    let last = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let last = last.trim_start_matches(|c: char| c == '.' || c.is_whitespace());
+    let last = last.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if !last.is_empty() {
+        return storable(last);
     }
     let ext = mime.and_then(extension_for).unwrap_or("bin");
     format!("Bluetooth file.{ext}")
@@ -629,13 +655,56 @@ fn extension_for(mime: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use crate::{BoxLink, Incoming, Listening};
-    use std::path::Path;
+    use std::{
+        path::Path,
+        pin::Pin,
+        sync::atomic::{AtomicUsize, Ordering},
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     /// Two devices joined by in-memory links: what one connects to, the
     /// other's listener takes.
     struct MemRadio {
         me: String,
         peer: Mutex<Option<mpsc::Sender<Incoming>>>,
+        /// While its connection is open, as there can be one at a time.
+        open: Arc<()>,
+        /// How often the system's service was started, and who listens.
+        started: AtomicUsize,
+        listens: Mutex<Option<mpsc::Sender<Incoming>>>,
+    }
+
+    /// Our end of a connection.
+    struct Ours(tokio::io::DuplexStream, #[allow(dead_code)] Arc<()>);
+
+    impl AsyncRead for Ours {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for Ours {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, data)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
     }
 
     #[async_trait]
@@ -657,6 +726,9 @@ mod tests {
                 .unwrap()
                 .clone()
                 .ok_or_else(|| std::io::Error::other("nobody there"))?;
+            if Arc::strong_count(&self.open) > 1 {
+                return Err(std::io::Error::other("already connected"));
+            }
             let (a, b) = tokio::io::duplex(8192);
             tx.send(Incoming {
                 address: "11:22:33:44:55:66".into(),
@@ -665,10 +737,14 @@ mod tests {
             })
             .await
             .map_err(|_| std::io::Error::other("gone"))?;
-            Ok(Box::new(a))
+            Ok(Box::new(Ours(a, self.open.clone())))
+        }
+        async fn service(&self) -> Option<String> {
+            Some(self.started.load(Ordering::Relaxed).to_string())
         }
         async fn listen(&self, tx: mpsc::Sender<Incoming>) -> std::io::Result<Listening> {
-            Ok(Box::new(tx))
+            *self.listens.lock().unwrap() = Some(tx);
+            Ok(Box::new(()))
         }
     }
 
@@ -676,6 +752,9 @@ mod tests {
         let radio = Arc::new(MemRadio {
             me: name.into(),
             peer: Mutex::new(None),
+            open: Arc::default(),
+            started: AtomicUsize::new(0),
+            listens: Mutex::default(),
         });
         let dir = dir.to_path_buf();
         let settings = move || Settings {
@@ -851,6 +930,72 @@ mod tests {
         .await;
     }
 
+    /// One more while the first is on its way, and one of a file that isn't
+    /// there for a while.
+    #[tokio::test]
+    async fn each_waits_its_turn_and_can_be_tried_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inbox = tmp.path().join("inbox");
+        let path = |n: &str| tmp.path().join(n);
+        for n in ["a", "b", "c"] {
+            std::fs::write(path(n), n).unwrap();
+        }
+        let (alice, alice_radio) = device("Alice", tmp.path());
+        let (bob, _) = device("Bob", &inbox);
+        let mut bob_events = bob.subscribe();
+        let to = || "bluetooth://AA:BB:CC:DD:EE:FF".to_string();
+        let lost = alice.send(to(), vec![path("c")]).await.unwrap();
+        let status = |id| alice.ledger.get(id).unwrap().status;
+        while !status(lost).is_terminal() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(matches!(status(lost), Status::Failed { .. }));
+
+        let _serving = link(&alice_radio, &bob);
+        let mut sent = Vec::new();
+        for n in ["a", "b"] {
+            sent.push(alice.send(to(), vec![path(n)]).await.unwrap());
+        }
+        std::fs::rename(path("c"), path("away")).unwrap();
+        assert!(alice.retry(lost).await.is_err());
+        std::fs::rename(path("away"), path("c")).unwrap();
+        alice.retry(lost).await.unwrap();
+        sent.push(lost);
+        for _ in 0..3 {
+            let offered = |e: &Event| matches!(e, Event::OfferReceived { .. });
+            let Event::OfferReceived { transfer } = wait_for(&mut bob_events, offered).await else {
+                unreachable!()
+            };
+            bob.accept(transfer.id, None).await.unwrap();
+        }
+        while sent.iter().any(|id| !status(*id).is_terminal()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for id in sent {
+            assert_eq!(status(id), Status::Completed);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn it_listens_to_the_service_there_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let half = tmp.path().join(HALF);
+        std::fs::create_dir(&half).unwrap();
+        std::fs::write(half.join("left"), "of a transfer cut short").unwrap();
+        let (bob, radio) = device("Bob", tmp.path());
+        let (_shut, shut) = watch::channel(false);
+        tokio::spawn(bob.clone().run(shut));
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let listens = radio.listens.lock().unwrap().take();
+            assert!(listens.is_some() && bob.receiving().0);
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            assert!(radio.listens.lock().unwrap().is_none(), "once is enough");
+            radio.started.fetch_add(1, Ordering::Relaxed);
+        }
+        assert!(!half.exists());
+    }
+
     /// What can happen while a device sends us files.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Do {
@@ -896,6 +1041,8 @@ mod tests {
         /// The connection is over.
         closed: bool,
         bytes: u8,
+        /// They said that they're done.
+        bye: bool,
     }
 
     /// The answer a sender gets: go on, no, or none yet.
@@ -1009,6 +1156,7 @@ mod tests {
                     _ => Hears::No,
                 },
                 Abort | Other | Bye | Close => {
+                    self.bye = step == Bye;
                     let half = self.file.is_some();
                     self.over(if half { End::Failed } else { End::Completed });
                     match step {
@@ -1125,6 +1273,13 @@ mod tests {
         serving.await.unwrap();
         drop(sender);
 
+        // There may have been more to come, and the user is told.
+        let mut warned = false;
+        while let Ok(e) = events.try_recv() {
+            warned |= matches!(e, Event::Warning { .. });
+        }
+        let cut = ideal.end == Some(End::Completed) && !ideal.bye;
+        assert_eq!(warned, cut, "{story:?}");
         let list = bob.list().await.unwrap();
         assert_eq!(list.len(), usize::from(ideal.asked), "{story:?}");
         let saved = std::fs::read_dir(inbox).into_iter().flatten();
@@ -1160,11 +1315,11 @@ mod tests {
         assert_eq!(safe_name("../../etc/passwd", None), "passwd");
         assert_eq!(safe_name("C:\\Users\\x\\photo.jpg", None), "photo.jpg");
         assert_eq!(safe_name("", Some("image/jpeg")), "Bluetooth file.jpg");
-        assert_eq!(safe_name(".hidden", None), "Bluetooth file.bin");
-        assert_eq!(
-            safe_name("CON.txt", Some("text/plain")),
-            "Bluetooth file.txt"
-        );
+        assert_eq!(safe_name("..", None), "Bluetooth file.bin");
+        assert_eq!(safe_name(".hidden", None), "hidden");
+        assert_eq!(safe_name("CON.txt", Some("text/plain")), "_CON.txt");
+        let long = safe_name(&("Отчёт ".repeat(60) + ".docx"), None);
+        assert!(long.starts_with("Отчёт Отчёт") && long.ends_with(".docx"));
         assert_eq!(safe_name("a:b?.txt", None), "a_b_.txt");
         assert_eq!(
             parse_target("bluetooth://aa:bb:cc:dd:ee:0f").unwrap(),

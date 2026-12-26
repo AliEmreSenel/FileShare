@@ -767,6 +767,10 @@ impl Node {
     }
 }
 
+/// The folder with what modules make of files, next to received ones. Nobody
+/// needs it once FileShare ended.
+pub const MADE: &str = ".fileshare-made-for-modules";
+
 /// Have a changer change files that will be sent. What it makes goes into a
 /// folder in `made`.
 pub async fn before(
@@ -796,11 +800,19 @@ async fn after(c: &dyn Changer, about: &About, files: &mut [PathBuf]) -> Result<
         return Ok(());
     };
     let dir = dir.to_path_buf();
-    let out = dir.join(format!(".fileshare-made-{}-{}", about.id, c.name()));
-    std::fs::create_dir_all(&out)?;
+    let made = dir.join(MADE);
+    let out = made.join(format!("{}-{}", about.id, c.name()));
+    // The one it's in may just be deleted, as nothing else was in it.
+    while let Err(e) = std::fs::create_dir_all(&out) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e.into());
+        }
+    }
     let new = c.after(about, files.to_vec(), &out).await;
     let done = new.and_then(|new| put(new, files, &out, &dir));
     let _ = std::fs::remove_dir_all(&out);
+    // Unless another one is in there.
+    let _ = std::fs::remove_dir(&made);
     done
 }
 
