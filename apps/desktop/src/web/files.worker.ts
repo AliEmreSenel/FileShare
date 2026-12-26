@@ -218,42 +218,66 @@ type Movable = FileSystemFileHandle & {
   move(to: FileSystemDirectoryHandle, name: string): Promise<void>;
 };
 
-function note(move: [string, string] | null) {
+let noted = false;
+function note(move: [string, string]) {
+  noted = true;
   moving.truncate(0);
-  if (move) moving.write(encoder.encode(JSON.stringify(move)), { at: 0 });
+  moving.write(encoder.encode(JSON.stringify(move)), { at: 0 });
   moving.flush();
+}
+
+/** If this fails, it's tried again with the next move. */
+function takeBack() {
+  try {
+    moving.truncate(0);
+    moving.flush();
+    noted = false;
+  } catch (e) {
+    console.error('FileShare:', e);
+  }
 }
 
 /** What the last tab didn't get done. */
 async function finishMove() {
-  const noted = new Uint8Array(moving.getSize());
-  moving.read(noted, { at: 0 });
+  const last = new Uint8Array(moving.getSize());
+  moving.read(last, { at: 0 });
   let move: [string, string] | null = null;
   try {
-    move = JSON.parse(decoder.decode(noted));
+    move = JSON.parse(decoder.decode(last));
   } catch {
     // It wasn't noted to the end, so nothing was done yet.
   }
-  if (move) {
-    try {
-      await replace(...move);
-    } catch (e) {
-      // Or all of it was done.
-      if (codeOf(e) !== NOT_THERE) throw e;
-    }
-  }
-  note(null);
+  if (move) await replace(...move);
+  takeBack();
 }
 
-/** In steps, each of which can be the last: `from` is there until `to` is. */
+const ifThere = (e: unknown) => {
+  if (codeOf(e) !== NOT_THERE) throw e;
+  return null;
+};
+
+/** In steps, each of which can be the last, or fail: what was at `to` is kept
+ * until `from` is there. */
 async function replace(from: string, to: string) {
-  const handle = (await find(from)) as Movable;
   const [parent, name] = split(to);
   const dir = await folder(parent);
-  await dir.removeEntry(name).catch((e) => {
-    if (codeOf(e) !== NOT_THERE) throw e;
-  });
-  await handle.move(dir, name);
+  const aside = `.${name}.old`;
+  const at = async (path: string) => (await find(path).catch(ifThere)) as Movable | null;
+  const [it, old] = [await at(from), await at(to)];
+  if (it && old) {
+    await dir.removeEntry(aside).catch(ifThere);
+    await old.move(dir, aside);
+  }
+  const last = await at(`${parent}/${aside}`);
+  try {
+    await it?.move(dir, name);
+  } catch (e) {
+    await last?.move(dir, name);
+    throw e;
+  }
+  // If it stays, it's removed the next time.
+  if (it || old) await dir.removeEntry(aside).catch(() => {});
+  else await last?.move(dir, name);
 }
 
 async function moveFile(from: string, to: string) {
@@ -268,12 +292,20 @@ async function moveFile(from: string, to: string) {
   stored.delete(to);
   try {
     await handle.move(dir, name);
+    // An earlier one that failed isn't to be done any more.
+    if (noted) takeBack();
   } catch {
     // Some browsers don't move a file onto another. If the tab is closed before
     // it's done, the rest is done at the next start.
     note([from, to]);
-    await replace(from, to);
-    note(null);
+    try {
+      await replace(from, to);
+    } catch (e) {
+      // By the next start, `from` may be something else.
+      if (await find(to).then(() => true, () => false)) takeBack();
+      throw e;
+    }
+    takeBack();
   }
   if (file) {
     stored.delete(from);

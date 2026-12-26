@@ -4,6 +4,8 @@ import type { ToSave } from './received.worker';
 
 /** What's in FileShare's storage, by path. */
 let stored: Set<string>;
+/** Each transfer's note, by its path. */
+let records: Map<string, string>;
 /** What the browser was given, by name. */
 let given: string[];
 let notes: Map<string, string>;
@@ -14,8 +16,10 @@ const folder = (at: string): unknown => ({
   removeEntry: async (name: string) => {
     if (!stored.delete(`${at}/${name}`)) throw Object.assign(new Error(), { name: 'NotFoundError' });
   },
+  getFileHandle: async (name: string) => ({ getFile: async () => ({ text: async () => records.get(at) }), name }),
   keys: async function* () {
-    for (const path of stored) if (path.startsWith(`${at}/`)) yield path.slice(at.length + 1);
+    const all = [...stored, ...records.keys()].filter((path) => path.startsWith(`${at}/`));
+    yield* new Set(all.map((path) => path.slice(at.length + 1).split('/')[0]));
   },
 });
 
@@ -36,7 +40,7 @@ async function open() {
 
 beforeEach(() => {
   vi.useFakeTimers({ now: Date.UTC(2026, 11, 26) });
-  [stored, given, notes, full] = [new Set(), [], new Map(), false];
+  [stored, records, given, notes, full] = [new Set(), new Map(), [], new Map(), false];
   const link = () => ({ href: '', download: '', click: () => given.push(link.last!) });
   link.last = '' as string | undefined;
   vi.stubGlobal('Worker', Worker);
@@ -112,4 +116,25 @@ test('it stays until the browser surely has it', async () => {
   await expect(page.save(a)).rejects.toMatch('no longer has it');
   expect(await after(0)).toBe('');
   expect(JSON.parse(notes.get('fileshare.received')!)).toEqual({});
+});
+
+test('what an identity receives that does not run yet is left alone', async () => {
+  const [a, b, c, gone] = ['a', 'b', 'c', 'gone'].map((id) => came(id));
+  const page = await open();
+  const left = async (...listed: TransferSummary[]) => {
+    await page.tidy(await page.thereNow(), listed);
+    return [...stored].map((p) => p.at(-1)).join('');
+  };
+  const note = (of: TransferSummary, removed = false) =>
+    JSON.stringify({ removed, dest_dir: of.dest_dir, finished: [null] });
+  records.set('/state/transfers/a', 'its own, and listed');
+  records.set('/state/transfers/gone', note(gone, true));
+  records.set('/state/identities/work/state/transfers/b', note(b));
+  records.set('/state/identities/work/state/transfers/c', 'torn');
+  // Any of them could be c's.
+  expect(await left(a)).toBe('abce');
+  records.set('/state/identities/work/state/transfers/c', note(c));
+  expect(await left(a)).toBe('abc');
+  records.delete('/state/identities/work/state/transfers/b');
+  expect(await left(a)).toBe('ac');
 });

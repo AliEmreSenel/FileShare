@@ -121,41 +121,64 @@ export async function saveFile(path: string) {
   if (!(await download([path], ''))) throw GONE;
 }
 
-async function remove(path: string) {
-  const parts = path.split('/').filter(Boolean);
-  const name = parts.pop()!;
+async function folderAt(path: string) {
   let folder = await (await navigator.storage.getDirectory()).getDirectoryHandle('fileshare');
-  for (const part of parts) folder = await folder.getDirectoryHandle(part);
-  await folder.removeEntry(name, { recursive: true });
+  for (const part of path.split('/').filter(Boolean)) folder = await folder.getDirectoryHandle(part);
+  return folder;
+}
+
+const isMissing = (e: unknown) => (e as Error).name === 'NotFoundError';
+
+async function inside(path: string): Promise<string[]> {
+  const there: string[] = [];
+  try {
+    for await (const name of (await folderAt(path)).keys()) there.push(`${path}/${name}`);
+  } catch (e) {
+    if (!isMissing(e)) throw e;
+  }
+  return there;
+}
+
+async function remove(path: string) {
+  const at = path.lastIndexOf('/');
+  await (await folderAt(path.slice(0, at))).removeEntry(path.slice(at + 1), { recursive: true });
+}
+
+/** What transfers have that aren't listed: the identity they're with may not
+ * run, or not yet. */
+async function unlisted(all: TransferSummary[]): Promise<string[]> {
+  const ids = new Set(all.map((t) => t.id));
+  const states = ['/state', ...(await inside('/state/identities')).map((at) => `${at}/state`)];
+  const paths: string[] = [];
+  for (const state of states) {
+    for (const at of await inside(`${state}/transfers`)) {
+      if (ids.has(at.slice(at.lastIndexOf('/') + 1))) continue;
+      const record = await (await (await folderAt(at)).getFileHandle('record.json')).getFile();
+      const { removed, dest_dir, finished } = JSON.parse(await record.text());
+      if (!removed) paths.push(...[dest_dir, ...finished].filter(Boolean));
+    }
+  }
+  return paths;
 }
 
 /** Make room: of what the browser has by now, and of what's no longer in the
  * list. `all` are listed. */
 export async function tidy(there: string[], all: TransferSummary[]) {
   const listed = new Set(all.flatMap((t) => [t.dest_dir, ...t.files.map((f) => f.destination)]));
+  if (there.some((path) => !listed.has(path) && !(path in kept))) {
+    // If one can't be read, any of these could be its.
+    (await unlisted(all).catch(() => there)).forEach((path) => listed.add(path));
+  }
   for (const path of new Set([...there, ...Object.keys(kept)])) {
     // It may have been handed over just before it was taken off the list.
     if (!listed.has(path) && path in kept) keep([path], Math.min(kept[path], Date.now() + COPIED_AFTER));
     const wanted = path in kept ? kept[path] > Date.now() : listed.has(path);
     if (wanted) continue;
-    const gone = await remove(path).then(
-      () => true,
-      (e) => (e as Error).name === 'NotFoundError',
-    );
+    const gone = await remove(path).then(() => true, isMissing);
     // Those of a transfer stay noted: they aren't handed over again.
     if (gone && !listed.has(path)) keep([path], null);
   }
 }
 
 /** What's in FileShare's storage now. */
-export async function thereNow(): Promise<string[]> {
-  const there: string[] = [];
-  try {
-    const all = await (await navigator.storage.getDirectory()).getDirectoryHandle('fileshare');
-    const downloads = await all.getDirectoryHandle(DOWNLOADS.slice(1));
-    for await (const name of downloads.keys()) there.push(`${DOWNLOADS}/${name}`);
-  } catch {
-    // Nothing ever came in.
-  }
-  return there;
-}
+export const thereNow = () => inside(DOWNLOADS).catch(() => []);

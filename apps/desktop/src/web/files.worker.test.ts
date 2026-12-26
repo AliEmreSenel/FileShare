@@ -4,8 +4,11 @@ import { expect, test, vi } from 'vitest';
 class Closed extends Error {}
 /** How much it still changes before that. */
 let left = Infinity;
+/** Which change from now fails: one that isn't made, in a tab that goes on. */
+let fails = 0;
 function change(half: () => void, all: () => void) {
   if (left <= 0) throw new Closed();
+  if (fails > 0 && --fails === 0) throw new Failed('UnknownError');
   // Before it, in the middle of it, or after it.
   if (--left === 0) throw new Closed();
   half();
@@ -179,11 +182,18 @@ test.each(['moves', 'moves elsewhere'] as const)(
         await (await openTab()).save('settings', 'the old ones');
 
         const tab = await openTab();
+        // Whatever fails is said, and changes nothing.
+        fails = second;
+        const [saved, failed] = [await tab.save('settings', 'mid').then(() => true, () => false), fails === 0];
+        fails = 0;
+        expect(there('settings'), `${second} fails`).toBe(saved ? 'mid' : 'the old ones');
+        expect(saved || failed).toBe(true);
+        await tab.save('settings', 'the old ones');
         left = first;
         done = await tab.save('settings', 'new').then(() => true, () => false);
 
         left = second;
-        const opens = await openTab().then(() => true, () => false);
+        const opens = await openTab().then(() => left > 0, () => false);
         left = Infinity;
         if (!opens) await openTab();
         const is = there('settings');
