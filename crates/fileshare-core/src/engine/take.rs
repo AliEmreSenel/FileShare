@@ -2,19 +2,19 @@
 //! belongs. What there is to know for that is in [`get`](super::get).
 
 use super::{
-    deal::{Folder, Transfer},
+    deal::{Folder, Question, Transfer},
     fsio::{self, Spot},
     get::{Choice, Piece, Secured, Where, SAVE_AFTER},
     line::{Came, Expected, Full, Wrote},
     list::Listed,
-    paths::{self, Lane},
+    paths::{self, Lane, PATIENCE},
     ranges::Ranges,
     rules::{Says, Waits},
     staged::{self, Found, Kept, Unsafe},
     *,
 };
 use crate::{
-    store::{path::One, Record},
+    store::path::One,
     wire::{At, Not, Region, Why, MAX_RANGES},
 };
 use std::io::{self, ErrorKind};
@@ -50,6 +50,8 @@ struct Asks {
     said: Vec<(usize, Msg)>,
     /// How many bytes that is.
     bytes: u64,
+    /// Paths that don't bring what they were asked for.
+    late: Vec<usize>,
 }
 
 /// What came of some that were written.
@@ -74,7 +76,7 @@ impl Transfer {
         };
         let here = list.pages();
         match self.page_from {
-            Some(on) if on != sess => return,
+            Some((on, _)) if on != sess => return,
             Some(_) => {}
             None => self.pages_asked = here,
         }
@@ -84,7 +86,21 @@ impl Transfer {
             ctl.send(Msg::GetList { id, page });
         }
         self.pages_asked = to;
-        self.page_from = (here < self.pages).then_some(sess);
+        self.page_from = (here < self.pages).then(|| (sess, Instant::now()));
+    }
+
+    /// Which of these sessions to ask for those: another one if they don't come.
+    pub fn asks_pages_on<'a>(&mut self, all: &'a [Sess]) -> Option<&'a Sess> {
+        let late = self.page_from.filter(|(_, at)| at.elapsed() > PATIENCE);
+        let on = all.iter().filter(|s| s.feats.said_hello());
+        let other = late.and_then(|(late, _)| on.clone().find(|s| s.id != late));
+        if other.is_some() {
+            self.page_from = None;
+        }
+        let on = on
+            .clone()
+            .find(|s| self.page_from.is_none_or(|(on, _)| on == s.id));
+        other.or(on)
     }
 
     /// All files it has are known here.
@@ -148,7 +164,7 @@ impl Node {
     /// The next page of the list came.
     pub(super) fn on_list(&self, ctx: &SessCtx, id: TransferId, page: u64, data: Vec<u8>) {
         let all = self.deals(&id, |t| {
-            let its = t.rec.peer == ctx.peer && t.page_from == Some(ctx.sid);
+            let its = t.rec.peer == ctx.peer && t.page_from.is_some();
             let list = t.list.as_mut().filter(|list| its && list.pages() == page)?;
             match list.add(&data) {
                 Ok(()) => {}
@@ -216,8 +232,28 @@ impl Transfer {
     }
 
     /// Ask what files that come next are made of.
-    fn learns(&mut self, lanes: &[Lane], said: &mut Vec<(usize, Msg)>) -> Result<()> {
+    fn learns(&mut self, lanes: &mut [Lane], out: &mut Asks) -> Result<()> {
         let list = self.list.as_ref().ok_or_else(no_transfer)?;
+        // One may keep it all to itself, and not even seem dead.
+        for (of, asked) in &mut self.regions {
+            let waited = asked.at.elapsed();
+            let was = lanes.iter().position(|l| l.sess == asked.sess);
+            let was = was.filter(|_| waited > PATIENCE + asked.waited);
+            let to = lanes
+                .iter()
+                .position(|l| l.sess != asked.sess && !l.benched);
+            if let Some((was, to)) = was.zip(to) {
+                lanes[was].benched = true;
+                out.late.push(was);
+                *asked = Question {
+                    sess: lanes[to].sess,
+                    at: Instant::now(),
+                    waited: waited + asked.waited,
+                };
+                let (id, of) = (self.rec.id, of.clone());
+                out.said.push((to, Msg::GetCuts { id, of }));
+            }
+        }
         let mut coming = self.regions.keys();
         let mut coming = coming
             .by_ref()
@@ -235,14 +271,19 @@ impl Transfer {
                 self.get.known(&of, Vec::new(), &Ranges::default(), list)?;
                 continue;
             }
-            let asked = |l: &Lane| self.regions.values().filter(|(s, _)| *s == l.sess).count();
+            let asked = |l: &Lane| self.regions.values().filter(|q| q.sess == l.sess).count();
             let on = lanes.iter().enumerate();
             let on = on.min_by_key(|(_, l)| (l.benched, asked(l)));
             let Some((on, lane)) = on else { break };
             coming += of.bytes.end - of.bytes.start;
-            self.regions.insert(of.clone(), (lane.sess, Instant::now()));
+            let asked = Question {
+                sess: lane.sess,
+                at: Instant::now(),
+                waited: Duration::ZERO,
+            };
+            self.regions.insert(of.clone(), asked);
             let id = self.rec.id;
-            said.push((on, Msg::GetCuts { id, of }));
+            out.said.push((on, Msg::GetCuts { id, of }));
         }
         Ok(())
     }
@@ -261,7 +302,7 @@ impl Transfer {
         if !self.takes() || !self.is_moving() || self.folder != Folder::There || lanes.is_empty() {
             return Ok(out);
         }
-        self.learns(lanes, &mut out.said)?;
+        self.learns(lanes, &mut out)?;
         let now = Instant::now();
         // If many have to share what there's room for, that's all of its share.
         let most = self.ahead(cfg).min(self.load() + room);
@@ -333,10 +374,13 @@ impl Transfer {
         // It was moved to where it is: that path gets as long as it had before, or it would go back
         // and forth while its sender takes their time.
         let long = |c: &InFlight| now.duration_since(c.at) >= c.waited;
+        let asked = |c: &InFlight| {
+            // Those that are about to come may be a bit late.
+            let late = now > c.due + (c.due - c.at) / 4;
+            (now.duration_since(c.at), late)
+        };
         let late = self.inflight.iter().filter(|(_, c)| long(c));
-        let mut late: Vec<_> = late
-            .map(|(&at, c)| (at, c.sess, c.len, (now.duration_since(c.at), c.due < now)))
-            .collect();
+        let mut late: Vec<_> = late.map(|(&at, c)| (at, c.sess, c.len, asked(c))).collect();
         // What was asked for last comes last. The first may be on its way.
         late.sort_unstable_by_key(|&(at, .., (ago, _))| (ago, std::cmp::Reverse(at)));
         for (at, sess, len, asked) in late {
@@ -517,6 +561,9 @@ impl Node {
         for (on, m) in asks.said {
             sessions[on].ctl.send(m);
         }
+        for on in asks.late {
+            sessions[on].speed.lock().unwrap().bench(now);
+        }
         if asks.bytes > 0 {
             t.turn = Some(now);
             if limit.is_some() {
@@ -557,11 +604,9 @@ impl Node {
         keepers.retain(|c| c.does().keep);
         let all_sent = !self.inner.cfg.dedup;
         let new = self.deals(&id, |t| {
-            let asked = t.regions.get(&of).is_some_and(|(sess, _)| *sess == ctx.sid);
-            if t.rec.peer != ctx.peer || !asked {
+            if t.rec.peer != ctx.peer || t.regions.remove(&of).is_none() {
                 return Vec::new();
             }
-            t.regions.remove(&of);
             t.get.all_sent = all_sent;
             let new = t.knows(&of, cuts, &not).unwrap_or_else(|e| {
                 t.lost_track(e);
@@ -835,11 +880,15 @@ impl Transfer {
         Ok(out)
     }
 
-    /// Small files finish together, or once nothing more comes.
+    /// Files finish together, or once nothing more comes, or one has waited for that for a while.
     fn finishes(&self) -> bool {
         let more = !self.inflight.is_empty() || self.line.count() > 0;
-        let ready = self.get.ready.len();
-        ready >= FINISH_TOGETHER || ready > 0 && !more
+        let ready = &self.get.ready;
+        let long = |f: &u64| {
+            let since = self.get.open.get(f).and_then(|o| o.since);
+            since.is_none_or(|since| since.elapsed() > SAVE_AFTER)
+        };
+        ready.len() >= FINISH_TOGETHER || !more && !ready.is_empty() || ready.iter().any(long)
     }
 
     /// How far it is, unless that was just said.

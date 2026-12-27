@@ -5,10 +5,12 @@ use async_trait::async_trait;
 use fileshare_core::{
     cdc::How,
     discovery::MemDiscovery,
-    engine::{AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions, TransferSummary},
+    engine::{
+        AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions, Status, TransferSummary,
+    },
     interface::Interface,
     manifest::TransferId,
-    store::{RateLimits, Status},
+    store::RateLimits,
     transport::{Address, Link, LinkInfo, Listener, Transport, BLE},
     Error, Identity, Result,
 };
@@ -24,7 +26,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
-    sync::mpsc,
+    sync::{broadcast, mpsc},
     time::Instant,
 };
 
@@ -514,7 +516,7 @@ async fn a_relay_that_swallows_an_answer_isnt_used_again() {
         ];
         let plugs = [("relay+test", nets)];
         let pair = offering(&plugs, 1_000_000, 16 * 1024, &[]).await;
-        pair.b.reject(pair.id, "no").unwrap();
+        pair.b.reject(pair.id).unwrap();
         let told = async {
             while pair.a.transfer(&pair.id).unwrap().status == Status::Offered {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -916,9 +918,8 @@ async fn a_refusal_is_told() {
         config.reconnect_max = Duration::from_millis(100);
         config.tick = Duration::from_millis(10);
     };
-    let (node, _dir) = looking_for("gate://friend", gate.clone(), quickly).await;
+    let (node, mut events, _dir) = looking_for("gate://friend", gate.clone(), quickly).await;
     let friend = node.peers()[0].peer.unwrap();
-    let mut events = node.subscribe();
     while gate.0.load(Relaxed) < 5 {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -1005,7 +1006,7 @@ async fn looking_for(
     there: &str,
     transport: Arc<dyn Transport>,
     set: impl FnOnce(&mut NodeConfig),
-) -> (Node, tempfile::TempDir) {
+) -> (Node, broadcast::Receiver<Event>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let mut config = NodeConfig::new(dir.path().join("state"), dir.path().join("in"));
     set(&mut config);
@@ -1018,10 +1019,11 @@ async fn looking_for(
     std::fs::write(&file, "a").unwrap();
     // The first round is over by then.
     tokio::time::sleep(Duration::from_millis(50)).await;
+    let events = node.subscribe();
     node.start_send(friend, vec![file], SendOptions::default())
         .await
         .unwrap();
-    (node, dir)
+    (node, events, dir)
 }
 
 /// It doesn't wait for its next round, and however often something changes, it
@@ -1030,7 +1032,7 @@ async fn looking_for(
 async fn who_to_send_to_is_looked_for_at_once() {
     let hole = Arc::new(Hole::default());
     let rarely = |c: &mut NodeConfig| c.tick = Duration::from_secs(3600);
-    let (node, _dir) = looking_for("hole://friend", hole.clone(), rarely).await;
+    let (node, _events, _dir) = looking_for("hole://friend", hole.clone(), rarely).await;
     let until = async |n| {
         let all = async {
             while hole.0.load(Relaxed) < n {

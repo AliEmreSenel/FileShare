@@ -2879,7 +2879,9 @@ impl Node {
                 let new: Vec<_> = std::mem::take(&mut t.news).iter().collect();
                 if let Some(s) = theirs.iter().find(|s| s.feats.said_hello()) {
                     t.tells_got(&new).into_iter().for_each(|m| s.ctl.send(m));
-                    if t.takes() || familiar.contains(&peer) {
+                }
+                if t.takes() || familiar.contains(&peer) {
+                    if let Some(s) = t.asks_pages_on(theirs) {
                         t.next_pages(s.id, &s.ctl);
                     }
                 }
@@ -2899,7 +2901,8 @@ impl Node {
                 let peer_limit = st.peers.get(&peer).and_then(|p| p.limits.download);
                 let limited = limits.into_iter().chain([peer_limit]).any(|l| l.is_some());
                 let idle = t.load() == 0 && t.regions.is_empty();
-                let several = theirs.len() > 1 && !t.inflight.is_empty();
+                let asked = !t.inflight.is_empty() || !t.regions.is_empty();
+                let several = theirs.len() > 1 && asked;
                 if limited || idle || several {
                     pump.insert(peer);
                 }

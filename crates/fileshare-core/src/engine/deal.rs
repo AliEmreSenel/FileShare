@@ -31,15 +31,25 @@ pub(super) enum Folder {
     Unknown,
 }
 
+/// That it was asked what some files are made of: on which session, when, and how long it had been
+/// waited for by then on others.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Question {
+    pub sess: u64,
+    pub at: Instant,
+    pub waited: Duration,
+}
+
 /// A transfer. What isn't in its [`Record`] is gone with the program.
 pub(super) struct Transfer {
     pub rec: Record,
     /// Nothing of one that's over, or that isn't listed yet.
     pub list: Option<List>,
-    /// Receiver: so many pages the list has, how many were asked for, and on which session.
+    /// Receiver: so many pages the list has, how many were asked for, and on which session, where
+    /// the last one came or was asked for then.
     pub pages: u64,
     pub pages_asked: u64,
-    pub page_from: Option<u64>,
+    pub page_from: Option<(u64, Instant)>,
     /// Sender: what's going on with what it sends.
     pub give: Give,
     /// Receiver: what's here and what isn't.
@@ -51,7 +61,7 @@ pub(super) struct Transfer {
     pub look_at: Option<Instant>,
     pub looked: u32,
     /// Receiver: what it asked for, until it comes, and until it's written.
-    pub regions: HashMap<Region, (u64, Instant)>,
+    pub regions: HashMap<Region, Question>,
     pub inflight: OnTheWay,
     pub line: Line,
     /// Receiver: what's here is being made safe and put in its place.
@@ -389,12 +399,12 @@ impl Transfer {
             }
             gone
         });
-        if self.page_from.is_some_and(&is) {
+        if self.page_from.is_some_and(|(on, _)| is(on)) {
             self.page_from = None;
         }
         if let Some(list) = &self.list {
-            self.regions.retain(|region, (sess, _)| {
-                let gone = is(*sess);
+            self.regions.retain(|region, asked| {
+                let gone = is(asked.sess);
                 if gone {
                     let _ = get.unseek(region, list);
                 }

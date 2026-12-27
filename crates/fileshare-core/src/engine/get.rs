@@ -398,9 +398,9 @@ impl Get {
         what: Option<String>,
         list: &List,
     ) -> Result<()> {
-        // Those that are all here are no matter any more.
+        // Those that are all here are no matter any more, unless they can't have their place.
         let here = self.ready.range(files.clone()).map(|f| *f..f + 1);
-        let here = Ranges::from_iter(here);
+        let here = Ranges::from_iter(here.filter(|_| why != Why::Unsaved));
         let done = [&self.got.placed, &here, &self.got.left];
         let some = done.iter().fold(vec![files], |some, done| {
             let not = some
@@ -411,6 +411,7 @@ impl Get {
         for files in some {
             self.holds.insert(files.clone());
             self.unseek_all(files.clone(), list)?;
+            self.ready.retain(|f| !files.contains(f));
             self.held
                 .insert(files.start, (files.end, why, what.clone()));
         }
