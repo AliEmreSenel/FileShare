@@ -371,13 +371,17 @@ impl Goes for Trio {
             Act::Lose(a, b) => self.lose(a, b),
             Act::Tick | Act::Wait => {
                 if act == Act::Wait {
+                    // Nobody keeps still for so long after something happened, or
+                    // while something doesn't come.
+                    self.everyone_ticks();
+                    self.rt.block_on(tokio::time::advance(LONG));
+                    self.everyone_ticks();
                     // More than half as long as it's kept for the others.
-                    self.rt.block_on(tokio::time::advance(13 * LONG));
+                    self.rt.block_on(tokio::time::advance(12 * LONG));
                 }
                 let busy = self.said(A, B) != Some(0) || self.said(B, A) != Some(0);
                 let kept = self.keeps();
-                let on = usize::from(self.gone);
-                self.all[on..].iter().for_each(|d| d.node.tick());
+                self.everyone_ticks();
                 // What takes a day to arrive may be too late.
                 let kept = kept.iter().zip(self.keeps());
                 let over = kept.map(|(before, now)| busy && *before && !now);
@@ -635,6 +639,13 @@ impl Goes for Trio {
 }
 
 impl Trio {
+    fn everyone_ticks(&mut self) {
+        for d in &mut self.all[usize::from(self.gone)..] {
+            d.node.tick();
+            d.settle();
+        }
+    }
+
     fn said(&self, a: usize, b: usize) -> Option<usize> {
         if a == b {
             return None;
@@ -682,7 +693,8 @@ fn explore(sizes: &[usize], how: How, what: &[Act]) {
     });
 }
 
-const TWO: usize = 2 * manifest::MIN_CHUNK_SIZE as usize;
+/// Two chunks of which none is like the other, or nobody would need both.
+const TWO: usize = TWINS - 1;
 
 const HONEST: How = How {
     is: Is::Honest,

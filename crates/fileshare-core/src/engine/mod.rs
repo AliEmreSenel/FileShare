@@ -137,7 +137,7 @@ pub struct NodeConfig {
     pub reconnect_base: Duration,
     pub reconnect_max: Duration,
     pub tick: Duration,
-    /// Flush bitmap after this many bytes (also on a timer).
+    /// Save which chunks are here after so many bytes, and every two seconds.
     pub flush_every: u64,
     pub keep_partial_on_cancel: bool,
     /// What comes in goes into a folder of its own, named by its id, unless
@@ -182,7 +182,7 @@ impl NodeConfig {
             reconnect_base: Duration::from_millis(500),
             reconnect_max: Duration::from_secs(60),
             tick: Duration::from_millis(500),
-            flush_every: 16 << 20,
+            flush_every: 1 << 30,
             keep_partial_on_cancel: false,
             folder_each: false,
             max_sessions_per_peer: 4,
@@ -314,8 +314,7 @@ impl NodeBuilder {
         activity::meter();
         #[cfg(feature = "noise")]
         if self.suites.is_empty() {
-            self.suites.push(Arc::new(crypto::noise::NoiseXx));
-            self.suites.push(Arc::new(crypto::noise::NoiseXxAesGcm));
+            self.suites = crypto::noise::suites();
         }
         if self.suites.is_empty() {
             return Err(Error::Unsupported("no secure suite configured".into()));
@@ -898,7 +897,7 @@ impl State {
             *l = Lane::new(s.id, &speed, now, 0, 0);
             load.remove(&s.id);
             for t in self.transfers.going_mut() {
-                t.inflight.retain(|_, c| c.sess != s.id);
+                t.nothing_comes(|on| on == s.id);
             }
         }
         lanes
@@ -2446,9 +2445,7 @@ impl Node {
         }
         // Requests outstanding on the dead session are re-issued at once.
         for t in st.transfers.going_mut() {
-            t.inflight.retain(|_, c| c.sess != sid);
-            t.hash_inflight
-                .retain(|_, (_, s, size)| *s != sid || *size == KEPT);
+            t.nothing_comes(|s| s == sid);
         }
         // What was said on it may be lost: say where we are on another.
         if let Some(s) = st.sessions(&peer).first().cloned() {
@@ -4967,6 +4964,9 @@ impl Node {
                     && st.sessions.get(&t.rec.peer).is_some_and(|s| s.len() > 1)
                     || t.swarm.is_some();
                 let fewer = before != t.inflight.len() + t.hash_inflight.len();
+                if let Some(s) = t.swarm.as_mut().filter(|_| fewer) {
+                    s.lost_some();
+                }
                 if idle || several || fewer || t.far.is_some() {
                     peers_to_pump.insert(t.rec.peer);
                 }

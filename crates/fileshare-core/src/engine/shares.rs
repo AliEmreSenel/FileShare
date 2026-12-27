@@ -487,12 +487,16 @@ impl Transfer {
     /// What its user is told about the others.
     pub(super) fn sent_together(&self) -> Option<Shared> {
         let picked = self.rec.picked.as_ref().and_then(|p| p.share.as_ref());
-        let shared = Shared::of(self.manifest.share.as_ref().or(picked)?);
+        let share = self.manifest.share.as_ref().or(picked)?;
+        let shared = Shared::of(share);
         let theirs = self.swarm.as_ref();
         Some(match theirs.filter(|_| self.rec.role == Role::Receiver) {
             None => shared,
             Some(s) => Shared {
-                others: s.with.len().saturating_sub(1) as u32,
+                // Also who isn't asked any more.
+                others: (share.with.iter())
+                    .filter(|p| **p != s.me && **p != self.rec.peer)
+                    .count() as u32,
                 here: match self.rec.status.is_final() {
                     true => 0,
                     false => s.told,
@@ -512,14 +516,20 @@ impl Transfer {
             && !self.local_paused()
     }
 
+    /// Nothing comes on these connections: ask for it again, whoever has it.
+    pub(super) fn nothing_comes(&mut self, on: impl Fn(u64) -> bool) {
+        self.inflight.retain(|_, c| !on(c.sess));
+        self.hash_inflight
+            .retain(|_, (_, sess, size)| *size == KEPT || !on(*sess));
+        if let Some(s) = &mut self.swarm {
+            s.lost_some();
+        }
+    }
+
     /// Nothing comes from them for now.
     pub(super) fn rests(&mut self, who: &PeerId, sessions: &[Sess]) {
-        self.inflight
-            .retain(|_, c| sessions.iter().all(|s| s.id != c.sess));
-        self.hash_inflight
-            .retain(|_, (_, sess, size)| *size == KEPT || sessions.iter().all(|s| s.id != *sess));
+        self.nothing_comes(|on| sessions.iter().any(|s| s.id == on));
         let Some(s) = &mut self.swarm else { return };
-        s.lost_some();
         if let Some(o) = s.others.get_mut(who) {
             o.rest = Some(Instant::now() + REST * (1 << o.fails.min(8)));
             o.fails += 1;

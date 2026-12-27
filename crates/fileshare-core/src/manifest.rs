@@ -10,7 +10,7 @@
 
 use crate::{
     cdc::{self, Chunks},
-    engine::fsio::at_once,
+    engine::fsio::{at_once, on_all_processors},
     id::PeerId,
     Error, Identity, Result, PROTOCOL_VERSION, PROTOCOL_VERSION_CDC, PROTOCOL_VERSION_CUTS,
 };
@@ -599,13 +599,19 @@ impl Manifest {
         let found = sources.chunks(1024).flat_map(|some| {
             let metas = at_once(some, |s| std::fs::metadata(&s.path));
             let some: Vec<_> = some.iter().zip(metas).collect();
-            // Of small files, many are read at once. A large one keeps all
-            // processors busy.
-            let small = |(_, meta): &(_, std::io::Result<Metadata>)| {
-                meta.as_ref().is_ok_and(|m| m.len() < 1 << 20)
+            // Of small files, many are read at once, and of others as many as
+            // there are processors. A large one keeps all of these busy.
+            let is = |(_, meta): &(_, std::io::Result<Metadata>)| match meta {
+                Ok(m) if m.len() < 1 << 20 => 0,
+                Ok(m) if m.len() < crate::cdc::LITTLE as u64 => 1,
+                _ => 2,
             };
-            let groups = some.chunk_by(|a, b| small(a) && small(b));
-            let read: Vec<_> = groups.flat_map(|group| at_once(group, read)).collect();
+            let groups = some.chunk_by(|a, b| is(a) == is(b) && is(a) < 2);
+            let read = groups.flat_map(|group| match is(&group[0]) {
+                1 => on_all_processors(group, read),
+                _ => at_once(group, read),
+            });
+            let read: Vec<_> = read.collect();
             some.into_iter().zip(read)
         });
         for ((s, meta), read) in found {

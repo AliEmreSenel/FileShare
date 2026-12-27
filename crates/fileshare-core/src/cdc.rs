@@ -3,7 +3,7 @@
 //! also if something was put in before it.
 
 use crate::{
-    engine::fsio::on_all_processors,
+    engine::fsio::{meanwhile, on_all_processors},
     manifest::{
         chunk_hash, read_full, Hash, DEFAULT_CHUNK_SIZE, MAX_CHUNKS, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE,
     },
@@ -241,40 +241,58 @@ const SHARE: usize = 1 << 20;
 /// How much is read before it's cut and hashed, by all processors at once.
 const TOGETHER: usize = 16 << 20;
 
+/// Less than that is done sooner than others could begin to help.
+pub const LITTLE: usize = 8 << 20;
+
+fn spread<T: Sync, R: Send>(bytes: usize, all: &[T], it: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    match bytes < LITTLE {
+        true => all.iter().map(it).collect(),
+        false => on_all_processors(all, it),
+    }
+}
+
 /// Where a chunk may end, and whether also if it's shorter than most.
 type Place = (usize, bool);
 
 impl Cut {
     /// Cut what's read into chunks, about `size` bytes.
-    pub fn read(self, read: impl Read, size: u64) -> io::Result<Chunks> {
+    pub fn read(self, read: impl Read + Send, size: u64) -> io::Result<Chunks> {
         let size = usize::try_from(size).unwrap_or(TOGETHER);
         // With one more it's seen at once that there's no more.
         self.read_by(read, size.saturating_add(1).min(TOGETHER))
     }
 
-    fn read_by(self, mut read: impl Read, room: usize) -> io::Result<Chunks> {
-        let mut buf = vec![0; room];
-        let (mut held, mut all) = (0, Vec::new());
+    fn read_by(self, mut read: impl Read + Send, room: usize) -> io::Result<Chunks> {
+        let (mut buf, mut next, mut all) = (vec![0; room], Vec::new(), Vec::new());
+        let (mut from, mut end) = (0, read_full(&mut read, &mut buf)?);
+        // There's room for the start of a chunk whose end comes next.
+        let before = self.most;
         loop {
-            let end = held + read_full(&mut read, &mut buf[held..])?;
             let last = end < buf.len();
-            if !last && end < 2 * self.most {
+            if !last && end - from < 2 * self.most {
                 // A small one, that has grown.
-                buf.resize(2 * self.most, 0);
-                held = end;
+                buf.resize(from + 2 * self.most, 0);
+                end += read_full(&mut read, &mut buf[end..])?;
                 continue;
             }
-            let mut rest = &buf[..end];
-            let lens = self.pick(&self.places(rest), end, last);
-            let take = |len| rest.split_off(..len).unwrap();
-            let chunks: Vec<&[u8]> = lens.into_iter().map(take).collect();
-            let hash = |chunk: &&[u8]| (chunk.len() as u32, chunk_hash(chunk));
-            all.extend(on_all_processors(&chunks, hash));
+            let cut = || {
+                let mut rest = &buf[from..end];
+                let lens = self.pick(&self.places(rest), rest.len(), last);
+                let take = |len| rest.split_off(..len).unwrap();
+                let chunks: Vec<&[u8]> = lens.into_iter().map(take).collect();
+                let hash = |chunk: &&[u8]| (chunk.len() as u32, chunk_hash(chunk));
+                (spread(end - from, &chunks, hash), rest.len())
+            };
             if last {
+                all.extend(cut().0);
                 return Ok(Chunks::new(all));
             }
-            held = rest.len();
-            buf.copy_within(end - held.., 0);
+            next.resize(before + room, 0);
+            let (came, (some, held)) = meanwhile(|| read_full(&mut read, &mut next[before..]), cut);
+            all.extend(some);
+            next[before - held..before].copy_from_slice(&buf[end - held..end]);
+            (from, end) = (before - held, before + came?);
+            std::mem::swap(&mut buf, &mut next);
         }
     }
 
@@ -295,7 +313,7 @@ impl Cut {
         // after that: more of them are about that long then.
         let [rare, often] = [bits + 1, bits - 1].map(|n| u64::MAX << (u64::BITS - n));
         let shares: Vec<usize> = (0..data.len()).step_by(SHARE).collect();
-        let found = on_all_processors(&shares, |&from| {
+        let found = spread(data.len(), &shares, |&from| {
             let to = data.len().min(from + SHARE);
             let next = |sum: u64, b: &u8| (sum << 1).wrapping_add(GEAR[*b as usize]);
             let mut sum = data[from.saturating_sub(SEEN)..from].iter().fold(0, next);
