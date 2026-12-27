@@ -359,9 +359,9 @@ enum Do {
     /// It ends properly and starts again. Someone may have changed what it has
     /// of the files meanwhile.
     Quit(Who),
-    /// The receiver does while its disk is in the middle of the first thing it
-    /// was to do.
-    QuitIn,
+    /// The receiver's disk does this one of the things it was to do. When that
+    /// has got to this place, something else happens.
+    During(usize, usize, &'static Do),
     /// It ends without warning, and only starts again once that's asked for.
     Off(Who),
     On(Who),
@@ -418,6 +418,14 @@ enum Do {
 }
 
 impl Do {
+    /// What it's about, if it's in the middle of something.
+    fn itself(self) -> Self {
+        match self {
+            Do::During(.., what) => *what,
+            what => what,
+        }
+    }
+
     /// Whose user does it, if one does.
     fn by(self) -> Option<Who> {
         Some(match self {
@@ -563,6 +571,26 @@ fn start_over(rt: &mut tokio::runtime::Runtime) -> tokio::runtime::Handle {
 
 const LONG: Duration = Duration::from_secs(3600);
 
+/// At most as many places as this are in what the disk does at once.
+const PLACES: usize = 12;
+
+/// What can happen in the middle of that.
+const AMID: &[Do] = &[
+    Do::Disk(0),
+    Do::Disk(1),
+    Do::Disk(2),
+    Do::Disk(3),
+    Do::Disk(4),
+    Do::Disk(5),
+    Do::Hear(0, From),
+    Do::Lose(0),
+    Do::Pause(To),
+    Do::Resume(To),
+    Do::Cancel(To),
+    Do::Remove(To),
+    Do::Quit(To),
+];
+
 /// What was received.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Got {
@@ -572,6 +600,23 @@ struct Got {
     wrong: bool,
     /// Parts of files are there.
     partial: bool,
+}
+
+fn work(node: &Node, n: usize) -> bool {
+    let next = node.inner.apart.lock().unwrap().as_mut().unwrap().remove(n);
+    next.map(|(_, what)| what(node)).is_some()
+}
+
+/// What a user may ask for, if it's not too late.
+fn ask(node: &Node, id: TransferId, what: Do) -> Result<()> {
+    match what {
+        Do::Pause(_) => node.pause(id),
+        Do::Resume(_) => node.resume(id),
+        Do::Cancel(_) => node.cancel(id, "enough"),
+        Do::Retry(_) => node.retry(id),
+        Do::Remove(_) => node.remove(id),
+        _ => unreachable!(),
+    }
 }
 
 /// A file to send, that always says that it's equally old.
@@ -613,11 +658,8 @@ impl Device {
 
     /// Do the `n`th of what it does apart from everything else.
     fn work(&self, n: usize) -> bool {
-        let mut later = self.node.inner.apart.lock().unwrap();
-        let next = later.as_mut().unwrap().remove(n);
-        drop(later);
         self.store.3.fetch_add(1, Ordering::Relaxed);
-        next.map(|(_, what)| what(&self.node)).is_some()
+        work(&self.node, n)
     }
 
     /// What of that is still to be done.
@@ -1642,7 +1684,8 @@ impl World {
         self.drive = has(&[Do::Unplug, Do::Unmount]);
         self.share = has(&[Do::Share]);
         self.off = has(&[Do::Off(From), Do::Off(To)]);
-        let bad = has(&[Do::DiskFails, Do::DiskFull, Do::Bar, Do::QuitIn]);
+        let bad = has(&[Do::DiskFails, Do::DiskFull, Do::Bar]);
+        let bad = bad || has(&[Do::During(0, 0, &Do::Quit(To))]);
         self.one = has(&[Do::Lock, Do::Bar, Do::File, Do::Broken]);
         self.bars = has(&[Do::Lock, Do::Bar]) && (bad || self.drive || self.swept || self.cuts);
         // Of many files, those that can't be read or saved are left out.
@@ -1876,8 +1919,9 @@ impl World {
     }
 
     /// Whether it died of it.
-    fn act(&mut self, Step(what, dies): Step) -> bool {
-        self.did.push(Step(what, dies));
+    fn act(&mut self, Step(does, dies): Step) -> bool {
+        self.did.push(Step(does, dies));
+        let what = does.itself();
         let (before, trouble, here) = (self.seen(), self.to.trouble(), self.to.here());
         let (noted, without) = (self.to.noted(&self.id), self.to.goes_without());
         let unplugged = self.to.unplugged();
@@ -1900,7 +1944,7 @@ impl World {
         let runtime = self.rt.handle().clone();
         let _in = runtime.enter();
         let act = |w: &mut Self| {
-            w.happen(what);
+            w.happen(does);
             w.settle();
         };
         let dead = match dies {
@@ -1917,7 +1961,7 @@ impl World {
         self.to.tidy();
         self.ghost.without |= self.to.goes_without() || unplugged && what == Do::Resume(To);
         self.got = self.to.got(&self.sizes, self.ghost.without);
-        let ends = matches!(what, Do::Quit(To) | Do::TurnOff(To) | Do::QuitIn);
+        let ends = matches!(what, Do::Quit(To) | Do::TurnOff(To));
         if ends && !dead && !trouble && !self.swept {
             let (was, is) = (here, self.to.here());
             let did = &self.did;
@@ -1969,7 +2013,6 @@ impl World {
             Do::On(To),
             Do::Crash(To),
             Do::Quit(To),
-            Do::QuitIn,
             Do::PowerCut(To),
             Do::TurnOff(To),
         ];
@@ -2040,15 +2083,10 @@ impl World {
         }
         let ended = matches!(
             what,
-            Do::Crash(To)
-                | Do::PowerCut(To)
-                | Do::Off(To)
-                | Do::Quit(To)
-                | Do::TurnOff(To)
-                | Do::QuitIn
+            Do::Crash(To) | Do::PowerCut(To) | Do::Off(To) | Do::Quit(To) | Do::TurnOff(To)
         );
         // It tries once more before it ends properly.
-        let quits = matches!(what, Do::Quit(To) | Do::TurnOff(To) | Do::QuitIn) && !dead;
+        let quits = matches!(what, Do::Quit(To) | Do::TurnOff(To)) && !dead;
         let ended = ended && (!quits || self.to.store.0.lock().unwrap().full);
         self.ghost.lost |= unsaved && (ended || dead && matches!(dies, Some((To, _))));
         dead
@@ -2164,24 +2202,41 @@ impl World {
                 };
                 self.to.node.set_file_priority(id, &[0], how).unwrap()
             }
-            Do::Pause(who) => self.device(who).node.pause(id).unwrap(),
-            Do::Resume(who) => self.device(who).node.resume(id).unwrap(),
-            Do::Cancel(who) => self.device(who).node.cancel(id, "enough").unwrap(),
-            Do::Retry(who) => self.device(who).node.retry(id).unwrap(),
+            Do::Pause(who) | Do::Resume(who) | Do::Cancel(who) | Do::Retry(who) => {
+                ask(&self.device(who).node, id, what).unwrap()
+            }
             // Always possible, whoever knows what.
-            Do::Remove(who) => self.device(who).node.remove(id).unwrap(),
+            Do::Remove(who) => ask(&self.device(who).node, id, what).unwrap(),
             Do::Crash(who) | Do::Off(who) => self.crash(who),
             Do::On(who) => self.starts(who),
             Do::Forget => {
                 *self.from.store.0.lock().unwrap() = Saved::default();
                 self.crash(From);
             }
-            Do::QuitIn => {
+            Do::During(n, place, what) => {
                 let node = self.to.node.clone();
-                disk::then(move || _ = node.inner.shutdown.send_replace(true));
-                self.to.work(0);
-                disk::never();
-                self.happen(Do::Quit(To));
+                let other: Box<dyn FnOnce()> = match *what {
+                    // It's told to end, and then waits for this.
+                    Do::Quit(_) => Box::new(move || _ = node.inner.shutdown.send_replace(true)),
+                    Do::Disk(n) => Box::new(move || _ = work(&node, n)),
+                    Do::Hear(link, _) => {
+                        let said = &mut self.from.ends[link].as_mut().unwrap().said;
+                        let m = said.pop_front().unwrap();
+                        let ctx = self.to.ends[link].as_ref().unwrap().ctx.clone();
+                        Box::new(move || node.on_msg(&ctx, m).unwrap())
+                    }
+                    Do::Lose(link) => {
+                        self.from.lose(link);
+                        let SessCtx { peer, sid, .. } = self.to.ends[link].take().unwrap().ctx;
+                        Box::new(move || node.on_session_down(peer, sid, "lost".into(), true))
+                    }
+                    what => Box::new(move || _ = ask(&node, id, what)),
+                };
+                let amid = disk::meanwhile(place, other, || _ = self.to.work(n));
+                assert!(!amid || place < PLACES, "there are more places");
+                if *what == Do::Quit(To) {
+                    self.happen(*what);
+                }
             }
             Do::Quit(who) => {
                 self.device(who).node.shutdown();
@@ -2325,6 +2380,23 @@ impl World {
         let going = |v: &View| !v.status.is_terminal();
         let busy = self.to.busy();
         let mut out: Vec<_> = (0..busy.len()).map(Do::Disk).collect();
+        // Next to one of them another one, or something else that's possible.
+        let amid = |d: &Do| matches!(d, Do::During(..)).then(|| d.itself());
+        for what in what.iter().filter_map(amid) {
+            let is = |d: &&Do| match what {
+                Do::Disk(_) => matches!(d, Do::Disk(n) if n + 1 < busy.len()),
+                what => **d == what,
+            };
+            let all: Vec<_> = AMID.iter().filter(is).collect();
+            if all.is_empty()
+                || !matches!(what, Do::Disk(_)) && !self.could(&[what]).contains(&what)
+            {
+                continue;
+            }
+            let places = |n| (0..=PLACES).map(move |place| (n, place));
+            let each = (0..busy.len()).flat_map(places);
+            out.extend(each.flat_map(|(n, p)| all.iter().map(move |what| Do::During(n, p, what))));
+        }
         for (link, on_the_way) in now.on_the_way.into_iter().enumerate() {
             let Some((from, to)) = on_the_way else {
                 let may = !now.off[0] && !now.off[1];
@@ -2348,7 +2420,9 @@ impl World {
         }
         out.push(Do::Wait);
         out.extend(now.due.then_some(Do::Prepare));
-        let what = what.iter().filter(|d| !matches!(d, Do::Disk(_)));
+        let what = what.iter();
+        let what = what
+            .filter(|d| !matches!(d, Do::Disk(_) | Do::During(..) | Do::Hear(..) | Do::Lose(_)));
         out.extend(what.copied().filter(|d| match *d {
             Do::On(who) => is_off(who),
             Do::Forget => now.from.is_some(),
@@ -2373,7 +2447,6 @@ impl World {
             Do::Share => true,
             Do::Another => self.gone() && !self.away() && self.from.waits(&self.id),
             Do::First => self.dir.join("from/0").exists(),
-            Do::QuitIn => !self.to.busy().is_empty(),
             Do::Taken => self.to.dir.join("got/0").exists() && !self.to.dir.join("taken").exists(),
             // Nothing's back once they went on without it.
             Do::Unplug => self.to.unplugged() != self.to.dir.join("got").exists(),
@@ -4053,8 +4126,27 @@ fn parts_on_a_bad_disk() {
 #[ignore = "see formal/check.sh"]
 fn a_slow_disk_after_a_restart() {
     explore(&[SMALL], &[Do::Accept, Do::Disk(0), Do::Quit(To)]);
-    explore(&[SMALL], &[Do::Accept, Do::Disk(0), Do::QuitIn]);
-    explore(&[LARGE], &[Do::Accept, Do::Disk(0), Do::QuitIn]);
+    const QUIT: Do = Do::During(0, 0, &Do::Quit(To));
+    explore(&[SMALL], &[Do::Accept, Do::Disk(0), QUIT]);
+    explore(&[LARGE], &[Do::Accept, Do::Disk(0), QUIT]);
+}
+
+/// Something else may happen at any place in the middle of what the disk does,
+/// also another such thing.
+#[test]
+#[ignore = "see formal/check.sh"]
+fn in_the_middle() {
+    use Do::*;
+    const fn amid(what: &'static Do) -> Do {
+        During(0, 0, what)
+    }
+    explore(&[SMALL], &[Accept, Disk(0), amid(&Cancel(To))]);
+    explore(&[SMALL], &[Accept, Disk(0), amid(&Pause(To)), Resume(To)]);
+    explore(&[SMALL], &[Accept, Disk(0), Pause(To), amid(&Resume(To))]);
+    explore(&[SMALL, SMALL], &[Accept, Disk(0), amid(&Disk(0))]);
+    explore(&[LARGE], &[Accept, Disk(0), amid(&Disk(0))]);
+    explore(&[LARGE], &[Accept, Disk(0), amid(&Hear(0, From))]);
+    explore(&[SMALL], &[Accept, Disk(0), amid(&Lose(0))]);
 }
 
 /// The disk can fail, or lose its power: what's received is right all the

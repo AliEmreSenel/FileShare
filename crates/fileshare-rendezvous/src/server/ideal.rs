@@ -246,6 +246,9 @@ struct Ideal {
     /// By code: the connection it leads to, and until when.
     codes: BTreeMap<usize, (usize, u64)>,
     names: Vec<String>,
+    /// The server took a number for a code that had been one before. Whoever
+    /// still tries that finds another device then, as it's meant to be.
+    again: bool,
     /// By address: when it began to look for what isn't there, and how often.
     misses: BTreeMap<IpAddr, (u64, u32)>,
     mail: Vec<Mail>,
@@ -265,6 +268,7 @@ impl Ideal {
             records: BTreeMap::new(),
             codes: BTreeMap::new(),
             names: CODES.map(String::from).into(),
+            again: false,
             misses: BTreeMap::new(),
             mail: vec![],
             told: BTreeMap::new(),
@@ -548,7 +552,10 @@ impl Ideal {
                     return self.tell(line, no("nameplate_limit"));
                 }
                 let name = name.unwrap_or_else(|| {
-                    let new = real.new_code(&self.names);
+                    let new = real.new_code(&self.names).unwrap_or_else(|| {
+                        self.again = true;
+                        "000000".into()
+                    });
                     assert!(new.len() == 6 && new.bytes().all(|b| b.is_ascii_digit()));
                     self.names.push(new);
                     self.names.len() - 1
@@ -713,7 +720,7 @@ impl Ideal {
 
     /// Everything that decides what comes next, and nothing else. Numbers the
     /// server chose are only as old as they are to each other.
-    fn digest(&self, left: usize) -> u64 {
+    fn digest(&self, left: String) -> u64 {
         let mut s = String::new();
         let ends = self.channels.iter().flat_map(|c| c.ends);
         let told = self.told.iter();
@@ -817,11 +824,11 @@ impl Real {
         newest.target_chan
     }
 
-    /// The code that isn't among those known.
-    fn new_code(&self, known: &[String]) -> String {
+    /// The code that isn't among those known, if there's one.
+    fn new_code(&self, known: &[String]) -> Option<String> {
         let st = self.hub.state.lock().unwrap();
         let mut all = st.nameplates.keys();
-        all.find(|n| !known.contains(n)).unwrap().clone()
+        all.find(|n| !known.contains(n)).cloned()
     }
 
     fn last_item(&self, to: PeerId) -> String {
@@ -1018,7 +1025,7 @@ fn read(ideal: &mut Ideal, real: &mut Real, line: usize) -> Result<(), String> {
 
 /// Compare what the server keeps with what it should, and return how much it
 /// keeps that's of no use any more, but goes with time.
-fn keeps(ideal: &Ideal, real: &Real) -> Result<usize, String> {
+fn keeps(ideal: &Ideal, real: &Real) -> Result<String, String> {
     let st = real.hub.state.lock().unwrap();
     let now = ideal.now;
     let line_of = |id: u64| real.lines.iter().find(|(_, l)| l.id == id).map(|l| *l.0);
@@ -1087,17 +1094,68 @@ fn keeps(ideal: &Ideal, real: &Real) -> Result<usize, String> {
         check("files of mail", files == should.collect());
     }
     let mail = mail.filter(|m| m.expires > now);
-    let mail: BTreeMap<_, _> = mail.map(|m| (m.mid.clone(), m.expires)).collect();
-    let should = ideal.mail.iter().map(|m| (m.mid.clone(), m.until));
+    let mail: BTreeMap<_, _> = mail.map(|m| (m.mid.clone(), (m.expires, m.ip))).collect();
+    let should = ideal.mail.iter().map(|m| (m.mid.clone(), (m.until, m.by)));
     check("mail", mail == should.collect());
     drop(check);
     if !wrong.is_empty() {
         return Err(format!("the server has other {wrong:?} than it should"));
     }
-    let old = |all: usize, now: usize| all - now;
-    Ok(old(st.records.len(), ideal.records.len())
-        + 10 * old(st.nameplates.len(), ideal.codes.len())
-        + 100 * old(st.mail.all().count(), ideal.mail.len()))
+    Ok(rest(&st))
+}
+
+/// What else it knows that may decide what comes next. Whatever's added to it
+/// has to be named here.
+fn rest(st: &HubState) -> String {
+    let HubState {
+        // They're compared, or asked for after each step.
+        conns: _,
+        peer_conns: _,
+        relay_index: _,
+        usage: _,
+        // The next numbers, only compared with each other, and what's told
+        // to whoever runs it.
+        next_conn_id: _,
+        next_relay_id: _,
+        relayed: _,
+        refused: _,
+        // Only when what's over goes. Whether it did is here.
+        purged: _,
+        // Of connections that aren't gone through here.
+        open_sessions: _,
+        sessions_per_ip: _,
+        records,
+        nameplates,
+        mail,
+        relays,
+        buckets,
+        grants,
+        nameplate_misses,
+        turn,
+    } = st;
+    let sorted = |mut all: Vec<String>| {
+        all.sort();
+        all
+    };
+    let unasked: BTreeMap<_, _> = relays.iter().map(|(id, r)| (id, r.unasked)).collect();
+    let unasked: Vec<_> = unasked.into_values().collect();
+    // They're never empty here: so much goes through at once.
+    let rates = buckets.iter();
+    let rates = rates.map(|(p, b)| format!("{p}{}", b.lock().unwrap().rate));
+    let may = grants.iter().map(|(p, g)| format!("{p}{g:?}"));
+    let logins = turn.iter();
+    let logins = logins.map(|(p, u)| format!("{p}{:?}{}", u.grant, u.until));
+    let missed = nameplate_misses.iter().map(|m| format!("{m:?}"));
+    format!(
+        "{} {} {} {unasked:?} {:?} {:?} {:?} {:?}",
+        records.len(),
+        nameplates.len(),
+        mail.all().count(),
+        sorted(rates.collect()),
+        sorted(may.collect()),
+        sorted(logins.collect()),
+        sorted(missed.collect()),
+    )
 }
 
 /// Ask everything there is to know. Nothing after this is as it was.
@@ -1279,6 +1337,15 @@ impl Scenario {
 /// Do `path` and compare. Returns what should be there now, and a name for
 /// this state.
 async fn run(rules: &'static Scenario, path: &[Step]) -> Result<(Ideal, u64), String> {
+    loop {
+        if let Some(what) = once(rules, path).await.transpose() {
+            return what;
+        }
+    }
+}
+
+/// Nothing if a number for a code came up twice, which is rare.
+async fn once(rules: &'static Scenario, path: &[Step]) -> Result<Option<(Ideal, u64)>, String> {
     NOW.set(START);
     let mut ideal = Ideal::new(rules);
     let dir = rules.disk.then(|| tempfile::tempdir_in(RAM).unwrap());
@@ -1291,6 +1358,9 @@ async fn run(rules: &'static Scenario, path: &[Step]) -> Result<(Ideal, u64), St
     for &step in rules.begin.iter().chain(path) {
         real.step(step, &ideal).await;
         ideal.step(step, &real);
+        if ideal.again {
+            return Ok(None);
+        }
         for line in ideal.here.clone() {
             if !rules.slow.contains(&line) || step == Read(line) {
                 read(&mut ideal, &mut real, line)?;
@@ -1300,7 +1370,7 @@ async fn run(rules: &'static Scenario, path: &[Step]) -> Result<(Ideal, u64), St
     let left = keeps(&ideal, &real)?;
     let state = ideal.digest(left);
     ask_all(&mut ideal.clone(), &mut real)?;
-    Ok((ideal, state))
+    Ok(Some((ideal, state)))
 }
 
 /// Everything that can happen in at most `depth` steps.

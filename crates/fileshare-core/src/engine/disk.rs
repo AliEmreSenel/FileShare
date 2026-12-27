@@ -31,23 +31,37 @@ thread_local! {
     static DISKS: RefCell<BTreeMap<PathBuf, Disk>> = RefCell::default();
     /// How much is locked that others need.
     static LOCKED: Cell<usize> = const { Cell::new(0) };
-    /// What happens as soon as something was written or moved.
-    static THEN: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::default();
+    /// What happens meanwhile, and how many places come before that.
+    static MEANWHILE: RefCell<Option<(usize, Other)>> = RefCell::default();
 }
 
-/// Have this happen while the disk is at something.
-pub fn then(what: impl FnOnce() + 'static) {
-    THEN.set(Some(Box::new(what)));
+type Other = Box<dyn FnOnce()>;
+
+/// Do `what`, and have the other thing happen in the middle of it: at this one
+/// of the places at which it asks for what others need too, or for the disk. If
+/// there aren't as many, afterwards. Says whether it was in the middle.
+pub fn meanwhile(place: usize, other: Other, what: impl FnOnce()) -> bool {
+    /// Also if it dies.
+    struct Over;
+    impl Drop for Over {
+        fn drop(&mut self) {
+            MEANWHILE.take();
+        }
+    }
+    let _over = Over;
+    MEANWHILE.set(Some((place, other)));
+    what();
+    let after = MEANWHILE.take();
+    let amid = after.is_none();
+    after.into_iter().for_each(|(_, other)| other());
+    amid
 }
 
-/// Whether it didn't happen.
-pub fn never() -> bool {
-    THEN.take().is_some()
-}
-
-fn now() {
-    if let Some(what) = THEN.take() {
-        what();
+/// This is such a place.
+fn others() {
+    match MEANWHILE.take() {
+        Some((0, other)) => other(),
+        next => MEANWHILE.set(next.map(|(n, other)| (n - 1, other))),
     }
 }
 
@@ -61,6 +75,7 @@ impl<T> Locked<T> {
     }
 
     pub fn lock(&self) -> Result<Guard<'_, T>, String> {
+        others();
         let guard = self.0.lock().map_err(|e| e.to_string())?;
         LOCKED.set(LOCKED.get() + 1);
         Ok(Guard(guard))
@@ -89,6 +104,7 @@ impl<T> std::ops::DerefMut for Guard<'_, T> {
 /// Something's about to be asked of a disk that may take its time.
 pub fn waits() {
     assert_eq!(LOCKED.get(), 0, "all wait for the disk");
+    others();
 }
 
 /// But at the end nothing else is left to do.
@@ -125,7 +141,6 @@ pub fn wrote(at: &Path, off: u64, len: usize) {
     on(at, |d| {
         d.written.entry(at.into()).or_default().insert((off, len))
     });
-    now();
 }
 
 /// Whether a file can be written. If not, what wasn't safe of it is gone too:
@@ -161,7 +176,6 @@ pub fn moved(from: &Path, to: &Path) {
         assert!(safe, "{} moved before it was safe", from.display());
         d.moved.push((from.into(), to.into()));
     });
-    now();
 }
 
 pub fn dir_synced(dir: &Path) {

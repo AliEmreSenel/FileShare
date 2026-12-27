@@ -10,16 +10,13 @@ use fileshare_rendezvous::{
     client::{ClientConfig, RendezvousClient},
     pass::{RelayPassBody, SignedRelayPass},
     proto::{Limits, RelayAccess, ServerMsg, MAX_TEXT_FRAME_BYTES},
-    quic::{bind_quic_server, serve_quic, serve_tls_ws_listener, server_tls_config},
+    quic::{bind_quic_server, serve_quic},
     server::{axum_handler, Hub, HubConfig, PeerLimits, RelayRequire},
 };
 use futures::StreamExt;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::{
-    net::{TcpListener, TcpSocket},
-    sync::watch,
-};
+use tokio::{net::TcpListener, sync::watch};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 struct Server {
@@ -506,6 +503,8 @@ async fn keeps_its_connection(quic: bool) {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn silence_takes_no_places() {
+    use fileshare_rendezvous::quic::{serve_tls_ws_listener, server_tls_config};
+    use tokio::net::TcpSocket;
     let srv = Server::start(HubConfig::default()).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();
