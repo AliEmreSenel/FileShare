@@ -6,7 +6,7 @@
 #![cfg_attr(any(target_os = "ios", target_os = "android"), allow(unused))]
 
 use fileshare_app::BackendMode;
-use fileshare_core::store::Status;
+use fileshare_core::engine::Status;
 use fileshare_daemon::EmbeddedDaemon;
 use fileshare_ipc::{
     lock::{self, endpoint_of, state_dir, InstanceLock},

@@ -93,13 +93,20 @@ pub struct Item {
     /// The first of its files, and how many there are. The next item begins after those.
     pub from: u64,
     pub files: u64,
-    /// How many of these aren't wanted.
-    pub skipped: u64,
+    /// None if they differ in that.
+    pub priority: Option<FilePriority>,
     pub size: u64,
     pub bytes_done: u64,
+    /// How many of its files can't be had: right now, or at all.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub missing: u64,
     /// If it's a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<FileSummary>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Where one file sits in a [`TransferMap`].

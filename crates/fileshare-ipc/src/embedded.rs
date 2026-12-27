@@ -564,13 +564,18 @@ impl Backend for EmbeddedBackend {
             name: f.path.clone(),
             from: f.index,
             files: 1,
-            skipped: 0,
+            priority: Some(f.priority),
             size: f.size,
             bytes_done: f.bytes_done,
+            missing: u64::from(f.failed.is_some() || f.waits.is_some()),
             file: Some(f),
         };
         let all = self.transfers_files(id, from, most).await?;
         Ok(all.into_iter().map(item).collect())
+    }
+
+    async fn transfers_picked(&self) -> Result<Vec<PathBuf>> {
+        Ok(self.node.all_picked())
     }
 
     async fn transfers_brought(&self, path: PathBuf) -> Result<Option<TransferSummary>> {

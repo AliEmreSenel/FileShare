@@ -2,6 +2,7 @@
 
 use super::{
     deal::Transfer,
+    get::Lack,
     list::{List, Listed},
     ranges::Ranges,
     rules::Waits,
@@ -137,14 +138,31 @@ impl Transfer {
         }
     }
 
+    /// The files that don't come, and those that can't be had right now.
+    fn not_had(&self) -> (&Ranges, &BTreeMap<u64, Lack>) {
+        match self.sends() {
+            true => (&self.rec.left, &self.give.held),
+            false => (&self.get.got.left, &self.get.held),
+        }
+    }
+
+    fn missing(&self, files: &Range<u64>) -> u64 {
+        let (left, held) = self.not_had();
+        let before = held.range(..files.start).next_back().into_iter();
+        let held = before.chain(held.range(files.clone()));
+        let within = |(from, (to, ..)): (&u64, &Lack)| {
+            let to = *to.min(&files.end);
+            to.saturating_sub(*from.max(&files.start))
+        };
+        let now = held.filter(|_| self.is_open()).map(within);
+        left.count_in(files.clone()) + now.sum::<u64>()
+    }
+
     /// `folder`: what it's received in, or would be.
     fn file(&self, of: &Listed, folder: &Path) -> FileSummary {
         let (index, got) = (of.index, &self.get.got);
         let (path, size) = (&of.entry.path, of.entry.size);
-        let (left, held) = match self.sends() {
-            true => (&self.rec.left, &self.give.held),
-            false => (&got.left, &self.get.held),
-        };
+        let (left, held) = self.not_had();
         let held = held.range(..=index).next_back();
         let held = held.filter(|(_, (to, ..))| index < *to && self.is_open());
         let waits = held.map(|(_, (_, why, what))| {
@@ -184,12 +202,7 @@ impl Transfer {
             complete,
             failed,
             waits: waits.filter(|_| !complete && !skip),
-            priority: match index {
-                _ if skip => FilePriority::Skip,
-                f if got.choice.high.has(f) => FilePriority::High,
-                f if got.choice.low.has(f) => FilePriority::Low,
-                _ => FilePriority::Normal,
-            },
+            priority: got.choice.of(index..index + 1).unwrap_or_default(),
         }
     }
 
@@ -329,10 +342,8 @@ impl Node {
         most: usize,
     ) -> Result<Vec<Item>> {
         self.of_list(id, |t, list, dest| {
-            let skip = &t.get.got.choice.skip;
+            let choice = &t.get.got.choice;
             let item = |child: list::Child| {
-                let files = child.files.end - child.files.start;
-                let skipped = skip.count_in(child.files.clone());
                 let file = match child.folder {
                     true => None,
                     false => Some(t.file(&list.get(child.files.start)?, dest)),
@@ -344,8 +355,9 @@ impl Node {
                 Ok(Item {
                     name: child.name,
                     from: child.files.start,
-                    files,
-                    skipped,
+                    files: child.files.end - child.files.start,
+                    missing: t.missing(&child.files),
+                    priority: choice.of(child.files),
                     size: child.bytes.end - child.bytes.start,
                     bytes_done: done,
                     file,
@@ -369,6 +381,15 @@ impl Node {
         });
         let last = there.max_by_key(|t| t.rec.created_at)?;
         self.summary(&st, &last.rec.id)
+    }
+
+    /// The files and folders that were picked for all that's sent. But for what's complete, it's
+    /// still read, or may be again.
+    pub fn all_picked(&self) -> Vec<PathBuf> {
+        let st = self.inner.st.lock().unwrap();
+        let sends = |t: &&Transfer| t.sends() && !t.rec.removed && t.status() != Status::Completed;
+        let all = st.transfers.values().filter(sends);
+        all.flat_map(|t| t.rec.paths.clone()).collect()
     }
 
     fn of_list<R>(

@@ -574,7 +574,12 @@ mod tests {
                 let mut all = all.filter_map(|fd| std::fs::read_link(fd.path()).ok());
                 all.any(|open| open.starts_with(at("usb")))
             };
-            let busy = || bob.with(&id, |t| t.keeping || t.line.count() > 0) == Some(true);
+            // What's still on its way, or not safe yet, would open it again.
+            let has_some = |t: &mut Transfer| {
+                let is_safe = t.get.got.safe.count() == t.get.here.count();
+                t.keeping || t.line.count() > 0 || !t.inflight.is_empty() || !is_safe
+            };
+            let busy = || bob.with(&id, has_some) == Some(true);
             assert!(happens(|| !busy() && !used()).await);
             let had = done();
             std::fs::rename(at("usb"), at("away")).unwrap();

@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     manifest::Hash,
-    store::path::One,
+    store::{path::One, FilePriority},
     wire::{Region, Why, MAX_FILES, MAX_WINDOW},
     Error, Result,
 };
@@ -33,6 +33,9 @@ const FILES: u64 = if cfg!(test) { 8 } else { MAX_FILES };
 /// What came is made sure of after this.
 pub(super) const SAVE_AFTER: Duration = Duration::from_secs(2);
 
+/// Up to which file, why, and what to say of it if it's not up to the sender.
+pub type Lack = (u64, Why, Option<String>);
+
 /// Which files the user wants, and which of them first.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choice {
@@ -51,6 +54,19 @@ impl Choice {
             f if self.high.has(f) => 0,
             f if self.low.has(f) => 2,
             _ => 1,
+        }
+    }
+
+    /// None if they aren't all the same.
+    pub fn of(&self, files: Range<u64>) -> Option<FilePriority> {
+        let all = files.end - files.start;
+        let of = |set: &Ranges| set.count_in(files.clone());
+        match (of(&self.skip), of(&self.high), of(&self.low)) {
+            (n, ..) if n == all => Some(FilePriority::Skip),
+            (0, n, _) if n == all => Some(FilePriority::High),
+            (0, _, n) if n == all => Some(FilePriority::Low),
+            (0, 0, 0) => Some(FilePriority::Normal),
+            _ => None,
         }
     }
 }
@@ -163,9 +179,8 @@ pub struct Get {
     /// as long as it's only some.
     sought: Ranges,
     windows: BTreeMap<u64, Ranges>,
-    /// Files that can't be had right now: up to which one, why, and what to say of it if it's not up
-    /// to the sender.
-    pub held: BTreeMap<u64, (u64, Why, Option<String>)>,
+    /// Files that can't be had right now.
+    pub held: BTreeMap<u64, Lack>,
     holds: Ranges,
     /// Pieces that are known and not here. Those to ask for, in order, and how many bytes that is.
     pub pieces: BTreeMap<u64, (Piece, Where)>,
@@ -872,5 +887,27 @@ impl std::fmt::Debug for Write {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let Piece { at, file, .. } = self.piece;
         write!(f, "{at} of {file} {:?}", Arc::as_ptr(&self.to))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_has_an_order_if_all_in_it_have_the_same() {
+        let some = |from, to| [from..to].into_iter().collect::<Ranges>();
+        let choice = Choice {
+            skip: some(0, 3),
+            high: some(3, 5),
+            low: some(7, 9),
+        };
+        assert_eq!(choice.of(1..3), Some(FilePriority::Skip));
+        assert_eq!(choice.of(3..5), Some(FilePriority::High));
+        assert_eq!(choice.of(5..7), Some(FilePriority::Normal));
+        assert_eq!(choice.of(8..9), Some(FilePriority::Low));
+        for mixed in [0..4, 4..6, 6..9, 0..9] {
+            assert_eq!(choice.of(mixed), None);
+        }
     }
 }

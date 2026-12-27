@@ -10,7 +10,10 @@
 //! FileShareApp.swift), which calls [`fileshare_offer_action`].
 
 use crate::commands::BackendService;
-use fileshare_core::{engine::TransferSummary, manifest::TransferId, store::Status};
+use fileshare_core::{
+    engine::{Status, TransferSummary},
+    manifest::TransferId,
+};
 use fileshare_daemon::notify::{group_text, Note};
 use fileshare_ipc::Group;
 use std::{
@@ -154,7 +157,7 @@ pub fn answer(about: Option<TransferId>, action: &str) {
                 failed(id, "The files can't be received", done.map(drop));
             }
             ("decline", Some(id)) => {
-                let done = service.reject_transfer(id.to_string(), None).await;
+                let done = service.reject_transfer(id.to_string()).await;
                 failed(id, "The files can't be declined", done.map(drop));
             }
             ("dismiss", _) => {}

@@ -718,6 +718,9 @@ async fn one_bad_file_holds_up_no_others() {
             false => why.contains("b can't be read") && why.contains(src.to_str().unwrap()),
         };
         assert!(is, "{why}");
+        // Also of the folder it's in.
+        let missing = || whose.node.browse(&id, "", 0, 9).unwrap()[0].missing;
+        assert_eq!(missing(), 1);
         check_received(&b, &files);
         assert_eq!(b.node.transfer(&id).unwrap().status, Status::Active);
         match (saved, helped) {

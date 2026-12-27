@@ -10,9 +10,8 @@
 //! android/TransferService.kt), running a foreground service meanwhile.
 
 use fileshare_core::{
-    engine::{Event, TransferSummary},
+    engine::{Event, Reason, TransferSummary, Wait},
     manifest::TransferId,
-    store::Status,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -46,16 +45,16 @@ impl Tracker {
     }
 
     fn update(&mut self, t: &TransferSummary) {
-        match t.status.is_terminal() {
+        match t.status.is_final() {
             true => self.open.remove(&t.id),
             false => self.open.insert(t.id),
         };
-        match t.waiting_for_unmetered && !t.paused_local && !t.status.is_terminal() {
+        let wifi = |w: &Wait| w.mine && w.reason == Reason::Metered;
+        match !t.waits.is_empty() && t.waits.iter().all(wifi) {
             true => self.for_wifi.insert(t.id),
             false => self.for_wifi.remove(&t.id),
         };
-        let moving = !t.paused_local && !t.paused_remote && !t.waiting_for_unmetered;
-        if t.status == Status::Active && moving {
+        if t.is_running() {
             let new = !self.active.contains_key(&t.id);
             let e = self.active.entry(t.id).or_default();
             if new || t.bytes_done > e.0 {
@@ -256,7 +255,11 @@ pub unsafe extern "C" fn fileshare_set_unmetered(names: *const std::ffi::c_char)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fileshare_core::{wire::Role, PeerId};
+    use fileshare_core::{
+        engine::{FileCounts, Status},
+        wire::Role,
+        PeerId,
+    };
 
     fn summary(id: TransferId, status: Status, done: u64, total: u64) -> TransferSummary {
         TransferSummary {
@@ -272,26 +275,24 @@ mod tests {
             peer_verified: false,
             sas: String::new(),
             status,
-            paused_local: false,
-            paused_remote: false,
-            remote_pause: None,
+            waits: Vec::new(),
+            counts: FileCounts::default(),
+            listing: None,
             message: None,
             files: Vec::new(),
-            short: None,
-            parts: None,
             bytes_total: total,
             bytes_done: done,
             dest_dir: None,
             paths: Vec::new(),
             created_at: 0,
-            paused_reason: None,
-            waiting_for_unmetered: false,
             allow_metered: false,
             rate_limit: None,
-            checking: false,
-            checking_progress: None,
-            preparing: None,
         }
+    }
+
+    fn waits(mine: bool, reason: Reason) -> Vec<Wait> {
+        let text = String::new();
+        vec![Wait { mine, reason, text }]
     }
 
     #[test]
@@ -325,14 +326,14 @@ mod tests {
         );
 
         let mut paused = summary(a, Status::Active, 40, 100);
-        paused.paused_remote = true;
+        paused.waits = waits(false, Reason::Paused);
         t.observe(&Event::TransferUpdated { transfer: paused });
         assert_eq!((t.totals().active, t.for_wifi.len()), (0, 0));
 
         // Those that go on with Wi-Fi are told apart, until they do.
-        let mut waits = summary(a, Status::Active, 40, 100);
-        waits.waiting_for_unmetered = true;
-        t.observe(&Event::TransferUpdated { transfer: waits });
+        let mut held = summary(a, Status::Active, 40, 100);
+        held.waits = waits(true, Reason::Metered);
+        t.observe(&Event::TransferUpdated { transfer: held });
         assert_eq!((t.totals().active, t.for_wifi.len()), (0, 1));
 
         t.observe(&Event::TransferUpdated {

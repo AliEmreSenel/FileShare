@@ -490,6 +490,11 @@ impl Backend for IpcBackend {
         self.call(methods::TRANSFERS_BROWSE, p).await
     }
 
+    async fn transfers_picked(&self) -> Result<Vec<PathBuf>> {
+        self.call(methods::TRANSFERS_PICKED, serde_json::json!({}))
+            .await
+    }
+
     async fn transfers_brought(&self, path: PathBuf) -> Result<Option<TransferSummary>> {
         self.call(methods::TRANSFERS_BROUGHT, PathParams { path })
             .await

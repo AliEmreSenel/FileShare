@@ -59,6 +59,9 @@ pub trait Backend: Send + Sync + 'static {
     /// The transfer that a file at this place came with, if one did. If one took another's
     /// place there, the last.
     async fn transfers_brought(&self, path: PathBuf) -> Result<Option<TransferSummary>>;
+    /// What was picked for all that FileShare itself sends, but for what's complete: it may be
+    /// read again.
+    async fn transfers_picked(&self) -> Result<Vec<PathBuf>>;
     /// The transfer as one bar of chunk states (empty if unknown, e.g. a module's).
     async fn transfers_map(&self, id: TransferId) -> Result<TransferMap>;
     async fn send(
@@ -192,6 +195,7 @@ pub(crate) async fn dispatch_inner(
             let r = backend.transfers_brought(p.path).await?;
             Ok(serde_json::to_value(r)?)
         }
+        methods::TRANSFERS_PICKED => Ok(serde_json::to_value(backend.transfers_picked().await?)?),
         methods::TRANSFERS_MAP => {
             let p: TransferIdParams = parse_params(&req.params)?;
             Ok(serde_json::to_value(backend.transfers_map(p.id).await?)?)

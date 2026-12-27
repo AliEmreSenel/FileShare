@@ -18,7 +18,7 @@ use crate::{
     commands::{AppState, BackendService},
 };
 use fileshare_app::BackendMode;
-use fileshare_core::{engine::Event, store::Status};
+use fileshare_core::engine::{Event, Status};
 use std::{path::PathBuf, sync::Arc};
 use tauri::{Emitter, Manager};
 use tauri_plugin_deep_link::DeepLinkExt;

@@ -142,6 +142,7 @@ pub mod methods {
     pub const TRANSFERS_FILES: &str = "transfers.files";
     pub const TRANSFERS_BROWSE: &str = "transfers.browse";
     pub const TRANSFERS_BROUGHT: &str = "transfers.brought";
+    pub const TRANSFERS_PICKED: &str = "transfers.picked";
     pub const TRANSFERS_MAP: &str = "transfers.map";
     pub const SEND: &str = "send";
     pub const ACCEPT: &str = "accept";

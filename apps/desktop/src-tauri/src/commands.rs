@@ -2,12 +2,8 @@
 //! desktop and phone apps have (pickers, share sheets, opening files).
 
 use fileshare_app::{local_paths, App, BackendMode};
-use fileshare_core::{
-    store::{PeerEntry, Status},
-    wire::Role,
-};
+use fileshare_core::store::PeerEntry;
 use fileshare_ipc::Backend;
-use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
@@ -167,36 +163,16 @@ impl BackendService {
     }
 
     /// Remove picked copies, and forget access to files sent in place, that
-    /// no unfinished send reads any more.
+    /// no send reads any more: one that ended early can be sent again.
     pub async fn prune_picked(&self) {
         let root = self.picked_dir();
         let access = access_dir(self.state_dir());
         if !root.is_dir() && !access.is_dir() {
             return;
         }
-        // What one that doesn't run (yet) sends isn't listed.
-        let identities = self.backend().call_ext("identities.list", Value::Null);
-        let running = |all: Value| {
-            let all = all["identities"].as_array().cloned();
-            all.is_some_and(|all| all.iter().all(|i| i["running"] == true))
-        };
-        if !identities.await.is_ok_and(running) {
-            return;
-        }
-        let Ok(mut all) = self.list_transfers().await else {
+        let Ok(sources) = self.backend().transfers_picked().await else {
             return;
         };
-        // One that ended otherwise can be tried again.
-        all.retain(|t| t.role == Role::Sender && t.status != Status::Completed);
-        let mut sources: Vec<PathBuf> = Vec::new();
-        for t in all {
-            // What isn't known to be needed would be removed.
-            let Ok(t) = self.backend().whole(t).await else {
-                return;
-            };
-            sources.extend(t.parts.into_iter().flat_map(|p| p.picked));
-            sources.extend(t.files.into_iter().filter_map(|f| f.destination));
-        }
         let batches = sources
             .iter()
             .filter_map(|p| crate::picked::batch_of(p, &root))
@@ -382,6 +358,7 @@ pub async fn claim_picked(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fileshare_core::engine::Status;
     use fileshare_core::{
         engine::{Event, NodeBuilder, NodeConfig},
         transport::MemNetwork,
@@ -491,7 +468,7 @@ mod tests {
         timeout(Duration::from_secs(30), async {
             loop {
                 if let Event::TransferUpdated { transfer } = bob_events.recv().await.unwrap() {
-                    if transfer.id.to_string() == tx && transfer.status.is_terminal() {
+                    if transfer.id.to_string() == tx && transfer.status.is_final() {
                         assert_eq!(transfer.status, Status::Completed, "{transfer:?}");
                         return;
                     }
