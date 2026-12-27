@@ -19,7 +19,7 @@ pub(super) const MANY: usize = if cfg!(test) { 2 } else { 16 };
 /// The file system that some files are on. If something is lost of what's
 /// written to them once this is there, it says so, though not what that was.
 #[derive(Debug)]
-pub(super) struct Volume {
+pub struct Volume {
     #[cfg(target_os = "linux")]
     dir: File,
     #[cfg(target_os = "linux")]

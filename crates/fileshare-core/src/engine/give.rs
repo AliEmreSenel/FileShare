@@ -1,0 +1,1004 @@
+//! Sending: lists what was picked, says what files are made of, and reads what's asked for. Which
+//! of it the other side has is up to them to know.
+
+use super::{
+    asked::{Asked, ServeReq, What},
+    change::SourceFile,
+    deal::{first_of, Transfer},
+    fsio,
+    list::{List, Listed},
+    ranges::Ranges,
+    rules::{Deal, Waits, Wanted},
+    walk::{self, Walk},
+    *,
+};
+use crate::{
+    store::{path::One, Record},
+    wire::{At, Not, Region, Why, MAX_RANGES},
+};
+use std::{
+    io::{self, ErrorKind},
+    ops::Range,
+    time::SystemTime,
+};
+
+/// Whoever sends something hears of what's wrong with it at once, if it's known so soon.
+const AT_ONCE: Duration = Duration::from_secs(2);
+/// Of a file that's longer than this a few blocks are compressed, to see whether that's worth it.
+/// Shorter ones just are.
+const LONG: u64 = 1 << 20;
+const BLOCK: u64 = 64 << 10;
+const BLOCKS: u64 = 4;
+/// So many files that can't be read are looked for at a time.
+const LOOKS: usize = 256;
+
+/// What a sender knows of a transfer as long as it runs.
+#[derive(Default)]
+pub(super) struct Give {
+    /// How many files and bytes they have, and which bytes that is.
+    pub got: (u64, u64),
+    pub acked: Ranges,
+    /// Bytes that went out.
+    pub sent: Ranges,
+    /// Files that can't be read right now: up to which one, why, and in words.
+    pub held: BTreeMap<u64, (u64, Why, Option<String>)>,
+    /// Where looking for those got to.
+    looked: u64,
+    /// Long files, from the first that's read of them on.
+    seen: HashMap<u64, Seen>,
+    pub listing: Arc<Listing>,
+}
+
+/// How many files were found so far.
+#[derive(Debug, Default)]
+pub(super) struct Listing {
+    pub files: AtomicU64,
+    pub bytes: AtomicU64,
+    stops: AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+struct Seen {
+    /// When it was changed the last time, finer than in the list.
+    changed: Option<SystemTime>,
+    /// Whether it gets smaller, once that was tried.
+    worth: Option<bool>,
+}
+
+/// What was asked for, and what goes out for it.
+#[derive(Default)]
+pub(super) struct Served {
+    pub said: Vec<Msg>,
+    /// With their size on the wire.
+    pub pieces: Option<(Msg, u64)>,
+}
+
+/// A file to send, and where it is. None if it goes on without it.
+#[derive(Clone)]
+struct Source {
+    of: Listed,
+    at: Option<PathBuf>,
+    seen: Option<Seen>,
+}
+
+/// What came of listing all files.
+struct Found {
+    list: List,
+    passed: Option<String>,
+    real: BTreeMap<String, One>,
+    drives: Vec<PathBuf>,
+    packs: Vec<String>,
+    made: Option<PathBuf>,
+}
+
+fn stopped() -> Error {
+    Error::Cancelled("it was stopped".into())
+}
+
+impl Give {
+    /// Nobody waits for what's going on.
+    pub fn stop(&self) {
+        self.listing.stops.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Transfer {
+    /// Go on without what can't be read.
+    pub fn without_held(&mut self) {
+        self.stale = true;
+        if !self.rec.listed {
+            self.rec.anyway = true;
+            return;
+        }
+        for (from, (to, ..)) in std::mem::take(&mut self.give.held) {
+            self.rec.left.insert(from..to);
+        }
+    }
+
+    /// Where one of its files is.
+    pub fn source_of(&self, path: &str) -> Option<PathBuf> {
+        walk::real(&self.rec.real, path)
+    }
+
+    /// Of a sender: what these files are, if it may send them.
+    fn sources(&self, files: Vec<Listed>) -> Vec<Source> {
+        let source = |of: Listed| Source {
+            at: self
+                .source_of(&of.entry.path)
+                .filter(|_| !self.rec.left.has(of.index)),
+            seen: self.give.seen.get(&of.index).copied(),
+            of,
+        };
+        files.into_iter().map(source).collect()
+    }
+
+    fn sends_to(&self, peer: &PeerId) -> bool {
+        self.sends() && self.rec.peer == *peer && self.rec.listed
+    }
+
+    /// These can be read after all.
+    fn reads(&mut self, file: u64) {
+        let held = self.give.held.range(..=file).next_back();
+        let held = held.filter(|(_, (to, ..))| file < *to);
+        if let Some(from) = held.map(|(from, _)| *from) {
+            self.give.held.remove(&from);
+        }
+    }
+}
+
+// ----- a new one -------------------------------------------------------------------
+
+impl Node {
+    /// Send files and folders to a device. Returns once it's known what's in them; all else goes on
+    /// by itself, also after a restart.
+    pub async fn send(
+        &self,
+        peer: PeerId,
+        paths: Vec<PathBuf>,
+        opts: SendOptions,
+    ) -> Result<TransferId> {
+        let id = self.new_send(peer, paths, opts).await?;
+        match self.lists(id).await {
+            Ok(()) => Ok(id),
+            Err(e) => Err(self.not_begun(id, e)),
+        }
+    }
+
+    /// The same, but it doesn't wait for long. If something is wrong that isn't known by then, the
+    /// transfer says so.
+    pub async fn start_send(
+        &self,
+        peer: PeerId,
+        paths: Vec<PathBuf>,
+        opts: SendOptions,
+    ) -> Result<TransferId> {
+        let id = self.new_send(peer, paths, opts).await?;
+        let node = self.clone();
+        let listing = tokio::spawn(async move { node.lists(id).await });
+        match tokio::time::timeout(AT_ONCE, listing).await {
+            Ok(Ok(Err(e))) => Err(self.not_begun(id, e)),
+            _ => Ok(id),
+        }
+    }
+
+    /// Send what one that's over has sent once more, in its place.
+    pub async fn try_again(&self, id: TransferId) -> Result<TransferId> {
+        let of = self.with(&id, |t| {
+            let can = t.sends() && !t.is_open() && !t.rec.removed && !t.resent;
+            // Once, however often that's asked for.
+            t.resent |= can;
+            let rec = &t.rec;
+            let how = SendOptions {
+                message: rec.note.clone(),
+                modules: rec.modules.clone(),
+                share: rec.share.clone(),
+            };
+            can.then(|| (rec.peer, rec.paths.clone(), how))
+        });
+        let (peer, paths, how) = of.flatten().ok_or_else(|| {
+            Error::Other("Only what was sent from here and is over can be sent again.".into())
+        })?;
+        let sent = self.start_send(peer, paths, how).await;
+        match sent.is_ok() {
+            // Its user may have been faster.
+            true => _ = self.remove(id),
+            false => _ = self.with(&id, |t| t.resent = false),
+        }
+        sent
+    }
+
+    /// Whoever wanted it knows, and nobody else has to.
+    fn not_begun(&self, id: TransferId, e: Error) -> Error {
+        let _ = self.cancel(id, false);
+        let _ = self.remove(id);
+        e
+    }
+
+    async fn new_send(
+        &self,
+        peer: PeerId,
+        paths: Vec<PathBuf>,
+        opts: SendOptions,
+    ) -> Result<TransferId> {
+        if peer == self.peer_id() {
+            return Err(Error::Other("That's this device itself.".into()));
+        }
+        if self.is_blocked(&peer) {
+            return Err(Error::Other(
+                "You blocked this device: unblock it to send to it.".into(),
+            ));
+        }
+        let node = self.clone();
+        let picked = tokio::task::spawn_blocking(move || node.picked(paths)).await;
+        let (paths, drives, first) = joined(picked)?;
+        let mut rec = Record::new(TransferId::random(), peer, Deal::give());
+        rec.note = opts.message;
+        let modules = opts.modules;
+        rec.modules = Some(modules.unwrap_or_else(|| self.inner.changers.usual()));
+        rec.share = opts.share;
+        (rec.paths, rec.drives, rec.first) = (paths, drives, first);
+        rec.deal.wait(Waits::METERED, self.inner.policy.holding());
+        let id = rec.id;
+        {
+            let mut st = self.inner.st.lock().unwrap();
+            if self.is_shut_down() {
+                return Err(Error::Other(
+                    "FileShare is shutting down; send again once it has restarted.".into(),
+                ));
+            }
+            // Someone in a group may not even be known by name.
+            if rec.share.is_none() {
+                st.deals_with(peer);
+            }
+            let mut t = Transfer::new(rec, &self.inner.drives);
+            // That's about to be done.
+            t.look_at = Some(Instant::now() + AT_ONCE);
+            t.save(&self.inner.store)?;
+            st.transfers.insert(id, t);
+            // Try to reach them now, not only when it's their turn.
+            st.backoff.remove(&peer);
+        }
+        self.inner.wake.notify_one();
+        self.emit_update(&id);
+        Ok(id)
+    }
+
+    /// Where that really is, what it's on, and how to show it until it's known what's in it.
+    fn picked(
+        &self,
+        paths: Vec<PathBuf>,
+    ) -> Result<(Vec<PathBuf>, Vec<PathBuf>, Vec<list::Entry>)> {
+        let on = self.inner.drives.only(&[]);
+        let mut out = Vec::with_capacity(paths.len());
+        for p in paths {
+            let real = match std::fs::canonicalize(&p) {
+                Ok(real) => real,
+                Err(e) => return Err(self.unreadable(&on, p, e)),
+            };
+            self.note_drive(&real);
+            // Its user picked what's there now, whatever was before.
+            match holds(&real) && self.inner.drives.away(&real).is_some() {
+                true => _ = on.note(&real),
+                false => on.add(self.inner.drives.of(&real)),
+            }
+            out.push(real);
+        }
+        if out.is_empty() {
+            return Err(Error::Other("Nothing was picked to send.".into()));
+        }
+        let walk = Walk::new(&out)?;
+        let entry = |(name, One(at)): (&String, &One)| {
+            let mut entry = walk::entry(name.clone(), &std::fs::metadata(at).ok()?);
+            if at.is_dir() {
+                entry.size = 0;
+            }
+            Some(entry)
+        };
+        let first = walk.real.iter().take(FIRST_FILES).filter_map(entry);
+        let first = first.collect();
+        Ok((out, on.waited(), first))
+    }
+
+    /// If it's the drive that's away, that's why.
+    fn unreadable(&self, drives: &Drives, path: PathBuf, e: io::Error) -> Error {
+        let away = drives.away(&path);
+        match away.or_else(|| self.inner.drives.away(&path)) {
+            Some(at) => Error::Away(at),
+            None => Error::Unreadable(path, e),
+        }
+    }
+
+    /// Find all files of a send, and offer them. If that doesn't work it waits, and says why.
+    pub(super) async fn lists(&self, id: TransferId) -> Result<()> {
+        let of = self.with(&id, |t| {
+            if !t.sends() || t.rec.listed || t.looking || !t.is_open() {
+                return None;
+            }
+            (t.looking, t.look_at) = (true, None);
+            t.give.listing = Arc::default();
+            Some((t.rec.clone(), t.give.listing.clone()))
+        });
+        let Some((rec, listing)) = of.flatten() else {
+            return Ok(());
+        };
+        let peer = rec.peer;
+        let found = self.find_all(rec, &listing).await;
+        let mut said = None;
+        let done = self.deals(&id, |t| {
+            if !Arc::ptr_eq(&t.give.listing, &listing) || !t.is_open() {
+                return Err(stopped());
+            }
+            t.looking = false;
+            let (waits, e) = match found {
+                Ok(found) => match t.lists(found) {
+                    Ok(()) => {
+                        said = t.rec.passed.clone();
+                        t.rec.deal.wait(Waits::FILES, false);
+                        t.rec.deal.wait(Waits::MODULE, false);
+                        t.looked = 0;
+                        return Ok(());
+                    }
+                    Err(e) => (Waits::FILES, e),
+                },
+                Err(e) => e,
+            };
+            let why = e.to_string();
+            t.rec.why = Some(format!("{}.", why.trim_end_matches('.')));
+            t.rec.deal.wait(waits, true);
+            t.look_later();
+            Err(e)
+        });
+        done.unwrap_or_else(|| Err(stopped()))?;
+        if let Some(message) = said {
+            self.emit(Event::Warning {
+                id: Some(id),
+                peer: None,
+                message,
+            });
+        }
+        // Better now than once it was accepted there.
+        let mut st = self.inner.st.lock().unwrap();
+        if st.knows(&peer) {
+            if let Some(t) = st.transfers.get_mut(&id) {
+                self.agree_now(t);
+            }
+        }
+        Ok(())
+    }
+
+    /// What's wrong is with the files, or with a module.
+    async fn find_all(&self, rec: Record, listing: &Arc<Listing>) -> Result<Found, (Waits, Error)> {
+        let files = |e| (Waits::FILES, e);
+        let chosen = rec.modules.clone().unwrap_or_default();
+        let (before, packs) = self.chosen(&chosen).await.map_err(|e| (Waits::MODULE, e))?;
+        let (node, of, stops) = (self.clone(), rec.clone(), listing.clone());
+        let alone = before.is_empty();
+        let found = tokio::task::spawn_blocking(move || node.walk(of, &stops, alone)).await;
+        let (mut found, given) = joined(found).map_err(files)?;
+        if !alone {
+            let given = given.into_iter().map(|(_, file)| file).collect();
+            let new = self.change_first(&rec, before, given, &listing.stops).await;
+            let new = new.map_err(|e| (Waits::MODULE, e))?;
+            let real = found.real;
+            let at = self.inner.store.list(&rec.id);
+            let listed = tokio::task::spawn_blocking(move || made_of(new, real, at)).await;
+            (found.list, found.real) = joined(listed).map_err(files)?;
+            found.made = Some(self.made(&rec.id)).filter(|d| d.exists());
+        }
+        found.packs = packs;
+        Ok(found)
+    }
+
+    /// All files that were picked. If it isn't `alone`, those that change them get a list of them.
+    #[allow(clippy::type_complexity)]
+    fn walk(
+        &self,
+        rec: Record,
+        listing: &Listing,
+        alone: bool,
+    ) -> Result<(Found, Vec<(list::Entry, SourceFile)>)> {
+        let drives = self.inner.drives.only(&rec.drives);
+        for path in &rec.paths {
+            if !rec.anyway {
+                std::fs::metadata(path).map_err(|e| self.unreadable(&drives, path.clone(), e))?;
+            }
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        rec.paths
+            .iter()
+            .for_each(|p| disk::answers(&disk::listed(p)));
+        let mut walk = Walk::new(&rec.paths)?;
+        (walk.anyway, walk.drives) = (rec.anyway, drives.clone());
+        let mut list = List::new(self.inner.store.list(&rec.id))?;
+        let mut given = Vec::new();
+        while let Some((entry, path)) = walk.next()? {
+            if listing.stops.load(Ordering::Relaxed) || self.is_shut_down() {
+                return Err(stopped());
+            }
+            listing.files.fetch_add(1, Ordering::Relaxed);
+            listing.bytes.fetch_add(entry.size, Ordering::Relaxed);
+            if alone {
+                list.push(entry)?;
+            } else {
+                let rel = entry.path.clone();
+                given.push((entry, SourceFile { path, rel }));
+            }
+        }
+        list.save()?;
+        let passed = walk.passed.told();
+        if list.files() == 0 && given.is_empty() {
+            let why = passed.unwrap_or_else(|| "nothing to send: the folders are empty".into());
+            return Err(Error::Other(why));
+        }
+        let found = Found {
+            list,
+            passed,
+            real: walk.real,
+            drives: drives.waited(),
+            packs: Vec::new(),
+            made: None,
+        };
+        Ok((found, given))
+    }
+}
+
+/// The list of what modules made of the files.
+fn made_of(
+    mut files: Vec<SourceFile>,
+    mut real: BTreeMap<String, One>,
+    at: PathBuf,
+) -> Result<(List, BTreeMap<String, One>)> {
+    files.sort_by(|a, b| list::order(&a.rel, &b.rel));
+    let mut list = List::new(at)?;
+    for SourceFile { path, rel } in files {
+        let meta = std::fs::metadata(&path).map_err(|e| Error::Unreadable(path.clone(), e))?;
+        if walk::real(&real, &rel).as_ref() != Some(&path) {
+            real.insert(rel.clone(), One(path));
+        }
+        list.push(walk::entry(rel, &meta))?;
+    }
+    list.save()?;
+    Ok((list, real))
+}
+
+impl Transfer {
+    fn lists(&mut self, found: Found) -> Result<()> {
+        let rec = &mut self.rec;
+        (rec.files, rec.bytes) = (found.list.files(), found.list.bytes());
+        rec.first = first_of(&found.list)?;
+        (rec.real, rec.drives, rec.made) = (found.real, found.drives, found.made);
+        (rec.passed, rec.listed) = (found.passed, true);
+        // What a module makes of it only this one can read.
+        let same = found.packs.iter().all(|m| m == ZSTD);
+        let peer = rec.peer;
+        rec.share = rec.share.take().filter(|s| same && s.with.contains(&peer));
+        rec.packs = found.packs;
+        rec.deal.want(Wanted {
+            files: rec.files,
+            bytes: rec.bytes,
+            without: 0,
+        });
+        self.pages = found.list.pages();
+        self.list = Some(found.list);
+        Ok(())
+    }
+}
+
+// ----- what's asked ----------------------------------------------------------------
+
+impl Node {
+    /// Whether a transfer to them runs. If there's no such one, they get to know.
+    fn gives(&self, ctx: &SessCtx, id: &TransferId) -> Option<bool> {
+        let st = self.inner.st.lock().unwrap();
+        if self.is_shut_down() {
+            return None;
+        }
+        let t = st.transfers.get(id).filter(|t| t.sends_to(&ctx.peer));
+        if t.is_none() {
+            let (id, how) = (*id, st.how_it_ended(&ctx.peer, id));
+            ctx.ctl.reply(Msg::Over { id, how });
+        }
+        Some(t?.is_moving())
+    }
+
+    pub(super) fn on_get_list(&self, ctx: &SessCtx, id: TransferId, page: u64) {
+        let data = {
+            let st = self.inner.st.lock().unwrap();
+            let t = st.transfers.get(&id).filter(|t| t.sends_to(&ctx.peer));
+            t.and_then(|t| t.list.as_ref()?.raw(page).transpose())
+        };
+        match data {
+            Some(Ok(data)) => ctx.ctl.reply(Msg::List { id, page, data }),
+            // It isn't there any more, so nothing can come of it.
+            Some(Err(e)) => {
+                self.deals(&id, |t| {
+                    t.rec.why = Some(format!("The list of its files can't be read: {e}."));
+                    t.rec.deal.say(rules::Says::Stops);
+                });
+            }
+            None => _ = self.gives(ctx, &id),
+        }
+    }
+
+    pub(super) fn on_get_cuts(&self, ctx: &SessCtx, id: TransferId, of: Region) -> Result<()> {
+        match self.gives(ctx, &id) {
+            Some(true) => ctx.asked.add([(id, What::Cuts(of))]),
+            Some(false) => {
+                let (cuts, not) = Default::default();
+                ctx.ctl.reply(Msg::Cuts { id, of, cuts, not });
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    pub(super) fn on_get(&self, ctx: &SessCtx, id: TransferId, what: Vec<At>) -> Result<()> {
+        match self.gives(ctx, &id) {
+            Some(true) => {}
+            Some(false) => {
+                let not = Vec::new();
+                ctx.ctl.reply(Msg::Without { id, what, not });
+                return Ok(());
+            }
+            None => return Ok(()),
+        }
+        let elsewhere: Vec<Arc<Asked>> = {
+            let st = self.inner.st.lock().unwrap();
+            let others = st.sessions(&ctx.peer).iter().filter(|s| s.id != ctx.sid);
+            others.map(|s| s.asked.clone()).collect()
+        };
+        // Over another path it was too slow for them, if only for our limits.
+        if !elsewhere.is_empty() {
+            let these: HashSet<_> = what.iter().copied().collect();
+            let same = |req: &ServeReq| {
+                req.id == id && matches!(&req.what, What::Piece(at) if these.contains(at))
+            };
+            elsewhere.iter().for_each(|other| other.withdraw(same));
+        }
+        let all = what.into_iter().map(|at| (id, What::Piece(at)));
+        ctx.asked.add(all)
+    }
+
+    /// The receiver has this much by now.
+    pub(super) fn on_got(
+        &self,
+        ctx: &SessCtx,
+        id: TransferId,
+        got: (u64, u64),
+        new: Vec<Range<u64>>,
+    ) {
+        let progress = {
+            let mut st = self.inner.st.lock().unwrap();
+            let t = st.transfers.get_mut(&id);
+            let Some(t) = t.filter(|t| t.sends_to(&ctx.peer) && t.is_open()) else {
+                return;
+            };
+            t.give.got = (got.0.min(t.rec.files), got.1.min(t.rec.bytes));
+            for r in new {
+                t.give.acked.insert(r.start..r.end.min(t.rec.bytes));
+            }
+            t.more()
+        };
+        self.emit_progress(id, progress);
+    }
+
+    /// Ask them to ask once more for what couldn't be had.
+    pub(super) fn again(&self, id: &TransferId) {
+        let st = self.inner.st.lock().unwrap();
+        if let Some(t) = st.transfers.get(id).filter(|t| t.is_open()) {
+            st.send_peer(&t.rec.peer, Msg::Again { id: *id });
+        }
+    }
+
+    // ----- what goes out for it --------------------------------------------------
+
+    /// What was asked for, and maybe more, as they go out.
+    pub(super) async fn serve(&self, peer: PeerId, req: ServeReq, asked: &Asked) -> Served {
+        let id = req.id;
+        match req.what {
+            What::Cuts(of) => {
+                let (cuts, not) = self.cuts(peer, id, &of);
+                let said = vec![Msg::Cuts { id, of, cuts, not }];
+                Served { said, pieces: None }
+            }
+            What::Piece(at) => self.pieces(peer, id, at, asked).await,
+        }
+    }
+
+    /// What these files are made of. Neither if it doesn't run by now.
+    fn cuts(&self, peer: PeerId, id: TransferId, of: &Region) -> (Vec<(u32, Hash)>, Vec<Not>) {
+        let sources = self.with(&id, |t| {
+            let list = t
+                .list
+                .as_ref()
+                .filter(|_| t.is_moving() && t.sends_to(&peer))?;
+            let files = list.some(of.files.clone(), usize::MAX).ok()?;
+            Some(t.sources(files))
+        });
+        let Some(sources) = sources.flatten() else {
+            return Default::default();
+        };
+        let (how, seen) = (self.inner.cfg.cut, Mutex::new(Vec::new()));
+        let read = waiting(|| {
+            fsio::as_it_waits(&sources, |s| {
+                let bytes = s.of.bytes();
+                let bytes = bytes.start.max(of.bytes.start)..bytes.end.min(of.bytes.end);
+                let at = s.at.as_ref()?;
+                if bytes.is_empty() {
+                    return Some(Ok(cdc::Cuts::new()));
+                }
+                let read = read_source(s, at, bytes, false);
+                Some(read.map(|(data, now)| {
+                    seen.lock()
+                        .unwrap()
+                        .extend(now.map(|now| (s.of.index, now)));
+                    how.cut(s.of.entry.size).bytes(&data)
+                }))
+            })
+        });
+        let (mut cuts, mut not, mut bad) = (Vec::new(), Vec::new(), Vec::new());
+        let mut good = Vec::new();
+        for (s, read) in sources.into_iter().zip(read) {
+            match read {
+                None => note(&mut not, s.of.index..s.of.index + 1, Why::Left),
+                Some(Ok(some)) => {
+                    cuts.extend(some);
+                    good.push(s.of.index);
+                }
+                Some(Err(e)) => bad.push((s, e)),
+            }
+        }
+        self.with(&id, |t| {
+            if !t.give.held.is_empty() {
+                good.iter().for_each(|f| t.reads(*f));
+            }
+            for (file, now) in seen.into_inner().unwrap() {
+                t.give.seen.entry(file).or_insert(now);
+            }
+        });
+        for n in self.cannot(&id, bad) {
+            note(&mut not, n.files, n.why);
+        }
+        (cuts, not)
+    }
+
+    /// These can't be read right now. What to say of that.
+    fn cannot(&self, id: &TransferId, bad: Vec<(Source, io::Error)>) -> Vec<Not> {
+        if bad.is_empty() {
+            return Vec::new();
+        }
+        let drives = self.with(id, |t| t.get.staging.drives.clone());
+        let drives = drives.unwrap_or_default();
+        let mut all: Vec<(Not, Option<String>)> = Vec::new();
+        for (s, e) in bad {
+            let index = s.of.index;
+            if all.iter().any(|(n, _)| n.files.contains(&index)) {
+                continue;
+            }
+            let path = &s.of.entry.path;
+            let top = path.split('/').next().unwrap_or(path);
+            // If all that was picked isn't there, that needn't be found out for each.
+            let whole = self.with(id, |t| {
+                let files = t.list.as_ref()?.folder(top).ok()?;
+                Some((t.source_of(top)?, files))
+            });
+            let whole = whole.flatten().filter(|(_, files)| files.contains(&index));
+            let (gone, at) = waiting(|| {
+                let away = |at: &PathBuf| drives.away(at).or((!at.exists()).then(|| at.clone()));
+                let whole = whole.and_then(|(root, files)| Some((away(&root)?, files)));
+                let own = s.at.as_ref().and_then(|at| drives.away(at));
+                (whole, own)
+            });
+            let once = s.at.as_ref().is_some_and(|at| self.inner.drives.once(at));
+            let why = match e.kind() {
+                ErrorKind::NotFound if once => Why::Gone,
+                ErrorKind::NotFound => Why::Away,
+                ErrorKind::UnexpectedEof => Why::Changed,
+                _ => Why::Unreadable,
+            };
+            let (files, at) = match gone {
+                Some((at, files)) => (files, Some(at)),
+                None => (index..index + 1, at),
+            };
+            let why = if at.is_some() && why != Why::Gone {
+                Why::Away
+            } else {
+                why
+            };
+            let what = at.map(|at| Error::Away(at).to_string() + ".");
+            let what = what.or_else(|| match why {
+                Why::Unreadable => {
+                    let at = s.at.unwrap_or_default();
+                    Some(manifest::unreadable_at(&at, &e) + ".")
+                }
+                _ => None,
+            });
+            all.push((Not { files, why }, what));
+        }
+        let news = self.with(id, |t| {
+            let none = t.give.held.is_empty();
+            for (Not { files, why }, what) in &all {
+                t.give
+                    .held
+                    .insert(files.start, (files.end, *why, what.clone()));
+            }
+            if none {
+                t.looked = 0;
+                t.look_later();
+            }
+            none
+        });
+        if news == Some(true) {
+            self.emit_update(id);
+        }
+        all.into_iter().map(|(not, _)| not).collect()
+    }
+
+    /// The piece that was asked for, and maybe more with it.
+    async fn pieces(&self, peer: PeerId, id: TransferId, first: At, asked: &Asked) -> Served {
+        let mut out = Served::default();
+        let mut without = |what: Vec<At>, not| {
+            if !what.is_empty() {
+                out.said.push(Msg::Without { id, what, not });
+            }
+        };
+        let chain = match self.chain(&id).await {
+            Ok(chain) => chain,
+            Err(e) => {
+                self.lacks(&id, e);
+                without(vec![first], Vec::new());
+                return out;
+            }
+        };
+        let alone = !chain.iter().all(|c| c.name() == ZSTD);
+        let of = |at: &At| {
+            self.with(&id, |t| {
+                let list = t
+                    .list
+                    .as_ref()
+                    .filter(|_| t.is_moving() && t.sends_to(&peer))?;
+                let of = list.at(at.0).ok()?;
+                let fits = at.0 + u64::from(at.1) <= of.bytes().end;
+                fits.then(|| t.sources(vec![of]).pop()).flatten()
+            })
+            .flatten()
+        };
+        let Some(source) = of(&first) else {
+            without(vec![first], Vec::new());
+            return out;
+        };
+        let mut all = vec![(first, source)];
+        if !alone {
+            // Those of long files go with others of the same: how they do is known of each.
+            let long = |s: &Source| (s.of.entry.size > LONG).then_some(s.of.index);
+            let which = long(&all[0].1);
+            for at in self.together(&peer, &id, first, asked) {
+                match of(&at) {
+                    Some(s) if long(&s) == which => all.push((at, s)),
+                    _ => _ = asked.add([(id, What::Piece(at))]),
+                }
+            }
+        }
+        let read = waiting(|| {
+            fsio::as_it_waits(&all, |(at, s)| {
+                let from = s.at.as_ref()?;
+                Some(read_source(s, from, at.0..at.0 + u64::from(at.1), true))
+            })
+        });
+        let (mut what, mut data, mut worth) = (Vec::new(), Vec::new(), true);
+        let (mut bad, mut lost, mut left) = (Vec::new(), Vec::new(), Vec::new());
+        let mut name = String::new();
+        let mut good: Vec<(u64, Option<Seen>)> = Vec::new();
+        for ((at, s), read) in all.into_iter().zip(read) {
+            match read {
+                None => {
+                    lost.push(at);
+                    note(&mut left, s.of.index..s.of.index + 1, Why::Left);
+                }
+                Some(Ok((some, seen))) => {
+                    what.push(at);
+                    data.extend(some);
+                    worth &= seen.is_none_or(|seen| seen.worth != Some(false));
+                    good.push((s.of.index, seen));
+                    name = s.of.entry.path;
+                }
+                Some(Err(e)) => {
+                    lost.push(at);
+                    bad.push((s, e));
+                }
+            }
+        }
+        for n in self.cannot(&id, bad) {
+            note(&mut left, n.files, n.why);
+        }
+        without(lost, left);
+        if what.is_empty() {
+            return out;
+        }
+        let raw = data.len();
+        let packed = match alone {
+            false => {
+                let small = (worth && !chain.is_empty()).then(|| change::smaller(&data));
+                Ok(match small.and_then(|small| small.ok().flatten()) {
+                    Some(small) => (small, vec![ZSTD.to_string()]),
+                    None => (data, Vec::new()),
+                })
+            }
+            true => {
+                let piece = Piece {
+                    id,
+                    file: good[0].0,
+                    index: what[0].0,
+                    name,
+                };
+                change::pack(&chain, &piece, data, worth).await
+            }
+        };
+        let (data, by) = match packed {
+            Ok(packed) => packed,
+            Err(e) => {
+                self.lacks(&id, e);
+                let not = Vec::new();
+                out.said.push(Msg::Without { id, what, not });
+                return out;
+            }
+        };
+        let wire = data.len() as u64;
+        self.with(&id, |t| {
+            for (at, len) in &what {
+                t.give.sent.insert(*at..*at + u64::from(*len));
+            }
+            for (file, seen) in good {
+                t.reads(file);
+                t.give.seen.extend(seen.map(|seen| (file, seen)));
+            }
+            // Those that come next are known again soon.
+            if t.give.seen.len() > 1024 {
+                t.give.seen.clear();
+            }
+            t.wire_bytes += wire;
+            t.raw_bytes += raw as u64;
+        });
+        out.pieces = Some((Msg::Pieces { id, what, by, data }, wire));
+        out
+    }
+
+    /// Small pieces that wait too and may go with this one. They're compressed better together, and
+    /// thousands of tiny files take fewer messages. Only a quarter of all, or nothing is on the way
+    /// while the next are asked for, and what may be sent in a second.
+    fn together(&self, peer: &PeerId, id: &TransferId, first: At, asked: &Asked) -> Vec<At> {
+        let (next, waiting) = asked.waiting(id, MAX_RANGES - 1);
+        let (theirs, its) = {
+            let st = self.inner.st.lock().unwrap();
+            let theirs = st.peers.get(peer).and_then(|p| p.limits.upload);
+            (theirs, st.transfers.get(id).and_then(|t| t.rec.rate_limit))
+        };
+        let limit = [self.inner.policy.limits().upload, theirs, its];
+        let limit = limit.into_iter().flatten().min();
+        let limit = limit.map_or(usize::MAX, |l| l as usize);
+        let sum: usize = next.iter().map(|at| at.1 as usize).sum();
+        let all = sum / next.len().max(1) * waiting;
+        let mut size = first.1 as usize;
+        let room = ((size + all) / 4).max(64 << 10);
+        let room = room.min(self.inner.cfg.together).min(limit);
+        let fits = next.into_iter().take_while(|at| {
+            size += at.1 as usize;
+            size <= room
+        });
+        asked.take(id, fits.collect())
+    }
+
+    /// A module doesn't do what it has to.
+    pub(super) fn lacks(&self, id: &TransferId, e: Error) {
+        self.deals(id, |t| {
+            if t.is_open() {
+                t.rec.why = Some(format!("{e}."));
+                t.rec.deal.wait(Waits::MODULE, true);
+                t.look_later();
+            }
+        });
+    }
+
+    /// See whether files that couldn't be read are back.
+    pub(super) fn look_held(&self, id: TransferId) {
+        let some = self.with(&id, |t| {
+            if t.looking || !t.sends() || !t.is_open() {
+                return None;
+            }
+            let list = t.list.as_ref()?;
+            let from = t.give.looked;
+            let all = t.give.held.range(from..).chain(t.give.held.range(..from));
+            let some = all.filter(|(_, (_, why, _))| *why != Why::Gone).take(LOOKS);
+            let some: Vec<Listed> = some.filter_map(|(f, _)| list.get(*f).ok()).collect();
+            t.give.looked = some.last().map_or(0, |of| of.index + 1);
+            (t.looking, t.look_at) = (true, None);
+            Some(t.sources(some))
+        });
+        let Some(some) = some.flatten() else { return };
+        let there = |s: &Source| s.at.as_ref().is_none_or(|at| open_source(s, at).is_ok());
+        let there = fsio::as_it_waits(&some, there);
+        let back = self.with(&id, |t| {
+            t.looking = false;
+            let mut any = false;
+            for (s, _) in some.iter().zip(there).filter(|(_, there)| *there) {
+                t.reads(s.of.index);
+                any = true;
+            }
+            match t.give.held.is_empty() {
+                true => t.looked = 0,
+                false => t.look_later(),
+            }
+            any
+        });
+        if back == Some(true) {
+            self.again(&id);
+            self.emit_update(&id);
+        }
+    }
+}
+
+/// Add these to the ones before, if they follow on them.
+fn note(all: &mut Vec<Not>, files: Range<u64>, why: Why) {
+    match all.last_mut() {
+        Some(last) if last.why == why && last.files.end == files.start => {
+            last.files.end = files.end;
+        }
+        _ => all.push(Not { files, why }),
+    }
+}
+
+/// Whether there's a file, or something in the folder.
+fn holds(path: &Path) -> bool {
+    std::fs::read_dir(path).map_or(true, |mut all| all.next().is_some())
+}
+
+/// It has to be what was listed. When it was changed since is known to the second, and better from
+/// the first time on that it's read.
+fn open_source(s: &Source, path: &Path) -> io::Result<(File, Option<SystemTime>)> {
+    #[cfg(all(test, target_os = "linux"))]
+    disk::answers(path);
+    let file = manifest::open(path)?;
+    let meta = file.metadata()?;
+    let (is, was) = (walk::entry(String::new(), &meta), &s.of.entry);
+    let changed = meta.modified().ok();
+    let same = s.seen.is_none_or(|seen| seen.changed == changed);
+    match (is.size, is.mtime) == (was.size, was.mtime) && same {
+        true => Ok((file, changed)),
+        false => Err(ErrorKind::UnexpectedEof.into()),
+    }
+}
+
+/// These bytes of the tape. Of a long file also what's to be known of it from now on.
+fn read_source(
+    s: &Source,
+    path: &Path,
+    bytes: Range<u64>,
+    packs: bool,
+) -> io::Result<(Vec<u8>, Option<Seen>)> {
+    let (file, changed) = open_source(s, path)?;
+    let read = |from: u64, len: u64| {
+        let mut buf = vec![0; len as usize];
+        fsio::read_at(&file, &mut buf, from)?;
+        meter().add(Io::DiskRead, buf.len());
+        Ok::<_, io::Error>(buf)
+    };
+    let data = read(bytes.start - s.of.start, bytes.end - bytes.start)?;
+    let size = s.of.entry.size;
+    let mut seen = s.seen.or((size > LONG).then_some(Seen {
+        changed,
+        worth: None,
+    }));
+    if let Some(seen) = seen.as_mut().filter(|seen| packs && seen.worth.is_none()) {
+        // Anywhere in it: the start of many a file is unlike the rest.
+        let mut worth = false;
+        for _ in 0..BLOCKS {
+            let at = getrandom::u64().unwrap_or(0) % (size / BLOCK) * BLOCK;
+            worth |= matches!(change::smaller(&read(at, BLOCK)?), Ok(Some(_)));
+            if worth {
+                break;
+            }
+        }
+        seen.worth = Some(worth);
+    }
+    Ok((data, seen))
+}

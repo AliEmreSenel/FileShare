@@ -5,11 +5,12 @@ use fileshare_core::{
     cdc::How,
     discovery::{Discovery, MemDiscovery, SignedPeerRecord},
     engine::{
-        change::{About, Changer, Does, Piece},
-        AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions, TransferSummary,
+        change::{About, Changer, Does, Piece, SourceFile},
+        AcceptOptions, Event, Node, NodeBuilder, NodeConfig, Ranges, Reason, SendOptions, Status,
+        TransferSummary,
     },
-    manifest::{SourceFile, TransferId},
-    store::{PeerEntry, RateLimits, Status},
+    manifest::TransferId,
+    store::{PeerEntry, RateLimits},
     transport::{Address, Faults, MemNetwork},
     Error, Identity, PeerId, Result,
 };
@@ -112,6 +113,14 @@ fn write_tree(root: &Path) -> Vec<(String, Vec<u8>)> {
     files
 }
 
+/// Another one than before, also for those that only know the second it's from.
+fn change(path: &Path, data: &[u8]) {
+    std::fs::write(path, data).unwrap();
+    let later = std::time::SystemTime::now() + Duration::from_secs(5);
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(later).unwrap();
+}
+
 async fn wait(
     node: &Node,
     id: TransferId,
@@ -136,6 +145,17 @@ async fn wait(
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// What this one waits for, in words, if it's `reason`.
+fn why(t: &TransferSummary, reason: Reason) -> Option<&str> {
+    let mut all = t.waits.iter().filter(|w| w.mine && w.reason == reason);
+    all.next().map(|w| w.text.as_str())
+}
+
+/// The same for the other side.
+fn they_wait(t: &TransferSummary, reason: Reason) -> bool {
+    t.waits.iter().any(|w| !w.mine && w.reason == reason)
 }
 
 /// So that there's something to see before all of it is there: that takes 20
@@ -305,43 +325,6 @@ async fn long_outage_then_resume() {
     check_received(&b, &files);
 }
 
-/// Version 0.2 deleted its folder first, and then noted that all was there. If
-/// it ended in between, nothing is missing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn all_there_but_not_noted() {
-    let (net, disc, a, mut b, src, files) = setup().await;
-    let id = offer_and_accept(&a, &b, &src).await;
-    let done = |t: &TransferSummary| t.status == Status::Completed;
-    wait(&b.node, id, 30, "complete", done).await;
-    b.node.shutdown();
-    let at = b.dir.join("state/transfers").join(id.to_string());
-    let at = at.join("record.json");
-    let was = std::fs::read(&at).unwrap();
-    let mut was: serde_json::Value = serde_json::from_slice(&was).unwrap();
-    let rec = was.as_object_mut().unwrap();
-    rec.insert("status".into(), "Active".into());
-    for new in ["staged", "there"] {
-        rec.remove(new);
-    }
-    std::fs::write(&at, was.to_string()).unwrap();
-    b.restart(&net, &disc).await;
-    let t = wait(&b.node, id, 30, "complete again", done).await;
-    assert_eq!(t.paused_reason, None);
-    check_received(&b, &files);
-
-    // Unless they're really away.
-    b.node.shutdown();
-    std::fs::write(&at, was.to_string()).unwrap();
-    std::fs::rename(b.dir.join("downloads"), b.dir.join("away")).unwrap();
-    b.restart(&net, &disc).await;
-    let t = b.node.transfer(&id).unwrap();
-    assert!(
-        t.paused_local && t.paused_reason.is_some(),
-        "{:?}",
-        t.status
-    );
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn receiver_and_sender_crash_restart_resume() {
     let (net, disc, mut a, mut b, src, files) = setup().await;
@@ -376,7 +359,7 @@ async fn either_side_can_pause_and_resume() {
     wait(&b.node, id, 30, "some progress", |t| t.bytes_done > 0).await;
     b.node.pause(id).unwrap();
     wait(&a.node, id, 10, "sender sees remote pause", |t| {
-        t.paused_remote
+        they_wait(t, Reason::Paused)
     })
     .await;
     // What was on its way still arrives.
@@ -394,7 +377,7 @@ async fn either_side_can_pause_and_resume() {
     a.node.pause(id).unwrap();
     b.node.resume(id).unwrap();
     wait(&b.node, id, 10, "receiver sees sender pause", |t| {
-        t.paused_remote && !t.paused_local
+        they_wait(t, Reason::Paused) && !t.is_paused()
     })
     .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -414,14 +397,17 @@ async fn cancel_propagates_and_cleans_up() {
     slowly(&a);
     let id = offer_and_accept(&a, &b, &src).await;
     wait(&b.node, id, 30, "some progress", |t| t.bytes_done > 0).await;
-    a.node.cancel(id, "changed my mind").unwrap();
-    let t = wait(&b.node, id, 10, "receiver sees cancel", |t| {
-        matches!(t.status, Status::Cancelled { .. })
+    a.node.cancel(id, false).unwrap();
+    wait(&b.node, id, 10, "receiver sees cancel", |t| {
+        matches!(
+            t.status,
+            Status::Cancelled {
+                by_local: false,
+                ..
+            }
+        )
     })
     .await;
-    assert!(
-        matches!(t.status, Status::Cancelled { by_local: false, ref reason } if reason == "changed my mind")
-    );
     assert_nothing_left(&b.dir.join("downloads"));
 }
 
@@ -439,7 +425,7 @@ async fn reject_and_partial_accept() {
             break;
         }
     }
-    b.node.reject(id, "no thanks").unwrap();
+    b.node.reject(id).unwrap();
     wait(&a.node, id, 10, "sender sees rejection", |t| {
         matches!(t.status, Status::Rejected { .. })
     })
@@ -460,7 +446,7 @@ async fn reject_and_partial_accept() {
         .accept(
             id2,
             AcceptOptions {
-                files: Some(vec![1, 5]),
+                files: Some(Ranges::from_iter([1..2, 5..6])),
                 dest_dir: Some(custom.clone()),
             },
         )
@@ -629,7 +615,7 @@ async fn an_offer_says_who_its_from() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn source_modified_after_offer_fails_only_that_file() {
+async fn a_changed_file_holds_up_no_others() {
     let (_net, _d, a, b, src, files) = setup().await;
     let id = a
         .node
@@ -640,147 +626,111 @@ async fn source_modified_after_offer_fails_only_that_file() {
         t.status == Status::AwaitingDecision
     })
     .await;
-    std::fs::write(src.join("f6.bin"), vec![0xAA; 333_333]).unwrap();
+    change(&src.join("f6.bin"), &[0xAA; 333_333]);
     b.node.accept(id, AcceptOptions::default()).unwrap();
     let t = wait(&b.node, id, 30, "the rest to arrive", |t| {
-        t.status == Status::Completed
+        why(t, Reason::Files).is_some()
     })
     .await;
-    // Nothing unverified may appear at the destination...
-    assert!(!b.dir.join("downloads/set/f6.bin").exists());
-    let f6 = t.files.iter().find(|f| f.path.ends_with("f6.bin")).unwrap();
+    // Nothing that wasn't offered may appear at the destination...
+    assert_eq!(t.status, Status::Active);
+    let text = why(&t, Reason::Files).unwrap();
     assert!(
-        f6.failed.as_deref().is_some_and(|r| r.contains("changed")),
-        "{:?}",
-        f6.failed
+        text.contains("f6.bin") && text.contains("isn't what it was"),
+        "{text}"
     );
-    assert!(!f6.complete);
-    // ...but everything else does, intact.
-    check_received(
-        &b,
-        &files
-            .iter()
-            .filter(|(p, _)| !p.ends_with("f6.bin"))
-            .cloned()
-            .collect::<Vec<_>>(),
-    );
-    assert_eq!(t.bytes_done, t.bytes_total);
-    let ts = wait(&a.node, id, 10, "sender sees completion", |t| {
-        t.status == Status::Completed
-    })
-    .await;
-    let f6 = ts
-        .files
-        .iter()
-        .find(|f| f.path.ends_with("f6.bin"))
-        .unwrap();
+    // ...until someone goes on without it.
+    b.node.finish_without(id).unwrap();
+    for (node, name) in [(&b.node, "they have it"), (&a.node, "the sender knows")] {
+        let t = wait(node, id, 30, name, |t| t.status == Status::Completed).await;
+        assert_eq!((t.counts.files, t.counts.done), (7, 6));
+        assert_eq!(t.counts.without, 1);
+    }
+    assert!(!b.dir.join("downloads/set/f6.bin").exists());
+    let t = b.node.transfer(&id).unwrap();
+    let f6 = t.files.iter().find(|f| f.path.ends_with("f6.bin")).unwrap();
     assert!(f6.failed.is_some() && !f6.complete);
+    assert_eq!(t.bytes_done, t.bytes_total);
+    let rest = files.iter().filter(|(p, _)| !p.ends_with("f6.bin"));
+    check_received(&b, &rest.cloned().collect::<Vec<_>>());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deleted_file_holds_up_no_others() {
-    let (_net, _d, a, b, src, files) = setup().await;
-    let id = a
-        .node
-        .send(b.node.peer_id(), vec![src.clone()], SendOptions::default())
-        .await
-        .unwrap();
-    wait(&b.node, id, 10, "offer arrives", |t| {
-        t.status == Status::AwaitingDecision
-    })
-    .await;
-    std::fs::remove_file(src.join("sub/dir/f5.bin")).unwrap();
-    b.node.accept(id, AcceptOptions::default()).unwrap();
-    // Once the others are there, its user is asked.
-    let waits = |t: &TransferSummary| t.paused_reason.is_some();
-    let t = wait(&a.node, id, 30, "a reason", waits).await;
-    let why = t.paused_reason.unwrap();
-    assert!(why.contains("f5.bin was moved or deleted"), "{why}");
-    let knows =
-        |t: &TransferSummary| t.remote_pause == Some(fileshare_core::wire::PauseWhy::CantSave);
-    let t = wait(&b.node, id, 10, "to hear of it", knows).await;
-    assert_eq!(t.status, Status::Active);
-    let missing = |f: &fileshare_core::engine::FileSummary| f.path.ends_with("f5.bin");
-    assert!(t.files.iter().all(|f| f.complete != missing(f)));
-    for p in [&a, &b] {
-        let t = p.node.transfer(&id).unwrap();
-        assert!(t.files.iter().all(|f| f.waits.is_some() == missing(f)));
-    }
-    a.node.resume(id).unwrap();
-    let t = wait(&b.node, id, 30, "the end", |t| {
-        t.status == Status::Completed
-    })
-    .await;
-    let f5 = t.files.iter().find(|f| f.path.ends_with("f5.bin")).unwrap();
-    assert!(
-        f5.failed.as_deref().is_some_and(|r| r.contains("deleted")),
-        "{:?}",
-        f5.failed
-    );
-    check_received(
-        &b,
-        &files
-            .iter()
-            .filter(|(p, _)| !p.ends_with("f5.bin"))
-            .cloned()
-            .collect::<Vec<_>>(),
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_file_that_is_gone_is_waited_for() {
-    for gives_up in [false, true] {
+    for sender_decides in [true, false] {
         let (_net, _d, a, b, src, files) = setup().await;
-        let file = src.join("f6.bin");
-        let backup = a.dir.join("f6.backup");
         let id = a
             .node
-            .send(b.node.peer_id(), vec![file.clone()], SendOptions::default())
+            .send(b.node.peer_id(), vec![src.clone()], SendOptions::default())
             .await
             .unwrap();
         wait(&b.node, id, 10, "offer arrives", |t| {
             t.status == Status::AwaitingDecision
         })
         .await;
-        std::fs::rename(&file, &backup).unwrap();
+        std::fs::remove_file(src.join("sub/dir/f5.bin")).unwrap();
         b.node.accept(id, AcceptOptions::default()).unwrap();
-        let waits = |t: &TransferSummary| t.paused_reason.is_some();
-        wait(&a.node, id, 30, "a reason", waits).await;
-        assert_eq!(b.node.transfer(&id).unwrap().status, Status::Active);
-        if gives_up {
-            a.node.resume(id).unwrap();
-            for p in [&a, &b] {
-                wait(&p.node, id, 30, "failure", |t| {
-                    matches!(t.status, Status::Failed { .. })
-                })
-                .await;
-            }
+        // Once the others are there, both are asked.
+        let missing = |f: &fileshare_core::engine::FileSummary| f.path.ends_with("f5.bin");
+        for p in [&a, &b] {
+            let waits = |t: &TransferSummary| why(t, Reason::Files).is_some();
+            let t = wait(&p.node, id, 30, "a reason", waits).await;
+            let text = why(&t, Reason::Files).unwrap();
+            assert!(text.contains("f5.bin\" isn't where it was"), "{text}");
+            assert_eq!(t.status, Status::Active);
+            assert!(t.files.iter().all(|f| f.waits.is_some() == missing(f)));
+            assert!(t.files.iter().all(|f| f.complete != missing(f)));
         }
-        let (_, data) = files.iter().find(|(p, _)| p.ends_with("f6.bin")).unwrap();
-        if !gives_up {
-            // It isn't the first one with that name.
-            std::fs::write(&file, vec![7; data.len()]).unwrap();
-            let other = |t: &TransferSummary| {
-                let why = t.paused_reason.as_deref();
-                why.is_some_and(|why| why.contains("isn't what it was"))
-            };
-            wait(&a.node, id, 30, "another reason", other).await;
+        let who = if sender_decides { &a } else { &b };
+        who.node.finish_without(id).unwrap();
+        for p in [&a, &b] {
+            let done = |t: &TransferSummary| t.status == Status::Completed;
+            let t = wait(&p.node, id, 30, "the end", done).await;
+            assert_eq!(t.counts.without, 1);
         }
-        // The user puts the file back. Nothing was wrong at the other end, so
-        // nobody has to do anything there.
-        std::fs::rename(&backup, &file).unwrap();
-        if gives_up {
-            a.node.retry(id).unwrap();
-        }
-        wait(&b.node, id, 30, "completion", |t| {
-            t.status == Status::Completed
-        })
-        .await;
-        assert_eq!(
-            &std::fs::read(b.dir.join("downloads/f6.bin")).unwrap(),
-            data
-        );
+        let t = b.node.transfer(&id).unwrap();
+        let f5 = t.files.iter().find(|f| missing(f)).unwrap();
+        assert!(f5.failed.is_some(), "{f5:?}");
+        let rest = files.iter().filter(|(p, _)| !p.ends_with("f5.bin"));
+        check_received(&b, &rest.cloned().collect::<Vec<_>>());
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_that_is_gone_is_waited_for() {
+    let (_net, _d, a, b, src, files) = setup().await;
+    let file = src.join("f6.bin");
+    let backup = a.dir.join("f6.backup");
+    let id = a
+        .node
+        .send(b.node.peer_id(), vec![file.clone()], SendOptions::default())
+        .await
+        .unwrap();
+    wait(&b.node, id, 10, "offer arrives", |t| {
+        t.status == Status::AwaitingDecision
+    })
+    .await;
+    std::fs::rename(&file, &backup).unwrap();
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    let waits = |t: &TransferSummary| why(t, Reason::Files).is_some();
+    wait(&a.node, id, 30, "a reason", waits).await;
+    assert_eq!(b.node.transfer(&id).unwrap().status, Status::Active);
+    let (_, data) = files.iter().find(|(p, _)| p.ends_with("f6.bin")).unwrap();
+    // It isn't the first one with that name.
+    change(&file, &vec![7; data.len()]);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(b.node.transfer(&id).unwrap().status, Status::Active);
+    // The user puts the file back. Nothing was wrong at the other end, so
+    // nobody has to do anything there.
+    std::fs::rename(&backup, &file).unwrap();
+    wait(&b.node, id, 30, "completion", |t| {
+        t.status == Status::Completed
+    })
+    .await;
+    assert_eq!(
+        &std::fs::read(b.dir.join("downloads/f6.bin")).unwrap(),
+        data
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1055,43 +1005,40 @@ async fn custom_peer(
     }
 }
 
-/// What's the same in two files is sent once, wherever it is in them: also by
-/// those who cut them as before.
+/// What's the same in two files is sent once, wherever it is in them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_shifted_file_is_mostly_copied() {
-    for how in [How::Old, How::BySize, How::Equal] {
-        let (net, disc) = (MemNetwork::new(), MemDiscovery::default());
-        let a = custom_peer(&net, &disc, "a", |c| c.cut = how).await;
-        let b = custom_peer(&net, &disc, "b", |_| {}).await;
+    let (net, disc) = (MemNetwork::new(), MemDiscovery::default());
+    let a = custom_peer(&net, &disc, "a", |c| c.cut = How::BySize).await;
+    let b = custom_peer(&net, &disc, "b", |_| {}).await;
 
-        let dir = a.dir.join("source");
-        std::fs::create_dir_all(&dir).unwrap();
-        let some = |n: u32, by: u32, shift: u32| -> Vec<u8> {
-            (0..n)
-                .map(|i| (i.wrapping_mul(by) >> shift) as u8)
-                .collect()
-        };
-        let base = some(512 << 10, 2_654_435_761, 13);
-        let shifted = [some(137, 1_103_515_245, 11), base.clone()].concat();
-        let files = [("base.bin", base), ("shifted.bin", shifted)];
-        for (name, what) in &files {
-            std::fs::write(dir.join(name), what).unwrap();
-        }
-
-        let id = offer_and_accept(&a, &b, &dir).await;
-        for p in [&b, &a] {
-            wait(&p.node, id, 30, "complete", |t| {
-                t.status == Status::Completed
-            })
-            .await;
-        }
-        for (name, what) in &files {
-            let got = b.dir.join("downloads/source").join(name);
-            assert_eq!(std::fs::read(got).unwrap(), *what);
-        }
-        let copied = b.node.transfer_map(&id).unwrap().dedup_bytes;
-        assert!(copied > 300_000 || how == How::Equal, "{how:?}: {copied}");
+    let dir = a.dir.join("source");
+    std::fs::create_dir_all(&dir).unwrap();
+    let some = |n: u32, by: u32, shift: u32| -> Vec<u8> {
+        (0..n)
+            .map(|i| (i.wrapping_mul(by) >> shift) as u8)
+            .collect()
+    };
+    let base = some(512 << 10, 2_654_435_761, 13);
+    let shifted = [some(137, 1_103_515_245, 11), base.clone()].concat();
+    let files = [("base.bin", base), ("shifted.bin", shifted)];
+    for (name, what) in &files {
+        std::fs::write(dir.join(name), what).unwrap();
     }
+
+    let id = offer_and_accept(&a, &b, &dir).await;
+    for p in [&b, &a] {
+        wait(&p.node, id, 30, "complete", |t| {
+            t.status == Status::Completed
+        })
+        .await;
+    }
+    for (name, what) in &files {
+        let got = b.dir.join("downloads/source").join(name);
+        assert_eq!(std::fs::read(got).unwrap(), *what);
+    }
+    let copied = b.node.transfer_map(&id).unwrap().dedup_bytes;
+    assert!(copied > 300_000, "{copied}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1278,9 +1225,10 @@ async fn with_changers(strict: bool) -> (Peer, Peer, Arc<Mask>, PathBuf, Vec<u8>
     a.node.changers().add(mask.clone());
     let dir = a.dir.join("changed");
     std::fs::create_dir_all(&dir).unwrap();
-    let noise: Vec<u8> = (0..60_000u32)
-        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
-        .collect();
+    // It doesn't get smaller.
+    let mut noise = vec![0; 60_000];
+    let mut any = blake3::Hasher::new().finalize_xof();
+    any.fill(&mut noise);
     std::fs::write(dir.join("a.txt"), "hello ".repeat(5000)).unwrap();
     std::fs::write(dir.join("b.jpg"), &noise).unwrap();
     (a, b, mask, dir, noise)
@@ -1307,8 +1255,8 @@ async fn trying_again_offers_the_same() {
     let first = names(wait(&b.node, id, 10, "the offer", asked).await);
     for declined in [true, false] {
         match declined {
-            true => b.node.reject(id, "no").unwrap(),
-            false => a.node.cancel(id, "no").unwrap(),
+            true => b.node.reject(id).unwrap(),
+            false => a.node.cancel(id, false).unwrap(),
         }
         wait(&a.node, id, 10, "the end", ended).await;
         let (one, two) = tokio::join!(a.node.try_again(id), a.node.try_again(id));
@@ -1323,44 +1271,6 @@ async fn trying_again_offers_the_same() {
         t.status == Status::Completed
     })
     .await;
-}
-
-/// What a module made for a send isn't kept while that waits: it's made anew.
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn what_was_made_isnt_kept_while_it_waits() {
-    let (a, b, mask, dir, _) = with_changers(true).await;
-    b.node.changers().add(mask);
-    let locked = dir.join("z.txt");
-    let set = |mode| {
-        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
-        std::fs::set_permissions(&locked, mode).unwrap();
-    };
-    std::fs::write(&locked, "hello").unwrap();
-    set(0);
-    if std::fs::read(&locked).is_ok() {
-        return; // running as root: permissions don't apply
-    }
-    let how = SendOptions {
-        modules: Some(vec!["mask".into()]),
-        ..Default::default()
-    };
-    let to = b.node.peer_id();
-    let id = a.node.start_send(to, vec![dir], how).await.unwrap();
-    wait(&a.node, id, 10, "a reason", |t| t.paused_reason.is_some()).await;
-    let made = a.dir.join(format!("downloads/.fileshare-made-{id}"));
-    for _ in 0..200 {
-        if !made.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(!made.exists());
-    set(0o644);
-    a.node.resume(id).unwrap();
-    let asked = |t: &TransferSummary| t.status == Status::AwaitingDecision;
-    wait(&b.node, id, 10, "the offer", asked).await;
-    assert!(made.exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1425,11 +1335,16 @@ async fn modules_change_files_before_and_on_the_way_and_spare_chunks() {
     .await;
     a.node.changers().remove("mask");
     b.node.accept(id, AcceptOptions::default()).unwrap();
-    let t = wait(&a.node, id, 30, "failure", |t| t.status.is_terminal()).await;
-    let Status::Failed { reason } = t.status else {
-        panic!("{:?}", t.status)
-    };
-    assert!(reason.contains("mask"), "{reason}");
+    let waits = |t: &TransferSummary| why(t, Reason::Module).is_some();
+    let t = wait(&a.node, id, 30, "a reason", waits).await;
+    let text = why(&t, Reason::Module).unwrap();
+    assert!(text.contains("mask"), "{text}");
+    // It goes on once that's there again.
+    a.node.changers().add(mask);
+    wait(&b.node, id, 30, "complete", |t| {
+        t.status == Status::Completed
+    })
+    .await;
 }
 
 /// A module that doesn't answer for one transfer holds up no other, and is told
@@ -1470,8 +1385,8 @@ async fn a_module_that_hangs_holds_up_only_its_transfer() {
         assert_eq!(b.node.transfer(&id).unwrap().status, Status::Active);
     }
     // It can still be stopped, and the module has nothing more to do for it.
-    a.node.cancel(slow, "enough").unwrap();
-    let over = |t: &TransferSummary| t.status.is_terminal();
+    a.node.cancel(slow, false).unwrap();
+    let over = |t: &TransferSummary| t.status.is_final();
     wait(&b.node, slow, 10, "the end", over).await;
     let busy = || there.busy.load(Ordering::Relaxed);
     let stops = async {
@@ -1507,11 +1422,10 @@ async fn a_module_the_other_side_lacks_decides_what_happens() {
         a.node.start_send(b.node.peer_id(), vec![dir.clone()], opts)
     };
     let id = send(None).await.unwrap();
-    let t = wait(&a.node, id, 30, "failure", |t| t.status.is_terminal()).await;
-    let Status::Failed { reason } = t.status else {
-        panic!("{:?}", t.status)
-    };
-    assert!(reason.contains("mask: it needs Mask too"), "{reason}");
+    let waits = |t: &TransferSummary| why(t, Reason::Module).is_some();
+    let t = wait(&a.node, id, 30, "a reason", waits).await;
+    let text = why(&t, Reason::Module).unwrap();
+    assert!(text.contains("mask: it needs Mask too"), "{text}");
     // Nor is it used if the user says so.
     let id = send(Some(Vec::new())).await.unwrap();
     wait(&b.node, id, 30, "offer", |t| {
@@ -1526,12 +1440,8 @@ async fn a_module_the_other_side_lacks_decides_what_happens() {
         steals: Some(secret),
         ..Mask::default()
     }));
-    let id = send(None).await.unwrap();
-    let t = wait(&a.node, id, 30, "failure", |t| t.status.is_terminal()).await;
-    let Status::Failed { reason } = t.status else {
-        panic!("{:?}", t.status)
-    };
-    assert!(reason.contains("isn't a file it made"), "{reason}");
+    let refused = send(None).await.unwrap_err().to_string();
+    assert!(refused.contains("isn't a file it made"), "{refused}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1562,7 +1472,7 @@ async fn a_module_that_lies_cannot_change_what_arrives() {
     let refused = async {
         loop {
             match events.recv().await.unwrap() {
-                Event::Warning { message, .. } if message.contains("failed verification") => break,
+                Event::Warning { message, .. } if message.contains("arrived damaged") => break,
                 _ => {}
             }
         }
@@ -1574,19 +1484,21 @@ async fn a_module_that_lies_cannot_change_what_arrives() {
     assert!(!b.dir.join("downloads/b.jpg").exists());
 }
 
-/// With more parts to come nobody is asked about a file that can't be read. But
-/// if it can be by the time the others are there, it's sent.
+/// One that can't be read holds up no others. If it can be by the time they're there, nobody is
+/// asked about it.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_file_that_was_in_use_comes_last() {
     use std::os::unix::fs::PermissionsExt;
-    let (net, disc) = (MemNetwork::new(), MemDiscovery::default());
-    let a = custom_peer(&net, &disc, "a", |c| c.part_list = 400).await;
-    let b = custom_peer(&net, &disc, "b", |c| c.part_list = 400).await;
-    let src = a.dir.join("src");
+    let (_net, _d, a, b, _, _) = setup().await;
+    let src = a.dir.join("twenty");
     std::fs::create_dir_all(&src).unwrap();
-    for n in 0..20u8 {
-        std::fs::write(src.join(format!("{n:02}")), vec![n; 50_000]).unwrap();
+    for n in 0..20u32 {
+        let mut data = vec![0; 50_000];
+        blake3::Hasher::new_derive_key(&n.to_string())
+            .finalize_xof()
+            .fill(&mut data);
+        std::fs::write(src.join(format!("{n:02}")), data).unwrap();
     }
     let to = b.node.peer_id();
     let id = a.node.send(to, vec![src.clone()], SendOptions::default());
@@ -1598,106 +1510,39 @@ async fn a_file_that_was_in_use_comes_last() {
         std::fs::set_permissions(src.join("00"), mode).unwrap()
     };
     may(0o000);
+    if std::fs::read(src.join("00")).is_ok() {
+        return; // running as root: permissions don't apply
+    }
     a.node.set_transfer_rate_limit(id, Some(100_000)).unwrap();
-    let mut heard = a.node.subscribe();
     b.node.accept(id, AcceptOptions::default()).unwrap();
-    let noticed = async {
-        while !matches!(heard.recv().await, Ok(Event::Warning { message, .. }) if message.contains("All others are sent first"))
-        {
-        }
-    };
-    let noticed = tokio::time::timeout(Duration::from_secs(20), noticed).await;
-    noticed.expect("nobody noticed");
+    let noticed = |t: &TransferSummary| t.files[0].waits.is_some();
+    let t = wait(&a.node, id, 20, "the first one", noticed).await;
+    assert!(t.is_running(), "{:?}", t.waits);
     may(0o644);
     a.node.set_transfer_rate_limit(id, None).unwrap();
     for node in [&a.node, &b.node] {
         let done = |t: &TransferSummary| t.status == Status::Completed;
-        let parts = wait(node, id, 30, "the end", done).await.parts.unwrap();
-        assert_eq!((parts.done, parts.failed + parts.gone), (20, 0));
+        let counts = wait(node, id, 30, "the end", done).await.counts;
+        assert_eq!((counts.done, counts.without), (20, 0));
     }
 }
 
-/// When there's much more than they agreed to they're asked once more, and may
-/// want the rest elsewhere.
+/// Thousands of files, some of them with odd names, one that's gone by then, and both sides
+/// restart on the way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_rest_can_go_to_another_folder() {
-    let (net, disc) = (MemNetwork::new(), MemDiscovery::default());
-    let a = custom_peer(&net, &disc, "a", |c| c.part_list = 400).await;
-    let b = custom_peer(&net, &disc, "b", |c| c.part_list = 400).await;
-    let src = a.dir.join("src");
-    std::fs::create_dir_all(&src).unwrap();
-    let write = |from: u8, size: usize| {
-        for n in from..60 {
-            std::fs::write(src.join(format!("{n:02}")), vec![n; size]).unwrap();
-        }
-    };
-    write(0, 2_000);
-    let to = b.node.peer_id();
-    let id = a.node.send(to, vec![src.clone()], SendOptions::default());
-    let id = id.await.unwrap();
-    let asked = |t: &TransferSummary| t.status == Status::AwaitingDecision;
-    wait(&b.node, id, 20, "the offer", asked).await;
-    write(30, 20_000);
-    b.node.accept(id, AcceptOptions::default()).unwrap();
-    wait(&b.node, id, 20, "another question", asked).await;
-    let (first, other) = (b.dir.join("downloads"), b.dir.join("other"));
-    let how = AcceptOptions {
-        dest_dir: Some(other.clone()),
-        ..Default::default()
-    };
-    b.node.accept(id, how).unwrap();
-    let mut heard = b.node.subscribe();
-    let done = |t: &TransferSummary| t.status == Status::Completed;
-    let parts = wait(&b.node, id, 30, "the end", done).await.parts.unwrap();
-    assert_eq!((parts.done, parts.failed + parts.gone), (60, 0));
-    while let Ok(e) = heard.try_recv() {
-        if let Event::TransferUpdated { transfer } = e {
-            assert_eq!(transfer.paused_reason, None);
-        }
-    }
-    let mut files = 0;
-    for folder in [first, other] {
-        assert_nothing_left(&folder);
-        let all = std::fs::read_dir(folder).unwrap();
-        let names: Vec<_> = all.map(|f| f.unwrap().file_name()).collect();
-        assert_eq!(names, ["src"]);
-    }
-    for folder in ["downloads/src", "other/src"] {
-        files += std::fs::read_dir(b.dir.join(folder)).unwrap().count();
-    }
-    assert_eq!(files, 60);
-}
-
-/// More files than fit into an offer: to both users it's one transfer, whatever
-/// happens to it on the way.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn more_files_than_an_offer_has_room_for() {
+async fn thousands_of_files() {
     let net = MemNetwork::new();
     let disc = MemDiscovery::default();
-    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-    let seeds = [Identity::generate().seed(), Identity::generate().seed()];
-    let start = async |n: usize| {
-        let mut c = cfg(dirs[n].path());
-        // Five or six files each.
-        c.part_list = 400;
-        let id = Identity::from_seed(seeds[n]);
-        let node = NodeBuilder::new(id, c)
-            .transport(Arc::new(net.transport(&n.to_string())))
-            .discovery(Arc::new(disc.clone()));
-        let node = node.start().await.unwrap();
-        node.announce().await;
-        node
-    };
-    let mut nodes = [start(0).await, start(1).await];
-
-    let src = dirs[0].path().join("many");
+    let mut a = peer(&net, &disc, "a").await;
+    let mut b = peer(&net, &disc, "b").await;
+    let src = a.dir.join("many");
     let mut files = HashMap::new();
-    for n in 0..60usize {
+    for n in 0..6000usize {
         let rel = format!("many/{}/{n}", n % 7);
-        let at = dirs[0].path().join(&rel);
+        let at = a.dir.join(&rel);
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
         // Like this it doesn't get smaller on the way.
-        let mut data = vec![0; n * 300];
+        let mut data = vec![0; if n < 60 { n * 300 } else { n % 5 }];
         blake3::Hasher::new_derive_key(&rel)
             .finalize_xof()
             .fill(&mut data);
@@ -1712,83 +1557,70 @@ async fn more_files_than_an_offer_has_room_for() {
         std::fs::write(src.join(odd), "odd").unwrap();
         files.insert("many/3/caf\u{fffd}".into(), b"odd".to_vec());
     }
-    let count = files.len() as u64;
-    let bytes: u64 = files.values().map(|d| d.len() as u64).sum();
-
-    let mut seen = nodes[1].subscribe();
-    let to = nodes[1].peer_id();
-    let id = nodes[0].send(to, vec![src.clone()], SendOptions::default());
+    let sum = |files: &HashMap<String, Vec<u8>>| {
+        let bytes: usize = files.values().map(Vec::len).sum();
+        (files.len() as u64, bytes as u64)
+    };
+    let to = b.node.peer_id();
+    let id = a.node.send(to, vec![src.clone()], SendOptions::default());
     let id = id.await.unwrap();
     let waits = |t: &TransferSummary| t.status == Status::AwaitingDecision;
-    let offer = wait(&nodes[1], id, 20, "the offer", waits).await;
-    assert_eq!((offer.file_count(), offer.bytes_total), (count, bytes));
-    assert!(offer.files.len() < 10);
-    let some = AcceptOptions {
-        files: Some(vec![0]),
-        ..Default::default()
-    };
-    assert!(nodes[1].accept(id, some).is_err());
-    // One is gone when it's its turn.
+    let offer = wait(&b.node, id, 20, "the offer", waits).await;
+    assert_eq!((offer.counts.files, offer.bytes_total), sum(&files));
+    assert_eq!(offer.files.len(), 100);
+    // Of others one can choose as well, and look around in them.
     std::fs::remove_file(src.join("6/55")).unwrap();
     files.remove("many/6/55");
-    // It isn't over before all this has happened to it.
-    nodes[0].set_rate_limits(RateLimits {
-        upload: Some(200_000),
-        ..Default::default()
-    });
-    nodes[1].accept(id, AcceptOptions::default()).unwrap();
-
-    // Each restarts on the way, and one pauses.
+    slowly(&a);
+    a.node.set_transfer_rate_limit(id, Some(200_000)).unwrap();
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    let whole = |t: &TransferSummary| t.counts.done > 1000;
     for n in [1, 0] {
-        let far = count * (2 - n as u64) / 3;
-        let there = |t: &TransferSummary| t.parts.as_ref().unwrap().done >= far;
-        let now = wait(&nodes[n], id, 30, "a part of it", there).await;
+        let one = if n == 1 { &mut b } else { &mut a };
+        let now = wait(&one.node, id, 60, "a part of it", whole).await;
         assert_eq!(now.status, Status::Active);
-        nodes[n].pause(id).unwrap();
-        nodes[n].shutdown();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        nodes[n] = start(n).await;
-        assert!(nodes[n].transfer(&id).unwrap().paused_local);
-        nodes[n].resume(id).unwrap();
-        if n == 1 {
-            let mut old = std::mem::replace(&mut seen, nodes[1].subscribe());
-            let mut asked = 0;
-            while let Ok(e) = old.try_recv() {
-                asked += matches!(e, Event::OfferReceived { .. }) as u32;
-                assert!(e.transfer().is_none_or(|t| t == id), "{e:?}");
-            }
-            assert_eq!(asked, 1);
-        }
+        one.node.pause(id).unwrap();
+        one.restart(&net, &disc).await;
+        assert!(one.node.transfer(&id).unwrap().is_paused());
+        one.node.resume(id).unwrap();
     }
-    for node in &nodes {
+    a.node.set_transfer_rate_limit(id, None).unwrap();
+    let folders = b.node.browse(&id, "many", 0, 100).unwrap();
+    assert_eq!(folders.len(), 7);
+    assert_eq!(folders.iter().map(|f| f.files).sum::<u64>(), 6001);
+    let some = b.node.files(&id, 5990, 100).unwrap();
+    assert_eq!(some.len(), 11);
+    let asks = |t: &TransferSummary| why(t, Reason::Files).is_some();
+    wait(&b.node, id, 60, "a question", asks).await;
+    b.node.finish_without(id).unwrap();
+    for node in [&a.node, &b.node] {
         let done = |t: &TransferSummary| t.status == Status::Completed;
         let done = wait(node, id, 60, "the end", done).await;
-        let parts = done.parts.as_ref().unwrap();
-        assert_eq!((parts.done, parts.failed + parts.gone), (count - 1, 1));
-        let bytes: usize = files.values().map(|d| d.len()).sum();
+        assert_eq!((done.counts.done, done.bytes_done), sum(&files));
         assert_eq!(
-            (done.bytes_done, done.bytes_total),
-            (bytes as u64, bytes as u64)
+            (done.counts.without, done.bytes_total),
+            (1, done.bytes_done)
         );
-        assert_eq!(node.transfers().len(), 1);
     }
-    while let Ok(e) = seen.try_recv() {
-        assert!(!matches!(e, Event::OfferReceived { .. }));
-        assert!(e.transfer().is_none_or(|t| t == id), "{e:?}");
-    }
-    let got = dirs[1].path().join("downloads");
+    let got = b.dir.join("downloads");
     for (rel, data) in &files {
         assert!(std::fs::read(got.join(rel)).unwrap() == *data, "{rel}");
     }
     assert!(!got.join("many/6/55").exists());
+    assert_nothing_left(&got);
     assert_eq!(std::fs::read_dir(&got).unwrap().count(), 1);
-
-    // Nothing of it is left behind, and it can be taken off the lists.
-    for (node, dir) in nodes.iter().zip(&dirs) {
-        let saved = std::fs::read_dir(dir.path().join("state/transfers"));
-        assert_eq!(saved.unwrap().count(), 1);
-        node.remove(id).unwrap();
-        assert!(node.transfers().is_empty());
+    // It can be taken off the lists, and nothing of it is left behind.
+    for one in [&a, &b] {
+        one.node.remove(id).unwrap();
+        assert!(one.node.transfers().is_empty());
+        let saved = || std::fs::read_dir(one.dir.join("state/transfers")).unwrap();
+        for _ in 0..100 {
+            if saved().count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(saved().count(), 0);
     }
 }
 
@@ -1908,13 +1740,12 @@ impl Changer for Keeper {
     }
 }
 
-/// Modules hear of every file that arrives: also of those of a part, which is
-/// gone as soon as the next one comes, and if FileShare ends in between.
+/// Modules hear of every file that arrives, also if FileShare ends in between.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn modules_get_all_that_arrived() {
     let (net, disc) = (MemNetwork::new(), MemDiscovery::default());
-    let a = custom_peer(&net, &disc, "a", |c| c.part_list = 400).await;
-    let mut b = custom_peer(&net, &disc, "b", |c| c.part_list = 400).await;
+    let a = peer(&net, &disc, "a").await;
+    let mut b = peer(&net, &disc, "b").await;
     let src = a.dir.join("many");
     std::fs::create_dir_all(&src).unwrap();
     let mut files = HashMap::new();
@@ -1983,9 +1814,9 @@ async fn modules_get_all_that_arrived() {
     })
     .await;
     b.node.accept(id, AcceptOptions::default()).unwrap();
-    let waits = |t: &TransferSummary| t.paused_reason.is_some();
+    let waits = |t: &TransferSummary| why(t, Reason::Files).is_some();
     wait(&a.node, id, 30, "a question", waits).await;
-    a.node.resume(id).unwrap();
+    a.node.finish_without(id).unwrap();
     let t = wait(&b.node, id, 30, "complete", done).await;
     assert_eq!(t.files.iter().filter(|f| f.failed.is_some()).count(), 1);
     changers.add(Arc::new(Keeper {

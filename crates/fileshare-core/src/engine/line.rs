@@ -4,8 +4,14 @@
 //! no more is asked for than there's room for, and what nobody asked for is left
 //! out if there's none.
 
-use super::{change::Packed, InFlight, Node, State, Transfer, Wrote};
-use crate::{id::PeerId, manifest::TransferId, store::Status, wire::Role, Result};
+use super::{
+    change::Packed,
+    deal::Transfer,
+    get::{Where, Write},
+    take::InFlight,
+    Node, State,
+};
+use crate::{id::PeerId, manifest::TransferId};
 use std::collections::{hash_map, HashMap, VecDeque};
 use tokio::sync::watch;
 
@@ -35,10 +41,11 @@ pub(super) struct Line {
     pub waits: VecDeque<Came>,
     /// How many are being written.
     at_work: usize,
-    /// How many bytes that is, together with what's `unpacked`.
+    /// How many bytes that is, together with what's `unpacked`. And how many pieces.
     here: u64,
+    count: usize,
     /// Chunks that modules have to change back first, and how much they take up.
-    pub unpacked: HashMap<(u32, u64), u64>,
+    pub unpacked: HashMap<u64, u64>,
     packed: VecDeque<Packed>,
     /// How many of them are being changed back.
     unpacking: usize,
@@ -49,7 +56,7 @@ pub(super) struct Line {
 /// Chunks that were asked for, until they come.
 #[derive(Default)]
 pub(super) struct OnTheWay {
-    all: HashMap<(u32, u64), InFlight>,
+    all: HashMap<u64, InFlight>,
     bytes: u64,
     /// How much of it was given up, by whom it was asked of, and not yet given
     /// back to the limits.
@@ -57,32 +64,36 @@ pub(super) struct OnTheWay {
 }
 
 impl std::ops::Deref for OnTheWay {
-    type Target = HashMap<(u32, u64), InFlight>;
+    type Target = HashMap<u64, InFlight>;
     fn deref(&self) -> &Self::Target {
         &self.all
     }
 }
 
 impl<'a> IntoIterator for &'a OnTheWay {
-    type Item = (&'a (u32, u64), &'a InFlight);
-    type IntoIter = hash_map::Iter<'a, (u32, u64), InFlight>;
+    type Item = (&'a u64, &'a InFlight);
+    type IntoIter = hash_map::Iter<'a, u64, InFlight>;
     fn into_iter(self) -> Self::IntoIter {
         self.all.iter()
     }
 }
 
 impl OnTheWay {
-    pub fn insert(&mut self, chunk: (u32, u64), of: InFlight) {
+    pub fn insert(&mut self, chunk: u64, of: InFlight) {
         self.bytes += of.len;
         let before = self.all.insert(chunk, of);
         self.bytes -= before.map_or(0, |of| of.len);
     }
 
     /// It came, or isn't wanted any more. Whether it had been asked for.
-    pub fn remove(&mut self, chunk: &(u32, u64)) -> bool {
+    pub fn remove(&mut self, chunk: &u64) -> bool {
         let of = self.all.remove(chunk);
         self.bytes -= of.as_ref().map_or(0, |of| of.len);
         of.is_some()
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
     }
 
     /// None of it is wanted now.
@@ -91,7 +102,7 @@ impl OnTheWay {
     }
 
     /// Those don't come: they may be asked for again.
-    pub fn gives_up(&mut self, mut which: impl FnMut(&(u32, u64), &InFlight) -> bool) {
+    pub fn gives_up(&mut self, mut which: impl FnMut(&u64, &InFlight) -> bool) {
         self.all.retain(|chunk, of| {
             let gone = which(chunk, of);
             if gone {
@@ -138,16 +149,18 @@ impl Full {
     }
 }
 
-/// Chunks that came together, one after the other in `data`, and where to write
-/// those that are wanted.
+/// Pieces that came together, one after the other in `data`: where each is on the tape, how long it
+/// is, and where to write it, if it's wanted.
 pub(super) struct Came {
     pub from: Option<PeerId>,
     pub expected: Vec<Expected>,
     pub data: Vec<u8>,
 }
 
-/// Which file, how long, and where to if it's wanted.
-pub(super) type Expected = (u32, usize, Result<Option<super::Write>>);
+pub(super) type Expected = (u64, u32, Vec<Write>);
+
+/// What became of one that was wanted. None if it's something else than it should be.
+pub(super) type Wrote = (Write, Option<std::io::Result<()>>);
 
 impl Line {
     /// How many bytes of it are here.
@@ -155,9 +168,15 @@ impl Line {
         self.here
     }
 
+    /// How many pieces of it are.
+    pub fn count(&self) -> usize {
+        self.count + self.unpacked.len()
+    }
+
     /// If it's to be written now, that's what comes back.
     pub fn add(&mut self, came: Came, all: &Full) -> Option<Came> {
         self.here += came.data.len() as u64;
+        self.count += came.expected.len();
         let most = if all.at_work < WRITES_OF_ALL {
             WRITES
         } else {
@@ -171,9 +190,10 @@ impl Line {
         None
     }
 
-    /// One was written. What to write next.
-    fn wrote(&mut self, size: u64) -> Option<Came> {
+    /// Those `n` were written. What to write next.
+    fn wrote(&mut self, size: u64, n: usize) -> Option<Came> {
         self.here -= size;
+        self.count -= n;
         let next = self.waits.pop_front();
         self.at_work -= usize::from(next.is_none());
         next
@@ -183,7 +203,7 @@ impl Line {
     /// it's until what comes back here is over.
     pub fn unpack(&mut self, packed: Packed, size: u64) -> Option<watch::Receiver<()>> {
         self.here += size;
-        self.unpacked.insert(packed.at(), size);
+        self.unpacked.insert(packed.at.0, size);
         self.packed.push_back(packed);
         (self.unpacking < WRITES).then(|| {
             self.unpacking += 1;
@@ -200,7 +220,7 @@ impl Line {
     }
 
     /// It's changed back, or can't be. Whether someone waits for it.
-    pub fn is_unpacked(&mut self, chunk: &(u32, u64), goes: &watch::Receiver<()>) -> bool {
+    pub fn is_unpacked(&mut self, chunk: &u64, goes: &watch::Receiver<()>) -> bool {
         let len = goes.has_changed().ok();
         let len = len.and_then(|_| self.unpacked.remove(chunk));
         self.here -= len.unwrap_or_default();
@@ -214,8 +234,7 @@ impl State {
         for t in self.transfers.going() {
             all.bytes += t.load();
             all.at_work += t.line.at_work;
-            let gets = t.rec.role == Role::Receiver && t.rec.status == Status::Active;
-            all.among += u64::from(gets && !t.local_paused());
+            all.among += u64::from(!t.sends() && t.rec.deal.runs());
         }
         all
     }
@@ -227,31 +246,23 @@ impl Transfer {
         self.inflight.bytes + self.line.here
     }
 
-    /// Whether it's on its way, or here and not written yet.
-    pub(super) fn comes(&self, chunk: &(u32, u64)) -> bool {
-        self.inflight.contains_key(chunk)
-            || self.writing.contains(chunk)
-            || self.line.unpacked.contains_key(chunk)
-    }
-
-    /// The chunks that do.
-    pub(super) fn coming(&self) -> impl Iterator<Item = &(u32, u64)> {
-        let here = self.writing.iter().chain(self.line.unpacked.keys());
-        self.inflight.keys().chain(here)
-    }
-
     /// Nothing more is to be written of it, but for what's being written.
     pub(super) fn stops(&mut self) {
-        self.inflight.clear();
+        self.nothing_comes(|_| true);
         self.line.goes = watch::Sender::default();
         self.line.packed.clear();
         self.line.unpacking = 0;
-        self.line.here -= self.line.unpacked.drain().map(|(_, len)| len).sum::<u64>();
+        for (at, len) in self.line.unpacked.drain() {
+            self.line.here -= len;
+            if self.get.place(at) == Some(Where::Asked) {
+                self.get.put(at, Where::Todo);
+            }
+        }
         for came in std::mem::take(&mut self.line.waits) {
             self.line.here -= came.data.len() as u64;
-            let wanted = came.expected.iter().filter_map(|(.., w)| w.as_ref().ok());
-            for w in wanted.flatten() {
-                self.writing.remove(&(w.file, w.what.index));
+            self.line.count -= came.expected.len();
+            for w in came.expected.iter().flat_map(|(.., to)| to) {
+                self.get.not_written(w.piece.at);
             }
         }
     }
@@ -300,20 +311,19 @@ impl Node {
         } = came;
         self.apart(("write", id, expected), move |node, (_, id, expected)| {
             let mut rest = &data[..];
-            let write = |(file, len, expected)| {
-                let chunk = rest.split_off(..len).unwrap_or_default();
-                (file, node.write(expected, chunk))
+            let n = expected.len();
+            let write = |(_, len, to): Expected| {
+                let piece = rest.split_off(..len as usize).unwrap_or_default();
+                node.write(to, piece)
             };
-            let wrote: Vec<(u32, Wrote)> = expected.into_iter().map(write).collect();
+            let wrote: Vec<Wrote> = expected.into_iter().flat_map(write).collect();
             let size = data.len() as u64;
             node.then(("wrote", id, wrote), move |node, (_, id, wrote)| {
-                let next = node.with(&id, |t| t.line.wrote(size)).flatten();
+                let next = node.with(&id, |t| t.line.wrote(size, n)).flatten();
                 if let Some(next) = next {
                     node.write_out(id, next);
                 }
-                if node.wrote(id, from, wrote) {
-                    node.pump_of(&id);
-                }
+                node.wrote(id, from, wrote);
             });
         });
     }
@@ -463,11 +473,9 @@ mod tests {
         discovery::MemDiscovery,
         engine::{
             disk::{self, Hangs},
-            AcceptOptions, Folder, NodeBuilder, NodeConfig, SendOptions, SessCtx,
+            AcceptOptions, NodeBuilder, NodeConfig, SendOptions, SessCtx, Status,
         },
-        store::Status,
         transport::MemNetwork,
-        wire::OneOf,
         Identity,
     };
     use std::{path::Path, sync::Arc, time::Duration};
@@ -493,12 +501,18 @@ mod tests {
         both
     }
 
+    /// It doesn't get smaller, and nothing in it is there twice.
+    fn noise(size: usize) -> Vec<u8> {
+        let mut all = vec![0; size];
+        blake3::Hasher::new().finalize_xof().fill(&mut all);
+        all
+    }
+
     /// A file in this folder, that goes into the one of that name there.
     async fn send(from: &Node, to: &Node, what: &Path, into: &Path) -> TransferId {
         std::fs::create_dir_all(what.parent().unwrap()).unwrap();
         std::fs::create_dir_all(into).unwrap();
-        let bytes = (0..2_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8);
-        std::fs::write(what, Vec::from_iter(bytes)).unwrap();
+        std::fs::write(what, noise(2_000_000)).unwrap();
         let sent = from.send(to.peer_id(), vec![what.into()], SendOptions::default());
         let id = sent.await.unwrap();
         until(to, id, |s| *s == Status::AwaitingDecision).await;
@@ -556,8 +570,8 @@ mod tests {
                 assert!(came < all, "{came}");
                 assert_eq!(bob.transfer(id).unwrap().status, Status::Active);
             }
-            ann.cancel(slow[2], "enough").unwrap();
-            until(&bob, slow[2], |s| s.is_terminal()).await;
+            ann.cancel(slow[2], false).unwrap();
+            until(&bob, slow[2], |s| s.is_final()).await;
             drop(hangs);
             for id in &slow[..2] {
                 until(&bob, *id, complete).await;
@@ -622,7 +636,7 @@ mod tests {
             for node in [&ann, &bob] {
                 node.set_rate_limits(limits(None, None));
                 let all = node.transfers().into_iter().map(|t| t.id);
-                all.for_each(|id| _ = node.cancel(id, "enough"));
+                all.for_each(|id| _ = node.cancel(id, false));
             }
             drop(hangs);
         }
@@ -642,11 +656,12 @@ mod tests {
         });
         for how in ["cancel", "remove", "pause"] {
             let id = send(&ann, &bob, &at("net/slow"), &at("got")).await;
+            told(&ann, &bob, id, &noise(2_000_000), 1).await;
             let asked = || bob.with(&id, |t| !t.inflight.is_empty()) == Some(true);
             assert!(happens(asked).await);
             match how {
                 "pause" => bob.pause(id).unwrap(),
-                _ => bob.cancel(id, "enough").unwrap(),
+                _ => bob.cancel(id, false).unwrap(),
             }
             if how == "remove" {
                 bob.remove(id).unwrap();
@@ -656,7 +671,7 @@ mod tests {
             let some = || bob.with(&quick, |t| t.raw_bytes > 0) == Some(true);
             assert!(happens(some).await);
             assert!(began.elapsed() < Duration::from_secs(3), "{how}");
-            bob.cancel(quick, "enough").unwrap();
+            bob.cancel(quick, false).unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
@@ -670,69 +685,77 @@ mod tests {
         for (n, len) in [(0, 1), (1, 20), (0, 300), (1, 4000)] {
             let of = InFlight {
                 at: now,
-                until: now,
                 due: now,
                 waited: Duration::ZERO,
                 who: who[n],
                 sess: 0,
                 len,
             };
-            all.insert((0, len), of);
+            all.insert(len, of);
         }
-        assert!(all.remove(&(0, 1)));
-        all.gives_up(|chunk, _| *chunk == (0, 20));
+        assert!(all.remove(&1));
+        all.gives_up(|at, _| *at == 20);
         assert_eq!(all.given_up(), [(who[1], 20)].into());
         all.clear();
         assert_eq!(all.given_up(), [(who[0], 300), (who[1], 4000)].into());
         assert_eq!((all.bytes, all.given_up().len()), (0, 0));
     }
 
-    /// 40 files of a byte that Ann sends to Bob, who asks for them. They don't come,
-    /// but he can be told more on the session.
+    /// Bob is told what's in what Ann sends, though she can't read it: this. At least of the first
+    /// `some` bytes.
+    async fn told(ann: &Node, bob: &Node, id: TransferId, all: &[u8], mut some: u64) -> SessCtx {
+        let ctx = {
+            let st = bob.inner.st.lock().unwrap();
+            let s = &st.sessions[&ann.peer_id()][0];
+            SessCtx {
+                peer: ann.peer_id(),
+                sid: s.id,
+                ctl: s.ctl.clone(),
+                asked: s.asked.clone(),
+                feats: s.feats.clone(),
+                probe_ack: s.probe_ack.clone(),
+            }
+        };
+        let asks = |t: &mut Transfer| Vec::from_iter(t.regions.keys().cloned());
+        let asks = || bob.with(&id, asks).unwrap_or_default();
+        while some > 0 {
+            assert!(happens(|| !asks().is_empty()).await);
+            for of in asks() {
+                some = some.saturating_sub(of.bytes.end - of.bytes.start);
+                let files = |t: &mut Transfer| t.list.as_ref()?.some(of.files.clone(), 99).ok();
+                let mut cuts = Vec::new();
+                for file in bob.with(&id, files).flatten().unwrap() {
+                    let its = file.bytes();
+                    let its = its.start.max(of.bytes.start)..its.end.min(of.bytes.end);
+                    let its = &all[its.start as usize..its.end as usize];
+                    cuts.extend(bob.inner.cfg.cut.cut(file.entry.size).bytes(its));
+                }
+                bob.on_cuts(&ctx, id, of.clone(), (cuts, Vec::new()));
+            }
+        }
+        ctx
+    }
+
+    /// 40 files of a byte that Ann sends to Bob, who knows what's in them and has the first. He asks
+    /// for the others, but they don't come. He can be told more on the session.
     async fn small_ones(ann: &Node, bob: &Node, from: &Path) -> (TransferId, SessCtx, Hangs) {
         std::fs::create_dir(from).unwrap();
         for n in 0..40u8 {
-            std::fs::write(from.join(n.to_string()), [n]).unwrap();
+            std::fs::write(from.join(format!("{n:02}")), [n]).unwrap();
         }
         let sent = ann.send(bob.peer_id(), vec![from.into()], SendOptions::default());
         let id = sent.await.unwrap();
         until(bob, id, |s| *s == Status::AwaitingDecision).await;
         let hangs = Hangs::new(from);
         bob.accept(id, AcceptOptions::default()).unwrap();
-        until(bob, id, |s| *s == Status::Active).await;
-        let st = bob.inner.st.lock().unwrap();
-        let s = &st.sessions[&ann.peer_id()][0];
-        let ctx = SessCtx {
-            peer: ann.peer_id(),
-            sid: s.id,
-            ctl: s.ctl.clone(),
-            asked: s.asked.clone(),
-            feats: s.feats.clone(),
-            probe_ack: s.probe_ack.clone(),
-        };
+        let ctx = told(ann, bob, id, &Vec::from_iter(0..40), 40).await;
+        assert!(happens(|| bob.with(&id, |t| t.load() > 0) == Some(true)).await);
+        // Who's asked twice may answer twice, also at once.
+        let what = (vec![(0, 1); 50], Vec::new());
+        bob.on_pieces(&ctx, id, what, vec![0; 50]).unwrap();
+        let all = |t: &mut Transfer| (t.get.bytes(), t.load());
+        assert!(happens(|| bob.with(&id, all) == Some((1, 39))).await);
         (id, ctx, hangs)
-    }
-
-    /// Who's asked twice may answer twice, also at once.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn the_same_can_come_twice() {
-        let dir = tempfile::tempdir().unwrap();
-        let [ann, bob] = two(dir.path(), Duration::from_millis(25)).await;
-        let from = dir.path().join("small");
-        let (id, ctx, _hangs) = small_ones(&ann, &bob, &from).await;
-        let file = bob.transfer(&id).unwrap().files[7].clone();
-        let data = std::fs::read(dir.path().join(&file.path)).unwrap();
-        let one = OneOf {
-            file: 7,
-            index: 0,
-            len: 1,
-        };
-        bob.on_chunks(&ctx, id, vec![one; 50], data.repeat(50), 50, None);
-        let done = || bob.transfer(&id).unwrap().files[7].complete;
-        assert!(happens(done).await);
-        assert_eq!(bob.transfer(&id).unwrap().bytes_done, 1);
-        let load = |t: &mut Transfer| t.load();
-        assert_eq!(bob.with(&id, load), Some(39));
     }
 
     /// Nobody can fill the memory with what a module has to change back, however
@@ -744,11 +767,11 @@ mod tests {
         let from = dir.path().join("small");
         let (id, ctx, _hangs) = small_ones(&ann, &bob, &from).await;
         let held = |t: &mut Transfer| (t.line.unpacked.len() as u64) << 20;
-        for file in 0..40 {
+        for at in 1..40 {
             let packed = Packed {
-                file,
-                index: 0,
-                by: vec!["nothing".into()],
+                at: (at, 1),
+                // It's waited for.
+                by: vec!["late".into()],
                 data: vec![7; 1 << 20],
             };
             bob.on_packed(&ctx, id, packed);
@@ -758,8 +781,8 @@ mod tests {
         assert!(bob.with(&id, held) > Some(1 << 20));
     }
 
-    /// A limit counts that's set while what's sent is looked for after a restart. But
-    /// what was cancelled then stays so.
+    /// A limit counts that's set while what's sent is looked for. But what was cancelled then
+    /// stays so.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_limit_can_be_set_while_files_are_looked_for() {
         let dir = tempfile::tempdir().unwrap();
@@ -768,82 +791,23 @@ mod tests {
         std::fs::create_dir(&from).unwrap();
         std::fs::write(from.join("one"), "1").unwrap();
         for cancelled in [false, true] {
-            let options = SendOptions::default();
-            let pending = ann.pending_send(bob.peer_id(), vec![from.clone()], options);
-            let id = pending.id;
-            ann.inner.store.save_pending_send(&pending).unwrap();
             let hangs = Hangs::new(&disk::listed(&from));
-            ann.resume_pending_sends();
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            let options = SendOptions::default();
+            let sent = ann.start_send(bob.peer_id(), vec![from.clone()], options);
+            let id = sent.await.unwrap();
             if cancelled {
-                ann.cancel(id, "enough").unwrap();
+                ann.cancel(id, false).unwrap();
             }
-            let set = ann.set_transfer_rate_limit(id, Some(7_000));
-            assert_eq!(set.is_err(), cancelled);
+            ann.set_transfer_rate_limit(id, Some(7_000)).unwrap();
             drop(hangs);
-            if !cancelled {
+            if cancelled {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert_eq!(bob.transfers().len(), 1);
+                assert!(ann.transfer(&id).unwrap().status.is_final());
+            } else {
                 until(&bob, id, |s| *s == Status::AwaitingDecision).await;
-                assert_eq!(ann.transfer(&id).unwrap().rate_limit, Some(7_000));
             }
-            assert!(ann.inner.store.load_pending_sends().unwrap().is_empty());
+            assert_eq!(ann.transfer(&id).unwrap().rate_limit, Some(7_000));
         }
-    }
-
-    /// What's here is read again for each drive on its own.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_drive_that_hangs_holds_up_no_other_check() {
-        let dir = tempfile::tempdir().unwrap();
-        let [ann, bob] = two(dir.path(), Duration::from_millis(25)).await;
-        let at = |name: &str| dir.path().join(name);
-        std::fs::write(at("net.drive"), "").unwrap();
-        ann.set_rate_limits(crate::store::RateLimits {
-            upload: Some(100_000),
-            ..Default::default()
-        });
-        let mut ids = Vec::new();
-        for to in ["net", "here"] {
-            let id = send(&ann, &bob, &at("a").join(to), &at(to)).await;
-            let some = || bob.with(&id, |t| t.raw_bytes > 0) == Some(true);
-            assert!(happens(some).await);
-            ids.push(id);
-        }
-        let _hangs = Hangs::new(&at("net"));
-        for id in &ids {
-            bob.with(id, |t| _ = t.checking.insert(0));
-        }
-        bob.recheck(None);
-        let checked = |id: &TransferId| bob.with(id, |t| t.checking.is_empty()) == Some(true);
-        assert!(happens(|| checked(&ids[1])).await);
-        assert!(!checked(&ids[0]));
-    }
-
-    /// One that's busy is looked at as soon as it isn't, and the others only when
-    /// it's time.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn only_who_was_busy_is_looked_at_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let [ann, bob] = two(dir.path(), Duration::from_secs(3600)).await;
-        let hangs = Hangs::new(&dir.path().join("got"));
-        let mut ids = Vec::new();
-        for n in ["1", "2"] {
-            let what = dir.path().join("a").join(n);
-            ids.push(send(&ann, &bob, &what, &dir.path().join("got")).await);
-        }
-        for (id, busy) in ids.iter().zip([true, false]) {
-            let away = || Folder::Unknown("it's away".into());
-            bob.with(id, |t| (t.folder, t.finishing) = (away(), busy));
-        }
-        let looks = || Vec::from_iter(bob.missing().into_iter().map(|(id, _)| id));
-        let both = looks();
-        assert_eq!(both.len(), 2);
-        bob.inner.st.lock().unwrap().looking.clear();
-        bob.look_for(ids[0]);
-        assert!(happens(|| bob.with(&ids[0], |t| t.look_next) == Some(true)).await);
-        assert!(looks().is_empty());
-        bob.with(&ids[0], |t| t.finishing = false);
-        assert_eq!(looks(), [ids[0]]);
-        bob.inner.st.lock().unwrap().looking.clear();
-        assert!(looks().is_empty());
-        drop(hangs);
     }
 }

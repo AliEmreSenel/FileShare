@@ -9,7 +9,7 @@
 //! through, and the time to pay the debt back is the wait before the next
 //! one. That keeps the long-run rate exact whatever the chunk size.
 
-use crate::{manifest::Shared, store::RateLimits, PeerId};
+use crate::{store::RateLimits, PeerId};
 use async_trait::async_trait;
 use std::{
     collections::HashSet,
@@ -41,8 +41,6 @@ pub struct SharedPolicy {
     trust: OnceLock<Arc<dyn Trust>>,
     /// Devices that have agreed to pass on what one of them sends the others.
     groups: RwLock<Vec<HashSet<PeerId>>>,
-    /// The files being read for sends.
-    pub(crate) hashing: Shared,
 }
 
 impl SharedPolicy {

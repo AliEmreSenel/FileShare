@@ -56,8 +56,11 @@ impl Waits {
     pub const PLACE: Waits = Waits(1 << 2);
     /// No room to save.
     pub const FULL: Waits = Waits(1 << 3);
-    /// Everything that can be had is there, but some files can't be read by the sender.
+    /// Everything that can be had is there, but some files can't be read by the sender. Or it can't
+    /// even list them.
     pub const FILES: Waits = Waits(1 << 4);
+    /// A module it can't do without isn't there, or doesn't work.
+    pub const MODULE: Waits = Waits(1 << 5);
 
     pub fn any(self) -> bool {
         self.0 != 0
@@ -162,6 +165,26 @@ impl Deal {
             theirs,
             heard: 0,
         })
+    }
+
+    /// One that's over, and both know it.
+    pub fn ended(sends: bool, how: End) -> Deal {
+        let mut it = Deal {
+            sends,
+            ..Deal::give()
+        };
+        let says = match how {
+            End::Complete => Says::Has,
+            End::Declined => Says::No,
+            End::Cancelled => Says::Stops,
+        };
+        let said = Said::first(1, says);
+        (it.mine, it.theirs) = match sends {
+            true => (Said::first(1, Says::Gives), said),
+            false => (said, Said::first(1, Says::Gives)),
+        };
+        it.heard = 1;
+        it
     }
 
     /// How it ended. What the receiver says counts more: it knows what it has.

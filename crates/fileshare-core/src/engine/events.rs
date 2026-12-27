@@ -1,11 +1,7 @@
 //! Events and summaries exposed to UIs (GUI, TUI, CLI, daemon IPC).
 
 use crate::{
-    id::PeerId,
-    manifest::TransferId,
-    store::{FilePriority, Status},
-    transport::LinkInfo,
-    wire::Role,
+    id::PeerId, manifest::TransferId, store::FilePriority, transport::LinkInfo, wire::Role,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -14,60 +10,123 @@ use std::{
 };
 use tokio::sync::broadcast;
 
+/// How far a transfer is. While it isn't over it can still wait: see [`TransferSummary::waits`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Status {
+    /// Sender: they haven't answered yet.
+    Offered,
+    /// Receiver: its user hasn't answered yet.
+    AwaitingDecision,
+    Active,
+    Completed,
+    Rejected {
+        reason: String,
+    },
+    Cancelled {
+        by_local: bool,
+        reason: String,
+    },
+}
+
+impl Status {
+    /// Nothing more happens with it.
+    pub fn is_final(&self) -> bool {
+        use Status::*;
+        matches!(self, Completed | Rejected { .. } | Cancelled { .. })
+    }
+}
+
+/// Why a transfer doesn't go on right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    /// Someone paused it. All others end by themselves once what's wrong is over.
+    Paused,
+    /// For a network that isn't metered.
+    Metered,
+    /// The folder it's saved in can't be used.
+    Place,
+    /// There's no room to save it.
+    Full,
+    /// All else is there, but some files can't be had. Or what's to be sent can't be read.
+    Files,
+    /// A module isn't there, or doesn't work.
+    Module,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wait {
+    /// It's about this device, and not the other one.
+    pub mine: bool,
+    pub reason: Reason,
+    pub text: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FileSummary {
-    pub index: u32,
+    pub index: u64,
     pub path: String,
     pub size: u64,
-    /// Hex BLAKE3 root the content is verified against.
-    pub root: String,
-    pub mime: Option<String>,
     /// When it was changed last, in seconds since 1970, as the sender says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtime: Option<i64>,
-    pub accepted: bool,
     pub bytes_done: u64,
-    /// Receiver: where this file will be (or was) written.
+    /// Where it is, or will be.
     #[serde(default, with = "crate::store::path::option")]
     pub destination: Option<PathBuf>,
     pub complete: bool,
-    /// Why this file could not be sent, if it could not.
-    #[serde(default)]
+    /// Why this file doesn't come, if it doesn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<String>,
-    /// Why it's tried again once all others are there, if it is.
-    #[serde(default)]
+    /// Why it can't be had right now, if it can't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits: Option<String>,
-    /// Receiver: download priority.
     #[serde(default)]
     pub priority: FilePriority,
+}
+
+/// What's in a folder of a transfer: a file, or another folder.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Item {
+    pub name: String,
+    /// The first of its files, and how many there are. The next item begins after those.
+    pub from: u64,
+    pub files: u64,
+    /// How many of these aren't wanted.
+    pub skipped: u64,
+    pub size: u64,
+    pub bytes_done: u64,
+    /// If it's a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<FileSummary>,
 }
 
 /// Where one file sits in a [`TransferMap`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileSpan {
-    pub index: u32,
-    /// Byte offset of the file with all accepted files laid end to end.
+    pub index: u64,
+    /// Where it begins with all files that are wanted laid end to end.
     pub offset: u64,
     pub size: u64,
 }
 
-/// The whole transfer as one bar, like a torrent client's: every accepted
-/// file laid end to end at its real (uncompressed) size, cut into at most
-/// 512 cells. Each of them can be in several chunks, and each chunk in several
-/// cells.
+/// The whole transfer as one bar, like a torrent client's: every file that's
+/// wanted laid end to end at its real (uncompressed) size, cut into at most
+/// 512 cells.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferMap {
     pub total_bytes: u64,
-    pub chunks: u64,
-    /// Per cell: share of its chunks verified by the receiver, 0..=255.
+    /// Per cell: how much of it the receiver has, 0..=255.
     pub done: Vec<u8>,
     /// Per cell: `MAP_*` bits for what else is going on in it.
     pub flags: Vec<u8>,
+    /// Nothing if there are more than cells.
     pub files: Vec<FileSpan>,
-    /// Chunk bytes that went over the wire, and the same chunks unpacked.
+    /// Bytes that went over the wire, and the same unpacked.
     pub wire_bytes: u64,
     pub raw_bytes: u64,
-    /// Bytes the receiver copied from identical chunks it already had.
+    /// Bytes that didn't have to be sent, as the receiver had them already.
     pub dedup_bytes: u64,
     /// Of what others are sent as well: bytes that came from them, and went to
     /// them, since this device started.
@@ -75,13 +134,13 @@ pub struct TransferMap {
     pub to_others: u64,
 }
 
-/// A chunk in the cell is requested and on its way.
+/// Something in the cell is requested and on its way.
 pub const MAP_IN_FLIGHT: u8 = 1;
-/// Sender: a chunk in the cell went out but isn't confirmed yet.
+/// Sender: something in the cell went out but isn't confirmed yet.
 pub const MAP_SENT: u8 = 2;
-/// Receiver: a chunk in the cell was copied from an identical one.
+/// Receiver: something in the cell didn't have to be sent.
 pub const MAP_DEDUP: u8 = 4;
-/// The cell belongs to a file that could not be sent.
+/// The cell belongs to a file that can't be had right now.
 pub const MAP_FAILED: u8 = 8;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -102,21 +161,13 @@ pub struct TransferSummary {
     /// Words both sides can compare to rule out a man in the middle.
     pub sas: String,
     pub status: Status,
-    pub paused_local: bool,
-    pub paused_remote: bool,
-    /// Why the peer paused, when it said so (newer peers do).
-    #[serde(default)]
-    pub remote_pause: Option<crate::wire::PauseWhy>,
+    /// Why it doesn't go on right now, if it doesn't.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits: Vec<Wait>,
     pub message: Option<String>,
+    /// The first of its files. Of all others ask with `files` or `browse`.
     pub files: Vec<FileSummary>,
-    /// Set if these are only the first of them, as in events and lists: how many
-    /// there are. Whoever wants all asks for the transfer itself.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub short: Option<FileCounts>,
-    /// Set if these are only the files of the part it's at, of one with too
-    /// many for a single list.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parts: Option<PartsSummary>,
+    pub counts: FileCounts,
     pub bytes_total: u64,
     pub bytes_done: u64,
     #[serde(default, with = "crate::store::path::option")]
@@ -124,28 +175,15 @@ pub struct TransferSummary {
     /// Paths currently carrying this transfer (direct/relayed, transport).
     pub paths: Vec<LinkInfo>,
     pub created_at: u64,
-    /// Why this side paused itself (disk full ...), until resumed.
-    #[serde(default)]
-    pub paused_reason: Option<String>,
-    /// Held until the network is no longer metered (mobile data).
-    #[serde(default)]
-    pub waiting_for_unmetered: bool,
     /// Allowed to use a metered network anyway.
     #[serde(default)]
     pub allow_metered: bool,
     /// This transfer's own speed limit, bytes per second.
     #[serde(default)]
     pub rate_limit: Option<u64>,
-    /// Received data from before a restart is being checked.
-    #[serde(default)]
-    pub checking: bool,
-    /// How far that check has got.
-    #[serde(default)]
-    pub checking_progress: Option<Hashing>,
-    /// Sender: the files are being read and hashed; the offer goes out
-    /// when this is done.
-    #[serde(default)]
-    pub preparing: Option<Hashing>,
+    /// Sender: how much was found so far of what's sent. They hear of it once that's all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<FileCounts>,
     /// Sender: the other device hasn't said yet that its user is asked. It may
     /// be off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -155,12 +193,12 @@ pub struct TransferSummary {
     pub shared: Option<Shared>,
 }
 
-/// How many files there are, are there by now, and couldn't be sent.
+/// How many files are wanted, are there by now, and don't come.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileCounts {
     pub files: u64,
     pub done: u64,
-    pub failed: u64,
+    pub without: u64,
 }
 
 /// About a transfer that several are sent at once.
@@ -174,69 +212,21 @@ pub struct Shared {
     pub here: u32,
 }
 
-/// A transfer in parts, as a whole.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PartsSummary {
-    pub files: u64,
-    /// Of these, how many are there.
-    pub done: u64,
-    pub failed: u64,
-    /// Files that were gone when it was their turn, and aren't among the others.
-    pub gone: u64,
-    /// The files that failed in earlier parts and why, as far as there's room.
-    pub which: Vec<(String, String)>,
-    /// Sender: what was picked, while there's more of it to come.
-    #[serde(with = "crate::store::path::all")]
-    pub picked: Vec<PathBuf>,
-}
-
 impl TransferSummary {
-    /// How many files it has.
-    pub fn file_count(&self) -> u64 {
-        let all = self.parts.as_ref().map(|p| p.files);
-        let all = all.or(self.short.map(|s| s.files));
-        all.unwrap_or(self.files.len() as u64)
+    /// Something keeps it from going on here, or there.
+    pub fn waits_for(&self, reason: Reason) -> bool {
+        self.waits.iter().any(|w| w.reason == reason)
     }
 
-    /// How many of them couldn't be sent.
-    pub fn missing_count(&self) -> u64 {
-        let here = || self.files.iter().filter(|f| f.failed.is_some()).count() as u64;
-        let all = self.parts.as_ref().map(|p| p.failed + p.gone);
-        all.or(self.short.map(|s| s.failed)).unwrap_or_else(here)
+    /// Its user paused it here.
+    pub fn is_paused(&self) -> bool {
+        let paused = |w: &Wait| w.mine && w.reason == Reason::Paused;
+        self.waits.iter().any(paused)
     }
 
-    /// What's read of its files, before they're sent or after a restart.
-    pub fn hashing(&self) -> Option<&Hashing> {
-        self.preparing.as_ref().or(self.checking_progress.as_ref())
-    }
-
-    /// Take over what an [`Event::Hashing`] says, unless that's over by now.
-    pub fn hashed(&mut self, now: Hashing) {
-        let was = self.preparing.as_mut();
-        if let Some(was) = was.or(self.checking_progress.as_mut()) {
-            *was = now;
-        }
-    }
-}
-
-/// Progress of reading and hashing files (before sending, or checking
-/// received data after a restart).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Hashing {
-    pub bytes_done: u64,
-    pub bytes_total: u64,
-    pub files_done: u32,
-    pub files_total: u32,
-    /// The file being read now.
-    pub current: Option<String>,
-}
-
-impl Hashing {
-    /// Nothing, while it isn't known yet what there is.
-    pub fn percent(&self) -> u64 {
-        let all = self.files_total > 0 && self.files_done >= self.files_total;
-        let known = (self.bytes_done * 100).checked_div(self.bytes_total);
-        known.unwrap_or(if all { 100 } else { 0 }).min(100)
+    /// Files are on the move, or could be.
+    pub fn is_running(&self) -> bool {
+        self.status == Status::Active && self.waits.is_empty()
     }
 }
 
@@ -247,7 +237,7 @@ pub enum Event {
     OfferReceived {
         transfer: TransferSummary,
     },
-    /// Status, pause state or file-level change.
+    /// Something about it changed.
     TransferUpdated {
         transfer: TransferSummary,
     },
@@ -256,15 +246,9 @@ pub enum Event {
         bytes_done: u64,
         bytes_total: u64,
     },
-    /// How far it is with [`preparing`](TransferSummary::preparing), or
-    /// [checking](TransferSummary::checking_progress).
-    Hashing {
-        id: TransferId,
-        hashing: Hashing,
-    },
     FileCompleted {
         id: TransferId,
-        index: u32,
+        index: u64,
         #[serde(with = "crate::store::path")]
         path: PathBuf,
     },
@@ -332,19 +316,6 @@ impl Event {
         Self::TransferRemoved { id, as_of: now() }
     }
 
-    /// About which one, with another id for it.
-    pub(super) fn of(mut self, shown: impl Fn(TransferId) -> TransferId) -> Self {
-        match &mut self {
-            Self::Progress { id, .. }
-            | Self::Hashing { id, .. }
-            | Self::FileCompleted { id, .. }
-            | Self::TransferRemoved { id, .. }
-            | Self::Warning { id: Some(id), .. } => *id = shown(*id),
-            _ => {}
-        }
-        self
-    }
-
     /// All there is to say of a transfer, if it says that.
     pub fn summary(&mut self) -> Option<&mut TransferSummary> {
         match self {
@@ -360,7 +331,6 @@ impl Event {
                 Some(transfer.id)
             }
             Self::Progress { id, .. }
-            | Self::Hashing { id, .. }
             | Self::FileCompleted { id, .. }
             | Self::TransferRemoved { id, .. } => Some(*id),
             Self::Warning { id, .. } => *id,

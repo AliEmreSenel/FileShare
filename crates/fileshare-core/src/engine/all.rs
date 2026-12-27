@@ -32,7 +32,7 @@ impl Transfers {
     }
 
     pub fn insert(&mut self, id: TransferId, t: Transfer) {
-        let swarm = t.swarm.as_ref().filter(|_| t.rec.role == Role::Receiver);
+        let swarm = t.swarm.as_ref().filter(|_| !t.sends());
         if let Some(s) = swarm {
             let own = self.shared.entry(s.id).or_default();
             if !own.contains(&id) {

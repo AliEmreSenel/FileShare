@@ -10,23 +10,23 @@ use super::{
 };
 use crate::{
     drives::Drives,
-    manifest::{self, Hash, TransferId},
-    store::{Bitmap, StateStore},
+    manifest::{self, Hash},
+    store::path::One,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock, Weak,
     },
 };
 
-/// A chunk, and where it is in its file.
-pub(super) struct Span {
-    pub index: u64,
+/// A piece, and where it is in its file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Span {
     pub at: u64,
     pub len: u32,
     pub hash: Hash,
@@ -47,7 +47,7 @@ impl Span {
 
 /// What those who write a transfer's files have to know of it.
 #[derive(Default)]
-pub(super) struct Staging {
+pub struct Staging {
     /// It's over, and all that was here of it is deleted.
     pub over: AtomicBool,
     /// Its folder has been made. If that isn't there, neither is what was in
@@ -85,74 +85,46 @@ pub(super) struct Found {
     /// Whether its folder is there, and the one that's in, on its drive.
     pub folder: bool,
     pub within: bool,
-    /// Files that aren't in their place yet.
-    pub parts: BTreeSet<u32>,
-    /// Those that were, and aren't any more. It's only looked at if they go on
-    /// `without` what's away.
-    pub moved: Vec<u32>,
-    pub without: bool,
+    /// Files that aren't in their place yet, and how long each is.
+    pub parts: BTreeMap<u64, u64>,
+    /// Those that were on their way and are where they belong.
+    pub placed: BTreeSet<u64>,
 }
 
-/// What a file is called until it has its place. All parts of a transfer have
-/// the same folder: what's still written for one can't get into another's file.
-pub(super) fn part_name(nth: u32, file: u32) -> String {
-    match nth {
-        0 => format!("{file}.part"),
-        _ => format!("{nth}-{file}.part"),
-    }
+/// What a file is called until it has its place.
+pub fn part_name(file: u64) -> String {
+    format!("{file}.part")
 }
 
 impl Found {
-    /// What's there of the `nth` part, and whether those that were `placed` are
-    /// still there, if that matters.
-    pub fn at(
-        drives: &Drives,
-        (staging, nth): (&Path, u32),
-        placed: Option<Vec<(u32, PathBuf)>>,
-    ) -> Self {
+    pub fn at(drives: &Drives, staging: &Path, moving: &BTreeMap<u64, One>) -> Self {
         #[cfg(all(test, target_os = "linux"))]
         super::disk::waits();
-        let within = || {
-            let there = |dir: &Path| dir.exists() && drives.away(dir).is_none();
-            staging.parent().is_some_and(there)
-        };
-        let without = placed.is_some();
-        let placed = placed.into_iter().flatten();
-        let moved = placed.filter(|(_, at)| !at.exists());
-        let moved = moved.map(|(f, _)| f).collect();
+        let within = staging.parent().is_some_and(|dir| dir.exists());
+        let within = within && drives.away(staging).is_none();
         let all = std::fs::read_dir(staging).and_then(|all| {
             // Nothing if only some of them can be seen.
             all.map(|e| Ok(e?.file_name()))
                 .collect::<io::Result<Vec<_>>>()
         });
-        let part = |name: &str| {
-            let file = name.strip_suffix(".part")?.rsplit('-').next()?;
-            let file = file.parse::<u32>().ok()?;
-            (part_name(nth, file) == name).then_some(file)
+        let part = |name: &std::ffi::OsString| {
+            let file = name.to_str()?.strip_suffix(".part")?.parse().ok()?;
+            Some((file, std::fs::metadata(staging.join(name)).ok()?.len()))
         };
-        let found = match all {
-            Err(_) => Self {
-                within: within(),
-                moved,
-                without,
-                ..Self::default()
-            },
-            Ok(all) => Self {
-                folder: true,
-                within: true,
-                parts: all.iter().filter_map(|e| part(e.to_str()?)).collect(),
-                moved,
-                without,
-            },
-        };
-        #[cfg(all(test, target_os = "linux"))]
-        super::disk::waits();
-        found
+        let parts: BTreeMap<u64, u64> = all.iter().flatten().filter_map(part).collect();
+        let gone = moving.iter().filter(|(f, _)| !parts.contains_key(f));
+        let placed = gone.filter(|(_, at)| at.0.exists()).map(|(f, _)| *f);
+        Self {
+            folder: all.is_ok(),
+            within: within || all.is_ok(),
+            placed: placed.collect(),
+            parts,
+        }
     }
 }
 
 /// A file that's being received. Who needs it first opens it.
-pub(super) struct Staged {
+pub struct Staged {
     at: PathBuf,
     /// Some of what's in it counts as here.
     old: bool,
@@ -258,52 +230,12 @@ impl Staged {
     }
 }
 
-/// Which of the lists of a file's chunks was noted last. Several can be on
-/// their way, and the disk does them in any order.
-#[derive(Default)]
-pub(super) struct Noted {
-    made: AtomicU64,
-    last: Mutex<u64>,
-}
-
-/// All chunks of a file that are here, to be noted once they're safe.
-pub(super) struct Note {
-    pub here: Bitmap,
-    nth: u64,
-    noted: Arc<Noted>,
-}
-
-impl Note {
-    pub fn new(here: Bitmap, noted: &Arc<Noted>) -> Self {
-        Self {
-            here,
-            nth: noted.made.fetch_add(1, Ordering::SeqCst) + 1,
-            noted: noted.clone(),
-        }
-    }
-
-    /// Without the `bad` ones. Whether that, or something newer, is noted now.
-    fn save(&self, bad: &[u64], file: u32, id: &TransferId, store: &dyn StateStore) -> bool {
-        let mut last = self.noted.last.lock().unwrap_or_else(|e| e.into_inner());
-        if *last > self.nth {
-            return true;
-        }
-        let mut here = self.here.clone();
-        bad.iter().for_each(|i| here.clear(*i));
-        let saved = store.save_bitmap(id, file, &here).is_ok();
-        if saved {
-            *last = self.nth;
-        }
-        saved
-    }
-}
-
-/// Chunks of a file that are here, to be made safe.
-pub(super) struct Unsafe {
-    pub file: u32,
-    /// What they were written to, or something new if that was closed.
+/// What's here of a file, to be made safe.
+pub struct Unsafe {
+    pub file: u64,
+    /// What it was written to, or something new if that was closed.
     pub to: Arc<Staged>,
-    pub chunks: Vec<Span>,
+    pub pieces: Vec<Span>,
     /// Some were written to it before it was closed and opened again, or the disk
     /// has already said that something's wrong. If it failed them it may never say
     /// so: they have to be read.
@@ -312,22 +244,19 @@ pub(super) struct Unsafe {
     pub volume: Option<Arc<Volume>>,
     /// All of it is here, and this is how long it is.
     pub whole: Option<u64>,
-    pub note: Option<Note>,
     /// How often some of it was lost before.
     pub lost: u32,
 }
 
 /// What became of that.
-pub(super) struct Kept {
-    pub file: u32,
+pub struct Kept {
+    pub file: u64,
     pub to: Arc<Staged>,
     pub count: usize,
     pub lost: u32,
     /// All of them are safe but these. If the file isn't there, or some of it,
     /// that's an error of that name.
     pub how: io::Result<Vec<u64>>,
-    /// All that's here of it is noted.
-    pub noted: bool,
 }
 
 impl std::fmt::Debug for Kept {
@@ -336,17 +265,13 @@ impl std::fmt::Debug for Kept {
             file, count, how, ..
         } = self;
         let to = Arc::as_ptr(&self.to);
-        write!(
-            f,
-            "{count} of {file} {how:?} {} {} {to:?}",
-            self.noted, self.lost
-        )
+        write!(f, "{count} of {file} {how:?} {} {to:?}", self.lost)
     }
 }
 
 impl Unsafe {
     fn is_nothing(&self) -> bool {
-        self.chunks.is_empty() && self.whole.is_none()
+        self.pieces.is_empty() && self.whole.is_none()
     }
 
     /// If all of it should be here: whether it is, and nothing else.
@@ -391,26 +316,11 @@ impl Unsafe {
                 let mut buf = Vec::new();
                 // If it can't be read now it's not here either.
                 let is_in = |c: &Span, buf: &mut _| c.is_in(file, buf).unwrap_or(false);
-                let gone = self.chunks.iter().filter(|c| !is_in(c, &mut buf));
-                bad.extend(gone.map(|c| c.index));
+                let gone = self.pieces.iter().filter(|c| !is_in(c, &mut buf));
+                bad.extend(gone.map(|c| c.at));
             }
             Ok(bad)
         })
-    }
-
-    /// Make them safe, and only then note that they're here.
-    fn keep(
-        &self,
-        already: bool,
-        id: &TransferId,
-        store: &dyn StateStore,
-    ) -> (io::Result<Vec<u64>>, bool) {
-        let how = self.secure(already).map_err(|e| self.to.why(e));
-        let noted = match (&how, &self.note) {
-            (Ok(bad), Some(note)) => note.save(bad, self.file, id, store),
-            _ => false,
-        };
-        (how, noted)
     }
 }
 
@@ -435,7 +345,7 @@ fn are_safe(all: &[&Unsafe]) -> bool {
 }
 
 /// Make these safe, all at once.
-pub(super) fn keep(all: Vec<Unsafe>, id: &TransferId, store: &dyn StateStore) -> Vec<Kept> {
+pub fn keep(all: Vec<Unsafe>) -> Vec<Kept> {
     let volume = all.iter().find_map(|of| of.volume.clone());
     let is_on = |of: &Unsafe| {
         let both = of.volume.as_ref().zip(volume.as_ref());
@@ -445,48 +355,20 @@ pub(super) fn keep(all: Vec<Unsafe>, id: &TransferId, store: &dyn StateStore) ->
     let safe = on_it.len() >= volume::MANY
         && volume.as_ref().is_some_and(|v| v.works() && v.is_quick())
         && are_safe(&on_it);
-    let how = fsio::at_once(&all, |of| of.keep(safe && is_on(of), id, store));
+    let how = fsio::at_once(&all, |of| {
+        let how = of.secure(safe && is_on(of));
+        how.map_err(|e| of.to.why(e))
+    });
     for of in &all {
-        let bytes = of.chunks.iter().map(|c| i64::from(c.len)).sum();
+        let bytes = of.pieces.iter().map(|c| i64::from(c.len)).sum();
         of.volume.iter().for_each(|v| v.safe(bytes));
     }
-    let kept = |(of, (how, noted)): (Unsafe, _)| Kept {
+    let kept = |(of, how): (Unsafe, _)| Kept {
         file: of.file,
-        count: of.chunks.len(),
+        count: of.pieces.len(),
         to: of.to,
         lost: of.lost,
         how,
-        noted,
     };
     all.into_iter().zip(how).map(kept).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::store::FsStore;
-
-    /// Also if the older one gets to the disk after it.
-    #[test]
-    fn the_newest_note_counts() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = FsStore::open(dir.path()).unwrap();
-        let id = TransferId([7; 16]);
-        let noted = Arc::default();
-        let note = |here: &[u64]| {
-            let mut all = Bitmap::new(4);
-            for i in here {
-                all.set(*i);
-            }
-            Note::new(all, &noted)
-        };
-        let (old, new) = (note(&[0, 1, 2]), note(&[0, 1, 3]));
-        assert!(new.save(&[1], 0, &id, &store));
-        assert!(old.save(&[], 0, &id, &store));
-        let there = store.load_bitmap(&id, 0, 4).unwrap().unwrap();
-        assert_eq!(Vec::from_iter(there.ones()), [0, 3]);
-        assert!(note(&[2]).save(&[], 0, &id, &store));
-        let there = store.load_bitmap(&id, 0, 4).unwrap().unwrap();
-        assert_eq!(Vec::from_iter(there.ones()), [2]);
-    }
 }

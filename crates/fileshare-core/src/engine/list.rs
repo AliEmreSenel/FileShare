@@ -8,9 +8,9 @@ use std::{
     cmp::Ordering,
     collections::VecDeque,
     fs::File,
-    io::Write as _,
+    io::{self, Read as _, Seek as _, SeekFrom, Write as _},
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -59,7 +59,7 @@ pub struct Child {
 }
 
 /// Folder by folder: what's in one is never apart.
-fn order(a: &str, b: &str) -> Ordering {
+pub(super) fn order(a: &str, b: &str) -> Ordering {
     a.split('/').cmp(b.split('/'))
 }
 
@@ -108,9 +108,9 @@ impl List {
         })
     }
 
-    /// One that was all there when it was [saved](Self::save).
-    pub fn open(path: PathBuf) -> Result<Self> {
-        let all = std::fs::read(&path)?;
+    /// One that was there before. If it wasn't all [saved](Self::save), it ends where it isn't
+    /// what it was.
+    pub fn open(path: PathBuf, saved: bool) -> Result<Self> {
         let mut it = Self {
             path,
             pages: Vec::new(),
@@ -121,34 +121,41 @@ impl List {
             next: Default::default(),
             seen: Mutex::default(),
         };
-        let mut rest = &all[..];
-        let number = |rest: &mut &[u8]| {
-            let (n, more) = rest.split_first_chunk::<8>()?;
-            *rest = more;
-            Some(u64::from_le_bytes(*n))
-        };
-        while !rest.is_empty() {
-            let head = number(&mut rest)
-                .zip(number(&mut rest))
-                .zip(number(&mut rest));
-            let page = head.and_then(|((len, files), bytes)| {
-                rest.split_off(..usize::try_from(len).ok()?)?;
-                Some((len as usize, files, bytes))
-            });
-            let Some((len, files, bytes)) = page else {
-                return Err(Error::malformed("the list of files is damaged"));
-            };
-            it.note(len, files, bytes);
+        if !saved {
+            let rest = std::fs::read(&it.path)?;
+            let mut rest = &rest[..];
+            while let Some(page) = Self::next_page(&mut rest) {
+                if it.take(page).is_err() {
+                    break;
+                }
+            }
+            return Ok(it);
         }
-        if let Some(n) = it.pages.len().checked_sub(1) {
-            it.last = it
-                .page(n)?
-                .all
-                .last()
-                .map(|e| e.path.clone())
-                .unwrap_or_default();
+        let damaged = || Error::malformed("the list of files is damaged");
+        let mut file = File::open(&it.path)?;
+        let len = file.metadata()?.len();
+        while it.end < len {
+            let mut head = [0; 24];
+            read_at(&mut file, it.end, &mut head).map_err(|_| damaged())?;
+            let [len, files, bytes] = Self::head(&head);
+            it.note(usize::try_from(len).map_err(|_| damaged())?, files, bytes);
+        }
+        if it.end != len {
+            return Err(damaged());
         }
         Ok(it)
+    }
+
+    fn head(head: &[u8; 24]) -> [u64; 3] {
+        let (all, _) = head.as_chunks::<8>();
+        [0, 1, 2].map(|i| u64::from_le_bytes(all[i]))
+    }
+
+    fn next_page<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let (head, page) = rest.split_first_chunk::<24>()?;
+        *rest = page;
+        let [len, ..] = Self::head(head);
+        rest.split_off(..usize::try_from(len).ok()?)
     }
 
     fn note(&mut self, len: usize, files: u64, bytes: u64) {
@@ -162,6 +169,10 @@ impl List {
         self.end = at + len as u64;
         self.files += files;
         self.bytes += bytes;
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn files(&self) -> u64 {
@@ -203,6 +214,24 @@ impl List {
 
     /// The next page, as it is on the other device. What's in it may be anything.
     pub fn add(&mut self, page: &[u8]) -> Result<()> {
+        let end = self.end;
+        let head = self.take(page)?;
+        let write = || {
+            let mut file = File::options().append(true).open(&self.path)?;
+            // One that was written in part is written again.
+            file.set_len(end)?;
+            file.write_all(&[head.map(u64::to_le_bytes).as_flattened(), page].concat())
+        };
+        write().map_err(|e| {
+            // Whoever adds it once more adds it here.
+            let of = self.pages.pop().map_or(0, |p| p.first);
+            (self.files, self.bytes, self.end) = (of, self.bytes - head[2], end);
+            e.into()
+        })
+    }
+
+    /// What's in it counts from now on, if it can be so.
+    fn take(&mut self, page: &[u8]) -> Result<[u64; 3]> {
         let all = Self::read(page)?;
         if all.is_empty() {
             return Err(Error::malformed("a page without files"));
@@ -225,14 +254,9 @@ impl List {
             return Err(Error::malformed("more than any disk can hold"));
         }
         let (files, bytes) = (all.len() as u64, bytes - self.bytes);
-        let mut file = File::options().append(true).open(&self.path)?;
-        // One that was written in part is written again.
-        file.set_len(self.end)?;
-        let head = [page.len() as u64, files, bytes].map(u64::to_le_bytes);
-        file.write_all(&[head.as_flattened(), page].concat())?;
         self.last = last.to_string();
         self.note(page.len(), files, bytes);
-        Ok(())
+        Ok([page.len() as u64, files, bytes])
     }
 
     fn read(page: &[u8]) -> Result<Vec<Entry>> {
@@ -244,7 +268,7 @@ impl List {
         let page = usize::try_from(n).ok().and_then(|n| self.pages.get(n));
         let Some(page) = page else { return Ok(None) };
         let mut raw = vec![0; page.len];
-        super::fsio::read_at(&File::open(&self.path)?, &mut raw, page.at)?;
+        read_at(&mut File::open(&self.path)?, page.at, &mut raw)?;
         Ok(Some(raw))
     }
 
@@ -315,7 +339,7 @@ impl List {
         while at < end && all.len() < most {
             let page = self.page(self.pages.partition_point(|p| p.first <= at) - 1)?;
             let from = (at - page.first) as usize;
-            let to = page.all.len().min(from + most - all.len());
+            let to = page.all.len().min(from.saturating_add(most - all.len()));
             let to = to.min((end - page.first) as usize);
             all.extend((from..to).map(|i| Self::one(&page, i)));
             at = page.first + to as u64;
@@ -399,6 +423,13 @@ impl List {
     }
 }
 
+/// Nobody waits long for that: it's next to all else that's saved, and not where the user's files
+/// are.
+fn read_at(file: &mut File, at: u64, to: &mut [u8]) -> io::Result<()> {
+    file.seek(SeekFrom::Start(at))?;
+    file.read_exact(to)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,7 +465,7 @@ mod tests {
         for n in 0..made.pages() {
             sent.add(&made.raw(n).unwrap().unwrap()).unwrap();
         }
-        let opened = List::open(dir.path().join("sent")).unwrap();
+        let opened = List::open(dir.path().join("sent"), true).unwrap();
         for list in [made, sent, opened] {
             assert_eq!((list.files(), list.bytes()), (46, 39 + 60));
             let mut start = 0;

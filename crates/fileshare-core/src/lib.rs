@@ -15,9 +15,9 @@
 //!   [`discovery::PeerRecord`]s (our server, LAN, DHTs, Nostr ...).
 //!
 //! On top of those, [`engine::Node`] runs the transfer protocol described in
-//! `docs/PROTOCOL.md`: signed manifests, a receiver-driven pull of
-//! individually-verified chunks, persisted progress bitmaps, and automatic
-//! resumption over any path after any failure.
+//! `docs/PROTOCOL.md`: a receiver-driven pull of individually-verified
+//! pieces, saved progress, and automatic resumption over any path after any
+//! failure.
 
 #[cfg(all(test, target_os = "linux"))]
 extern crate self as fileshare_core;
@@ -42,14 +42,4 @@ pub use error::{Error, Result};
 pub use id::{Identity, PeerId};
 
 /// Protocol version spoken on the wire. Bumped on incompatible changes.
-pub const PROTOCOL_VERSION: u16 = 2;
-/// Version of a manifest whose files are cut where their content says so, for
-/// devices with FileShare 0.2 (they say `"cdc"`).
-pub const PROTOCOL_VERSION_CDC: u16 = 3;
-/// The same, with chunks whose lengths depend on the file's: see [`cdc`].
-pub const PROTOCOL_VERSION_CUTS: u16 = 4;
-/// What a device says in its Hello if it takes version 3.
-pub const FEATURE_CDC: &str = "cdc";
-/// And if it knows all that came with FileShare 0.3: version 4, `Several`, `Later`,
-/// `Signal` and `Shares`.
-pub const FEATURE_0_3: &str = "0.3";
+pub const PROTOCOL_VERSION: u16 = 5;

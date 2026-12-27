@@ -4,6 +4,7 @@ use super::{fsio::as_it_waits, list::Entry};
 use crate::{
     drives::{self, Drives},
     manifest::{sent_name, unreadable, Names, MAX_PATH_BYTES},
+    store::path::One,
     Error, Result,
 };
 use std::{
@@ -83,14 +84,14 @@ pub struct Walk {
     pub passed: Passed,
     /// Where what was picked is, by the name it's sent under. Also of what's in there and is sent
     /// under another name than it has.
-    pub real: BTreeMap<String, PathBuf>,
+    pub real: BTreeMap<String, One>,
     /// Nobody waits for what isn't there.
     pub anyway: bool,
     pub drives: Arc<Drives>,
 }
 
 /// Where a file is that's sent as `path`: see [`Walk::real`].
-pub fn real(all: &BTreeMap<String, PathBuf>, path: &str) -> Option<PathBuf> {
+pub fn real(all: &BTreeMap<String, One>, path: &str) -> Option<PathBuf> {
     let ends = path
         .char_indices()
         .filter(|(_, c)| *c == '/')
@@ -98,7 +99,7 @@ pub fn real(all: &BTreeMap<String, PathBuf>, path: &str) -> Option<PathBuf> {
     let mut ends: Vec<_> = ends.chain([path.len()]).collect();
     ends.reverse();
     let mut found = ends.into_iter().filter_map(|end| {
-        let mut at = all.get(&path[..end])?.clone();
+        let mut at = all.get(&path[..end])?.0.clone();
         path[end..]
             .split('/')
             .skip(1)
@@ -120,7 +121,10 @@ impl Walk {
         }
         picked.sort_unstable();
         Ok(Self {
-            real: picked.iter().cloned().collect(),
+            real: picked
+                .iter()
+                .map(|(name, at)| (name.clone(), One(at.clone())))
+                .collect(),
             picked: picked.into_iter(),
             ..Self::default()
         })
@@ -145,7 +149,7 @@ impl Walk {
             let rel = format!("{}/{name}", folder.rel);
             let path = folder.path.join(other.as_deref().unwrap_or(name.as_ref()));
             if other.is_some() {
-                self.real.insert(rel.clone(), path.clone());
+                self.real.insert(rel.clone(), One(path.clone()));
             }
             if is_folder {
                 self.enter(rel, path)?;

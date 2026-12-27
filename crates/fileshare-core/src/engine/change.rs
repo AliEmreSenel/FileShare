@@ -1,28 +1,37 @@
 //! What modules do to files that go from one FileShare device to another
-//! (`docs/MODULES.md`): to whole files before they're sent, to each chunk on
+//! (`docs/MODULES.md`): to whole files before they're sent, to each piece on
 //! its way, and to what needn't be sent, as it's there already. FileShare's
 //! own compression, [`Zstd`], is one of them.
 //!
-//! None of this can damage a file: what arrives is checked against the signed
-//! manifest after everything was undone.
+//! None of this can damage a file: what arrives is checked against what the
+//! sender said of it after everything was undone.
 
-use super::{fsio, meter, no_transfer, place, stopped, Drives, Io, Node, SessCtx};
+use super::{
+    deal::Transfer,
+    fsio,
+    get::{self, Where, WINDOW},
+    list::List,
+    meter, no_transfer, place,
+    rules::{End, Waits},
+    take::place_of,
+    Io, Node, SessCtx,
+};
 use crate::{
     id::PeerId,
-    manifest::{
-        chunk_hash, validate_rel_path, Hash, HashProgress, Manifest, SourceFile, TransferId,
-        MAX_CHUNK_SIZE,
-    },
-    store::Status,
-    wire::{Msg, OneOf, Role},
-    Error, Result, FEATURE_0_3, FEATURE_CDC, PROTOCOL_VERSION,
+    manifest::{chunk_hash, validate_rel_path, Hash, TransferId, MAX_CHUNK_SIZE},
+    store::{path::One, Record},
+    wire::{At, Msg, Role},
+    Error, Result, PROTOCOL_VERSION,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
-    sync::{atomic::Ordering, Arc, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, RwLock,
+    },
     time::Duration,
 };
 use tokio::{sync::watch, time::timeout};
@@ -32,9 +41,7 @@ pub const MAX_PACKED: usize = MAX_CHUNK_SIZE as usize + 64 * 1024;
 /// How many a device tells others of, and how much of what each says.
 const MAX_CHANGERS: usize = 32;
 const MAX_SAYS: usize = 200;
-/// How many chunks a module is asked or told about in one call.
-const AT_ONCE: usize = 1 << 14;
-/// After this, chunks someone may have here come from the sender after all.
+/// After this, pieces someone may have here come from the sender after all.
 const FOUND_WITHIN: Duration = Duration::from_secs(10);
 
 /// A transfer, as a [`Changer`] hears of it.
@@ -51,19 +58,29 @@ pub struct About {
 }
 
 impl About {
-    pub(super) fn of(m: &Manifest, role: Role, peer: PeerId) -> Self {
-        let named = |f: &crate::manifest::FileEntry| Named {
-            name: f.path.clone(),
-            size: f.size,
+    /// All of its files, if they're to be `named`: there can be many.
+    fn of(t: &Transfer, named: bool) -> Self {
+        let list = t.list.as_ref().filter(|_| named);
+        let files = list.and_then(|list| list.some(0..list.files(), usize::MAX).ok());
+        let named = |f: super::list::Listed| Named {
+            name: f.entry.path,
+            size: f.entry.size,
         };
         Self {
-            id: m.transfer_id,
-            role,
-            peer: Some(peer),
-            files: m.files.iter().map(named).collect(),
+            id: t.rec.id,
+            role: t.role(),
+            peer: Some(t.rec.peer),
+            files: files.into_iter().flatten().map(named).collect(),
             theirs: None,
         }
     }
+}
+
+/// A file to send, and the name it's sent under.
+#[derive(Clone, Debug)]
+pub struct SourceFile {
+    pub path: PathBuf,
+    pub rel: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,27 +90,22 @@ pub struct Named {
     pub size: u64,
 }
 
-/// A chunk of a file that's being sent.
+/// A piece of a file that's being sent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Piece {
     pub id: TransferId,
-    pub file: u32,
+    pub file: u64,
+    /// With all files of the transfer one after the other: where it begins. The same on both
+    /// devices, and no other piece has it.
     pub index: u64,
     pub name: String,
 }
 
-/// A chunk as it came, and by what it was changed.
+/// A piece as it came, and by what it was changed.
 pub(super) struct Packed {
-    pub file: u32,
-    pub index: u64,
+    pub at: At,
     pub by: Vec<String>,
     pub data: Vec<u8>,
-}
-
-impl Packed {
-    pub fn at(&self) -> (u32, u64) {
-        (self.file, self.index)
-    }
 }
 
 /// Which parts of [`Changer`] one has.
@@ -302,8 +314,7 @@ pub(super) fn feature(f: &str) -> Option<(String, String)> {
 
 pub const ZSTD: &str = "zstd";
 
-/// Compresses chunks that get smaller by it. Has a wire message of its own
-/// (`ChunkZ`), which older versions know too.
+/// Compresses pieces that get smaller by it.
 pub struct Zstd;
 
 impl Zstd {
@@ -330,11 +341,8 @@ impl Changer for Zstd {
     async fn begin(&self, about: &About) -> Result<bool> {
         Ok(about.theirs.is_some())
     }
-    async fn pack(&self, piece: &Piece, data: &[u8]) -> Result<Option<Vec<u8>>> {
-        match precompressed(&piece.name) {
-            true => Ok(None),
-            false => smaller(data),
-        }
+    async fn pack(&self, _: &Piece, data: &[u8]) -> Result<Option<Vec<u8>>> {
+        smaller(data)
     }
     async fn unpack(&self, _: &Piece, data: &[u8]) -> Result<Vec<u8>> {
         Self::unpack_now(data)
@@ -347,17 +355,26 @@ pub(super) fn smaller(data: &[u8]) -> Result<Option<Vec<u8>>> {
     Ok((z.len() + z.len() / 16 < data.len()).then_some(z))
 }
 
-/// Formats that are already compressed: not worth trying zstd on.
-pub(super) fn precompressed(path: &str) -> bool {
-    const EXT: &[&str] = &[
-        "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif", "jxl", "mp4", "m4v", "mov",
-        "mkv", "webm", "avi", "mp3", "m4a", "aac", "ogg", "oga", "opus", "flac", "zip", "gz",
-        "tgz", "bz2", "xz", "txz", "zst", "7z", "rar", "jar", "apk", "aab", "ipa", "dmg", "br",
-        "lz4", "lzma", "docx", "xlsx", "pptx", "odt", "ods", "odp", "epub", "woff", "woff2", "pkg",
-        "deb", "rpm", "cab", "msi",
-    ];
-    path.rsplit_once('.')
-        .is_some_and(|(_, e)| EXT.iter().any(|x| e.eq_ignore_ascii_case(x)))
+/// What these make of a piece, and which of them did something to it. Those that needn't are only
+/// asked if it's `worth` it.
+pub(super) async fn pack(
+    chain: &[Arc<dyn Changer>],
+    piece: &Piece,
+    mut data: Vec<u8>,
+    worth: bool,
+) -> Result<(Vec<u8>, Vec<String>)> {
+    let mut by = Vec::new();
+    for c in chain.iter().filter(|c| worth || !c.optional()) {
+        if let Some(new) = c.pack(piece, &data).await.map_err(of(&**c))? {
+            data = new;
+            by.push(c.name().to_string());
+        }
+    }
+    if !by.is_empty() && data.len() > MAX_PACKED {
+        let by = by.join(", ");
+        return Err(Error::Other(format!("{by} made a piece too large")));
+    }
+    Ok((data, by))
 }
 
 /// What went wrong in a changer, with its name.
@@ -371,28 +388,10 @@ impl Node {
     }
 
     pub(super) fn hello(&self) -> Msg {
-        // The first of them only for FileShare 0.2, which asks for them.
-        let ours = [
-            "resume",
-            "pause",
-            "pause-why",
-            "pause-failed",
-            "file-failed",
-            "profile",
-            "have",
-            FEATURE_CDC,
-            FEATURE_0_3,
-        ];
-        let mut features = ours.map(String::from).to_vec();
-        #[cfg(test)]
-        if self.inner.cfg.agent == super::OLD {
-            features.pop();
-        }
-        features.extend(self.inner.changers.features());
         Msg::Hello {
             version: PROTOCOL_VERSION,
             agent: self.inner.cfg.agent.clone(),
-            features,
+            features: self.inner.changers.features(),
         }
     }
 
@@ -479,18 +478,23 @@ impl Node {
         Ok(chain)
     }
 
-    /// What changes the chunks of a transfer from here.
+    /// What changes the pieces of a transfer from here.
     pub(super) async fn chain(&self, id: &TransferId) -> Result<Vec<Arc<dyn Changer>>> {
         let changed = self.inner.changers.watch();
+        let all = self.inner.changers.all();
+        // Only modules want to know about the files.
+        let others = all
+            .iter()
+            .any(|c| c.optional() && c.does().pack && c.name() != ZSTD);
         let (about, names, anew) = {
             let st = self.inner.st.lock().unwrap();
-            let gone = || Error::NotFound(format!("transfer {id}"));
-            let t = st.transfers.get(id).ok_or_else(gone)?;
+            let t = st.transfers.get(id).ok_or_else(no_transfer)?;
             if let Some(chain) = &t.chain {
                 return Ok(chain.clone());
             }
-            let about = About::of(&t.manifest, Role::Sender, t.rec.peer);
-            (about, t.rec.modules.clone(), t.anew)
+            let names = t.rec.packs.clone();
+            let about = About::of(t, others || !names.is_empty());
+            (about, names, t.anew)
         };
         let chain = self.agree(about, &names).await?;
         if let Some(t) = self.inner.st.lock().unwrap().transfers.get_mut(id) {
@@ -503,25 +507,39 @@ impl Node {
 
     /// What either side can do is different now, or just became known.
     pub(super) fn agree_anew(&self, peer: PeerId) {
-        let mut st = self.inner.st.lock().unwrap();
-        let there = st.knows(&peer);
-        let ours = |t: &&mut super::Transfer| {
-            t.rec.peer == peer && t.rec.role == Role::Sender && !t.rec.status.is_terminal()
-        };
-        for t in st.transfers.going_mut().filter(ours) {
-            t.chain = None;
-            t.anew += 1;
-            if there {
-                self.agree_now(t);
+        let waits = {
+            let mut st = self.inner.st.lock().unwrap();
+            let there = st.knows(&peer);
+            let mut waits = Vec::new();
+            for t in st.transfers.going_mut() {
+                if t.rec.peer != peer || !t.is_open() {
+                    continue;
+                }
+                if t.rec.deal.mine.waits.has(Waits::MODULE) {
+                    waits.push(t.rec.id);
+                }
+                if !t.sends() {
+                    continue;
+                }
+                t.chain = None;
+                t.anew += 1;
+                if there {
+                    self.agree_now(t);
+                }
             }
+            waits
+        };
+        for id in waits {
+            self.deals(&id, |t| t.rec.deal.wait(Waits::MODULE, false));
         }
     }
 
-    /// Fail before it's accepted there, or as soon as possible, if the other
+    /// Say so before it's accepted there, or as soon as possible, if the other
     /// device lacks what it takes. Asked once at a time: that one can change its
     /// mind as it likes.
-    pub(super) fn agree_now(&self, t: &mut super::Transfer) {
-        if t.rec.modules.is_empty() || std::mem::replace(&mut t.agreeing, true) {
+    pub(super) fn agree_now(&self, t: &mut Transfer) {
+        let none = !t.rec.listed || t.rec.packs.is_empty();
+        if none || std::mem::replace(&mut t.agreeing, true) {
             return;
         }
         let (node, id) = (self.clone(), t.rec.id);
@@ -536,34 +554,52 @@ impl Node {
                 if again == Some(true) {
                     continue;
                 }
-                if let Err(e) = agreed {
-                    node.fail(&id, e.to_string());
+                match agreed {
+                    Ok(_) => _ = node.deals(&id, |t| t.rec.deal.wait(Waits::MODULE, false)),
+                    Err(e) => node.lacks(&id, e),
                 }
                 return;
             }
         });
     }
 
-    /// A chunk that changers have to undo. They may take their time.
+    /// What a module wouldn't do may work by now.
+    pub(super) fn agree_once_more(&self, id: &TransferId) {
+        let works = self.with(id, |t| {
+            if !t.agreeing {
+                t.chain = None;
+                t.anew += 1;
+                self.agree_now(t);
+            }
+            !t.agreeing
+        });
+        if works == Some(true) {
+            // None has to: it's one of those that needn't.
+            self.deals(id, |t| t.rec.deal.wait(Waits::MODULE, false));
+        }
+    }
+
+    /// A piece that changers have to undo. They may take their time.
     pub(super) fn on_packed(&self, ctx: &SessCtx, id: TransferId, packed: Packed) {
-        let at = packed.at();
+        let (at, len) = packed.at;
         let mut st = self.inner.st.lock().unwrap();
         st.arrived(ctx, &id, [at].into_iter(), packed.data.len() as u64);
         let all = st.full();
-        let Some(t) = st.transfers.get_mut(&id) else {
+        let t = st.transfers.get_mut(&id);
+        let Some(t) = t.filter(|t| t.rec.peer == ctx.peer && t.takes()) else {
             return;
         };
-        let wanted = t.rec.peer == ctx.peer && t.misses(at.0, at.1);
-        let Some((_, len, _)) = t.chunk(at.0 as usize, at.1).filter(|_| wanted) else {
+        if t.get.place(at) != Some(Where::Asked) || t.line.unpacked.contains_key(&at) {
             return;
-        };
+        }
         // It takes up as much as it is now, or will be.
         let size = u64::from(len).max(packed.data.len() as u64);
         let asked = t.inflight.get(&at).map_or(0, |of| of.len);
         let stays = all.takes(t.load(), asked, size);
         t.inflight.remove(&at);
         t.stalls = false;
-        if t.comes(&at) || !stays {
+        if !stays {
+            t.get.put(at, Where::Todo);
             return;
         }
         if let Some(goes) = t.line.unpack(packed, size) {
@@ -577,7 +613,7 @@ impl Node {
     async fn unpack_all(&self, ctx: &SessCtx, id: TransferId, goes: watch::Receiver<()>) {
         let next = || self.with(&id, |t| t.line.next_packed(&goes)).flatten();
         while let Some(packed) = next() {
-            let ((file, index), wire) = (packed.at(), packed.data.len());
+            let ((at, _), wire) = (packed.at, packed.data.len());
             let mut over = goes.clone();
             let undone = tokio::select! {
                 undone = self.unpack(ctx, id, packed) => undone,
@@ -585,14 +621,19 @@ impl Node {
             };
             match undone {
                 Ok(data) => {
-                    let len = data.len() as u32;
-                    let one = vec![OneOf { file, index, len }];
-                    self.on_chunks(ctx, id, one, data, wire, Some(&goes));
+                    let what = vec![(at, data.len() as u32)];
+                    self.came(ctx, id, what, data, wire, Some(&goes));
                 }
                 Err(e) => {
-                    let waits = self.with(&id, |t| t.line.is_unpacked(&(file, index), &goes));
+                    let waits = self.with(&id, |t| {
+                        let waits = t.line.is_unpacked(&at, &goes);
+                        if waits && t.get.place(at) == Some(Where::Asked) {
+                            t.get.put(at, Where::Todo);
+                        }
+                        waits
+                    });
                     if waits == Some(true) {
-                        self.fail(&id, e.to_string());
+                        self.lacks(&id, e);
                     }
                 }
             }
@@ -600,22 +641,17 @@ impl Node {
     }
 
     async fn unpack(&self, ctx: &SessCtx, id: TransferId, packed: Packed) -> Result<Vec<u8>> {
-        let Packed {
-            file,
-            index,
-            by,
-            mut data,
-        } = packed;
-        let of_it = |t: &mut super::Transfer| {
-            let name = t.manifest.files.get(file as usize)?.path.clone();
-            Some((name, t.begins.clone()))
+        let Packed { at, by, mut data } = packed;
+        let of_it = |t: &mut Transfer| {
+            let of = t.list.as_ref()?.at(at.0).ok()?;
+            Some((of, t.begins.clone()))
         };
-        let (name, begins) = self.with(&id, of_it).flatten().ok_or_else(no_transfer)?;
+        let (of_it, begins) = self.with(&id, of_it).flatten().ok_or_else(no_transfer)?;
         let piece = Piece {
             id,
-            file,
-            index,
-            name,
+            file: of_it.index,
+            index: at.0,
+            name: of_it.entry.path,
         };
         for name in by.iter().rev() {
             let c = match name.as_str() {
@@ -628,7 +664,7 @@ impl Node {
                 let _one = begins.lock().await;
                 let about = self.with(&id, |t| {
                     let new = !t.begun.contains(name);
-                    new.then(|| About::of(&t.manifest, Role::Receiver, ctx.peer))
+                    new.then(|| About::of(t, true))
                 });
                 if let Some(mut about) = about.flatten() {
                     about.theirs = self.theirs(&ctx.peer).remove(name);
@@ -641,7 +677,7 @@ impl Node {
             }
             data = c.unpack(&piece, &data).await.map_err(of(&*c))?;
             if data.len() > MAX_PACKED {
-                return Err(of(&*c)(Error::malformed("the chunk grew too large")));
+                return Err(of(&*c)(Error::malformed("the piece grew too large")));
             }
         }
         Ok(data)
@@ -653,89 +689,57 @@ impl Node {
         self.download_dir().join(format!(".fileshare-made-{id}"))
     }
 
-    /// Have the chosen changers change the files of a send. The names of those
-    /// that will change its chunks as well.
-    pub(super) async fn change_first(
+    /// Of the changers that were chosen for a send: those that change its files before, and the
+    /// names of those that change its pieces.
+    pub(super) async fn chosen(
         &self,
-        id: TransferId,
-        progress: &Arc<HashProgress>,
-    ) -> Result<Vec<String>> {
-        let (pending, mut sources) = {
-            let mut st = self.inner.st.lock().unwrap();
-            let p = st.prep(&id, progress).ok_or_else(stopped)?;
-            (p.pending.clone(), p.sources.clone())
-        };
-        let made = self.made(&id);
-        {
-            // What was made before may be on its way out.
-            let _alone = self.inner.making.lock().unwrap();
-            let _ = std::fs::remove_dir_all(&made);
-        }
-        let chosen = pending.modules;
-        let mut packs = Vec::new();
-        let mut changed = false;
-        for name in chosen.unwrap_or_else(|| self.inner.changers.usual()) {
-            let c = self.changer(&name).await?;
+        names: &[String],
+    ) -> Result<(Vec<Arc<dyn Changer>>, Vec<String>)> {
+        let (mut before, mut packs) = (Vec::new(), Vec::new());
+        for name in names {
+            let c = self.changer(name).await?;
             if c.does().pack && !c.optional() {
                 packs.push(name.clone());
             }
-            if !c.does().before {
-                continue;
+            if c.does().before {
+                before.push(c);
             }
+        }
+        Ok((before, packs))
+    }
+
+    /// Have these change the files of a send, unless it `stops`.
+    pub(super) async fn change_first(
+        &self,
+        rec: &Record,
+        all: Vec<Arc<dyn Changer>>,
+        mut files: Vec<SourceFile>,
+        stops: &AtomicBool,
+    ) -> Result<Vec<SourceFile>> {
+        let made = self.made(&rec.id);
+        // Of the last time.
+        let _ = std::fs::remove_dir_all(&made);
+        for c in all {
             let mut about = About {
-                id,
+                id: rec.id,
                 role: Role::Sender,
-                peer: Some(pending.peer),
+                peer: Some(rec.peer),
                 files: Vec::new(),
-                theirs: self.theirs(&pending.peer).remove(&name),
+                theirs: self.theirs(&rec.peer).remove(c.name()),
             };
-            let cancelled = async {
-                while !progress.cancel.load(Ordering::Relaxed) {
+            let stopped = async {
+                while !stops.load(Ordering::Relaxed) {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             };
-            let given = sources.clone();
-            let new = tokio::select! {
-                new = before(&*c, &mut about, sources, &made) => new,
-                // What it made went with that.
-                () = cancelled => return Err(stopped()),
+            files = tokio::select! {
+                new = before(&*c, &mut about, files, &made) => new?,
+                // What it made goes with that.
+                () = stopped => return Err(Error::Cancelled("it was stopped".into())),
             };
-            let new = match new {
-                Ok(new) => new,
-                Err(e) => {
-                    let drives = self.inner.drives.only(&pending.drives);
-                    return Err(self.if_unread(drives, given, e).await);
-                }
-            };
-            changed = true;
-            sources = new;
         }
         let _ = std::fs::remove_dir(&made);
-        if let Some(p) = self.inner.st.lock().unwrap().prep(&id, progress) {
-            if changed {
-                let listed = |s: &SourceFile| {
-                    let size = std::fs::metadata(&s.path).map_or(0, |m| m.len());
-                    (s.rel.clone(), s.path.clone(), size)
-                };
-                p.files = sources.iter().map(listed).collect();
-                p.sources = sources;
-            }
-        }
-        if changed {
-            self.emit_update(&id);
-        }
-        Ok(packs)
-    }
-
-    /// A module failed with `e`. If one of the files can't be read, that's why.
-    async fn if_unread(&self, drives: Arc<Drives>, files: Vec<SourceFile>, e: Error) -> Error {
-        let node = self.clone();
-        let read = tokio::task::spawn_blocking(move || {
-            let why = |s: SourceFile| super::reads(&s.path).err().map(|e| (s.path, e));
-            let first = files.into_iter().find_map(why);
-            first.map(|(path, e)| node.unreadable(&drives, path, e))
-        });
-        read.await.ok().flatten().unwrap_or(e)
+        Ok(files)
     }
 
     /// Those that weren't there when files arrived, or weren't done with them
@@ -746,66 +750,60 @@ impl Node {
         owed.for_each(|t| self.hand_over(t));
     }
 
-    /// All files of a transfer arrived: those who are to get them may have them
-    /// now. Part of the same step, as the next part may take its place right
-    /// after.
-    pub(super) fn hand_over(&self, t: &mut super::Transfer) {
-        let over = t.rec.status.is_final() || t.rec.status == Status::PartDone;
-        if t.handing || !over || t.rec.role != Role::Receiver {
+    /// All files of a transfer arrived: those who are to get them may have them now.
+    pub(super) fn hand_over(&self, t: &mut Transfer) {
+        if t.handing || t.sends() || t.rec.deal.end() != Some(End::Complete) {
             return;
         }
         let owed = t.rec.owed.len();
         t.rec.owed.retain(|n| !self.inner.changers.refuses(n));
-        if t.rec.owed.len() < owed {
-            t.touch(self.inner.store.as_ref());
-        }
+        t.stale |= t.rec.owed.len() < owed;
         let mut who = self.inner.changers.all();
         who.retain(|c| t.rec.owed.iter().any(|n| n == c.name()));
         if who.is_empty() {
             return;
         }
         t.handing = true;
-        let store = self.inner.store.as_ref();
-        let mut about = About::of(&t.manifest, Role::Receiver, t.rec.peer);
+        let (rec, got) = (t.rec.clone(), t.get.got.clone());
+        let mut about = About::of(t, false);
         let keepers: Vec<_> = who.iter().filter(|c| c.does().keep).cloned().collect();
-        let keeps = !keepers.is_empty();
-        let mut files = Vec::new();
-        for i in 0..t.rec.finished.len() {
-            let Some(at) = t.rec.finished[i].clone() else {
-                continue;
-            };
-            let chunks = keeps.then(|| t.chunks(i as u32, store)).flatten();
-            files.push((i, at, chunks.unwrap_or_default()));
-        }
-        let node = self.clone();
+        let (node, how) = (self.clone(), self.inner.cfg.cut);
         let mut shutdown = self.inner.shutdown.subscribe();
         tokio::spawn(async move {
             // It may be a while since they came.
-            let there = tokio::task::spawn_blocking(move || {
-                files.retain(|(_, at, _)| at.exists());
-                files
+            let at = node.inner.store.list(&rec.id);
+            let there = tokio::task::spawn_blocking(move || -> Result<Vec<_>> {
+                let list = List::open(at, true)?;
+                let folder = rec.dest.unwrap_or_default();
+                let mut all = Vec::new();
+                for files in got.placed.iter() {
+                    for of in list.some(files, usize::MAX)? {
+                        let place = place_of(&folder, &got, &of);
+                        all.extend(place.filter(|at| at.exists()).map(|at| (of, at)));
+                    }
+                }
+                Ok(all)
             });
-            let Ok(there) = there.await else { return };
-            about.files = there
-                .iter()
-                .map(|(i, ..)| about.files[*i].clone())
-                .collect();
-            let (mut at, mut files, mut chunks) = (Vec::new(), Vec::new(), Vec::new());
-            for (i, path, of) in there {
-                at.push(i);
-                files.push(path);
-                chunks.push(of);
-            }
+            let there = match there.await {
+                Ok(Ok(there)) => there,
+                Ok(Err(e)) => {
+                    tracing::warn!("what arrived with {} isn't handed on: {e}", about.id);
+                    return;
+                }
+                Err(_) => return,
+            };
+            let named = |(of, _): &(super::list::Listed, PathBuf)| Named {
+                name: of.entry.path.clone(),
+                size: of.entry.size,
+            };
+            about.files = there.iter().map(named).collect();
+            let (at, files): (Vec<_>, Vec<_>) =
+                there.into_iter().map(|(of, at)| (of.index, at)).unzip();
             let done = async {
                 // As they were sent, before anything changes them.
-                for (path, chunks) in files.iter().zip(&chunks) {
-                    let chunks: Vec<_> = chunks.iter().collect();
-                    for some in chunks.chunks(AT_ONCE) {
-                        for k in &keepers {
-                            if let Err(e) = k.stored(path, some).await {
-                                tracing::warn!("{}: {e}", k.name());
-                            }
-                        }
+                if !keepers.is_empty() {
+                    for path in &files {
+                        tell_stored(&keepers, path, how).await;
                     }
                 }
                 after_all(&who, &about, files.clone()).await
@@ -832,10 +830,13 @@ impl Node {
                 let again = |c| t.handed < 3 && stopped(c);
                 let done = |n: &str| who.iter().any(|c| c.name() == n && !again(c));
                 t.rec.owed.retain(|n| !done(n));
-                for (&i, path) in at.iter().zip(&now) {
-                    t.rec.finished[i] = Some(path.clone());
+                for ((file, new), old) in at.iter().zip(&now).zip(&files) {
+                    if new != old {
+                        t.get.got.names.insert(*file, One(new.clone()));
+                        t.get.changed = true;
+                    }
                 }
-                t.touch(node.inner.store.as_ref());
+                let _ = t.save(&node.inner.store);
             });
             if now != files {
                 node.emit_update(&about.id);
@@ -845,84 +846,87 @@ impl Node {
         });
     }
 
-    /// Files whose chunks just became known: those someone here has needn't
-    /// be sent.
-    pub(super) fn seek(&self, id: &TransferId) {
-        let mut keepers = self.inner.changers.all();
-        keepers.retain(|c| c.does().keep);
-        let (id, peer, missing) = {
-            let mut st = self.inner.st.lock().unwrap();
-            let Some(t) = st.transfers.get_mut(id) else {
-                return;
-            };
-            let files = std::mem::take(&mut t.seek);
-            if keepers.is_empty() || files.is_empty() {
-                return;
-            }
-            let of = |f: u32| {
-                let here = &t.files.get(f as usize)?.as_ref()?.bitmap;
-                let all = (0..).zip(t.chunks.get(f as usize)?.as_ref()?.list());
-                let missing = all.filter(|(i, _)| !here.get(*i));
-                Some(missing.map(move |(i, (_, h))| ((f, i), *h)))
-            };
-            let missing: Vec<_> = files.into_iter().filter_map(of).flatten().collect();
-            t.kept.extend(missing.iter().map(|(at, _)| *at));
-            (*id, t.rec.peer, missing)
-        };
+    /// Pieces that just became known: those someone here has needn't be sent.
+    pub(super) fn seek(
+        &self,
+        id: TransferId,
+        keepers: Vec<Arc<dyn Changer>>,
+        mut missing: Vec<get::Piece>,
+    ) {
         let node = self.clone();
         tokio::spawn(async move {
-            // Of many small files as many at a time as of a large one.
-            for some in missing.chunks(AT_ONCE) {
-                let (mut missing, mut found) = (some.to_vec(), Vec::new());
-                for k in &keepers {
-                    let hashes: Vec<Hash> = missing.iter().map(|(_, h)| *h).collect();
-                    let has = match timeout(FOUND_WITHIN, k.find(&hashes)).await {
-                        Ok(Ok(has)) if has.len() == hashes.len() => has,
-                        _ => continue,
-                    };
-                    let mut has = has.into_iter();
-                    missing.retain(|c| {
-                        let has = has.next() == Some(true);
-                        if has {
-                            found.push((k.clone(), *c));
-                        }
-                        !has
-                    });
-                }
-                node.let_go(&id, missing.iter().map(|(at, _)| *at));
-                node.pump_peer(&peer);
-                for (k, ((f, i), h)) in found {
-                    let data = timeout(FOUND_WITHIN, k.read(&h)).await;
-                    let data = data.ok().and_then(Result::ok).flatten();
-                    if let Some(data) = data.filter(|d| chunk_hash(d) == h) {
-                        node.found(&id, f, i, &data);
+            let mut found = Vec::new();
+            for k in &keepers {
+                let hashes: Vec<Hash> = missing.iter().map(|p| p.hash).collect();
+                let has = match timeout(FOUND_WITHIN, k.find(&hashes)).await {
+                    Ok(Ok(has)) if has.len() == hashes.len() => has,
+                    _ => continue,
+                };
+                let mut has = has.into_iter();
+                missing.retain(|p| {
+                    let has = has.next() == Some(true);
+                    if has {
+                        found.push((k.clone(), *p));
                     }
-                    node.let_go(&id, [(f, i)]);
+                    !has
+                });
+            }
+            node.not_here(&id, &missing);
+            for (k, piece) in found {
+                let data = timeout(FOUND_WITHIN, k.read(&piece.hash)).await;
+                let data = data.ok().and_then(Result::ok).flatten();
+                if let Some(data) = data.filter(|d| chunk_hash(d) == piece.hash) {
+                    meter().add(Io::DiskRead, data.len());
+                    node.found(&id, piece.at, &data);
                 }
-                node.pump_peer(&peer);
+                node.not_here(&id, &[piece]);
             }
         });
     }
 
-    /// Have these chunks sent after all, unless they're here by now.
-    fn let_go(&self, id: &TransferId, chunks: impl IntoIterator<Item = (u32, u64)>) {
-        if let Some(t) = self.inner.st.lock().unwrap().transfers.get_mut(id) {
-            for at in chunks {
-                t.kept.remove(&at);
+    /// Have these sent after all, unless they're here by now.
+    fn not_here(&self, id: &TransferId, pieces: &[get::Piece]) {
+        self.with(id, |t| {
+            for p in pieces {
+                if t.get.place(p.at) == Some(Where::Seeking) {
+                    t.get.put(p.at, Where::Todo);
+                }
+            }
+        });
+        self.pump_of(id);
+    }
+}
+
+/// Say what's in a file that arrived.
+async fn tell_stored(keepers: &[Arc<dyn Changer>], path: &Path, how: crate::cdc::How) {
+    let mut from = 0;
+    loop {
+        let at = path.to_path_buf();
+        let read = tokio::task::spawn_blocking(move || {
+            let file = std::fs::File::open(at)?;
+            let size = file.metadata()?.len();
+            let mut data = vec![0; size.saturating_sub(from).min(WINDOW) as usize];
+            fsio::read_at(&file, &mut data, from)?;
+            meter().add(Io::DiskRead, data.len());
+            Ok::<_, std::io::Error>((how.cut(size).bytes(&data), size))
+        });
+        let Ok(Ok((cuts, size))) = read.await else {
+            return;
+        };
+        let pieces = cuts.into_iter().scan(from, |at, (len, hash)| {
+            let piece = (*at, len, hash);
+            *at += u64::from(len);
+            Some(piece)
+        });
+        let pieces: Vec<_> = pieces.collect();
+        for k in keepers {
+            if let Err(e) = k.stored(path, &pieces).await {
+                tracing::warn!("{}: {e}", k.name());
             }
         }
-    }
-
-    /// A chunk that didn't have to be sent.
-    fn found(&self, id: &TransferId, file: u32, index: u64, data: &[u8]) {
-        let expected = {
-            let mut st = self.inner.st.lock().unwrap();
-            let t = st.transfers.get_mut(id);
-            t.map(|t| t.expects(file, index))
-        };
-        if let Some(Ok(Some(w))) = expected {
-            meter().add(Io::DiskRead, data.len());
-            self.fill(id, w, data);
+        from += WINDOW;
+        if from >= size {
+            return;
         }
     }
 }
