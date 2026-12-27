@@ -47,15 +47,18 @@ export function said(p: GroupPerson): string {
 /** Whether it's still going, or waits for an answer. */
 export const isLive = (t: TransferSummary) => t.status === 'AwaitingDecision' || t.status === 'Active' || t.status === 'Offered';
 
-/** What was sent to several at once is one thing. In the order of the first of
- * each. */
-export function bundles(all: TransferSummary[]): TransferSummary[][] {
+/** What was sent to several at once is one thing, `key`. In the order of the
+ * first of each. */
+export type Bundle = { key: string; all: TransferSummary[] };
+export function bundles(all: TransferSummary[]): Bundle[] {
   const out = new Map<string, TransferSummary[]>();
   for (const t of all) {
     const key = (t.role === 'Sender' && t.shared?.id) || t.id;
-    out.set(key, [...(out.get(key) ?? []), t]);
+    const those = out.get(key);
+    if (those) those.push(t);
+    else out.set(key, [t]);
   }
-  return [...out.values()];
+  return [...out].map(([key, all]) => ({ key, all }));
 }
 
 /** How far it is with sending the same to several. */

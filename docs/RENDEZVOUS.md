@@ -43,9 +43,11 @@ be there in the client's place. It's over
 peer may relay (see "TURN logins").
 
 On error the server sends `{"t":"error","code":"...","message":"..."}` and
-may close the connection. Before the challenge, a server over its session
-caps answers `too_many_connections` and closes. Sessions are counted from the
-first byte, in total and per client IP (IPv6 per /64).
+may close the connection. A server over its session caps answers a login with
+`too_many_connections` and closes. Sessions count from the login, in total and
+per client IP (IPv6 per /64). Before that a connection has one of a few places,
+an eighth of the total but at least 64, for as long as `auth_timeout` allows. If
+all are taken, the oldest from the address with the most of them is closed.
 
 A client that knows the server's key (a peer relay, whose address names it)
 must compare it with `server` in the challenge and refuse a mismatch. A peer id may have several concurrent connections

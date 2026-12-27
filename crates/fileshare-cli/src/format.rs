@@ -577,10 +577,11 @@ pub fn format_peers(peers: &[PeerEntry]) -> String {
             "[unverified]"
         };
         let auto = if p.auto_accept { " [auto-accept]" } else { "" };
+        let blocked = if p.blocked { " [blocked]" } else { "" };
         let name = p.name.as_deref().unwrap_or("<unnamed>");
         let addrs: Vec<&str> = p.addresses.iter().map(|a| a.as_str()).collect();
         out.push_str(&format!(
-            "{name}  {fp}  {badge}{auto}\n  peer: {id}\n  addrs: {}\n",
+            "{name}  {fp}  {badge}{auto}{blocked}\n  peer: {id}\n  addrs: {}\n",
             if addrs.is_empty() {
                 "<none>".into()
             } else {

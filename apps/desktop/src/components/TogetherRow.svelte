@@ -1,3 +1,8 @@
+<script lang="ts" module>
+  // It stays open once it's done, which is in another list.
+  const opened = new Set<string>();
+</script>
+
 <script lang="ts">
   // The same files, sent to several at once: one row, with one for each inside.
   import type { Snippet } from 'svelte';
@@ -13,7 +18,13 @@
   export let onCancel: (id: string) => void;
   export let onRemove: (id: string) => void;
 
-  let open = false;
+  const id = all[0].shared!.id;
+  let open = opened.has(id);
+  function toggle() {
+    open = !open;
+    if (open) opened.add(id);
+    else opened.delete(id);
+  }
   $: names = listed(all.map((t) => peerLabel(t, $modules)));
   $: live = all.filter(isLive);
   $: progress = progressOf(all, speed);
@@ -28,7 +39,7 @@
   bad={progress.failed}
   line={progress.line}
   expanded={open}
-  onOpen={() => (open = !open)}
+  onOpen={toggle}
 >
   {#snippet title()}To <bdi>{names}</bdi>{/snippet}
   {#snippet actions()}

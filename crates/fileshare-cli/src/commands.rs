@@ -21,8 +21,9 @@ use fileshare_core::{
 use fileshare_ipc::{
     error::codes,
     lock::{self, endpoint_of, InstanceLock},
-    Backend, Endpoint, Group, IpcBackend, IpcError, Known, PeersUpdateParams, SendParams,
+    Backend, Endpoint, Group, IpcBackend, IpcError, Known, PeersUpdateParams, SendParams, Sent,
 };
+use futures::future::join_all;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use std::{
     collections::{HashMap, HashSet},
@@ -623,7 +624,7 @@ async fn execute(cli: Cli) -> Result<(), Undone> {
                 modules: picked(&*b, with, without).await?,
                 share: None,
             };
-            if let Some(g) = group_called(&*b, &to).await {
+            if let Some(g) = group_called(&*b, &to).await? {
                 let how = (!no_wait, session.embedded, cli.json);
                 return send_to_group(b.clone(), SendParams { to: g.to, ..p }, how).await;
             }
@@ -641,7 +642,7 @@ async fn execute(cli: Cli) -> Result<(), Undone> {
             if !wait_for_done && session.embedded {
                 // Without a daemon nothing runs after we exit: hash the
                 // files now, so the offer is saved and goes out later.
-                wait_prepared(b.clone(), tid, cli.json).await?;
+                wait_prepared(&MultiProgress::new(), b.clone(), tid, cli.json).await?;
             }
             if !wait_for_done {
                 if cli.json {
@@ -1212,15 +1213,37 @@ fn the_way(all: &[Known], who: &str) -> Result<String, String> {
 }
 
 /// The group `to` means, if that's not what a contact is called.
-async fn group_called(b: &dyn Backend, to: &str) -> Option<Group> {
+async fn group_called(b: &dyn Backend, to: &str) -> Result<Option<Group>, String> {
     let named = |n: &Option<String>| n.as_deref() == Some(to);
     let known = Known::all(b).await.unwrap_or_default();
     let mut ways = known.iter().flat_map(|p| &p.ways);
     if known.iter().any(|p| named(&p.name)) || ways.any(|w| named(&w.name)) {
-        return None;
+        return Ok(None);
     }
-    let mut all = Group::all(b).await.ok()?.into_iter();
-    all.find(|g| g.to == to || g.name == to && !g.asks)
+    let mut all = Group::all(b).await.unwrap_or_default();
+    all.retain(|g| !g.asks);
+    match the_groups(&all, to)[..] {
+        [] => Ok(None),
+        _ => the_group(&all, to).cloned().map(Some),
+    }
+}
+
+fn the_groups<'a>(all: &'a [Group], called: &str) -> Vec<&'a Group> {
+    let is = |g: &&Group| g.name == called || g.to == called;
+    all.iter().filter(is).collect()
+}
+
+/// Several people may each have one with that name.
+fn the_group<'a>(all: &'a [Group], called: &str) -> Result<&'a Group, String> {
+    match the_groups(all, called)[..] {
+        [] => Err(format!("no group {called:?}; see `fsh groups`")),
+        [one] => Ok(one),
+        ref more => {
+            let to: Vec<_> = more.iter().map(|g| g.to.as_str()).collect();
+            let to = to.join(", ");
+            Err(format!("{called:?} may be any of {to}; say which"))
+        }
+    }
 }
 
 /// The same to everyone in a group: `wait`, unless what's said is enough.
@@ -1230,37 +1253,41 @@ async fn send_to_group(
     (wait, embedded, json): (bool, bool, bool),
 ) -> Result<(), Undone> {
     let sent = Group::send(&*b, p).await.map_err(|e| e.to_string())?;
-    let mut failed = None;
-    for one in &sent {
-        if let Some(why) = &one.error {
-            eprintln!("{}: {why}", one.to);
-            failed = Some(Undone::from(""));
-        }
-    }
+    let missed = Sent::missed(&sent);
+    let mut failed = missed.map(|why| {
+        eprintln!("{why}");
+        Undone::from("")
+    });
     let ids: Vec<_> = sent.iter().filter_map(|s| s.id).collect();
     match json && !wait {
         true => print_json(&sent)?,
         false if !json => println!("To {} people.", ids.len()),
         false => {}
     }
-    for id in ids {
-        let done = match wait {
-            true => wait_one_shot_transfer(b.clone(), id, json, !embedded).await,
-            // Without a daemon nothing runs after we exit.
-            false if embedded => wait_prepared(b.clone(), id, json).await,
-            false => Ok(()),
-        };
-        match done {
-            Err(e) if e.code == STOPPED.code => return Err(e),
-            Err(e) => {
-                eprintln!("{}", e.why);
-                failed = Some(Undone {
+    // Whoever's away holds up nobody.
+    let bars = &MultiProgress::new();
+    let all = ids.into_iter().map(|id| {
+        let b = b.clone();
+        async move {
+            let done = match wait {
+                true => wait_among(bars, b, id, json, !embedded).await,
+                // Without a daemon nothing runs after we exit.
+                false if embedded => wait_prepared(bars, b, id, json).await,
+                false => Ok(()),
+            };
+            done.map_err(|e| {
+                if !e.why.is_empty() {
+                    bars.suspend(|| eprintln!("{}", e.why));
+                }
+                Undone {
                     why: String::new(),
                     ..e
-                });
-            }
-            Ok(()) => {}
+                }
+            })
         }
+    });
+    for done in join_all(all).await {
+        failed = done.err().or(failed);
     }
     failed.map_or(Ok(()), Err)
 }
@@ -1271,24 +1298,7 @@ async fn handle_groups(b: Arc<dyn Backend>, cmd: GroupsCmd, json: bool) -> Resul
         done.map_err(|e| e.to_string())
     };
     let all = Group::all(&*b).await.map_err(|e| e.to_string())?;
-    let the = |called: &str| {
-        let which: Vec<_> = all
-            .iter()
-            .filter(|g| g.name == called || g.to == called)
-            .collect();
-        match which[..] {
-            [] => Err(format!("no group {called:?}; see `fsh groups`")),
-            [one] => Ok(one),
-            _ => Err(format!(
-                "{called:?} may be any of {}; say which",
-                which
-                    .iter()
-                    .map(|g| g.to.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )),
-        }
-    };
+    let the = |called: &str| the_group(&all, called);
     let known = Known::all(&*b).await.map_err(|e| e.to_string())?;
     let everyone = |people: Vec<String>| -> Result<Vec<String>, String> {
         let one = |who: String| {
@@ -1771,14 +1781,18 @@ async fn handle_receive(
             if t.status == Status::AwaitingDecision {
                 break 'offer t;
             }
-            // Accepted by itself.
-            if t.status == Status::Completed && !before.contains(&t.id) {
-                if json {
-                    print_json(&transfer_to_json(&t))?;
-                } else {
-                    println!("Auto-accepted transfer {} completed.", t.id);
+            // Nobody's asked about it.
+            let runs = matches!(
+                t.status,
+                Status::Active | Status::PartDone | Status::Completed
+            );
+            if runs && !before.contains(&t.id) {
+                if !json {
+                    let into = t.dest_dir.as_deref().map(|d| d.display().to_string());
+                    let into = into.map_or(String::new(), |d| format!(" into {d}"));
+                    println!("{} is taken without asking{into}.", t.id);
                 }
-                return Ok(());
+                return wait_one_shot_transfer(b, t.id, json, detach).await;
             }
         }
         tokio::select! {
@@ -1856,12 +1870,24 @@ async fn wait_one_shot_transfer(
     json: bool,
     detach: bool,
 ) -> Result<(), Undone> {
+    wait_among(&MultiProgress::new(), b, id, json, detach).await
+}
+
+/// The same with its bar among others.
+async fn wait_among(
+    bars: &MultiProgress,
+    b: Arc<dyn Backend>,
+    id: TransferId,
+    json: bool,
+    detach: bool,
+) -> Result<(), Undone> {
+    let say = |what: String| bars.suspend(|| println!("{what}"));
     let removed = || Undone::from(format!("{id} isn't there any more: it was removed."));
     let mut ev_rx = b.subscribe().await.map_err(|e| e.to_string())?;
     let pb = if !json {
         let initial = b.transfers_get(id).await.map_err(|e| e.to_string())?;
         let (len, pos) = bar_position(&initial);
-        let pb = ProgressBar::new(len);
+        let pb = bars.add(ProgressBar::new(len));
         pb.set_style(progress_style());
         pb.set_message(transfer_pb_msg(&initial));
         pb.set_position(pos);
@@ -1884,7 +1910,7 @@ async fn wait_one_shot_transfer(
                         pb.abandon_with_message("detached; transfer continues in the daemon");
                     }
                     if !json {
-                        println!("Transfer {id} continues in the background (`fsh watch` to follow).");
+                        say(format!("Transfer {id} continues in the background (`fsh watch` to follow)."));
                     }
                     return Err(STOPPED);
                 }
@@ -1897,7 +1923,7 @@ async fn wait_one_shot_transfer(
                         print_json(&transfer_to_json(&t))?;
                     }
                 } else {
-                    println!("Transfer {id} paused; progress saved for next resume.");
+                    say(format!("Transfer {id} paused; progress saved for next resume."));
                 }
                 return Err(STOPPED);
             }
@@ -1962,7 +1988,7 @@ async fn wait_one_shot_transfer(
         if json {
             print_json(&transfer_to_json(&t))?;
         } else {
-            println!("\n{}", format_transfer_row(&t));
+            say(format!("\n{}", format_transfer_row(&t)));
         }
         return match t.status {
             Status::Failed { reason } => Err(format!("transfer failed: {reason}").into()),
@@ -2266,7 +2292,12 @@ impl Told {
 
 /// Wait until a send's files are hashed (its offer is saved), showing
 /// progress.
-async fn wait_prepared(b: Arc<dyn Backend>, id: TransferId, json: bool) -> Result<(), Undone> {
+async fn wait_prepared(
+    bars: &MultiProgress,
+    b: Arc<dyn Backend>,
+    id: TransferId,
+    json: bool,
+) -> Result<(), Undone> {
     let mut events = b.subscribe().await.map_err(|e| e.to_string())?;
     let mut t = b.transfers_get(id).await.map_err(|e| e.to_string())?;
     let mut pb: Option<ProgressBar> = None;
@@ -2284,7 +2315,7 @@ async fn wait_prepared(b: Arc<dyn Backend>, id: TransferId, json: bool) -> Resul
         };
         if !json {
             let bar = pb.get_or_insert_with(|| {
-                let pb = ProgressBar::new(h.bytes_total.max(1));
+                let pb = bars.add(ProgressBar::new(h.bytes_total.max(1)));
                 pb.set_style(progress_style());
                 pb
             });
@@ -2433,6 +2464,49 @@ mod tests {
     use fileshare_core::{
         engine::FileSummary, store::Status, transport::LinkInfo, wire::Role, Identity,
     };
+
+    #[test]
+    fn a_group_is_the_only_one_with_its_name() {
+        let me = Identity::generate().peer_id();
+        let group = |to: &str, name: &str| Group {
+            to: format!("group://{to}"),
+            name: name.into(),
+            me,
+            owner: None,
+            asks: false,
+            people: Vec::new(),
+        };
+        let all = [
+            group("a", "Family"),
+            group("b", "Family"),
+            group("c", "Trip"),
+        ];
+        let the = |called| the_group(&all, called).map(|g| g.to.as_str());
+        assert_eq!(the("Trip"), Ok("group://c"));
+        assert_eq!(the("group://b"), Ok("group://b"));
+        let why = the("Family").unwrap_err();
+        assert!(why.contains("group://a, group://b"), "{why}");
+        assert!(the("Work").is_err());
+    }
+
+    #[test]
+    fn who_was_not_sent_anything_is_named() {
+        let sent = |name: &str, error: Option<&str>| Sent {
+            to: "someone".into(),
+            name: Some(name.into()),
+            id: None,
+            error: error.map(Into::into),
+        };
+        let all = [
+            sent("Ann", None),
+            sent("Bob", Some("Away.")),
+            sent("Eve", Some("Too large.")),
+            sent("Zoe", Some("Away.")),
+        ];
+        assert_eq!(Sent::missed(&all[..1]), None);
+        let said = "Not sent to Bob and Zoe: Away. Not sent to Eve: Too large.";
+        assert_eq!(Sent::missed(&all).as_deref(), Some(said));
+    }
 
     #[test]
     fn offer_formatter_shows_all_security_and_path_details() {

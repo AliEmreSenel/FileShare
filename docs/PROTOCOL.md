@@ -226,18 +226,21 @@ many as it can have at most, and its last one stands for the rest.
 
 | `what` | from | |
 | --- | --- | --- |
-| `Turn { nth, of }` | the sender, with the id of the transfer | Which of how many you are that take part now. Of 0: everyone has it, nobody needs anything of you any more. |
-| `Here { new }` | the others, as are all below | I take part. If that's `new`, you say so too. The answer is `Has`, with all that's there. |
+| `Turn { nth, of, near }` | the sender, with the id of the transfer | Which of how many you are that take part now, and which of the others to connect to. Of 0: everyone has it, nobody needs anything of you any more. |
+| `Here { new }` | the others, as are all below | I take part. If that's `new`, you say so too. The answer is `Has`, with all that's there. Its id is only a proof that I know the common one: the first 16 bytes of `BLAKE3-derive-key("fileshare v2 share here", id ‖ from ‖ to)`. |
 | `Has { ranges }` | | These are here, checked and stored. |
 | `Asked { ranges }` | | These are on their way to me. |
 | `Gone` | | I don't take part for now: it's paused, or over. |
 
 They ask each other with `Request`, and `GetHashes` or `GetChunkMap` where the
 sender is away and hasn't said yet what a file is made of. The answers are those
-the sender would give, with the common id.
+the sender would give, with the common id. Nobody gives anything, or says that
+id, to someone whose `Here` hasn't shown that they know it: who's in `with` but
+was never sent the files learns nothing.
 
-* Pieces of 16 chunks each belong to one of them, by their place in the order of
-  their ids or by `Turn`. What nobody has is asked of the sender, first one's own
+* Pieces of 16 chunks each, about 1 MiB, belong to one of them, by their place in
+  the order of their ids or by `Turn`. A file takes up as many places in that
+  order as it has MiB, so that small ones are shared out too. What nobody has is asked of the sender, first one's own
   pieces, then a share of the others', then all that's left. So the sender sends
   each about once.
 * What one of the others has is asked of them, first what's one's own too. So
@@ -252,8 +255,10 @@ the sender would give, with the common id.
 * Every chunk is checked with what the sender signed. Who sends something else
   isn't asked again in this transfer, nor is what they said a file is made of
   believed. Someone who doesn't answer gets a rest, longer each time.
-* A device connects by itself to at most 8 of the others, some near it in the
-  order and some far away, so that all are connected through each other.
+* A device connects by itself to at most 8 of the others: those the sender named,
+  of those that take part, some near it in the order and some far away, so that
+  all are connected through each other. Over a metered connection it gives them
+  nothing and connects to none.
 * Who has everything keeps the list of it for the others until the sender says
   that all have it, or for 24 hours. The files are where the user has them: what
   was changed or moved since isn't given.

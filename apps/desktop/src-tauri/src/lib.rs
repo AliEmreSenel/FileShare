@@ -20,6 +20,7 @@ use crate::{
 use fileshare_app::BackendMode;
 use fileshare_core::{
     engine::{Event, TransferSummary},
+    manifest::TransferId,
     store::Status,
 };
 use std::{collections::HashSet, path::PathBuf, sync::Arc};
@@ -185,6 +186,8 @@ fn spawn_event_stream(
 
         // Offers whose notification may still be on screen.
         let mut notified = HashSet::new();
+        // And those of groups.
+        let mut invited = HashSet::new();
         let mut news = fileshare_daemon::notify::News::default();
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         let mut tray_says = String::new();
@@ -230,9 +233,8 @@ fn spawn_event_stream(
                             }
                             let news = news.of(transfer);
                             let news = news.filter(|_| service.should_notify_completion());
-                            if let Some((title, body)) = news {
-                                let show = app.notification().builder();
-                                let _ = show.title(title).body(body).show();
+                            if let Some(note) = news {
+                                offer_notice::tell(&app, note);
                             }
                         }
                         Event::TransferRemoved { id, .. } => {
@@ -248,9 +250,14 @@ fn spawn_event_stream(
                         let all = all.unwrap_or_default();
                         let asked = news.asked(&all).into_iter();
                         for g in asked.filter(|_| service.should_notify_offer()) {
-                            let (title, body) = fileshare_daemon::notify::group_text(g);
-                            let show = app.notification().builder();
-                            let _ = show.title(title).body(body).show();
+                            invited.extend(offer_notice::invite(&app, g));
+                        }
+                        let asks = |id: &TransferId| {
+                            let id = id.to_string();
+                            all.iter().any(|g| g.asks && g.to.contains(&id))
+                        };
+                        for id in invited.extract_if(|id| !asks(id)) {
+                            offer_notice::clear(&app, &id);
                         }
                     }
 

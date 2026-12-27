@@ -4,6 +4,7 @@
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
   import Sheet from './Sheet.svelte';
+  import { whileOpen } from '../lib/page';
   import { api } from '../lib/api';
   import { asPerson, everyoneIn, inGroups, nameIn, said } from '../lib/groups';
   import { isKeyed, networks } from '../lib/people';
@@ -19,6 +20,8 @@
   export let onSend: (p: Person) => void = () => {};
   export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
   export let onClose: () => void;
+  const close = whileOpen(() => onClose());
+  const made = whileOpen((to: string) => onMade(to));
 
   let name = group?.name ?? '';
   let picked: string[] = [];
@@ -64,7 +67,7 @@
   async function done() {
     if (!group) {
       let to = '';
-      if (await change(async () => ({ to } = await api.groupsCreate(name.trim(), picked)))) onMade(to);
+      if (await change(async () => ({ to } = await api.groupsCreate(name.trim(), picked)))) made(to);
     } else if (await change(() => api.groupsChange(group!.to, { add: picked }))) {
       choosing = false;
       picked = [];
@@ -77,7 +80,7 @@
     const { to } = group!;
     // Or saving it would come too late.
     name = group!.name;
-    if (await change(() => api.groupsLeave(to))) onClose();
+    if (await change(() => api.groupsLeave(to))) close();
   }
 </script>
 

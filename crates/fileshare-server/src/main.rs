@@ -17,6 +17,29 @@ use fileshare_rendezvous::server::{axum_handler, Hub, HubConfig};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{net::UdpSocket, sync::watch};
 
+/// Each connection is an open file. A program has few of them unless it asks.
+#[cfg(unix)]
+fn allow_connections(wanted: u64) {
+    let mut most = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: it only writes to `most`.
+    let known = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut most) } == 0;
+    if !known || most.rlim_cur >= wanted {
+        return;
+    }
+    most.rlim_cur = most.rlim_max;
+    // SAFETY: it only reads `most`.
+    let raised = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &most) } == 0;
+    if !raised || most.rlim_max < wanted {
+        tracing::warn!(
+            "this system lets a program have {} files open: too few for max_total_connections",
+            most.rlim_max
+        );
+    }
+}
+
 fn parse_config_arg() -> Option<PathBuf> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -51,6 +74,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         e
     })?;
 
+    #[cfg(unix)]
+    allow_connections(cfg.rendezvous.max_total_connections as u64 + 1024);
     let turn = cfg.turn.enabled.then(|| bind_turn(&cfg.turn)).flatten();
     let mut hub_identity = None;
     let hub = if cfg.rendezvous.enabled {

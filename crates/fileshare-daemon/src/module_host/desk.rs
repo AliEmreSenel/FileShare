@@ -239,7 +239,7 @@ impl Desk {
         if all.is_empty() {
             return Err(may_not());
         }
-        let one = |addr| async move {
+        let one = |addr, _| async move {
             let socket = match addr {
                 SocketAddr::V4(_) => TcpSocket::new_v4()?,
                 SocketAddr::V6(_) => TcpSocket::new_v6()?,

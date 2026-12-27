@@ -5,7 +5,7 @@ use crate::pass::SignedRelayPass;
 use crate::proto::{
     auth_signing_input, decode_relay_frame, encode_relay_frame, key_login_signing_input, B64Bytes,
     ClientMsg, Limits, MailboxEntry, Pulse, RelayAccess, RelayUsage, ServerMsg, TurnCredential,
-    LOGIN_BY_KEY, MAX_RELAY_FRAME_BYTES, MAX_TEXT_FRAME_BYTES,
+    LOGIN_BY_KEY, MAX_RELAY_FRAME_BYTES, MAX_TEXT_FRAME_BYTES, READ_BUFFER,
 };
 pub use crate::proto::{HubFrame, HubTransportError};
 use axum::{
@@ -17,7 +17,8 @@ use axum::{
     routing::MethodRouter,
 };
 use fileshare_core::{
-    discovery::SignedPeerRecord, id::PeerId, interface::network, store::write_atomic, Identity,
+    discovery::SignedPeerRecord, id::PeerId, interface::network, store::write_atomic,
+    transport::Begun, Identity,
 };
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use std::{
@@ -31,7 +32,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 #[cfg(test)]
 mod ideal;
@@ -380,10 +381,20 @@ impl ConnHandle {
 
 impl ConnHandle {
     fn send_ctl(&self, json: String) {
-        self.waiting.send_modify(|n| *n += json.len());
-        if self.ctl_tx.try_send(HubFrame::Text(json)).is_err() {
+        if !self.put(json) {
             self.close_tx.send_replace(true);
         }
+    }
+
+    /// False if there's no room for it.
+    fn put(&self, json: String) -> bool {
+        let len = json.len();
+        self.waiting.send_modify(|n| *n += len);
+        let done = self.ctl_tx.try_send(HubFrame::Text(json)).is_ok();
+        if !done {
+            self.waiting.send_modify(|n| *n -= len);
+        }
+        done
     }
 }
 
@@ -616,21 +627,26 @@ impl HubState {
     /// Whether a device may open another channel to that one from `conn`. What
     /// others opened to it is no fault of its own. After a change of networks its
     /// last connection may be gone without a word: the oldest channel of
-    /// another one makes room.
+    /// another one makes room. Only if it's then opened.
     fn may_open(&mut self, conn: u64, peer: &PeerId, to: &PeerId) -> bool {
         let its = |r: &RelayPair| r.opener_peer == *peer;
+        let max = self.grants.get(peer).map_or(0, |g| g.max_channels);
+        let all = self.relays.values().filter(|r| its(r)).count();
         let same = self.relays.iter();
         let same = same.filter(|(_, r)| its(r) && r.target_peer == *to);
-        if same.clone().count() >= MAX_TO_ONE {
-            let others = same.filter(|(_, r)| r.opener_conn != conn);
-            let Some(&oldest) = others.map(|(rid, _)| rid).min() else {
-                return false;
-            };
-            let why = "a newer channel took its place";
-            self.close_relay(oldest, None, Some(("relay_limit", why)));
+        if same.clone().count() < MAX_TO_ONE {
+            return all < max;
         }
-        let max = self.grants.get(peer).map_or(0, |g| g.max_channels);
-        self.relays.values().filter(|r| its(r)).count() < max
+        let others = same.filter(|(_, r)| r.opener_conn != conn);
+        let Some(&oldest) = others.map(|(rid, _)| rid).min() else {
+            return false;
+        };
+        if all > max {
+            return false;
+        }
+        let why = "a newer channel took its place";
+        self.close_relay(oldest, None, Some(("relay_limit", why)));
+        true
     }
 
     /// Make room for a channel from a connection to that device, unless there's
@@ -791,6 +807,8 @@ pub struct Hub {
     identity: Identity,
     config: HubConfig,
     state: Mutex<HubState>,
+    /// Connections that haven't said yet whose they are.
+    begun: Mutex<Begun>,
     shutdown: watch::Sender<bool>,
     global_bucket: Option<Mutex<TokenBucket>>,
     /// Connections with a reachability probe in flight.
@@ -821,6 +839,11 @@ impl Drop for SessionSlot<'_> {
 impl Hub {
     pub fn new(identity: Identity, config: HubConfig) -> Arc<Self> {
         let (shutdown, _) = watch::channel(false);
+        // After a restart all of them come back at once.
+        let begun = Begun::of(match config.max_total_connections {
+            0 => HubConfig::default().max_total_connections / 8,
+            most => most / 8,
+        });
         let global_bucket = (config.relay.global_bytes_per_sec > 0)
             .then(|| Mutex::new(TokenBucket::new(config.relay.global_bytes_per_sec)));
         let mail = config.dir.as_ref().filter(|_| config.mailbox_enabled);
@@ -835,6 +858,7 @@ impl Hub {
             identity,
             config,
             state: Mutex::new(state),
+            begun: Mutex::new(begun),
             shutdown,
             global_bucket,
             probing: Arc::default(),
@@ -1109,10 +1133,12 @@ impl Hub {
         if *self.shutdown.borrow() {
             return;
         }
-        let _slot = match self.take_session_slot(peer_addr) {
-            Ok(slot) => slot,
-            Err(reason) => return self.turn_away(stream, "too_many_connections", reason).await,
-        };
+        // Until it's known whose it is, it only has one of a few places, which
+        // someone else may need.
+        let (known, unknown) = oneshot::channel::<()>();
+        let mut place = tokio::spawn(async { _ = unknown.await });
+        let from = Some(peer_addr.ip()).filter(|ip| !ip.is_unspecified());
+        (self.begun.lock().unwrap()).add(from, place.abort_handle());
 
         let mut nonce = [0u8; 32];
         if getrandom::fill(&mut nonce).is_err() {
@@ -1151,16 +1177,24 @@ impl Hub {
             }
         };
 
-        let (authed_peer, passes) =
-            match tokio::time::timeout(self.config.auth_timeout, auth_fut).await {
-                Ok(Ok(v)) => v,
-                Ok(Err(reason)) => return self.turn_away(stream, "auth_failed", &reason).await,
-                Err(_) => {
-                    return self
-                        .turn_away(stream, "auth_timeout", "authentication timed out")
-                        .await
-                }
-            };
+        let authed = tokio::select! {
+            authed = tokio::time::timeout(self.config.auth_timeout, auth_fut) => authed,
+            _ = &mut place => return,
+        };
+        let (authed_peer, passes) = match authed {
+            Ok(Ok(v)) => v,
+            Ok(Err(reason)) => return self.turn_away(stream, "auth_failed", &reason).await,
+            Err(_) => {
+                return self
+                    .turn_away(stream, "auth_timeout", "authentication timed out")
+                    .await
+            }
+        };
+        let _slot = match self.take_session_slot(peer_addr) {
+            Ok(slot) => slot,
+            Err(reason) => return self.turn_away(stream, "too_many_connections", reason).await,
+        };
+        drop(known);
 
         let (ctl_tx, mut ctl_rx) = mpsc::channel::<HubFrame>(OUTBOUND_CTL_CAP);
         let (data_tx, mut data_rx) = mpsc::channel::<HubFrame>(OUTBOUND_DATA_CAP);
@@ -1579,7 +1613,7 @@ impl Hub {
                 let json = ServerMsg::Signal { from: peer, data }.encode_json().ok()?;
                 for conn in st.peer_conns.get(&to).into_iter().flatten() {
                     if let Some(conn) = st.conns.get(conn).filter(|c| c.has_room()) {
-                        let _ = conn.ctl_tx.try_send(HubFrame::Text(json.clone()));
+                        conn.put(json.clone());
                     }
                 }
                 None
@@ -1618,6 +1652,7 @@ impl Hub {
                 }
                 let target = SocketAddr::new(conn.addr.ip(), port);
                 let (ctl_tx, probing) = (conn.ctl_tx.clone(), self.probing.clone());
+                let waiting = conn.waiting.clone();
                 tokio::spawn(async move {
                     let (target_url, server, error) = match probe_hub(target).await {
                         Ok((u, p)) => (u, Some(p), None),
@@ -1631,6 +1666,7 @@ impl Hub {
                         error,
                     };
                     if let Ok(json) = msg.encode_json() {
+                        waiting.send_modify(|n| *n += json.len());
                         let _ = ctl_tx.send(HubFrame::Text(json)).await;
                     }
                 });
@@ -1728,12 +1764,15 @@ impl Hub {
         if [for_opener, for_target].iter().any(|p| st.over(p, now)) {
             return Err(("relay_quota", "relay quota exhausted for this period"));
         }
+        let full = Err(("relay_limit", "target peer relay channel limit exceeded"));
+        if !(st.conns.get(&target_conn)).is_some_and(ConnHandle::has_room) {
+            return full;
+        }
         if !st.may_open(conn_id, &peer, &to) {
             return Err(("relay_limit", "per-peer relay channel limit exceeded"));
         }
-        let reads = st.conns.get(&target_conn).is_some_and(ConnHandle::has_room);
-        if !reads || !st.make_room(conn_id, &to) {
-            return Err(("relay_limit", "target peer relay channel limit exceeded"));
+        if !st.make_room(conn_id, &to) {
+            return full;
         }
         let Some(target_chan) = st.alloc_even_chan(target_conn) else {
             return Err(("relay_limit", "target peer has no channel number left"));
@@ -1972,7 +2011,8 @@ where
                     }
                     addr
                 };
-                ws.max_message_size(MAX_TEXT_FRAME_BYTES)
+                ws.read_buffer_size(READ_BUFFER)
+                    .max_message_size(MAX_TEXT_FRAME_BYTES)
                     .max_frame_size(MAX_TEXT_FRAME_BYTES)
                     .on_upgrade(move |socket| handle_axum_ws(socket, hub, addr, host))
             }

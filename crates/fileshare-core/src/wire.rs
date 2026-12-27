@@ -251,10 +251,15 @@ pub enum Msg {
 pub enum Sharing {
     /// The sender: of so many who take part, you're this one, counted from 0.
     /// Each gets another piece of everything first. If it's 0 of 0, nobody needs
-    /// anything of you any more.
-    Turn { nth: u32, of: u32 },
+    /// anything of you any more. `near`: those of them to connect to.
+    Turn {
+        nth: u32,
+        of: u32,
+        near: Vec<crate::PeerId>,
+    },
     /// To each other: say what you have, now and as more comes. `new`: I wasn't
-    /// here before, so if you've asked me that, I didn't hear it.
+    /// here before, so if you've asked me that, I didn't hear it. This one's
+    /// `id` only shows that I know the common one.
     Here { new: bool },
     /// These are here. You can ask me for them.
     Has { ranges: Vec<ChunkRange> },

@@ -570,7 +570,9 @@ mod proofs {
     /// none yet, and with any number of chunks on their way.
     fn any() -> Lane {
         let (rate, chunks): (f64, u16) = (kani::any(), kani::any());
+        let recent: f64 = kani::any();
         kani::assume(rate.is_finite() && rate >= 0.0);
+        kani::assume(recent.is_finite() && recent >= 0.0);
         Lane {
             sess: 0,
             rate: kani::any::<bool>().then_some(rate),
@@ -579,6 +581,8 @@ mod proofs {
             benched: kani::any(),
             silent: false,
             was_idle: chunks == 0,
+            recent,
+            careful: kani::any(),
         }
     }
 

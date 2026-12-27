@@ -13,6 +13,8 @@
 
 use crate::commands::BackendService;
 use fileshare_core::{engine::TransferSummary, manifest::TransferId, store::Status};
+use fileshare_daemon::notify::{group_text, Note};
+use fileshare_ipc::Group;
 use std::{
     collections::HashMap,
     sync::{Arc, LazyLock, Mutex, OnceLock},
@@ -31,7 +33,8 @@ pub fn notification_id(id: &TransferId) -> i32 {
     i32::from_be_bytes([id.0[0], id.0[1], id.0[2], id.0[3]]) & i32::MAX
 }
 
-/// Which offer was last shown under a number, since the app started.
+/// Which offer, invitation or result was last shown under a number, since the
+/// app started.
 static SHOWN: LazyLock<Mutex<HashMap<i32, TransferId>>> = LazyLock::new(Default::default);
 
 /// Which of those `waiting` for an answer the notification with this number
@@ -92,6 +95,26 @@ pub fn show(app: &AppHandle, t: &TransferSummary) {
     }
 }
 
+/// A notification without buttons, in the place of what was last shown under
+/// its id. A tap opens what it's about.
+pub fn tell(app: &AppHandle, Note { id, title, body }: Note) {
+    let number = notification_id(&id);
+    SHOWN.lock().unwrap().insert(number, id);
+    let show = app.notification().builder().id(number);
+    if let Err(e) = show.title(title).body(body).show() {
+        tracing::warn!("cannot show a notification: {e}");
+    }
+}
+
+/// The user is asked to be in a group. What to [`clear`] once that's answered.
+pub fn invite(app: &AppHandle, g: &Group) -> Option<TransferId> {
+    let id = g.to.strip_prefix(Group::SCHEME)?.split('/').next()?;
+    let id = id.parse().ok()?;
+    let (title, body) = group_text(g);
+    tell(app, Note { id, title, body });
+    Some(id)
+}
+
 /// The offer was answered (here or in the app): its notification goes.
 pub fn clear(app: &AppHandle, id: &TransferId) {
     let number = notification_id(id);
@@ -113,31 +136,36 @@ pub fn answer(notification: Option<i32>, action: &str) {
     };
     let action = action.to_owned();
     tauri::async_runtime::spawn(async move {
-        let offer = match notification {
+        let (offer, shown) = match notification {
             Some(number) => {
                 let all = service.list_transfers().await.unwrap_or_default();
                 let waiting = all.iter().filter(|t| t.status == Status::AwaitingDecision);
                 let shown = SHOWN.lock().unwrap().get(&number).copied();
-                offer_of(number, shown, waiting.map(|t| t.id))
+                (offer_of(number, shown, waiting.map(|t| t.id)), shown)
             }
-            None => None,
+            None => (None, None),
+        };
+        let failed = |id, title: &str, why: Result<_, String>| {
+            if let Err(body) = why {
+                tracing::warn!(%id, "{title}: {body}");
+                let title = title.into();
+                tell(&app, Note { id, title, body });
+            }
         };
         match (action.as_str(), offer) {
             ("accept", Some(id)) => {
-                if let Err(e) = service.accept_transfer(id.to_string(), None, None).await {
-                    tracing::warn!(%id, "accepting from the notification failed: {e}");
-                }
+                let done = service.accept_transfer(id.to_string(), None, None).await;
+                failed(id, "The files can't be received", done.map(drop));
             }
             ("decline", Some(id)) => {
-                if let Err(e) = service.reject_transfer(id.to_string(), None).await {
-                    tracing::warn!(%id, "declining from the notification failed: {e}");
-                }
+                let done = service.reject_transfer(id.to_string(), None).await;
+                failed(id, "The files can't be declined", done.map(drop));
             }
             ("dismiss", _) => {}
             // A tap, or a button on an offer that's gone: show the app.
             (_, offer) => {
                 crate::focus_main_window(&app);
-                if let Some(id) = offer {
+                if let Some(id) = offer.or(shown) {
                     let _ = app.emit(OPEN_EVENT, id.to_string());
                 }
             }

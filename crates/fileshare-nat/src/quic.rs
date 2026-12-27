@@ -479,7 +479,7 @@ fn make_link(
         }),
         info: LinkInfo {
             transport: transport.into(),
-            remote: remote.to_string(),
+            remote: format!("quic://{remote}"),
             relayed,
             via,
         },

@@ -16,6 +16,8 @@ use crate::wire::Sharing;
 /// So many chunks that follow each other are one piece: about 1 MiB. In tests
 /// each chunk is one, or it'd take too many for all that can happen.
 const PIECE: u64 = if cfg!(test) { 1 } else { 16 };
+/// How large such a piece is, give or take.
+const LARGE: u64 = (PIECE * 64) << 10;
 /// To how many of the others a device connects by itself. Each has others, so
 /// everything gets to everyone.
 const NEAR: usize = 8;
@@ -47,9 +49,13 @@ pub(super) struct Swarm {
     turn: Option<(u32, u32)>,
     /// How far it got with what to ask the sender for: see [`takes`].
     round: u8,
+    /// Those to connect to, of those who take part, as the sender said.
+    near: Vec<PeerId>,
     others: HashMap<PeerId, Other>,
     /// Where each file's chunks begin in what the others have, and the end.
     base: Vec<u64>,
+    /// With which piece each file begins.
+    pieces: Vec<u64>,
     /// Files whose chunks one of the others lists, while the sender is away.
     lists: HashMap<u32, PeerId>,
     /// Whether the others know that this device takes part.
@@ -92,6 +98,27 @@ impl Other {
     fn is_dry(&self, now: Instant) -> bool {
         self.dry.is_some_and(|at| at > now)
     }
+}
+
+/// What someone says who takes part in this, so that nobody else hears what it's
+/// called, and could ask for it: only those who were sent it too know that.
+pub(super) fn greeting(id: &TransferId, from: &PeerId, to: &PeerId) -> TransferId {
+    let mut h = blake3::Hasher::new_derive_key("fileshare v2 share here");
+    h.update(&id.0).update(&from.0).update(&to.0);
+    TransferId(h.finalize().as_bytes()[..16].try_into().unwrap())
+}
+
+/// Which of `n` in a row the one `at` this place connects to: if there are many,
+/// some on both sides, each further away than the last.
+fn near(at: usize, n: usize) -> Vec<usize> {
+    if n <= NEAR + 1 {
+        return (1..n).map(|by| (at + by) % n).collect();
+    }
+    let steps = (0..NEAR / 2).map(|i| 1usize << i);
+    let mut all: Vec<_> = steps.flat_map(|by| [by % n, n - by % n]).collect();
+    all.sort_unstable();
+    all.dedup();
+    all.into_iter().map(|by| (at + by) % n).collect()
 }
 
 /// When it's this one's turn to be asked for: first those that are all one's
@@ -181,7 +208,7 @@ impl Choice<'_> {
         let comes = |o: &&Other| o.asked.iter().any(|a| a.get(at)) && !o.has.get(at);
         let asked = asked.iter().any(comes);
         let (rank, round) = (
-            rank(at / PIECE, s.turn()),
+            rank(s.pieces[file as usize] + index / PIECE, s.turn()),
             other.map_or(s.round, |o| o.round),
         );
         takes(other.is_none(), round, rank, have, asked)
@@ -219,25 +246,29 @@ impl Swarm {
             at
         });
         let base = [0].into_iter().chain(ends).collect();
-        Some(Box::new(Self::of(id, me, with, base)))
-    }
-
-    fn of(id: TransferId, me: PeerId, with: Vec<PeerId>, base: Vec<u64>) -> Self {
-        Self {
+        let mut size = 0;
+        let pieces = m.files.iter().map(|f| {
+            size += f.size;
+            (size - f.size) / LARGE
+        });
+        let pieces = pieces.collect();
+        Some(Box::new(Self {
             id,
             me,
             with,
             turn: None,
             round: 0,
+            near: Vec::new(),
             others: HashMap::new(),
             base,
+            pieces,
             lists: HashMap::new(),
             here: false,
             looked: Instant::now(),
             told: 0,
             got: 0,
             given: 0,
-        }
+        }))
     }
 
     /// Until the sender has said who takes part, that's everyone.
@@ -266,22 +297,14 @@ impl Swarm {
         self.others.keys()
     }
 
-    /// Those to connect to: if there are many, some on both sides, each further
-    /// away than the last.
-    fn near(&self) -> Vec<PeerId> {
-        let n = self.with.len();
-        let Ok(at) = self.with.binary_search(&self.me) else {
-            return Vec::new();
-        };
-        let away = |by: usize| self.with[(at + by) % n];
-        if n <= NEAR + 1 {
-            return (1..n).map(away).collect();
-        }
-        let steps = (0..NEAR / 2).map(|i| 1usize << i);
-        let mut all: Vec<_> = steps.flat_map(|by| [by % n, n - by % n]).collect();
-        all.sort_unstable();
-        all.dedup();
-        all.into_iter().map(away).collect()
+    /// Those to connect to. The sender knows who's there: if they're away, it may
+    /// be others too.
+    fn near(&self, alone: bool) -> Vec<PeerId> {
+        let some = self.with.binary_search(&self.me).ok();
+        let some = some.filter(|_| alone || self.near.is_empty());
+        let some = some.map_or(Vec::new(), |at| near(at, self.with.len()));
+        let some = some.into_iter().map(|n| self.with[n]);
+        self.near.iter().copied().chain(some).collect()
     }
 
     /// What to ask one of them for, or the sender. `alone`: they're away.
@@ -380,13 +403,76 @@ impl Shared {
 
 /// What's all here of a transfer that's over, for the others.
 pub(super) struct Keeps {
+    /// What it's called among them, and those of them who are there.
+    id: TransferId,
+    others: HashSet<PeerId>,
     /// The transfer, as its user knows it, and as the sender does.
     shown: TransferId,
     own: TransferId,
     sender: PeerId,
-    files: Vec<(Option<PathBuf>, Option<Arc<Chunks>>)>,
+    files: Vec<Kept>,
     has: Vec<Vec<ChunkRange>>,
     until: Instant,
+    /// Also over a metered connection. If not: whether it waits for another.
+    metered: bool,
+    held: bool,
+}
+
+/// A file of it.
+struct Kept {
+    at: Option<PathBuf>,
+    chunks: Option<Arc<Chunks>>,
+    worth: bool,
+}
+
+/// Where one of the others can have something from.
+enum Of<'a> {
+    Kept(&'a Keeps),
+    Going(&'a Transfer),
+}
+
+impl<'a> Of<'a> {
+    fn list(&self, f: usize) -> Option<&'a Arc<Chunks>> {
+        match self {
+            Self::Kept(k) => k.files.get(f)?.chunks.as_ref(),
+            Self::Going(t) => t.chunks.get(f)?.as_ref(),
+        }
+    }
+
+    /// If it's here.
+    fn chunk(&self, file: u32, index: u64) -> Option<(u64, u32, Hash)> {
+        let here = match self {
+            Self::Kept(_) => true,
+            Self::Going(t) => t.is_here(file, index),
+        };
+        self.list(file as usize).filter(|_| here)?.get(index)
+    }
+
+    fn gives(&self, req: &ServeReq) -> Option<Gives> {
+        let (from, len, hash) = self.chunk(req.file, req.index)?;
+        let at = match self {
+            Self::Kept(k) => {
+                let at = k.files[req.file as usize].at.iter();
+                at.map(|at| (at.clone(), from)).collect()
+            }
+            Self::Going(t) => t.stored(req.file, req.index),
+        };
+        let worth = self.worth(req.file as usize);
+        Some(Gives {
+            at,
+            len,
+            hash,
+            worth,
+        })
+    }
+
+    /// Whether it's likely to get smaller.
+    fn worth(&self, f: usize) -> bool {
+        match self {
+            Self::Kept(k) => k.files.get(f).is_some_and(|f| f.worth),
+            Self::Going(t) => t.worth_compressing(f),
+        }
+    }
 }
 
 /// Where a chunk is that was asked for.
@@ -394,6 +480,7 @@ struct Gives {
     at: Vec<(PathBuf, u64)>,
     len: u32,
     hash: Hash,
+    worth: bool,
 }
 
 impl Transfer {
@@ -440,10 +527,13 @@ impl Transfer {
         self.unlist(who);
     }
 
-    /// What they said of what files are made of doesn't count any more.
+    /// What they said of what files are made of doesn't count any more, nor does
+    /// what they're about to.
     fn unlist(&mut self, who: &PeerId) {
         let Some(s) = &mut self.swarm else { return };
         for (f, _) in s.lists.extract_if(|_, p| p == who) {
+            self.hash_inflight
+                .retain(|file, (.., size)| *file != f || *size == KEPT);
             if let Some(Some(rf)) = self.files.get_mut(f as usize) {
                 (rf.partial, rf.listed) = Default::default();
             }
@@ -461,9 +551,23 @@ impl Transfer {
         } else if let Some(o) = s.others.get_mut(who) {
             *o = Other {
                 fails: o.fails,
-                rest: o.rest,
                 ..Default::default()
             };
+        }
+    }
+
+    /// Something that was asked of them came, and was right.
+    pub(super) fn thanks(&mut self, who: &PeerId) {
+        let o = self.swarm.as_mut().and_then(|s| s.others.get_mut(who));
+        if let Some(o) = o {
+            o.fails = 0;
+        }
+    }
+
+    /// Nobody asks anyone for it any more.
+    pub(super) fn alone(&mut self) {
+        if let Some(s) = &mut self.swarm {
+            (s.others, s.lists) = Default::default();
         }
     }
 
@@ -620,15 +724,25 @@ impl Transfer {
         all
     }
 
-    fn keeps(&self) -> Keeps {
-        let files = self.rec.finished.iter().cloned();
+    fn keeps(&self, s: &Swarm) -> Keeps {
+        let files = self.rec.finished.iter().zip(&self.chunks).enumerate();
+        let files = files.map(|(f, (at, chunks))| Kept {
+            at: at.clone(),
+            chunks: chunks.clone(),
+            worth: self.worth_compressing(f),
+        });
+        let others = s.others.iter().filter(|(_, o)| o.here);
         Keeps {
+            id: s.id,
+            others: others.map(|(p, _)| *p).collect(),
             shown: self.shown(),
             own: self.rec.id,
             sender: self.rec.peer,
-            files: files.zip(self.chunks.iter().cloned()).collect(),
-            has: self.swarm.iter().flat_map(|s| self.has(s)).collect(),
+            files: files.collect(),
+            has: self.has(s),
             until: Instant::now() + KEEP,
+            metered: self.rec.allow_metered,
+            held: false,
         }
     }
 }
@@ -637,7 +751,7 @@ impl State {
     /// What one of the others has. Whether that's something to ask them for now:
     /// with enough on its way that can wait.
     fn others_have(&mut self, own: &TransferId, ctx: &SessCtx, ranges: &[ChunkRange]) -> bool {
-        let Some(t) = self.transfers.get_mut(own) else {
+        let Some(t) = self.transfers.get_mut(own).filter(|t| !t.is_over()) else {
             return false;
         };
         let end = |r: &ChunkRange| r.start.saturating_add(r.count.into());
@@ -655,7 +769,8 @@ impl State {
     }
 
     fn others_asked(&mut self, own: &TransferId, who: &PeerId, ranges: &[ChunkRange]) {
-        let s = self.transfers.get_mut(own).and_then(|t| t.swarm.as_mut());
+        let t = self.transfers.get_mut(own).filter(|t| !t.is_over());
+        let s = t.and_then(|t| t.swarm.as_mut());
         if let Some((s, o)) = s.and_then(|s| Some((&s.base, s.others.get_mut(who)?))) {
             note(&mut o.asked[0], s, ranges);
         }
@@ -667,15 +782,15 @@ impl State {
         let Some(t) = t.filter(|t| t.rec.role == Role::Receiver) else {
             return;
         };
-        let (keeps, chunks) = (t.keeps(), &t.chunks);
-        let last = t.unreported.clone();
-        let Some(s) = t.swarm.as_mut().filter(|s| s.with.len() > 1) else {
+        let keeps = t.swarm.as_ref().filter(|s| s.with.len() > 1);
+        let Some(keeps) = keeps.map(|s| t.keeps(s)) else {
             return;
         };
+        let (chunks, last) = (&t.chunks, t.unreported.clone());
+        let s = t.swarm.as_mut().unwrap();
         // They needn't know that anything changed.
         let here = std::mem::replace(&mut s.here, false);
-        let who = s.others.iter().filter(|(_, o)| here && o.here);
-        let who: Vec<_> = who.map(|(p, _)| *p).collect();
+        let who: Vec<_> = keeps.others.iter().filter(|_| here).copied().collect();
         let (id, last) = (s.id, s.ranges(last, |f| Some(chunks[f].as_ref()?.count())));
         self.keeps.insert(id, keeps);
         for p in who {
@@ -697,11 +812,16 @@ impl State {
         }
     }
 
-    /// Which of so many they are, unless they know.
-    fn say_turn(&mut self, who: &PeerId, id: TransferId, (nth, of): (u32, u32)) {
-        let s = self.transfers.get_mut(&id).and_then(|t| t.swarm.as_mut());
-        if s.is_some_and(|s| s.turn.replace((nth, of)) != Some((nth, of))) {
-            let what = Sharing::Turn { nth, of };
+    /// Which of so many they are, and whom to connect to, unless they know.
+    fn say_turn(&mut self, who: &PeerId, id: TransferId, (nth, of): (u32, u32), near: Vec<PeerId>) {
+        let t = self.transfers.get_mut(&id);
+        let Some(s) = t.and_then(|t| t.swarm.as_mut()) else {
+            return;
+        };
+        let new = s.turn.replace((nth, of)) != Some((nth, of)) || s.near != near;
+        if new {
+            s.near = near.clone();
+            let what = Sharing::Turn { nth, of, near };
             self.say_to(who, Msg::Shares { id, what });
         }
     }
@@ -711,10 +831,12 @@ impl Node {
     /// The transfer that `peer` may speak of with this id, as one of the others
     /// who are sent the same: both have agreed to that, with the sender.
     pub(super) fn shared(&self, st: &State, peer: &PeerId, id: &TransferId) -> Option<TransferId> {
-        let own = st.transfers.shared(id)?;
-        let t = st.transfers.get(&own)?;
-        let one = t.swarm.as_ref()?.with.contains(peer);
-        (one && self.agreed(&t.rec.peer, peer)).then_some(own)
+        let theirs = |t: &&Transfer| t.swarm.as_ref().is_some_and(|s| s.with.contains(peer));
+        let all = st.transfers.shared(id).filter(theirs);
+        // Someone else may have sent the same, or the sender did it again.
+        let going = |t: &&Transfer| (t.gives(), t.rec.created_at, t.rec.id);
+        let all = all.filter(|t| self.agreed(&t.rec.peer, peer));
+        all.max_by_key(going).map(|t| t.rec.id)
     }
 
     /// Whether this device takes from `other` what `sender` sends, and gives.
@@ -723,21 +845,30 @@ impl Node {
         *other != me && self.inner.policy.share(&[&me, sender, other])
     }
 
-    /// Where a chunk is that one of the others asks for.
-    fn gives(&self, st: &State, peer: &PeerId, req: &ServeReq) -> Option<Gives> {
-        let (id, f) = (&req.id, req.file as usize);
+    /// What one of the others may ask for.
+    fn of<'a>(&self, st: &'a State, peer: &PeerId, id: &TransferId) -> Option<Of<'a>> {
         if let Some(k) = st.keeps.get(id) {
-            let (at, chunks) = k.files.get(f).filter(|_| self.agreed(&k.sender, peer))?;
-            let (from, len, hash) = chunks.as_ref()?.get(req.index)?;
-            let at = at.iter().map(|at| (at.clone(), from)).collect();
-            return Some(Gives { at, len, hash });
+            return (!k.held && self.agreed(&k.sender, peer)).then_some(Of::Kept(k));
         }
-        let own = self.shared(st, peer, id)?;
-        let t = st.transfers.get(&own).filter(|t| t.gives())?;
-        let here = t.is_here(req.file, req.index);
-        let (_, len, hash) = t.chunk(f, req.index).filter(|_| here)?;
-        let at = t.stored(req.file, req.index);
-        Some(Gives { at, len, hash })
+        let t = st.transfers.get(&self.shared(st, peer, id)?)?;
+        t.gives().then_some(Of::Going(t))
+    }
+
+    /// How long the chunks are that one of the others asks for, and whether
+    /// they're likely to get smaller. 0: it isn't here.
+    pub(super) fn sizes_shared(
+        &self,
+        st: &State,
+        peer: &PeerId,
+        all: &[ServeReq],
+    ) -> Vec<(usize, bool)> {
+        let of = all.first().and_then(|req| self.of(st, peer, &req.id));
+        let Some(of) = of else { return Vec::new() };
+        let size = |req: &ServeReq| {
+            let len = of.chunk(req.file, req.index).map_or(0, |c| c.1);
+            (len as usize, of.worth(req.file as usize))
+        };
+        all.iter().map(size).collect()
     }
 
     /// The same, if that's how it was meant.
@@ -783,19 +914,7 @@ impl Node {
         some: impl Fn(usize) -> std::ops::Range<usize>,
     ) -> Option<Vec<(u32, Hash)>> {
         let st = self.inner.st.lock().unwrap();
-        let f = file as usize;
-        let chunks = match st.keeps.get(&id) {
-            Some(k) => {
-                let agreed = self.agreed(&k.sender, &ctx.peer);
-                k.files.get(f).filter(|_| agreed).map(|(_, chunks)| chunks)
-            }
-            None => {
-                let own = self.shared(&st, &ctx.peer, &id)?;
-                let t = st.transfers.get(&own).filter(|t| t.gives())?;
-                t.chunks.get(f)
-            }
-        };
-        let list = chunks?.as_ref()?.list();
+        let list = self.of(&st, &ctx.peer, &id)?.list(file as usize)?.list();
         Some(list[some(list.len())].to_vec())
     }
 
@@ -806,12 +925,10 @@ impl Node {
         peer: PeerId,
         req: &ServeReq,
     ) -> std::result::Result<Option<(Vec<u8>, String, bool)>, Msg> {
-        let st = self.inner.st.lock().unwrap();
-        let gives = self.gives(&st, &peer, req);
-        let own = st.transfers.shared(&req.id);
-        let t = own.and_then(|own| st.transfers.get(&own));
-        let worth = t.is_some_and(|t| t.worth_compressing(req.file as usize));
-        drop(st);
+        let gives = {
+            let st = self.inner.st.lock().unwrap();
+            self.of(&st, &peer, &req.id).and_then(|of| of.gives(req))
+        };
         let lost = |reason: &str| Msg::FileFailed {
             id: req.id,
             file: req.file,
@@ -824,20 +941,20 @@ impl Node {
             (manifest::chunk_hash(&buf) == gives.hash).then_some(buf)
         });
         let read = read.next().ok_or_else(|| lost("It isn't what it was."))?;
-        Ok(Some((read, String::new(), worth)))
+        Ok(Some((read, String::new(), gives.worth)))
     }
 
     /// It's about something several are sent.
     pub(super) fn is_shared(&self, id: &TransferId) -> bool {
         let st = self.inner.st.lock().unwrap();
-        st.transfers.shared(id).is_some() || st.keeps.contains_key(id)
+        st.transfers.shared(id).next().is_some() || st.keeps.contains_key(id)
     }
 
     pub(super) fn on_shares(&self, ctx: &SessCtx, id: TransferId, what: Sharing) {
         let mut guard = self.inner.st.lock().unwrap();
         let st = &mut *guard;
-        let (nth, of) = match what {
-            Sharing::Turn { nth, of } => (nth, of),
+        let (nth, of, near) = match what {
+            Sharing::Turn { nth, of, near } => (nth, of, near),
             Sharing::Here { new } => return self.on_here(ctx, st, id, new),
             Sharing::Has { ranges } => {
                 let own = self.shared(st, &ctx.peer, &id);
@@ -869,23 +986,29 @@ impl Node {
             if nth < of && s.turn.replace((nth, of)) != Some((nth, of)) {
                 s.round = 0;
             }
+            let theirs = near.into_iter().take(NEAR);
+            s.near = theirs.filter(|p| s.with.contains(p)).collect();
         }
     }
 
     /// One of the others takes part, and asks what's here.
-    fn on_here(&self, ctx: &SessCtx, st: &mut State, id: TransferId, new: bool) {
-        if let Some(k) = st.keeps.get(&id) {
+    fn on_here(&self, ctx: &SessCtx, st: &mut State, said: TransferId, new: bool) {
+        let me = self.peer_id();
+        let is = |id: &TransferId| greeting(id, &ctx.peer, &me) == said;
+        if let Some(k) = st.keeps.values_mut().find(|k| is(&k.id)) {
             if self.agreed(&k.sender, &ctx.peer) {
-                for ranges in k.has.clone() {
-                    let what = Sharing::Has { ranges };
+                k.others.insert(ctx.peer);
+                for ranges in k.has.iter().filter(|_| !k.held).cloned() {
+                    let (id, what) = (k.id, Sharing::Has { ranges });
                     ctx.ctl.reply(Msg::Shares { id, what });
                 }
             }
             return;
         }
-        let Some(own) = self.shared(st, &ctx.peer, &id) else {
-            return;
-        };
+        let ids = st.transfers.going().filter_map(|t| t.swarm.as_ref());
+        let id = { ids }.map(|s| s.id).find(is);
+        let own = id.and_then(|id| Some((id, self.shared(st, &ctx.peer, &id)?)));
+        let Some((id, own)) = own else { return };
         let t = st.transfers.get_mut(&own).filter(|t| t.gives());
         let Some(t) = t else { return };
         for ranges in t.has(t.swarm.as_ref().unwrap()) {
@@ -895,7 +1018,7 @@ impl Node {
         let s = t.swarm.as_mut().unwrap();
         s.others.entry(ctx.peer).or_default().here = true;
         if new {
-            let what = Sharing::Here { new: false };
+            let (id, what) = (greeting(&id, &me, &ctx.peer), Sharing::Here { new: false });
             ctx.ctl.reply(Msg::Shares { id, what });
         }
     }
@@ -944,8 +1067,9 @@ impl Node {
                 // They may not have heard it.
                 s.turn = None;
             } else if s.here && theirs && self.agreed(&t.rec.peer, &ctx.peer) {
+                let id = greeting(&s.id, &self.peer_id(), &ctx.peer);
                 let what = Sharing::Here { new: false };
-                say.push(Msg::Shares { id: s.id, what });
+                say.push(Msg::Shares { id, what });
             }
         }
         say.into_iter().for_each(|m| ctx.ctl.send(m));
@@ -960,7 +1084,25 @@ impl Node {
         now: Instant,
     ) -> (Vec<PeerId>, Vec<TransferId>) {
         st.keeps.retain(|_, k| k.until > now);
+        let (me, holding) = (self.peer_id(), self.inner.policy.holding());
         let (mut say, mut wanted, mut changed) = (Vec::new(), Vec::new(), Vec::new());
+        for (id, k) in &mut st.keeps {
+            let held = holding && !k.metered;
+            if held == std::mem::replace(&mut k.held, held) {
+                continue;
+            }
+            let what: Vec<_> = match held {
+                true => vec![Sharing::Gone],
+                false => {
+                    let has = k.has.iter().cloned();
+                    has.map(|ranges| Sharing::Has { ranges }).collect()
+                }
+            };
+            for p in &k.others {
+                let all = what.iter().cloned();
+                say.extend(all.map(|what| (*p, Msg::Shares { id: *id, what })));
+            }
+        }
         let mut sends: HashMap<TransferId, Sends> = HashMap::new();
         for t in st.transfers.going_mut() {
             let (peer, own, gives) = (t.rec.peer, t.rec.id, t.gives());
@@ -982,17 +1124,18 @@ impl Node {
             }
             let agreed = |p: &&PeerId| self.agreed(&peer, p);
             if gives {
-                wanted.extend(s.near().iter().filter(agreed));
+                let alone = st.sessions.get(&peer).is_none_or(|all| all.is_empty());
+                wanted.extend(s.near(alone).iter().filter(agreed));
             }
             if gives != std::mem::replace(&mut s.here, gives) {
-                let what = match gives {
-                    true => Sharing::Here { new: true },
-                    false => Sharing::Gone,
-                };
                 let all = s.with.iter().filter(agreed);
-                say.extend(all.map(|p| {
-                    let what = what.clone();
-                    (*p, Msg::Shares { id: s.id, what })
+                say.extend(all.filter_map(|p| {
+                    let (id, what) = match gives {
+                        true => (greeting(&s.id, &me, p), Sharing::Here { new: true }),
+                        // Whoever else is there doesn't know of it.
+                        false => (s.id, s.others.get(p)?.here.then_some(Sharing::Gone)?),
+                    };
+                    Some((*p, Msg::Shares { id, what }))
                 }));
             }
             s.look(now);
@@ -1016,9 +1159,10 @@ impl Node {
         }
         for (swarm, mut all) in sends {
             all.to.sort_unstable();
-            let of = all.to.len() as u32;
-            for (nth, (who, id)) in (0..).zip(all.to) {
-                st.say_turn(&who, id, (nth, of));
+            let of = all.to.len();
+            for (nth, (who, id)) in all.to.iter().enumerate() {
+                let near = near(nth, of).into_iter().map(|n| all.to[n].0);
+                st.say_turn(who, *id, (nth as u32, of as u32), near.collect());
             }
             let share = |p: &Prep| p.pending.share.as_ref().map(|s| s.id);
             let mut coming = st.preparing.values().filter(|p| p.is_coming());
@@ -1027,7 +1171,7 @@ impl Node {
                 let ours = st.transfers.values().filter(ours);
                 let ours: Vec<_> = ours.map(|t| (t.rec.peer, t.rec.id)).collect();
                 for (who, id) in ours {
-                    st.say_turn(&who, id, (0, 0));
+                    st.say_turn(&who, id, (0, 0), Vec::new());
                 }
             }
         }
@@ -1045,8 +1189,9 @@ impl Node {
             };
             // Said once more, to those who may only now.
             s.here = false;
-            let no = s.with.iter().filter(|p| !self.agreed(&sender, p));
-            gone.extend(no.map(|p| (own, s.id, *p)));
+            let there = s.others.iter().filter(|(_, o)| o.here);
+            let no = there.filter(|(p, _)| !self.agreed(&sender, p));
+            gone.extend(no.map(|(p, _)| (own, s.id, *p)));
         }
         for (own, id, p) in gone {
             let what = Sharing::Gone;
@@ -1083,8 +1228,10 @@ impl Swarm {
             id: _,
             me: _,
             base: _,
+            pieces: _,
             with,
             turn,
+            near,
             round,
             others,
             lists,
@@ -1097,7 +1244,7 @@ impl Swarm {
         } = self;
         let now = Instant::now();
         let mut out = format!(
-            " swarm {with:?} {turn:?} {round} here {here} {} told {told} lists {:?}",
+            " swarm {with:?} {turn:?} {near:?} {round} here {here} {} told {told} lists {:?}",
             now.duration_since(*looked) >= SOON,
             BTreeMap::from_iter(lists),
         );
@@ -1129,12 +1276,25 @@ impl Swarm {
 impl Keeps {
     /// The same, but for which transfer it is.
     pub fn words(&self) -> String {
-        let left = self.until.saturating_duration_since(Instant::now());
-        let there = self.files.iter().map(|(at, _)| at.is_some());
+        let Self {
+            id: _,
+            shown: _,
+            own: _,
+            sender: _,
+            has: _,
+            metered: _,
+            others,
+            files,
+            until,
+            held,
+        } = self;
+        let left = until.saturating_duration_since(Instant::now());
+        let there = files.iter().map(|f| f.at.is_some());
         format!(
-            " keeps {:?} {:?}",
+            " keeps {:?} {:?} {:?} held {held}",
             there.collect::<Vec<_>>(),
-            left.as_secs() / 3600
+            left.as_secs() / 3600,
+            std::collections::BTreeSet::from_iter(others),
         )
     }
 }
@@ -1162,22 +1322,16 @@ mod tests {
     /// What one has gets to everyone over the connections each makes by itself.
     #[test]
     fn everyone_is_reached() {
-        for n in 2..=70u8 {
-            let id = |i: u8| Identity::from_seed([i; 32]).peer_id();
-            let mut with: Vec<_> = (0..n).map(id).collect();
-            with.sort_unstable();
-            let near =
-                |me: PeerId| Swarm::of(TransferId([0; 16]), me, with.clone(), Vec::new()).near();
-            let (mut there, mut steps) = (HashSet::from([with[0]]), 0);
-            while there.len() < n as usize {
+        for n in 2..=200 {
+            let near = |at| near(at, n);
+            let (mut there, mut steps) = (HashSet::from([0]), 0);
+            while there.len() < n {
                 let next: Vec<_> = there.iter().flat_map(|p| near(*p)).collect();
                 there.extend(next);
                 steps += 1;
-                assert!(steps <= 6, "{n}: {} after {steps}", there.len());
+                assert!(steps <= 4 + n / 16, "{n}: {} after {steps}", there.len());
             }
-            assert!(with
-                .iter()
-                .all(|p| near(*p).len() <= NEAR && !near(*p).contains(p)));
+            assert!((0..n).all(|p| near(p).len() <= NEAR && !near(p).contains(&p)));
         }
     }
 }

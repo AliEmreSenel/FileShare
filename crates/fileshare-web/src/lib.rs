@@ -12,6 +12,7 @@ mod socket;
 use fileshare_app::{App, BackendMode};
 use fileshare_core::engine::Event;
 use fileshare_daemon::{config::DaemonConfig, notify, DaemonOptions};
+use fileshare_ipc::Group;
 use host::Out;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -109,6 +110,14 @@ async fn up(around: Around) -> Result<(), Box<dyn std::error::Error + Send + Syn
                     Err(e) => tracing::warn!("asking for the transfers: {e}"),
                 }
             }
+            if matches!(event, Event::Missed | Event::GroupsChanged) {
+                let all = Group::all(&**app.backend()).await.unwrap_or_default();
+                let asked = news.asked(&all).into_iter();
+                for g in asked.filter(|_| app.should_notify_offer()) {
+                    let id = g.to.trim_start_matches(Group::SCHEME);
+                    tell_host(id, notify::group_text(g));
+                }
+            }
             tell_user(app, &mut news, &event);
             let event = serde_json::to_vec(&event).unwrap_or_default();
             host::tell(Out::Event, 0, &event);
@@ -125,22 +134,26 @@ async fn up(around: Around) -> Result<(), Box<dyn std::error::Error + Send + Syn
 
 /// Offers, results and what waits, for the page to show as notifications.
 fn tell_user(app: &App, news: &mut notify::News, event: &Event) {
-    let (transfer, text) = match event {
+    match event {
         Event::OfferReceived { transfer } => {
             news.of(transfer);
-            let offer = || notify::offer_text(transfer);
-            (transfer, app.should_notify_offer().then(offer))
+            if app.should_notify_offer() {
+                tell_host(transfer.id, notify::offer_text(transfer));
+            }
         }
         Event::TransferUpdated { transfer } => {
             let news = news.of(transfer);
-            (transfer, news.filter(|_| app.should_notify_completion()))
+            if let Some(n) = news.filter(|_| app.should_notify_completion()) {
+                tell_host(n.id, (n.title, n.body));
+            }
         }
-        _ => return,
-    };
-    if let Some((title, body)) = text {
-        let note = json!({ "id": transfer.id, "title": title, "body": body });
-        host::tell(Out::Notify, 0, note.to_string().as_bytes());
+        _ => {}
     }
+}
+
+fn tell_host(id: impl std::fmt::Display, (title, body): (String, String)) {
+    let note = json!({ "id": id.to_string(), "title": title, "body": body });
+    host::tell(Out::Notify, 0, note.to_string().as_bytes());
 }
 
 /// The page asks for something, by name.

@@ -24,11 +24,14 @@ use libp2p::{
     },
     multiaddr::Protocol,
     noise,
-    swarm::{NetworkBehaviour, SwarmEvent},
+    swarm::{dial_opts::DialOpts, NetworkBehaviour, SwarmEvent},
     tcp, yamux, Multiaddr, PeerId as Libp2pPeerId, StreamProtocol, Swarm, SwarmBuilder,
 };
 use std::{collections::HashMap, num::NonZeroUsize, time::Duration};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    time::Instant,
+};
 
 /// Bounded command channel capacity to the swarm task.
 const CMD_CHANNEL_CAP: usize = 64;
@@ -83,7 +86,12 @@ pub struct KadSwarmInfo {
     pub listen_addrs: Vec<Multiaddr>,
 }
 
+/// How long to look for a record, and for a newer one once there's one.
+const LOOK_FOR: Duration = Duration::from_secs(30);
+const NEWER: Duration = Duration::from_secs(2);
+
 struct PendingGet {
+    until: Instant,
     expected_peer: PeerId,
     records: Vec<SignedPeerRecord>,
     reply: oneshot::Sender<Result<Vec<SignedPeerRecord>>>,
@@ -291,8 +299,22 @@ async fn run_swarm_task(
     let mut listen_addrs: Vec<Multiaddr> = Vec::new();
 
     loop {
+        let next = pending_gets.values().map(|get| get.until).min();
+        let next = next.unwrap_or_else(|| Instant::now() + LOOK_FOR);
         tokio::select! {
             _ = shutdown_rx.changed() => break,
+            _ = tokio::time::sleep_until(next) => {
+                let now = Instant::now();
+                for (id, get) in pending_gets.extract_if(|_, get| get.until <= now) {
+                    if let Some(mut query) = swarm.behaviour_mut().kad.query_mut(&id) {
+                        query.finish();
+                    }
+                    let _ = get.reply.send(match get.records.is_empty() {
+                        true => Err(Error::Timeout),
+                        false => Ok(get.records),
+                    });
+                }
+            }
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
                     KadCommand::Publish { key, value, reply } => {
@@ -306,6 +328,7 @@ async fn run_swarm_task(
                         }
                         let qid = swarm.behaviour_mut().kad.get_record(key);
                         pending_gets.insert(qid, PendingGet {
+                            until: Instant::now() + LOOK_FOR,
                             expected_peer,
                             records: Vec::new(),
                             reply,
@@ -355,6 +378,13 @@ async fn run_swarm_task(
                                     Err(kad::GetClosestPeersError::Timeout { peers, .. }) => peers,
                                 };
                                 tracing::debug!(near = near.len(), ?stats, "kad: looked for nodes near the key");
+                                // Where they are is only known for as long as
+                                // that took, and some connections are closed.
+                                for p in &near {
+                                    let to = DialOpts::peer_id(p.peer_id);
+                                    let to = to.addresses(p.addrs.clone()).build();
+                                    let _ = swarm.dial(to);
+                                }
                                 let near = near.into_iter().map(|p| p.peer_id);
                                 let kad = &mut swarm.behaviour_mut().kad;
                                 let qid = kad.put_record_to(record, near, Quorum::All);
@@ -384,6 +414,8 @@ async fn run_swarm_task(
                                     ) {
                                         if !pending.records.contains(&signed) {
                                             pending.records.push(signed);
+                                            let soon = Instant::now() + NEWER;
+                                            pending.until = pending.until.min(soon);
                                         }
                                     }
                                     if step.last {

@@ -2,7 +2,7 @@
 
 use crate::open::{Opened, To};
 use crate::proto::{
-    HubFrame, HubTransportError, Pulse, MAX_RELAY_FRAME_BYTES, MAX_TEXT_FRAME_BYTES,
+    HubFrame, HubTransportError, Pulse, MAX_RELAY_FRAME_BYTES, MAX_TEXT_FRAME_BYTES, READ_BUFFER,
 };
 use crate::server::Hub;
 use fileshare_core::{
@@ -474,6 +474,7 @@ pub async fn serve_tls_ws_listener(
             let max_frame = MAX_TEXT_FRAME_BYTES.max(MAX_RELAY_FRAME_BYTES);
             ws_cfg.max_message_size = Some(max_frame);
             ws_cfg.max_frame_size = Some(max_frame);
+            ws_cfg.read_buffer_size = READ_BUFFER;
             let upgraded = tokio::time::timeout(
                 Duration::from_secs(10),
                 accept_hdr_async_with_config(
@@ -782,7 +783,7 @@ pub(crate) async fn connect_quic(to: To<'_>) -> Result<Opened> {
         _ => "fileshare.invalid".to_string(),
     };
 
-    let connect = |target: SocketAddr| {
+    let connect = |target: SocketAddr, _| {
         let sni = &sni;
         async move {
             let mut endpoint = match to.from {

@@ -10,7 +10,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Gauge, List, ListItem, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap},
     Frame,
 };
 
@@ -105,6 +105,12 @@ fn render_body(frame: &mut Frame, app: &App, area: Rect) {
     render_transfers(frame, app, cols[1]);
 }
 
+/// The row with the cursor is always there to see.
+fn render_list(frame: &mut Frame, items: Vec<ListItem>, block: Block, at: usize, area: Rect) {
+    let mut at = ListState::default().with_selected(Some(at));
+    frame.render_stateful_widget(List::new(items).block(block), area, &mut at);
+}
+
 fn render_devices(frame: &mut Frame, app: &App, area: Rect) {
     let focused = app.focus == Pane::Devices;
     let border_style = if focused {
@@ -148,6 +154,7 @@ fn render_devices(frame: &mut Frame, app: &App, area: Rect) {
                     Span::raw("")
                 };
                 let kind = match d.kind {
+                    _ if d.blocked => " [Blocked]",
                     DeviceRowKind::Nearby => " [Nearby]",
                     DeviceRowKind::Group { .. } => " [Group]",
                     DeviceRowKind::Contact => "",
@@ -187,7 +194,7 @@ fn render_devices(frame: &mut Frame, app: &App, area: Rect) {
         .borders(Borders::ALL)
         .border_style(border_style)
         .title(format!("Devices / Contacts ({})", devices.len()));
-    frame.render_widget(List::new(items).block(block), area);
+    render_list(frame, items, block, app.device_idx, area);
 }
 
 fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
@@ -302,11 +309,15 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
             .collect()
     };
 
+    let asks = match app.offers().count() {
+        0 => String::new(),
+        n => format!(" · {n} to answer: [o]"),
+    };
     let list_block = Block::default()
         .borders(Borders::ALL)
         .border_style(border_style)
-        .title(format!("Transfers ({})", app.transfers.len()));
-    frame.render_widget(List::new(items).block(list_block), chunks[0]);
+        .title(format!("Transfers ({}){asks}", app.transfers.len()));
+    render_list(frame, items, list_block, app.transfer_idx, chunks[0]);
 
     // Selected transfer inspector
     let detail_block = Block::default()
@@ -395,7 +406,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn footer_keys() -> &'static str {
-    "[Tab] Switch pane  [s] Send  [c] Code/QR  [L] Relays  [I] Identities  [a] Accept  [x] Reject  [p] Pause  [u] Resume  [r] Retry  [K] Cancel  [?] Help  [q] Quit"
+    "[Tab] Switch pane  [s] Send  [c] Code/QR  [L] Relays  [I] Identities  [o] Look at an offer  [x] Reject  [p] Pause  [u] Resume  [r] Retry  [K] Cancel  [?] Help  [q] Quit"
 }
 
 fn render_offer_modal(frame: &mut Frame, m: &OfferModalState) {
@@ -524,7 +535,7 @@ fn render_offer_modal(frame: &mut Frame, m: &OfferModalState) {
     let files_block = Block::default()
         .borders(Borders::ALL)
         .title("Files to Receive");
-    frame.render_widget(List::new(items).block(files_block), parts[2]);
+    render_list(frame, items, files_block, m.cursor, parts[2]);
 
     frame.render_widget(
         Paragraph::new("[Space] Toggle file  [A] All  [N] None  [d] Edit destination  [Enter/y] Accept  [x/n] Reject  [Esc] Close")
@@ -626,19 +637,15 @@ fn render_send_modal(frame: &mut Frame, app: &App, s: &SendFlowState) {
             item
         })
         .collect();
-    frame.render_widget(
-        List::new(file_items).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(if s.step == SendStep::PickFiles {
-                    Style::default().fg(Color::Cyan)
-                } else {
-                    Style::default().fg(Color::DarkGray)
-                })
-                .title("Browse Files ([Space] toggle, [Enter] open/next)"),
-        ),
-        cols[0],
-    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(if s.step == SendStep::PickFiles {
+            Style::default().fg(Color::Cyan)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        })
+        .title("Browse Files ([Space] toggle, [Enter] open/next)");
+    render_list(frame, file_items, block, s.file_cursor, cols[0]);
 
     // Right: Peer picker + manual target
     let right_chunks = Layout::default()
@@ -646,7 +653,7 @@ fn render_send_modal(frame: &mut Frame, app: &App, s: &SendFlowState) {
         .constraints([Constraint::Min(4), Constraint::Length(3)])
         .split(cols[1]);
 
-    let devs = app.devices();
+    let devs = app.targets();
     let peer_items: Vec<ListItem> = if devs.is_empty() {
         vec![ListItem::new(
             "No contacts yet — press [i] below to enter Peer ID / handle / code",
@@ -675,19 +682,15 @@ fn render_send_modal(frame: &mut Frame, app: &App, s: &SendFlowState) {
             })
             .collect()
     };
-    frame.render_widget(
-        List::new(peer_items).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(if s.step == SendStep::PickPeer {
-                    Style::default().fg(Color::Cyan)
-                } else {
-                    Style::default().fg(Color::DarkGray)
-                })
-                .title("Pick Recipient"),
-        ),
-        right_chunks[0],
-    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(if s.step == SendStep::PickPeer {
+            Style::default().fg(Color::Cyan)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        })
+        .title("Pick Recipient");
+    render_list(frame, peer_items, block, s.peer_cursor, right_chunks[0]);
 
     frame.render_widget(
         Paragraph::new(if s.manual_target.is_empty() {
@@ -936,10 +939,8 @@ fn render_relays_modal(frame: &mut Frame, r: &RelaysModalState) {
             })
             .collect()
     };
-    frame.render_widget(
-        List::new(items).block(Block::default().borders(Borders::ALL).title("Relays")),
-        parts[1],
-    );
+    let block = Block::default().borders(Borders::ALL).title("Relays");
+    render_list(frame, items, block, r.cursor, parts[1]);
 
     frame.render_widget(
         Paragraph::new("[j/k] Navigate  [s] Star/Unstar  [d] Discover  [r] Refresh  [Esc/q] Close")
@@ -1029,10 +1030,8 @@ fn render_identities_modal(frame: &mut Frame, st: &IdentitiesModalState) {
             })
             .collect()
     };
-    frame.render_widget(
-        List::new(items).block(Block::default().borders(Borders::ALL).title("Identities")),
-        parts[1],
-    );
+    let block = Block::default().borders(Borders::ALL).title("Identities");
+    render_list(frame, items, block, st.cursor, parts[1]);
 
     frame.render_widget(
         Paragraph::new("[j/k] Navigate  [c] Create  [d] Set Default  [x] Delete  [Esc/q] Close")
@@ -1047,7 +1046,7 @@ fn render_help_modal(frame: &mut Frame) {
     let lines = vec![
         Line::from(Span::styled("FileShare TUI Keybindings", Style::default().add_modifier(Modifier::BOLD))),
         Line::from(""),
-        Line::from("Global:   Tab switch pane | s Send | c Code/QR | L Relays | I Identities | R Refresh | ? Help | q Quit"),
+        Line::from("Global:   Tab switch pane | s Send | c Code/QR | L Relays | I Identities | o Newest offer | R Refresh | ? Help | q Quit"),
         Line::from("Devices:  j/k Navigate | v Verify/Unverify | A Toggle auto-accept | s Send | v/x Join a group or not"),
         Line::from("Transfer: j/k Navigate | a Open Offer | x Reject | p Pause | u Resume | r Retry | K Cancel | d Remove"),
         Line::from("Offer:    Space Toggle file | A/N All/None | d Edit dest | Enter/y Accept | x/n Reject"),

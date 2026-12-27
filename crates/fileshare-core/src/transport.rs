@@ -131,31 +131,47 @@ pub type AddressSource = std::sync::Arc<dyn Fn() -> Vec<Address> + Send + Sync>;
 /// Connections that are open before it's known whose they are. Anyone can start
 /// any number, and each takes a file handle: if there are more than this, the
 /// oldest ends of the address that has most of them. Usually it takes a moment.
-#[derive(Default)]
-pub struct Begun(VecDeque<(Option<IpAddr>, AbortHandle)>);
+pub struct Begun {
+    all: VecDeque<(Option<IpAddr>, AbortHandle)>,
+    most: usize,
+}
+
+impl Default for Begun {
+    fn default() -> Self {
+        Self::of(Self::MOST)
+    }
+}
 
 impl Begun {
     pub const MOST: usize = if cfg!(test) { 4 } else { 64 };
 
+    /// Where many come at once, there's room for `most` of them.
+    pub fn of(most: usize) -> Self {
+        let (all, most) = (VecDeque::new(), most.max(Self::MOST));
+        Self { all, most }
+    }
+
     /// One more, from there, which `task` takes care of until it's known.
     pub fn add(&mut self, from: Option<IpAddr>, task: AbortHandle) {
-        self.0.retain(|(_, task)| !task.is_finished());
-        self.0.push_back((from.map(network), task));
-        if self.0.len() <= Self::MOST {
+        self.all.retain(|(_, task)| !task.is_finished());
+        self.all.push_back((from.map(network), task));
+        if self.all.len() <= self.most {
             return;
         }
-        let of = |who| self.0.iter().filter(|(w, _)| *w == who).count();
-        let counts: Vec<_> = self.0.iter().map(|(who, _)| of(*who)).collect();
-        let most = counts.iter().max();
-        let oldest = counts.iter().position(|n| Some(n) == most);
-        if let Some((_, task)) = oldest.and_then(|at| self.0.remove(at)) {
+        let mut of = HashMap::new();
+        for (who, _) in &self.all {
+            *of.entry(*who).or_insert(0) += 1;
+        }
+        let most = of.values().max();
+        let oldest = self.all.iter().position(|(who, _)| of.get(who) == most);
+        if let Some((_, task)) = oldest.and_then(|at| self.all.remove(at)) {
             task.abort();
         }
     }
 
     /// Whether a datagram's sender should first show that it's really there.
     pub fn is_busy(&self) -> bool {
-        self.0.len() >= Self::MOST / 2
+        self.all.len() >= self.most / 2
     }
 }
 
@@ -818,7 +834,7 @@ mod tests {
                 all.push((who, task));
                 let had = [0, 1, 2].map(|who| all.iter().filter(|(w, _)| *w == who).count());
                 let before = all.len();
-                let left: Vec<_> = begun.0.iter().map(|(_, task)| task.id()).collect();
+                let left: Vec<_> = begun.all.iter().map(|(_, task)| task.id()).collect();
                 all.retain(|(who, task)| {
                     let there = left.contains(&task.id());
                     assert!(there || had.iter().all(|n| *n <= had[*who]), "{case}");

@@ -21,8 +21,9 @@
   import { ONBOARDED_KEY, shouldOnboard } from './lib/onboarding';
   import ModuleActions from './components/ModuleActions.svelte';
   import { again, slowed, Transfers } from './lib/live';
+  import { backCloses, steady } from './lib/page';
   import { linkedBy, modules, peerLabel, unnamed } from './lib/via';
-  import { asPerson, bundles, everyoneIn, isLive, nameIn } from './lib/groups';
+  import { asPerson, bundles, everyoneIn, isLive, nameIn, type Bundle } from './lib/groups';
   import { isKeyed, named, networks, people as known, through, together } from './lib/people';
   import {
     api,
@@ -62,6 +63,21 @@
   let listed: TransferSummary[] = [];
   /** To show. What isn't drawn yet is in `held`. */
   $: transfers = named(listed, $known);
+  /** Events come many at a time, and working out a long list takes a while:
+   * it's done once for all of them, and five times as long nothing. */
+  let due = false;
+  let took = 0;
+  function show() {
+    if (due) return;
+    due = true;
+    setTimeout(async () => {
+      due = false;
+      const began = performance.now();
+      listed = held.all;
+      await tick();
+      took = performance.now() - began;
+    }, took * 5);
+  }
   let speeds: Record<string, SpeedSample> = {};
   /** Transfers that landed while you watched: their row celebrates once. */
   let landed = new Set<string>();
@@ -86,6 +102,13 @@
   let onboarding = false;
   /** What's wrong is more important. */
   $: setup = onboarding && !connection;
+  $: trouble = !connection ? null : typeof connection === 'object' ? connection.stopped : TROUBLE[connection];
+  const TROUBLE = {
+    lost: "Lost the connection to FileShare's background service. Reconnecting…",
+    asleep: "The other tab with FileShare is asleep and doesn't let go of it. Go to that tab, or close it.",
+    elsewhere: "FileShare is open in another tab. Files you're sending from there stop if you use it here.",
+    unavailable: "FileShare's background service stopped and couldn't be started again.",
+  };
   /** It doesn't run here, so nothing can be done here. */
   $: away = connection !== null && connection !== 'lost';
   $: if (away) {
@@ -126,10 +149,11 @@
   let unsubs: (() => void)[] = [];
   let timer: ReturnType<typeof setInterval> | null = null;
 
+  /** What went wrong stays until it's closed, unless there's too much of it. */
   function notify(tone: ToastItem['tone'], message: string) {
     const id = nextToast++;
-    toasts = [...toasts, { id, tone, message }];
-    setTimeout(() => (toasts = toasts.filter((t) => t.id !== id)), 4500);
+    toasts = [...toasts, { id, tone, message }].slice(-4);
+    if (tone !== 'error') setTimeout(() => (toasts = toasts.filter((t) => t.id !== id)), 4500);
   }
 
   // ---- people -------------------------------------------------------------
@@ -231,14 +255,25 @@
   // ---- transfers ----------------------------------------------------------
 
   $: all = bundles(transfers);
-  $: live = all.filter((those) => those.some(isLive));
-  /** For who can't see the row that appears. */
-  $: asks = [
-    ...transfers.filter((t) => t.status === 'AwaitingDecision').map((t) => `${apart(peerLabel(t, $modules))} wants to send you ${describeFiles(t)}.`),
-    ...invites.map((g) => `${apart(nameIn(g.owner!))} invites you to the group ${apart(g.name)}.`),
-  ];
+  $: live = all.filter((b) => b.all.some(isLive));
+  /** For who can't see the row that appears, or the line at the top. */
+  $: tell([
+    ...(trouble ? [{ id: trouble, what: () => trouble! }] : []),
+    ...transfers
+      .filter((t) => t.status === 'AwaitingDecision')
+      .map((t) => ({ id: t.id, what: () => `${apart(peerLabel(t, $modules))} wants to send you ${describeFiles(t)}.` })),
+    ...invites.map((g) => ({ id: g.to, what: () => `${apart(nameIn(g.owner!))} invites you to the group ${apart(g.name)}.` })),
+  ]);
+  let said = '';
+  let told = new Set<string>();
+  function tell(all: { id: string; what: () => string }[]) {
+    const fresh = all.filter((a) => !told.has(a.id));
+    if (fresh.length > 0) said = fresh.map((a) => a.what()).join(' ');
+    else if (all.length === 0) said = '';
+    told = new Set(all.map((a) => a.id));
+  }
   $: busy = live.length + invites.length > 0;
-  $: over = all.filter((those) => !those.some(isLive)).sort(([a], [b]) => b.created_at - a.created_at);
+  $: over = all.filter((b) => !b.all.some(isLive)).sort((a, b) => b.all[0].created_at - a.all[0].created_at);
   let most = 8;
   $: recent = over.slice(0, most);
   // Whom a module no longer has can't be shown.
@@ -258,11 +293,12 @@
   }
 
   function upsert(t: TransferSummary) {
-    const before = held.all.find((x) => x.id === t.id)?.status;
+    const before = held.get(t.id)?.status;
     if (!held.put(t)) return;
-    listed = held.all;
+    show();
     if (before === 'Active' && t.status === 'Completed') celebrate(t.id);
-    sample(t.id, t.bytes_done);
+    if (t.status === 'Active') sample(t.id, t.bytes_done);
+    else forget(t.id);
   }
 
   async function loadTransfers() {
@@ -285,10 +321,16 @@
       await new Promise((done) => setTimeout(done, took * 10));
       const began = performance.now();
       await api.getTransfer(id).then((t) => held.renew(t)).catch(() => {});
-      listed = held.all;
+      show();
       took = performance.now() - began;
     } while (looking.get(id));
     looking.delete(id);
+  }
+
+  function forget(id: string) {
+    if (!speeds[id]) return;
+    const { [id]: _, ...rest } = speeds;
+    speeds = rest;
   }
 
   function sample(id: string, bytes: number) {
@@ -326,7 +368,8 @@
         break;
       case 'transfer_removed':
         held.remove(ev.id, ev.as_of);
-        listed = held.all;
+        show();
+        forget(ev.id);
         break;
       case 'groups_changed':
         void loadGroups();
@@ -336,14 +379,14 @@
         break;
       case 'progress':
         held.progress(ev.id, ev.bytes_done, ev.bytes_total);
-        listed = held.all;
+        show();
         sample(ev.id, ev.bytes_done);
         // Its files are shown, each with how much of it is there.
         if (offerOpen?.id === ev.id) void refresh(ev.id);
         break;
       case 'hashing':
         held.hashing(ev.id, ev.hashing);
-        listed = held.all;
+        show();
         break;
       case 'file_completed':
         void refresh(ev.id);
@@ -357,6 +400,8 @@
         // They told us their name: refresh contacts and their transfers.
         void loadPeers();
         void loadTransfers().catch(() => {});
+        // Or they're blocked, and what they ask isn't shown.
+        if (groups.length > 0) void loadGroups();
         break;
       case 'session_down':
         void loadStatus();
@@ -507,7 +552,7 @@
 
   /** Also those that aren't shown for being too many. */
   async function clearRecent() {
-    const all = over.flat().map((t) => api.removeTransfer(t.id));
+    const all = over.flatMap((b) => b.all).map((t) => api.removeTransfer(t.id));
     const failed = (await Promise.allSettled(all)).find((r) => r.status === 'rejected');
     if (failed) notify('error', String(failed.reason));
   }
@@ -516,17 +561,18 @@
    * notification). */
   async function openOffer(id: string) {
     await Promise.all([loadTransfers().catch(() => {}), loadGroups()]);
-    const offer = held.all.some((t) => t.id === id);
+    // What's sent to a group has one notification.
+    const offer = held.get(id) ?? held.all.find((t) => t.shared?.id === id);
     const to = groups.find((g) => g.to === `group://${id}`)?.to;
     if (!offer && !to) return;
     // A code that's on screen would no longer be good. The list has it.
     if (sheet?.kind === 'add') return;
     if (sheet?.kind === 'send') unsent = sheet;
-    sheet = to ? { kind: 'group', to } : { kind: 'offer', id };
+    sheet = offer ? { kind: 'offer', id: offer.id } : { kind: 'group', to: to! };
   }
 
   async function handleLink(uri: string) {
-    const offer = uri.match(/^fileshare:\/\/offer\/([^/?#]+)/)?.[1];
+    const offer = uri.match(/^fileshare:\/\/offer\/([^?#]+)/)?.[1];
     if (offer) return openOffer(offer);
     notify('info', 'Adding who that code is from…');
     try {
@@ -569,8 +615,8 @@
   function toSend(paths: string[], to: Person | null) {
     const before = sheet?.kind === 'send' ? sheet : unsent;
     const all = { ...before, paths: [...new Set([...(before?.paths ?? []), ...paths])], to: to ?? before?.to ?? null };
-    // First the setup, the incoming offer, or whom to add.
-    if (onboarding || away || sheet?.kind === 'offer' || sheet?.kind === 'add') unsent = all;
+    // First the setup, the incoming offer, or whom to add or to make a group of.
+    if (onboarding || away || sheet?.kind === 'offer' || sheet?.kind === 'add' || (sheet?.kind === 'group' && !sheet.to)) unsent = all;
     else sheet = { ...all, kind: 'send' };
   }
 
@@ -580,6 +626,14 @@
     sheet = { ...unsent, kind: 'send' };
     unsent = null;
   }
+
+  const back = backCloses(() => (sheet = null));
+  $: back.open(sheet !== null);
+  // Beside the people, or above them.
+  const besides = window.matchMedia('(min-width: 900px)');
+  let wide = besides.matches;
+  const measure = () => (wide = besides.matches);
+  besides.addEventListener('change', measure);
 
   onMount(async () => {
     // First: a browser may have it in another tab. And what happens while the
@@ -645,6 +699,8 @@
 
   onDestroy(() => {
     clearTimeout(moduleTimer);
+    back.stop();
+    besides.removeEventListener('change', measure);
     unsubs.forEach((u) => u());
     if (timer) clearInterval(timer);
   });
@@ -693,8 +749,8 @@
     />
 {/snippet}
 
-{#snippet rows(all: TransferSummary[][])}
-  {#each all as those (those[0].shared?.id ?? those[0].id)}
+{#snippet rows(all: Bundle[])}
+  {#each all as { key, all: those } (key)}
     {#if those.length > 1}
       <TogetherRow
         all={those}
@@ -723,8 +779,8 @@
   {@render rows(live)}
 {/snippet}
 
+<p class="unseen" role="status">{said}</p>
 <div class="app" class:dragging inert={covered}>
-  <p class="unseen" role="status">{asks[0] ?? ''}</p>
   <header class="top" data-tauri-drag-region inert={away}>
     <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
       <rect x="3" y="3" width="17" height="21" rx="5" fill="var(--pop)" transform="rotate(-8 11 13)" />
@@ -746,28 +802,22 @@
   </header>
 
   {#if connection}
-    <div class="conn" role="status">
-      {#if connection === 'lost'}
-        <span>Lost the connection to FileShare's background service. Reconnecting…</span>
-      {:else if connection === 'asleep'}
-        <span>The other tab with FileShare is asleep and doesn't let go of it. Go to that tab, or close it.</span>
-      {:else if connection === 'elsewhere'}
-        <span>FileShare is open in another tab. Files you're sending from there stop if you use it here.</span>
+    <div class="conn">
+      <span>{trouble}</span>
+      {#if connection === 'elsewhere'}
         <button type="button" class="btn" onclick={() => void api.restartApp()}>Use it here</button>
       {:else if typeof connection === 'object'}
-        <span>{connection.stopped}</span>
         <button type="button" class="btn" onclick={() => void api.restartApp()}>Reload</button>
-      {:else}
-        <span>FileShare's background service stopped and couldn't be started again.</span>
+      {:else if connection === 'unavailable'}
         <button type="button" class="btn" onclick={() => void api.restartApp()}>Restart FileShare</button>
       {/if}
     </div>
   {/if}
 
-  <main inert={away}>
+  <main inert={away} use:steady>
     <div class="content">
-      {#if busy}
-        <div class="transfers narrow-only">
+      {#if busy && !wide}
+        <div class="transfers">
           {@render happening()}
         </div>
       {/if}
@@ -814,9 +864,9 @@
       </section>
 
       <section class="col-activity">
-        {#if busy}
-          <h3 class="group-title first wide-only">Happening now</h3>
-          <div class="transfers wide-only">
+        {#if busy && wide}
+          <h3 class="group-title first">Happening now</h3>
+          <div class="transfers">
             {@render happening()}
           </div>
         {/if}
@@ -831,9 +881,9 @@
           {#if over.length > most}
             <button type="button" class="btn plain" onclick={() => (most *= 4)}>Show more ({(over.length - most).toLocaleString()})</button>
           {/if}
-        {:else if !busy}
-          <h3 class="group-title first wide-only">Transfers</h3>
-          <p class="hint muted wide-only">
+        {:else if !busy && wide}
+          <h3 class="group-title first">Transfers</h3>
+          <p class="hint muted">
             <Icon name="inbox" size={26} /> Nothing moving yet. Files you send and receive show up here.
           </p>
         {/if}
@@ -1205,11 +1255,6 @@
     min-width: 200px;
   }
 
-  .wide-only,
-  .transfers.wide-only {
-    display: none;
-  }
-
   @media (max-width: 480px) {
     .top {
       padding-left: 16px;
@@ -1236,18 +1281,6 @@
       align-items: start;
     }
 
-    .transfers.narrow-only {
-      display: none;
-    }
-
-    .wide-only {
-      display: block;
-    }
-
-    p.wide-only {
-      display: flex;
-    }
-
     /* Everyone is on the stage here, and it stays while transfers scroll. */
     .stage-wrap,
     .stage-wrap.always {
@@ -1268,10 +1301,6 @@
 
     .send-bar {
       display: none;
-    }
-
-    .transfers.wide-only {
-      display: grid;
     }
   }
 

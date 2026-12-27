@@ -622,6 +622,14 @@ pub trait StateStore: Send + Sync + 'static {
     fn load_ended(&self) -> Result<Vec<TransferId>> {
         Ok(Vec::new())
     }
+    /// The number of the last [record](crate::discovery::PeerRecord) others
+    /// may have.
+    fn save_said(&self, _seq: u64) -> Result<()> {
+        Ok(())
+    }
+    fn load_said(&self) -> u64 {
+        0
+    }
     /// See [`Drives`](crate::drives::Drives).
     fn save_drives(&self, _all: &[(PathBuf, bool)]) -> Result<()> {
         Ok(())
@@ -998,6 +1006,14 @@ impl StateStore for FsStore {
         }
         let id = |line: [u8; 24]| TransferId(line[..16].try_into().unwrap());
         Ok(recent.into_iter().map(id).collect())
+    }
+    fn save_said(&self, seq: u64) -> Result<()> {
+        let seq = seq.to_string();
+        self.write(&self.root.join("said"), seq.as_bytes(), true)
+    }
+    fn load_said(&self) -> u64 {
+        let said = std::fs::read_to_string(self.root.join("said"));
+        said.ok().and_then(|s| s.parse().ok()).unwrap_or(0)
     }
     fn save_drives(&self, all: &[(PathBuf, bool)]) -> Result<()> {
         let one = |(at, waits): &(PathBuf, bool)| (path::One(at.clone()), *waits);

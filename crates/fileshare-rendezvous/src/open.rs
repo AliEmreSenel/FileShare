@@ -58,7 +58,7 @@ pub use outside::{open_with, Opener};
 mod native {
     use super::*;
     use crate::{
-        proto::MAX_TEXT_FRAME_BYTES,
+        proto::{MAX_TEXT_FRAME_BYTES, READ_BUFFER},
         quic::{client_tls_config, connect_quic, TungsteniteHubAdapter},
     };
     use fileshare_core::{
@@ -70,7 +70,7 @@ mod native {
         net::SocketAddr,
         sync::{Arc, Mutex},
     };
-    use tokio::net::lookup_host;
+    use tokio::{net::lookup_host, sync::Notify};
     use tokio_tungstenite::{
         client_async_tls_with_config, tungstenite::protocol::WebSocketConfig, Connector,
     };
@@ -82,6 +82,7 @@ mod native {
         let mut limits = WebSocketConfig::default();
         limits.max_message_size = Some(MAX_TEXT_FRAME_BYTES);
         limits.max_frame_size = Some(MAX_TEXT_FRAME_BYTES);
+        limits.read_buffer_size = READ_BUFFER;
         let own_check = to.expected.is_some() || to.any_key;
         let own_check = to.url.scheme() == "wss" && own_check;
         let address = format!(
@@ -89,11 +90,12 @@ mod native {
             to.url.host_str().unwrap_or_default(),
             to.url.port_or_known_default().unwrap_or(443)
         );
-        let one = |at: SocketAddr| async move {
+        let one = |at: SocketAddr, answered: Arc<Notify>| async move {
             let key = Arc::new(Mutex::new(None));
             let tls = own_check.then(|| client_tls_config(to.expected, Some(key.clone()), None));
             let tls = tls.transpose()?.map(Connector::Rustls);
             let tcp = interface::connect(at, to.from).await?;
+            answered.notify_one();
             let ip = tcp.local_addr()?.ip();
             let ws = client_async_tls_with_config(to.url.as_str(), tcp, Some(limits), tls).await;
             let refused = |e| io::Error::new(io::ErrorKind::ConnectionRefused, e);

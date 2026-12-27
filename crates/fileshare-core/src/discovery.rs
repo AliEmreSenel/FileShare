@@ -222,20 +222,23 @@ pub struct DiscoverySet {
 
 /// One backend publishes one record after the other: after a change of
 /// networks there are a few, and what's said last has to be what's known.
+#[derive(Default)]
 struct Turn {
-    /// How long to wait after it failed.
-    now: tokio::sync::Mutex<Backoff>,
+    now: tokio::sync::Mutex<()>,
+    /// By the last one of these it's kept up to date.
     asked: AtomicU64,
 }
 
-impl Default for Turn {
-    fn default() -> Self {
-        let wait = Backoff::new(Duration::from_secs(5), Duration::from_secs(120));
-        Self {
-            now: tokio::sync::Mutex::new(wait),
-            asked: AtomicU64::new(0),
-        }
-    }
+/// How soon a record is said again: what's known elsewhere is forgotten in time.
+const EVERY: Duration = Duration::from_secs(600);
+/// The same if it failed the first time.
+const SOON: Duration = Duration::from_secs(5);
+
+async fn publish(
+    to: &dyn Discovery,
+    record: impl Fn(bool) -> Result<SignedPeerRecord>,
+) -> Result<()> {
+    to.publish(&record(to.local_only())?).await
 }
 
 impl DiscoverySet {
@@ -247,7 +250,7 @@ impl DiscoverySet {
     pub fn remove(&mut self, name: &str) {
         if let Some(at) = self.backends.iter().position(|b| b.name() == name) {
             self.backends.remove(at);
-            self.turns.remove(at);
+            self.turns.remove(at).asked.fetch_add(1, SeqCst);
         }
     }
     pub fn names(&self) -> Vec<&'static str> {
@@ -260,39 +263,47 @@ impl DiscoverySet {
     /// Publish our `record` everywhere: the one for the local network
     /// (`record(true)`), with our display name, on local-only backends. Each
     /// asks for it as it gets to it, so that it's the latest.
-    /// Where it fails it's tried again after a while if `until_it_works`, or
-    /// until someone has more to say.
     pub async fn publish(
         &self,
         record: impl Fn(bool) -> Result<SignedPeerRecord>,
-        until_it_works: bool,
     ) -> Vec<(&'static str, Result<()>)> {
-        let record = &record;
         let all = self.backends.iter().zip(&self.turns);
-        let futs = all.map(|(b, turn)| async move {
+        let all = all.map(|(b, turn)| async {
+            let _turn = turn.now.lock().await;
+            (b.name(), publish(&**b, &record).await)
+        });
+        futures::future::join_all(all).await
+    }
+
+    /// The same now and [`EVERY`] so often, or sooner where it fails, until
+    /// someone else does: there's something new to say, or another network to
+    /// say it in.
+    pub async fn keep_publishing(&self, record: impl Fn(bool) -> Result<SignedPeerRecord>) {
+        let all = self.backends.iter().zip(&self.turns);
+        let all = all.map(|(b, turn)| async {
             let mine = turn.asked.fetch_add(1, SeqCst) + 1;
+            let mut wait = Backoff::new(SOON, EVERY);
             loop {
-                let mut wait = turn.now.lock().await;
-                // Someone waits who says more.
+                let now = turn.now.lock().await;
                 if turn.asked.load(SeqCst) > mine {
-                    return (b.name(), Ok(()));
+                    return;
                 }
-                let published = match record(b.local_only()) {
-                    Ok(record) => b.publish(&record).await,
-                    Err(e) => Err(e),
+                let done = publish(&**b, &record).await;
+                drop(now);
+                let pause = match done {
+                    Ok(()) => {
+                        wait.reset();
+                        EVERY
+                    }
+                    Err(e) => {
+                        tracing::debug!("{} doesn't work: {e}", b.name());
+                        wait.next_delay()
+                    }
                 };
-                if published.is_ok() {
-                    wait.reset();
-                }
-                if published.is_ok() || !until_it_works {
-                    return (b.name(), published);
-                }
-                let pause = wait.next_delay();
-                drop(wait);
                 tokio::time::sleep(pause).await;
             }
         });
-        futures::future::join_all(futs).await
+        futures::future::join_all(all).await;
     }
 
     /// Query all backends; return the newest valid record per peer, merged
@@ -681,14 +692,37 @@ mod tests {
             set.add(way.clone());
             let later = async {
                 tokio::time::sleep(Duration::from_millis(1500 * more)).await;
-                set.publish(|_| record(2), true).await
+                set.keep_publishing(|_| record(2)).await
             };
-            let both = async { tokio::join!(set.publish(|_| record(1), true), later) };
-            let longest = Duration::from_secs(200);
-            tokio::time::timeout(longest, both).await.unwrap();
+            let both = async { tokio::join!(set.keep_publishing(|_| record(1)), later) };
+            let _ = tokio::time::timeout(Duration::from_secs(200), both).await;
             let said = way.1.lock().unwrap().clone();
             assert!(said == [2] || said == [1, 2], "{fails} {more}: {said:?}");
         }
+        // It failed for hours, but seldom. Once there's a reason to try again,
+        // that's soon, also if the first time is too early.
+        let way = Arc::new(Fails(AtomicU64::new(1000), Default::default()));
+        let mut set = DiscoverySet::default();
+        set.add(way.clone());
+        let hours = Duration::from_secs(2 * 3600);
+        let _ = tokio::time::timeout(hours, set.keep_publishing(|_| record(1))).await;
+        let tried = 1000 - way.0.swap(1, SeqCst);
+        assert!((10..=25).contains(&tried), "{tried}");
+        let soon = Duration::from_secs(10);
+        let _ = tokio::time::timeout(soon, set.keep_publishing(|_| record(2))).await;
+        assert_eq!(*way.1.lock().unwrap(), [2]);
+        // And then now and again, unless it isn't used any more.
+        let _ = tokio::time::timeout(hours, set.keep_publishing(|_| record(3))).await;
+        assert!((12..15).contains(&way.1.lock().unwrap().len()));
+        let old = set.clone();
+        set.remove(way.name());
+        let over = Duration::from_secs(700);
+        let kept = old.keep_publishing(|_| record(4));
+        let (kept, ()) = tokio::join!(tokio::time::timeout(over, kept), async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            old.turns[0].asked.fetch_add(1, SeqCst);
+        });
+        kept.expect("it goes on without anyone who wants it");
     }
 
     /// If any way to find a device finds it, it's found, whatever the others

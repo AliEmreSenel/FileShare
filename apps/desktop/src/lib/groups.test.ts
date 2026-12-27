@@ -51,9 +51,10 @@ describe('what was sent to several', () => {
 
   it('is one', () => {
     const all = [sent('1'), sent('2', {}, null), sent('3'), sent('4', {}, 't')];
-    expect(bundles(all).map((b) => b.map((t) => t.id))).toEqual([['1', '3'], ['2'], ['4']]);
+    expect(bundles(all).map((b) => b.all.map((t) => t.id))).toEqual([['1', '3'], ['2'], ['4']]);
     // What comes in is from one, whoever passes it on: also if it's sent on to others.
-    expect(bundles([sent('1', { role: 'Receiver' }), sent('2')])).toHaveLength(2);
+    const both = bundles([sent('1', { role: 'Receiver' }), sent('2')]);
+    expect(new Set(both.map((b) => b.key)).size).toBe(2);
   });
 
   it('is as far as all of them', () => {

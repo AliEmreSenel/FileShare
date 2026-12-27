@@ -43,7 +43,6 @@
 
   $: pct = t.bytes_total > 0 ? (t.bytes_done / t.bytes_total) * 100 : t.status === 'Completed' ? 100 : 0;
   $: left = speed > 0 ? (t.bytes_total - t.bytes_done) / speed : null;
-  $: elapsed = Math.max(0, Date.now() / 1000 - t.created_at);
   const fmtPct = (n: number) => (n >= 99.95 || n === 0 ? n.toFixed(0) : n.toFixed(1));
 
   const IN_FLIGHT = 1;
@@ -144,7 +143,6 @@
     <div class="stats">
       <span><b>{formatSpeed(speed)}</b> speed</span>
       <span><b>{formatEta(left)}</b> left</span>
-      <span><b>{formatEta(elapsed)}</b> so far</span>
     </div>
   {/if}
 </div>

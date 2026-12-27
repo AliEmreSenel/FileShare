@@ -9,15 +9,14 @@ use fileshare_core::{
 use fileshare_rendezvous::{
     client::{ClientConfig, RendezvousClient},
     pass::{RelayPassBody, SignedRelayPass},
-    proto::{Limits, RelayAccess, ServerMsg, MAX_TEXT_FRAME_BYTES},
+    proto::{Limits, RelayAccess},
     quic::{bind_quic_server, serve_quic},
     server::{axum_handler, Hub, HubConfig, PeerLimits, RelayRequire},
 };
-use futures::StreamExt;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::{net::TcpListener, sync::watch};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::connect_async;
 
 struct Server {
     addr: SocketAddr,
@@ -534,6 +533,37 @@ async fn silence_takes_no_places() {
     assert!((1..=64).contains(&open), "{open}");
 }
 
+/// Nor do those that get as far as being asked who they are, wherever they come
+/// from.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn who_says_nothing_takes_no_places() {
+    use tokio::net::TcpSocket;
+    let srv = Server::start(HubConfig {
+        max_total_connections: 512,
+        ..HubConfig::default()
+    })
+    .await;
+    let silent = (2..42).flat_map(|n| std::iter::repeat_n(n, 16)).map(|n| {
+        let at = srv.addr;
+        async move {
+            let socket = TcpSocket::new_v4().unwrap();
+            socket
+                .bind(format!("127.0.0.{n}:0").parse().unwrap())
+                .unwrap();
+            let tcp = socket.connect(at).await.unwrap();
+            let url = format!("ws://{at}/v2/ws");
+            tokio_tungstenite::client_async(url, tcp).await.unwrap().0
+        }
+    });
+    let silent = futures::future::join_all(silent).await;
+    let cfg = ClientConfig::new(format!("ws://{}/v2/ws", srv.addr));
+    let one = RendezvousClient::connect_with_config(cfg, Identity::generate());
+    let soon = tokio::time::timeout(Duration::from_secs(3), one);
+    soon.await.expect("there's no room").unwrap();
+    drop(silent);
+}
+
 /// Where IPv6 lets nothing but the first small packets through, the server is
 /// reached over IPv4.
 #[tokio::test]
@@ -555,49 +585,38 @@ async fn half_a_connection_is_none() {
     holds.abort();
 }
 
-async fn first_frame(url: &str) -> ServerMsg {
-    let (mut ws, _) = connect_async(url).await.unwrap();
-    match tokio::time::timeout(Duration::from_secs(3), ws.next()).await {
-        Ok(Some(Ok(Message::Text(t)))) => ServerMsg::decode_json(&t, MAX_TEXT_FRAME_BYTES).unwrap(),
-        other => panic!("unexpected {other:?}"),
-    }
-}
-
 #[tokio::test]
 async fn per_ip_and_global_connection_caps() {
-    let cfg = HubConfig {
-        max_connections_per_ip: 2,
-        ..Default::default()
-    };
-    let srv = Server::start(cfg).await;
-    // Two sessions that never authenticate still hold their slots.
-    let (mut w1, _) = connect_async(srv.url()).await.unwrap();
-    let (mut w2, _) = connect_async(srv.url()).await.unwrap();
-    assert!(matches!(w1.next().await, Some(Ok(Message::Text(_)))));
-    assert!(matches!(w2.next().await, Some(Ok(Message::Text(_)))));
-    match first_frame(&srv.url()).await {
-        ServerMsg::Error { code, .. } => assert_eq!(code, "too_many_connections"),
-        m => panic!("expected refusal, got {m:?}"),
+    let (each, all) = (
+        HubConfig {
+            max_connections_per_ip: 2,
+            ..Default::default()
+        },
+        HubConfig {
+            max_total_connections: 2,
+            ..Default::default()
+        },
+    );
+    for cfg in [each, all] {
+        let srv = Server::start(cfg).await;
+        // Who hasn't said yet who they are doesn't take anyone's place.
+        let (_silent, _) = connect_async(srv.url()).await.unwrap();
+        let one = || async {
+            let cfg = ClientConfig::new(srv.url());
+            RendezvousClient::connect_with_config(cfg, Identity::generate()).await
+        };
+        let (a, _b) = (one().await.unwrap(), one().await.unwrap());
+        let why = one()
+            .await
+            .err()
+            .expect("there's no place left")
+            .to_string();
+        assert!(why.contains("connection"), "{why}");
+        // Places are free again when sessions end.
+        drop(a);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        one().await.unwrap();
     }
-    drop((w1, w2));
-    // Slots are released when sessions end.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(matches!(
-        first_frame(&srv.url()).await,
-        ServerMsg::Challenge { .. }
-    ));
-
-    let cfg = HubConfig {
-        max_total_connections: 1,
-        ..Default::default()
-    };
-    let srv = Server::start(cfg).await;
-    let (mut w, _) = connect_async(srv.url()).await.unwrap();
-    assert!(matches!(w.next().await, Some(Ok(Message::Text(_)))));
-    assert!(matches!(
-        first_frame(&srv.url()).await,
-        ServerMsg::Error { .. }
-    ));
 }
 
 #[tokio::test]

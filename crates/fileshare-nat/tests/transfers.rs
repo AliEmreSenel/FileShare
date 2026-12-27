@@ -129,10 +129,7 @@ async fn dual_stack_quic_uses_the_listener_socket_as_its_source() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        from_a.info.remote.parse::<SocketAddr>().unwrap().port(),
-        a.local_addr().unwrap().port()
-    );
+    assert_eq!(remote_of(&from_a).port(), a.local_addr().unwrap().port());
     let ipv6 = Address::new(format!("quic://[::1]:{}", a.local_addr().unwrap().port())).unwrap();
     let v6_peer = QuicTransport::bind("[::1]:0".parse().unwrap()).unwrap();
     let _v6_link = send_for_accept(&v6_peer, &ipv6).await;
@@ -140,10 +137,14 @@ async fn dual_stack_quic_uses_the_listener_socket_as_its_source() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        from_v6.info.remote.parse::<SocketAddr>().unwrap(),
-        v6_peer.local_addr().unwrap()
-    );
+    assert_eq!(remote_of(&from_v6), v6_peer.local_addr().unwrap());
+}
+
+fn remote_of(link: &fileshare_core::transport::Link) -> SocketAddr {
+    let remote = &link.info.remote;
+    // Who has too many of them is told by this.
+    assert!(Address::new(&**remote).unwrap().ip().is_some());
+    remote.strip_prefix("quic://").unwrap().parse().unwrap()
 }
 
 async fn send_for_accept(

@@ -298,6 +298,15 @@ impl Group {
         self.all[n].node.transfer(&self.ids[n - 1]).unwrap()
     }
 
+    /// The sender's user presses "Try again".
+    async fn again(&self, n: usize) -> TransferId {
+        let id = self.all[0].node.try_again(self.ids[n - 1]).await.unwrap();
+        while self.all[n].node.transfer(&id).is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        id
+    }
+
     async fn restart(&mut self, n: usize) {
         let d = &mut self.all[n];
         d.node.shutdown();
@@ -518,6 +527,39 @@ async fn pausing_stops_both_ways() {
     assert!(took < 20.0 && g.of(2).bytes_done == there, "{took} s");
     g.all[2].node.resume(g.ids[1]).unwrap();
     g.done([2], 60).await;
+}
+
+/// Who has everything doesn't give it to the others over a metered connection,
+/// and does again later.
+#[tokio::test(start_paused = true)]
+async fn what_is_kept_waits_for_a_free_connection() {
+    let g = Group::new(&[400_000; 3], |_| true).await;
+    g.accept(1);
+    g.done([1], 60).await;
+    g.all[0].up.here.send_replace(false);
+    g.all[1].node.set_pause_on_metered(true);
+    g.all[1].node.set_metered(true);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let sent = g.sent()[1];
+    g.accept(2);
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let more = g.sent()[1] - sent;
+    assert!(more < 0.01, "{more:.3} of it over a metered connection");
+    g.all[1].node.set_metered(false);
+    g.done([2], 60).await;
+}
+
+/// Sent again after a no, it's shared like the first time.
+#[tokio::test(start_paused = true)]
+async fn sent_again_they_still_share() {
+    let mut g = Group::new(&[200_000; 3], |_| true).await;
+    g.all[2].node.reject(g.ids[1], "no").unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    g.ids[1] = g.again(2).await;
+    g.restart(2).await;
+    (1..3).for_each(|n| g.accept(n));
+    g.done(1..3, 60).await;
+    assert!(g.sent()[0] < 1.3, "{:.2?}", g.sent());
 }
 
 /// The limit the user set for what goes out counts for this too.

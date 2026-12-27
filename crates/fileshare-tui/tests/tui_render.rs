@@ -442,3 +442,94 @@ fn letting_go_of_a_key_does_nothing() {
     app.handle_key(key);
     assert_ne!(app.focus, before);
 }
+
+fn shown(app: &App, (width, height): (u16, u16)) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|f| render(f, app)).unwrap();
+    buffer_text(&terminal)
+}
+
+/// What the keys act on is on the screen, however long the list is.
+#[test]
+fn lists_follow_the_cursor() {
+    let [me, peer] = [1, 2].map(|n| Identity::from_seed([n; 32]).peer_id());
+    let mut app = App::new(false, PathBuf::from("/tmp"));
+    let all = (0..50).map(|n| TransferSummary {
+        id: TransferId([n; 16]),
+        peer_name: Some(format!("person-{n:02}")),
+        ..sample_transfer(peer, me, Status::Active, false)
+    });
+    app.update_transfers(all.collect());
+    app.focus = Pane::Transfers;
+    let press = |app: &mut App, key| app.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+    assert!(!shown(&app, (120, 24)).contains("person-40"));
+    (0..40).for_each(|_| _ = press(&mut app, KeyCode::Down));
+    assert!(shown(&app, (120, 24)).contains("person-40"));
+
+    let mut offer = sample_transfer(peer, me, Status::AwaitingDecision, false);
+    let file = offer.files[0].clone();
+    offer.files = (0..50)
+        .map(|n| FileSummary {
+            index: n,
+            path: format!("file-{n:02}"),
+            ..file.clone()
+        })
+        .collect();
+    let mut offer = OfferModalState::from_transfer(offer, &PathBuf::from("/tmp/dl"));
+    offer.cursor = 40;
+    app.modal = Some(Modal::Offer(offer));
+    assert!(shown(&app, (120, 40)).contains("file-40"));
+}
+
+/// Keys do what they did for what's on the screen, whatever arrives.
+#[test]
+fn nobody_accepts_what_they_have_not_seen() {
+    let [me, peer] = [1, 2].map(|n| Identity::from_seed([n; 32]).peer_id());
+    let mut app = App::new(false, PathBuf::from("/tmp"));
+    app.focus = Pane::Transfers;
+    let press = |app: &mut App, key| app.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+    app.on_event(Event::TransferUpdated {
+        transfer: TransferSummary {
+            id: TransferId([1; 16]),
+            ..sample_transfer(peer, me, Status::Active, false)
+        },
+    });
+    let offer = sample_transfer(peer, me, Status::AwaitingDecision, false);
+    let id = offer.id;
+    app.on_event(Event::OfferReceived { transfer: offer });
+    for key in [KeyCode::Enter, KeyCode::Char('x'), KeyCode::Char('n')] {
+        assert_eq!(press(&mut app, key), Action::None);
+        assert!(app.modal.is_none());
+    }
+    assert!(shown(&app, (160, 30)).contains("1 to answer: [o]"));
+    press(&mut app, KeyCode::Char('o'));
+    let accepts = press(&mut app, KeyCode::Enter);
+    assert!(matches!(accepts, Action::Accept { id: it, .. } if it == id));
+}
+
+#[test]
+fn what_went_wrong_stays_until_a_key_is_pressed() {
+    let mut app = App::new(false, PathBuf::from("/tmp"));
+    app.set_toast("Send failed: no such file", true);
+    app.set_toast("Completed file: a.txt", false);
+    assert!(shown(&app, (120, 24)).contains("Send failed"));
+    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    app.set_toast("Completed file: a.txt", false);
+    assert!(shown(&app, (120, 24)).contains("Completed file"));
+}
+
+#[test]
+fn nothing_is_sent_to_who_is_blocked() {
+    let peer = Identity::from_seed([2; 32]).peer_id();
+    let mut app = App::new(false, PathBuf::from("/tmp"));
+    app.focus = Pane::Devices;
+    let known = PeerEntry {
+        peer: Some(peer),
+        name: Some("Mallory".into()),
+        blocked: true,
+        ..PeerEntry::default()
+    };
+    app.update_peers(vec![known], Vec::new(), Vec::new());
+    assert!(app.targets().is_empty());
+    assert!(shown(&app, (160, 30)).contains("[Blocked]"));
+}

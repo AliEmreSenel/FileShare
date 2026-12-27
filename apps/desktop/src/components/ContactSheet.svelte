@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import Sheet from './Sheet.svelte';
+  import { whileOpen } from '../lib/page';
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
   import ModuleActions from './ModuleActions.svelte';
@@ -14,6 +15,7 @@
   export let onSend: (p: Person) => void;
   export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
   export let onClose: () => void;
+  const close = whileOpen(() => onClose());
   export let onBack: (() => void) | null = null;
   /** All ways to them, if `person` is only one of those. */
   export let among: Person[] = [];
@@ -131,7 +133,7 @@
       name = person.name;
       await onChanged();
       if (block) onNotify('info', `Blocked ${label}. Unblock in Settings.`);
-      onClose();
+      close();
     } catch (e) {
       onNotify('error', String(e));
     }

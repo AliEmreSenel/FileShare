@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import Icon from './Icon.svelte';
+  import { steady } from '../lib/page';
 
   export let title: string;
   export let onClose: () => void;
@@ -10,9 +11,12 @@
   let sheet: HTMLElement;
   // For who can't see it open. The rest of the page is out of reach meanwhile
   // (App.svelte), and gets the focus back.
-  onMount(() => {
-    if (!sheet.contains(document.activeElement)) sheet.focus();
-  });
+  const hold = () => {
+    if (sheet && !sheet.contains(document.activeElement)) sheet.focus();
+  };
+  onMount(hold);
+  // What was pressed may be gone with what it was on.
+  $: void (title, tick().then(hold));
 
   function onKey(e: KeyboardEvent) {
     if (e.key === 'Escape') onClose();
@@ -21,8 +25,8 @@
 
 <svelte:window onkeydown={onKey} />
 
-<div class="backdrop" role="presentation" onclick={onClose}></div>
-<div class="sheet" role="dialog" aria-modal="true" aria-label={title} tabindex="-1" bind:this={sheet}>
+<div class="backdrop" role="presentation" onclick={onClose} use:steady></div>
+<div class="sheet" role="dialog" aria-modal="true" aria-label={title} tabindex="-1" bind:this={sheet} use:steady>
   <header>
     {#if onBack}
       <button type="button" class="icon-btn" aria-label="Back" onclick={onBack}>

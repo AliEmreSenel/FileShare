@@ -492,9 +492,34 @@ pub struct GroupPerson {
 pub struct Sent {
     pub to: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<TransferId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl Sent {
+    /// Who isn't sent anything, and why: the same reason once.
+    pub fn missed(all: &[Self]) -> Option<String> {
+        let mut why: Vec<(&str, Vec<&str>)> = Vec::new();
+        for (sent, e) in all.iter().filter_map(|s| Some((s, s.error.as_deref()?))) {
+            let who = sent.name.as_deref().unwrap_or(&sent.to);
+            match why.iter_mut().find(|(known, _)| *known == e) {
+                Some((_, people)) => people.push(who),
+                None => why.push((e, vec![who])),
+            }
+        }
+        let said = why.iter().map(|(why, who)| {
+            let (last, rest) = who.split_last().expect("one at least");
+            match rest {
+                [] => format!("Not sent to {last}: {why}"),
+                _ => format!("Not sent to {} and {last}: {why}", rest.join(", ")),
+            }
+        });
+        let said: Vec<_> = said.collect();
+        (!said.is_empty()).then(|| said.join(" "))
+    }
 }
 
 impl Group {

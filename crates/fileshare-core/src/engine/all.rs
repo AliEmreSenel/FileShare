@@ -8,9 +8,9 @@ use super::*;
 pub(super) struct Transfers {
     going: HashMap<TransferId, Transfer>,
     over: HashMap<TransferId, Transfer>,
-    /// Of what others are sent too: which one it is here, by what it's called
-    /// among them.
-    shared: HashMap<TransferId, TransferId>,
+    /// Of what others are sent too: which ones it is here, by what it's called
+    /// among them. If it's sent again, that's another one.
+    shared: HashMap<TransferId, Vec<TransferId>>,
 }
 
 impl Transfers {
@@ -31,18 +31,30 @@ impl Transfers {
 
     pub fn insert(&mut self, id: TransferId, t: Transfer) {
         let swarm = t.swarm.as_ref().filter(|_| t.rec.role == Role::Receiver);
-        self.shared.extend(swarm.map(|s| (s.id, id)));
+        if let Some(s) = swarm {
+            let own = self.shared.entry(s.id).or_default();
+            if !own.contains(&id) {
+                own.push(id);
+            }
+        }
         self.over.remove(&id);
         self.going.insert(id, t);
     }
 
     pub fn remove(&mut self, id: &TransferId) -> Option<Transfer> {
-        self.shared.retain(|_, own| own != id);
+        self.shared.retain(|_, own| {
+            own.retain(|own| own != id);
+            !own.is_empty()
+        });
         self.going.remove(id).or_else(|| self.over.remove(id))
     }
 
-    pub fn shared(&self, id: &TransferId) -> Option<TransferId> {
-        self.shared.get(id).copied()
+    pub fn shared(&self, id: &TransferId) -> impl Iterator<Item = &Transfer> {
+        self.shared
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter_map(|own| self.get(own))
     }
 
     pub fn clear(&mut self) {

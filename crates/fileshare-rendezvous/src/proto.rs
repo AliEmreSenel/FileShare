@@ -16,6 +16,11 @@ pub const KEY_LOGIN_CONTEXT: &[u8] = b"fileshare v2 rendezvous login\0";
 /// What a server's challenge says if it takes logins by key.
 pub const LOGIN_BY_KEY: u8 = 2;
 
+/// To read into, for each connection. It's all written to each time, so it isn't
+/// as large as it may be. What's larger still fits.
+#[cfg(not(target_os = "wasi"))]
+pub(crate) const READ_BUFFER: usize = 16 << 10;
+
 /// Maximum JSON text frame accepted by client or server (covers 1 MiB base64 mailbox put + JSON framing).
 pub const MAX_TEXT_FRAME_BYTES: usize = 2 * 1024 * 1024;
 

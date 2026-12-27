@@ -344,6 +344,7 @@ impl NodeBuilder {
                 .collect(),
         );
         let drives = Arc::new(Drives::new(store.load_drives()?, self.cfg.picked.clone()));
+        let said = Mutex::new(store.load_said());
         for (mut rec, signed) in store.load_all()? {
             // Saved paths may name the app's container before an update (iOS).
             rec.sources = rec.sources.into_iter().map(fsio::relocated).collect();
@@ -414,7 +415,7 @@ impl NodeBuilder {
             net: Mutex::new(NetWatch::default()),
             networks: watch::Sender::new(0),
             wake: Notify::new(),
-            said: Mutex::default(),
+            said,
             epoch: Instant::now(),
             codes: Mutex::new(HashMap::new()),
             shutdown,
@@ -867,17 +868,20 @@ impl State {
         }
         out
     }
-    /// How busy each session to `p` is. Chunks asked of one that went
-    /// silent, while another delivers, are up for asking again.
-    fn lanes(&mut self, p: &PeerId, sessions: &[Sess], now: Instant) -> Vec<Lane> {
-        let mut load: HashMap<u64, (usize, u64)> = HashMap::new();
-        let ours = |t: &&Transfer| t.rec.peer == *p || t.swarm.is_some();
-        let ours = self.transfers.going().filter(ours);
-        for c in ours.flat_map(|t| t.inflight.values()) {
+    /// How many chunks are on their way over each session, and how much that is.
+    fn load(&self) -> Load {
+        let mut load = Load::new();
+        for c in self.transfers.going().flat_map(|t| t.inflight.values()) {
             let l = load.entry(c.sess).or_default();
             l.0 += 1;
             l.1 += c.len;
         }
+        load
+    }
+
+    /// How busy each of the sessions to someone is. Chunks asked of one that
+    /// went silent, while another delivers, are up for asking again.
+    fn lanes(&mut self, load: &mut Load, sessions: &[Sess], now: Instant) -> Vec<Lane> {
         let mut lanes: Vec<Lane> = sessions
             .iter()
             .map(|s| {
@@ -892,6 +896,7 @@ impl State {
             let mut speed = s.speed.lock().unwrap();
             speed.bench(now);
             *l = Lane::new(s.id, &speed, now, 0, 0);
+            load.remove(&s.id);
             for t in self.transfers.going_mut() {
                 t.inflight.retain(|_, c| c.sess != s.id);
             }
@@ -1194,6 +1199,7 @@ impl Node {
     pub fn add_discovery(&self, d: Arc<dyn Discovery>) {
         self.watch_for_devices(&d);
         self.inner.discovery.write().unwrap().add(d);
+        self.keep_announcing();
     }
 
     fn watch_for_devices(&self, d: &Arc<dyn Discovery>) {
@@ -1304,6 +1310,11 @@ impl Node {
             t.close();
             parts.extend(t.partial(&closed));
         }
+        // The clock may be put back before the next start.
+        let said = *self.inner.said.lock().unwrap();
+        if said > 0 {
+            let _ = store.save_said(said);
+        }
         store.close(all.then_some(&parts));
         for ss in st.sessions.values() {
             for s in ss {
@@ -1380,8 +1391,12 @@ impl Node {
         // Each counts for more than the last, also once the clock is put right:
         // that's often a moment after the computer started.
         let seq = {
-            let mut last = self.inner.said.lock().unwrap();
+            let (mut last, now) = (self.inner.said.lock().unwrap(), now * 1000);
             *last = crate::store::now_millis().max(*last + 1);
+            // It has been put back.
+            if *last > now + 5_000 {
+                let _ = self.inner.store.save_said(*last);
+            }
             *last
         };
         PeerRecord {
@@ -1397,27 +1412,28 @@ impl Node {
 
     /// Publish our record on every enabled discovery backend, once.
     pub async fn announce(&self) -> Vec<(&'static str, Result<()>)> {
-        self.publish(false).await
+        let set = self.inner.discovery.read().unwrap().clone();
+        set.publish(|local| self.record_for(local)).await
     }
 
-    /// The same by itself, and where it fails again until it works.
+    /// The same by itself, now and from time to time. To be called whenever
+    /// there's something new to say.
     pub fn keep_announcing(&self) {
+        let set = self.inner.discovery.read().unwrap().clone();
         let (me, mut shut) = (self.clone(), self.inner.shutdown.subscribe());
         tokio::spawn(async move {
             tokio::select! {
-                _ = me.publish(true) => {}
+                _ = set.keep_publishing(|local| me.record_for(local)) => {}
                 _ = shut.wait_for(|over| *over) => {}
             }
         });
     }
 
-    async fn publish(&self, until_it_works: bool) -> Vec<(&'static str, Result<()>)> {
-        let set = self.inner.discovery.read().unwrap().clone();
-        let record = |local| match local {
+    fn record_for(&self, local: bool) -> Result<SignedPeerRecord> {
+        match local {
             true => self.signed_local_record(),
             false => self.signed_record(),
-        };
-        set.publish(record, until_it_works).await
+        }
     }
 
     /// Learn addresses for a peer (from a QR code, LAN, a contact card ...).
@@ -1597,7 +1613,7 @@ impl Node {
         &self.inner.cfg.state_dir
     }
 
-    fn is_blocked(&self, peer: &PeerId) -> bool {
+    pub fn is_blocked(&self, peer: &PeerId) -> bool {
         self.inner
             .st
             .lock()
@@ -2100,7 +2116,8 @@ impl Node {
         let st = self.inner.st.lock().unwrap();
         let session = st.sessions(&to).iter().find(|s| s.feats.has(FEAT_SIGNALS));
         let session = session.ok_or(Error::Closed)?;
-        session.ctl.send(Msg::Signal { data });
+        // It may well be an answer.
+        session.ctl.reply(Msg::Signal { data });
         Ok(())
     }
 
@@ -3126,33 +3143,35 @@ impl Node {
         let limit = self.inner.policy.limits().upload;
         let mut st = self.inner.st.lock().unwrap();
         let theirs = st.peers.get(&peer).and_then(|p| p.limits.upload);
-        let shared = self.shared(&st, &peer, &first.id);
+        let next = [vec![*first], next].concat();
         let ours = |t: &&mut Transfer| t.rec.peer == peer && t.rec.role == Role::Sender;
-        let t = st.transfers.get_mut(&shared.unwrap_or(first.id));
-        let Some(t) = t.filter(|t| shared.is_some() || ours(t)) else {
+        // Of each its length, and whether it's likely to get smaller.
+        let (mut sizes, its) = match st.transfers.get_mut(&first.id).filter(ours) {
+            None => (self.sizes_shared(&st, &peer, &next), None),
+            Some(t) => {
+                let store = self.inner.store.as_ref();
+                let size = |req: &ServeReq| {
+                    let len = t.sends(req.file, req.index, store).map_or(0, |c| c.1);
+                    (len as usize, t.worth_compressing(req.file as usize))
+                };
+                (next.iter().map(size).collect(), t.rec.rate_limit)
+            }
+        };
+        drop(st);
+        let some = sizes.len().saturating_sub(1);
+        let mut sizes = sizes.drain(..);
+        let Some((mut size, worth)) = sizes.next().filter(|(len, _)| *len > 0) else {
             return Vec::new();
         };
-        let store = self.inner.store.as_ref();
-        let len = |t: &mut Transfer, req: &ServeReq| {
-            let chunk = match shared {
-                Some(_) => t.chunk(req.file as usize, req.index)?,
-                None => t.sends(req.file, req.index, store)?,
-            };
-            Some(chunk.1 as usize)
-        };
-        let Some(mut size) = len(t, first) else {
-            return Vec::new();
-        };
-        let lens: Vec<_> = next.iter().map(|req| len(t, req).unwrap_or(0)).collect();
-        let all = lens.iter().sum::<usize>() * waiting / lens.len().max(1);
-        let limit = [limit, theirs, t.rec.rate_limit].into_iter().flatten();
+        let sizes: Vec<_> = sizes.collect();
+        let all = sizes.iter().map(|(len, _)| len).sum::<usize>() * waiting / some.max(1);
+        let limit = [limit, theirs, its].into_iter().flatten();
         let limit = limit.min().map_or(usize::MAX, |l| l as usize);
         let room = ((size + all) / 4).max(64 << 10);
         let room = room.min(self.inner.cfg.together).min(limit);
-        let worth = t.worth_compressing(first.file as usize);
         let mut more = Vec::new();
-        for (req, len) in next.into_iter().zip(lens) {
-            if t.worth_compressing(req.file as usize) != worth {
+        for (req, (len, same)) in next.into_iter().skip(1).zip(sizes) {
+            if same != worth {
                 continue;
             }
             if size + len > room {
@@ -3161,7 +3180,6 @@ impl Node {
             size += len;
             more.push(req);
         }
-        drop(st);
         asked.take(more)
     }
 
@@ -3198,7 +3216,8 @@ impl Node {
         let zstd = small.is_some();
         let data = small.unwrap_or(data);
         let wire = data.len();
-        self.note_sent(&id, &chunks, (raw, wire), worth.then_some(zstd));
+        let sizes = (raw, wire);
+        self.note_sent(&peer, &id, &chunks, sizes, worth.then_some(zstd));
         let msg = Msg::Several {
             id,
             chunks,
@@ -3253,7 +3272,8 @@ impl Node {
             }
         }
         let wire = data.len();
-        self.note_sent(&id, &[which], (which.len as usize, wire), helped);
+        let sizes = (which.len as usize, wire);
+        self.note_sent(&peer, &id, &[which], sizes, helped);
         let msg = match &by[..] {
             [] => Msg::Chunk {
                 id,
@@ -3621,6 +3641,7 @@ impl Node {
     /// (the receiver reports its own as chunks arrive).
     fn note_sent(
         &self,
+        peer: &PeerId,
         id: &TransferId,
         chunks: &[OneOf],
         (raw, wire): (usize, usize),
@@ -3628,12 +3649,11 @@ impl Node {
     ) {
         let progress = {
             let mut st = self.inner.st.lock().unwrap();
-            if let Some(own) = st.transfers.shared(id) {
-                if let Some(t) = st.transfers.get_mut(&own) {
-                    t.gave(chunks, compressed);
-                    if t.rec.status.is_final() {
-                        st.gave.insert(own);
-                    }
+            if let Some(own) = self.shared(&st, peer, id) {
+                let t = st.transfers.get_mut(&own).unwrap();
+                t.gave(chunks, compressed);
+                if t.rec.status.is_final() {
+                    st.gave.insert(own);
                 }
                 return;
             }
@@ -3926,6 +3946,7 @@ impl Node {
             };
             let bad = t.bad;
             for (file, wrote) in all {
+                let new = matches!(wrote, Ok(Some(_)));
                 let done = match wrote {
                     Ok(Some((w, done))) => t.wrote(w, done, &self.inner.cfg),
                     Ok(None) => Ok(ChunkOutcome::default()),
@@ -3933,6 +3954,7 @@ impl Node {
                 };
                 match done {
                     Ok(done) => {
+                        from.iter().filter(|_| new).for_each(|who| t.thanks(who));
                         out.and(done);
                         some = true;
                     }
@@ -4544,7 +4566,8 @@ impl Node {
             let keeps = self.inner.changers.all().iter().any(|c| c.does().keep);
             let now = Instant::now();
             let st = &mut *st;
-            let mut lanes = st.lanes(peer, &sessions, now);
+            let mut load = st.load();
+            let mut lanes = st.lanes(&mut load, &sessions, now);
             let asked = st.transfers.going().filter(|t| t.rec.peer == *peer);
             let asked = asked.flat_map(|t| t.hash_inflight.values());
             let mut room = MAX_ASKED.saturating_sub(asked.map(|(.., size)| size).sum());
@@ -4556,7 +4579,7 @@ impl Node {
                 // First of all the others: the sender has the most to do.
                 for who in t.asks(now) {
                     let theirs = st.sessions(&who).to_vec();
-                    let mut lanes = st.lanes(&who, &theirs, now);
+                    let mut lanes = st.lanes(&mut load, &theirs, now);
                     if !lanes.is_empty() && lanes.iter().all(|l| l.silent) {
                         let t = st.transfers.get_mut(&id).unwrap();
                         t.rests(&who, &theirs);
@@ -4564,6 +4587,8 @@ impl Node {
                     }
                     let whom = (Some(&who), sessions.is_empty());
                     copies.extend(self.pump_from(st, &id, whom, (&theirs, &mut lanes), &mut room));
+                    // They may be asked for some of another transfer, too.
+                    load.extend(lanes.iter().map(|l| (l.sess, (l.chunks, l.queued))));
                 }
                 if !sessions.is_empty() {
                     let from = (&sessions[..], &mut lanes[..]);
@@ -4715,7 +4740,7 @@ impl Node {
         tokio::spawn(async move {
             let mut iv = tokio::time::interval(node.inner.cfg.tick);
             iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut last_announce: Option<Instant> = None;
+            node.keep_announcing();
             let mut awake = crate::store::now_secs();
             loop {
                 tokio::select! {
@@ -4736,10 +4761,6 @@ impl Node {
                 }
                 node.prepare_parts();
                 node.watch_network();
-                if last_announce.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
-                    last_announce = Some(Instant::now());
-                    node.keep_announcing();
-                }
             }
         });
     }
@@ -7206,6 +7227,11 @@ impl Ctl {
             + match &m {
                 Msg::Hashes { hashes, .. } => size_of_val(&hashes[..]),
                 Msg::ChunkMap { chunks, .. } => size_of_val(&chunks[..]),
+                Msg::Signal { data } => data.len(),
+                Msg::Shares {
+                    what: crate::wire::Sharing::Has { ranges },
+                    ..
+                } => size_of_val(&ranges[..]),
                 Msg::OfferReply {
                     reply: OfferReply::Accept { files },
                     ..
@@ -7380,6 +7406,8 @@ const MAX_BAD: u32 = if cfg!(test) { 2 } else { 8 };
 
 #[cfg(test)]
 type Apart = Box<dyn FnOnce(&Node) + Send>;
+/// By session, how many chunks are on their way, and their bytes.
+type Load = HashMap<u64, (usize, u64)>;
 
 struct RecvFile {
     /// As much of the list of its chunks as came so far, and how many bytes of
@@ -8020,6 +8048,7 @@ impl Transfer {
         self.kept = HashSet::new();
         self.open = None;
         self.walk = None;
+        self.alone();
         if self.dedup_bytes == 0 {
             self.deduped = Vec::new();
         }
@@ -8893,9 +8922,13 @@ impl Transfer {
         }
         for (si, chunks) in asks.iter().enumerate() {
             for batch in chunks.chunks(8) {
-                let mut by_file: HashMap<u32, Vec<ChunkRange>> = HashMap::new();
+                // In this order, which is that on the other one's disk.
+                let mut by_file: Vec<(u32, Vec<ChunkRange>)> = Vec::new();
                 for &(f, idx) in batch {
-                    let ranges = by_file.entry(f).or_default();
+                    if by_file.last().is_none_or(|(last, _)| *last != f) {
+                        by_file.push((f, Vec::new()));
+                    }
+                    let ranges = &mut by_file.last_mut().unwrap().1;
                     match ranges.last_mut() {
                         Some(r) if r.start + r.count as u64 == idx => r.count += 1,
                         _ => ranges.push(ChunkRange {

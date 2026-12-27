@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import Sheet from './Sheet.svelte';
+  import { whileOpen } from '../lib/page';
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
   import QrScanner from './QrScanner.svelte';
@@ -15,6 +16,7 @@
   export let onAdded: () => Promise<void>;
   export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
   export let onClose: () => void;
+  const close = whileOpen(() => onClose());
   /** Make a group of those the user knows. */
   export let onGroup: (() => void) | null = null;
   /** The page to open on. */
@@ -47,7 +49,7 @@
       await api.addBy(from);
       onNotify('success', 'Contact added.');
       await onAdded();
-      onClose();
+      close();
     } catch (err) {
       onNotify('error', `Could not add: ${String(err)}`);
       if (view === 'scan') view = 'menu';
@@ -83,7 +85,7 @@
       code = null;
       onNotify('success', 'Contact added.');
       await onAdded();
-      onClose();
+      close();
     } else if (ev.type === 'code_burned' && ev.nameplate === nameplateOf(code)) {
       code = null;
       codeErr = 'Too many wrong tries: this code no longer works. Make a new one.';

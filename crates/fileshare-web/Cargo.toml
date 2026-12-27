@@ -15,6 +15,7 @@ bytes.workspace = true
 fileshare-app = { path = "../fileshare-app" }
 fileshare-core.workspace = true
 fileshare-daemon = { path = "../fileshare-daemon", default-features = false, features = ["rendezvous", "webrtc"] }
+fileshare-ipc.workspace = true
 fileshare-rendezvous = { path = "../fileshare-rendezvous" }
 fileshare-webrtc = { path = "../fileshare-webrtc" }
 futures.workspace = true

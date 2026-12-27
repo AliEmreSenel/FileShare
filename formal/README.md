@@ -35,7 +35,7 @@ should be so, whatever the code does:
 | No name leads out of its folder. | `fileshare-core`, `manifest.rs` |
 | What one device can say to another, the other one takes: every message at each of its limits, and a text of any length and script, which is cut where it has to be. | `fileshare-core`, `wire.rs` |
 | Who counts as the same person, whose files are taken without asking, and which way files go to them: every order of what the user can do with three contacts, of which some come from modules. | `fileshare-daemon`, `people.rs` |
-| Who's in which group, and who may share there, whoever says what and in whatever order it arrives: every state of three devices, of which one makes a group, changes it, leaves or forgets it. | `fileshare-daemon`, `groups/book.rs` |
+| Who's in which group, and who may share there, whoever says what and in whatever order it arrives: every state of three devices, of which one makes a group, changes it, leaves or forgets it, also if a month goes by in between. | `fileshare-daemon`, `groups/book.rs` |
 | What's saved about chunks reads back as the same. | `fileshare-core`, `store.rs` |
 | Where making oneself known fails, it's done again soon, and the last that's said is the latest: however often it fails, and whenever there's something new to say. | `fileshare-core`, `discovery.rs` |
 | Nobody keeps others out with connections that don't say whose they are: eight of them from three addresses, in every order. | `fileshare-core`, `transport.rs` |
@@ -90,6 +90,7 @@ done after both, and has to lead to the same again.
 | An empty file | 869 |
 | The same over two connections at once, where one's messages overtake the other's | 174,600 |
 | Two files over two connections, and cancelling | 49,193 |
+| Something else at any place in the middle of what the disk does: cancelling, pausing, resuming, the next thing the disk does, a message, a lost connection | not all yet: 635,000 |
 | Two files that don't fit into one offer, so that one follows the other: all of the first row, with crashes | PARTS1 |
 | The same with pauses, files that disappear, and two connections | PARTS2 |
 
@@ -116,6 +117,10 @@ And in the end:
 * Who said yes has everything, and the sender knows.
 * If the sender is gone, and both are honest, both have the same.
 * Nobody keeps anything for the others that they don't need any more.
+
+There are more of these states than can be gone through, so for now each way it
+can go wrong only gets a set time. A test sees to someone who isn't among those
+who were sent the files: they get nothing, whatever they ask for.
 
 ## A device that says anything
 

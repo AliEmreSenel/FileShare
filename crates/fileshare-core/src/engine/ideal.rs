@@ -490,6 +490,9 @@ struct World {
     one: bool,
     bars: bool,
     got: Got,
+    /// How many files were there when something happened in the middle of
+    /// something else.
+    there: Arc<Mutex<Option<usize>>>,
     ghost: Ghost,
     /// What's looked at.
     what: Vec<Do>,
@@ -511,7 +514,7 @@ struct Ghost {
     /// The receiver had all it could get.
     done: bool,
     /// The files that were there when `To` said no.
-    then: Option<usize>,
+    then: Option<(usize, usize)>,
     /// Nothing's wrong with the receiver's disk, and the user has seen to it
     /// if there was.
     fine: bool,
@@ -605,6 +608,41 @@ struct Got {
 fn work(node: &Node, n: usize) -> bool {
     let next = node.inner.apart.lock().unwrap().as_mut().unwrap().remove(n);
     next.map(|(_, what)| what(node)).is_some()
+}
+
+fn got(at: &Path, sent: &[usize], without: bool) -> Got {
+    let mut got = Got::default();
+    let sent: Vec<_> = sent
+        .iter()
+        .enumerate()
+        .map(|(f, n)| content(f, *n))
+        .collect();
+    let mut here = vec![false; sent.len()];
+    let mut twice = vec![false; sent.len()];
+    for dir in ["taken", "got", "away"] {
+        // It may be on both drives.
+        if dir == "away" {
+            twice.fill(false);
+        }
+        for entry in std::fs::read_dir(at.join(dir)).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                got.partial |= dir == "got";
+                continue;
+            }
+            let is = std::fs::read(path).unwrap();
+            // None of them twice, unless the user went on without the drive.
+            match (0..sent.len()).find(|&n| (without || !twice[n]) && sent[n] == is) {
+                Some(n) => {
+                    twice[n] = true;
+                    here[n] = true;
+                }
+                None => got.wrong = true,
+            }
+        }
+    }
+    got.files = here.into_iter().filter(|h| *h).count();
+    got
 }
 
 /// What a user may ask for, if it's not too late.
@@ -838,38 +876,7 @@ impl Device {
 
     /// What's in the folder for received files, when these were `sent`.
     fn got(&self, sent: &[usize], without: bool) -> Got {
-        let mut got = Got::default();
-        let sent: Vec<_> = sent
-            .iter()
-            .enumerate()
-            .map(|(f, n)| content(f, *n))
-            .collect();
-        let mut here = vec![false; sent.len()];
-        let mut twice = vec![false; sent.len()];
-        for dir in ["taken", "got", "away"] {
-            // It may be on both drives.
-            if dir == "away" {
-                twice.fill(false);
-            }
-            for entry in std::fs::read_dir(self.dir.join(dir)).into_iter().flatten() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    got.partial |= dir == "got";
-                    continue;
-                }
-                let is = std::fs::read(path).unwrap();
-                // None of them twice, unless the user went on without the drive.
-                match (0..sent.len()).find(|&n| (without || !twice[n]) && sent[n] == is) {
-                    Some(n) => {
-                        twice[n] = true;
-                        here[n] = true;
-                    }
-                    None => got.wrong = true,
-                }
-            }
-        }
-        got.files = here.into_iter().filter(|h| *h).count();
-        got
+        got(&self.dir, sent, without)
     }
 
     /// Forget what makes no difference any more.
@@ -1608,6 +1615,7 @@ impl World {
             one: false,
             bars: false,
             got: Got::default(),
+            there: Arc::default(),
             ghost: Ghost::new(),
             what: Vec::new(),
             did: Vec::new(),
@@ -1667,6 +1675,7 @@ impl World {
             one: false,
             bars: false,
             got: Got::default(),
+            there: Arc::default(),
             ghost: Ghost::new(),
             what: Vec::new(),
             did: Vec::new(),
@@ -1922,6 +1931,7 @@ impl World {
     fn act(&mut self, Step(does, dies): Step) -> bool {
         self.did.push(Step(does, dies));
         let what = does.itself();
+        *self.there.lock().unwrap() = None;
         let (before, trouble, here) = (self.seen(), self.to.trouble(), self.to.here());
         let (noted, without) = (self.to.noted(&self.id), self.to.goes_without());
         let unplugged = self.to.unplugged();
@@ -2071,7 +2081,10 @@ impl World {
                 if was.as_ref().is_some_and(going) {
                     self.ghost.no.get_or_insert(who);
                     if who == To {
-                        self.ghost.then.get_or_insert(before.got.files);
+                        // What came just before that may still be taken away.
+                        let least = before.got.files;
+                        let most = self.there.lock().unwrap().unwrap_or(least);
+                        self.ghost.then.get_or_insert((least, most));
                     }
                 }
                 match who {
@@ -2230,7 +2243,14 @@ impl World {
                         let SessCtx { peer, sid, .. } = self.to.ends[link].take().unwrap().ctx;
                         Box::new(move || node.on_session_down(peer, sid, "lost".into(), true))
                     }
-                    what => Box::new(move || _ = ask(&node, id, what)),
+                    what => {
+                        let (dir, sizes) = (self.to.dir.clone(), self.sizes.clone());
+                        let (there, without) = (self.there.clone(), self.ghost.without);
+                        Box::new(move || {
+                            *there.lock().unwrap() = Some(got(&dir, &sizes, without).files);
+                            _ = ask(&node, id, what);
+                        })
+                    }
                 };
                 let amid = disk::meanwhile(place, other, || _ = self.to.work(n));
                 assert!(!amid || place < PLACES, "there are more places");
@@ -2525,7 +2545,9 @@ fn always(s: &Seen) -> std::result::Result<(), &'static str> {
     }
     is(s.got.files <= ghost.yes, "files came without a yes")?;
     is(
-        ghost.then.is_none_or(|n| n == s.got.files),
+        ghost
+            .then
+            .is_none_or(|(least, most)| (least..=most).contains(&s.got.files)),
         "files came after a no",
     )?;
     is(
@@ -3551,6 +3573,11 @@ fn the_last_record_counts() {
     assert!(seq() < seq());
     *node.inner.said.lock().unwrap() = ahead;
     assert!(ahead < seq() && seq() < seq());
+    // Also after a restart, whether it was put back before that or not.
+    let store = crate::store::FsStore::open(tmp.path().join("said")).unwrap();
+    assert_eq!(store.load_said(), 0);
+    store.save_said(ahead).unwrap();
+    assert_eq!(store.load_said(), ahead);
 }
 
 /// One transfer for each of these, that many chunks long, and a bit.

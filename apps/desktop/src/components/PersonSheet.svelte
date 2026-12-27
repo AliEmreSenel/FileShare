@@ -2,6 +2,7 @@
   // Someone the user knows: who they are, one of the ways to them, or whoever
   // else they are.
   import Avatar from './Avatar.svelte';
+  import Icon from './Icon.svelte';
   import ContactSheet from './ContactSheet.svelte';
   import Sheet from './Sheet.svelte';
   import { api } from '../lib/api';
@@ -18,6 +19,8 @@
 
   let opened: string | null = null;
   let choosing = false;
+  /** Who may be the same. One tap doesn't make them so. */
+  let same: Person | null = null;
   $: ways = person.ways ?? [person];
   $: one = person.ways?.find((w) => w.way === opened) ?? null;
   $: others = people.filter((p) => p.key !== person.key);
@@ -28,6 +31,7 @@
       await onChanged();
       opened = null;
       choosing = false;
+      same = null;
     } catch (e) {
       onNotify('error', String(e));
     }
@@ -47,19 +51,25 @@
 </script>
 
 {#if choosing}
-  <Sheet title="Who else is {person.name}?" onBack={() => (choosing = false)} {onClose}>
-    <p class="muted">They become one person here. You choose which way your files go.</p>
+  <Sheet title="Who else is {person.name}?" onBack={() => ((choosing = false), (same = null))} {onClose}>
+    <p class="muted">They become one person here, called {person.name}. You choose which way your files go.</p>
     <div class="group" style="margin-top:12px">
       {#each others as p (p.key)}
-        <button type="button" class="cell" onclick={() => joinWith(p)}>
+        <button type="button" class="cell" aria-pressed={same?.key === p.key} onclick={() => (same = p)}>
           <Avatar name={p.name} seed={p.key} size={36} online={p.online} />
           <span class="cell-main">
             <span class="cell-title">{p.name}</span>
             <span class="cell-sub">{networks(p)}</span>
           </span>
+          {#if same?.key === p.key}<Icon name="check" size={18} />{/if}
         </button>
       {/each}
     </div>
+    <svelte:fragment slot="footer">
+      <button type="button" class="btn primary block" disabled={!same} onclick={() => joinWith(same!)}>
+        {same ? `${same.name} is ${person.name}` : 'Choose someone'}
+      </button>
+    </svelte:fragment>
   </Sheet>
 {:else}
   {#key opened}

@@ -283,6 +283,7 @@ pub struct DeviceRow {
     /// What `send` takes, and the device, if it's one.
     pub to: String,
     pub peer: Option<PeerId>,
+    pub blocked: bool,
     pub name: Option<String>,
     pub handle: Option<String>,
     pub fingerprint: String,
@@ -375,7 +376,6 @@ pub struct App {
     pub transfer_idx: usize,
     pub modal: Option<Modal>,
     pub toast: Option<(String, bool)>, // (message, is_error)
-    prompted_offers: HashSet<TransferId>,
 }
 
 impl App {
@@ -394,7 +394,6 @@ impl App {
             transfer_idx: 0,
             modal: None,
             toast: None,
-            prompted_offers: HashSet::new(),
         }
     }
 
@@ -411,6 +410,7 @@ impl App {
                 handle: p.handle.clone(),
                 fingerprint: peer.fingerprint(),
                 verified: p.verified,
+                blocked: p.blocked,
                 auto_accept: p.auto_accept,
                 addresses: p.addresses.iter().map(|a| a.to_string()).collect(),
                 kind: DeviceRowKind::Contact,
@@ -425,6 +425,7 @@ impl App {
                     handle: r.handle.clone(),
                     fingerprint: r.peer.fingerprint(),
                     verified: false,
+                    blocked: false,
                     auto_accept: false,
                     addresses: r.addresses.iter().map(|a| a.to_string()).collect(),
                     kind: DeviceRowKind::Nearby,
@@ -441,12 +442,31 @@ impl App {
                 handle: None,
                 fingerprint: people.join(", "),
                 verified: false,
+                blocked: false,
                 auto_accept: false,
                 addresses: Vec::new(),
                 kind: DeviceRowKind::Group { asks: g.asks },
             }
         }));
         rows
+    }
+
+    /// Those who can be sent something.
+    pub fn targets(&self) -> Vec<DeviceRow> {
+        let mut all = self.devices();
+        all.retain(|d| !d.blocked && d.kind != DeviceRowKind::Group { asks: true });
+        all
+    }
+
+    /// The latest first.
+    pub fn offers(&self) -> impl Iterator<Item = &TransferSummary> {
+        let asks = |t: &&TransferSummary| t.status == Status::AwaitingDecision;
+        self.transfers.iter().filter(asks)
+    }
+
+    fn look_at(&mut self, offer: TransferSummary) {
+        let offer = OfferModalState::from_transfer(offer, &self.default_download_dir);
+        self.modal = Some(Modal::Offer(offer));
     }
 
     pub fn update_transfers(&mut self, list: Vec<TransferSummary>) {
@@ -456,15 +476,6 @@ impl App {
                 .entry(t.id)
                 .or_default()
                 .update(t.bytes_done, now);
-            if t.status == Status::AwaitingDecision
-                && self.modal.is_none()
-                && self.prompted_offers.insert(t.id)
-            {
-                self.modal = Some(Modal::Offer(OfferModalState::from_transfer(
-                    t.clone(),
-                    &self.default_download_dir,
-                )));
-            }
         }
         self.change(|all| *all = list);
     }
@@ -499,17 +510,12 @@ impl App {
         let now = Instant::now();
         match ev {
             Event::OfferReceived { transfer } => {
-                self.prompted_offers.insert(transfer.id);
-                let id = transfer.id;
-                self.put(transfer.clone());
-                if self.modal.is_none() {
-                    self.modal = Some(Modal::Offer(OfferModalState::from_transfer(
-                        transfer,
-                        &self.default_download_dir,
-                    )));
-                } else {
-                    self.set_toast(format!("New offer received: {id}"), false);
-                }
+                // It doesn't open by itself: a key that's just being pressed
+                // would answer it.
+                let who = transfer.peer_name.as_deref();
+                let who = who.unwrap_or(&transfer.peer_fingerprint);
+                self.set_toast(format!("{who} offers you files: [o] to look"), false);
+                self.put(transfer);
             }
             Event::TransferUpdated { transfer } => {
                 self.speeds
@@ -564,8 +570,11 @@ impl App {
         }
     }
 
+    /// What went wrong stays until a key is pressed.
     pub fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
-        self.toast = Some((msg.into(), is_error));
+        if is_error || !self.toast.as_ref().is_some_and(|(_, wrong)| *wrong) {
+            self.toast = Some((msg.into(), is_error));
+        }
     }
 
     pub fn selected_transfer(&self) -> Option<&TransferSummary> {
@@ -584,6 +593,7 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Action::Quit;
         }
+        self.toast.take_if(|(_, wrong)| *wrong);
         if self.modal.is_some() {
             return self.handle_modal_key(key);
         }
@@ -605,7 +615,7 @@ impl App {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 let mut flow = SendFlowState::new(cwd);
                 if self.focus == Pane::Devices {
-                    if let Some(d) = self.selected_device() {
+                    if let Some(d) = self.selected_device().filter(|d| !d.blocked) {
                         flow.manual_target = d.to;
                     }
                 }
@@ -692,11 +702,15 @@ impl App {
             KeyCode::Char('a') | KeyCode::Enter if self.focus == Pane::Transfers => {
                 if let Some(t) = self.selected_transfer().cloned() {
                     if t.status == Status::AwaitingDecision {
-                        self.modal = Some(Modal::Offer(OfferModalState::from_transfer(
-                            t,
-                            &self.default_download_dir,
-                        )));
+                        self.look_at(t);
                     }
+                }
+                Action::None
+            }
+            KeyCode::Char('o') => {
+                let newest = self.offers().next().cloned();
+                if let Some(t) = newest {
+                    self.look_at(t);
                 }
                 Action::None
             }
@@ -847,7 +861,7 @@ impl App {
                             }
                         }
                         SendStep::PickPeer => {
-                            let len = self.devices().len();
+                            let len = self.targets().len();
                             if len > 0 {
                                 s.peer_cursor = (s.peer_cursor + 1).min(len - 1);
                             }
@@ -887,7 +901,7 @@ impl App {
                         }
                         let target = if !s.manual_target.trim().is_empty() {
                             s.manual_target.trim().to_string()
-                        } else if let Some(d) = self.devices().get(s.peer_cursor) {
+                        } else if let Some(d) = self.targets().get(s.peer_cursor) {
                             d.to.clone()
                         } else {
                             self.set_toast("Select a peer or press 'i' to enter a target", true);

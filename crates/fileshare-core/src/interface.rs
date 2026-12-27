@@ -67,12 +67,18 @@ mod with_sockets {
         future::Future,
         io,
         net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+        sync::Arc,
         time::Duration,
     };
-    use tokio::net::{lookup_host, TcpSocket, TcpStream, ToSocketAddrs};
+    use tokio::{
+        net::{lookup_host, TcpSocket, TcpStream, ToSocketAddrs},
+        sync::Notify,
+    };
 
     /// How long one address of a name has before the next is tried as well.
     const NEXT_AFTER: Duration = Duration::from_millis(250);
+    /// The same once it has answered, and there's more to say until it's of use.
+    const ANSWERED: Duration = Duration::from_millis(1500);
 
     /// The interfaces to open paths over, the one the system prefers first.
     pub fn interfaces() -> Vec<Interface> {
@@ -185,7 +191,7 @@ mod with_sockets {
     }
 
     async fn reach(to: impl ToSocketAddrs, from: Option<&Interface>) -> io::Result<TcpStream> {
-        let one = |a| async move {
+        let one = |a, _| async move {
             match from {
                 None => TcpStream::connect(a).await,
                 Some(from) => {
@@ -199,10 +205,11 @@ mod with_sockets {
 
     /// The first of a name's addresses that `connect` gets to. A network may
     /// have IPv6 (or IPv4) that leads nowhere, without a word: each has only a
-    /// moment before one of the other kind is tried at the same time.
+    /// moment before one of the other kind is tried at the same time. A bit more
+    /// if it said on the way (`Notify`) that there's an answer.
     pub async fn first_of<T, E, F>(
         all: impl IntoIterator<Item = SocketAddr>,
-        connect: impl Fn(SocketAddr) -> F,
+        connect: impl Fn(SocketAddr, Arc<Notify>) -> F,
     ) -> Result<T, E>
     where
         E: From<io::Error>,
@@ -219,14 +226,25 @@ mod with_sockets {
         let mut going = FuturesUnordered::new();
         let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable).into();
         loop {
-            let more = next().map(|a| going.push(connect(a))).is_some();
-            tokio::select! {
-                Some(done) = going.next() => match done {
-                    Ok(done) => return Ok(done),
-                    Err(e) => last = e,
-                },
-                _ = tokio::time::sleep(NEXT_AFTER), if more => {}
-                else => return Err(last),
+            let answered = Arc::new(Notify::new());
+            let begun = next().map(|a| going.push(connect(a, answered.clone())));
+            let more = begun.is_some();
+            let mut wait = std::pin::pin!(tokio::time::sleep(NEXT_AFTER));
+            loop {
+                tokio::select! {
+                    Some(done) = going.next() => match done {
+                        Ok(done) => return Ok(done),
+                        Err(e) => {
+                            last = e;
+                            break;
+                        }
+                    },
+                    _ = &mut wait, if more => break,
+                    _ = answered.notified(), if more => {
+                        wait.as_mut().reset(tokio::time::Instant::now() + ANSWERED);
+                    }
+                    else => return Err(last),
+                }
             }
         }
     }
@@ -256,7 +274,7 @@ mod with_sockets {
                     })
                     .collect();
                 let way = |a: SocketAddr| ways[what / 3usize.pow(a.port().into()) % 3];
-                let connect = |a| async move {
+                let connect = |a, _| async move {
                     match way(a) {
                         Works => Ok(a),
                         Fails => Err(io::Error::from(io::ErrorKind::ConnectionRefused)),
@@ -284,9 +302,32 @@ mod with_sockets {
                     }
                 }
             }
-            let none = first_of([], |_| async { Ok::<(), _>(()) }).await;
+            let none = first_of([], |_, _| async { Ok::<(), _>(()) }).await;
             let none: io::Error = none.unwrap_err();
             assert_eq!(none.kind(), io::ErrorKind::AddrNotAvailable);
+        }
+
+        /// One that's far away is asked once, and gone on from if it says no
+        /// more.
+        #[tokio::test(start_paused = true)]
+        async fn who_answers_has_more_time() {
+            let all = ["[::1]:1", "127.0.0.1:2"].map(|a| a.parse::<SocketAddr>().unwrap());
+            for (whole, asked) in [(900, 1), (5_000, 2)] {
+                let begun = std::sync::atomic::AtomicU32::new(0);
+                let connect = |a: SocketAddr, answered: Arc<Notify>| {
+                    let nth = begun.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        answered.notify_one();
+                        let rest = if nth == 0 { whole } else { 300 };
+                        tokio::time::sleep(Duration::from_millis(rest)).await;
+                        Ok::<_, io::Error>(a)
+                    }
+                };
+                let found = first_of(all, connect).await.unwrap();
+                assert_eq!(found, all[asked as usize - 1]);
+                assert_eq!(begun.into_inner(), asked);
+            }
         }
 
         #[tokio::test]

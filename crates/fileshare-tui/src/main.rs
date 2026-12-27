@@ -6,7 +6,7 @@ use crossterm::{
 };
 use fileshare_cli::session::connect_or_embedded;
 use fileshare_core::engine::Event;
-use fileshare_ipc::{Backend, Group, Known, PeersUpdateParams, SendParams};
+use fileshare_ipc::{Backend, Group, Known, PeersUpdateParams, SendParams, Sent};
 use fileshare_tui::{
     app::{Action, App, Modal},
     ui::render,
@@ -268,14 +268,12 @@ async fn run_loop(
                         };
                         let sent = Group::send(&*b, what).await;
                         let _ = done.send(Box::new(move |app| match sent {
-                            Ok(all) => {
-                                let failed =
-                                    all.iter().filter_map(|s| s.error.as_ref()).next_back();
-                                let sent = all.iter().filter(|s| s.id.is_some()).count();
-                                let why = failed.map_or(String::new(), |e| format!(": {e}"));
-                                let said = format!("Offered to {sent} of {}{why}", all.len());
-                                app.set_toast(said, failed.is_some());
-                            }
+                            Ok(all) => match Sent::missed(&all) {
+                                Some(why) => app.set_toast(why, true),
+                                None => {
+                                    app.set_toast(format!("Offered to {} people", all.len()), false)
+                                }
+                            },
                             Err(e) => app.set_toast(format!("Send failed: {e}"), true),
                         }));
                         return;

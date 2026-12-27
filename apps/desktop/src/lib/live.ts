@@ -31,8 +31,9 @@ export function slowed(speeds: Record<string, SpeedSample>, now: number): Record
 }
 
 export class Transfers {
-  /** Newest first. */
-  all: TransferSummary[] = [];
+  /** Newest last. */
+  private is = new Map<string, TransferSummary>();
+  private list: TransferSummary[] | null = [];
   /** When it was so, by the last event. If one is lost, all are asked for. */
   private told = new Map<string, number>();
   /** When each was taken off the list. One can come back, offered again. */
@@ -42,6 +43,20 @@ export class Transfers {
 
   /** `ask`: for all of them. */
   constructor(private ask: () => Promise<TransferSummary[]>) {}
+
+  /** Newest first. Another one after each change. */
+  get all(): TransferSummary[] {
+    return (this.list ??= [...this.is.values()].reverse());
+  }
+
+  get(id: string) {
+    return this.is.get(id);
+  }
+
+  private set(t: TransferSummary) {
+    this.is.set(t.id, t);
+    this.list = null;
+  }
 
   private heard(at: number) {
     this.latest = Math.max(this.latest, at);
@@ -55,15 +70,14 @@ export class Transfers {
 
   private take(t: TransferSummary): boolean {
     this.heard(t.as_of);
-    const i = this.all.findIndex((x) => x.id === t.id);
-    if (Math.max(this.gone.get(t.id) ?? -1, this.all[i]?.as_of ?? -1) > t.as_of) return false;
-    this.all = i === -1 ? [t, ...this.all] : this.all.map((x, j) => (j === i ? t : x));
+    if (Math.max(this.gone.get(t.id) ?? -1, this.is.get(t.id)?.as_of ?? -1) > t.as_of) return false;
+    this.set(t);
     return true;
   }
 
   /** An answer about one. If it isn't shown, it may be gone by now. */
   renew(t: TransferSummary) {
-    if (this.all.some((x) => x.id === t.id)) this.take(t);
+    if (this.is.has(t.id)) this.take(t);
   }
 
   /** An event. */
@@ -71,7 +85,13 @@ export class Transfers {
     this.heard(at);
     this.tell(id, at);
     this.gone.set(id, Math.max(at, this.gone.get(id) ?? -1));
-    this.all = this.all.filter((t) => t.id !== id || t.as_of > at);
+    const t = this.is.get(id);
+    if (t && t.as_of <= at) this.drop(id);
+  }
+
+  private drop(id: string) {
+    this.is.delete(id);
+    this.list = null;
   }
 
   private tell(id: string, at: number) {
@@ -79,14 +99,15 @@ export class Transfers {
   }
 
   progress(id: string, bytes_done: number, bytes_total: number) {
-    this.all = this.all.map((t) => (t.id === id && t.status === 'Active' ? { ...t, bytes_done, bytes_total } : t));
+    const t = this.is.get(id);
+    if (t?.status === 'Active') this.set({ ...t, bytes_done, bytes_total });
   }
 
   /** How far it is with reading its files, unless that's over by now. */
   hashing(id: string, now: Hashing) {
-    const take = (t: TransferSummary) =>
-      t.preparing ? { ...t, preparing: now } : t.checking_progress ? { ...t, checking_progress: now } : t;
-    this.all = this.all.map((t) => (t.id === id ? take(t) : t));
+    const t = this.is.get(id);
+    if (t?.preparing) this.set({ ...t, preparing: now });
+    else if (t?.checking_progress) this.set({ ...t, checking_progress: now });
   }
 
   /** All that are there: what the answer lacks isn't, unless an event told of
@@ -95,7 +116,9 @@ export class Transfers {
     const before = this.latest;
     const all = await this.ask();
     const there = new Set(all.map((t) => t.id));
-    this.all = this.all.filter(({ id }) => there.has(id) || this.told.get(id)! > before);
+    for (const id of [...this.is.keys()]) {
+      if (!there.has(id) && !(this.told.get(id)! > before)) this.drop(id);
+    }
     for (const t of [...all].sort((a, b) => a.created_at - b.created_at)) this.put(t);
   });
 
@@ -104,6 +127,6 @@ export class Transfers {
     this.latest = 0;
     this.gone.clear();
     this.told.clear();
-    this.all = this.all.map((t) => ({ ...t, as_of: -1 }));
+    for (const t of [...this.is.values()]) this.set({ ...t, as_of: -1 });
   }
 }

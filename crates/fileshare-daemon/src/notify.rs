@@ -72,6 +72,91 @@ pub fn outcome_text(t: &TransferSummary) -> Option<(String, String)> {
     })
 }
 
+/// A notification to show, in the place of the last one with this id.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    pub id: TransferId,
+    pub title: String,
+    pub body: String,
+}
+
+/// What's sent to a group is a transfer for each in it, and told as one.
+fn to_group(t: &TransferSummary) -> Option<TransferId> {
+    let share = t.shared.as_ref().filter(|_| t.role == Role::Sender);
+    share.map(|s| s.id)
+}
+
+/// How everyone in a group is getting on with what's sent to it.
+#[derive(Default)]
+struct Groups(HashMap<TransferId, HashMap<TransferId, (String, How)>>);
+
+#[derive(PartialEq)]
+enum How {
+    Going,
+    Waits(String),
+    Got,
+    Not,
+}
+
+impl Groups {
+    fn see(&mut self, t: &TransferSummary) {
+        let Some(group) = to_group(t) else { return };
+        let how = match (&t.status, &t.paused_reason) {
+            (Status::Completed, _) => How::Got,
+            (status, _) if status.is_terminal() => How::Not,
+            (_, Some(why)) => How::Waits(why.clone()),
+            _ => How::Going,
+        };
+        let all = self.0.entry(group).or_default();
+        all.insert(t.id, (who(t), how));
+    }
+
+    fn forget(&mut self, id: &TransferId) {
+        self.0.retain(|_, all| {
+            all.remove(id);
+            !all.is_empty()
+        });
+    }
+
+    fn others(&self, t: &TransferSummary) -> impl Iterator<Item = (&TransferId, &How)> {
+        let (all, me) = (to_group(t).and_then(|g| self.0.get(&g)), t.id);
+        let all = all.into_iter().flatten().map(|(id, (_, how))| (id, how));
+        all.filter(move |(id, _)| **id != me)
+    }
+
+    /// Something like a missing file holds up all of them. It's told once.
+    fn told(&self, t: &TransferSummary) -> bool {
+        let why = t.paused_reason.clone().map(How::Waits);
+        self.others(t).any(|(_, how)| Some(how) == why.as_ref())
+    }
+
+    /// [`outcome_text`], and how it went for the others so far.
+    fn outcome(&self, t: &TransferSummary) -> Option<(String, String)> {
+        let one = outcome_text(t)?;
+        let all = to_group(t).and_then(|g| self.0.get(&g));
+        let Some(all) = all.filter(|all| all.len() > 1) else {
+            return Some(one);
+        };
+        let got = all.values().filter(|(_, how)| *how == How::Got).count();
+        if got == 0 {
+            return Some(one);
+        }
+        let title = match got == all.len() {
+            true => format!("Sent to all {got} people"),
+            false => format!("Sent to {got} of {} people", all.len()),
+        };
+        let not = all.values().filter(|(_, how)| *how == How::Not);
+        let mut not: Vec<_> = not.map(|(who, _)| who.as_str()).collect();
+        not.sort_unstable();
+        let not = match not.is_empty() {
+            true => String::new(),
+            false => format!(" · not to {}", not.join(", ")),
+        };
+        let size = human_bytes(t.bytes_total);
+        Some((title, format!("{} · {size}{not}", what(t))))
+    }
+}
+
 /// Title and body saying why a transfer waits.
 pub fn waits_text(t: &TransferSummary, why: &str) -> (String, String) {
     let who = who(t);
@@ -87,6 +172,7 @@ pub fn waits_text(t: &TransferSummary, why: &str) -> (String, String) {
 #[derive(Default)]
 pub struct News {
     seen: HashMap<TransferId, Seen>,
+    sent: Groups,
     begun: bool,
     /// Groups the user was asked about, once that's known.
     asked: Option<HashSet<String>>,
@@ -111,7 +197,9 @@ impl News {
             return Vec::new();
         }
         let there: HashSet<_> = all.iter().map(|t| t.id).collect();
-        self.seen.retain(|id, _| there.contains(id));
+        for (id, _) in self.seen.extract_if(|id, _| !there.contains(id)) {
+            self.sent.forget(&id);
+        }
         let new = all.into_iter().filter_map(|transfer| {
             let was = self.seen.get(&transfer.id).map(|(is, _)| *is);
             if transfer.status.is_terminal() && was.is_none_or(|is| is == Is::Over) {
@@ -137,8 +225,8 @@ impl News {
         })
     }
 
-    /// Title and body, if there's something new.
-    pub fn of(&mut self, t: &TransferSummary) -> Option<(String, String)> {
+    /// If there's something new.
+    pub fn of(&mut self, t: &TransferSummary) -> Option<Note> {
         let was = self.seen.get(&t.id).copied();
         // An event from before what `missed` was told.
         if was.is_some_and(|(_, at)| at > t.as_of) {
@@ -151,12 +239,17 @@ impl News {
             None => Is::Going,
         };
         self.seen.insert(t.id, (is, t.as_of));
-        match is {
+        self.sent.see(t);
+        let text = match is {
             _ if was == Some(is) => None,
-            Is::Over => was.and_then(|_| outcome_text(t)),
+            Is::Over => was.and_then(|_| self.sent.outcome(t)),
+            Is::Waiting if self.sent.told(t) => None,
             Is::Waiting => Some(waits_text(t, t.paused_reason.as_ref()?)),
             Is::Going => None,
-        }
+        };
+        let (title, body) = text?;
+        let id = to_group(t).unwrap_or(t.id);
+        Some(Note { id, title, body })
     }
 }
 
@@ -228,7 +321,7 @@ pub use linux::{run, Show};
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{group_text, human_bytes, offer_text, outcome_text, waits_text, what, who};
+    use super::{group_text, human_bytes, offer_text, to_group, waits_text, what, who, Groups};
     use fileshare_core::{
         engine::{Event, TransferSummary},
         manifest::TransferId,
@@ -337,6 +430,7 @@ mod linux {
             live: HashMap::new(),
             results: HashMap::new(),
             groups: HashMap::new(),
+            sent: Groups::default(),
         };
         cards.catch_up(show()).await;
         cards.ask(show()).await;
@@ -378,6 +472,7 @@ mod linux {
                         cards.moved(&id, bytes_done, bytes_total);
                     }
                     Some(Event::TransferRemoved { id, .. }) => {
+                        cards.sent.forget(&id);
                         cards.close(&id).await;
                     }
                     Some(Event::Missed) => {
@@ -440,7 +535,8 @@ mod linux {
         /// buttons.
         results: HashMap<TransferId, u32>,
         /// Of groups the user is asked to be in.
-        groups: HashMap<TransferId, u32>,
+        groups: HashMap<String, u32>,
+        sent: Groups,
     }
 
     impl Cards {
@@ -470,7 +566,7 @@ mod linux {
             let Ok(all) = Group::all(&*self.backend).await else {
                 return;
             };
-            let id = |g: &Group| g.to.strip_prefix(Group::SCHEME)?.parse::<TransferId>().ok();
+            let id = |g: &Group| Some(g.to.strip_prefix(Group::SCHEME)?.to_string());
             let asks = all.iter().filter(|g| g.asks && on.offers);
             let asks: HashMap<_, _> = asks.filter_map(|g| Some((id(g)?, g))).collect();
             for (_, number) in self.groups.extract_if(|id, _| !asks.contains_key(id)) {
@@ -513,6 +609,7 @@ mod linux {
 
         async fn update(&mut self, t: TransferSummary, on: Show) {
             let id = t.id;
+            self.sent.see(&t);
             if t.status.is_terminal() {
                 // Only news when it was still going a moment ago.
                 let Some(card) = self.live.remove(&id) else {
@@ -544,7 +641,9 @@ mod linux {
             let (waited, waits) = (was.paused_reason.is_some(), t.paused_reason.as_ref());
             if t.status == Status::AwaitingDecision {
                 self.offer(&id, on).await;
-            } else if let Some(why) = waits.filter(|_| on.transfers && !waited) {
+            } else if let Some(why) =
+                waits.filter(|_| on.transfers && !waited && !self.sent.told(t))
+            {
                 let (title, body) = waits_text(t, why);
                 let buttons = match card.pauses {
                     true => vec![(RESUME, "Resume"), (CANCEL, "Cancel")],
@@ -605,7 +704,8 @@ mod linux {
         }
 
         async fn finish(&mut self, number: u32, t: &TransferSummary, on: Show) {
-            let Some((title, body)) = outcome_text(t).filter(|_| on.transfers) else {
+            let text = self.sent.outcome(t).filter(|_| on.transfers);
+            let Some((title, body)) = text else {
                 if number != 0 {
                     let _ = self.server.close_notification(number).await;
                 }
@@ -623,6 +723,16 @@ mod linux {
                 buttons,
                 percent: None,
                 stay: false,
+            };
+            // What was said of the others in a group is part of this.
+            let other = {
+                let mut others = self.sent.others(t);
+                others.find_map(|(id, _)| self.results.remove(id))
+            };
+            let number = if number == 0 {
+                other.unwrap_or(0)
+            } else {
+                number
             };
             match self.show(number, Some(&t.id), &notice).await {
                 Ok(number) => {
@@ -707,9 +817,15 @@ mod linux {
         fn pressed(&mut self, number: u32, key: &str) {
             if key == CLICK {
                 let shown = self.live.iter().map(|(id, c)| (id, c.number));
-                let shown = shown.chain(self.results.iter().map(|(id, n)| (id, *n)));
-                let mut shown = shown.chain(self.groups.iter().map(|(id, n)| (id, *n)));
-                if let Some((id, _)) = shown.find(|(_, n)| *n == number) {
+                let mut shown = shown.chain(self.results.iter().map(|(id, n)| (id, *n)));
+                let transfer = shown.find(|(_, n)| *n == number);
+                let mut groups = self.groups.iter();
+                let group = || {
+                    groups
+                        .find(|(_, n)| **n == number)
+                        .map(|(id, _)| id.clone())
+                };
+                if let Some(id) = transfer.map(|(id, _)| id.to_string()).or_else(group) {
                     tokio::spawn(launch(format!("fileshare://offer/{id}").into()));
                 }
                 return;
@@ -717,11 +833,8 @@ mod linux {
             let Some((verb, id)) = key.split_once(':') else {
                 return;
             };
-            let Ok(id) = id.parse::<TransferId>() else {
-                return;
-            };
             let backend = self.backend.clone();
-            if self.groups.get(&id) == Some(&number) && (verb == JOIN || verb == LEAVE) {
+            if self.groups.get(id) == Some(&number) && (verb == JOIN || verb == LEAVE) {
                 let answer = serde_json::json!({
                     "group": format!("{}{id}", Group::SCHEME),
                     "yes": verb == JOIN,
@@ -732,6 +845,9 @@ mod linux {
                 });
                 return;
             }
+            let Ok(id) = id.parse::<TransferId>() else {
+                return;
+            };
             if self.results.get(&id) == Some(&number) {
                 let bus = self.bus.clone();
                 let reveal = verb == REVEAL;
@@ -795,7 +911,7 @@ mod linux {
         async fn show(
             &mut self,
             replaces: u32,
-            id: Option<&TransferId>,
+            id: Option<&(dyn std::fmt::Display + Sync)>,
             notice: &Notice,
         ) -> zbus::Result<u32> {
             let markup = match self.markup {
@@ -812,6 +928,7 @@ mod linux {
     impl Card {
         fn moving(&self) -> bool {
             self.transfer.status == Status::Active
+                && to_group(&self.transfer).is_none()
                 && self.transfer.paused_reason.is_none()
                 && !self.dismissed
                 && (self.number != 0 || self.moving_since.is_some())
@@ -889,7 +1006,7 @@ mod linux {
         server: &NotificationsProxy<'_>,
         markup: bool,
         replaces: u32,
-        id: Option<&TransferId>,
+        id: Option<&(dyn std::fmt::Display + Sync)>,
         notice: &Notice,
     ) -> zbus::Result<u32> {
         // File names come from the other device: where bodies may hold
@@ -1068,7 +1185,7 @@ mod tests {
         let mut news = News::default();
         assert_eq!(news.of(&t), None);
         t.paused_reason = Some("a.txt was moved".into());
-        let (title, body) = news.of(&t).unwrap();
+        let Note { title, body, .. } = news.of(&t).unwrap();
         assert_eq!(title, "Files to Ann are waiting");
         assert!(body.ends_with("a.txt was moved"), "{body}");
         assert_eq!(news.of(&t), None);
@@ -1079,8 +1196,50 @@ mod tests {
         t.status = Status::Rejected {
             reason: "no".into(),
         };
-        assert_eq!(news.of(&t).unwrap().0, "Ann declined your files");
+        assert_eq!(news.of(&t).unwrap().title, "Ann declined your files");
         assert_eq!(news.of(&t), None);
+    }
+
+    #[test]
+    fn a_group_is_told_of_as_one() {
+        let share = TransferId([9; 16]);
+        let one = |n: u8| TransferSummary {
+            id: TransferId([n; 16]),
+            peer_name: Some(["Ann", "Bob", "Eve"][n as usize].into()),
+            shared: Some(fileshare_core::engine::Shared {
+                id: share,
+                others: 2,
+                here: 0,
+                got: 0,
+                given: 0,
+            }),
+            ..to_ann()
+        };
+        let mut all = [0, 1, 2].map(one);
+        let mut news = News::default();
+        assert!(all.iter().all(|t| news.of(t).is_none()));
+        let mut told = |t: &TransferSummary| news.of(t).map(|n| (n.id, n.title, n.body));
+        for (t, says) in all.iter_mut().zip([true, false, false]) {
+            t.paused_reason = Some("a.txt was moved".into());
+            assert_eq!(told(t).is_some(), says);
+        }
+        let ends = [
+            (Status::Completed, "Sent to 1 of 3 people", "0 files · 0 B"),
+            (
+                Status::Rejected { reason: "".into() },
+                "Sent to 1 of 3 people",
+                "0 files · 0 B · not to Bob",
+            ),
+            (
+                Status::Completed,
+                "Sent to 2 of 3 people",
+                "0 files · 0 B · not to Bob",
+            ),
+        ];
+        for (t, (how, title, body)) in all.iter_mut().zip(ends) {
+            (t.status, t.paused_reason) = (how, None);
+            assert_eq!(told(t), Some((share, title.into(), body.into())));
+        }
     }
 
     /// Nothing is told of what was so when the app started, and all of what
@@ -1116,7 +1275,7 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        let titles: Vec<_> = told.iter().map(|(title, _)| title.as_str()).collect();
+        let titles: Vec<_> = told.iter().map(|n| n.title.as_str()).collect();
         assert_eq!(titles, ["Sent to Ann", "Files to Ann are waiting"]);
         // What was still on its way is from before that.
         let going = TransferSummary {

@@ -70,6 +70,8 @@ struct Trio {
     first: Saved,
     /// The transfer to `A`, and to `B`.
     ids: [TransferId; 2],
+    /// What both call it among each other.
+    shared: TransferId,
     sizes: Vec<usize>,
     what: Vec<Act>,
     how: How,
@@ -162,8 +164,8 @@ impl Trio {
     }
 
     /// What the sender knows once it's sent them, and what the transfers are
-    /// called.
-    fn sent(dir: &Path, sizes: &[usize]) -> (Saved, [TransferId; 2]) {
+    /// called, also among those who get them.
+    fn sent(dir: &Path, sizes: &[usize]) -> (Saved, [TransferId; 2], TransferId) {
         let rt = ahead();
         let _in = rt.enter();
         let paths = Self::files(dir, sizes);
@@ -180,12 +182,15 @@ impl Trio {
             rt.block_on(from.node.send(to, paths.clone(), how)).unwrap()
         });
         let saved = from.store.0.lock().unwrap().clone();
-        (saved, ids)
+        let st = from.node.inner.st.lock().unwrap();
+        let [a, b] = ids.map(|id| st.transfers[&id].manifest.shared().unwrap());
+        assert_eq!(a, b);
+        (saved, ids, a)
     }
 
     fn new(
         dir: PathBuf,
-        (mut first, ids): (Saved, [TransferId; 2]),
+        (mut first, ids, shared): (Saved, [TransferId; 2], TransferId),
         (sizes, how): (&[usize], How),
         what: &[Act],
     ) -> Self {
@@ -209,6 +214,7 @@ impl Trio {
             all,
             first,
             ids,
+            shared,
             sizes: sizes.to_vec(),
             what: what.to_vec(),
             how,
@@ -259,7 +265,7 @@ impl Trio {
 
     /// All that `B` can say to `A` that may not be so.
     fn lies(&self) -> Vec<Msg> {
-        let id = TransferId([9; 16]);
+        let id = self.shared;
         // More than there are.
         let ranges = vec![ChunkRange {
             start: 0,
@@ -278,10 +284,17 @@ impl Trio {
                 ranges: ranges.clone(),
             }),
             shares(Sharing::Asked { ranges }),
-            shares(Sharing::Here { new: true }),
+            Msg::Shares {
+                id: shares::greeting(&id, &self.all[B].id.peer_id(), &self.all[A].id.peer_id()),
+                what: Sharing::Here { new: true },
+            },
             shares(Sharing::Gone),
             // Only the sender says that.
-            shares(Sharing::Turn { nth: 0, of: 0 }),
+            shares(Sharing::Turn {
+                nth: 0,
+                of: 0,
+                near: Vec::new(),
+            }),
             Msg::Several {
                 id,
                 chunks: vec![first],
@@ -408,6 +421,11 @@ impl Goes for Trio {
             }
             Act::Lie(n) => {
                 let m = self.lies().swap_remove(n);
+                // Or it'd be about nothing.
+                let st = self.all[A].node.inner.st.lock().unwrap();
+                let knows = st.transfers.shared(&self.shared).next().is_some();
+                assert!(knows, "after {:?}", self.did);
+                drop(st);
                 self.hear(B, A, m, true);
             }
         }
@@ -450,7 +468,7 @@ impl Goes for Trio {
             for (e, end) in d.ends.iter().enumerate() {
                 let said = end.iter().flat_map(|e| &e.said).map(|m| {
                     let ids = self.ids.map(|id| id.to_string());
-                    brief(&TransferId([9; 16]), m)
+                    brief(&self.shared, m)
                         .replace(&ids[0], "a")
                         .replace(&ids[1], "b")
                 });
@@ -671,6 +689,82 @@ const HONEST: How = How {
     begun: true,
     fast: TO_SENDER,
 };
+
+impl Trio {
+    /// Hear all that's said, in turns, and `see` it.
+    fn talk(&mut self, mut see: impl FnMut(usize, usize, &Msg)) {
+        while let Some((a, b)) = [(S, A), (S, B), (A, S), (A, B), (B, S), (B, A)]
+            .into_iter()
+            .find(|(a, b)| self.said(*a, *b) > Some(0))
+        {
+            see(
+                a,
+                b,
+                &self.all[a].ends[link(a, b)].as_ref().unwrap().said[0],
+            );
+            self.act(Act::Hear(a, b));
+        }
+    }
+}
+
+/// `B` may have the files too, but was never sent them. It only hears that
+/// something's there, and nothing that it could ask for.
+#[test]
+fn who_was_not_sent_it_cannot_ask_for_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let first = Trio::sent(&tmp.path().join("first"), &[TWO]);
+    let how = How {
+        begun: false,
+        ..HONEST
+    };
+    let mut w = Trio::new(tmp.path().join("w"), first, (&[TWO], how), &[]);
+    let mut heard = 0;
+    let shared = w.shared;
+    let mut see = |a: usize, b: usize, m: &Msg| {
+        if (a, b) == (A, B) {
+            assert!(!format!("{m:?}").contains(&format!("{shared:?}")), "{m:?}");
+            heard += usize::from(matches!(m, Msg::Shares { .. }));
+        }
+    };
+    w.act(Act::Join(S, A));
+    w.act(Act::Join(A, B));
+    w.talk(&mut see);
+    w.act(Act::Accept(A));
+    for act in [Act::Tick, Act::Lose(A, B), Act::Join(A, B), Act::Tick] {
+        w.act(act);
+        w.talk(&mut see);
+    }
+    assert!(w.seen().got[0].files == 1 && heard > 0, "{heard}");
+}
+
+/// The sender comes back just as one of the others was asked for a list: nobody
+/// waits for that one.
+#[test]
+fn the_sender_comes_back_in_the_middle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let first = Trio::sent(&tmp.path().join("first"), &[TWO]);
+    let mut w = Trio::new(tmp.path().join("w"), first, (&[TWO], HONEST), &[]);
+    // `B` has it all, and `A` nothing.
+    w.act(Act::Lose(S, A));
+    w.act(Act::Lose(A, B));
+    w.talk(|_, _, _| {});
+    w.act(Act::Join(A, B));
+    let asks = |m: &Msg| matches!(m, Msg::GetHashes { .. } | Msg::GetChunkMap { .. });
+    let first = |w: &Trio, a: usize, b: usize| {
+        let end = w.all[a].ends[link(a, b)].as_ref().unwrap();
+        end.said.front().cloned()
+    };
+    while !first(&w, A, B).is_some_and(|m| asks(&m)) {
+        match first(&w, B, A) {
+            Some(_) => w.act(Act::Hear(B, A)),
+            None if first(&w, A, B).is_some() => w.act(Act::Hear(A, B)),
+            None => w.act(Act::Tick),
+        };
+    }
+    w.act(Act::Join(S, A));
+    w.talk(|_, _, _| {});
+    assert_eq!(w.seen().got[0].files, 1, "{:?}", w.did);
+}
 
 #[test]
 #[ignore = "takes long: see formal/check.sh"]
