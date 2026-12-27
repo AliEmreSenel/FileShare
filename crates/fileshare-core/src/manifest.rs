@@ -444,6 +444,16 @@ pub fn shown_name(name: &str) -> Option<String> {
     Some(name.trim().to_string()).filter(|n| !n.is_empty())
 }
 
+/// Whether two names look the same at a glance.
+pub fn same_name(a: &str, b: &str) -> bool {
+    let seen = |name: &str| -> String {
+        let seen = name.chars().filter(|c| c.is_alphanumeric());
+        seen.flat_map(char::to_lowercase).collect()
+    };
+    let (seen_a, seen_b) = (seen(a), seen(b));
+    seen_a == seen_b && !seen_a.is_empty() || a == b
+}
+
 /// A file's name with `mark` before its extension, and as much of the start as
 /// fits into `max` bytes.
 pub fn shorten(name: &str, mark: &str, max: usize) -> String {

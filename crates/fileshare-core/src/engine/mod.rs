@@ -937,6 +937,25 @@ impl State {
             .collect()
     }
 
+    /// What to show a device as that calls itself this. Anyone can call
+    /// themselves like someone the user knows: what comes later is marked.
+    fn name_for(&self, peer: &PeerId, name: &str) -> Option<String> {
+        let name = manifest::shown_name(name)?;
+        let is_same = |(p, e): (&PeerId, &PeerEntry)| {
+            let same = e.name.as_deref().map(|n| manifest::same_name(n, &name));
+            (p != peer && same == Some(true)).then_some(*p)
+        };
+        let mut same = self.peers.iter().filter_map(is_same).peekable();
+        let taken = same.peek().is_some() && {
+            let familiar = self.familiar();
+            same.any(|p| familiar.contains(&p))
+        };
+        Some(match taken {
+            true => format!("{name} ({})", &peer.fingerprint()[..4]),
+            false => name,
+        })
+    }
+
     /// What's known of a device, or a new entry for it, in place of the
     /// stranger that was gone for the longest time if there are too many.
     fn remember(&mut self, peer: PeerId) -> &mut PeerEntry {
@@ -1197,7 +1216,16 @@ impl Node {
     /// Peers currently seen nearby (LAN discovery and similar).
     pub async fn nearby(&self) -> Vec<PeerRecord> {
         let set = self.inner.discovery.read().unwrap().clone();
-        set.nearby().await
+        let mut all = set.nearby().await;
+        for r in &mut all {
+            r.name = r.name.take().and_then(|n| self.name_for(&r.peer, &n));
+        }
+        all
+    }
+
+    /// What to show someone as whom others call that, or who does so themselves.
+    pub fn name_for(&self, peer: &PeerId, name: &str) -> Option<String> {
+        self.inner.st.lock().unwrap().name_for(peer, name)
     }
 
     /// Resolve an account handle (our server, ...) to device records.
@@ -1456,6 +1484,9 @@ impl Node {
     /// Learn addresses for a peer (from a QR code, LAN, a contact card ...).
     pub fn add_peer_record(&self, rec: &PeerRecord) {
         let mut st = self.inner.st.lock().unwrap();
+        // Not every record comes signed and checked: a QR code, say.
+        let name = rec.name.as_deref();
+        let name = name.and_then(|name| st.name_for(&rec.peer, name));
         let e = st.remember(rec.peer);
         let known = |e: &PeerEntry| {
             // In another order they aren't news.
@@ -1464,8 +1495,7 @@ impl Node {
         };
         let before = known(e);
         if e.name.is_none() {
-            // Not every record comes signed and checked: a QR code, say.
-            e.name = rec.name.as_deref().and_then(manifest::shown_name);
+            e.name = name;
         }
         // The latest first: those it no longer has are the ones to forget.
         e.addresses.retain(|a| !rec.addresses.contains(a));
@@ -3859,11 +3889,11 @@ impl Node {
     /// The peer's own name, from inside the authenticated session. It never
     /// replaces a nickname the user gave them.
     fn on_profile(&self, ctx: &SessCtx, name: Option<String>) {
-        let Some(name) = name.and_then(|n| manifest::shown_name(&n)) else {
-            return;
-        };
         let changed = {
             let mut st = self.inner.st.lock().unwrap();
+            let Some(name) = name.and_then(|n| st.name_for(&ctx.peer, &n)) else {
+                return;
+            };
             match st.peers.get_mut(&ctx.peer) {
                 Some(e) if !e.nickname && e.name.as_deref() != Some(name.as_str()) => {
                     e.name = Some(name);

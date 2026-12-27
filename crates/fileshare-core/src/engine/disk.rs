@@ -297,6 +297,11 @@ pub fn trouble(dir: &Path) -> bool {
     on(dir, |d| d.fails || d.full || d.barred.is_some()).unwrap_or(false)
 }
 
+/// Whether it lost something that nobody can know of yet.
+pub fn has_lost(dir: &Path) -> bool {
+    on(dir, |d| !d.owes.is_empty()).unwrap_or(false)
+}
+
 /// Someone else deletes all of this.
 pub fn delete(what: &Path) {
     on(what, |d| d.written.retain(|at, _| !at.starts_with(what)));

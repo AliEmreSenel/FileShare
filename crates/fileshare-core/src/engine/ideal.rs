@@ -1943,6 +1943,7 @@ impl World {
         let what = does.itself();
         *self.there.lock().unwrap() = None;
         let (before, trouble, here) = (self.seen(), self.to.trouble(), self.to.here());
+        let has_lost = disk::has_lost(&self.to.dir);
         let (noted, without) = (self.to.noted(&self.id), self.to.goes_without());
         let unplugged = self.to.unplugged();
         let mut reasons: Vec<_> = self.to.reason().into_iter().collect();
@@ -1982,7 +1983,7 @@ impl World {
         self.ghost.without |= self.to.goes_without() || unplugged && what == Do::Resume(To);
         self.got = self.to.got(&self.sizes, self.ghost.without);
         let ends = matches!(what, Do::Quit(To) | Do::TurnOff(To));
-        if ends && !dead && !trouble && !self.swept {
+        if ends && !dead && !trouble && !has_lost && !self.swept {
             let (was, is) = (here, self.to.here());
             let did = &self.did;
             // Whoever has all of it doesn't list it any more.

@@ -56,12 +56,6 @@ export function together(all: Person[], known: Known[]): Person[] {
   return [...out, ...left.values()];
 }
 
-/** Whether two names look the same, give or take what isn't seen. */
-export function sameName(a: string, b: string): boolean {
-  const seen = (s: string) => s.normalize('NFKC').replace(/[\p{C}\p{Z}]+/gu, '').toLowerCase();
-  return seen(a) === seen(b);
-}
-
 /** Whether a person is the one that's known by `key`, or that `key` leads to:
  * theirs changes with the ways to reach them. */
 export const isKeyed = (key: string) => (p: Person) =>

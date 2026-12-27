@@ -46,6 +46,7 @@ should be so, whatever the code does:
 | What a device says about itself reaches others by every way to find devices, however long its name is and however many addresses it has, with the most useful of these where not all fit. Nothing that was changed on the way is taken: every single bit, and cut off after every byte. | `fileshare-discovery`, `tests/every_way.rs`; `fileshare-bluetooth`, `ble.rs` |
 | On the local network a device answers for itself when it's asked, whoever else asks for what, and what it remembers of others is what they said last, in limited room: every order of five or six things it can hear. | `fileshare-discovery`, `lan.rs` |
 | A signed message to or from a server that relays or tells addresses counts only as it was signed: every single bit changed. What a device says about how to reach it directly the other one understands, however many addresses it has. | `fileshare-nat`, `tests/stun_codec.rs` and `ice/signal.rs` |
+| Nobody passes for a contact by their name: who calls themselves the same later on is marked with the start of their ID, wherever they show. | `fileshare-core`, `tests/engine.rs` |
 | A code to scan says what it was made of, whatever the device is called. | `fileshare-ipc`, `qr.rs` |
 | No path of a module's leads out of the folders it was given. | `fileshare-daemon`, `module_host/files.rs` |
 | The permission for the internet leads to nothing at home, whatever addresses things there have, and without it nobody outside hears of anything. | `fileshare-daemon`, `module_host/wasm.rs` and `desk.rs` |

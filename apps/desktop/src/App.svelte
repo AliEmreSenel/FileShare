@@ -24,7 +24,7 @@
   import { backCloses, steady } from './lib/page';
   import { linkedBy, modules, peerLabel, unnamed } from './lib/via';
   import { asPerson, bundles, everyoneIn, isLive, nameIn, type Bundle } from './lib/groups';
-  import { isKeyed, named, networks, people as known, sameName, through, together } from './lib/people';
+  import { isKeyed, named, networks, people as known, through, together } from './lib/people';
   import {
     api,
     baseName,
@@ -239,8 +239,7 @@
       const detail = p.module.detail;
       return p.module.contact ? [detail, via].filter(Boolean).join(' · ') : detail;
     }
-    // Whoever is near can call themselves what they like.
-    if (p.kind === 'nearby') return people.some((x) => sameName(x.name, p.name)) ? 'Not your contact of that name' : 'Not a contact yet';
+    if (p.kind === 'nearby') return 'Not a contact yet';
     return `${p.online ? 'Online' : 'Device'} · ${p.verified ? 'verified' : 'not verified'}`;
   }
   /** There's something to show about them. */

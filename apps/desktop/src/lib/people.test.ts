@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isKeyed, named, nameOf, networks, personOf, sameName, seedOf, through, together, wayLabel } from './people';
+import { isKeyed, named, nameOf, networks, personOf, seedOf, through, together, wayLabel } from './people';
 import type { Known, Module, PeerEntry, Person, TransferSummary } from './types';
 
 const device = (way: string, name: string, o: Partial<Person> = {}, nickname = false): Person => ({
@@ -63,11 +63,6 @@ describe('people', () => {
     expect(once).toMatchObject({ way: 'k1', name: before.name, key: before.key, ways: before.ways, peer: phone.peer });
     expect(once.module).toBeUndefined();
     for (const key of [ann.key, phone.key, 'k1']) expect([bob, before].find(isKeyed(key))).toBe(before);
-  });
-
-  it('sees through names that only look the same', () => {
-    for (const other of ['maya k', ' Maya  K', 'Ma\u200bya K\u202e', 'Ｍaya\u00a0K']) expect(sameName('Maya K', other)).toBe(true);
-    expect(sameName('Maya K', 'Maya L')).toBe(false);
   });
 
   it('names who is on the other end of a transfer', () => {

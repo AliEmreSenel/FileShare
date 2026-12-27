@@ -225,8 +225,13 @@ impl Groups {
 
     fn list(&self) -> Vec<Group> {
         let book = self.book.lock().unwrap();
+        let node = self.nodes.lock().unwrap().values().next().cloned();
+        let called = |to: &str, calls: &str| match (to.parse(), &node) {
+            (Ok(peer), Some(node)) => node.name_for(&peer, calls),
+            _ => Some(calls.to_string()),
+        };
         let person = |to: String, calls: &Option<String>, shares, unheard| GroupPerson {
-            name: self.people.name(&to).or_else(|| calls.clone()),
+            name: (self.people.name(&to)).or_else(|| called(&to, calls.as_deref()?)),
             to,
             shares,
             unheard,
