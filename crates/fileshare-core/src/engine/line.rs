@@ -27,6 +27,9 @@ const MOST: u64 = if cfg!(any(
     128 << 20
 };
 
+/// Modules may make a chunk half as long again, and so much more.
+const LONGER: u64 = 4096;
+
 #[derive(Default)]
 pub(super) struct Line {
     pub waits: VecDeque<Came>,
@@ -34,7 +37,7 @@ pub(super) struct Line {
     at_work: usize,
     /// How many bytes that is, together with what's `unpacked`.
     here: u64,
-    /// Chunks that modules have to change back first, and how long they are.
+    /// Chunks that modules have to change back first, and how much they take up.
     pub unpacked: HashMap<(u32, u64), u64>,
     packed: VecDeque<Packed>,
     /// How many of them are being changed back.
@@ -48,8 +51,9 @@ pub(super) struct Line {
 pub(super) struct OnTheWay {
     all: HashMap<(u32, u64), InFlight>,
     bytes: u64,
-    /// How much of it was given up, and not yet given back to the limits.
-    back: u64,
+    /// How much of it was given up, by whom it was asked of, and not yet given
+    /// back to the limits.
+    back: HashMap<PeerId, u64>,
 }
 
 impl std::ops::Deref for OnTheWay {
@@ -83,24 +87,23 @@ impl OnTheWay {
 
     /// None of it is wanted now.
     pub fn clear(&mut self) {
-        self.all.clear();
-        self.bytes = 0;
+        self.gives_up(|_, _| true);
     }
 
     /// Those don't come: they may be asked for again.
     pub fn gives_up(&mut self, mut which: impl FnMut(&(u32, u64), &InFlight) -> bool) {
-        let mut gone = 0;
         self.all.retain(|chunk, of| {
-            let stays = !which(chunk, of);
-            gone += if stays { 0 } else { of.len };
-            stays
+            let gone = which(chunk, of);
+            if gone {
+                self.bytes -= of.len;
+                *self.back.entry(of.who).or_default() += of.len;
+            }
+            !gone
         });
-        self.bytes -= gone;
-        self.back += gone;
     }
 
     /// How many bytes that was since this was last asked.
-    pub fn given_up(&mut self) -> u64 {
+    pub fn given_up(&mut self) -> HashMap<PeerId, u64> {
         std::mem::take(&mut self.back)
     }
 }
@@ -126,9 +129,12 @@ impl Full {
         free.max(share).max((its == 0).into())
     }
 
-    /// Whether so much can come that nobody asked for.
-    pub fn takes(&self, its: u64, size: u64) -> bool {
-        size == 0 || its == 0 || size <= self.room(its)
+    /// Whether what came can stay: it takes up `size`, and `asked` is what was asked
+    /// for with it. For that there's room, also if modules made it somewhat longer.
+    pub fn takes(&self, its: u64, asked: u64, size: u64) -> bool {
+        let (its, bytes) = (its - asked, self.bytes - asked);
+        let expected = asked > 0 && size <= asked + asked / 2 + LONGER;
+        expected || size == 0 || its == 0 || size <= Full { bytes, ..*self }.room(its)
     }
 }
 
@@ -173,11 +179,11 @@ impl Line {
         next
     }
 
-    /// A chunk that's `len` long once it's changed back. If someone has to begin
-    /// with that, it's until what comes back here is over.
-    pub fn unpack(&mut self, packed: Packed, len: u64) -> Option<watch::Receiver<()>> {
-        self.here += len;
-        self.unpacked.insert(packed.at(), len);
+    /// A chunk that takes up `size`. If someone has to begin with changing it back,
+    /// it's until what comes back here is over.
+    pub fn unpack(&mut self, packed: Packed, size: u64) -> Option<watch::Receiver<()>> {
+        self.here += size;
+        self.unpacked.insert(packed.at(), size);
         self.packed.push_back(packed);
         (self.unpacking < WRITES).then(|| {
             self.unpacking += 1;
@@ -290,31 +296,134 @@ mod proofs {
     use super::*;
     use crate::manifest::MAX_CHUNK_SIZE;
 
+    const CHUNK: u64 = MAX_CHUNK_SIZE as u64;
+
+    fn full(bytes: u64) -> Full {
+        Full {
+            bytes,
+            at_work: 0,
+            among: kani::any::<u16>().into(),
+        }
+    }
+
+    fn some(most: u64) -> u64 {
+        kani::any_where(|n| *n <= most)
+    }
+
     /// However many there are and whatever each may have as its share: together
     /// they never have more than there's room for, but for one chunk of each. Who
     /// has nothing can always ask for one.
     #[kani::proof]
     fn no_more_is_asked_for_than_there_is_room_for() {
-        const CHUNK: u64 = MAX_CHUNK_SIZE as u64;
-        let mut its: [u64; 3] = kani::any();
-        kani::assume(its.iter().all(|n| *n <= 1 << 40));
-        let all = |its: &[u64; 3]| its.iter().sum::<u64>();
-        let fits =
-            |its: &[u64; 3]| all(its) <= MOST + its.iter().map(|n| (*n).min(CHUNK)).sum::<u64>();
-        kani::assume(fits(&its));
-        let full = Full {
-            bytes: all(&its),
-            at_work: 0,
-            among: kani::any::<u16>().into(),
-        };
-        let who: usize = kani::any_where(|n| *n < 3);
-        let room = full.room(its[who]);
-        assert!(room > 0 || its[who] > 0);
+        // What one of them has, and all others together: of those, so much is the
+        // first chunk of one.
+        let (its, others) = (some(1 << 40), some(1 << 40));
+        let first_of_others = some(others);
+        let fits = |its: u64| its + others <= MOST + its.min(CHUNK) + first_of_others;
+        kani::assume(fits(its));
+        let room = full(its + others).room(its);
+        assert!(room > 0 || its > 0);
         // It asks for chunks until it has that much.
         let asks: u64 = kani::any();
         kani::assume(asks == 0 || room > 0 && asks < room + CHUNK);
-        its[who] += asks;
-        assert!(fits(&its));
+        assert!(fits(its + asks));
+    }
+
+    const MESSAGE: u64 = crate::wire::MAX_MESSAGE as u64;
+    const CHUNKS: u64 = super::super::MAX_INFLIGHT as u64;
+
+    /// Of one transfer: what's here, what was asked for, and in how many chunks.
+    struct One {
+        here: u64,
+        asked: u64,
+        chunks: u64,
+    }
+
+    impl One {
+        fn load(&self) -> u64 {
+            self.here + self.asked
+        }
+
+        /// What it's going to be if all of that comes as long as it may, but for
+        /// two messages.
+        fn more(&self) -> u64 {
+            let all = self.load() + self.asked / 2 + LONGER * self.chunks;
+            all.saturating_sub(2 * MESSAGE)
+        }
+    }
+
+    /// All that can come of what these have is never more than half as much again as
+    /// there's room for, but for two messages of each.
+    fn fits(one: &One, more_of_others: u64) -> bool {
+        one.more() + more_of_others <= MOST + MOST / 2
+    }
+
+    fn one() -> One {
+        // More than that isn't possible, as it fits.
+        One {
+            here: some(2 * MOST),
+            asked: some(2 * MOST),
+            chunks: some(CHUNKS),
+        }
+    }
+
+    /// If they have no more than there's room for, and a chunk, it fits.
+    #[kani::proof]
+    fn what_there_is_room_for_fits() {
+        let (one, others) = (one(), some(1 << 40));
+        kani::assume(one.load() + others <= MOST + CHUNK);
+        // It's the most for them if it's all of one of them, and asked for.
+        let others = (others + others / 2 + LONGER * CHUNKS).saturating_sub(2 * MESSAGE);
+        assert!(fits(&one, some(others)));
+    }
+
+    /// Whoever sends whatever they like, in answer or unasked, and as long as they
+    /// like: it fits as before. Either that's so, or it isn't more than before.
+    fn still_fits(one: &One, before: u64, others: u64) {
+        let more = one.more();
+        assert!(more == 0 || more <= before || one.load() + others <= MOST + CHUNK);
+    }
+
+    /// All that's needed of [`Full::room`] here.
+    fn any_room(all: &Full, its: u64) -> u64 {
+        some(MOST.saturating_sub(all.bytes).max((its == 0).into()))
+    }
+
+    #[kani::proof]
+    fn room_is_only_what_there_is() {
+        let all = full(some(1 << 40));
+        let its = some(all.bytes);
+        assert!(all.room(its) <= MOST.saturating_sub(all.bytes).max((its == 0).into()));
+    }
+
+    #[kani::proof]
+    #[kani::stub(Full::room, any_room)]
+    fn there_is_room_for_what_is_asked_for() {
+        let (mut one, others) = (one(), some(1 << 40));
+        let before = one.more();
+        let (room, asks) = (full(one.load() + others).room(one.load()), some(1 << 40));
+        kani::assume(room > 0 && asks < room + CHUNK);
+        one.asked += asks;
+        one.chunks = some(CHUNKS);
+        still_fits(&one, before, others);
+    }
+
+    /// With what was asked for of it, in at least one chunk, and what wasn't.
+    #[kani::proof]
+    #[kani::stub(Full::room, any_room)]
+    fn there_is_room_for_all_that_comes() {
+        let (mut one, others) = (one(), some(1 << 40));
+        let (of, size) = (some(2 * MOST), some(MESSAGE));
+        let chunks = one.chunks + some(CHUNKS) + u64::from(of > 0);
+        let had = One {
+            here: one.here,
+            asked: one.asked + of,
+            chunks,
+        };
+        if full(had.load() + others).takes(had.load(), of, size) {
+            one.here += size;
+        }
+        still_fits(&one, had.more(), others);
     }
 }
 
@@ -324,7 +433,10 @@ mod tests {
     use crate::{
         cdc::How,
         discovery::MemDiscovery,
-        engine::{disk::Hangs, AcceptOptions, Folder, NodeBuilder, NodeConfig, SendOptions},
+        engine::{
+            disk::{self, Hangs},
+            AcceptOptions, Folder, NodeBuilder, NodeConfig, SendOptions,
+        },
         store::Status,
         transport::MemNetwork,
         Identity,
@@ -484,6 +596,140 @@ mod tests {
                 all.for_each(|id| _ = node.cancel(id, "enough"));
             }
             drop(hangs);
+        }
+    }
+
+    /// Nor what was asked for of one that's over before it came.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn what_never_came_uses_up_no_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let [ann, bob] = two(dir.path(), Duration::from_millis(25)).await;
+        let at = |name: &str| dir.path().join(name);
+        let _hangs = Hangs::new(&at("net"));
+        // One chunk takes 8 seconds.
+        bob.set_rate_limits(crate::store::RateLimits {
+            download: Some(2_000),
+            ..Default::default()
+        });
+        for how in ["cancel", "remove", "pause"] {
+            let id = send(&ann, &bob, &at("net/slow"), &at("got")).await;
+            let asked = || bob.with(&id, |t| !t.inflight.is_empty()) == Some(true);
+            assert!(happens(asked).await);
+            match how {
+                "pause" => bob.pause(id).unwrap(),
+                _ => bob.cancel(id, "enough").unwrap(),
+            }
+            if how == "remove" {
+                bob.remove(id).unwrap();
+            }
+            let began = std::time::Instant::now();
+            let quick = send(&ann, &bob, &at("a/quick"), &at("there")).await;
+            let some = || bob.with(&quick, |t| t.raw_bytes > 0) == Some(true);
+            assert!(happens(some).await);
+            assert!(began.elapsed() < Duration::from_secs(3), "{how}");
+            bob.cancel(quick, "enough").unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// And it goes back to who was asked.
+    #[test]
+    fn what_never_came_is_given_back_to_who_was_asked() {
+        let mut all = OnTheWay::default();
+        let now = tokio::time::Instant::now();
+        let who = [1, 2].map(|n| Identity::from_seed([n; 32]).peer_id());
+        for (n, len) in [(0, 1), (1, 20), (0, 300), (1, 4000)] {
+            let of = InFlight {
+                at: now,
+                until: now,
+                due: now,
+                waited: Duration::ZERO,
+                who: who[n],
+                sess: 0,
+                len,
+            };
+            all.insert((0, len), of);
+        }
+        assert!(all.remove(&(0, 1)));
+        all.gives_up(|chunk, _| *chunk == (0, 20));
+        assert_eq!(all.given_up(), [(who[1], 20)].into());
+        all.clear();
+        assert_eq!(all.given_up(), [(who[0], 300), (who[1], 4000)].into());
+        assert_eq!((all.bytes, all.given_up().len()), (0, 0));
+    }
+
+    /// Nobody can fill the memory with what a module has to change back, however
+    /// small it's going to be.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn what_is_to_be_changed_back_has_no_more_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let [ann, bob] = two(dir.path(), Duration::from_millis(25)).await;
+        let from = dir.path().join("small");
+        std::fs::create_dir(&from).unwrap();
+        for n in 0..40u8 {
+            std::fs::write(from.join(n.to_string()), [n]).unwrap();
+        }
+        let sent = ann.send(bob.peer_id(), vec![from.clone()], SendOptions::default());
+        let id = sent.await.unwrap();
+        until(&bob, id, |s| *s == Status::AwaitingDecision).await;
+        let _hangs = Hangs::new(&from);
+        bob.accept(id, AcceptOptions::default()).unwrap();
+        until(&bob, id, |s| *s == Status::Active).await;
+        let ctx = {
+            let st = bob.inner.st.lock().unwrap();
+            let s = &st.sessions[&ann.peer_id()][0];
+            super::super::SessCtx {
+                peer: ann.peer_id(),
+                sid: s.id,
+                ctl: s.ctl.clone(),
+                asked: s.asked.clone(),
+                feats: s.feats.clone(),
+                probe_ack: s.probe_ack.clone(),
+            }
+        };
+        let held = |t: &mut Transfer| (t.line.unpacked.len() as u64) << 20;
+        for file in 0..40 {
+            let packed = Packed {
+                file,
+                index: 0,
+                by: vec!["nothing".into()],
+                data: vec![7; 1 << 20],
+            };
+            bob.on_packed(&ctx, id, packed);
+            let held = bob.with(&id, held).unwrap();
+            assert!(held <= MOST + (1 << 20), "{held}");
+        }
+        assert!(bob.with(&id, held) > Some(1 << 20));
+    }
+
+    /// A limit counts that's set while what's sent is looked for after a restart. But
+    /// what was cancelled then stays so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_limit_can_be_set_while_files_are_looked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let [ann, bob] = two(dir.path(), Duration::from_millis(25)).await;
+        let from = dir.path().join("net");
+        std::fs::create_dir(&from).unwrap();
+        std::fs::write(from.join("one"), "1").unwrap();
+        for cancelled in [false, true] {
+            let options = SendOptions::default();
+            let pending = ann.pending_send(bob.peer_id(), vec![from.clone()], options);
+            let id = pending.id;
+            ann.inner.store.save_pending_send(&pending).unwrap();
+            let hangs = Hangs::new(&disk::listed(&from));
+            ann.resume_pending_sends();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if cancelled {
+                ann.cancel(id, "enough").unwrap();
+            }
+            let set = ann.set_transfer_rate_limit(id, Some(7_000));
+            assert_eq!(set.is_err(), cancelled);
+            drop(hangs);
+            if !cancelled {
+                until(&bob, id, |s| *s == Status::AwaitingDecision).await;
+                assert_eq!(ann.transfer(&id).unwrap().rate_limit, Some(7_000));
+            }
+            assert!(ann.inner.store.load_pending_sends().unwrap().is_empty());
         }
     }
 

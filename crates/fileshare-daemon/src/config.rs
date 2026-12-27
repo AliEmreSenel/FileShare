@@ -494,6 +494,8 @@ impl DaemonConfig {
 /// IPC `config.get` / `config.set` handler backed by TOML `DaemonConfig`.
 pub struct DaemonConfigHandler {
     cfg: Arc<RwLock<DaemonConfig>>,
+    /// What FileShare was started with.
+    began: serde_json::Value,
     path: Option<PathBuf>,
     node: Option<fileshare_core::engine::Node>,
     others: Option<Arc<IdentityManager>>,
@@ -501,8 +503,10 @@ pub struct DaemonConfigHandler {
 
 impl DaemonConfigHandler {
     pub fn new(cfg: Arc<RwLock<DaemonConfig>>, path: Option<PathBuf>) -> Self {
+        let began = from_the_start(&cfg.read().unwrap());
         Self {
             cfg,
+            began,
             path,
             node: None,
             others: None,
@@ -521,6 +525,41 @@ impl DaemonConfigHandler {
         self.others = Some(others);
         self
     }
+}
+
+/// The settings that only count from the start: all but those someone looks at
+/// again.
+fn from_the_start(cfg: &DaemonConfig) -> serde_json::Value {
+    let mut all = serde_json::to_value(cfg).unwrap_or_default();
+    for (section, live) in [
+        (
+            "node",
+            &[
+                "display_name",
+                "download_dir",
+                "compress",
+                "upload_limit",
+                "download_limit",
+                "pause_on_metered",
+                "accept_from_contacts",
+                "metered",
+                "notify_offers",
+                "notify_transfers",
+            ][..],
+        ),
+        ("mailbox", &["enabled", "max_bytes", "offline_after_secs"]),
+        ("mailbox", &["poll_secs", "ttl_secs"]),
+        ("bluetooth", &["receive"]),
+        ("discovery", &["bluetooth"]),
+        ("modules", &["update"]),
+        ("relay", &["use_relays", "passes", "starred_relays"]),
+        ("relay", &["relay_groups"]),
+    ] {
+        let section = all.get_mut(section).and_then(|s| s.as_object_mut());
+        let section = section.expect("a section of the settings");
+        section.retain(|key, _| !live.contains(&key.as_str()));
+    }
+    all
 }
 
 /// Push the settings a running node can take without a restart.
@@ -631,6 +670,11 @@ impl ConfigHandler for DaemonConfigHandler {
             others.apply_settings();
         }
         Ok(serde_json::to_value(updated)?)
+    }
+
+    fn outstanding(&self) -> bool {
+        from_the_start(&self.cfg.read().unwrap()) != self.began
+            || self.others.as_ref().is_some_and(|o| o.another_default())
     }
 }
 

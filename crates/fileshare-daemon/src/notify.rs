@@ -22,7 +22,13 @@ use std::{
 /// Title and body of an offer's notification.
 pub fn offer_text(t: &TransferSummary) -> (String, String) {
     (
-        format!("{} wants to send you files", capital(who(t), t)),
+        match t.stranger {
+            false => format!("{} wants to send you files", capital(who(t), t)),
+            true => format!(
+                "{}, not a contact, wants to send you files",
+                capital(who(t), t)
+            ),
+        },
         format!("{} · {}", what(t), human_bytes(t.bytes_total)),
     )
 }
@@ -1233,6 +1239,7 @@ mod tests {
     fn to_ann() -> TransferSummary {
         TransferSummary {
             unheard: false,
+            stranger: false,
             shared: None,
             id: TransferId([1; 16]),
             as_of: 0,

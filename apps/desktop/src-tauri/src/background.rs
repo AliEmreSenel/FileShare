@@ -17,6 +17,7 @@ use fileshare_core::{
 use std::{
     collections::{HashMap, HashSet},
     sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -33,6 +34,8 @@ pub struct Tracker {
     open: HashSet<TransferId>,
     /// Those that go on once the network isn't metered.
     for_wifi: HashSet<TransferId>,
+    /// When something last came or went. One with someone who's away runs on.
+    moved: Option<Instant>,
 }
 
 impl Tracker {
@@ -53,7 +56,11 @@ impl Tracker {
         };
         let moving = !t.paused_local && !t.paused_remote && !t.waiting_for_unmetered;
         if t.status == Status::Active && moving {
+            let new = !self.active.contains_key(&t.id);
             let e = self.active.entry(t.id).or_default();
+            if new || t.bytes_done > e.0 {
+                self.moved = Some(Instant::now());
+            }
             e.0 = e.0.max(t.bytes_done);
             e.1 = t.bytes_total;
         } else {
@@ -77,11 +84,19 @@ impl Tracker {
                 bytes_total,
             } => {
                 if let Some(e) = self.active.get_mut(id) {
+                    if *bytes_done != e.0 {
+                        self.moved = Some(Instant::now());
+                    }
                     *e = (*bytes_done, *bytes_total);
                 }
             }
             _ => {}
         }
+    }
+
+    /// How long nothing moved.
+    pub fn quiet_for(&self) -> Duration {
+        self.moved.map_or(Duration::ZERO, |at| at.elapsed())
     }
 
     pub fn totals(&self) -> Totals {
@@ -169,6 +184,37 @@ pub extern "system" fn Java_io_fileshare_desktop_BackgroundBridge_progressPermil
     totals().permille() as i32
 }
 
+/// For how many seconds nothing moved. For the iOS shell.
+#[no_mangle]
+pub extern "C" fn fileshare_background_quiet() -> u32 {
+    let quiet = tracker().lock().unwrap().quiet_for();
+    quiet.as_secs().try_into().unwrap_or(u32::MAX)
+}
+
+/// `BackgroundBridge.quietFor()` in the Android shell.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_io_fileshare_desktop_BackgroundBridge_quietFor(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) -> i32 {
+    fileshare_background_quiet().try_into().unwrap_or(i32::MAX)
+}
+
+/// `BackgroundBridge.answer()` in the Android shell.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_io_fileshare_desktop_BackgroundBridge_answer(
+    mut env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    about: jni::objects::JString,
+    action: jni::objects::JString,
+) {
+    let mut text = |s| env.get_string(s).map(String::from).unwrap_or_default();
+    let (about, action) = (text(&about), text(&action));
+    crate::offer_notice::answer(about.parse().ok(), &action);
+}
+
 /// `BackgroundBridge.waitingForWifi()` in the Android shell.
 #[cfg(target_os = "android")]
 #[no_mangle]
@@ -215,6 +261,7 @@ mod tests {
     fn summary(id: TransferId, status: Status, done: u64, total: u64) -> TransferSummary {
         TransferSummary {
             unheard: false,
+            stranger: false,
             shared: None,
             id,
             as_of: 0,
@@ -307,6 +354,21 @@ mod tests {
             bytes_total: 100,
         });
         assert_eq!((t.totals().active, t.totals().bytes_done), (1, 40));
+
+        // It runs, but whoever it's with is away.
+        let long = Duration::from_secs(10);
+        let ago = Instant::now().checked_sub(long);
+        t.moved = ago;
+        t.observe(&Event::TransferUpdated {
+            transfer: summary(a, Status::Active, 40, 100),
+        });
+        assert!(t.quiet_for() >= long);
+        t.observe(&Event::Progress {
+            id: a,
+            bytes_done: 41,
+            bytes_total: 100,
+        });
+        assert!(t.quiet_for() < long);
         t.observe(&Event::removed(a));
         assert_eq!((t.totals().active, t.open.len()), (0, 0));
         assert_eq!(Totals::default().permille(), 0);

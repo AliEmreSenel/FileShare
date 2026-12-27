@@ -19,6 +19,11 @@ func start_app()
 @_silgen_name("fileshare_background_progress")
 func fileshare_background_progress(_ done: UnsafeMutablePointer<UInt64>?, _ total: UnsafeMutablePointer<UInt64>?) -> UInt32
 
+// Defined in the Rust library (background.rs): for how many seconds nothing
+// moved.
+@_silgen_name("fileshare_background_quiet")
+func fileshare_background_quiet() -> UInt32
+
 // Defined in the Rust library (background.rs): 1 metered, 0 not, -1 unknown.
 @_silgen_name("fileshare_set_network_metered")
 func fileshare_set_network_metered(_ state: Int32)
@@ -240,6 +245,8 @@ enum BackgroundTime {
 
     // All state is touched on the main queue only.
     nonisolated(unsafe) static var grace: UIBackgroundTaskIdentifier = .invalid
+    /// iOS gives no more time until the app is on screen again.
+    nonisolated(unsafe) static var over = false
     nonisolated(unsafe) static var continued: AnyObject?
     nonisolated(unsafe) static var requested = false
     nonisolated(unsafe) static var timer: Timer?
@@ -286,6 +293,8 @@ enum BackgroundTime {
         center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated {
                 endGrace()
+                over = false
+                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [stopped])
                 // Ask again: iOS ended the last one, or refused it.
                 if continued == nil { requested = false }
             }
@@ -319,6 +328,11 @@ enum BackgroundTime {
             requested = true
             submitContinued()
         }
+        // Accepted from a notification: it was in the background already.
+        if grace == .invalid && continued == nil && !over
+            && UIApplication.shared.applicationState == .background {
+            beginGrace()
+        }
         rate.sample(p.done)
         updateContinued(p)
     }
@@ -347,8 +361,25 @@ enum BackgroundTime {
     static func beginGrace() {
         endGrace()
         grace = UIApplication.shared.beginBackgroundTask(withName: "FileShare transfers") {
-            MainActor.assumeIsolated { endGrace() }
+            MainActor.assumeIsolated { timeIsOver() }
         }
+        if grace == .invalid { timeIsOver() }
+    }
+
+    static let stopped = "transfers-stopped"
+
+    /// iOS is about to stop the app. If files were on their way, say so.
+    @MainActor
+    static func timeIsOver() {
+        over = true
+        if progress().count > 0 && fileshare_background_quiet() < 60 {
+            let says = UNMutableNotificationContent()
+            says.title = "Transfers stopped"
+            says.body = "iOS stops apps in the background. Open FileShare to go on."
+            let request = UNNotificationRequest(identifier: stopped, content: says, trigger: nil)
+            UNUserNotificationCenter.current().add(request)
+        }
+        endGrace()
     }
 
     @MainActor

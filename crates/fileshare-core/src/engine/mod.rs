@@ -1731,6 +1731,8 @@ impl Node {
         f(e);
         e.peer = Some(peer);
         let (same, folder) = (*e == before, e.dest_dir != before.dest_dir);
+        let shown = |e: &PeerEntry| (e.verified, e.is_stranger());
+        let shown = shown(e) != shown(&before);
         if same && !new && !st.unsaved_peers {
             return Ok(());
         }
@@ -1739,7 +1741,10 @@ impl Node {
         if folder {
             self.note_folders();
         }
-        self.emit(Event::PeerUpdated { peer });
+        match shown {
+            true => self.emit_person(peer),
+            false => self.emit(Event::PeerUpdated { peer }),
+        }
         saved
     }
 
@@ -1757,7 +1762,7 @@ impl Node {
             let _ = s.close.send(true);
         }
         drop(st);
-        self.emit(Event::PeerUpdated { peer: *peer });
+        self.emit_person(*peer);
         saved.map(|()| true)
     }
 
@@ -1898,15 +1903,18 @@ impl Node {
                 self.inner.st.lock().unwrap().unsaved_peers = true;
             }
         }
-        for peer in changed {
-            self.emit(Event::PeerUpdated { peer });
-            let ids: Vec<_> = {
-                let st = self.inner.st.lock().unwrap();
-                let theirs = st.transfers.values().filter(|t| t.rec.peer == peer);
-                theirs.map(|t| t.rec.id).collect()
-            };
-            ids.iter().for_each(|id| self.emit_update(id));
-        }
+        changed.into_iter().for_each(|peer| self.emit_person(peer));
+    }
+
+    /// Something of `peer` changed that their transfers say, too.
+    fn emit_person(&self, peer: PeerId) {
+        self.emit(Event::PeerUpdated { peer });
+        let ids: Vec<_> = {
+            let st = self.inner.st.lock().unwrap();
+            let theirs = st.transfers.values().filter(|t| t.rec.peer == peer);
+            theirs.map(|t| t.rec.id).collect()
+        };
+        ids.iter().for_each(|id| self.emit_update(id));
     }
 
     /// Once, not each time it's tried.
@@ -4329,8 +4337,8 @@ impl Node {
         &self,
         ctx: &SessCtx,
         id: TransferId,
-        chunks: Vec<OneOf>,
-        data: Vec<u8>,
+        mut chunks: Vec<OneOf>,
+        mut data: Vec<u8>,
         wire: usize,
         unpacked: Option<&watch::Receiver<()>>,
     ) {
@@ -4355,12 +4363,28 @@ impl Node {
             } else {
                 // For what was asked for there's room.
                 t.stalls = false;
-                let new = chunks.iter().filter(|c| !t.inflight.contains_key(&at(c)));
-                if !all.takes(t.load(), new.map(|c| c.len as u64).sum()) {
+                let asked = |c: &OneOf| {
+                    let of = t.inflight.get(&at(c)).map_or(0, |of| of.len);
+                    if u64::from(c.len) <= of {
+                        c.len as usize
+                    } else {
+                        0
+                    }
+                };
+                let room = chunks.iter().map(asked).sum::<usize>() as u64;
+                if !all.takes(t.load(), room, size) {
                     tracing::debug!("more of {id} comes than can be written");
-                    let which: HashSet<_> = chunks.iter().map(at).collect();
-                    t.inflight.gives_up(|chunk, _| which.contains(chunk));
-                    return None;
+                    let (mut from, mut some) = (0, Vec::new());
+                    chunks.retain(|c| {
+                        let its = data.get(from..from + asked(c)).unwrap_or_default();
+                        some.extend_from_slice(its);
+                        from += c.len as usize;
+                        !its.is_empty()
+                    });
+                    data = some;
+                    if chunks.is_empty() {
+                        return None;
+                    }
                 }
             }
             let expects = |c: &OneOf| (c.file, c.len as usize, t.expects(c.file, c.index));
@@ -5407,6 +5431,19 @@ impl Node {
             for s in st.sessions.values().flatten() {
                 s.speed.lock().unwrap().look(now);
             }
+            // The others may have what didn't come of the limits.
+            let mut give_back = |back: HashMap<PeerId, u64>| -> u64 {
+                for (who, bytes) in &back {
+                    let theirs = st.peers.get(who).and_then(|p| p.limits.download);
+                    let bucket = st.peer_down.entry(*who).or_default();
+                    bucket.charge(theirs, -(*bytes as i64), now);
+                }
+                let all = back.values().sum();
+                let mut app = self.inner.policy.buckets.lock().unwrap();
+                app.1.charge(node_limit, -(all as i64), now);
+                all
+            };
+            give_back(st.transfers.given_up());
             for t in st.transfers.going_mut() {
                 if t.stale && t.save_at.is_none_or(|at| at <= now) {
                     let _ = t.save_record(self.inner.store.as_ref());
@@ -5446,6 +5483,7 @@ impl Node {
                     late.extend(late_one.then_some(c.sess));
                     late_one
                 });
+                t.stalls |= !late.is_empty();
                 // There may be a better path for a list. If not, asking again
                 // and again would only make it slower.
                 let theirs = st.sessions.get(&t.rec.peer).map_or(&[][..], |s| s);
@@ -5467,19 +5505,11 @@ impl Node {
                     }
                 });
                 t.late_lists.extend(lists);
-                // The others may have what didn't come of the limits.
                 let back = t.inflight.given_up();
-                if back > 0 {
-                    t.stalls = true;
+                if !back.is_empty() {
+                    let back = give_back(back);
                     t.had = t.had.saturating_sub(back);
-                    let (own, back) = (t.rec.rate_limit, -(back as i64));
-                    t.bucket.charge(own, back, now);
-                    let theirs = st.peers.get(&t.rec.peer);
-                    let theirs = theirs.and_then(|p| p.limits.download);
-                    let bucket = st.peer_down.entry(t.rec.peer).or_default();
-                    bucket.charge(theirs, back, now);
-                    let mut all = self.inner.policy.buckets.lock().unwrap();
-                    all.1.charge(node_limit, back, now);
+                    t.bucket.charge(t.rec.rate_limit, -(back as i64), now);
                 }
                 for who in whose.iter().skip(1) {
                     let theirs = st.sessions.get(who).map_or(&[][..], |s| s);
@@ -5755,6 +5785,10 @@ impl Node {
         let id = pending.id;
         {
             let mut st = self.inner.st.lock().unwrap();
+            // Its user may have said that meanwhile.
+            if let Some(p) = st.preparing.get(&id) {
+                pending.rate_limit = p.pending.rate_limit;
+            }
             if self.is_shut_down() {
                 return Err(Error::Other(
                     "FileShare is shutting down; send again once it has restarted.".into(),
@@ -6928,7 +6962,9 @@ impl Node {
         let peer = {
             let mut st = self.inner.st.lock().unwrap();
             let id = self.now(id);
-            if let Some(p) = st.preparing.get_mut(&id) {
+            // One that was cancelled isn't saved again.
+            let over = |p: &Prep| matches!(p.status, Status::Cancelled { .. });
+            if let Some(p) = st.preparing.get_mut(&id).filter(|p| !over(p)) {
                 p.pending.rate_limit = limit;
                 self.inner.store.save_pending_send(&p.pending)?;
                 p.pending.peer
@@ -7665,6 +7701,7 @@ impl Node {
             peer_name: st.names.shown(&t.rec.peer),
             peer_fingerprint: t.rec.peer.fingerprint(),
             peer_verified: peer.is_some_and(|p| p.verified),
+            stranger: peer.is_none_or(PeerEntry::is_stranger),
             sas: PeerId::sas(&self.peer_id(), &t.rec.peer),
             status: t.shown_status(),
             paused_local: t.rec.paused_local,
@@ -7712,6 +7749,7 @@ impl Node {
             peer_name: st.names.shown(&peer_id),
             peer_fingerprint: peer_id.fingerprint(),
             peer_verified: peer.is_some_and(|p| p.verified),
+            stranger: peer.is_none_or(PeerEntry::is_stranger),
             sas: PeerId::sas(&self.peer_id(), &peer_id),
             status: p.status.clone(),
             paused_local: p.waits.is_some(),
@@ -7803,6 +7841,7 @@ struct InFlight {
     due: Instant,
     /// How long it had been asked for by then, over other paths.
     waited: Duration,
+    who: PeerId,
     sess: u64,
     len: u64,
 }
@@ -8095,7 +8134,7 @@ struct Allow {
 impl Allow {
     const MOST: Self = Self {
         lists: usize::MAX,
-        bytes: u64::MAX,
+        bytes: u64::MAX / 2,
     };
 }
 
@@ -9518,6 +9557,7 @@ impl Transfer {
         {
             return out;
         }
+        let whose = of.copied().unwrap_or(self.rec.peer);
         let shared = self.swarm.as_ref().map(|s| s.id);
         lanes.iter_mut().for_each(|l| l.careful = shared.is_some());
         #[cfg(test)]
@@ -9539,7 +9579,8 @@ impl Transfer {
         let equal = self.manifest.version == PROTOCOL_VERSION;
         let now = Instant::now();
         let mut wanted: Vec<(u32, u64, u64)> = Vec::new();
-        let most = self.ahead(cfg);
+        // If many have to share what there's room for, that's all of its share.
+        let most = self.ahead(cfg).min(self.load() + room.bytes);
         let here = |sess| shared.is_none() || lanes.iter().any(|l| l.sess == sess);
         let coming = self.inflight.values().filter(|c| here(c.sess));
         let ahead = coming.clone().map(|c| c.len).sum::<u64>() + self.line.here();
@@ -9552,7 +9593,7 @@ impl Transfer {
             // Unless there's a path with nothing to do, and all of it was asked of
             // others: they may have become slow.
             if lanes.iter().any(|l| l.chunks == 0) && byte_budget != Some(0) {
-                self.rescue(cfg, now, lanes, &mut asks);
+                self.rescue(cfg, now, (whose, lanes), &mut asks);
             }
             return requests(id, &asks);
         }
@@ -9702,12 +9743,12 @@ impl Transfer {
                 break;
             };
             *requested += len;
-            self.ask(cfg, now, &mut lanes[si], (f, idx), len);
+            self.ask(cfg, now, (whose, &mut lanes[si]), (f, idx), len);
             asks[si].push((f, idx));
         }
         // Nothing left to ask for.
         if all_asked {
-            self.rescue(cfg, now, lanes, &mut asks);
+            self.rescue(cfg, now, (whose, lanes), &mut asks);
         }
         if all_asked && shared.is_some() {
             for (key, len) in self.late(lanes, of, now) {
@@ -9715,7 +9756,7 @@ impl Transfer {
                     break;
                 };
                 *requested += len;
-                self.ask(cfg, now, &mut lanes[si], key, len);
+                self.ask(cfg, now, (whose, &mut lanes[si]), key, len);
                 asks[si].push(key);
             }
         }
@@ -9728,7 +9769,7 @@ impl Transfer {
         &mut self,
         cfg: &NodeConfig,
         now: Instant,
-        lanes: &mut [Lane],
+        (whose, lanes): (PeerId, &mut [Lane]),
         asks: &mut [Vec<(u32, u64)>],
     ) {
         if lanes.len() < 2 {
@@ -9749,7 +9790,7 @@ impl Transfer {
             };
             if let Some(si) = paths::rescuer(lanes, on, len, asked) {
                 lanes[on].remove(len);
-                self.ask(cfg, now, &mut lanes[si], key, len);
+                self.ask(cfg, now, (whose, &mut lanes[si]), key, len);
                 asks[si].push(key);
             }
         }
@@ -9763,7 +9804,14 @@ impl Transfer {
 
     /// Note that a chunk is asked of a path, and when to ask again: a slow
     /// path gets the time it needs.
-    fn ask(&mut self, cfg: &NodeConfig, now: Instant, lane: &mut Lane, key: (u32, u64), len: u64) {
+    fn ask(
+        &mut self,
+        cfg: &NodeConfig,
+        now: Instant,
+        (who, lane): (PeerId, &mut Lane),
+        key: (u32, u64),
+        len: u64,
+    ) {
         lane.add(len);
         let expected = Duration::from_secs_f64(lane.finish(0).unwrap_or(0.0).min(600.0));
         let before = self.inflight.get(&key);
@@ -9775,6 +9823,7 @@ impl Transfer {
                 until: now + cfg.request_timeout.max(expected * 3),
                 due: now + expected,
                 waited,
+                who,
                 sess: lane.sess,
                 len,
             },

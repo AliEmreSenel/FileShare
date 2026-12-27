@@ -18,6 +18,7 @@ tries every input there is, within the limits given here.
 | The chunks of a file follow each other without a gap, and end where it does. | Files of any size, in the chunk size FileShare uses and the smallest and largest allowed. In chunks of any size: files of up to 64 KiB | `fileshare-core`, `manifest.rs` |
 | As long as something is missing there's a connection to ask for it on, or something is on its way already. One that was given up on is asked only if all were, and none for more than it answers. What's stuck goes to another one that works. | Up to three connections of any speed, with anything on its way. How long a chunk takes counts as any time there is | `fileshare-core`, `engine/paths.rs` |
 | What's asked for, or waits for a slow disk or module, is never more than there's room for, plus one chunk of each transfer. Who has nothing on its way can always ask for something. | Any sizes, and any number of transfers | `fileshare-core`, `engine/line.rs` |
+| Whatever a sender sends, also unasked or longer than asked for: what's kept of it is never more than half as much again, and two messages of each transfer. | Any sizes, and any number of transfers | `fileshare-core`, `engine/line.rs` |
 | What's noted of the chunks that are there is a set: noting one changes that one only, and the next one missing is the first that isn't there. | 65 to 128 chunks | `fileshare-core`, `store.rs` |
 
 Kani is slow at text and at anything with many steps. There, ordinary tests go

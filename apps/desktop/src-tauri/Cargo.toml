@@ -52,6 +52,9 @@ libc = "0.2"
 # Bookmarks and security-scoped access for files sent in place.
 core-foundation-sys = "0.8"
 
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 

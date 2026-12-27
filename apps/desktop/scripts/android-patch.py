@@ -17,6 +17,7 @@ Usage: android-patch.py <src-tauri/gen/android>
   going off screen, with the permissions it needs,
 - asks for the Bluetooth permissions BleBridge needs to find FileShare
   devices over Bluetooth LE (only used once turned on in Settings),
+- keeps what only Rust calls in release builds,
 - declares the FileProvider BluetoothShare hands files to the system's
   Bluetooth sharing through, and that it looks for apps that take shares.
 
@@ -54,6 +55,8 @@ PERMISSIONS = [
     ("FOREGROUND_SERVICE", ""),
     ("FOREGROUND_SERVICE_DATA_SYNC", ""),
     ("POST_NOTIFICATIONS", ""),
+    # Android 17: without it there's nobody on the same network. MainActivity asks.
+    ("ACCESS_LOCAL_NETWORK", ""),
     # Bluetooth LE discovery: "Nearby devices" on Android 12 and later...
     ("BLUETOOTH_SCAN", 'android:usesPermissionFlags="neverForLocation"'),
     ("BLUETOOTH_ADVERTISE", ""),
@@ -80,7 +83,7 @@ OUTSIDE = f"""{OUTSIDE_MARK}
 PROVIDER_MARK = "<!-- fileshare: file provider -->"
 PROVIDER = f"""    {PROVIDER_MARK}
         <provider
-            android:name="androidx.core.content.FileProvider"
+            android:name=".SharedFiles"
             android:authorities="${{applicationId}}.fileshare-files"
             android:exported="false"
             android:grantUriPermissions="true">
@@ -95,6 +98,12 @@ SERVICE = f"""    {SERVICE_MARK}
             android:name=".TransferService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+"""
+
+
+# Release builds leave out what nothing in Kotlin calls.
+KEPT = """-keep class io.fileshare.desktop.**Bridge { *; }
+-keep class io.fileshare.desktop.BluetoothShare { *; }
 """
 
 
@@ -113,6 +122,8 @@ def main() -> int:
     for kt in sorted(HERE.glob("*.kt")):
         shutil.copy2(kt, java / kt.name)
     shutil.copytree(HERE / "res", main_dir / "res", dirs_exist_ok=True)
+    # The project takes all of these.
+    (gen / "app" / "fileshare.pro").write_text(KEPT)
 
     manifest = main_dir / "AndroidManifest.xml"
     text = manifest.read_text()

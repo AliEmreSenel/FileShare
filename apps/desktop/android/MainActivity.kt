@@ -1,6 +1,7 @@
 package io.fileshare.desktop
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -38,6 +39,7 @@ class MainActivity : TauriActivity() {
     companion object {
         /** Shares that are being copied, also while the activity is made anew. */
         private val copying: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+        private const val LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
     }
 
     private var page: WebView? = null
@@ -67,6 +69,7 @@ class MainActivity : TauriActivity() {
     override fun onStop() {
         TransferService.left(this, closed = false)
         super.onStop()
+        ShareShortcuts.publish(this, File(cacheDir, "share-targets.json"))
     }
 
     override fun onDestroy() {
@@ -88,14 +91,44 @@ class MainActivity : TauriActivity() {
             Os.setenv("FILESHARE_SHARE_INBOX", shareInbox().absolutePath, true)
         } catch (_: Throwable) {
         }
-        // Those that were cut off when the app was ended.
-        shareInbox().listFiles()?.forEach {
-            if (it.name !in copying && !File(it, ".ready").exists()) it.deleteRecursively()
-        }
-        stageShare(intent)
+        shareInbox().listFiles()?.forEach { if (it.name !in copying) cutOff(it) }
+        // Android gives the first intent again when it makes the activity anew, and
+        // when the app is opened from the recent ones.
+        val new = savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0
+        if (new) stageShare(intent)
         super.onCreate(savedInstanceState)
+        if (new) answer(intent)
         NetworkBridge.holdMulticast(this)
         BleBridge.activity = java.lang.ref.WeakReference(this)
+        // Android 17: nobody nearby is found or reached without. It asks twice at
+        // most, whatever apps do.
+        if (Build.VERSION.SDK_INT >= 37 && checkSelfPermission(LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(LOCAL_NETWORK), 1)
+        }
+    }
+
+    /** The app was ended while this share was being copied: the page says so. */
+    private fun cutOff(share: File) {
+        if (!share.isDirectory || File(share, ".ready").exists()) return
+        try {
+            share.listFiles()?.forEach { it.deleteRecursively() }
+            File(share, ".fileshare-share.json").writeText(JSONObject().put("failed", 1).toString())
+            File(share, ".ready").writeText("")
+        } catch (_: Throwable) {
+            share.deleteRecursively()
+        }
+    }
+
+    /** What was pressed on a notification, if that started the app: the plugin that
+     * shows them says it before anyone listens. */
+    private fun answer(intent: Intent) {
+        val action = intent.getStringExtra("NotificationUserAction") ?: return
+        try {
+            val about = JSONObject(intent.getStringExtra("LocalNotficationObject") ?: "{}")
+            val extra = about.optJSONObject("extra")
+            BackgroundBridge.answer(extra?.optString("transfer") ?: "", action)
+        } catch (_: Throwable) {
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -173,11 +206,6 @@ class MainActivity : TauriActivity() {
                 )
             }
         }
-    }
-
-    override fun onStop() {
-        super.onStop()
-        ShareShortcuts.publish(this, File(cacheDir, "share-targets.json"))
     }
 
     private fun sharedUris(intent: Intent): List<Uri> {

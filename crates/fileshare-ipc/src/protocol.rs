@@ -197,6 +197,18 @@ pub struct StatusResult {
     /// Devices it's connected to.
     #[serde(default)]
     pub connected: Vec<PeerId>,
+    /// The servers through which devices find each other, if any are used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub servers: Option<Servers>,
+    /// Settings were changed that only count once FileShare was started again.
+    #[serde(default)]
+    pub restart: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Servers {
+    pub set: usize,
+    pub connected: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

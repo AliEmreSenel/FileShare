@@ -402,6 +402,8 @@ pub fn format_full_offer(
             "Verified:    {}\n",
             if t.peer_verified {
                 "YES (verified contact)"
+            } else if t.stranger {
+                "NO, and not one of your contacts: they may call themselves anything"
             } else {
                 "NO (UNVERIFIED — verify fingerprint or SAS words!)"
             }

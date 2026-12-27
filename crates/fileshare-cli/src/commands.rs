@@ -2523,6 +2523,7 @@ mod tests {
         let me = Identity::generate().peer_id();
         let t = TransferSummary {
             unheard: false,
+            stranger: false,
             shared: None,
             as_of: 0,
             id: TransferId([0xAB; 16]),

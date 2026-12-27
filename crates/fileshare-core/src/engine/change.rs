@@ -553,12 +553,16 @@ impl Node {
         let Some((_, len, _)) = t.chunk(at.0 as usize, at.1).filter(|_| wanted) else {
             return;
         };
-        let asked = t.inflight.remove(&at);
+        // It takes up as much as it is now, or will be.
+        let size = u64::from(len).max(packed.data.len() as u64);
+        let asked = t.inflight.get(&at).map_or(0, |of| of.len);
+        let stays = all.takes(t.load(), asked, size);
+        t.inflight.remove(&at);
         t.stalls = false;
-        if t.comes(&at) || !asked && !all.takes(t.load(), len as u64) {
+        if t.comes(&at) || !stays {
             return;
         }
-        if let Some(goes) = t.line.unpack(packed, len as u64) {
+        if let Some(goes) = t.line.unpack(packed, size) {
             drop(st);
             let (node, ctx) = (self.clone(), ctx.clone());
             tokio::spawn(async move { node.unpack_all(&ctx, id, goes).await });

@@ -3,7 +3,9 @@
 use crate::{
     backend::Backend,
     error::{IpcError, Result},
-    protocol::{CodeCreateResult, PeersUpdateParams, QrImportParams, SendParams, StatusResult},
+    protocol::{
+        CodeCreateResult, PeersUpdateParams, QrImportParams, SendParams, Servers, StatusResult,
+    },
     qr::{format_code_qr, format_peer_qr, parse_qr_uri, ParsedQr},
 };
 use async_trait::async_trait;
@@ -32,6 +34,10 @@ use tokio::sync::{broadcast, watch};
 pub trait ConfigHandler: Send + Sync + 'static {
     fn get(&self, key: Option<&str>) -> Result<serde_json::Value>;
     fn set(&self, key: &str, value: serde_json::Value) -> Result<serde_json::Value>;
+    /// Whether some of it only counts once FileShare was started again.
+    fn outstanding(&self) -> bool {
+        false
+    }
 }
 
 struct DefaultConfigHandler {
@@ -579,13 +585,33 @@ impl EmbeddedBackend {
         }
         Ok((peer, node))
     }
+
+    /// How many servers for finding devices there are, and work. Nothing if
+    /// that's switched off.
+    async fn servers(&self) -> Option<Servers> {
+        let names = self.node.discovery_names();
+        if !names.contains(&"rendezvous") {
+            return None;
+        }
+        let list = self.call_ext("relay.list", serde_json::Value::Null).await;
+        let list = list.ok()?;
+        let all = list["relays"].as_array()?.iter();
+        let all = all.filter(|r| r["configured"] == true && r["source"] == "rendezvous");
+        Some(Servers {
+            set: all.clone().count(),
+            connected: all.filter(|r| r["connected"] == true).count(),
+        })
+    }
 }
 
 #[async_trait]
 impl Backend for EmbeddedBackend {
     async fn status(&self) -> Result<StatusResult> {
         let peer_id = self.node.peer_id();
+        let servers = self.servers().await;
         Ok(StatusResult {
+            servers,
+            restart: self.config_handler.outstanding(),
             peer_id,
             fingerprint: peer_id.fingerprint(),
             name: self.node.display_name(),

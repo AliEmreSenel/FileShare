@@ -342,6 +342,8 @@ impl Node {
         anyway: bool,
         drives: &Arc<Drives>,
     ) -> Result<(Vec<(SourceFile, u64)>, Ahead)> {
+        #[cfg(all(test, target_os = "linux"))]
+        paths.iter().for_each(|p| disk::answers(&disk::listed(p)));
         let mut walk = Sources::new(paths, None)?;
         walk.lenient = anyway.then_some(true);
         walk.drives = drives.clone();

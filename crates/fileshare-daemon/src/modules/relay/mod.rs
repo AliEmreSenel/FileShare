@@ -418,8 +418,10 @@ impl RelayMethods {
         for spec in &cfg.relay.use_relays {
             if let Ok((url, pin)) = parse_relay_spec(spec) {
                 let e = ensure_entry(&mut map, &starred_keys, &url);
-                e.configured = true;
-                e.source = "use_relays".to_string();
+                if !e.configured {
+                    e.configured = true;
+                    e.source = "use_relays".to_string();
+                }
                 if pin.is_some() {
                     e.peer_id = pin;
                 }

@@ -22,6 +22,7 @@ use fileshare_core::{engine::Event, store::Status};
 use std::{path::PathBuf, sync::Arc};
 use tauri::{Emitter, Manager};
 use tauri_plugin_deep_link::DeepLinkExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt;
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -84,6 +85,37 @@ fn handle_incoming_urls(app: &tauri::AppHandle, service: &BackendService, urls: 
         let _ = app.emit("fileshare://shared", ());
     }
     focus_main_window(app);
+}
+
+/// What came while FileShare was still starting. A Mac hands over the files the
+/// app is opened with before anything of it runs.
+static EARLY: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// [`handle_incoming_urls`], as soon as that's possible.
+fn incoming_urls(app: &tauri::AppHandle, urls: Vec<String>) {
+    let mut early = EARLY.lock().unwrap();
+    match app.try_state::<AppState>() {
+        Some(state) => {
+            drop(early);
+            handle_incoming_urls(app, &state.0, urls);
+        }
+        None => early.extend(urls),
+    }
+}
+
+/// Without FileShare the app is of no use: say why, and end.
+fn cannot_start(app: &tauri::AppHandle, why: String) {
+    tracing::error!("FileShare can't start: {why}");
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+    let ends = app.clone();
+    app.dialog()
+        .message(why)
+        .title("FileShare can't start")
+        .kind(MessageDialogKind::Error)
+        .show(move |_| ends.exit(1));
 }
 
 /// The share-sheet inbox: named by the iOS/Android shell, or the app cache.
@@ -329,7 +361,7 @@ fn watch_daemon(
             if !back(std::time::Duration::from_secs(4)).await {
                 tracing::warn!("fileshared stopped; starting it again");
                 // Started isn't running: it may end at once, as before.
-                if !backend::restart_daemon() || !back(backend::AUTOSTART_WAIT).await {
+                if !backend::restart_daemon(false) || !back(backend::AUTOSTART_WAIT).await {
                     let _ = app.emit(CONNECTION_EVENT, Connection::Unavailable);
                     set_tray("Status: fileshared stopped");
                 }
@@ -422,12 +454,7 @@ pub fn run() {
     {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             // The first argument is the executable.
-            let urls: Vec<String> = args.into_iter().skip(1).collect();
-            if let Some(state) = app.try_state::<AppState>() {
-                handle_incoming_urls(app, &state.0, urls);
-            } else {
-                focus_main_window(app);
-            }
+            incoming_urls(app, args.into_iter().skip(1).collect());
         }));
     }
 
@@ -437,9 +464,14 @@ pub fn run() {
             // Files sent from where they are (iOS) must be readable before
             // the engine resumes the transfers reading them.
             in_place::restore_all(&commands::access_dir(&state_dir));
-            let connected =
-                tauri::async_runtime::block_on(connect_backend(state_dir.clone(), download_dir))
-                    .map_err(std::io::Error::other)?;
+            let connected = connect_backend(state_dir.clone(), download_dir);
+            let connected = match tauri::async_runtime::block_on(connected) {
+                Ok(connected) => connected,
+                Err(why) => {
+                    cannot_start(app.handle(), why);
+                    return Ok(());
+                }
+            };
 
             let service = Arc::new(BackendService::new(
                 connected.backend,
@@ -449,6 +481,10 @@ pub fn run() {
             ));
 
             app.manage(AppState(service.clone()));
+            let early = std::mem::take(&mut *EARLY.lock().unwrap());
+            if !early.is_empty() {
+                handle_incoming_urls(app.handle(), &service, early);
+            }
             if let Some(daemon) = connected.daemon {
                 // `fsh daemon stop`: nothing works without it.
                 let (app_, mut stop) = (app.handle().clone(), daemon.shutdown_signal());
@@ -487,13 +523,11 @@ pub fn run() {
                 handle_incoming_urls(&handle_for_dl, &svc_for_dl, urls);
             });
 
+            // On a Mac files too, though they came before (see `EARLY`).
             if let Ok(Some(urls)) = app.deep_link().get_current() {
-                for u in urls {
-                    let u = u.to_string();
-                    if !u.starts_with("fileshare://share") {
-                        service.push_deep_link(u);
-                    }
-                }
+                let links = urls.iter().filter(|u| u.scheme() != "file");
+                let links = links.map(|u| u.to_string()).collect();
+                handle_incoming_urls(app.handle(), &service, links);
             }
 
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -552,9 +586,7 @@ pub fn run() {
                     .map(|u| u.to_string())
                     .collect();
                 if !files.is_empty() {
-                    if let Some(state) = app.try_state::<AppState>() {
-                        handle_incoming_urls(app, &state.0, files);
-                    }
+                    incoming_urls(app, files);
                 }
             }
             if let tauri::RunEvent::Exit = event {

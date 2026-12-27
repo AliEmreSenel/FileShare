@@ -587,6 +587,33 @@ async fn trusted_contact_auto_accepts_into_its_folder() {
     }
 }
 
+/// An open offer says at once who it's from, as the user knows them by now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offer_says_who_its_from() {
+    let (_net, _d, a, b, src, _files) = setup().await;
+    let (from, to) = (a.node.peer_id(), b.node.peer_id());
+    let sent = a.node.send(to, vec![src], SendOptions::default());
+    let id = sent.await.unwrap();
+    let seen = wait(&b.node, id, 10, "offer arrives", |_| true).await;
+    assert!(seen.stranger && !seen.peer_verified);
+
+    let mut events = b.node.subscribe();
+    let mut told = || {
+        let all = std::iter::from_fn(|| events.try_recv().ok());
+        let last = all.filter_map(|e| match e {
+            Event::TransferUpdated { transfer: t } if t.id == id => Some(t),
+            _ => None,
+        });
+        last.last().map(|t| (t.stranger, t.peer_verified))
+    };
+    b.node.set_peer(from, |p| p.verified = true).unwrap();
+    assert_eq!(told(), Some((false, true)));
+    b.node.set_peer(from, |p| p.verified = false).unwrap();
+    assert_eq!(told(), Some((false, false)));
+    b.node.remove_peer(&from).unwrap();
+    assert_eq!(told(), Some((true, false)));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn source_modified_after_offer_fails_only_that_file() {
     let (_net, _d, a, b, src, files) = setup().await;

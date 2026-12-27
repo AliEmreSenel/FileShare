@@ -96,6 +96,9 @@ pub struct TransferSummary {
     pub peer_name: Option<String>,
     pub peer_fingerprint: String,
     pub peer_verified: bool,
+    /// Not one of the user's contacts: they may call themselves anything.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stranger: bool,
     /// Words both sides can compare to rule out a man in the middle.
     pub sas: String,
     pub status: Status,

@@ -480,8 +480,10 @@ and receive. The other two are between FileShare devices.
 Before the first chunk the module is asked whether it changes this transfer's
 (`chunks.begin`), and told what the same module says on the other device, or
 that it isn't there. **What happens then is the module's decision**: leave
-the files alone, or end the transfer with a reason. Whether it's used at all
-is the user's: for everything, or only when picked for a transfer.
+the files alone, or end the transfer with a reason. It's asked again for the
+same transfer if one of the devices or the module was started again, so its
+answer may only depend on what it's told, and its settings. Whether it's used
+at all is the user's: for everything, or only when picked for a transfer.
 
 The calls for chunks don't fit JSON. The module opens the `door` it's given
 with `chunks.open`, and FileShare writes there: four bytes (big-endian) with

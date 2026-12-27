@@ -2481,6 +2481,7 @@ dependencies = [
  "fileshare-core",
  "fileshare-daemon",
  "fileshare-ipc",
+ "jni 0.21.1",
  "libc",
  "serde",
  "serde_json",

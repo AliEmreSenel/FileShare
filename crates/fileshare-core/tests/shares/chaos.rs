@@ -80,6 +80,8 @@ impl Screen {
             (t.as_of, t.paths, t.preparing) = (0, Vec::new(), None);
             if moves {
                 (t.bytes_done, t.files, t.short) = (0, Vec::new(), None);
+                // Told within half a second.
+                t.stranger = false;
                 t.parts.iter_mut().for_each(|p| p.done = 0);
             }
             format!("{t:#?}")

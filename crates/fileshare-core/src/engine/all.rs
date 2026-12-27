@@ -11,6 +11,8 @@ pub(super) struct Transfers {
     /// Of what others are sent too: which ones it is here, by what it's called
     /// among them. If it's sent again, that's another one.
     shared: HashMap<TransferId, Vec<TransferId>>,
+    /// Of those that are over: see [`given_up`](line::OnTheWay::given_up).
+    back: HashMap<PeerId, u64>,
 }
 
 impl Transfers {
@@ -46,7 +48,21 @@ impl Transfers {
             own.retain(|own| own != id);
             !own.is_empty()
         });
-        self.going.remove(id).or_else(|| self.over.remove(id))
+        let mut t = self.going.remove(id).or_else(|| self.over.remove(id))?;
+        t.inflight.clear();
+        self.gives_back(&mut t);
+        Some(t)
+    }
+
+    fn gives_back(&mut self, t: &mut Transfer) {
+        for (who, bytes) in t.inflight.given_up() {
+            *self.back.entry(who).or_default() += bytes;
+        }
+    }
+
+    /// What those that are over asked for and didn't get, since this was last asked.
+    pub fn given_up(&mut self) -> HashMap<PeerId, u64> {
+        std::mem::take(&mut self.back)
     }
 
     pub fn shared(&self, id: &TransferId) -> impl Iterator<Item = &Transfer> {
@@ -84,7 +100,10 @@ impl Transfers {
 
     /// Those that are over by now go to the others.
     pub fn sort(&mut self) {
-        for (id, mut t) in self.going.extract_if(|_, t| t.is_over()) {
+        let over = Vec::from_iter(self.going.extract_if(|_, t| t.is_over()));
+        for (id, mut t) in over {
+            t.inflight.clear();
+            self.gives_back(&mut t);
             t.let_go();
             self.over.insert(id, t);
         }

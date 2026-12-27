@@ -542,6 +542,11 @@ impl IdentityManager {
         }
     }
 
+    /// Whether the next start will be as another identity.
+    pub fn another_default(&self) -> bool {
+        self.file.lock().unwrap().default != self.primary_slug
+    }
+
     fn resolve_target_slug(
         &self,
         requested: Option<&str>,

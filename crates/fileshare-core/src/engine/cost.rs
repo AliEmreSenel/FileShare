@@ -78,6 +78,30 @@ fn much_of_the_same() {
     assert!(many.1 < 3 * some.1, "{some:?} {many:?}");
 }
 
+/// It asks for the next few before all it asked for is here, also if it has to share
+/// what there's room for with many.
+#[test]
+fn a_small_share_is_no_reason_to_wait() {
+    let (mut t, dir) = mostly_the_same(4000, 3999);
+    let cfg = NodeConfig::new(dir.path(), dir.path());
+    let share = t.ahead(&cfg) / 16;
+    for _ in 0..20 {
+        let mut lanes = [Lane::new(0, &Speed::default(), Instant::now(), 0, 0)];
+        lanes[0].rate = Some(1e9);
+        let mut room = Allow {
+            bytes: share - t.load(),
+            ..Allow::MOST
+        };
+        t.pump(&cfg, &mut lanes, None, &mut room, &mut 0, (None, false));
+        assert!(t.load() >= share, "{} of {share}", t.load());
+        let half: Vec<_> = t.inflight.keys().copied().collect();
+        for (_, i) in half.iter().take(half.len() / 2) {
+            t.inflight.remove(&(0, *i));
+            t.files[0].as_mut().unwrap().bitmap.set(*i);
+        }
+    }
+}
+
 /// The chunks of a file that's this large.
 fn all_of(size: u64) -> Arc<Chunks> {
     let lens = (0..size.div_ceil(SIZE as u64)).map(|i| (size - i * SIZE as u64).min(SIZE as u64));
@@ -133,6 +157,7 @@ fn some_of(files: &[(u64, u8)], seed: u64) -> Transfer {
                         until,
                         due: at,
                         waited: Duration::ZERO,
+                        who: t.rec.peer,
                         len,
                     },
                 );

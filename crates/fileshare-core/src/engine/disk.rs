@@ -139,6 +139,12 @@ pub fn answers(at: &Path) {
     drop(ANSWERS.wait_while(HANGS.lock().unwrap(), hangs).unwrap());
 }
 
+/// What hangs if only looking for what's there does.
+pub fn listed(at: &Path) -> PathBuf {
+    let within = at.strip_prefix("/").unwrap_or(at);
+    Path::new("listed").join(within)
+}
+
 /// Something's about to be asked of a disk that may take its time.
 pub fn waits() {
     assert_eq!(LOCKED.get(), 0, "all wait for the disk");

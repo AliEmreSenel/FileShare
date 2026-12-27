@@ -76,6 +76,8 @@ final class ShareViewController: UIViewController {
             let file = uniqueURL(in: batch, name: "Shared text.txt")
             if (try? texts.joined(separator: "\n").write(to: file, atomically: true, encoding: .utf8)) != nil {
                 count += 1
+            } else {
+                failed += 1
             }
         }
         guard count > 0 else {

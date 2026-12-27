@@ -938,6 +938,7 @@ fn said(text: &str) -> String {
 fn all_its_own(module: &str, t: &mut TransferSummary) -> bool {
     t.peer = ledger::display_peer(&t.peer_fingerprint);
     t.peer_verified = false;
+    t.stranger = false;
     let names = t.files.iter_mut().map(|f| &mut f.path);
     let names = names.chain(&mut t.peer_name);
     names.for_each(|n| n.retain(|c| !hidden(c)));

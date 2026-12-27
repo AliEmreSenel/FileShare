@@ -23,6 +23,12 @@ object BackgroundBridge {
     /** Combined progress of the running transfers, 0..1000. */
     @JvmStatic external fun progressPermille(): Int
 
+    /** For how many seconds nothing moved, though they run. */
+    @JvmStatic external fun quietFor(): Int
+
+    /** A notification was answered: about which transfer, and with which button. */
+    @JvmStatic external fun answer(about: String, action: String)
+
     /** How many go on once the network isn't metered. */
     @JvmStatic external fun waitingForWifi(): Int
 }
@@ -30,8 +36,9 @@ object BackgroundBridge {
 /**
  * Keeps FileShare running while transfers move and the app is off screen:
  * Android stops a background app's work within seconds otherwise. Shows the
- * progress in a notification and stops itself when nothing is running. What
- * then doesn't go on by itself is said in another one.
+ * progress in a notification and stops itself when nothing is running, or nobody
+ * was there for some minutes: it may only run for some hours a day. What then
+ * doesn't go on by itself is said in another one.
  *
  * Android only lets an app start one while it is on screen, so MainActivity
  * starts it then (see [startIfNeeded]); once started it goes on without the
@@ -42,6 +49,7 @@ class TransferService : Service() {
         private const val CHANNEL = "transfers"
         private const val NOTIFICATION = 7301
         private const val STOPPED = 7302
+        private const val PATIENCE = 300
 
         @Volatile
         private var running = false
@@ -51,12 +59,12 @@ class TransferService : Service() {
 
         fun startIfNeeded(context: Context) {
             if (running) return
-            val active = try {
-                BackgroundBridge.activeTransfers()
+            val moves = try {
+                BackgroundBridge.activeTransfers() > 0 && BackgroundBridge.quietFor() < PATIENCE
             } catch (_: Throwable) {
                 return
             }
-            if (active <= 0) return
+            if (!moves) return
             try {
                 ContextCompat.startForegroundService(context, Intent(context, TransferService::class.java))
             } catch (_: Throwable) {
@@ -80,6 +88,8 @@ class TransferService : Service() {
         private fun tellStopped(context: Context) {
             val (title, text) = try {
                 when {
+                    BackgroundBridge.activeTransfers() > 0 && BackgroundBridge.quietFor() >= PATIENCE ->
+                        "The other device isn't there" to "Open FileShare to go on once it is"
                     BackgroundBridge.activeTransfers() > 0 -> "Transfers stopped" to "Open FileShare to go on"
                     BackgroundBridge.waitingForWifi() > 0 -> "Waiting for Wi-Fi" to "Once you're on it, open FileShare to go on"
                     else -> return
@@ -127,7 +137,7 @@ class TransferService : Service() {
 
     private fun update() {
         val active = try {
-            BackgroundBridge.activeTransfers()
+            if (BackgroundBridge.quietFor() < PATIENCE) BackgroundBridge.activeTransfers() else 0
         } catch (_: Throwable) {
             0
         }

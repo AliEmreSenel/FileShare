@@ -354,6 +354,8 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
 
         let verified = if t.peer_verified {
             "Verified"
+        } else if t.stranger {
+            "Not a contact"
         } else {
             "Unverified"
         };
@@ -439,7 +441,10 @@ fn render_offer_modal(frame: &mut Frame, m: &OfferModalState) {
         )
     } else {
         Span::styled(
-            "⚠ UNVERIFIED — compare SAS words with sender!",
+            match m.transfer.stranger {
+                true => "⚠ NOT A CONTACT — compare SAS words with sender!",
+                false => "⚠ UNVERIFIED — compare SAS words with sender!",
+            },
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),

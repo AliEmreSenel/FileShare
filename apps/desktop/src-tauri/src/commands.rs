@@ -282,10 +282,20 @@ pub async fn reveal_path(
     crate::reveal::reveal(&path)
 }
 
-/// Start the app again, which starts or reconnects to `fileshared`.
+/// Start FileShare again: `fileshared`, to which the app connects again by itself.
+/// Or all of it, if that's in the app or can't be reached.
 #[tauri::command]
-pub fn restart_app(app: tauri::AppHandle) {
-    app.restart();
+pub async fn restart_app(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    if state.0.mode() == fileshare_app::BackendMode::Daemon {
+        if let Some(unit) = crate::backend::end(state.0.backend().as_ref()).await {
+            if crate::backend::restart_daemon(unit) {
+                return Ok(());
+            }
+        }
+    }
+    let _ = state;
+    app.restart()
 }
 
 #[tauri::command]
