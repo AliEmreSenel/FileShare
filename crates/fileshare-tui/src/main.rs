@@ -184,6 +184,10 @@ async fn run_loop(
                 Ok(offer) => app.look_at(offer),
                 Err(e) => app.set_toast(e.to_string(), true),
             },
+            Action::MoreFiles { id, from } => match b.transfers_files(id, from, 1000).await {
+                Ok(files) => app.more_files(id, from, files),
+                Err(e) => app.set_toast(e.to_string(), true),
+            },
             Action::Accept {
                 id,
                 files,
@@ -195,7 +199,7 @@ async fn run_loop(
                 }
                 Err(e) => app.set_toast(format!("Accept failed: {e}"), true),
             },
-            Action::Reject { id } => match b.reject(id, Some("rejected in TUI".into())).await {
+            Action::Reject { id } => match b.reject(id).await {
                 Ok(()) => {
                     app.set_toast(format!("Rejected {id}"), false);
                     refresh_all(&mut app, &b).await;
@@ -214,15 +218,21 @@ async fn run_loop(
                 }
                 refresh_all(&mut app, &b).await;
             }
-            Action::Cancel { id } => {
-                if let Err(e) = b.cancel(id, Some("cancelled in TUI".into())).await {
+            Action::Cancel { id, delete } => {
+                if let Err(e) = b.cancel(id, delete).await {
                     app.set_toast(format!("Cancel failed: {e}"), true);
+                }
+                refresh_all(&mut app, &b).await;
+            }
+            Action::FinishWithout { id } => {
+                if let Err(e) = b.finish_without(id).await {
+                    app.set_toast(e.to_string(), true);
                 }
                 refresh_all(&mut app, &b).await;
             }
             Action::Retry { id } => {
                 if let Err(e) = b.retry(id).await {
-                    app.set_toast(format!("Retry failed: {e}"), true);
+                    app.set_toast(format!("Couldn't send it again: {e}"), true);
                 }
                 refresh_all(&mut app, &b).await;
             }

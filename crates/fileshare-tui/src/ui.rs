@@ -5,7 +5,10 @@ use crate::app::{
     OfferModalState, Pane, RelaysModalState, SendFlowState, SendStep,
 };
 use fileshare_cli::format::{human_bytes, transfer_state};
-use fileshare_core::{store::Status, wire::Role};
+use fileshare_core::{
+    engine::{Reason, Status, TransferSummary},
+    wire::Role,
+};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -238,44 +241,14 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
                 let speed = stats
                     .map(|s| format_speed(s.bytes_per_sec))
                     .unwrap_or_else(|| "—".into());
-                let eta = if t.status == Status::Active && !t.paused_local && !t.paused_remote {
+                let eta = if t.is_running() {
                     let rem = t.bytes_total.saturating_sub(t.bytes_done);
                     format_eta(stats.and_then(|s| s.eta_secs(rem)))
                 } else {
                     "—".into()
                 };
                 let path_str = format_path_summary(t);
-                let (mut st_label, st_color) =
-                    status_badge(&t.status, t.paused_local, t.paused_remote);
-                let reads = t.preparing.as_ref().filter(|_| !t.paused_local);
-                if let Some(h) = reads.or(t.checking_progress.as_ref()) {
-                    st_label = format!(
-                        "{} {}%",
-                        if t.preparing.is_some() {
-                            "Hashing"
-                        } else {
-                            "Checking"
-                        },
-                        h.percent()
-                    );
-                }
-                if t.paused_remote && !t.paused_local && !t.status.is_terminal() {
-                    match t.remote_pause {
-                        Some(fileshare_core::wire::PauseWhy::Metered) => {
-                            st_label = "Peer waits for Wi-Fi".into()
-                        }
-                        Some(fileshare_core::wire::PauseWhy::CantSave) => {
-                            st_label = match t.role {
-                                Role::Sender => "Peer can't save".into(),
-                                Role::Receiver => "Peer can't read".into(),
-                            }
-                        }
-                        Some(fileshare_core::wire::PauseWhy::Failed) => {
-                            st_label = "Failed on peer".into()
-                        }
-                        _ => {}
-                    }
-                }
+                let (st_label, st_color) = status_badge(t);
 
                 let line1 = Line::from(vec![
                     Span::styled(
@@ -371,7 +344,7 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
             )),
             Line::from(format!(
                 "Files: {}  |  Path: {}  |  Dest: {}",
-                t.file_count(),
+                t.counts.files,
                 format_path_summary(t),
                 dest
             )),
@@ -407,7 +380,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn footer_keys() -> &'static str {
-    "[Tab] Switch pane  [s] Send  [c] Code/QR  [L] Relays  [o] Look at an offer  [x] Reject  [p] Pause  [u] Resume  [r] Retry  [K] Cancel  [?] Help  [q] Quit"
+    "[Tab] Switch pane  [s] Send  [c] Code/QR  [L] Relays  [o] Look at an offer  [x] Reject  [p] Pause  [u] Resume  [r] Send again  [K] Cancel  [?] Help  [q] Quit"
 }
 
 fn render_offer_modal(frame: &mut Frame, m: &OfferModalState) {
@@ -450,6 +423,7 @@ fn render_offer_modal(frame: &mut Frame, m: &OfferModalState) {
         )
     };
 
+    let (files, bytes) = m.selected();
     let info_lines = vec![
         Line::from(vec![
             Span::raw("Sender:      "),
@@ -481,9 +455,9 @@ fn render_offer_modal(frame: &mut Frame, m: &OfferModalState) {
         )),
         Line::from(format!(
             "Selected:    {} / {} files ({} / {})",
-            m.selected_indices().len(),
-            m.transfer.file_count(),
-            human_bytes(m.selected_bytes()),
+            files,
+            m.transfer.counts.files,
+            human_bytes(bytes),
             human_bytes(m.transfer.bytes_total),
         )),
     ];
@@ -515,13 +489,11 @@ fn render_offer_modal(frame: &mut Frame, m: &OfferModalState) {
         .iter()
         .enumerate()
         .map(|(i, f)| {
-            let checked = m.selected.get(i).copied().unwrap_or(false);
-            let box_str = if checked { "[x]" } else { "[ ]" };
+            let box_str = if m.is_selected(f) { "[x]" } else { "[ ]" };
             let cursor = if i == m.cursor { "▸" } else { " " };
-            let hash_pfx = &f.root[..f.root.len().min(12)];
             let dest = m.resolved_dest_for(&f.path);
             let l1 = Line::from(format!(
-                "{cursor} {box_str} {}  ({})  blake3:{hash_pfx}…",
+                "{cursor} {box_str} {}  ({})",
                 f.path,
                 human_bytes(f.size)
             ));
@@ -939,7 +911,8 @@ fn render_help_modal(frame: &mut Frame) {
         Line::from(""),
         Line::from("Global:   Tab switch pane | s Send | c Code/QR | L Relays | o Newest offer | R Refresh | ? Help | q Quit"),
         Line::from("Devices:  j/k Navigate | v Verify/Unverify | A Toggle auto-accept | s Send | v/x Join a group or not"),
-        Line::from("Transfer: j/k Navigate | a Open Offer | x Reject | p Pause | u Resume | r Retry | K Cancel | d Remove"),
+        Line::from("Transfer: j/k Navigate | a Open Offer | x Reject | p Pause | u Resume | r Send again | d Remove"),
+        Line::from("          K Cancel | D Cancel and delete what's there | f Finish without what can't be had"),
         Line::from("Offer:    Space Toggle file | A/N All/None | d Edit dest | Enter/y Accept | x/n Reject"),
         Line::from("Relays:   j/k Navigate | d Discover | r Refresh | Esc Close"),
         Line::from(""),
@@ -969,7 +942,7 @@ fn tab_span(label: &str, active: bool) -> Span<'_> {
     }
 }
 
-fn format_path_summary(t: &fileshare_core::engine::TransferSummary) -> String {
+fn format_path_summary(t: &TransferSummary) -> String {
     if t.paths.is_empty() {
         return "offline".to_string();
     }
@@ -983,25 +956,29 @@ fn format_path_summary(t: &fileshare_core::engine::TransferSummary) -> String {
         .join(", ")
 }
 
-fn status_badge(s: &Status, paused_local: bool, paused_remote: bool) -> (String, Color) {
-    if paused_local || paused_remote {
-        let who = match (paused_local, paused_remote) {
-            (true, true) => "Paused (both)",
-            (true, false) => "Paused (local)",
-            (false, true) => "Paused (remote)",
-            _ => unreachable!(),
+fn status_badge(t: &TransferSummary) -> (String, Color) {
+    if let Some(wait) = t.waits.first() {
+        let what = match wait.reason {
+            Reason::Paused => "Paused",
+            Reason::Metered => "Waits for Wi-Fi",
+            Reason::Place => "Can't save",
+            Reason::Full => "Disk full",
+            Reason::Files => "Files missing",
+            Reason::Module => "Module missing",
         };
-        return (who.to_string(), Color::Yellow);
+        let whose = if wait.mine { "" } else { " (other side)" };
+        return (format!("{what}{whose}"), Color::Yellow);
     }
-    match s {
-        Status::Offered => ("Offered".into(), Color::Blue),
-        Status::AwaitingDecision => ("Awaiting Decision".into(), Color::Yellow),
-        Status::Active | Status::PartDone => ("Active".into(), Color::Cyan),
-        Status::Completed => ("Completed".into(), Color::Green),
-        Status::Rejected { .. } => ("Rejected".into(), Color::Red),
-        Status::Cancelled { .. } => ("Cancelled".into(), Color::Red),
-        Status::Failed { .. } => ("Failed".into(), Color::Red),
-    }
+    let (what, color) = match &t.status {
+        _ if t.listing.is_some() => ("Looking for files", Color::Blue),
+        Status::Offered => ("Offered", Color::Blue),
+        Status::AwaitingDecision => ("Awaiting Decision", Color::Yellow),
+        Status::Active => ("Active", Color::Cyan),
+        Status::Completed => ("Completed", Color::Green),
+        Status::Rejected { .. } => ("Rejected", Color::Red),
+        Status::Cancelled { .. } => ("Cancelled", Color::Red),
+    };
+    (what.into(), color)
 }
 
 fn ascii_bar(pct: f64, width: usize) -> String {

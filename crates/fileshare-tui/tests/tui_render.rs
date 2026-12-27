@@ -1,10 +1,10 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use fileshare_core::{
     discovery::PeerRecord,
-    engine::{Event, FileSummary, TransferSummary},
+    engine::{Event, FileCounts, FileSummary, Ranges, Reason, Status, TransferSummary, Wait},
     id::PeerId,
     manifest::TransferId,
-    store::{PeerEntry, Status},
+    store::PeerEntry,
     transport::{Address, LinkInfo},
     wire::Role,
     Identity,
@@ -46,19 +46,19 @@ fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> T
         peer_verified: status == Status::Active,
         sas: PeerId::sas(&peer, &me),
         status,
-        paused_local: false,
-        paused_remote: false,
-        remote_pause: None,
+        waits: Vec::new(),
+        counts: FileCounts {
+            files: 2,
+            ..FileCounts::default()
+        },
+        listing: None,
         message: Some("Project archive".into()),
         files: vec![
             FileSummary {
                 index: 0,
                 path: "docs/spec.pdf".into(),
                 size: 1024 * 1024,
-                root: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".into(),
-                mime: None,
                 mtime: None,
-                accepted: true,
                 bytes_done: 512 * 1024,
                 destination: Some(PathBuf::from("/tmp/dl/docs/spec.pdf")),
                 complete: false,
@@ -70,10 +70,7 @@ fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> T
                 index: 1,
                 path: "notes.txt".into(),
                 size: 2048,
-                root: "1122334455667788112233445566778811223344556677881122334455667788".into(),
-                mime: None,
                 mtime: None,
-                accepted: true,
                 bytes_done: 0,
                 destination: Some(PathBuf::from("/tmp/dl/notes.txt")),
                 complete: false,
@@ -82,8 +79,6 @@ fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> T
                 priority: Default::default(),
             },
         ],
-        short: None,
-        parts: None,
         bytes_total: 1024 * 1024 + 2048,
         bytes_done: 512 * 1024,
         dest_dir: Some(PathBuf::from("/tmp/dl")),
@@ -98,13 +93,8 @@ fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> T
             via: None,
         }],
         created_at: 100,
-        paused_reason: None,
-        waiting_for_unmetered: false,
         allow_metered: false,
         rate_limit: None,
-        checking: false,
-        checking_progress: None,
-        preparing: None,
     }
 }
 
@@ -214,7 +204,6 @@ fn renders_offer_modal_with_checkboxes_sas_and_destination_picker() {
         "missing {expected_dest} in:\n{text}"
     );
     assert!(text.contains("[x] docs/spec.pdf"));
-    assert!(text.contains("blake3:abcdef012345"));
 
     // Toggle file 0 off via Space, then accept via Enter.
     let act1 = app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
@@ -224,7 +213,7 @@ fn renders_offer_modal_with_checkboxes_sas_and_destination_picker() {
         act2,
         Action::Accept {
             id: TransferId([0x42; 16]),
-            files: Some(vec![1]),
+            files: Some(Ranges::from_iter([1..2])),
             dest_dir: Some(PathBuf::from("/tmp/custom-dest")),
         }
     );
@@ -348,8 +337,11 @@ fn the_one_that_is_selected_stays_so_and_says_why_it_waits() {
     let [me, alice] = [(); 2].map(|()| Identity::generate().peer_id());
     let transfer = |n: u8| TransferSummary {
         id: TransferId([n; 16]),
-        paused_local: true,
-        paused_reason: Some(format!("drive {n} isn't there")),
+        waits: vec![Wait {
+            mine: true,
+            reason: Reason::Place,
+            text: format!("drive {n} isn't there"),
+        }],
         ..sample_transfer(alice, me, Status::Active, false)
     };
     let mut app = App::new(false, PathBuf::from("/tmp/dl"));
@@ -359,6 +351,7 @@ fn the_one_that_is_selected_stays_so_and_says_why_it_waits() {
     press(&mut app, KeyCode::Down);
     let cancels = |n| Action::Cancel {
         id: TransferId([n; 16]),
+        delete: false,
     };
     // One comes in above it, and another one goes.
     app.on_event(Event::TransferUpdated {
@@ -424,10 +417,24 @@ fn lists_follow_the_cursor() {
             ..file.clone()
         })
         .collect();
-    let mut offer = OfferModalState::from_transfer(offer, &PathBuf::from("/tmp/dl"));
-    offer.cursor = 40;
-    app.modal = Some(Modal::Offer(offer));
+    offer.counts.files = 60;
+    let id = offer.id;
+    let mut modal = OfferModalState::from_transfer(offer, &PathBuf::from("/tmp/dl"));
+    modal.cursor = 40;
+    app.modal = Some(Modal::Offer(modal));
     assert!(shown(&app, (120, 40)).contains("file-40"));
+    // What isn't there yet is asked for at the end.
+    (0..8).for_each(|_| assert_eq!(press(&mut app, KeyCode::Down), Action::None));
+    let more = Action::MoreFiles { id, from: 50 };
+    assert_eq!(press(&mut app, KeyCode::Down), more);
+    let next = (50..60).map(|n| FileSummary {
+        index: n,
+        path: format!("file-{n:02}"),
+        ..file.clone()
+    });
+    app.more_files(id, 50, next.collect());
+    (0..10).for_each(|_| assert_eq!(press(&mut app, KeyCode::Down), Action::None));
+    assert!(shown(&app, (120, 40)).contains("file-59"));
 }
 
 /// Keys do what they did for what's on the screen, whatever arrives.

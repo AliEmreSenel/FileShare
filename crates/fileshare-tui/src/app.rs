@@ -4,10 +4,10 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use fileshare_cli::format::{human_bytes, render_qr_unicode};
 use fileshare_core::{
     discovery::PeerRecord,
-    engine::{Event, TransferSummary},
+    engine::{Event, FileSummary, Ranges, Status, TransferSummary},
     id::PeerId,
     manifest::{safe_join, TransferId},
-    store::{PeerEntry, Status},
+    store::PeerEntry,
 };
 use fileshare_ipc::{Group, GroupPerson, StatusResult};
 use std::{
@@ -67,8 +67,11 @@ impl SpeedStats {
 
 #[derive(Clone, Debug)]
 pub struct OfferModalState {
+    /// With those of its files that were asked for so far.
     pub transfer: TransferSummary,
-    pub selected: Vec<bool>,
+    /// Files that aren't wanted, and how much they are.
+    skip: Ranges,
+    skipped: u64,
     pub cursor: usize,
     pub dest_dir: String,
     pub editing_dest: bool,
@@ -82,32 +85,54 @@ impl OfferModalState {
             .unwrap_or_else(|| default_dir.to_path_buf())
             .display()
             .to_string();
-        let selected = t.files.iter().map(|f| f.accepted).collect();
         Self {
             transfer: t,
-            selected,
+            skip: Ranges::default(),
+            skipped: 0,
             cursor: 0,
             dest_dir: dest,
             editing_dest: false,
         }
     }
 
-    pub fn selected_indices(&self) -> Vec<u32> {
-        self.transfer
-            .files
-            .iter()
-            .zip(self.selected.iter())
-            .filter_map(|(f, &on)| on.then_some(f.index))
-            .collect()
+    pub fn is_selected(&self, f: &FileSummary) -> bool {
+        !self.skip.has(f.index)
     }
 
-    pub fn selected_bytes(&self) -> u64 {
-        self.transfer
-            .files
-            .iter()
-            .zip(self.selected.iter())
-            .filter_map(|(f, &on)| on.then_some(f.size))
-            .sum()
+    /// How many files, and how much.
+    pub fn selected(&self) -> (u64, u64) {
+        let t = &self.transfer;
+        let files = t.counts.files - self.skip.count();
+        (files, t.bytes_total.saturating_sub(self.skipped))
+    }
+
+    fn toggle(&mut self) {
+        let Some(f) = self.transfer.files.get(self.cursor) else {
+            return;
+        };
+        let one = f.index..f.index + 1;
+        if self.is_selected(f) {
+            self.skipped += f.size;
+            self.skip.insert(one);
+        } else {
+            self.skipped = self.skipped.saturating_sub(f.size);
+            self.skip.remove(one);
+        }
+    }
+
+    fn select_all(&mut self, on: bool) {
+        (self.skip, self.skipped) = (Ranges::default(), 0);
+        if !on {
+            self.skip.insert(0..self.transfer.counts.files);
+            self.skipped = self.transfer.bytes_total;
+        }
+    }
+
+    /// Files from this one on are to be asked for, as the cursor is at the last one.
+    fn needs_more(&self) -> Option<u64> {
+        let there = self.transfer.files.len();
+        let more = self.cursor + 1 >= there && (there as u64) < self.transfer.counts.files;
+        more.then_some(there as u64)
     }
 
     pub fn resolved_dest_for(&self, rel: &str) -> String {
@@ -287,11 +312,16 @@ pub enum Action {
     None,
     Quit,
     Refresh,
-    /// Show this offer, with all its files.
+    /// Show this offer.
     Look(TransferId),
+    /// Show more of its files: from this one on.
+    MoreFiles {
+        id: TransferId,
+        from: u64,
+    },
     Accept {
         id: TransferId,
-        files: Option<Vec<u32>>,
+        files: Option<Ranges>,
         dest_dir: Option<PathBuf>,
     },
     Reject {
@@ -304,6 +334,11 @@ pub enum Action {
         id: TransferId,
     },
     Cancel {
+        id: TransferId,
+        /// What's complete already, too.
+        delete: bool,
+    },
+    FinishWithout {
         id: TransferId,
     },
     Retry {
@@ -452,6 +487,15 @@ impl App {
         self.modal = Some(Modal::Offer(offer));
     }
 
+    /// More files of the offer that's looked at.
+    pub fn more_files(&mut self, id: TransferId, from: u64, files: Vec<FileSummary>) {
+        if let Some(Modal::Offer(m)) = &mut self.modal {
+            if m.transfer.id == id && m.transfer.files.len() as u64 == from {
+                m.transfer.files.extend(files);
+            }
+        }
+    }
+
     pub fn update_transfers(&mut self, list: Vec<TransferSummary>) {
         let now = Instant::now();
         for t in &list {
@@ -516,11 +560,6 @@ impl App {
                 if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
                     t.bytes_done = bytes_done;
                     t.bytes_total = bytes_total;
-                }
-            }
-            Event::Hashing { id, hashing } => {
-                if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
-                    t.hashed(hashing);
                 }
             }
             Event::FileCompleted { path, .. } => {
@@ -707,10 +746,16 @@ impl App {
                 .selected_transfer()
                 .map(|t| Action::Retry { id: t.id })
                 .unwrap_or(Action::None),
-            KeyCode::Char('K') | KeyCode::Delete if self.focus == Pane::Transfers => self
+            KeyCode::Char('f') if self.focus == Pane::Transfers => self
                 .selected_transfer()
-                .map(|t| Action::Cancel { id: t.id })
+                .map(|t| Action::FinishWithout { id: t.id })
                 .unwrap_or(Action::None),
+            KeyCode::Char('K' | 'D') | KeyCode::Delete if self.focus == Pane::Transfers => {
+                let delete = key.code == KeyCode::Char('D');
+                self.selected_transfer()
+                    .map(|t| Action::Cancel { id: t.id, delete })
+                    .unwrap_or(Action::None)
+            }
             KeyCode::Char('d') if self.focus == Pane::Transfers => self
                 .selected_transfer()
                 .map(|t| Action::Remove { id: t.id })
@@ -754,29 +799,28 @@ impl App {
                         m.cursor = m.cursor.saturating_sub(1);
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
-                        if !m.transfer.files.is_empty() {
-                            m.cursor = (m.cursor + 1).min(m.transfer.files.len() - 1);
-                        }
+                        let last = m.transfer.files.len().saturating_sub(1);
+                        m.cursor = (m.cursor + 1).min(last);
+                        let (id, more) = (m.transfer.id, m.needs_more());
+                        self.modal = Some(Modal::Offer(m));
+                        return more.map_or(Action::None, |from| Action::MoreFiles { id, from });
                     }
-                    KeyCode::Char(' ') => {
-                        if let Some(flag) = m.selected.get_mut(m.cursor) {
-                            *flag = !*flag;
-                        }
-                    }
-                    KeyCode::Char('A') => m.selected.fill(true),
-                    KeyCode::Char('N') => m.selected.fill(false),
+                    KeyCode::Char(' ') => m.toggle(),
+                    KeyCode::Char('A') => m.select_all(true),
+                    KeyCode::Char('N') => m.select_all(false),
                     KeyCode::Char('d') => m.editing_dest = true,
                     KeyCode::Enter | KeyCode::Char('y') => {
-                        let files = m.selected_indices();
-                        if files.is_empty() {
+                        if m.selected().0 == 0 {
                             self.set_toast("Select at least one file to accept", true);
                             self.modal = Some(Modal::Offer(m));
                             return Action::None;
                         }
                         let dest_dir = PathBuf::from(m.dest_dir.trim());
+                        let mut files = Ranges::from_iter([0..m.transfer.counts.files]);
+                        m.skip.iter().for_each(|r| files.remove(r));
                         return Action::Accept {
                             id: m.transfer.id,
-                            files: Some(files),
+                            files: (!m.skip.is_empty()).then_some(files),
                             dest_dir: Some(dest_dir),
                         };
                     }
