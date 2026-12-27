@@ -241,8 +241,9 @@ impl Manifest {
             ));
         }
         let mut bytes = postcard::to_stdvec(self)?;
-        if let Some(part) = &self.part {
-            bytes.extend(postcard::to_stdvec(part)?);
+        if self.part.is_some() {
+            // With room for one more thing of that kind.
+            bytes.extend(postcard::to_stdvec(&(&self.part, None::<()>))?);
         }
         if bytes.len() > MAX_MANIFEST_BYTES {
             return Err(too_many_files(self.files.len()));
@@ -278,7 +279,7 @@ impl SignedManifest {
         }
         let (mut m, rest) = postcard::take_from_bytes::<Manifest>(&self.bytes)?;
         if !rest.is_empty() {
-            m.part = Some(postcard::from_bytes(rest)?);
+            (m.part, _) = postcard::from_bytes::<(_, Option<()>)>(rest)?;
         }
         let sig: [u8; 64] = self
             .sig
