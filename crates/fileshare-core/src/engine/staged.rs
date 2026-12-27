@@ -257,6 +257,7 @@ impl Staged {
         wrote.map_err(|e| self.why(e))?;
         #[cfg(all(test, target_os = "linux"))]
         super::disk::wrote(&self.at, at, data.len());
+        self.volume().iter().for_each(|v| v.wrote(data.len()));
         meter().add(Io::DiskWrite, data.len());
         Ok(())
     }
@@ -436,14 +437,18 @@ impl Unsafe {
 /// Ask for all of these at once. If something was lost, or that's not known, it
 /// has to be asked for each.
 fn are_safe(all: &[&Unsafe]) -> bool {
+    let Some(volume) = &all[0].volume else {
+        return false;
+    };
     let there = fsio::at_once(all, |of| {
-        of.is_nothing() || of.to.once(|file| of.look(file)).is_ok()
+        let takes = |file: &File| of.look(file).and_then(|()| volume.takes(file));
+        of.is_nothing() || of.to.once(takes).is_ok()
     });
     // Some file systems don't have the disk itself write what it holds back: that's
     // only done for a file.
     let last = |of: &&Unsafe| of.to.once(|file| of.to.sync(file)).is_ok();
     there.into_iter().all(|there| there)
-        && all[0].volume.as_ref().is_some_and(|v| v.sync())
+        && volume.sync()
         && all.iter().find(|of| !of.is_nothing()).is_none_or(last)
 }
 
@@ -459,6 +464,10 @@ pub(super) fn keep(all: Vec<Unsafe>, id: &TransferId, store: &dyn StateStore) ->
         && volume.as_ref().is_some_and(|v| v.works() && v.is_quick())
         && are_safe(&on_it);
     let how = fsio::at_once(&all, |of| of.keep(safe && is_on(of), id, store));
+    for of in &all {
+        let bytes = of.chunks.iter().map(|c| i64::from(c.len)).sum();
+        of.volume.iter().for_each(|v| v.safe(bytes));
+    }
     let kept = |(of, (how, noted)): (Unsafe, _)| Kept {
         file: of.file,
         count: of.chunks.len(),

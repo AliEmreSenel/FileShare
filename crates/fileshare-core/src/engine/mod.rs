@@ -617,9 +617,9 @@ struct State {
     looking: HashSet<TransferId>,
     /// When to try again for more paths to a connected device.
     widen: HashMap<PeerId, (Backoff, Instant, Tried)>,
-    /// Relays over which nothing more came from someone, without a word why.
-    /// Others go first.
-    silent: HashMap<PeerId, HashSet<String>>,
+    /// How often in a row a connection to someone through each relay was of no
+    /// use. Others go first.
+    spoilt: HashMap<PeerId, HashMap<String, u32>>,
     next_sess: u64,
     /// Per-peer speed limit buckets.
     peer_up: HashMap<PeerId, Bucket>,
@@ -757,6 +757,7 @@ struct Sess {
     taken: Arc<AtomicU64>,
     speed: Arc<Mutex<Speed>>,
     /// When a transfer last needed this path.
+    since: Instant,
     used: Instant,
 }
 
@@ -820,6 +821,30 @@ impl State {
         self.sessions.get(p).map(|v| v.as_slice()).unwrap_or(&[])
     }
 
+    /// A connection through a relay was of no use: none came, it ended too soon, or
+    /// in silence. What it does is known by that, and not by what it lets through.
+    fn spoils(&mut self, peer: PeerId, remote: &str) {
+        let Self { spoilt, peers, .. } = self;
+        spoilt.retain(|p, _| peers.contains_key(p));
+        let host = paths::relay_host(remote).to_owned();
+        *spoilt.entry(peer).or_default().entry(host).or_default() += 1;
+    }
+
+    /// How often that was so with this one, if it's a relay.
+    fn spoilt(&self, peer: &PeerId, remote: &str) -> u32 {
+        let of = self.spoilt.get(peer);
+        of.map_or(0, |of| {
+            let n = of.get(paths::relay_host(remote));
+            n.copied().unwrap_or(0)
+        })
+    }
+
+    /// Whether files come from `p`, or go there.
+    fn moves(&self, p: &PeerId, role: Role) -> bool {
+        let mut all = self.transfers.going();
+        all.any(|t| t.rec.peer == *p && t.rec.role == role)
+    }
+
     /// Whether `p` is connected and said what it can do.
     fn knows(&self, p: &PeerId) -> bool {
         self.sessions(p).iter().any(|s| s.feats.has(FEAT_KNOWN))
@@ -836,7 +861,6 @@ impl State {
             if !t.rec.status.is_terminal() {
                 let moving = t.rec.status == Status::Active && !t.local_paused();
                 let moving = moving && !t.rec.paused_remote;
-                // Who is asked says so at once, if it gets there.
                 let unheard = t.is_unheard();
                 *busy.entry(t.rec.peer).or_default() |= moving || unheard;
                 if moving && t.rec.role == Role::Receiver || unheard {
@@ -861,10 +885,12 @@ impl State {
         for (p, _) in busy.into_iter().filter(|(_, moving)| *moving) {
             let has = self.sessions(&p);
             let rates = has.iter().filter_map(|s| s.speed.lock().unwrap().rate(now));
-            let (best, has) = (rates.reduce(f64::max), has.len());
+            let best = rates.reduce(f64::max).unwrap_or_default();
             let looking = self.widening.contains_key(&p);
-            let full = has >= cfg.max_sessions_per_peer;
-            if looking || has == 0 || full && !gets.contains(&p) {
+            let full = has.len() >= cfg.max_sessions_per_peer;
+            // There's always room for a direct one.
+            let direct = has.iter().any(|s| Kind::of(&s.info) == Kind::Direct);
+            if looking || has.is_empty() || full && direct && !gets.contains(&p) {
                 continue;
             }
             // Both sides want this. One goes first, or there would be two of
@@ -877,9 +903,12 @@ impl State {
                     Tried::default(),
                 )
             });
-            tried.best = tried.best.max(best.unwrap_or_default());
+            tried.best = tried.best.max(best);
             if *at <= now {
+                // It may have been fast only for a moment, or be limited by now.
+                tried.best = best.max(tried.best / 2.0);
                 *at = now + backoff.next_delay();
+                tried.last = Some(now);
                 out.push(p);
             }
         }
@@ -903,7 +932,10 @@ impl State {
             .iter()
             .map(|s| {
                 let (chunks, queued) = load.get(&s.id).copied().unwrap_or_default();
-                Lane::new(s.id, &s.speed.lock().unwrap(), now, chunks, queued)
+                let mut speed = s.speed.lock().unwrap();
+                let lane = Lane::new(s.id, &speed, now, chunks, queued);
+                speed.silent = lane.silent;
+                lane
             })
             .collect();
         if lanes.iter().all(|l| l.silent || l.benched) {
@@ -2057,50 +2089,79 @@ impl Node {
         let mut tried = HashSet::new();
         let mut dials = FuturesUnordered::new();
         let mut unheard = FuturesUnordered::new();
+        // Those that are waited for, and since when.
+        let mut waits: Vec<(Address, Instant)> = Vec::new();
         let mut hold = Instant::now();
         let mut last = Error::NotFound("no dialable address".into());
-        let silent = {
+        let spoilt = |a: &Address| {
+            let of = p.expect.filter(|_| Kind::of_address(a) == Kind::Relayed);
             let st = self.inner.st.lock().unwrap();
-            let of = p.expect.and_then(|p| st.silent.get(&p));
-            of.cloned().unwrap_or_default()
+            of.map_or(0, |p| st.spoilt(&p, a.as_str()))
         };
-        let is_silent = |a: &Address| {
-            Kind::of_address(a) == Kind::Relayed && silent.contains(paths::relay_host(a.as_str()))
+        let spoils = |a: &Address| {
+            if let Some(p) = p.expect.filter(|_| Kind::of_address(a) == Kind::Relayed) {
+                self.inner.st.lock().unwrap().spoils(p, a.as_str());
+            }
         };
+        // How many are tried that aren't spoilt. Once there are none the others
+        // needn't wait any longer.
+        let (mut going, none) = (0, watch::Sender::new(false));
         loop {
             // Most answer at once. The other side needn't take the rest too.
             let held = !unheard.is_empty() && Instant::now() < hold;
             tokio::select! {
                 Some(mut found) = addrs.next() => {
                     found.retain(|a| tried.insert(a.clone()));
-                    let plan = self.dial_plan(&found);
-                    let others = plan.iter().any(|(a, _)| !is_silent(a));
-                    for (a, mut delay_ms) in plan {
-                        if others && is_silent(&a) {
-                            delay_ms += 600;
+                    for (a, mut delay_ms) in self.dial_plan(&found) {
+                        let bad = spoilt(&a);
+                        going += usize::from(bad == 0);
+                        if bad > 0 {
+                            delay_ms += 600 << (bad - 1).min(5);
                         }
+                        let mut none = none.subscribe();
                         dials.push(async move {
                             // Stagger slightly so preferred (direct / highest-priority relay) addresses win ties.
-                            if delay_ms > 0 {
-                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                                _ = none.wait_for(|none| *none), if bad > 0 => {}
                             }
-                            self.dial_one(&a, from, p).await
+                            (bad == 0, self.dial_one(&a, from, p).await, a)
                         });
                     }
+                    none.send_replace(going == 0);
                 }
-                Some(dialed) = dials.next(), if !held => match dialed {
+                Some((good, dialed, a)) = dials.next(), if !held => match dialed {
                     Ok(ch) => {
-                        unheard.push(first_word(ch, self.inner.cfg.handshake_timeout));
-                        hold = Instant::now() + FIRST_WORD;
+                        // One that's silent holds up the others only once.
+                        if waits.is_empty() {
+                            hold = Instant::now() + FIRST_WORD;
+                        }
+                        waits.push((a.clone(), Instant::now()));
+                        let word = first_word(ch, self.inner.cfg.handshake_timeout);
+                        unheard.push(async move { (good, word.await, a) });
                     }
-                    Err(e) if telling(&e) >= telling(&last) => last = e,
-                    Err(_) => {}
+                    Err(e) => {
+                        going -= usize::from(good);
+                        none.send_replace(going == 0);
+                        last = if telling(&e) >= telling(&last) { e } else { last };
+                    }
                 },
-                Some(heard) = unheard.next() => match heard {
-                    Ok(ch) => return Ok(ch),
-                    Err(e) if telling(&e) >= telling(&last) => last = e,
-                    Err(_) => {}
-                },
+                Some((good, heard, a)) = unheard.next() => {
+                    waits.retain(|(w, _)| *w != a);
+                    match heard {
+                        Ok(ch) => {
+                            let long = waits.iter().filter(|(_, at)| at.elapsed() >= FIRST_WORD);
+                            long.for_each(|(a, _)| spoils(a));
+                            return Ok(ch);
+                        }
+                        Err(e) => {
+                            spoils(&a);
+                            going -= usize::from(good);
+                            none.send_replace(going == 0);
+                            last = if telling(&e) >= telling(&last) { e } else { last };
+                        }
+                    }
+                }
                 _ = tokio::time::sleep_until(hold), if held => {}
                 else => return Err(last),
             }
@@ -2213,7 +2274,21 @@ impl Node {
         if wanted(None).is_empty() {
             return;
         }
-        self.look_up(peer).await;
+        // What's known already doesn't have to wait for one who doesn't answer.
+        let mut looks = std::pin::pin!(self.look_up(peer));
+        let soon = Duration::from_secs(2);
+        if tokio::time::timeout(soon, &mut looks).await.is_err() {
+            tokio::join!(self.open_paths(peer, &wanted), looks);
+        }
+        self.open_paths(peer, &wanted).await;
+    }
+
+    /// Those of the ones it knows that are `wanted`.
+    async fn open_paths(
+        &self,
+        peer: PeerId,
+        wanted: &impl Fn(Option<&[Address]>) -> Vec<paths::Want>,
+    ) {
         let known = {
             let st = self.inner.st.lock().unwrap();
             st.peers.get(&peer).map(|e| e.addresses.clone())
@@ -2241,11 +2316,18 @@ impl Node {
             let has = st.sessions.get(&peer).map_or(&[][..], |all| all);
             // Some only let through what it takes to stay in use.
             let full = has.len() >= max;
+            // Who receives knows which ones aren't worth keeping. Who isn't heard
+            // only knows that none of them may be.
+            let gets = st.moves(&peer, Role::Receiver);
+            let mut all = st.transfers.going().filter(|t| t.rec.peer == peer);
+            let least = usize::from(all.any(|t| t.is_unheard()));
+            let has = st.sessions.get(&peer).map_or(&[][..], |all| all);
             if let Some((_, _, tried)) = st.widen.get_mut(&peer) {
                 let (now, best) = (Instant::now(), tried.best);
                 let poor = |s: &&Sess| s.speed.lock().unwrap().is_poor(now, best);
                 let room = match full {
-                    true => has.iter().filter(poor).count().max(1),
+                    true if gets => has.iter().filter(poor).count().max(least),
+                    true => least,
                     false => max - has.len(),
                 };
                 wants = tried.next(wants, room, full);
@@ -2258,7 +2340,8 @@ impl Node {
             let some = stream::iter([some]);
             if let Ok(ch) = self.dial_peer(peer, some, w.from()).await {
                 // The worst one makes room for it.
-                if full || self.inner.st.lock().unwrap().sessions(&peer).len() < max {
+                let direct = Kind::of(&ch.info) == Kind::Direct;
+                if full || direct || self.inner.st.lock().unwrap().sessions(&peer).len() < max {
                     self.register_session(ch);
                 }
             }
@@ -2322,14 +2405,20 @@ impl Node {
             }
             st.next_sess += 1;
             sid = st.next_sess;
-            let gets = |t: &Transfer| t.rec.peer == remote && t.rec.role == Role::Receiver;
-            let gives = |t: &Transfer| t.rec.peer == remote && t.rec.role == Role::Sender;
-            // Who receives knows which one is the worst, and closes that.
-            let theirs = st.transfers.going().any(gives) && !st.transfers.going().any(gets);
+            // Who receives knows which one is the worst, and closes that. If both do,
+            // one of them.
+            let both = st.moves(&remote, Role::Receiver);
+            let theirs = st.moves(&remote, Role::Sender) && (!both || self.peer_id() > remote);
             let best = st.widen.get(&remote).map_or(0.0, |(.., tried)| tried.best);
             let list = st.sessions.entry(remote).or_default();
             if list.len() >= self.inner.cfg.max_sessions_per_peer << usize::from(theirs) {
                 let now = Instant::now();
+                // The only one of another kind may be there when no relay is.
+                let alone = |s: &Sess| {
+                    let kind = Kind::of(&s.info);
+                    let all = list.iter().map(|s| &s.info).chain([&info]);
+                    kind != Kind::Relayed && all.filter(|l| Kind::of(l) == kind).count() < 2
+                };
                 let worst = list.iter().enumerate().max_by_key(|(_, s)| {
                     let speed = s.speed.lock().unwrap();
                     let slow = match speed.rate(now) {
@@ -2339,7 +2428,7 @@ impl Node {
                     };
                     let poor = speed.is_poor(now, best);
                     let id = std::cmp::Reverse(s.id);
-                    (poor, Kind::of(&s.info), slow, id)
+                    (!alone(s), poor, Kind::of(&s.info), slow, id)
                 });
                 if let Some(i) = worst.map(|(i, _)| i) {
                     let _ = list.remove(i).close.send(true);
@@ -2355,6 +2444,7 @@ impl Node {
                 probe_ack: probe_ack.clone(),
                 taken,
                 speed: Arc::new(Mutex::new(Speed::new(received.clone()))),
+                since: Instant::now(),
                 used: Instant::now(),
             });
             // Best kind first: control messages take the first. Of two alike
@@ -2546,7 +2636,7 @@ impl Node {
         let mut over = None;
         if let Some(v) = st.sessions.get_mut(&peer) {
             if let Some(i) = v.iter().position(|s| s.id == sid) {
-                over = Some(v.remove(i).info);
+                over = Some(v.remove(i));
                 lost = true;
             }
             if v.is_empty() {
@@ -2554,15 +2644,18 @@ impl Node {
                 st.over.remove(&peer);
             }
         }
-        if let Some(relay) = over.filter(|l| Kind::of(l) == Kind::Relayed) {
-            let host = paths::relay_host(&relay.remote).to_owned();
-            if reason == SILENCE {
-                let State { silent, peers, .. } = &mut *st;
-                silent.retain(|p, _| peers.contains_key(p));
-                silent.entry(peer).or_default().insert(host);
-            } else if let Some(silent) = st.silent.get_mut(&peer) {
-                silent.remove(&host);
+        let mut of_use = true;
+        if let Some(s) = over.filter(|s| Kind::of(&s.info) == Kind::Relayed) {
+            let worked = s.since.elapsed() >= LASTS || s.speed.lock().unwrap().has_worked();
+            of_use = reason != SILENCE && worked;
+            if !of_use {
+                st.spoils(peer, &s.info.remote);
+            } else if let Some(spoilt) = st.spoilt.get_mut(&peer) {
+                spoilt.remove(paths::relay_host(&s.info.remote));
             }
+        }
+        if of_use && met {
+            st.backoff.remove(&peer);
         }
         // Requests outstanding on the dead session are re-issued at once.
         for t in st.transfers.going_mut() {
@@ -2573,9 +2666,17 @@ impl Node {
             st.greet(&peer, &s.ctl);
             st.explain(&peer, &s.feats, |m| s.ctl.send(m));
         }
-        if lost {
-            // Look for a replacement soon.
-            st.widen.remove(&peer);
+        // Look for a replacement soon, but not for what was tried before.
+        if let Some((backoff, at, tried)) = st.widen.get_mut(&peer).filter(|_| lost) {
+            if of_use {
+                backoff.reset();
+            }
+            let first = self.peer_id() < peer;
+            let soon = if first { Duration::ZERO } else { WIDEN_SECOND };
+            let soon = Instant::now() + soon;
+            // There may be one that always ends at once.
+            let soon = tried.last.map_or(soon, |last| soon.max(last + WIDEN));
+            *at = (*at).min(soon);
         }
         let away = !st.sessions.contains_key(&peer);
         let mut without = HashSet::new();
@@ -2587,7 +2688,7 @@ impl Node {
         }
         // One that doesn't want us closes it right after the handshake. That's
         // no better than not being there.
-        if away && !met {
+        if away && (!met || !of_use) {
             self.put_off(&mut st, peer);
         }
         let waits = |t: &&Transfer| away && t.rec.peer == peer && t.rec.status == Status::Active;
@@ -2652,7 +2753,11 @@ impl Node {
                     self.agree_anew(ctx.peer);
                 }
                 let mut st = self.inner.st.lock().unwrap();
-                st.backoff.remove(&ctx.peer);
+                let on = st.sessions(&ctx.peer).iter().find(|s| s.id == ctx.sid);
+                let on = on.filter(|s| Kind::of(&s.info) == Kind::Relayed);
+                if on.is_none_or(|s| st.spoilt(&ctx.peer, &s.info.remote) == 0) {
+                    st.backoff.remove(&ctx.peer);
+                }
                 // For what's sent to it while it isn't there.
                 let cuts = bits & FEAT_CUTS != 0;
                 let peer = st.peers.get_mut(&ctx.peer).filter(|p| p.cuts != cuts);
@@ -3104,7 +3209,7 @@ impl Node {
             if from.is_some_and(|p| !t.lists(&p, file)) {
                 return Ok(None);
             }
-            let Some(all) = t.on_page(file, start, list)? else {
+            let Some(all) = t.on_page(file, start, list, from.is_some())? else {
                 return Ok(None);
             };
             // It's here, however long the disk takes.
@@ -3313,8 +3418,15 @@ impl Node {
     ) -> Served {
         let (id, mut out) = (all[0].id, Served::default());
         let (mut chunks, mut data, mut worth) = (Vec::new(), Vec::new(), false);
-        for req in all {
-            match self.read_chunk(peer, req, feats) {
+        // What can't be read is told by tasks of their own.
+        let here = tokio::runtime::Handle::try_current().ok();
+        let read = |req: &ServeReq| {
+            let _here = here.as_ref().map(|h| h.enter());
+            self.read_chunk(peer, req, feats)
+        };
+        let read = waiting(|| fsio::as_it_waits(all, read));
+        for (req, read) in all.iter().zip(read) {
+            match read {
                 Ok(None) => {}
                 Ok(Some((chunk, _, w))) => {
                     chunks.push(OneOf {
@@ -3870,10 +3982,7 @@ impl Node {
                 }
             }
             if done == Some(true) {
-                let t = st.transfers.get_mut(id).unwrap();
-                self.hand_over(t);
-                self.clear(t);
-                st.tell_end(id);
+                self.completes(&mut st, id);
             }
             st.tell_failed(id);
             message
@@ -4290,16 +4399,19 @@ impl Node {
         self.emit_progress(id, out.progress);
         if out.transfer_completed {
             let _ = std::fs::remove_file(self.sealed_path(&id));
-            let mut st = self.inner.st.lock().unwrap();
-            if let Some(t) = st.transfers.get_mut(&id) {
-                self.hand_over(t);
-                self.clear(t);
-            }
-            st.keep_for_others(&id);
-            st.tell_end(&id);
-            drop(st);
             self.emit_update(&id);
         }
+    }
+
+    /// All of it is here. Not to be told later: until then the others would hear
+    /// that it isn't.
+    fn completes(&self, st: &mut State, id: &TransferId) {
+        if let Some(t) = st.transfers.get_mut(id) {
+            self.hand_over(t);
+            self.clear(t);
+        }
+        st.keep_for_others(id);
+        st.tell_end(id);
     }
 
     /// Sender: the receiver confirms chunks it has verified and stored.
@@ -5043,8 +5155,13 @@ impl Node {
                 let before = t.inflight.len() + t.hash_inflight.len();
                 // Of the others too, if they're sent the same.
                 let mut whose = vec![t.rec.peer];
+                let mut patience_with = HashMap::new();
                 if let Some(s) = t.swarm.as_ref().filter(|_| before > 0) {
                     whose.extend(s.others());
+                    for who in &whose[1..] {
+                        let theirs = st.sessions.get(who).into_iter().flatten();
+                        patience_with.extend(theirs.map(|on| (on.id, s.patience(who))));
+                    }
                 }
                 let paths = whose.iter().filter_map(|p| st.sessions.get(p)).flatten();
                 let is_coming = |sess: u64, at: Instant| {
@@ -5065,19 +5182,23 @@ impl Node {
                 // and again would only make it slower.
                 let theirs = st.sessions.get(&t.rec.peer).map_or(&[][..], |s| s);
                 let patience = PATIENCE * (1 << t.late_lists.len().min(8));
+                let mut lists = BTreeSet::new();
                 t.hash_inflight.retain(|_, (at, sess, size)| {
                     let since = now.duration_since(*at);
                     let others = theirs.len() > 1 && theirs.iter().any(|s| s.id == *sess);
-                    let long = if others { patience } else { Duration::MAX };
+                    let long = match patience_with.get(sess) {
+                        Some(long) => *long,
+                        None if others => patience,
+                        None => Duration::MAX,
+                    };
                     let waits = *size == KEPT || since < timeout.min(long);
                     waits || since < long && is_coming(*sess, *at) || {
-                        if others {
-                            t.late_lists.push(*sess);
-                        }
+                        lists.extend(others.then_some(*sess));
                         late.insert(*sess);
                         false
                     }
                 });
+                t.late_lists.extend(lists);
                 for who in whose.iter().skip(1) {
                     let theirs = st.sessions.get(who).map_or(&[][..], |s| s);
                     if theirs.iter().any(|s| late.contains(&s.id)) {
@@ -6169,19 +6290,19 @@ impl Node {
     /// others go on meanwhile, and may end the transfer.
     fn give_places(&self, id: TransferId, whole: Vec<u32>) {
         let wanted = self.with(&id, |t| t.places(&whole)).unwrap_or_default();
-        let found = wanted.into_iter().map(|(f, from, to)| {
-            let spot = to.and_then(|to| {
-                // Or a folder would be made where its drive belongs.
-                if !from.exists() {
-                    return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
-                }
-                if let Some(dir) = to.parent() {
-                    std::fs::create_dir_all(dir)?;
-                }
-                #[cfg(all(test, target_os = "linux"))]
-                disk::takes(&to)?;
-                Ok(Spot::at(&to))
-            });
+        let spots = fsio::as_it_waits(&wanted, |(_, from, to)| {
+            let to = to.as_ref().ok()?;
+            // Or a folder would be made where its drive belongs.
+            if !from.exists() {
+                return Some(Err(std::io::ErrorKind::NotFound.into()));
+            }
+            let made = to.parent().map_or(Ok(()), std::fs::create_dir_all);
+            #[cfg(all(test, target_os = "linux"))]
+            let made = made.and_then(|()| disk::takes(to));
+            Some(made.map(|()| Spot::at(to)))
+        });
+        let found = wanted.into_iter().zip(spots).map(|((f, from, to), spot)| {
+            let spot = to.and_then(|_| Ok(spot.transpose()?.flatten()));
             (f, from, spot)
         });
         let found = found.collect();
@@ -6200,7 +6321,7 @@ impl Node {
                     return;
                 }
                 let over = || staging.over.load(Ordering::SeqCst) || node.is_shut_down();
-                let moved = moves.into_iter().map(|m| {
+                let there = fsio::as_it_waits(&moves, |m| {
                     let mut there = match over() {
                         true => Ok(false),
                         false => match m.to.fill(&m.from, &over) {
@@ -6219,8 +6340,10 @@ impl Node {
                     if let Ok(true) = there {
                         fsio::apply_metadata(m.to.path(), m.mode, m.mtime);
                     }
-                    (m.file, m.to, there)
+                    there
                 });
+                let moved = moves.into_iter().zip(there);
+                let moved = moved.map(|(m, there)| (m.file, m.to, there));
                 let moved: Vec<Moved> = moved.collect();
                 // Before it's said that they're there.
                 let dirs = moved.iter().filter_map(|(_, to, _)| to.path().parent());
@@ -6238,11 +6361,18 @@ impl Node {
     }
 
     fn moved(&self, id: TransferId, moved: Vec<Moved>, stop: Option<Stop>) {
-        let done = self.with(&id, |t| {
-            let inner = &self.inner;
-            let out = t.moved(moved, stop, &inner.changers, inner.store.as_ref());
-            (t.rec.peer, out)
-        });
+        let done = {
+            let mut st = self.inner.st.lock().unwrap();
+            let done = st.transfers.get_mut(&id).map(|t| {
+                let inner = &self.inner;
+                let out = t.moved(moved, stop, &inner.changers, inner.store.as_ref());
+                (t.rec.peer, out)
+            });
+            if done.as_ref().is_some_and(|(_, out)| out.transfer_completed) {
+                self.completes(&mut st, &id);
+            }
+            done
+        };
         if let Some((peer, out)) = done {
             if out.failed {
                 self.inner.st.lock().unwrap().tell_failed(&id);
@@ -6530,6 +6660,9 @@ impl Node {
             let peer = t.rec.peer;
             st.tell_wanted(&id);
             st.tell_failed(&id);
+            if out.transfer_completed {
+                self.completes(&mut st, &id);
+            }
             (peer, out)
         };
         self.apply_outcome(id, out);
@@ -7443,6 +7576,8 @@ const WIDEN_SECOND: Duration = Duration::from_secs(4);
 /// How long a new connection is waited for to carry their first word, before
 /// others are tried as well.
 const FIRST_WORD: Duration = Duration::from_secs(3);
+/// How long a relay has to keep up a connection to be worth using again.
+const LASTS: Duration = Duration::from_secs(30);
 /// Why a session ends on which nothing came for too long.
 const SILENCE: &str = "idle timeout";
 /// How long a Bluetooth link stays after its last transfer.
@@ -8577,7 +8712,7 @@ impl Transfer {
         saved
     }
 
-    /// They haven't said that the offer is there.
+    /// They haven't said that the offer is there. They do at once, if it gets there.
     fn is_unheard(&self) -> bool {
         self.rec.status == Status::Offered && !self.rec.asked
     }
@@ -8812,12 +8947,14 @@ impl Transfer {
     }
 
     /// More of what a file is cut into. In version 2 all chunks are equally long,
-    /// and only their hashes are said.
+    /// and only their hashes are said. `full`: it has to be as long as it can be, if
+    /// it isn't the last.
     fn on_page(
         &mut self,
         file: u32,
         start: u64,
         list: std::result::Result<Vec<(u32, Hash)>, Vec<Hash>>,
+        full: bool,
     ) -> Result<Option<Chunks>> {
         let (fi, version) = (file as usize, self.manifest.version);
         let equal = version == PROTOCOL_VERSION;
@@ -8831,8 +8968,9 @@ impl Transfer {
         if self.chunks[fi].is_some() || start != rf.partial.len() as u64 {
             return Ok(None); // not the page that's asked for now
         }
-        self.hash_inflight.remove(&file);
-        self.late_lists.clear();
+        if let Some((_, sess, _)) = self.hash_inflight.remove(&file) {
+            self.late_lists.retain(|s| *s != sess);
+        }
         let FileEntry { size, .. } = &self.manifest.files[fi];
         let list = match list {
             Ok(list) => Some(list),
@@ -8847,8 +8985,12 @@ impl Transfer {
             (rf.partial, rf.listed) = Default::default();
             return Err(Error::Integrity("impossible list of chunks".into()));
         };
+        let short = listed < *size && list.len() < MAX_HASHES_PER_MSG as usize;
         rf.listed = listed;
         rf.partial.extend(list);
+        if full && short {
+            return Err(Error::Integrity("too little of a list of chunks".into()));
+        }
         if listed < *size {
             return Ok(None);
         }
@@ -8885,7 +9027,7 @@ impl Transfer {
             true => Err(list.iter().map(|c| c.1).collect()),
             false => Ok(list.to_vec()),
         };
-        let Some(all) = self.on_page(file, 0, list)? else {
+        let Some(all) = self.on_page(file, 0, list, false)? else {
             return Ok(());
         };
         if !self.manifest.is_list_of(file as usize, &all) {
@@ -8922,6 +9064,15 @@ impl Transfer {
         }
         let shared = self.swarm.as_ref().map(|s| s.id);
         lanes.iter_mut().for_each(|l| l.careful = shared.is_some());
+        #[cfg(test)]
+        {
+            self.looked = 0;
+        }
+        // What one of the others has can be far between: that's not looked for
+        // each time something came from anyone.
+        if of.is_some() && !paths::have_room(lanes) {
+            return out;
+        }
         let id = of.and(shared).unwrap_or(self.rec.id);
         let equal = self.manifest.version == PROTOCOL_VERSION;
         let now = Instant::now();
@@ -8959,10 +9110,6 @@ impl Transfer {
         let mut next = None;
         let swarm = self.swarm.as_ref();
         let choice = swarm.map_or(Choice::All, |s| s.choice(of, alone, now));
-        #[cfg(test)]
-        {
-            self.looked = 0;
-        }
         let (mut n, mut from) = (0, 0);
         'files: while let Some(&f) = order.get(n) {
             if wanted.len() >= budget || over(bytes) {

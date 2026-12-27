@@ -184,6 +184,73 @@ async fn nobody_waits_long_for_what_never_comes() {
     assert!(took < 33.0, "{took} s");
 }
 
+/// It says that it's gone, and asks for all of it at once again. Or it hangs up
+/// and does.
+#[tokio::test(start_paused = true)]
+async fn who_leaves_and_asks_again_holds_nobody_up() {
+    for hangs_up in [false, true] {
+        let (g, liars) = group(1).await;
+        for to in [1, 2] {
+            let mut last = Instant::now();
+            let up = g.all[3].up.clone();
+            liars[0].lie(&g, to, TENTH, move |m, me: &Liar| {
+                if m.is_some() || last.elapsed() < Duration::from_secs(4) {
+                    return Vec::new();
+                }
+                last = Instant::now();
+                if hangs_up {
+                    up.here.send_replace(false);
+                    up.here.send_replace(true);
+                }
+                vec![me.says(Sharing::Gone), me.asked_all()]
+            });
+        }
+        let took = g.done(1..3, 400).await;
+        assert!(took < 33.0, "{took} s, hangs up: {hangs_up}");
+    }
+}
+
+/// The sender is away, and one of the others has all of it. The liar says so too,
+/// but tells what it's made of bit by bit, or not at all.
+#[tokio::test(start_paused = true)]
+async fn nobody_waits_long_for_what_it_is_made_of() {
+    for bits in [true, false] {
+        let (mut g, liars) = {
+            let mut g = Group::new(&[200_000, 200_000, 200_000, 2_000_000], |_| true).await;
+            let liar = Arc::new(Liar::new(&g, 3).await);
+            g.started = Instant::now();
+            g.accept(1);
+            g.done([1], 60).await;
+            g.all[0].up.here.send_replace(false);
+            (g, liar)
+        };
+        g.started = Instant::now();
+        let g = Arc::new(g);
+        let mut due = None;
+        liars.lie(&g, 2, TENTH, move |m, me: &Liar| match m {
+            Some(Msg::GetChunkMap { start, .. }) => {
+                due = Some((Instant::now() + Duration::from_secs(5), start));
+                Vec::new()
+            }
+            Some(_) => Vec::new(),
+            None => match due.take_if(|(at, _)| bits && *at < Instant::now()) {
+                Some((_, start)) => vec![Msg::ChunkMap {
+                    id: me.id,
+                    file: 0,
+                    start,
+                    chunks: me.chunks.list()[start as usize..][..1].to_vec(),
+                }],
+                None => vec![me.has_all()],
+            },
+        });
+        // It's the first who says so.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        g.accept(2);
+        let took = g.done([2], 900).await;
+        assert!(took < 60.0, "{took} s, bits: {bits}");
+    }
+}
+
 /// It gives what it's asked for, faster than anyone else, but in the end it has
 /// nothing any more, and then all of it again.
 #[tokio::test(start_paused = true)]

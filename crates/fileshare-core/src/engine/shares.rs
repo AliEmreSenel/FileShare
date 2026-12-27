@@ -82,9 +82,7 @@ pub(super) struct Other {
     has: Bitmap,
     /// Those they've asked someone for: lately, and before that.
     asked: [Bitmap; 2],
-    /// How often those didn't come soon.
-    late: u32,
-    /// Those that didn't. Nobody waits for this one to get them once more.
+    /// Those that didn't come. Nobody waits for this one to get them once more.
     broken: Bitmap,
     /// How far it got with what to ask them for: see [`takes`].
     round: u8,
@@ -94,20 +92,46 @@ pub(super) struct Other {
     far: Option<(u32, u64)>,
     /// There was nothing to ask them for: when to look again.
     dry: Option<Instant>,
-    /// How often nothing came, and until when they aren't asked because of it.
-    fails: u32,
+    /// Until when they aren't asked because nothing came.
     rest: Option<Instant>,
-    /// How often they left, began anew or took back what they said.
+    past: Past,
+}
+
+/// What someone is remembered for, also if they leave and come back, and in the
+/// next part.
+#[derive(Clone, Copy, Default)]
+struct Past {
+    /// How often what they asked for didn't come soon.
+    late: u32,
+    /// How often nothing came of what they were asked for.
+    fails: u32,
+    /// How often they left, began anew or took back what they said, and when
+    /// last.
     moods: u32,
+    mood: Option<Instant>,
     /// How many bytes went to them.
     given: u64,
 }
 
 impl Other {
-    /// Whether it's still likely that they mean it.
+    /// Whether it's still likely that they mean it. One reason can be told many
+    /// times at once, for each file.
     fn may(&mut self) -> bool {
-        self.moods += 1;
-        self.moods <= MOODS
+        let past = &mut self.past;
+        let new = (past.mood).is_none_or(|at| at.elapsed() > Duration::from_secs(1));
+        if new {
+            past.mood = Some(Instant::now());
+            past.moods += 1;
+        }
+        past.moods <= MOODS
+    }
+
+    /// What they asked for doesn't come.
+    fn breaks(&mut self, asked: &Bitmap) {
+        if self.broken.is_empty() {
+            self.broken = Bitmap::new(asked.len());
+        }
+        self.broken.set_from(asked, &self.has);
     }
 
     fn is_there(&self, now: Instant) -> bool {
@@ -313,6 +337,24 @@ impl Swarm {
         self.base[file as usize] + index
     }
 
+    /// The part before this was `old`, of so many bytes: what's known of the
+    /// others from there still counts. `were`: who was in it at first.
+    pub fn follows(&mut self, old: &Self, were: &[PeerId], bytes: u64) {
+        self.with
+            .retain(|p| old.with.contains(p) || !were.contains(p));
+        for (who, o) in &old.others {
+            let mut past = o.past;
+            past.given = past.given.saturating_sub(bytes.saturating_mul(TIMES));
+            self.others.entry(*who).or_default().past = past;
+        }
+    }
+
+    /// How long they have for a page of a list, before others are asked for it.
+    pub fn patience(&self, who: &PeerId) -> Duration {
+        let fails = self.others.get(who).map_or(0, |o| o.past.fails);
+        super::paths::PATIENCE * (1 << fails.min(5))
+    }
+
     /// How many of the others are there.
     fn count(&self) -> u32 {
         let there = |o: &&Other| o.here || o.has.count() > 0;
@@ -341,7 +383,7 @@ impl Swarm {
     /// What to ask one of them for, or the sender. `alone`: they're away.
     pub fn choice<'a>(&'a self, who: Option<&'a PeerId>, alone: bool, now: Instant) -> Choice<'a> {
         let there = self.others.values().filter(|o| o.is_there(now));
-        let soon = self.others.values().filter(|o| o.late < LATE);
+        let soon = self.others.values().filter(|o| o.past.late < LATE);
         let asked = soon.filter(|o| o.asked.iter().any(|a| a.count() > 0));
         Choice::Some {
             swarm: self,
@@ -381,16 +423,13 @@ impl Swarm {
         self.looked = now;
         for o in self.others.values_mut() {
             let [lately, before] = std::mem::take(&mut o.asked);
-            let end = before.len();
             // Who says that without end isn't believed any more.
-            o.late = match before.has_more_in(Some(&o.has), 0, end) {
-                true => (o.late + 1).min(2 * LATE),
-                false => o.late.saturating_sub(1),
+            let late = &mut o.past.late;
+            *late = match before.has_more_in(Some(&o.has), 0, before.len()) {
+                true => (*late + 1).min(2 * LATE),
+                false => late.saturating_sub(1),
             };
-            if o.broken.is_empty() {
-                o.broken = Bitmap::new(end);
-            }
-            o.broken.set_from(&before, &o.has);
+            o.breaks(&before);
             o.asked[1] = lately;
         }
     }
@@ -492,7 +531,7 @@ impl<'a> Of<'a> {
             Self::Kept(k) => (k.given.get(who).copied(), k.size),
             Self::Going(t) => {
                 let o = t.swarm.as_ref().and_then(|s| s.others.get(who));
-                (o.map(|o| o.given), t.manifest.total_size())
+                (o.map(|o| o.past.given), t.manifest.total_size())
             }
         };
         given.unwrap_or(0) > size.saturating_mul(TIMES) + SPARE
@@ -581,8 +620,8 @@ impl Transfer {
         self.nothing_comes(|on| sessions.iter().any(|s| s.id == on));
         let Some(s) = &mut self.swarm else { return };
         if let Some(o) = s.others.get_mut(who) {
-            o.rest = Some(Instant::now() + REST * (1 << o.fails.min(8)));
-            o.fails += 1;
+            o.rest = Some(Instant::now() + REST * (1 << o.past.fails.min(8)));
+            o.past.fails += 1;
         }
         self.unlist(who);
     }
@@ -609,11 +648,12 @@ impl Transfer {
             s.with.retain(|p| p != who);
             s.others.remove(who);
         } else if let Some(o) = s.others.get_mut(who) {
+            for asked in std::mem::take(&mut o.asked) {
+                o.breaks(&asked);
+            }
             *o = Other {
-                fails: o.fails,
                 broken: std::mem::take(&mut o.broken),
-                moods: o.moods,
-                given: o.given,
+                past: o.past,
                 ..Default::default()
             };
         }
@@ -623,7 +663,7 @@ impl Transfer {
     pub(super) fn thanks(&mut self, who: &PeerId) {
         let o = self.swarm.as_mut().and_then(|s| s.others.get_mut(who));
         if let Some(o) = o {
-            o.fails = 0;
+            o.past.fails = 0;
         }
     }
 
@@ -797,7 +837,7 @@ impl Transfer {
         let others = s.others.iter().filter(|(_, o)| o.here);
         Keeps {
             id: s.id,
-            given: s.others.iter().map(|(p, o)| (*p, o.given)).collect(),
+            given: s.others.iter().map(|(p, o)| (*p, o.past.given)).collect(),
             size: self.manifest.total_size(),
             others: others.map(|(p, _)| *p).collect(),
             shown: self.shown(),
@@ -845,7 +885,7 @@ impl State {
             Some(k) => Some(k.given.entry(*who).or_default()),
             None => {
                 let s = self.transfers.get_mut(own).and_then(|t| t.swarm.as_mut());
-                s.map(|s| &mut s.others.entry(*who).or_default().given)
+                s.map(|s| &mut s.others.entry(*who).or_default().past.given)
             }
         };
         if let Some(given) = given {
@@ -1012,12 +1052,13 @@ impl Node {
     ) -> std::result::Result<Option<(Vec<u8>, String, bool)>, Msg> {
         let gives = {
             let st = self.inner.st.lock().unwrap();
-            let of = self.of(&st, &peer, &req.id);
-            if of.as_ref().is_some_and(|of| of.had_enough(&peer)) {
+            match self.of(&st, &peer, &req.id) {
                 // Not even that's said: they'd only ask again.
-                return Ok(None);
+                Some(of) if of.had_enough(&peer) => return Ok(None),
+                Some(of) => of.gives(req),
+                // Only not for now, which they hear in one.
+                None => return Ok(None),
             }
-            of.and_then(|of| of.gives(req))
         };
         let lost = |reason: &str| Msg::FileFailed {
             id: req.id,
@@ -1158,7 +1199,7 @@ impl Node {
         if let (Some(o), Some(&[from, to])) = (s.others.get_mut(who), s.base.get(f..f + 2)) {
             o.has.clear_range(from, to);
             // Some say again and again that they have it.
-            if o.moods > 1 {
+            if o.past.moods > 1 {
                 o.rest = Some(Instant::now() + REST);
             }
         }
@@ -1359,19 +1400,23 @@ impl Swarm {
             let Other {
                 has,
                 asked,
-                late,
                 broken,
                 round,
                 here,
                 far,
                 dry,
+                rest,
+                past,
+            } = o;
+            let Past {
+                late,
                 // How long the next rest is.
                 fails: _,
-                rest,
                 moods,
+                mood: _,
                 // Never enough to matter.
                 given: _,
-            } = o;
+            } = past;
             let waits = [dry, rest].map(|at| at.is_some_and(|at| at > now));
             let asked = asked.each_ref().map(ones);
             out += &format!(
@@ -1418,6 +1463,7 @@ impl Keeps {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{engine::paths::Speed, manifest::FileEntry};
 
     /// Each piece is one's own for exactly one of them, and the next in turn for
     /// at most one, who in the long run get as much of it as the others.
@@ -1433,6 +1479,76 @@ mod tests {
             }
             assert!(first.iter().all(|n| *n == first[0]), "{first:?}");
         }
+    }
+
+    /// Eight others who have a bit here and there of a large file, and each time
+    /// something comes from one of them.
+    #[test]
+    fn what_comes_costs_little_however_many_there_are() {
+        const SIZE: u32 = manifest::MIN_CHUNK_SIZE;
+        const COUNT: u64 = 200_000;
+        let (dir, me) = (tempfile::tempdir().unwrap(), Identity::generate());
+        let all: Vec<_> = (0..10).map(|n| PeerId([n; 32])).collect();
+        let hash = |i: u64| manifest::chunk_hash(&i.to_le_bytes());
+        let chunks: Vec<_> = (0..COUNT).map(|i| (SIZE, hash(i))).collect();
+        let size = COUNT * SIZE as u64;
+        let mut m = Manifest::new(&me, PROTOCOL_VERSION_CUTS, Some(all[0]), SIZE, None);
+        m.share = Some(Share {
+            id: TransferId([9; 16]),
+            with: all.clone(),
+        });
+        m.files.push(FileEntry {
+            path: "large".into(),
+            size,
+            root: manifest::root(PROTOCOL_VERSION_CUTS, SIZE, size, &chunks),
+            mode: None,
+            mtime: None,
+            mime: None,
+        });
+        let signed = m.sign(&me).unwrap();
+        let mut t = Transfer::new(TransferRecord::incoming(&m), m, signed, &Arc::default());
+        t.take(vec![0], (dir.path().into(), true));
+        t.files[0].as_mut().unwrap().bitmap = Bitmap::new(COUNT);
+        t.chunks[0] = Some(Arc::new(Chunks::new(chunks)));
+        let others = &all[1..9];
+        let s = t.swarm.as_mut().unwrap();
+        for (n, who) in (0..).zip(others) {
+            let ranges = (0..COUNT / 100).map(|i| ChunkRange {
+                start: i * 100 + n,
+                count: 1,
+            });
+            let o = s.others.entry(*who).or_default();
+            o.here = true;
+            note(&mut o.has, &s.base, &Vec::from_iter(ranges));
+        }
+        let cfg = NodeConfig::new(dir.path(), dir.path());
+        let mut lanes: Vec<_> = (0..8)
+            .map(|n| Lane::new(n, &Speed::default(), Instant::now(), 0, 0))
+            .collect();
+        for l in &mut lanes {
+            (l.rate, l.recent) = (Some(1e6), 512e3);
+        }
+        let (mut looked, mut came) = (0, 0);
+        for nth in 0..=800 {
+            let asks = t.asks(Instant::now());
+            let some = lanes.iter_mut().zip(others);
+            for (l, who) in some.filter(|(_, who)| asks.contains(who)) {
+                let one = std::slice::from_mut(l);
+                let whom = (Some(who), false);
+                t.pump(&cfg, one, None, &mut usize::MAX.clone(), &mut 0, whom);
+                looked += t.looked;
+            }
+            let sess = nth % 8;
+            let next = t.inflight.iter().find(|(_, c)| c.sess == sess);
+            let next = next.map(|(at, _)| *at);
+            if let Some(at) = next {
+                t.inflight.remove(&at);
+                t.files[0].as_mut().unwrap().bitmap.set(at.1);
+                lanes[sess as usize].remove(SIZE as u64);
+                came += 1;
+            }
+        }
+        assert!(came > 700 && looked < 5_000_000, "{looked} for {came}");
     }
 
     /// Whatever someone says they have: no more is taken from it than that, and

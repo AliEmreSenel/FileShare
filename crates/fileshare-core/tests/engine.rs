@@ -92,7 +92,13 @@ fn write_tree(root: &Path) -> Vec<(String, Vec<u8>)> {
     let mut files = Vec::new();
     let sizes = [0usize, 1, 4095, 4096, 4097, 100_000, 333_333];
     for (i, s) in sizes.iter().enumerate() {
-        let data: Vec<u8> = (0..*s).map(|j| ((j * 31 + i * 7) % 251) as u8).collect();
+        // Nothing that would get smaller on the way.
+        let mut x = i as u32;
+        let next = |_| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (x >> 24) as u8
+        };
+        let data: Vec<u8> = (0..*s).map(next).collect();
         let rel = if i % 2 == 0 {
             format!("set/f{i}.bin")
         } else {
@@ -130,6 +136,14 @@ async fn wait(
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// So that there's something to see before all of it is there.
+fn slowly(from: &Peer) {
+    from.node.set_rate_limits(RateLimits {
+        upload: Some(300_000),
+        ..Default::default()
+    });
 }
 
 async fn offer_and_accept(a: &Peer, b: &Peer, src: &Path) -> TransferId {
@@ -260,6 +274,7 @@ async fn survives_corrupting_middlebox_and_short_lived_links() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn long_outage_then_resume() {
     let (net, _d, a, b, src, files) = setup().await;
+    slowly(&a);
     let id = offer_and_accept(&a, &b, &src).await;
     wait(&b.node, id, 30, "some progress", |t| t.bytes_done > 0).await;
     net.set_faults(Faults {
@@ -281,6 +296,7 @@ async fn long_outage_then_resume() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn receiver_and_sender_crash_restart_resume() {
     let (net, disc, mut a, mut b, src, files) = setup().await;
+    slowly(&a);
     let id = offer_and_accept(&a, &b, &src).await;
     wait(&b.node, id, 30, "some progress", |t| t.bytes_done > 20_000).await;
     b.restart(&net, &disc).await;
@@ -305,6 +321,7 @@ async fn receiver_and_sender_crash_restart_resume() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn either_side_can_pause_and_resume() {
     let (_net, _d, a, b, src, files) = setup().await;
+    slowly(&a);
     let id = offer_and_accept(&a, &b, &src).await;
     wait(&b.node, id, 30, "some progress", |t| t.bytes_done > 0).await;
     b.node.pause(id).unwrap();
@@ -343,6 +360,7 @@ async fn either_side_can_pause_and_resume() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel_propagates_and_cleans_up() {
     let (_net, _d, a, b, src, _files) = setup().await;
+    slowly(&a);
     let id = offer_and_accept(&a, &b, &src).await;
     wait(&b.node, id, 30, "some progress", |t| t.bytes_done > 0).await;
     a.node.cancel(id, "changed my mind").unwrap();
@@ -1022,6 +1040,7 @@ async fn network_change_drops_silent_paths_and_reconnects_fast() {
     let a = custom_peer(&net, &disc, "a", patient).await;
     let b = custom_peer(&net, &disc, "b", patient).await;
     let files = write_tree(&a.dir.join("src"));
+    slowly(&a);
     let id = offer_and_accept(&a, &b, &a.dir.join("src/set")).await;
     wait(&b.node, id, 10, "data flowing", |t| t.bytes_done > 0).await;
     // The path dies silently (no reset, no error): without help this is

@@ -93,11 +93,14 @@ pub(super) struct Tried {
     hosts: HashSet<String>,
     /// The fastest that anything came so far.
     pub best: f64,
+    /// When that was looked for last.
+    pub last: Option<Instant>,
 }
 
 impl Tried {
     /// What to try now of what's wanted, with room for so many more relays: those
-    /// first that weren't yet. If it's to `replace` others, only these.
+    /// first that weren't yet. If it's to `replace` others, only these, and what's
+    /// direct.
     pub fn next(&mut self, wanted: Vec<Want>, room: usize, replace: bool) -> Vec<Want> {
         let host = |w: &Want| match w {
             Want::Through(host) => Some(host.clone()),
@@ -112,7 +115,7 @@ impl Tried {
         relays.sort_by_key(|w| was_tried(w, &self.hosts));
         if replace {
             relays.retain(|w| !was_tried(w, &self.hosts));
-            all.clear();
+            all.retain(|w| *w == Want::Any(Kind::Direct));
         }
         relays.truncate(room);
         self.hosts.extend(relays.iter().filter_map(host));
@@ -199,11 +202,14 @@ pub(super) struct Speed {
     bytes: u64,
     heard: Option<Instant>,
     benched: Option<Instant>,
+    /// Nothing came for too long. If it's so on all paths, none is benched.
+    pub silent: bool,
     /// Everything the path received, parts of a chunk included.
     received: Arc<AtomicU64>,
-    /// What that was at `heard`, and at `since`.
+    /// What that was at `heard`.
     received_heard: u64,
-    received_since: u64,
+    /// What that was at some time since then, for how fast it is now.
+    lately: Option<(Instant, u64)>,
     /// When the latest request that was answered was made.
     answered: Option<Instant>,
     /// Bytes that came in about the last [`AHEAD`] seconds, as of then.
@@ -231,7 +237,7 @@ impl Speed {
     fn start(&mut self, now: Instant) {
         self.since = Some(now);
         self.bytes = 0;
-        self.received_since = self.received.load(Relaxed);
+        self.lately = Some((now, self.received.load(Relaxed)));
     }
 
     fn hear(&mut self, now: Instant) {
@@ -241,8 +247,17 @@ impl Speed {
 
     /// Note the pieces that came since the last look.
     pub fn look(&mut self, now: Instant) {
-        if self.received.load(Relaxed) - self.received_heard >= PIECE {
+        let received = self.received.load(Relaxed);
+        if received - self.received_heard >= PIECE {
             self.hear(now);
+        }
+        // What came long ago counts for less and less.
+        if let Some((at, was)) = &mut self.lately {
+            let took = now.duration_since(*at).as_secs_f64();
+            if took > AHEAD {
+                *was = received - ((received - *was) as f64 * AHEAD / took) as u64;
+                *at = now - Duration::from_secs_f64(AHEAD);
+            }
         }
     }
 
@@ -261,13 +276,19 @@ impl Speed {
 
     /// Whether it's not worth keeping if there may be better ones.
     pub fn is_poor(&self, now: Instant, best: f64) -> bool {
-        self.is_benched(now) || self.rate(now).is_some_and(|rate| rate * POOR < best)
+        self.silent || self.is_benched(now) || self.rate(now).is_some_and(|rate| rate * POOR < best)
     }
 
-    /// The speed so far of a path whose first chunk is still on its way.
+    /// Whether something of a transfer came over it.
+    pub fn has_worked(&self) -> bool {
+        self.recent.is_some()
+    }
+
+    /// The speed of a path whose first chunk is still on its way.
     fn so_far(&self, now: Instant) -> Option<f64> {
-        let took = now.duration_since(self.since?);
-        let bytes = self.received.load(Relaxed) - self.received_since;
+        let (at, was) = self.lately?;
+        let took = now.duration_since(at);
+        let bytes = self.received.load(Relaxed) - was;
         (took >= SAMPLE && bytes >= PIECE).then_some(bytes as f64 / took.as_secs_f64())
     }
 
@@ -365,6 +386,16 @@ impl Lane {
             && (!self.careful || self.queued as f64 <= self.recent / CAREFUL);
         self.chunks < PROBE || self.chunks < super::MIN_SERVE_QUEUE && ahead
     }
+}
+
+/// Whether one of these careful paths has room for more than a few chunks: a
+/// quarter of what's asked for ahead.
+pub(super) fn have_room(lanes: &[Lane]) -> bool {
+    lanes.iter().any(|l| {
+        let few = l.chunks <= super::MIN_SERVE_QUEUE * 3 / 4;
+        let little = l.queued as f64 <= l.recent / CAREFUL * 0.75;
+        l.chunks < PROBE || l.rate.is_none() || few && little && l.has_room(0)
+    })
 }
 
 /// How long this much takes at this many bytes per second.

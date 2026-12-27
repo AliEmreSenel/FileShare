@@ -604,6 +604,10 @@ impl Node {
     ) {
         let b = &st.transfers[before];
         b.hand_over(&mut t.rec);
+        if let (Some(new), Some(old)) = (&mut t.swarm, &b.swarm) {
+            let were = b.manifest.share.as_ref().map_or(&[][..], |s| &s.with);
+            new.follows(old, were, b.manifest.total_size());
+        }
         t.is_on(b.staging.drives.clone());
         t.pause_reassert = b.pause_reassert;
         if agreed {

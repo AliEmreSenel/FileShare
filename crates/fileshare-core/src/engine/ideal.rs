@@ -752,6 +752,7 @@ impl Device {
             packed: Arc::new(Semaphore::new(0)),
         };
         let sess = Sess {
+            since: Instant::now(),
             id: link as u64,
             ctl,
             info: LinkInfo {
@@ -2001,7 +2002,7 @@ impl World {
         // meanwhile, there's no telling whether it did what it said before.
         let leaves = gives_up || self.ghost.leaves || self.slow && busy && trouble;
         let ends = self.to.busy().is_empty() && !self.to.doubts(&self.id);
-        self.ghost.leaves = leaves && self.slow && !ends;
+        self.ghost.leaves = leaves && !ends;
         let gives_up = leaves;
         // What's changed behind its back it can't know.
         if self.fails && !self.swept && !self.to.off {

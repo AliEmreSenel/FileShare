@@ -778,6 +778,79 @@ fn the_sender_comes_back_in_the_middle() {
     assert_eq!(w.seen().got[0].files, 1, "{:?}", w.did);
 }
 
+/// Whatever `B` is doing when it's asked for something it has.
+#[test]
+fn what_is_there_is_never_denied() {
+    let tmp = tempfile::tempdir().unwrap();
+    let first = Trio::sent(&tmp.path().join("first"), &[SMALL, 9 * 4096]);
+    let mut w = Trio::new(
+        tmp.path().join("w"),
+        first,
+        (&[SMALL, 9 * 4096], HONEST),
+        &[],
+    );
+    let req = ServeReq {
+        id: w.shared,
+        file: 0,
+        index: 0,
+    };
+    let (asked, denied) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    for place in 0.. {
+        w.restart();
+        let mut amid = false;
+        while w.seen().got[1].files < 2 {
+            if w.said(B, S) > Some(0) || w.said(S, B) == Some(0) {
+                let some = w.said(B, S) > Some(0);
+                w.act(if some { Act::Hear(B, S) } else { Act::Tick });
+                continue;
+            }
+            let there = w.all[B].here().iter().any(|c| (c.1, c.2) == (0, 0));
+            let (node, a) = (w.all[B].node.clone(), w.all[A].id.peer_id());
+            let count = (asked.clone(), denied.clone());
+            let ask = Box::new(move || {
+                let no = node.read_shared(a, &req).is_err();
+                count.0.fetch_add(u64::from(there), Ordering::SeqCst);
+                count.1.fetch_add(u64::from(there && no), Ordering::SeqCst);
+            });
+            amid |= disk::meanwhile(place, ask, || _ = w.act(Act::Hear(S, B)));
+        }
+        assert_eq!(denied.load(Ordering::SeqCst), 0, "at {place}");
+        if !amid {
+            println!("{place} {}", asked.load(Ordering::SeqCst));
+            assert!(place > 10 && asked.load(Ordering::SeqCst) > 10, "{place}");
+            return;
+        }
+    }
+}
+
+/// Also if it's done without a file that can't be had any more.
+#[test]
+fn who_gives_up_on_a_file_still_gives_the_others() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sizes = [SMALL, TWO];
+    let first = Trio::sent(&tmp.path().join("first"), &sizes);
+    let mut w = Trio::new(tmp.path().join("w"), first, (&sizes, HONEST), &[]);
+    std::fs::remove_file(w.dir.join("from/1")).unwrap();
+    w.act(Act::Lose(S, A));
+    while w.seen().got[1].files == 0 {
+        let some = w.said(S, B) > Some(0);
+        w.act(if some {
+            Act::Hear(S, B)
+        } else {
+            Act::Hear(B, S)
+        });
+    }
+    w.act(Act::Gone);
+    w.all[B].node.fail_file(&w.ids[1], 1, "gone".into());
+    let done = |v: Option<View>| v.is_some_and(|v| v.status == Status::Completed);
+    assert!(done(w.view(B, 1)));
+    for _ in 0..9 {
+        w.talk(|_, _, _| {});
+        w.act(Act::Tick);
+    }
+    assert_eq!(w.seen().got[0].files, 1, "{:?}", w.did);
+}
+
 #[test]
 #[ignore = "takes long: see formal/check.sh"]
 fn both_get_it() {

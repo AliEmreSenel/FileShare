@@ -7,7 +7,10 @@ use std::{
     fs::File,
     io,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicUsize, Ordering::SeqCst},
+        Mutex, MutexGuard,
+    },
 };
 
 #[derive(Debug, Default)]
@@ -191,14 +194,15 @@ pub fn synced(at: &Path, open: Option<&Since>) -> io::Result<()> {
 #[derive(Debug)]
 pub struct Since {
     at: PathBuf,
-    lost: usize,
+    /// How much was lost before, or it has said already.
+    lost: AtomicUsize,
     pulled: usize,
 }
 
 pub fn since(at: &Path) -> Option<Since> {
     on(at, |d| Since {
         at: at.into(),
-        lost: d.lost,
+        lost: d.lost.into(),
         pulled: d.pulled,
     })
 }
@@ -206,7 +210,7 @@ pub fn since(at: &Path) -> Option<Since> {
 impl Since {
     pub fn lost(&self) -> bool {
         let now = on(&self.at, |d| (d.lost, d.pulled));
-        now.is_some_and(|now| now != (self.lost, self.pulled))
+        now.is_some_and(|now| now != (self.lost.load(SeqCst), self.pulled))
     }
 
     pub fn works(&self) -> io::Result<()> {
@@ -217,8 +221,12 @@ impl Since {
     }
 
     /// All that's on it is to be kept as it is. Whether that worked, and nothing
-    /// was lost before.
+    /// was lost before, which it says once. If it was pulled out there's nothing
+    /// left that could go wrong.
     pub fn all_synced(&self) -> bool {
+        if self.works().is_err() {
+            return true;
+        }
         let done = on(&self.at, |d| match (d.fails, d.full) {
             (true, _) => {
                 for (at, written) in std::mem::take(&mut d.written) {
@@ -233,7 +241,8 @@ impl Since {
                 true
             }
         });
-        done.unwrap_or(true) && !self.lost()
+        let lost = on(&self.at, |d| self.lost.swap(d.lost, SeqCst) != d.lost);
+        done.unwrap_or(true) && lost != Some(true)
     }
 }
 

@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
     thread::available_parallelism,
-    time::{Duration, UNIX_EPOCH},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 /// Where a file can't be read or written at an offset in one go, nobody else
@@ -224,6 +224,26 @@ fn rename(from: &Path, to: &Path, over: &dyn Fn() -> bool) -> io::Result<()> {
 /// files durable than one.
 pub fn at_once<T: Sync, R: Send>(all: &[T], it: impl Fn(&T) -> R + Sync) -> Vec<R> {
     in_threads(64, all, it)
+}
+
+/// Do `it` with each: many at once if the first shows that each waits for a
+/// server, on a network drive. Not if it's quicker than a thread, or takes long:
+/// then there's much to copy, best one after the other.
+pub fn as_it_waits<T: Sync, R: Send>(all: &[T], it: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let Some((first, rest)) = all.split_first() else {
+        return Vec::new();
+    };
+    let started = Instant::now();
+    let first = it(first);
+    let waits = Duration::from_micros(200)..Duration::from_millis(100);
+    let n = if waits.contains(&started.elapsed()) {
+        64
+    } else {
+        1
+    };
+    let mut done = vec![first];
+    done.extend(in_threads(n, rest, it));
+    done
 }
 
 /// Do `it` with each, as many at once as there are processors.

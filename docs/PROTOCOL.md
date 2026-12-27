@@ -273,7 +273,12 @@ was never sent the files learns nothing.
 * Nobody is given it without end: three times its size, and 16 MiB more, to each
   of the others. After that their requests get no answer. Who has said more than
   1000 times that they leave, begin anew, or don't have something after all is
-  out of it.
+  out of it; what they say within a second counts once.
+* A list of chunks someone in it gives comes in full pages: as many chunks as
+  were asked for, or the rest of the file. Who gives fewer is out of it. The next
+  one is asked after 8 s, then 16 s, and so on.
+* Who said they'd give something and didn't isn't asked for that again, also if
+  they leave and come back. All of this counts for a transfer with all its parts.
 
 Whoever takes part can see how much of it the others have, and their addresses.
 They can't change it, or keep someone from getting it from the sender. They can
@@ -418,12 +423,17 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
   * While a transfer runs or an offer isn't heard of yet, more relays are tried,
     those first that weren't yet. If there's room for no more, the slowest one
     goes, if it's 10 times slower than the best or silent. Who receives decides
-    that: they know how fast each is.
+    that: they know how fast each is. If all are good enough, nothing changes.
+  * There's always room for a direct connection, however many relays are in use,
+    and the only one over Bluetooth never makes room for a relay.
   * What was asked for on one path and doesn't come is asked for on another:
     chunks as soon as that would be quicker, lists of chunks after 8 s, then 16,
     and so on.
-  * A relay on which a connection ended in silence is tried 0.6 s after the
-    others the next time.
+  * A relay whose connection was of no use is tried after the others the next
+    time: 0.6 s later, then 1.2 s, and so on up to 19 s, or as soon as no other
+    one is left. It was of no use if it ended in silence, or within 30 s without
+    anything of a transfer.
+  * If one ends, another one is looked for at once, but no more than every 5 s.
 * **Network changes.** The node checks the machine's interfaces every
   two seconds (apps can also call `Node::network_changed` from OS
   callbacks). On a change it advertises its new addresses at once, resets

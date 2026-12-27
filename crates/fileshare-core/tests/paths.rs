@@ -13,6 +13,7 @@ use fileshare_core::{
     Error, Identity, Result,
 };
 use std::{
+    cell::Cell,
     collections::HashMap,
     path::Path,
     sync::{
@@ -38,9 +39,14 @@ struct NetInner {
     /// then only so little.
     bait: [AtomicU64; 2],
     then: AtomicU64,
+    /// How many milliseconds it takes to connect.
+    delay: AtomicU64,
     carried: AtomicU64,
     listeners: Mutex<HashMap<String, mpsc::UnboundedSender<Link>>>,
 }
+
+/// A speed at which it hangs up.
+const CUTS: u64 = u64::MAX;
 
 impl Net {
     fn new(speed: u64) -> Self {
@@ -48,6 +54,7 @@ impl Net {
             speed: speed.into(),
             bait: [u64::MAX.into(), u64::MAX.into()],
             then: 0.into(),
+            delay: 0.into(),
             carried: 0.into(),
             listeners: Mutex::default(),
         }))
@@ -71,6 +78,11 @@ impl Net {
         net
     }
 
+    fn after(self, ms: u64) -> Self {
+        self.0.delay.store(ms, Relaxed);
+        self
+    }
+
     fn carried(&self) -> u64 {
         self.0.carried.load(Relaxed)
     }
@@ -80,8 +92,13 @@ impl Net {
         let (near, far) = tokio::io::duplex(16 * 1024);
         let (far_r, far_w) = tokio::io::split(far);
         let (io_r, io_w) = tokio::io::split(io);
-        self.carry(far_r, io_w, 0);
-        self.carry(io_r, far_w, 1);
+        let (back, out) = (self.carry(far_r, io_w, 0), self.carry(io_r, far_w, 1));
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = back => {}
+                _ = out => {}
+            }
+        });
         near
     }
 
@@ -90,9 +107,9 @@ impl Net {
         mut from: impl AsyncReadExt + Unpin + Send + 'static,
         mut to: impl AsyncWriteExt + Unpin + Send + 'static,
         way: usize,
-    ) {
+    ) -> impl std::future::Future<Output = ()> {
         let net = self.0.clone();
-        tokio::spawn(async move {
+        async move {
             let mut buf = [0; 2048];
             let mut free = Instant::now();
             let mut left = net.bait[way].load(Relaxed);
@@ -102,8 +119,10 @@ impl Net {
                     0 => net.then.load(Relaxed),
                     _ => net.speed.load(Relaxed),
                 };
-                if speed == 0 {
-                    return std::future::pending().await;
+                match speed {
+                    0 => return std::future::pending().await,
+                    CUTS => return,
+                    _ => {}
                 }
                 free = free.max(Instant::now()) + Duration::from_secs_f64(n as f64 / speed as f64);
                 // Timers count in milliseconds: only wait out whole ones.
@@ -115,7 +134,7 @@ impl Net {
                     return;
                 }
             }
-        });
+        }
     }
 }
 
@@ -184,10 +203,13 @@ impl Transport for Plug {
         vec![self.scheme]
     }
     async fn dial(&self, addr: &Address) -> Result<Link> {
-        match addr.rest().split_once('/') {
-            Some((host, _)) => self.connect(addr, host),
-            None => self.connect(addr, self.nets[0].0),
+        let host = addr.rest().split_once('/');
+        let on = host.map_or(self.nets[0].0, |(host, _)| host);
+        if let Some((_, net)) = self.nets.iter().find(|(l, _)| *l == on) {
+            let delay = net.0.delay.load(Relaxed);
+            tokio::time::sleep(Duration::from_millis(delay)).await;
         }
+        self.connect(addr, on)
     }
     async fn dial_from(&self, addr: &Address, from: &Interface) -> Result<Link> {
         self.connect(addr, &from.name)
@@ -222,9 +244,17 @@ fn ethernet_and_wifi() -> Vec<Interface> {
     vec![on("eth"), on("wifi")]
 }
 
+thread_local! {
+    /// Whether the sender's ID is the smaller one, if that's not to be left to
+    /// chance: it says who does some things first.
+    static SMALLER: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
 struct Pair {
     a: Node,
     b: Node,
+    /// How often they were connected before the offer was there.
+    ups: usize,
     dir: tempfile::TempDir,
     data: Vec<u8>,
     id: TransferId,
@@ -270,12 +300,20 @@ async fn offering(
 ) -> Pair {
     let dir = tempfile::tempdir().unwrap();
     let disc = MemDiscovery::default();
-    let node = |name: &'static str, dir: &Path| {
+    let mut ids = [Identity::generate(), Identity::generate()];
+    if SMALLER
+        .get()
+        .is_some_and(|is| is != (ids[0].peer_id() < ids[1].peer_id()))
+    {
+        ids.reverse();
+    }
+    let mut ids = ids.into_iter();
+    let mut node = |name: &'static str, dir: &Path| {
         let mut c = NodeConfig::new(dir.join(name), dir.join("got"));
         c.cut = How::Each(chunk_size);
         c.dedup = false;
         c.interfaces = ethernet_and_wifi;
-        let mut node = NodeBuilder::new(Identity::generate(), c)
+        let mut node = NodeBuilder::new(ids.next().unwrap(), c)
             .changers(Arc::default())
             .discovery(Arc::new(disc.clone()));
         for (scheme, nets) in plugs {
@@ -304,14 +342,18 @@ async fn offering(
         .send(b.peer_id(), vec![file], SendOptions::default())
         .await
         .unwrap();
+    let mut ups = 0;
     loop {
-        if let Event::OfferReceived { .. } = events.recv().await.unwrap() {
-            break;
+        match events.recv().await.unwrap() {
+            Event::OfferReceived { .. } => break,
+            Event::SessionUp { .. } => ups += 1,
+            _ => {}
         }
     }
     Pair {
         a,
         b,
+        ups,
         dir,
         data,
         id,
@@ -319,6 +361,18 @@ async fn offering(
 }
 
 impl Pair {
+    /// How often they connect from now on, until both are gone.
+    fn ups(&self) -> tokio::task::JoinHandle<usize> {
+        let mut events = self.b.subscribe();
+        tokio::spawn(async move {
+            let mut ups = 0;
+            while let Ok(e) = events.recv().await {
+                ups += usize::from(matches!(e, Event::SessionUp { .. }));
+            }
+            ups
+        })
+    }
+
     async fn until(&self, what: &str, secs: u64, done: impl Fn(&TransferSummary) -> bool) {
         let all = async {
             while !done(&self.b.transfer(&self.id).unwrap()) {
@@ -438,24 +492,105 @@ async fn a_relay_that_swallows_an_answer_isnt_used_again() {
     }
 }
 
+/// One that hangs up instead, once it was the first to be there: before the offer
+/// is through, or while someone is asked.
+#[tokio::test(start_paused = true)]
+async fn a_relay_that_hangs_up_isnt_the_only_one() {
+    for smaller in [true, false] {
+        SMALLER.set(Some(smaller));
+        for bait in (100..3_000).step_by(300) {
+            let good = Net::new(500_000).after(700);
+            let nets = vec![("r1", Net::trap(bait, CUTS)), ("r2", good)];
+            let plugs = [("relay+test", nets)];
+            let pair = sending_over(&plugs, 1_000_000);
+            let pair = tokio::time::timeout(Duration::from_secs(20), pair).await;
+            let pair = pair.unwrap_or_else(|_| panic!("{smaller} {bait}: no offer"));
+            assert!(pair.ups < 10, "{smaller} {bait}: {} connections", pair.ups);
+            pair.completes_within(30).await;
+        }
+    }
+}
+
+/// Also if there are many of them, and each lets something through at first.
+#[tokio::test(start_paused = true)]
+async fn many_relays_that_hang_up_arent_used_for_ever() {
+    for smaller in [true, false] {
+        SMALLER.set(Some(smaller));
+        let good = Net::new(500_000);
+        let bad = ["r1", "r2", "r3", "r4", "r5", "r6"].map(|r| (r, Net::trap(40_000, CUTS)));
+        let all: Vec<_> = bad.into_iter().chain([("r7", good)]).collect();
+        let pair = sending_over(&[("relay+test", all)], 5_000_000).await;
+        let ups = pair.ups();
+        pair.completes_within(60).await;
+        drop(pair);
+        let ups = ups.await.unwrap();
+        assert!(ups < 30, "{smaller}: {ups} connections");
+    }
+}
+
+/// Each lets the handshake through, and is there sooner than the good one.
+#[tokio::test(start_paused = true)]
+async fn relays_that_swallow_the_first_word_are_waited_for_once() {
+    for bait in [300, 400, 500] {
+        let bad = ["r1", "r2", "r3", "r4"].map(|r| (r, Net::trap(bait, 0)));
+        let good = Net::new(500_000).after(500);
+        let all: Vec<_> = bad.into_iter().chain([("r5", good.clone())]).collect();
+        let plugs = [("relay+test", all)];
+        let pair = offering(&plugs, 1_000_000, 16 * 1024, &[]);
+        let pair = tokio::time::timeout(Duration::from_secs(15), pair).await;
+        let pair = pair.unwrap_or_else(|_| panic!("{bait}: no offer"));
+        pair.a.shutdown();
+        pair.b.shutdown();
+    }
+}
+
 /// If there are more relays than either side takes, they agree on some, and
 /// don't throw out each other's again and again.
 #[tokio::test(start_paused = true)]
 async fn more_relays_than_needed_are_no_trouble() {
-    let all = ["r1", "r2", "r3", "r4", "r5", "r6", "r7"].map(|r| (r, Net::new(40_000)));
-    let pair = sending_over(&[("relay+test", all.to_vec())], 6_000_000).await;
-    let mut events = pair.b.subscribe();
-    let ups = tokio::spawn(async move {
-        let mut ups = 0;
-        while let Ok(e) = events.recv().await {
-            ups += usize::from(matches!(e, Event::SessionUp { .. }));
-        }
-        ups
-    });
-    pair.completes_within(60).await;
-    drop(pair);
-    let ups = ups.await.unwrap();
-    assert!(ups < 20, "{ups} connections");
+    for smaller in [true, false] {
+        SMALLER.set(Some(smaller));
+        let all = ["r1", "r2", "r3", "r4", "r5", "r6", "r7"].map(|r| (r, Net::new(40_000)));
+        let pair = sending_over(&[("relay+test", all.to_vec())], 20_000_000).await;
+        let ups = pair.ups();
+        pair.completes_within(180).await;
+        drop(pair);
+        let ups = ups.await.unwrap();
+        assert!(ups < 8, "{smaller}: {ups} connections");
+    }
+}
+
+/// A hole takes longer to make than a connection to a relay, and by then there
+/// may be as many of these as there's room for.
+#[tokio::test(start_paused = true)]
+async fn a_direct_path_is_taken_however_many_relays_there_are() {
+    for smaller in [true, false] {
+        SMALLER.set(Some(smaller));
+        let relays = ["r1", "r2", "r3", "r4", "r5"].map(|r| (r, Net::new(40_000)));
+        let direct = vec![("wifi", Net::new(40_000).after(3_000))];
+        let plugs = [("relay+test", relays.to_vec()), ("wifi", direct)];
+        let pair = sending_over(&plugs, 5_000_000).await;
+        pair.until("direct", 15, |t| t.paths.iter().any(|l| !l.relayed))
+            .await;
+        pair.completes_within(120).await;
+    }
+}
+
+/// It's the only one that's there without the internet.
+#[tokio::test(start_paused = true)]
+async fn bluetooth_makes_no_room_for_a_relay() {
+    let relays = ["r1", "r2", "r3", "r4", "r5", "r6"].map(|r| (r, Net::new(100_000)));
+    let bluetooth = vec![("bluetooth", Net::new(5_000))];
+    let plugs = [("relay+test", relays.to_vec()), (BLE, bluetooth)];
+    let pair = sending_over(&plugs, 40_000_000).await;
+    let near = |t: &TransferSummary| t.paths.iter().any(|l| l.transport == BLE);
+    pair.until("nearby", 30, near).await;
+    for at in 0..600 {
+        let t = pair.b.transfer(&pair.id).unwrap();
+        assert!(near(&t) || t.status == Status::Completed, "at {at}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    pair.completes_within(200).await;
 }
 
 /// Bluetooth at its slowest: a chunk takes longer than most time limits.
