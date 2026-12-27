@@ -267,7 +267,7 @@ impl Who for People {
             let mut names = now
                 .iter()
                 .filter_map(|p| p.plain.as_ref().or(p.name.as_ref()));
-            let taken = names.any(|n| seen_name(n) == seen);
+            let taken = names.any(|n| seen_name(n).iter().any(|n| seen.contains(n)));
             taken.then(|| format!("{name}{}", name_mark(&peer)))
         })
     }
@@ -461,7 +461,9 @@ fn names<'a>(
     let called: Vec<_> = called.filter_map(|(n, c)| Some((n, c?))).collect();
     let mut same = HashMap::<_, Vec<_>>::new();
     for (n, (name, sure)) in &called {
-        same.entry(seen_name(name)).or_default().push((*n, *sure));
+        for seen in seen_name(name) {
+            same.entry(seen).or_default().push((*n, *sure));
+        }
     }
     let marks: Vec<_> = all
         .map(|they| {
@@ -470,9 +472,8 @@ fn names<'a>(
         })
         .collect();
     let shown = called.into_iter().map(|(n, (name, sure))| {
-        let taken = same[&seen_name(&name)]
-            .iter()
-            .any(|(m, s)| *m != n && *s >= sure);
+        let mut alike = seen_name(&name).into_iter().flat_map(|s| &same[&s]);
+        let taken = alike.any(|(m, s)| *m != n && *s >= sure);
         let mark = marks[n].as_deref().filter(|_| taken && !sure.0);
         let marked = mark.map(|mark| name.clone() + mark);
         match marked {

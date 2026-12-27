@@ -27,6 +27,7 @@ use std::{
         Arc, Mutex,
     },
 };
+use unicode_security::confusable_detection::skeleton;
 
 mod hashing;
 mod sources;
@@ -453,14 +454,22 @@ pub fn shown_name(name: &str) -> Option<String> {
     Some(name.trim().to_string()).filter(|n| !n.is_empty())
 }
 
-/// What's seen of a name at a glance: the same for all that look alike.
-pub fn seen_name(name: &str) -> String {
-    let seen = name.chars().filter(|c| c.is_alphanumeric() && !blank(*c));
-    let seen: String = seen.flat_map(char::to_lowercase).collect();
-    match seen.is_empty() {
-        true => name.into(),
-        false => seen,
-    }
+/// What's seen of a name at a glance, as it is and all in small letters: two look
+/// alike if either is the same.
+pub fn seen_name(name: &str) -> [String; 2] {
+    // What a letter looks like may have a small one that looks like another.
+    let small = |s: &str| -> String { skeleton(s).flat_map(char::to_lowercase).collect() };
+    [name.into(), name.to_lowercase()].map(|name| {
+        let seen = small(&small(&name)).replace('i', "l");
+        let seen: String = seen
+            .chars()
+            .filter(|c| c.is_alphanumeric() && !blank(*c))
+            .collect();
+        match seen.is_empty() {
+            true => name,
+            false => seen,
+        }
+    })
 }
 
 /// What tells someone from others with the same name.
@@ -814,8 +823,40 @@ mod tests {
 
     #[test]
     fn what_looks_the_same_is_the_same_name() {
-        for name in ["Bob\u{3164}", "\u{115f}Bob", " b\u{ffa0}ob ", "BOB\u{200b}"] {
-            assert_eq!(seen_name(name), seen_name("Bob"), "{name:?}");
+        let alike = |a: &str, b: &str| {
+            let b = seen_name(b);
+            seen_name(a).iter().any(|a| b.contains(a))
+        };
+        for (name, like) in [
+            ("Bob\u{3164}", "Bob"),
+            ("\u{115f}Bob", "Bob"),
+            (" b\u{ffa0}ob ", "Bob"),
+            ("BOB\u{200b}", "Bob"),
+            // Cyrillic, Greek, and other alphabets.
+            ("Воb", "Bob"),
+            ("Маrtіn", "MARTIN"),
+            ("Κeνin", "Kevin"),
+            ("ＢＯＢ", "Bob"),
+            ("𝐁𝐨𝐛", "Bob"),
+            ("ɑnn", "Ann"),
+            ("B0b", "BOB"),
+            ("AIi", "Ali"),
+            ("ALİ", "ali"),
+            ("Alı", "Ali"),
+            ("A1i", "Ali"),
+            ("Jose\u{301}", "José"),
+            ("Amold", "Arnold"),
+            ("ΝΙΚΟΣ", "Νικος"),
+            ("АННА", "Анна"),
+        ] {
+            assert!(alike(name, like), "{name:?} {:?}", seen_name(name));
+        }
+        let others = [
+            "Bob", "Rob", "Bo", "Ann", "Анна", "Αννα", "Ena", "Eva", "山田", "山本", "👍", "👎",
+        ];
+        for one in others {
+            let same: Vec<_> = others.iter().filter(|o| alike(one, o)).collect();
+            assert_eq!(same, [&one]);
         }
         assert_eq!(shown_name("Bob\u{3164}").as_deref(), Some("Bob"));
         assert_eq!(shown_name("\u{3164}"), None);

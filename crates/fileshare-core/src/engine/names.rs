@@ -49,8 +49,10 @@ impl Names {
         let known = |e: &PeerEntry| !e.is_stranger() && !e.blocked;
         for (peer, e) in peers.iter().filter(|(_, e)| known(e)) {
             if let Some(name) = &e.name {
-                let same = self.known.entry(seen_name(name)).or_default();
-                same.push((Sure::of(e), *peer));
+                for seen in seen_name(name) {
+                    let same = self.known.entry(seen).or_default();
+                    same.push((Sure::of(e), *peer));
+                }
             }
         }
         let shown = peers.iter().filter_map(|(peer, e)| {
@@ -73,7 +75,8 @@ impl Names {
     pub fn of(&self, peer: &PeerId, e: Option<&PeerEntry>, name: &str) -> Option<String> {
         let name = shown_name(name)?;
         let sure = e.map_or(Sure::No, Sure::of);
-        let mut same = self.known.get(&seen_name(&name)).into_iter().flatten();
+        let seen = seen_name(&name);
+        let mut same = seen.iter().filter_map(|s| self.known.get(s)).flatten();
         Some(match same.any(|(s, p)| p != peer && *s >= sure) {
             true => name + &name_mark(peer),
             false => name,

@@ -290,9 +290,8 @@ a pairing code. The checks don't run them.
   the same network can announce a code as their own and make many devices up,
   and on public servers others can crowd out what a device says about itself.
   They only keep devices from finding each other: nobody passes for another.
-* That names that look the same are taken for the same if their letters are of
-  different alphabets, such as a Cyrillic "а" for an "a". Capitals, accents
-  written in two ways and letters that can't be seen make no difference.
+* That whatever looks the same is taken for the same name. What does is Unicode's
+  list of letters that are easily confused.
 * That devices find each other over the DHT or Nostr when their clocks differ by
   more than 15 hours. On the same network and at a server the clock is no matter.
 * What happens when the disk loses what it had saved.
