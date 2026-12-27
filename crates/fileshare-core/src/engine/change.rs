@@ -6,7 +6,7 @@
 //! None of this can damage a file: what arrives is checked against the signed
 //! manifest after everything was undone.
 
-use super::{fsio, meter, place, stopped, Drives, Io, Node, SessCtx};
+use super::{fsio, meter, no_transfer, place, stopped, Drives, Io, Node, SessCtx};
 use crate::{
     id::PeerId,
     manifest::{
@@ -80,6 +80,20 @@ pub struct Piece {
     pub file: u32,
     pub index: u64,
     pub name: String,
+}
+
+/// A chunk as it came, and by what it was changed.
+pub(super) struct Packed {
+    pub file: u32,
+    pub index: u64,
+    pub by: Vec<String>,
+    pub data: Vec<u8>,
+}
+
+impl Packed {
+    pub fn at(&self) -> (u32, u64) {
+        (self.file, self.index)
+    }
 }
 
 /// Which parts of [`Changer`] one has.
@@ -528,87 +542,103 @@ impl Node {
         });
     }
 
-    /// A chunk that changers have to undo.
-    pub(super) async fn on_packed(
-        &self,
-        ctx: &SessCtx,
-        id: TransferId,
-        file: u32,
-        index: u64,
-        by: Vec<String>,
-        mut data: Vec<u8>,
-    ) {
-        let wire = data.len();
-        let undone = async {
-            let (piece, begins) = {
-                let mut st = self.inner.st.lock().unwrap();
-                let all = st.here();
-                let size = wire as u64;
-                let wanted = |t: &&mut super::Transfer| {
-                    let most = t.ahead(&self.inner.cfg);
-                    t.rec.peer == ctx.peer
-                        && t.misses(file, index)
-                        && !t.line.unpacked.contains_key(&(file, index))
-                        && t.line.has_room(size, all, most)
-                };
-                st.arrived(ctx, &id, [(file, index)].into_iter(), size);
-                let Some(t) = st.transfers.get_mut(&id).filter(wanted) else {
-                    return Ok(false);
-                };
-                let Some(named) = t.manifest.files.get(file as usize) else {
-                    return Ok(false);
-                };
-                let name = named.path.clone();
-                t.inflight.remove(&(file, index));
-                t.line.unpack((file, index), size);
-                let piece = Piece {
-                    id,
-                    file,
-                    index,
-                    name,
-                };
-                (piece, t.begins.clone())
+    /// A chunk that changers have to undo. They may take their time.
+    pub(super) fn on_packed(&self, ctx: &SessCtx, id: TransferId, packed: Packed) {
+        let at = packed.at();
+        let mut st = self.inner.st.lock().unwrap();
+        st.arrived(ctx, &id, [at].into_iter(), packed.data.len() as u64);
+        let all = st.full();
+        let Some(t) = st.transfers.get_mut(&id) else {
+            return;
+        };
+        let wanted = t.rec.peer == ctx.peer && t.misses(at.0, at.1);
+        let Some((_, len, _)) = t.chunk(at.0 as usize, at.1).filter(|_| wanted) else {
+            return;
+        };
+        let asked = t.inflight.remove(&at);
+        t.stalls = false;
+        if t.comes(&at) || !asked && !all.takes(t.load(), len as u64) {
+            return;
+        }
+        if let Some(goes) = t.line.unpack(packed, len as u64) {
+            drop(st);
+            let (node, ctx) = (self.clone(), ctx.clone());
+            tokio::spawn(async move { node.unpack_all(&ctx, id, goes).await });
+        }
+    }
+
+    /// Have what waits for that changed back, until nobody waits for it.
+    async fn unpack_all(&self, ctx: &SessCtx, id: TransferId, goes: watch::Receiver<()>) {
+        let next = || self.with(&id, |t| t.line.next_packed(&goes)).flatten();
+        while let Some(packed) = next() {
+            let ((file, index), wire) = (packed.at(), packed.data.len());
+            let mut over = goes.clone();
+            let undone = tokio::select! {
+                undone = self.unpack(ctx, id, packed) => undone,
+                _ = over.changed() => return,
             };
-            for name in by.iter().rev() {
-                let c = match name.as_str() {
-                    ZSTD => Arc::new(Zstd),
-                    name => self.changer(name).await?,
-                };
-                // Told only once of all the files, before the first chunk.
-                let begun = || self.with(&id, |t| t.begun.contains(name)) == Some(true);
-                if !begun() {
-                    let _one = begins.lock().await;
-                    let about = self.with(&id, |t| {
-                        let new = !t.begun.contains(name);
-                        new.then(|| About::of(&t.manifest, Role::Receiver, ctx.peer))
-                    });
-                    if let Some(mut about) = about.flatten() {
-                        about.theirs = self.theirs(&ctx.peer).remove(name);
-                        if !c.begin(&about).await.map_err(of(&*c))? {
-                            let why = "it doesn't take part here".into();
-                            return Err(of(&*c)(Error::Unsupported(why)));
-                        }
-                        self.with(&id, |t| t.begun.insert(name.clone()));
+            match undone {
+                Ok(data) => {
+                    let len = data.len() as u32;
+                    let one = vec![OneOf { file, index, len }];
+                    self.on_chunks(ctx, id, one, data, wire, Some(&goes));
+                }
+                Err(e) => {
+                    let waits = self.with(&id, |t| t.line.is_unpacked(&(file, index), &goes));
+                    if waits == Some(true) {
+                        self.fail(&id, e.to_string());
                     }
                 }
-                data = c.unpack(&piece, &data).await.map_err(of(&*c))?;
-                if data.len() > MAX_PACKED {
-                    return Err(of(&*c)(Error::malformed("the chunk grew too large")));
-                }
-            }
-            Ok::<_, Error>(true)
-        };
-        match undone.await {
-            Ok(true) => {
-                let len = data.len() as u32;
-                self.on_chunks(ctx, id, vec![OneOf { file, index, len }], data, wire)
-            }
-            Ok(false) => {}
-            Err(e) => {
-                self.with(&id, |t| t.line.is_unpacked(&(file, index)));
-                self.fail(&id, e.to_string());
             }
         }
+    }
+
+    async fn unpack(&self, ctx: &SessCtx, id: TransferId, packed: Packed) -> Result<Vec<u8>> {
+        let Packed {
+            file,
+            index,
+            by,
+            mut data,
+        } = packed;
+        let of_it = |t: &mut super::Transfer| {
+            let name = t.manifest.files.get(file as usize)?.path.clone();
+            Some((name, t.begins.clone()))
+        };
+        let (name, begins) = self.with(&id, of_it).flatten().ok_or_else(no_transfer)?;
+        let piece = Piece {
+            id,
+            file,
+            index,
+            name,
+        };
+        for name in by.iter().rev() {
+            let c = match name.as_str() {
+                ZSTD => Arc::new(Zstd),
+                name => self.changer(name).await?,
+            };
+            // Told only once of all the files, before the first chunk.
+            let begun = || self.with(&id, |t| t.begun.contains(name)) == Some(true);
+            if !begun() {
+                let _one = begins.lock().await;
+                let about = self.with(&id, |t| {
+                    let new = !t.begun.contains(name);
+                    new.then(|| About::of(&t.manifest, Role::Receiver, ctx.peer))
+                });
+                if let Some(mut about) = about.flatten() {
+                    about.theirs = self.theirs(&ctx.peer).remove(name);
+                    if !c.begin(&about).await.map_err(of(&*c))? {
+                        let why = "it doesn't take part here".into();
+                        return Err(of(&*c)(Error::Unsupported(why)));
+                    }
+                    self.with(&id, |t| t.begun.insert(name.clone()));
+                }
+            }
+            data = c.unpack(&piece, &data).await.map_err(of(&*c))?;
+            if data.len() > MAX_PACKED {
+                return Err(of(&*c)(Error::malformed("the chunk grew too large")));
+            }
+        }
+        Ok(data)
     }
 
     /// Where modules put the files they make for a transfer: next to where

@@ -1092,6 +1092,8 @@ impl Device {
             far,
             copies,
             inflight,
+            // Only with limits.
+            stalls: _,
             writing,
             line,
             hash_inflight,
@@ -1985,6 +1987,12 @@ impl World {
         let has_lost = disk::has_lost(&self.to.dir);
         let (noted, without) = (self.to.noted(&self.id), self.to.goes_without());
         let unplugged = self.to.unplugged();
+        // Or it was when something looked, and that's what is noted now.
+        let looked = self
+            .to
+            .busy()
+            .iter()
+            .any(|job| job.contains("folder: false"));
         let mut reasons: Vec<_> = self.to.reason().into_iter().collect();
         {
             // What it would say after a crash.
@@ -2097,7 +2105,7 @@ impl World {
             let forgot = |id: &TransferId| {
                 let st = self.to.node.inner.st.lock().unwrap();
                 // Unless it's about something else by now, that isn't there.
-                let away = unplugged || self.to.unplugged() || self.swept;
+                let away = looked || unplugged || self.to.unplugged() || self.swept;
                 let looks = |t: &Transfer| away && matches!(t.folder, Folder::Unknown(_));
                 let still = |t: &Transfer| t.rec.status == Status::Active && !looks(t);
                 !asks.contains(id) && st.transfers.get(id).is_some_and(still)

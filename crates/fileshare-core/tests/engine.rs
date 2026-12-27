@@ -1177,7 +1177,17 @@ struct Mask {
     /// How often it was told of a transfer, and chunks were changed by it.
     told: std::sync::atomic::AtomicUsize,
     packed: std::sync::atomic::AtomicUsize,
+    /// How many chunks are to be changed back by it, and wait for ever.
+    busy: std::sync::atomic::AtomicUsize,
     kept: std::sync::Mutex<std::collections::HashMap<[u8; 32], Vec<u8>>>,
+}
+
+struct Busy<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 #[async_trait::async_trait]
@@ -1247,6 +1257,8 @@ impl Changer for Mask {
     }
     async fn unpack(&self, piece: &Piece, data: &[u8]) -> fileshare_core::Result<Vec<u8>> {
         if self.hangs[1] == Some(&*piece.name) {
+            self.busy.fetch_add(1, Ordering::Relaxed);
+            let _busy = Busy(&self.busy);
             std::future::pending::<()>().await;
         }
         let key = if self.lies { 8 } else { 7 };
@@ -1480,10 +1492,18 @@ async fn a_module_that_hangs_holds_up_only_its_transfer() {
     for id in [slow, stuck] {
         assert_eq!(b.node.transfer(&id).unwrap().status, Status::Active);
     }
-    // It can still be stopped.
+    // It can still be stopped, and the module has nothing more to do for it.
     a.node.cancel(slow, "enough").unwrap();
     let over = |t: &TransferSummary| t.status.is_terminal();
     wait(&b.node, slow, 10, "the end", over).await;
+    let busy = || there.busy.load(Ordering::Relaxed);
+    let stops = async {
+        while busy() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let stops = tokio::time::timeout(Duration::from_secs(2), stops).await;
+    assert!(stops.is_ok(), "{} still wait", busy());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

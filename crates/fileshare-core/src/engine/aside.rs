@@ -63,7 +63,7 @@ impl Transfer {
         tracing::warn!("{why} ({e})");
         self.aside.which.insert(f, why);
         self.open = None;
-        self.inflight.retain(|(of, _), _| *of != f);
+        self.inflight.gives_up(|(of, _), _| *of == f);
         if let Some(Some(rf)) = self.files.get_mut(f as usize) {
             rf.close();
         }
@@ -153,7 +153,7 @@ impl Transfer {
     pub(super) fn later(&mut self, file: u32) {
         self.others_wait |= self.aside.theirs.insert(file);
         self.open = None;
-        self.inflight.retain(|(f, _), _| *f != file);
+        self.inflight.gives_up(|(f, _), _| *f == file);
         self.hash_inflight.remove(&file);
     }
 

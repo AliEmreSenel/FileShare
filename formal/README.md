@@ -296,7 +296,8 @@ a pairing code. The checks don't run them.
   list of letters that are easily confused.
 * That devices find each other over the DHT or Nostr when their clocks differ by
   more than 15 hours. On the same network and at a server the clock is no matter.
-* What happens when the disk loses what it had saved.
+* What happens when the disk loses what it had saved, or when two devices have
+  the same key, because someone copied FileShare's folder.
 * That it always finishes with modules: one can always make a transfer fail.
 * Relays, compression and what modules do to chunks are only tested, not gone
   through in every order. Neither are more than two transfers at a time.

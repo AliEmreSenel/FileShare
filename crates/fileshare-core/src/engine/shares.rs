@@ -607,7 +607,7 @@ impl Transfer {
 
     /// Nothing comes on these connections: ask for it again, whoever has it.
     pub(super) fn nothing_comes(&mut self, on: impl Fn(u64) -> bool) {
-        self.inflight.retain(|_, c| !on(c.sess));
+        self.inflight.gives_up(|_, c| on(c.sess));
         self.hash_inflight
             .retain(|_, (_, sess, size)| *size == KEPT || !on(*sess));
         if let Some(s) = &mut self.swarm {
@@ -1172,7 +1172,7 @@ impl Node {
         let Some(t) = st.transfers.get_mut(own) else {
             return;
         };
-        t.inflight.retain(|_, c| !theirs.contains(&c.sess));
+        t.inflight.gives_up(|_, c| theirs.contains(&c.sess));
         t.hash_inflight
             .retain(|_, (_, sess, size)| *size == KEPT || !theirs.contains(sess));
         t.leaves(who, wrong);
@@ -1193,7 +1193,7 @@ impl Node {
             None => Vec::new(),
         };
         t.inflight
-            .retain(|(f, _), c| *f != file || !theirs.contains(&c.sess));
+            .gives_up(|(f, _), c| *f == file && theirs.contains(&c.sess));
         let Some(s) = &mut t.swarm else { return };
         s.lost_some();
         let f = file as usize;

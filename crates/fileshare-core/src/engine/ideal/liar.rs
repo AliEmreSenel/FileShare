@@ -857,7 +857,18 @@ impl Device {
                 by,
                 data,
             } => {
-                rt.block_on(self.node.on_packed(&end.ctx, id, file, index, by, data));
+                let packed = Packed {
+                    file,
+                    index,
+                    by,
+                    data,
+                };
+                rt.block_on(async {
+                    self.node.on_packed(&end.ctx, id, packed);
+                    while self.node.with(&id, |t| t.line.is_unpacking()) == Some(true) {
+                        tokio::task::yield_now().await;
+                    }
+                });
                 Ok(())
             }
             m => self.node.on_msg(&end.ctx, m),

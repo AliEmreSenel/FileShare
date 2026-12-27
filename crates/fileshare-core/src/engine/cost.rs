@@ -48,7 +48,8 @@ fn get_all(chunks: u64, new: u64) -> (u64, u64, u64) {
         t.pump(&cfg, &mut lanes, None, &mut room, &mut asked, (None, false));
         (rounds, looked) = (rounds + 1, looked + t.looked);
         assert!(t.looked <= 2 * LOOK as u64 + 1024, "{}", t.looked);
-        let came = std::mem::take(&mut t.inflight).into_keys();
+        let came = std::mem::take(&mut t.inflight);
+        let came = came.keys().copied();
         let came: Vec<_> = came.chain(t.copies.drain(..).map(|c| (c.0, c.1))).collect();
         for (_, i) in came {
             let rf = t.files[0].as_mut().unwrap();
