@@ -334,9 +334,6 @@ impl ServerConfig {
         if let Some(v) = get("FILESHARE_RELAY_TRUSTED_ISSUERS") {
             self.rendezvous.relay.trusted_issuers = split_csv(&v);
         }
-        if let Some(v) = get("FILESHARE_RELAY_GROUPS") {
-            self.rendezvous.relay.groups = split_csv(&v);
-        }
         if let Some(v) = get("FILESHARE_RELAY_GLOBAL_BYTES_PER_SEC") {
             self.rendezvous.relay.global_bytes_per_sec =
                 parse_val("FILESHARE_RELAY_GLOBAL_BYTES_PER_SEC", &v)?;
@@ -481,6 +478,7 @@ mod tests {
 [rendezvous.relay]
 access = "pass"
 trusted_issuers = ["self", "{friend}"]
+groups = ["of an older version"]
 daily_bytes_per_peer = 1000
 
 [rendezvous.relay.peers."{friend}"]

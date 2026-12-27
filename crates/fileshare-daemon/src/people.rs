@@ -5,7 +5,7 @@
 //! A way is what `send` takes as `to`: a device's key, or what a module calls
 //! someone (`module::Person::to`).
 
-use crate::{config::DaemonConfig, module::BackendSlot};
+use crate::module::BackendSlot;
 use async_trait::async_trait;
 use fileshare_core::{
     engine::{Event, Node, Trust},
@@ -27,7 +27,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, OnceLock, RwLock, Weak,
+        Arc, Mutex, OnceLock, Weak,
     },
     time::Duration,
 };
@@ -91,29 +91,22 @@ pub struct People {
     told: Mutex<Option<broadcast::Receiver<Event>>>,
     /// Who tells the user's apps when it changes.
     node: Mutex<Option<Node>>,
-    cfg: Arc<RwLock<DaemonConfig>>,
     backend: BackendSlot,
     modules: OnceLock<Weak<dyn Networks>>,
-    /// What was saved can't be read any more.
-    pub lost: bool,
 }
 
 impl People {
-    /// Those in the FileShare whose files are in `state_dir`. If that's lost,
-    /// so is whom the user wants to be asked about: they are about everyone.
-    pub fn open(state_dir: &Path, cfg: Arc<RwLock<DaemonConfig>>, backend: BackendSlot) -> Self {
+    /// Those in the FileShare whose files are in `state_dir`.
+    pub fn open(state_dir: &Path, backend: BackendSlot) -> Self {
         let at = state_dir.join("people.json");
         let saved = std::fs::read(&at).and_then(|b| Ok(serde_json::from_slice(&b)?));
-        let mut lost = false;
         let saved = saved.unwrap_or_else(|e| {
             if e.kind() != std::io::ErrorKind::NotFound {
-                lost = true;
                 let kept = at.with_extension("json.damaged");
                 tracing::warn!("who's who can't be read ({e}), see {}", kept.display());
                 if let Err(e) = std::fs::rename(&at, &kept) {
                     tracing::warn!("nor moved there: {e}");
                 }
-                cfg.write().unwrap().node.accept_from_contacts = false;
             }
             Saved::default()
         });
@@ -125,10 +118,8 @@ impl People {
             looks: tokio::sync::Mutex::default(),
             told: Mutex::default(),
             node: Mutex::default(),
-            cfg,
             backend,
             modules: OnceLock::new(),
-            lost,
         }
     }
 
@@ -136,8 +127,7 @@ impl People {
         let _ = self.modules.set(modules);
     }
 
-    /// Until it ends: one of the user's identities tells who asks for names that
-    /// they've changed.
+    /// Until it ends, the node tells who asks for names that they've changed.
     pub async fn run(self: Arc<Self>, node: Node, mut shut: watch::Receiver<bool>) {
         self.node.lock().unwrap().get_or_insert(node);
         let _ = shut.changed().await;
@@ -209,8 +199,7 @@ impl People {
     pub async fn everyone(&self, wait: bool) -> Result<Vec<Known>> {
         let nth = self.asked.fetch_add(1, Ordering::Relaxed);
         let contacts = self.contacts(wait).await?;
-        let all = self.cfg.read().unwrap().node.accept_from_contacts;
-        let known = self.saved.lock().unwrap().known(&contacts, all);
+        let known = self.saved.lock().unwrap().known(&contacts);
         // Who asked later may have been faster.
         let mut now = self.now.lock().unwrap();
         if now.0 < nth {
@@ -365,14 +354,13 @@ impl Saved {
         all
     }
 
-    /// What the user is told about everyone. With `all`, files are taken from
-    /// those too of whom nothing was said.
+    /// What the user is told about everyone.
     ///
     /// They're taken from a way that's `sure`, of someone who `accepts`: from
     /// nobody by a way that wasn't checked, unless it's a device that a contact
     /// of the same person names and nobody's else who is to be asked about, and
     /// from nobody at all when the user said no to any way to them.
-    fn known(&self, contacts: &[Contact], all: bool) -> Vec<Known> {
+    fn known(&self, contacts: &[Contact]) -> Vec<Known> {
         let of: HashMap<_, _> = contacts.iter().map(|c| (c.way.as_str(), c)).collect();
         let people = self.everyone(contacts);
         // A no counts even when the module that has them is away.
@@ -406,7 +394,7 @@ impl Saved {
             Known {
                 name,
                 plain: plain.flatten(),
-                accepts: !no && (all || they.iter().any(|c| c.accept == Some(true))),
+                accepts: !no && they.iter().any(|c| c.accept == Some(true)),
                 ways: they.iter().map(way).collect(),
             }
         };
@@ -570,7 +558,7 @@ mod tests {
     use super::*;
 
     fn at(dir: &Path) -> People {
-        People::open(dir, Arc::default(), Arc::default())
+        People::open(dir, Arc::default())
     }
 
     fn contact(way: &str, devices: &[&str], sure: bool, accept: Option<bool>) -> Contact {
@@ -642,7 +630,7 @@ mod tests {
                 contact("phone", &[], phone.0, phone.1),
                 contact("laptop", &[], laptop.0, laptop.1),
             ];
-            let known = Saved::default().known(&contacts, false);
+            let known = Saved::default().known(&contacts);
             let took = ["x://ann", "phone", "laptop"].map(|way| {
                 let (they, way) = Known::at(&known, way).unwrap();
                 they.accepts && way.sure
@@ -653,7 +641,7 @@ mod tests {
         let mut saved = Saved::default();
         saved.accept.insert("x://ann".into(), false);
         saved.join(&[], vec!["x://ann".into(), "phone".into()]);
-        let known = saved.known(&[contact("phone", &[], true, yes)], false);
+        let known = saved.known(&[contact("phone", &[], true, yes)]);
         assert!(!known[0].accepts);
     }
 
@@ -672,7 +660,6 @@ mod tests {
             };
             at(dir.path()).change(say).unwrap();
             let all = at(dir.path());
-            assert!(!all.lost);
             assert_eq!(accept(&all, "x://ann"), Some(on));
             let people = all.saved.lock().unwrap().people.clone();
             assert_eq!(people, [ways[usize::from(on)..].to_vec()]);
@@ -689,14 +676,10 @@ mod tests {
         left.forget("phone").unwrap();
         assert!(left.saved.lock().unwrap().people.is_empty());
 
-        // What can't be read isn't written over, and who was to be asked about
-        // is: so is everyone.
+        // What can't be read isn't written over.
         let there = dir.path().join("people.json");
         std::fs::write(&there, "{").unwrap();
-        let cfg = Arc::<RwLock<DaemonConfig>>::default();
-        cfg.write().unwrap().node.accept_from_contacts = true;
-        let all = People::open(dir.path(), cfg.clone(), Arc::default());
-        assert!(all.lost && !cfg.read().unwrap().node.accept_from_contacts);
+        let all = at(dir.path());
         all.change(|all| all.accept.insert("x://ann".into(), true))
             .unwrap();
         let kept = std::fs::read(there.with_extension("json.damaged")).unwrap();
@@ -739,7 +722,7 @@ mod tests {
         };
         for (i, j) in (0..kinds).flat_map(|i| (0..kinds).map(move |j| (i, j))) {
             let contacts = [known_as(0, i), known_as(1, j)].concat();
-            let known = Saved::default().known(&contacts, false);
+            let known = Saved::default().known(&contacts);
             let sure = |how| match how {
                 0 => 0,
                 2 | 5 => 2,
@@ -783,7 +766,7 @@ mod tests {
                 sure: sure[n],
                 ..Contact::default()
             });
-            let known = Saved::default().known(&contacts, false);
+            let known = Saved::default().known(&contacts);
             let found = Known::called(&known, "Bob");
             assert_eq!(found.len(), count, "{known:?}");
             assert!(count > 1 || found[0].to == ids[0].to_string());

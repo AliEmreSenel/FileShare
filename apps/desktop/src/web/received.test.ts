@@ -197,7 +197,7 @@ test('nothing goes that is being received again', async () => {
   expect([...stored]).toEqual([]);
 });
 
-test('what an identity receives that does not run yet is left alone', async () => {
+test('what is not listed yet is left alone', async () => {
   const [a, b, c, gone] = ['a', 'b', 'c', 'gone'].map((id) => came(id));
   const page = await open();
   const left = async (...listed: TransferSummary[]) => {
@@ -208,13 +208,13 @@ test('what an identity receives that does not run yet is left alone', async () =
     JSON.stringify({ removed, dest_dir: of.dest_dir, finished: [null] });
   records.set('/state/transfers/a', 'its own, and listed');
   records.set('/state/transfers/gone', note(gone, true));
-  records.set('/state/identities/work/state/transfers/b', note(b));
-  records.set('/state/identities/work/state/transfers/c', 'torn');
+  records.set('/state/transfers/b', note(b));
+  records.set('/state/transfers/c', 'torn');
   // Any of them could be c's.
   expect(await left(a)).toBe('abce');
-  records.set('/state/identities/work/state/transfers/c', note(c));
+  records.set('/state/transfers/c', note(c));
   expect(await left(a)).toBe('abc');
-  records.delete('/state/identities/work/state/transfers/b');
+  records.delete('/state/transfers/b');
   expect(await left(a)).toBe('ac');
 });
 

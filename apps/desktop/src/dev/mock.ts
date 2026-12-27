@@ -59,7 +59,7 @@ const data: Record<string, unknown> = {
       files: [file(0, 'song.mp3', 5_000_000)], bytes_total: 5_000_000 }),
   ],
   get_config: {
-    node: { display_name: 'Ali’s iPhone', download_dir: null, max_inflight: 0, keep_partial_on_cancel: false, max_sessions_per_peer: 1, accept_from_contacts: false },
+    node: { display_name: 'Ali’s iPhone', download_dir: null, max_inflight: 0, keep_partial_on_cancel: false, max_sessions_per_peer: 1 },
     transports: { tcp: true, tcp_bind: '', quic: true, quic_bind: '', relay: true, webrtc: true },
     discovery: { lan: true, rendezvous: true, rendezvous_servers: ['wss://fs.myc.li'], mainline: true, kad: false, nostr: true, nostr_relays: [] },
     relay: { serve: 'off' },

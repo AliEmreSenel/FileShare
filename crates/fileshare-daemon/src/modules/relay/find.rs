@@ -50,8 +50,6 @@ pub struct DiscoveredRelay {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_id: Option<PeerId>,
-    #[serde(default)]
-    pub groups: Vec<String>,
     pub access: String,
     pub source: String,
     pub last_seen: u64,
@@ -120,12 +118,10 @@ struct Candidate {
     fallback: Option<String>,
     expected: Option<PeerId>,
     source: &'static str,
-    groups: Vec<String>,
 }
 
-/// Discover candidate relays across Mainline DHT (global + subscribed groups),
-/// Nostr (`kind: 30079`), LAN beacons, and verified contacts' addresses, probe
-/// them with pinning checks, and record results into `status`.
+/// Discover candidate relays across Mainline DHT, Nostr (`kind: 30079`),
+/// LAN beacons, and verified contacts' addresses, probe them with pinning checks, and record results into `status`.
 pub async fn discover_once(
     cfg: &DaemonConfig,
     identity: &Identity,
@@ -192,53 +188,35 @@ fn relays<'a>(
         })
 }
 
-/// BitTorrent's Mainline DHT: all relays, and those of the groups we follow.
+/// BitTorrent's Mainline DHT.
 #[cfg(feature = "discovery-mainline")]
 async fn in_directory(cfg: &DaemonConfig) -> Vec<Candidate> {
-    let directory = directory(cfg);
-    let candidate = |at: std::net::SocketAddr, groups| Candidate {
+    let candidate = |at: std::net::SocketAddr| Candidate {
         url: format!("wss://{at}/v2/ws"),
         fallback: Some(format!("ws://{at}/v2/ws")),
         expected: None,
         source: "dht",
-        groups,
     };
-    let all = directory.find(48, Duration::from_secs(10));
-    let of_groups = cfg.relay.relay_groups.iter().map(|group| {
-        let found = directory.find_group(group, 24, Duration::from_secs(6));
-        async move { (group.clone(), found.await) }
-    });
-    let (all, of_groups) = futures::join!(all, future::join_all(of_groups));
-    // Those of our groups first.
-    let of_groups = of_groups.into_iter().flat_map(|(group, found)| {
-        let candidate = move |at| candidate(at, vec![group.clone()]);
-        found.into_iter().map(candidate)
-    });
-    let all = all.into_iter().map(|at| candidate(at, Vec::new()));
     // One that only reaches this device knows of nothing else.
     let bound = crate::modules::discovery::settings(cfg)
         .mainline
         .bind_address;
     let bound = bound.and_then(|at| at.parse::<std::net::IpAddr>().ok());
     let here = bound.is_some_and(|ip| ip.is_loopback());
-    let found = of_groups.chain(all);
-    found.filter(|c| here || !is_near(&c.url)).collect()
+    let all = directory(cfg).find(48, Duration::from_secs(10)).await;
+    let all = all.into_iter().map(candidate);
+    all.filter(|c| here || !is_near(&c.url)).collect()
 }
 
-/// Announcements on Nostr (`kind: 30079`): all, and those of our groups.
+/// Announcements on Nostr (`kind: 30079`).
 #[cfg(feature = "discovery-nostr")]
 async fn on_nostr(cfg: &DaemonConfig) -> Vec<Candidate> {
     let nostr = crate::modules::discovery::nostr_relays(cfg);
-    let groups = cfg
-        .relay
-        .relay_groups
-        .iter()
-        .map(|g| (Some(g.as_str()), 16));
-    let asked = groups.chain([(None, 32)]).map(|(group, most)| {
-        fileshare_discovery::nostr::query_relay_announcements(&nostr, group, most)
-    });
-    let found = future::join_all(asked).await.into_iter().flatten();
-    found.flat_map(|a| announced(a, "nostr")).collect()
+    let found = fileshare_discovery::nostr::query_relay_announcements(&nostr, 32).await;
+    found
+        .into_iter()
+        .flat_map(|a| announced(a, "nostr"))
+        .collect()
 }
 
 /// Anyone can announce anything: only the host and port count, and those in our
@@ -257,7 +235,6 @@ fn announced(
         fallback: None,
         expected: Some(a.peer),
         source,
-        groups: a.groups.clone(),
     })
 }
 
@@ -271,7 +248,6 @@ fn of_contacts(node: &Node) -> Vec<Candidate> {
         fallback: None,
         expected: t.relay,
         source: "contact",
-        groups: Vec::new(),
     };
     targets.map(candidate).collect()
 }
@@ -282,14 +258,9 @@ async fn probe(c: Candidate) -> Option<(DiscoveredRelay, Limits)> {
     for url in urls.into_iter().flatten() {
         let asked = describe_relay_pinned(&url, c.expected, Duration::from_secs(3)).await;
         let Ok((key, limits)) = asked else { continue };
-        let mut groups = limits.groups.clone();
-        groups.extend(c.groups);
-        let mut once = HashSet::new();
-        groups.retain(|g| once.insert(g.clone()));
         let entry = DiscoveredRelay {
             url,
             peer_id: Some(key),
-            groups,
             access: access_label(limits.relay_access).to_string(),
             source: c.source.to_string(),
             last_seen: now_secs(),
@@ -435,7 +406,7 @@ pub async fn find(
         if too_few(&using, false) && Instant::now() >= search_at {
             let mut found =
                 std::pin::pin!(relays(&cfg, &identity, Some(&node), lan.as_ref(), &status));
-            let passes = super::parse_passes(&cfg.relay.passes, |who| *who == identity.peer_id());
+            let passes = super::parse_passes(&cfg.relay.passes, identity.peer_id());
             while let Some((entry, limits)) = found.next().await {
                 if !too_few(&using, false) {
                     break;
@@ -504,10 +475,7 @@ fn drop_relays(relays: Vec<InUse>, pool: &RelayPool, node: &Node) -> bool {
 fn worth_trying(limits: &Limits, passes: &[SignedRelayPass]) -> bool {
     let now = now_secs();
     let fits = |p: &SignedRelayPass| {
-        let group = p.body.group.as_ref();
-        limits.pass_issuers.contains(&p.body.issuer)
-            && group.is_none_or(|g| limits.groups.contains(g))
-            && now < p.body.not_after
+        limits.pass_issuers.contains(&p.body.issuer) && now < p.body.not_after
     };
     limits.relay_access != RelayAccess::Pass || passes.iter().any(fits)
 }
@@ -528,7 +496,6 @@ mod tests {
             let a = fileshare_discovery::RelayAnnouncement {
                 peer: Identity::generate().peer_id(),
                 urls: vec![url.into()],
-                groups: Vec::new(),
                 access: "open".into(),
                 ts: 0,
                 expires_at: 0,

@@ -357,10 +357,6 @@ impl RendezvousClient {
             .filter(|p| {
                 limits.pass_issuers.contains(&p.body.issuer)
                     && p.body.subject.is_none_or(|s| s == me)
-                    && p.body
-                        .group
-                        .as_ref()
-                        .is_none_or(|g| limits.groups.contains(g))
                     && p.body.relay.is_none_or(|r| r == *server)
                     && p.body.not_after > now
             })
@@ -650,7 +646,7 @@ impl RendezvousClient {
             }
         }
         // Present only the passes this server can check, so a relay learns
-        // nothing about our other groups.
+        // nothing about the others.
         let passes = self.passes_for(&limits, &server_peer);
 
         // 2. Send auth

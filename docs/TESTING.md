@@ -46,7 +46,7 @@ Three tests do random things for a while and say after each what has to be so:
 | --- | --- | --- |
 | `chaos_schedule_fuzz_suite` (`fileshare-netsim`) | One transfer over a bad network | `FILESHARE_NETSIM_SEED=<seed>` |
 | `whatever_happens_to_several_at_once` (`fileshare-core`, `engine/chaos.rs`) | Several transfers among three devices with slow disks, modules, limits and older versions: pausing, restarting, cancelling, losing connections… | `FILESHARE_CHAOS_SEED=<seed>`, `FILESHARE_CHAOS_RUNS=<how many>` |
-| `tests/people.rs` (`fileshare-daemon`) | Three whole services with two identities each: adding, blocking, removing, sending, restarting… | the same two |
+| `tests/people.rs` (`fileshare-daemon`) | Three whole services: adding, blocking, removing, sending, restarting… | the same two |
 
 ## Simulator Architecture
 

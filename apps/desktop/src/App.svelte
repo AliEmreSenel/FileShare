@@ -491,23 +491,23 @@
     }
   }
 
-  async function send(to: Person, paths: string[], message: string | null, fromId?: string | null, picked?: string[] | null) {
+  async function send(to: Person, paths: string[], message: string | null, picked?: string[] | null) {
     const going = {};
     if (sheet?.kind === 'send') sheet.going = going;
     try {
       if (to.module) {
-        await api.sendFiles(to.module.to, paths, null, null, picked);
+        await api.sendFiles(to.module.to, paths, null, picked);
       } else if (to.group) {
         const told = newIn(to.group).map((p) => p.to);
         if (told.length > 0) await api.groupsSeen(to.group.to, told);
-        const left = await api.sendFiles(to.group.to, paths, message, null, picked);
+        const left = await api.sendFiles(to.group.to, paths, message, picked);
         if (left) notify('error', left);
       } else if (to.kind === 'nearby' && to.record) {
         await api.addPeer(to.record.peer, to.record.addresses, to.record.name);
-        await api.sendFiles(to.record.peer, paths, message, fromId, picked);
+        await api.sendFiles(to.record.peer, paths, message, picked);
         await loadPeers();
       } else if (to.peer) {
-        await api.sendFiles(to.peer.peer ?? to.peer.handle ?? '', paths, message, fromId, picked);
+        await api.sendFiles(to.peer.peer ?? to.peer.handle ?? '', paths, message, picked);
       }
     } catch (e) {
       notify('error', `Could not send: ${String(e)}`);
@@ -597,9 +597,7 @@
     await Promise.all([loadTransfers().catch(() => {}), loadGroups()]);
     // What's sent to a group has one notification.
     const offer = held.get(id) ?? held.all.find((t) => t.shared?.id === id);
-    // Two of one's own identities may have been asked.
-    const all = groups.filter((g) => `${g.to}/`.startsWith(`group://${id}/`));
-    const to = (all.find((g) => g.asks) ?? all[0])?.to;
+    const to = groups.find((g) => g.to === `group://${id}`)?.to;
     if (!offer && !to) return;
     // The list has it.
     if (unfinished()) return;

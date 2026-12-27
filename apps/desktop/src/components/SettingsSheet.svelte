@@ -12,7 +12,6 @@
   import type {
     AppConfig,
     GuiStatus,
-    IdentityInfo,
     PeerEntry,
     QrPayload,
   } from '../lib/types';
@@ -30,11 +29,7 @@
   let known = name;
   $: [name, known] = follow(name, known, status?.name ?? '');
   let qr: QrPayload | null = null;
-  let identities: IdentityInfo[] = [];
-  let newIdentityLabel = '';
   let blocked: PeerEntry[] = [];
-  /** The identity waiting for "Delete" to be confirmed. */
-  let deleting: string | null = null;
 
   async function refreshBlocked() {
     blocked = (await api.listPeers().catch(() => [])).filter((p) => p.blocked && p.peer);
@@ -47,11 +42,6 @@
     } catch (e) {
       onNotify('error', String(e));
     }
-  }
-
-  async function refreshIdentities() {
-    const res = await api.identitiesList().catch(() => null);
-    identities = res?.identities ?? [];
   }
 
   let notifies: MayNotify = 'yes';
@@ -67,7 +57,7 @@
       onNotify('error', `Couldn't load all settings: ${String(e)}`);
       return null;
     });
-    await Promise.all([refreshIdentities(), refreshBlocked()]);
+    await refreshBlocked();
   });
 
   /** How often something couldn't be changed: what's shown starts over then, as
@@ -121,44 +111,6 @@
     restarting = false;
   }
 
-  let busy = false;
-
-  async function createIdentity(e: SubmitEvent) {
-    e.preventDefault();
-    const label = newIdentityLabel.trim();
-    if (!label) return;
-    busy = true;
-    try {
-      await api.identitiesCreate(label);
-      newIdentityLabel = '';
-      await refreshIdentities();
-      onNotify('success', `Created identity "${label}".`);
-    } catch (err) {
-      onNotify('error', String(err));
-    } finally {
-      busy = false;
-    }
-  }
-
-  async function setDefaultIdentity(slug: string) {
-    try {
-      await api.identitiesSetDefault(slug);
-      await Promise.all([refreshIdentities(), onStatusChanged()]);
-    } catch (e) {
-      onNotify('error', String(e));
-    }
-  }
-
-  async function deleteIdentity(slug: string) {
-    deleting = null;
-    try {
-      await api.identitiesDelete(slug);
-      await refreshIdentities();
-    } catch (e) {
-      onNotify('error', String(e));
-    }
-  }
-
   $: switches = cfg?.discovery && cfg?.transports ? waysToConnect($modules, cfg) : [];
 </script>
 
@@ -194,43 +146,6 @@
     </div>
   {/if}
 
-  {#if identities.length > 0}
-    <h3 class="group-title">Identities ({identities.length})</h3>
-    <div class="group">
-      {#each identities as id (id.slug)}
-        {#if deleting === id.slug}
-          <div class="cell confirm">
-            <span class="cell-main">
-              <span class="cell-title">Delete {id.label}?</span>
-              <span class="cell-sub">Its key is erased for good. Contacts who know you as {id.label} can't reach you as it again.</span>
-            </span>
-            <button type="button" class="btn" onclick={() => (deleting = null)}>Keep</button>
-            <button type="button" class="btn danger" onclick={() => deleteIdentity(id.slug)}>Delete</button>
-          </div>
-        {:else}
-          <div class="cell">
-            <span class="cell-main">
-              <span class="cell-title">{id.label} {id.is_default ? '· Default' : ''}</span>
-              <span class="cell-sub mono">{id.slug} · {id.fingerprint}</span>
-            </span>
-            {#if !id.is_default}
-              <button type="button" class="btn plain" onclick={() => setDefaultIdentity(id.slug)}>
-                Default
-              </button>
-              <button type="button" class="btn plain" onclick={() => (deleting = id.slug)}>
-                Delete
-              </button>
-            {/if}
-          </div>
-        {/if}
-      {/each}
-      <form class="cell form" onsubmit={createIdentity}>
-        <input class="input" placeholder="New identity name (e.g. Work)" bind:value={newIdentityLabel} />
-        <button type="submit" class="btn" disabled={busy || !newIdentityLabel.trim()}>Add</button>
-      </form>
-    </div>
-  {/if}
-
   {#key refused}
   <h3 class="group-title">This device</h3>
   <div class="group">
@@ -262,18 +177,6 @@
             checked={cfg.relay.serve !== 'off'}
             onchange={(e) => set('relay.serve', e.currentTarget.checked ? 'auto' : 'off')}
           />
-          <span></span>
-        </span>
-      </label>
-    {/if}
-    {#if cfg?.node?.accept_from_contacts !== undefined}
-      <label class="cell">
-        <span class="cell-main">
-          <span class="cell-title">Accept files from contacts</span>
-          <span class="cell-sub">Without asking: from devices you've verified, and from contacts of modules that receive files. You can leave someone out on their page.</span>
-        </span>
-        <span class="switch">
-          <input type="checkbox" checked={cfg.node.accept_from_contacts} onchange={(e) => set('node.accept_from_contacts', e.currentTarget.checked)} />
           <span></span>
         </span>
       </label>
@@ -363,7 +266,7 @@
         <label class="cell">
           <span class="cell-main">
             <span class="cell-title">{title}</span>
-            <span class="cell-sub">For everything, across all devices and identities</span>
+            <span class="cell-sub">For everything, across all devices</span>
           </span>
           <select class="input" style="width:auto" value={cur ? String(cur) : ''} onchange={(e) => setLimit(key as 'node.upload_limit', e.currentTarget.value)}>
             <option value="">No limit</option>
@@ -510,18 +413,6 @@
     border-radius: 12px;
     background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--bg);
     font-size: 14px;
-  }
-
-  .confirm {
-    flex-wrap: wrap;
-  }
-
-  .form {
-    gap: 8px;
-  }
-
-  .form .input {
-    flex: 1;
   }
 
   .column {

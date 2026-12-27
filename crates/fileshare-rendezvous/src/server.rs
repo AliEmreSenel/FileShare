@@ -172,8 +172,6 @@ pub struct RelayPolicy {
     pub require: RelayRequire,
     /// Issuers whose passes are accepted (with [`RelayAccess::Pass`]).
     pub trusted_issuers: Vec<PeerId>,
-    /// Operator group tags advertised by this relay.
-    pub groups: Vec<String>,
     /// Relay bandwidth across all peers, bytes/s. 0 = unlimited.
     pub global_bytes_per_sec: u64,
     /// Relay channels across all peers. 0 = unlimited.
@@ -212,7 +210,7 @@ pub struct PeerLimits {
 
 /// TOML/JSON form of [`RelayPolicy`] plus the session caps, shared by the
 /// server and by daemons acting as peer relays.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RelayPolicyConfig {
     pub access: RelayAccess,
@@ -220,8 +218,9 @@ pub struct RelayPolicyConfig {
     pub require: String,
     /// Peer ids whose passes are accepted. `"self"` is the hub's own key.
     pub trusted_issuers: Vec<String>,
-    /// Operator group tags advertised by this relay (optional).
-    pub groups: Vec<String>,
+    /// Of older versions.
+    #[serde(skip_serializing)]
+    pub groups: serde::de::IgnoredAny,
     pub global_bytes_per_sec: u64,
     pub max_total_channels: usize,
     pub daily_bytes_per_peer: u64,
@@ -235,7 +234,7 @@ impl Default for RelayPolicyConfig {
             access: RelayAccess::Open,
             require: "either".into(),
             trusted_issuers: Vec::new(),
-            groups: Vec::new(),
+            groups: serde::de::IgnoredAny,
             global_bytes_per_sec: 0,
             max_total_channels: 0,
             daily_bytes_per_peer: 0,
@@ -297,19 +296,10 @@ impl RelayPolicyConfig {
         if self.access == RelayAccess::Pass && self.trusted_issuers.is_empty() {
             return Err("relay access \"pass\" needs at least one trusted issuer".into());
         }
-        let mut groups: Vec<String> = self
-            .groups
-            .iter()
-            .map(|g| g.trim().to_string())
-            .filter(|g| !g.is_empty() && g.len() <= crate::pass::MAX_GROUP_LEN)
-            .collect();
-        groups.sort();
-        groups.dedup();
         Ok(RelayPolicy {
             access: self.access,
             require,
             trusted_issuers,
-            groups,
             global_bytes_per_sec: self.global_bytes_per_sec,
             max_total_channels: self.max_total_channels,
             daily_bytes_per_peer: self.daily_bytes_per_peer,
@@ -964,10 +954,7 @@ impl Hub {
             let me = self.identity.peer_id();
             let best = passes
                 .iter()
-                .filter(|p| {
-                    p.verify_for_groups(peer, &me, &policy.trusted_issuers, &policy.groups, now)
-                        .is_ok()
-                })
+                .filter(|p| p.verify(peer, &me, &policy.trusted_issuers, now).is_ok())
                 .max_by_key(|p| p.body.not_after);
             if let Some(p) = best {
                 g.authorized = true;
@@ -1091,7 +1078,6 @@ impl Hub {
         } else {
             Vec::new()
         };
-        l.groups = self.config.relay.groups.clone();
         l
     }
 

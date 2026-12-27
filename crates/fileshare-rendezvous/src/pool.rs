@@ -104,7 +104,6 @@ struct RelayHealth {
     ewma_rtt_ms: Option<f64>,
     consecutive_failures: u32,
     quarantined_until: Option<Instant>,
-    starred: bool,
 }
 
 impl RelayHealth {
@@ -116,12 +115,11 @@ impl RelayHealth {
         if self.is_quarantined(now) {
             return -10_000;
         }
-        let starred_bonus = if self.starred { 500 } else { 0 };
         let quic_bonus = if scheme == "relay+quic" { 200 } else { 0 };
         let rtt_penalty = self.ewma_rtt_ms.unwrap_or(100.0).clamp(0.0, 2000.0) as i32;
         let fail_penalty = (self.consecutive_failures.min(40) as i32) * 250;
         let disconn_penalty = if known_disconnected { 300 } else { 0 };
-        1000 + starred_bonus + quic_bonus - rtt_penalty - fail_penalty - disconn_penalty
+        1000 + quic_bonus - rtt_penalty - fail_penalty - disconn_penalty
     }
 
     fn record_outcome(&mut self, ok: bool, rtt: Option<Duration>, now: Instant) {
@@ -155,7 +153,6 @@ pub struct RelayHealthSnapshot {
     pub ewma_rtt_ms: Option<u32>,
     pub consecutive_failures: u32,
     pub quarantined: bool,
-    pub starred: bool,
     pub priority: i32,
 }
 
@@ -270,7 +267,7 @@ impl RelayPool {
                 // Anyone can name any number of relays.
                 let used = |host: &String| book.all().iter().any(|e| e.host == *host);
                 let mut health = pool.health.lock().unwrap();
-                health.retain(|host, h| h.starred || used(host));
+                health.retain(|host, _| used(host));
                 if !more {
                     pool.sweeping.store(false, Ordering::Release);
                     return;
@@ -347,14 +344,6 @@ impl RelayPool {
         own.to_address()
     }
 
-    /// Mark or unmark a relay as starred (preferred).
-    pub fn set_starred(&self, url: &str, starred: bool) -> Result<()> {
-        let key = health_key(url)?;
-        let mut h = self.inner.health.lock().unwrap();
-        h.entry(key).or_default().starred = starred;
-        Ok(())
-    }
-
     /// Snapshot of tracked relay health scores sorted best-first.
     pub fn health_snapshot(&self) -> Vec<RelayHealthSnapshot> {
         let now = Instant::now();
@@ -378,7 +367,6 @@ impl RelayPool {
                 ewma_rtt_ms: rtt.map(|v| v.round().clamp(0.0, u32::MAX as f64) as u32),
                 consecutive_failures: h.consecutive_failures,
                 quarantined: h.is_quarantined(now),
-                starred: h.starred,
                 priority: h.priority_for(scheme, up == Some(false), now),
             }
         };
@@ -418,24 +406,6 @@ impl RelayPool {
         let health = health.entry(key.to_string()).or_default();
         health.record_outcome(ok, rtt, Instant::now());
     }
-}
-
-fn health_key(url_or_key: &str) -> Result<String> {
-    if url_or_key.starts_with("relay+") {
-        if let Ok(a) = Address::new(url_or_key) {
-            if let Ok(t) = RelayTarget::parse(&a) {
-                return Ok(t.key());
-            }
-        }
-        let (scheme, rest) = url_or_key
-            .split_once("://")
-            .ok_or_else(|| Error::malformed("bad relay key"))?;
-        let auth = rest.split('/').next().unwrap_or("");
-        if !auth.is_empty() {
-            return Ok(format!("{scheme}://{auth}"));
-        }
-    }
-    url_key(url_or_key)
 }
 
 /// Read a relay's challenge without authenticating: its key and limits
@@ -716,7 +686,7 @@ mod tests {
     }
 
     #[test]
-    fn health_scoring_quarantine_and_starring() {
+    fn health_scoring_and_quarantine() {
         let id = Identity::generate();
         let peer = Identity::generate().peer_id();
         let pool = RelayPool::new(id, ClientConfig::new("ws://127.0.0.1:1/v2/ws"));
@@ -726,8 +696,7 @@ mod tests {
         let ws = "relay+wss://a.example";
         assert!(pool.address_priority(&addr_quic) > pool.address_priority(&addr_ws));
         pool.note(ws, true, Some(Duration::from_millis(20)));
-        pool.set_starred("wss://a.example/v2/ws", true).unwrap();
-        assert!(pool.address_priority(&addr_ws) > pool.address_priority(&addr_quic));
+        assert_eq!(pool.address_priority(&addr_ws), 980);
 
         pool.note(ws, false, None);
         assert!(pool.address_priority(&addr_ws) > 0);
@@ -735,6 +704,6 @@ mod tests {
         assert_eq!(pool.address_priority(&addr_ws), -10_000);
 
         pool.note(ws, true, Some(Duration::from_millis(15)));
-        assert!(pool.address_priority(&addr_ws) > 1000);
+        assert!(pool.address_priority(&addr_ws) > 900);
     }
 }

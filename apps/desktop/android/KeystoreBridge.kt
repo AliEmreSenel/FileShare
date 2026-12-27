@@ -86,16 +86,6 @@ object KeystoreBridge {
         }
     }
 
-    @JvmStatic
-    fun deleteSeed(context: Context, slug: String) {
-        try {
-            wrappedFile(context, slug).delete()
-            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            ks.deleteEntry("$KEY_ALIAS_PREFIX$slug")
-        } catch (_: Throwable) {
-        }
-    }
-
     private fun wrappedFile(context: Context, slug: String): File {
         val safe = slug.replace(Regex("[^a-zA-Z0-9._-]"), "_")
         return File(context.noBackupFilesDir, "fileshare-keystore/$safe.wrapped")

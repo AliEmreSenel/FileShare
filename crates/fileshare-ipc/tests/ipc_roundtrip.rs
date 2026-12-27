@@ -220,7 +220,6 @@ async fn full_transfer_and_methods_over_ipc() {
         verified: Some(true),
         auto_accept: Some(false),
         dest_dir: None,
-        preferred_identity: None,
         limits: None,
         asks: None,
     })
@@ -535,7 +534,6 @@ async fn transfer_controls_over_ipc() {
         verified: None,
         auto_accept: None,
         dest_dir: None,
-        preferred_identity: None,
         limits: Some(RateLimits {
             upload: Some(64_000),
             download: None,

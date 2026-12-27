@@ -782,41 +782,19 @@ async fn probe_dials_back_to_the_callers_own_address() {
     assert!(c.probe(0).await.is_err());
 }
 
+/// Anyone has a common pass, if they have it.
 #[tokio::test]
-async fn v2_common_and_group_passes_enforce_groups_on_hub() {
+async fn a_common_pass_lets_anyone_in() {
     let issuer = Identity::generate();
-    let alice = Identity::generate();
-    let bob = Identity::generate();
-
     let mut cfg = HubConfig::default();
     cfg.relay.access = RelayAccess::Pass;
     cfg.relay.trusted_issuers = vec![issuer.peer_id()];
-    cfg.relay.groups = vec!["crew".into()];
     let srv = Server::start(cfg).await;
-
-    // A common group pass for "crew" authorizes any peer on this relay.
-    let crew_pass = RelayPassBody::new_v2(
-        issuer.peer_id(),
-        None,
-        Some("crew".into()),
-        now_secs(),
-        3600,
-    )
-    .sign(&issuer)
-    .unwrap();
-    let other_group_pass = RelayPassBody::new_v2(
-        issuer.peer_id(),
-        None,
-        Some("other".into()),
-        now_secs(),
-        3600,
-    )
-    .sign(&issuer)
-    .unwrap();
-
-    let c_alice = srv.client(&alice, vec![crew_pass]).await;
-    assert!(c_alice.relay_usage().await.unwrap().authorized);
-
-    let c_bob = srv.client(&bob, vec![other_group_pass]).await;
-    assert!(!c_bob.relay_usage().await.unwrap().authorized);
+    let pass = RelayPassBody::new(issuer.peer_id(), None, now_secs(), 3600);
+    let pass = pass.sign(&issuer).unwrap();
+    for passes in [vec![pass], Vec::new()] {
+        let has = !passes.is_empty();
+        let c = srv.client(&Identity::generate(), passes).await;
+        assert_eq!(c.relay_usage().await.unwrap().authorized, has);
+    }
 }

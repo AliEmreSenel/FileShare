@@ -242,22 +242,9 @@ pub struct CodePairState {
 #[derive(Clone, Debug, Default)]
 pub struct RelaysModalState {
     pub relays: Vec<serde_json::Value>,
-    pub groups: Vec<String>,
     pub cursor: usize,
     pub loading: bool,
     pub status_line: Option<String>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct IdentitiesModalState {
-    pub identities: Vec<serde_json::Value>,
-    pub default_slug: String,
-    pub cursor: usize,
-    pub creating: bool,
-    pub input: String,
-    pub status_line: Option<String>,
-    /// The one that `y` deletes.
-    pub deleting: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -266,7 +253,6 @@ pub enum Modal {
     Send(SendFlowState),
     CodePair(CodePairState),
     Relays(RelaysModalState),
-    Identities(IdentitiesModalState),
     Help,
 }
 
@@ -350,20 +336,6 @@ pub enum Action {
     LoadMyQr,
     LoadRelays,
     DiscoverRelays,
-    StarRelay {
-        url: String,
-        starred: bool,
-    },
-    LoadIdentities,
-    CreateIdentity {
-        label: String,
-    },
-    SetDefaultIdentity {
-        slug: String,
-    },
-    DeleteIdentity {
-        slug: String,
-    },
 }
 
 pub struct App {
@@ -643,13 +615,6 @@ impl App {
                     ..Default::default()
                 }));
                 Action::LoadRelays
-            }
-            KeyCode::Char('I') => {
-                self.modal = Some(Modal::Identities(IdentitiesModalState {
-                    status_line: Some("Loading identities...".into()),
-                    ..Default::default()
-                }));
-                Action::LoadIdentities
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 match self.focus {
@@ -980,20 +945,6 @@ impl App {
                             r.cursor = (r.cursor + 1).min(r.relays.len() - 1);
                         }
                     }
-                    KeyCode::Char('s') => {
-                        if let Some(item) = r.relays.get(r.cursor) {
-                            if let Some(url) = item["url"].as_str() {
-                                let url = url.to_string();
-                                let starred = item["starred"].as_bool().unwrap_or(false);
-                                r.loading = true;
-                                self.modal = Some(Modal::Relays(r));
-                                return Action::StarRelay {
-                                    url,
-                                    starred: !starred,
-                                };
-                            }
-                        }
-                    }
                     KeyCode::Char('d') => {
                         r.loading = true;
                         r.status_line = Some("Discovering relays...".into());
@@ -1008,79 +959,6 @@ impl App {
                     _ => {}
                 }
                 self.modal = Some(Modal::Relays(r));
-                Action::None
-            }
-            Modal::Identities(mut id_state) => {
-                if id_state.creating {
-                    match key.code {
-                        KeyCode::Esc => {
-                            id_state.creating = false;
-                            id_state.input.clear();
-                        }
-                        KeyCode::Backspace => {
-                            id_state.input.pop();
-                        }
-                        KeyCode::Enter => {
-                            let label = id_state.input.trim().to_string();
-                            id_state.creating = false;
-                            id_state.input.clear();
-                            if !label.is_empty() {
-                                self.modal = Some(Modal::Identities(id_state));
-                                return Action::CreateIdentity { label };
-                            }
-                        }
-                        KeyCode::Char(ch) => id_state.input.push(ch),
-                        _ => {}
-                    }
-                    self.modal = Some(Modal::Identities(id_state));
-                    return Action::None;
-                }
-                if let Some(slug) = id_state.deleting.take() {
-                    id_state.status_line = None;
-                    self.modal = Some(Modal::Identities(id_state));
-                    return match key.code {
-                        KeyCode::Char('y') => Action::DeleteIdentity { slug },
-                        _ => Action::None,
-                    };
-                }
-                match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => return Action::None,
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        id_state.cursor = id_state.cursor.saturating_sub(1);
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        if !id_state.identities.is_empty() {
-                            id_state.cursor =
-                                (id_state.cursor + 1).min(id_state.identities.len() - 1);
-                        }
-                    }
-                    KeyCode::Char('c') => {
-                        id_state.creating = true;
-                        id_state.input.clear();
-                    }
-                    KeyCode::Char('d') => {
-                        if let Some(item) = id_state.identities.get(id_state.cursor) {
-                            if let Some(slug) = item["slug"].as_str() {
-                                let slug = slug.to_string();
-                                self.modal = Some(Modal::Identities(id_state));
-                                return Action::SetDefaultIdentity { slug };
-                            }
-                        }
-                    }
-                    KeyCode::Char('x') => {
-                        if let Some(item) = id_state.identities.get(id_state.cursor) {
-                            if let Some(slug) = item["slug"].as_str() {
-                                let label = item["label"].as_str().unwrap_or(slug);
-                                id_state.status_line = Some(format!(
-                                    "Delete {label}? Its key is erased for good. [y]: yes, any other key: no"
-                                ));
-                                id_state.deleting = Some(slug.to_string());
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                self.modal = Some(Modal::Identities(id_state));
                 Action::None
             }
         }

@@ -201,16 +201,10 @@ pub fn build_relay_event(
     if ann.peer != identity.peer_id() {
         return Err(Error::Auth("relay event identity mismatch".into()));
     }
-    let mut tags = vec![
+    let tags = vec![
         vec!["d".to_string(), format!("fileshare-relay:{}", ann.peer)],
         vec!["t".to_string(), "fileshare-relay".to_string()],
     ];
-    for g in &ann.groups {
-        tags.push(vec![
-            "t".to_string(),
-            format!("fileshare-relay-group:{}", g.trim()),
-        ]);
-    }
     sign_nostr_event(
         identity,
         RELAY_ANNOUNCE_NOSTR_KIND,
@@ -544,13 +538,8 @@ pub async fn publish_relay_announcement(
     }
 }
 
-/// Query Nostr relays (`kind: 30079`) for relay announcements, optionally
-/// filtered by an operator group.
-pub async fn query_relay_announcements(
-    relays: &[String],
-    group: Option<&str>,
-    limit: usize,
-) -> Vec<RelayAnnouncement> {
+/// Query Nostr relays (`kind: 30079`) for relay announcements.
+pub async fn query_relay_announcements(relays: &[String], limit: usize) -> Vec<RelayAnnouncement> {
     if relays.is_empty() {
         return Vec::new();
     }
@@ -558,10 +547,6 @@ pub async fn query_relay_announcements(
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
-    let tag = match group {
-        Some(g) => format!("fileshare-relay-group:{}", g.trim()),
-        None => "fileshare-relay".to_string(),
-    };
     let now = now_secs();
     let take = |event: &NostrEvent| {
         let found = verify_and_extract_relay_announcement(event, None, now);
@@ -569,7 +554,11 @@ pub async fn query_relay_announcements(
     };
     let within = (Duration::from_secs(4), Duration::from_secs(4));
     let futs = relays.iter().map(|url| {
-        let what = (RELAY_ANNOUNCE_NOSTR_KIND, "t", tag.clone());
+        let what = (
+            RELAY_ANNOUNCE_NOSTR_KIND,
+            "t",
+            "fileshare-relay".to_string(),
+        );
         async move { ask_server(url, what, limit, within, take).await }
     });
     let mut seen: std::collections::HashMap<PeerId, RelayAnnouncement> =
@@ -696,7 +685,6 @@ mod tests {
         let ann = RelayAnnouncement {
             peer: relay.peer_id(),
             urls: vec!["wss://relay.example:7480/v2/ws".into()],
-            groups: vec!["crew".into()],
             access: "pass".into(),
             ts: now,
             expires_at: now + 3600,
@@ -704,10 +692,6 @@ mod tests {
         let signed = ann.sign(&relay).unwrap();
         let ev = build_relay_event(&relay, &signed, now).unwrap();
         assert_eq!(ev.kind, RELAY_ANNOUNCE_NOSTR_KIND);
-        assert!(ev
-            .tags
-            .iter()
-            .any(|t| t == &vec!["t".to_string(), "fileshare-relay-group:crew".to_string()]));
 
         let (got_signed, got_ann) =
             verify_and_extract_relay_announcement(&ev, Some(&relay.peer_id()), now).unwrap();

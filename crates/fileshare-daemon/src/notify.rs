@@ -11,7 +11,6 @@ use fileshare_core::{
     manifest::TransferId,
     store::Status,
     wire::Role,
-    PeerId,
 };
 use fileshare_ipc::Group;
 use std::{
@@ -213,7 +212,7 @@ pub struct News {
     sent: Groups,
     begun: bool,
     /// Groups the user was asked about, and as whom, once that's known.
-    asked: Option<HashSet<(TransferId, PeerId)>>,
+    asked: Option<HashSet<TransferId>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -282,14 +281,13 @@ impl News {
     /// which they no longer are.
     pub fn asked<'a>(&mut self, all: &'a [Group]) -> (Vec<&'a Group>, Vec<TransferId>) {
         let asks = all.iter().filter(|g| g.asks);
-        let asks: HashMap<_, _> = asks.filter_map(|g| Some(((g.id()?, g.me), g))).collect();
+        let asks: HashMap<_, _> = asks.filter_map(|g| Some((g.id()?, g))).collect();
         let now: HashSet<_> = asks.keys().copied().collect();
         let Some(was) = self.asked.replace(now) else {
             return Default::default();
         };
-        let new = asks.iter().filter(|(which, _)| !was.contains(which));
-        let ids: HashSet<_> = asks.keys().map(|(id, _)| *id).collect();
-        let over = was.iter().map(|(id, _)| *id).filter(|id| !ids.contains(id));
+        let new = asks.iter().filter(|(id, _)| !was.contains(id));
+        let over = was.iter().copied().filter(|id| !asks.contains_key(id));
         (new.map(|(_, g)| *g).collect(), over.collect())
     }
 
@@ -1412,31 +1410,28 @@ mod tests {
         assert_eq!(said(Role::Sender, here), None);
     }
 
-    /// The user is told once that they're asked, by whichever address, and it's
-    /// known when they no longer are.
+    /// The user is told once that they're asked, and it's known when they no
+    /// longer are.
     #[test]
     fn whoever_is_asked_into_a_group_is_told_once() {
-        let id = TransferId([5; 16]);
-        let group = |n: u8, to: String| Group {
-            to,
+        let ids = [5, 6].map(|n| TransferId([n; 16]));
+        let [one, other] = ids.map(|id| Group {
+            to: format!("group://{id}"),
             name: "Film".into(),
-            me: PeerId([n; 32]),
             owner: None,
             asks: true,
             people: Vec::new(),
-        };
-        let one = |n| group(n, format!("group://{id}/{n}"));
-        let alone = [group(1, format!("group://{id}"))];
+        });
         let mut news = News::default();
         let mut asked = |all: &[Group]| {
             let (new, over) = news.asked(all);
-            (new.iter().map(|g| g.me).collect::<Vec<_>>(), over)
+            (new.iter().filter_map(|g| g.id()).collect::<Vec<_>>(), over)
         };
         assert_eq!(asked(&[]), (vec![], vec![]));
-        assert_eq!(asked(&alone), (vec![PeerId([1; 32])], vec![]));
-        assert_eq!(asked(&[one(1), one(2)]), (vec![PeerId([2; 32])], vec![]));
-        assert_eq!(asked(&alone), (vec![], vec![]));
-        assert_eq!(asked(&[]), (vec![], vec![id]));
+        assert_eq!(asked(std::slice::from_ref(&one)), (vec![ids[0]], vec![]));
+        assert_eq!(asked(&[one.clone(), other]), (vec![ids[1]], vec![]));
+        assert_eq!(asked(&[one]), (vec![], vec![ids[1]]));
+        assert_eq!(asked(&[]), (vec![], vec![ids[0]]));
     }
 
     /// Nothing is told of what was so when the app started, and all of what

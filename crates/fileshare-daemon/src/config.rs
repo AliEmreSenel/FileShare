@@ -1,6 +1,5 @@
 //! Daemon TOML configuration and `config.get` / `config.set` IPC handler.
 
-use crate::identities::IdentityManager;
 use fileshare_core::{
     engine::{
         change::{Zstd, ZSTD},
@@ -77,10 +76,6 @@ pub struct RelaySection {
     /// network, among those of verified contacts, and with `discovery.nostr`
     /// on Nostr. That needs no rendezvous server.
     pub find_relays: bool,
-    /// Preferred relay URLs or keys (`relay.star`).
-    pub starred_relays: Vec<String>,
-    /// Operator relay group names to subscribe to when discovering relays.
-    pub relay_groups: Vec<String>,
     /// Most relays to use from the directory.
     pub max_relays: usize,
     /// Serve as a relay for other peers: "off", "auto" (only when a server or
@@ -124,8 +119,6 @@ impl Default for RelaySection {
             passes: Vec::new(),
             use_relays: Vec::new(),
             find_relays: false,
-            starred_relays: Vec::new(),
-            relay_groups: Vec::new(),
             max_relays: 2,
             serve: RelayServe::Off,
             listen: std::net::SocketAddr::from(([0, 0, 0, 0], 7480)),
@@ -153,15 +146,12 @@ pub struct NodeSection {
     pub compress: bool,
     pub dedup: bool,
     /// App-wide speed limits in bytes per second (all devices, all
-    /// transfers, all identities); unset means unlimited.
+    /// transfers); unset means unlimited.
     pub upload_limit: Option<u64>,
     pub download_limit: Option<u64>,
     /// Hold transfers while the network is metered (mobile data, a
     /// phone's hotspot); each transfer can still be allowed to continue.
     pub pause_on_metered: bool,
-    /// Accept what contacts send without asking, except from those with whom
-    /// that's switched off. Of FileShare's own contacts only verified ones.
-    pub accept_from_contacts: bool,
     /// Whether the network counts as metered: "auto" (ask the system),
     /// "always" or "never".
     pub metered: crate::metered::MeteredMode,
@@ -189,7 +179,6 @@ impl Default for NodeSection {
             upload_limit: None,
             download_limit: None,
             pause_on_metered: true,
-            accept_from_contacts: false,
             metered: crate::metered::MeteredMode::Auto,
             notify_offers: true,
             notify_transfers: true,
@@ -470,7 +459,6 @@ pub struct DaemonConfigHandler {
     began: serde_json::Value,
     path: Option<PathBuf>,
     node: Option<fileshare_core::engine::Node>,
-    others: Option<Arc<IdentityManager>>,
 }
 
 impl DaemonConfigHandler {
@@ -481,20 +469,12 @@ impl DaemonConfigHandler {
             began,
             path,
             node: None,
-            others: None,
         }
     }
 
-    /// Apply settings that can change while running to this node (and so
-    /// to every node sharing its policy).
+    /// Apply settings that can change while running to this node.
     pub fn with_node(mut self, node: fileshare_core::engine::Node) -> Self {
         self.node = Some(node);
-        self
-    }
-
-    /// Settings are for all identities.
-    pub fn with_others(mut self, others: Arc<IdentityManager>) -> Self {
-        self.others = Some(others);
         self
     }
 }
@@ -513,7 +493,6 @@ fn from_the_start(cfg: &DaemonConfig) -> serde_json::Value {
                 "upload_limit",
                 "download_limit",
                 "pause_on_metered",
-                "accept_from_contacts",
                 "metered",
                 "notify_offers",
                 "notify_transfers",
@@ -522,8 +501,7 @@ fn from_the_start(cfg: &DaemonConfig) -> serde_json::Value {
         ("bluetooth", &["receive"]),
         ("discovery", &["bluetooth"]),
         ("modules", &["update"]),
-        ("relay", &["use_relays", "passes", "starred_relays"]),
-        ("relay", &["relay_groups"]),
+        ("relay", &["use_relays", "passes"]),
     ] {
         let section = all.get_mut(section).and_then(|s| s.as_object_mut());
         let section = section.expect("a section of the settings");
@@ -636,15 +614,11 @@ impl ConfigHandler for DaemonConfigHandler {
         if let Some(node) = &self.node {
             apply_live(&updated, node);
         }
-        if let Some(others) = &self.others {
-            others.apply_settings();
-        }
         Ok(serde_json::to_value(updated)?)
     }
 
     fn outstanding(&self) -> bool {
         from_the_start(&self.cfg.read().unwrap()) != self.began
-            || self.others.as_ref().is_some_and(|o| o.another_default())
     }
 }
 
@@ -798,7 +772,6 @@ mod tests {
         let limits = node.rate_limits();
         assert_eq!((limits.upload, limits.download), (Some(5000), Some(6000)));
         set("discovery.bluetooth", false.into());
-        set("node.accept_from_contacts", true.into());
         assert!(!handler.outstanding());
     }
 

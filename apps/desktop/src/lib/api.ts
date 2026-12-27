@@ -12,9 +12,7 @@ import type {
   CodeWithQr,
   Group,
   GuiStatus,
-  IdentitiesListResponse,
   FilePriority,
-  IdentityInfo,
   Known,
   PeerEntry,
   RateLimits,
@@ -42,12 +40,11 @@ export const api = {
   transferMap: (id: string) => call<TransferMap>('transfer_map', { id }),
   /** `modules` are those that may change what's sent; `null` for the ones that always do.
    * Returns who of a group isn't sent it, and why. */
-  sendFiles: (to: string, paths: string[], message?: string | null, fromIdentity?: string | null, modules?: string[] | null) =>
+  sendFiles: (to: string, paths: string[], message?: string | null, modules?: string[] | null) =>
     call<string | null>('send_files', {
       to,
       paths,
       message: message ?? null,
-      fromIdentity: fromIdentity ?? null,
       modules: modules ?? null,
     }),
   acceptTransfer: (id: string, files: number[] | null, destDir: string | null) =>
@@ -75,7 +72,6 @@ export const api = {
     verified?: boolean | null;
     auto_accept?: boolean | null;
     dest_dir?: string | null;
-    preferred_identity?: string | null;
     limits?: RateLimits | null;
   }) => call<void>('update_peer', { input }),
   addPeer: (peer: string, addresses: string[], name?: string | null) =>
@@ -151,31 +147,18 @@ export const api = {
     callExt<null>('module.act', { id, action, ...how }),
   relayList: () => callExt<RelayListResponse>('relay.list'),
   relayDiscover: () => callExt<{ discovered: RelayInfo[] }>('relay.discover'),
-  relayStar: (url: string, starred: boolean) =>
-    callExt<{ url: string; starred: boolean }>('relay.star', { url, starred }),
-  relaySetGroups: (groups: string[]) =>
-    callExt<{ groups: string[] }>('relay.groups.set', { groups }),
   relayAdd: (spec: string) => callExt<{ spec: string; url: string }>('relay.add', { spec }),
   relayRemove: (url: string) => callExt<{ removed: boolean }>('relay.remove', { url }),
   relayStatus: () => callExt<RelayStatusResponse>('relay.status'),
   relayPassIssue: (params: {
     subject?: string | null;
     common?: boolean;
-    group?: string | null;
     days?: number;
     label?: string | null;
   }) => callExt<{ pass: string; info: RelayPassInfo }>('relay.pass.issue', params),
   relayPassAdd: (pass: string) => callExt<RelayPassInfo>('relay.pass.add', { pass }),
   relayPassRemove: ({ index, id }: RelayPassInfo) =>
     callExt<RelayPassInfo>('relay.pass.remove', { index, id }),
-  identitiesList: () => callExt<IdentitiesListResponse>('identities.list'),
-  identitiesCreate: (label: string, slug?: string | null) =>
-    callExt<IdentityInfo>('identities.create', { label, slug: slug ?? null }),
-  identitiesRename: (slug: string, label: string) =>
-    callExt<IdentityInfo>('identities.rename', { slug, label }),
-  identitiesDelete: (slug: string) => callExt<{ deleted: string }>('identities.delete', { slug }),
-  identitiesSetDefault: (slug: string) =>
-    callExt<{ default: string }>('identities.set_default', { slug }),
 };
 
 /** Built for the browser: a FileShare server's own page. */

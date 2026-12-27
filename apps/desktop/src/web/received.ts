@@ -210,19 +210,15 @@ async function remove(path: string) {
   await (await folderAt(path.slice(0, at))).removeEntry(path.slice(at + 1), { recursive: true });
 }
 
-/** What transfers have that aren't listed: the identity they're with may not
- * run, or not yet. */
+/** What transfers have that aren't listed (yet). */
 async function unlisted(all: TransferSummary[]): Promise<string[]> {
   const ids = new Set(all.map((t) => t.id));
-  const states = ['/state', ...(await inside('/state/identities')).map((at) => `${at}/state`)];
   const paths: string[] = [];
-  for (const state of states) {
-    for (const at of await inside(`${state}/transfers`)) {
-      if (ids.has(at.slice(at.lastIndexOf('/') + 1))) continue;
-      const record = await (await (await folderAt(at)).getFileHandle('record.json')).getFile();
-      const { removed, dest_dir, finished } = JSON.parse(await record.text());
-      if (!removed) paths.push(...[dest_dir, ...finished].filter(Boolean));
-    }
+  for (const at of await inside('/state/transfers')) {
+    if (ids.has(at.slice(at.lastIndexOf('/') + 1))) continue;
+    const record = await (await (await folderAt(at)).getFileHandle('record.json')).getFile();
+    const { removed, dest_dir, finished } = JSON.parse(await record.text());
+    if (!removed) paths.push(...[dest_dir, ...finished].filter(Boolean));
   }
   return paths;
 }

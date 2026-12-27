@@ -526,11 +526,8 @@ async fn what_a_modules_contacts_send_is_taken_without_asking() {
     accept("x://ann", true).await.unwrap();
     assert!(!asked("ann/phone").await && asked("bob").await && asked("anna").await);
     assert!(!asked(device).await);
-    let set = b.config_set("node.accept_from_contacts".into(), true.into());
-    set.await.unwrap();
-    for (from, asks) in all.into_iter().zip([false, false, true, true]) {
-        assert_eq!(asked(from).await, asks, "{from}");
-    }
+    accept("x://bob", true).await.unwrap();
+    assert!(!asked("bob").await && asked("anna").await);
     accept("x://bob", false).await.unwrap();
     assert!(!asked("ann/phone").await && asked("bob").await);
 
@@ -568,7 +565,7 @@ async fn what_a_modules_contacts_send_is_taken_without_asking() {
     split.await.unwrap();
     let (ann, device_) = (
         is(&["x://ann"], true, &[true]),
-        is(&[&hers], true, &[false]),
+        is(&[&hers], false, &[false]),
     );
     assert_eq!(everyone().await, [device_, ann, bob]);
     assert!(asked(device).await && !asked("ann/phone").await);
@@ -577,6 +574,8 @@ async fn what_a_modules_contacts_send_is_taken_without_asking() {
         ..PeersUpdateParams::of(node.peer_id())
     };
     b.peers_update(check).await.unwrap();
+    assert!(asked(device).await);
+    accept(&hers, true).await.unwrap();
     assert!(!asked(device).await);
     d.shutdown();
 }

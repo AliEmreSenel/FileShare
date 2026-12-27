@@ -122,7 +122,6 @@ pub async fn start(
     let listener = listener.map_err(|e| format!("cannot listen on {listen}: {e}"));
     let listener = listener.map_err(failed).ok()?;
     let local = listener.local_addr().ok();
-    let policy_groups = hub_cfg.relay.groups.clone();
     let policy_access = hub_cfg.relay.access;
     let hub = Hub::new(identity.clone(), hub_cfg);
     tokio::spawn(hub.clone().maintain());
@@ -166,14 +165,13 @@ pub async fn start(
             }
         }
     }
-    tracing::info!(listen = ?local, policy = ?policy_access, groups = ?policy_groups, "serving as a TLS/QUIC peer relay");
+    tracing::info!(listen = ?local, policy = ?policy_access, "serving as a TLS/QUIC peer relay");
     status.update(|s| s.listening = local.map(|a| a.to_string()));
 
     Some(Serving {
         cfg: cfg.clone(),
         identity,
         local,
-        policy_groups,
         policy_access,
         status,
     })
@@ -184,7 +182,6 @@ pub struct Serving {
     cfg: DaemonConfig,
     identity: Identity,
     local: Option<SocketAddr>,
-    policy_groups: Vec<String>,
     policy_access: RelayAccess,
     status: ServeStatus,
 }
@@ -202,14 +199,13 @@ impl Serving {
             cfg,
             identity,
             local,
-            policy_groups,
             policy_access,
             status,
         } = self;
         let port = local.map(|a| a.port()).unwrap_or(0);
         #[cfg(not(feature = "discovery-lan"))]
         let _ = &lan;
-        let _ = (&policy_groups, policy_access);
+        let _ = policy_access;
         #[cfg(feature = "nat")]
         let mapping =
             fileshare_nat::port_mapping::RouterMapping::start_tcp(port, "FileShare relay").ok();
@@ -267,13 +263,6 @@ impl Serving {
                         Ok(()) => advertised = true,
                         Err(e) => tracing::info!("relay directory announce failed: {e}"),
                     }
-                    for g in &policy_groups {
-                        if let Err(e) = dir.announce_group(g, port).await {
-                            tracing::debug!(group = %g, "relay group announce failed: {e}");
-                        } else {
-                            advertised = true;
-                        }
-                    }
                 }
 
                 #[cfg(any(feature = "discovery-nostr", feature = "discovery-lan"))]
@@ -284,7 +273,6 @@ impl Serving {
                         let ann = fileshare_discovery::RelayAnnouncement {
                             peer: identity.peer_id(),
                             urls,
-                            groups: policy_groups.clone(),
                             access: super::find::access_label(policy_access).to_string(),
                             ts: now,
                             expires_at: now + fileshare_discovery::RELAY_ANNOUNCE_TTL_SECS,

@@ -172,7 +172,6 @@ export interface PeerEntry {
   verified: boolean;
   auto_accept: boolean;
   dest_dir: string | null;
-  preferred_identity?: string | null;
   /** Speed limits for this device. */
   limits?: RateLimits;
   addresses: string[];
@@ -240,7 +239,6 @@ export interface AppConfig {
     download_limit?: number | null;
     /** Hold transfers on metered networks (mobile data). */
     pause_on_metered?: boolean;
-    accept_from_contacts?: boolean;
     /** Whether the network counts as metered. */
     metered?: 'auto' | 'always' | 'never';
   };
@@ -472,10 +470,8 @@ export interface RelayInfo {
   peer_id?: string | null;
   connected: boolean;
   configured: boolean;
-  starred: boolean;
   source: string;
   access: string;
-  groups: string[];
   ewma_rtt_ms?: number | null;
   consecutive_failures: number;
   quarantined: boolean;
@@ -484,8 +480,6 @@ export interface RelayInfo {
 
 export interface RelayListResponse {
   relays: RelayInfo[];
-  groups: string[];
-  starred: string[];
 }
 
 export interface RelayPassInfo {
@@ -496,7 +490,6 @@ export interface RelayPassInfo {
   issuer_fingerprint: string;
   subject?: string | null;
   common: boolean;
-  group?: string | null;
   relay?: string | null;
   not_after: number;
   expired: boolean;
@@ -518,20 +511,6 @@ export interface RelayStatusResponse {
     error?: string | null;
     using: string[];
   } | null;
-}
-
-export interface IdentityInfo {
-  slug: string;
-  label: string;
-  peer_id: string;
-  fingerprint: string;
-  is_default: boolean;
-  created_at: number;
-}
-
-export interface IdentitiesListResponse {
-  default: string;
-  identities: IdentityInfo[];
 }
 
 /** Files shared with the app by the OS; `to` is a contact chosen in the share sheet. */

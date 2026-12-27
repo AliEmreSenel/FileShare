@@ -1231,9 +1231,9 @@ impl TransferBridge for Modules {
         let module = module.map(|(id, _)| id.to_ascii_lowercase());
         let module = module.unwrap_or_default();
         self.link(&module)?;
-        if p.message.is_some() || p.from_identity.is_some() {
+        if p.message.is_some() {
             return Err(IpcError::InvalidParams(format!(
-                "{module}:// takes neither a note nor who it's from"
+                "{module}:// takes no note"
             )));
         }
         let downloads = self.shared.settings().download_dir;
@@ -1512,7 +1512,7 @@ impl Shared {
     /// Without the rest of FileShare.
     fn alone(place: Place, host: Weak<Modules>) -> Self {
         Self {
-            people: Arc::new(People::open(&place.dir, Arc::default(), Arc::default())),
+            people: Arc::new(People::open(&place.dir, Arc::default())),
             place,
             backend: Default::default(),
             cfg: Default::default(),

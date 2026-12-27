@@ -45,8 +45,7 @@ impl Module for Rendezvous {
     async fn register(&self, setup: &mut Setup) -> Result<()> {
         let cfg = setup.config();
         let mut template = ClientConfig::new("");
-        template.passes =
-            relay::parse_passes(&cfg.relay.passes, |who| *who == setup.identity.peer_id());
+        template.passes = relay::parse_passes(&cfg.relay.passes, setup.identity.peer_id());
         let pool = RelayPool::new(setup.identity.clone(), template);
         let mut servers = Servers::default();
         for url in &cfg.discovery.rendezvous_servers {
@@ -85,11 +84,6 @@ impl Module for Rendezvous {
         }
         if cfg.transports.relay || !cfg.relay.use_relays.is_empty() || cfg.relay.find_relays {
             setup.transport(pool.clone());
-        }
-        for url in &cfg.relay.starred_relays {
-            if let Err(e) = pool.set_starred(url, true) {
-                tracing::warn!(url, "ignoring invalid starred relay entry: {e}");
-            }
         }
         setup.share(servers);
         setup.share(pool.clone());

@@ -255,8 +255,6 @@ pub struct SendParams {
     pub paths: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from_identity: Option<String>,
     /// The modules that may change what's sent, by their ids. Without this,
     /// those that always do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -331,14 +329,6 @@ where
     }
 }
 
-fn deserialize_double_option<'de, T, D>(de: D) -> std::result::Result<Option<Option<T>>, D::Error>
-where
-    T: Deserialize<'de>,
-    D: Deserializer<'de>,
-{
-    Deserialize::deserialize(de).map(Some)
-}
-
 /// Another one, or none any more. Its name may be no text.
 mod folder {
     use super::*;
@@ -369,12 +359,6 @@ pub struct PeersUpdateParams {
     pub auto_accept: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", with = "folder")]
     pub dest_dir: Option<Option<PathBuf>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_double_option"
-    )]
-    pub preferred_identity: Option<Option<String>>,
     /// Speed limits for this device (replaces the previous ones).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<RateLimits>,
@@ -392,7 +376,6 @@ impl PeersUpdateParams {
             verified: None,
             auto_accept: None,
             dest_dir: None,
-            preferred_identity: None,
             limits: None,
             asks: None,
         }
@@ -513,8 +496,6 @@ pub struct Group {
     /// `group://...`: what [`Self::send`] takes.
     pub to: String,
     pub name: String,
-    /// Which of the user's identities is in it.
-    pub me: PeerId,
     /// Who made it, and says who's in it. None if that's the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<GroupPerson>,
@@ -585,10 +566,8 @@ impl Sent {
 impl Group {
     pub const SCHEME: &str = "group://";
 
-    /// Which one it is, for whichever of the user's identities.
     pub fn id(&self) -> Option<TransferId> {
-        let id = self.to.strip_prefix(Self::SCHEME)?.split('/').next()?;
-        id.parse().ok()
+        self.to.strip_prefix(Self::SCHEME)?.parse().ok()
     }
 
     pub async fn all(of: &dyn crate::Backend) -> crate::Result<Vec<Self>> {
@@ -710,7 +689,6 @@ mod tests {
                 verified: None,
                 auto_accept: None,
                 dest_dir,
-                preferred_identity: None,
                 limits: None,
                 asks: None,
             };

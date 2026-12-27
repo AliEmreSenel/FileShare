@@ -1538,42 +1538,6 @@ impl Node {
         st.preparing.clear();
     }
 
-    /// End all that's still going, as its user would, before this identity is
-    /// deleted: whoever is there hears of it, and nothing half-received is left.
-    /// Not longer than a few seconds, though.
-    pub async fn cancel_all(&self) {
-        let ids: Vec<_> = {
-            let st = self.inner.st.lock().unwrap();
-            let going = st.transfers.going();
-            let going = going.filter(|t| !t.rec.status.is_final());
-            let going = going.map(|t| t.rec.id);
-            going.chain(st.preparing.keys().copied()).collect()
-        };
-        for id in &ids {
-            let failed = |t: &mut Transfer| t.rec.status.is_terminal();
-            let _ = match self.with(id, failed) {
-                // It has what came so far until then.
-                Some(true) => self.remove(*id),
-                _ => self.cancel(*id, "cancelled by user").map(drop),
-            };
-        }
-        let is_done = |id: &TransferId| {
-            let mut st = self.inner.st.lock().unwrap();
-            let Some(t) = st.transfers.get_mut(id) else {
-                return !self.made(id).exists();
-            };
-            let left = self.left(t).dirs.iter().any(|dir| dir.exists());
-            let (peer, owes) = (t.rec.peer, t.rec.notify_pending);
-            !left && !(owes && !st.sessions(&peer).is_empty())
-        };
-        let done = async {
-            while !ids.iter().all(is_done) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        };
-        let _ = tokio::time::timeout(Duration::from_secs(5), done).await;
-    }
-
     fn emit(&self, e: Event) {
         let shown = self.inner.shown.read().unwrap();
         let _ = self.inner.events.send(e.of(|id| shown.first(id)));
@@ -1791,35 +1755,6 @@ impl Node {
             self.emit_update(id);
         }
         saved
-    }
-
-    /// Another identity of the same user has this contact, or doesn't: what was
-    /// decided there counts here as well, also before they've met this one. Whom
-    /// it doesn't have is a stranger.
-    pub fn follow_contact(&self, peer: PeerId, theirs: Option<PeerEntry>) -> Result<()> {
-        let known = theirs.as_ref().is_some_and(|p| !p.is_stranger());
-        let is = theirs.unwrap_or_default();
-        if is.blocked && !self.is_blocked(&peer) {
-            self.block_peer(peer, true)?;
-        }
-        self.change_peer(peer, known, |e| {
-            let new = is.addresses.iter().filter(|a| !e.addresses.contains(a));
-            let new: Vec<_> = new.cloned().collect();
-            e.addresses.extend(new);
-            e.addresses.truncate(MAX_ADDRESSES);
-            if is.nickname || e.nickname || e.name.is_none() {
-                e.name = is.name;
-            }
-            e.nickname = is.nickname;
-            e.added = Some(known);
-            e.verified = is.verified;
-            (e.auto_accept, e.asks) = (is.auto_accept, is.asks);
-            e.dest_dir = is.dest_dir;
-            e.limits = is.limits;
-            e.blocked = is.blocked;
-        })?;
-        self.pump_peer(&peer);
-        Ok(())
     }
 
     /// Tell the user something about this device.
@@ -8494,7 +8429,7 @@ impl Transfer {
     ) -> Result<Self> {
         let m = signed.verify()?;
         if rec.owner(&m).is_some_and(|owner| owner != *me) {
-            return Err(Error::Auth("it's another identity's".into()));
+            return Err(Error::Auth("it's another device's".into()));
         }
         if m.transfer_id != rec.id {
             return Err(Error::Integrity("record/manifest id mismatch".into()));

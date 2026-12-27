@@ -544,9 +544,6 @@ pub struct PeerEntry {
     /// Where auto-accepted files go (default: download dir).
     #[serde(default, with = "crate::store::path::option")]
     pub dest_dir: Option<PathBuf>,
-    /// Preferred local identity slug for outbound sends to this contact.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preferred_identity: Option<String>,
     /// Speed limits for everything exchanged with this device.
     #[serde(default, skip_serializing_if = "RateLimits::is_unlimited")]
     pub limits: RateLimits,
@@ -722,7 +719,6 @@ pub const PEERS_FILE: &str = "peers.json";
 /// Directory-backed store: `<root>/transfers/<id>/...`, `<root>/peers.json`.
 pub struct FsStore {
     root: PathBuf,
-    peers: PathBuf,
     closed: RwLock<bool>,
 }
 
@@ -731,17 +727,9 @@ impl FsStore {
         let root = root.into();
         std::fs::create_dir_all(root.join("transfers"))?;
         Ok(Self {
-            peers: root.clone(),
             root,
             closed: RwLock::new(false),
         })
-    }
-    /// The known devices are in `dir` instead.
-    pub fn peers_in(self, dir: impl Into<PathBuf>) -> Self {
-        Self {
-            peers: dir.into(),
-            ..self
-        }
     }
     fn dir(&self, id: &TransferId) -> PathBuf {
         self.root.join("transfers").join(id.to_string())
@@ -913,10 +901,10 @@ impl StateStore for FsStore {
     }
     fn save_peers(&self, peers: &[PeerEntry]) -> Result<()> {
         let j = serde_json::to_vec_pretty(peers).map_err(|e| Error::Other(e.to_string()))?;
-        self.write(&self.peers.join(PEERS_FILE), &j, true)
+        self.write(&self.root.join(PEERS_FILE), &j, true)
     }
     fn load_peers(&self) -> Result<Vec<PeerEntry>> {
-        let at = self.peers.join(PEERS_FILE);
+        let at = self.root.join(PEERS_FILE);
         let Some(b) = read_opt(&at)? else {
             return Ok(Vec::new());
         };

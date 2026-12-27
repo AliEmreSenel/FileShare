@@ -121,31 +121,6 @@ fn not_for(bridge: &str, what: &str) -> IpcError {
     )))
 }
 
-/// Optional multi-identity router handling secondary identity sends, transfers, and events.
-#[async_trait]
-pub trait IdentityBackend: Send + Sync + 'static {
-    fn subscribe(&self) -> broadcast::Receiver<Event>;
-    /// Those of the identities that run, without the default one, and what each
-    /// is called.
-    fn nodes(&self) -> Vec<(String, Node)>;
-    /// The one that is `who`, or the default one.
-    async fn node_as(&self, who: Option<&str>) -> Result<Node>;
-    fn transfers_list(&self) -> Vec<TransferSummary> {
-        let all = self.nodes().into_iter();
-        all.flat_map(|(_, n)| n.transfers()).collect()
-    }
-    fn connected(&self) -> Vec<PeerId> {
-        let all = self.nodes().into_iter();
-        all.flat_map(|(_, n)| n.connected()).collect()
-    }
-    /// The node holding transfer `id`, if it is one of these identities'.
-    fn owner_node(&self, id: TransferId) -> Option<Node> {
-        let mut all = self.nodes().into_iter().map(|(_, n)| n);
-        all.find(|n| n.transfer(&id).is_some())
-    }
-}
-
-/// [`Backend`] backed directly by an in-process [`Node`].
 /// Who's who, as the user has it.
 #[async_trait]
 pub trait Who: Send + Sync + 'static {
@@ -185,11 +160,11 @@ impl Names {
     }
 }
 
+/// [`Backend`] backed directly by an in-process [`Node`].
 pub struct EmbeddedBackend {
     node: Node,
     config_handler: Arc<dyn ConfigHandler>,
     bridges: Vec<Arc<dyn TransferBridge>>,
-    identity_backend: Option<Arc<dyn IdentityBackend>>,
     method_handlers: Vec<(String, Arc<dyn MethodHandler>)>,
     /// Everyone's events, forwarded from when somebody listens.
     merged_events: broadcast::Sender<Event>,
@@ -230,14 +205,9 @@ impl EmbeddedBackend {
     /// Who holds transfer `id`. Its number may have been the sender's choice,
     /// so another transfer elsewhere can have the same. Whose is shown and
     /// whose the user's answer reaches must then be the same one, so
-    /// everything asks in this order: ourselves, our other identities, the
-    /// bridges.
+    /// everything asks in this order: ourselves, then the bridges.
     fn holder(&self, id: TransferId) -> Holder<'_> {
         if self.node.transfer(&id).is_none() {
-            let others = self.identity_backend.as_ref();
-            if let Some(node) = others.and_then(|idb| idb.owner_node(id)) {
-                return Holder::Node(node);
-            }
             if let Some(bridge) = self.bridges.iter().find(|b| b.owns(id)) {
                 return Holder::Bridge(bridge);
             }
@@ -245,88 +215,10 @@ impl EmbeddedBackend {
         Holder::Node(self.node.clone())
     }
 
-    /// The user's other identities that run.
-    fn others(&self) -> impl Iterator<Item = (String, Node)> + '_ {
-        self.identity_backend.iter().flat_map(|all| all.nodes())
-    }
-
-    /// Contacts are the user's, not one identity's: they're all kept here, but
-    /// someone may have met only another one so far, and that's whom they know.
-    fn met_elsewhere(&self) -> Vec<PeerEntry> {
-        let mut seen: HashSet<_> = self.node.peers().into_iter().map(|p| p.peer).collect();
-        let theirs = self.others().flat_map(|(who, node)| {
-            let theirs = node.peers().into_iter();
-            theirs.map(move |p| PeerEntry {
-                preferred_identity: Some(who.clone()),
-                ..p
-            })
-        });
-        theirs.filter(|p| seen.insert(p.peer)).collect()
-    }
-
-    /// The user decides something about them, so they're to be kept here. That
-    /// alone doesn't make them a contact.
-    fn keep(&self, peer: PeerId) -> Result<()> {
-        let mut others = self.met_elsewhere().into_iter();
-        if let Some(they) = others.find(|p| p.peer == Some(peer)) {
-            self.node.set_peer(peer, |e| *e = they)?;
-        }
-        Ok(())
-    }
-
-    /// The user sent them something as the identity of this node, or took
-    /// something with it: they're a contact, and that's whom they know. What
+    /// The user sent them something, or took something: they're a contact. What
     /// can't be saved now is saved later.
-    fn deals_with(&self, peer: PeerId, node: &Node) {
-        let _ = self.keep(peer);
-        let mut others = self.others();
-        let who = others.find(|(_, n)| n.peer_id() == node.peer_id());
-        let mut all = self.node.peers().into_iter();
-        let they = all.find(|p| p.peer == Some(peer));
-        let new = they.is_none_or(|p| p.is_stranger() && p.preferred_identity.is_none());
-        let who = who.filter(|_| new).map(|(who, _)| who);
-        let _ = self.node.set_peer(peer, |e| {
-            if who.is_some() {
-                e.preferred_identity = who;
-            }
-        });
-    }
-
-    /// The identity that is `who`, or the default one.
-    async fn node_as(&self, who: Option<&str>) -> Result<Node> {
-        match (&self.identity_backend, who) {
-            (Some(all), who) => all.node_as(who).await,
-            (None, None | Some("default")) => Ok(self.node.clone()),
-            (None, Some(who)) => Err(IpcError::InvalidParams(format!(
-                "multi-identity routing unavailable for {who:?}"
-            ))),
-        }
-    }
-
-    /// Whom the user wants to be for someone, as they said now or before.
-    async fn node_for(&self, from: Option<&str>, peer: PeerId) -> Result<Node> {
-        let from = from.map(str::trim).filter(|s| !s.is_empty());
-        let they = self.known().into_iter().find(|p| p.peer == Some(peer));
-        let usual = they.as_ref().and_then(|p| p.preferred_identity.as_deref());
-        let node = self.node_as(from.or(usual)).await?;
-        self.keep(peer)?;
-        if node.peer_id() != self.node.peer_id() {
-            // They may never have met this one.
-            if let Some(they) = &they {
-                node.add_peer_record(&PeerRecord {
-                    peer,
-                    seq: 0,
-                    expires_at: u64::MAX,
-                    name: they.name.clone(),
-                    handle: they.handle.clone(),
-                    addresses: they.addresses.clone(),
-                });
-            }
-            let mut all = self.node.peers().into_iter();
-            let here = all.find(|p| p.peer == Some(peer));
-            node.follow_contact(peer, here)?;
-        }
-        Ok(node)
+    fn deals_with(&self, peer: PeerId) {
+        let _ = self.node.set_peer(peer, |_| {});
     }
 
     /// The node holding `id`, for what bridges don't do.
@@ -345,7 +237,6 @@ impl EmbeddedBackend {
             node,
             config_handler,
             bridges: Vec::new(),
-            identity_backend: None,
             method_handlers: Vec::new(),
             merged_events,
             forwards: Once::new(),
@@ -371,11 +262,6 @@ impl EmbeddedBackend {
     /// Show and control another kind of transfer (see [`TransferBridge`]).
     pub fn with_transfer_bridge(mut self, bridge: Arc<dyn TransferBridge>) -> Self {
         self.bridges.push(bridge);
-        self
-    }
-
-    pub fn with_identity_backend(mut self, handler: Arc<dyn IdentityBackend>) -> Self {
-        self.identity_backend = Some(handler);
         self
     }
 
@@ -412,16 +298,11 @@ impl EmbeddedBackend {
         self.forward(self.node.subscribe(), |_| false);
         let node = self.node.clone();
         let ours = move |id| node.transfer(&id).is_some();
-        if let Some(others) = &self.identity_backend {
-            self.forward(others.subscribe(), ours.clone());
-        }
         for (i, bridge) in self.bridges.iter().enumerate() {
-            let (ours, others) = (ours.clone(), self.identity_backend.clone());
+            let ours = ours.clone();
             let before = self.bridges[..i].to_vec();
             self.forward(bridge.subscribe(), move |id| {
-                ours(id)
-                    || others.as_ref().is_some_and(|o| o.owner_node(id).is_some())
-                    || before.iter().any(|b| b.owns(id))
+                ours(id) || before.iter().any(|b| b.owns(id))
             });
         }
     }
@@ -467,9 +348,7 @@ impl EmbeddedBackend {
         &self.node
     }
 
-    /// Who that is. With a code, `from` is who they'll know: that one is given
-    /// as well.
-    async fn resolve_target(&self, to: &str, from: Option<&str>) -> Result<(PeerId, Option<Node>)> {
+    async fn resolve_target(&self, to: &str) -> Result<PeerId> {
         let trimmed = to.trim();
         if trimmed.is_empty() {
             return Err(IpcError::InvalidParams("empty target".into()));
@@ -477,31 +356,30 @@ impl EmbeddedBackend {
 
         // 1. Direct PeerId.
         if let Ok(peer) = trimmed.parse::<PeerId>() {
-            return Ok((peer, None));
+            return Ok(peer);
         }
 
         // 2. QR / fileshare URI.
         if trimmed.starts_with("fileshare://") {
-            return self.open_link(trimmed, from).await;
+            return self.open_link(trimmed).await;
         }
 
         // 3. Someone the user knows.
         if let Some(peer) = known_as(&self.shown(), trimmed)? {
-            return Ok((peer, None));
+            return Ok(peer);
         }
 
         // 4. Handle resolution via discovery if it looks like a handle (`@` or `:`).
         if trimmed.contains('@') || trimmed.contains(':') {
             let recs = self.node.resolve_handle(trimmed).await;
             if let Some(rec) = recs.into_iter().next() {
-                return Ok((rec.peer, None));
+                return Ok(rec.peer);
             }
         }
 
         // 5. PAKE transfer code (e.g. `4721-violet-otter-tango`).
         if let Ok(code) = PakeCode::parse(trimmed) {
-            let (peer, node) = self.pair(&code, &[], from).await?;
-            return Ok((peer, Some(node)));
+            return self.pair(&code, &[]).await;
         }
 
         // 6. Fallback handle lookup for bare handles.
@@ -509,7 +387,7 @@ impl EmbeddedBackend {
         if let Some(rec) = recs.into_iter().next() {
             let peer = rec.peer;
             self.node.add_peer_record(&rec);
-            return Ok((peer, None));
+            return Ok(peer);
         }
 
         Err(IpcError::NotFound(format!(
@@ -517,16 +395,9 @@ impl EmbeddedBackend {
         )))
     }
 
-    /// Everyone any of the user's identities knows of, and what they call themselves.
-    fn known(&self) -> Vec<PeerEntry> {
-        let mut all = self.node.peers();
-        all.extend(self.met_elsewhere());
-        all
-    }
-
-    /// The same, as they're shown to the user.
+    /// Everyone the user knows, as they're shown.
     fn shown(&self) -> Vec<PeerEntry> {
-        let mut all = self.known();
+        let mut all = self.node.peers();
         for p in &mut all {
             p.added = Some(!p.is_stranger());
             if let Some(peer) = p.peer.filter(|_| !p.nickname) {
@@ -538,16 +409,16 @@ impl EmbeddedBackend {
 
     /// Whose link that is which the user opened. On a page or in a chat anyone
     /// can have put it there: only the safety words tell whether it's theirs.
-    async fn open_link(&self, uri: &str, from: Option<&str>) -> Result<(PeerId, Option<Node>)> {
+    async fn open_link(&self, uri: &str) -> Result<PeerId> {
         if let ParsedQr::Peer { .. } = parse_qr_uri(uri)? {
-            return self.import(uri, None, false).await;
+            return self.import(uri, false).await;
         }
-        let checked = self.known().into_iter().filter(|p| p.verified);
+        let checked = self.node.peers().into_iter().filter(|p| p.verified);
         let checked: HashSet<_> = checked.filter_map(|p| p.peer).collect();
         *self.linking.lock().unwrap() = Some(checked.clone());
-        let who = self.import(uri, from, true).await.and_then(|who| {
-            if !checked.contains(&who.0) {
-                self.node.set_peer(who.0, |e| e.verified = false)?;
+        let who = self.import(uri, true).await.and_then(|who| {
+            if !checked.contains(&who) {
+                self.node.set_peer(who, |e| e.verified = false)?;
             }
             Ok(who)
         });
@@ -555,15 +426,9 @@ impl EmbeddedBackend {
         who
     }
 
-    /// Whose card or code this is. If it's a code, also which identity (`from`,
-    /// or the default one) used it: that's whom they know from now on. A card only
-    /// says who someone is if it was `scanned` from their screen.
-    async fn import(
-        &self,
-        uri: &str,
-        from: Option<&str>,
-        scanned: bool,
-    ) -> Result<(PeerId, Option<Node>)> {
+    /// Whose card or code this is. A card only says who someone is if it was
+    /// `scanned` from their screen.
+    async fn import(&self, uri: &str, scanned: bool) -> Result<PeerId> {
         match parse_qr_uri(uri)? {
             ParsedQr::Peer {
                 peer,
@@ -580,32 +445,16 @@ impl EmbeddedBackend {
                     addresses,
                 });
                 self.node.set_peer(peer, |e| e.verified |= scanned)?;
-                Ok((peer, None))
+                Ok(peer)
             }
-            ParsedQr::Code { code, addresses } => {
-                let (peer, node) = self.pair(&code, &addresses, from).await?;
-                Ok((peer, Some(node)))
-            }
+            ParsedQr::Code { code, addresses } => self.pair(&code, &addresses).await,
         }
     }
 
-    /// Use a code as this identity. Who gave it is everyone's contact then.
-    async fn pair(
-        &self,
-        code: &PakeCode,
-        addresses: &[Address],
-        from: Option<&str>,
-    ) -> Result<(PeerId, Node)> {
-        let from = from.map(str::trim).filter(|s| !s.is_empty());
-        let node = self.node_as(from).await?;
-        let peer = node.pair_with_code(code, addresses).await?;
+    async fn pair(&self, code: &PakeCode, addresses: &[Address]) -> Result<PeerId> {
+        let peer = self.node.pair_with_code(code, addresses).await?;
         self.not_me(&peer)?;
-        self.keep(peer)?;
-        let they = node.peers().into_iter().find(|p| p.peer == Some(peer));
-        if they.is_some_and(|p| p.verified) {
-            self.node.set_peer(peer, |e| e.verified = true)?;
-        }
-        Ok((peer, node))
+        Ok(peer)
     }
 
     /// How many servers for finding devices there are, and work. Nothing if
@@ -649,10 +498,7 @@ impl Backend for EmbeddedBackend {
             metered: self.node.is_metered(),
             pause_on_metered: self.node.pause_on_metered(),
             limits: self.node.rate_limits(),
-            connected: match &self.identity_backend {
-                Some(others) => [self.node.connected(), others.connected()].concat(),
-                None => self.node.connected(),
-            },
+            connected: self.node.connected(),
         })
     }
 
@@ -670,13 +516,6 @@ impl Backend for EmbeddedBackend {
     }
     async fn transfers_list(&self) -> Result<Vec<TransferSummary>> {
         let mut list = self.node.transfers();
-        if let Some(ref idb) = self.identity_backend {
-            for t in idb.transfers_list() {
-                if !list.iter().any(|x| x.id == t.id) {
-                    list.push(t);
-                }
-            }
-        }
         for bridge in &self.bridges {
             if let Ok(theirs) = bridge.list().await {
                 for t in theirs {
@@ -719,7 +558,7 @@ impl Backend for EmbeddedBackend {
         if let Some(who) = self.names.0.get().filter(|_| !itself) {
             // Nobody else can have a handle, and anyone can have a name.
             let handle = |e: &PeerEntry| e.handle.as_ref() == Some(&p.to) && !e.is_stranger();
-            if !self.known().iter().any(handle) {
+            if !self.node.peers().iter().any(handle) {
                 p.to = who.way_to(&p.to).await?.unwrap_or(p.to);
             }
         }
@@ -730,7 +569,6 @@ impl Backend for EmbeddedBackend {
             to,
             paths,
             message,
-            from_identity,
             modules,
             share,
         } = p;
@@ -743,13 +581,7 @@ impl Backend for EmbeddedBackend {
                 "nothing here sends to {id}://. It may need a module"
             ))));
         }
-        let from = from_identity.as_deref();
-        let (peer, used) = self.resolve_target(&to, from).await?;
-        let node = match used {
-            // Who used the code is who sends.
-            Some(node) => node,
-            None => self.node_for(from, peer).await?,
-        };
+        let peer = self.resolve_target(&to).await?;
         let opts = SendOptions {
             message,
             modules,
@@ -758,9 +590,9 @@ impl Backend for EmbeddedBackend {
         // Returns once the transfer exists; it shows as preparing (with
         // progress) while its files are hashed.
         let alone = opts.share.is_none();
-        let id = node.start_send(peer, paths, opts).await?;
+        let id = self.node.start_send(peer, paths, opts).await?;
         if alone {
-            self.deals_with(peer, &node);
+            self.deals_with(peer);
         }
         Ok(id)
     }
@@ -775,7 +607,7 @@ impl Backend for EmbeddedBackend {
             Holder::Node(node) => {
                 node.accept(id, AcceptOptions { files, dest_dir })?;
                 if let Some(t) = node.transfer(&id).filter(|t| t.shared.is_none()) {
-                    self.deals_with(t.peer, &node);
+                    self.deals_with(t.peer);
                 }
                 return Ok(());
             }
@@ -855,11 +687,7 @@ impl Backend for EmbeddedBackend {
         if let Some(who) = self.names.0.get() {
             who.forget(&peer.to_string())?;
         }
-        let mut known = self.node.remove_peer(&peer)?;
-        for (_, node) in self.identity_backend.iter().flat_map(|all| all.nodes()) {
-            known |= node.remove_peer(&peer)?;
-        }
-        if !known {
+        if !self.node.remove_peer(&peer)? {
             return Err(IpcError::NotFound(format!(
                 "no contact {}",
                 peer.fingerprint()
@@ -869,7 +697,6 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn peers_block(&self, peer: PeerId, blocked: bool) -> Result<()> {
-        self.keep(peer)?;
         Ok(self.node.block_peer(peer, blocked)?)
     }
 
@@ -900,7 +727,6 @@ impl Backend for EmbeddedBackend {
             }
         }
         let (peer, limits) = (params.peer, params.limits.take());
-        self.keep(peer)?;
         self.node.set_peer(params.peer, |e| {
             if let Some(name) = params.name {
                 e.nickname = !name.is_empty();
@@ -921,11 +747,6 @@ impl Backend for EmbeddedBackend {
             e.asks = params.asks.unwrap_or(e.asks);
             if let Some(dest_dir) = params.dest_dir {
                 e.dest_dir = dest_dir;
-            }
-            if let Some(preferred_identity) = params.preferred_identity {
-                e.preferred_identity = preferred_identity
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
             }
         })?;
         if let Some(limits) = limits {
@@ -1003,10 +824,10 @@ impl Backend for EmbeddedBackend {
     async fn code_pair(&self, code: String) -> Result<PeerId> {
         let trimmed = code.trim();
         if trimmed.starts_with("fileshare://") {
-            return Ok(self.open_link(trimmed, None).await?.0);
+            return self.open_link(trimmed).await;
         }
         let parsed = PakeCode::parse(trimmed)?;
-        Ok(self.pair(&parsed, &[], None).await?.0)
+        self.pair(&parsed, &[]).await
     }
 
     async fn qr_mine(&self) -> Result<String> {
@@ -1017,7 +838,7 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn qr_import(&self, uri: String) -> Result<PeerId> {
-        Ok(self.import(&uri, None, true).await?.0)
+        self.import(&uri, true).await
     }
 
     async fn config_get(&self, key: Option<String>) -> Result<serde_json::Value> {
@@ -1031,7 +852,7 @@ impl Backend for EmbeddedBackend {
     async fn call_ext(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
         if method == crate::protocol::methods::LINK_OPEN {
             let QrImportParams { uri } = serde_json::from_value(params)?;
-            let (peer, _) = self.open_link(&uri, None).await?;
+            let peer = self.open_link(&uri).await?;
             return Ok(serde_json::json!({ "peer": peer }));
         }
         match self
@@ -1127,21 +948,6 @@ mod tests {
         node.start().await.unwrap()
     }
 
-    struct Other(Option<Node>, broadcast::Sender<Event>);
-
-    #[async_trait]
-    impl IdentityBackend for Other {
-        fn subscribe(&self) -> broadcast::Receiver<Event> {
-            self.1.subscribe()
-        }
-        fn nodes(&self) -> Vec<(String, Node)> {
-            self.0.iter().map(|n| ("other".into(), n.clone())).collect()
-        }
-        async fn node_as(&self, _: Option<&str>) -> Result<Node> {
-            Ok(self.0.clone().unwrap())
-        }
-    }
-
     /// Has at most one transfer, and notes what it's told to do.
     struct Fake(
         Option<TransferSummary>,
@@ -1204,8 +1010,8 @@ mod tests {
 
     /// Ideally the user's answer reaches the transfer they were looking at,
     /// and only that one. Its number is no proof: the sender may choose it. So
-    /// for every way the same number can be in use, by us, another identity
-    /// and two kinds of modules: one is shown, in the list, by itself and in
+    /// for every way the same number can be in use, by us and two kinds of
+    /// modules: one is shown, in the list, by itself and in
     /// what's told as it happens, and all the user does is done to that one.
     #[tokio::test]
     async fn the_answer_reaches_the_one_shown() {
@@ -1225,36 +1031,30 @@ mod tests {
         let shown = first.transfer(&id).unwrap();
         first.shutdown();
 
-        for who in 0..16 {
+        for who in 0..8 {
             let has = |n: usize| who & (1 << n) != 0;
             let dir = dir.path().join(who.to_string());
-            let mut nodes = Vec::new();
-            for (n, name) in ["ours", "another"].into_iter().enumerate() {
-                let home = dir.join(name);
-                std::fs::create_dir_all(&home).unwrap();
-                if has(n) {
-                    let from = dir.parent().unwrap().join("first/state");
-                    copy(&from, &home.join("state"));
-                }
-                nodes.push(node(&home).await);
+            std::fs::create_dir_all(&dir).unwrap();
+            if has(0) {
+                let from = dir.parent().unwrap().join("first/state");
+                copy(&from, &dir.join("state"));
             }
+            let ours = node(&dir).await;
             let says = |by: &str| TransferSummary {
                 as_of: 0,
                 message: Some(by.into()),
                 ..shown.clone()
             };
-            let fakes = [(2, "one"), (3, "two")].map(|(n, by)| {
+            let fakes = [(1, "one"), (2, "two")].map(|(n, by)| {
                 let its = has(n).then(|| says(by));
                 Arc::new(Fake(its, broadcast::channel(16).0, Mutex::default()))
             });
-            let others = Arc::new(Other(Some(nodes[1].clone()), broadcast::channel(16).0));
-            let b = EmbeddedBackend::new(nodes[0].clone())
-                .with_identity_backend(others.clone())
+            let b = EmbeddedBackend::new(ours.clone())
                 .with_transfer_bridge(fakes[0].clone())
                 .with_transfer_bridge(fakes[1].clone());
             let mut heard = b.subscribe().await.unwrap();
 
-            let ideal = (0..4).find(|n| has(*n));
+            let ideal = (0..3).find(|n| has(*n));
             let list = b.transfers_list().await.unwrap();
             assert_eq!(list.len(), usize::from(ideal.is_some()), "{who}");
             let by = list.first().map(|t| t.message.clone());
@@ -1263,20 +1063,17 @@ mod tests {
 
             // Each tells of its own, then of something else: only what's
             // shown comes through.
-            for (n, tx) in [&others.1, &fakes[0].1, &fakes[1].1]
-                .into_iter()
-                .enumerate()
-            {
+            for (n, fake) in fakes.iter().enumerate() {
                 let other = TransferId::random();
                 for id in has(n + 1).then_some(id).into_iter().chain([other]) {
-                    let _ = tx.send(Event::Progress {
+                    let _ = fake.1.send(Event::Progress {
                         id,
                         bytes_done: n as u64 + 1,
                         bytes_total: 9,
                     });
                 }
             }
-            let (mut came, mut rest) = (Vec::new(), 3);
+            let (mut came, mut rest) = (Vec::new(), 2);
             while rest > 0 {
                 match heard.recv().await.unwrap() {
                     Event::Progress {
@@ -1295,20 +1092,15 @@ mod tests {
             let _ = b.reject(id, None).await;
             let _ = b.retry(id).await;
             let _ = b.cancel(id, None).await;
-            for (n, node) in nodes.iter().enumerate() {
-                let ended = node.transfer(&id).map(|t| t.status.is_terminal());
-                assert_eq!(ended, has(n).then_some(ideal == Some(n)), "{who} {n}");
-            }
+            let ended = ours.transfer(&id).map(|t| t.status.is_terminal());
+            assert_eq!(ended, has(0).then_some(true), "{who}");
             let _ = b.remove(id).await;
-            for (n, node) in nodes.iter().enumerate() {
-                let stays = has(n) && ideal != Some(n);
-                assert_eq!(node.transfer(&id).is_some(), stays, "{who} {n}");
-                node.shutdown();
-            }
+            assert!(ours.transfer(&id).is_none(), "{who}");
+            ours.shutdown();
             for (n, fake) in fakes.iter().enumerate() {
                 let all = "pause resume accept reject retry cancel remove";
                 let told = fake.2.lock().unwrap().join(" ");
-                let ideal = if ideal == Some(n + 2) { all } else { "" };
+                let ideal = if ideal == Some(n + 1) { all } else { "" };
                 assert_eq!(told, ideal, "{who} {n}");
             }
         }

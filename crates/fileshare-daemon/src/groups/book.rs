@@ -80,7 +80,6 @@ pub(super) struct Member {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) struct Own {
     pub id: TransferId,
-    pub me: PeerId,
     pub name: String,
     seq: u64,
     pub people: Vec<Member>,
@@ -90,10 +89,10 @@ pub(super) struct Own {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) struct Theirs {
     pub id: TransferId,
-    pub me: PeerId,
     pub owner: PeerId,
     pub name: String,
     seq: u64,
+    /// Everyone else.
     pub people: Vec<(PeerId, Option<String>)>,
     asked: u64,
     n: u64,
@@ -112,7 +111,6 @@ pub(super) struct Theirs {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct Gone {
     id: TransferId,
-    me: PeerId,
     who: PeerId,
     seq: u64,
     at: u64,
@@ -186,8 +184,7 @@ impl Theirs {
     }
 
     fn newcomers(&mut self) -> Vec<PeerId> {
-        let all = self.people.iter().map(|(who, _)| *who);
-        let all = all.filter(|who| *who != self.me).collect();
+        let all = self.people.iter().map(|(who, _)| *who).collect();
         let seen = std::mem::replace(&mut self.seen, all);
         let new = self.seen.iter().filter(|who| !seen.contains(who));
         new.copied().collect()
@@ -220,6 +217,13 @@ impl Gone {
 }
 
 impl Book {
+    /// As it was saved before this device was left out of a group's others.
+    pub fn without(&mut self, me: &PeerId) {
+        for g in &mut self.theirs {
+            g.people.retain(|(who, _)| who != me);
+        }
+    }
+
     /// What `from` said to `me`, and what to say to it. `known`: the user knows
     /// them.
     pub fn hear(
@@ -235,7 +239,7 @@ impl Book {
                 id,
                 name,
                 seq,
-                people,
+                mut people,
                 asked,
                 heard,
                 yes,
@@ -243,8 +247,8 @@ impl Book {
                 if self.own.iter().any(|g| g.id == id) {
                     return None;
                 }
-                let there = |g: &Theirs| g.id == id && g.me == me;
-                let at = self.theirs.iter().position(there);
+                people.retain(|(who, _)| *who != me);
+                let at = self.theirs.iter().position(|g| g.id == id);
                 let at = at.or_else(|| {
                     let open = |g: &&Theirs| g.yes.is_none();
                     let theirs = self.theirs.iter().filter(|g| g.owner == from).count();
@@ -252,7 +256,6 @@ impl Book {
                     (theirs < MANY && room && people.len() <= MOST).then(|| {
                         self.theirs.push(Theirs {
                             id,
-                            me,
                             owner: from,
                             name: String::new(),
                             seq: 0,
@@ -286,7 +289,7 @@ impl Book {
                 Some(g.said())
             }
             Note::Not { id, seq } => {
-                let theirs = |g: &Theirs| g.id == id && g.me == me && g.owner == from;
+                let theirs = |g: &Theirs| g.id == id && g.owner == from;
                 // Unless they were asked again since.
                 let still = |g: &Theirs| seq.is_none_or(|seq| seq >= g.asked);
                 self.theirs.retain(|g| !(theirs(g) && still(g)));
@@ -302,7 +305,7 @@ impl Book {
                 name,
             } => {
                 let no = |seq| Some(Note::Not { id, seq });
-                let Some(g) = self.own.iter_mut().find(|g| g.id == id && g.me == me) else {
+                let Some(g) = self.own.iter_mut().find(|g| g.id == id) else {
                     return no(None);
                 };
                 let whole = g.seq;
@@ -331,10 +334,10 @@ impl Book {
                 Some(g.is(&g.people[at]))
             }
             Note::Bye { id, seq } => {
-                let theirs = |g: &Gone| g.id == id && g.me == me && g.who == from;
+                let theirs = |g: &Gone| g.id == id && g.who == from;
                 let since = |g: &Gone| seq.is_none_or(|seq| seq >= g.seq);
                 self.gone.retain(|g| !(theirs(g) && since(g)));
-                let mut own = self.own.iter_mut().filter(|g| g.id == id && g.me == me);
+                let mut own = self.own.iter_mut().filter(|g| g.id == id);
                 let mut people = own.by_ref().flat_map(|g| &mut g.people);
                 // Asked once more meanwhile.
                 if let Some(p) = people.find(|p| p.peer == Some(from)) {
@@ -345,50 +348,48 @@ impl Book {
         }
     }
 
-    /// Someone's there: all that's between them and `me`, whether they've heard
-    /// it or not. They may have lost it.
-    pub fn greet(&self, me: PeerId, who: PeerId) -> Vec<Note> {
-        let own = self.own.iter().filter(|g| g.me == me);
-        let own = own.flat_map(|g| {
+    /// Someone's there: all that's between them and the user, whether they've
+    /// heard it or not. They may have lost it.
+    pub fn greet(&self, who: PeerId) -> Vec<Note> {
+        let own = self.own.iter().flat_map(|g| {
             let theirs = |p: &&Member| p.peer == Some(who) && p.yes != Some(false);
             g.people.iter().filter(theirs).map(|p| g.is(p))
         });
-        let theirs = self.theirs.iter().filter(|g| g.me == me && g.owner == who);
+        let theirs = self.theirs.iter().filter(|g| g.owner == who);
         let theirs = theirs.filter(|g| g.yes != Some(false) || g.waits());
-        let gone = self.gone.iter().filter(|g| g.me == me && g.who == who);
+        let gone = self.gone.iter().filter(|g| g.who == who);
         let gone = gone.map(Gone::not);
         own.chain(theirs.map(Theirs::said)).chain(gone).collect()
     }
 
-    /// What someone hasn't heard, as far as `me` knows.
-    pub fn unheard(&self, me: PeerId, now: u64) -> Vec<(PeerId, Note)> {
-        let own = self.own.iter().filter(|g| g.me == me);
-        let own = own.flat_map(|g| {
+    /// What someone hasn't heard, as far as is known.
+    pub fn unheard(&self, now: u64) -> Vec<(PeerId, Note)> {
+        let own = self.own.iter().flat_map(|g| {
             let waits = g
                 .people
                 .iter()
                 .filter(|p| p.waits(g.seq) && lately(p.at, now));
             waits.filter_map(|p| Some((p.peer?, g.is(p))))
         });
-        let theirs = self.theirs.iter().filter(|g| g.me == me);
+        let theirs = self.theirs.iter();
         let theirs = theirs.filter(|g| g.waits() && lately(g.at, now));
-        let gone = self.gone.iter().filter(|g| g.me == me && lately(g.at, now));
+        let gone = self.gone.iter().filter(|g| lately(g.at, now));
         own.chain(theirs.map(|g| (g.owner, g.said())))
             .chain(gone.map(|g| (g.who, g.not())))
             .collect()
     }
 
     /// Those who agreed with each other to pass on what they're sent.
-    pub fn together(&self) -> Vec<HashSet<PeerId>> {
+    pub fn together(&self, me: PeerId) -> Vec<HashSet<PeerId>> {
         let own = self.own.iter().map(|g| {
             let agreed = g.people.iter().filter(|p| p.yes == Some(true));
             let agreed = agreed.filter_map(|p| p.peer);
-            agreed.chain([g.me]).collect()
+            agreed.chain([me]).collect()
         });
         let theirs = self.theirs.iter().filter(|g| g.yes == Some(true));
         let theirs = theirs.map(|g| {
             let all = g.people.iter().map(|p| p.0);
-            all.chain([g.me, g.owner]).collect()
+            all.chain([me, g.owner]).collect()
         });
         own.chain(theirs).collect()
     }
@@ -400,10 +401,9 @@ impl Book {
         own.any(|p| p.peer == Some(*who)) || self.theirs.iter().any(agreed)
     }
 
-    pub fn make(&mut self, id: TransferId, me: PeerId, name: &str) {
+    pub fn make(&mut self, id: TransferId, name: &str) {
         self.own.push(Own {
             id,
-            me,
             name: called(name),
             seq: 1,
             people: Vec::new(),
@@ -443,16 +443,15 @@ impl Book {
             *g = was;
             return false;
         }
-        let (me, seq) = (g.me, g.seq);
-        self.leave_out(id, me, seq, gone, now);
+        let seq = g.seq;
+        self.leave_out(id, seq, gone, now);
         true
     }
 
-    fn leave_out(&mut self, id: TransferId, me: PeerId, seq: u64, people: Vec<Member>, at: u64) {
+    fn leave_out(&mut self, id: TransferId, seq: u64, people: Vec<Member>, at: u64) {
         let gone = people.iter().filter_map(|p| {
             Some(Gone {
                 id,
-                me,
                 who: p.peer?,
                 seq,
                 at,
@@ -463,11 +462,9 @@ impl Book {
         self.gone.retain(|g| lately(g.at, at));
     }
 
-    /// The user wants to be in it, or doesn't: as this one of their identities,
-    /// if more than one was asked.
-    pub fn answer(&mut self, id: TransferId, me: Option<PeerId>, yes: bool, now: u64) {
-        let theirs = |g: &&mut Theirs| g.id == id && me.is_none_or(|me| me == g.me);
-        let g = self.theirs.iter_mut().find(theirs);
+    /// The user wants to be in it, or doesn't.
+    pub fn answer(&mut self, id: TransferId, yes: bool, now: u64) {
+        let g = self.theirs.iter_mut().find(|g| g.id == id);
         if let Some(g) = g.filter(|g| g.yes != Some(yes)) {
             (g.yes, g.n, g.at) = (Some(yes), g.n + 1, now);
             g.newcomers();
@@ -475,16 +472,14 @@ impl Book {
     }
 
     /// Who's in someone else's group without its user knowing. Now they do.
-    pub fn newcomers(&mut self, id: TransferId, me: PeerId) -> Vec<PeerId> {
-        let mut theirs = self.theirs.iter_mut();
-        let g = theirs.find(|g| g.id == id && g.me == me);
+    pub fn newcomers(&mut self, id: TransferId) -> Vec<PeerId> {
+        let g = self.theirs.iter_mut().find(|g| g.id == id);
         g.map_or(Vec::new(), Theirs::newcomers)
     }
 
     /// The user was told that these are in it.
-    pub fn seen(&mut self, id: TransferId, me: Option<PeerId>, who: &[PeerId]) {
-        let theirs = |g: &&mut Theirs| g.id == id && me.is_none_or(|me| me == g.me);
-        for g in self.theirs.iter_mut().filter(theirs) {
+    pub fn seen(&mut self, id: TransferId, who: &[PeerId]) {
+        if let Some(g) = self.theirs.iter_mut().find(|g| g.id == id) {
             let people = g.people.iter().map(|(p, _)| *p);
             let there = |p: &PeerId| who.contains(p) || g.seen.contains(p);
             g.seen = people.filter(there).collect();
@@ -495,15 +490,8 @@ impl Book {
     pub fn end(&mut self, id: TransferId, now: u64) {
         if let Some(at) = self.own.iter().position(|g| g.id == id) {
             let g = self.own.remove(at);
-            self.leave_out(id, g.me, g.seq + 1, g.people, now);
+            self.leave_out(id, g.seq + 1, g.people, now);
         }
-    }
-
-    /// Nobody's any more who isn't one of `mine`.
-    pub fn only(&mut self, mine: impl Fn(&PeerId) -> bool) {
-        self.own.retain(|g| mine(&g.me));
-        self.theirs.retain(|g| mine(&g.me));
-        self.gone.retain(|g| mine(&g.me));
     }
 }
 
@@ -542,7 +530,7 @@ mod tests {
         let mut way = Vec::new();
         for n in 0..100 {
             for (i, book) in books.iter().enumerate() {
-                let said = book.unheard(key(i), 0).into_iter();
+                let said = book.unheard(0).into_iter();
                 way.extend(said.map(|(to, note)| (key(i), to, note)));
             }
             if way.is_empty() {
@@ -565,42 +553,26 @@ mod tests {
             let all = book.theirs.iter().flat_map(|g| &g.people);
             all.map(|p| p.0).collect()
         };
-        books[0].make(G, key(0), "G");
+        books[0].make(G, "G");
         assert!(books[0].change(G, None, who.to_vec(), &[], 0));
         settle(&mut books);
         assert_eq!(books[1].theirs[0].yes, None);
         for (i, yes) in [(1, true), (2, false)] {
-            books[i].answer(G, None, yes, 0);
+            books[i].answer(G, yes, 0);
         }
         settle(&mut books);
-        assert_eq!(knows(&books[1]), [key(1)]);
-        books[2].answer(G, None, true, 0);
+        assert_eq!(knows(&books[1]), []);
+        books[2].answer(G, true, 0);
         settle(&mut books);
-        assert_eq!(knows(&books[1]), [key(1), key(2)]);
-        assert_eq!(knows(&books[2]), knows(&books[1]));
+        assert_eq!(knows(&books[1]), [key(2)]);
+        assert_eq!(knows(&books[2]), [key(1)]);
         assert!(books[0].change(G, None, vec![], &who[..1], 0));
         settle(&mut books);
         assert!(books[1].theirs.is_empty());
-        assert_eq!(knows(&books[2]), [key(2)]);
+        assert_eq!(knows(&books[2]), []);
         books[0].end(G, 0);
         settle(&mut books);
         assert!(books[2].theirs.is_empty());
-    }
-
-    /// Two of the user's identities are asked about the same group.
-    #[test]
-    fn each_answers_for_itself() {
-        let (mut maker, mut user) = (Book::default(), Book::default());
-        maker.make(G, key(0), "G");
-        let both = vec![key(1).to_string(), key(2).to_string()];
-        assert!(maker.change(G, None, both, &[], 0));
-        for (to, note) in maker.unheard(key(0), 0) {
-            user.hear(to, key(0), note, true, 0);
-        }
-        user.answer(G, Some(key(1)), false, 0);
-        user.answer(G, Some(key(2)), true, 0);
-        let said = |i| user.theirs.iter().find(|g| g.me == key(i)).unwrap().yes;
-        assert_eq!((said(1), said(2)), (Some(false), Some(true)));
     }
 
     /// Whoever's let in later isn't sent anything before the user was told.
@@ -623,16 +595,16 @@ mod tests {
             book.hear(me, key(9), is, true, 0);
         };
         is(&mut book, &[1]);
-        book.answer(G, None, true, 0);
+        book.answer(G, true, 0);
         is(&mut book, &[0, 1]);
-        assert_eq!(book.newcomers(G, me), []);
+        assert_eq!(book.newcomers(G), []);
         is(&mut book, &[0, 1, 2]);
-        assert_eq!(book.newcomers(G, me), [key(2)]);
-        assert_eq!(book.newcomers(G, me), []);
+        assert_eq!(book.newcomers(G), [key(2)]);
+        assert_eq!(book.newcomers(G), []);
         is(&mut book, &[0, 3, 1]);
-        assert_eq!(book.newcomers(G, me), [key(3)]);
+        assert_eq!(book.newcomers(G), [key(3)]);
         is(&mut book, &[0, 1, 2]);
-        assert_eq!(book.newcomers(G, me), [key(2)]);
+        assert_eq!(book.newcomers(G), [key(2)]);
     }
 
     #[test]

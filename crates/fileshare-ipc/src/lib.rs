@@ -14,9 +14,7 @@ pub mod server;
 
 pub use backend::Backend;
 pub use client::{IpcBackend, IpcClientConfig};
-pub use embedded::{
-    ConfigHandler, EmbeddedBackend, IdentityBackend, MethodHandler, TransferBridge,
-};
+pub use embedded::{ConfigHandler, EmbeddedBackend, MethodHandler, TransferBridge};
 pub use endpoint::Endpoint;
 pub use error::{codes, IpcError, Result};
 pub use ledger::{Decision, Ledger};

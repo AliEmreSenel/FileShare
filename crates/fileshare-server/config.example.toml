@@ -56,8 +56,6 @@ access = "open"
 require = "either"
 # Peer ids whose passes are accepted; "self" is this server's identity.
 trusted_issuers = []
-# Optional operator group names advertised to peers and usable in v2 group passes.
-groups = []
 # Totals across all peers. 0 = unlimited.
 global_bytes_per_sec = 0
 max_total_channels = 0

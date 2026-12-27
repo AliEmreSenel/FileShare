@@ -8,10 +8,67 @@
 //! which wipes the state directory. On Linux it would add nothing, and
 //! starting would wait for someone to unlock it.
 
-use fileshare_core::{Error, Identity, Result};
-use std::path::Path;
+use fileshare_core::{
+    store::{write_atomic, FsStore, StateStore, PEERS_FILE},
+    Error, Identity, Result,
+};
+use std::{collections::HashSet, path::Path};
 
-pub fn load_identity_named(path: &Path, account: &str, keychain: bool) -> Result<Identity> {
+/// The key of the device with this folder, made if there's none yet.
+pub fn load(state_dir: &Path, keychain: bool) -> Result<Identity> {
+    std::fs::create_dir_all(state_dir)?;
+    take_over(state_dir, |path, account| {
+        load_named(path, account, keychain)
+    })?;
+    load_named(&state_dir.join("identity.key"), "default", keychain)
+}
+
+/// Older versions could be several devices at once, each with a key and
+/// transfers of its own. The one that was in use stays.
+fn take_over(state_dir: &Path, load: impl Fn(&Path, &str) -> Result<Identity>) -> Result<()> {
+    let (list, all) = (
+        state_dir.join("identities.json"),
+        state_dir.join("identities"),
+    );
+    let known = std::fs::read(&list).ok();
+    let known = known.and_then(|l| serde_json::from_slice::<serde_json::Value>(&l).ok());
+    let slug = known.as_ref().and_then(|l| l["default"].as_str());
+    let plain = |s: &&str| !s.contains(['/', '\\', '.', ':']) && *s != "default";
+    if let Some(slug) = slug.filter(plain) {
+        let (key, own) = (state_dir.join("identity.key"), all.join(slug).join("state"));
+        let id = load(
+            &all.join(slug).with_extension("key"),
+            &format!("fileshare-identity-{slug}"),
+        )?;
+        if key.exists() {
+            std::fs::rename(&key, all.join("default.key"))?;
+        }
+        write_atomic(&key, &id.seed())?;
+        for dir in ["transfers", "sending"] {
+            let to = state_dir.join(dir);
+            std::fs::create_dir_all(&to)?;
+            for it in std::fs::read_dir(own.join(dir)).into_iter().flatten() {
+                let it = it?;
+                std::fs::rename(it.path(), to.join(it.file_name()))?;
+            }
+        }
+        if own.join(PEERS_FILE).exists() {
+            let store = FsStore::open(state_dir)?;
+            let mut all = store.load_peers()?;
+            let known: HashSet<_> = all.iter().map(|p| p.peer).collect();
+            let theirs = FsStore::open(&own)?.load_peers()?.into_iter();
+            all.extend(theirs.filter(|p| !known.contains(&p.peer)));
+            store.save_peers(&all)?;
+        }
+    }
+    // From now on there's nothing to take over.
+    match list.exists() {
+        true => Ok(std::fs::rename(&list, list.with_extension("json.old"))?),
+        false => Ok(()),
+    }
+}
+
+fn load_named(path: &Path, account: &str, keychain: bool) -> Result<Identity> {
     #[cfg(any(target_os = "macos", target_os = "ios", windows))]
     if keychain {
         return keychain::load(path, account);
@@ -22,15 +79,6 @@ pub fn load_identity_named(path: &Path, account: &str, keychain: bool) -> Result
     }
     let _ = (keychain, account);
     Identity::load_or_create(path)
-}
-
-pub fn delete_identity_keychain(account: &str) {
-    #[cfg(any(target_os = "macos", target_os = "ios", windows))]
-    keychain::delete(account);
-    #[cfg(target_os = "android")]
-    android_keystore::delete(account);
-    #[cfg(not(any(target_os = "macos", target_os = "ios", windows, target_os = "android")))]
-    let _ = account;
 }
 
 /// The key at `path`, made if there's none anywhere, given the copy that's
@@ -53,7 +101,7 @@ fn with_copy(path: &Path, kept: Option<[u8; 32]>) -> Result<Identity> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    fileshare_core::store::write_atomic(path, &id.seed())?;
+    write_atomic(path, &id.seed())?;
     Ok(id)
 }
 
@@ -64,8 +112,7 @@ fn with_copy(path: &Path, kept: Option<[u8; 32]>) -> Result<Identity> {
     allow(dead_code)
 )]
 fn without_copy(path: &Path, why: impl std::fmt::Display) -> Result<Identity> {
-    let mut around = path.ancestors().skip(1).take(2);
-    let known = around.any(|dir| dir.join(crate::identities::IDENTITIES_FILE).exists());
+    let known = path.with_file_name(PEERS_FILE).exists();
     if known && !path.exists() {
         return Err(Error::Other(format!(
             "The key of this device is missing, and the copy in the keychain can't be read right now: {why}"
@@ -173,19 +220,6 @@ mod android_keystore {
         }
         Ok(id)
     }
-
-    pub fn delete(account: &str) {
-        let _ = with_bridge(|env, class, context| {
-            let s = env.new_string(account)?;
-            env.call_static_method(
-                class,
-                "deleteSeed",
-                "(Landroid/content/Context;Ljava/lang/String;)V",
-                &[JValue::Object(context), JValue::Object(&s)],
-            )?;
-            Ok(())
-        });
-    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios", windows))]
@@ -212,17 +246,46 @@ mod keychain {
         }
         Ok(id)
     }
-
-    pub fn delete(account: &str) {
-        if let Ok(entry) = keyring::Entry::new(SERVICE, account) {
-            let _ = entry.delete_credential();
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fileshare_core::store::PeerEntry;
+
+    /// Of several there's only the one that was in use, with whom it knew and
+    /// what it was sending.
+    #[test]
+    fn who_it_was_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let own = state.join("identities/work/state");
+        std::fs::create_dir_all(own.join("sending")).unwrap();
+        let [first, work, ann, bob] = [(); 4].map(|_| Identity::generate());
+        std::fs::write(state.join("identity.key"), first.seed()).unwrap();
+        std::fs::write(state.join("identities/work.key"), work.seed()).unwrap();
+        std::fs::write(own.join("sending/x.json"), "x").unwrap();
+        std::fs::write(state.join("identities.json"), r#"{"default":"work"}"#).unwrap();
+        let knows = |dir: &Path, all: &[&Identity]| {
+            let all = all.iter().map(|id| PeerEntry {
+                peer: Some(id.peer_id()),
+                ..PeerEntry::default()
+            });
+            let store = FsStore::open(dir).unwrap();
+            store.save_peers(&all.collect::<Vec<_>>()).unwrap();
+        };
+        knows(state, &[&ann]);
+        knows(&own, &[&ann, &bob]);
+        for _ in 0..2 {
+            assert_eq!(load(state, false).unwrap().seed(), work.seed());
+            assert_eq!(std::fs::read(state.join("sending/x.json")).unwrap(), b"x");
+            let all = FsStore::open(state).unwrap().load_peers().unwrap();
+            let all: Vec<_> = all.iter().map(|p| p.peer.unwrap()).collect();
+            assert_eq!(all, [ann.peer_id(), bob.peer_id()]);
+        }
+        let kept = std::fs::read(state.join("identities/default.key")).unwrap();
+        assert_eq!(kept, first.seed());
+    }
 
     /// Contacts know the key in the folder they're in. The copy is for when
     /// there's none.
@@ -253,10 +316,7 @@ mod tests {
         assert_eq!(key(Some(copy)), copy);
         // Nobody knows whether there's a copy.
         std::fs::remove_file(&path).unwrap();
-        let list = dir
-            .path()
-            .join("state")
-            .join(crate::identities::IDENTITIES_FILE);
+        let list = path.with_file_name(PEERS_FILE);
         std::fs::write(&list, "[]").unwrap();
         assert!(without_copy(&path, "locked").is_err() && !path.exists());
         std::fs::remove_file(&list).unwrap();

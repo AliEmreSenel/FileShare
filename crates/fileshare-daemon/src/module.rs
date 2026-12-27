@@ -5,7 +5,7 @@
 //! a program with more of its own hands them to [`crate::run_daemon_with`]
 //! or [`crate::start_embedded_with`].
 
-use crate::{config::DaemonConfig, identities::IdentityManager, module_host::Runs};
+use crate::{config::DaemonConfig, module_host::Runs};
 use async_trait::async_trait;
 use fileshare_core::{
     discovery::{Discovery, DiscoverySet},
@@ -31,7 +31,6 @@ use tokio::{sync::watch, task::JoinHandle};
 pub type NodeSlot = Arc<OnceLock<Node>>;
 /// What FileShare's clients talk to, filled in once the daemon is up.
 pub type BackendSlot = Arc<OnceLock<Weak<dyn Backend>>>;
-pub(crate) type OthersSlot = Arc<OnceLock<Weak<IdentityManager>>>;
 
 type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 type Runner = Box<dyn FnOnce(Node, watch::Receiver<bool>) -> Task + Send>;
@@ -92,12 +91,9 @@ pub struct Setup {
     /// Where it's kept, if anywhere.
     pub config_path: Option<PathBuf>,
     pub identity: Identity,
-    /// This identity's own, whether it's the default one or not.
     pub state_dir: PathBuf,
     pub node: NodeSlot,
     pub backend: BackendSlot,
-    /// The user's other identities, once they're there: settings are for all.
-    pub(crate) others: OthersSlot,
     /// Becomes `true` when the daemon stops.
     pub shut: watch::Receiver<bool>,
     /// What changes files that are sent and received. More can be added, and
@@ -128,7 +124,6 @@ impl Setup {
             state_dir,
             node: NodeSlot::default(),
             backend: BackendSlot::default(),
-            others: OthersSlot::default(),
             shut,
             changers: Arc::default(),
             transports: Vec::new(),

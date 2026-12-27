@@ -471,7 +471,7 @@ mod tests {
 
         let mut bob_events = bob_svc.backend().subscribe().await.unwrap();
         alice_svc
-            .send_files(bob.clone(), picked, None, None, None)
+            .send_files(bob.clone(), picked, None, None)
             .await
             .unwrap();
         let tx = timeout(Duration::from_secs(30), async {

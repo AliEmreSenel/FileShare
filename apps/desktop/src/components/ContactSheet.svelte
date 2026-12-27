@@ -8,7 +8,7 @@
   import { api } from '../lib/api';
   import { formatLimit, LIMIT_PRESETS, splitSasWords } from '../lib/format';
   import { nameOf, networks, wayLabel } from '../lib/people';
-  import type { IdentityInfo, Person, RateLimits } from '../lib/types';
+  import type { Person, RateLimits } from '../lib/types';
 
   export let person: Person;
   export let onChanged: () => Promise<void>;
@@ -34,8 +34,6 @@
   /** Also once it's verified: they may still have to look. */
   let showWords = false;
   let confirmRemove = false;
-  let identities: IdentityInfo[] = [];
-  let preferredIdentity = person.peer?.preferred_identity ?? '';
 
   $: ways = person.ways ?? [person];
   $: peerId = person.ways ? null : (person.peer?.peer ?? null);
@@ -52,17 +50,12 @@
    * a switch stays as it was clicked otherwise. */
   let refused = 0;
 
-  /** They depend on which of the user's identities they know. */
   async function loadWords() {
     words = splitSasWords(await api.peerSas(peerId!).catch(() => ''));
   }
 
-  onMount(async () => {
-    if (peerId) {
-      await loadWords();
-      const idRes = await api.identitiesList().catch(() => null);
-      identities = idRes?.identities ?? [];
-    }
+  onMount(() => {
+    if (peerId) loadWords();
   });
 
   // Closed with the keyboard, say: the field doesn't lose the focus first.
@@ -94,16 +87,13 @@
 
   async function setFlag(patch: {
     verified?: boolean;
-    preferred_identity?: string | null;
   }) {
     if (!peerId) return;
     try {
       await api.updatePeer({ peer: peerId, ...patch });
       await onChanged();
       if (patch.verified !== undefined) person = { ...person, verified: patch.verified };
-      if (patch.preferred_identity !== undefined) await loadWords();
     } catch (e) {
-      preferredIdentity = person.peer?.preferred_identity ?? '';
       refused++;
       onNotify('error', String(e));
     }
@@ -211,9 +201,8 @@
   {/if}
 
   {#key refused}
-    {#if !onBack || (peerId && identities.length > 1)}
+    {#if !onBack}
     <div class="group" style="margin-top:16px">
-      {#if !onBack}
       <label class="cell">
         <span class="cell-main">
           <span class="cell-title">Accept files automatically</span>
@@ -237,29 +226,6 @@
           <span></span>
         </span>
       </label>
-      {/if}
-      {#if peerId && identities.length > 1}
-        <label class="cell">
-          <span class="cell-main">
-            <span class="cell-title">Send from identity</span>
-            <span class="cell-sub">Used automatically when sending to {person.name}</span>
-          </span>
-          <select
-            class="input"
-            style="width:auto"
-            value={preferredIdentity}
-            onchange={(e) => {
-              preferredIdentity = e.currentTarget.value;
-              void setFlag({ preferred_identity: preferredIdentity || '' });
-            }}
-          >
-            <option value="">Default identity</option>
-            {#each identities as id (id.slug)}
-              <option value={id.slug}>{id.label} ({id.fingerprint})</option>
-            {/each}
-          </select>
-        </label>
-      {/if}
     </div>
     {/if}
   {/key}

@@ -97,8 +97,8 @@ pub async fn connect_or_embedded(
     let is_default = |list: serde_json::Value| list["default"] == "default";
     if list.is_ok_and(|list| !serde_json::from_slice(&list).is_ok_and(is_default)) {
         return Err(IpcError::Protocol(
-            "FileShare has another default identity here, which only the service can use: start it \
-             with `fsh daemon start`."
+            "What's here is of an older version, which only the service can take over: start it \
+             once with `fsh daemon start`."
                 .into(),
         ));
     }

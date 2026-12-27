@@ -14,7 +14,7 @@ use fileshare_core::{
     transport::Address,
     wire::Role,
 };
-use fileshare_ipc::{Backend, Group, IpcError, PeersUpdateParams, SendParams, Sent, StatusResult};
+use fileshare_ipc::{Backend, Group, PeersUpdateParams, SendParams, Sent, StatusResult};
 use prefs::GuiPrefs;
 use qr_svg::render_qr_svg;
 use serde::{Deserialize, Serialize};
@@ -65,9 +65,6 @@ pub struct UpdatePeerInput {
     /// Outer `Option`: omitted vs provided; inner `Option`: clear (`null`) vs set path.
     #[serde(default)]
     pub dest_dir: Option<Option<String>>,
-    /// Outer `Option`: omitted vs provided; inner `Option`: clear (`null`) vs set identity slug.
-    #[serde(default)]
-    pub preferred_identity: Option<Option<String>>,
     /// Speed limits for this device (bytes per second; absent = unchanged).
     #[serde(default)]
     pub limits: Option<fileshare_core::store::RateLimits>,
@@ -139,7 +136,6 @@ calls! {
         to: String,
         paths: Vec<String>,
         message: Option<String>,
-        from_identity: Option<String>,
         modules: Option<Vec<String>>
     );
     accept_transfer(id: String, files: Option<Vec<u32>>, dest_dir: Option<String>);
@@ -309,7 +305,6 @@ impl App {
         to: String,
         paths: Vec<String>,
         message: Option<String>,
-        from_identity: Option<String>,
         modules: Option<Vec<String>>,
     ) -> Result<Option<String>, String> {
         let paths = local_paths(paths);
@@ -324,7 +319,6 @@ impl App {
             to,
             paths,
             message,
-            from_identity,
             modules,
             share: None,
         };
@@ -451,7 +445,6 @@ impl App {
             verified: input.verified,
             auto_accept: input.auto_accept,
             dest_dir,
-            preferred_identity: input.preferred_identity,
             limits: input.limits,
             asks: None,
         };
@@ -536,27 +529,12 @@ impl App {
 
     pub async fn peer_sas(&self, peer: String) -> Result<String, String> {
         let peer_id = parse_peer_id(&peer)?;
-        let err = |e: IpcError| e.to_string();
-        let contacts = self.backend.peers_list().await.map_err(err)?;
-        let contact = contacts.into_iter().find(|p| p.peer == Some(peer_id));
-        // They know this one of the user's identities.
-        let me = match contact.and_then(|p| p.preferred_identity) {
-            Some(slug) => {
-                let all = self
-                    .backend
-                    .call_ext("identities.list", serde_json::Value::Null)
-                    .await;
-                let all = all.map_err(err)?;
-                let mut all = all["identities"].as_array().into_iter().flatten();
-                let it = all.find(|i| i["slug"] == slug.as_str());
-                it.and_then(|i| i["peer_id"].as_str()?.parse().ok())
-            }
-            None => None,
-        };
-        let me = match me {
-            Some(me) => me,
-            None => self.backend.status().await.map_err(err)?.peer_id,
-        };
+        let me = self
+            .backend
+            .status()
+            .await
+            .map_err(|e| e.to_string())?
+            .peer_id;
         Ok(PeerId::sas(&me, &peer_id))
     }
 
@@ -868,7 +846,6 @@ mod tests {
                 vec![file1.display().to_string(), file2.display().to_string()],
                 Some("Review notes".to_string()),
                 None,
-                None,
             )
             .await
             .unwrap();
@@ -942,7 +919,6 @@ mod tests {
                 verified: Some(true),
                 auto_accept: Some(true),
                 dest_dir: Some(Some(tmp.path().join("bob-inbox").display().to_string())),
-                preferred_identity: None,
                 limits: None,
             })
             .await
@@ -980,7 +956,7 @@ mod tests {
             std::fs::write(many.join(format!("{n:03}")), [n]).unwrap();
         }
         let (to, many) = (bob_status.node.peer_id, many.display().to_string());
-        let sent = alice_svc.send_files(to.to_string(), vec![many], None, None, None);
+        let sent = alice_svc.send_files(to.to_string(), vec![many], None, None);
         sent.await.unwrap();
         let into = tmp.path().join("bob-many");
         let last = timeout(Duration::from_secs(20), async {
@@ -1061,7 +1037,7 @@ mod tests {
 
         let mut bob_events = bob_svc.backend().subscribe().await.unwrap();
         alice_svc
-            .send_files(bob_id, vec![f.display().to_string()], None, None, None)
+            .send_files(bob_id, vec![f.display().to_string()], None, None)
             .await
             .unwrap();
 

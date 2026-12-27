@@ -1272,10 +1272,8 @@ async fn multi_relay_failover_switches_to_backup_hub() {
     let (node_a, pool_a) = build_multi_relay_node(&hub1.ws_url(), &hub2.ws_url(), &dir_a).await;
     let (node_b, _pool_b) = build_multi_relay_node(&hub1.ws_url(), &hub2.ws_url(), &dir_b).await;
 
-    pool_a.set_starred(&hub1.ws_url(), true).unwrap();
     let snap = pool_a.health_snapshot();
     assert_eq!(snap.len(), 2);
-    assert!(snap[0].starred);
 
     node_b.announce().await;
     let hub1_ws = hub1.ws_url();

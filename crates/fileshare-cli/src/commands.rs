@@ -86,9 +86,6 @@ pub enum Command {
         /// Optional message shown to the receiver.
         #[arg(short, long)]
         message: Option<String>,
-        /// Local identity slug to send from (default: contact's preferred or active default).
-        #[arg(long)]
-        from: Option<String>,
         /// Have this module change what's sent, besides those that always do.
         #[arg(long, value_name = "MODULE")]
         with: Vec<String>,
@@ -228,33 +225,6 @@ pub enum Command {
     /// What FileShare is made of, and other ways to send and receive: list,
     /// install, use or remove modules.
     Module(ModuleCmd),
-    /// Manage multiple local device identities (`fsh id list|create|rename|delete|default`).
-    #[command(visible_alias = "identity")]
-    Id(IdCmd),
-}
-
-#[derive(Debug, Args)]
-pub struct IdCmd {
-    #[command(subcommand)]
-    pub sub: Option<IdSub>,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum IdSub {
-    /// List configured device identities.
-    List,
-    /// Create a new device identity keypair.
-    Create {
-        label: String,
-        #[arg(long)]
-        slug: Option<String>,
-    },
-    /// Rename an identity label.
-    Rename { slug: String, label: String },
-    /// Delete a non-default identity and its keypair.
-    Delete { slug: String },
-    /// Set the default identity slug for future sessions and outbound sends.
-    Default { slug: String },
 }
 
 #[derive(Debug, Args)]
@@ -296,8 +266,7 @@ pub enum PeersSub {
     /// Forget a contact, with its name and settings. It can still offer files,
     /// as a stranger.
     Remove { peer: String },
-    /// Accept files from this contact without asking, or ask again. For all
-    /// contacts: `fsh config set node.accept_from_contacts true`.
+    /// Accept files from this contact without asking, or ask again.
     Accept {
         who: String,
         #[arg(value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
@@ -314,9 +283,6 @@ pub enum PeersSub {
         auto_accept: Option<bool>,
         #[arg(long)]
         dest_dir: Option<PathBuf>,
-        /// Preferred local identity slug for outbound transfers to this peer (empty clears).
-        #[arg(long)]
-        identity: Option<String>,
         /// Speed limit sending to this device, e.g. 1MB/s (off lifts it).
         #[arg(long)]
         upload_limit: Option<String>,
@@ -621,7 +587,6 @@ async fn execute(cli: Cli) -> Result<(), Undone> {
             paths,
             to,
             message,
-            from,
             with,
             without,
             no_wait,
@@ -630,7 +595,6 @@ async fn execute(cli: Cli) -> Result<(), Undone> {
                 to: to.clone(),
                 paths: resolve_abs_paths(&paths)?,
                 message,
-                from_identity: from,
                 modules: picked(&*b, with, without).await?,
                 share: None,
             };
@@ -925,7 +889,6 @@ async fn execute(cli: Cli) -> Result<(), Undone> {
                 verified: Some(!unverify),
                 auto_accept: auto,
                 dest_dir,
-                preferred_identity: None,
                 limits: None,
                 asks: None,
             })
@@ -950,7 +913,6 @@ async fn execute(cli: Cli) -> Result<(), Undone> {
         Command::Config(cmd) => handle_config(b.clone(), cmd, cli.json).await,
         Command::Relay(cmd) => Ok(crate::relay::handle_relay(b.clone(), cmd, cli.json).await?),
         Command::Module(cmd) => handle_module(b.clone(), cmd, cli.json).await,
-        Command::Id(cmd) => handle_id(b.clone(), cmd, cli.json).await,
         Command::Daemon(_) => unreachable!(),
     };
 
@@ -1501,7 +1463,6 @@ async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<
             verified,
             auto_accept,
             dest_dir,
-            identity,
             upload_limit,
             download_limit,
         } => {
@@ -1533,21 +1494,12 @@ async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<
                 Some(d) => Some(Some(absolutize_path(d)?)),
                 None => None,
             };
-            let preferred_identity = identity.map(|s| {
-                let t = s.trim().to_string();
-                if t.is_empty() {
-                    None
-                } else {
-                    Some(t)
-                }
-            });
             b.peers_update(PeersUpdateParams {
                 peer: peer_id,
                 name,
                 verified,
                 auto_accept,
                 dest_dir,
-                preferred_identity,
                 limits,
                 asks: None,
             })
@@ -1598,85 +1550,6 @@ fn pick_files(t: &TransferSummary, wanted: &[String]) -> Result<Vec<u32>, String
         }
     }
     Ok(out)
-}
-
-async fn handle_id(b: Arc<dyn Backend>, cmd: IdCmd, json: bool) -> Result<(), Undone> {
-    match cmd.sub.unwrap_or(IdSub::List) {
-        IdSub::List => {
-            let res = b
-                .call_ext("identities.list", serde_json::json!({}))
-                .await
-                .map_err(|e| e.to_string())?;
-            if json {
-                print_json(&res)?;
-            } else {
-                let def = res["default"].as_str().unwrap_or("default");
-                for r in res["identities"].as_array().cloned().unwrap_or_default() {
-                    let slug = r["slug"].as_str().unwrap_or("?");
-                    let star = if slug == def { "*" } else { " " };
-                    println!(
-                        "{star} {:<16} {} [{}] {}",
-                        slug,
-                        r["label"].as_str().unwrap_or(""),
-                        r["fingerprint"].as_str().unwrap_or(""),
-                        r["peer_id"].as_str().unwrap_or(""),
-                    );
-                }
-            }
-            Ok(())
-        }
-        IdSub::Create { label, slug } => {
-            let res = b
-                .call_ext(
-                    "identities.create",
-                    serde_json::json!({ "label": label, "slug": slug }),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            if json {
-                print_json(&res)?;
-            } else {
-                println!(
-                    "Created identity {} ({}) [{}]",
-                    res["slug"].as_str().unwrap_or("?"),
-                    res["label"].as_str().unwrap_or(""),
-                    res["fingerprint"].as_str().unwrap_or(""),
-                );
-            }
-            Ok(())
-        }
-        IdSub::Rename { slug, label } => {
-            let res = b
-                .call_ext(
-                    "identities.rename",
-                    serde_json::json!({ "slug": slug, "label": label }),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            print_ok(json, &res, &format!("Renamed identity {slug}."))
-        }
-        IdSub::Delete { slug } => {
-            let res = b
-                .call_ext("identities.delete", serde_json::json!({ "slug": slug }))
-                .await
-                .map_err(|e| e.to_string())?;
-            print_ok(json, &res, &format!("Deleted identity {slug}."))
-        }
-        IdSub::Default { slug } => {
-            let res = b
-                .call_ext(
-                    "identities.set_default",
-                    serde_json::json!({ "slug": slug }),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            print_ok(
-                json,
-                &res,
-                &format!("{slug} is the default once FileShare starts again."),
-            )
-        }
-    }
 }
 
 async fn handle_code(b: Arc<dyn Backend>, cmd: CodeCmd, json: bool) -> Result<(), Undone> {
@@ -2513,11 +2386,9 @@ mod tests {
 
     #[test]
     fn a_group_is_the_only_one_with_its_name() {
-        let me = Identity::generate().peer_id();
         let group = |to: &str, name: &str| Group {
             to: format!("group://{to}"),
             name: name.into(),
-            me,
             owner: None,
             asks: false,
             people: Vec::new(),

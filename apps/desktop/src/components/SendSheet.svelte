@@ -1,10 +1,9 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
   import Sheet from './Sheet.svelte';
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
   import { api, baseName, canPickFolder, pickFilesOrFolders } from '../lib/api';
-  import type { IdentityInfo, Module, Person } from '../lib/types';
+  import type { Module, Person } from '../lib/types';
   import { listed, nameIn, newIn } from '../lib/groups';
   import { through, wayLabel } from '../lib/people';
   import { changers, modules } from '../lib/via';
@@ -19,7 +18,6 @@
     to: Person,
     paths: string[],
     message: string | null,
-    fromId?: string | null,
     modules?: string[] | null
   ) => Promise<void>;
   export let onAdd: () => void;
@@ -28,21 +26,10 @@
   let sending = false;
   let choosing = false;
   $: if (!recipient) choosing = true;
-  let identities: IdentityInfo[] = [];
-  let fromId = '';
   /** Which modules change these files, where that's not as it always is. */
   let picked: Record<string, boolean> = {};
   $: changing = changers($modules, !!recipient?.module);
   const uses = (m: Module, picked: Record<string, boolean>) => picked[m.id] ?? !!m.always;
-
-  onMount(async () => {
-    identities = (await api.identitiesList().catch(() => null))?.identities ?? [];
-    syncFromSelection(recipient);
-  });
-
-  function syncFromSelection(p: Person | null) {
-    if (p) fromId = p.peer?.preferred_identity ?? '';
-  }
 
   async function addMore(folder = false) {
     const more = await pickFilesOrFolders(folder).catch(() => null);
@@ -55,7 +42,6 @@
 
   function choose(p: Person) {
     recipient = p;
-    syncFromSelection(p);
     choosing = false;
   }
 
@@ -64,7 +50,7 @@
     sending = true;
     try {
       const chosen = Object.keys(picked).length > 0 ? changing.filter((m) => uses(m, picked)).map((m) => m.id) : null;
-      await onSend(recipient, paths, message.trim() || null, (!recipient.group && fromId) || null, chosen);
+      await onSend(recipient, paths, message.trim() || null, chosen);
     } finally {
       sending = false;
     }
@@ -149,22 +135,8 @@
       {/if}
     </div>
 
-    <!-- Notes and identities are FileShare's: modules have neither. -->
+    <!-- Modules have no notes. -->
     {#if !recipient.module}
-      <!-- A group knows one of the user's. -->
-      {#if identities.length > 1 && !recipient.group}
-        <div class="group" style="margin-top:16px">
-          <label class="cell">
-            <span class="cell-main"><span class="cell-title">Send as</span></span>
-            <select class="input" style="width:auto" bind:value={fromId}>
-              <option value="">Default identity</option>
-              {#each identities as id (id.slug)}
-                <option value={id.slug}>{id.label} ({id.fingerprint})</option>
-              {/each}
-            </select>
-          </label>
-        </div>
-      {/if}
       <input class="input note" placeholder="Add a note (optional)" maxlength="1365" bind:value={message} />
     {/if}
 

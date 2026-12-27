@@ -17,7 +17,7 @@ use fileshare_core::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const RELAY_ANNOUNCE_CONTEXT: &[u8] = b"fileshare relay announcement v1\0";
+pub const RELAY_ANNOUNCE_CONTEXT: &[u8] = b"fileshare relay announcement v2\0";
 /// An announcement says no more addresses than this.
 pub const MAX_RELAY_URLS: usize = 8;
 pub const RELAY_ANNOUNCE_TTL_SECS: u64 = 7200;
@@ -29,7 +29,6 @@ const MAX_RELAY_ANNOUNCE_BYTES: usize = 2048;
 pub struct RelayAnnouncement {
     pub peer: PeerId,
     pub urls: Vec<String>,
-    pub groups: Vec<String>,
     pub access: String,
     pub ts: u64,
     pub expires_at: u64,
@@ -56,14 +55,6 @@ impl RelayAnnouncement {
                 || !(u.starts_with("ws://") || u.starts_with("wss://") || u.starts_with("quic://"))
             {
                 return Err(Error::malformed("invalid relay announcement url"));
-            }
-        }
-        if self.groups.len() > 16 {
-            return Err(Error::malformed("too many relay announcement groups"));
-        }
-        for g in &self.groups {
-            if g.trim().is_empty() || g.len() > 64 {
-                return Err(Error::malformed("invalid relay announcement group"));
             }
         }
         if !matches!(self.access.as_str(), "open" | "allowlist" | "pass") {
@@ -196,7 +187,6 @@ mod tests {
         let ann = RelayAnnouncement {
             peer: id.peer_id(),
             urls: vec!["wss://relay.example:7480/v2/ws".into()],
-            groups: vec!["friends".into()],
             access: "pass".into(),
             ts: now,
             expires_at: now + 3600,

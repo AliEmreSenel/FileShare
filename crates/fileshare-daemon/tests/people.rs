@@ -45,11 +45,6 @@ impl Dice {
         self.0 ^= self.0 << 17;
         (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % sides
     }
-
-    fn one<T>(&mut self, mut of: Vec<T>) -> Option<T> {
-        let n = self.roll(of.len().max(1));
-        (!of.is_empty()).then(|| of.swap_remove(n))
-    }
 }
 
 /// What a user has decided about someone.
@@ -76,9 +71,8 @@ impl Says {
         }
     }
 
-    /// `all`: from all contacts, if nothing else was said.
-    fn takes(&self, all: bool) -> bool {
-        self.verified && (self.accepts || all && !self.asks)
+    fn takes(&self) -> bool {
+        self.verified && self.accepts
     }
 }
 
@@ -86,10 +80,8 @@ struct Device {
     is: Option<EmbeddedDaemon>,
     api: Arc<dyn Backend>,
     dir: PathBuf,
-    /// Its identities.
-    ids: Vec<(String, PeerId)>,
+    id: PeerId,
     says: BTreeMap<PeerId, Says>,
-    takes_all: bool,
     hears: broadcast::Receiver<Event>,
     /// What an app shows, which asks again when it's told that something changed.
     shows: BTreeMap<PeerId, Says>,
@@ -116,7 +108,7 @@ async fn contacts(of: &Arc<dyn Backend>) -> BTreeMap<PeerId, Says> {
 }
 
 impl Device {
-    async fn new(dir: PathBuf, server: &str, more: bool) -> Self {
+    async fn new(dir: PathBuf, server: &str) -> Self {
         std::fs::create_dir_all(&dir).unwrap();
         let settings = format!(
             "[discovery]
@@ -132,21 +124,13 @@ impl Device {
         );
         std::fs::write(dir.join("daemon.toml"), settings).unwrap();
         let is = start(&dir).await;
-        let mut ids = vec![("default".to_string(), is.node.peer_id())];
-        if more {
-            let new = json!({ "label": "Work" });
-            let new = is.backend.call_ext("identities.create", new).await.unwrap();
-            let slug = new["slug"].as_str().unwrap().to_string();
-            ids.push((slug, new["peer_id"].as_str().unwrap().parse().unwrap()));
-        }
         Self {
             hears: is.backend.subscribe().await.unwrap(),
             api: is.backend.clone(),
+            id: is.node.peer_id(),
             is: Some(is),
             dir,
-            ids,
             says: BTreeMap::new(),
-            takes_all: false,
             shows: BTreeMap::new(),
         }
     }
@@ -159,10 +143,8 @@ impl Device {
 
 struct Sent {
     id: TransferId,
-    /// Who sends it: which device, and as whom.
-    from: (usize, PeerId),
+    from: usize,
     to: usize,
-    whom: PeerId,
     /// It may be taken without asking.
     may: bool,
     said: Option<bool>,
@@ -185,8 +167,8 @@ impl World {
     async fn new(seed: u64) -> Self {
         let (dir, server) = (tempfile::tempdir().unwrap(), a_server().await);
         let mut all = Vec::new();
-        for (n, name) in ["ann", "bob", "eve"].into_iter().enumerate() {
-            all.push(Device::new(dir.path().join(name), &server, n == 0).await);
+        for name in ["ann", "bob", "eve"] {
+            all.push(Device::new(dir.path().join(name), &server).await);
         }
         Self {
             dice: Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
@@ -197,37 +179,28 @@ impl World {
         }
     }
 
-    fn whose(&self, id: &PeerId) -> usize {
-        let has = |d: &Device| d.ids.iter().any(|(_, its)| its == id);
-        self.all.iter().position(has).unwrap()
-    }
-
     /// What may be taken by what its user says now.
     fn may(&mut self, n: usize) {
-        let d = &self.all[n];
         for s in self.sent.iter_mut().filter(|s| s.to == n) {
-            let says = d.says.get(&s.from.1);
-            s.may |= says.is_some_and(|s| s.takes(d.takes_all));
+            let says = self.all[n].says.get(&self.all[s.from].id);
+            s.may |= says.is_some_and(Says::takes);
         }
     }
 
-    async fn send(&mut self, n: usize, to: PeerId) {
-        let by = self.dice.roll(self.all[n].ids.len());
-        let (slug, me) = self.all[n].ids[by].clone();
+    async fn send(&mut self, n: usize, to: usize) {
+        let who = self.all[to].id;
         let file = format!("{}.txt", self.sent.len());
         let file = self.dir.path().join(file);
         std::fs::write(&file, [self.sent.len() as u8; 5000]).unwrap();
-        let what = json!({ "from_identity": slug, "to": to, "paths": [file] });
+        let what = json!({ "to": who, "paths": [file] });
         let what: SendParams = serde_json::from_value(what).unwrap();
         let id = self.all[n].api.send_as(what).await.unwrap();
-        self.all[n].says.entry(to).or_default().knows = true;
-        self.log.push(format!("{n} sends {id} as {slug}"));
-        let (whom, to, from) = (to, self.whose(&to), (n, me));
+        self.all[n].says.entry(who).or_default().knows = true;
+        self.log.push(format!("{n} sends {id} to {to}"));
         self.sent.push(Sent {
             id,
-            from,
+            from: n,
             to,
-            whom,
             may: false,
             said: None,
             dropped: false,
@@ -237,12 +210,8 @@ impl World {
 
     async fn step(&mut self) {
         let n = self.dice.roll(DEVICES);
-        let others: Vec<_> = (0..DEVICES)
-            .filter(|o| *o != n)
-            .flat_map(|o| self.all[o].ids.iter().map(|(_, id)| *id))
-            .collect();
-        let who = self.dice.one(others).unwrap();
-        let whose = self.whose(&who);
+        let whose = (n + 1 + self.dice.roll(DEVICES - 1)) % DEVICES;
+        let who = self.all[whose].id;
         let (what, on) = (self.dice.roll(12), self.dice.roll(3) > 0);
         let says = self.all[n].says.get(&who).cloned().unwrap_or_default();
         let api = self.all[n].api.clone();
@@ -252,12 +221,9 @@ impl World {
         let mut now = says.clone();
         match what {
             0 | 1 if !says.blocked => {
-                let link = match self.all[whose].ids[0].1 == who {
-                    true => self.all[whose].api.qr_mine().await.unwrap(),
-                    false => format!("fileshare://add?peer={who}"),
-                };
                 // A card that was scanned says for sure who it is.
-                let scanned = !link.contains("add?peer=");
+                let scanned = on;
+                let link = self.all[whose].api.qr_mine().await.unwrap();
                 match scanned {
                     true => _ = api.qr_import(link).await.unwrap(),
                     false => api.peers_add(who, Vec::new(), None).await.unwrap(),
@@ -290,9 +256,9 @@ impl World {
                 now.blocked = on;
                 if on {
                     (now.verified, now.accepts) = (false, false);
-                    let theirs = self.sent.iter_mut().filter(|s| s.from.0 == n);
+                    let theirs = self.sent.iter_mut().filter(|s| s.from == n);
                     theirs
-                        .filter(|s| s.whom == who)
+                        .filter(|s| s.to == whose)
                         .for_each(|s| s.dropped = true);
                 }
             }
@@ -302,11 +268,6 @@ impl World {
                 (now.accepts, now.asks) = (on, !on);
             }
             8 => {
-                let key = "node.accept_from_contacts".to_string();
-                api.config_set(key, json!(on)).await.unwrap();
-                self.all[n].takes_all = on;
-            }
-            9 => {
                 drop(api);
                 let d = &mut self.all[n];
                 d.is.take().unwrap().shutdown();
@@ -314,7 +275,7 @@ impl World {
                 (d.api, d.hears) = (is.backend.clone(), is.backend.subscribe().await.unwrap());
                 (d.is, d.shows) = (Some(is), contacts(&d.api).await);
             }
-            _ if !says.blocked && self.sent.len() < 12 => return self.send(n, who).await,
+            _ if !says.blocked && self.sent.len() < 12 => return self.send(n, whose).await,
             _ => return,
         }
         self.all[n].says.insert(who, now);
@@ -339,7 +300,7 @@ impl World {
             self.log
                 .push(format!("{} says {yes} to {}: {done:?}", s.to, s.id));
             if done.is_ok() {
-                let (from, to) = (s.from.1, s.to);
+                let (from, to) = (self.all[s.from].id, s.to);
                 self.sent[i].said = Some(yes);
                 self.all[to].says.entry(from).or_default().knows |= yes;
             }
@@ -375,7 +336,7 @@ impl World {
             };
             let taken = matches!(t.status, Status::Active | Status::Completed);
             assert!(!taken || s.may || s.said == Some(true), "{} is taken", s.id);
-            let blocked = d.says.get(&s.from.1).is_some_and(|s| s.blocked);
+            let blocked = d.says.get(&self.all[s.from].id).is_some_and(|s| s.blocked);
             assert!(!blocked || t.status.is_terminal(), "{} is there", s.id);
         }
     }
@@ -388,13 +349,12 @@ impl World {
             self.check().await;
             let mut open = Vec::new();
             for s in &self.sent {
-                let blocks = |n: usize, whom: &[PeerId]| {
-                    let says = &self.all[n].says;
-                    whom.iter().any(|p| says.get(p).is_some_and(|s| s.blocked))
+                let blocks = |n: usize, whom: usize| {
+                    let says = self.all[n].says.get(&self.all[whom].id);
+                    says.is_some_and(|s| s.blocked)
                 };
-                let theirs: Vec<_> = self.all[s.to].ids.iter().map(|(_, id)| *id).collect();
-                let apart = blocks(s.to, &[s.from.1]) || blocks(s.from.0, &theirs);
-                let t = self.all[s.from.0].transfer(s.id).await;
+                let apart = blocks(s.to, s.from) || blocks(s.from, s.to);
+                let t = self.all[s.from].transfer(s.id).await;
                 assert!(t.is_some() || s.dropped, "{} is gone at its sender", s.id);
                 open.extend(t.filter(|t| !apart && !t.status.is_terminal()));
             }

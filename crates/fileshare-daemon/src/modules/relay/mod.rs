@@ -1,12 +1,10 @@
-//! `relay.*` IPC methods: relay passes, discovery, health/starring, and per-server usage.
+//! `relay.*` IPC methods: relay passes, discovery, health, and per-server usage.
 //!
 //! * `relay.status`: passes held, and our standing on each rendezvous server.
-//! * `relay.list`: merged configured, discovered, and live relays with health/RTT/groups.
+//! * `relay.list`: merged configured, discovered, and live relays with health/RTT.
 //! * `relay.discover`: run multi-channel discovery (DHT, Nostr, LAN, verified contacts).
-//! * `relay.star`: star/unstar a preferred relay.
-//! * `relay.groups.set`: configure subscribed operator relay groups.
 //! * `relay.add` / `relay.remove`: manage `relay.use_relays`.
-//! * `relay.pass.issue`: sign a v1/v2 pass with this device's key.
+//! * `relay.pass.issue`: sign a pass with this device's key.
 //! * `relay.pass.add` / `relay.pass.remove`: manage passes we present.
 
 mod find;
@@ -15,8 +13,8 @@ mod serve;
 
 use super::discovery::LanHandle;
 use crate::{
-    config::{DaemonConfig, RelaySection, RelayServe},
-    module::{Module, NodeSlot, OthersSlot, Setup},
+    config::{DaemonConfig, RelayServe},
+    module::{Module, NodeSlot, Setup},
 };
 use async_trait::async_trait;
 use fileshare_core::{engine::Node, id::PeerId, store::now_secs, Identity};
@@ -26,7 +24,7 @@ use fileshare_ipc::{
 };
 use fileshare_rendezvous::{
     client::RendezvousClient,
-    pass::{RelayPassBody, SignedRelayPass, MAX_GROUP_LEN},
+    pass::{RelayPassBody, SignedRelayPass},
     pool::{RelayHealthSnapshot, RelayPool, RelayTarget},
     proto::RelayAccess,
 };
@@ -35,7 +33,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
-    sync::{Arc, RwLock, Weak},
+    sync::{Arc, RwLock},
 };
 
 /// Serving as a relay for others (`relay.serve`), using other people's
@@ -82,7 +80,6 @@ impl Module for Relay {
             serving: status.clone(),
             node: setup.node.clone(),
             lan: lan.clone(),
-            others: setup.others.clone(),
         };
         setup.methods("relay.", Arc::new(methods));
         if let Some(pool) = pool {
@@ -92,13 +89,13 @@ impl Module for Relay {
     }
 }
 
-/// Parse configured passes, keeping valid ones issued to one that `is_me`, and
-/// common ones (`subject: None`).
-pub fn parse_passes(raw: &[String], is_me: impl Fn(&PeerId) -> bool) -> Vec<SignedRelayPass> {
+/// Parse configured passes, keeping valid ones issued to `me`, and common ones
+/// (`subject: None`).
+pub fn parse_passes(raw: &[String], me: PeerId) -> Vec<SignedRelayPass> {
     raw.iter()
         .filter_map(|s| match s.parse::<SignedRelayPass>() {
-            // Another identity's, if anyone's.
-            Ok(p) if p.body.subject.is_some_and(|sub| !is_me(&sub)) => None,
+            // Another device's, if anyone's.
+            Ok(p) if p.body.subject.is_some_and(|sub| sub != me) => None,
             Ok(p) if p.verify_signature().is_err() => {
                 tracing::warn!(issuer = %p.body.issuer, "ignoring relay pass with a bad signature");
                 None
@@ -160,8 +157,6 @@ pub struct PassInfo {
     pub subject: Option<PeerId>,
     pub common: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub group: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub relay: Option<PeerId>,
     pub not_after: u64,
     pub expired: bool,
@@ -193,7 +188,6 @@ impl PassInfo {
             issuer_fingerprint: b.issuer.fingerprint(),
             subject: b.subject,
             common: b.subject.is_none(),
-            group: b.group.clone(),
             relay: b.relay,
             not_after: b.not_after,
             expired: now >= b.not_after,
@@ -211,8 +205,6 @@ impl PassInfo {
 pub struct IssueParams {
     #[serde(default)]
     pub subject: Option<PeerId>,
-    #[serde(default)]
-    pub group: Option<String>,
     #[serde(default)]
     pub common: bool,
     #[serde(default)]
@@ -239,40 +231,6 @@ struct RelayMethods {
     serving: find::ServeStatus,
     node: NodeSlot,
     lan: Option<LanHandle>,
-    others: OthersSlot,
-}
-
-/// The settings of another identity have changed. ([`RelayMethods`] does this
-/// for the default one.)
-pub fn follow(pool: &RelayPool, node: &Node, was: &RelaySection, now: &RelaySection) {
-    let missing = |all: &[String], from: &[String]| -> Vec<String> {
-        all.iter().filter(|s| !from.contains(s)).cloned().collect()
-    };
-    let gone = missing(&was.use_relays, &now.use_relays);
-    let new = missing(&now.use_relays, &was.use_relays);
-    let passes = parse_passes(&now.passes, |who| *who == node.peer_id());
-    let passes = (was.passes != now.passes).then_some(passes);
-    if passes.is_none() && gone.is_empty() && new.is_empty() {
-        return;
-    }
-    let (pool, node) = (pool.clone(), node.clone());
-    tokio::spawn(async move {
-        if let Some(passes) = passes {
-            pool.set_passes(passes).await;
-        }
-        for (url, pin) in new.iter().filter_map(|s| parse_relay_spec(s).ok()) {
-            if let Ok(client) = pool.add_home(&url, pin) {
-                node.add_advertised_address(pool.address_via(&client));
-            }
-        }
-        for (url, pin) in gone.iter().filter_map(|s| parse_relay_spec(s).ok()) {
-            pool.remove(&url, pin);
-            if !pool.is_for_others(&url) {
-                unadvertise(&node, &norm_relay_key(&url));
-            }
-        }
-        node.keep_announcing();
-    });
 }
 
 /// It's no longer reached through this relay.
@@ -292,30 +250,20 @@ impl RelayMethods {
             .unwrap_or_default()
     }
 
-    /// Those of all the user's identities.
     fn passes(&self) -> Vec<SignedRelayPass> {
         let all = self.cfg.read().unwrap().relay.passes.clone();
-        parse_passes(&all, |who| self.is_me(who))
-    }
-
-    fn is_me(&self, who: &PeerId) -> bool {
-        let others = self.others.get().and_then(Weak::upgrade);
-        *who == self.identity.peer_id() || others.is_some_and(|all| all.is_me(who))
+        parse_passes(&all, self.identity.peer_id())
     }
 
     fn update_cfg<F, R>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&mut DaemonConfig) -> std::result::Result<R, IpcError>,
     {
-        let done = DaemonConfig::change(&self.cfg, self.path.as_deref(), None, f)?;
-        if let Some(others) = self.others.get().and_then(Weak::upgrade) {
-            others.apply_settings();
-        }
-        Ok(done)
+        DaemonConfig::change(&self.cfg, self.path.as_deref(), None, f)
     }
 
     /// Takes `pass` out, and puts it at the end if it's to be there. The others
-    /// stay as they are: they may be another identity's, or a newer version's.
+    /// stay as they are: they may be another device's, or a newer version's.
     async fn change_passes(&self, pass: &SignedRelayPass, there: bool) -> Result<usize> {
         self.update_cfg(|updated| {
             let all = &mut updated.relay.passes;
@@ -323,11 +271,9 @@ impl RelayMethods {
             all.extend(there.then(|| pass.to_string()));
             Ok(())
         })?;
-        let mut now = self.passes();
+        let now = self.passes();
         let count = now.len();
         if let Some(pool) = &self.pool {
-            let me = self.identity.peer_id();
-            now.retain(|p| p.body.subject.is_none_or(|who| who == me));
             pool.set_passes(now).await;
         }
         Ok(count)
@@ -349,7 +295,6 @@ impl RelayMethods {
                 "connected": limits.is_some(),
                 "server": c.server_peer_id(),
                 "access": limits.as_ref().map(|l| l.relay_access).unwrap_or(RelayAccess::Open),
-                "groups": limits.as_ref().map(|l| l.groups.clone()).unwrap_or_default(),
             });
             if limits.is_some() {
                 match tokio::time::timeout(std::time::Duration::from_secs(5), c.relay_usage()).await
@@ -369,13 +314,6 @@ impl RelayMethods {
 
     fn list(&self) -> Result<Value> {
         let cfg = self.cfg.read().unwrap().clone();
-        let starred_keys: Vec<String> = cfg
-            .relay
-            .starred_relays
-            .iter()
-            .map(|s| norm_relay_key(s))
-            .collect();
-
         #[derive(Default, Serialize)]
         struct Entry {
             url: String,
@@ -383,10 +321,8 @@ impl RelayMethods {
             peer_id: Option<PeerId>,
             connected: bool,
             configured: bool,
-            starred: bool,
             source: String,
             access: String,
-            groups: Vec<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
             ewma_rtt_ms: Option<u32>,
             consecutive_failures: u32,
@@ -395,15 +331,9 @@ impl RelayMethods {
         }
 
         let mut map: BTreeMap<String, Entry> = BTreeMap::new();
-        fn ensure_entry<'a>(
-            map: &'a mut BTreeMap<String, Entry>,
-            starred_keys: &[String],
-            url: &str,
-        ) -> &'a mut Entry {
-            let key = norm_relay_key(url);
-            map.entry(key.clone()).or_insert_with(|| Entry {
+        fn ensure_entry<'a>(map: &'a mut BTreeMap<String, Entry>, url: &str) -> &'a mut Entry {
+            map.entry(norm_relay_key(url)).or_insert_with(|| Entry {
                 url: url.to_string(),
-                starred: starred_keys.contains(&key),
                 source: "discovered".to_string(),
                 access: "open".to_string(),
                 ..Default::default()
@@ -411,13 +341,13 @@ impl RelayMethods {
         }
 
         for url in &cfg.discovery.rendezvous_servers {
-            let e = ensure_entry(&mut map, &starred_keys, url);
+            let e = ensure_entry(&mut map, url);
             e.configured = true;
             e.source = "rendezvous".to_string();
         }
         for spec in &cfg.relay.use_relays {
             if let Ok((url, pin)) = parse_relay_spec(spec) {
-                let e = ensure_entry(&mut map, &starred_keys, &url);
+                let e = ensure_entry(&mut map, &url);
                 if !e.configured {
                     e.configured = true;
                     e.source = "use_relays".to_string();
@@ -428,18 +358,13 @@ impl RelayMethods {
             }
         }
         for d in self.serving.snapshot().discovered {
-            let e = ensure_entry(&mut map, &starred_keys, &d.url);
+            let e = ensure_entry(&mut map, &d.url);
             if e.source == "discovered" {
                 e.source = d.source;
             }
             e.access = d.access;
             if d.peer_id.is_some() {
                 e.peer_id = d.peer_id;
-            }
-            for g in d.groups {
-                if !e.groups.contains(&g) {
-                    e.groups.push(g);
-                }
             }
         }
 
@@ -455,7 +380,7 @@ impl RelayMethods {
             .unwrap_or_default();
 
         for c in &self.clients() {
-            let e = ensure_entry(&mut map, &starred_keys, c.url());
+            let e = ensure_entry(&mut map, c.url());
             e.url = c.url().to_string();
             e.connected = c.is_connected();
             if let Some(id) = c.server_peer_id() {
@@ -468,11 +393,6 @@ impl RelayMethods {
                     RelayAccess::Pass => "pass",
                 }
                 .to_string();
-                for g in lim.groups {
-                    if !e.groups.contains(&g) {
-                        e.groups.push(g);
-                    }
-                }
             }
         }
 
@@ -481,25 +401,19 @@ impl RelayMethods {
                 e.ewma_rtt_ms = h.ewma_rtt_ms;
                 e.consecutive_failures = h.consecutive_failures;
                 e.quarantined = h.quarantined;
-                e.starred |= h.starred;
                 e.priority = h.priority;
             }
         }
 
         let mut relays: Vec<Entry> = map.into_values().collect();
         relays.sort_by(|a, b| {
-            b.starred
-                .cmp(&a.starred)
-                .then_with(|| b.connected.cmp(&a.connected))
+            b.connected
+                .cmp(&a.connected)
                 .then_with(|| b.priority.cmp(&a.priority))
                 .then_with(|| a.url.cmp(&b.url))
         });
 
-        Ok(json!({
-            "relays": relays,
-            "groups": cfg.relay.relay_groups,
-            "starred": cfg.relay.starred_relays,
-        }))
+        Ok(json!({ "relays": relays }))
     }
 
     async fn discover(&self) -> Result<Value> {
@@ -507,54 +421,6 @@ impl RelayMethods {
         let (node, lan) = (self.node.get(), self.lan.as_ref());
         let discovered = find::discover_once(&cfg, &self.identity, node, lan, &self.serving).await;
         Ok(json!({ "discovered": discovered }))
-    }
-
-    fn star(&self, url: String, starred: bool) -> Result<Value> {
-        let trimmed = url.trim().to_string();
-        if trimmed.is_empty() {
-            return Err(IpcError::InvalidParams(
-                "relay url must not be empty".into(),
-            ));
-        }
-        let target_key = norm_relay_key(&trimmed);
-        if let Some(pool) = &self.pool {
-            pool.set_starred(&trimmed, starred)
-                .map_err(|e| IpcError::InvalidParams(e.to_string()))?;
-        }
-        let updated = self.update_cfg(|cfg| {
-            cfg.relay
-                .starred_relays
-                .retain(|u| norm_relay_key(u) != target_key);
-            if starred {
-                cfg.relay.starred_relays.push(trimmed.clone());
-            }
-            Ok(cfg.relay.starred_relays.clone())
-        })?;
-        Ok(json!({ "url": trimmed, "starred": starred, "starred_relays": updated }))
-    }
-
-    fn set_groups(&self, groups: Vec<String>) -> Result<Value> {
-        let mut cleaned: Vec<String> = Vec::new();
-        for g in groups {
-            let t = g.trim().to_string();
-            if t.is_empty() {
-                continue;
-            }
-            if t.len() > MAX_GROUP_LEN {
-                return Err(IpcError::InvalidParams(format!(
-                    "relay group {t:?} exceeds {MAX_GROUP_LEN} bytes"
-                )));
-            }
-            if !cleaned.contains(&t) {
-                cleaned.push(t);
-            }
-        }
-        cleaned.sort();
-        self.update_cfg(|cfg| {
-            cfg.relay.relay_groups = cleaned.clone();
-            Ok(())
-        })?;
-        Ok(json!({ "groups": cleaned }))
     }
 
     async fn add_relay(&self, spec: String) -> Result<Value> {
@@ -597,12 +463,7 @@ impl RelayMethods {
 
     async fn remove_relay(&self, url: String) -> Result<Value> {
         let key = norm_relay_key(&url);
-        let removed_cfg = self.update_cfg(|cfg| {
-            cfg.relay
-                .starred_relays
-                .retain(|s| norm_relay_key(s) != key);
-            Ok(take_relays(cfg, &key))
-        })?;
+        let removed_cfg = self.update_cfg(|cfg| Ok(take_relays(cfg, &key)))?;
         let removed = !removed_cfg.is_empty();
         self.forget_relays(removed_cfg);
         // It may also be a server in the settings, or one that was found.
@@ -622,23 +483,8 @@ impl RelayMethods {
             ));
         }
         let subject = if p.common { None } else { p.subject };
-        let use_v2 = subject.is_none() || p.group.is_some();
-        let mut body = if use_v2 {
-            RelayPassBody::new_v2(
-                self.identity.peer_id(),
-                subject,
-                p.group,
-                now_secs(),
-                days * 86_400,
-            )
-        } else {
-            RelayPassBody::new(
-                self.identity.peer_id(),
-                subject.expect("non-common v1 pass requires subject"),
-                now_secs(),
-                days * 86_400,
-            )
-        };
+        let mut body =
+            RelayPassBody::new(self.identity.peer_id(), subject, now_secs(), days * 86_400);
         body.relay = p.relay;
         body.bytes_per_sec = p.bytes_per_sec;
         body.daily_bytes = p.daily_bytes;
@@ -656,7 +502,7 @@ impl RelayMethods {
             .parse()
             .map_err(|e| IpcError::InvalidParams(format!("{e}")))?;
         if let Some(sub) = pass.body.subject {
-            if !self.is_me(&sub) {
+            if sub != self.identity.peer_id() {
                 return Err(IpcError::InvalidParams(format!(
                     "this pass is for device {sub}, not this one ({})",
                     self.identity.peer_id()
@@ -700,17 +546,6 @@ impl MethodHandler for RelayMethods {
             "relay.status" => self.status().await,
             "relay.list" => self.list(),
             "relay.discover" => self.discover().await,
-            "relay.star" => match (field("url"), field("starred").as_bool()) {
-                (Value::String(url), Some(starred)) => self.star(url, starred),
-                _ => Err(IpcError::InvalidParams(
-                    "expected {\"url\": \"...\", \"starred\": bool}".into(),
-                )),
-            },
-            "relay.groups.set" => {
-                let groups: Vec<String> = serde_json::from_value(field("groups"))
-                    .map_err(|_| IpcError::InvalidParams("expected {\"groups\": [..]}".into()))?;
-                self.set_groups(groups)
-            }
             "relay.add" => match field("spec") {
                 Value::String(spec) => self.add_relay(spec).await,
                 _ => Err(IpcError::InvalidParams(
@@ -765,28 +600,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_methods_passes_star_groups_and_list() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_path = dir.path().join("daemon.toml");
-        let cfg = Arc::new(RwLock::new(DaemonConfig::default()));
+    async fn passes_are_given_and_kept() {
         let issuer = Identity::generate();
         let holder = Identity::generate();
-        let methods = |cfg, path, identity| RelayMethods {
-            cfg,
-            path,
+        let methods = |identity| RelayMethods {
+            cfg: Arc::default(),
+            path: None,
             identity,
             pool: None,
             serving: find::ServeStatus::default(),
             node: NodeSlot::default(),
             lan: None,
-            others: OthersSlot::default(),
         };
-        let holder_methods = methods(
-            Arc::new(RwLock::new(DaemonConfig::default())),
-            None,
-            holder.clone(),
-        );
-        let methods = methods(cfg.clone(), Some(cfg_path.clone()), issuer.clone());
+        let holder_methods = methods(holder.clone());
+        let methods = methods(issuer.clone());
 
         // Issue targeted v1 pass
         let v1 = methods
@@ -799,18 +626,14 @@ mod tests {
         let v1_str = v1["pass"].as_str().unwrap();
         assert!(v1_str.starts_with("fsrp1."));
 
-        // Issue common + group v2 pass
+        // And one for anyone
         let v2 = methods
-            .call(
-                "relay.pass.issue",
-                json!({ "common": true, "group": "crew", "days": 7 }),
-            )
+            .call("relay.pass.issue", json!({ "common": true, "days": 7 }))
             .await
             .unwrap();
         let v2_str = v2["pass"].as_str().unwrap().to_string();
         assert!(v2_str.starts_with("fsrp2."));
         assert_eq!(v2["info"]["common"], true);
-        assert_eq!(v2["info"]["group"], "crew");
 
         // Another peer can add common pass; holder also keeps targeted pass
         holder_methods
@@ -827,7 +650,7 @@ mod tests {
             .unwrap();
         assert_eq!(st["passes"].as_array().unwrap().len(), 2);
 
-        // Those it can't use are another identity's, or a newer version's.
+        // Those it can't use are another device's, or a newer version's.
         let theirs = json!({ "subject": Identity::generate().peer_id() });
         let theirs = methods.call("relay.pass.issue", theirs).await.unwrap();
         let theirs = theirs["pass"].as_str().unwrap().to_string();
@@ -851,32 +674,5 @@ mod tests {
             .unwrap();
         assert_eq!(all().len(), 4);
         assert_eq!(all()[..2], kept);
-
-        // Star + groups persist and reflect in relay.list
-        methods
-            .call(
-                "relay.star",
-                json!({ "url": "wss://fs.myc.li/v2/ws", "starred": true }),
-            )
-            .await
-            .unwrap();
-        methods
-            .call(
-                "relay.groups.set",
-                json!({ "groups": ["crew", "lab", "crew"] }),
-            )
-            .await
-            .unwrap();
-        let listed = methods.call("relay.list", json!({})).await.unwrap();
-        assert_eq!(listed["groups"], json!(["crew", "lab"]));
-        assert!(listed["relays"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["starred"] == true));
-
-        let reloaded = DaemonConfig::load_or_default(&cfg_path).unwrap();
-        assert_eq!(reloaded.relay.relay_groups, vec!["crew", "lab"]);
-        assert_eq!(reloaded.relay.starred_relays, vec!["wss://fs.myc.li/v2/ws"]);
     }
 }

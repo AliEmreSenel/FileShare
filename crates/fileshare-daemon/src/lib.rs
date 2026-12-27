@@ -7,7 +7,6 @@
 pub mod cli;
 pub mod config;
 pub mod groups;
-pub mod identities;
 pub mod identity;
 pub mod metered;
 pub mod module;
@@ -19,7 +18,6 @@ pub mod people;
 
 use crate::{
     config::{DaemonConfig, DaemonConfigHandler},
-    identities::IdentityManager,
     module::{Module, Setup},
 };
 use fileshare_core::{
@@ -27,7 +25,6 @@ use fileshare_core::{
     store::FsStore,
 };
 use fileshare_ipc::{
-    embedded::ConfigHandler,
     endpoint::default_endpoint_with_state,
     lock::{self, InstanceLock},
     Backend, EmbeddedBackend, Endpoint,
@@ -60,7 +57,6 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub struct EmbeddedDaemon {
     pub backend: Arc<EmbeddedBackend>,
     pub node: fileshare_core::engine::Node,
-    others: Arc<IdentityManager>,
     endpoint: Endpoint,
     shut_tx: watch::Sender<bool>,
     #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
@@ -71,7 +67,6 @@ impl EmbeddedDaemon {
     /// Stop background tasks and the node.
     pub fn shutdown(&self) {
         let _ = self.shut_tx.send(true);
-        self.others.shutdown();
         self.node.shutdown();
     }
 
@@ -112,7 +107,6 @@ pub async fn start_embedded_with(
     Ok(EmbeddedDaemon {
         backend: started.backend,
         node: started.node,
-        others: started.others,
         endpoint: started.endpoint,
         shut_tx: started.shut_tx,
         lock: started.lock,
@@ -122,7 +116,6 @@ pub async fn start_embedded_with(
 struct Started {
     backend: Arc<EmbeddedBackend>,
     node: fileshare_core::engine::Node,
-    others: Arc<IdentityManager>,
     endpoint: Endpoint,
     shut_tx: watch::Sender<bool>,
     shut_rx: watch::Receiver<bool>,
@@ -141,7 +134,6 @@ pub async fn run_daemon_with(
     let Started {
         backend,
         node,
-        others,
         endpoint,
         shut_tx,
         shut_rx,
@@ -191,7 +183,6 @@ pub async fn run_daemon_with(
     let finished = futures::future::join_all(tasks);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), finished).await;
     tracing::info!("shutting down node and flushing transfer progress");
-    others.shutdown();
     node.shutdown();
     Ok(())
 }
@@ -232,15 +223,9 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
         false => format!("{}: {e}", state_dir.display()),
     })?;
 
-    let (id_catalog, primary_slug, identity) =
-        identities::load_default_identity_for_daemon(&state_dir, keychain)?;
-    let mut node_cfg = cfg.to_node_config();
-    node_cfg.state_dir = identities::transfers_of(&state_dir, &primary_slug);
-    let own_dir = node_cfg.state_dir.clone();
-    let store = FsStore::open(&own_dir)?.peers_in(&state_dir);
-    if let Err(e) = id_catalog.take_contacts(&primary_slug, &store) {
-        tracing::warn!("some contacts may be missing: {e}");
-    }
+    let identity = identity::load(&state_dir, keychain)?;
+    let node_cfg = cfg.to_node_config();
+    let store = FsStore::open(&state_dir)?;
     let cfg_shared = Arc::new(RwLock::new(cfg));
     let endpoint = {
         let cfg_guard = cfg_shared.read().unwrap();
@@ -260,24 +245,29 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
         cfg_shared.clone(),
         Some(opts.config_path.clone()),
         identity.clone(),
-        own_dir,
+        state_dir.clone(),
         shut_rx.clone(),
     );
     setup.add(modules::connections()).await?;
     setup.add(modules::services()).await?;
     setup.add(extra).await?;
-    let people = people::People::open(&state_dir, cfg_shared.clone(), setup.backend.clone());
+    let people = people::People::open(&state_dir, setup.backend.clone());
     let people = Arc::new(people);
     setup.methods("people.", people.clone());
     let who = people.clone();
     setup.run(move |node, shut| who.run(node, shut));
-    let groups = groups::Groups::open(&state_dir, setup.backend.clone(), people.clone());
+    let groups = groups::Groups::open(
+        &state_dir,
+        identity.peer_id(),
+        setup.backend.clone(),
+        people.clone(),
+    );
     let groups = Arc::new(groups);
     setup.methods("groups.", groups.clone());
     let their = groups.clone();
     setup.run(move |node, shut| their.run(node, shut));
     module_host::host(&mut setup, opts.bundled_modules.clone(), people.clone());
-    // For all identities, and there before anyone can offer something.
+    // There before anyone can offer something.
     let policy = SharedPolicy::new(node_cfg.limits, node_cfg.pause_on_metered);
     policy.set_trust(people.clone());
     policy.set_groups(groups.together());
@@ -293,31 +283,14 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
 
     let shut_tx_ipc = shut_tx.clone();
     config::spawn_metered_watch(cfg_shared.clone(), node.clone(), shut_rx.clone());
-    let id_mgr = identities::IdentityManager::new(
-        id_catalog,
-        primary_slug,
-        node.clone(),
-        cfg_shared.clone(),
-        groups,
-        shut_rx.clone(),
-    );
-    let _ = setup.others.set(Arc::downgrade(&id_mgr));
-    // Whoever asks for the transfers is to hear of theirs as well.
-    id_mgr.start_others().await;
     let cfg_handler = Arc::new(
         DaemonConfigHandler::new(cfg_shared.clone(), Some(opts.config_path.clone()))
-            .with_node(node.clone())
-            .with_others(id_mgr.clone()),
+            .with_node(node.clone()),
     );
-    if people.lost {
-        ConfigHandler::set(&*cfg_handler, "node.accept_from_contacts", false.into())?;
-    }
 
     let mut embedded = EmbeddedBackend::new(node.clone())
         .with_discovery(setup.discovery_set())
         .with_config_handler(cfg_handler)
-        .with_identity_backend(id_mgr.clone())
-        .with_method_handler("identities.", id_mgr.clone())
         .with_version(env!("CARGO_PKG_VERSION"))
         .with_folder(state_dir.clone())
         .with_who(people.clone())
@@ -340,7 +313,6 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
     Ok(Started {
         backend,
         node,
-        others: id_mgr,
         endpoint,
         shut_tx,
         shut_rx,

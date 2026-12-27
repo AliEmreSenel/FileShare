@@ -23,7 +23,7 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | `transfers.set_priority` | `{id, files: [u32], priority}` | `true`; `"high"`, `"normal"`, `"low"` or `"skip"` |
 | `transfers.allow_metered` | `{id, allow}` | `true`; lets one transfer use a metered network |
 | `activity.get` | `{seconds?}` | `ActivitySnapshot` (network and disk rates) |
-| `send` | `{to: peer id, handle, name, code or link, paths: [abs path], message?, from_identity?, modules?: [id], share?}` | `{id}`; `modules` are those that may change what's sent, instead of the ones that always do. `share` (`{id, with}`) is for those who are sent the same: [`groups.send`](#groups) sets it |
+| `send` | `{to: peer id, handle, name, code or link, paths: [abs path], message?, modules?: [id], share?}` | `{id}`; `modules` are those that may change what's sent, instead of the ones that always do. `share` (`{id, with}`) is for those who are sent the same: [`groups.send`](#groups) sets it |
 | `accept` | `{id, files?: [u32], dest_dir?}` | `true` |
 | `reject` | `{id, reason?}` | `true` |
 | `pause` / `resume` | `{id}` | `true` |
@@ -31,7 +31,7 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | `cancel` | `{id, reason?}` | `true` |
 | `remove` | `{id}` | `true` |
 | `peers.list` | – | `[PeerEntry]` (includes blocked devices, `blocked: true`). `added: false` are those the user has done nothing about: they only connected, or offered something that wasn't taken. A `name` ends with the start of the ID in brackets if someone the user is surer of is called the same |
-| `peers.update` | `{peer, name?, verified?, auto_accept?, asks?, dest_dir?, preferred_identity?, limits?}` | `true`. `auto_accept: true` needs a verified device (`InvalidParams` otherwise), `asks` is never to accept without asking; `verified: false` turns the one off and the other on. Both are what was said about this device alone: [`people.list`](#people) tells whose files are taken in the end, and `people.accept` changes that |
+| `peers.update` | `{peer, name?, verified?, auto_accept?, asks?, dest_dir?, limits?}` | `true`. `auto_accept: true` needs a verified device (`InvalidParams` otherwise), `asks` is never to accept without asking; `verified: false` turns the one off and the other on. Both are what was said about this device alone: [`people.list`](#people) tells whose files are taken in the end, and `people.accept` changes that |
 | `peers.add` | `{peer, addresses: [addr], name?}` | `true` |
 | `peers.remove` | `{peer}` | `true`; forgets the device, its name, trust and settings (it can reach us again as a new device) |
 | `peers.block` | `{peer, blocked?}` (default `true`) | `true`; a blocked device can't connect or send offers; blocking drops its trust and auto-accept and closes its sessions |
@@ -42,7 +42,7 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | `qr.mine` | – | `{uri}`: `fileshare://peer/<peer id>?a=<addr>&a=...&n=<name>` |
 | `qr.import` | `{uri}` | `{peer}`, verified: only for what the user's own camera saw |
 | `link.open` | `{uri}` | `{peer}`; as `qr.import`, for a link that was opened, typed or pasted: anyone may have put it there, so who isn't verified already isn't then either |
-| `config.get` / `config.set` | `{key?, value?}` | config object. `node.accept_from_contacts`, `bluetooth.receive`, `discovery.bluetooth` and the `node` limits apply at once; most others at the next start |
+| `config.get` / `config.set` | `{key?, value?}` | config object. `bluetooth.receive`, `discovery.bluetooth` and the `node` limits apply at once; most others at the next start |
 | `shutdown` | – | `true` |
 
 Events (`params` of `"event"` notifications) are `offer_received`,
@@ -94,8 +94,6 @@ socket.
 
 ## People
 
-What the user says about someone, and all settings, count for all identities.
-
 Someone may be reached as several devices, and through modules. Which of these
 ways lead to the same person is the user's to say; until they do, a module's
 contact and the devices it says are theirs (`peers` in its view) are one. A way is
@@ -108,8 +106,8 @@ what `send` takes: a peer id, or a module's `to`.
 | `people.split` | `{way}` | `true`; it's a person of its own, whatever a module says, and isn't sure for the other one's sake |
 | `people.accept` | `{way, accept}` | `true`; take their files without asking, or ask. It's for the person, with all ways to them |
 
-Someone `accepts` who was said so of, or anyone with `node.accept_from_contacts`,
-unless it's switched off for any way to them. A way is `sure` that's a verified
+Someone `accepts` who was said so of, unless it's switched off for any way to
+them. A way is `sure` that's a verified
 device, a contact of a module that may `receive`, or a device that such a contact of
 the same person has in `peers`. It isn't for that last reason if someone else's
 contact has it there too, of whom it's switched off.
@@ -128,7 +126,7 @@ other what the group is sent, so it takes about as long for all as for one.
 
 | method | params | result |
 | --- | --- | --- |
-| `groups.list` | – | `[{to, name, me, owner?, asks, people: [{to, name?, shares?, left?, unheard?, new?}]}]`. `me` is which of the user's identities is in it, `owner` who made it, if that isn't the user. While it `asks` the user hasn't said yet whether they want to be in it. `shares`: what they said to that; `left`: they had said yes before; `unheard`: their device doesn't know of it yet; `new`: who made the group let them in since the user joined or was last told who's in it |
+| `groups.list` | – | `[{to, name, owner?, asks, people: [{to, name?, shares?, left?, unheard?, new?}]}]`. `owner` is who made it, if that isn't the user. While it `asks` the user hasn't said yet whether they want to be in it. `shares`: what they said to that; `left`: they had said yes before; `unheard`: their device doesn't know of it yet; `new`: who made the group let them in since the user joined or was last told who's in it |
 | `groups.create` | `{name, people: [way]}` | `{to}`; they're all asked |
 | `groups.change` | `{group, name?, add?: [way], remove?: [way]}` | `true`; for who made it. Who said no is asked again if they're added |
 | `groups.answer` | `{group, yes}` | `true` |
@@ -139,16 +137,11 @@ other what the group is sent, so it takes about as long for all as for one.
 Who doesn't agree, or is reached through a module, is sent it by this device
 alone. In a group or not, everyone is asked about the files as always.
 
-## Identities and accounts
+## Relays
 
 | method | params | result |
 | --- | --- | --- |
-| `identities.list` | – | `{default, identities: [{slug, label, fingerprint, is_default, running}]}`. The transfers of one that isn't `running` (yet) aren't listed |
-| `identities.create` | `{label, slug?}` | identity info |
-| `identities.rename` | `{slug, label}` | identity info |
-| `identities.delete` | `{slug}` | `{deleted}`; cancels its transfers, and erases the key for good |
-| `identities.set_default` | `{slug}` | `{default}` (applies at the next start) |
-| `relay.list` / `relay.discover` / `relay.star` / `relay.add` / `relay.remove` / `relay.groups.set` | see `crates/fileshare-daemon/src/modules/relay/` | relay directory management |
+| `relay.list` / `relay.discover` / `relay.add` / `relay.remove` | see `crates/fileshare-daemon/src/modules/relay/` | relay directory management |
 
 ## Relay passes (`relay.*`)
 

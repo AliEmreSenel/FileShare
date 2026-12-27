@@ -29,19 +29,19 @@ pub const MAX_PASS_BYTES: usize = 512;
 /// A peer presents at most this many passes per connection.
 pub const MAX_PASSES_PER_AUTH: usize = 8;
 pub const MAX_LABEL_LEN: usize = 64;
-pub const MAX_GROUP_LEN: usize = 64;
 
 /// What the issuer grants. `None` limits mean "the relay's defaults".
 ///
-/// * `version == 1` (`fsrp1.`): bound to a single `Some(subject)` with no `group`.
-/// * `version == 2` (`fsrp2.`): `subject: None` grants a common pass usable by any
-///   peer, and `group: Some(name)` restricts the pass to relays in that group.
+/// * `version == 1` (`fsrp1.`): bound to a single `Some(subject)`.
+/// * `version == 2` (`fsrp2.`): `subject: None` grants a common pass usable by
+///   any peer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayPassBody {
     pub version: u8,
     pub issuer: PeerId,
     pub subject: Option<PeerId>,
-    pub group: Option<String>,
+    /// Older versions could restrict it to some relays. No relay takes those.
+    group: Option<()>,
     /// Only this relay accepts the pass. `None`: any relay trusting `issuer`.
     pub relay: Option<PeerId>,
     pub not_before: u64,
@@ -73,9 +73,6 @@ struct WireV1Body {
 impl WireV1Body {
     fn from_body(b: &RelayPassBody) -> Result<Self, PassError> {
         let subject = b.subject.ok_or(PassError::Malformed)?;
-        if b.version != 1 || b.group.is_some() {
-            return Err(PassError::Malformed);
-        }
         Ok(Self {
             version: 1,
             issuer: b.issuer,
@@ -140,8 +137,6 @@ pub enum PassError {
     WrongSubject,
     #[error("relay pass is bound to another relay")]
     WrongRelay,
-    #[error("relay pass belongs to a different relay group")]
-    WrongGroup,
     #[error("relay pass is not valid yet")]
     NotYetValid,
     #[error("relay pass has expired")]
@@ -166,38 +161,14 @@ fn signing_input(body: &RelayPassBody) -> Result<Vec<u8>, PassError> {
 }
 
 impl RelayPassBody {
-    /// A `v1` (`fsrp1.`) pass valid from now for `secs` seconds for one `subject`.
-    pub fn new(issuer: PeerId, subject: PeerId, now: u64, secs: u64) -> Self {
+    /// A pass valid from now for `secs` seconds, for one `subject` or anyone.
+    pub fn new(issuer: PeerId, subject: impl Into<Option<PeerId>>, now: u64, secs: u64) -> Self {
+        let subject = subject.into();
         Self {
-            version: 1,
-            issuer,
-            subject: Some(subject),
-            group: None,
-            relay: None,
-            not_before: now.saturating_sub(CLOCK_SLACK_SECS),
-            not_after: now.saturating_add(secs),
-            bytes_per_sec: None,
-            daily_bytes: None,
-            monthly_bytes: None,
-            max_channels: None,
-            label: None,
-        }
-    }
-
-    /// A `v2` (`fsrp2.`) pass supporting optional subject (None = common pass)
-    /// and optional operator group restriction.
-    pub fn new_v2(
-        issuer: PeerId,
-        subject: Option<PeerId>,
-        group: Option<String>,
-        now: u64,
-        secs: u64,
-    ) -> Self {
-        Self {
-            version: 2,
+            version: if subject.is_some() { 1 } else { 2 },
             issuer,
             subject,
-            group,
+            group: None,
             relay: None,
             not_before: now.saturating_sub(CLOCK_SLACK_SECS),
             not_after: now.saturating_add(secs),
@@ -216,13 +187,6 @@ impl RelayPassBody {
         }
         if let Some(l) = &mut self.label {
             truncate_utf8(l, MAX_LABEL_LEN);
-        }
-        if let Some(g) = &mut self.group {
-            let trimmed = g.trim().to_string();
-            if trimmed.is_empty() || trimmed.len() > MAX_GROUP_LEN {
-                return Err(PassError::Malformed);
-            }
-            *g = trimmed;
         }
         let input = signing_input(&self)?;
         let sig = issuer.sign(&input);
@@ -316,11 +280,7 @@ impl SignedRelayPass {
                 {
                     return Err(PassError::Malformed);
                 }
-                if p.body
-                    .group
-                    .as_ref()
-                    .is_some_and(|g| g.trim().is_empty() || g.len() > MAX_GROUP_LEN)
-                {
+                if p.body.group.is_some() {
                     return Err(PassError::Malformed);
                 }
                 Ok(Self {
@@ -341,13 +301,12 @@ impl SignedRelayPass {
             .map_err(|_| PassError::Signature)
     }
 
-    /// Full check by a relay with identity `relay`, trusted `issuers`, and operator `groups`.
-    pub fn verify_for_groups(
+    /// Full check by a relay with identity `relay`, and trusted `issuers`.
+    pub fn verify(
         &self,
         subject: &PeerId,
         relay: &PeerId,
         issuers: &[PeerId],
-        relay_groups: &[String],
         now: u64,
     ) -> Result<(), PassError> {
         if !issuers.contains(&self.body.issuer) {
@@ -358,11 +317,6 @@ impl SignedRelayPass {
         }
         if self.body.relay.is_some_and(|r| r != *relay) {
             return Err(PassError::WrongRelay);
-        }
-        if let Some(g) = &self.body.group {
-            if !relay_groups.iter().any(|rg| rg == g) {
-                return Err(PassError::WrongGroup);
-            }
         }
         if now < self.body.not_before {
             return Err(PassError::NotYetValid);
@@ -456,24 +410,21 @@ mod tests {
         );
 
         let trusted = [issuer.peer_id()];
+        assert_eq!(pass.verify(&alice, &relay, &trusted, now), Ok(()));
         assert_eq!(
-            pass.verify_for_groups(&alice, &relay, &trusted, &[], now),
-            Ok(())
-        );
-        assert_eq!(
-            pass.verify_for_groups(&relay, &relay, &trusted, &[], now),
+            pass.verify(&relay, &relay, &trusted, now),
             Err(PassError::WrongSubject)
         );
         assert_eq!(
-            pass.verify_for_groups(&alice, &relay, &[relay], &[], now),
+            pass.verify(&alice, &relay, &[relay], now),
             Err(PassError::UntrustedIssuer)
         );
         assert_eq!(
-            pass.verify_for_groups(&alice, &relay, &trusted, &[], now + 86_400),
+            pass.verify(&alice, &relay, &trusted, now + 86_400),
             Err(PassError::Expired)
         );
         assert_eq!(
-            pass.verify_for_groups(&alice, &relay, &trusted, &[], now - CLOCK_SLACK_SECS - 1),
+            pass.verify(&alice, &relay, &trusted, now - CLOCK_SLACK_SECS - 1),
             Err(PassError::NotYetValid)
         );
 
@@ -481,7 +432,7 @@ mod tests {
         let mut forged = pass.clone();
         forged.body.daily_bytes = None;
         assert_eq!(
-            forged.verify_for_groups(&alice, &relay, &trusted, &[], now),
+            forged.verify(&alice, &relay, &trusted, now),
             Err(PassError::Signature)
         );
 
@@ -489,12 +440,9 @@ mod tests {
         let mut bound = RelayPassBody::new(issuer.peer_id(), alice, now, 60);
         bound.relay = Some(relay);
         let bound = bound.sign(&issuer).unwrap();
+        assert_eq!(bound.verify(&alice, &relay, &trusted, now), Ok(()));
         assert_eq!(
-            bound.verify_for_groups(&alice, &relay, &trusted, &[], now),
-            Ok(())
-        );
-        assert_eq!(
-            bound.verify_for_groups(&alice, &alice, &trusted, &[], now),
+            bound.verify(&alice, &alice, &trusted, now),
             Err(PassError::WrongRelay)
         );
     }
@@ -516,38 +464,29 @@ mod tests {
     }
 
     #[test]
-    fn v2_common_and_group_passes_verify() {
+    fn a_common_pass_is_for_anyone() {
         let issuer = Identity::generate();
-        let alice = Identity::generate().peer_id();
-        let bob = Identity::generate().peer_id();
-        let relay = Identity::generate().peer_id();
+        let [alice, bob, relay] = [(); 3].map(|()| Identity::generate().peer_id());
         let now = 1_800_000_000;
-        let trusted = [issuer.peer_id()];
-
-        // Common group pass works for both alice and bob on a relay advertising "crew".
-        let pass = RelayPassBody::new_v2(issuer.peer_id(), None, Some("crew".into()), now, 3600)
-            .sign(&issuer)
-            .unwrap();
+        let pass = RelayPassBody::new(issuer.peer_id(), None, now, 3600);
+        let pass = pass.sign(&issuer).unwrap();
         let text = pass.to_string();
         assert!(text.starts_with(PASS_PREFIX_V2));
         assert_eq!(text.parse::<SignedRelayPass>().unwrap(), pass);
+        for who in [alice, bob] {
+            assert_eq!(pass.verify(&who, &relay, &[issuer.peer_id()], now), Ok(()));
+        }
+    }
 
-        let groups = vec!["crew".to_string()];
-        assert_eq!(
-            pass.verify_for_groups(&alice, &relay, &trusted, &groups, now),
-            Ok(())
-        );
-        assert_eq!(
-            pass.verify_for_groups(&bob, &relay, &trusted, &groups, now),
-            Ok(())
-        );
-        assert_eq!(
-            pass.verify_for_groups(&alice, &relay, &trusted, &["other".to_string()], now),
-            Err(PassError::WrongGroup)
-        );
-        assert_eq!(
-            pass.verify_for_groups(&alice, &relay, &trusted, &[], now),
-            Err(PassError::WrongGroup)
-        );
+    /// Of an older version: it isn't for all relays all of a sudden.
+    #[test]
+    fn a_pass_for_some_relays_is_for_none() {
+        let issuer = Identity::generate();
+        let pass = RelayPassBody::new(issuer.peer_id(), None, 0, 60);
+        let bytes = pass.sign(&issuer).unwrap().to_bytes();
+        // Version, issuer, anyone; then the group.
+        assert_eq!((bytes.len() > 40, bytes[33], bytes[34]), (true, 0, 0));
+        let old = [&bytes[..34], &[1, 4], b"crew", &bytes[35..]].concat();
+        assert!(SignedRelayPass::from_bytes(&old).is_err());
     }
 }

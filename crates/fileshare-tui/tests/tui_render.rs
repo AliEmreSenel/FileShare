@@ -249,7 +249,6 @@ fn renders_send_flow_and_code_pair_modals() {
         vec![Group {
             to: "group://g".into(),
             name: "Trip".into(),
-            me: alice,
             owner: None,
             asks: true,
             people: vec![],
@@ -315,15 +314,12 @@ fn renders_relays_modal_and_emits_actions() {
 
     if let Some(Modal::Relays(ref mut r)) = app.modal {
         r.loading = false;
-        r.groups = vec!["crew".into()];
         r.relays = vec![serde_json::json!({
             "url": "wss://fs.myc.li/v2/ws",
             "connected": true,
             "quarantined": false,
-            "starred": false,
             "ewma_rtt_ms": 24,
-            "access": "open",
-            "groups": ["crew"]
+            "access": "open"
         })];
     }
 
@@ -331,80 +327,13 @@ fn renders_relays_modal_and_emits_actions() {
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|f| render(f, &app)).unwrap();
     let text = buffer_text(&terminal);
-    assert!(text.contains("Relays & Operator Groups"));
+    assert!(text.contains(" Relays "));
     assert!(text.contains("wss://fs.myc.li/v2/ws"));
     assert!(text.contains("24ms"));
-    assert!(text.contains("[crew]"));
 
-    assert_eq!(
-        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)),
-        Action::StarRelay {
-            url: "wss://fs.myc.li/v2/ws".into(),
-            starred: true
-        }
-    );
     assert_eq!(
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)),
         Action::DiscoverRelays
-    );
-    assert_eq!(
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-        Action::None
-    );
-    assert!(app.modal.is_none());
-}
-
-#[test]
-fn renders_identities_modal_and_emits_actions() {
-    let mut app = App::new(false, PathBuf::from("/tmp/dl"));
-    assert_eq!(
-        app.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::NONE)),
-        Action::LoadIdentities
-    );
-    if let Some(Modal::Identities(ref mut id)) = app.modal {
-        id.default_slug = "default".into();
-        id.identities = vec![
-            serde_json::json!({ "slug": "default", "label": "Default", "fingerprint": "AAAABBBB", "is_default": true }),
-            serde_json::json!({ "slug": "work", "label": "Work", "fingerprint": "CCCCDDDD", "is_default": false }),
-        ];
-    }
-
-    let backend = TestBackend::new(120, 36);
-    let mut terminal = Terminal::new(backend).unwrap();
-    terminal.draw(|f| render(f, &app)).unwrap();
-    let text = buffer_text(&terminal);
-    assert!(text.contains("Device Identities"));
-    assert!(text.contains("Default"));
-    assert!(text.contains("Work"));
-
-    assert_eq!(
-        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)),
-        Action::None
-    );
-    assert_eq!(
-        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)),
-        Action::SetDefaultIdentity {
-            slug: "work".into()
-        }
-    );
-    assert_eq!(
-        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
-        Action::None
-    );
-    // It can't be undone, so it's asked about, and only `y` does it.
-    assert!(shown(&app, (120, 36)).contains("Delete Work?"));
-    assert_eq!(
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-        Action::None
-    );
-    let y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
-    assert_eq!(app.handle_key(y), Action::None);
-    app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
-    assert_eq!(
-        app.handle_key(y),
-        Action::DeleteIdentity {
-            slug: "work".into()
-        }
     );
     assert_eq!(
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),

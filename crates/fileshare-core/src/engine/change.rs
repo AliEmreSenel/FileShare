@@ -185,7 +185,7 @@ pub trait Changer: Send + Sync {
     }
 }
 
-/// Those there are now. Shared by all of a device's identities.
+/// Those there are now.
 pub struct Changers {
     all: RwLock<Vec<Arc<dyn Changer>>>,
     /// Whether those get what's received that may not be there right now.
