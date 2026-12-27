@@ -30,6 +30,7 @@ use std::{
     collections::{HashMap, HashSet},
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
+    pin::pin,
     process::{ExitCode, Stdio},
     sync::Arc,
     time::{Duration, Instant},
@@ -693,7 +694,7 @@ async fn execute(cli: Cli) -> Result<(), Undone> {
                             .into(),
                     );
                 }
-                if !prompt_confirm("Accept this transfer? [y/N] ")? {
+                if !prompt_confirm("Accept this transfer? [y/N] ").await? {
                     println!("Aborted.");
                     return Err(DECLINED);
                 }
@@ -1101,7 +1102,7 @@ async fn handle_module(b: Arc<dyn Backend>, cmd: ModuleCmd, json: bool) -> Resul
                     print_offer(other);
                 }
             }
-            if !yes && !prompt_confirm("Install it? [y/N] ")? {
+            if !yes && !prompt_confirm("Install it? [y/N] ").await? {
                 return Err("not installed".into());
             }
             let token = serde_json::json!({ "token": offer["token"] });
@@ -1137,7 +1138,7 @@ async fn handle_module(b: Arc<dyn Backend>, cmd: ModuleCmd, json: bool) -> Resul
             let on = on == Switch::On;
             let ask = "It can then see and change all your files, run programs and use your \
                        network, and so can newer versions of it. Trust it fully? [y/N] ";
-            if on && !yes && !prompt_confirm(ask)? {
+            if on && !yes && !prompt_confirm(ask).await? {
                 return Err("not trusted".into());
             }
             let what = serde_json::json!({ "id": id, "trusted": on });
@@ -1165,8 +1166,10 @@ async fn handle_module(b: Arc<dyn Backend>, cmd: ModuleCmd, json: bool) -> Resul
                 Some(v) => Some(v),
                 None => {
                     let all = call("module.list", nothing.clone()).await?;
-                    let hint = needs_text(&all, &id, &action);
-                    hint.map(|h| prompt_line(&format!("{h}: "))).transpose()?
+                    match needs_text(&all, &id, &action) {
+                        Some(hint) => Some(typed(&format!("{hint}: ")).await?.unwrap_or_default()),
+                        None => None,
+                    }
                 }
             };
             let on = match text.as_deref() {
@@ -1823,6 +1826,7 @@ async fn handle_receive(
     let list = async || b.transfers_list().await.map_err(|e| e.to_string());
     let mut known: Vec<TransferSummary> = list().await?;
     let before: HashSet<TransferId> = known.iter().map(|t| t.id).collect();
+    let mut stop = pin!(tokio::signal::ctrl_c());
     let offer = 'offer: loop {
         for t in std::mem::take(&mut known) {
             if t.role != Role::Receiver || code.is_some() && from != Some(t.peer) {
@@ -1846,7 +1850,8 @@ async fn handle_receive(
             }
         }
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            biased;
+            _ = &mut stop => {
                 if !json {
                     println!("\nInterrupted.");
                 }
@@ -1879,7 +1884,7 @@ async fn handle_receive(
     } else if json {
         return Err("confirmation required before accepting (pass --yes)".into());
     } else {
-        prompt_confirm("Accept this transfer? [y/N] ")?
+        prompt_confirm("Accept this transfer? [y/N] ").await?
     };
 
     if !accepted {
@@ -1953,9 +1958,12 @@ async fn wait_among(
     let mut up = b.connection_state();
     let (mut lost, mut known) = (None, None::<TransferSummary>);
     let mut told = Told::default();
+    // Also while it's at something else.
+    let mut stop = pin!(tokio::signal::ctrl_c());
     loop {
         let t = tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            biased;
+            _ = &mut stop => {
                 if detach {
                     if let Some(ref pb) = pb {
                         pb.abandon_with_message("detached; transfer continues in the daemon");
@@ -2103,9 +2111,11 @@ async fn handle_watch(
                 .println("Watching for transfer events (Ctrl-C to stop)...");
         }
     }
+    let mut stop = pin!(tokio::signal::ctrl_c());
     loop {
         let event = tokio::select! {
-            _ = tokio::signal::ctrl_c() => return Ok(()),
+            biased;
+            _ = &mut stop => return Ok(()),
             event = Event::next(&mut events) => event,
         };
         let Some(event) = event else { return Ok(()) };
@@ -2450,35 +2460,31 @@ fn resolve_abs_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         .collect()
 }
 
-fn prompt_line(prompt: &str) -> Result<String, String> {
-    if !prompt.is_empty() {
-        print!("{prompt}");
-        io::stdout().flush().map_err(|e| e.to_string())?;
-    }
-    let mut line = String::new();
-    let n = io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
-    if n == 0 {
-        return Ok(String::new());
-    }
-    Ok(line.trim().to_string())
-}
-
-fn prompt_confirm(prompt: &str) -> Result<bool, String> {
+/// What the user types; nothing if nobody can.
+async fn typed(prompt: &str) -> Result<Option<String>, Undone> {
     print!("{prompt}");
     io::stdout().flush().map_err(|e| e.to_string())?;
-    let mut line = String::new();
-    let n = io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
-    if n == 0 {
-        return Err("There's nobody to ask here: pass --yes, or use a terminal.".into());
+    let (done, line) = tokio::sync::oneshot::channel();
+    // Nothing can stop it from waiting, so nothing waits for it.
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let read = io::stdin().lock().read_line(&mut line);
+        let _ = done.send(read.map(|n| (n > 0).then(|| line.trim().to_string())));
+    });
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            println!();
+            Err(STOPPED)
+        }
+        line = line => Ok(line.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?),
     }
-    let ans = line.trim().to_ascii_lowercase();
-    Ok(matches!(ans.as_str(), "y" | "yes"))
+}
+
+async fn prompt_confirm(prompt: &str) -> Result<bool, Undone> {
+    let Some(line) = typed(prompt).await? else {
+        return Err("There's nobody to ask here: pass --yes, or use a terminal.".into());
+    };
+    Ok(matches!(&*line.to_ascii_lowercase(), "y" | "yes"))
 }
 
 fn print_json<T: serde::Serialize>(val: &T) -> Result<(), Undone> {

@@ -543,6 +543,25 @@ fn fsh(socket: &str, args: &[&str]) -> tokio::process::Child {
         .unwrap()
 }
 
+/// Press Ctrl-C once it would listen to that.
+#[cfg(unix)]
+async fn interrupt(it: &tokio::process::Child) {
+    let id = it.id().unwrap();
+    if cfg!(target_os = "linux") {
+        let listens = || {
+            let about = std::fs::read_to_string(format!("/proc/{id}/status")).unwrap();
+            let caught = about.lines().find_map(|l| l.strip_prefix("SigCgt:"));
+            let caught = u64::from_str_radix(caught.unwrap().trim(), 16).unwrap();
+            caught >> (libc::SIGINT - 1) & 1 == 1
+        };
+        until("it never listens", listens).await;
+    } else {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    // SAFETY: it's a child of ours, and nobody waited for it yet.
+    unsafe { libc::kill(id as i32, libc::SIGINT) };
+}
+
 /// Wait until it's so.
 async fn until(what: &str, so: impl Fn() -> bool) {
     let start = std::time::Instant::now();
@@ -702,11 +721,33 @@ async fn fsh_ends_with_0_only_if_its_done() {
     let sent = friend.send(me.peer_id(), vec![file.clone()], SendOptions::default());
     let id = sent.await.unwrap();
     until("no offer", || me.transfer(&id).is_some()).await;
-    for ask in [&["accept", &id.to_string()][..], &["receive"]] {
+    // A script says so if it wants everything.
+    for ask in [
+        &["accept", &id.to_string(), "--json"][..],
+        &["receive", "--json"],
+    ] {
+        let ends = fsh(&socket, ask).wait_with_output().await.unwrap();
+        let why = String::from_utf8_lossy(&ends.stderr);
+        assert!(!ends.status.success() && why.contains("--yes"), "{why}");
+        let status = me.transfer(&id).unwrap().status;
+        assert_eq!(status, Status::AwaitingDecision, "{ask:?}");
+    }
+    let asks = |ask: &[&str]| {
         let mut asks = tokio::process::Command::new(env!("CARGO_BIN_EXE_fsh"));
         asks.args(["--socket", &socket]).args(ask);
-        asks.stdin(std::process::Stdio::piped());
-        let mut asks = asks.spawn().unwrap();
+        asks.stdin(std::process::Stdio::piped()).kill_on_drop(true);
+        asks.spawn().unwrap()
+    };
+    for ask in [&["accept", &id.to_string()][..], &["receive"]] {
+        // Who presses Ctrl-C instead of answering can still answer later.
+        let mut stops = asks(ask);
+        // To wait for it would close this.
+        let _open = stops.stdin.take();
+        interrupt(&stops).await;
+        assert_eq!(stops.wait().await.unwrap().code(), Some(130), "{ask:?}");
+        let status = me.transfer(&id).unwrap().status;
+        assert_eq!(status, Status::AwaitingDecision, "{ask:?}");
+        let mut asks = asks(ask);
         asks.stdin.take().unwrap().write_all(b"n\n").await.unwrap();
         assert_eq!(asks.wait().await.unwrap().code(), Some(1), "{ask:?}");
     }
@@ -722,10 +763,7 @@ async fn fsh_ends_with_0_only_if_its_done() {
     );
     let sending = || me.transfers().iter().any(|t| t.status == Status::Offered);
     until("nothing is sent", sending).await;
-    // By now it follows it.
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    // SAFETY: it's a child of ours, and nobody waited for it yet.
-    unsafe { libc::kill(sends.id().unwrap() as i32, libc::SIGINT) };
+    interrupt(&sends).await;
     let ends = sends.wait_with_output().await.unwrap();
     assert_eq!(ends.status.code(), Some(130), "{ends:?}");
     // And it goes on.
