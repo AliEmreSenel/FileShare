@@ -234,6 +234,7 @@ impl QuicPath {
             // 100 Mbit/s when an answer takes 100 ms.
             .stream_receive_window(WINDOW.into())
             .send_window(WINDOW.into())
+            .congestion_controller_factory(fileshare_core::quic::pace())
             .keep_alive_interval(Some(Duration::from_secs(10)))
             .max_idle_timeout(Some(
                 Duration::from_secs(30).try_into().map_err(link_error)?,

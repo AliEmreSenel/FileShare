@@ -9,6 +9,7 @@ license.workspace = true
 default = ["noise", "tcp"]
 noise = ["dep:snow", "dep:spake2"]
 tcp = ["dep:if-addrs", "dep:socket2"]
+quic = ["dep:quinn-proto"]
 
 [dependencies]
 tokio.workspace = true
@@ -34,6 +35,8 @@ spake2 = { workspace = true, optional = true }
 # A browser has neither.
 [target.'cfg(not(target_os = "wasi"))'.dependencies]
 if-addrs = { version = "0.16", optional = true }
+snow = { workspace = true, optional = true, features = ["ring-accelerated"] }
+quinn-proto = { version = "0.11", default-features = false, optional = true }
 socket2 = { workspace = true, optional = true }
 
 [dev-dependencies]

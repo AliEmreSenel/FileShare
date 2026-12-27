@@ -10,7 +10,7 @@ default = []
 port-mapping = ["dep:port-control-client"]
 
 [dependencies]
-fileshare-core.workspace = true
+fileshare-core = { workspace = true, features = ["quic"] }
 async-trait.workspace = true
 blake3.workspace = true
 futures.workspace = true

@@ -418,10 +418,7 @@ impl MaliciousServerPeer {
     pub fn new(identity: Identity) -> Self {
         Self {
             identity,
-            suites: vec![
-                Arc::new(crypto::noise::NoiseXx),
-                Arc::new(crypto::noise::NoiseXxAesGcm),
-            ],
+            suites: crypto::noise::suites(),
         }
     }
 

@@ -687,6 +687,7 @@ fn quic_transport_config() -> Arc<quinn::TransportConfig> {
     const WINDOW: u32 = 4 << 20;
     cfg.stream_receive_window(WINDOW.into());
     cfg.send_window(WINDOW.into());
+    cfg.congestion_controller_factory(fileshare_core::quic::pace());
     cfg.keep_alive_interval(Some(Duration::from_secs(10)));
     if let Ok(idle) = Duration::from_secs(30).try_into() {
         cfg.max_idle_timeout(Some(idle));

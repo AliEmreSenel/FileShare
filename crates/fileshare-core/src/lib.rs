@@ -28,6 +28,8 @@ pub mod error;
 pub mod id;
 pub mod interface;
 pub mod manifest;
+#[cfg(feature = "quic")]
+pub mod quic;
 pub mod retry;
 pub mod sealed;
 pub mod store;

@@ -23,6 +23,11 @@ Every transport yields a reliable byte stream. The initiator sends:
 `nameplate`. The responder answers `u8 len | suite id`, where length 0 means
 no common suite.
 
+Each lists first what's fastest for it: AES where the processor does it, which
+is several times as fast, and otherwise ChaCha, as AES is slow then. The
+responder takes the initiator's order if its own begins with AES, and its own
+otherwise. So it's AES only if both are quick at it.
+
 `flags & 2` (*bound*) means both sides use the cleartext exchange, the
 preamble bytes followed by the reply bytes exactly as sent, as the Noise
 prologue. A man in the middle who removes a suite from the offer, changes
@@ -38,7 +43,7 @@ devices from before the change can't be dialled by newer ones.
 | id | Noise pattern |
 | --- | --- |
 | `noise-xx-25519-chachapoly-blake2s` | `Noise_XX_25519_ChaChaPoly_BLAKE2s` (`XXpsk3` with PAKE) |
-| `noise-xx-25519-aesgcm-sha256` | `Noise_XX_25519_AESGCM_SHA256` (`XXpsk3` with PAKE). Uses only WebCrypto primitives. |
+| `noise-xx-25519-aesgcm-sha256` | `Noise_XX_25519_AESGCM_SHA256` (`XXpsk3` with PAKE). |
 
 Handshake records are `u16be length | noise message`. The Noise static keys
 are fresh per connection and are bound to the device identity with an

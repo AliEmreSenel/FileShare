@@ -217,11 +217,9 @@ pub async fn accept(
         pake: flags & FLAG_PAKE != 0,
         nameplate,
     };
-    let chosen = pre
-        .suites
-        .iter()
-        .find_map(|o| suites.iter().find(|s| s.id() == o))
-        .cloned();
+    let own: Vec<_> = suites.iter().map(|s| s.id().to_string()).collect();
+    let chosen = pick(&pre.suites, &own);
+    let chosen = suites.iter().find(|s| Some(s.id()) == chosen).cloned();
     let mut reply = Vec::new();
     put_str(&mut reply, chosen.as_ref().map(|s| s.id()).unwrap_or(""));
     link.io.write_all(&reply).await?;
@@ -266,6 +264,19 @@ fn put_str(v: &mut Vec<u8>, s: &str) {
     v.extend_from_slice(b);
 }
 
+/// Each has first what's fastest for it. AES is that only where the processor
+/// does it, and slow elsewhere: if one of the two doesn't have it first, neither
+/// has.
+fn pick<'a>(theirs: &'a [String], own: &'a [String]) -> Option<&'a str> {
+    let does_aes = own.first().is_some_and(|s| s.contains("aesgcm"));
+    let (order, other) = if does_aes {
+        (theirs, own)
+    } else {
+        (own, theirs)
+    };
+    order.iter().find(|s| other.contains(s)).map(|s| s.as_str())
+}
+
 async fn get_str(r: &mut Box<dyn AsyncLink>) -> Result<String> {
     let n = r.read_u8().await? as usize;
     let mut b = vec![0u8; n];
@@ -294,9 +305,25 @@ pub mod noise {
     /// sends it inside the encrypted handshake payload.
     pub struct NoiseXx;
 
-    /// Same construction with AES-256-GCM/SHA-256, implementable purely
-    /// with WebCrypto, so browsers can be first-class peers.
+    /// Same construction with AES-256-GCM/SHA-256: several times as fast where
+    /// the processor can do it, and slow where it can't.
     pub struct NoiseXxAesGcm;
+
+    /// What this device takes, the fastest first.
+    pub fn suites() -> Vec<Arc<dyn SecureSuite>> {
+        let mut all: Vec<Arc<dyn SecureSuite>> = vec![Arc::new(NoiseXx), Arc::new(NoiseXxAesGcm)];
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let does_aes = is_x86_feature_detected!("aes") && is_x86_feature_detected!("pclmulqdq");
+        #[cfg(target_arch = "aarch64")]
+        let does_aes = std::arch::is_aarch64_feature_detected!("aes")
+            && std::arch::is_aarch64_feature_detected!("pmull");
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+        let does_aes = false;
+        if does_aes {
+            all.reverse();
+        }
+        all
+    }
 
     pub const SUITE_CHACHA: &str = "noise-xx-25519-chachapoly-blake2s";
     pub const SUITE_AESGCM: &str = "noise-xx-25519-aesgcm-sha256";
@@ -759,6 +786,27 @@ mod tests {
 
     fn suites() -> Vec<Arc<dyn SecureSuite>> {
         vec![Arc::new(noise::NoiseXx), Arc::new(noise::NoiseXxAesGcm)]
+    }
+
+    /// AES if both can do it quickly, or if there's nothing else. Something
+    /// that both take always.
+    #[test]
+    fn the_slower_one_picks_the_cipher() {
+        let (c, a) = (noise::SUITE_CHACHA, noise::SUITE_AESGCM);
+        let list = |all: &[&str]| all.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for (theirs, own, picked) in [
+            (&[a, c][..], &[a, c][..], Some(a)),
+            (&[a, c], &[c, a], Some(c)),
+            (&[c, a], &[a, c], Some(c)),
+            (&[c, a], &[c, a], Some(c)),
+            (&[a], &[c, a], Some(a)),
+            (&[c, a], &[a], Some(a)),
+            (&["new", c], &[a, c], Some(c)),
+            (&["new"], &[a, c], None),
+        ] {
+            assert_eq!(pick(&list(theirs), &list(own)), picked);
+        }
+        assert_eq!(noise::suites().len(), 2);
     }
 
     /// Notes how long each write is.

@@ -2408,6 +2408,7 @@ dependencies = [
  "if-addrs 0.16.0",
  "postcard",
  "proptest",
+ "quinn-proto",
  "serde",
  "serde_bytes",
  "serde_json",

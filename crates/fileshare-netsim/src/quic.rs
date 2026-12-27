@@ -331,6 +331,7 @@ fn build_transport_config(cfg: &SimQuicConfig) -> Arc<TransportConfig> {
         t.max_idle_timeout(None);
     }
     t.keep_alive_interval(cfg.keep_alive_interval);
+    t.congestion_controller_factory(fileshare_core::quic::pace());
     t.initial_rtt(cfg.initial_rtt);
     t.initial_mtu(cfg.initial_mtu);
     t.min_mtu(cfg.min_mtu);

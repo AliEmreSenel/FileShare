@@ -45,41 +45,48 @@ rule Module_signs:
 rule FileShare_signs_something_else:
   [ !Key(~sk), In(data) ] --> [ Out(sign(<'fileshare v2 manifest', data>, ~sk)) ]
 
-/* The suites both devices know, the better one first. */
-restriction the_first_suite_that_is_known:
-  "All a b s #i. Chose(a, b, s) @ i ==>
-     ((a = 'chacha' | a = 'aesgcm') & s = a)
-   | (not (a = 'chacha') & not (a = 'aesgcm') & (b = 'chacha' | b = 'aesgcm') & s = b)"
+/* Each offers both suites, and first the one that's fast for it: AES where the
+   processor does it. A responder that's quick at AES too takes the first it
+   knows, and any other AES only if there's nothing else (`pick`). */
+restriction both_suites_are_offered:
+  "All a b #i. Offers(a, b) @ i ==>
+     (a = 'chacha' & b = 'aesgcm') | (a = 'aesgcm' & b = 'chacha')"
+restriction what_the_responder_picks:
+  "All is a b s #i. Chose(is, a, b, s) @ i ==>
+     (is = 'quick' & (a = 'chacha' | a = 'aesgcm') & s = a)
+   | (is = 'quick' & not (a = 'chacha') & not (a = 'aesgcm') & (b = 'chacha' | b = 'aesgcm') & s = b)
+   | (is = 'slow' & (a = 'chacha' | b = 'chacha') & s = 'chacha')
+   | (is = 'slow' & not (a = 'chacha') & not (b = 'chacha') & (a = 'aesgcm' | b = 'aesgcm') & s = 'aesgcm')"
 restriction a_suite_that_was_offered:
   "All s #i. Offered(s) @ i ==> s = 'chacha' | s = 'aesgcm'"
 
 /* The initiator offers its suites, to a device it knows. */
 rule I_offer:
-  [ !Key(~sk), In(pkR) ]
-  -->
-  [ Out(<'FSV2', 'chacha', 'aesgcm', 'bound'>), I_offered(~sk, pkR) ]
+  [ !Key(~sk), In(<pkR, a, b>) ]
+  --[ Offers(a, b) ]->
+  [ Out(<'FSV2', a, b, 'bound'>), I_offered(~sk, pkR, <a, b>) ]
 
 /* The responder chooses, and both have what was said so far in the hash. */
 rule R_choose:
   let offer = <'FSV2', a, b, 'bound'> in
-  [ !Key(~sk), In(<offer, suite>) ]
-  --[ Chose(a, b, suite) ]->
-  [ Out(suite), R_chose(~sk, suite, start(suite, offer)) ]
+  [ !Key(~sk), In(<offer, suite, is>) ]
+  --[ Chose(is, a, b, suite) ]->
+  [ Out(suite), R_chose(~sk, is, suite, start(suite, offer)) ]
 
 /* From an initiator from before they did. */
 rule R_choose_unbound:
-  [ !Key(~sk), In(<'FSV2', a, b, 'unbound', suite>) ]
-  --[ Chose(a, b, suite) ]->
-  [ Out(suite), R_chose(~sk, suite, h(<suite, 'nothing'>)) ]
+  [ !Key(~sk), In(<'FSV2', a, b, 'unbound', suite, is>) ]
+  --[ Chose(is, a, b, suite) ]->
+  [ Out(suite), R_chose(~sk, is, suite, h(<suite, 'nothing'>)) ]
 
 /* -> e */
 rule I_1:
-  let offer = <'FSV2', 'chacha', 'aesgcm', 'bound'>
+  let offer = <'FSV2', a, b, 'bound'>
       h1 = h(<start(suite, offer), 'g'^~ei>)
   in
-  [ I_offered(~sk, pkR), In(suite), Fr(~ei) ]
+  [ I_offered(~sk, pkR, <a, b>), In(suite), Fr(~ei) ]
   --[ Offered(suite) ]->
-  [ Out('g'^~ei), I_1(~sk, pkR, suite, ~ei, h1) ]
+  [ Out('g'^~ei), I_1(~sk, pkR, <a, b>, suite, ~ei, h1) ]
 
 /* <- e, ee, s, es, and who the responder is */
 rule R_2:
@@ -93,9 +100,9 @@ rule R_2:
       who = aead(h(<'key', c2>), h3, <pk(~sk), proof>)
       h4 = h(<h3, who>)
   in
-  [ R_chose(~sk, suite, h0), In(X), Fr(~er), Fr(~sr) ]
+  [ R_chose(~sk, is, suite, h0), In(X), Fr(~er), Fr(~sr) ]
   --[ Signed(pk(~sk), 'g'^~sr, h1) ]->
-  [ Out(<'g'^~er, static, who>), R_2(~sk, suite, ~er, c2, h4) ]
+  [ Out(<'g'^~er, static, who>), R_2(~sk, is, suite, ~er, c2, h4) ]
 
 /* -> s, se, and who the initiator is */
 rule I_3:
@@ -113,11 +120,11 @@ rule I_3:
       me = aead(h(<'key', c3>), h5, <pk(~sk), my_proof>)
       h6 = h(<h5, me>)
   in
-  [ I_1(~sk, pkR, suite, ~ei, h1), In(<Y, static, who>), Fr(~si) ]
+  [ I_1(~sk, pkR, offer, suite, ~ei, h1), In(<Y, static, who>), Fr(~si) ]
   --[ Valid(verify(proof, <'fileshare v2 noise identity', P, h1>, pkR))
     , Proven(pkR, P, h1), Signed(pk(~sk), 'g'^~si, h4)
     , I_sent(pk(~sk), pkR, suite, h6) ]->
-  [ Out(<mine, me>), I_3(~sk, pkR, suite, c3, h6) ]
+  [ Out(<mine, me>), I_3(~sk, pkR, offer, suite, c3, h6) ]
 
 /* The responder knows who it is, and confirms that it has the keys. */
 rule R_accept:
@@ -127,17 +134,17 @@ rule R_accept:
       who = aead(h(<'key', c3>), h5, <pkI, proof>)
       h6 = h(<h5, who>)
   in
-  [ R_2(~sk, suite, ~er, c2, h4), In(<static, who>) ]
+  [ R_2(~sk, is, suite, ~er, c2, h4), In(<static, who>) ]
   --[ Valid(verify(proof, <'fileshare v2 noise identity', P, h4>, pkI))
     , Proven(pkI, P, h4)
-    , R_accepted(pkI, pk(~sk), suite, h6)
+    , R_accepted(pkI, pk(~sk), suite, h6), Picked(is, h6)
     , R_keys(pkI, pk(~sk), h(<'to responder', c3>), h(<'to initiator', c3>)) ]->
   [ Out(aead(h(<'to initiator', c3>), 'nothing', 'fileshare v2 confirm')) ]
 
 rule I_finish:
-  [ I_3(~sk, pkR, suite, c3, h6)
+  [ I_3(~sk, pkR, <a, b>, suite, c3, h6)
   , In(aead(h(<'to initiator', c3>), 'nothing', 'fileshare v2 confirm')) ]
-  --[ I_finished(pk(~sk), pkR, suite, h6)
+  --[ I_finished(pk(~sk), pkR, suite, h6), Of(a, h6)
     , I_keys(pk(~sk), pkR, h(<'to responder', c3>), h(<'to initiator', c3>)) ]->
   [ ]
 
@@ -149,7 +156,8 @@ lemma two_devices_can_connect: exists-trace
 #ifdef UNBOUND_OFFER
 /* Without that, there's the attack that `the_better_suite_is_used` rules out. */
 lemma someone_in_between_makes_it_worse: exists-trace
-  "Ex I R t #i #j. I_finished(I, R, 'aesgcm', t) @ i & R_accepted(I, R, 'aesgcm', t) @ j
+  "Ex I R t #i #j. I_finished(I, R, 'aesgcm', t) @ i & Of('chacha', t) @ i
+     & R_accepted(I, R, 'aesgcm', t) @ j
      & not (I = R) & not (Ex X #k. Stolen(X) @ k)"
 #endif
 
@@ -193,10 +201,14 @@ lemma the_responder_is_who_it_says [reuse]:
        & not (Ex I2 R2 s2 #j. I_finished(I2, R2, s2, t) @ j & not (#i = #j)))
    | (Ex #k. Stolen(R) @ k & k < i)"
 
-/* Nobody in between can talk them into the suite they like less. */
+/* Nobody in between can talk them into the suite they like less: it's AES if
+   both are quick at it, and only then. */
 lemma the_better_suite_is_used:
-  "All I R s t #d #i. Device(R) @ d & I_finished(I, R, s, t) @ i ==>
-     s = 'chacha' | (Ex #k. Stolen(R) @ k & k < i)"
+  "All I R s t a #d #i. Device(R) @ d & I_finished(I, R, s, t) @ i & Of(a, t) @ i ==>
+     (a = 'chacha' & s = 'chacha')
+   | (a = 'aesgcm' & s = 'aesgcm' & (Ex #j. Picked('quick', t) @ j & j < i))
+   | (a = 'aesgcm' & s = 'chacha' & (Ex #j. Picked('slow', t) @ j & j < i))
+   | (Ex #k. Stolen(R) @ k & k < i)"
 
 /* Nobody else gets the keys, not even with both devices' own keys later. Nor
    with one's own key: that only lets others pretend to be this device. */

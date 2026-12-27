@@ -24,6 +24,7 @@ url.workspace = true
 # A browser has connections of its own (src/open.rs), and is no server.
 [target.'cfg(not(target_os = "wasi"))'.dependencies]
 axum.workspace = true
+fileshare-core = { workspace = true, features = ["quic"] }
 hmac = "0.12"
 quinn.workspace = true
 rcgen.workspace = true
