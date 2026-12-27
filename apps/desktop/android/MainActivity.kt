@@ -59,6 +59,22 @@ class MainActivity : TauriActivity() {
         handler.post(watchTransfers)
     }
 
+    override fun onStart() {
+        super.onStart()
+        TransferService.shown(this)
+    }
+
+    override fun onStop() {
+        TransferService.left(this, closed = false)
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        // The process ends with its last window.
+        if (!isChangingConfigurations) TransferService.left(this, closed = true)
+        super.onDestroy()
+    }
+
     override fun onPause() {
         // Still visible here, so starting it is allowed.
         TransferService.startIfNeeded(this)

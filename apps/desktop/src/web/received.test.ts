@@ -14,7 +14,9 @@ let full: boolean;
 const folder = (at: string): unknown => ({
   getDirectoryHandle: async (name: string) => folder(name === 'fileshare' ? '' : `${at}/${name}`),
   removeEntry: async (name: string) => {
-    if (!stored.delete(`${at}/${name}`)) throw Object.assign(new Error(), { name: 'NotFoundError' });
+    const gone = [...stored].filter((path) => `${path}/`.startsWith(`${at}/${name}/`));
+    if (gone.length === 0) throw Object.assign(new Error(), { name: 'NotFoundError' });
+    gone.forEach((path) => stored.delete(path));
   },
   getFileHandle: async (name: string) => ({ getFile: async () => ({ text: async () => records.get(at) }), name }),
   keys: async function* () {
@@ -56,6 +58,7 @@ beforeEach(() => {
       if (full) throw new Error('QuotaExceededError');
       notes.set(key, value);
     },
+    removeItem: (key: string) => notes.delete(key),
   });
 });
 
@@ -114,9 +117,9 @@ test('what comes while it is handed over follows', async () => {
   expect(given.length).toBe(2);
 });
 
-test('what the last version noted counts', async () => {
+test('what version 0.2 noted counts', async () => {
   const [a, b] = [came('a'), came('b')];
-  notes.set('fileshare.received', JSON.stringify({ '/downloads/a': Date.now() + hour, '/downloads/b': Date.now() + hour }));
+  notes.set('fileshare.saved', JSON.stringify({ '/downloads/a': Date.now() - hour, '/downloads/b': Date.now() - hour }));
   const page = await open();
   await page.handOver(came('c'));
   for (const t of [a, b]) await page.handOver(t);
@@ -124,6 +127,23 @@ test('what the last version noted counts', async () => {
   await page.handOver({ ...a, status: 'Active' });
   await page.handOver(a);
   expect(given).toEqual(['/downloads/c', '/downloads/a']);
+});
+
+test('a folder that version 0.2 wrote stays while its transfer is listed', async () => {
+  const destination = '/downloads/Trip/1.jpg';
+  const t = { ...came('a'), dest_dir: '/downloads', files: [{ complete: true, destination }] } as TransferSummary;
+  stored = new Set([destination]);
+  const page = await open();
+  const after = async (time: number, ...listed: TransferSummary[]) => {
+    vi.setSystemTime(Date.now() + time);
+    await page.tidy(await page.thereNow(), listed);
+    return stored.size;
+  };
+  expect(await after(0, { ...t, status: 'Active' })).toBe(1);
+  await page.handOver(t);
+  // It's taken off the list, and the browser may still copy it.
+  expect(await after(0)).toBe(1);
+  expect(await after(hour)).toBe(0);
 });
 
 test('without room for a note it is still handed over, and once while open', async () => {
@@ -164,6 +184,17 @@ test('it stays until the browser surely has it', async () => {
   await expect(page.save(a)).rejects.toMatch('no longer has it');
   expect(await after(0)).toBe('');
   expect(JSON.parse(notes.get('fileshare.received')!)).toEqual({});
+});
+
+test('nothing goes that is being received again', async () => {
+  const a = { ...came('a'), status: { Failed: { reason: 'gone' } } } as TransferSummary;
+  const page = await open();
+  await page.handOver(a);
+  vi.setSystemTime(Date.now() + 8 * 24 * hour);
+  await page.tidy(await page.thereNow(), [{ ...a, status: 'Active' }]);
+  expect([...stored]).toEqual(['/downloads/a']);
+  await page.tidy(await page.thereNow(), [a]);
+  expect([...stored]).toEqual([]);
 });
 
 test('what an identity receives that does not run yet is left alone', async () => {

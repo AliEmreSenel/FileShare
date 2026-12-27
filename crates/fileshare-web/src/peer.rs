@@ -17,7 +17,7 @@ struct Page {
     mouth: Mouth,
     /// Whether it's open, and then whether it goes through a relay.
     open: watch::Receiver<Option<bool>>,
-    packets: Mutex<mpsc::UnboundedReceiver<Bytes>>,
+    packets: Mutex<mpsc::Receiver<Bytes>>,
     found: Mutex<mpsc::UnboundedReceiver<Ice>>,
     /// One question at a time, answered in turn.
     answers: Mutex<mpsc::UnboundedReceiver<Bytes>>,
@@ -31,7 +31,8 @@ pub fn make(servers: Vec<IceServer>) -> Result<Arc<dyn Peer>> {
     });
     let wire = Wire::open(Out::MakePeer, about.to_string().as_bytes(), BUFFER);
     let (opened, open) = watch::channel(None);
-    let (packet, packets) = mpsc::unbounded_channel();
+    // What nobody reads stays with the [`Ear`], which cuts it off at some point.
+    let (packet, packets) = mpsc::channel(BUFFER / PACKET);
     let (find, found) = mpsc::unbounded_channel();
     let (answer, answers) = mpsc::unbounded_channel();
     tokio::spawn(sort(wire.ear, opened, packet, find, answer));
@@ -48,14 +49,14 @@ pub fn make(servers: Vec<IceServer>) -> Result<Arc<dyn Peer>> {
 async fn sort(
     mut ear: Ear,
     opened: watch::Sender<Option<bool>>,
-    packet: mpsc::UnboundedSender<Bytes>,
+    packet: mpsc::Sender<Bytes>,
     find: mpsc::UnboundedSender<Ice>,
     answer: mpsc::UnboundedSender<Bytes>,
 ) {
     while let Some(heard) = ear.hear().await {
         let there = match heard {
             Heard::Opened(relayed) => opened.send(Some(relayed)).is_ok(),
-            Heard::Binary(data) => packet.send(data).is_ok(),
+            Heard::Binary(data) => packet.send(data).await.is_ok(),
             Heard::Answer(data) => answer.send(data).is_ok(),
             Heard::Text(ice) => serde_json::from_str(&ice).map_or(true, |i| find.send(i).is_ok()),
         };

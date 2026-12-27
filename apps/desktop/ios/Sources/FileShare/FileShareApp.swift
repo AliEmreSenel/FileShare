@@ -27,9 +27,9 @@ func fileshare_set_network_metered(_ state: Int32)
 func fileshare_set_unmetered(_ names: UnsafePointer<CChar>)
 
 // Defined in the Rust library (offer_notice.rs): a button (`accept`,
-// `decline`) or tap on an incoming-offer notification.
+// `decline`) or tap on a notification, and the ID of what it's about.
 @_silgen_name("fileshare_offer_action")
-func fileshare_offer_action(_ id: Int32, _ action: UnsafePointer<CChar>)
+func fileshare_offer_action(_ about: UnsafePointer<CChar>, _ action: UnsafePointer<CChar>)
 
 // Defined in the Rust library (in_place.rs): hands Rust the picker below.
 typealias PickDone = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?) -> Void
@@ -642,11 +642,10 @@ enum DropTarget {
     }
 }
 
-/// Incoming-offer notifications answer here, not in the notification
-/// plugin: their Accept and Decline buttons work with the app in the
-/// background, and after iOS relaunched it (the plugin only knows
-/// notifications shown since it started). Everything else goes on to the
-/// plugin's delegate.
+/// Notifications answer here, not in the notification plugin, which only knows
+/// those shown since the app started: buttons and taps work also with the app
+/// in the background, and after iOS started it anew. All of them come from
+/// offer_notice.rs.
 final class OfferNotifications: NSObject, UNUserNotificationCenterDelegate {
     /// Background time for answering, ended once (on expiry or after 25 s).
     final class Grace: @unchecked Sendable {
@@ -665,10 +664,7 @@ final class OfferNotifications: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    static let category = "fileshare-offer"
     @MainActor static var shared: OfferNotifications?
-    /// The plugin's delegate, which the plugin keeps alive.
-    weak var next: UNUserNotificationCenterDelegate?
 
     static func install() {
         let center = NotificationCenter.default
@@ -683,10 +679,8 @@ final class OfferNotifications: NSObject, UNUserNotificationCenterDelegate {
     static func take() {
         let center = UNUserNotificationCenter.current()
         if center.delegate is OfferNotifications { return }
-        let proxy = OfferNotifications()
-        proxy.next = center.delegate
-        shared = proxy
-        center.delegate = proxy
+        shared = OfferNotifications()
+        center.delegate = shared
     }
 
     func userNotificationCenter(
@@ -694,13 +688,7 @@ final class OfferNotifications: NSObject, UNUserNotificationCenterDelegate {
         willPresent notification: UNNotification,
         withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        if notification.request.content.categoryIdentifier == Self.category {
-            return done([.banner, .list, .sound])
-        }
-        guard let next, next.responds(to: #selector(UNUserNotificationCenterDelegate.userNotificationCenter(_:willPresent:withCompletionHandler:))) else {
-            return done([.banner, .list, .sound])
-        }
-        next.userNotificationCenter?(center, willPresent: notification, withCompletionHandler: done)
+        done([.banner, .list, .sound])
     }
 
     func userNotificationCenter(
@@ -708,13 +696,6 @@ final class OfferNotifications: NSObject, UNUserNotificationCenterDelegate {
         didReceive response: UNNotificationResponse,
         withCompletionHandler done: @escaping () -> Void
     ) {
-        let request = response.notification.request
-        guard request.content.categoryIdentifier == Self.category else {
-            guard let next, next.responds(to: #selector(UNUserNotificationCenterDelegate.userNotificationCenter(_:didReceive:withCompletionHandler:))) else {
-                return done()
-            }
-            return next.userNotificationCenter?(center, didReceive: response, withCompletionHandler: done) ?? done()
-        }
         let action: String
         switch response.actionIdentifier {
         case UNNotificationDefaultActionIdentifier: action = "tap"
@@ -723,12 +704,14 @@ final class OfferNotifications: NSObject, UNUserNotificationCenterDelegate {
         }
         // Time to accept (or decline) before iOS suspends the app again;
         // an accepted transfer then runs on the time BackgroundTime gets.
-        let id = Int32(request.identifier) ?? -1
+        let info = response.notification.request.content.userInfo
+        // Where the plugin puts what offer_notice.rs says it's about.
+        let about = (info["__EXTRA__"] as? [String: Any])?["transfer"] as? String ?? ""
         // iOS calls a notification delegate on the main thread.
         MainActor.assumeIsolated {
             let grace = Grace()
             grace.begin()
-            action.withCString { fileshare_offer_action(id, $0) }
+            fileshare_offer_action(about, action)
             DispatchQueue.main.asyncAfter(deadline: .now() + 25) {
                 MainActor.assumeIsolated { grace.end() }
             }

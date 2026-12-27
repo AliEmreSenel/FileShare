@@ -291,7 +291,7 @@ async function pathsOf(files: Picked[]): Promise<string[]> {
   for (const together of apart(files)) {
     const at = `picked/${mine}-${++picks}`;
     await it.add(together, at);
-    paths.push(...tops(together).map((name) => `/${at}/${name}`));
+    for (const name of tops(together)) paths.push(`/${at}/${name}`);
   }
   return paths;
 }

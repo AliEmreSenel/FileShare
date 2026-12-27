@@ -12,7 +12,7 @@
 //!
 //! Files dragged onto the app on iOS and Android that could not be read
 //! where they are (a photo, an Android content link) arrive as copies the
-//! shell made in `<tmp or cache>/fileshare-dropped/<drop>/`, and are kept
+//! shell made below `<tmp or cache>/fileshare-dropped/<drop>/`, and are kept
 //! the same way.
 //!
 //! A batch is removed once no unfinished send reads from it (a failed send
@@ -42,15 +42,14 @@ pub fn is_picker_copy(path: &Path, tmp: &Path) -> bool {
 }
 
 /// Where the iOS and Android shells put copies of dropped files, one
-/// directory per drop: `<tmp or cache>/fileshare-dropped/<drop>/<file>`.
+/// directory per drop: `<tmp or cache>/fileshare-dropped/<drop>/<file>`, on
+/// iOS `…/<drop>/<one for each>/<file>`.
 pub const DROP_DIR: &str = "fileshare-dropped";
 
 /// True for a copy a shell made of a dropped file.
 pub fn is_drop_copy(path: &Path) -> bool {
-    path.parent()
-        .and_then(Path::parent)
-        .and_then(Path::file_name)
-        .is_some_and(|n| n == DROP_DIR)
+    let mut above = path.ancestors().skip(2).take(2);
+    above.any(|dir| dir.file_name().is_some_and(|n| n == DROP_DIR))
 }
 
 /// Move the picker's copies among `paths` into a new batch under `root`.
@@ -180,17 +179,27 @@ mod tests {
         std::fs::create_dir_all(&drop).unwrap();
         let copy = drop.join("IMG_0001.heic");
         std::fs::write(&copy, b"photo").unwrap();
+        // iOS: each has a folder of its own, and can be a folder itself.
+        let album = drop.join("5A6B/Album");
+        std::fs::create_dir_all(&album).unwrap();
+        std::fs::write(album.join("IMG_0002.heic"), b"another").unwrap();
         // A file opened in place (from Files) is sent from where it is.
         let in_place = d.tmp.join("Documents/film.mov");
         std::fs::create_dir_all(in_place.parent().unwrap()).unwrap();
         std::fs::write(&in_place, b"film").unwrap();
-        // Only a file directly inside a drop directory counts as a copy.
+        // Not from any drop.
         let stray = d.tmp.join(DROP_DIR).join("loose.txt");
         std::fs::write(&stray, b"x").unwrap();
 
-        let out = claim_dropped(vec![copy.clone(), in_place.clone(), stray.clone()], &d.root);
+        let all = [&copy, &in_place, &stray, &album].map(Clone::clone);
+        let out = claim_dropped(all.to_vec(), &d.root);
 
-        assert!(!copy.exists());
+        assert!(!copy.exists() && !album.exists());
+        assert!(out[3].starts_with(&d.root), "{:?}", out[3]);
+        assert_eq!(
+            std::fs::read(out[3].join("IMG_0002.heic")).unwrap(),
+            b"another"
+        );
         assert!(out[0].starts_with(&d.root), "{:?}", out[0]);
         assert_eq!(std::fs::read(&out[0]).unwrap(), b"photo");
         assert_eq!(out[1], in_place);

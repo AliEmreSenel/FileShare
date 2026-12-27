@@ -51,6 +51,8 @@ async function start({ program, files, around, env }: EngineStart) {
     // It can't go on without its files, at the start or later.
     store.onmessage = ({ data }) => (data === null ? resolve(null) : page.postMessage({ crashed: data }));
   });
+  // It has no message if the script couldn't be loaded.
+  store.onerror = (e) => page.postMessage({ crashed: e.message || "a part of it couldn't be loaded" });
   store.postMessage({ memory });
   store.postMessage({ port: files }, [files]);
   const filesPort = () => {
@@ -73,7 +75,7 @@ async function start({ program, files, around, env }: EngineStart) {
         else if ('idle' in data) idle.push(its);
         else page.postMessage(data);
       };
-      worker.onerror = (e) => page.postMessage({ crashed: e.message });
+      worker.onerror = store.onerror;
       worker.postMessage({ module, memory, together, files } satisfies ThreadStart, [files]);
     }
     worker.postMessage({ thread, start });

@@ -1,4 +1,4 @@
-import type { Hashing, LinkInfo, TransferStatus, TransferSummary } from './types';
+import type { Hashing, TransferStatus, TransferSummary } from './types';
 import { isForeign } from './via';
 
 /** Last component of a path, for showing files by name. */
@@ -15,16 +15,6 @@ export function baseName(path: string): string {
     return name;
   }
 }
-
-export type FileCategory =
-  | 'image'
-  | 'video'
-  | 'audio'
-  | 'archive'
-  | 'code'
-  | 'pdf'
-  | 'document'
-  | 'file';
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
@@ -57,82 +47,11 @@ export function formatEta(seconds: number | null): string {
   return `${h}h ${remM}m`;
 }
 
-export function hashPrefix(rootHex: string, length = 12): string {
-  const clean = (rootHex || '').trim();
-  if (!clean) return '—';
-  if (clean.length <= length) return clean;
-  return `${clean.slice(0, length)}…`;
-}
-
 export function splitSasWords(sas: string): string[] {
   return (sas || '')
     .trim()
     .split(/\s+/)
     .filter(Boolean);
-}
-
-export function initialsFor(name: string | null | undefined, fallbackId?: string): string {
-  const cleaned = (name || '').trim();
-  if (cleaned) {
-    const parts = cleaned.split(/\s+/).filter(Boolean);
-    if (parts.length >= 2) {
-      return (parts[0][0] + parts[1][0]).toUpperCase();
-    }
-    return cleaned.slice(0, 2).toUpperCase();
-  }
-  const id = (fallbackId || '').trim();
-  if (id.length >= 2) return id.slice(0, 2).toUpperCase();
-  return 'FS';
-}
-
-export function shortPeerId(peerId: string): string {
-  const s = (peerId || '').trim();
-  if (s.length <= 14) return s;
-  return `${s.slice(0, 8)}…${s.slice(-4)}`;
-}
-
-export function classifyFileType(path: string, mime?: string | null): FileCategory {
-  const lowerMime = (mime || '').toLowerCase();
-  if (lowerMime.startsWith('image/')) return 'image';
-  if (lowerMime.startsWith('video/')) return 'video';
-  if (lowerMime.startsWith('audio/')) return 'audio';
-  if (lowerMime === 'application/pdf') return 'pdf';
-
-  const filename = path.split('/').pop() || path;
-  const dot = filename.lastIndexOf('.');
-  const ext = dot >= 0 ? filename.slice(dot + 1).toLowerCase() : '';
-
-  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'avif', 'heic', 'bmp', 'ico'].includes(ext)) {
-    return 'image';
-  }
-  if (['mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v'].includes(ext)) {
-    return 'video';
-  }
-  if (['mp3', 'wav', 'flac', 'ogg', 'm4a', 'aac', 'opus'].includes(ext)) {
-    return 'audio';
-  }
-  if (['zip', 'tar', 'gz', 'bz2', 'xz', 'zst', '7z', 'rar', 'dmg', 'iso'].includes(ext)) {
-    return 'archive';
-  }
-  if (ext === 'pdf') return 'pdf';
-  if (
-    [
-      'rs', 'ts', 'tsx', 'js', 'jsx', 'svelte', 'py', 'go', 'c', 'h', 'cpp', 'java',
-      'swift', 'kt', 'json', 'toml', 'yaml', 'yml', 'html', 'css', 'sh', 'sql',
-    ].includes(ext)
-  ) {
-    return 'code';
-  }
-  if (['txt', 'md', 'rtf', 'doc', 'docx', 'odt', 'csv', 'xls', 'xlsx', 'ppt', 'pptx'].includes(ext)) {
-    return 'document';
-  }
-  return 'file';
-}
-
-export interface PathBadge {
-  kind: 'direct' | 'relayed' | 'multipath' | 'pending';
-  label: string;
-  detail: string;
 }
 
 /** What went wrong, without the words that are for whoever wrote the program. */
@@ -141,38 +60,6 @@ export const plain = (why: string) =>
 
 export function transportName(transport: string): string {
   return transport === 'ble' ? 'Bluetooth' : transport.toUpperCase();
-}
-
-export function summarizeTransferPaths(paths: LinkInfo[]): PathBadge {
-  if (!paths || paths.length === 0) {
-    return { kind: 'pending', label: 'Connecting', detail: 'No active transport link yet' };
-  }
-  const hasRelayed = paths.some((p) => p.relayed);
-  const transports = Array.from(new Set(paths.map((p) => transportName(p.transport))));
-
-  if (paths.length > 1) {
-    const each = transports.map((t) => {
-      const n = paths.filter((p) => transportName(p.transport) === t).length;
-      return n > 1 ? `${n} × ${t}` : t;
-    });
-    return {
-      kind: 'multipath',
-      label: `Multipath · ${each.join(' + ')}`,
-      detail: 'Several paths at once, each taking what it can carry',
-    };
-  }
-  if (hasRelayed) {
-    return {
-      kind: 'relayed',
-      label: `Relayed · ${transports.join(', ')}`,
-      detail: 'Encrypted bytes routed through a relay (relay cannot decrypt)',
-    };
-  }
-  return {
-    kind: 'direct',
-    label: `Direct · ${transports.join(', ')}`,
-    detail: 'Peer-to-peer direct connection',
-  };
 }
 
 export interface StatusInfo {
@@ -364,14 +251,3 @@ export function formatLimit(bps: number | null | undefined): string {
 
 /** Speed limit choices offered in menus, bytes per second. */
 export const LIMIT_PRESETS = [100_000, 250_000, 500_000, 1_000_000, 2_000_000, 5_000_000, 10_000_000, 25_000_000];
-
-export function computeEtaSeconds(
-  bytesDone: number,
-  bytesTotal: number,
-  bytesPerSec: number
-): number | null {
-  const remaining = Math.max(0, bytesTotal - bytesDone);
-  if (remaining === 0) return 0;
-  if (!Number.isFinite(bytesPerSec) || bytesPerSec < 1) return null;
-  return Math.ceil(remaining / bytesPerSec);
-}

@@ -2,16 +2,12 @@ import { describe, expect, it } from 'vitest';
 import {
   apart, OFFLINE,
   hashingPct, hashingText,
-  classifyFileType,
-  computeEtaSeconds,
   formatBytes,
   formatEta,
   formatSpeed,
   getStatusInfo,
-  hashPrefix,
-  initialsFor,
   splitSasWords,
-  baseName, summarizeTransferPaths, transferStatus, formatLimit, plain, describeFiles, missingCount } from './format';
+  baseName, transferStatus, formatLimit, plain, describeFiles, missingCount } from './format';
 import type { TransferSummary } from './types';
 
 describe('format helpers', () => {
@@ -35,15 +31,9 @@ describe('format helpers', () => {
     expect(formatEta(45)).toBe('45s');
     expect(formatEta(125)).toBe('2m 5s');
     expect(formatEta(3675)).toBe('1h 1m');
-    expect(computeEtaSeconds(500, 1500, 250)).toBe(4);
-    expect(computeEtaSeconds(1500, 1500, 0)).toBe(0);
-    expect(computeEtaSeconds(500, 1500, 0)).toBeNull();
   });
 
-  it('extracts hash prefix and SAS words', () => {
-    const root = 'a3f8c01b92e4deadbeef00112233445566778899aabbccddeeff001122334455';
-    expect(hashPrefix(root, 12)).toBe('a3f8c01b92e4…');
-    expect(hashPrefix('short', 12)).toBe('short');
+  it('splits the safety words', () => {
     expect(splitSasWords('amber delta otter prism walnut')).toEqual([
       'amber',
       'delta',
@@ -53,50 +43,7 @@ describe('format helpers', () => {
     ]);
   });
 
-  it('computes avatar initials and classifies file types', () => {
-    expect(initialsFor('Alice Laptop', 'peer123')).toBe('AL');
-    expect(initialsFor('Studio', 'peer123')).toBe('ST');
-    expect(initialsFor(null, 'k3qf7xza')).toBe('K3');
 
-    expect(classifyFileType('photos/vacation.heic')).toBe('image');
-    expect(classifyFileType('clips/demo.mp4')).toBe('video');
-    expect(classifyFileType('track.flac')).toBe('audio');
-    expect(classifyFileType('bundle.tar.gz')).toBe('archive');
-    expect(classifyFileType('report.pdf')).toBe('pdf');
-    expect(classifyFileType('src/main.rs')).toBe('code');
-    expect(classifyFileType('notes.md')).toBe('document');
-    expect(classifyFileType('blob.bin')).toBe('file');
-  });
-
-  it('summarizes direct vs relayed vs multipath badges from TransferSummary.paths', () => {
-    expect(summarizeTransferPaths([]).kind).toBe('pending');
-    expect(
-      summarizeTransferPaths([{ transport: 'tcp', remote: 'tcp://10.0.0.2:7000', relayed: false }])
-    ).toMatchObject({ kind: 'direct', label: 'Direct · TCP' });
-    expect(
-      summarizeTransferPaths([
-        { transport: 'relay-ws', remote: 'relay+wss://r.example/x', relayed: true },
-      ])
-    ).toMatchObject({ kind: 'relayed', label: 'Relayed · RELAY-WS' });
-    expect(
-      summarizeTransferPaths([
-        { transport: 'quic', remote: 'quic://1.2.3.4:4433', relayed: false },
-        { transport: 'relay-ws', remote: 'relay+wss://r.example/x', relayed: true },
-      ])
-    ).toMatchObject({ kind: 'multipath', label: 'Multipath · QUIC + RELAY-WS' });
-    const ble = { transport: 'ble', remote: 'ble://AA:BB:CC:DD:EE:FF', relayed: false };
-    expect(summarizeTransferPaths([ble])).toMatchObject({ label: 'Direct · Bluetooth' });
-    expect(
-      summarizeTransferPaths([
-        { transport: 'quic', remote: 'quic://1.2.3.4:4433', relayed: false },
-        ble,
-      ])
-    ).toMatchObject({ kind: 'multipath', label: 'Multipath · QUIC + Bluetooth' });
-    const over = (via: string) => ({ transport: 'quic', remote: '1.2.3.4:4433', relayed: false, via });
-    expect(summarizeTransferPaths([over('eth0'), over('wlan0'), ble])).toMatchObject({
-      label: 'Multipath · 2 × QUIC + Bluetooth',
-    });
-  });
 
   it('maps transfer statuses including pause flags', () => {
     expect(getStatusInfo('AwaitingDecision', false, false)).toMatchObject({

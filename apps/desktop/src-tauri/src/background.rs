@@ -31,6 +31,8 @@ pub struct Tracker {
     active: HashMap<TransferId, (u64, u64)>,
     /// Those that aren't over, moving or not.
     open: HashSet<TransferId>,
+    /// Those that go on once the network isn't metered.
+    for_wifi: HashSet<TransferId>,
 }
 
 impl Tracker {
@@ -44,6 +46,10 @@ impl Tracker {
         match t.status.is_terminal() {
             true => self.open.remove(&t.id),
             false => self.open.insert(t.id),
+        };
+        match t.waiting_for_unmetered && !t.paused_local && !t.status.is_terminal() {
+            true => self.for_wifi.insert(t.id),
+            false => self.for_wifi.remove(&t.id),
         };
         let moving = !t.paused_local && !t.paused_remote && !t.waiting_for_unmetered;
         if t.status == Status::Active && moving {
@@ -63,6 +69,7 @@ impl Tracker {
             Event::TransferRemoved { id, .. } => {
                 self.active.remove(id);
                 self.open.remove(id);
+                self.for_wifi.remove(id);
             }
             Event::Progress {
                 id,
@@ -160,6 +167,16 @@ pub extern "system" fn Java_io_fileshare_desktop_BackgroundBridge_progressPermil
     _class: *mut std::ffi::c_void,
 ) -> i32 {
     totals().permille() as i32
+}
+
+/// `BackgroundBridge.waitingForWifi()` in the Android shell.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_io_fileshare_desktop_BackgroundBridge_waitingForWifi(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) -> i32 {
+    tracker().lock().unwrap().for_wifi.len() as i32
 }
 
 /// Called by the iOS shell when the network path changes: 1 metered
@@ -263,11 +280,18 @@ mod tests {
         let mut paused = summary(a, Status::Active, 40, 100);
         paused.paused_remote = true;
         t.observe(&Event::TransferUpdated { transfer: paused });
-        assert_eq!(t.totals().active, 0);
+        assert_eq!((t.totals().active, t.for_wifi.len()), (0, 0));
+
+        // Those that go on with Wi-Fi are told apart, until they do.
+        let mut waits = summary(a, Status::Active, 40, 100);
+        waits.waiting_for_unmetered = true;
+        t.observe(&Event::TransferUpdated { transfer: waits });
+        assert_eq!((t.totals().active, t.for_wifi.len()), (0, 1));
 
         t.observe(&Event::TransferUpdated {
             transfer: summary(a, Status::Active, 40, 100),
         });
+        assert_eq!((t.totals().active, t.for_wifi.len()), (1, 0));
         t.observe(&Event::TransferUpdated {
             transfer: summary(a, Status::Completed, 100, 100),
         });

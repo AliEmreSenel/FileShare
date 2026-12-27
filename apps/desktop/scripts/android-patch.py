@@ -6,6 +6,8 @@ Usage: android-patch.py <src-tauri/gen/android>
 - copies android/*.kt (MainActivity with the share sheet, ShareShortcuts,
   KeystoreBridge) over the generated sources,
 - copies android/res/ (direct-share targets),
+- keeps the app's data out of backups and off the next phone: it has this
+  device's key, which only one device can have,
 - adds the share intent filters and the shortcuts metadata to MainActivity in
   AndroidManifest.xml,
 - asks for ACCESS_NETWORK_STATE, which NetworkBridge needs to tell whether
@@ -127,6 +129,9 @@ def main() -> int:
             at = text.index("<application")
             attrs = f" {extra}" if extra else ""
             text = text[:at] + f'<uses-permission android:name="android.permission.{permission}"{attrs} />\n    ' + text[at:]
+    if "android:allowBackup" not in text:
+        no = 'android:allowBackup="false" android:dataExtractionRules="@xml/fileshare_no_backup"'
+        text = text.replace("<application", f"<application {no}", 1)
     if OUTSIDE_MARK not in text:
         at = text.index("<application")
         text = text[:at] + OUTSIDE + text[at:]

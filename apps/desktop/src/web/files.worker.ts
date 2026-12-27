@@ -349,6 +349,8 @@ async function moveFile(it: FileSystemHandle, from: string, to: string) {
     } catch (e) {
       // By the next start, `from` may be something else.
       if (await find(to).then(() => true, () => false)) takeBack();
+      // Who has it open goes on with it.
+      if (file) file.data = await dataOf(it as FileSystemFileHandle).catch(() => null);
       throw e;
     }
     takeBack();

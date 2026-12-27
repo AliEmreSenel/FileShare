@@ -15,6 +15,8 @@ const NOTICED_AFTER = 7 * 24 * 60 * MINUTE;
 
 const DOWNLOADS = '/downloads';
 const KEPT = 'fileshare.received';
+/** Version 0.2: when each file was handed over. */
+const SAVED = 'fileshare.saved';
 
 /** That something was handed over. */
 interface Note {
@@ -34,12 +36,11 @@ let unwritten: Notes | null = null;
 function kept(): Notes {
   if (unwritten) return unwritten;
   const all: Notes = {};
+  const read = <T>(key: string): [string, T][] => Object.entries(JSON.parse(localStorage.getItem(key) ?? '{}'));
   try {
-    const noted: Record<string, Note | number> = JSON.parse(localStorage.getItem(KEPT) ?? '{}');
-    for (const [path, it] of Object.entries(noted)) {
-      // The version before this one didn't count them: all there were.
-      all[path] = typeof it === 'number' ? { until: it, files: Infinity } : { ...it, files: it.files ?? Infinity };
-    }
+    // Nobody counted, and all there were have the same.
+    for (const [path, at] of read<number>(SAVED)) all[path] = { until: at + NOTICED_AFTER, files: Infinity };
+    for (const [path, it] of read<Note>(KEPT)) all[path] = { ...it, files: it.files ?? Infinity };
   } catch {
     // It can't be read, so nothing is known.
   }
@@ -53,6 +54,7 @@ function keep(paths: string[], note: Note | null) {
   }
   try {
     localStorage.setItem(KEPT, JSON.stringify(all));
+    localStorage.removeItem(SAVED);
     unwritten = null;
   } catch {
     unwritten = all;
@@ -230,8 +232,12 @@ async function unlisted(all: TransferSummary[]): Promise<string[]> {
 export async function tidy(there: string[], all: TransferSummary[], whole = asIs) {
   all = await Promise.all(all.map((t) => (hasFolder(t) ? t : whole(t))));
   const listed = new Set(all.flatMap((t) => [t.dest_dir, ...t.files.map((f) => f.destination)]));
+  // With 0.2 folders lay next to each other here, and only files are listed.
+  listed.forEach((path) => path && listed.add(path.split('/', 3).join('/')));
   // It may have been taken off the list while it's still read.
   for (const t of handing.values()) pathsOf(t).forEach((path) => listed.add(path));
+  // Tried again after some of it was handed over: more is written to it.
+  const goes = new Set(all.flatMap((t) => (over(t) ? [] : pathsOf(t))));
   const before = kept();
   if (there.some((path) => !listed.has(path) && !(path in before))) {
     // If one can't be read, any of these could be its.
@@ -242,7 +248,8 @@ export async function tidy(there: string[], all: TransferSummary[], whole = asIs
     const soon = Date.now() + COPIED_AFTER;
     // It may have been handed over just before it was taken off the list.
     if (!listed.has(path) && note?.until > soon) keep([path], { ...note, until: soon });
-    const wanted = note ? note.until > Date.now() : listed.has(path);
+    const has = () => Object.keys(kept()).some((other) => other.startsWith(`${path}/`));
+    const wanted = goes.has(path) || (note ? note.until > Date.now() : listed.has(path) || has());
     if (wanted) continue;
     const gone = await remove(path).then(() => true, isMissing);
     // Those of a transfer stay noted: they aren't handed over again.

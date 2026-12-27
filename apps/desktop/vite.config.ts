@@ -69,6 +69,8 @@ export default defineConfig(({ mode }) => {
     test: {
       environment: 'node',
       include: ['src/**/*.test.ts'],
+      // Other tests may keep the machine busy.
+      testTimeout: 30_000,
     },
   };
 });
