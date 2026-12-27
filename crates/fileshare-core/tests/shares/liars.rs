@@ -3,11 +3,12 @@
 
 use super::*;
 use fileshare_core::{
-    cdc::Chunks,
+    cdc::{Chunks, How},
     crypto::{self, noise, HandshakeParams, SecureChannel},
     manifest::Manifest,
+    transport::{Address, Transport},
     wire::{ChunkRange, Msg, Sharing},
-    FEATURE_0_3, PROTOCOL_VERSION,
+    Result, FEATURE_0_3, PROTOCOL_VERSION,
 };
 
 /// All there is.

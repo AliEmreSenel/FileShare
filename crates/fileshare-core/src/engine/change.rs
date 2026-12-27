@@ -384,6 +384,10 @@ impl Node {
             FEATURE_0_3,
         ];
         let mut features = ours.map(String::from).to_vec();
+        #[cfg(test)]
+        if self.inner.cfg.agent == super::OLD {
+            features.pop();
+        }
         features.extend(self.inner.changers.features());
         Msg::Hello {
             version: PROTOCOL_VERSION,

@@ -19,6 +19,9 @@
 //! individually-verified chunks, persisted progress bitmaps, and automatic
 //! resumption over any path after any failure.
 
+#[cfg(all(test, target_os = "linux"))]
+extern crate self as fileshare_core;
+
 pub mod cdc;
 pub mod crypto;
 pub mod discovery;

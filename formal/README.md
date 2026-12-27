@@ -1,8 +1,9 @@
 # What's proven
 
 Four kinds of proof, each for what it's good at. `formal/check.sh` runs all but
-the last, and so do the checks for every version. A short part of it, and the
-tests listed here, go with every change.
+the last, and so do the checks for every version, except that they look at each
+set of the engine's states for 90 seconds only: all of them take days. A short
+part of it, and the tests listed here, go with every change.
 
 ## The code itself: Kani
 
@@ -15,7 +16,9 @@ tries every input there is, within the limits given here.
 | It signs, connects and is reached only as itself, and calls only the modules it names or was allowed. | Ids of 2 and 3 letters | same |
 | What's signed for it says which module and what data in one way only, so it's never what's signed for another module or by FileShare. | Ids of 2, 3, 31 and 32 letters, 8 bytes of data | same |
 | Only modules made for a version of the interface that this FileShare has all of run. | All versions | same |
-| The chunks of a file follow each other without a gap, and end where it does. | Files of any size, in the chunk size FileShare uses and the smallest and largest allowed. In chunks of any size: files of up to 64 KiB | `fileshare-core`, `manifest.rs` |
+| Wherever a file may be cut, its chunks are all of it: none is empty or too long, and only the last is shorter than the shortest. | Files of 12 bytes, 4 places to cut, chunks of 2 to 5 bytes | `fileshare-core`, `cdc.rs` |
+| A list of chunks that's taken is all of its file or goes on, and is never longer than the least length allows. | Files of any size, 3 chunks at a time | same |
+| In chunks of one length, as for older versions, they follow each other without a gap, and end where the file does. | Files of any size, in the usual size of such chunks and the smallest and largest allowed. In chunks of any size: files of up to 64 KiB | `fileshare-core`, `manifest.rs` |
 | As long as something is missing there's a connection to ask for it on, or something is on its way already. One that was given up on is asked only if all were, and none for more than it answers. What's stuck goes to another one that works. | Up to three connections of any speed, with anything on its way. How long a chunk takes counts as any time there is | `fileshare-core`, `engine/paths.rs` |
 | What's asked for, or waits for a slow disk or module, is never more than there's room for, plus one chunk of each transfer. Who has nothing on its way can always ask for something. | Any sizes, and any number of transfers | `fileshare-core`, `engine/line.rs` |
 | Whatever a sender sends, also unasked or longer than asked for: what's kept of it is never more than half as much again, and two messages of each transfer. | Any sizes, and any number of transfers | `fileshare-core`, `engine/line.rs` |
@@ -32,17 +35,18 @@ should be so, whatever the code does:
 | The user's answer reaches the transfer they were shown, and only that one, though senders can choose the same number for several: for all ways it can be in use by FileShare, another identity and two modules. | `fileshare-ipc`, `embedded.rs` |
 | A module speaks only for its own transfers, and what it says can't pass for a device the user knows: all that two modules can say about the same number, in any order. | `fileshare-daemon`, `module_host/mod.rs` |
 | What comes over Bluetooth is saved only after a yes, each file whole and as it was sent. A no, or that the user has had enough, counts at once, and both sides hear how it ended: in every order of five things the two can do. | `fileshare-bluetooth`, `opp.rs` |
-| A device is found if any way to find devices finds it, whatever the others answer, and nothing else passes for it: any three ways, each doing one of eight things. | `fileshare-core`, `discovery.rs` |
+| A device is found if any way to find devices finds it, whatever the others answer, and nothing else passes for it: any three ways, each doing one of seven things. | `fileshare-core`, `discovery.rs` |
 | What's received never overwrites anything, however much arrives at once and whatever it's called. | `fileshare-core`, `engine/fsio.rs` |
 | No name leads out of its folder. | `fileshare-core`, `manifest.rs` |
 | What one device can say to another, the other one takes: every message at each of its limits, and a text of any length and script, which is cut where it has to be. | `fileshare-core`, `wire.rs` |
 | Who counts as the same person, whose files are taken without asking, and which way files go to them: every order of what the user can do with three contacts, of which some come from modules. | `fileshare-daemon`, `people.rs` |
-| Who's in which group, and who may share there, whoever says what and in whatever order it arrives: every state of three devices, of which one makes a group, changes it, leaves or forgets it, also if a month goes by in between. | `fileshare-daemon`, `groups/book.rs` |
+| Who's in which group, and who may share there, whoever says what and in whatever order it arrives: every state of three devices whose users do two things, or of two who do three, with up to three notes on the way: one makes a group, changes it, leaves or forgets it, also if a month goes by in between. | `fileshare-daemon`, `groups/book.rs` |
 | What's saved about chunks reads back as the same. | `fileshare-core`, `store.rs` |
 | Where making oneself known fails, it's done again soon, and the last that's said is the latest: however often it fails, and whenever there's something new to say. | `fileshare-core`, `discovery.rs` |
-| A relay that slows a transfer down, or keeps everything to itself from some point on, in one direction or both, stops nothing as long as another one works: cut off at 15 places from the first bytes of the handshake on, silent, slow or hung up. Nor does it cost more than a few connections, and a direct path gets its place however many relays there are. | `fileshare-core`, `tests/paths.rs` |
-| Someone in a group who says what isn't so, takes it back, or asks without end costs the others some seconds and three times the upload at most. | `fileshare-core`, `tests/shares/liars.rs` |
-| Whatever happens to several transfers at once between three devices, all that was said yes to is there in the end, once and as it was sent, and nothing is left over: started anew, cut off, paused, limited, cancelled, sent again or on a metered network, 60 times in a random order. `FILESHARE_CHAOS_RUNS=n` tries more of them. | `fileshare-core`, `tests/shares/chaos.rs` |
+| A relay that slows a transfer down, or keeps everything to itself from some point on, in one direction or both, stops nothing as long as another one works: silent or slow at 15 places from the first bytes of the handshake on, or hung up at 10. Nor does it cost more than a few connections, and a direct path gets its place however many relays there are. | `fileshare-core`, `tests/paths.rs` |
+| Someone in a group who says what isn't so, takes it back, or asks without end costs the others up to 40 seconds, and an upload of three times the size and 16 MiB at most. | `fileshare-core`, `tests/shares/liars.rs` |
+| Whatever happens to several transfers at once between three devices, all that was said yes to is there in the end, once and as it was sent, and what was said no to isn't. Nothing is left over, nothing stands still for 25 seconds, no more is sent than the limits allow, and what's counted of what's asked for and here is so. Started anew, cut off, paused, limited, cancelled, sent again or on a metered network, also while it's being prepared, on disks and with modules that take their time and with an older version: 60 times in a random order. `FILESHARE_CHAOS_RUNS=n` tries more than three of them. | `fileshare-core`, `engine/chaos.rs` |
+| Everyone has the contacts they made and no others, only files they want are taken, and nothing comes from whom they blocked, whichever of their identities it was and however often FileShare starts: three devices through a server, whose users do 40 things in a random order. `FILESHARE_CHAOS_RUNS=n` tries more than two of them. | `fileshare-daemon`, `tests/people.rs` |
 | Nobody keeps others out with connections that don't say whose they are: eight of them from three addresses, in every order. | `fileshare-core`, `transport.rs` |
 | No list of files, true or not, makes a device keep more than it has memory for. Too many files are refused when they're picked, with the reason. | `fileshare-core`, `manifest.rs` and `engine/ideal/liar.rs` |
 | Whatever happens to the list of devices on disk, FileShare starts, forgets none that can still be read, and keeps the rest: every byte changed, and the file cut off after each. | `fileshare-core`, `store.rs` |

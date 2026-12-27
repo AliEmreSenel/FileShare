@@ -4383,6 +4383,9 @@ fn a_slow_disk_after_a_restart() {
     const QUIT: Do = Do::During(0, 0, &Do::Quit(To));
     explore(&[SMALL], &[Do::Accept, Do::Disk(0), QUIT]);
     explore(&[LARGE], &[Do::Accept, Do::Disk(0), QUIT]);
+    // Taken off the list while its folder is still being deleted.
+    let what = [Do::Accept, Do::Disk(0), Do::Remove(To), Do::Crash(To)];
+    explore(&[SMALL], &what);
 }
 
 /// Something else may happen at any place in the middle of what the disk does,

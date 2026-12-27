@@ -1,6 +1,6 @@
 # FileShare Network Simulator & Chaos Testing (`fileshare-netsim`)
 
-`crates/fileshare-netsim` is a deterministic, seedable, in-process packet network simulator and chaos test suite built to verify `fileshare-core` robustness without root privileges or kernel network namespaces.
+`crates/fileshare-netsim` is a seedable, in-process packet network simulator and chaos test suite built to verify `fileshare-core` robustness without root privileges or kernel network namespaces.
 
 ## Quick Start
 
@@ -20,18 +20,33 @@ cargo test -p fileshare-netsim --test nat_and_relay
 
 All network randomness (packet loss, Gilbert-Elliott transitions, jitter, reordering, duplication, bit corruption, truncation, NAT port allocation, and chaos fuzz schedules) is driven by a seeded `ChaCha8Rng` (`SimRng`).
 
-When a chaos fuzz test fails, it prints the exact replay command:
+The same seed gives the same network and the same schedule. Not all is the same,
+though: the IDs of transfers are random, and what depends on them (such as which
+of two goes first) can differ. If a failure doesn't come back, try its seed a few
+times.
+
+When a chaos fuzz test fails, it prints the command to try again:
 
 ```text
 CHAOS FUZZ FAILED — replay with:
 FILESHARE_NETSIM_SEED=1234567890 cargo test -p fileshare-netsim --test chaos_fuzz
 ```
 
-Every deterministic scenario in `tests/` also respects `FILESHARE_NETSIM_SEED=<u64>` to override its default seed:
+Every scenario in `tests/` also respects `FILESHARE_NETSIM_SEED=<u64>` to override its default seed:
 
 ```bash
 FILESHARE_NETSIM_SEED=1234567890 cargo test -p fileshare-netsim --test chaos_fuzz chaos_schedule_fuzz_suite
 ```
+
+## Whatever happens, in a random order
+
+Three tests do random things for a while and say after each what has to be so:
+
+| Test | What it does | Again |
+| --- | --- | --- |
+| `chaos_schedule_fuzz_suite` (`fileshare-netsim`) | One transfer over a bad network | `FILESHARE_NETSIM_SEED=<seed>` |
+| `whatever_happens_to_several_at_once` (`fileshare-core`, `engine/chaos.rs`) | Several transfers among three devices with slow disks, modules, limits and older versions: pausing, restarting, cancelling, losing connections… | `FILESHARE_CHAOS_SEED=<seed>`, `FILESHARE_CHAOS_RUNS=<how many>` |
+| `tests/people.rs` (`fileshare-daemon`) | Three whole services with two identities each: adding, blocking, removing, sending, restarting… | the same two |
 
 ## Simulator Architecture
 

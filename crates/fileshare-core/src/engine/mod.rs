@@ -22,6 +22,8 @@ mod all;
 mod aside;
 mod asked;
 pub mod change;
+#[cfg(all(test, target_os = "linux"))]
+mod chaos;
 #[cfg(test)]
 mod cost;
 #[cfg(all(test, target_os = "linux"))]
@@ -4927,8 +4929,9 @@ impl Node {
                 self.note_ended(st, *id);
             }
             let mut left = self.left(&mut t);
-            // Its folder may be on a drive that's away.
-            left.forget = left.cancelled && !left.dirs.is_empty();
+            // Its folder may be on a drive that's away, or FileShare ends before
+            // it's deleted.
+            left.forget = (left.cancelled || left.recent) && !left.dirs.is_empty();
             forgets = !left.forget;
             if left.forget {
                 t.rec.removed = true;
@@ -8081,6 +8084,10 @@ const LOST: &str = "What's in it was lost. Send it again.";
 /// How many chunks may be wrong before it's no use asking again: they're
 /// checked before they're sent, so none should be.
 const MAX_BAD: u32 = if cfg!(test) { 2 } else { 8 };
+
+/// What says that it's 0.2 doesn't say what's newer.
+#[cfg(test)]
+const OLD: &str = "0.2";
 
 #[cfg(test)]
 type Apart = Box<dyn FnOnce(&Node) + Send>;

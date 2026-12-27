@@ -262,6 +262,39 @@ impl Transfer {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+impl Transfer {
+    /// What's counted is what's there, and how much of it is here.
+    pub(super) fn counted(&self) -> u64 {
+        let line = &self.line;
+        let asked = self.inflight.values().map(|of| of.len).sum::<u64>();
+        assert_eq!(self.inflight.bytes, asked);
+        let waits = line.waits.iter().map(|came| came.data.len() as u64);
+        let waits = waits.sum::<u64>();
+        let known = waits + line.unpacked.values().sum::<u64>();
+        // The rest is being written.
+        assert!(line.here >= known && (line.here == known || line.at_work > 0));
+        assert!(line.at_work <= WRITES && line.unpacking <= WRITES);
+        assert!(line.waits.is_empty() || line.at_work > 0);
+        assert!(line.packed.is_empty() || line.unpacking > 0);
+        assert!(line.packed.len() <= line.unpacked.len());
+        let packed = line.packed.iter().map(|p| p.data.len() as u64);
+        waits + packed.sum::<u64>()
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl State {
+    /// If nobody sends what wasn't asked for, no more than there's room for is on
+    /// its way or here, and `chunk` for each. Modules may make it longer.
+    pub(super) fn is_sound(&self, chunk: u64) {
+        let here: u64 = self.transfers.going().map(Transfer::counted).sum();
+        let (all, some) = (self.full().bytes, self.transfers.going().count() as u64);
+        assert!(all <= MOST + some * 2 * chunk, "{all} of {some}");
+        assert!(here <= all, "{here} of {all} is here");
+    }
+}
+
 impl Node {
     /// Write what came, and then what waits behind it.
     pub(super) fn write_out(&self, id: TransferId, came: Came) {
