@@ -270,8 +270,7 @@ impl EmbeddedBackend {
     /// Whom the user wants to be for someone, as they said now or before.
     async fn node_for(&self, from: Option<&str>, peer: PeerId) -> Result<Node> {
         let from = from.map(str::trim).filter(|s| !s.is_empty());
-        let known = self.peers_list().await?;
-        let they = known.into_iter().find(|p| p.peer == Some(peer));
+        let they = self.known().into_iter().find(|p| p.peer == Some(peer));
         let usual = they.as_ref().and_then(|p| p.preferred_identity.as_deref());
         let node = self.node_as(from.or(usual)).await?;
         self.keep(peer)?;
@@ -488,11 +487,11 @@ impl EmbeddedBackend {
 
         // 2. QR / fileshare URI.
         if trimmed.starts_with("fileshare://") {
-            return self.import(trimmed, from).await;
+            return self.import(trimmed, from, false).await;
         }
 
         // 3. Someone the user knows.
-        if let Some(peer) = known_as(&self.known(), trimmed)? {
+        if let Some(peer) = known_as(&self.shown(), trimmed)? {
             return Ok((peer, None));
         }
 
@@ -523,19 +522,38 @@ impl EmbeddedBackend {
         )))
     }
 
+    /// Everyone any of the user's identities knows of, and what they call themselves.
     fn known(&self) -> Vec<PeerEntry> {
         let mut all = self.node.peers();
-        all.extend(self.met_elsewhere().into_iter().map(|(_, p)| p));
+        all.extend(self.met_elsewhere().into_iter().map(|(who, mut they)| {
+            they.preferred_identity = Some(who);
+            they
+        }));
+        all
+    }
+
+    /// The same, as they're shown to the user.
+    fn shown(&self) -> Vec<PeerEntry> {
+        let mut all = self.known();
+        for p in &mut all {
+            p.added = Some(!p.is_stranger());
+            if let Some(peer) = p.peer.filter(|_| !p.nickname) {
+                p.name = (p.name.take()).and_then(|name| self.node.name_for(&peer, &name));
+            }
+        }
         all
     }
 
     /// Whose link that is which the user opened. On a page or in a chat anyone
     /// can have put it there: only the safety words tell whether it's theirs.
     async fn open_link(&self, uri: &str) -> Result<PeerId> {
+        if let ParsedQr::Peer { .. } = parse_qr_uri(uri)? {
+            return Ok(self.import(uri, None, false).await?.0);
+        }
         let checked = self.known().into_iter().filter(|p| p.verified);
         let checked: HashSet<_> = checked.filter_map(|p| p.peer).collect();
         *self.linking.lock().unwrap() = Some(checked.clone());
-        let peer = self.import(uri, None).await.and_then(|(peer, _)| {
+        let peer = self.import(uri, None, true).await.and_then(|(peer, _)| {
             if !checked.contains(&peer) {
                 self.node.set_peer(peer, |e| e.verified = false)?;
             }
@@ -546,8 +564,14 @@ impl EmbeddedBackend {
     }
 
     /// Whose card or code this is. If it's a code, also which identity (`from`,
-    /// or the default one) used it: that's whom they know from now on.
-    async fn import(&self, uri: &str, from: Option<&str>) -> Result<(PeerId, Option<Node>)> {
+    /// or the default one) used it: that's whom they know from now on. A card only
+    /// says who someone is if it was `scanned` from their screen.
+    async fn import(
+        &self,
+        uri: &str,
+        from: Option<&str>,
+        scanned: bool,
+    ) -> Result<(PeerId, Option<Node>)> {
         match parse_qr_uri(uri)? {
             ParsedQr::Peer {
                 peer,
@@ -563,9 +587,7 @@ impl EmbeddedBackend {
                     handle: None,
                     addresses,
                 });
-                self.node.set_peer(peer, |e| {
-                    e.verified = true;
-                })?;
+                self.node.set_peer(peer, |e| e.verified |= scanned)?;
                 Ok((peer, None))
             }
             ParsedQr::Code { code, addresses } => {
@@ -813,11 +835,7 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn peers_list(&self) -> Result<Vec<PeerEntry>> {
-        let mut all = self.node.peers();
-        all.extend(self.met_elsewhere().into_iter().map(|(who, mut they)| {
-            they.preferred_identity = Some(who);
-            they
-        }));
+        let mut all = self.shown();
         if let Some(checked) = &*self.linking.lock().unwrap() {
             for p in &mut all {
                 p.verified &= p.peer.is_some_and(|p| checked.contains(&p));
@@ -952,7 +970,7 @@ impl Backend for EmbeddedBackend {
             handle: None,
             addresses,
         });
-        Ok(())
+        Ok(self.node.set_peer(peer, |_| {})?)
     }
 
     async fn peers_nearby(&self) -> Result<Vec<PeerRecord>> {
@@ -973,7 +991,8 @@ impl Backend for EmbeddedBackend {
     async fn code_pair(&self, code: String) -> Result<PeerId> {
         let trimmed = code.trim();
         if trimmed.starts_with("fileshare://") {
-            return self.qr_import(trimmed.to_string()).await;
+            // Someone may have sent it.
+            return Ok(self.import(trimmed, None, false).await?.0);
         }
         let parsed = PakeCode::parse(trimmed)?;
         Ok(self.pair(&parsed, &[], None).await?.0)
@@ -987,7 +1006,7 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn qr_import(&self, uri: String) -> Result<PeerId> {
-        Ok(self.import(&uri, None).await?.0)
+        Ok(self.import(&uri, None, true).await?.0)
     }
 
     async fn config_get(&self, key: Option<String>) -> Result<serde_json::Value> {
@@ -1062,26 +1081,26 @@ mod tests {
     #[test]
     fn a_name_is_never_a_strangers() {
         let peer = || Identity::generate().peer_id();
-        let ann = |peer, verified, last_seen| PeerEntry {
+        let ann = |peer, verified, added| PeerEntry {
             peer: Some(peer),
             name: Some("Ann".into()),
             handle: Some("ann".into()),
             verified,
-            last_seen,
+            added: Some(added),
+            last_seen: 1,
             ..PeerEntry::default()
         };
         let (stranger, mine, added) = (peer(), peer(), peer());
-        let mut peers = vec![ann(stranger, false, 1)];
+        let mut peers = vec![ann(stranger, false, false)];
         assert_eq!(known_as(&peers, "Ann").unwrap(), None);
         assert_eq!(known_as(&peers, "ann").unwrap(), None);
-        // Added by hand, and never seen yet.
-        peers.push(ann(added, false, 0));
+        peers.push(ann(added, false, true));
         assert_eq!(known_as(&peers, "Ann").unwrap(), Some(added));
-        peers.push(ann(mine, true, 1));
+        peers.push(ann(mine, true, false));
         for called in ["Ann", "ann"] {
             assert_eq!(known_as(&peers, called).unwrap(), Some(mine));
         }
-        peers.push(ann(peer(), true, 1));
+        peers.push(ann(peer(), true, true));
         assert!(known_as(&peers, "Ann").is_err());
         assert_eq!(known_as(&peers, "Bob").unwrap(), None);
     }

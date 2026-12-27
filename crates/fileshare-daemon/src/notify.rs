@@ -13,7 +13,10 @@ use fileshare_core::{
     wire::Role,
 };
 use fileshare_ipc::Group;
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration, Instant},
+};
 
 /// Title and body of an offer's notification.
 pub fn offer_text(t: &TransferSummary) -> (String, String) {
@@ -167,11 +170,35 @@ pub fn waits_text(t: &TransferSummary, why: &str) -> (String, String) {
     (title, format!("{} · {why}", what(t)))
 }
 
+/// So many offers a minute show up from each verified device, and from all
+/// others together: who can offer files and take them back mustn't be able to
+/// fill the screen with words of their own. The rest is there in the app.
+const OFTEN: u8 = 5;
+
+/// Since when offers are counted, and how many showed up.
+#[derive(Default)]
+struct Rings(HashMap<Option<String>, (Option<Instant>, u8)>);
+
+impl Rings {
+    fn may(&mut self, t: &TransferSummary, now: Instant) -> bool {
+        let who = t.peer_verified.then(|| t.peer_fingerprint.clone());
+        let (since, times) = self.0.entry(who).or_default();
+        if since.is_none_or(|since| now - since >= Duration::from_secs(60)) {
+            (*since, *times) = (Some(now), 0);
+        }
+        *times += u8::from(*times <= OFTEN);
+        *times <= OFTEN
+    }
+}
+
 /// What there is to say of transfers, once each: how they ended, and why they
 /// wait.
 #[derive(Default)]
 pub struct News {
     seen: HashMap<TransferId, Seen>,
+    rings: Rings,
+    /// Offers that were shown.
+    offers: HashSet<TransferId>,
     sent: Groups,
     begun: bool,
     /// Groups the user was asked about, once that's known.
@@ -180,6 +207,8 @@ pub struct News {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Is {
+    /// The user is asked whether to take it.
+    Asking,
     Going,
     Waiting,
     Over,
@@ -215,6 +244,25 @@ impl News {
         new.collect()
     }
 
+    /// Whether to show this offer. [`Self::settled`] says when it can go.
+    pub fn offered(&mut self, t: &TransferSummary) -> bool {
+        self.of(t);
+        self.rings.may(t, Instant::now()) && (self.offers.insert(t.id), true).1
+    }
+
+    /// Offers that were shown and that the user is no longer asked about.
+    pub fn settled(&mut self) -> Vec<TransferId> {
+        let seen = &self.seen;
+        let asks = |id: &TransferId| matches!(seen.get(id), Some((Is::Asking, _)));
+        self.offers.extract_if(|id| !asks(id)).collect()
+    }
+
+    /// It's no longer listed.
+    pub fn removed(&mut self, id: &TransferId) {
+        self.seen.remove(id);
+        self.sent.forget(id);
+    }
+
     /// Which of these the user hasn't been told yet that they're asked about.
     pub fn asked<'a>(&mut self, all: &'a [Group]) -> Vec<&'a Group> {
         let asks = all.iter().filter(|g| g.asks);
@@ -235,6 +283,7 @@ impl News {
         let was = was.map(|(is, _)| is);
         let is = match &t.paused_reason {
             _ if t.status.is_terminal() => Is::Over,
+            _ if t.role == Role::Receiver && t.status == Status::AwaitingDecision => Is::Asking,
             Some(_) => Is::Waiting,
             None => Is::Going,
         };
@@ -242,10 +291,12 @@ impl News {
         self.sent.see(t);
         let text = match is {
             _ if was == Some(is) => None,
+            // Taken back before there was an answer.
+            Is::Over if was == Some(Is::Asking) && t.status != Status::Completed => None,
             Is::Over => was.and_then(|_| self.sent.outcome(t)),
             Is::Waiting if self.sent.told(t) => None,
             Is::Waiting => Some(waits_text(t, t.paused_reason.as_ref()?)),
-            Is::Going => None,
+            Is::Asking | Is::Going => None,
         };
         let (title, body) = text?;
         let id = to_group(t).unwrap_or(t.id);
@@ -321,7 +372,9 @@ pub use linux::{run, Show};
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{group_text, human_bytes, offer_text, to_group, waits_text, what, who, Groups};
+    use super::{
+        group_text, human_bytes, offer_text, to_group, waits_text, what, who, Groups, Rings,
+    };
     use fileshare_core::{
         engine::{Event, TransferSummary},
         manifest::TransferId,
@@ -431,6 +484,7 @@ mod linux {
             results: HashMap::new(),
             groups: HashMap::new(),
             sent: Groups::default(),
+            rings: Rings::default(),
         };
         cards.catch_up(show()).await;
         cards.ask(show()).await;
@@ -442,6 +496,7 @@ mod linux {
                 Some(owner) = servers.next() => {
                     if owner.is_some() {
                         cards.markup = None;
+                        cards.rings = Rings::default();
                         cards.show_again(show()).await;
                         cards.groups.clear();
                         cards.ask(show()).await;
@@ -537,6 +592,7 @@ mod linux {
         /// Of groups the user is asked to be in.
         groups: HashMap<String, u32>,
         sent: Groups,
+        rings: Rings,
     }
 
     impl Cards {
@@ -546,6 +602,10 @@ mod linux {
                 return;
             };
             let there: HashSet<_> = all.iter().map(|t| t.id).collect();
+            self.sent
+                .0
+                .values_mut()
+                .for_each(|of| of.retain(|id, _| there.contains(id)));
             for t in all {
                 self.update(t, on).await;
             }
@@ -616,9 +676,10 @@ mod linux {
                     return;
                 };
                 let asking = card.transfer.status == Status::AwaitingDecision;
-                let withdrawn = asking && t.status != Status::Completed;
-                if card.number != 0 || !withdrawn {
+                if !asking || t.status == Status::Completed {
                     self.finish(card.number, &t, on).await;
+                } else if card.number != 0 {
+                    let _ = self.server.close_notification(card.number).await;
                 }
                 return;
             }
@@ -677,6 +738,9 @@ mod linux {
             if !wanted || t.status != Status::AwaitingDecision || card.says.is_some() {
                 return;
             }
+            if !self.rings.may(t, std::time::Instant::now()) {
+                return;
+            }
             let (title, body) = offer_text(t);
             let notice = Notice {
                 title,
@@ -729,10 +793,13 @@ mod linux {
                 let mut others = self.sent.others(t);
                 others.find_map(|(id, _)| self.results.remove(id))
             };
-            let number = if number == 0 {
-                other.unwrap_or(0)
-            } else {
-                number
+            let number = match other {
+                Some(other) if number == 0 => other,
+                Some(other) => {
+                    let _ = self.server.close_notification(other).await;
+                    number
+                }
+                None => number,
             };
             match self.show(number, Some(&t.id), &notice).await {
                 Ok(number) => {
@@ -1198,6 +1265,50 @@ mod tests {
         };
         assert_eq!(news.of(&t).unwrap().title, "Ann declined your files");
         assert_eq!(news.of(&t), None);
+    }
+
+    /// Whoever offers something and takes it back, again and again, can't fill
+    /// the screen, and leaves nothing on it.
+    #[test]
+    fn offers_that_come_and_go_are_no_news() {
+        let mut news = News::default();
+        let mut shows = |n: u8, sure: bool| {
+            let mut t = TransferSummary {
+                id: TransferId([n; 16]),
+                role: Role::Receiver,
+                peer_verified: sure,
+                peer_fingerprint: n.to_string(),
+                status: Status::AwaitingDecision,
+                ..to_ann()
+            };
+            let shows = news.offered(&t);
+            assert!(news.settled().is_empty());
+            t.status = Status::Cancelled {
+                by_local: false,
+                reason: String::new(),
+            };
+            assert_eq!(news.of(&t), None);
+            assert_eq!(news.settled(), Vec::from_iter(shows.then_some(t.id)));
+            shows
+        };
+        let shown = (0..100).filter(|n| shows(*n, false)).count();
+        assert_eq!(shown, usize::from(OFTEN));
+        // Someone the user is sure of still gets through.
+        assert!(shows(200, true));
+        // It was taken, so how that went is news.
+        let mut t = TransferSummary {
+            role: Role::Receiver,
+            status: Status::AwaitingDecision,
+            ..to_ann()
+        };
+        assert!(news.offered(&t));
+        t.status = Status::Active;
+        assert_eq!((news.of(&t), news.settled()), (None, vec![t.id]));
+        t.status = Status::Cancelled {
+            by_local: false,
+            reason: String::new(),
+        };
+        assert!(news.of(&t).is_some());
     }
 
     #[test]

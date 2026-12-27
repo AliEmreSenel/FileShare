@@ -1256,8 +1256,7 @@ fn a_crowd_of_strangers() {
     ] {
         let d = Device::new(&me, false, tmp.path().into(), Saved::default());
         let _ = d.node.set_peer(friend.peer_id(), |p| p.verified = true);
-        d.node
-            .add_peer_address(added, Address::new("mem://x").unwrap());
+        let _ = d.node.set_peer(added, |_| {});
         let mut last = (0, 0);
         for n in 0..5 * MAX_STRANGERS {
             let who = new();
@@ -1318,4 +1317,70 @@ fn a_crowd_of_strangers() {
         let room = MAX_WAITING_OFFERS - bytes - count * KEPT_OF_OFFER;
         assert!(count > 900 && room < 2 * KEPT_OF_OFFER, "{count} {bytes}");
     }
+}
+
+/// Someone the user knows can offer something and take it back, and call
+/// themselves something else, as often as they like. What's kept of it has an end,
+/// and so has what it costs.
+#[test]
+fn a_contact_that_never_rests() {
+    let tmp = tempfile::tempdir_in("/dev/shm").unwrap();
+    let rt = runtime();
+    let _in = rt.enter();
+    let [me, friend] = [(); 2].map(|_| Identity::generate());
+    let d = Device::new(&me, false, tmp.path().into(), Saved::default());
+    let _ = d.node.set_peer(friend.peer_id(), |p| p.verified = true);
+    let wait = |ms| rt.block_on(tokio::time::sleep(Duration::from_millis(ms)));
+    let withdrawn = (0..200).flat_map(|n| {
+        let manifest = offer(
+            &friend,
+            None,
+            vec![entry(&n.to_string(), 9, [7; 32])],
+            VERSION,
+        );
+        let id = manifest.open().unwrap().transfer_id;
+        let reason = String::new();
+        let control = Control::Cancel { reason };
+        [Msg::Offer { manifest }, Msg::Control { id, control }]
+    });
+    connect(
+        &d.node,
+        friend.peer_id(),
+        withdrawn.collect(),
+        None,
+        Duration::ZERO,
+    );
+    wait(1);
+    let kept = d.node.inner.st.lock().unwrap().transfers.values().count();
+    assert_eq!(kept, MAX_WITHDRAWN + 1);
+    assert_eq!(d.store.0.lock().unwrap().transfers.len(), kept);
+
+    d.node.tick();
+    let (before, mut events) = (d.store.3.load(Ordering::Relaxed), d.node.subscribe());
+    let names = (0..=1000).map(|n| {
+        let name = Some(format!("{}", n % 2));
+        Msg::Profile { name }
+    });
+    connect(
+        &d.node,
+        friend.peer_id(),
+        names.collect(),
+        None,
+        Duration::ZERO,
+    );
+    for _ in 0..20 {
+        wait(500);
+        d.node.tick();
+    }
+    let st = d.node.inner.st.lock().unwrap();
+    assert_eq!(st.names.shown(&friend.peer_id()).as_deref(), Some("0"));
+    let saved = d.store.3.load(Ordering::Relaxed) - before;
+    let mut told = 0;
+    while let Ok(e) = events.try_recv() {
+        told += usize::from(matches!(e, Event::PeerUpdated { .. }));
+    }
+    assert!(
+        (1..=2).contains(&saved) && (1..=2).contains(&told),
+        "{saved} {told}"
+    );
 }

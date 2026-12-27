@@ -220,7 +220,39 @@ pub const BLE: &str = "ble";
 pub struct Signals {
     say: Box<Say>,
     knows: Box<Knows>,
-    heard: Mutex<Vec<mpsc::Sender<(PeerId, serde_json::Value)>>>,
+    heard: Mutex<Vec<Listens>>,
+}
+
+/// So many bytes of what one device says may wait. Who says more has to say it
+/// again, and takes no room from others.
+const SAID: usize = 1024 * 1024;
+
+/// By whom, and how much that is.
+type Said = (PeerId, serde_json::Value, usize);
+
+/// Someone who listens, and how much waits for them, by who said it.
+struct Listens {
+    to: mpsc::UnboundedSender<Said>,
+    waits: Arc<Mutex<HashMap<PeerId, usize>>>,
+}
+
+/// What others say.
+pub struct Heard {
+    all: mpsc::UnboundedReceiver<Said>,
+    waits: Arc<Mutex<HashMap<PeerId, usize>>>,
+}
+
+impl Heard {
+    pub async fn recv(&mut self) -> Option<(PeerId, serde_json::Value)> {
+        let (from, what, size) = self.all.recv().await?;
+        let mut waits = self.waits.lock().unwrap();
+        if waits.get(&from) == Some(&size) {
+            waits.remove(&from);
+        } else if let Some(all) = waits.get_mut(&from) {
+            *all -= size;
+        }
+        Some((from, what))
+    }
 }
 
 type Say = dyn Fn(PeerId, serde_json::Value) -> Result<()> + Send + Sync;
@@ -251,19 +283,29 @@ impl Signals {
 
     /// Everything that's said to us, by devices that are who they say. `null`:
     /// from now on they can be told something.
-    pub fn listen(&self) -> mpsc::Receiver<(PeerId, serde_json::Value)> {
-        let (tx, rx) = mpsc::channel(256);
-        self.heard.lock().unwrap().push(tx);
-        rx
+    pub fn listen(&self) -> Heard {
+        let ((to, all), waits) = (mpsc::unbounded_channel(), Arc::<Mutex<_>>::default());
+        let listens = Listens {
+            to,
+            waits: waits.clone(),
+        };
+        self.heard.lock().unwrap().push(listens);
+        Heard { all, waits }
     }
 
-    /// Tell everyone who listens what `from` said.
-    pub fn heard(&self, from: PeerId, what: serde_json::Value) {
+    /// Tell everyone who listens what `from` said, in so many bytes.
+    pub fn heard(&self, from: PeerId, what: serde_json::Value, size: usize) {
+        // It takes some room by itself.
+        let size = size + 256;
         let mut heard = self.heard.lock().unwrap();
-        heard.retain(|to| !to.is_closed());
-        for to in heard.iter() {
-            // Whoever says more than can be dealt with has to say it again.
-            let _ = to.try_send((from, what.clone()));
+        heard.retain(|l| !l.to.is_closed());
+        for Listens { to, waits } in heard.iter() {
+            let mut waits = waits.lock().unwrap();
+            let all = waits.get(&from).map_or(0, |all| *all) + size;
+            if all <= SAID {
+                waits.insert(from, all);
+                let _ = to.send((from, what.clone(), size));
+            }
         }
     }
 }
@@ -823,6 +865,24 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for ChaosIo<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Who never stops talking is all that isn't heard.
+    #[tokio::test]
+    async fn everyone_is_heard() {
+        let signals = Signals::new(|_, _| Ok(()), |_| false);
+        let mut heard = signals.listen();
+        let [loud, quiet] = [1, 2].map(|n| PeerId([n; 32]));
+        for round in 0..3 {
+            (0..10_000).for_each(|n| signals.heard(loud, n.into(), 1000));
+            signals.heard(quiet, round.into(), 1);
+            let mut from = Vec::new();
+            while from.last() != Some(&quiet) {
+                from.push(heard.recv().await.unwrap().0);
+            }
+            assert_eq!(from.len(), SAID / 1256 + 1);
+        }
+        assert!(heard.waits.lock().unwrap().is_empty());
+    }
 
     /// In whatever order they come: who loses a connection has as many as anyone.
     #[tokio::test]

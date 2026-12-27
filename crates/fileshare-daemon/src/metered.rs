@@ -92,6 +92,7 @@ pub fn interfaces() -> Vec<Interface> {
 #[cfg(target_os = "linux")]
 mod os {
     use fileshare_core::interface::Interface;
+    use std::sync::Mutex;
     use zbus::{
         blocking::{Connection, Proxy},
         zvariant::OwnedObjectPath,
@@ -109,20 +110,34 @@ mod os {
         }
     }
 
+    /// Kept, as it then hears of changes by itself, and asking costs nothing.
+    static MANAGER: Mutex<Option<Proxy<'static>>> = Mutex::new(None);
+
+    fn manager() -> Option<Proxy<'static>> {
+        let mut kept = MANAGER.lock().unwrap();
+        // One that isn't there (any more) may be back by now.
+        if kept
+            .as_ref()
+            .is_none_or(|m| m.get_property::<u32>("Metered").is_err())
+        {
+            let conn = Connection::system().ok()?;
+            *kept = Proxy::new(&conn, NM, NM_PATH, NM).ok();
+        }
+        kept.clone()
+    }
+
     pub fn detect() -> Option<bool> {
-        let conn = Connection::system().ok()?;
-        metered(&Proxy::new(&conn, NM, NM_PATH, NM).ok()?)
+        metered(&manager()?)
     }
 
     pub fn ask_about(all: &mut [Interface]) {
-        let Ok(conn) = Connection::system() else {
+        let Some(manager) = manager() else {
             return;
         };
         let verdict = |i: &Interface| {
-            let manager = Proxy::new(&conn, NM, NM_PATH, NM).ok()?;
             let device: OwnedObjectPath = manager.call("GetDeviceByIpIface", &(&i.name,)).ok()?;
             let kind = "org.freedesktop.NetworkManager.Device";
-            metered(&Proxy::new(&conn, NM, device, kind).ok()?)
+            metered(&Proxy::new(manager.connection(), NM, device, kind).ok()?)
         };
         for i in all {
             i.metered = verdict(i).unwrap_or(false);

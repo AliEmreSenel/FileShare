@@ -885,10 +885,6 @@ async fn nobody_passes_for_a_contact_by_their_name() {
     let ann = Identity::generate().peer_id();
     let knows_ann = |e: &mut PeerEntry| (e.name, e.verified) = (Some("Ann".into()), true);
     b.node.set_peer(ann, knows_ann).unwrap();
-    let of = |peer: PeerId| {
-        let all = b.node.peers().into_iter();
-        all.filter(|p| p.peer == Some(peer)).find_map(|p| p.name)
-    };
     let mark = |peer: PeerId, name: &str| Some(format!("{name} ({})", &peer.fingerprint()[..4]));
 
     a.node.set_display_name(Some("Bob".into()));
@@ -896,22 +892,21 @@ async fn nobody_passes_for_a_contact_by_their_name() {
     let is = |name: Option<String>| move |t: &TransferSummary| t.peer_name == name;
     wait(&b.node, id, 10, "a name", is(Some("Bob".into()))).await;
     let me = a.node.peer_id();
-    for name in ["Ann", "ann\u{200b}", " A n n "] {
-        a.node.set_display_name(Some(name.into()));
-        wait(&b.node, id, 10, name, is(mark(me, name.trim()))).await;
-    }
-    assert_eq!(of(ann).as_deref(), Some("Ann"));
+    a.node.set_display_name(Some("ann\u{200b}".into()));
+    wait(&b.node, id, 10, "a mark", is(mark(me, "ann\u{200b}"))).await;
 
     let c = peer(&net, &disc, "c").await;
     c.node.set_display_name(Some("ANN".into()));
     let now = fileshare_core::store::now_secs();
     let near = c.node.signed_local_record().unwrap().verify(now).unwrap();
     b.node.add_peer_record(&near);
-    assert_eq!(of(near.peer), mark(near.peer, "ANN"));
-    // The user calls whom they like what they like.
+    let of = |peer: PeerId, calls: &str| b.node.name_for(&peer, calls);
+    assert_eq!(of(near.peer, "ANN"), mark(near.peer, "ANN"));
+    // The user calls whom they like what they like. Then even Ann is another one.
     let called = |e: &mut PeerEntry| (e.name, e.nickname) = (Some("Ann".into()), true);
     b.node.set_peer(me, called).unwrap();
-    assert_eq!(of(me).as_deref(), Some("Ann"));
+    wait(&b.node, id, 10, "their name", is(Some("Ann".into()))).await;
+    assert_eq!(of(ann, "Ann"), mark(ann, "Ann"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

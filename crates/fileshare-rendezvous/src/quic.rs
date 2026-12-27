@@ -8,7 +8,6 @@ use crate::server::Hub;
 use fileshare_core::{
     id::PeerId,
     interface::{first_of, name_of, route_to},
-    transport::Begun,
     Error, Identity, Result,
 };
 use futures::{channel::mpsc as fmpsc, Sink, Stream, StreamExt};
@@ -445,7 +444,7 @@ pub async fn serve_tls_ws_listener(
     mut shut: watch::Receiver<bool>,
 ) {
     let acceptor = TlsAcceptor::from(tls);
-    let mut begun = Begun::default();
+    let mut begun = hub.config().begun();
     loop {
         let accepted = tokio::select! {
             _ = shut.changed() => break,
@@ -520,7 +519,7 @@ pub struct HubQuicStream {
     out_tx: fmpsc::Sender<HubFrame>,
     reader: JoinHandle<()>,
     writer: JoinHandle<()>,
-    _conn: Option<Connection>,
+    _conn: Connection,
     _endpoint: Option<Endpoint>,
 }
 
@@ -535,7 +534,7 @@ impl HubQuicStream {
     pub fn new(
         mut send: SendStream,
         mut recv: RecvStream,
-        conn: Option<Connection>,
+        conn: Connection,
         endpoint: Option<Endpoint>,
     ) -> Self {
         // QUIC itself holds what's on its way.
@@ -598,8 +597,12 @@ impl HubQuicStream {
             }
         });
 
+        let to = conn.clone();
         let writer = tokio::spawn(async move {
             while let Some(frame) = out_rx.next().await {
+                let path = to.stats().path;
+                let room = fileshare_core::quic::room(path.cwnd, path.rtt, WINDOW.into());
+                to.set_send_window(room);
                 let (kind, bytes): (u8, &[u8]) = match &frame {
                     HubFrame::Text(s) => (FRAME_TEXT, s.as_bytes()),
                     HubFrame::Binary(b) => (FRAME_BINARY, b.as_slice()),
@@ -678,13 +681,14 @@ impl Sink<HubFrame> for HubQuicStream {
     }
 }
 
+/// What's on its way is at most this: by default just enough for 100 Mbit/s when
+/// an answer takes 100 ms. A server keeps as much for each device.
+const WINDOW: u32 = 4 << 20;
+
 fn quic_transport_config() -> Arc<quinn::TransportConfig> {
     let mut cfg = quinn::TransportConfig::default();
     cfg.max_concurrent_bidi_streams(2u8.into());
     cfg.max_concurrent_uni_streams(0u8.into());
-    // What's on its way is at most this: by default just enough for 100 Mbit/s
-    // when an answer takes 100 ms. A server keeps as much for each device.
-    const WINDOW: u32 = 4 << 20;
     cfg.stream_receive_window(WINDOW.into());
     cfg.send_window(WINDOW.into());
     cfg.congestion_controller_factory(fileshare_core::quic::pace());
@@ -712,7 +716,7 @@ pub fn bind_quic_server(
 
 /// Accept QUIC relay sessions on `endpoint` and drive each through [`Hub::serve_stream`].
 pub async fn serve_quic(endpoint: Endpoint, hub: Arc<Hub>, mut shut: watch::Receiver<bool>) {
-    let mut begun = Begun::default();
+    let mut begun = hub.config().begun();
     loop {
         let incoming = tokio::select! {
             _ = shut.changed() => break,
@@ -743,7 +747,7 @@ pub async fn serve_quic(endpoint: Endpoint, hub: Arc<Hub>, mut shut: watch::Rece
             else {
                 return;
             };
-            let stream = HubQuicStream::new(send, recv, Some(conn), None);
+            let stream = HubQuicStream::new(send, recv, conn, None);
             tokio::spawn(async move { hub.serve_stream(stream, remote, host).await });
         });
         begun.add(Some(from), task.abort_handle());
@@ -838,7 +842,7 @@ pub(crate) async fn connect_quic(to: To<'_>) -> Result<Opened> {
         .map_err(|e| Error::Io(std::io::Error::other(e)))?;
 
     Ok(Opened {
-        stream: Box::pin(HubQuicStream::new(send, recv, Some(conn), Some(endpoint))),
+        stream: Box::pin(HubQuicStream::new(send, recv, conn, Some(endpoint))),
         key,
         via: match to.from {
             Some(from) => Some(from.name.clone()),

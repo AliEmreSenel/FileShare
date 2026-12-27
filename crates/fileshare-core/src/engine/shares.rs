@@ -10,7 +10,7 @@
 //! Each begins with other pieces (see [`rank`]), says what it has as it comes,
 //! and asks the sender only for what none of those it's connected to has.
 
-use super::*;
+use super::{marks::Marks, *};
 use crate::wire::Sharing;
 
 /// So many chunks that follow each other are one piece: about 1 MiB. In tests
@@ -79,11 +79,11 @@ pub(super) struct Swarm {
 #[derive(Default)]
 pub(super) struct Other {
     /// The chunks they have.
-    has: Bitmap,
+    has: Marks,
     /// Those they've asked someone for: lately, and before that.
-    asked: [Bitmap; 2],
+    asked: [Marks; 2],
     /// Those that didn't come. Nobody waits for this one to get them once more.
-    broken: Bitmap,
+    broken: Marks,
     /// How far it got with what to ask them for: see [`takes`].
     round: u8,
     /// They want to know what comes.
@@ -127,9 +127,9 @@ impl Other {
     }
 
     /// What they asked for doesn't come.
-    fn breaks(&mut self, asked: &Bitmap) {
+    fn breaks(&mut self, asked: &Marks) {
         if self.broken.is_empty() {
-            self.broken = Bitmap::new(asked.len());
+            self.broken = Marks::new(asked.len());
         }
         self.broken.set_from(asked, &self.has);
     }
@@ -195,9 +195,9 @@ const LAST: [u8; 2] = [5, 3];
 /// Also these, of files whose chunks begin at `base`. Which of them are new.
 /// They're in order: or else it would take long to look at the same again and
 /// again.
-fn note(to: &mut Bitmap, base: &[u64], ranges: &[ChunkRange]) -> Vec<(u64, u64)> {
+fn note(to: &mut Marks, base: &[u64], ranges: &[ChunkRange]) -> Vec<(u64, u64)> {
     if to.is_empty() {
-        *to = Bitmap::new(*base.last().unwrap());
+        *to = Marks::new(*base.last().unwrap());
     }
     let (mut new, mut last) = (Vec::new(), 0);
     for r in ranges {
@@ -235,7 +235,7 @@ pub(super) enum Choice<'a> {
         alone: bool,
         /// What those that are there have, and who has asked for something
         /// that isn't there yet.
-        have: Vec<&'a Bitmap>,
+        have: Vec<&'a Marks>,
         asked: Vec<&'a Other>,
     },
 }
@@ -425,7 +425,7 @@ impl Swarm {
             let [lately, before] = std::mem::take(&mut o.asked);
             // Who says that without end isn't believed any more.
             let late = &mut o.past.late;
-            *late = match before.has_more_in(Some(&o.has), 0, before.len()) {
+            *late = match before.has_more(&o.has) {
                 true => (*late + 1).min(2 * LATE),
                 false => late.saturating_sub(1),
             };
@@ -1362,8 +1362,8 @@ struct Sends {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-fn ones(b: &Bitmap) -> Vec<u64> {
-    b.ones().collect()
+fn ones(b: &Marks) -> Vec<u64> {
+    b.ones()
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1413,17 +1413,19 @@ impl Swarm {
                 // How long the next rest is.
                 fails: _,
                 moods,
-                mood: _,
+                // A second time so soon doesn't count.
+                mood,
                 // Never enough to matter.
                 given: _,
             } = past;
             let waits = [dry, rest].map(|at| at.is_some_and(|at| at > now));
             let asked = asked.each_ref().map(ones);
             out += &format!(
-                " {who:?} has {:?} {asked:?} late {late} {:?} {round} {here} {far:?} {waits:?} {}",
+                " {who:?} has {:?} {asked:?} late {late} {:?} {round} {here} {far:?} {waits:?} {} {}",
                 ones(has),
                 ones(broken),
                 moods.min(&2),
+                mood.is_some_and(|at| now.duration_since(at) <= Duration::from_secs(1)),
             );
         }
         out
@@ -1561,9 +1563,9 @@ mod tests {
         let some: Vec<_> = some.chain(odd).map(range).collect();
         for had in 0..32u32 {
             for (a, b) in some.iter().flat_map(|a| some.iter().map(move |b| (a, b))) {
-                let mut all = Bitmap::new(5);
+                let mut all = Marks::new(5);
                 (0..5).filter(|i| had >> i & 1 == 1).for_each(|i| {
-                    all.set(i);
+                    all.set_range(i, i + 1);
                 });
                 let before = all.clone();
                 let news = note(&mut all, &[0, 2, 5], &[a.clone(), b.clone()]);

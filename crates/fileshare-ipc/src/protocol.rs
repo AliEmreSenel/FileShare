@@ -485,6 +485,10 @@ pub struct GroupPerson {
     /// Their device doesn't know of the group yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unheard: bool,
+    /// Who made the group let them in since the user joined, or last heard who
+    /// is in it. Nothing's sent to the group until the user was told.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new: bool,
 }
 
 /// What became of sending to one of a group.

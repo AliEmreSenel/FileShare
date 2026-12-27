@@ -30,7 +30,7 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | `retry` | `{id}` | `true`; one that was declined or cancelled is sent again as a new one, with what was picked then |
 | `cancel` | `{id, reason?}` | `true` |
 | `remove` | `{id}` | `true` |
-| `peers.list` | – | `[PeerEntry]` (includes blocked devices, `blocked: true`) |
+| `peers.list` | – | `[PeerEntry]` (includes blocked devices, `blocked: true`). `added: false` are those the user has done nothing about: they only connected, or offered something that wasn't taken |
 | `peers.update` | `{peer, name?, verified?, auto_accept?, asks?, dest_dir?, preferred_identity?, limits?}` | `true`. `auto_accept: true` needs a verified device (`InvalidParams` otherwise), `asks` is never to accept without asking; `verified: false` turns the one off and the other on. Both are what was said about this device alone: [`people.list`](#people) tells whose files are taken in the end, and `people.accept` changes that |
 | `peers.add` | `{peer, addresses: [addr], name?}` | `true` |
 | `peers.remove` | `{peer}` | `true`; forgets the device, its name, trust and settings (it can reach us again as a new device) |
@@ -40,8 +40,8 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | `code.pair` | `{code}` | `{peer}` |
 | `code.revoke` | `{code}` | `true`; withdraws an unused code |
 | `qr.mine` | – | `{uri}`: `fileshare://peer/<peer id>?a=<addr>&a=...&n=<name>` |
-| `qr.import` | `{uri}` | `{peer}` (pins the key as verified) |
-| `link.open` | `{uri}` | `{peer}`; as `qr.import`, for a link that was opened or pasted: anyone may have put it there, so who isn't verified already isn't then either |
+| `qr.import` | `{uri}` | `{peer}`, verified: only for what the user's own camera saw |
+| `link.open` | `{uri}` | `{peer}`; as `qr.import`, for a link that was opened, typed or pasted: anyone may have put it there, so who isn't verified already isn't then either |
 | `config.get` / `config.set` | `{key?, value?}` | config object. `mailbox.enabled`, `node.accept_from_contacts`, `bluetooth.receive`, `discovery.bluetooth` and the `node` limits apply at once; most others at the next start |
 | `shutdown` | – | `true` |
 
@@ -126,12 +126,13 @@ other what the group is sent, so it takes about as long for all as for one.
 
 | method | params | result |
 | --- | --- | --- |
-| `groups.list` | – | `[{to, name, me, owner?, asks, people: [{to, name?, shares?, unheard?}]}]`. `me` is which of the user's identities is in it, `owner` who made it, if that isn't the user. While it `asks` the user hasn't said yet whether they want to be in it. `shares`: what they said to that; `unheard`: their device doesn't know of it yet |
+| `groups.list` | – | `[{to, name, me, owner?, asks, people: [{to, name?, shares?, unheard?, new?}]}]`. `me` is which of the user's identities is in it, `owner` who made it, if that isn't the user. While it `asks` the user hasn't said yet whether they want to be in it. `shares`: what they said to that; `unheard`: their device doesn't know of it yet; `new`: who made the group let them in since the user joined or was last told who's in it |
 | `groups.create` | `{name, people: [way]}` | `{to}`; they're all asked |
 | `groups.change` | `{group, name?, add?: [way], remove?: [way]}` | `true`; for who made it. Who said no is asked again if they're added |
 | `groups.answer` | `{group, yes}` | `true` |
+| `groups.seen` | `{group, people: [peer id]}` | `true`; the user was told that these are in it |
 | `groups.leave` | `{group}` | `true`; one that the user made ends for everyone |
-| `groups.send` | as `send`, with the `to` of a group | `[{to, id?, error?}]`: a transfer for each, or why there's none. An error only if nobody is sent it |
+| `groups.send` | as `send`, with the `to` of a group | `[{to, id?, error?}]`: a transfer for each, or why there's none. An error only if nobody is sent it: also the first time after someone `new` got in without `groups.seen`. It says who |
 
 Who doesn't agree, or is reached through a module, is sent it by this device
 alone. In a group or not, everyone is asked about the files as always.

@@ -10,6 +10,9 @@ export const everyoneIn = (g: Group): GroupPerson[] => (g.owner ? [g.owner, ...g
 
 export const nameIn = (p: GroupPerson) => p.name ?? (p.to.includes('://') ? 'Someone' : unnamed(p.to));
 
+/** Whom its maker let in since the user last heard who's in it. */
+export const newIn = (g: Group): GroupPerson[] => g.people.filter((p) => p.new);
+
 /** Whom files can be sent to at once, as one of those they can be sent to. */
 export const asPerson = (g: Group, people: Person[]): Person => ({
   key: g.to,

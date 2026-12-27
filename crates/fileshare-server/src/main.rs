@@ -26,7 +26,7 @@ fn allow_connections(wanted: u64) {
     };
     // SAFETY: it only writes to `most`.
     let known = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut most) } == 0;
-    if !known || most.rlim_cur >= wanted {
+    if !known {
         return;
     }
     most.rlim_cur = most.rlim_max;

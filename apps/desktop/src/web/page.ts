@@ -443,10 +443,13 @@ const mayNotify = (): MayNotify =>
   'Notification' in window ? ({ granted: 'yes', denied: 'no', default: 'ask' } as const)[Notification.permission] : 'no';
 
 async function notify({ id, title, body }: { id: string; title: string; body: string }) {
-  if (mayNotify() !== 'yes' || document.hasFocus()) return;
+  if (mayNotify() !== 'yes') return;
   // Phones only show those of a service worker.
   const worker = await navigator.serviceWorker?.getRegistration();
-  if (worker) await worker.showNotification(title, { body, tag: id, icon: '/icon-192.png' });
+  // Without words it's one that's settled.
+  if (!title) for (const old of (await worker?.getNotifications({ tag: id })) ?? []) old.close();
+  else if (document.hasFocus()) return;
+  else if (worker) await worker.showNotification(title, { body, tag: id, icon: '/icon-192.png' });
   else new Notification(title, { body, tag: id }).onclick = () => (window.focus(), emit('offer', id));
 }
 navigator.serviceWorker?.addEventListener('message', ({ data, ports }) => {

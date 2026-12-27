@@ -87,6 +87,17 @@ impl Want {
     }
 }
 
+/// How many more paths there may be to a device.
+pub(super) enum Room {
+    Free(usize),
+    /// There are enough, but so many are `poor`. And there may be some to `spare`
+    /// until it's known which are the best.
+    Full {
+        poor: usize,
+        spare: usize,
+    },
+}
+
 /// Relays that were tried for a device: there may be better ones.
 #[derive(Default)]
 pub(super) struct Tried {
@@ -98,10 +109,10 @@ pub(super) struct Tried {
 }
 
 impl Tried {
-    /// What to try now of what's wanted, with room for so many more relays: those
-    /// first that weren't yet. If it's to `replace` others, only these, and what's
-    /// direct.
-    pub fn next(&mut self, wanted: Vec<Want>, room: usize, replace: bool) -> Vec<Want> {
+    /// What to try now of what's wanted, with `room` for so many more relays: those
+    /// first that weren't yet. If there are enough, these only, and what's direct:
+    /// as many as aren't worth keeping, or as could still be better.
+    pub fn next(&mut self, wanted: Vec<Want>, room: Room) -> Vec<Want> {
         let host = |w: &Want| match w {
             Want::Through(host) => Some(host.clone()),
             _ => None,
@@ -109,11 +120,18 @@ impl Tried {
         let (mut relays, mut all): (Vec<_>, Vec<_>) =
             wanted.into_iter().partition(|w| host(w).is_some());
         let was_tried = |w: &Want, hosts: &HashSet<String>| hosts.contains(&host(w).unwrap());
-        if relays.iter().all(|w| was_tried(w, &self.hosts)) {
+        let full = matches!(room, Room::Full { .. });
+        let known = relays.iter().all(|w| was_tried(w, &self.hosts));
+        let room = match room {
+            Room::Free(room) => room,
+            Room::Full { poor, .. } if known => poor,
+            Room::Full { poor, spare } => poor.max(spare),
+        };
+        if known && room > 0 {
             self.hosts.clear();
         }
         relays.sort_by_key(|w| was_tried(w, &self.hosts));
-        if replace {
+        if full {
             relays.retain(|w| !was_tried(w, &self.hosts));
             all.retain(|w| *w == Want::Any(Kind::Direct));
         }
@@ -274,9 +292,20 @@ impl Speed {
         self.rate.or_else(|| self.so_far(now))
     }
 
+    /// The same for now: a path that `owes` us something is as fast as that comes,
+    /// however little it is.
+    pub fn pace(&self, now: Instant, owes: bool) -> Option<f64> {
+        let lately = self.lately.filter(|_| owes);
+        let lately = lately.map(|(at, was)| (now.duration_since(at), self.received() - was));
+        let lately = lately.filter(|(took, _)| took.as_secs_f64() >= AHEAD);
+        let lately = lately.map(|(took, bytes)| bytes as f64 / took.as_secs_f64());
+        lately.or_else(|| self.rate(now))
+    }
+
     /// Whether it's not worth keeping if there may be better ones.
-    pub fn is_poor(&self, now: Instant, best: f64) -> bool {
-        self.silent || self.is_benched(now) || self.rate(now).is_some_and(|rate| rate * POOR < best)
+    pub fn is_poor(&self, now: Instant, best: f64, owes: bool) -> bool {
+        let slow = |pace| pace * POOR < best;
+        self.silent || self.is_benched(now) || self.pace(now, owes).is_some_and(slow)
     }
 
     /// Whether something of a transfer came over it.
@@ -447,17 +476,28 @@ fn soonest(lanes: &[Lane], len: u64, left: u64) -> Option<usize> {
 }
 
 /// An idle path that would have a chunk of `len` bytes here in less than
-/// half the time it still takes on path `on`.
-pub(super) fn rescuer(lanes: &[Lane], on: usize, len: u64, asked: Duration) -> Option<usize> {
-    let wait = match lanes[on].finish(0) {
-        Some(t) => t,
-        None if asked > Duration::from_secs(1) => f64::INFINITY,
+/// half the time it still takes on path `on`, which was `asked` for it so long
+/// ago, and may be `late` by now: then it takes as long again at least. A new
+/// path may be a good one: it gets a few where that's long.
+pub(super) fn rescuer(
+    lanes: &[Lane],
+    on: usize,
+    len: u64,
+    (asked, late): (Duration, bool),
+) -> Option<usize> {
+    let asked = asked.as_secs_f64();
+    let (longer, wait) = match lanes[on].finish(0) {
+        Some(t) if late => (t.max(asked), t.max(asked)),
+        Some(t) => (t, t),
+        None if asked > 1.0 => (asked, f64::INFINITY),
         None => return None,
     };
     let idle = lanes.iter().enumerate();
     idle.filter(|&(i, l)| i != on && !l.benched && l.has_room(len))
-        .filter_map(|(i, l)| Some((i, l.finish(len)?)))
-        .filter(|&(_, t)| t * 2.0 < wait)
+        .filter_map(|(i, l)| match l.finish(len) {
+            Some(t) => (t * 2.0 < wait).then_some((i, t)),
+            None => (AHEAD * 2.0 < longer).then_some((i, AHEAD)),
+        })
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(i, _)| i)
 }
@@ -533,11 +573,48 @@ mod tests {
     fn idle_paths_take_over_what_is_stuck() {
         let mut lanes = [lane(Some(500e3)), lane(Some(50e3))];
         lanes[1].add(LEN);
-        assert_eq!(rescuer(&lanes, 1, LEN, Duration::ZERO), Some(0));
-        assert_eq!(rescuer(&lanes, 0, LEN, Duration::ZERO), None);
+        assert_eq!(rescuer(&lanes, 1, LEN, (Duration::ZERO, false)), Some(0));
+        assert_eq!(rescuer(&lanes, 0, LEN, (Duration::ZERO, false)), None);
         lanes[1].rate = None;
-        assert_eq!(rescuer(&lanes, 1, LEN, Duration::ZERO), None);
-        assert_eq!(rescuer(&lanes, 1, LEN, Duration::from_secs(2)), Some(0));
+        assert_eq!(rescuer(&lanes, 1, LEN, (Duration::ZERO, false)), None);
+        assert_eq!(
+            rescuer(&lanes, 1, LEN, (Duration::from_secs(2), false)),
+            Some(0)
+        );
+        // One that's new too, but not from one that's nearly done.
+        lanes[0].rate = None;
+        assert_eq!(
+            rescuer(&lanes, 1, LEN, (Duration::from_secs(2), false)),
+            None
+        );
+        assert_eq!(
+            rescuer(&lanes, 1, LEN, (Duration::from_secs(9), false)),
+            Some(0)
+        );
+        lanes[1].rate = Some(50e3);
+        assert_eq!(
+            rescuer(&lanes, 1, LEN, (Duration::from_secs(2), false)),
+            None
+        );
+        lanes[1].rate = Some(5e3);
+        assert_eq!(
+            rescuer(&lanes, 1, LEN, (Duration::from_secs(2), false)),
+            Some(0)
+        );
+        // What should have been there long ago isn't as near as it seemed.
+        lanes = [lane(Some(500e3)), lane(Some(1e6))];
+        lanes[1].add(LEN);
+        let asked = |ms, late| (Duration::from_millis(ms), late);
+        assert_eq!(rescuer(&lanes, 1, LEN, asked(900, true)), None);
+        assert_eq!(rescuer(&lanes, 1, LEN, asked(1200, false)), None);
+        assert_eq!(rescuer(&lanes, 1, LEN, asked(1200, true)), Some(0));
+        lanes[1].rate = Some(5e3);
+        lanes[0].rate = None;
+        lanes[0].chunks = PROBE;
+        assert_eq!(
+            rescuer(&lanes, 1, LEN, (Duration::from_secs(2), false)),
+            None
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -732,7 +809,7 @@ mod proofs {
         let lanes = [any(), any(), any()];
         let on: usize = kani::any();
         kani::assume(on < 3);
-        if let Some(i) = rescuer(&lanes, on, length(), kani::any()) {
+        if let Some(i) = rescuer(&lanes, on, length(), (kani::any(), kani::any())) {
             assert!(i != on && !lanes[i].benched);
             assert!(lanes[i].chunks < super::super::MIN_SERVE_QUEUE);
         }

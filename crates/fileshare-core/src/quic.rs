@@ -17,7 +17,8 @@ use std::{
 /// would take when an answer takes 100 ms.
 ///
 /// It also stops growing quickly once that no longer makes it faster, before
-/// the queue is full and everybody has to wait in it.
+/// the queue is full and everybody has to wait in it. Where the queue is so short
+/// that it's hardly noticed, it takes more than its share from others.
 #[derive(Clone)]
 struct Steady {
     cubic: Cubic,
@@ -26,10 +27,14 @@ struct Steady {
     /// Bytes that were sent and lost since then: later ones count more.
     sent: u64,
     lost: u64,
-    /// How long an answer takes if there's no queue.
-    least: Duration,
-    /// Since when this round goes: one is about as long as an answer takes.
+    /// How long an answer takes if there's no queue: the least [`LATELY`], and as
+    /// long before that. The way there may have changed.
+    least: [Duration; 2],
+    since: Instant,
+    /// Since when this round goes: one is about as long as an answer takes. And how
+    /// much was let through then.
     round: Instant,
+    window: u64,
     /// The least an answer took in this one, and in the one before.
     took: [Duration; 2],
     /// Bytes that arrived in this one, and in a second of the one before.
@@ -37,16 +42,32 @@ struct Steady {
     pace: f64,
 }
 
+/// How much a connection may hold of what's to be sent, and hasn't arrived: what
+/// it lets through while an answer takes `took`, as much again, and what goes out
+/// in a quarter of a second. All more would only keep what's new waiting.
+pub fn room(window: u64, took: Duration, most: u64) -> u64 {
+    let pace = window as f64 / took.as_secs_f64().max(0.001);
+    let room = 2 * window + (pace / 4.) as u64;
+    room.clamp(64 << 10, most)
+}
+
+const LATELY: Duration = Duration::from_secs(20);
 /// More than one in so many lost is too much.
 const LOST: u64 = 50;
 /// As much says nothing yet.
 const FEW: u64 = 256 << 10;
 
 impl Steady {
+    fn begin(&mut self, now: Instant, took: Duration) {
+        (self.round, self.came, self.window) = (now, 0, self.cubic.window());
+        self.took = [Duration::MAX, took];
+    }
+
     /// Whether something queued if that's the least an answer took.
     fn queues(&self, took: Duration) -> bool {
-        let more = (self.least / 4).max(Duration::from_millis(5));
-        took != Duration::MAX && took > self.least.saturating_add(more)
+        let least = self.least[0].min(self.least[1]);
+        let more = (least / 4).max(Duration::from_millis(5));
+        took != Duration::MAX && took > least.saturating_add(more)
     }
 
     fn slow_down(&mut self, now: Instant, sent: Instant, all: bool, lost: u64) {
@@ -58,11 +79,12 @@ impl Steady {
     fn next_round(&mut self, now: Instant) {
         let pace = self.came as f64 / (now - self.round).as_secs_f64();
         let faster = pace > self.pace * 1.25;
-        if self.slowed.is_none() && !faster && self.queues(self.took[0]) {
+        let grows = self.cubic.window() > self.window + self.window / 4;
+        if grows && !faster && self.queues(self.took[0]) {
             self.slow_down(now, now, false, 0);
         }
-        (self.round, self.came, self.pace) = (now, 0, pace);
-        self.took = [Duration::MAX, self.took[0]];
+        self.pace = pace;
+        self.begin(now, self.took[0]);
         if self.sent > FEW {
             self.sent /= 2;
             self.lost /= 2;
@@ -85,10 +107,16 @@ impl Controller for Steady {
         rtt: &RttEstimator,
     ) {
         let took = now.saturating_duration_since(sent);
-        self.least = self.least.min(took);
+        if now.saturating_duration_since(self.since) > LATELY {
+            (self.since, self.least) = (now, [Duration::MAX, self.least[0]]);
+        }
+        self.least[0] = self.least[0].min(took);
         self.took[0] = self.took[0].min(took);
         self.came += bytes;
-        if now.saturating_duration_since(self.round) > rtt.get() {
+        if app_limited {
+            // What's sent alone is answered later, and says nothing of a queue.
+            self.begin(now, Duration::MAX);
+        } else if now.saturating_duration_since(self.round) > rtt.get() {
             self.next_round(now);
         }
         self.cubic.on_ack(now, sent, bytes, app_limited, rtt);
@@ -141,12 +169,15 @@ struct New(Arc<CubicConfig>);
 
 impl ControllerFactory for New {
     fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
+        let cubic = Cubic::new(self.0.clone(), now, mtu);
         Box::new(Steady {
-            cubic: Cubic::new(self.0.clone(), now, mtu),
+            window: cubic.window(),
+            cubic,
             slowed: None,
             sent: 0,
             lost: 0,
-            least: Duration::MAX,
+            least: [Duration::MAX; 2],
+            since: now,
             round: now,
             took: [Duration::MAX; 2],
             came: 0,

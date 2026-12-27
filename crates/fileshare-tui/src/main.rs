@@ -6,7 +6,9 @@ use crossterm::{
 };
 use fileshare_cli::session::connect_or_embedded;
 use fileshare_core::engine::Event;
-use fileshare_ipc::{Backend, Group, Known, PeersUpdateParams, SendParams, Sent};
+use fileshare_ipc::{
+    parse_qr_uri, Backend, Group, Known, ParsedQr, PeersUpdateParams, SendParams, Sent,
+};
 use fileshare_tui::{
     app::{Action, App, Modal},
     ui::render,
@@ -330,6 +332,7 @@ async fn run_loop(
             Action::PairCode { code } => {
                 let (b, done) = (b.clone(), done.clone());
                 tokio::spawn(async move {
+                    let is_card = matches!(parse_qr_uri(&code), Ok(ParsedQr::Peer { .. }));
                     let paired = b.code_pair(code).await;
                     let _ = done.send(Box::new(move |app| match (paired, &mut app.modal) {
                         (Ok(peer), modal) => {
@@ -337,7 +340,13 @@ async fn run_loop(
                                 *modal = None;
                             }
                             let who = peer.fingerprint();
-                            app.set_toast(format!("Paired & verified {who}"), false);
+                            let done = match is_card {
+                                true => format!(
+                                    "Added {who}, not verified: anyone may have made that link"
+                                ),
+                                false => format!("Paired & verified {who}"),
+                            };
+                            app.set_toast(done, false);
                         }
                         (Err(e), Some(Modal::CodePair(c))) => {
                             c.status_line = Some(format!("Failed: {e}"));

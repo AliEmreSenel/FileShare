@@ -46,7 +46,9 @@ should be so, whatever the code does:
 | What a device says about itself reaches others by every way to find devices, however long its name is and however many addresses it has, with the most useful of these where not all fit. Nothing that was changed on the way is taken: every single bit, and cut off after every byte. | `fileshare-discovery`, `tests/every_way.rs`; `fileshare-bluetooth`, `ble.rs` |
 | On the local network a device answers for itself when it's asked, whoever else asks for what, and what it remembers of others is what they said last, in limited room: every order of five or six things it can hear. | `fileshare-discovery`, `lan.rs` |
 | A signed message to or from a server that relays or tells addresses counts only as it was signed: every single bit changed. What a device says about how to reach it directly the other one understands, however many addresses it has. | `fileshare-nat`, `tests/stun_codec.rs` and `ice/signal.rs` |
-| Nobody passes for a contact by their name: who calls themselves the same later on is marked with the start of their ID, wherever they show. | `fileshare-core`, `tests/engine.rs` |
+| Nobody passes for a contact by their name: of two who are called the same, the one the user is less sure of is marked with the start of their ID wherever they show, whoever came first. What the user called someone stays. Every pair of how two can be known. | `fileshare-core`, `engine/names.rs` and `tests/engine.rs` |
+| Someone who offers files and takes them back without end fills neither the memory, the disk nor the screen, and one who never stops talking keeps nobody else from being heard. | `fileshare-core`, `engine/ideal/liar.rs` and `transport.rs`; `fileshare-daemon`, `notify.rs` |
+| Whoever is let into someone else's group later isn't sent anything by its people before they were told. | `fileshare-daemon`, `groups/book.rs` |
 | A code to scan says what it was made of, whatever the device is called. | `fileshare-ipc`, `qr.rs` |
 | No path of a module's leads out of the folders it was given. | `fileshare-daemon`, `module_host/files.rs` |
 | The permission for the internet leads to nothing at home, whatever addresses things there have, and without it nobody outside hears of anything. | `fileshare-daemon`, `module_host/wasm.rs` and `desk.rs` |
@@ -94,7 +96,7 @@ done after both, and has to lead to the same again.
 | The same over two connections at once, where one's messages overtake the other's | 174,600 |
 | Two files over two connections, and cancelling | 49,193 |
 | Several files on a disk that fails, is full, or loses what wasn't safe yet when the power goes | not all yet |
-| Something else at any place in the middle of what the disk does: cancelling, pausing, resuming, the next thing the disk does, a message, a lost connection | not all yet: 635,000 |
+| Something else at any place in the middle of what the disk does: cancelling, pausing, resuming, the next thing the disk does, a message and all that comes of it, a lost connection, also while the disk fails or is pulled out | not all yet: 635,000 |
 | Two files that don't fit into one offer, so that one follows the other: all of the first row, with crashes | PARTS1 |
 | The same with pauses, files that disappear, and two connections | PARTS2 |
 

@@ -307,6 +307,9 @@ impl AsyncWrite for QuicStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        let path = self._conn.stats().path;
+        self._conn
+            .set_send_window(fileshare_core::quic::room(path.cwnd, path.rtt, 16 << 20));
         Pin::new(&mut self.send)
             .poll_write(cx, buf)
             .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))

@@ -553,6 +553,9 @@ pub struct PeerEntry {
     #[serde(deserialize_with = "good_addresses")]
     pub addresses: Vec<Address>,
     pub last_seen: u64,
+    /// The user added it, or dealt with it. None in what older versions saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<bool>,
     /// Refuse every connection, offer and mailbox delivery from this device.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
@@ -569,10 +572,9 @@ fn good_addresses<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Ad
 }
 
 impl PeerEntry {
-    /// It came by itself, and the user has decided nothing about it. One that
-    /// was never here, the user added.
+    /// It came by itself, and the user has decided nothing about it.
     pub fn is_stranger(&self) -> bool {
-        self.last_seen != 0
+        self.added != Some(true)
             && !self.verified
             && !self.nickname
             && !self.blocked

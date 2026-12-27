@@ -267,7 +267,7 @@ async fn agreed_over_the_connection_there_is() {
             said.lock().unwrap().push((me, to, what.clone()));
             let others: MutexGuard<HashMap<PeerId, Arc<Signals>>> = others.lock().unwrap();
             if let Some(to) = others.get(&to) {
-                to.heard(me, what);
+                to.heard(me, what, 0);
             }
             Ok(())
         };
@@ -291,7 +291,7 @@ async fn agreed_over_the_connection_there_is() {
     let id = id.as_str().unwrap().to_owned();
     for n in 10..99 {
         offer["signal"]["offer"]["id"] = format!("{}{n}", &id[2..]).into();
-        all.lock().unwrap()[&to].heard(loud, offer.clone());
+        all.lock().unwrap()[&to].heard(loud, offer.clone(), 0);
     }
     sleep(Duration::from_millis(100)).await;
     let both = async { tokio::join!(a.dial(&to_b), incoming.accept()) };
@@ -304,7 +304,7 @@ async fn agreed_over_the_connection_there_is() {
     for n in 10..99 {
         offer["signal"]["offer"]["id"] = format!("{}{n}", &id[2..]).into();
         let stranger = Identity::generate().peer_id();
-        all.lock().unwrap()[&to].heard(stranger, offer.clone());
+        all.lock().unwrap()[&to].heard(stranger, offer.clone(), 0);
     }
     sleep(Duration::from_millis(100)).await;
     let both = async { tokio::join!(a.dial(&to_b), incoming.accept()) };

@@ -504,7 +504,11 @@ async fn keeps_its_connection(quic: bool) {
 async fn silence_takes_no_places() {
     use fileshare_rendezvous::quic::{serve_tls_ws_listener, server_tls_config};
     use tokio::net::TcpSocket;
-    let srv = Server::start(HubConfig::default()).await;
+    let srv = Server::start(HubConfig {
+        max_total_connections: 512,
+        ..HubConfig::default()
+    })
+    .await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();
     let tls = server_tls_config(&srv.id, &["127.0.0.1".into()], None).unwrap();

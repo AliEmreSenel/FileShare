@@ -244,8 +244,8 @@ impl RelayPool {
         let (client, accept) = book.take(&key, wanted, what, Instant::now(), open)?;
         drop(book);
         self.inner.health.lock().unwrap().entry(key).or_default();
-        if accept {
-            self.accept_from(&client);
+        if let Some(accept) = accept {
+            self.accept_from(&client, accept);
         }
         if what == Use::Dial {
             self.sweep();
@@ -285,7 +285,7 @@ impl RelayPool {
             .for_each(RendezvousClient::shutdown);
     }
 
-    fn accept_from(&self, client: &RendezvousClient) {
+    fn accept_from(&self, client: &RendezvousClient, wanted: Arc<AtomicBool>) {
         let (client, tx) = (client.clone(), self.inner.inbound_tx.clone());
         tokio::spawn(async move {
             let Ok(mut l) = client.listen().await else {
@@ -294,6 +294,9 @@ impl RelayPool {
             // It ends when nobody uses it any more.
             drop(client);
             while let Ok(link) = l.accept().await {
+                if !wanted.load(Ordering::Relaxed) {
+                    continue;
+                }
                 if tx.send(link).await.is_err() {
                     break;
                 }
@@ -323,6 +326,14 @@ impl RelayPool {
             let known = e.pinned.or(e.conn.key());
             e.host == host || (key.is_some() && known == key)
         })
+    }
+
+    /// Whether others are to reach us through the relay at `url`.
+    pub fn is_for_others(&self, url: &str) -> bool {
+        let host = url_key(url).unwrap_or_default();
+        let book = self.inner.clients.lock().unwrap();
+        let mut at = book.all().iter().filter(|e| e.host == host);
+        at.any(Entry::is_for_others)
     }
 
     /// Our address through a home relay (with its key when pinned).
@@ -608,14 +619,12 @@ impl Transport for RelayPool {
         let identity = self.inner.identity.clone();
         let client = RendezvousClient::connect_with_config(config, identity).await?;
         // A relay hands new links to the device's latest connection.
-        let refuses = {
+        let wanted = {
             let book = self.inner.clients.lock().unwrap();
-            let key = t.key();
-            book.all().iter().any(|e| e.host == key && !e.accepting)
+            let there = book.all().iter().find(|e| e.host == t.key());
+            there.map(|e| e.accepting.clone())
         };
-        if !refuses {
-            self.accept_from(&client);
-        }
+        self.accept_from(&client, wanted.unwrap_or_else(|| Arc::new(true.into())));
         let plain = RelayTarget { relay: None, ..t };
         // From now on only what goes over it keeps it.
         client.dial(&plain.to_address()).await
@@ -672,7 +681,7 @@ impl Listener for PoolListener {
     fn addresses(&self) -> Vec<Address> {
         let clients: Vec<_> = {
             let book = self.pool.inner.clients.lock().unwrap();
-            let homes = book.all().iter().filter(|e| e.is_home() && e.accepting);
+            let homes = book.all().iter().filter(|e| e.is_for_others());
             homes.map(|e| e.conn.clone()).collect()
         };
         clients.iter().map(|c| self.pool.address_via(c)).collect()

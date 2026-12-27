@@ -183,7 +183,7 @@ impl Default for TurnConfig {
 impl TurnConfig {
     pub fn limits(&self) -> TurnLimits {
         let ports = |[lo, hi]: [u16; 2]| usize::from(hi.saturating_sub(lo)) + 1;
-        // As everywhere here, 0 is no limit.
+        // 0 is as many as there can be.
         let allocations = self.max_allocations.filter(|most| *most > 0);
         let allocations = allocations.or(self.relay_ports.map(ports)).unwrap_or(1024);
         let half = allocations.div_ceil(2);

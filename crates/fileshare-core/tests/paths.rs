@@ -433,12 +433,15 @@ async fn each_network_and_each_relay_carries_a_share() {
 /// then lets just enough through to seem alive.
 #[tokio::test(start_paused = true)]
 async fn relays_that_are_in_the_way_dont_stay_there() {
-    let good = Net::new(500_000);
-    let bad = ["r1", "r2", "r3", "r4", "r5", "r6"].map(|r| (r, Net::trap(40_000, 300)));
-    let all: Vec<_> = bad.into_iter().chain([("r7", good.clone())]).collect();
-    let pair = sending_over(&[("relay+test", all)], 5_000_000).await;
-    // At full speed 10 s; each of the bad ones costs some.
-    pair.completes_within(40).await;
+    for smaller in [false, true] {
+        SMALLER.set(Some(smaller));
+        let good = Net::new(500_000);
+        let bad = ["r1", "r2", "r3", "r4", "r5", "r6"].map(|r| (r, Net::trap(40_000, 300)));
+        let all: Vec<_> = bad.into_iter().chain([("r7", good.clone())]).collect();
+        let pair = sending_over(&[("relay+test", all)], 5_000_000).await;
+        // At full speed 10 s; each of the bad ones costs some.
+        pair.completes_within(25).await;
+    }
 }
 
 /// One that swallows everything from some point on: in the middle of the

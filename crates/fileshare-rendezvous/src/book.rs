@@ -2,7 +2,13 @@
 //! of [`crate::pool`] that decides, without a network.
 
 use fileshare_core::{id::PeerId, Error, Result};
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 
 /// Connections kept for addresses of others that nobody uses at the moment;
 /// the least recently used is dropped.
@@ -27,19 +33,31 @@ pub(crate) struct Entry<C> {
     pub conn: C,
     /// Take no other relay there than this one.
     pub pinned: Option<PeerId>,
-    /// Which relay each asked for who wants to stay connected: one that was
-    /// found may also be a server in the settings. With nobody it's kept while
-    /// it's used.
-    homes: Vec<Option<PeerId>>,
-    /// Whether links that others open are taken. Not at servers that are only
-    /// for finding devices.
-    pub accepting: bool,
+    /// Which relay each asked for who wants to stay connected, and what for: one
+    /// that was found may also be a server in the settings. With nobody it's
+    /// kept while it's used.
+    homes: Vec<(Option<PeerId>, Use)>,
+    /// Whether links that others open are taken. Whoever waits for them looks
+    /// here, once someone does.
+    pub accepting: Arc<AtomicBool>,
+    listens: bool,
     last_used: Instant,
 }
 
 impl<C> Entry<C> {
     pub fn is_home(&self) -> bool {
         !self.homes.is_empty()
+    }
+
+    /// Whether it's there for others to reach us.
+    pub fn is_for_others(&self) -> bool {
+        self.homes.iter().any(|(_, what)| *what == Use::Home)
+    }
+
+    /// A relay hands links to our latest connection, whatever that's for. Only
+    /// those are turned down that come through a server for finding devices.
+    fn accepts(&self) -> bool {
+        !self.is_home() || self.is_for_others()
     }
 }
 
@@ -102,8 +120,9 @@ impl<C: Conn> Book<C> {
         }
     }
 
-    /// The connection to the relay at `host`, opened if there's none, and
-    /// whether links that come through it are to be taken from now on.
+    /// The connection to the relay at `host`, opened if there's none. If
+    /// somebody has to wait for links that come through it from now on, also
+    /// where it says whether they're to be taken.
     pub fn take(
         &mut self,
         host: &str,
@@ -111,7 +130,7 @@ impl<C: Conn> Book<C> {
         what: Use,
         now: Instant,
         open: impl FnOnce() -> Result<C>,
-    ) -> Result<(C, bool)> {
+    ) -> Result<(C, Option<Arc<AtomicBool>>)> {
         let at = match self.position(host, wanted)? {
             Some(at) => at,
             None => {
@@ -124,34 +143,30 @@ impl<C: Conn> Book<C> {
                     conn,
                     pinned: wanted,
                     homes: Vec::new(),
-                    accepting: false,
+                    accepting: Arc::default(),
+                    listens: false,
                     last_used: now,
                 });
                 self.0.len() - 1
             }
         };
         let e = &mut self.0[at];
-        // A relay hands links to our latest connection, whatever that's for.
-        // But not where the user wants none.
-        let accept = match what {
-            Use::Home => true,
-            Use::Quiet => false,
-            Use::Dial => !e.is_home(),
-        };
         if what != Use::Dial {
-            e.homes.push(wanted);
+            e.homes.push((wanted, what));
         }
-        let start = accept && !e.accepting;
-        e.accepting |= accept;
-        Ok((e.conn.clone(), start))
+        let accepts = e.accepts();
+        e.accepting.store(accepts, Ordering::Relaxed);
+        let start = accepts && !e.listens;
+        e.listens |= start;
+        Ok((e.conn.clone(), start.then(|| e.accepting.clone())))
     }
 
-    /// One of those who wanted to stay connected no longer does, and says what
-    /// it asked for. Whether that was the last. What goes through the relay
-    /// isn't cut off.
+    /// One of those who wanted to be reached through it no longer does, and says
+    /// what it asked for. Whether that was the last who wanted to stay connected.
+    /// What goes through the relay isn't cut off.
     pub fn leave(&mut self, host: &str, wanted: Option<PeerId>, now: Instant) -> bool {
         let left = self.0.iter().enumerate().find_map(|(at, e)| {
-            let which = e.homes.iter().position(|h| *h == wanted)?;
+            let which = e.homes.iter().position(|h| *h == (wanted, Use::Home))?;
             (e.host == host).then_some((at, which))
         });
         let Some((at, which)) = left else {
@@ -159,6 +174,7 @@ impl<C: Conn> Book<C> {
         };
         let e = &mut self.0[at];
         e.homes.swap_remove(which);
+        e.accepting.store(e.accepts(), Ordering::Relaxed);
         if e.is_home() {
             return false;
         }
@@ -227,9 +243,9 @@ mod ideal {
         ended: bool,
         /// Since when nothing went through it, and nobody wanted it.
         idle_since: Option<Instant>,
-        accepting: bool,
-        /// The user wanted no links that come through it.
-        quiet: bool,
+        /// Someone waits for links that come through it, and looks here whether
+        /// they're wanted.
+        accepting: Option<Arc<AtomicBool>>,
     }
 
     #[derive(Clone, Default)]
@@ -319,14 +335,11 @@ mod ideal {
                     let is = state.pinned.or(state.key);
                     let right = wanted.is_none_or(|w| is.is_none_or(|k| k == w));
                     assert!(right, "it's connected to another relay than it asked for");
-                    assert!(!(accept && state.accepting), "its links are taken twice");
-                    state.accepting |= accept;
+                    let twice = accept.is_some() && state.accepting.is_some();
+                    assert!(!twice, "its links are taken twice");
+                    state.accepting = accept.or(state.accepting.take());
                     if what != Use::Dial {
                         state.idle_since = None;
-                    }
-                    state.quiet |= what == Use::Quiet;
-                    if what == Use::Home {
-                        assert!(state.accepting, "nobody takes what comes through it");
                     }
                     if what != Use::Dial {
                         self.held.push((conn.clone(), wanted, what));
@@ -335,7 +348,8 @@ mod ideal {
                 Do::Leave(wanted) => {
                     let wanted = wanted.map(|k| KEYS[k]);
                     // They say what they said when they came.
-                    let Some(at) = self.held.iter().position(|h| h.1 == wanted) else {
+                    let same = |h: &(Fake, Option<PeerId>, Use)| (h.1, h.2) == (wanted, Use::Home);
+                    let Some(at) = self.held.iter().position(same) else {
                         return false;
                     };
                     let before = self.book.all().len();
@@ -348,7 +362,7 @@ mod ideal {
                     };
                     let held = |c: &Fake| self.held.iter().filter(|(h, ..)| h.is(c)).count();
                     let at = (0..self.held.len())
-                        .filter(|i| self.held[*i].1 == wanted)
+                        .filter(|i| same(&self.held[*i]))
                         .find(|i| homes(&self.held[*i].0) < held(&self.held[*i].0))
                         .unwrap_or(at);
                     let (conn, ..) = self.held.remove(at);
@@ -420,9 +434,15 @@ mod ideal {
             for e in self.book.all() {
                 assert!(!e.conn.0.borrow().ended);
                 assert_eq!(e.is_home(), self.is_held(&e.conn));
-                assert_eq!(e.accepting, e.conn.0.borrow().accepting);
-                // A relay hands what comes for us to any of them.
-                assert!(e.accepting || e.conn.0.borrow().quiet);
+                // A relay hands what comes for us to any of them. Nobody wants it
+                // from one that all who hold it only have for finding devices.
+                let accepting = &e.conn.0.borrow().accepting;
+                let takes = accepting
+                    .as_ref()
+                    .is_some_and(|a| a.load(Ordering::Relaxed));
+                let all = self.held.iter().filter(|(c, ..)| e.conn.is(c));
+                let (home, quiet): (Vec<_>, Vec<_>) = all.partition(|h| h.2 == Use::Home);
+                assert_eq!(takes, quiet.is_empty() || !home.is_empty());
             }
             self.all.retain(|c| !c.0.borrow().ended);
             assert_eq!(self.all.len(), self.book.all().len(), "one is forgotten");
@@ -437,7 +457,7 @@ mod ideal {
                 let held: Vec<_> = held.iter().map(|h| (h.1.map(|k| k.0[0]), h.2)).collect();
                 let key = |k: Option<PeerId>| k.map(|k| k.0[0]);
                 let idle = s.idle_since.map(age);
-                let how = (s.busy, s.accepting, s.quiet);
+                let how = (s.busy, s.accepting.is_some());
                 let known = (key(s.pinned), key(s.key), how, idle);
                 format!("{known:?} {held:?} {} {}", e.homes.len(), age(e.last_used))
             };

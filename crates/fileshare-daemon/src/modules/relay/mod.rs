@@ -270,7 +270,7 @@ pub fn follow(pool: &RelayPool, node: &Node, was: &RelaySection, now: &RelaySect
         }
         for (url, pin) in gone.iter().filter_map(|s| parse_relay_spec(s).ok()) {
             pool.remove(&url, pin);
-            if !pool.has_home(&url, None) {
+            if !pool.is_for_others(&url) {
                 unadvertise(&node, &norm_relay_key(&url));
             }
         }
@@ -611,7 +611,7 @@ impl RelayMethods {
         let removed = !removed_cfg.is_empty();
         self.forget_relays(removed_cfg);
         // It may also be a server in the settings, or one that was found.
-        let used = self.pool.as_ref().is_some_and(|p| p.has_home(&url, None));
+        let used = self.pool.as_ref().is_some_and(|p| p.is_for_others(&url));
         if let Some(node) = self.node.get().filter(|_| !used) {
             unadvertise(node, &key);
             node.keep_announcing();

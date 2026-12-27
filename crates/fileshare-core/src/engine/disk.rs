@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io,
+    os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering::SeqCst},
@@ -364,6 +365,6 @@ fn lose(at: &Path, written: BTreeSet<(u64, usize)>) {
         return;
     };
     for (off, len) in written {
-        super::fsio::write_at(&file, &vec![0; len], off).unwrap();
+        file.write_all_at(&vec![0; len], off).unwrap();
     }
 }

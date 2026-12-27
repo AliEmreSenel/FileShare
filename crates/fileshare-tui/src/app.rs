@@ -400,8 +400,12 @@ impl App {
     pub fn devices(&self) -> Vec<DeviceRow> {
         let mut rows = Vec::new();
         let mut seen = HashSet::new();
+        let near: HashSet<_> = self.nearby.iter().map(|r| r.peer).collect();
         for p in &self.peers {
             let Some(peer) = p.peer else { continue };
+            if p.is_stranger() && !near.contains(&peer) {
+                continue;
+            }
             seen.insert(peer);
             rows.push(DeviceRow {
                 to: peer.to_string(),
@@ -413,7 +417,10 @@ impl App {
                 blocked: p.blocked,
                 auto_accept: p.auto_accept,
                 addresses: p.addresses.iter().map(|a| a.to_string()).collect(),
-                kind: DeviceRowKind::Contact,
+                kind: match p.is_stranger() {
+                    true => DeviceRowKind::Nearby,
+                    false => DeviceRowKind::Contact,
+                },
             });
         }
         for r in &self.nearby {

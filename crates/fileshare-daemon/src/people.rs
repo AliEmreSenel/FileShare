@@ -7,7 +7,12 @@
 
 use crate::{config::DaemonConfig, module::BackendSlot};
 use async_trait::async_trait;
-use fileshare_core::{engine::Trust, store::write_atomic, PeerId};
+use fileshare_core::{
+    engine::Trust,
+    manifest::{name_mark, seen_name},
+    store::write_atomic,
+    PeerId,
+};
 use fileshare_ipc::{
     codes,
     embedded::Who,
@@ -209,9 +214,14 @@ impl People {
             ways.into_iter().partition(|w| w.contains("://"));
         self.change(|all| all.accept.extend(modules.into_iter().map(|w| (w, accept))))?;
         for device in contacts.iter().filter(|c| devices.contains(&c.way)) {
+            // Nothing's taken from one that wasn't checked for its own sake, so
+            // there may be nothing to say about it.
+            let itself = (device.sure || !accept).then_some(accept);
+            if itself.is_none() && device.accept != Some(false) {
+                continue;
+            }
             let p = PeersUpdateParams {
-                // Nothing's taken from one that wasn't checked for its own sake.
-                auto_accept: (device.sure || !accept).then_some(accept),
+                auto_accept: itself,
                 asks: Some(!accept),
                 ..PeersUpdateParams::of(device.way.parse()?)
             };
@@ -325,6 +335,7 @@ impl Saved {
             let devices = they.iter().filter(|c| c.sure).flat_map(|c| &c.devices);
             devices.for_each(|d| theirs.entry(d.as_str()).or_default().push(n));
         }
+        let names = names(people.iter().map(|(they, _)| &they[..]));
         let told = |(n, (they, no)): (usize, &(Vec<&Contact>, bool))| {
             let way = |c: &&Contact| {
                 let of = theirs.get(c.way.as_str()).map_or(&[][..], |of| of);
@@ -336,7 +347,7 @@ impl Saved {
                 }
             };
             Known {
-                name: name_of(they),
+                name: names.get(&n).cloned(),
                 accepts: !no && (all || they.iter().any(|c| c.accept == Some(true))),
                 ways: they.iter().map(way).collect(),
             }
@@ -385,12 +396,41 @@ impl Saved {
     }
 }
 
-/// What someone goes by, whichever way is used: the name the user gave them, or
-/// else that of an account rather than a device's.
-fn name_of(they: &[&Contact]) -> Option<String> {
-    let named = they.iter().filter(|c| c.name.is_some());
-    let first = |c: &&&Contact| (!c.nickname, !c.way.contains("://"), c.way.clone());
-    named.min_by_key(first)?.name.clone()
+/// What each goes by, whichever way is used: the name the user gave them, or else
+/// that of an account rather than a device's. Someone with several devices of one
+/// name isn't told apart from themselves, but from everyone it's surer of.
+fn names<'a>(all: impl Iterator<Item = &'a [&'a Contact]> + Clone) -> HashMap<usize, String> {
+    let called = |they: &[&Contact]| {
+        let named = they.iter().filter(|c| c.name.is_some());
+        let first = |c: &&&Contact| (!c.nickname, !c.way.contains("://"), c.way.clone());
+        let one = named.min_by_key(first)?;
+        let name = one.name.as_deref()?;
+        let mark = one.way.parse().map(|p| name_mark(&p)).unwrap_or_default();
+        let name = name.strip_suffix(&mark).filter(|_| !one.nickname);
+        let name = name.or(one.name.as_deref())?;
+        let sure = they.iter().map(|c| (c.nickname, c.sure)).max()?;
+        Some((name.to_string(), sure))
+    };
+    let called = all.clone().map(called).enumerate();
+    let called: Vec<_> = called.filter_map(|(n, c)| Some((n, c?))).collect();
+    let mut same = HashMap::<_, Vec<_>>::new();
+    for (n, (name, sure)) in &called {
+        same.entry(seen_name(name)).or_default().push((*n, *sure));
+    }
+    let marks: Vec<_> = all
+        .map(|they| {
+            they.iter()
+                .find_map(|c| Some(name_mark(&c.way.parse().ok()?)))
+        })
+        .collect();
+    let shown = called.into_iter().map(|(n, (name, sure))| {
+        let taken = same[&seen_name(&name)]
+            .iter()
+            .any(|(m, s)| *m != n && *s >= sure);
+        let mark = marks[n].as_deref().filter(|_| taken && !sure.0);
+        (n, name + mark.unwrap_or_default())
+    });
+    shown.collect()
 }
 
 pub(crate) fn way(way: &str) -> Result<String> {

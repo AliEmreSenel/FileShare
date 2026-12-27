@@ -21,7 +21,8 @@ use fileshare_core::{
 use fileshare_ipc::{
     error::codes,
     lock::{self, endpoint_of, InstanceLock},
-    Backend, Endpoint, Group, IpcBackend, IpcError, Known, PeersUpdateParams, SendParams, Sent,
+    parse_qr_uri, Backend, Endpoint, Group, IpcBackend, IpcError, Known, ParsedQr,
+    PeersUpdateParams, SendParams, Sent,
 };
 use futures::future::join_all;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
@@ -1657,11 +1658,18 @@ async fn handle_code(b: Arc<dyn Backend>, cmd: CodeCmd, json: bool) -> Result<()
             Ok(())
         }
         CodeSub::Pair { code } => {
+            let is_card = matches!(parse_qr_uri(&code), Ok(ParsedQr::Peer { .. }));
             let peer = b.code_pair(code).await.map_err(|e| e.to_string())?;
+            let print = peer.fingerprint();
             print_ok(
                 json,
                 &serde_json::json!({ "peer": peer.to_string() }),
-                &format!("Paired and verified peer {peer} ({}).", peer.fingerprint()),
+                &match is_card {
+                    true => format!(
+                        "Added peer {peer} ({print}). It isn't verified: anyone may have made that link."
+                    ),
+                    false => format!("Paired and verified peer {peer} ({print})."),
+                },
             )
         }
     }

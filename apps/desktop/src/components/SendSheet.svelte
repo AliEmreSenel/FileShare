@@ -5,6 +5,7 @@
   import Icon from './Icon.svelte';
   import { api, baseName, canPickFolder, pickFilesOrFolders } from '../lib/api';
   import type { IdentityInfo, Module, Person } from '../lib/types';
+  import { listed, nameIn, newIn } from '../lib/groups';
   import { through, wayLabel } from '../lib/people';
   import { changers, modules } from '../lib/via';
 
@@ -108,6 +109,11 @@
         </span>
         <span class="btn plain">Change</span>
       </button>
+      {#if recipient.group && newIn(recipient.group).length > 0}
+        <p class="cell cell-sub">
+          New in this group: {listed(newIn(recipient.group).map(nameIn))}, added by {nameIn(recipient.group.owner!)}. They get this too.
+        </p>
+      {/if}
       {#if recipient.ways}
         <label class="cell">
           <span class="cell-main"><span class="cell-title">Over</span></span>

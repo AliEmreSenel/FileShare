@@ -415,6 +415,9 @@ enum Do {
     /// The receiver's disk is done with one of the things it was to do. Only
     /// if this is looked at it takes its time, and does them in any order.
     Disk(usize),
+    /// The sender's next message arrives in the middle of something, and the
+    /// receiver's disk does all that comes of it.
+    Heard,
 }
 
 impl Do {
@@ -493,6 +496,8 @@ struct World {
     /// How many files were there when something happened in the middle of
     /// something else.
     there: Arc<Mutex<Option<usize>>>,
+    /// What the receiver asked its user in the middle of the last step.
+    amid: Arc<Mutex<Vec<TransferId>>>,
     ghost: Ghost,
     /// What's looked at.
     what: Vec<Do>,
@@ -586,6 +591,7 @@ const AMID: &[Do] = &[
     Do::Disk(4),
     Do::Disk(5),
     Do::Hear(0, From),
+    Do::Heard,
     Do::Lose(0),
     Do::Pause(To),
     Do::Resume(To),
@@ -608,6 +614,30 @@ struct Got {
 fn work(node: &Node, n: usize) -> bool {
     let next = node.inner.apart.lock().unwrap().as_mut().unwrap().remove(n);
     next.map(|(_, what)| what(node)).is_some()
+}
+
+/// `what`, and then all that comes of it, before anything else.
+fn whole(node: &Node, what: impl FnOnce()) {
+    let later = || node.inner.apart.lock().unwrap();
+    let rest = later().replace(Default::default());
+    what();
+    while later().as_ref().is_some_and(|all| !all.is_empty()) {
+        work(node, 0);
+    }
+    *later() = rest;
+}
+
+/// The transfers that wait for their user's answer.
+fn asks(node: &Node) -> Vec<TransferId> {
+    let st = node.inner.st.lock().unwrap();
+    let asks = st.transfers.values().filter(|t| {
+        let paused = t.rec.paused_local && t.rec.paused_reason.is_some();
+        // Or it's still looking whether it's so.
+        let looks = t.folder == Folder::New || t.resumes;
+        let waits = looks || t.rec.paused_reason == Some(t.is_away());
+        t.rec.role == Role::Receiver && paused && !waits
+    });
+    asks.map(|t| t.rec.id).collect()
 }
 
 fn got(at: &Path, sent: &[usize], without: bool) -> Got {
@@ -773,6 +803,7 @@ impl Device {
         st.sessions.entry(peer).or_default().push(sess);
         st.peers.entry(peer).or_insert_with(|| PeerEntry {
             peer: Some(peer),
+            added: Some(true),
             ..Default::default()
         });
         drop(st);
@@ -1079,6 +1110,7 @@ impl Device {
             moving,
             folder,
             tried,
+            resumes,
             staging,
             copying,
             stale,
@@ -1127,7 +1159,7 @@ impl Device {
         out += &format!(
             " ready {ready} {} new {unsaved:?} copy {copies:?} {keeping} {finishing} {copying} {moving:?} {folder:?} {:?} held {held} told {} {untold} {others_wait} inflight {inflight:?} {:?} late {late_lists:?} again {} checking {:?} unreported {:?} sent {:?} acks {peer_acks} {:?} unsettled {unsettled:?} {} from {:?}",
             t.finishes_now(),
-            (is(made), is(there), is(over), tried, stale),
+            (is(made), is(there), is(over), (tried, resumes), stale),
             last_progress.is_some_and(|p| p.elapsed() < TELL_EVERY),
             sorted(hash_inflight.iter().map(|(f, of)| (f, of.1, of.2 == KEPT))),
             pause_reassert.is_some(),
@@ -1265,18 +1297,10 @@ impl Device {
 
     /// What it has said that only its user can do something about.
     fn asks(&self) -> Vec<TransferId> {
-        if self.off {
-            return Vec::new();
+        match self.off {
+            true => Vec::new(),
+            false => asks(&self.node),
         }
-        let st = self.node.inner.st.lock().unwrap();
-        let asks = st.transfers.values().filter(|t| {
-            let paused = t.rec.paused_local && t.rec.paused_reason.is_some();
-            // Or it's still looking whether it's so.
-            let looks = matches!(t.folder, Folder::New | Folder::Unknown(_));
-            let waits = looks || t.rec.paused_reason == Some(t.is_away());
-            t.rec.role == Role::Receiver && paused && !waits
-        });
-        asks.map(|t| t.rec.id).collect()
     }
 
     /// Something's wrong with the disk it receives on.
@@ -1627,6 +1651,7 @@ impl World {
             bars: false,
             got: Got::default(),
             there: Arc::default(),
+            amid: Arc::default(),
             ghost: Ghost::new(),
             what: Vec::new(),
             did: Vec::new(),
@@ -1687,6 +1712,7 @@ impl World {
             bars: false,
             got: Got::default(),
             there: Arc::default(),
+            amid: Arc::default(),
             ghost: Ghost::new(),
             what: Vec::new(),
             did: Vec::new(),
@@ -1943,6 +1969,7 @@ impl World {
         self.did.push(Step(does, dies));
         let what = does.itself();
         *self.there.lock().unwrap() = None;
+        self.amid.lock().unwrap().clear();
         let (before, trouble, here) = (self.seen(), self.to.trouble(), self.to.here());
         let has_lost = disk::has_lost(&self.to.dir);
         let (noted, without) = (self.to.noted(&self.id), self.to.goes_without());
@@ -1954,7 +1981,7 @@ impl World {
             let all = saved.transfers.values().filter_map(|(rec, _)| rec.as_ref());
             reasons.extend(all.filter_map(|rec| rec.paused_reason.clone()));
         }
-        let asked = self.to.asks();
+        let mut asked = self.to.asks();
         self.ghost.anyway |= match what {
             Do::Resume(From) => self.from.waits(&self.id),
             // Of parts, those before aren't sent again.
@@ -1979,6 +2006,7 @@ impl World {
         if dead {
             self.settle();
         }
+        asked.append(&mut self.amid.lock().unwrap());
         self.from.tidy();
         self.to.tidy();
         self.ghost.without |= self.to.goes_without() || unplugged && what == Do::Resume(To);
@@ -2020,10 +2048,12 @@ impl World {
         }
         // It says what's so. Later that may be over.
         let new = self.to.reason().filter(|why| !reasons.contains(why));
-        if let Some(why) = new.filter(|_| !self.slow) {
+        if let Some(why) = new {
             // Or it was deleted, which there was no room to note.
             let away = unplugged || self.to.unplugged() || self.swept;
             let away = away || unsaved || self.ghost.lost;
+            // It may have been when it was looked at.
+            let away = away || self.slow && self.drive;
             let is = away || !why.contains("isn't there");
             assert!(is, "{why:?} after {:?}", self.did);
             let full = trouble || self.to.trouble() || !why.contains("Not enough");
@@ -2043,8 +2073,9 @@ impl World {
             let asks = self.to.asks();
             let forgot = |id: &TransferId| {
                 let st = self.to.node.inner.st.lock().unwrap();
-                // Unless it looks once more whether that's so.
-                let looks = |t: &Transfer| matches!(t.folder, Folder::Unknown(_));
+                // Unless it's about something else by now, that isn't there.
+                let away = unplugged || self.to.unplugged() || self.swept;
+                let looks = |t: &Transfer| away && matches!(t.folder, Folder::Unknown(_));
                 let still = |t: &Transfer| t.rec.status == Status::Active && !looks(t);
                 !asks.contains(id) && st.transfers.get(id).is_some_and(still)
             };
@@ -2244,11 +2275,20 @@ impl World {
                     // It's told to end, and then waits for this.
                     Do::Quit(_) => Box::new(move || _ = node.inner.shutdown.send_replace(true)),
                     Do::Disk(n) => Box::new(move || _ = work(&node, n)),
-                    Do::Hear(link, _) => {
+                    Do::Hear(..) | Do::Heard => {
+                        let link = matches!(*what, Do::Hear(1, _)) as usize;
                         let said = &mut self.from.ends[link].as_mut().unwrap().said;
                         let m = said.pop_front().unwrap();
                         let ctx = self.to.ends[link].as_ref().unwrap().ctx.clone();
-                        Box::new(move || node.on_msg(&ctx, m).unwrap())
+                        let (all, amid) = (*what == Do::Heard, self.amid.clone());
+                        Box::new(move || {
+                            let hears = || node.on_msg(&ctx, m).unwrap();
+                            if !all {
+                                return hears();
+                            }
+                            whole(&node, hears);
+                            *amid.lock().unwrap() = asks(&node);
+                        })
                     }
                     Do::Lose(link) => {
                         self.from.lose(link);
@@ -2378,6 +2418,7 @@ impl World {
                 assert!(to.is_ok() || self.to.store.0.lock().unwrap().full);
             }
             Do::Disk(n) => _ = self.to.work(n),
+            Do::Heard => unreachable!("only in the middle"),
             Do::Prepare => {
                 for next in self.from.node.parts_due() {
                     self.rt.block_on(self.from.node.prepare_part(next));
@@ -2420,8 +2461,12 @@ impl World {
                 what => **d == what,
             };
             let all: Vec<_> = AMID.iter().filter(is).collect();
+            let could = match what {
+                Do::Heard => Do::Hear(0, From),
+                what => what,
+            };
             if all.is_empty()
-                || !matches!(what, Do::Disk(_)) && !self.could(&[what]).contains(&what)
+                || !matches!(what, Do::Disk(_)) && !self.could(&[could]).contains(&could)
             {
                 continue;
             }
@@ -3729,6 +3774,58 @@ fn what_is_checked_after_a_restart() {
     assert_eq!(found(Some(all[2])), [all[2]]);
 }
 
+/// The disk fails twice, the second time while it goes on after the first: what
+/// the user is asked then stays.
+#[test]
+fn a_question_in_the_middle_stays() {
+    for place in 0..=PLACES {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut world = World::new(tmp.path().join("w"), &[SMALL, 9 * 4096], false);
+        world.prepare(false, &[Do::Disk(0), Do::DiskFails]);
+        let is = |w: &World, what: &str| {
+            let busy = w.to.busy().into_iter().enumerate();
+            let is = busy.filter(|(_, job)| job.contains(what));
+            is.map(|(n, _)| n).collect::<Vec<_>>()
+        };
+        let goes = |world: &mut World, but: &str| {
+            let seen = world.seen();
+            let asked = seen
+                .to
+                .is_some_and(|v| v.status == Status::AwaitingDecision);
+            let busy = world.to.busy();
+            let other = busy.iter().position(|job| !job.starts_with(but));
+            let next = match (seen.on_the_way[0], other) {
+                _ if asked => Do::Accept,
+                (_, Some(n)) => Do::Disk(n),
+                (None, _) => Do::Join(0),
+                (Some((1.., _)), _) => Do::Hear(0, From),
+                (Some((_, 1..)), _) => Do::Hear(0, To),
+                _ => Do::Wait,
+            };
+            world.act(Step(next, None));
+        };
+        const WRITE: &str = "(\"write\"";
+        let comes = |w: &World| {
+            let said = w.from.ends[0].as_ref().map(|end| &end.said);
+            said.is_some_and(|said| matches!(said.front(), Some(Msg::Chunk { .. })))
+        };
+        while is(&world, WRITE).is_empty() || !comes(&world) {
+            goes(&mut world, WRITE);
+        }
+        world.act(Step(Do::DiskFails, None));
+        world.act(Step(Do::Disk(is(&world, WRITE)[0]), None));
+        while is(&world, "found").is_empty() {
+            goes(&mut world, WRITE);
+        }
+        assert!(comes(&world) && is(&world, "found") == [0]);
+        world.act(Step(Do::During(0, place, &Do::Heard), None));
+        while world.to.asks().is_empty() || !world.to.busy().is_empty() {
+            assert!(world.did.len() < 200, "{place}: nobody's asked");
+            goes(&mut world, "-");
+        }
+    }
+}
+
 /// Everything else goes on while the disk hangs, whatever it's doing.
 #[test]
 fn a_disk_that_hangs() {
@@ -4186,6 +4283,8 @@ fn in_the_middle() {
     explore(&[LARGE], &[Accept, Disk(0), amid(&Disk(0))]);
     explore(&[LARGE], &[Accept, Disk(0), amid(&Hear(0, From))]);
     explore(&[SMALL], &[Accept, Disk(0), amid(&Lose(0))]);
+    explore(&[LARGE], &[Accept, Disk(0), DiskFails, amid(&Heard)]);
+    explore(&[LARGE], &[Accept, Disk(0), Unplug, amid(&Heard)]);
 }
 
 /// The disk can fail, or lose its power: what's received is right all the

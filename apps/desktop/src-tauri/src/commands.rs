@@ -73,11 +73,10 @@ impl BackendService {
         let Ok(peers) = serde_json::from_value::<Vec<PeerEntry>>(peers.clone()) else {
             return;
         };
-        let mut recent: Vec<&PeerEntry> = peers
-            .iter()
-            .filter(|p| p.peer.is_some() && !p.blocked)
-            .collect();
-        recent.sort_by_key(|a| std::cmp::Reverse(a.last_seen));
+        // Anyone can connect, and call themselves what they like.
+        let known = |p: &&PeerEntry| p.peer.is_some() && !p.blocked && !p.is_stranger();
+        let mut recent: Vec<&PeerEntry> = peers.iter().filter(known).collect();
+        recent.sort_by_key(|p| std::cmp::Reverse((p.verified, p.last_seen)));
         let targets: Vec<crate::share::ShareTarget> = recent
             .into_iter()
             .filter_map(|p| {

@@ -143,6 +143,17 @@ impl TurnIssuer {
     }
 }
 
+impl HubConfig {
+    /// Room for those who haven't logged in yet. After a restart all of them come
+    /// back at once.
+    pub(crate) fn begun(&self) -> Begun {
+        Begun::of(match self.max_total_connections {
+            0 => Self::default().max_total_connections / 8,
+            most => most / 8,
+        })
+    }
+}
+
 impl Default for HubConfig {
     fn default() -> Self {
         Self {
@@ -839,11 +850,7 @@ impl Drop for SessionSlot<'_> {
 impl Hub {
     pub fn new(identity: Identity, config: HubConfig) -> Arc<Self> {
         let (shutdown, _) = watch::channel(false);
-        // After a restart all of them come back at once.
-        let begun = Begun::of(match config.max_total_connections {
-            0 => HubConfig::default().max_total_connections / 8,
-            most => most / 8,
-        });
+        let begun = config.begun();
         let global_bucket = (config.relay.global_bytes_per_sec > 0)
             .then(|| Mutex::new(TokenBucket::new(config.relay.global_bytes_per_sec)));
         let mail = config.dir.as_ref().filter(|_| config.mailbox_enabled);
@@ -1045,9 +1052,16 @@ impl Hub {
         let now = now_secs();
         let usage = st.usage.entry(peer).or_default();
         usage.roll(now);
-        // One from before a restart may not be known yet.
         let user = st.turn.get(&peer);
-        if user.is_some_and(|u| !u.grant.authorized_at(now) || usage.over(&u.grant)) {
+        let grant = user.map(|u| &u.grant).or_else(|| st.grants.get(&peer));
+        let grant = grant.cloned().unwrap_or_else(|| {
+            // A login is good for longer than this server may have run. Then a
+            // pass isn't known yet, but the rest is.
+            let mut grant = self.grant_for(&peer, &[], now);
+            grant.authorized |= self.config.relay.access == RelayAccess::Pass;
+            grant
+        });
+        if !grant.authorized_at(now) || usage.over(&grant) {
             return false;
         }
         let buckets = [user.map(|user| &*user.bucket), self.global_bucket.as_ref()];

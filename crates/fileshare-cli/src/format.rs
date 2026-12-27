@@ -573,6 +573,8 @@ pub fn format_peers(peers: &[PeerEntry]) -> String {
             .unwrap_or_else(|| "----".into());
         let badge = if p.verified {
             "[verified]"
+        } else if p.is_stranger() {
+            "[not a contact]"
         } else {
             "[unverified]"
         };

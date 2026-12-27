@@ -407,13 +407,16 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
     hashes at once, so two that receive from each other don't both wait.
   * A chunk with the wrong content is asked for again. After 8 of them the
     transfer fails.
-  * Devices the user has done nothing about (didn't add, verify, name, or
-    exchange files with) are strangers. At most 64 of them are connected, have
-    at most 64 offers of 16 MiB together, and 256 are remembered. A new one
-    takes the place of one that wants nothing, or has withdrawn its offer.
-    Nobody else is ever turned away because of them.
+  * Devices the user has done nothing about (didn't add, verify, name, send
+    something to, or take something from) are strangers. At most 64 of them are
+    connected, have at most 64 offers of 16 MiB together, and 256 are remembered.
+    A new one takes the place of one that wants nothing, or has withdrawn its
+    offer. Nobody else is ever turned away because of them.
   * Devices the user knows can have tens of thousands of offers waiting for an
-    answer: 256 MiB of lists, 4 KiB more counted for each.
+    answer: 256 MiB of lists, 4 KiB more counted for each. Of what they offered
+    and took back, the last 100 are kept.
+  * Of what a device says about other things than transfers (`Signal`s), 1 MiB
+    waits to be read. What it says beyond that is lost, for it alone.
 * **Relays that don't do their part.** Nobody can read or change what goes
   through a relay, but it can be slow, or keep it all to itself. So as long as
   there's another one, none is relied on:
@@ -421,14 +424,17 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
     then others are tried too, from 3 s on. The end of a handshake may never
     have arrived.
   * While a transfer runs or an offer isn't heard of yet, more relays are tried,
-    those first that weren't yet. If there's room for no more, the slowest one
-    goes, if it's 10 times slower than the best or silent. Who receives decides
-    that: they know how fast each is. If all are good enough, nothing changes.
+    those first that weren't yet: now and then, and at once when little comes
+    over any of them. If there's room for no more, the slowest one goes, if it's
+    10 times slower than the best or silent. If what's left would take more than
+    30 s, up to as many again are opened in addition, and the slowest are closed
+    after 5 s. Who receives decides that: they know how fast each is. If all are
+    good enough, nothing changes.
   * There's always room for a direct connection, however many relays are in use,
     and the only one over Bluetooth never makes room for a relay.
   * What was asked for on one path and doesn't come is asked for on another:
-    chunks as soon as that would be quicker, lists of chunks after 8 s, then 16,
-    and so on.
+    chunks as soon as that would be quicker (what's overdue is taken to need as
+    long again as it already did), lists of chunks after 8 s, then 16, and so on.
   * A relay whose connection was of no use is tried after the others the next
     time: 0.6 s later, then 1.2 s, and so on up to 19 s, or as soon as no other
     one is left. It was of no use if it ended in silence, or within 30 s without

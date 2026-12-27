@@ -132,7 +132,8 @@
         <p class="muted">
           {nameIn(group.owner!)} invites you. If you join, everyone in the group sees that you’re in it, and your devices
           connect to each other: what’s sent to the group then arrives faster, as each passes on what they have. You’re
-          still asked before you get any files.
+          still asked before you get any files. {nameIn(group.owner!)} can add others later: you’re told before you send them
+          anything.
         </p>
         <div class="answer">
           <button type="button" class="btn" disabled={busy} onclick={leave}>No, thanks</button>
@@ -157,6 +158,8 @@
               <span class="cell-sub">{said(p)}</span>
             {:else if p === group.owner}
               <span class="cell-sub">Made the group</span>
+            {:else if p.new}
+              <span class="cell-sub">New</span>
             {/if}
           </span>
           {#if own}

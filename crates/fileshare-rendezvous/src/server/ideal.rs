@@ -1785,6 +1785,36 @@ async fn by_turn() {
     assert!(!carries(B, 1));
 }
 
+/// Logins outlive a restart, and so does what ended them.
+#[tokio::test]
+async fn by_turn_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = HubConfig {
+        dir: Some(dir.path().into()),
+        ..HubConfig::default()
+    };
+    config.relay.daily_bytes_per_peer = 100;
+    let hub = Hub::new(Identity::generate(), config.clone());
+    let carries = |hub: &Hub, who, bytes| hub.carries(&id_of(who).to_string(), bytes);
+    assert!(carries(&hub, A, 120) && carries(&hub, B, 10));
+    hub.save_usage();
+    let again = Hub::new(Identity::generate(), config.clone());
+    assert!(!carries(&again, A, 1) && carries(&again, B, 10));
+    let ban = |of: &mut PeerLimits| of.allow = Some(false);
+    ban(config.relay.peers.entry(id_of(B)).or_default());
+    let again = Hub::new(Identity::generate(), config.clone());
+    assert!(!carries(&again, B, 1) && carries(&again, M, 1));
+    // Without its pass, which it shows when it's back, it's let through until then.
+    config.relay.access = RelayAccess::Allowlist;
+    assert!(!carries(
+        &Hub::new(Identity::generate(), config.clone()),
+        M,
+        1
+    ));
+    config.relay.access = RelayAccess::Pass;
+    assert!(carries(&Hub::new(Identity::generate(), config), M, 1));
+}
+
 /// Data that waits for its turn doesn't come after its channel is closed.
 #[tokio::test(start_paused = true)]
 async fn waiting() {

@@ -18,11 +18,7 @@ use crate::{
     commands::{AppState, BackendService},
 };
 use fileshare_app::BackendMode;
-use fileshare_core::{
-    engine::{Event, TransferSummary},
-    manifest::TransferId,
-    store::Status,
-};
+use fileshare_core::{engine::Event, manifest::TransferId, store::Status};
 use std::{collections::HashSet, path::PathBuf, sync::Arc};
 use tauri::{Emitter, Manager};
 use tauri_plugin_deep_link::DeepLinkExt;
@@ -184,9 +180,7 @@ fn spawn_event_stream(
             }
         };
 
-        // Offers whose notification may still be on screen.
-        let mut notified = HashSet::new();
-        // And those of groups.
+        // Groups whose question may still be on screen.
         let mut invited = HashSet::new();
         let mut news = fileshare_daemon::notify::News::default();
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -198,52 +192,39 @@ fn spawn_event_stream(
             match next {
                 Some(ev) => {
                     background::observe(&ev);
+                    let mut note = None;
                     match &ev {
                         Event::Missed => match service.list_transfers().await {
                             Ok(all) => {
                                 background::catch_up(&all);
-                                let asks =
-                                    |t: &&TransferSummary| t.status == Status::AwaitingDecision;
-                                let asks: HashSet<_> =
-                                    all.iter().filter(asks).map(|t| t.id).collect();
-                                for id in notified.extract_if(|id| !asks.contains(id)) {
-                                    offer_notice::clear(&app, &id);
-                                }
                                 missed = news.missed(all).into_iter();
                             }
                             Err(e) => tracing::warn!("asking for the transfers: {e}"),
                         },
                         Event::OfferReceived { transfer } => {
-                            news.of(transfer);
-                            if service.should_notify_offer() {
+                            if news.offered(transfer) && service.should_notify_offer() {
                                 offer_notice::show(&app, transfer);
-                                notified.insert(transfer.id);
                             }
                         }
                         Event::TransferUpdated { transfer } => {
-                            if transfer.status != Status::AwaitingDecision
-                                && notified.remove(&transfer.id)
-                            {
-                                offer_notice::clear(&app, &transfer.id);
-                            }
                             if transfer.role == fileshare_core::wire::Role::Sender
                                 && transfer.status == Status::Completed
                             {
                                 service.prune_picked().await;
                             }
-                            let news = news.of(transfer);
-                            let news = news.filter(|_| service.should_notify_completion());
-                            if let Some(note) = news {
-                                offer_notice::tell(&app, note);
-                            }
+                            note = news.of(transfer);
                         }
                         Event::TransferRemoved { id, .. } => {
-                            if notified.remove(id) {
-                                offer_notice::clear(&app, id);
-                            }
+                            news.removed(id);
                             service.prune_picked().await;
                         }
                         _ => {}
+                    }
+                    for id in news.settled() {
+                        offer_notice::clear(&app, &id);
+                    }
+                    if let Some(note) = note.filter(|_| service.should_notify_completion()) {
+                        offer_notice::tell(&app, note);
                     }
                     if matches!(ev, Event::Missed | Event::GroupsChanged) {
                         let all = fileshare_ipc::Group::all(&**service.backend()).await;

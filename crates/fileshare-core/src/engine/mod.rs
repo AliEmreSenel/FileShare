@@ -41,6 +41,8 @@ pub(crate) mod fsio;
 mod ideal;
 mod limits;
 mod mailed;
+mod marks;
+mod names;
 mod parts;
 mod paths;
 mod shares;
@@ -61,8 +63,9 @@ use self::change::{About, Changer, Changers, Piece, Zstd, MAX_PACKED, ZSTD};
 
 use self::fsio::Spot;
 use self::limits::{tightest, Bucket};
+use self::names::Names;
 use self::parts::{Ahead, Follows, Ready, Shown};
-use self::paths::{Kind, Lane, Speed, Tried, PATIENCE};
+use self::paths::{Kind, Lane, Room, Speed, Tried, PATIENCE};
 use self::shares::{Choice, Keeps, Swarm};
 use self::staged::{Found, Kept, Note, Noted, Span, Staged, Staging, Unsafe};
 use self::volume::Volume;
@@ -332,9 +335,15 @@ impl NodeBuilder {
             said_over: HashMap::new(),
             ..State::default()
         };
+        let mut old = HashSet::new();
         for mut p in store.load_peers()? {
             p.dest_dir = p.dest_dir.map(fsio::relocated);
             if let Some(id) = p.peer {
+                // One that was never here, the user added.
+                if p.added.is_none() {
+                    p.added = Some(p.last_seen == 0);
+                    old.insert(id);
+                }
                 state.peers.insert(id, p);
             }
         }
@@ -371,6 +380,11 @@ impl NodeBuilder {
                 tracing::warn!("forgetting the part {before}: {e}");
             }
         }
+        for p in state.familiar().intersection(&old) {
+            state.peers.get_mut(p).unwrap().added = Some(true);
+        }
+        state.names.sort(&state.peers);
+        state.names.changed();
         let mut shown = Shown::default();
         state.transfers.values().for_each(|t| shown.add(t));
         state.transfers.sort();
@@ -421,6 +435,7 @@ impl NodeBuilder {
             codes: Mutex::new(HashMap::new()),
             shutdown,
             writing: RwLock::new(()),
+            saving_peers: Mutex::default(),
             making: Mutex::default(),
             #[cfg(test)]
             apart: Mutex::default(),
@@ -471,6 +486,9 @@ struct Inner {
     /// Held by whoever writes files without holding `st`. Nobody does any
     /// more once this node is shut down.
     writing: RwLock<()>,
+    /// Held while devices are saved, by who may hold `st` as well. Whether that
+    /// failed the last time.
+    saving_peers: Mutex<bool>,
     /// Held while the lists of a send are saved: see [`Node::prepared`].
     making: Mutex<()>,
     /// What tests do [`apart`](Node::apart), when they want to.
@@ -600,7 +618,10 @@ struct State {
     said_over: HashMap<PeerId, u32>,
     sessions: HashMap<PeerId, Vec<Sess>>,
     peers: HashMap<PeerId, PeerEntry>,
-    /// They couldn't be saved the last time.
+    names: Names,
+    /// Who just changed their name, when, and what they said since.
+    renamed: HashMap<PeerId, (Instant, Option<String>)>,
+    /// They changed, or couldn't be saved the last time.
     unsaved_peers: bool,
     /// Devices to connect to, whether something's sent to them or not.
     wanted: HashSet<PeerId>,
@@ -761,6 +782,52 @@ struct Sess {
     used: Instant,
 }
 
+impl Sess {
+    fn is_new(&self, now: Instant) -> bool {
+        now.duration_since(self.since) < WIDEN
+    }
+
+    /// How fast it is now, as far as that's known.
+    fn pace(&self, now: Instant, owes: &Load) -> Option<f64> {
+        let speed = self.speed.lock().unwrap();
+        speed.pace(now, owes.contains_key(&self.id))
+    }
+
+    fn is_poor(&self, now: Instant, best: f64, owes: &Load) -> bool {
+        let speed = self.speed.lock().unwrap();
+        speed.is_poor(now, best, owes.contains_key(&self.id))
+    }
+}
+
+/// The path to do without, if there's a `new` one or too many.
+fn worst(
+    list: &[Sess],
+    new: Option<&LinkInfo>,
+    now: Instant,
+    best: f64,
+    owes: &Load,
+) -> Option<usize> {
+    // The only one of another kind may be there when no relay is.
+    let alone = |s: &Sess| {
+        let kind = Kind::of(&s.info);
+        let all = list.iter().map(|s| &s.info).chain(new);
+        kind != Kind::Relayed && all.filter(|l| Kind::of(l) == kind).count() < 2
+    };
+    let worst = list.iter().enumerate().max_by_key(|(_, s)| {
+        let slow = match s.pace(now, owes) {
+            Some(rate) => (1e12 / rate) as u64,
+            None if s.speed.lock().unwrap().is_benched(now) => u64::MAX,
+            // Nothing is known of it yet, or nothing good.
+            None if s.is_new(now) => 0,
+            None => u64::MAX - 1,
+        };
+        let id = std::cmp::Reverse(s.id);
+        let poor = s.is_poor(now, best, owes);
+        (!alone(s), poor, Kind::of(&s.info), slow, id)
+    });
+    worst.map(|(i, _)| i)
+}
+
 /// Pings sent when the network changes carry this bit plus when the probe
 /// began. The matching Pong proves the path still works: frames that were
 /// already in flight can still arrive after a path went dead.
@@ -774,6 +841,11 @@ const TOLD_PING: u64 = 1 << 62;
 /// waiting, and remembered.
 const MAX_STRANGERS: usize = 64;
 const MAX_STRANGERS_KNOWN: usize = 256;
+/// Of what someone the user knows offered, and what came to nothing before there
+/// was a yes, so many are kept.
+const MAX_WITHDRAWN: usize = if cfg!(test) { 3 } else { 100 };
+/// Who changed their name can do so again after this.
+const RENAME: Duration = Duration::from_secs(5);
 /// Of one device. The oldest are forgotten.
 const MAX_ADDRESSES: usize = 32;
 /// How much the offers of a device that the user knows take while they wait for
@@ -881,9 +953,23 @@ impl State {
                 }
             }
         }
-        let mut out = Vec::new();
+        let (mut out, owes) = (Vec::new(), self.load());
         for (p, _) in busy.into_iter().filter(|(_, moving)| *moving) {
+            let best = self.widen.get(&p).map_or(0.0, |(.., tried)| tried.best);
+            // By now it's known which are the best of those there are.
+            let ours = gets.contains(&p) && !(self.moves(&p, Role::Sender) && me > p);
+            let list = self.sessions.get_mut(&p).filter(|_| ours);
+            if let Some(list) = list.filter(|list| !list.iter().any(|s| s.is_new(now))) {
+                while list.len() > cfg.max_sessions_per_peer {
+                    let Some(i) = worst(list, None, now, best, &owes) else {
+                        break;
+                    };
+                    let _ = list.remove(i).close.send(true);
+                }
+            }
             let has = self.sessions(&p);
+            let poor = |s: &Sess| s.is_poor(now, best, &owes);
+            let poor = has.iter().all(poor);
             let rates = has.iter().filter_map(|s| s.speed.lock().unwrap().rate(now));
             let best = rates.reduce(f64::max).unwrap_or_default();
             let looking = self.widening.contains_key(&p);
@@ -904,7 +990,9 @@ impl State {
                 )
             });
             tried.best = tried.best.max(best);
-            if *at <= now {
+            // Not much comes over any of them any more.
+            let poor = poor && tried.last.is_none_or(|t| now - t >= WIDEN);
+            if *at <= now || poor {
                 // It may have been fast only for a moment, or be limited by now.
                 tried.best = best.max(tried.best / 2.0);
                 *at = now + backoff.next_delay();
@@ -960,39 +1048,48 @@ impl State {
         let known = self.peers.iter().filter(|(_, e)| !e.is_stranger());
         let sending = self.preparing.values().map(|p| p.pending.peer);
         let known = known.map(|(p, _)| *p);
-        let swarms = self.transfers.going().filter_map(|t| t.swarm.as_ref());
-        let others = swarms.flat_map(|s| s.others()).copied();
-        known
-            .chain(by_transfer)
-            .chain(sending)
-            .chain(others)
-            .collect()
+        known.chain(by_transfer).chain(sending).collect()
     }
 
-    /// What to show a device as that calls itself this. Anyone can call
-    /// themselves like someone the user knows: what comes later is marked.
-    fn name_for(&self, peer: &PeerId, name: &str) -> Option<String> {
-        let name = manifest::shown_name(name)?;
-        let is_same = |(p, e): (&PeerId, &PeerEntry)| {
-            let same = e.name.as_deref().map(|n| manifest::same_name(n, &name));
-            (p != peer && same == Some(true)).then_some(*p)
-        };
-        let mut same = self.peers.iter().filter_map(is_same).peekable();
-        let taken = same.peek().is_some() && {
-            let familiar = self.familiar();
-            same.any(|p| familiar.contains(&p))
-        };
-        Some(match taken {
-            true => format!("{name} ({})", &peer.fingerprint()[..4]),
-            false => name,
-        })
+    /// Those, and who passes on what's coming: they may connect, but that's no
+    /// reason to take more from them than from anyone.
+    fn expected(&self) -> HashSet<PeerId> {
+        let swarms = self.transfers.going().filter_map(|t| t.swarm.as_ref());
+        let mut all = self.familiar();
+        all.extend(swarms.flat_map(|s| s.others()));
+        all
+    }
+
+    /// `peer` calls themselves that.
+    fn calls(&mut self, peer: PeerId, name: String) {
+        let e = self.peers.get_mut(&peer).filter(|e| !e.nickname);
+        if let Some(e) = e.filter(|e| e.name.as_ref() != Some(&name)) {
+            e.name = Some(name);
+            self.renamed.insert(peer, (Instant::now(), None));
+            self.peers_changed();
+        }
+    }
+
+    /// The user deals with `peer`, who's no stranger from now on.
+    fn deals_with(&mut self, peer: PeerId) {
+        let e = self.remember(peer);
+        if e.added != Some(true) {
+            e.added = Some(true);
+            self.peers_changed();
+        }
+    }
+
+    /// Something that needn't be saved at once.
+    fn peers_changed(&mut self) {
+        self.unsaved_peers = true;
+        self.names.sort(&self.peers);
     }
 
     /// What's known of a device, or a new entry for it, in place of the
     /// stranger that was gone for the longest time if there are too many.
     fn remember(&mut self, peer: PeerId) -> &mut PeerEntry {
         if !self.peers.contains_key(&peer) && self.peers.len() >= MAX_STRANGERS_KNOWN {
-            let familiar = self.familiar();
+            let familiar = self.expected();
             let strangers = self.peers.iter().filter(|(p, _)| !familiar.contains(p));
             let mut over = (strangers.clone().count() + 1).saturating_sub(MAX_STRANGERS_KNOWN);
             let mut here: HashSet<_> = self.sessions.keys().copied().collect();
@@ -1007,6 +1104,7 @@ impl State {
         }
         self.peers.entry(peer).or_insert_with(|| PeerEntry {
             peer: Some(peer),
+            added: Some(false),
             ..Default::default()
         })
     }
@@ -1017,7 +1115,7 @@ impl State {
         if self.sessions.contains_key(peer) || self.sessions.len() < MAX_STRANGERS {
             return true;
         }
-        let familiar = self.familiar();
+        let familiar = self.expected();
         let strangers = self.sessions.iter().filter(|(p, _)| !familiar.contains(p));
         let strangers: Vec<_> = strangers.collect();
         if familiar.contains(peer) || strangers.len() < MAX_STRANGERS {
@@ -1257,7 +1355,13 @@ impl Node {
 
     /// What to show someone as whom others call that, or who does so themselves.
     pub fn name_for(&self, peer: &PeerId, name: &str) -> Option<String> {
-        self.inner.st.lock().unwrap().name_for(peer, name)
+        let st = self.inner.st.lock().unwrap();
+        st.names.of(peer, st.peers.get(peer), name)
+    }
+
+    /// What someone this device has met is shown as.
+    pub fn shown_name(&self, peer: &PeerId) -> Option<String> {
+        self.inner.st.lock().unwrap().names.shown(peer)
     }
 
     /// Resolve an account handle (our server, ...) to device records.
@@ -1517,8 +1621,7 @@ impl Node {
     pub fn add_peer_record(&self, rec: &PeerRecord) {
         let mut st = self.inner.st.lock().unwrap();
         // Not every record comes signed and checked: a QR code, say.
-        let name = rec.name.as_deref();
-        let name = name.and_then(|name| st.name_for(&rec.peer, name));
+        let name = rec.name.as_deref().and_then(manifest::shown_name);
         let e = st.remember(rec.peer);
         let known = |e: &PeerEntry| {
             // In another order they aren't news.
@@ -1534,7 +1637,7 @@ impl Node {
         e.addresses.splice(0..0, rec.addresses.iter().cloned());
         e.addresses.truncate(MAX_ADDRESSES);
         if before != known(e) {
-            let _ = self.save_peers(&mut st);
+            st.peers_changed();
             drop(st);
             self.emit(Event::PeerUpdated { peer: rec.peer });
         }
@@ -1565,7 +1668,10 @@ impl Node {
     /// Update the user's trust settings for a peer. An error means that they
     /// count, but aren't saved yet.
     pub fn set_peer(&self, peer: PeerId, f: impl FnOnce(&mut PeerEntry)) -> Result<()> {
-        self.change_peer(peer, true, f)
+        self.change_peer(peer, true, |e| {
+            e.added = Some(true);
+            f(e);
+        })
     }
 
     /// If it's not known, only `make` makes an entry for it.
@@ -1668,6 +1774,7 @@ impl Node {
                 e.name = is.name;
             }
             e.nickname = is.nickname;
+            e.added = Some(known);
             e.verified = is.verified;
             (e.auto_accept, e.asks) = (is.auto_accept, is.asks);
             e.dest_dir = is.dest_dir;
@@ -1704,18 +1811,62 @@ impl Node {
 
     /// If that fails, it's tried again from time to time.
     fn save_peers(&self, st: &mut State) -> Result<()> {
-        let v: Vec<_> = st.peers.values().cloned().collect();
-        let saved = self.inner.store.save_peers(&v);
-        let first = !st.unsaved_peers;
+        st.names.sort(&st.peers);
+        let all: Vec<_> = st.peers.values().cloned().collect();
+        let mut fails = self.inner.saving_peers.lock().unwrap();
+        let saved = self.inner.store.save_peers(&all);
+        Self::says_unsaved(&mut fails, &saved);
         st.unsaved_peers = saved.is_err();
         saved.map_err(|e| {
-            if first {
-                tracing::warn!("saving peers: {e}");
-            }
             Error::Other(format!(
                 "That's so for now, but couldn't be saved yet, and would be undone by a restart: {e}"
             ))
         })
+    }
+
+    /// What others say of themselves can come at any rate, and nobody has to wait
+    /// until it's saved.
+    fn note_peers(&self) {
+        let (changed, unsaved) = {
+            let mut st = self.inner.st.lock().unwrap();
+            let over = |_: &PeerId, (at, _): &mut (Instant, Option<String>)| at.elapsed() >= RENAME;
+            let due: Vec<_> = st.renamed.extract_if(over).collect();
+            for (peer, (_, name)) in due {
+                name.into_iter().for_each(|name| st.calls(peer, name));
+            }
+            let changed = st.names.changed();
+            let unsaved = st.unsaved_peers.then(|| {
+                st.unsaved_peers = false;
+                let all: Vec<_> = st.peers.values().cloned().collect();
+                (all, self.inner.saving_peers.lock().unwrap())
+            });
+            (changed, unsaved)
+        };
+        if let Some((all, mut fails)) = unsaved {
+            let saved = waiting(|| self.inner.store.save_peers(&all));
+            Self::says_unsaved(&mut fails, &saved);
+            drop(fails);
+            if saved.is_err() {
+                self.inner.st.lock().unwrap().unsaved_peers = true;
+            }
+        }
+        for peer in changed {
+            self.emit(Event::PeerUpdated { peer });
+            let ids: Vec<_> = {
+                let st = self.inner.st.lock().unwrap();
+                let theirs = st.transfers.values().filter(|t| t.rec.peer == peer);
+                theirs.map(|t| t.rec.id).collect()
+            };
+            ids.iter().for_each(|id| self.emit_update(id));
+        }
+    }
+
+    /// Once, not each time it's tried.
+    fn says_unsaved(fails: &mut bool, saved: &Result<()>) {
+        if let (Err(e), false) = (saved, *fails) {
+            tracing::warn!("saving peers: {e}");
+        }
+        *fails = saved.is_err();
     }
 
     pub fn connected(&self) -> Vec<PeerId> {
@@ -2321,16 +2472,33 @@ impl Node {
             let gets = st.moves(&peer, Role::Receiver);
             let mut all = st.transfers.going().filter(|t| t.rec.peer == peer);
             let least = usize::from(all.any(|t| t.is_unheard()));
+            let owes = st.load();
             let has = st.sessions.get(&peer).map_or(&[][..], |all| all);
             if let Some((_, _, tried)) = st.widen.get_mut(&peer) {
                 let (now, best) = (Instant::now(), tried.best);
-                let poor = |s: &&Sess| s.speed.lock().unwrap().is_poor(now, best);
+                let poor = has.iter().filter(|s| s.is_poor(now, best, &owes)).count();
+                // With that much still to come it's worth to look at all.
+                let pace: f64 = has.iter().filter_map(|s| s.pace(now, &owes)).sum();
+                let coming = st.transfers.going().filter(|t| t.rec.peer == peer);
+                let coming = coming.filter(|t| t.rec.role == Role::Receiver);
+                let left: u64 = coming.map(|t| t.bytes_left()).sum();
+                let long = left as f64 > pace * LONG.as_secs_f64();
                 let room = match full {
-                    true if gets => has.iter().filter(poor).count().max(least),
-                    true => least,
-                    false => max - has.len(),
+                    true if gets => Room::Full {
+                        poor: poor.max(least),
+                        spare: if long {
+                            (2 * max).saturating_sub(has.len())
+                        } else {
+                            0
+                        },
+                    },
+                    true => Room::Full {
+                        poor: least,
+                        spare: 0,
+                    },
+                    false => Room::Free(max - has.len()),
                 };
-                wants = tried.next(wants, room, full);
+                wants = tried.next(wants, room);
             }
             full
         };
@@ -2405,32 +2573,15 @@ impl Node {
             }
             st.next_sess += 1;
             sid = st.next_sess;
-            // Who receives knows which one is the worst, and closes that. If both do,
-            // one of them.
-            let both = st.moves(&remote, Role::Receiver);
-            let theirs = st.moves(&remote, Role::Sender) && (!both || self.peer_id() > remote);
+            // While files are on the move there can be more for a moment: who receives
+            // them sees which are the best, and closes the others.
+            let moves = [Role::Receiver, Role::Sender].map(|role| st.moves(&remote, role));
+            let max = self.inner.cfg.max_sessions_per_peer << usize::from(moves != [false; 2]);
             let best = st.widen.get(&remote).map_or(0.0, |(.., tried)| tried.best);
+            let owes = st.load();
             let list = st.sessions.entry(remote).or_default();
-            if list.len() >= self.inner.cfg.max_sessions_per_peer << usize::from(theirs) {
-                let now = Instant::now();
-                // The only one of another kind may be there when no relay is.
-                let alone = |s: &Sess| {
-                    let kind = Kind::of(&s.info);
-                    let all = list.iter().map(|s| &s.info).chain([&info]);
-                    kind != Kind::Relayed && all.filter(|l| Kind::of(l) == kind).count() < 2
-                };
-                let worst = list.iter().enumerate().max_by_key(|(_, s)| {
-                    let speed = s.speed.lock().unwrap();
-                    let slow = match speed.rate(now) {
-                        Some(rate) => (1e12 / rate) as u64,
-                        None if speed.is_benched(now) => u64::MAX,
-                        None => 0,
-                    };
-                    let poor = speed.is_poor(now, best);
-                    let id = std::cmp::Reverse(s.id);
-                    (!alone(s), poor, Kind::of(&s.info), slow, id)
-                });
-                if let Some(i) = worst.map(|(i, _)| i) {
+            if list.len() >= max {
+                if let Some(i) = worst(list, Some(&info), Instant::now(), best, &owes) {
                     let _ = list.remove(i).close.send(true);
                 }
             }
@@ -2763,7 +2914,7 @@ impl Node {
                 let peer = st.peers.get_mut(&ctx.peer).filter(|p| p.cuts != cuts);
                 if let Some(peer) = peer {
                     peer.cuts = cuts;
-                    let _ = self.save_peers(&mut st);
+                    st.unsaved_peers = true;
                 }
                 st.explain(&ctx.peer, &ctx.feats, |m| match known {
                     false => ctx.ctl.send(m),
@@ -2773,13 +2924,15 @@ impl Node {
                 self.share_with(&mut st, ctx);
                 drop(st);
                 if !known && bits & FEAT_SIGNALS != 0 {
-                    self.inner.signals.heard(ctx.peer, serde_json::Value::Null);
+                    self.inner
+                        .signals
+                        .heard(ctx.peer, serde_json::Value::Null, 0);
                 }
             }
             Msg::Signal { data } => {
                 // One nobody here knows of isn't worth the session.
                 if let Ok(what) = serde_json::from_slice(&data) {
-                    self.inner.signals.heard(ctx.peer, what);
+                    self.inner.signals.heard(ctx.peer, what, data.len());
                 }
             }
             Msg::Ping { n } => {
@@ -2910,14 +3063,35 @@ impl Node {
     fn make_room(&self, st: &mut State, peer: &PeerId, bytes: usize) -> bool {
         let waits = |t: &&Transfer| t.rec.status == Status::AwaitingDecision;
         let theirs = st.transfers.values().filter(|t| t.rec.peer == *peer);
-        let theirs = theirs.filter(waits);
+        let waiting = theirs.clone().filter(waits);
         let familiar = st.familiar();
         if familiar.contains(peer) {
-            let lists = theirs.map(|t| t.signed.bytes.len()).chain([bytes]);
-            let all: usize = lists.map(|bytes| bytes + KEPT_OF_OFFER).sum();
-            return all <= MAX_WAITING_OFFERS;
+            let size = |t: &Transfer| t.signed.bytes.len() + KEPT_OF_OFFER;
+            let mut all = bytes + KEPT_OF_OFFER + waiting.map(size).sum::<usize>();
+            if all > MAX_WAITING_OFFERS {
+                return false;
+            }
+            // They can withdraw it and offer the next one as often as they like.
+            let over = |t: &&Transfer| {
+                let never = t.rec.role == Role::Receiver && t.rec.accepted.is_empty();
+                never && t.rec.status.is_final() && !t.rec.notify_pending
+            };
+            let past = theirs.filter(over);
+            let mut past: Vec<_> = past
+                .map(|t| (t.rec.updated_at, size(t), t.rec.id))
+                .collect();
+            past.sort_unstable_by_key(|(at, ..)| std::cmp::Reverse(*at));
+            let mut kept = 0;
+            past.retain(|(_, size, _)| {
+                (all, kept) = (all + size, kept + 1);
+                all > MAX_WAITING_OFFERS || kept > MAX_WITHDRAWN
+            });
+            past.iter().for_each(|(.., id)| self.forget_offer(st, *id));
+            return true;
         }
-        if theirs.count() >= self.inner.cfg.max_pending_offers_per_peer {
+        let waiting = waiting.count();
+        drop(theirs);
+        if waiting >= self.inner.cfg.max_pending_offers_per_peer {
             return false;
         }
         let offers = st.transfers.values();
@@ -2936,12 +3110,16 @@ impl Node {
                 return false;
             };
             all -= bytes;
-            self.emit(Event::removed(id));
-            if let Err(e) = self.forget(st, &id, true) {
-                tracing::warn!("forgetting transfer {id}: {e}");
-            }
+            self.forget_offer(st, id);
         }
         true
+    }
+
+    fn forget_offer(&self, st: &mut State, id: TransferId) {
+        self.emit(Event::removed(id));
+        if let Err(e) = self.forget(st, &id, true) {
+            tracing::warn!("forgetting transfer {id}: {e}");
+        }
     }
 
     /// Whether a chunk belongs to files that are being received from the
@@ -3058,14 +3236,14 @@ impl Node {
             let p = st.peers.get(peer);
             if p.is_some_and(|p| p.accepts(policy.accept_from_contacts())) {
                 drop(st);
-                return self.accept_inner(id, how).map(|_| true);
+                return self.accept_inner(id, how, false).map(|_| true);
             }
             self.emit_offer(&st, &id);
             return Ok(false);
         };
         let (me, peer) = (self.clone(), *peer);
         tokio::spawn(async move {
-            if trust.takes(&peer).await && me.accept_inner(id, how).is_ok() {
+            if trust.takes(&peer).await && me.accept_inner(id, how, false).is_ok() {
                 return;
             }
             let st = me.inner.st.lock().unwrap();
@@ -3689,7 +3867,7 @@ impl Node {
         let (store, looking) = (self.inner.store.as_ref(), &mut st.looking);
         let waits = st.transfers.going_mut().filter(|t| {
             let waits = t.rec.paused_local && t.rec.paused_reason.is_some();
-            let looks = !t.rec.paused_local && t.folder != Folder::There;
+            let looks = (!t.rec.paused_local || t.resumes) && t.folder != Folder::There;
             t.rec.status == Status::Active && (waits || looks)
         });
         let of = waits.filter_map(|t| {
@@ -3739,6 +3917,7 @@ impl Node {
 
     /// Whether that's there now, and then on with it.
     fn look_again(&self, id: TransferId, what: Missing) {
+        let waits = self.with(&id, |t| t.rec.paused_reason.clone()).flatten();
         let back = match what {
             Missing::Folder => {
                 // If its disk doesn't answer, nobody else asks it meanwhile.
@@ -3786,7 +3965,7 @@ impl Node {
             },
         };
         match back {
-            Ok(true) => _ = self.set_paused(id, false, true),
+            Ok(true) => _ = self.set_paused(id, false, Some(waits)),
             Ok(false) => {}
             Err(why) => {
                 let how = "it goes on by itself once it's the same again. Resume to go on with what's there";
@@ -3836,16 +4015,19 @@ impl Node {
             }
             node.then(("found", id, found), move |node, (_, id, found)| {
                 let store = node.inner.store.as_ref();
-                let how = node.with(&id, |t| (t.rec.peer, t.back(found, store)));
+                let how = node.with(&id, |t| {
+                    let why = t.rec.paused_reason.clone();
+                    (t.rec.peer, why, t.back(found, store))
+                });
                 match how {
-                    Some((peer, Some(Ok(())))) => {
+                    Some((peer, why, Some(Ok(())))) => {
                         node.recheck(Some(id));
                         // Some of it is being read again.
                         node.emit_update(&id);
-                        let _ = node.set_paused(id, false, true);
+                        let _ = node.set_paused(id, false, Some(why));
                         node.go_on(&id, &peer);
                     }
-                    Some((_, Some(Err(why)))) => {
+                    Some((.., Some(Err(why)))) => {
                         node.recheck(Some(id));
                         node.pause_with_reason(id, why);
                     }
@@ -3998,36 +4180,16 @@ impl Node {
     /// The peer's own name, from inside the authenticated session. It never
     /// replaces a nickname the user gave them.
     fn on_profile(&self, ctx: &SessCtx, name: Option<String>) {
-        let changed = {
-            let mut st = self.inner.st.lock().unwrap();
-            let Some(name) = name.and_then(|n| st.name_for(&ctx.peer, &n)) else {
-                return;
-            };
-            match st.peers.get_mut(&ctx.peer) {
-                Some(e) if !e.nickname && e.name.as_deref() != Some(name.as_str()) => {
-                    e.name = Some(name);
-                    let _ = self.save_peers(&mut st);
-                    true
-                }
-                _ => false,
-            }
+        let Some(name) = name.as_deref().and_then(manifest::shown_name) else {
+            return;
         };
-        if changed {
-            self.emit(Event::PeerUpdated { peer: ctx.peer });
-            let ids: Vec<TransferId> = self
-                .inner
-                .st
-                .lock()
-                .unwrap()
-                .transfers
-                .values()
-                .filter(|t| t.rec.peer == ctx.peer)
-                .map(|t| t.rec.id)
-                .collect();
-            for id in ids {
-                self.emit_update(&id);
-            }
+        let mut st = self.inner.st.lock().unwrap();
+        match st.renamed.get_mut(&ctx.peer) {
+            Some((_, later)) => *later = Some(name),
+            None => st.calls(ctx.peer, name),
         }
+        drop(st);
+        self.inner.wake.notify_one();
     }
 
     fn on_file_failed(&self, ctx: &SessCtx, id: TransferId, file: u32, reason: String) {
@@ -4071,7 +4233,8 @@ impl Node {
             }
             if t.local_paused() {
                 // After a pause they ask for all of them again anyway.
-                return t.waits_without(file).then_some(None);
+                let over = t.waits_without(file).then(|| t.rec.paused_reason.clone());
+                return over.map(Err);
             }
             let Some(why) = t.only_unread() else {
                 let control = Control::Resume;
@@ -4081,11 +4244,11 @@ impl Node {
             let lost = t.aside.told_unread().map(|(f, (index, _))| (*f, *index));
             t.rec.lost = lost.collect();
             let new = self.pause_now(st, &id, &why);
-            Some(Some((why, new)))
+            Some(Ok((why, new)))
         });
         match paused.flatten() {
-            Some(Some((why, new))) => self.paused(id, why, new),
-            Some(None) => _ = self.set_paused(id, false, true),
+            Some(Ok((why, new))) => self.paused(id, why, new),
+            Some(Err(over)) => _ = self.set_paused(id, false, Some(over)),
             None => {}
         }
         self.pump_peer(&ctx.peer);
@@ -5118,6 +5281,7 @@ impl Node {
         for (id, hashing) in hashing {
             self.emit(Event::Hashing { id, hashing });
         }
+        self.note_peers();
         let now = Instant::now();
         let mut peers_to_pump = HashSet::new();
         let mut ready = Vec::new();
@@ -5128,9 +5292,6 @@ impl Node {
         let mut keep = Vec::new();
         {
             let mut st = self.inner.st.lock().unwrap();
-            if st.unsaved_peers {
-                let _ = self.save_peers(&mut st);
-            }
             let timeout = self.inner.cfg.request_timeout;
             let st = &mut *st;
             let node_limit = self.inner.policy.limits().download.is_some();
@@ -5483,6 +5644,10 @@ impl Node {
                     .ok_or_else(stopped)?;
             }
             self.inner.store.save_pending_send(&pending)?;
+            // Someone in a group may not even be known by name.
+            if pending.share.is_none() {
+                st.deals_with(pending.peer);
+            }
             let mut prep = Prep::new(pending);
             prep.list(files);
             prep.ahead = ahead;
@@ -5968,10 +6133,11 @@ impl Node {
 
     /// Accept an offer (optionally a subset, optionally into a chosen dir).
     pub fn accept(&self, id: TransferId, opts: AcceptOptions) -> Result<()> {
-        self.accept_inner(id, opts)
+        self.accept_inner(id, opts, true)
     }
 
-    fn accept_inner(&self, id: TransferId, opts: AcceptOptions) -> Result<()> {
+    /// `asked`: by the user, who deals with whoever sends it.
+    fn accept_inner(&self, id: TransferId, opts: AcceptOptions, asked: bool) -> Result<()> {
         let dest = opts.dest_dir.or_else(|| {
             let st = self.inner.st.lock().unwrap();
             let t = st.transfers.get(&self.now(id));
@@ -6023,7 +6189,7 @@ impl Node {
             // asked for; the tick would only catch it up to 500 ms later.
             t.held = self.inner.policy.holding() && !t.rec.allow_metered;
             let held = t.held.then(|| t.pause_why());
-            let peer = t.rec.peer;
+            let (peer, alone) = (t.rec.peer, t.manifest.share.is_none());
             st.send_peer(
                 &peer,
                 Msg::OfferReply {
@@ -6033,6 +6199,9 @@ impl Node {
             );
             if let Some(why) = held {
                 st.send_pause(&peer, id, why);
+            }
+            if alone && asked {
+                st.deals_with(peer);
             }
             (id, peer, unused)
         };
@@ -6407,18 +6576,18 @@ impl Node {
     }
 
     pub fn pause(&self, id: TransferId) -> Result<()> {
-        self.set_paused(id, true, false)
+        self.set_paused(id, true, None)
     }
 
     pub fn resume(&self, id: TransferId) -> Result<()> {
-        self.set_paused(id, false, false)
+        self.set_paused(id, false, None)
     }
 
-    /// `over`: only if it's still for the reason given, which is over.
-    fn set_paused(&self, id: TransferId, paused: bool, over: bool) -> Result<()> {
+    /// `over`: only if it's still for this reason, which is over.
+    fn set_paused(&self, id: TransferId, paused: bool, over: Option<Option<String>>) -> Result<()> {
         let again = match paused {
             true => self.pause_prep(&id),
-            false => self.prepare_again(&id, Some(!over)),
+            false => self.prepare_again(&id, Some(over.is_none())),
         };
         if again {
             return Ok(());
@@ -6430,8 +6599,10 @@ impl Node {
             if t.rec.status.is_terminal() {
                 return Err(Error::Other("This transfer has already finished.".into()));
             }
-            if over {
-                if t.rec.paused_reason.is_none() {
+            if let Some(why) = &over {
+                // By now there may be another, which somebody else takes care of.
+                let waits = t.rec.paused_reason.is_some() && t.rec.paused_reason == *why;
+                if !waits && !t.resumes || t.folder != Folder::There {
                     return Ok(());
                 }
                 t.away.clear();
@@ -6449,7 +6620,7 @@ impl Node {
                 t.away.retain(|_, without| *without);
                 t.aside.told.clear();
             }
-            if !paused && !over {
+            if !paused && over.is_none() {
                 // The user knows what isn't there, and wants the rest.
                 t.away.values_mut().for_each(|without| *without = true);
                 t.rec.went_on = false;
@@ -6462,8 +6633,7 @@ impl Node {
                 (Folder::There, _) => t.tried = false,
                 // It isn't known yet whether that's possible.
                 (folder, false) => {
-                    let away = Some(t.is_away());
-                    let knows = t.rec.paused_reason == away;
+                    let knows = t.rec.paused_reason == Some(t.is_away());
                     let knows = knows && *folder == Folder::Unknown(t.is_away());
                     t.folder = if knows || *folder == Folder::Without {
                         Folder::Without
@@ -6471,9 +6641,8 @@ impl Node {
                         Folder::Unknown(t.is_away())
                     };
                     t.anyway |= std::mem::take(&mut t.told_unread);
-                    t.rec.paused_reason = away;
+                    t.resumes = true;
                     drop(st);
-                    self.emit_update(&id);
                     self.look_for(id);
                     return Ok(());
                 }
@@ -6481,6 +6650,7 @@ impl Node {
                 (Folder::Unknown(_) | Folder::New, true) => {}
             }
             let was = t.local_paused();
+            t.resumes = false;
             t.rec.paused_local = paused;
             t.rec.paused_reason = None;
             t.pause_reassert = Some(Instant::now() + self.inner.cfg.keepalive);
@@ -6541,6 +6711,7 @@ impl Node {
             return None;
         }
         let was = t.local_paused();
+        t.resumes = false;
         t.rec.paused_local = true;
         t.rec.paused_reason = Some(reason.into());
         t.pause_reassert = Some(Instant::now() + self.inner.cfg.keepalive);
@@ -7322,7 +7493,7 @@ impl Node {
             as_of: events::now(),
             role: t.rec.role,
             peer: t.rec.peer,
-            peer_name: peer.and_then(|p| p.name.clone()),
+            peer_name: st.names.shown(&t.rec.peer),
             peer_fingerprint: t.rec.peer.fingerprint(),
             peer_verified: peer.is_some_and(|p| p.verified),
             sas: PeerId::sas(&self.peer_id(), &t.rec.peer),
@@ -7368,7 +7539,7 @@ impl Node {
             as_of: events::now(),
             role: Role::Sender,
             peer: peer_id,
-            peer_name: peer.and_then(|p| p.name.clone()),
+            peer_name: st.names.shown(&peer_id),
             peer_fingerprint: peer_id.fingerprint(),
             peer_verified: peer.is_some_and(|p| p.verified),
             sas: PeerId::sas(&self.peer_id(), &peer_id),
@@ -7573,6 +7744,9 @@ impl Feats {
 const WIDEN: Duration = Duration::from_secs(5);
 /// How much later the second of the two devices first tries.
 const WIDEN_SECOND: Duration = Duration::from_secs(4);
+/// If it takes longer than this until everything is here, there may be more paths
+/// than usual for a moment, to see which are the best.
+const LONG: Duration = Duration::from_secs(30);
 /// How long a new connection is waited for to carry their first word, before
 /// others are tried as well.
 const FIRST_WORD: Duration = Duration::from_secs(3);
@@ -7896,6 +8070,9 @@ struct Transfer {
     /// Receiver: what was wrong with it wasn't cured by looking at what's there
     /// and opening it again.
     tried: bool,
+    /// Receiver: its user wants to go on, and it's being looked at whether that's
+    /// possible.
+    resumes: bool,
     /// Receiver: for those who write what came of it.
     staging: Arc<Staging>,
     /// Receiver: chunks are being copied from identical ones.
@@ -8137,6 +8314,34 @@ fn not_its_list() -> Error {
     Error::Integrity("the list of chunks isn't the one that was signed".into())
 }
 
+/// What to say to ask each path for these chunks.
+fn requests(id: TransferId, asks: &[Vec<(u32, u64)>]) -> Vec<(usize, Msg)> {
+    let mut out = Vec::new();
+    for (si, chunks) in asks.iter().enumerate() {
+        for batch in chunks.chunks(8) {
+            // In this order, which is that on the other one's disk.
+            let mut by_file: Vec<(u32, Vec<ChunkRange>)> = Vec::new();
+            for &(f, idx) in batch {
+                if by_file.last().is_none_or(|(last, _)| *last != f) {
+                    by_file.push((f, Vec::new()));
+                }
+                let ranges = &mut by_file.last_mut().unwrap().1;
+                match ranges.last_mut() {
+                    Some(r) if r.start + r.count as u64 == idx => r.count += 1,
+                    _ => ranges.push(ChunkRange {
+                        start: idx,
+                        count: 1,
+                    }),
+                }
+            }
+            for (file, ranges) in by_file {
+                out.push((si, Msg::Request { id, file, ranges }));
+            }
+        }
+    }
+    out
+}
+
 /// Whether that can be read: a folder too, as far as that is known without
 /// reading all of it.
 fn reads(path: &Path) -> std::io::Result<()> {
@@ -8255,6 +8460,7 @@ impl Transfer {
             cut: Vec::new(),
             save_at: None,
             tried: false,
+            resumes: false,
             staging,
             copying: false,
             stale: false,
@@ -8546,18 +8752,21 @@ impl Transfer {
     /// for a reason, or nothing if it has to be looked at again.
     fn back(&mut self, found: Found, store: &dyn StateStore) -> Option<Result<(), String>> {
         let waits = self.rec.paused_local;
-        if self.rec.status != Status::Active || waits && self.rec.paused_reason.is_none() {
+        let pauses = waits && self.rec.paused_reason.is_none() && !self.resumes;
+        if self.rec.status != Status::Active || pauses {
             return None;
         }
         if self.is_busy() || self.folder == Folder::There {
             return None;
         }
         let (gone, away) = (self.is_gone(&found), self.is_away());
-        let waits_for_it = self.rec.paused_reason.as_ref() == Some(&away);
+        let told = self.rec.paused_reason.as_ref() == Some(&away);
+        let waits_for_it = told || self.resumes;
         let without = self.folder == Folder::Without;
         if gone && !without {
             self.folder = Folder::Unknown(away.clone());
-            return (!waits || !waits_for_it).then_some(Err(away));
+            self.resumes = false;
+            return (!waits || !told).then_some(Err(away));
         }
         if let Folder::Unknown(why) = &self.folder {
             // Only its user can say whether that's over.
@@ -9085,9 +9294,15 @@ impl Transfer {
         let ahead = coming.clone().map(|c| c.len).sum();
         let (count, ahead) = (coming.count(), most.saturating_sub(ahead));
         let budget = MAX_INFLIGHT.max(cfg.max_inflight).saturating_sub(count);
+        let mut asks: Vec<Vec<(u32, u64)>> = vec![Vec::new(); lanes.len()];
         // Not for every one that arrives: the next few make room too.
         if count > 0 && (ahead < most / 8 || budget < MAX_INFLIGHT / 8) {
-            return out;
+            // Unless there's a path with nothing to do, and all of it was asked of
+            // others: they may have become slow.
+            if lanes.iter().any(|l| l.chunks == 0) && byte_budget != Some(0) {
+                self.rescue(cfg, now, lanes, &mut asks);
+            }
+            return requests(id, &asks);
         }
         // Hashes already on their way: an identical chunk waits for that one
         // and is then copied locally (dedup) instead of fetched twice.
@@ -9224,7 +9439,6 @@ impl Transfer {
             }
         };
         self.open = Some(order);
-        let mut asks: Vec<Vec<(u32, u64)>> = vec![Vec::new(); lanes.len()];
         let all_asked = wanted.is_empty() && next.is_none();
         let listed = self.hash_inflight.is_empty() && self.seek.is_empty();
         if let Some(s) = self.swarm.as_mut().filter(|_| all_asked && listed) {
@@ -9241,25 +9455,9 @@ impl Transfer {
             self.ask(cfg, now, &mut lanes[si], (f, idx), len);
             asks[si].push((f, idx));
         }
-        // Nothing left to ask for: idle paths take over what a slower one
-        // would be last with.
-        if all_asked && lanes.len() > 1 {
-            let mut late: Vec<_> = self
-                .inflight
-                .iter()
-                .map(|(&key, c)| (key, c.sess, c.len, now.duration_since(c.at)))
-                .collect();
-            late.sort_unstable_by_key(|&(key, ..)| key);
-            for (key, sess, len, asked) in late {
-                let Some(on) = lanes.iter().position(|l| l.sess == sess) else {
-                    continue;
-                };
-                if let Some(si) = paths::rescuer(lanes, on, len, asked) {
-                    lanes[on].remove(len);
-                    self.ask(cfg, now, &mut lanes[si], key, len);
-                    asks[si].push(key);
-                }
-            }
+        // Nothing left to ask for.
+        if all_asked {
+            self.rescue(cfg, now, lanes, &mut asks);
         }
         if all_asked && shared.is_some() {
             for (key, len) in self.late(lanes, of, now) {
@@ -9271,29 +9469,36 @@ impl Transfer {
                 asks[si].push(key);
             }
         }
-        for (si, chunks) in asks.iter().enumerate() {
-            for batch in chunks.chunks(8) {
-                // In this order, which is that on the other one's disk.
-                let mut by_file: Vec<(u32, Vec<ChunkRange>)> = Vec::new();
-                for &(f, idx) in batch {
-                    if by_file.last().is_none_or(|(last, _)| *last != f) {
-                        by_file.push((f, Vec::new()));
-                    }
-                    let ranges = &mut by_file.last_mut().unwrap().1;
-                    match ranges.last_mut() {
-                        Some(r) if r.start + r.count as u64 == idx => r.count += 1,
-                        _ => ranges.push(ChunkRange {
-                            start: idx,
-                            count: 1,
-                        }),
-                    }
-                }
-                for (file, ranges) in by_file {
-                    out.push((si, Msg::Request { id, file, ranges }));
-                }
+        out.extend(requests(id, &asks));
+        out
+    }
+
+    /// Paths with nothing to do take over what a slower one would be last with.
+    fn rescue(
+        &mut self,
+        cfg: &NodeConfig,
+        now: Instant,
+        lanes: &mut [Lane],
+        asks: &mut [Vec<(u32, u64)>],
+    ) {
+        if lanes.len() < 2 {
+            return;
+        }
+        let late = self.inflight.iter();
+        let mut late: Vec<_> = late
+            .map(|(&key, c)| (key, c.sess, c.len, (now.duration_since(c.at), c.due < now)))
+            .collect();
+        late.sort_unstable_by_key(|&(key, ..)| key);
+        for (key, sess, len, asked) in late {
+            let Some(on) = lanes.iter().position(|l| l.sess == sess) else {
+                continue;
+            };
+            if let Some(si) = paths::rescuer(lanes, on, len, asked) {
+                lanes[on].remove(len);
+                self.ask(cfg, now, &mut lanes[si], key, len);
+                asks[si].push(key);
             }
         }
-        out
     }
 
     /// How far looking for what to ask the sender for got, or one of the others.
@@ -10202,6 +10407,12 @@ impl Transfer {
             .iter()
             .copied()
             .filter(|f| !self.rec.failed.contains_key(f))
+    }
+
+    /// How much of what the user wants is still to come.
+    fn bytes_left(&self) -> u64 {
+        let left = |f: usize| self.manifest.files[f].size - self.file_bytes_done(f);
+        self.counted_files().map(|f| left(f as usize)).sum()
     }
 
     fn bytes_done(&self) -> u64 {

@@ -1327,7 +1327,7 @@ mod tests {
         me.node.set_peer(ann, known).unwrap();
         // They only ever met Work, one of them without the user knowing.
         work.set_peer(bob, |p| p.verified = true).unwrap();
-        work.set_peer(zoe, |p| p.last_seen = 1).unwrap();
+        work.set_peer(zoe, |p| p.added = Some(false)).unwrap();
         for _ in 0..2 {
             let default = json!({ "slug": "work" });
             let default = me.backend.call_ext("identities.set_default", default);

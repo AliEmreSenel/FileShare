@@ -378,7 +378,8 @@ mod tests {
         assert_eq!(count().await, 0);
         assert_eq!(node.transfers().len(), 1);
         // Of a stranger's the user hears nothing.
-        node.set_peer(me.peer_id(), |p| p.verified = false).unwrap();
+        let stranger = |p: &mut PeerEntry| (p.verified, p.added) = (false, Some(false));
+        node.set_peer(me.peer_id(), stranger).unwrap();
         assert!(deposit(&sender, &mine, &cfg, &mut Sent::new()).await);
         assert_eq!(count().await, 1);
         fetch(&node, there, &small, &mut held).await;

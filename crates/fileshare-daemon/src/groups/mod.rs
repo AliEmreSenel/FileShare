@@ -30,13 +30,18 @@ use tokio::{sync::watch, time::Instant};
 
 /// What changes at once is said at once.
 const SOON: Duration = Duration::from_millis(200);
-/// When to say again what someone who's there hasn't said they've heard.
+/// When to say again what someone who's there hasn't said they've heard: after so
+/// long, then twice as long, and so on. Their FileShare may be too old for it.
 const AGAIN: Duration = Duration::from_secs(60);
+const SELDOM: Duration = Duration::from_secs(3600);
 /// So much may someone change at once, and one more each time this has gone by:
 /// it's saved, and others are told. What isn't heard is said [`AGAIN`].
 const CHANGES: (u32, Duration) = (30, Duration::from_secs(2));
 /// The same for those the user doesn't know and isn't in a group with.
 const FEW: (u32, Duration) = (5, AGAIN);
+
+/// What someone was told, and after how long they'll be told again, at when.
+type Told = (Vec<Note>, Duration, Instant);
 
 pub struct Groups {
     at: PathBuf,
@@ -44,7 +49,7 @@ pub struct Groups {
     /// Those of the user's identities that run.
     nodes: Mutex<HashMap<PeerId, Node>>,
     /// What was said lately, and wasn't heard as far as is known.
-    said: Mutex<HashMap<(PeerId, PeerId), (Vec<Note>, Instant)>>,
+    said: Mutex<HashMap<(PeerId, PeerId), Told>>,
     /// Who changed something lately, as someone known or not, and when that's
     /// forgotten.
     changed: Mutex<HashMap<(PeerId, bool), Instant>>,
@@ -171,13 +176,16 @@ impl Groups {
         said.retain(|(as_me, to), _| *as_me != me || all.contains_key(to));
         let mut again = None;
         for (to, notes) in all.into_iter().filter(|(to, _)| node.is_connected(to)) {
-            let was = said.get(&(me, to)).filter(|(what, _)| *what == notes);
-            let at = was.map(|(_, at)| *at + AGAIN).filter(|at| *at > now);
-            let at = at.unwrap_or_else(|| {
-                notes.iter().for_each(|n| Self::tell(node, to, n.clone()));
-                said.insert((me, to), (notes, now));
-                now + AGAIN
-            });
+            let was = said.get(&(me, to)).filter(|(what, ..)| *what == notes);
+            let at = match was {
+                Some((_, _, at)) if *at > now => *at,
+                was => {
+                    let pause = was.map_or(AGAIN, |(_, pause, _)| (*pause * 2).min(SELDOM));
+                    notes.iter().for_each(|n| Self::tell(node, to, n.clone()));
+                    said.insert((me, to), (notes, pause, now + pause));
+                    now + pause
+                }
+            };
             again = Some(again.map_or(at, |a: Instant| a.min(at)));
         }
         again
@@ -225,8 +233,8 @@ impl Groups {
 
     fn list(&self) -> Vec<Group> {
         let book = self.book.lock().unwrap();
-        let node = self.nodes.lock().unwrap().values().next().cloned();
-        let called = |to: &str, calls: &str| match (to.parse(), &node) {
+        let nodes = self.nodes.lock().unwrap().clone();
+        let called = |to: &str, calls: &str| match (to.parse(), nodes.values().next()) {
             (Ok(peer), Some(node)) => node.name_for(&peer, calls),
             _ => Some(calls.to_string()),
         };
@@ -235,6 +243,7 @@ impl Groups {
             to,
             shares,
             unheard,
+            new: false,
         };
         // Only if more than one of the user's identities is in it they're told
         // apart.
@@ -262,15 +271,22 @@ impl Groups {
             None => !self.is_blocked(&g.owner),
             yes => yes == Some(true),
         });
-        let theirs = theirs.map(|g| Group {
-            to: to(&g.id, &g.me),
-            name: g.name.clone(),
-            me: g.me,
-            owner: Some(person(g.owner.to_string(), &None, Some(true), false)),
-            asks: g.yes.is_none(),
-            people: (g.people.iter().filter(|p| p.0 != g.me))
-                .map(|(p, calls)| person(p.to_string(), calls, Some(true), false))
-                .collect(),
+        let theirs = theirs.map(|g| {
+            let calls = nodes.get(&g.me).and_then(|n| n.shown_name(&g.owner));
+            let people = g.people.iter().filter(|p| p.0 != g.me);
+            Group {
+                to: to(&g.id, &g.me),
+                name: g.name.clone(),
+                me: g.me,
+                owner: Some(person(g.owner.to_string(), &calls, Some(true), false)),
+                asks: g.yes.is_none(),
+                people: people
+                    .map(|(p, calls)| GroupPerson {
+                        new: g.is_new(p),
+                        ..person(p.to_string(), calls, Some(true), false)
+                    })
+                    .collect(),
+            }
         });
         own.chain(theirs).collect()
     }
@@ -279,10 +295,38 @@ impl Groups {
     /// away, or doesn't want it, holds up nobody. Whoever's blocked isn't sent
     /// it, and the others don't take them for one of them.
     async fn send(&self, p: SendParams) -> Result<Vec<Sent>> {
-        let all = self.list().into_iter().find(|g| g.to == p.to && !g.asks);
-        let g = all.ok_or_else(|| IpcError::NotFound("There's no such group.".into()))?;
+        // It may be there for several of the user's identities by now.
+        let is = |g: &Group| {
+            let rest = g.to.strip_prefix(&p.to).filter(|_| !g.asks);
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        let mut all = self.list().into_iter().filter(is);
+        let g = match (all.next(), all.next()) {
+            (Some(g), None) => g,
+            (Some(_), _) => return Err(wrong("Several of your identities are in this group.")),
+            (None, _) => return Err(IpcError::NotFound("There's no such group.".into())),
+        };
+        drop(all);
+        let id = g.to.trim_start_matches(Group::SCHEME).split('/').next();
+        let id = id.and_then(|id| id.parse().ok());
+        let new = id.map(|id| self.change(|book| book.newcomers(id, g.me)));
+        let new = new.transpose()?.unwrap_or_default();
+        let maker = g.owner.as_ref().and_then(|p| p.name.clone());
         let mut people: Vec<_> = g.owner.into_iter().chain(g.people).collect();
         people.retain(|p| !p.to.parse().is_ok_and(|p| self.is_blocked(&p)));
+        // Who made it can let in anyone, and this would be the first they get.
+        let new = people
+            .iter()
+            .filter(|p| p.to.parse().is_ok_and(|p| new.contains(&p)));
+        let new: Vec<_> = new.map(|p| p.name.as_deref().unwrap_or(&p.to)).collect();
+        if !new.is_empty() {
+            return Err(wrong(&format!(
+                "Nothing was sent yet: {} added {} to {}. Send it again if they may have it too.",
+                maker.as_deref().unwrap_or("someone"),
+                new.join(", "),
+                g.name
+            )));
+        }
         let shares = people.iter().filter(|p| p.shares == Some(true));
         let share = Share {
             id: TransferId::random(),
@@ -336,6 +380,12 @@ struct Change {
 struct Answer {
     group: String,
     yes: bool,
+}
+
+#[derive(Deserialize)]
+struct Seen {
+    group: String,
+    people: Vec<PeerId>,
 }
 
 #[derive(Deserialize)]
@@ -406,6 +456,11 @@ impl MethodHandler for Groups {
                 let Answer { group, yes } = params(p)?;
                 let (id, me) = id(&group)?;
                 self.change(|book| book.answer(id, me, yes, now))?;
+            }
+            "groups.seen" => {
+                let Seen { group, people } = params(p)?;
+                let (id, me) = id(&group)?;
+                self.change(|book| book.seen(id, me, &people))?;
             }
             "groups.leave" => {
                 let (id, me) = id(&params::<Leave>(p)?.group)?;

@@ -215,6 +215,47 @@ async fn a_group_is_asked_agrees_and_shares() {
         .await;
 }
 
+/// Someone in a group is told who was let in after them, before anything goes
+/// to them.
+#[tokio::test(flavor = "multi_thread")]
+async fn who_was_let_in_later_gets_nothing_unnoticed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = a_server().await;
+    let start = |name| Device::start(tmp.path(), name, &server);
+    let (ann, bob, eve) = tokio::join!(start("ann"), start("bob"), start("eve"));
+    let with = json!({ "name": "Trip", "people": [bob.id.to_string()] });
+    let made = ann.call("create", with).await["to"].clone();
+    bob.answers(&bob.is_asked().await, true).await;
+    let agreed = [("bob", Some(true))];
+    ann.until("answered", |g| who(g.unwrap()) == agreed).await;
+
+    let with = json!({ "group": made, "add": [eve.id.to_string()] });
+    ann.call("change", with).await;
+    eve.answers(&eve.is_asked().await, true).await;
+    let there = |g: Option<&Group>| who(g.unwrap()) == [("eve", Some(true))];
+    let g = bob.until("told", there).await.unwrap();
+    assert!(g.people[0].new);
+    let of_eve = |g: Option<&Group>| who(g.unwrap()) == [("bob", Some(true))];
+    let g = eve.until("told", of_eve).await.unwrap();
+    assert!(!g.people[0].new, "bob was there before eve");
+
+    let file = tmp.path().join("film");
+    std::fs::write(&file, "film").unwrap();
+    let send = || SendParams {
+        to: made.as_str().unwrap().into(),
+        paths: vec![file.clone()],
+        ..Default::default()
+    };
+    let no = Group::send(&*bob.is.backend, send()).await.unwrap_err();
+    let no = no.to_string();
+    assert!(no.contains("Nothing was sent yet"), "{no}");
+    assert!(no.contains("ann") && no.contains("eve"), "{no}");
+    assert!(bob.is.node.transfers().is_empty());
+    let sent = Group::send(&*bob.is.backend, send()).await.unwrap();
+    assert_eq!(sent.len(), 2, "eve and ann");
+    assert!(!bob.only_group().await.unwrap().people[0].new);
+}
+
 /// Who's blocked is left out: by who sends, and by those who'd pass things on.
 #[tokio::test(flavor = "multi_thread")]
 async fn who_is_blocked_is_left_out() {

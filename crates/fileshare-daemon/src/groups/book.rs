@@ -101,6 +101,8 @@ pub(super) struct Theirs {
     /// isn't asked the same twice.
     pub yes: Option<bool>,
     heard: u64,
+    /// Who was in it when the user joined, or was last told who's new.
+    seen: Vec<PeerId>,
     /// When the user, or whoever asked them, last said something.
     at: u64,
 }
@@ -172,6 +174,19 @@ impl Own {
 }
 
 impl Theirs {
+    /// Whether the user is in it, and doesn't know that this one is.
+    pub fn is_new(&self, who: &PeerId) -> bool {
+        self.yes == Some(true) && !self.seen.contains(who)
+    }
+
+    fn newcomers(&mut self) -> Vec<PeerId> {
+        let all = self.people.iter().map(|(who, _)| *who);
+        let all = all.filter(|who| *who != self.me).collect();
+        let seen = std::mem::replace(&mut self.seen, all);
+        let new = self.seen.iter().filter(|who| !seen.contains(who));
+        new.copied().collect()
+    }
+
     fn said(&self) -> Note {
         Note::Said {
             id: self.id,
@@ -240,6 +255,7 @@ impl Book {
                             n: 0,
                             yes: None,
                             heard: 0,
+                            seen: Vec::new(),
                             at: now,
                         });
                         self.theirs.len() - 1
@@ -448,6 +464,24 @@ impl Book {
         let g = self.theirs.iter_mut().find(theirs);
         if let Some(g) = g.filter(|g| g.yes != Some(yes)) {
             (g.yes, g.n, g.at) = (Some(yes), g.n + 1, now);
+            g.newcomers();
+        }
+    }
+
+    /// Who's in someone else's group without its user knowing. Now they do.
+    pub fn newcomers(&mut self, id: TransferId, me: PeerId) -> Vec<PeerId> {
+        let mut theirs = self.theirs.iter_mut();
+        let g = theirs.find(|g| g.id == id && g.me == me);
+        g.map_or(Vec::new(), Theirs::newcomers)
+    }
+
+    /// The user was told that these are in it.
+    pub fn seen(&mut self, id: TransferId, me: Option<PeerId>, who: &[PeerId]) {
+        let theirs = |g: &&mut Theirs| g.id == id && me.is_none_or(|me| me == g.me);
+        for g in self.theirs.iter_mut().filter(theirs) {
+            let people = g.people.iter().map(|(p, _)| *p);
+            let there = |p: &PeerId| who.contains(p) || g.seen.contains(p);
+            g.seen = people.filter(there).collect();
         }
     }
 
@@ -687,6 +721,38 @@ mod tests {
         user.answer(G, Some(key(2)), true, 0);
         let said = |i| user.theirs.iter().find(|g| g.me == key(i)).unwrap().yes;
         assert_eq!((said(1), said(2)), (Some(false), Some(true)));
+    }
+
+    /// Whoever's let in later isn't sent anything before the user was told.
+    #[test]
+    fn who_comes_later_is_new() {
+        let key = |n: usize| Identity::from_seed([n as u8; 32]).peer_id();
+        let (me, mut book, mut seq) = (key(0), Book::default(), 0);
+        let mut is = |book: &mut Book, people: &[usize]| {
+            seq += 1;
+            let people = people.iter().map(|i| (key(*i), None)).collect();
+            let is = Note::Is {
+                id: G,
+                name: "G".into(),
+                seq,
+                people,
+                asked: 1,
+                heard: 0,
+                yes: None,
+            };
+            book.hear(me, key(9), is, true, 0);
+        };
+        is(&mut book, &[1]);
+        book.answer(G, None, true, 0);
+        is(&mut book, &[0, 1]);
+        assert_eq!(book.newcomers(G, me), []);
+        is(&mut book, &[0, 1, 2]);
+        assert_eq!(book.newcomers(G, me), [key(2)]);
+        assert_eq!(book.newcomers(G, me), []);
+        is(&mut book, &[0, 3, 1]);
+        assert_eq!(book.newcomers(G, me), [key(3)]);
+        is(&mut book, &[0, 1, 2]);
+        assert_eq!(book.newcomers(G, me), [key(2)]);
     }
 
     #[test]

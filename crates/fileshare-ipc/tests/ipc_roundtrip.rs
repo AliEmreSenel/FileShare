@@ -131,6 +131,52 @@ async fn serve_node(
     (client, shut_tx, srv_handle, endpoint)
 }
 
+/// Anyone can make a link that says it's someone. Only what the user's own
+/// camera saw verifies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_verifies_nobody() {
+    let (net, disc) = (MemNetwork::new(), MemDiscovery::default());
+    let dir = |_| tempfile::tempdir().unwrap();
+    let dirs = [0; 5].map(dir);
+    let (a, _s, _h, _e) = spawn_node_with_ipc(&net, &disc, "Ann", dirs[0].path()).await;
+    let mut others = Vec::new();
+    for (name, dir) in ["Bob", "Eve", "Zoe", "Mia"].iter().zip(&dirs[1..]) {
+        others.push(spawn_node_with_ipc(&net, &disc, name, dir.path()).await);
+    }
+    let mut cards = Vec::new();
+    for (b, ..) in &others {
+        cards.push((
+            b.status().await.unwrap().peer_id,
+            b.qr_mine().await.unwrap(),
+        ));
+    }
+    let entry = |peer| {
+        let a = &a;
+        async move {
+            let all = a.peers_list().await.unwrap();
+            let it = all.into_iter().find(|p| p.peer == Some(peer));
+            it.expect("a contact")
+        }
+    };
+    let file = dirs[0].path().join("note");
+    std::fs::write(&file, "note").unwrap();
+
+    let link = |uri: &str| serde_json::json!({ "uri": uri });
+    a.call_ext("link.open", link(&cards[0].1)).await.unwrap();
+    assert_eq!(a.code_pair(cards[1].1.clone()).await.unwrap(), cards[1].0);
+    let to = cards[2].1.clone();
+    a.send(to, vec![file], None).await.unwrap();
+    for (peer, _) in &cards[..3] {
+        let p = entry(*peer).await;
+        assert!(!p.verified && !p.is_stranger(), "{p:?}");
+    }
+    a.qr_import(cards[3].1.clone()).await.unwrap();
+    assert!(entry(cards[3].0).await.verified);
+    // Nor does one take it back.
+    a.call_ext("link.open", link(&cards[3].1)).await.unwrap();
+    assert!(entry(cards[3].0).await.verified);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn full_transfer_and_methods_over_ipc() {
     let net = MemNetwork::new();

@@ -4,11 +4,12 @@ use super::{sent_name, Names, MAX_PATH_BYTES};
 use crate::{
     cdc,
     drives::{self, Drives},
+    engine::fsio::as_it_waits,
     Error, Result, PROTOCOL_VERSION_CDC, PROTOCOL_VERSION_CUTS,
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     path::{Path, PathBuf},
     sync::Arc,
@@ -178,6 +179,8 @@ struct Folder {
     rel: String,
     disk: Option<u64>,
     left: std::vec::IntoIter<(OsString, bool)>,
+    /// Of files that come next.
+    sizes: HashMap<PathBuf, u64>,
     names: Names,
     passed: Passed,
 }
@@ -202,6 +205,7 @@ impl Folder {
             path,
             rel,
             left: left.into_iter(),
+            sizes: HashMap::new(),
             names: Names::new(),
             passed,
         })
@@ -322,7 +326,7 @@ impl Sources {
         let (mut list, mut chunks) = (0, 0u64);
         let mut found = Found::default();
         while let Some((file, place)) = self.find()? {
-            let size = std::fs::metadata(&file.path).map_or(0, |m| m.len());
+            let size = self.size(&file.path);
             list += listed(&file.rel);
             let some = [PROTOCOL_VERSION_CDC, PROTOCOL_VERSION_CUTS].map(|v| cdc::most(v, 0, size));
             chunks = chunks.saturating_add(some[0].max(some[1]));
@@ -334,6 +338,25 @@ impl Sources {
             found.files.push((file, size));
         }
         Ok(found)
+    }
+
+    /// How large this one is, that was just found. On a network drive it takes
+    /// hardly longer to ask about those next to it as well.
+    fn size(&mut self, file: &Path) -> u64 {
+        let ask = |file: &PathBuf| std::fs::metadata(file).map_or(0, |m| m.len());
+        let within = self.open.last_mut();
+        let Some(dir) = within.filter(|dir| file.parent() == Some(&*dir.path)) else {
+            return ask(&file.into());
+        };
+        if let Some(size) = dir.sizes.remove(file) {
+            return size;
+        }
+        let next = dir.left.as_slice().iter().filter(|(_, dir)| !dir);
+        let next = next.take(1023).map(|(name, _)| dir.path.join(name));
+        let all: Vec<_> = [file.into()].into_iter().chain(next).collect();
+        let sizes = as_it_waits(&all, ask);
+        dir.sizes.extend(all.into_iter().zip(sizes));
+        dir.sizes.remove(file).unwrap_or(0)
     }
 
     fn file(&self, path: PathBuf, rel: String) -> (SourceFile, Place) {

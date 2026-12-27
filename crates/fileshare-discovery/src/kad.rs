@@ -300,10 +300,10 @@ async fn run_swarm_task(
 
     loop {
         let next = pending_gets.values().map(|get| get.until).min();
-        let next = next.unwrap_or_else(|| Instant::now() + LOOK_FOR);
+        let until = tokio::time::sleep_until(next.unwrap_or_else(Instant::now));
         tokio::select! {
             _ = shutdown_rx.changed() => break,
-            _ = tokio::time::sleep_until(next) => {
+            _ = until, if next.is_some() => {
                 let now = Instant::now();
                 for (id, get) in pending_gets.extract_if(|_, get| get.until <= now) {
                     if let Some(mut query) = swarm.behaviour_mut().kad.query_mut(&id) {

@@ -134,20 +134,23 @@ async fn up(around: Around) -> Result<(), Box<dyn std::error::Error + Send + Syn
 
 /// Offers, results and what waits, for the page to show as notifications.
 fn tell_user(app: &App, news: &mut notify::News, event: &Event) {
+    let mut note = None;
     match event {
         Event::OfferReceived { transfer } => {
-            news.of(transfer);
-            if app.should_notify_offer() {
+            if news.offered(transfer) && app.should_notify_offer() {
                 tell_host(transfer.id, notify::offer_text(transfer));
             }
         }
-        Event::TransferUpdated { transfer } => {
-            let news = news.of(transfer);
-            if let Some(n) = news.filter(|_| app.should_notify_completion()) {
-                tell_host(n.id, (n.title, n.body));
-            }
-        }
+        Event::TransferUpdated { transfer } => note = news.of(transfer),
+        Event::TransferRemoved { id, .. } => news.removed(id),
         _ => {}
+    }
+    // One without words takes away what was shown.
+    for id in news.settled() {
+        tell_host(id, Default::default());
+    }
+    if let Some(n) = note.filter(|_| app.should_notify_completion()) {
+        tell_host(n.id, (n.title, n.body));
     }
 }
 

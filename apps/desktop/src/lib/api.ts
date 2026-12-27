@@ -128,6 +128,8 @@ export const api = {
   groupsChange: (group: string, what: { name?: string; add?: string[]; remove?: string[] }) =>
     callExt<true>('groups.change', { group, ...what }),
   groupsAnswer: (group: string, yes: boolean) => callExt<true>('groups.answer', { group, yes }),
+  /** The user knows by now that these are in it: only then they're sent anything. */
+  groupsSeen: (group: string, people: string[]) => callExt<true>('groups.seen', { group, people }),
   /** One the user made ends with that. */
   groupsLeave: (group: string) => callExt<true>('groups.leave', { group }),
   moduleList: () => callExt<Module[]>('module.list'),

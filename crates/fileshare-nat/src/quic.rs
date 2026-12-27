@@ -475,7 +475,7 @@ fn make_link(
         io: Box::new(Bidi {
             send,
             receive,
-            _connection: connection,
+            connection,
             _keep: keep,
         }),
         info: LinkInfo {
@@ -490,7 +490,7 @@ fn make_link(
 struct Bidi {
     send: SendStream,
     receive: RecvStream,
-    _connection: Connection,
+    connection: Connection,
     _keep: Option<Keep>,
 }
 
@@ -516,6 +516,9 @@ impl AsyncWrite for Bidi {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        let path = self.connection.stats().path;
+        let room = fileshare_core::quic::room(path.cwnd, path.rtt, WINDOW.into());
+        self.connection.set_send_window(room);
         AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf)
     }
 

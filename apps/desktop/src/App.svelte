@@ -23,7 +23,7 @@
   import { again, slowed, Transfers } from './lib/live';
   import { backCloses, steady } from './lib/page';
   import { linkedBy, modules, peerLabel, unnamed } from './lib/via';
-  import { asPerson, bundles, everyoneIn, isLive, nameIn, type Bundle } from './lib/groups';
+  import { asPerson, bundles, everyoneIn, newIn, isLive, nameIn, type Bundle } from './lib/groups';
   import { isKeyed, named, networks, people as known, through, together } from './lib/people';
   import {
     api,
@@ -187,7 +187,7 @@
     const out = fromModules.filter((p) => p.module?.contact);
     for (const p of peers) {
       const key = p.peer ?? p.handle;
-      if (!key || p.blocked) continue;
+      if (!key || p.blocked || p.added === false) continue;
       out.push({
         key: `dev:${key}`,
         way: key,
@@ -201,7 +201,7 @@
     return together(out, who).sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
   }
 
-  $: added = new Set(peers.map((p) => p.peer).filter(Boolean) as string[]);
+  $: added = new Set(peers.flatMap((p) => (p.peer && p.added !== false ? [p.peer] : [])));
   $: newNearby = nearby.filter((r) => !added.has(r.peer) && r.peer !== status?.peer_id && !linkedBy(r.peer, $modules));
   $: nearbyPeople = newNearby.map<Person>((r) => ({
     key: `near:${r.peer}`,
@@ -231,7 +231,8 @@
   function about(p: Person): string {
     if (p.group) {
       const n = everyoneIn(p.group).length;
-      return `Group · ${n} ${n === 1 ? 'person' : 'people'}`;
+      const fresh = newIn(p.group).length;
+      return `Group · ${n} ${n === 1 ? 'person' : 'people'}${fresh > 0 ? `, ${fresh} new` : ''}`;
     }
     if (p.ways) return networks(p);
     if (p.module) {
@@ -484,6 +485,8 @@
       if (to.module) {
         await api.sendFiles(to.module.to, paths, null, null, picked);
       } else if (to.group) {
+        const told = newIn(to.group).map((p) => p.to);
+        if (told.length > 0) await api.groupsSeen(to.group.to, told);
         const left = await api.sendFiles(to.group.to, paths, message, null, picked);
         if (left) notify('error', left);
       } else if (to.kind === 'nearby' && to.record) {
@@ -512,6 +515,8 @@
   }
 
   async function sendDropped(to: Person, paths: string[]) {
+    // The sheet says who that is.
+    if (to.group && newIn(to.group).length > 0) return toSend(paths, to);
     const what = paths.length === 1 ? baseName(paths[0]) : `${paths.length} items`;
     notify('info', `Sending ${what} to ${to.name}`);
     await send(to, paths, null, null);
@@ -563,7 +568,9 @@
     await Promise.all([loadTransfers().catch(() => {}), loadGroups()]);
     // What's sent to a group has one notification.
     const offer = held.get(id) ?? held.all.find((t) => t.shared?.id === id);
-    const to = groups.find((g) => g.to === `group://${id}`)?.to;
+    // Two of one's own identities may have been asked.
+    const all = groups.filter((g) => `${g.to}/`.startsWith(`group://${id}/`));
+    const to = (all.find((g) => g.asks) ?? all[0])?.to;
     if (!offer && !to) return;
     // A code that's on screen would no longer be good. The list has it.
     if (sheet?.kind === 'add') return;
@@ -922,7 +929,7 @@
 {:else if sheet?.kind === 'add'}
   <AddSheet
     {nearby}
-    contacts={peers.flatMap((p) => (p.peer ? [p.peer] : []))}
+    contacts={[...added]}
     self={status?.peer_id ?? null}
     onAdded={loadPeers}
     start={sheet.start ?? 'menu'}

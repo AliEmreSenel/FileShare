@@ -172,6 +172,8 @@ export interface PeerEntry {
   limits?: RateLimits;
   addresses: string[];
   last_seen: number;
+  /** Or it only connected, and the user has had nothing to do with it. */
+  added?: boolean;
   /** Blocked: it can't connect or send. */
   blocked?: boolean;
 }
@@ -384,6 +386,8 @@ export interface Group {
 }
 
 export interface GroupPerson {
+  /** Let in since the user joined, or was last told who's in it. */
+  new?: boolean;
   to: string;
   name?: string;
   /** They pass on what's sent to the group, or don't want to. Absent: they

@@ -444,14 +444,19 @@ pub fn shown_name(name: &str) -> Option<String> {
     Some(name.trim().to_string()).filter(|n| !n.is_empty())
 }
 
-/// Whether two names look the same at a glance.
-pub fn same_name(a: &str, b: &str) -> bool {
-    let seen = |name: &str| -> String {
-        let seen = name.chars().filter(|c| c.is_alphanumeric());
-        seen.flat_map(char::to_lowercase).collect()
-    };
-    let (seen_a, seen_b) = (seen(a), seen(b));
-    seen_a == seen_b && !seen_a.is_empty() || a == b
+/// What's seen of a name at a glance: the same for all that look alike.
+pub fn seen_name(name: &str) -> String {
+    let seen = name.chars().filter(|c| c.is_alphanumeric());
+    let seen: String = seen.flat_map(char::to_lowercase).collect();
+    match seen.is_empty() {
+        true => name.into(),
+        false => seen,
+    }
+}
+
+/// What tells someone from others with the same name.
+pub fn name_mark(peer: &PeerId) -> String {
+    format!(" ({})", &peer.fingerprint()[..4])
 }
 
 /// A file's name with `mark` before its extension, and as much of the start as
@@ -616,13 +621,20 @@ impl Manifest {
                 Ok(m) if m.len() < crate::cdc::LITTLE as u64 => 1,
                 _ => 2,
             };
-            let groups = some.chunk_by(|a, b| is(a) == is(b) && is(a) < 2);
-            let read = groups.flat_map(|group| match is(&group[0]) {
-                1 => on_all_processors(group, read),
-                _ => at_once(group, read),
-            });
-            let read: Vec<_> = read.collect();
-            some.into_iter().zip(read)
+            let mut found: Vec<_> = some.iter().map(|_| None).collect();
+            for kind in 0..3 {
+                let these: Vec<_> = (0..some.len()).filter(|n| is(&some[*n]) == kind).collect();
+                let read = |n: &usize| read(&some[*n]);
+                let done = match kind {
+                    0 => at_once(&these, read),
+                    1 => on_all_processors(&these, read),
+                    _ => these.iter().map(read).collect(),
+                };
+                for (n, done) in these.into_iter().zip(done) {
+                    found[n] = Some(done);
+                }
+            }
+            some.into_iter().zip(found.into_iter().flatten())
         });
         for ((s, meta), read) in found {
             let meta = meta.ok();
@@ -882,6 +894,44 @@ mod tests {
             }
         }
         assert!(accepted > 1000, "{accepted}");
+    }
+
+    /// However they're read, they're listed as they were picked.
+    #[test]
+    fn files_stay_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let sizes = [
+            0,
+            9 << 20,
+            3 << 20,
+            10,
+            2 << 20,
+            8 << 20,
+            5,
+            1 << 20,
+            30 << 20,
+        ];
+        let file = |(n, size): (usize, &u64)| {
+            let path = dir.path().join(n.to_string());
+            std::fs::File::create(&path)
+                .unwrap()
+                .set_len(*size)
+                .unwrap();
+            SourceFile {
+                path,
+                rel: n.to_string(),
+            }
+        };
+        let all: Vec<_> = sizes.iter().enumerate().map(file).collect();
+        let id = Identity::generate();
+        let mut m = Manifest::new(&id, crate::PROTOCOL_VERSION, None, 1 << 20, None);
+        let root = |path: &Path| *blake3::hash(path.as_os_str().as_encoded_bytes()).as_bytes();
+        let hash = |path: &Path, meta: &Metadata| Ok((meta.len(), root(path), Arc::default()));
+        m.add(&all, &Default::default(), None, hash).unwrap();
+        assert_eq!(m.files.len(), sizes.len());
+        for ((f, s), size) in m.files.iter().zip(&all).zip(sizes) {
+            assert!((&f.path, f.size, f.root) == (&s.rel, size, root(&s.path)));
+        }
     }
 
     #[test]
