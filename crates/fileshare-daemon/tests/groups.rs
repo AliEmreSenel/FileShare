@@ -215,6 +215,60 @@ async fn a_group_is_asked_agrees_and_shares() {
         .await;
 }
 
+/// Who's blocked is left out: by who sends, and by those who'd pass things on.
+#[tokio::test(flavor = "multi_thread")]
+async fn who_is_blocked_is_left_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = a_server().await;
+    let start = |name| Device::start(tmp.path(), name, &server);
+    let (ann, bob, eve, zoe) = tokio::join!(start("ann"), start("bob"), start("eve"), start("zoe"));
+    let all = [&bob, &eve, &zoe];
+    let people: Vec<_> = all.iter().map(|d| d.id.to_string()).collect();
+    let made = ann.call("create", json!({ "name": "Trip", "people": people }));
+    let made = made.await["to"].as_str().unwrap().to_string();
+    for d in all {
+        let g = d.is_asked().await;
+        d.answers(&g, true).await;
+    }
+    for d in all {
+        let both = |g: Option<&Group>| g.unwrap().people.len() == 2;
+        d.until("told of all", both).await;
+    }
+    ann.is.node.block_peer(zoe.id, true).unwrap();
+    bob.is.node.block_peer(eve.id, true).unwrap();
+
+    let file = tmp.path().join("note");
+    std::fs::write(&file, vec![7; 300_000]).unwrap();
+    let what = SendParams {
+        to: made,
+        paths: vec![file],
+        ..Default::default()
+    };
+    let sent = Group::send(&*ann.is.backend, what).await.unwrap();
+    let to: Vec<_> = sent.iter().map(|s| s.to.as_str()).collect();
+    assert_eq!(to.len(), 2, "{to:?}");
+    for d in [&bob, &eve] {
+        let sent = sent.iter().find(|s| s.to == d.id.to_string());
+        let id = sent.unwrap().id.unwrap();
+        let done = async {
+            while d.is.node.transfer(&id).is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            d.is.backend.accept(id, None, None).await.unwrap();
+            loop {
+                let t = d.is.node.transfer(&id).unwrap();
+                if t.status == Status::Completed {
+                    return t.shared;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let shared = tokio::time::timeout(Duration::from_secs(60), done).await;
+        let shared = shared.unwrap().unwrap();
+        assert_eq!((shared.here, shared.got, shared.given), (0, 0, 0));
+    }
+}
+
 /// Whoever isn't there hears of it later, also after a restart in between.
 #[tokio::test(flavor = "multi_thread")]
 async fn who_was_away_is_told_later() {
