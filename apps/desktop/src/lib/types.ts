@@ -62,6 +62,18 @@ export interface TransferMap {
   dedup_bytes: number;
 }
 
+/** About a transfer that several are sent at once. */
+export interface Shared {
+  /** The same for all that were sent together. */
+  id: string;
+  /** Receiving: how many others can pass on what they have, and how many do now. */
+  others: number;
+  here: number;
+  /** Bytes that came from them, and went to them. */
+  got: number;
+  given: number;
+}
+
 export interface TransferSummary {
   /** When it was so: what's greater is later. */
   as_of: number;
@@ -103,6 +115,7 @@ export interface TransferSummary {
   /** Sending: the other device hasn't said yet that its user is asked. It may
    * be off. */
   unheard?: boolean;
+  shared?: Shared | null;
 }
 
 /** A transfer with too many files for a single list, as a whole. */
@@ -357,18 +370,44 @@ export interface Known {
   ways: { to: string; name?: string; sure: boolean }[];
 }
 
-/** Anyone the user can send to, whatever network reaches them. */
+/** Several people who can be sent to at once (`groups.list`). */
+export interface Group {
+  /** `group://...` */
+  to: string;
+  name: string;
+  /** Who made it, and says who's in it. Absent if that's the user. */
+  owner?: GroupPerson;
+  /** The user was asked to be in it, and hasn't answered. */
+  asks: boolean;
+  /** Everyone else. */
+  people: GroupPerson[];
+}
+
+export interface GroupPerson {
+  to: string;
+  name?: string;
+  /** They pass on what's sent to the group, or don't want to. Absent: they
+   * haven't said. */
+  shares?: boolean;
+  /** Their device doesn't know of the group yet. */
+  unheard?: boolean;
+}
+
+/** Anyone the user can send to, whatever network reaches them: also all of a
+ * group. */
 export interface Person {
   key: string;
-  /** What sending to them takes: a device's id, or a module's address. */
+  /** What sending to them takes: a device's id, or the address of a module's
+   * contact or of a group. */
   way: string;
-  kind: 'device' | 'nearby' | 'module';
+  kind: 'device' | 'nearby' | 'module' | 'group';
   name: string;
   online: boolean;
   verified: boolean;
   peer?: PeerEntry;
   record?: PeerRecord;
   module?: ModulePerson & { of: Module };
+  group?: Group;
   /** Their files are taken without asking, where it's `sure` that it's them. */
   accepts?: boolean;
   sure?: boolean;
@@ -383,6 +422,7 @@ export type BackendEvent =
   | { type: 'transfer_removed'; id: string; as_of: number }
   /** Some events were lost: ask for everything again. */
   | { type: 'missed' }
+  | { type: 'groups_changed' }
   | { type: 'progress'; id: string; bytes_done: number; bytes_total: number }
   | { type: 'hashing'; id: string; hashing: Hashing }
   | { type: 'file_completed'; id: string; index: number; path: string }

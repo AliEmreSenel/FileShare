@@ -23,7 +23,7 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | `transfers.set_priority` | `{id, files: [u32], priority}` | `true`; `"high"`, `"normal"`, `"low"` or `"skip"` |
 | `transfers.allow_metered` | `{id, allow}` | `true`; lets one transfer use a metered network |
 | `activity.get` | `{seconds?}` | `ActivitySnapshot` (network and disk rates) |
-| `send` | `{to: peer id or handle or code, paths: [abs path], message?, from_identity?, modules?: [id]}` | `{id}`; `modules` are those that may change what's sent, instead of the ones that always do |
+| `send` | `{to: peer id or handle or code, paths: [abs path], message?, from_identity?, modules?: [id], share?}` | `{id}`; `modules` are those that may change what's sent, instead of the ones that always do. `share` (`{id, with}`) is for those who are sent the same: [`groups.send`](#groups) sets it |
 | `accept` | `{id, files?: [u32], dest_dir?}` | `true` |
 | `reject` | `{id, reason?}` | `true` |
 | `pause` / `resume` | `{id}` | `true` |
@@ -47,7 +47,7 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 
 Events (`params` of `"event"` notifications) are `offer_received`,
 `transfer_updated`, `transfer_removed` (`{id}`), `progress`, `hashing`, `file_completed`, `session_up`,
-`session_down`, `peer_updated`, `warning`, `code_used` (`{nameplate, peer}`:
+`session_down`, `peer_updated`, `groups_changed` (ask for `groups.list` again), `warning`, `code_used` (`{nameplate, peer}`:
 someone paired with our code, which is now withdrawn) and `code_burned`
 (`{nameplate}`: three wrong tries disabled it). `hashing` (`{id, hashing}`) is
 how far `preparing` or `checking_progress` of that transfer is by now. `missed`
@@ -68,6 +68,11 @@ that's over, or with `resume` without them. That's also so while it's `preparing
 For a file that comes after all others, since something is wrong with it, `waits`
 says what. `unheard` means that nobody has been asked yet: the other device may be
 off.
+
+`shared` is there if several were sent the same: its `id` is the same for all of
+these transfers. To the receiver it says how many `others` can pass on what they
+have, how many of them are `here`, and how many bytes were `got` from them and
+`given` to them.
 
 ### Reconnecting
 
@@ -113,6 +118,23 @@ Who is known by a device that runs FileShare is still reached there when a modul
 names it: another way comes first once the user says so (`people.join`). A person
 goes by the name the user gave to one of their devices, or else a module's. All
 transfers have it as `peer_name`, and `send` takes it as `to` if it's only one's.
+
+## Groups
+
+People who can be sent to at once. Those who agree to be in it pass on to each
+other what the group is sent, so it takes about as long for all as for one.
+
+| method | params | result |
+| --- | --- | --- |
+| `groups.list` | – | `[{to, name, me, owner?, asks, people: [{to, name?, shares?, unheard?}]}]`. `me` is which of the user's identities is in it, `owner` who made it, if that isn't the user. While it `asks` the user hasn't said yet whether they want to be in it. `shares`: what they said to that; `unheard`: their device doesn't know of it yet |
+| `groups.create` | `{name, people: [way]}` | `{to}`; they're all asked |
+| `groups.change` | `{group, name?, add?: [way], remove?: [way]}` | `true`; for who made it. Who said no is asked again if they're added |
+| `groups.answer` | `{group, yes}` | `true` |
+| `groups.leave` | `{group}` | `true`; one that the user made ends for everyone |
+| `groups.send` | as `send`, with the `to` of a group | `[{to, id?, error?}]`: a transfer for each, or why there's none. An error only if nobody is sent it |
+
+Who doesn't agree, or is reached through a module, is sent it by this device
+alone. In a group or not, everyone is asked about the files as always.
 
 ## Identities and accounts
 

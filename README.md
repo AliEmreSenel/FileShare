@@ -27,6 +27,10 @@ What you get
 - **Either side stays in control.** Each side can pause and resume on its
   own, and either side can cancel. A receiver can also reject the whole
   offer or individual files.
+- **Groups that share their bandwidth.** Send to several people at once. Those
+  who agreed to it pass on what they have to each other, so it takes little
+  longer for ten people than for one. Every piece is still checked against
+  what you signed.
 - **Many ways to find and reach peers, each optional.**
   - Our rendezvous server (signalling, relay, tiny opt-in mailbox).
   - LAN (mDNS plus a multicast beacon).
@@ -95,6 +99,8 @@ fsh status
 fsh receive --code            # prints a code + QR, waits, shows the offer
 fsh send --to 123456-word-word-word ./photos ./notes.txt
 fsh ls; fsh pause <id>; fsh resume <id>; fsh cancel <id>
+fsh groups create Family ann bob      # they're asked whether they want to join
+fsh send --to Family ./photos
 ```
 
 `fsh` works with the FileShare that runs: `fsh daemon start` starts it. Only

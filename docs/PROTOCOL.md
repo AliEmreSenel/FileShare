@@ -93,7 +93,7 @@ per direction, and any AEAD failure closes the session.
 Messages are postcard-encoded `wire::Msg`: Hello, Offer, OfferReply,
 GetHashes, Hashes, Request, Chunk, Control, Resume, Done, Error, Ping,
 Pong, FileFailed, Profile, ChunkZ, Have, GetChunkMap, ChunkMap, Packed,
-Signal, Later and Several.
+Signal, Later, Several and Shares.
 Both ends keep to the same bounds, and one that doesn't loses the session:
 
 * A message is at most 2 MiB. The list of files of a transfer goes in one, so
@@ -176,8 +176,8 @@ version 4 (64 KiB from 1 GiB on, and 1 MiB from 1 TiB on), or 16 KiB in version 
 
 What doesn't fit into one offer goes in parts, so there's no limit to how many
 files can be sent. Each part is a transfer like any other, with a list, a
-signature and an id of its own. After the list, its manifest has a
-`Part { first, nth, files, bytes, last }`:
+signature and an id of its own. What follows the list in its manifest,
+`(Option<Part>, Option<Share>)`, has a `Part { first, nth, files, bytes, last }`:
 
 * `first` is the id of the first part, and `nth` how many came before this one.
   The id of a later part is the start of
@@ -204,6 +204,83 @@ which of the two the other one heard.
 
 A device that doesn't know of parts doesn't look behind the list. It gets
 transfers one after the other, and its user is asked for each.
+
+## The same for several
+
+Several people who are sent the same files can pass on to each other what they
+have. Then the sender's connection isn't shared among them: each gets another
+piece from the sender first, and has it for the others.
+
+To each of them it's a transfer of its own from the sender, with a manifest
+signed for them. After the list, all of these have the same `Share { id, with }`:
+`id` is what they call it among each other (in parts, the later ones are derived
+from it as those of the transfer are), and `with` is who else takes part.
+A device takes part only if its user has agreed to that with the sender and
+the other one, whatever `with` says: see [Groups](#groups). It gives nothing to
+anyone else, and asks nobody else. The sender leaves `Share` out for those who
+didn't agree, and where a module changes the chunks.
+
+All of it goes over sessions like any other, as `Shares { id, what }`, to peers
+that list `shares`. Chunks are counted through all files here, each file with as
+many as it can have at most, and its last one stands for the rest.
+
+| `what` | from | |
+| --- | --- | --- |
+| `Turn { nth, of }` | the sender, with the id of the transfer | Which of how many you are that take part now. Of 0: everyone has it, nobody needs anything of you any more. |
+| `Here { new }` | the others, as are all below | I take part. If that's `new`, you say so too. The answer is `Has`, with all that's there. |
+| `Has { ranges }` | | These are here, checked and stored. |
+| `Asked { ranges }` | | These are on their way to me. |
+| `Gone` | | I don't take part for now: it's paused, or over. |
+
+They ask each other with `Request`, and `GetHashes` or `GetChunkMap` where the
+sender is away and hasn't said yet what a file is made of. The answers are those
+the sender would give, with the common id.
+
+* Pieces of 16 chunks each belong to one of them, by their place in the order of
+  their ids or by `Turn`. What nobody has is asked of the sender, first one's own
+  pieces, then a share of the others', then all that's left. So the sender sends
+  each about once.
+* What one of the others has is asked of them, first what's one's own too. So
+  each piece is asked of whom it came to first by one only, who then has it for
+  another.
+* What someone else has `Asked` for isn't asked for as well, unless it takes them
+  too long. Who says that again and again without getting it isn't heard any
+  more.
+* Nobody waits for the others: once nothing else is left, all that's missing is
+  asked of the sender. What's on its way from someone slow is asked of someone
+  who'd have it sooner.
+* Every chunk is checked with what the sender signed. Who sends something else
+  isn't asked again in this transfer, nor is what they said a file is made of
+  believed. Someone who doesn't answer gets a rest, longer each time.
+* A device connects by itself to at most 8 of the others, some near it in the
+  order and some far away, so that all are connected through each other.
+* Who has everything keeps the list of it for the others until the sender says
+  that all have it, or for 24 hours. The files are where the user has them: what
+  was changed or moved since isn't given.
+
+Whoever takes part can see how much of it the others have, and their addresses.
+They can't change it, or keep someone from getting it from the sender.
+
+## Groups
+
+Who has agreed with whom to pass files on is said between devices beforehand, as
+`Signal`s with a JSON object `{"group": note}`:
+
+| note | from | |
+| --- | --- | --- |
+| `is {id, name, seq, people, asked, heard, yes}` | who made it | This is the group since its change `seq`, with everyone who said yes. You were asked with the change `asked`, and your last answer I know is number `heard`, which was `yes`. |
+| `said {id, seq, asked, n, heard, yes, name}` | someone in it | I know the change `seq`. To being asked with the change `asked`, my answer number `n` is `yes`: true, false, or null as long as the user hasn't said anything. |
+| `not {id, seq}` | who made it | Since `seq` you aren't in it, or it's gone. |
+| `bye {id, seq}` | someone in it | I know. |
+
+A group is its maker's: nobody else says who's in it, and only of oneself one
+says whether one wants to. As each says it over a session of their own, nothing
+has to be signed. Both repeat what they have to say, every minute and whenever
+the other one connects, until the answer shows that it was heard. So whatever is
+lost, or whoever was away, in the end both know the same.
+
+A device has at most 64 groups of one person, and 8 unanswered invitations from
+people its user doesn't know. A group has at most 200 people.
 
 ## Transfer state machine
 

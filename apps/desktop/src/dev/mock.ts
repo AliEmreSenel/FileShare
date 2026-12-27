@@ -1,6 +1,6 @@
 // Development only: a fake backend so the UI renders in a plain browser
 // (`vite` dev server, screenshots). Never bundled into the app.
-import type { Module, ModuleAction, ModulePerson } from '../lib/types';
+import type { Group, Module, ModuleAction, ModulePerson } from '../lib/types';
 
 const now = Math.floor(Date.now() / 1000);
 const file = (index: number, path: string, size: number, done = 0) => ({
@@ -13,6 +13,8 @@ const transfer = (o: Record<string, unknown>) => ({
   paused_remote: false, message: null, files: [], bytes_total: 0, bytes_done: 0, dest_dir: null,
   paths: [], created_at: now, ...o,
 });
+
+const link = { transport: 'quic', remote: '192.168.1.20:41234', relayed: false };
 
 const scenario = new URLSearchParams(location.search).get('mock') ?? 'full';
 const empty = scenario === 'empty';
@@ -39,6 +41,14 @@ const data: Record<string, unknown> = {
     transfer({ id: '5'.repeat(32), role: 'Sender', status: 'Offered', peer: 'p1', peer_name: 'Maya',
       files: [file(0, 'Videos/trip.mov', 4_200_000_000), file(1, 'Videos/notes.txt', 2_000)], bytes_total: 4_200_002_000,
       preparing: { bytes_done: 1_700_000_000, bytes_total: 4_200_002_000, files_done: 0, files_total: 2, current: 'Videos/trip.mov' } }),
+    ...[
+      { peer: 'p1', peer_name: 'Maya', bytes_done: 610_000_000, status: 'Completed' },
+      { peer: 'p3', peer_name: 'Jonas', bytes_done: 240_000_000 },
+      { peer: 'k7q2zz9', peer_name: 'Elif', status: 'Offered', unheard: true },
+    ].map((o, i) => transfer({ id: `${i}`.repeat(32).replace(/^./, 'c'), role: 'Sender', shared: { id: 'f'.repeat(32), others: 0, here: 0, got: 0, given: 0 },
+      files: [file(0, 'Climbing/day one.mov', 610_000_000, o.bytes_done)], bytes_total: 610_000_000, paths: [link], ...o })),
+    transfer({ id: '6'.repeat(32), peer: 'p1', peer_name: 'Maya', shared: { id: 'e'.repeat(32), others: 3, here: 2, got: 88_000_000, given: 41_000_000 },
+      files: [file(0, 'Film club/reel.mp4', 310_000_000, 120_000_000)], bytes_total: 310_000_000, bytes_done: 120_000_000, paths: [link] }),
     transfer({ id: '3'.repeat(32), status: 'Completed', peer_name: 'Maya', created_at: now - 300,
       files: [file(0, 'boarding-pass.pdf', 220_000, 220_000)], bytes_total: 220_000, bytes_done: 220_000 }),
     transfer({ id: '4'.repeat(32), role: 'Sender', status: { Failed: { reason: 'connection lost' } }, peer_name: 'Jonas', created_at: now - 900,
@@ -61,6 +71,16 @@ const data: Record<string, unknown> = {
 };
 
 const who = { people: empty ? [] : [['p1', 'p2']], accept: ['p1', 'p2'] };
+
+let groups: Group[] = empty ? [] : [
+  { to: 'group://climbing', name: 'Climbing', asks: false, people: [
+    { to: 'p1', name: 'Maya', shares: true }, { to: 'p3', name: 'Jonas', shares: false },
+    { to: 'p2', name: 'Work laptop', unheard: true }, { to: 'example://deniz', name: 'Deniz' }] },
+  { to: 'group://film', name: 'Film club', asks: false, owner: { to: 'p1', name: 'Maya', shares: true }, people: [
+    { to: 'k7q2zz9', name: 'Elif', shares: true }, { to: 'm3n8aa1', shares: true }] },
+  { to: 'group://choir', name: 'Choir', asks: true, owner: { to: 'p3', name: 'Jonas', shares: true }, people: [
+    { to: 'p1', name: 'Maya', shares: true }, { to: 'k7q2zz9', name: 'Elif', shares: true }, { to: 'z8', name: 'Tom', shares: true }] },
+];
 
 const action = (o: Partial<ModuleAction>): ModuleAction => ({
   id: '', title: '', detail: '', busy: false, settings: false, on: null, input: null, ...o,
@@ -115,6 +135,7 @@ const modules = [
 const says = (name: string, says: string) => ({ name, says });
 
 let cb = 0;
+(window as any).__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
 (window as any).__TAURI_INTERNALS__ = {
   metadata: { currentWindow: { label: 'main' }, currentWebview: { windowLabel: 'main', label: 'main' } },
   transformCallback: () => ++cb,
@@ -144,6 +165,20 @@ let cb = 0;
           const they = who.people.find((p) => p.includes(way!)) ?? [way!];
           who.accept = [...who.accept.filter((w) => !they.includes(w)), ...((args?.params as { accept: boolean }).accept ? they : [])];
         }
+        return true;
+      }
+      if (method === 'groups.list') return structuredClone(groups);
+      if (method.startsWith('groups.')) {
+        const { group, yes, name, people = [], add = [], remove = [] } = args!.params!;
+        const g = groups.find((g) => g.to === group);
+        const asked = (to: string) => ({ to, unheard: true });
+        if (method === 'groups.create') {
+          groups = [...groups, { to: `group://${name}`, name, asks: false, people: people.map(asked) }];
+          return { to: `group://${name}` };
+        }
+        if (method === 'groups.leave' || yes === false) groups = groups.filter((o) => o !== g);
+        else if (yes) g!.asks = false;
+        else Object.assign(g!, { name: name ?? g!.name, people: [...g!.people.filter((p) => ![...add, ...remove].includes(p.to)), ...add.map(asked)] });
         return true;
       }
       if (method === 'module.can_add') return true;

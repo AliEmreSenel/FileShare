@@ -202,6 +202,14 @@
         {active ? 'Not connected right now. It reconnects on its own.' : 'Not connected'}
       </span></span></div>
     {/if}
+    {#if t.shared && t.shared.others > 0}
+      <div class="cell">
+        <span class="cell-main">
+          <span class="cell-title">Others in the group · {t.shared.here} of {t.shared.others} connected</span>
+          <span class="cell-sub">{formatBytes(t.shared.got)} came from them, {formatBytes(t.shared.given)} went to them</span>
+        </span>
+      </div>
+    {/if}
     {#each t.paths as p}
       <div class="cell">
         <span class="cell-main">

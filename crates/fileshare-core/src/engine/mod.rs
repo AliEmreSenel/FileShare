@@ -586,6 +586,8 @@ struct State {
     transfers: Transfers,
     /// What's kept for others who are sent the same, by what it's called there.
     keeps: HashMap<TransferId, Keeps>,
+    /// Transfers that are over, of which others took some since the last tick.
+    gave: HashSet<TransferId>,
     /// Ended, by connected peer, and not among the `transfers`: an offer of
     /// one may still be on its way over a slower connection.
     over: HashMap<PeerId, VecDeque<TransferId>>,
@@ -2863,9 +2865,7 @@ impl Node {
             start..len.min(start + count.min(MAX_HASHES_PER_MSG) as usize)
         };
         if self.is_shared(&id) {
-            let some = self
-                .shares_list(ctx, id, file, |n| some(n))
-                .filter(|_| lengths);
+            let some = self.shares_list(ctx, id, file, some).filter(|_| lengths);
             let m = some.map(|chunks| Msg::ChunkMap {
                 id,
                 file,
@@ -3609,7 +3609,10 @@ impl Node {
             let mut st = self.inner.st.lock().unwrap();
             if let Some(own) = st.transfers.shared(id) {
                 if let Some(t) = st.transfers.get_mut(&own) {
-                    t.gave(chunks, wire, compressed);
+                    t.gave(chunks, compressed);
+                    if t.rec.status.is_final() {
+                        st.gave.insert(own);
+                    }
                 }
                 return;
             }
@@ -3842,11 +3845,13 @@ impl Node {
             let t = st.transfers.get_mut(&id).unwrap();
             t.wire_bytes += wire as u64;
             t.raw_bytes += data.len() as u64;
-            if let Some(s) = t.swarm.as_mut().filter(|_| from.is_some()) {
-                s.got += data.len() as u64;
-            }
             let expects = |c: &OneOf| (c.file, c.len as usize, t.expects(c.file, c.index));
-            chunks.iter().map(expects).collect::<Vec<_>>()
+            let expected: Vec<_> = chunks.iter().map(expects).collect();
+            if let Some(s) = t.swarm.as_mut().filter(|_| from.is_some()) {
+                let wanted = expected.iter().filter(|(.., e)| matches!(e, Ok(Some(_))));
+                s.got += wanted.map(|(_, len, _)| *len as u64).sum::<u64>();
+            }
+            expected
         });
         let Some(expected) = r else {
             return;
@@ -4951,6 +4956,10 @@ impl Node {
             }
             for (peer, said) in only {
                 st.send_peer(&peer, said);
+            }
+            for id in std::mem::take(&mut st.gave) {
+                let t = st.transfers.get(&id);
+                more.push((id, t.map(|t| (t.bytes_done(), t.bytes_total()))));
             }
             let (near, changed) = self.share_tick(st, now);
             others.extend(changed);
@@ -7089,7 +7098,7 @@ impl Node {
             checking: false,
             checking_progress: None,
             preparing: p.hashing(),
-            shared: p.pending.share.as_ref().map(|s| Shared::of(s)),
+            shared: p.pending.share.as_ref().map(Shared::of),
         }
     }
 }

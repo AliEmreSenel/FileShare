@@ -15,6 +15,8 @@
   export let onAdded: () => Promise<void>;
   export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
   export let onClose: () => void;
+  /** Make a group of those the user knows. */
+  export let onGroup: (() => void) | null = null;
   /** The page to open on. */
   export let start: 'menu' | 'mycode' | 'enter' | 'nearby' = 'menu';
 
@@ -169,6 +171,19 @@
         <Icon name="chevron" size={18} />
       </button>
     </div>
+
+    {#if onGroup}
+      <div class="group nearby-entry">
+        <button type="button" class="cell" onclick={onGroup}>
+          <Icon name="people" />
+          <span class="cell-main">
+            <span class="cell-title">Make a group</span>
+            <span class="cell-sub">Send to several at once, who pass it on to each other</span>
+          </span>
+          <Icon name="chevron" size={18} />
+        </button>
+      </div>
+    {/if}
   {:else if view === 'mycode'}
     {#if code}
       <p class="lead">On their device, ask them to tap <b>+</b>, then <b>Enter their code</b>, and type:</p>

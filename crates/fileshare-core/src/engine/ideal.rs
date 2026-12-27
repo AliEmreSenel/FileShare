@@ -10,6 +10,7 @@ use crate::{manifest::Part, store::PendingSend};
 use std::collections::BTreeMap;
 
 mod liar;
+mod shared;
 
 // ---------------------------------------------------------------------------
 // What isn't the engine
@@ -274,6 +275,9 @@ impl App {
                     for f in &mut t.files {
                         (f.bytes_done, f.waits) = (0, None);
                     }
+                    if let Some(s) = &mut t.shared {
+                        (s.here, s.got, s.given) = (0, 0, 0);
+                    }
                 }
                 format!("{t:?}")
             });
@@ -294,7 +298,7 @@ impl App {
             let files = t.files.iter();
             let files = files.map(|f| (f.accepted, f.complete, f.bytes_done, &f.failed, &f.waits));
             format!(
-                "{how:?} {:?} {} {} {} {:?} {:?} {} {} {:?}",
+                "{how:?} {:?} {} {} {} {:?} {:?} {} {} {:?} {:?}",
                 t.status,
                 t.checking,
                 t.paused_local,
@@ -303,7 +307,8 @@ impl App {
                 t.paused_reason,
                 t.waiting_for_unmetered,
                 t.bytes_done,
-                files.collect::<Vec<_>>()
+                files.collect::<Vec<_>>(),
+                t.shared.map(|s| s.here),
             )
         });
         let words: Vec<_> = words.collect();
@@ -478,6 +483,8 @@ struct World {
     bars: bool,
     got: Got,
     ghost: Ghost,
+    /// What's looked at.
+    what: Vec<Do>,
     /// All that happened in it.
     did: Vec<Step>,
 }
@@ -538,6 +545,20 @@ fn ahead() -> tokio::runtime::Runtime {
     let rt = runtime();
     rt.block_on(tokio::time::advance(24 * LONG));
     rt
+}
+
+/// All it was still doing dies with it.
+fn start_over(rt: &mut tokio::runtime::Runtime) -> tokio::runtime::Handle {
+    let now = {
+        let _in = rt.enter();
+        Instant::now()
+    };
+    std::mem::replace(rt, runtime()).shutdown_background();
+    // It's later there, not earlier, and it takes a moment.
+    let _in = rt.enter();
+    let late = now.saturating_duration_since(Instant::now());
+    rt.block_on(tokio::time::advance(late + Duration::from_millis(1)));
+    rt.handle().clone()
 }
 
 const LONG: Duration = Duration::from_secs(3600);
@@ -832,7 +853,8 @@ impl Device {
         let mut over: Vec<_> = over.collect();
         over.sort();
         over.dedup();
-        let links: Vec<_> = st.sessions.values().flatten().map(|s| s.id).collect();
+        let mut links: Vec<_> = st.sessions.values().flatten().map(|s| s.id).collect();
+        links.sort();
         let ready = |p: &Prep| p.ready.as_ref().map(|r| r.rec.failed.clone());
         let ready: Vec<_> = st.preparing.values().map(ready).collect();
         let mail = self.node.sealed_path(id).exists();
@@ -1010,7 +1032,7 @@ impl Device {
             copying,
             stale,
             save_at,
-            swarm: _,
+            swarm,
         } = t;
         if let Some(open) = open {
             let all = t.to_get();
@@ -1030,6 +1052,7 @@ impl Device {
             drives,
         } = &**staging;
         let mut out = Self::rec(rec);
+        out += &swarm.as_ref().map_or(String::new(), |s| s.words());
         out += &format!(" drives {:?}", drives.all());
         let with = check_progress.as_ref().map(|(with, ..)| Arc::as_ptr(with));
         let anyway = (anyway, told_unread, away, save_at.is_some());
@@ -1049,7 +1072,7 @@ impl Device {
             t.finishes_now(),
             (is(made), is(there), is(over), tried, stale),
             last_progress.is_some_and(|p| p.elapsed() < TELL_EVERY),
-            sorted(hash_inflight.iter().map(|(f, of)| (f, of.2 == KEPT))),
+            sorted(hash_inflight.iter().map(|(f, of)| (f, of.1, of.2 == KEPT))),
             pause_reassert.is_some(),
             sorted(checking),
             sorted(unreported),
@@ -1544,6 +1567,7 @@ impl World {
             bars: false,
             got: Got::default(),
             ghost: Ghost::new(),
+            what: Vec::new(),
             did: Vec::new(),
         }
     }
@@ -1602,6 +1626,7 @@ impl World {
             bars: false,
             got: Got::default(),
             ghost: Ghost::new(),
+            what: Vec::new(),
             did: Vec::new(),
         }
     }
@@ -1610,6 +1635,7 @@ impl World {
     fn prepare(&mut self, two: bool, what: &[Do]) {
         let has = |some: &[Do]| some.iter().any(|d| what.contains(d));
         self.two = two;
+        self.what = what.to_vec();
         self.slow = has(&[Do::Disk(0)]);
         self.cuts = has(&[Do::PowerCut(To)]);
         self.swept = has(&[Do::Swept(true), Do::Swept(false)]);
@@ -2060,17 +2086,8 @@ impl World {
 
     fn ends(&mut self, who: Who) {
         (0..2).for_each(|link| self.device(who.other()).lose(link));
-        // All it was still doing dies with it.
-        let now = {
-            let _in = self.rt.enter();
-            Instant::now()
-        };
-        std::mem::replace(&mut self.rt, runtime()).shutdown_background();
-        let runtime = self.rt.handle().clone();
+        let runtime = start_over(&mut self.rt);
         let _in = runtime.enter();
-        // It's later there, not earlier, and it takes a moment.
-        let late = now.saturating_duration_since(Instant::now());
-        runtime.block_on(tokio::time::advance(late + Duration::from_millis(1)));
         let cuts = self.cuts;
         let d = self.device(who);
         if cuts {
@@ -2579,28 +2596,52 @@ fn at_rest(s: &Seen) -> std::result::Result<(), &'static str> {
 // Going everywhere
 // ---------------------------------------------------------------------------
 
-struct Place {
-    /// All of it in words, for the first ones.
-    state: String,
-    seen: Seen,
-    /// How it was first reached.
-    after: Option<(usize, Step)>,
-    left: Vec<Step>,
-    then: Vec<(Step, usize)>,
+/// What goes everywhere: some devices, and what can happen to them.
+trait Goes {
+    type Step: Copy + PartialEq + std::fmt::Debug + Send;
+    type Seen: std::fmt::Debug + Send;
+
+    /// As it was in the beginning.
+    fn restart(&mut self);
+    /// Whether a device died of it.
+    fn act(&mut self, step: Self::Step) -> bool;
+    /// All that decides what comes next, in words.
+    fn state(&self) -> String;
+    fn seen(&self) -> Self::Seen;
+    fn possible(&self) -> Vec<Self::Step>;
+    /// The same, but if a device dies of it, it does so later.
+    fn later(_: Self::Step) -> Option<Self::Step> {
+        None
+    }
+    /// What the devices do by themselves: the first of these that changes
+    /// anything.
+    fn alone(seen: &Self::Seen) -> Vec<Self::Step>;
+    /// What should be so in every state, and once nobody does anything any more.
+    fn always(seen: &Self::Seen) -> std::result::Result<(), &'static str>;
+    fn at_rest(seen: &Self::Seen) -> std::result::Result<(), &'static str>;
 }
 
-#[derive(Default)]
-struct Graph {
+struct Place<G: Goes> {
+    /// All of it in words, for the first ones.
+    state: String,
+    seen: G::Seen,
+    /// How it was first reached.
+    after: Option<(usize, G::Step)>,
+    left: Vec<G::Step>,
+    then: Vec<(G::Step, usize)>,
+}
+
+struct Graph<G: Goes> {
     ids: HashMap<Hash, usize>,
-    all: Vec<Place>,
+    all: Vec<Place<G>>,
     todo: VecDeque<usize>,
     busy: usize,
 }
 
 /// Where to go on from, what to do there, and how to get there first: from
 /// here, or from the start.
-enum Pick {
-    Go(usize, Step, Vec<Step>, bool),
+enum Pick<S> {
+    Go(usize, S, Vec<S>, bool),
     /// The others are still finding places.
     Later,
     Done,
@@ -2609,10 +2650,10 @@ enum Pick {
 /// How many places are looked at before starting over is the better way.
 const NEAR: usize = 200;
 
-impl Graph {
+impl<G: Goes> Graph<G> {
     /// On from here if possible, or else from the nearest place nobody has
     /// gone everywhere from.
-    fn pick(&mut self, at: usize) -> Pick {
+    fn pick(&mut self, at: usize) -> Pick<G::Step> {
         // Every place near here, and the one before it on the way there.
         let mut near = vec![(at, 0, None)];
         let mut been = HashSet::from([at]);
@@ -2651,7 +2692,7 @@ impl Graph {
         }
     }
 
-    fn add(&mut self, key: Hash, place: Place) -> usize {
+    fn add(&mut self, key: Hash, place: Place<G>) -> usize {
         let id = self.all.len();
         self.ids.insert(key, id);
         self.todo.push_back(id);
@@ -2659,7 +2700,7 @@ impl Graph {
         id
     }
 
-    fn way(&self, mut id: usize) -> Vec<Step> {
+    fn way(&self, mut id: usize) -> Vec<G::Step> {
         let mut way = Vec::new();
         while let Some((before, how)) = self.all[id].after {
             way.push(how);
@@ -2683,26 +2724,63 @@ impl Graph {
         }
     }
 
-    /// What the devices do by themselves.
+    /// Where it comes to if only the devices do something. None if that wasn't
+    /// looked at.
     fn next(&self, id: usize) -> Option<usize> {
         let s = &self.all[id];
+        let mut all = Vec::new();
+        for step in G::alone(&s.seen) {
+            all.push(s.then.iter().find(|(how, _)| *how == step)?.1);
+        }
+        all.iter().find(|next| **next != id).or(all.last()).copied()
+    }
+}
+
+impl Goes for World {
+    type Step = Step;
+    type Seen = Seen;
+
+    fn restart(&mut self) {
+        self.restart()
+    }
+    fn act(&mut self, step: Step) -> bool {
+        self.act(step)
+    }
+    fn state(&self) -> String {
+        self.state()
+    }
+    fn seen(&self) -> Seen {
+        self.seen()
+    }
+    fn possible(&self) -> Vec<Step> {
+        self.possible(&self.what)
+    }
+    fn later(Step(what, dies): Step) -> Option<Step> {
+        dies.map(|(who, when)| Step(what, Some((who, when + 1))))
+    }
+    fn alone(s: &Seen) -> Vec<Step> {
         let hear = |(link, n): (usize, &Option<_>)| match n {
             Some((1.., _)) => Some(Do::Hear(link, From)),
             Some((_, 1..)) => Some(Do::Hear(link, To)),
             _ => None,
         };
-        let apart = s.seen.on_the_way == [None, None];
-        let step = match s.seen.on_the_way.iter().enumerate().find_map(hear) {
-            _ if s.seen.off[0] => Do::On(From),
-            _ if s.seen.off[1] => Do::On(To),
-            _ if s.seen.busy > 0 => Do::Disk(0),
+        let apart = s.on_the_way == [None, None];
+        let step = match s.on_the_way.iter().enumerate().find_map(hear) {
+            _ if s.off[0] => Do::On(From),
+            _ if s.off[1] => Do::On(To),
+            _ if s.busy > 0 => Do::Disk(0),
             Some(hear) => hear,
-            None if s.seen.due => Do::Prepare,
-            None if apart && s.seen.wanted => Do::Join(0),
+            None if s.due => Do::Prepare,
+            None if apart && s.wanted => Do::Join(0),
             None => Do::Wait,
         };
-        let then = s.then.iter().find(|(how, _)| *how == Step(step, None))?;
-        Some(then.1)
+        vec![Step(step, None)]
+    }
+    fn always(seen: &Seen) -> std::result::Result<(), &'static str> {
+        always(seen)
+    }
+    fn at_rest(seen: &Seen) -> std::result::Result<(), &'static str> {
+        at_rest(seen)
     }
 }
 
@@ -2718,7 +2796,7 @@ impl Drop for Stop<'_> {
 }
 
 /// The number of the place where `world` is.
-fn place(graph: &Mutex<Graph>, world: &World, what: &[Do], after: Option<(usize, Step)>) -> usize {
+fn place<G: Goes>(graph: &Mutex<Graph<G>>, world: &G, after: Option<(usize, G::Step)>) -> usize {
     let state = world.state();
     let key = manifest::chunk_hash(state.as_bytes());
     if let Some(id) = graph.lock().unwrap().ids.get(&key) {
@@ -2726,7 +2804,7 @@ fn place(graph: &Mutex<Graph>, world: &World, what: &[Do], after: Option<(usize,
     }
     // In another order everywhere: with less time than it takes, it gets around
     // all the same.
-    let mut left = world.possible(what);
+    let mut left = world.possible();
     left.sort_by_cached_key(|step| manifest::chunk_hash(format!("{step:?}{key:?}").as_bytes()));
     let mut new = Place {
         state,
@@ -2772,32 +2850,48 @@ fn explore_over(two: bool, sends: impl Into<Sends>, sizes: &[usize], what: &[Do]
     if std::env::var("IDEAL_ONLY").is_ok_and(|only| only != nth) {
         return;
     }
-    let began = std::time::Instant::now();
     // In memory: a few hundred bytes, synced many thousands of times.
     let tmp = tempfile::tempdir_in("/dev/shm").unwrap();
-    let graph = Mutex::new(Graph::default());
+    let first = World::new(tmp.path().join("first"), sizes, sends);
+    let ids = [&first.from.id, &first.to.id];
+    let (saved, first) = ((&first.first, &first.boxed), first.id);
+    let new = |n: usize| {
+        let (dir, ids) = (tmp.path().join(n.to_string()), ids.map(Clone::clone));
+        let saved = (saved.0.clone(), saved.1.clone());
+        let mut world = World::copy(dir, sizes, sends, first, saved, ids);
+        world.prepare(two, what);
+        world
+    };
+    go_everywhere(new, |all| {
+        for how in what {
+            let done = |p: &Place<World>| p.then.iter().any(|(s, _)| s.0 == *how);
+            assert!(all.iter().any(done), "it never came to {how:?}");
+        }
+    });
+}
+
+/// With one of these for each processor. `then` is for all that was found, if
+/// that's everything.
+fn go_everywhere<G: Goes>(new: impl Fn(usize) -> G + Sync, then: impl FnOnce(&[Place<G>])) {
+    let began = std::time::Instant::now();
+    let graph = Mutex::new(Graph::<G> {
+        ids: HashMap::new(),
+        all: Vec::new(),
+        todo: VecDeque::new(),
+        busy: 0,
+    });
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-    // To look at a part of something big.
-    // Only a look, if that's asked for.
+    // Only a look at a part of something big, if that's asked for.
     let secs = std::env::var("IDEAL_SECS").ok();
     let short = secs.is_some();
     let secs = secs.map_or(7200, |n| n.parse().unwrap());
-    let first = World::new(tmp.path().join("first"), sizes, sends);
     let stop = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
         for n in 0..threads {
-            let (graph, first, stop) = (&graph, &first, &stop);
-            let dir = tmp.path().join(n.to_string());
-            let (id, saved, ids) = (
-                first.id,
-                (first.first.clone(), first.boxed.clone()),
-                [&first.from.id, &first.to.id],
-            );
-            let ids = ids.map(Clone::clone);
+            let (graph, new, stop) = (&graph, &new, &stop);
             scope.spawn(move || {
-                let mut world = World::copy(dir, sizes, sends, id, saved, ids);
-                world.prepare(two, what);
-                place(graph, &world, what, None);
+                let mut world = new(n);
+                place(graph, &world, None);
                 let mut at = 0;
                 let _stop = Stop(stop);
                 while !stop.load(Ordering::Relaxed) && began.elapsed().as_secs() < secs {
@@ -2815,22 +2909,22 @@ fn explore_over(two: bool, sends: impl Into<Sends>, sizes: &[usize], what: &[Do]
                     }
                     if again || !way.is_empty() {
                         way.iter().for_each(|how| _ = world.act(*how));
-                        let there = place(graph, &world, what, None);
+                        let there = place(graph, &world, None);
                         let now = world.state();
                         if there != from {
                             let g = graph.lock().unwrap();
                             let (then, first) = (&g.all[from].state, g.way(from));
-                            let way = &world.did;
-                            panic!("{way:?} leads to\n{now}\nand {first:?} did to\n{then}");
+                            let on = if again { "" } else { "going on, " };
+                            panic!("{on}{way:?} leads to\n{now}\nand {first:?} did to\n{then}");
                         }
                     }
                     let died = world.act(step);
-                    at = place(graph, &world, what, Some((from, step)));
+                    at = place(graph, &world, Some((from, step)));
                     let mut g = graph.lock().unwrap();
                     g.all[from].then.push((step, at));
-                    if let (true, Step(what, Some((who, when)))) = (died, step) {
-                        // It may write more than that.
-                        g.all[from].left.push(Step(what, Some((who, when + 1))));
+                    // It may write more than that.
+                    if let Some(later) = G::later(step).filter(|_| died) {
+                        g.all[from].left.push(later);
                         g.todo.push_front(from);
                     }
                     g.busy -= 1;
@@ -2852,7 +2946,7 @@ fn explore_over(two: bool, sends: impl Into<Sends>, sizes: &[usize], what: &[Do]
     let mut rest = vec![false; g.all.len()];
     let mut round = vec![usize::MAX; g.all.len()];
     for start in 0..g.all.len() {
-        note(always(&g.all[start].seen), start);
+        note(G::always(&g.all[start].seen), start);
         // Where it ends up if nobody does anything: around in a circle.
         let mut at = start;
         while round[at] == usize::MAX {
@@ -2865,7 +2959,7 @@ fn explore_over(two: bool, sends: impl Into<Sends>, sizes: &[usize], what: &[Do]
         while round[at] == start && !rest[at] {
             let Some(next) = g.next(at) else { break };
             rest[at] = true;
-            note(at_rest(&g.all[at].seen), at);
+            note(G::at_rest(&g.all[at].seen), at);
             at = next;
         }
     }
@@ -2888,10 +2982,7 @@ fn explore_over(two: bool, sends: impl Into<Sends>, sizes: &[usize], what: &[Do]
         assert!(short, "there's more than could be seen in that time");
         return;
     }
-    for how in what {
-        let done = |p: &Place| p.then.iter().any(|(s, _)| s.0 == *how);
-        assert!(g.all.iter().any(done), "it never came to {how:?}");
-    }
+    then(&g.all);
 }
 
 const SMALL: usize = 100;

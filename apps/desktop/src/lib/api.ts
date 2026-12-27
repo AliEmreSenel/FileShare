@@ -10,6 +10,7 @@ import type {
   ModuleOffer,
   ModuleWords,
   CodeWithQr,
+  Group,
   GuiStatus,
   IdentitiesListResponse,
   FilePriority,
@@ -39,9 +40,10 @@ export const api = {
   listTransfers: () => call<TransferSummary[]>('list_transfers'),
   getTransfer: (id: string) => call<TransferSummary>('get_transfer', { id }),
   transferMap: (id: string) => call<TransferMap>('transfer_map', { id }),
-  /** `modules` are those that may change what's sent; `null` for the ones that always do. */
+  /** `modules` are those that may change what's sent; `null` for the ones that always do.
+   * Returns who of a group isn't sent it, and why. */
   sendFiles: (to: string, paths: string[], message?: string | null, fromIdentity?: string | null, modules?: string[] | null) =>
-    call<string>('send_files', {
+    call<string | null>('send_files', {
       to,
       paths,
       message: message ?? null,
@@ -118,6 +120,14 @@ export const api = {
   peopleSplit: (way: string) => callExt<true>('people.split', { way }),
   /** Take their files without asking, or not. */
   peopleAccept: (way: string, accept: boolean) => callExt<true>('people.accept', { way, accept }),
+  groupsList: () => callExt<Group[]>('groups.list'),
+  groupsCreate: (name: string, people: string[]) => callExt<{ to: string }>('groups.create', { name, people }),
+  /** Only one the user made. Who said no is asked again if they're added. */
+  groupsChange: (group: string, what: { name?: string; add?: string[]; remove?: string[] }) =>
+    callExt<true>('groups.change', { group, ...what }),
+  groupsAnswer: (group: string, yes: boolean) => callExt<true>('groups.answer', { group, yes }),
+  /** One the user made ends with that. */
+  groupsLeave: (group: string) => callExt<true>('groups.leave', { group }),
   moduleList: () => callExt<Module[]>('module.list'),
   moduleWords: () => callExt<ModuleWords>('module.interface'),
   /** Not in the App Store's version: Apple reviews what's in there. */

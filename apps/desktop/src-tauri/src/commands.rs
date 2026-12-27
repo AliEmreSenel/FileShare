@@ -426,16 +426,14 @@ mod tests {
         std::fs::remove_dir_all(&inbox).unwrap();
 
         let mut bob_events = bob_svc.backend().subscribe().await.unwrap();
-        let tx = alice_svc
+        alice_svc
             .send_files(bob.clone(), picked, None, None, None)
             .await
             .unwrap();
-        timeout(Duration::from_secs(5), async {
+        let tx = timeout(Duration::from_secs(5), async {
             loop {
                 if let Event::OfferReceived { transfer } = bob_events.recv().await.unwrap() {
-                    if transfer.id.to_string() == tx {
-                        return;
-                    }
+                    return transfer.id.to_string();
                 }
             }
         })

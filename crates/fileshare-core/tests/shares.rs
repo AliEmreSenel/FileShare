@@ -265,7 +265,7 @@ impl Group {
         let mut ids = Vec::new();
         for (n, d) in all.iter().enumerate().skip(1) {
             let how = SendOptions {
-                share: Some(share.clone()).filter(|_| agree(n)),
+                share: agree(n).then(|| share.clone()),
                 ..Default::default()
             };
             let mut events = d.node.subscribe();

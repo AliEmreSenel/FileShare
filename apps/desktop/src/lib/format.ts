@@ -316,7 +316,7 @@ export function transferStatus(t: TransferSummary): StatusInfo {
     const danger = t.remote_pause === 'cant_save' || t.remote_pause === 'failed';
     return { ...base, tone: danger ? 'danger' : 'warning', ...why };
   }
-  if (t.status === 'Active' && !base.isPaused && !t.checking && t.paths.length === 0 && !isForeign(t)) {
+  if (t.status === 'Active' && !base.isPaused && !t.checking && t.paths.length === 0 && !t.shared?.here && !isForeign(t)) {
     return { ...base, label: OFFLINE, tone: 'warning', reason: 'Not connected right now. It goes on by itself.' };
   }
   if (t.checking && !base.isPaused) {
@@ -334,6 +334,17 @@ export function transferStatus(t: TransferSummary): StatusInfo {
 export function hashingPct(h: Hashing): number {
   if (h.bytes_total > 0) return Math.min(100, (h.bytes_done / h.bytes_total) * 100);
   return h.files_total > 0 && h.files_done >= h.files_total ? 100 : 0;
+}
+
+/** How far it is with reading files: before sending them, or to check what's
+ * there after a restart. */
+export const hashingOf = (t: TransferSummary) => t.preparing ?? (t.checking ? t.checking_progress : null) ?? null;
+
+/** How much of what it's at is done. */
+export function donePct(t: TransferSummary): number {
+  const hashing = hashingOf(t);
+  if (hashing) return hashingPct(hashing);
+  return t.bytes_total > 0 ? Math.min(100, (t.bytes_done / t.bytes_total) * 100) : 0;
 }
 
 /** "42% of 1.2 GB · file 2 of 5: name" */

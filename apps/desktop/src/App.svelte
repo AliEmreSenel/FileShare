@@ -6,6 +6,9 @@
   import DropTray from './components/DropTray.svelte';
   import Stage from './components/Stage.svelte';
   import TransferRow from './components/TransferRow.svelte';
+  import TogetherRow from './components/TogetherRow.svelte';
+  import InviteRow from './components/InviteRow.svelte';
+  import GroupSheet from './components/GroupSheet.svelte';
   import OfferSheet from './components/OfferSheet.svelte';
   import SendSheet from './components/SendSheet.svelte';
   import AddSheet from './components/AddSheet.svelte';
@@ -19,6 +22,7 @@
   import ModuleActions from './components/ModuleActions.svelte';
   import { again, slowed, Transfers } from './lib/live';
   import { linkedBy, modules, peerLabel, unnamed } from './lib/via';
+  import { asPerson, bundles, everyoneIn, isLive, nameIn } from './lib/groups';
   import { isKeyed, named, networks, people as known, through, together } from './lib/people';
   import {
     api,
@@ -36,6 +40,7 @@
   import type {
     BackendEvent,
     ConnectionState,
+    Group,
     GuiStatus,
     PeerEntry,
     PeerRecord,
@@ -51,6 +56,7 @@
   let peers: PeerEntry[] = [];
   let nearby: PeerRecord[] = [];
   let who: Known[] = [];
+  let groups: Group[] = [];
   let moduleTimer: ReturnType<typeof setTimeout> | undefined;
   const held = new Transfers(() => api.listTransfers());
   let listed: TransferSummary[] = [];
@@ -72,6 +78,8 @@
     | { kind: 'relays' }
     | { kind: 'activity' }
     | { kind: 'contact'; person: Person }
+    /** `to` is null for a new one. */
+    | { kind: 'group'; to: string | null }
     | { kind: 'offer'; id: string }
     | null = null;
 
@@ -193,7 +201,14 @@
     // One that came with FileShare only shows when it's of use.
     .filter((s) => s.people.length + s.actions.length > 0 || (!s.built_in && s.notes.length > 0));
 
+  $: groupPeople = groups.filter((g) => !g.asks).map((g) => asPerson(g, people));
+  $: invites = groups.filter((g) => g.asks);
+
   function about(p: Person): string {
+    if (p.group) {
+      const n = everyoneIn(p.group).length;
+      return `Group · ${n} ${n === 1 ? 'person' : 'people'}`;
+    }
     if (p.ways) return networks(p);
     if (p.module) {
       const via = p.module.peers.length > 0 ? `FileShare over ${p.module.of.name}` : p.module.of.name;
@@ -204,9 +219,10 @@
     return `${p.online ? 'Online' : 'Device'}${p.verified ? ' · verified' : ''}`;
   }
   /** There's something to show about them. */
-  const hasMore = (p: Person) => p.kind === 'device' || !!p.module?.contact || !!p.module?.actions.length;
-  $: everyone = [...people, ...nearbyPeople, ...sections.flatMap((s) => s.people)];
-  $: lists = { people, nearbyPeople, sections, everyone };
+  const hasMore = (p: Person) => p.kind === 'device' || p.kind === 'group' || !!p.module?.contact || !!p.module?.actions.length;
+  const showAbout = (p: Person) => (sheet = p.group ? { kind: 'group', to: p.key } : { kind: 'contact', person: p });
+  $: everyone = [...people, ...groupPeople, ...nearbyPeople, ...sections.flatMap((s) => s.people)];
+  $: lists = { people, groupPeople, nearbyPeople, sections, everyone };
   /** What the window lists. It stays as it was while files are dragged: nobody
    * may move, or the drop goes to someone else. */
   let shown: typeof lists;
@@ -214,10 +230,15 @@
 
   // ---- transfers ----------------------------------------------------------
 
-  $: live = transfers.filter((t) => t.status === 'AwaitingDecision' || t.status === 'Active' || t.status === 'Offered');
+  $: all = bundles(transfers);
+  $: live = all.filter((those) => those.some(isLive));
   /** For who can't see the row that appears. */
-  $: asks = live.filter((t) => t.status === 'AwaitingDecision').map((t) => `${apart(peerLabel(t, $modules))} wants to send you ${describeFiles(t)}.`);
-  $: over = transfers.filter((t) => !live.includes(t)).sort((a, b) => b.created_at - a.created_at);
+  $: asks = [
+    ...transfers.filter((t) => t.status === 'AwaitingDecision').map((t) => `${apart(peerLabel(t, $modules))} wants to send you ${describeFiles(t)}.`),
+    ...invites.map((g) => `${apart(nameIn(g.owner!))} invites you to the group ${apart(g.name)}.`),
+  ];
+  $: busy = live.length + invites.length > 0;
+  $: over = all.filter((those) => !those.some(isLive)).sort(([a], [b]) => b.created_at - a.created_at);
   let most = 8;
   $: recent = over.slice(0, most);
   // Whom a module no longer has can't be shown.
@@ -227,11 +248,13 @@
     if (!now) sheet = null;
     else if (now !== sheet.person) sheet = { kind: 'contact', person: now };
   }
+  $: groupOpen = sheet?.kind === 'group' ? (groups.find((g) => g.to === (sheet as { to: string | null }).to) ?? null) : null;
   $: offerOpen = sheet?.kind === 'offer' ? transfers.find((t) => t.id === (sheet as { id: string }).id) : undefined;
-  $: closeGone(transfers);
-  /** It was withdrawn, or taken off the list elsewhere. */
-  function closeGone(all: TransferSummary[]) {
+  $: closeGone(transfers, groups);
+  /** It was withdrawn, or taken off the list elsewhere. Or the group ended. */
+  function closeGone(all: TransferSummary[], groups: Group[]) {
     if (sheet?.kind === 'offer' && !all.some((t) => t.id === (sheet as { id: string }).id)) sheet = null;
+    if (sheet?.kind === 'group' && sheet.to && !groups.some((g) => g.to === (sheet as { to: string }).to)) sheet = null;
   }
 
   function upsert(t: TransferSummary) {
@@ -305,6 +328,9 @@
         held.remove(ev.id, ev.as_of);
         listed = held.all;
         break;
+      case 'groups_changed':
+        void loadGroups();
+        break;
       case 'missed':
         void loadAll();
         break;
@@ -369,6 +395,9 @@
   const loadNearby = again(async () => {
     nearby = await api.listNearbyPeers().catch(() => nearby);
   });
+  const loadGroups = again(async () => {
+    groups = await api.groupsList().catch(() => groups);
+  });
   $: online = new Set(status?.connected ?? []);
 
   const loadModules = again(async () => {
@@ -382,7 +411,7 @@
   });
 
   async function loadAll() {
-    const rest = [loadStatus(), loadPeers(), loadNearby(), loadModules()];
+    const rest = [loadStatus(), loadPeers(), loadNearby(), loadModules(), loadGroups()];
     try {
       await loadTransfers();
     } catch (e) {
@@ -409,6 +438,9 @@
     try {
       if (to.module) {
         await api.sendFiles(to.module.to, paths, null, null, picked);
+      } else if (to.group) {
+        const left = await api.sendFiles(to.group.to, paths, message, null, picked);
+        if (left) notify('error', left);
       } else if (to.kind === 'nearby' && to.record) {
         await api.addPeer(to.record.peer, to.record.addresses, to.record.name);
         await api.sendFiles(to.record.peer, paths, message, fromId, picked);
@@ -475,20 +507,22 @@
 
   /** Also those that aren't shown for being too many. */
   async function clearRecent() {
-    const all = over.map((t) => api.removeTransfer(t.id));
+    const all = over.flat().map((t) => api.removeTransfer(t.id));
     const failed = (await Promise.allSettled(all)).find((r) => r.status === 'rejected');
     if (failed) notify('error', String(failed.reason));
   }
 
-  /** Show an offer still waiting for an answer (from its notification). */
+  /** Show an offer, or an invitation, still waiting for an answer (from its
+   * notification). */
   async function openOffer(id: string) {
-    await loadTransfers().catch(() => {});
-    const offer = named(held.all, $known).find((t) => t.id === id);
-    if (!offer) return;
-    // A code that's on screen would no longer be good.
-    if (sheet?.kind === 'add') return notify('info', `${apart(peerLabel(offer, $modules))} wants to send you ${describeFiles(offer)}.`);
+    await Promise.all([loadTransfers().catch(() => {}), loadGroups()]);
+    const offer = held.all.some((t) => t.id === id);
+    const to = groups.find((g) => g.to === `group://${id}`)?.to;
+    if (!offer && !to) return;
+    // A code that's on screen would no longer be good. The list has it.
+    if (sheet?.kind === 'add') return;
     if (sheet?.kind === 'send') unsent = sheet;
-    sheet = { kind: 'offer', id };
+    sheet = to ? { kind: 'group', to } : { kind: 'offer', id };
   }
 
   async function handleLink(uri: string) {
@@ -632,7 +666,7 @@
             type="button"
             class="icon-btn tile-more"
             aria-label="About {p.name}"
-            onclick={() => (sheet = { kind: 'contact', person: p })}
+            onclick={() => showAbout(p)}
           >
             <Icon name="more" size={18} />
           </button>
@@ -640,6 +674,53 @@
       </div>
     {/each}
   </div>
+{/snippet}
+
+{#snippet row(t: TransferSummary)}
+    <TransferRow
+      {t}
+      speed={speeds[t.id]?.bytesPerSec ?? 0}
+    celebrate={landed.has(t.id)}
+      onOpen={(x) => (sheet = { kind: 'offer', id: x.id })}
+      onAccept={(x) => accept(x)}
+      onDecline={(x) => decline(x.id)}
+      onPause={(id) => act(() => api.pauseTransfer(id))}
+      onResume={(id) => act(() => api.resumeTransfer(id))}
+      onCancel={(id) => act(() => api.cancelTransfer(id))}
+      onRetry={(id) => act(() => api.retryTransfer(id))}
+      onRemove={removeTransfer}
+      {onSave}
+    />
+{/snippet}
+
+{#snippet rows(all: TransferSummary[][])}
+  {#each all as those (those[0].shared?.id ?? those[0].id)}
+    {#if those.length > 1}
+      <TogetherRow
+        all={those}
+        speed={those.reduce((sum, t) => sum + (speeds[t.id]?.bytesPerSec ?? 0), 0)}
+        {row}
+        onCancel={(id) => act(() => api.cancelTransfer(id))}
+        onRemove={removeTransfer}
+      />
+    {:else}
+      {@render row(those[0])}
+    {/if}
+  {/each}
+{/snippet}
+
+{#snippet happening()}
+  {#each invites as g (g.to)}
+    <InviteRow
+      group={g}
+      onOpen={() => (sheet = { kind: 'group', to: g.to })}
+      onAnswer={async (yes) => {
+        await act(() => api.groupsAnswer(g.to, yes));
+        await loadGroups();
+      }}
+    />
+  {/each}
+  {@render rows(live)}
 {/snippet}
 
 <div class="app" class:dragging inert={covered}>
@@ -685,23 +766,9 @@
 
   <main inert={away}>
     <div class="content">
-      {#if live.length > 0}
+      {#if busy}
         <div class="transfers narrow-only">
-          {#each live as t (t.id)}
-            <TransferRow
-              {t}
-              speed={speeds[t.id]?.bytesPerSec ?? 0}
-              onOpen={(x) => (sheet = { kind: 'offer', id: x.id })}
-              onAccept={(x) => accept(x)}
-              onDecline={(x) => decline(x.id)}
-              onPause={(id) => act(() => api.pauseTransfer(id))}
-              onResume={(id) => act(() => api.resumeTransfer(id))}
-              onCancel={(id) => act(() => api.cancelTransfer(id))}
-              onRetry={(id) => act(() => api.retryTransfer(id))}
-              onRemove={removeTransfer}
-              {onSave}
-            />
-          {/each}
+          {@render happening()}
         </div>
       {/if}
       <div class="stage-wrap" class:always={shown.everyone.length === 0}>
@@ -716,7 +783,7 @@
           onModulesChanged={loadModules}
           onNotify={notify}
           onSend={pickAndSend}
-          onAbout={(p) => (sheet = { kind: 'contact', person: p })}
+          onAbout={showAbout}
           onAdd={() => (sheet = { kind: 'add' })}
         />
       </div>
@@ -724,6 +791,10 @@
         {#if shown.people.length > 0}
           <h3 class="group-title first">People</h3>
           {@render tiles(shown.people)}
+        {/if}
+        {#if shown.groupPeople.length > 0}
+          <h3 class="group-title">Groups</h3>
+          {@render tiles(shown.groupPeople)}
         {/if}
         {#if shown.nearbyPeople.length > 0}
           <h3 class="group-title">Nearby</h3>
@@ -743,52 +814,24 @@
       </section>
 
       <section class="col-activity">
-        {#if live.length > 0}
+        {#if busy}
           <h3 class="group-title first wide-only">Happening now</h3>
           <div class="transfers wide-only">
-            {#each live as t (t.id)}
-              <TransferRow
-                {t}
-                speed={speeds[t.id]?.bytesPerSec ?? 0}
-                onOpen={(x) => (sheet = { kind: 'offer', id: x.id })}
-                onAccept={(x) => accept(x)}
-                onDecline={(x) => decline(x.id)}
-                onPause={(id) => act(() => api.pauseTransfer(id))}
-                onResume={(id) => act(() => api.resumeTransfer(id))}
-                onCancel={(id) => act(() => api.cancelTransfer(id))}
-                onRetry={(id) => act(() => api.retryTransfer(id))}
-                onRemove={removeTransfer}
-                {onSave}
-              />
-            {/each}
+            {@render happening()}
           </div>
         {/if}
         {#if recent.length > 0}
           <div class="recent-head">
-            <h3 class="group-title" class:first={live.length === 0}>Recent</h3>
+            <h3 class="group-title" class:first={!busy}>Recent</h3>
             <button type="button" class="btn plain" onclick={clearRecent}>Clear</button>
           </div>
           <div class="transfers">
-            {#each recent as t (t.id)}
-              <TransferRow
-                {t}
-                celebrate={landed.has(t.id)}
-                onOpen={(x) => (sheet = { kind: 'offer', id: x.id })}
-                onAccept={(x) => accept(x)}
-                onDecline={(x) => decline(x.id)}
-                onPause={(id) => act(() => api.pauseTransfer(id))}
-                onResume={(id) => act(() => api.resumeTransfer(id))}
-                onCancel={(id) => act(() => api.cancelTransfer(id))}
-                onRetry={(id) => act(() => api.retryTransfer(id))}
-                onRemove={removeTransfer}
-                {onSave}
-              />
-            {/each}
+            {@render rows(recent)}
           </div>
           {#if over.length > most}
             <button type="button" class="btn plain" onclick={() => (most *= 4)}>Show more ({(over.length - most).toLocaleString()})</button>
           {/if}
-        {:else if live.length === 0}
+        {:else if !busy}
           <h3 class="group-title first wide-only">Transfers</h3>
           <p class="hint muted wide-only">
             <Icon name="inbox" size={26} /> Nothing moving yet. Files you send and receive show up here.
@@ -818,6 +861,7 @@
     bind:recipient={sheet.to}
     bind:message={sheet.message}
     people={everyone}
+    {about}
     onAdd={() => {
       if (sheet?.kind === 'send') unsent = sheet;
       sheet = { kind: 'add' };
@@ -832,9 +876,25 @@
     self={status?.peer_id ?? null}
     onAdded={loadPeers}
     start={sheet.start ?? 'menu'}
+    onGroup={people.length > 0 ? () => (sheet = { kind: 'group', to: null }) : null}
     onNotify={notify}
     onClose={() => (sheet = null)}
   />
+{:else if sheet?.kind === 'group' && (groupOpen || !sheet.to)}
+  {#key sheet.to}
+    <GroupSheet
+      group={groupOpen}
+      {people}
+      onChanged={loadGroups}
+      onMade={(to) => (sheet = { kind: 'group', to })}
+      onSend={(p) => {
+        sheet = null;
+        void pickAndSend(p);
+      }}
+      onNotify={notify}
+      onClose={() => (sheet = null)}
+    />
+  {/key}
 {:else if sheet?.kind === 'settings'}
   <SettingsSheet
     {status}

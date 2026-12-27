@@ -65,8 +65,9 @@ secure-channel suites and user interfaces.
    relays, DHTs, and modules that connect or find devices never see
    plaintext or keys.
 2. What the receiver gets is fixed by a manifest signed by the sender's
-   device key. Every chunk is verified before it is written. A relay or
-   server cannot substitute content or hashes.
+   device key. Every chunk is verified before it is written. A relay, a
+   server or someone else who's sent the same (PROTOCOL.md, "The same for
+   several") cannot substitute content or hashes.
 3. Nothing reaches the destination folder unverified. Partial data lives in
    a hidden staging directory and is renamed into place only once complete.
 4. Received paths are sanitised (no traversal, reserved names, or

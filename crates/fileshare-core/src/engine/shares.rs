@@ -13,8 +13,9 @@
 use super::*;
 use crate::wire::Sharing;
 
-/// So many chunks that follow each other are one piece: about 1 MiB.
-const PIECE: u64 = 16;
+/// So many chunks that follow each other are one piece: about 1 MiB. In tests
+/// each chunk is one, or it'd take too many for all that can happen.
+const PIECE: u64 = if cfg!(test) { 1 } else { 16 };
 /// To how many of the others a device connects by itself. Each has others, so
 /// everything gets to everyone.
 const NEAR: usize = 8;
@@ -405,7 +406,10 @@ impl Transfer {
             None => shared,
             Some(s) => Shared {
                 others: s.with.len().saturating_sub(1) as u32,
-                here: s.count(),
+                here: match self.rec.status.is_final() {
+                    true => 0,
+                    false => s.told,
+                },
                 got: s.got,
                 given: s.given,
                 ..shared
@@ -575,9 +579,10 @@ impl Transfer {
     }
 
     /// These went to one of the others.
-    pub(super) fn gave(&mut self, chunks: &[OneOf], wire: usize, compressed: Option<bool>) {
+    pub(super) fn gave(&mut self, chunks: &[OneOf], compressed: Option<bool>) {
         if let Some(s) = &mut self.swarm {
-            s.given += wire as u64;
+            s.given += chunks.iter().map(|c| u64::from(c.len)).sum::<u64>();
+            self.untold = true;
         }
         for of in chunks.chunk_by(|a, b| a.file == b.file) {
             if let Some(z) = self.zstats.get_mut(of[0].file as usize) {
@@ -1061,6 +1066,77 @@ struct Sends {
     /// Someone still needs something of it.
     open: bool,
     of: Option<TransferId>,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn ones(b: &Bitmap) -> Vec<u64> {
+    b.ones().collect()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Swarm {
+    /// All that decides what comes next, for `ideal.rs`: none is left out by
+    /// mistake.
+    pub fn words(&self) -> String {
+        let Self {
+            // They don't change.
+            id: _,
+            me: _,
+            base: _,
+            with,
+            turn,
+            round,
+            others,
+            lists,
+            here,
+            looked,
+            told,
+            // For people to read.
+            got: _,
+            given: _,
+        } = self;
+        let now = Instant::now();
+        let mut out = format!(
+            " swarm {with:?} {turn:?} {round} here {here} {} told {told} lists {:?}",
+            now.duration_since(*looked) >= SOON,
+            BTreeMap::from_iter(lists),
+        );
+        for (who, o) in BTreeMap::from_iter(others) {
+            let Other {
+                has,
+                asked,
+                late,
+                round,
+                here,
+                far,
+                dry,
+                // How long the next rest is.
+                fails: _,
+                rest,
+            } = o;
+            let waits = [dry, rest].map(|at| at.is_some_and(|at| at > now));
+            let asked = asked.each_ref().map(ones);
+            out += &format!(
+                " {who:?} has {:?} {asked:?} late {late} {round} {here} {far:?} {waits:?}",
+                ones(has)
+            );
+        }
+        out
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Keeps {
+    /// The same, but for which transfer it is.
+    pub fn words(&self) -> String {
+        let left = self.until.saturating_duration_since(Instant::now());
+        let there = self.files.iter().map(|(at, _)| at.is_some());
+        format!(
+            " keeps {:?} {:?}",
+            there.collect::<Vec<_>>(),
+            left.as_secs() / 3600
+        )
+    }
 }
 
 #[cfg(test)]

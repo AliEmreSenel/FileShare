@@ -269,7 +269,8 @@ async fn run_loop(
                         let sent = Group::send(&*b, what).await;
                         let _ = done.send(Box::new(move |app| match sent {
                             Ok(all) => {
-                                let failed = all.iter().filter_map(|s| s.error.as_ref()).last();
+                                let failed =
+                                    all.iter().filter_map(|s| s.error.as_ref()).next_back();
                                 let sent = all.iter().filter(|s| s.id.is_some()).count();
                                 let why = failed.map_or(String::new(), |e| format!(": {e}"));
                                 let said = format!("Offered to {sent} of {}{why}", all.len());

@@ -5,13 +5,15 @@
   import Icon from './Icon.svelte';
   import { api, baseName, canPickFolder, pickFilesOrFolders } from '../lib/api';
   import type { IdentityInfo, Module, Person } from '../lib/types';
-  import { networks, through, wayLabel } from '../lib/people';
+  import { through, wayLabel } from '../lib/people';
   import { changers, modules } from '../lib/via';
 
   export let paths: string[];
   export let recipient: Person | null;
   export let message = '';
   export let people: Person[];
+  /** The line under someone's name. */
+  export let about: (p: Person) => string;
   export let onSend: (
     to: Person,
     paths: string[],
@@ -61,7 +63,7 @@
     sending = true;
     try {
       const chosen = Object.keys(picked).length > 0 ? changing.filter((m) => uses(m, picked)).map((m) => m.id) : null;
-      await onSend(recipient, paths, message.trim() || null, fromId || null, chosen);
+      await onSend(recipient, paths, message.trim() || null, (!recipient.group && fromId) || null, chosen);
     } finally {
       sending = false;
     }
@@ -88,7 +90,7 @@
             <Avatar name={p.name} seed={p.key} size={36} online={p.online} />
             <span class="cell-main">
               <span class="cell-title">{p.name}</span>
-              <span class="cell-sub">{p.ways ? networks(p) : p.module ? p.module.of.name : p.kind === 'nearby' ? 'Nearby' : p.online ? 'Online' : 'Device'}</span>
+              <span class="cell-sub">{p.kind === 'nearby' ? 'Nearby' : about(p)}</span>
             </span>
           </button>
         {/each}
@@ -143,7 +145,8 @@
 
     <!-- Notes and identities are FileShare's: modules have neither. -->
     {#if !recipient.module}
-      {#if identities.length > 1}
+      <!-- A group knows one of the user's. -->
+      {#if identities.length > 1 && !recipient.group}
         <div class="group" style="margin-top:16px">
           <label class="cell">
             <span class="cell-main"><span class="cell-title">Send as</span></span>

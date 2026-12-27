@@ -317,6 +317,7 @@ impl App {
             .map_err(|e| e.to_string())
     }
 
+    /// Returns who of a group isn't sent it, and why: that would go unnoticed.
     pub async fn send_files(
         &self,
         to: String,
@@ -324,7 +325,7 @@ impl App {
         message: Option<String>,
         from_identity: Option<String>,
         modules: Option<Vec<String>>,
-    ) -> Result<String, String> {
+    ) -> Result<Option<String>, String> {
         let paths = local_paths(paths);
         if paths.is_empty() {
             return Err("Select at least one file or folder to send.".to_string());
@@ -345,20 +346,17 @@ impl App {
             let sent = Group::send(&*self.backend, what).await;
             let sent = sent.map_err(|e| e.to_string())?;
             let failed: Vec<_> = sent.iter().filter_map(|s| s.error.clone()).collect();
-            // Those who are sent it are listed; who isn't would go unnoticed.
-            return match failed.is_empty() {
-                true => Ok(String::new()),
-                false => Err(format!(
+            return Ok((!failed.is_empty()).then(|| {
+                format!(
                     "Sent to {} of {}. {}",
                     sent.len() - failed.len(),
                     sent.len(),
                     failed.join(" ")
-                )),
-            };
+                )
+            }));
         }
-        let id = self.backend.send_as(what).await;
-        let id = id.map_err(|e| e.to_string())?;
-        Ok(id.to_string())
+        let sent = self.backend.send_as(what).await;
+        sent.map(|_| None).map_err(|e| e.to_string())
     }
 
     pub async fn accept_transfer(
@@ -882,7 +880,7 @@ mod tests {
 
         let mut bob_events = bob_svc.backend().subscribe().await.unwrap();
 
-        let tx_id = alice_svc
+        alice_svc
             .send_files(
                 bob_status.node.peer_id.to_string(),
                 vec![file1.display().to_string(), file2.display().to_string()],
@@ -905,7 +903,7 @@ mod tests {
         .await
         .expect("bob receives offer");
 
-        assert_eq!(offer.id.to_string(), tx_id);
+        let tx_id = offer.id.to_string();
         assert_eq!(offer.message.as_deref(), Some("Review notes"));
         assert_eq!(offer.files.len(), 2);
         assert_eq!(offer.sas, sas_b);
@@ -1056,15 +1054,15 @@ mod tests {
         std::fs::write(&f, b"reject me").unwrap();
 
         let mut bob_events = bob_svc.backend().subscribe().await.unwrap();
-        let tx_id = alice_svc
+        alice_svc
             .send_files(bob_id, vec![f.display().to_string()], None, None, None)
             .await
             .unwrap();
 
-        timeout(Duration::from_secs(5), async {
+        let tx_id = timeout(Duration::from_secs(5), async {
             loop {
                 match bob_events.recv().await.unwrap() {
-                    Event::OfferReceived { transfer } if transfer.id.to_string() == tx_id => break,
+                    Event::OfferReceived { transfer } => return transfer.id.to_string(),
                     _ => continue,
                 }
             }
