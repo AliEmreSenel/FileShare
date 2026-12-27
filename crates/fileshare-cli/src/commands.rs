@@ -1681,13 +1681,18 @@ async fn handle_qr(b: Arc<dyn Backend>, cmd: QrCmd, json: bool) -> Result<(), Un
             Ok(())
         }
         QrSub::Import { uri } => {
-            let peer = b.qr_import(uri).await.map_err(|e| e.to_string())?;
+            // Whatever way it came here, someone may have put another in its place.
+            let link = serde_json::json!({ "uri": uri });
+            let added = b
+                .call_ext(fileshare_ipc::protocol::methods::LINK_OPEN, link)
+                .await;
+            let added = added.map_err(|e| e.to_string())?;
             print_ok(
                 json,
-                &serde_json::json!({ "peer": peer.to_string() }),
+                &added,
                 &format!(
-                    "Imported and verified peer {peer} ({}).",
-                    peer.fingerprint()
+                    "Added {}. If that's the ID their device shows, tell FileShare so with `fsh trust <ID>`.",
+                    added["peer"].as_str().unwrap_or_default()
                 ),
             )
         }

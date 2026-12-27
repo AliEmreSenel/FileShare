@@ -1057,6 +1057,7 @@ impl Device {
             inflight,
             writing,
             hash_inflight,
+            late_lists,
             last_progress,
             untold,
             others_wait,
@@ -1099,7 +1100,13 @@ impl Device {
             made,
             there,
             drives,
+            volume,
         } = &**staging;
+        let last = volume.lock().unwrap().upgrade();
+        let says = |v: Option<Arc<Volume>>| {
+            let is_last = |v: &Arc<Volume>| last.as_ref().is_some_and(|last| Arc::ptr_eq(last, v));
+            v.map(|v| (v.state(), is_last(&v)))
+        };
         let mut out = Self::rec(rec);
         out += &swarm.as_ref().map_or(String::new(), |s| s.words());
         out += &format!(" drives {:?}", drives.all());
@@ -1117,7 +1124,7 @@ impl Device {
         }
         let inflight = sorted(inflight.iter().map(|(at, c)| (at, c.sess)));
         out += &format!(
-            " ready {ready} {} new {unsaved:?} copy {copies:?} {keeping} {finishing} {copying} {moving:?} {folder:?} {:?} held {held} told {} {untold} {others_wait} inflight {inflight:?} {:?} again {} checking {:?} unreported {:?} sent {:?} acks {peer_acks} {:?} unsettled {unsettled:?} {} from {:?}",
+            " ready {ready} {} new {unsaved:?} copy {copies:?} {keeping} {finishing} {copying} {moving:?} {folder:?} {:?} held {held} told {} {untold} {others_wait} inflight {inflight:?} {:?} late {late_lists:?} again {} checking {:?} unreported {:?} sent {:?} acks {peer_acks} {:?} unsettled {unsettled:?} {} from {:?}",
             t.finishes_now(),
             (is(made), is(there), is(over), tried, stale),
             last_progress.is_some_and(|p| p.elapsed() < TELL_EVERY),
@@ -1143,15 +1150,18 @@ impl Device {
                 // Never enough.
                 came: _,
                 again,
+                volume,
                 lost,
                 since,
             } = file;
+            let volumes = (says(volume.clone()), says(file.volume()));
+            let of_open = says(handle.as_ref().and_then(|to| to.volume()));
             let long = unsaved.contains(&(f as u32)) && since.elapsed() > Duration::from_secs(2);
             let known = chunks[f].is_some();
             let open = handle.as_ref().map(|to| (Arc::as_ptr(to), to.state()));
             let ones: Vec<_> = bitmap.ones().collect();
             out += &format!(
-                " [{known} {:?} {ones:?} {fresh:?} {again} {lost} {long} {open:?}]",
+                " [{known} {:?} {ones:?} {fresh:?} {again} {volumes:?} {of_open:?} {lost} {long} {open:?}]",
                 &manifest::chunk_hash(format!("{partial:?} {listed:?}").as_bytes())[..8]
             );
         }
@@ -4275,6 +4285,20 @@ fn parts_to_a_drive() {
     explore_parts(&[SMALL, SMALL], &[Accept, Unplug, Resume(To)]);
     explore_parts(&[SMALL, 0], &[Accept, Unplug, Off(To), On(To)]);
     explore_parts(&[SMALL, 0], &[Accept, DiskFull, Quit(To), Resume(To)]);
+}
+
+/// Of several files it's asked at once, and then doesn't say which it lost.
+#[test]
+#[ignore = "see formal/check.sh"]
+fn a_bad_disk_for_many() {
+    use Do::*;
+    let many = [SMALL; 3];
+    explore(&many, &[Accept, DiskFails, Resume(To)]);
+    explore_together(&many, &[Accept, DiskFails, PowerCut(To)]);
+    explore(&[SMALL; 2], &[Accept, Disk(0), DiskFails]);
+    explore(&[SMALL, 0, LARGE], &[Accept, DiskFails, PowerCut(To)]);
+    explore(&[LARGE, SMALL], &[Accept, DiskFails, Resume(To)]);
+    explore(&many, &[Accept, DiskFull, Resume(To)]);
 }
 
 /// And while it does, anything else goes on.

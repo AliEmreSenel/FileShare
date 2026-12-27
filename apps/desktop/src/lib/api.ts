@@ -100,6 +100,8 @@ export const api = {
   addBy: async (from: string | Scanned) => {
     const it = typeof from === 'string' ? parseScanned(from) : from;
     if (!it) throw "That isn't a FileShare code or link.";
+    // A link came from somewhere: it's as good as one that was opened.
+    if (typeof from === 'string' && from.includes('://')) return (await api.openLink(it.uri ?? `fileshare://code/${(it as { code: string }).code}`)).peer;
     // A link with address hints pairs through them; a bare code through the
     // rendezvous server.
     return it.uri ? call<string>('import_qr', { uri: it.uri }) : call<string>('pair_code', { code: (it as { code: string }).code });

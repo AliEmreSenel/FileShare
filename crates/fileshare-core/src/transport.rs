@@ -597,6 +597,10 @@ impl MemNetwork {
     pub fn set_faults(&self, f: Faults) {
         self.0.lock().unwrap().faults = f;
     }
+    /// How many links were made since they were last broken.
+    pub fn links(&self) -> usize {
+        self.0.lock().unwrap().kill.len()
+    }
     /// Make every existing link go silent without an error: writes vanish
     /// and nothing more arrives, like a cable pulled somewhere upstream.
     pub fn silence_all_links(&self) {

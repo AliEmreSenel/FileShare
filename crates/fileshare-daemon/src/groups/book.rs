@@ -5,7 +5,10 @@
 //! the other one has heard it, so whatever's lost, and whoever was away, in the
 //! end it's the same for both.
 
-use fileshare_core::{manifest::TransferId, PeerId};
+use fileshare_core::{
+    manifest::{hidden, TransferId},
+    PeerId,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -476,7 +479,7 @@ pub(super) fn called(name: &str) -> String {
         room -= c.len_utf8() as i32;
         room >= 0
     };
-    let name = name.trim().chars().filter(|c| !c.is_control());
+    let name = name.trim().chars().filter(|c| !hidden(*c));
     name.take(64).take_while(fits).collect()
 }
 

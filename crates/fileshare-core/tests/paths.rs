@@ -34,6 +34,10 @@ struct Net(Arc<NetInner>);
 
 struct NetInner {
     speed: AtomicU64,
+    /// Each connection gets this much of that, from who made it and to them, and
+    /// then only so little.
+    bait: [AtomicU64; 2],
+    then: AtomicU64,
     carried: AtomicU64,
     listeners: Mutex<HashMap<String, mpsc::UnboundedSender<Link>>>,
 }
@@ -42,6 +46,8 @@ impl Net {
     fn new(speed: u64) -> Self {
         Self(Arc::new(NetInner {
             speed: speed.into(),
+            bait: [u64::MAX.into(), u64::MAX.into()],
+            then: 0.into(),
             carried: 0.into(),
             listeners: Mutex::default(),
         }))
@@ -49,6 +55,20 @@ impl Net {
 
     fn set_speed(&self, bytes_per_second: u64) {
         self.0.speed.store(bytes_per_second, Relaxed);
+    }
+
+    /// Someone's who wants to keep others from sending anything.
+    fn trap(bait: u64, then: u64) -> Self {
+        Self::trap_one([bait, bait], then)
+    }
+
+    fn trap_one(bait: [u64; 2], then: u64) -> Self {
+        let net = Self::new(2_000_000);
+        for (all, bait) in net.0.bait.iter().zip(bait) {
+            all.store(bait, Relaxed);
+        }
+        net.0.then.store(then, Relaxed);
+        net
     }
 
     fn carried(&self) -> u64 {
@@ -60,8 +80,8 @@ impl Net {
         let (near, far) = tokio::io::duplex(16 * 1024);
         let (far_r, far_w) = tokio::io::split(far);
         let (io_r, io_w) = tokio::io::split(io);
-        self.carry(far_r, io_w);
-        self.carry(io_r, far_w);
+        self.carry(far_r, io_w, 0);
+        self.carry(io_r, far_w, 1);
         near
     }
 
@@ -69,13 +89,19 @@ impl Net {
         &self,
         mut from: impl AsyncReadExt + Unpin + Send + 'static,
         mut to: impl AsyncWriteExt + Unpin + Send + 'static,
+        way: usize,
     ) {
         let net = self.0.clone();
         tokio::spawn(async move {
             let mut buf = [0; 2048];
             let mut free = Instant::now();
+            let mut left = net.bait[way].load(Relaxed);
             while let Ok(n @ 1..) = from.read(&mut buf).await {
-                let speed = net.speed.load(Relaxed);
+                left = left.saturating_sub(n as u64);
+                let speed = match left {
+                    0 => net.then.load(Relaxed),
+                    _ => net.speed.load(Relaxed),
+                };
                 if speed == 0 {
                     return std::future::pending().await;
                 }
@@ -230,6 +256,18 @@ async fn sending_with(
     chunk_size: u32,
     more: &[Arc<Hole>],
 ) -> Pair {
+    let pair = offering(plugs, size, chunk_size, more).await;
+    pair.b.accept(pair.id, AcceptOptions::default()).unwrap();
+    pair
+}
+
+/// The same up to where the other one is asked.
+async fn offering(
+    plugs: &[(&'static str, Vec<(&'static str, Net)>)],
+    size: usize,
+    chunk_size: u32,
+    more: &[Arc<Hole>],
+) -> Pair {
     let dir = tempfile::tempdir().unwrap();
     let disc = MemDiscovery::default();
     let node = |name: &'static str, dir: &Path| {
@@ -271,7 +309,6 @@ async fn sending_with(
             break;
         }
     }
-    b.accept(id, AcceptOptions::default()).unwrap();
     Pair {
         a,
         b,
@@ -336,6 +373,89 @@ async fn each_network_and_each_relay_carries_a_share() {
         assert!(took < 26.0, "{scheme}: took {took} s");
         assert!(slow.carried() > 800_000, "{scheme}: {}", slow.carried());
     }
+}
+
+/// Anyone can run a relay, also to be in the way. Each of these begins well, and
+/// then lets just enough through to seem alive.
+#[tokio::test(start_paused = true)]
+async fn relays_that_are_in_the_way_dont_stay_there() {
+    let good = Net::new(500_000);
+    let bad = ["r1", "r2", "r3", "r4", "r5", "r6"].map(|r| (r, Net::trap(40_000, 300)));
+    let all: Vec<_> = bad.into_iter().chain([("r7", good.clone())]).collect();
+    let pair = sending_over(&[("relay+test", all)], 5_000_000).await;
+    // At full speed 10 s; each of the bad ones costs some.
+    pair.completes_within(40).await;
+}
+
+/// One that swallows everything from some point on: in the middle of the
+/// handshake, before the offer is through, or later. Or only what goes one way,
+/// or all but a little, so that it never seems dead.
+#[tokio::test(start_paused = true)]
+async fn a_relay_that_swallows_everything_isnt_the_only_one() {
+    const ALL: u64 = u64::MAX;
+    for bait in (50..1_000)
+        .step_by(100)
+        .chain((1_000..6_000).step_by(1_000))
+    {
+        for (bait, then) in [
+            ([bait, bait], 0),
+            ([bait, ALL], 0),
+            ([ALL, bait], 0),
+            ([bait, bait], 5),
+            ([bait, ALL], 5),
+            ([ALL, bait], 5),
+            ([bait, bait], 100),
+        ] {
+            let nets = vec![("r1", Net::trap_one(bait, then)), ("r2", Net::new(500_000))];
+            let plugs = [("relay+test", nets)];
+            let pair = sending_over(&plugs, 1_000_000);
+            let pair = tokio::time::timeout(Duration::from_secs(10), pair).await;
+            let pair = pair.unwrap_or_else(|_| panic!("{bait:?} {then}: no offer"));
+            pair.completes_within(20).await;
+        }
+    }
+}
+
+/// A connection that ended without a word is not the first to be made again, or
+/// a "no" would never get through.
+#[tokio::test(start_paused = true)]
+async fn a_relay_that_swallows_an_answer_isnt_used_again() {
+    for bait in (420..600).step_by(20) {
+        let nets = vec![
+            ("r1", Net::trap_one([u64::MAX, bait], 0)),
+            ("r2", Net::new(500_000)),
+        ];
+        let plugs = [("relay+test", nets)];
+        let pair = offering(&plugs, 1_000_000, 16 * 1024, &[]).await;
+        pair.b.reject(pair.id, "no").unwrap();
+        let told = async {
+            while pair.a.transfer(&pair.id).unwrap().status == Status::Offered {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let told = tokio::time::timeout(Duration::from_secs(60), told).await;
+        assert!(told.is_ok(), "{bait}: not told");
+    }
+}
+
+/// If there are more relays than either side takes, they agree on some, and
+/// don't throw out each other's again and again.
+#[tokio::test(start_paused = true)]
+async fn more_relays_than_needed_are_no_trouble() {
+    let all = ["r1", "r2", "r3", "r4", "r5", "r6", "r7"].map(|r| (r, Net::new(40_000)));
+    let pair = sending_over(&[("relay+test", all.to_vec())], 6_000_000).await;
+    let mut events = pair.b.subscribe();
+    let ups = tokio::spawn(async move {
+        let mut ups = 0;
+        while let Ok(e) = events.recv().await {
+            ups += usize::from(matches!(e, Event::SessionUp { .. }));
+        }
+        ups
+    });
+    pair.completes_within(60).await;
+    drop(pair);
+    let ups = ups.await.unwrap();
+    assert!(ups < 20, "{ups} connections");
 }
 
 /// Bluetooth at its slowest: a chunk takes longer than most time limits.

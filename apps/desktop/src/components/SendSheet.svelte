@@ -90,7 +90,7 @@
             <Avatar name={p.name} seed={p.key} size={36} online={p.online} />
             <span class="cell-main">
               <span class="cell-title">{p.name}</span>
-              <span class="cell-sub">{p.kind === 'nearby' ? 'Nearby' : about(p)}</span>
+              <span class="cell-sub">{about(p)}</span>
             </span>
           </button>
         {/each}

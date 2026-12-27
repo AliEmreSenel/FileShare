@@ -327,7 +327,7 @@ pub fn sync_all_in(dir: &Path) -> io::Result<()> {
     let sync = |at: &PathBuf| match File::options().write(true).open(at) {
         Ok(file) => {
             #[cfg(all(test, target_os = "linux"))]
-            disk::synced(at);
+            disk::synced(at, None)?;
             file.sync_all()
         }
         // One that can't be written to.

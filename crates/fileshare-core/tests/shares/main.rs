@@ -1,6 +1,8 @@
 //! Several devices that are sent the same files pass on to each other what they
 //! have. Each can only send so much per second, as at home.
 
+mod liars;
+
 use async_trait::async_trait;
 use fileshare_core::{
     cdc::How,

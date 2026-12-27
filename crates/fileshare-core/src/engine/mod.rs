@@ -45,6 +45,7 @@ mod parts;
 mod paths;
 mod shares;
 mod staged;
+mod volume;
 pub use fsio::place;
 pub use limits::{SharedPolicy, Trust};
 
@@ -61,9 +62,10 @@ use self::change::{About, Changer, Changers, Piece, Zstd, MAX_PACKED, ZSTD};
 use self::fsio::Spot;
 use self::limits::{tightest, Bucket};
 use self::parts::{Ahead, Follows, Ready, Shown};
-use self::paths::{Kind, Lane, Speed};
+use self::paths::{Kind, Lane, Speed, Tried, PATIENCE};
 use self::shares::{Choice, Keeps, Swarm};
 use self::staged::{Found, Kept, Note, Noted, Span, Staged, Staging, Unsafe};
+use self::volume::Volume;
 use crate::{
     cdc::{self, Chunks, How},
     crypto::{self, HandshakeParams, PakeCode, SecureChannel, SecureSuite},
@@ -614,7 +616,10 @@ struct State {
     look_at: Option<Instant>,
     looking: HashSet<TransferId>,
     /// When to try again for more paths to a connected device.
-    widen: HashMap<PeerId, (Backoff, Instant)>,
+    widen: HashMap<PeerId, (Backoff, Instant, Tried)>,
+    /// Relays over which nothing more came from someone, without a word why.
+    /// Others go first.
+    silent: HashMap<PeerId, HashSet<String>>,
     next_sess: u64,
     /// Per-peer speed limit buckets.
     peer_up: HashMap<PeerId, Bucket>,
@@ -825,10 +830,18 @@ impl State {
     /// would only drain batteries.
     fn more_paths(&mut self, me: PeerId, now: Instant, cfg: &NodeConfig) -> Vec<PeerId> {
         let mut busy: HashMap<PeerId, bool> = HashMap::new();
+        // Who receives knows which paths are slow.
+        let mut gets = HashSet::new();
         for t in self.transfers.going() {
             if !t.rec.status.is_terminal() {
                 let moving = t.rec.status == Status::Active && !t.local_paused();
-                *busy.entry(t.rec.peer).or_default() |= moving && !t.rec.paused_remote;
+                let moving = moving && !t.rec.paused_remote;
+                // Who is asked says so at once, if it gets there.
+                let unheard = t.is_unheard();
+                *busy.entry(t.rec.peer).or_default() |= moving || unheard;
+                if moving && t.rec.role == Role::Receiver || unheard {
+                    gets.insert(t.rec.peer);
+                }
             }
         }
         self.widen.retain(|p, _| busy.contains_key(p));
@@ -846,20 +859,25 @@ impl State {
         }
         let mut out = Vec::new();
         for (p, _) in busy.into_iter().filter(|(_, moving)| *moving) {
-            let has = self.sessions(&p).len();
+            let has = self.sessions(&p);
+            let rates = has.iter().filter_map(|s| s.speed.lock().unwrap().rate(now));
+            let (best, has) = (rates.reduce(f64::max), has.len());
             let looking = self.widening.contains_key(&p);
-            if looking || !(1..cfg.max_sessions_per_peer).contains(&has) {
+            let full = has >= cfg.max_sessions_per_peer;
+            if looking || has == 0 || full && !gets.contains(&p) {
                 continue;
             }
             // Both sides want this. One goes first, or there would be two of
             // each path.
             let first = if me < p { now } else { now + WIDEN_SECOND };
-            let (backoff, at) = self.widen.entry(p).or_insert_with(|| {
+            let (backoff, at, tried) = self.widen.entry(p).or_insert_with(|| {
                 (
                     Backoff::new(cfg.reconnect_base.max(WIDEN), cfg.reconnect_max),
                     first,
+                    Tried::default(),
                 )
             });
+            tried.best = tried.best.max(best.unwrap_or_default());
             if *at <= now {
                 *at = now + backoff.next_delay();
                 out.push(p);
@@ -1989,9 +2007,10 @@ impl Node {
         .map_err(|_| Error::Timeout)?
     }
 
-    /// Dial all addresses at once, those found later as they come; first
-    /// authenticated session wins (happy-eyeballs across IPs, transports and
-    /// relays).
+    /// Dial all addresses at once, those found later as they come; the first
+    /// authenticated session on which they say something wins (happy-eyeballs
+    /// across IPs, transports and relays). Until then it's not sure that they
+    /// know of it: a relay can keep the end of the handshake to itself.
     async fn dial_any(
         &self,
         addrs: impl Stream<Item = Vec<Address>>,
@@ -2007,12 +2026,29 @@ impl Node {
         let mut addrs = std::pin::pin!(addrs.fuse());
         let mut tried = HashSet::new();
         let mut dials = FuturesUnordered::new();
+        let mut unheard = FuturesUnordered::new();
+        let mut hold = Instant::now();
         let mut last = Error::NotFound("no dialable address".into());
+        let silent = {
+            let st = self.inner.st.lock().unwrap();
+            let of = p.expect.and_then(|p| st.silent.get(&p));
+            of.cloned().unwrap_or_default()
+        };
+        let is_silent = |a: &Address| {
+            Kind::of_address(a) == Kind::Relayed && silent.contains(paths::relay_host(a.as_str()))
+        };
         loop {
+            // Most answer at once. The other side needn't take the rest too.
+            let held = !unheard.is_empty() && Instant::now() < hold;
             tokio::select! {
                 Some(mut found) = addrs.next() => {
                     found.retain(|a| tried.insert(a.clone()));
-                    for (a, delay_ms) in self.dial_plan(&found) {
+                    let plan = self.dial_plan(&found);
+                    let others = plan.iter().any(|(a, _)| !is_silent(a));
+                    for (a, mut delay_ms) in plan {
+                        if others && is_silent(&a) {
+                            delay_ms += 600;
+                        }
                         dials.push(async move {
                             // Stagger slightly so preferred (direct / highest-priority relay) addresses win ties.
                             if delay_ms > 0 {
@@ -2022,11 +2058,20 @@ impl Node {
                         });
                     }
                 }
-                Some(dialed) = dials.next() => match dialed {
+                Some(dialed) = dials.next(), if !held => match dialed {
+                    Ok(ch) => {
+                        unheard.push(first_word(ch, self.inner.cfg.handshake_timeout));
+                        hold = Instant::now() + FIRST_WORD;
+                    }
+                    Err(e) if telling(&e) >= telling(&last) => last = e,
+                    Err(_) => {}
+                },
+                Some(heard) = unheard.next() => match heard {
                     Ok(ch) => return Ok(ch),
                     Err(e) if telling(&e) >= telling(&last) => last = e,
                     Err(_) => {}
                 },
+                _ = tokio::time::sleep_until(hold), if held => {}
                 else => return Err(last),
             }
         }
@@ -2158,14 +2203,32 @@ impl Node {
         }
         // The best relays first: there may not be room for all.
         addrs.sort_by_key(|a| std::cmp::Reverse(self.inner.transports.address_priority(a)));
-        let wants = wanted(Some(&addrs));
+        let mut wants = wanted(Some(&addrs));
+        let max = self.inner.cfg.max_sessions_per_peer;
+        let full = {
+            let mut st = self.inner.st.lock().unwrap();
+            let st = &mut *st;
+            let has = st.sessions.get(&peer).map_or(&[][..], |all| all);
+            // Some only let through what it takes to stay in use.
+            let full = has.len() >= max;
+            if let Some((_, _, tried)) = st.widen.get_mut(&peer) {
+                let (now, best) = (Instant::now(), tried.best);
+                let poor = |s: &&Sess| s.speed.lock().unwrap().is_poor(now, best);
+                let room = match full {
+                    true => has.iter().filter(poor).count().max(1),
+                    false => max - has.len(),
+                };
+                wants = tried.next(wants, room, full);
+            }
+            full
+        };
         let dials = wants.iter().map(|w| async {
             let mut some = addrs.clone();
             some.retain(|a| w.suits(a));
             let some = stream::iter([some]);
             if let Ok(ch) = self.dial_peer(peer, some, w.from()).await {
-                let max = self.inner.cfg.max_sessions_per_peer;
-                if self.inner.st.lock().unwrap().sessions(&peer).len() < max {
+                // The worst one makes room for it.
+                if full || self.inner.st.lock().unwrap().sessions(&peer).len() < max {
                     self.register_session(ch);
                 }
             }
@@ -2229,12 +2292,24 @@ impl Node {
             }
             st.next_sess += 1;
             sid = st.next_sess;
+            let gets = |t: &Transfer| t.rec.peer == remote && t.rec.role == Role::Receiver;
+            let gives = |t: &Transfer| t.rec.peer == remote && t.rec.role == Role::Sender;
+            // Who receives knows which one is the worst, and closes that.
+            let theirs = st.transfers.going().any(gives) && !st.transfers.going().any(gets);
+            let best = st.widen.get(&remote).map_or(0.0, |(.., tried)| tried.best);
             let list = st.sessions.entry(remote).or_default();
-            if list.len() >= self.inner.cfg.max_sessions_per_peer {
+            if list.len() >= self.inner.cfg.max_sessions_per_peer << usize::from(theirs) {
                 let now = Instant::now();
                 let worst = list.iter().enumerate().max_by_key(|(_, s)| {
-                    let silent = s.speed.lock().unwrap().is_benched(now);
-                    (silent, Kind::of(&s.info), std::cmp::Reverse(s.id))
+                    let speed = s.speed.lock().unwrap();
+                    let slow = match speed.rate(now) {
+                        Some(rate) => (1e12 / rate) as u64,
+                        None if speed.is_benched(now) => u64::MAX,
+                        None => 0,
+                    };
+                    let poor = speed.is_poor(now, best);
+                    let id = std::cmp::Reverse(s.id);
+                    (poor, Kind::of(&s.info), slow, id)
                 });
                 if let Some(i) = worst.map(|(i, _)| i) {
                     let _ = list.remove(i).close.send(true);
@@ -2385,7 +2460,7 @@ impl Node {
                     r = next => r,
                 };
                 let bytes = match frame {
-                    None => break "idle timeout".to_string(),
+                    None => break SILENCE.to_string(),
                     Some(Err(e)) => break e.to_string(),
                     Some(Ok(b)) => b,
                 };
@@ -2436,11 +2511,27 @@ impl Node {
     /// `met` if they said anything on it.
     fn on_session_down(&self, peer: PeerId, sid: u64, reason: String, met: bool) {
         let mut st = self.inner.st.lock().unwrap();
+        // Or it made room for another one.
+        let mut lost = false;
+        let mut over = None;
         if let Some(v) = st.sessions.get_mut(&peer) {
-            v.retain(|s| s.id != sid);
+            if let Some(i) = v.iter().position(|s| s.id == sid) {
+                over = Some(v.remove(i).info);
+                lost = true;
+            }
             if v.is_empty() {
                 st.sessions.remove(&peer);
                 st.over.remove(&peer);
+            }
+        }
+        if let Some(relay) = over.filter(|l| Kind::of(l) == Kind::Relayed) {
+            let host = paths::relay_host(&relay.remote).to_owned();
+            if reason == SILENCE {
+                let State { silent, peers, .. } = &mut *st;
+                silent.retain(|p, _| peers.contains_key(p));
+                silent.entry(peer).or_default().insert(host);
+            } else if let Some(silent) = st.silent.get_mut(&peer) {
+                silent.remove(&host);
             }
         }
         // Requests outstanding on the dead session are re-issued at once.
@@ -2452,8 +2543,10 @@ impl Node {
             st.greet(&peer, &s.ctl);
             st.explain(&peer, &s.feats, |m| s.ctl.send(m));
         }
-        // Look for a replacement soon.
-        st.widen.remove(&peer);
+        if lost {
+            // Look for a replacement soon.
+            st.widen.remove(&peer);
+        }
         let away = !st.sessions.contains_key(&peer);
         let mut without = HashSet::new();
         for t in st.transfers.going_mut().filter(|_| away) {
@@ -3647,6 +3740,7 @@ impl Node {
         let progress = {
             let mut st = self.inner.st.lock().unwrap();
             if let Some(own) = self.shared(&st, peer, id) {
+                st.gave_to(&own, id, peer, raw as u64);
                 let t = st.transfers.get_mut(&own).unwrap();
                 t.gave(chunks, compressed);
                 if t.rec.status.is_final() {
@@ -4937,9 +5031,19 @@ impl Node {
                         false
                     }
                 });
+                // There may be a better path for a list. If not, asking again
+                // and again would only make it slower.
+                let theirs = st.sessions.get(&t.rec.peer).map_or(&[][..], |s| s);
+                let patience = PATIENCE * (1 << t.late_lists.len().min(8));
                 t.hash_inflight.retain(|_, (at, sess, size)| {
-                    let waits = *size == KEPT || now.duration_since(*at) < timeout;
-                    waits || is_coming(*sess, *at) || {
+                    let since = now.duration_since(*at);
+                    let others = theirs.len() > 1 && theirs.iter().any(|s| s.id == *sess);
+                    let long = if others { patience } else { Duration::MAX };
+                    let waits = *size == KEPT || since < timeout.min(long);
+                    waits || since < long && is_coming(*sess, *at) || {
+                        if others {
+                            t.late_lists.push(*sess);
+                        }
                         late.insert(*sess);
                         false
                     }
@@ -5998,8 +6102,7 @@ impl Node {
     }
 
     /// Make sure that what was written of the files that are all here stays,
-    /// and then give those their place. Not all are open at once: some systems
-    /// allow only 256.
+    /// and then give those their place.
     fn secure(&self, id: TransferId, from: Option<u32>, whole: Vec<u32>) {
         self.apart(
             ("finish", id, from, whole),
@@ -6017,7 +6120,7 @@ impl Node {
                     return;
                 };
                 let last = ready.last().map(|of| of.file);
-                let more = ready.len() == FINISH_TOGETHER;
+                let more = ready.len() == SAFE_TOGETHER;
                 let Some(kept) = node.make_safe(&id, ready) else {
                     return;
                 };
@@ -7051,7 +7154,7 @@ impl Node {
             })
             .collect();
         Some(TransferSummary {
-            unheard: t.rec.status == Status::Offered && !t.rec.asked,
+            unheard: t.is_unheard(),
             id: t.shown(),
             as_of: events::now(),
             role: t.rec.role,
@@ -7164,6 +7267,23 @@ async fn next_message(
             Err(_) => {}
         }
     }
+}
+
+/// `ch` once they said something on it, or an error if they don't.
+async fn first_word(mut ch: SecureChannel, within: Duration) -> Result<SecureChannel> {
+    struct Said(Option<Vec<u8>>, Box<dyn crypto::FrameReceiver>);
+    #[async_trait::async_trait]
+    impl crypto::FrameReceiver for Said {
+        async fn recv(&mut self) -> Result<Vec<u8>> {
+            match self.0.take() {
+                Some(first) => Ok(first),
+                None => self.1.recv().await,
+            }
+        }
+    }
+    let first = next_message(ch.rx.as_mut(), &ch.received, within).await;
+    ch.rx = Box::new(Said(Some(first.ok_or(Error::Timeout)??), ch.rx));
+    Ok(ch)
 }
 
 /// A chunk asked for: of which session, and when to ask again.
@@ -7290,6 +7410,11 @@ impl Feats {
 const WIDEN: Duration = Duration::from_secs(5);
 /// How much later the second of the two devices first tries.
 const WIDEN_SECOND: Duration = Duration::from_secs(4);
+/// How long a new connection is waited for to carry their first word, before
+/// others are tried as well.
+const FIRST_WORD: Duration = Duration::from_secs(3);
+/// Why a session ends on which nothing came for too long.
+const SILENCE: &str = "idle timeout";
 /// How long a Bluetooth link stays after its last transfer.
 const NEARBY_IDLE: Duration = Duration::from_secs(30);
 
@@ -7393,9 +7518,14 @@ struct ServeReq {
 // Per-transfer state machine
 // ---------------------------------------------------------------------------
 
-/// How many files at most wait to be finished together: each is open until then,
-/// and some systems allow no more than 256.
-const FINISH_TOGETHER: usize = 64;
+/// Files that are all here are finished once there are so many of them.
+const FINISH_TOGETHER: usize = if cfg!(test) { 2 } else { 64 };
+
+/// How many are open until then: some systems allow no more than 256.
+const OPEN_TOGETHER: usize = if cfg!(test) { 1 } else { 64 };
+
+/// How many are made safe at once.
+const SAFE_TOGETHER: usize = if cfg!(test) { 2 } else { 4096 };
 
 /// What the peer is told of a file whose hashes aren't there any more.
 const LOST: &str = "What's in it was lost. Send it again.";
@@ -7423,6 +7553,8 @@ struct RecvFile {
     came: u64,
     /// Some of them were written before it was closed.
     again: bool,
+    /// What says if one of these is lost.
+    volume: Option<Arc<Volume>>,
     /// How often chunks that were here were lost.
     lost: u32,
     /// Since when some of it may have to be saved.
@@ -7432,7 +7564,35 @@ struct RecvFile {
 impl RecvFile {
     fn close(&mut self) -> Option<Arc<Staged>> {
         self.again |= !self.fresh.is_empty();
+        self.volume = None;
         self.handle.take()
+    }
+
+    /// Of what does it say if some of what's new is lost?
+    fn volume(&self) -> Option<Arc<Volume>> {
+        let Some(handle) = &self.handle else {
+            return self.volume.clone();
+        };
+        let known = |v: &Arc<Volume>| {
+            let old = self.volume.as_ref();
+            old.map_or(!self.again, |old| Arc::ptr_eq(old, v))
+        };
+        handle.volume().filter(known)
+    }
+
+    /// Not open any more, but all of it is about to be safe.
+    fn rest(&mut self) {
+        let volume = self.volume();
+        self.close();
+        self.volume = volume;
+    }
+
+    /// Some of what was new is safe now, or lost.
+    fn settled(&mut self) {
+        if self.fresh.is_empty() {
+            self.again = false;
+            self.volume = None;
+        }
     }
 
     /// Enough came to save which chunks are here. With millions of them that's a
@@ -7512,6 +7672,9 @@ struct Transfer {
     writing: HashSet<(u32, u64)>,
     /// When hashes were asked for, on which session, and how much that is.
     hash_inflight: HashMap<u32, (Instant, u64, usize)>,
+    /// Sessions that let a list of chunks wait, since the last one came. Lists
+    /// are asked for where that was the least often.
+    late_lists: Vec<u64>,
     last_progress: Option<Instant>,
     /// More is there by now than was said then.
     untold: bool,
@@ -7899,6 +8062,7 @@ impl Transfer {
             inflight: HashMap::new(),
             writing: HashSet::new(),
             hash_inflight: HashMap::new(),
+            late_lists: Vec::new(),
             pause_reassert: None,
             open: None,
             last_progress: None,
@@ -8343,6 +8507,7 @@ impl Transfer {
                 fresh: Vec::new(),
                 came: 0,
                 again: false,
+                volume: None,
                 since: Instant::now(),
             });
         }
@@ -8380,6 +8545,11 @@ impl Transfer {
         self.stale = saved.is_err();
         self.save_at = (self.stale).then(|| Instant::now() + Duration::from_secs(10));
         saved
+    }
+
+    /// They haven't said that the offer is there.
+    fn is_unheard(&self) -> bool {
+        self.rec.status == Status::Offered && !self.rec.asked
     }
 
     /// Paused on this side: by the user, or held by the node.
@@ -8632,6 +8802,7 @@ impl Transfer {
             return Ok(None); // not the page that's asked for now
         }
         self.hash_inflight.remove(&file);
+        self.late_lists.clear();
         let FileEntry { size, .. } = &self.manifest.files[fi];
         let list = match list {
             Ok(list) => Some(list),
@@ -8790,7 +8961,10 @@ impl Transfer {
                     next = far.filter(|_| looked < LOOK).or(Some((f, 0)));
                     break;
                 }
-                let si = lanes.iter().position(|l| !l.benched).unwrap_or(0);
+                let late = |l: &Lane| self.late_lists.iter().filter(|s| **s == l.sess).count();
+                let on = lanes.iter().enumerate();
+                let on = on.min_by_key(|(_, l)| (l.benched, late(l)));
+                let si = on.map_or(0, |(i, _)| i);
                 let start = rf.partial.len() as u64;
                 let left = self.manifest.most_chunks(fi).saturating_sub(start).max(1);
                 let count = left.min(MAX_HASHES_PER_MSG as u64) as u32;
@@ -9045,9 +9219,8 @@ impl Transfer {
         let hash = w.what.hash;
         self.have_at.entry(hash).or_insert((file, index));
         self.ready += usize::from(full);
-        if full && self.ready > FINISH_TOGETHER {
-            // There's a limit to how many can be open.
-            rf.close();
+        if full && self.ready > OPEN_TOGETHER {
+            rf.rest();
         }
         if w.copied {
             self.copied(file, index, w.what.len);
@@ -9060,7 +9233,7 @@ impl Transfer {
     /// Small files finish together. What's left does with the next tick. As
     /// all of them are noted each time, more of many do.
     fn finishes(&self) -> bool {
-        let together = FINISH_TOGETHER.max(self.manifest.files.len() / 64);
+        let together = FINISH_TOGETHER.max(self.manifest.files.len() / 8);
         let now = self.inflight.is_empty() || self.ready >= together;
         self.ready > 0 && now && !self.finishing
     }
@@ -9107,6 +9280,7 @@ impl Transfer {
             to: rf.handle.clone().unwrap_or_else(new),
             chunks: fresh.filter_map(|i| self.span(f as usize, *i)).collect(),
             again: rf.again,
+            volume: rf.volume(),
             whole: None,
             note: Some(Note::new(
                 rf.bitmap.clone(),
@@ -9136,7 +9310,7 @@ impl Transfer {
             let lost = match k.how {
                 Ok(bad) => {
                     rf.fresh.drain(..k.count.min(rf.fresh.len()));
-                    rf.again &= !rf.fresh.is_empty();
+                    rf.settled();
                     rf.since = Instant::now();
                     if k.noted && rf.fresh.is_empty() {
                         self.unsaved.remove(&f);
@@ -9214,7 +9388,7 @@ impl Transfer {
         };
         which.iter().for_each(|&i| rf.bitmap.clear(i));
         rf.fresh.retain(|i| !which.contains(i));
-        rf.again &= !rf.fresh.is_empty();
+        rf.settled();
         rf.lost += 1;
         if self.unsaved.insert(f) {
             rf.since = Instant::now();
@@ -9264,7 +9438,7 @@ impl Transfer {
     /// Whether files that are ready should be finished now, rather than wait for
     /// more: of many, each time all have to be noted.
     fn finishes_now(&self) -> bool {
-        let few = self.manifest.files.len() <= 64 * FINISH_TOGETHER;
+        let few = self.manifest.files.len() <= 4096;
         few || self
             .finished_at
             .is_none_or(|t| t.elapsed() > Duration::from_secs(10))
@@ -9303,7 +9477,7 @@ impl Transfer {
                 rf.close();
             }
             ready.push(of);
-            if ready.len() == FINISH_TOGETHER {
+            if ready.len() == SAFE_TOGETHER {
                 break;
             }
         }

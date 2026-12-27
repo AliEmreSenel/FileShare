@@ -6,6 +6,7 @@
 use super::{
     activity::{meter, Io},
     fsio,
+    volume::{self, Volume},
 };
 use crate::{
     drives::Drives,
@@ -19,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, Weak,
     },
 };
 
@@ -55,6 +56,8 @@ pub(super) struct Staging {
     /// The same for the one that's in.
     pub there: AtomicBool,
     pub drives: Arc<Drives>,
+    /// What its files are on, while one of them needs that.
+    pub volume: Mutex<Weak<Volume>>,
 }
 
 impl Staging {
@@ -63,6 +66,16 @@ impl Staging {
             drives: drives.clone(),
             ..Self::default()
         })
+    }
+
+    fn volume(&self, dir: &Path) -> Option<Arc<Volume>> {
+        let mut last = self.volume.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(volume) = last.upgrade().filter(|v| v.works()) {
+            return Some(volume);
+        }
+        let new = Arc::new(Volume::of(dir)?);
+        *last = Arc::downgrade(&new);
+        Some(new)
     }
 }
 
@@ -132,8 +145,9 @@ pub(super) struct Staged {
     old: bool,
     staging: Arc<Staging>,
     file: OnceLock<File>,
+    volume: OnceLock<Option<Arc<Volume>>>,
     #[cfg(all(test, target_os = "linux"))]
-    on: OnceLock<usize>,
+    on: OnceLock<Option<super::disk::Since>>,
 }
 
 impl Staged {
@@ -143,6 +157,7 @@ impl Staged {
             old,
             staging,
             file: OnceLock::new(),
+            volume: OnceLock::new(),
             #[cfg(all(test, target_os = "linux"))]
             on: OnceLock::new(),
         }
@@ -151,19 +166,31 @@ impl Staged {
     /// Whether what's written to it would get there.
     #[cfg(all(test, target_os = "linux"))]
     fn lasts(&self) -> io::Result<()> {
-        let on = self.on.get();
-        on.map_or(Ok(()), |on| super::disk::still(&self.at, *on))
+        self.disk().map_or(Ok(()), |on| on.works())
     }
 
-    /// If that matters: whether it's open, still works, and is the file there.
     #[cfg(all(test, target_os = "linux"))]
-    pub fn state(&self) -> Option<(bool, bool, bool)> {
+    fn disk(&self) -> Option<&super::disk::Since> {
+        self.on.get()?.as_ref()
+    }
+
+    /// If that matters: whether it's open, still works, will say if some of it
+    /// was lost, and is the file there.
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn state(&self) -> Option<[bool; 4]> {
         use std::os::unix::fs::MetadataExt;
         let id = |m: std::fs::Metadata| m.ino();
         let open = self.file.get().map(|f| f.metadata().map(id).unwrap());
         let there = std::fs::metadata(&self.at).map(id).ok();
-        let state = (open.is_some(), self.lasts().is_ok(), open == there);
+        let lost = self.disk().is_some_and(|on| on.lost());
+        let state = [open.is_some(), self.lasts().is_ok(), lost, open == there];
         super::disk::matters(&self.at).then_some(state)
+    }
+
+    /// What it's on. If some of what was written to this one is lost, that says
+    /// so, also when this one is closed.
+    pub fn volume(&self) -> Option<Arc<Volume>> {
+        self.volume.get()?.clone()
     }
 
     fn open(&self) -> io::Result<&File> {
@@ -176,6 +203,29 @@ impl Staged {
             self.lasts()?;
             return Ok(file);
         }
+        let file = self.opened()?;
+        let dir = self.at.parent().unwrap_or(&self.at);
+        // Before anything is written to it.
+        self.volume.get_or_init(|| self.staging.volume(dir));
+        #[cfg(all(test, target_os = "linux"))]
+        self.on.get_or_init(|| super::disk::since(&self.at));
+        Ok(self.file.get_or_init(|| file))
+    }
+
+    /// Do `what` with it. If it isn't open, it isn't afterwards: there may be too
+    /// many.
+    fn once<R>(&self, what: impl FnOnce(&File) -> io::Result<R>) -> io::Result<R> {
+        if self.file.get().is_some() {
+            return what(self.open()?);
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        super::disk::waits();
+        #[cfg(all(test, target_os = "linux"))]
+        super::disk::works(&self.at)?;
+        what(&self.opened()?)
+    }
+
+    fn opened(&self) -> io::Result<File> {
         let dir = self.at.parent().unwrap_or(&self.at);
         let made = || {
             self.staging.made.load(Ordering::SeqCst)
@@ -192,8 +242,6 @@ impl Staged {
             std::fs::create_dir_all(dir)?;
             how.open(&self.at)
         })?;
-        #[cfg(all(test, target_os = "linux"))]
-        let _ = self.on.set(super::disk::pulled(&self.at));
         self.staging.made.store(true, Ordering::SeqCst);
         if self.staging.over.load(Ordering::SeqCst) {
             // It may have been deleted before this.
@@ -201,7 +249,7 @@ impl Staged {
             let _ = std::fs::remove_dir(dir);
             return Err(io::ErrorKind::NotFound.into());
         }
-        Ok(self.file.get_or_init(|| file))
+        Ok(file)
     }
 
     pub fn write(&self, data: &[u8], at: u64) -> io::Result<()> {
@@ -222,10 +270,10 @@ impl Staged {
         }
     }
 
-    fn sync(&self) -> io::Result<()> {
-        self.open()?.sync_data()?;
+    fn sync(&self, file: &File) -> io::Result<()> {
+        file.sync_data()?;
         #[cfg(all(test, target_os = "linux"))]
-        super::disk::synced(&self.at);
+        super::disk::synced(&self.at, self.disk())?;
         Ok(())
     }
 }
@@ -279,6 +327,8 @@ pub(super) struct Unsafe {
     /// Some were written to it before it was closed and opened again. If the
     /// disk failed them it may never say so: they have to be read.
     pub again: bool,
+    /// This says so, whichever of them it was.
+    pub volume: Option<Arc<Volume>>,
     /// All of it is here, and this is how long it is.
     pub whole: Option<u64>,
     pub note: Option<Note>,
@@ -314,13 +364,12 @@ impl std::fmt::Debug for Kept {
 }
 
 impl Unsafe {
-    fn secure(&self) -> io::Result<Vec<u64>> {
-        #[cfg(all(test, target_os = "linux"))]
-        super::disk::waits();
-        if self.chunks.is_empty() && self.whole.is_none() {
-            return Ok(Vec::new());
-        }
-        let file = self.to.open()?;
+    fn is_nothing(&self) -> bool {
+        self.chunks.is_empty() && self.whole.is_none()
+    }
+
+    /// If all of it should be here: whether it is, and nothing else.
+    fn look(&self, file: &File) -> io::Result<()> {
         // It's moved by its name, and another disk may be there by now.
         #[cfg(unix)]
         if self.whole.is_some() {
@@ -340,21 +389,42 @@ impl Unsafe {
                 file.set_len(size)?;
             }
         }
-        self.to.sync()?;
-        let mut bad = Vec::new();
-        if self.again {
-            let mut buf = Vec::new();
-            // If it can't be read now it's not here either.
-            let is_in = |c: &Span, buf: &mut _| c.is_in(file, buf).unwrap_or(false);
-            let gone = self.chunks.iter().filter(|c| !is_in(c, &mut buf));
-            bad.extend(gone.map(|c| c.index));
+        Ok(())
+    }
+
+    /// Those that are lost. The others are safe now, if they weren't `already`.
+    fn secure(&self, already: bool) -> io::Result<Vec<u64>> {
+        #[cfg(all(test, target_os = "linux"))]
+        super::disk::waits();
+        if self.is_nothing() {
+            return Ok(Vec::new());
         }
-        Ok(bad)
+        self.to.once(|file| {
+            self.look(file)?;
+            let mut bad = Vec::new();
+            if already {
+                return Ok(bad);
+            }
+            self.to.sync(file)?;
+            if self.again {
+                let mut buf = Vec::new();
+                // If it can't be read now it's not here either.
+                let is_in = |c: &Span, buf: &mut _| c.is_in(file, buf).unwrap_or(false);
+                let gone = self.chunks.iter().filter(|c| !is_in(c, &mut buf));
+                bad.extend(gone.map(|c| c.index));
+            }
+            Ok(bad)
+        })
     }
 
     /// Make them safe, and only then note that they're here.
-    fn keep(&self, id: &TransferId, store: &dyn StateStore) -> (io::Result<Vec<u64>>, bool) {
-        let how = self.secure().map_err(|e| self.to.why(e));
+    fn keep(
+        &self,
+        already: bool,
+        id: &TransferId,
+        store: &dyn StateStore,
+    ) -> (io::Result<Vec<u64>>, bool) {
+        let how = self.secure(already).map_err(|e| self.to.why(e));
         let noted = match (&how, &self.note) {
             (Ok(bad), Some(note)) => note.save(bad, self.file, id, store),
             _ => false,
@@ -363,9 +433,32 @@ impl Unsafe {
     }
 }
 
+/// Ask for all of these at once. If something was lost, or that's not known, it
+/// has to be asked for each.
+fn are_safe(all: &[&Unsafe]) -> bool {
+    let there = fsio::at_once(all, |of| {
+        of.is_nothing() || of.to.once(|file| of.look(file)).is_ok()
+    });
+    // Some file systems don't have the disk itself write what it holds back: that's
+    // only done for a file.
+    let last = |of: &&Unsafe| of.to.once(|file| of.to.sync(file)).is_ok();
+    there.into_iter().all(|there| there)
+        && all[0].volume.as_ref().is_some_and(|v| v.sync())
+        && all.iter().find(|of| !of.is_nothing()).is_none_or(last)
+}
+
 /// Make these safe, all at once.
 pub(super) fn keep(all: Vec<Unsafe>, id: &TransferId, store: &dyn StateStore) -> Vec<Kept> {
-    let how = fsio::at_once(&all, |of| of.keep(id, store));
+    let volume = all.iter().find_map(|of| of.volume.clone());
+    let is_on = |of: &Unsafe| {
+        let both = of.volume.as_ref().zip(volume.as_ref());
+        both.is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+    };
+    let on_it: Vec<&Unsafe> = all.iter().filter(|of| is_on(of)).collect();
+    let safe = on_it.len() >= volume::MANY
+        && volume.as_ref().is_some_and(|v| v.works() && v.is_quick())
+        && are_safe(&on_it);
+    let how = fsio::at_once(&all, |of| of.keep(safe && is_on(of), id, store));
     let kept = |(of, (how, noted)): (Unsafe, _)| Kept {
         file: of.file,
         count: of.chunks.len(),

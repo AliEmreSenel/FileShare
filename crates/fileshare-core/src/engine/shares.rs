@@ -36,6 +36,13 @@ const KEEP: Duration = Duration::from_secs(24 * 3600);
 const DRY: Duration = Duration::from_secs(1);
 /// How much later than it should something may come.
 const PATIENCE: Duration = Duration::from_secs(2);
+/// How often someone may leave, begin anew or take back what they said. Nobody
+/// does so that often, but who wants to keep this device busy.
+const MOODS: u32 = 1000;
+/// How often one of the others can have all of it from here, and how much more:
+/// what's on its way when a connection ends comes again.
+const TIMES: u64 = 3;
+const SPARE: u64 = 16 << 20;
 
 /// The others who are sent the same as in one transfer.
 pub(super) struct Swarm {
@@ -77,6 +84,8 @@ pub(super) struct Other {
     asked: [Bitmap; 2],
     /// How often those didn't come soon.
     late: u32,
+    /// Those that didn't. Nobody waits for this one to get them once more.
+    broken: Bitmap,
     /// How far it got with what to ask them for: see [`takes`].
     round: u8,
     /// They want to know what comes.
@@ -88,9 +97,19 @@ pub(super) struct Other {
     /// How often nothing came, and until when they aren't asked because of it.
     fails: u32,
     rest: Option<Instant>,
+    /// How often they left, began anew or took back what they said.
+    moods: u32,
+    /// How many bytes went to them.
+    given: u64,
 }
 
 impl Other {
+    /// Whether it's still likely that they mean it.
+    fn may(&mut self) -> bool {
+        self.moods += 1;
+        self.moods <= MOODS
+    }
+
     fn is_there(&self, now: Instant) -> bool {
         self.has.count() > 0 && self.rest.is_none_or(|at| at <= now)
     }
@@ -149,16 +168,25 @@ fn takes(sender: bool, round: u8, rank: u8, have: bool, asked: bool) -> bool {
 /// The last round for the sender, and for the others.
 const LAST: [u8; 2] = [5, 3];
 
-/// Also these, of files whose chunks begin at `base`.
-fn note(to: &mut Bitmap, base: &[u64], ranges: &[ChunkRange]) {
+/// Also these, of files whose chunks begin at `base`. Which of them are new.
+/// They're in order: or else it would take long to look at the same again and
+/// again.
+fn note(to: &mut Bitmap, base: &[u64], ranges: &[ChunkRange]) -> Vec<(u64, u64)> {
     if to.is_empty() {
         *to = Bitmap::new(*base.last().unwrap());
     }
+    let (mut new, mut last) = (Vec::new(), 0);
     for r in ranges {
-        let start = r.start.min(to.len());
-        let end = start.saturating_add(r.count.into()).min(to.len());
+        if r.start < last {
+            break;
+        }
+        last = r.start.saturating_add(r.count.into());
+        let (start, end) = (r.start.min(to.len()), last.min(to.len()));
+        let first = to.next_missing(start).filter(|at| *at < end);
+        new.extend(first.map(|at| (at, end)));
         to.set_range(start, end);
     }
+    new
 }
 
 /// As much as fits into a message each.
@@ -205,7 +233,10 @@ impl Choice<'_> {
             return false;
         }
         let have = have.iter().any(|has| has.get(at));
-        let comes = |o: &&Other| o.asked.iter().any(|a| a.get(at)) && !o.has.get(at);
+        let comes = |o: &&Other| {
+            let asked = o.asked.iter().any(|a| a.get(at));
+            asked && !o.has.get(at) && !o.broken.get(at)
+        };
         let asked = asked.iter().any(comes);
         let (rank, round) = (
             rank(s.pieces[file as usize] + index / PIECE, s.turn()),
@@ -356,6 +387,10 @@ impl Swarm {
                 true => (o.late + 1).min(2 * LATE),
                 false => o.late.saturating_sub(1),
             };
+            if o.broken.is_empty() {
+                o.broken = Bitmap::new(end);
+            }
+            o.broken.set_from(&before, &o.has);
             o.asked[1] = lately;
         }
     }
@@ -406,6 +441,9 @@ pub(super) struct Keeps {
     /// What it's called among them, and those of them who are there.
     id: TransferId,
     others: HashSet<PeerId>,
+    /// How many bytes went to each, and how many it is.
+    given: HashMap<PeerId, u64>,
+    size: u64,
     /// The transfer, as its user knows it, and as the sender does.
     shown: TransferId,
     own: TransferId,
@@ -446,6 +484,18 @@ impl<'a> Of<'a> {
             Self::Going(t) => t.is_here(file, index),
         };
         self.list(file as usize).filter(|_| here)?.get(index)
+    }
+
+    /// Whether they've been given all of it several times.
+    fn had_enough(&self, who: &PeerId) -> bool {
+        let (given, size) = match self {
+            Self::Kept(k) => (k.given.get(who).copied(), k.size),
+            Self::Going(t) => {
+                let o = t.swarm.as_ref().and_then(|s| s.others.get(who));
+                (o.map(|o| o.given), t.manifest.total_size())
+            }
+        };
+        given.unwrap_or(0) > size.saturating_mul(TIMES) + SPARE
     }
 
     fn gives(&self, req: &ServeReq) -> Option<Gives> {
@@ -561,6 +611,9 @@ impl Transfer {
         } else if let Some(o) = s.others.get_mut(who) {
             *o = Other {
                 fails: o.fails,
+                broken: std::mem::take(&mut o.broken),
+                moods: o.moods,
+                given: o.given,
                 ..Default::default()
             };
         }
@@ -744,6 +797,8 @@ impl Transfer {
         let others = s.others.iter().filter(|(_, o)| o.here);
         Keeps {
             id: s.id,
+            given: s.others.iter().map(|(p, o)| (*p, o.given)).collect(),
+            size: self.manifest.total_size(),
             others: others.map(|(p, _)| *p).collect(),
             shown: self.shown(),
             own: self.rec.id,
@@ -764,25 +819,45 @@ impl State {
         let Some(t) = self.transfers.get_mut(own).filter(|t| !t.is_over()) else {
             return false;
         };
-        let end = |r: &ChunkRange| r.start.saturating_add(r.count.into());
-        let new = ranges.iter().any(|r| t.lacks(r.start, end(r)));
         let idle = t.inflight.values().all(|c| c.sess != ctx.sid);
         let Some(s) = t.swarm.as_mut() else {
             return false;
         };
         let o = s.others.entry(ctx.peer).or_default();
-        note(&mut o.has, &s.base, ranges);
-        if new {
+        let new = note(&mut o.has, &s.base, ranges);
+        let wanted = new.into_iter().any(|(from, to)| t.lacks(from, to));
+        let o = t.swarm.as_mut().and_then(|s| s.others.get_mut(&ctx.peer));
+        if let Some(o) = o.filter(|_| wanted) {
             (o.dry, o.round) = (None, 0);
         }
-        idle && new
+        idle && wanted
+    }
+
+    /// One of the others changed their mind. Whether that's still taken.
+    fn may(&mut self, own: &TransferId, who: &PeerId) -> bool {
+        let s = self.transfers.get_mut(own).and_then(|t| t.swarm.as_mut());
+        s.is_none_or(|s| s.others.entry(*who).or_default().may())
+    }
+
+    /// So much went to one of the others.
+    pub(super) fn gave_to(&mut self, own: &TransferId, id: &TransferId, who: &PeerId, bytes: u64) {
+        let given = match self.keeps.get_mut(id) {
+            Some(k) => Some(k.given.entry(*who).or_default()),
+            None => {
+                let s = self.transfers.get_mut(own).and_then(|t| t.swarm.as_mut());
+                s.map(|s| &mut s.others.entry(*who).or_default().given)
+            }
+        };
+        if let Some(given) = given {
+            *given += bytes;
+        }
     }
 
     fn others_asked(&mut self, own: &TransferId, who: &PeerId, ranges: &[ChunkRange]) {
         let t = self.transfers.get_mut(own).filter(|t| !t.is_over());
         let s = t.and_then(|t| t.swarm.as_mut());
         if let Some((s, o)) = s.and_then(|s| Some((&s.base, s.others.get_mut(who)?))) {
-            note(&mut o.asked[0], s, ranges);
+            _ = note(&mut o.asked[0], s, ranges);
         }
     }
 
@@ -937,7 +1012,12 @@ impl Node {
     ) -> std::result::Result<Option<(Vec<u8>, String, bool)>, Msg> {
         let gives = {
             let st = self.inner.st.lock().unwrap();
-            self.of(&st, &peer, &req.id).and_then(|of| of.gives(req))
+            let of = self.of(&st, &peer, &req.id);
+            if of.as_ref().is_some_and(|of| of.had_enough(&peer)) {
+                // Not even that's said: they'd only ask again.
+                return Ok(None);
+            }
+            of.and_then(|of| of.gives(req))
         };
         let lost = |reason: &str| Msg::FileFailed {
             id: req.id,
@@ -980,7 +1060,8 @@ impl Node {
             }
             Sharing::Gone => {
                 if let Some(own) = self.shared(st, &ctx.peer, &id) {
-                    self.gone(st, &own, &ctx.peer, false);
+                    let wrong = !st.may(&own, &ctx.peer);
+                    self.gone(st, &own, &ctx.peer, wrong);
                 }
                 return;
             }
@@ -1019,6 +1100,15 @@ impl Node {
         let id = { ids }.map(|s| s.id).find(is);
         let own = id.and_then(|id| Some((id, self.shared(st, &ctx.peer, &id)?)));
         let Some((id, own)) = own else { return };
+        let there = |s: &Swarm| s.others.get(&ctx.peer).is_some_and(|o| o.here);
+        let there = st
+            .transfers
+            .get(&own)
+            .and_then(|t| t.swarm.as_deref())
+            .is_some_and(there);
+        if there && !st.may(&own, &ctx.peer) {
+            return self.gone(st, &own, &ctx.peer, true);
+        }
         let t = st.transfers.get_mut(&own).filter(|t| t.gives());
         let Some(t) = t else { return };
         for ranges in t.has(t.swarm.as_ref().unwrap()) {
@@ -1050,6 +1140,9 @@ impl Node {
     pub(super) fn others_lost(&self, own: &TransferId, who: &PeerId, file: u32) {
         let mut st = self.inner.st.lock().unwrap();
         let st = &mut *st;
+        if !st.may(own, who) {
+            return self.gone(st, own, who, true);
+        }
         let Some(t) = st.transfers.get_mut(own) else {
             return;
         };
@@ -1063,7 +1156,11 @@ impl Node {
         s.lost_some();
         let f = file as usize;
         if let (Some(o), Some(&[from, to])) = (s.others.get_mut(who), s.base.get(f..f + 2)) {
-            (from..to).for_each(|at| o.has.clear(at));
+            o.has.clear_range(from, to);
+            // Some say again and again that they have it.
+            if o.moods > 1 {
+                o.rest = Some(Instant::now() + REST);
+            }
         }
     }
 
@@ -1263,6 +1360,7 @@ impl Swarm {
                 has,
                 asked,
                 late,
+                broken,
                 round,
                 here,
                 far,
@@ -1270,12 +1368,17 @@ impl Swarm {
                 // How long the next rest is.
                 fails: _,
                 rest,
+                moods,
+                // Never enough to matter.
+                given: _,
             } = o;
             let waits = [dry, rest].map(|at| at.is_some_and(|at| at > now));
             let asked = asked.each_ref().map(ones);
             out += &format!(
-                " {who:?} has {:?} {asked:?} late {late} {round} {here} {far:?} {waits:?}",
-                ones(has)
+                " {who:?} has {:?} {asked:?} late {late} {:?} {round} {here} {far:?} {waits:?} {}",
+                ones(has),
+                ones(broken),
+                moods.min(&2),
             );
         }
         out
@@ -1293,6 +1396,9 @@ impl Keeps {
             sender: _,
             has: _,
             metered: _,
+            // Never enough to matter.
+            given: _,
+            size: _,
             others,
             files,
             until,
@@ -1326,6 +1432,36 @@ mod tests {
                 first[ranks.iter().position(|r| *r == 0).unwrap()] += 1;
             }
             assert!(first.iter().all(|n| *n == first[0]), "{first:?}");
+        }
+    }
+
+    /// Whatever someone says they have: no more is taken from it than that, and
+    /// what's news covers all that wasn't there before.
+    #[test]
+    fn only_what_is_new_is_noted() {
+        let range = |(start, count)| ChunkRange { start, count };
+        let odd = [(4, u32::MAX), (5, 1), (u64::MAX, 1), (u64::MAX, u32::MAX)];
+        let some = (0..5).flat_map(|at| (0..4).map(move |n| (at, n)));
+        let some: Vec<_> = some.chain(odd).map(range).collect();
+        for had in 0..32u32 {
+            for (a, b) in some.iter().flat_map(|a| some.iter().map(move |b| (a, b))) {
+                let mut all = Bitmap::new(5);
+                (0..5).filter(|i| had >> i & 1 == 1).for_each(|i| {
+                    all.set(i);
+                });
+                let before = all.clone();
+                let news = note(&mut all, &[0, 2, 5], &[a.clone(), b.clone()]);
+                let within = |r: &ChunkRange, i| r.start <= i && i - r.start < r.count as u64;
+                let sorted = b.start >= a.start.saturating_add(a.count.into());
+                for i in 0..5 {
+                    let said = within(a, i) || sorted && within(b, i);
+                    assert_eq!(all.get(i), before.get(i) || said, "{a:?} {b:?} {i}");
+                    let is_new = news.iter().any(|(from, to)| (*from..*to).contains(&i));
+                    assert!(is_new || all.get(i) == before.get(i), "{a:?} {b:?} {i}");
+                }
+                assert!(news.iter().all(|(from, _)| !before.get(*from)));
+                assert!(news.iter().all(|(from, to)| from < to && *to <= 5));
+            }
         }
     }
 

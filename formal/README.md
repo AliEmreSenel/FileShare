@@ -38,6 +38,8 @@ should be so, whatever the code does:
 | Who's in which group, and who may share there, whoever says what and in whatever order it arrives: every state of three devices, of which one makes a group, changes it, leaves or forgets it, also if a month goes by in between. | `fileshare-daemon`, `groups/book.rs` |
 | What's saved about chunks reads back as the same. | `fileshare-core`, `store.rs` |
 | Where making oneself known fails, it's done again soon, and the last that's said is the latest: however often it fails, and whenever there's something new to say. | `fileshare-core`, `discovery.rs` |
+| A relay that slows a transfer down, or keeps everything to itself from some point on, in one direction or both, stops nothing as long as another one works: cut off at 15 places from the first bytes of the handshake on. | `fileshare-core`, `tests/paths.rs` |
+| Someone in a group who says what isn't so, takes it back, or asks without end costs the others some seconds and three times the upload at most. | `fileshare-core`, `tests/shares/liars.rs` |
 | Nobody keeps others out with connections that don't say whose they are: eight of them from three addresses, in every order. | `fileshare-core`, `transport.rs` |
 | No list of files, true or not, makes a device keep more than it has memory for. Too many files are refused when they're picked, with the reason. | `fileshare-core`, `manifest.rs` and `engine/ideal/liar.rs` |
 | Whatever happens to the list of devices on disk, FileShare starts, forgets none that can still be read, and keeps the rest: every byte changed, and the file cut off after each. | `fileshare-core`, `store.rs` |
@@ -90,6 +92,7 @@ done after both, and has to lead to the same again.
 | An empty file | 869 |
 | The same over two connections at once, where one's messages overtake the other's | 174,600 |
 | Two files over two connections, and cancelling | 49,193 |
+| Several files on a disk that fails, is full, or loses what wasn't safe yet when the power goes | not all yet |
 | Something else at any place in the middle of what the disk does: cancelling, pausing, resuming, the next thing the disk does, a message, a lost connection | not all yet: 635,000 |
 | Two files that don't fit into one offer, so that one follows the other: all of the first row, with crashes | PARTS1 |
 | The same with pauses, files that disappear, and two connections | PARTS2 |
@@ -277,7 +280,9 @@ a pairing code. The checks don't run them.
   trust does. The user trusts them with it.
 * What a module that can `receive` reads in the folder for received files. The
   user is told when they add it.
-* That nobody can get in the way. A device that's connected can keep this one
+* That nobody can get in the way. If every way to a device leads through relays
+  that let nothing through, nothing gets there. Relays see who sends to whom,
+  when, and how much. A device that's connected can keep this one
   busy with what costs it nothing, and strangers with handshakes. Whoever is on
   the same network can announce a code as their own and make many devices up,
   and on public servers others can crowd out what a device says about itself.

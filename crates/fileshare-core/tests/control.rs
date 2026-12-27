@@ -876,7 +876,7 @@ async fn blocking_with_a_full_disk() {
 /// hears of that once it may connect again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn blocking_ends_what_was_going() {
-    let (_n, _d, a, b, src, _) = setup(&[("a", 100_000)]).await;
+    let (net, _d, a, b, src, _) = setup(&[("a", 100_000)]).await;
     let (me, them) = (b.node.peer_id(), a.node.peer_id());
     let came = offer(&a, &b, &src).await;
     let sent = b.node.send(them, vec![src], SendOptions::default());
@@ -891,14 +891,15 @@ async fn blocking_ends_what_was_going() {
     }
     assert!(b.node.accept(came, AcceptOptions::default()).is_err());
 
-    // It tries to go on with that for days: now and then, not all the time.
-    let mut heard = a.node.subscribe();
+    // It tries to go on with that for days: now and then, not all the time. It
+    // never seems connected.
+    let (mut heard, before) = (a.node.subscribe(), net.links());
     tokio::time::sleep(Duration::from_secs(3)).await;
-    let mut tries = 0;
+    let tries = net.links() - before;
+    assert!((1..30).contains(&tries), "tried {tries} times");
     while let Ok(e) = heard.try_recv() {
-        tries += usize::from(matches!(e, Event::SessionUp { .. }));
+        assert!(!matches!(e, Event::SessionUp { .. }));
     }
-    assert!((1..30).contains(&tries), "connected {tries} times");
     b.node.block_peer(them, false).unwrap();
     a.node.connect(me).await.unwrap();
     for id in [came, sent] {

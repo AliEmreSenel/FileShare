@@ -22,6 +22,10 @@ struct Disk {
     full: bool,
     /// How often it was pulled out: what was open then fails from there on.
     pulled: usize,
+    /// How often it lost something.
+    lost: usize,
+    /// Files of which it lost something, and hasn't said so.
+    owes: BTreeSet<PathBuf>,
     /// It doesn't take a file with this name.
     barred: Option<String>,
 }
@@ -148,7 +152,10 @@ pub fn wrote(at: &Path, off: u64, len: usize) {
 pub fn works(at: &Path) -> io::Result<()> {
     let done = on(at, |d| match (d.fails, d.full) {
         (true, _) => {
-            lose(at, d.written.remove(at).unwrap_or_default());
+            if let Some(written) = d.written.remove(at) {
+                d.lost += 1;
+                lose(at, written);
+            }
             Err(io::Error::other("the disk failed"))
         }
         (_, true) => Err(io::ErrorKind::StorageFull.into()),
@@ -165,9 +172,69 @@ pub fn reads(at: &Path) -> io::Result<()> {
     }
 }
 
-/// A file is to be kept as it is.
-pub fn synced(at: &Path) {
-    on(at, |d| _ = d.written.remove(at));
+/// A file is to be kept as it is. If some of it was lost, that's only said once,
+/// and only to who had it open.
+pub fn synced(at: &Path, open: Option<&Since>) -> io::Result<()> {
+    let had = open.is_some_and(|since| since.lost());
+    let done = on(at, |d| {
+        d.written.remove(at);
+        match d.owes.remove(at) && had {
+            true => Err(io::Error::other("the disk had failed")),
+            false => Ok(()),
+        }
+    });
+    done.unwrap_or(Ok(()))
+}
+
+/// The disk since then: it says if it lost something. What was opened then only
+/// works until it's pulled out.
+#[derive(Debug)]
+pub struct Since {
+    at: PathBuf,
+    lost: usize,
+    pulled: usize,
+}
+
+pub fn since(at: &Path) -> Option<Since> {
+    on(at, |d| Since {
+        at: at.into(),
+        lost: d.lost,
+        pulled: d.pulled,
+    })
+}
+
+impl Since {
+    pub fn lost(&self) -> bool {
+        let now = on(&self.at, |d| (d.lost, d.pulled));
+        now.is_some_and(|now| now != (self.lost, self.pulled))
+    }
+
+    pub fn works(&self) -> io::Result<()> {
+        match on(&self.at, |d| d.pulled == self.pulled) {
+            Some(false) => Err(io::Error::other("the disk is gone")),
+            _ => Ok(()),
+        }
+    }
+
+    /// All that's on it is to be kept as it is. Whether that worked, and nothing
+    /// was lost before.
+    pub fn all_synced(&self) -> bool {
+        let done = on(&self.at, |d| match (d.fails, d.full) {
+            (true, _) => {
+                for (at, written) in std::mem::take(&mut d.written) {
+                    d.lost += 1;
+                    lose(&at, written);
+                }
+                false
+            }
+            (_, true) => false,
+            _ => {
+                d.written.clear();
+                true
+            }
+        });
+        done.unwrap_or(true) && !self.lost()
+    }
 }
 
 pub fn moved(from: &Path, to: &Path) {
@@ -190,21 +257,20 @@ pub fn pull(dir: &Path, away: &Path) {
     std::fs::rename(dir, away).unwrap();
 }
 
-pub fn pulled(at: &Path) -> usize {
-    on(at, |d| d.pulled).unwrap_or_default()
-}
-
-/// Whether what was opened when it had been pulled out that often still works.
-pub fn still(at: &Path, then: usize) -> io::Result<()> {
-    match pulled(at) == then {
-        true => Ok(()),
-        false => Err(io::Error::other("the disk is gone")),
-    }
-}
-
-/// It fails from now on, or no longer.
+/// It fails from now on, or no longer. By then it has lost what it was given
+/// before, and nobody has heard of it.
 pub fn fail(dir: &Path) {
-    on(dir, |d| d.fails = !d.fails);
+    on(dir, |d| {
+        d.fails = !d.fails;
+        if d.fails {
+            return;
+        }
+        for (at, written) in std::mem::take(&mut d.written) {
+            d.lost += 1;
+            lose(&at, written);
+            d.owes.insert(at);
+        }
+    });
 }
 
 /// It's full from now on, or no longer.
@@ -245,6 +311,7 @@ pub fn power_cut(dir: &Path) {
     on(dir, |d| {
         let new = Disk {
             pulled: d.pulled,
+            lost: d.lost,
             fails: d.fails,
             full: d.full,
             barred: d.barred.take(),
@@ -261,7 +328,10 @@ pub fn power_cut(dir: &Path) {
 
 /// Nothing gets lost of a file that was deleted.
 pub fn tidy(dir: &Path) {
-    on(dir, |d| d.written.retain(|at, _| at.exists()));
+    on(dir, |d| {
+        d.written.retain(|at, _| at.exists());
+        d.owes.retain(|at| at.exists());
+    });
 }
 
 /// What could still get lost, in words.
@@ -269,7 +339,7 @@ pub fn state(dir: &Path) -> String {
     let state = |d: &mut Disk| {
         let barred = d.barred.as_ref().map_or("", |_| " barred");
         let bad = format!("{} {}{barred}", d.fails, d.full);
-        format!(" {:?} {:?} {bad}", d.written, d.moved)
+        format!(" {:?} {:?} {:?} {bad}", d.written, d.owes, d.moved)
     };
     on(dir, state).unwrap_or_default()
 }

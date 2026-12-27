@@ -41,7 +41,7 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | `code.revoke` | `{code}` | `true`; withdraws an unused code |
 | `qr.mine` | – | `{uri}`: `fileshare://peer/<peer id>?a=<addr>&a=...&n=<name>` |
 | `qr.import` | `{uri}` | `{peer}` (pins the key as verified) |
-| `link.open` | `{uri}` | `{peer}`; as `qr.import`, for a link that was opened: anyone may have put it there, so who isn't verified already isn't then either |
+| `link.open` | `{uri}` | `{peer}`; as `qr.import`, for a link that was opened or pasted: anyone may have put it there, so who isn't verified already isn't then either |
 | `config.get` / `config.set` | `{key?, value?}` | config object. `mailbox.enabled`, `node.accept_from_contacts`, `bluetooth.receive`, `discovery.bluetooth` and the `node` limits apply at once; most others at the next start |
 | `shutdown` | – | `true` |
 

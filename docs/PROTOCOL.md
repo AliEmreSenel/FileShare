@@ -252,8 +252,8 @@ was never sent the files learns nothing.
   each piece is asked of whom it came to first by one only, who then has it for
   another.
 * What someone else has `Asked` for isn't asked for as well, unless it takes them
-  too long. Who says that again and again without getting it isn't heard any
-  more.
+  too long. Then nobody waits for that one with these chunks a second time,
+  whatever they say about them.
 * Nobody waits for the others: once nothing else is left, all that's missing is
   asked of the sender. What's on its way from someone slow is asked of someone
   who'd have it sooner.
@@ -268,8 +268,16 @@ was never sent the files learns nothing.
   that all have it, or for 24 hours. The files are where the user has them: what
   was changed or moved since isn't given.
 
+* `ranges` are in order and don't overlap. From the first one that isn't, the
+  rest doesn't count.
+* Nobody is given it without end: three times its size, and 16 MiB more, to each
+  of the others. After that their requests get no answer. Who has said more than
+  1000 times that they leave, begin anew, or don't have something after all is
+  out of it.
+
 Whoever takes part can see how much of it the others have, and their addresses.
-They can't change it, or keep someone from getting it from the sender.
+They can't change it, or keep someone from getting it from the sender. They can
+make it take longer: at worst some seconds each, once.
 
 ## Groups
 
@@ -401,6 +409,21 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
     Nobody else is ever turned away because of them.
   * Devices the user knows can have tens of thousands of offers waiting for an
     answer: 256 MiB of lists, 4 KiB more counted for each.
+* **Relays that don't do their part.** Nobody can read or change what goes
+  through a relay, but it can be slow, or keep it all to itself. So as long as
+  there's another one, none is relied on:
+  * A new connection counts once the other side has said something on it. Until
+    then others are tried too, from 3 s on. The end of a handshake may never
+    have arrived.
+  * While a transfer runs or an offer isn't heard of yet, more relays are tried,
+    those first that weren't yet. If there's room for no more, the slowest one
+    goes, if it's 10 times slower than the best or silent. Who receives decides
+    that: they know how fast each is.
+  * What was asked for on one path and doesn't come is asked for on another:
+    chunks as soon as that would be quicker, lists of chunks after 8 s, then 16,
+    and so on.
+  * A relay on which a connection ended in silence is tried 0.6 s after the
+    others the next time.
 * **Network changes.** The node checks the machine's interfaces every
   two seconds (apps can also call `Node::network_changed` from OS
   callbacks). On a change it advertises its new addresses at once, resets

@@ -246,6 +246,19 @@ impl Bitmap {
             self.set_in(w, bits);
         }
     }
+    pub fn clear_range(&mut self, start: u64, end: u64) {
+        for (w, bits) in self.within(start, end) {
+            self.ones -= (self.words[w] & bits).count_ones() as u64;
+            self.words[w] &= !bits;
+        }
+    }
+    /// Also those that are in one, but not in another.
+    pub fn set_from(&mut self, one: &Self, not: &Self) {
+        for (w, word) in one.words.iter().enumerate().take(self.words.len()) {
+            let not = not.words.get(w).copied().unwrap_or(0);
+            self.set_in(w, word & !not);
+        }
+    }
     /// How many there are from `start` up to, not including, `end`.
     pub fn count_in(&self, start: u64, end: u64) -> u64 {
         let ones = |(w, bits): (usize, u64)| (self.words[w] & bits).count_ones() as u64;

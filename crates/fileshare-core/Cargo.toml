@@ -39,6 +39,9 @@ snow = { workspace = true, optional = true, features = ["ring-accelerated"] }
 quinn-proto = { version = "0.11", default-features = false, optional = true }
 socket2 = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["fs", "system"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

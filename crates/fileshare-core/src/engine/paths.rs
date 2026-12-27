@@ -11,6 +11,7 @@ use crate::{
     transport::{Address, LinkInfo},
 };
 use std::{
+    collections::HashSet,
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
         Arc,
@@ -48,7 +49,7 @@ impl Kind {
 
 /// The host a relay is on, from an address or the remote of a link: the same
 /// for its WebSocket and QUIC ports.
-fn relay_host(address: &str) -> &str {
+pub(super) fn relay_host(address: &str) -> &str {
     let rest = address.split_once("://").map_or(address, |(_, r)| r);
     let authority = rest.split('/').next().unwrap_or_default();
     let host = authority.rsplit('@').next().unwrap_or_default();
@@ -83,6 +84,40 @@ impl Want {
             Self::Over(_, i) => Some(i),
             _ => None,
         }
+    }
+}
+
+/// Relays that were tried for a device: there may be better ones.
+#[derive(Default)]
+pub(super) struct Tried {
+    hosts: HashSet<String>,
+    /// The fastest that anything came so far.
+    pub best: f64,
+}
+
+impl Tried {
+    /// What to try now of what's wanted, with room for so many more relays: those
+    /// first that weren't yet. If it's to `replace` others, only these.
+    pub fn next(&mut self, wanted: Vec<Want>, room: usize, replace: bool) -> Vec<Want> {
+        let host = |w: &Want| match w {
+            Want::Through(host) => Some(host.clone()),
+            _ => None,
+        };
+        let (mut relays, mut all): (Vec<_>, Vec<_>) =
+            wanted.into_iter().partition(|w| host(w).is_some());
+        let was_tried = |w: &Want, hosts: &HashSet<String>| hosts.contains(&host(w).unwrap());
+        if relays.iter().all(|w| was_tried(w, &self.hosts)) {
+            self.hosts.clear();
+        }
+        relays.sort_by_key(|w| was_tried(w, &self.hosts));
+        if replace {
+            relays.retain(|w| !was_tried(w, &self.hosts));
+            all.clear();
+        }
+        relays.truncate(room);
+        self.hosts.extend(relays.iter().filter_map(host));
+        all.extend(relays);
+        all
     }
 }
 
@@ -132,12 +167,22 @@ pub(super) fn wanted<'a>(
 /// Ask a path for this much ahead: enough to keep it busy, little enough
 /// to move elsewhere quickly.
 const AHEAD: f64 = 4.0;
+/// Of what came in that time only one part in this many, where someone else may
+/// have it by then: the first of a transfer often comes much faster than the
+/// rest.
+const CAREFUL: f64 = 4.0;
 /// Chunks for a path before its speed is known: alone, and next to others.
 const FIRST: usize = 4;
 const PROBE: usize = 2;
 /// A path adding less than one part in this many isn't worth its airtime
 /// (Bluetooth shares an antenna with Wi-Fi). It stays open as a spare.
 const WORTH: f64 = 50.0;
+/// One that's so many times slower than the best isn't worth keeping if there's
+/// something else to try.
+const POOR: f64 = 10.0;
+/// How long a path whose speed isn't known yet may take to answer, if there are
+/// others.
+pub(super) const PATIENCE: Duration = Duration::from_secs(8);
 /// How long a benched path waits for another try.
 const BENCH: Duration = Duration::from_secs(10);
 /// Measure over at least this long once there is a first measurement.
@@ -209,6 +254,16 @@ impl Speed {
             && (self.heard).is_some_and(|t| t > asked && now.duration_since(t) < timeout)
     }
 
+    /// How fast it is, as far as that's known.
+    pub fn rate(&self, now: Instant) -> Option<f64> {
+        self.rate.or_else(|| self.so_far(now))
+    }
+
+    /// Whether it's not worth keeping if there may be better ones.
+    pub fn is_poor(&self, now: Instant, best: f64) -> bool {
+        self.is_benched(now) || self.rate(now).is_some_and(|rate| rate * POOR < best)
+    }
+
     /// The speed so far of a path whose first chunk is still on its way.
     fn so_far(&self, now: Instant) -> Option<f64> {
         let took = now.duration_since(self.since?);
@@ -243,7 +298,7 @@ impl Speed {
     fn is_silent(&self, now: Instant, chunk: u64) -> bool {
         let patience = match self.rate {
             Some(r) => Duration::from_secs_f64((4.0 * chunk as f64 / r).clamp(2.0, 60.0)),
-            None => Duration::from_secs(8),
+            None => PATIENCE,
         };
         self.heard.is_some_and(|t| now.duration_since(t) > patience)
     }
@@ -307,7 +362,7 @@ impl Lane {
 
     fn has_room(&self, len: u64) -> bool {
         let ahead = self.finish(len).is_some_and(|t| t <= AHEAD)
-            && (!self.careful || self.queued as f64 <= self.recent);
+            && (!self.careful || self.queued as f64 <= self.recent / CAREFUL);
         self.chunks < PROBE || self.chunks < super::MIN_SERVE_QUEUE && ahead
     }
 }
