@@ -191,11 +191,6 @@ impl Line {
         })
     }
 
-    #[cfg(all(test, target_os = "linux"))]
-    pub fn is_unpacking(&self) -> bool {
-        self.unpacking > 0
-    }
-
     /// The next one of them.
     pub fn next_packed(&mut self, goes: &watch::Receiver<()>) -> Option<Packed> {
         goes.has_changed().ok()?;

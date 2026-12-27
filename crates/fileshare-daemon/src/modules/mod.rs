@@ -10,8 +10,6 @@ mod changes;
 mod discovery;
 #[cfg(all(feature = "nat", feature = "rendezvous"))]
 mod ice;
-#[cfg(feature = "rendezvous")]
-mod mailbox;
 #[cfg(feature = "nat")]
 mod quic;
 #[cfg(feature = "rendezvous")]
@@ -23,8 +21,7 @@ mod tcp;
 #[cfg(feature = "webrtc")]
 mod webrtc;
 
-/// Reaching and finding other devices, and what's left for those that are
-/// offline: each identity has its own. Some use what an earlier one shares.
+/// Reaching and finding other devices: each identity has its own. Some use what an earlier one shares.
 pub fn connections() -> Vec<Arc<dyn Module>> {
     vec![
         #[cfg(not(target_os = "wasi"))]
@@ -45,8 +42,6 @@ pub fn connections() -> Vec<Arc<dyn Module>> {
         Arc::new(discovery::Backend("nostr")),
         #[cfg(feature = "webrtc")]
         Arc::new(webrtc::WebRtc),
-        #[cfg(feature = "rendezvous")]
-        Arc::new(mailbox::Mailbox),
     ]
 }
 
@@ -64,7 +59,7 @@ pub fn services() -> Vec<Arc<dyn Module>> {
 
 /// Warn of what the configuration has on and this build doesn't have.
 pub fn warn_of_missing(cfg: &DaemonConfig) {
-    let rendezvous = cfg.discovery.rendezvous || cfg.transports.relay || cfg.mailbox.enabled;
+    let rendezvous = cfg.discovery.rendezvous || cfg.transports.relay;
     for (on, built, setting) in [
         (
             cfg.transports.quic,

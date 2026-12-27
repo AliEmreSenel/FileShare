@@ -38,7 +38,6 @@ impl Module for Rendezvous {
     fn on(&self, cfg: &DaemonConfig) -> bool {
         cfg.discovery.rendezvous
             || cfg.transports.relay
-            || cfg.mailbox.enabled
             || cfg.transports.ice
             || !cfg.relay.use_relays.is_empty()
             || cfg.relay.find_relays

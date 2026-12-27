@@ -266,27 +266,6 @@
         </span>
       </label>
     {/if}
-    {#if cfg?.mailbox}
-      <label class="cell">
-        <span class="cell-main">
-          <span class="cell-title">Deliver to people who are offline</span>
-          <span class="cell-sub">
-            {cfg.discovery.rendezvous_servers.length === 0
-              ? 'Needs a FileShare server (Advanced → Servers).'
-              : `Files up to ${formatBytes(cfg.mailbox.max_bytes)} wait on your FileShare server, sealed so only they can open them. Their device picks them up within ${Math.round(cfg.mailbox.ttl_secs / 86_400)} days, if this is switched on there too.`}
-          </span>
-        </span>
-        <span class="switch">
-          <input
-            type="checkbox"
-            disabled={cfg.discovery.rendezvous_servers.length === 0 && !cfg.mailbox.enabled}
-            checked={cfg.mailbox.enabled}
-            onchange={(e) => set('mailbox.enabled', e.currentTarget.checked)}
-          />
-          <span></span>
-        </span>
-      </label>
-    {/if}
     {#if cfg?.node?.accept_from_contacts !== undefined}
       <label class="cell">
         <span class="cell-main">

@@ -1,6 +1,6 @@
 # Deploying the server
 
-One container serves the web app, the rendezvous/relay/mailbox WebSocket
+One container serves the web app, the rendezvous/relay WebSocket
 (`/v2/ws`), STUN (UDP 3478) and TURN (UDP 3479 plus a relay port range).
 A TLS reverse proxy on the host terminates HTTPS for the domain.
 
@@ -113,7 +113,7 @@ goes over TURN counts towards the same quotas as other relayed bytes.
 
 Once a minute, if there's something to say, the server logs how many devices
 and relay channels there are, how much was relayed and what was refused how
-often. `./data` keeps the server's key, mailboxes and what was relayed for whom.
+often. `./data` keeps the server's key and what was relayed for whom.
 
 ## Settings
 

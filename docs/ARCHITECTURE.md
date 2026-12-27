@@ -39,7 +39,7 @@ secure-channel suites and user interfaces.
 | `fileshare-web` | The daemon and `fileshare-app` as WebAssembly, for the web app. `apps/desktop/src/web` is the system it runs on. |
 | `fileshare-cli` | `fileshare` and `fsh`: CLI over IPC, plus a one-shot embedded mode. |
 | `fileshare-tui` | Full-screen terminal UI over IPC. |
-| `fileshare-server` | Public server: the web app, rendezvous/relay, STUN/TURN, and the mailbox. One binary, each part toggled in config. |
+| `fileshare-server` | Public server: the web app, rendezvous/relay and STUN/TURN. One binary, each part toggled in config. |
 | `apps/desktop` | The GUI: Tauri 2 for desktop and mobile, and the web app. |
 | `formal/` | What's proven, and how (see its README): Kani proofs of the code, and Tamarin and ProVerif models of the protocol. |
 
@@ -106,12 +106,11 @@ modules can't do or sign more than they're allowed. Tests cover the rest.
   local-network prompt, not Apple's restricted multicast entitlement.
 * **Waking a phone for an incoming offer is not implemented.** A suspended
   app can't answer a dial, so a sender's offer waits until the receiver
-  opens the app, or goes to the offline mailbox. Waking it needs a push
+  opens the app. Waking it needs a push
   channel: APNs for iOS (an Apple developer key held by the server
   operator), and FCM or UnifiedPush for Android. The design would be for
   the rendezvous server to send a content-free push ("someone is trying to
-  reach you") when a peer dials an absent registration or deposits into its
-  mailbox. The phone would register its push token with that server only,
+  reach you") when a peer dials an absent registration. The phone would register its push token with that server only,
   and the push would carry no sender or file details, so the server and
   push provider learn only that a wake-up happened. iOS limits silent pushes, so a visible notification is the
   reliable form there.

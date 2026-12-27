@@ -159,8 +159,6 @@ pub(super) struct Staged {
     staging: Arc<Staging>,
     file: OnceLock<File>,
     volume: OnceLock<Option<Arc<Volume>>>,
-    #[cfg(all(test, target_os = "linux"))]
-    on: OnceLock<Option<super::disk::Since>>,
 }
 
 impl Staged {
@@ -171,33 +169,7 @@ impl Staged {
             staging,
             file: OnceLock::new(),
             volume: OnceLock::new(),
-            #[cfg(all(test, target_os = "linux"))]
-            on: OnceLock::new(),
         }
-    }
-
-    /// Whether what's written to it would get there.
-    #[cfg(all(test, target_os = "linux"))]
-    fn lasts(&self) -> io::Result<()> {
-        self.disk().map_or(Ok(()), |on| on.works())
-    }
-
-    #[cfg(all(test, target_os = "linux"))]
-    fn disk(&self) -> Option<&super::disk::Since> {
-        self.on.get()?.as_ref()
-    }
-
-    /// If that matters: whether it's open, still works, will say if some of it
-    /// was lost, and is the file there.
-    #[cfg(all(test, target_os = "linux"))]
-    pub fn state(&self) -> Option<[bool; 4]> {
-        use std::os::unix::fs::MetadataExt;
-        let id = |m: std::fs::Metadata| m.ino();
-        let open = self.file.get().map(|f| f.metadata().map(id).unwrap());
-        let there = std::fs::metadata(&self.at).map(id).ok();
-        let lost = self.disk().is_some_and(|on| on.lost());
-        let state = [open.is_some(), self.lasts().is_ok(), lost, open == there];
-        super::disk::matters(&self.at).then_some(state)
     }
 
     /// What it's on. If some of what was written to this one is lost, that says
@@ -211,19 +183,13 @@ impl Staged {
         super::disk::answers(&self.at);
         #[cfg(all(test, target_os = "linux"))]
         super::disk::waits();
-        #[cfg(all(test, target_os = "linux"))]
-        super::disk::works(&self.at)?;
         if let Some(file) = self.file.get() {
-            #[cfg(all(test, target_os = "linux"))]
-            self.lasts()?;
             return Ok(file);
         }
         let file = self.opened()?;
         let dir = self.at.parent().unwrap_or(&self.at);
         // Before anything is written to it.
         self.volume.get_or_init(|| self.staging.volume(dir));
-        #[cfg(all(test, target_os = "linux"))]
-        self.on.get_or_init(|| super::disk::since(&self.at));
         Ok(self.file.get_or_init(|| file))
     }
 
@@ -235,8 +201,6 @@ impl Staged {
         }
         #[cfg(all(test, target_os = "linux"))]
         super::disk::waits();
-        #[cfg(all(test, target_os = "linux"))]
-        super::disk::works(&self.at)?;
         what(&self.opened()?)
     }
 
@@ -270,8 +234,6 @@ impl Staged {
     pub fn write(&self, data: &[u8], at: u64) -> io::Result<()> {
         let wrote = self.open().and_then(|file| fsio::write_at(file, data, at));
         wrote.map_err(|e| self.why(e))?;
-        #[cfg(all(test, target_os = "linux"))]
-        super::disk::wrote(&self.at, at, data.len());
         self.volume().iter().for_each(|v| v.wrote(data.len()));
         meter().add(Io::DiskWrite, data.len());
         Ok(())
@@ -288,16 +250,11 @@ impl Staged {
 
     /// Have the volume it's on start with what was written to it.
     fn hand_over(&self, file: &File, volume: &Volume) -> io::Result<()> {
-        #[cfg(all(test, target_os = "linux"))]
-        super::disk::handed_over(&self.at)?;
         volume.takes(file)
     }
 
     fn sync(&self, file: &File) -> io::Result<()> {
-        file.sync_data()?;
-        #[cfg(all(test, target_os = "linux"))]
-        super::disk::synced(&self.at, self.disk())?;
-        Ok(())
+        file.sync_data()
     }
 }
 

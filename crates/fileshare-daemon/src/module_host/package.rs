@@ -33,7 +33,7 @@ const UPDATE_EVERY: u64 = 24 * 3600;
 const REPAIR_EVERY: u64 = 3600;
 /// What isn't a module users can add: the built-in ones, also those this build
 /// doesn't have, and addresses that mean something else.
-const TAKEN: [&str; 20] = [
+const TAKEN: [&str; 19] = [
     "bluetooth",
     "dedup",
     "file",
@@ -44,7 +44,6 @@ const TAKEN: [&str; 20] = [
     "ice",
     "kad",
     "lan",
-    "mailbox",
     "mainline",
     "module",
     "nostr",
@@ -74,21 +73,6 @@ pub struct Waiting {
     token: u64,
     /// With what the user was shown of it.
     all: Vec<(New, Offered)>,
-}
-
-#[cfg(test)]
-impl Waiting {
-    /// What the user sees.
-    pub fn offered(&self) -> impl Iterator<Item = &Offered> {
-        self.all.iter().map(|(_, offered)| offered)
-    }
-
-    /// Its packages are in this folder now.
-    pub fn is_in(&mut self, dir: &Path) {
-        for (new, _) in &mut self.all {
-            new.at = dir.join(new.at.file_name().unwrap());
-        }
-    }
 }
 
 /// Held while modules come and go. Counts the packages fetched.

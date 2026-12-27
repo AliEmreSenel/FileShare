@@ -2,6 +2,7 @@
 //! not more for each chunk.
 
 use super::*;
+use crate::PROTOCOL_VERSION_CUTS;
 use proptest::prelude::*;
 
 const SIZE: u32 = manifest::MIN_CHUNK_SIZE;

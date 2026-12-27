@@ -31,7 +31,6 @@ pub struct DaemonConfig {
     pub ipc: IpcSection,
     pub transports: TransportsSection,
     pub discovery: DiscoverySection,
-    pub mailbox: MailboxSection,
     pub relay: RelaySection,
     pub bluetooth: BluetoothSection,
     pub modules: ModulesSection,
@@ -135,33 +134,6 @@ impl Default for RelaySection {
             policy,
             bytes_per_sec: 2 << 20,
             max_channels: 8,
-        }
-    }
-}
-
-/// Offline delivery of tiny transfers through the rendezvous servers'
-/// mailboxes. Boxes are sealed end to end to the recipient's device key.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
-pub struct MailboxSection {
-    /// Opt-in: fetch our mailbox and seal small offers to offline peers.
-    pub enabled: bool,
-    /// Largest sealed box we send or accept (servers may allow less).
-    pub max_bytes: usize,
-    /// Seal an offer once its peer has been unreachable this long.
-    pub offline_after_secs: u64,
-    pub poll_secs: u64,
-    pub ttl_secs: u64,
-}
-
-impl Default for MailboxSection {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            max_bytes: 1024 * 1024,
-            offline_after_secs: 30,
-            poll_secs: 60,
-            ttl_secs: 7 * 24 * 3600,
         }
     }
 }
@@ -547,8 +519,6 @@ fn from_the_start(cfg: &DaemonConfig) -> serde_json::Value {
                 "notify_transfers",
             ][..],
         ),
-        ("mailbox", &["enabled", "max_bytes", "offline_after_secs"]),
-        ("mailbox", &["poll_secs", "ttl_secs"]),
         ("bluetooth", &["receive"]),
         ("discovery", &["bluetooth"]),
         ("modules", &["update"]),
@@ -827,7 +797,6 @@ mod tests {
         set("node.download_limit", 6000.into());
         let limits = node.rate_limits();
         assert_eq!((limits.upload, limits.download), (Some(5000), Some(6000)));
-        set("mailbox.enabled", true.into());
         set("discovery.bluetooth", false.into());
         set("node.accept_from_contacts", true.into());
         assert!(!handler.outstanding());

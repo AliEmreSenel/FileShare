@@ -63,7 +63,6 @@ The built-in ones are in `crates/fileshare-daemon/src/modules/`, listed in
 | `nostr` | Nostr | discovery | discover | `discovery.nostr` | no |
 | `zstd` | Compression | change | pack | `node.compress` | yes |
 | `dedup` | Parts you have, copied instead of sent again | change | keep | `node.dedup` | yes |
-| `mailbox` | Mailbox | service | send, receive | `mailbox.enabled` | no |
 | `relay` | Peer relay | service | connect | `relay.serve`, `relay.find_relays` | no |
 
 These can be added:

@@ -51,13 +51,6 @@ pub struct Leave {
     entry: u64,
 }
 
-#[cfg(test)]
-impl Leave {
-    pub fn at(&self) -> &Path {
-        &self.at
-    }
-}
-
 impl Drop for Leave {
     fn drop(&mut self) {
         let mut all = self.of.all.lock().unwrap();

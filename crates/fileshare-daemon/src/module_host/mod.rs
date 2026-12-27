@@ -57,11 +57,6 @@ mod package;
 mod running;
 mod wasm;
 
-#[cfg(test)]
-mod ideal;
-#[cfg(test)]
-mod liar;
-
 use change::{Changing, Made};
 use choice::{Choice, Chosen, Place};
 use desk::Desk;
@@ -1537,6 +1532,14 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+    fn about(id: &str) -> Manifest {
+        let about = serde_json::json!({
+            "id": id, "name": "Nice", "type": "service", "version": "1.0",
+            "interface": module::INTERFACE, "capabilities": ["receive", "send"],
+        });
+        serde_json::from_value(about).unwrap()
+    }
+
     /// A change of settings doesn't end a module that's busy with files. It
     /// hears of it afterwards.
     #[tokio::test(start_paused = true)]
@@ -1578,7 +1581,7 @@ mod tests {
                 let _ = write.write_all(format!("{answer}\n").as_bytes()).await;
             }
         });
-        let (about, chosen) = (liar::about("a"), Chosen::default());
+        let (about, chosen) = (about("a"), Chosen::default());
         let wait = async |secs| tokio::time::sleep(Duration::from_secs(secs)).await;
         let stop = std::pin::pin!(std::future::pending::<()>());
         let its = attend(&shared, &about, &chosen, &slot, Box::new(ours), None, stop);
@@ -1610,7 +1613,6 @@ mod tests {
         let friend = Identity::generate().peer_id();
         let shared = Arc::new(Shared::alone(Place::default(), Weak::new()));
         let events = shared.events.clone();
-        let about = |id: &str| liar::about(id);
         let known = ledger::Ledger::new("x://");
         let files = vec![ledger::file(0, "a\u{202e}gpj.exe", 9, None)];
         let (id, _decide) = known.offer("me", Some("A\u{202e}nn"), None, files);

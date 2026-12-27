@@ -34,7 +34,7 @@ What you get
   longer for ten people than for one. Every piece is still checked against
   what you signed.
 - **Many ways to find and reach peers, each optional.**
-  - Our rendezvous server (signalling, relay, tiny opt-in mailbox).
+  - Our rendezvous server (signalling, relay).
   - LAN (mDNS plus a multicast beacon).
   - BitTorrent mainline DHT, IPFS Kademlia, and Nostr.
   - Bluetooth LE, between FileShare devices nearby, even without Wi-Fi.
@@ -69,7 +69,7 @@ Layout
 | --- | --- |
 | `crates/fileshare-core` | Identities, manifests, crypto suites, transfer engine, state store |
 | `crates/fileshare-rendezvous` | `/v2/ws` rendezvous protocol, hub (server side) and client (discovery + relay transport) |
-| `crates/fileshare-server` | The server: web app, rendezvous/relay/mailbox, STUN, TURN |
+| `crates/fileshare-server` | The server: web app, rendezvous/relay, STUN, TURN |
 | `crates/fileshare-nat` | QUIC transport, ICE-style hole punching, STUN client, TURN client/server, port mapping |
 | `crates/fileshare-discovery` | LAN, mainline DHT, Kademlia and Nostr discovery |
 | `crates/fileshare-bluetooth` | Bluetooth: Object Push file transfer with any device, BLE discovery of FileShare devices |

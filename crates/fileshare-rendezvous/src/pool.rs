@@ -229,7 +229,7 @@ impl RelayPool {
         self.take(url, pinned, Use::Home)
     }
 
-    /// Stay connected to `url` for discovery, signalling or the mailbox, but
+    /// Stay connected to `url` for discovery and signalling, but
     /// accept no relayed links through it. It is still used for dialling.
     pub fn add_quiet(&self, url: &str, pinned: Option<PeerId>) -> Result<RendezvousClient> {
         self.take(url, pinned, Use::Quiet)

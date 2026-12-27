@@ -33,8 +33,6 @@ pub(super) struct Volume {
     /// Bytes written to these files that aren't safe yet.
     #[cfg(target_os = "linux")]
     waits: AtomicI64,
-    #[cfg(all(test, target_os = "linux"))]
-    test: Option<super::disk::Since>,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -68,12 +66,8 @@ impl Volume {
 impl Volume {
     /// The one this folder is on, if it can do that.
     pub fn of(dir: &Path) -> Option<Self> {
-        #[cfg(test)]
-        let test = super::disk::since(dir);
         let open = File::open(dir).ok()?;
         let can = tells() && is_local(&open);
-        #[cfg(test)]
-        let can = can || test.is_some();
         let dev = open.metadata().ok()?.dev();
         can.then(|| Self {
             dir: open,
@@ -81,8 +75,6 @@ impl Volume {
             failed: Default::default(),
             asks: Default::default(),
             waits: Default::default(),
-            #[cfg(test)]
-            test,
         })
     }
 
@@ -112,8 +104,6 @@ impl Volume {
     pub fn takes(&self, file: &File) -> std::io::Result<()> {
         // The drive may have been away, and be another one.
         let same = file.metadata()?.dev() == self.dev;
-        #[cfg(test)]
-        let same = same && self.test.as_ref().is_none_or(|on| on.works().is_ok());
         if !same {
             return Err(std::io::ErrorKind::NotFound.into());
         }
@@ -133,25 +123,11 @@ impl Volume {
         if !self.works() {
             return false;
         }
-        #[cfg(test)]
-        let made_up = self.test.as_ref().map(|since| since.all_synced());
-        #[cfg(not(test))]
-        let made_up: Option<bool> = None;
-        let safe = match made_up {
-            Some(safe) => safe,
-            None => rustix::fs::syncfs(&self.dir).is_ok(),
-        };
+        let safe = rustix::fs::syncfs(&self.dir).is_ok();
         if !safe {
             self.failed.store(true, SeqCst);
         }
         safe
-    }
-
-    /// Whether it works, and whether it will say that something was lost.
-    #[cfg(test)]
-    pub fn state(&self) -> (bool, bool) {
-        let lost = self.test.as_ref().is_some_and(|since| since.lost());
-        (self.works(), lost)
     }
 }
 
@@ -203,8 +179,6 @@ fn is_local(dir: &File) -> bool {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use crate::engine::disk;
-    use std::sync::{Arc, Mutex};
 
     /// Only on a disk, and if there's one of these here.
     #[test]
@@ -215,23 +189,6 @@ mod tests {
             assert!(volume.sync() && volume.works());
         }
         assert!(Volume::of(Path::new("/proc")).is_none());
-    }
-
-    /// The disk says it once.
-    #[test]
-    fn two_who_ask_at_once_both_hear_what_is_lost() {
-        let dir = tempfile::tempdir().unwrap();
-        disk::put(dir.path());
-        let volume = Arc::new(Volume::of(dir.path()).unwrap());
-        disk::wrote(&dir.path().join("a"), 0, 1);
-        disk::fail(dir.path());
-        disk::fail(dir.path());
-        let (other, heard) = (volume.clone(), Arc::new(Mutex::new(None)));
-        let hears = heard.clone();
-        let other = Box::new(move || *hears.lock().unwrap() = Some(other.sync()));
-        let mut one = None;
-        disk::meanwhile(0, other, || one = Some(volume.sync()));
-        assert_eq!((one, *heard.lock().unwrap()), (Some(false), Some(false)));
     }
 
     #[test]

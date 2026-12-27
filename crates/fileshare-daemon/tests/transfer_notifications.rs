@@ -199,7 +199,7 @@ async fn offers_are_answered_from_their_notifications() {
     let server = desktop.start(&bus).await;
     until("notification", || desktop.get(1).is_some()).await;
     let shown = desktop.get(1).unwrap();
-    assert_eq!(shown.title, "Alice wants to send you files");
+    assert_eq!(shown.title, "Alice, not a contact, wants to send you files");
     assert_eq!(shown.body, "this &amp; that.txt · 5 B");
     assert_eq!(shown.actions[1], "Accept");
     assert_eq!(shown.actions[3], "Decline");

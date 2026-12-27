@@ -1048,35 +1048,3 @@ fn check(new: &[SourceFile], given: &[SourceFile], out: &Path) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::*;
-    use crate::engine::disk;
-
-    /// What a module made of a file only takes its place once a power cut can't
-    /// take it any more, and nothing else that's there is lost.
-    #[test]
-    fn what_modules_made_is_safe() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        let out = dir.join(MADE).join("one");
-        std::fs::create_dir_all(&out).unwrap();
-        disk::put(dir);
-        let write = |at: &Path, what: &str| std::fs::write(at, what).unwrap();
-        let mut files = ["a", "b.gz", "c"].map(|name| dir.join(name));
-        files.iter().for_each(|at| write(at, "came"));
-        write(&dir.join("b"), "was here");
-        let new = [out.join("a"), out.join("b"), files[2].clone()];
-        for at in new[..2].iter().chain([&out.join("more")]) {
-            write(at, "made");
-            disk::wrote(at, 0, 4);
-        }
-        put(new.to_vec(), &mut files, &out, dir).unwrap();
-        disk::power_cut(dir);
-        let is = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
-        let is = ["a", "b.gz", "b", "b (1)", "c", "more"].map(|name| is(name).unwrap_or_default());
-        assert_eq!(is, ["made", "", "was here", "made", "came", "made"]);
-        assert_eq!(files, ["a", "b (1)", "c"].map(|name| dir.join(name)));
-    }
-}

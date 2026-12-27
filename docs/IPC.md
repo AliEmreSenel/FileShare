@@ -34,7 +34,7 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | `peers.update` | `{peer, name?, verified?, auto_accept?, asks?, dest_dir?, preferred_identity?, limits?}` | `true`. `auto_accept: true` needs a verified device (`InvalidParams` otherwise), `asks` is never to accept without asking; `verified: false` turns the one off and the other on. Both are what was said about this device alone: [`people.list`](#people) tells whose files are taken in the end, and `people.accept` changes that |
 | `peers.add` | `{peer, addresses: [addr], name?}` | `true` |
 | `peers.remove` | `{peer}` | `true`; forgets the device, its name, trust and settings (it can reach us again as a new device) |
-| `peers.block` | `{peer, blocked?}` (default `true`) | `true`; a blocked device can't connect, send offers or mailbox deliveries; blocking drops its trust and auto-accept and closes its sessions |
+| `peers.block` | `{peer, blocked?}` (default `true`) | `true`; a blocked device can't connect or send offers; blocking drops its trust and auto-accept and closes its sessions |
 | `peers.nearby` | – | `[PeerRecord]` |
 | `code.create` | `{ttl_secs?}` | `{code, qr_uri}`; one device can pair with it |
 | `code.pair` | `{code}` | `{peer}`; a link, also one with a code in it, is as good as with `link.open` |
@@ -42,7 +42,7 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | `qr.mine` | – | `{uri}`: `fileshare://peer/<peer id>?a=<addr>&a=...&n=<name>` |
 | `qr.import` | `{uri}` | `{peer}`, verified: only for what the user's own camera saw |
 | `link.open` | `{uri}` | `{peer}`; as `qr.import`, for a link that was opened, typed or pasted: anyone may have put it there, so who isn't verified already isn't then either |
-| `config.get` / `config.set` | `{key?, value?}` | config object. `mailbox.enabled`, `node.accept_from_contacts`, `bluetooth.receive`, `discovery.bluetooth` and the `node` limits apply at once; most others at the next start |
+| `config.get` / `config.set` | `{key?, value?}` | config object. `node.accept_from_contacts`, `bluetooth.receive`, `discovery.bluetooth` and the `node` limits apply at once; most others at the next start |
 | `shutdown` | – | `true` |
 
 Events (`params` of `"event"` notifications) are `offer_received`,

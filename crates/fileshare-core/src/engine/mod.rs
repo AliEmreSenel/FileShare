@@ -38,12 +38,8 @@ type Locked<T> = Mutex<T>;
 use std::sync::MutexGuard as Guard;
 pub mod events;
 pub(crate) mod fsio;
-// It syncs to disk many thousands of times: only where that can be in memory.
-#[cfg(all(test, target_os = "linux"))]
-mod ideal;
 mod limits;
 mod line;
-mod mailed;
 mod marks;
 mod names;
 mod parts;
@@ -82,7 +78,6 @@ use crate::{
     interface::Interface,
     manifest::{self, FileEntry, Hash, Manifest, Share, SignedManifest, TransferId, Unread},
     retry::Backoff,
-    sealed,
     store::{
         Bitmap, FilePriority, FsStore, Partial, PeerEntry, PendingSend, Picked, RateLimits, Stamp,
         StateStore, Status, TransferRecord,
@@ -92,8 +87,7 @@ use crate::{
         ChunkRange, Control, ErrorCode, Msg, OfferReply, OneOf, PauseWhy, Role, MAX_HASHES_PER_MSG,
         MAX_RANGES,
     },
-    Error, Identity, Result, FEATURE_0_3, PROTOCOL_VERSION, PROTOCOL_VERSION_CDC,
-    PROTOCOL_VERSION_CUTS,
+    Error, Identity, Result, FEATURE_0_3, PROTOCOL_VERSION,
 };
 use futures::{
     stream::{self, FuturesUnordered},
@@ -328,13 +322,11 @@ impl NodeBuilder {
             Some(s) => s,
             None => Arc::new(FsStore::open(&self.cfg.state_dir)?),
         };
+        // Version 0.2 took small files from servers.
+        let _ = std::fs::remove_dir_all(self.cfg.state_dir.join("sealed"));
         let (events, _) = broadcast::channel(4096);
         let (shutdown, _) = watch::channel(false);
-        let mut state = State {
-            ended: store.load_ended()?.into_iter().collect(),
-            said_over: HashMap::new(),
-            ..State::default()
-        };
+        let mut state = State::default();
         for mut p in store.load_peers()? {
             p.dest_dir = p.dest_dir.map(fsio::relocated);
             if let Some(id) = p.peer {
@@ -431,7 +423,6 @@ impl NodeBuilder {
             writing: RwLock::new(()),
             saving_peers: Mutex::default(),
             making: Mutex::default(),
-            importing: Mutex::default(),
             #[cfg(test)]
             apart: Mutex::default(),
         });
@@ -486,8 +477,6 @@ struct Inner {
     saving_peers: Mutex<bool>,
     /// Held while the lists of a send are saved: see [`Node::prepared`].
     making: Mutex<()>,
-    /// Held while what a mailbox had is written.
-    importing: Mutex<()>,
     /// What tests do [`apart`](Node::apart), when they want to.
     #[cfg(test)]
     apart: Mutex<Option<VecDeque<(String, Apart)>>>,
@@ -608,13 +597,8 @@ struct State {
     /// Ended, by connected peer, and not among the `transfers`: an offer of
     /// one may still be on its way over a slower connection.
     over: HashMap<PeerId, VecDeque<TransferId>>,
-    /// Ended, and not among the `transfers` either: a copy left in a mailbox
-    /// can come weeks later.
-    ended: HashSet<TransferId>,
     /// Of those that are over: folders that couldn't be deleted yet.
     left: Vec<Left>,
-    /// How often each said that of one that isn't known here.
-    said_over: HashMap<PeerId, u32>,
     sessions: HashMap<PeerId, Vec<Sess>>,
     peers: HashMap<PeerId, PeerEntry>,
     names: Names,
@@ -859,9 +843,8 @@ const MAX_STRANGERS_OFFER: usize = 16 << 20;
 /// How many ended transfers with a peer to remember while it's connected.
 const MAX_OVER: usize = 1000;
 
-/// How many transfers that aren't known here one may say are over, for that to
-/// be noted.
-const MAX_SAID_OVER: u32 = 10_000;
+/// How long a drive that's away may still have something to delete.
+const BACK_WITHIN: u64 = 30 * 86_400;
 
 /// How often apps are told how much is there.
 const TELL_EVERY: Duration = Duration::from_millis(250);
@@ -1768,8 +1751,8 @@ impl Node {
         saved.map(|()| true)
     }
 
-    /// Block (or unblock) a device: no sessions with it, so no offers, and
-    /// no mailbox deliveries. Blocking drops its trust and auto-accept,
+    /// Block (or unblock) a device: no sessions with it, so no offers.
+    /// Blocking drops its trust and auto-accept,
     /// closes its sessions, and ends what was still going with it.
     pub fn block_peer(&self, peer: PeerId, blocked: bool) -> Result<()> {
         let saved = self.change_peer(peer, true, |e| {
@@ -1799,7 +1782,6 @@ impl Node {
                     // They hear of it if they're unblocked, but not why.
                     t.cancel("cancelled by user".into(), self.inner.store.as_ref());
                     self.clear(t);
-                    let _ = std::fs::remove_file(self.sealed_path(&t.rec.id));
                     over.push(t.rec.id);
                 }
             }
@@ -4571,7 +4553,7 @@ impl Node {
             id: t.rec.id,
             dirs: t.rec.made.clone().into_iter().chain(staging).collect(),
             cancelled,
-            recent: t.rec.updated_at + crate::store::ENDED_FOR > crate::store::now_secs(),
+            recent: t.rec.updated_at + BACK_WITHIN > crate::store::now_secs(),
             forget: false,
             anew: false,
         }
@@ -4668,7 +4650,6 @@ impl Node {
         }
         self.emit_progress(id, out.progress);
         if out.transfer_completed {
-            let _ = std::fs::remove_file(self.sealed_path(&id));
             self.emit_update(&id);
         }
     }
@@ -4735,14 +4716,6 @@ impl Node {
                 // while the next was on its way. That's all one to the users.
                 of = st.beside(&ctx.peer, &id).unwrap_or(id);
                 st.is_over(&ctx.peer, id);
-                // A stranger could say it of any number.
-                if st.peers.get(&ctx.peer).is_some_and(|p| !p.is_stranger()) {
-                    let said = st.said_over.entry(ctx.peer).or_default();
-                    *said += 1;
-                    if *said <= MAX_SAID_OVER {
-                        self.note_ended(&mut st, id);
-                    }
-                }
             }
         }
         let id = of;
@@ -4913,21 +4886,10 @@ impl Node {
         }
     }
 
-    fn note_ended(&self, st: &mut State, id: TransferId) {
-        if st.ended.insert(id) {
-            if let Err(e) = self.inner.store.save_ended(&id) {
-                tracing::warn!("noting that {id} ended: {e}");
-            }
-        }
-    }
-
     /// But not on the disk before what takes its place is `saved`.
     fn forget(&self, st: &mut State, id: &TransferId, saved: bool) -> Result<()> {
         let mut forgets = true;
         if let Some(mut t) = st.transfers.remove(id) {
-            if t.rec.role == Role::Receiver && t.manifest.part.is_none() {
-                self.note_ended(st, *id);
-            }
             let mut left = self.left(&mut t);
             // Its folder may be on a drive that's away, or FileShare ends before
             // it's deleted.
@@ -4946,7 +4908,6 @@ impl Node {
                 st.is_over(&t.rec.peer, next);
             }
         }
-        let _ = std::fs::remove_file(self.sealed_path(id));
         match forgets && saved {
             true => self.inner.store.delete_transfer(id),
             false => Ok(()),
@@ -6376,231 +6337,17 @@ impl Node {
         if let Some(unused) = unused {
             let _ = waiting(|| std::fs::remove_dir_all(unused));
         }
-        // Zero-length-only transfers may already be complete, and data that
-        // arrived in a sealed mailbox box needs no network.
+        // One of only empty files may already be complete.
         self.recheck(Some(id));
         self.emit_update(&id);
         self.pump_peer(&peer);
         Ok(())
     }
 
-    // ---- Sealed (mailbox) transfers -------------------------------------
-
-    fn sealed_path(&self, id: &TransferId) -> PathBuf {
-        self.inner
-            .cfg
-            .state_dir
-            .join("sealed")
-            .join(format!("{id}.box"))
-    }
-
-    /// Seal an outgoing transfer (manifest plus all file data) to its
-    /// recipient, for delivery through an untrusted mailbox while the peer is
-    /// offline. Fails if the sealed box would exceed `max_bytes` or a source
-    /// changed since it was offered. The transfer stays `Offered`, so a
-    /// direct connection later still works; whichever path finishes first wins.
-    pub async fn seal_outgoing(&self, id: TransferId, max_bytes: usize) -> Result<Vec<u8>> {
-        let (peer, signed, sources, m, lists) = {
-            let mut st = self.inner.st.lock().unwrap();
-            let t = st.transfers.get_mut(&self.now(id));
-            let t = t.ok_or_else(no_transfer)?;
-            if t.rec.role != Role::Sender || t.rec.status != Status::Offered {
-                return Err(Error::Other(
-                    "Only offers still waiting for an answer can be left in the mailbox.".into(),
-                ));
-            }
-            if t.manifest.part.is_some() {
-                return Err(Error::Unsupported(
-                    "transfer too large for the mailbox".into(),
-                ));
-            }
-            if !t.rec.modules.is_empty() {
-                return Err(Error::Unsupported(format!(
-                    "{} changes this transfer on its way, which the mailbox has no way to do",
-                    t.rec.modules.join(", ")
-                )));
-            }
-            let files = t.manifest.files.len() as u64;
-            let total = t.manifest.total_size() + t.signed.bytes.len() as u64 + 256 * files;
-            if total + sealed::SEAL_OVERHEAD as u64 > max_bytes as u64 {
-                return Err(Error::Unsupported(format!(
-                    "transfer too large for the mailbox ({total} > {max_bytes} bytes)"
-                )));
-            }
-            let store = self.inner.store.as_ref();
-            let lists: Vec<_> = (0..files as u32).map(|f| t.chunks(f, store)).collect();
-            (
-                t.rec.peer,
-                t.signed.clone(),
-                t.rec.sources.clone(),
-                t.manifest.clone(),
-                lists,
-            )
-        };
-        let payload = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            let mut data = Vec::with_capacity(m.files.len());
-            for (list, path) in lists.iter().zip(&sources) {
-                let bytes = std::fs::read(path)?;
-                let lens = list.iter().flat_map(|c| c.list()).map(|c| c.0);
-                let now = Chunks::of(&bytes, lens);
-                let same = now.filter(|now| list.as_deref() == Some(now));
-                let changed = || {
-                    let path = path.display();
-                    Error::Integrity(format!("source file {path} changed after it was offered"))
-                };
-                data.push((bytes.into(), same.ok_or_else(changed)?));
-            }
-            mailed::pack(signed, m.version, data)
-        })
-        .await
-        .map_err(|e| Error::Other(e.to_string()))??;
-        let out = sealed::seal(&peer, &payload)?;
-        if out.len() > max_bytes {
-            return Err(Error::Unsupported(
-                "transfer too large for the mailbox".into(),
-            ));
-        }
-        Ok(out)
-    }
-
-    /// Import a sealed transfer fetched from a mailbox. It becomes a normal
-    /// incoming offer (consent rules apply; trusted peers auto-accept), and
-    /// on acceptance its files are written without any network. Returns
-    /// `None` if that's nothing new: it came directly before, which it now
-    /// needs nobody to finish for, or it's over.
-    ///
-    /// [`Error::Io`], [`Error::Closed`] and [`Error::Refused`] say nothing about
-    /// the box: it can be taken later. With any other it's worthless.
-    pub fn import_sealed(&self, boxed: &[u8]) -> Result<Option<TransferId>> {
-        let plain = sealed::open(&self.inner.identity, boxed)?;
-        let (signed, m, _) = mailed::unpack(&plain)?;
-        let me = self.peer_id();
-        if m.recipient != Some(me) {
-            return Err(Error::Auth(
-                "sealed transfer is addressed to another device".into(),
-            ));
-        }
-        if m.part.is_some() {
-            return Err(Error::malformed("part of a transfer"));
-        }
-        let id = m.transfer_id;
-        let sender = m.sender;
-        let age = crate::store::now_secs().saturating_sub(m.created_at);
-        // Whether it's known, or nothing if it isn't wanted.
-        let takes = |st: &mut State| {
-            if self.is_shut_down() {
-                return Err(Error::Closed);
-            }
-            if st.ended.contains(&id) {
-                return Ok(None);
-            }
-            // Whether it ended isn't known any more.
-            if age > crate::store::ENDED_FOR && !st.transfers.contains_key(&id) {
-                return Err(Error::Integrity("it was offered too long ago".into()));
-            }
-            let known = st.transfers.get(&id);
-            let known = known.map(|t| t.signed.bytes == signed.bytes && !t.rec.status.is_final());
-            if known == Some(false) {
-                return Ok(None);
-            }
-            if st.peers.get(&sender).is_some_and(|p| p.blocked) {
-                return Err(Error::Auth("sealed transfer from a blocked device".into()));
-            }
-            if known.is_none() && !self.make_room(st, &sender, signed.bytes.len()) {
-                let why = "too many offers from this device wait for an answer";
-                return Err(Error::Refused(why.into()));
-            }
-            Ok(Some(known.is_some()))
-        };
-        // Not for two at once, or one would get what the other one's box has.
-        let _alone = self.inner.importing.lock().unwrap();
-        if takes(&mut self.inner.st.lock().unwrap())?.is_none() {
-            return Ok(None);
-        }
-        let path = self.sealed_path(&id);
-        #[cfg(all(test, target_os = "linux"))]
-        disk::waits();
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        crate::store::write_atomic(&path, boxed)?;
-        let mut st = self.inner.st.lock().unwrap();
-        // That took a while.
-        let known = match takes(&mut st) {
-            Ok(Some(known)) => known,
-            no => {
-                drop(st);
-                let _ = std::fs::remove_file(&path);
-                return no.map(|_| None);
-            }
-        };
-        if known {
-            drop(st);
-            self.fill_from_sealed(&id);
-            self.emit_update(&id);
-            return Ok(None);
-        }
-        let store = self.inner.store.as_ref();
-        let rec = TransferRecord::incoming(&m);
-        store.save_manifest(&id, &signed)?;
-        store.save_transfer(&rec)?;
-        let t = Transfer::new(rec, m, signed, &self.inner.drives);
-        st.transfers.insert(id, t);
-        st.remember(sender).last_seen = crate::store::now_secs();
-        self.take_or_ask(st, &sender, id)?;
-        Ok(Some(id))
-    }
-
-    /// Write the accepted files of a transfer from the box a mailbox had, if
-    /// there is one.
-    fn fill_from_sealed(&self, id: &TransferId) {
-        let path = self.sealed_path(id);
-        let Ok(boxed) = std::fs::read(&path) else {
-            return;
-        };
-        let payload = sealed::open(&self.inner.identity, &boxed);
-        let payload = payload.and_then(|plain| mailed::unpack(&plain));
-        let (_, _, files) = match payload {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!("what the mailbox had of {id} is damaged, the sender has to: {e}");
-                let _ = std::fs::remove_file(&path);
-                return;
-            }
-        };
-        let store = self.inner.store.as_ref();
-        for (f, (data, chunks)) in (0..).zip(&files) {
-            match self.going(id, |t| t.on_pieces(f, chunks, store)) {
-                Some(Ok(())) => {}
-                Some(Err(e)) => return self.on_metadata_error(id, f, e),
-                None => return,
-            }
-            let mut rest = &data[..];
-            for (index, (len, _)) in (0..).zip(chunks.list()) {
-                let (piece, after) = rest.split_at(*len as usize);
-                rest = after;
-                let Some(expected) = self.going(id, |t| t.expects(f, index)) else {
-                    return;
-                };
-                let wrote = self.write(expected, piece);
-                if !self.wrote(*id, None, vec![(f, wrote)]) {
-                    return;
-                }
-            }
-        }
-        self.save_chunks(*id, true);
-    }
-
     /// Do this to a transfer, if it's still there.
     fn with<R>(&self, id: &TransferId, what: impl FnOnce(&mut Transfer) -> R) -> Option<R> {
         let mut st = self.inner.st.lock().unwrap();
         st.transfers.get_mut(id).map(what)
-    }
-
-    /// Do this to a transfer, unless it's paused here, or over by now.
-    fn going<R>(&self, id: &TransferId, what: impl FnOnce(&mut Transfer) -> R) -> Option<R> {
-        let mut st = self.inner.st.lock().unwrap();
-        let t = st.transfers.get_mut(id)?;
-        let goes = t.rec.status == Status::Active && !t.rec.paused_local;
-        (goes && t.folder == Folder::There).then(|| what(t))
     }
 
     /// Finish what needs nothing more from the sender: files without content,
@@ -6654,8 +6401,6 @@ impl Node {
                 return Some(Err(std::io::ErrorKind::NotFound.into()));
             }
             let made = to.parent().map_or(Ok(()), std::fs::create_dir_all);
-            #[cfg(all(test, target_os = "linux"))]
-            let made = made.and_then(|()| disk::takes(to));
             Some(made.map(|()| Spot::at(to)))
         });
         let found = wanted.into_iter().zip(spots).map(|((f, from, to), spot)| {
@@ -6759,7 +6504,6 @@ impl Node {
             t.touch(self.inner.store.as_ref());
             // Of the parts before.
             self.clear(t);
-            let _ = std::fs::remove_file(self.sealed_path(&id));
             st.tell_end(&id);
         }
         self.emit_update(&id);
@@ -6877,7 +6621,6 @@ impl Node {
             self.look_for(id);
         }
         self.finish_ready(id);
-        self.fill_from_sealed(&id);
         self.pump_peer(peer);
     }
 
@@ -7222,7 +6965,7 @@ impl Node {
             let mut st = self.inner.st.lock().unwrap();
             let ended = st.transfers.values_mut();
             let ended = ended.filter(|t| t.rec.status.is_final());
-            let since = crate::store::now_secs().saturating_sub(crate::store::ENDED_FOR);
+            let since = crate::store::now_secs().saturating_sub(BACK_WITHIN);
             let mut forgotten = Vec::new();
             let left = ended.map(|t| {
                 let mut left = self.left(t);
@@ -7250,20 +6993,16 @@ impl Node {
                 cut.iter().for_each(|at| _ = std::fs::remove_file(at));
             });
         }
-        for (mut jobs, open) in on.into_values() {
+        for (mut jobs, _) in on.into_values() {
             jobs.sort_by_key(|(first, _)| *first);
-            self.check(jobs.into_iter().map(|(_, job)| job).collect(), open);
+            self.check(jobs.into_iter().map(|(_, job)| job).collect());
         }
     }
 
-    /// Read these, one after the other, and then look for what else is here of
-    /// the transfers in `open`.
-    fn check(&self, jobs: VecDeque<Check>, open: Vec<TransferId>) {
-        self.apart(("check", jobs, open), move |node, (_, mut jobs, open)| {
+    /// Read these, one after the other.
+    fn check(&self, jobs: VecDeque<Check>) {
+        self.apart(("check", jobs), move |node, (_, mut jobs)| {
             let Some(job) = jobs.pop_front() else {
-                for id in &open {
-                    node.fill_from_sealed(id);
-                }
                 return;
             };
             if node.is_shut_down() {
@@ -7277,7 +7016,7 @@ impl Node {
                 ("checked", job, bad, jobs),
                 move |node, (_, job, bad, jobs)| {
                     node.checked(&job, bad);
-                    node.check(jobs, open);
+                    node.check(jobs);
                 },
             );
         });
@@ -7291,8 +7030,6 @@ impl Node {
         let open = || {
             #[cfg(all(test, target_os = "linux"))]
             disk::answers(&job.at);
-            #[cfg(all(test, target_os = "linux"))]
-            disk::reads(&job.at)?;
             File::open(&job.at)
         };
         let file = match open() {
@@ -7409,7 +7146,6 @@ impl Node {
             }
             t.cancel(reason, self.inner.store.as_ref());
             self.clear(t);
-            let _ = std::fs::remove_file(self.sealed_path(&id));
             st.tell_end(&id);
         }
         self.emit_update(&id);
@@ -9515,30 +9251,6 @@ impl Transfer {
             self.chunks[fi] = Some(Arc::new(all));
             self.seek.insert(file);
         }
-    }
-
-    /// All pieces of a file at once, whatever was known of them so far.
-    fn on_pieces(&mut self, file: u32, all: &Chunks, store: &dyn StateStore) -> Result<()> {
-        if let Some(Some(rf)) = self.files.get_mut(file as usize) {
-            (rf.partial, rf.listed) = Default::default();
-        }
-        let list = all.list();
-        let equal = self.manifest.version == PROTOCOL_VERSION;
-        let list = match equal {
-            true => Err(list.iter().map(|c| c.1).collect()),
-            false => Ok(list.to_vec()),
-        };
-        let Some(all) = self.on_page(file, 0, list, false)? else {
-            return Ok(());
-        };
-        if !self.manifest.is_list_of(file as usize, &all) {
-            return Err(not_its_list());
-        }
-        if all.count() > 1 {
-            store.save_chunks(&self.rec.id, file, &all)?;
-        }
-        self.listed(file, Some(all));
-        Ok(())
     }
 
     /// How much of it may be on its way. Of small chunks more can be, or each waits

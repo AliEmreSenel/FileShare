@@ -261,12 +261,6 @@ export interface AppConfig {
     nostr: boolean;
     nostr_relays: string[];
   };
-  /** Offline delivery through the servers' mailboxes. */
-  mailbox?: {
-    enabled: boolean;
-    max_bytes: number;
-    ttl_secs: number;
-  };
   relay?: {
     serve: 'off' | 'auto' | 'on';
   };

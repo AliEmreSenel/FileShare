@@ -92,7 +92,7 @@ it can validate. That is also all Google's implementation does ([9to5Google][9to
   nearby continues over Wi-Fi or cellular through Apple's servers when the
   devices move apart ([TechCrunch][tc]). It depends on Apple accounts on
   both ends and Apple's infrastructure; no third party can join it.
-  FileShare's own relays and mailbox already do the equivalent between
+  FileShare's own relays already do the equivalent between
   FileShare devices.
 
 ### What would change the answer

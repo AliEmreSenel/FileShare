@@ -36,12 +36,9 @@ fn hub_config(cfg: &DaemonConfig, me: &Identity) -> Result<HubConfig, String> {
         limits: Limits {
             relay_bytes_per_sec: cfg.relay.bytes_per_sec,
             relay_max_channels: cfg.relay.max_channels,
-            mailbox_max_bytes: 0,
-            mailbox_max_items: 0,
             ..Limits::default()
         },
         relay_enabled: true,
-        mailbox_enabled: false,
         max_total_connections: 512,
         max_connections_per_ip: 16,
         max_total_records: 10_000,

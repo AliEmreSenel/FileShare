@@ -223,8 +223,8 @@ impl App {
         !self.daemon_notifies() && self.prefs.read().unwrap().notify_completions
     }
 
-    /// Older versions hid removed contacts and kept the mailbox switch in
-    /// the app's own preferences. Hand both to the daemon, once.
+    /// Older versions hid removed contacts in the app's own preferences. The
+    /// daemon removes them, once.
     pub async fn migrate_gui_prefs(&self) {
         // Turned off before the daemon showed notifications itself.
         if !self.prefs.read().unwrap().notify_shared {
@@ -233,11 +233,8 @@ impl App {
             prefs.notify_shared = true;
             let _ = prefs.save(&self.prefs_path);
         }
-        let (hidden, mailbox) = {
-            let prefs = self.prefs.read().unwrap();
-            (prefs.hidden_peers.clone(), prefs.mailbox_opt_in)
-        };
-        if hidden.is_empty() && !mailbox {
+        let hidden = self.prefs.read().unwrap().hidden_peers.clone();
+        if hidden.is_empty() {
             return;
         }
         for peer in &hidden {
@@ -247,19 +244,8 @@ impl App {
                 }
             }
         }
-        if mailbox {
-            if let Err(e) = self
-                .backend
-                .config_set("mailbox.enabled".into(), serde_json::Value::Bool(true))
-                .await
-            {
-                tracing::warn!("could not turn on offline delivery: {e}");
-                return;
-            }
-        }
         let mut prefs = self.prefs.write().unwrap();
         prefs.hidden_peers.clear();
-        prefs.mailbox_opt_in = false;
         let _ = prefs.save(&self.prefs_path);
     }
 
@@ -1049,11 +1035,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(updated_cfg["node"]["display_name"], "Alice Studio");
-        let updated_cfg2 = alice_svc
-            .set_config("mailbox.enabled".into(), serde_json::json!(true))
-            .await
-            .unwrap();
-        assert_eq!(updated_cfg2["mailbox"]["enabled"], true);
 
         alice_node.shutdown();
         bob_node.shutdown();

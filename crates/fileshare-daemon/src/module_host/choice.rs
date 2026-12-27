@@ -158,9 +158,6 @@ pub struct Place {
     pub dir: PathBuf,
     /// One changes the file at a time.
     writing: Arc<Mutex<()>>,
-    /// What a test has in the place of a real disk and the internet.
-    #[cfg(test)]
-    pub fake: super::ideal::Fake,
 }
 
 impl Place {
@@ -168,15 +165,7 @@ impl Place {
         Self {
             dir,
             writing: Arc::default(),
-            #[cfg(test)]
-            fake: Default::default(),
         }
-    }
-
-    fn step(&self) -> Result<()> {
-        #[cfg(test)]
-        self.fake.step()?;
-        Ok(())
     }
 
     /// Get a package.
@@ -186,10 +175,6 @@ impl Place {
         tag: Option<String>,
         until: Instant,
     ) -> std::result::Result<Option<Got>, String> {
-        #[cfg(test)]
-        if let Some(got) = self.fake.open(from, &tag) {
-            return Ok(got);
-        }
         open(from, tag, until)
     }
 
@@ -210,7 +195,6 @@ impl Place {
         let mut all = self.all()?;
         change(&mut all);
         let text = serde_json::to_vec_pretty(&all)?;
-        self.step()?;
         write_atomic(&self.dir.join("modules.json"), &text)?;
         Ok(())
     }
@@ -226,7 +210,6 @@ impl Place {
         let names = (1..).map(|n: u64| format!("{id}.{n}"));
         let mut free = names.filter(|name| !self.dir.join(name).exists());
         let name = free.next().expect("one of all numbers");
-        self.step()?;
         std::fs::rename(package, self.dir.join(&name))?;
         // Before the file says that it's there.
         #[cfg(unix)]
@@ -263,9 +246,6 @@ impl Place {
     /// Remove one of the folders, which may not be there.
     pub fn clear(&self, name: &str) -> Result<()> {
         let dir = self.dir.join(name);
-        self.step()?;
-        #[cfg(test)]
-        self.fake.half_clear(&dir)?;
         match std::fs::remove_dir_all(dir) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),

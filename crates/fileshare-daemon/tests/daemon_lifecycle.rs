@@ -771,7 +771,7 @@ async fn connections(settings: &str, at_least: usize) -> usize {
 /// goes through a server has to share one.
 #[tokio::test]
 async fn one_connection_per_server() {
-    let all = "[transports]\nstun_servers = []\n[mailbox]\nenabled = true\n";
+    let all = "[transports]\nstun_servers = []\n";
     assert_eq!(connections(all, 1).await, 1);
 }
 

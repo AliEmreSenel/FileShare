@@ -63,7 +63,6 @@ const data: Record<string, unknown> = {
     transports: { tcp: true, tcp_bind: '', quic: true, quic_bind: '', relay: true, webrtc: true },
     discovery: { lan: true, rendezvous: true, rendezvous_servers: ['wss://fs.myc.li'], mainline: true, kad: false, nostr: true, nostr_relays: [] },
     relay: { serve: 'off' },
-    mailbox: { enabled: false, max_bytes: 1048576, ttl_secs: 604800 },
     gui: { notify_offers: true, notify_completions: true },
   },
   create_code: { code: '42-orbit-maple', qr_uri: 'fileshare://x', qr_svg: '<svg viewBox="0 0 10 10"><rect width="10" height="10" fill="#000"/></svg>' },

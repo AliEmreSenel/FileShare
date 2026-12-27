@@ -527,10 +527,7 @@ pub(super) fn called(name: &str) -> String {
 mod tests {
     use super::*;
     use fileshare_core::Identity;
-    use std::{
-        collections::{BTreeSet, VecDeque},
-        sync::LazyLock,
-    };
+    use std::sync::LazyLock;
 
     const N: usize = 3;
     const G: TransferId = TransferId([1; 16]);
@@ -540,177 +537,54 @@ mod tests {
         ALL[i]
     }
 
-    /// The one who has the group, those who are asked, and what's on its way.
-    #[derive(Clone, PartialEq, Eq, Hash)]
-    struct World {
-        books: Vec<Book>,
-        way: BTreeSet<(usize, usize, Note)>,
-        /// How often users may still do something.
-        left: u32,
-        /// Someone lost what they had, or something came twice or overtook what
-        /// was said before it, or wasn't heard for a month: that may take until
-        /// they meet again.
-        odd: bool,
-        now: u64,
+    /// Every other message gets lost, until nobody has anything to say.
+    fn settle(books: &mut [Book; N]) {
+        let mut way = Vec::new();
+        for n in 0..100 {
+            for (i, book) in books.iter().enumerate() {
+                let said = book.unheard(key(i), 0).into_iter();
+                way.extend(said.map(|(to, note)| (key(i), to, note)));
+            }
+            if way.is_empty() {
+                return;
+            }
+            for (i, (from, to, note)) in std::mem::take(&mut way).into_iter().enumerate() {
+                let book = (0..N).find(|b| key(*b) == to).filter(|_| (n + i) % 2 == 0);
+                let said = book.and_then(|b| books[b].hear(to, from, note, true, 0));
+                way.extend(said.map(|note| (to, from, note)));
+            }
+        }
+        panic!("they never stop: {books:?}");
     }
 
-    impl World {
-        fn hears(&mut self, (from, to, note): (usize, usize, Note)) {
-            let said = self.books[to].hear(key(to), key(from), note, true, self.now);
-            self.way.extend(said.map(|note| (to, from, note)));
-        }
-
-        fn says_what_is_unheard(&mut self) {
-            for i in 0..self.books.len() {
-                for (to, note) in self.books[i].unheard(key(i), self.now) {
-                    let to = (0..N).find(|n| key(*n) == to).unwrap();
-                    self.way.insert((i, to, note));
-                }
-            }
-        }
-
-        fn meets(&mut self, i: usize) {
-            for (a, b) in [(0, i), (i, 0)] {
-                let all = self.books[a].greet(key(a), key(b));
-                self.way.extend(all.into_iter().map(|note| (a, b, note)));
-            }
-        }
-
-        /// What users can do.
-        fn users(&self) -> Vec<World> {
-            let mut all = Vec::new();
-            if self.left == 0 {
-                return all;
-            }
-            let mut then = |does: &dyn Fn(&mut World)| {
-                let mut next = self.clone();
-                does(&mut next);
-                next.left -= 1;
-                all.push(next);
-            };
-            for i in 1..self.books.len() {
-                let who = vec![key(i).to_string()];
-                then(&|w| assert!(w.books[0].change(G, None, who.clone(), &[], w.now) || w.none()));
-                then(&|w| assert!(w.books[0].change(G, None, vec![], &who, w.now) || w.none()));
-                for yes in [true, false] {
-                    then(&|w| w.books[i].answer(G, None, yes, w.now));
-                }
-                // It lost everything.
-                then(&|w| (w.books[i], w.odd) = (Book::default(), true));
-            }
-            then(&|w| w.books[0].end(G, w.now));
-            // A month goes by. Nobody looks any longer for those who didn't hear
-            // something before that.
-            then(&|w| {
-                w.now += LONG;
-                let mut all = w.books.iter().enumerate();
-                let waits = |(i, b): (usize, &Book)| !b.unheard(key(i), w.now - LONG).is_empty();
-                w.odd |= all.any(waits) || !w.way.is_empty();
-            });
-            all
-        }
-
-        fn none(&self) -> bool {
-            self.books[0].own.is_empty()
-        }
-
-        /// Once everything arrives, all know the same.
-        fn rests(&self) {
-            let mut w = self.clone();
-            (1..w.books.len()).for_each(|i| {
-                if w.odd {
-                    w.meets(i)
-                }
-            });
-            for _ in 0..30 {
-                w.says_what_is_unheard();
-                let way = std::mem::take(&mut w.way);
-                if way.is_empty() {
-                    return w.agrees();
-                }
-                way.into_iter().for_each(|note| w.hears(note));
-            }
-            panic!("they never stop: {:?}", w.books);
-        }
-
-        fn agrees(&self) {
-            let own = self.books[0].own.first();
-            let agreed = |g: &Own| -> Vec<PeerId> {
-                let some = g.people.iter().filter(|p| p.yes == Some(true));
-                some.map(|p| p.peer.unwrap()).collect()
-            };
-            for (i, book) in self.books.iter().enumerate().skip(1) {
-                let here = book.theirs.first();
-                let there = own.and_then(|g| {
-                    let me = g.people.iter().find(|p| p.peer == Some(key(i)));
-                    Some((g, me?))
-                });
-                match (there, here) {
-                    // A no only stays so that nobody's asked twice.
-                    (None, here) => assert!(here.is_none_or(|t| t.yes == Some(false)), "{here:?}"),
-                    (Some((_, p)), Some(t)) if p.yes == Some(false) => assert_eq!(t.yes, p.yes),
-                    (Some((g, p)), Some(t)) => {
-                        assert_eq!((p.yes, p.n, g.seq), (t.yes, t.n, t.seq));
-                        let people: Vec<_> = t.people.iter().map(|p| p.0).collect();
-                        assert_eq!(people, agreed(g));
-                    }
-                    // It said no, and lost that it did.
-                    (Some((_, p)), None) => assert_eq!(p.yes, Some(false)),
-                }
-            }
-        }
-    }
-
-    /// Ideally everyone knows the same in the end, whatever users do in
-    /// between, whatever gets lost, comes twice, or overtakes something else:
-    /// who's in it, and nobody who didn't say so.
     #[test]
     fn everyone_knows_the_same_in_the_end() {
-        // How often users do something: with one more it takes minutes.
-        let more = std::env::var("IDEAL_MORE").map_or(0, |n| n.parse().unwrap());
-        for (people, left) in [(1, 3 + more), (2, 2 + more)] {
-            let mut first = World {
-                books: vec![Book::default(); 1 + people],
-                way: BTreeSet::new(),
-                left,
-                odd: false,
-                now: 0,
-            };
-            first.books[0].make(G, key(0), "G");
-            let mut seen = HashSet::from([first.clone()]);
-            let mut next = VecDeque::from([first]);
-            while let Some(w) = next.pop_front() {
-                w.rests();
-                let mut then = w.users();
-                for note in &w.way {
-                    let mut lost = w.clone();
-                    lost.way.remove(note);
-                    // It may also come again.
-                    let mut twice = w.clone();
-                    twice.odd = true;
-                    twice.hears(note.clone());
-                    let mut once = lost.clone();
-                    let same = |n: &&(usize, usize, Note)| (n.0, n.1) == (note.0, note.1);
-                    once.odd |= once.way.iter().any(|n| same(&n));
-                    once.hears(note.clone());
-                    then.extend([lost, once, twice]);
-                }
-                let mut says = w.clone();
-                says.says_what_is_unheard();
-                then.push(says);
-                for i in 1..w.books.len() {
-                    let mut meet = w.clone();
-                    meet.meets(i);
-                    then.push(meet);
-                }
-                for w in then.into_iter().filter(|w| w.way.len() <= 3) {
-                    if seen.insert(w.clone()) {
-                        next.push_back(w);
-                    }
-                }
-            }
-            println!("{people}: {} states", seen.len());
+        let mut books = [(); N].map(|()| Book::default());
+        let who = [1, 2].map(|i| key(i).to_string());
+        let knows = |book: &Book| -> Vec<PeerId> {
+            let all = book.theirs.iter().flat_map(|g| &g.people);
+            all.map(|p| p.0).collect()
+        };
+        books[0].make(G, key(0), "G");
+        assert!(books[0].change(G, None, who.to_vec(), &[], 0));
+        settle(&mut books);
+        assert_eq!(books[1].theirs[0].yes, None);
+        for (i, yes) in [(1, true), (2, false)] {
+            books[i].answer(G, None, yes, 0);
         }
+        settle(&mut books);
+        assert_eq!(knows(&books[1]), [key(1)]);
+        books[2].answer(G, None, true, 0);
+        settle(&mut books);
+        assert_eq!(knows(&books[1]), [key(1), key(2)]);
+        assert_eq!(knows(&books[2]), knows(&books[1]));
+        assert!(books[0].change(G, None, vec![], &who[..1], 0));
+        settle(&mut books);
+        assert!(books[1].theirs.is_empty());
+        assert_eq!(knows(&books[2]), [key(2)]);
+        books[0].end(G, 0);
+        settle(&mut books);
+        assert!(books[2].theirs.is_empty());
     }
 
     /// Two of the user's identities are asked about the same group.

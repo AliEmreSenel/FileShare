@@ -169,10 +169,7 @@ fn sort_transfers(
                 continue;
             };
             let to = transfers_of(state_dir, of);
-            for (dir, name) in [
-                ("sealed", format!("{}.box", rec.id)),
-                ("transfers", rec.id.to_string()),
-            ] {
+            for (dir, name) in [("transfers", rec.id.to_string())] {
                 let from = from.join(dir).join(&name);
                 if from.exists() {
                     let moved = std::fs::create_dir_all(to.join(dir))
@@ -194,7 +191,7 @@ fn clear(state_dir: &Path, keychain: bool, list: &mut IdentitiesFile, slug: &str
         delete_identity_keychain(&keychain_account_for(slug));
     }
     let transfers = transfers_of(state_dir, slug);
-    let dirs = ["transfers", "sending", "sealed", "made"].map(|dir| transfers.join(dir));
+    let dirs = ["transfers", "sending", "made"].map(|dir| transfers.join(dir));
     let own = state_dir.join("identities").join(slug);
     let mut done = vec![std::fs::remove_file(key_path_for(state_dir, slug))];
     done.extend(dirs.iter().chain([&own]).map(std::fs::remove_dir_all));

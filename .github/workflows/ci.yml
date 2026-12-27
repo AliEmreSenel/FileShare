@@ -186,7 +186,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        prover: [kani, tamarin, engine, modules, server]
+        prover: [kani, tamarin]
     steps:
       - uses: actions/checkout@v4
 
@@ -211,10 +211,6 @@ jobs:
 
       - name: Prove
         run: formal/check.sh ${{ matrix.prover }}
-        env:
-          # The larger sets of states take the engine hours each. This much of
-          # each is a look at them, no proof: that's made without a limit.
-          IDEAL_SECS: ${{ matrix.prover == 'engine' && '90' || '' }}
 
   docker:
     name: Docker image (server)

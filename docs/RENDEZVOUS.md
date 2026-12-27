@@ -8,12 +8,11 @@ endpoint, `GET /v2/ws`. Browsers and native clients speak the same protocol.
 * Binary values inside JSON are standard base64 with padding.
 
 The server is untrusted. It authenticates clients by device key only to
-stop impersonation of mailboxes and signalling. It never sees transfer
+stop impersonation in signalling. It never sees transfer
 plaintext, because everything relayed is a Noise session end to end.
 
 What a client asks is done in one piece, with everything others are told about
-it. A client gets every answer, or its connection ends. `formal/README.md`
-says what of this page is proven.
+it. A client gets every answer, or its connection ends.
 
 ## Authentication
 
@@ -110,48 +109,6 @@ preamble and Noise run inside it. Relayed links are reported to the user as
 
 The transport address of a peer reachable through a server is
 `relay+wss://<host>[:port]/<peer id>`, `relay+quic://<host>[:port]/<peer id>` (UDP QUIC relay, default port 4433), or `relay+ws://` for local testing.
-
-## Mailbox (tiny offline deliveries, opt-in)
-
-```
-C→S {"t":"mailbox_put","id":1,"to":"<peer>","blob":"<b64 ≤ limits.mailbox_max_bytes>","ttl":<secs>}
-S→C {"t":"ok","id":1}
-C→S {"t":"mailbox_list","id":2}
-S→C {"t":"mailbox","id":2,"items":[{"mid":"..","from":"<peer>","size":123,"expires":...}]}
-C→S {"t":"mailbox_get","id":3,"mid":".."}  →  {"t":"mailbox_item","id":3,"mid":"..","from":"..","blob":"<b64>"}
-C→S {"t":"mailbox_delete","id":4,"mid":".."}
-```
-
-A server whose `limits.mailbox_pieces` is true also takes and gives items in
-pieces of 32 KiB, and clients use that. So a slow connection has time for a
-large item, what's relayed over it gets its turn in between, and a server
-without room says so after the first piece:
-
-```
-C→S {"t":"mailbox_put","id":5,"to":"<peer>","blob":"<b64>","ttl":<secs>,"piece":{"nr":<number>,"at":<offset>,"len":<whole size>}}
-S→C {"t":"ok","id":5}
-C→S {"t":"mailbox_get","id":6,"mid":"..","at":<offset>}
-```
-
-`nr` is the sender's number for the item. One with the same number, sender and
-recipient takes the place of the one before, so an item that's left again after
-its answer got lost is there once. After a refusal a client waits a minute
-before it tries that server and recipient again, and twice as long each time,
-up to six hours.
-
-Blobs are sealed to the recipient by the client. The server can't read them,
-and it enforces both size and count limits. One client address (IPv6 per /64)
-can fill at most half of a mailbox, and a quarter of the storage for all, and
-leave at most 60 items a minute. An item counts with 8 KiB more than its size:
-that's about what its file and what's known of it take up. The
-server operator can disable the mailbox, and clients must opt in to it. What's
-in it is on the server's disk before the server says `ok`, and still there
-after a restart. A client leaves an item on each server it uses, as nobody
-knows which the other one will ask first.
-
-A client that doesn't read its answers gets no more of them: with 1 MiB
-waiting, the server reads no further requests, and one that takes nothing for
-30 seconds is disconnected.
 
 ## Relay access and quotas
 
@@ -260,8 +217,7 @@ first).
 
 ```json
 {"max_signal_bytes":16384,"relay_bytes_per_sec":5242880,"relay_max_channels":8,
- "mailbox_max_bytes":1048576,"mailbox_max_items":32,"nameplate_ttl_secs":600,
- "record_ttl_secs":3600,"stun":["stun:host:3478"],"turn":[],
+ "nameplate_ttl_secs":600,"record_ttl_secs":3600,"stun":["stun:host:3478"],"turn":[],
  "relay_access":"open","pass_issuers":[]}
 ```
 

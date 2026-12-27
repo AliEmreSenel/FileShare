@@ -34,7 +34,6 @@ pub mod manifest;
 #[cfg(feature = "quic")]
 pub mod quic;
 pub mod retry;
-pub mod sealed;
 pub mod store;
 pub mod transport;
 pub mod wire;

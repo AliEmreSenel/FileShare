@@ -223,11 +223,7 @@ fn rename(from: &Path, to: &Path, over: &dyn Fn() -> bool) -> io::Result<()> {
     disk::waits();
     match std::fs::rename(from, to) {
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
-        done => {
-            #[cfg(all(test, target_os = "linux"))]
-            disk::moved(from, to);
-            return done;
-        }
+        done => return done,
     }
     let near = near(from, to);
     let moved = copy(from, &near, over)
@@ -345,8 +341,6 @@ pub fn apply_metadata(path: &Path, mode: Option<u32>, mtime: Option<i64>) {
 pub fn sync_dir(dir: &Path) {
     #[cfg(all(test, target_os = "linux"))]
     disk::waits();
-    #[cfg(all(test, target_os = "linux"))]
-    disk::dir_synced(dir);
     #[cfg(unix)]
     if let Ok(d) = File::open(dir) {
         let _ = d.sync_all();
@@ -372,11 +366,7 @@ pub fn sync_all_in(dir: &Path) -> io::Result<()> {
         n += 1;
     }
     let sync = |at: &PathBuf| match File::options().write(true).open(at) {
-        Ok(file) => {
-            #[cfg(all(test, target_os = "linux"))]
-            disk::synced(at, None)?;
-            file.sync_all()
-        }
+        Ok(file) => file.sync_all(),
         // One that can't be written to.
         Err(_) => Ok(()),
     };

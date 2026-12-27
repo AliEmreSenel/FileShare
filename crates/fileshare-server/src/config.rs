@@ -35,13 +35,11 @@ impl Default for ServerConfig {
 pub struct RendezvousConfig {
     pub enabled: bool,
     pub relay_enabled: bool,
-    pub mailbox_enabled: bool,
     pub quic_enabled: bool,
     pub quic_bind: SocketAddr,
     pub identity_path: Option<PathBuf>,
     pub max_connections_per_peer: usize,
     pub max_total_records: usize,
-    pub max_total_mailbox_bytes: usize,
     /// Open sessions across all clients (counted before auth). 0 = unlimited.
     pub max_total_connections: usize,
     /// Open sessions per client IP (IPv6 per /64). 0 = unlimited.
@@ -61,13 +59,11 @@ impl Default for RendezvousConfig {
         Self {
             enabled: true,
             relay_enabled: true,
-            mailbox_enabled: true,
             quic_enabled: false,
             quic_bind: SocketAddr::from(([0, 0, 0, 0], 4433)),
             identity_path: None,
             max_connections_per_peer: 16,
             max_total_records: 100_000,
-            max_total_mailbox_bytes: 256 * 1024 * 1024,
             max_total_connections: 10_000,
             max_connections_per_ip: 64,
             nameplate_misses_per_ip: 20,
@@ -84,8 +80,6 @@ pub struct LimitsConfig {
     pub max_signal_bytes: usize,
     pub relay_bytes_per_sec: u64,
     pub relay_max_channels: usize,
-    pub mailbox_max_bytes: usize,
-    pub mailbox_max_items: usize,
     pub nameplate_ttl_secs: u64,
     pub record_ttl_secs: u64,
     pub stun: Vec<String>,
@@ -99,8 +93,6 @@ impl Default for LimitsConfig {
             max_signal_bytes: d.max_signal_bytes,
             relay_bytes_per_sec: d.relay_bytes_per_sec,
             relay_max_channels: d.relay_max_channels,
-            mailbox_max_bytes: d.mailbox_max_bytes,
-            mailbox_max_items: d.mailbox_max_items,
             nameplate_ttl_secs: d.nameplate_ttl_secs,
             record_ttl_secs: d.record_ttl_secs,
             stun: d.stun,
@@ -251,8 +243,6 @@ impl ServerConfig {
             max_signal_bytes: l.max_signal_bytes,
             relay_bytes_per_sec: l.relay_bytes_per_sec,
             relay_max_channels: l.relay_max_channels,
-            mailbox_max_bytes: l.mailbox_max_bytes,
-            mailbox_max_items: l.mailbox_max_items,
             nameplate_ttl_secs: l.nameplate_ttl_secs,
             record_ttl_secs: l.record_ttl_secs,
             stun,
@@ -307,9 +297,6 @@ impl ServerConfig {
         }
         if let Some(v) = get("FILESHARE_RELAY_ENABLED") {
             self.rendezvous.relay_enabled = parse_bool("FILESHARE_RELAY_ENABLED", &v)?;
-        }
-        if let Some(v) = get("FILESHARE_MAILBOX_ENABLED") {
-            self.rendezvous.mailbox_enabled = parse_bool("FILESHARE_MAILBOX_ENABLED", &v)?;
         }
         if let Some(v) = get("FILESHARE_QUIC_RELAY_ENABLED") {
             self.rendezvous.quic_enabled = parse_bool("FILESHARE_QUIC_RELAY_ENABLED", &v)?;
@@ -426,14 +413,6 @@ impl ServerConfig {
         if let Some(v) = get("FILESHARE_LIMITS_RELAY_MAX_CHANNELS") {
             self.rendezvous.limits.relay_max_channels =
                 parse_val("FILESHARE_LIMITS_RELAY_MAX_CHANNELS", &v)?;
-        }
-        if let Some(v) = get("FILESHARE_LIMITS_MAILBOX_MAX_BYTES") {
-            self.rendezvous.limits.mailbox_max_bytes =
-                parse_val("FILESHARE_LIMITS_MAILBOX_MAX_BYTES", &v)?;
-        }
-        if let Some(v) = get("FILESHARE_LIMITS_MAILBOX_MAX_ITEMS") {
-            self.rendezvous.limits.mailbox_max_items =
-                parse_val("FILESHARE_LIMITS_MAILBOX_MAX_ITEMS", &v)?;
         }
         if let Some(v) = get("FILESHARE_LIMITS_NAMEPLATE_TTL_SECS") {
             self.rendezvous.limits.nameplate_ttl_secs =

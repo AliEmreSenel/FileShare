@@ -504,8 +504,6 @@ mod tests {
         assert!(cuts.len() > 100, "{}", cuts.len());
     }
 
-    /// FileShare 0.2 cuts what's in its mailbox once more, and has to find the
-    /// same.
     #[test]
     fn the_same_as_ever() {
         let all = How::Old.cut(0).bytes(&noise(3 << 20));

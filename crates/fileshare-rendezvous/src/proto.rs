@@ -21,13 +21,8 @@ pub const LOGIN_BY_KEY: u8 = 2;
 #[cfg(not(target_os = "wasi"))]
 pub(crate) const READ_BUFFER: usize = 16 << 10;
 
-/// Maximum JSON text frame accepted by client or server (covers 1 MiB base64 mailbox put + JSON framing).
+/// Maximum JSON text frame accepted by client or server.
 pub const MAX_TEXT_FRAME_BYTES: usize = 2 * 1024 * 1024;
-
-/// Mail goes in pieces of this size, one after the other is answered: what's
-/// relayed over the same connection gets its turn in between, and who has no
-/// room for it says so after the first.
-pub const MAIL_PIECE: usize = 32 * 1024;
 
 /// Bytes a second that are expected of any connection.
 pub const SLOWEST: u64 = 8 * 1024;
@@ -43,9 +38,6 @@ pub const MAX_SIGNED_RECORD_WIRE_BYTES: usize = 16 * 1024;
 
 /// Maximum length of a nameplate string.
 pub const MAX_NAMEPLATE_LEN: usize = 32;
-
-/// Maximum length of a mailbox item id (`mid`).
-pub const MAX_MAILBOX_ID_LEN: usize = 64;
 
 /// Maximum records returned in a single `records` response.
 pub const MAX_RECORDS_PER_RESPONSE: usize = 64;
@@ -127,11 +119,6 @@ pub struct Limits {
     pub max_signal_bytes: usize,
     pub relay_bytes_per_sec: u64,
     pub relay_max_channels: usize,
-    pub mailbox_max_bytes: usize,
-    pub mailbox_max_items: usize,
-    /// It takes mail in pieces.
-    #[serde(default)]
-    pub mailbox_pieces: bool,
     pub nameplate_ttl_secs: u64,
     pub record_ttl_secs: u64,
     #[serde(default)]
@@ -219,9 +206,6 @@ impl Default for Limits {
             max_signal_bytes: 16_384,
             relay_bytes_per_sec: 5_242_880,
             relay_max_channels: 8,
-            mailbox_max_bytes: 1_048_576,
-            mailbox_max_items: 32,
-            mailbox_pieces: false,
             nameplate_ttl_secs: 600,
             record_ttl_secs: 3600,
             stun: Vec::new(),
@@ -283,28 +267,6 @@ mod serde_peer_id {
     }
 }
 
-/// Summary metadata for a stored mailbox item.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MailboxEntry {
-    pub mid: String,
-    #[serde(with = "serde_peer_id")]
-    pub from: PeerId,
-    pub size: usize,
-    pub expires: u64,
-}
-
-/// Which piece of which mail this is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Piece {
-    /// The sender's number for the mail. It takes the place of an earlier one
-    /// with the same number that's from it and to the same device.
-    pub nr: u64,
-    /// How much of it came before.
-    pub at: usize,
-    /// How much there is in all.
-    pub len: usize,
-}
-
 /// Messages sent from Client -> Server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
@@ -353,30 +315,6 @@ pub enum ClientMsg {
     },
     RelayClose {
         chan: u32,
-    },
-    MailboxPut {
-        id: u64,
-        #[serde(with = "serde_peer_id")]
-        to: PeerId,
-        blob: B64Bytes,
-        ttl: u64,
-        /// Without it, it's all there is.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        piece: Option<Piece>,
-    },
-    MailboxList {
-        id: u64,
-    },
-    MailboxGet {
-        id: u64,
-        mid: String,
-        /// Only a piece from here on. Older servers give all of it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        at: Option<usize>,
-    },
-    MailboxDelete {
-        id: u64,
-        mid: String,
     },
     RelayUsage {
         id: u64,
@@ -460,17 +398,6 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
     },
-    Mailbox {
-        id: u64,
-        items: Vec<MailboxEntry>,
-    },
-    MailboxItem {
-        id: u64,
-        mid: String,
-        #[serde(with = "serde_peer_id")]
-        from: PeerId,
-        blob: B64Bytes,
-    },
     RelayUsage {
         id: u64,
         usage: RelayUsage,
@@ -552,20 +479,8 @@ impl ClientMsg {
             }
             | ClientMsg::LookupNameplate { nameplate: np, .. }
             | ClientMsg::ReleaseNameplate { nameplate: np } => validate_nameplate(np),
-            ClientMsg::MailboxGet { mid, .. } | ClientMsg::MailboxDelete { mid, .. } => {
-                validate_mid(mid)
-            }
             _ => Ok(()),
         }
-    }
-
-    /// Whether it has to do with what's kept on the server's disk.
-    pub fn is_mail(&self) -> bool {
-        use ClientMsg::*;
-        matches!(
-            self,
-            MailboxPut { .. } | MailboxGet { .. } | MailboxDelete { .. }
-        )
     }
 }
 
@@ -632,7 +547,6 @@ impl ServerMsg {
                 Ok(())
             }
             ServerMsg::Nameplate { nameplate, .. } => validate_nameplate(nameplate),
-            ServerMsg::MailboxItem { mid, .. } => validate_mid(mid),
             _ => Ok(()),
         }
     }
@@ -651,24 +565,6 @@ pub fn validate_nameplate(np: &str) -> Result<(), ProtoError> {
     {
         return Err(ProtoError::InvalidField(
             "nameplate contains invalid characters".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// Validate a mailbox item identifier.
-pub fn validate_mid(mid: &str) -> Result<(), ProtoError> {
-    if mid.is_empty() || mid.len() > MAX_MAILBOX_ID_LEN {
-        return Err(ProtoError::InvalidField(
-            "mailbox id length out of range".into(),
-        ));
-    }
-    if !mid
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        return Err(ProtoError::InvalidField(
-            "mailbox id contains invalid characters".into(),
         ));
     }
     Ok(())

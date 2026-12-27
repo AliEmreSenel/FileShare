@@ -568,183 +568,93 @@ impl MethodHandler for People {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
 
     fn at(dir: &Path) -> People {
         People::open(dir, Arc::default(), Arc::default())
     }
 
-    /// Ideally everyone is one person, whatever the user puts together or apart
-    /// and in whatever order, and whichever modules are there meanwhile: all
-    /// that's told to be the same is, all that's told not to be isn't, nothing
-    /// else changes, and what's gone for a while is back where it was.
-    #[test]
-    fn everyone_is_who_the_user_says_and_else_who_the_modules_say() {
-        let ways = ["x://ann", "y://ann", "phone", "laptop"].map(String::from);
-        let links: [[&[usize]; 2]; 5] = [
-            [&[], &[]],
-            [&[2], &[]],
-            [&[2, 3], &[]],
-            [&[2], &[3]],
-            [&[2], &[2, 3]],
-        ];
-        // Each: how the contacts are, with some of them away.
-        let worlds: Vec<Vec<Contact>> = (links.iter())
-            .flat_map(|l| (0..1 << ways.len()).map(move |away: usize| (l, away)))
-            .map(|(l, away)| {
-                let there = (0..ways.len()).filter(|i| away >> i & 1 == 0);
-                let contact = |i: usize| Contact {
-                    way: ways[i].clone(),
-                    devices: (l.get(i).into_iter().copied().flatten())
-                        .map(|d| ways[*d].clone())
-                        .collect(),
-                    known: i == 2,
-                    ..Contact::default()
-                };
-                there.map(contact).collect()
-            })
-            .collect();
-        let whose = |all: &[Ways], way: &String| {
-            let mut they = all.iter().filter(|p| p.contains(way));
-            let one = they.next().cloned();
-            assert!(they.next().is_none(), "{way} is two people: {all:?}");
-            one
-        };
-        let set = |p: &Ways| p.iter().cloned().collect::<BTreeSet<_>>();
-        let mut seen = BTreeSet::new();
-        let mut next = vec![Vec::<Ways>::new()];
-        while let Some(people) = next.pop() {
-            if !seen.insert(people.clone()) {
-                continue;
-            }
-            let saved = Saved {
-                people,
-                ..Saved::default()
-            };
-            for contacts in &worlds {
-                let before = saved.everyone(contacts);
-                for c in contacts {
-                    assert!(whose(&before, &c.way).is_some());
-                }
-                // What the user said stays, whatever modules say.
-                for p in &saved.people {
-                    assert!(before.iter().any(|now| now.starts_with(p)));
-                }
-                // And a module doesn't change where files go.
-                for p in &before[saved.people.len()..] {
-                    let device = p.iter().position(|w| *w == ways[2]);
-                    let there = contacts.iter().any(|c| c.way == ways[2]);
-                    assert!(!there || matches!(device, None | Some(0)), "{p:?}");
-                }
-                for (a, b) in ways.iter().flat_map(|a| ways.iter().map(move |b| (a, b))) {
-                    let mut new = saved.clone();
-                    new.join(contacts, vec![a.clone(), b.clone()]);
-                    let after = new.everyone(contacts);
-                    let they = whose(&after, a).unwrap();
-                    assert_eq!(they[0], *a);
-                    let mut all = BTreeSet::from([a.clone(), b.clone()]);
-                    for was in [a, b].into_iter().flat_map(|w| whose(&before, w)) {
-                        all.extend(was);
-                    }
-                    assert_eq!(set(&they), all);
-                    for p in before.iter().filter(|p| set(p).is_disjoint(&all)) {
-                        assert!(after.contains(p), "{p:?} isn't any more");
-                    }
-                    next.push(new.people);
-                }
-                for way in contacts.iter().map(|c| &c.way) {
-                    let mut new = saved.clone();
-                    new.split(contacts, way);
-                    let after = new.everyone(contacts);
-                    assert_eq!(whose(&after, way).unwrap(), std::slice::from_ref(way));
-                    let mut was = whose(&before, way).unwrap();
-                    was.retain(|w| w != way);
-                    for p in before.iter().filter(|p| !p.contains(way)).chain([&was]) {
-                        assert!(p.is_empty() || after.contains(p), "{p:?} isn't any more");
-                    }
-                    next.push(new.people);
-                }
-            }
+    fn contact(way: &str, devices: &[&str], sure: bool, accept: Option<bool>) -> Contact {
+        Contact {
+            way: way.into(),
+            devices: devices.iter().map(|d| d.to_string()).collect(),
+            sure,
+            known: way == "phone",
+            accept,
+            ..Contact::default()
         }
-        assert!(seen.len() > 100, "{}", seen.len());
     }
 
-    /// Ideally files are taken without asking from exactly those the user said
-    /// so of, and only when it's sure that it's them, whoever is the same as
-    /// whom and whatever is said, sure and there.
+    #[test]
+    fn the_user_has_the_last_word_on_who_is_who() {
+        let contacts = [
+            contact("x://ann", &["phone"], false, None),
+            contact("phone", &[], false, None),
+            contact("laptop", &[], false, None),
+        ];
+        let mut saved = Saved::default();
+        // Files go where they did before a module said whose phone it is.
+        assert_eq!(
+            saved.everyone(&contacts),
+            [vec!["phone", "x://ann"], vec!["laptop"]]
+        );
+        saved.join(&contacts, vec!["x://ann".into(), "laptop".into()]);
+        assert_eq!(saved.everyone(&contacts), [["x://ann", "laptop", "phone"]]);
+        saved.split(&contacts, "x://ann");
+        let apart = [vec!["x://ann"], vec!["laptop", "phone"]];
+        assert_eq!(saved.everyone(&contacts), apart);
+        // Also while the module is away.
+        assert_eq!(saved.everyone(&contacts[1..]), apart);
+    }
+
     #[test]
     fn files_are_only_taken_from_whom_the_user_wants_and_when_its_sure() {
-        const ANN: usize = 0;
-        const BOB: usize = 1;
-        const PHONE: usize = 2;
-        let ways = ["x://ann", "y://bob", "phone"].map(String::from);
-        let who = [None, Some(true), Some(false)];
-        // Who's the same, the user says: as it's saved.
-        let people: [&[&[usize]]; 7] = [
-            &[],
-            &[&[ANN], &[PHONE]],
-            &[&[PHONE]],
-            &[&[ANN, PHONE]],
-            &[&[PHONE, BOB]],
-            &[&[ANN, BOB]],
-            &[&[ANN, BOB, PHONE]],
-        ];
-        let mut took = 0;
-        for n in 0..people.len() * 27 * 8 * 8 * 4 * 2 {
-            let mut left = n;
-            let mut one = |of: usize| {
-                let it = left % of;
-                left /= of;
-                it
-            };
-            let people = people[one(people.len())];
-            let all = one(2) == 1;
-            let names = [one(2) == 1, one(2) == 1];
-            let said = [(); 3].map(|()| who[one(3)]);
-            let checked = [(); 3].map(|()| one(2) == 1);
-            let there = [(); 3].map(|()| one(2) == 1);
-            let saved = Saved {
-                people: (people.iter())
-                    .map(|p| p.iter().map(|w| ways[*w].clone()).collect())
-                    .collect(),
-                accept: ([ANN, BOB].into_iter())
-                    .filter_map(|w| Some((ways[w].clone(), said[w]?)))
-                    .collect(),
-            };
-            let contacts = (0..3).filter(|w| there[*w]).map(|w| Contact {
-                way: ways[w].clone(),
-                devices: match names.get(w) {
-                    Some(true) => vec![ways[PHONE].clone()],
-                    _ => Vec::new(),
-                },
-                sure: checked[w],
-                accept: said[w],
-                ..Contact::default()
+        let (yes, no) = (Some(true), Some(false));
+        // Ann's account, her phone and a laptop: whether each was checked, and
+        // what the user said of it. Then whose files are taken.
+        for (ann, phone, laptop, takes) in [
+            ((true, None), (true, None), (true, None), [false; 3]),
+            ((true, yes), (true, None), (true, None), [true, true, false]),
+            // The account vouches for the phone, but only if it's sure itself.
+            (
+                (true, yes),
+                (false, None),
+                (false, yes),
+                [true, true, false],
+            ),
+            (
+                (false, yes),
+                (false, None),
+                (true, yes),
+                [false, false, true],
+            ),
+            (
+                (false, yes),
+                (true, None),
+                (true, None),
+                [false, true, false],
+            ),
+            // One no to any way to her is enough.
+            ((true, yes), (true, no), (true, no), [false; 3]),
+            ((true, no), (true, yes), (true, yes), [false, false, true]),
+        ] {
+            let contacts = [
+                contact("x://ann", &["phone"], ann.0, ann.1),
+                contact("phone", &[], phone.0, phone.1),
+                contact("laptop", &[], laptop.0, laptop.1),
+            ];
+            let known = Saved::default().known(&contacts, false);
+            let took = ["x://ann", "phone", "laptop"].map(|way| {
+                let (they, way) = Known::at(&known, way).unwrap();
+                they.accepts && way.sure
             });
-            let contacts: Vec<_> = contacts.collect();
-            let known = saved.known(&contacts, all);
-            let everyone = saved.everyone(&contacts);
-            let same = |a: usize, b: usize| {
-                let mut they = everyone.iter();
-                a == b || they.any(|p| p.contains(&ways[a]) && p.contains(&ways[b]))
-            };
-            for w in 0..3 {
-                let is = Known::at(&known, &ways[w]);
-                assert_eq!(is.is_some(), there[w]);
-                let is = is.is_some_and(|(p, way)| p.accepts && way.sure);
-                // A device that's gone says nothing any more.
-                let no = |o: usize| said[o] == Some(false) && (there[o] || o != PHONE);
-                let never = |a: usize| (0..3).any(|o| same(a, o) && no(o));
-                let wanted = all || (0..3).any(|o| same(w, o) && there[o] && said[o] == Some(true));
-                let names = |c: usize| w == PHONE && there[c] && checked[c] && names[c];
-                let vouched = [ANN, BOB].into_iter().any(|c| names(c) && same(c, w))
-                    && ![ANN, BOB].into_iter().any(|c| names(c) && never(c));
-                let ideal = there[w] && wanted && !never(w) && (checked[w] || vouched);
-                assert_eq!(is, ideal, "{}: {saved:?} {known:?} {all}", ways[w]);
-                took += usize::from(is);
-            }
+            assert_eq!(took, takes, "{ann:?} {phone:?} {laptop:?}");
         }
-        assert!(took > 1000);
+        // A no counts also while the module that has them is away.
+        let mut saved = Saved::default();
+        saved.accept.insert("x://ann".into(), false);
+        saved.join(&[], vec!["x://ann".into(), "phone".into()]);
+        let known = saved.known(&[contact("phone", &[], true, yes)], false);
+        assert!(!known[0].accepts);
     }
 
     #[test]

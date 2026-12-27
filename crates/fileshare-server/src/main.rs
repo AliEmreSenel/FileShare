@@ -107,10 +107,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             limits: cfg.effective_limits(),
             names: vec![cfg.public_host.clone().unwrap_or("*".into())],
             relay_enabled: cfg.rendezvous.relay_enabled,
-            mailbox_enabled: cfg.rendezvous.mailbox_enabled,
             max_connections_per_peer: cfg.rendezvous.max_connections_per_peer,
             max_total_records: cfg.rendezvous.max_total_records,
-            max_total_mailbox_bytes: cfg.rendezvous.max_total_mailbox_bytes,
             max_total_connections: cfg.rendezvous.max_total_connections,
             max_connections_per_ip: cfg.rendezvous.max_connections_per_ip,
             nameplate_misses_per_ip: cfg.rendezvous.nameplate_misses_per_ip,
@@ -511,7 +509,7 @@ public_host = "files.example.com"
 data_dir = "/var/lib/fileshare"
 
 [rendezvous]
-mailbox_enabled = false
+relay_enabled = false
 
 [rendezvous.limits]
 relay_max_channels = 4
@@ -525,7 +523,7 @@ bind = "0.0.0.0:3478"
 
         let mut cfg = ServerConfig::load(Some(&path)).unwrap();
         assert_eq!(cfg.http_bind, SocketAddr::from(([127, 0, 0, 1], 9090)));
-        assert!(!cfg.rendezvous.mailbox_enabled);
+        assert!(!cfg.rendezvous.relay_enabled);
         assert_eq!(cfg.rendezvous.limits.relay_max_channels, 4);
         assert_eq!(
             cfg.effective_limits().stun,

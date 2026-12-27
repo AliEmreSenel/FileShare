@@ -467,25 +467,3 @@ counts as whole or not at all, and never replaces one with a higher `seq`.
 On the local network a device answers only for itself, and only if it wasn't
 asked the same just before. Of what others announce it remembers a limited
 number: those it heard of last.
-
-## Sealed mailbox transfers
-
-Tiny transfers can travel through a rendezvous server's mailbox while the
-recipient is offline. This is opt-in on both clients (`[mailbox] enabled`),
-and the server enforces its own size limit.
-
-- Payload: `postcard(Payload { manifest: SignedManifest, files: Vec<bytes> })`,
-  containing every file in full. For version 4 of a manifest
-  `postcard(Vec<Vec<u32>>)` follows: how long the chunks of each file are. For
-  the others, whoever opens it finds out how they were cut.
-- Box: `"FSB1" || eph_pub || ChaCha20-Poly1305(key, nonce = 0, aad = "FSB1" || eph_pub || recipient, payload)`.
-  - `shared = X25519(eph, montgomery(recipient_ed25519))`.
-  - `key = BLAKE3-derive_key("fileshare v2 sealed box", shared || eph_pub || recipient)`.
-- Import: open the box, then verify the manifest signature. Require
-  `manifest.recipient == me`, and verify every file against its manifest
-  root. The transfer then becomes a normal `AwaitingDecision` offer from
-  `manifest.sender`, so the consent and trust rules are unchanged. On
-  acceptance the files are written locally.
-- The sender's transfer stays `Offered`. On the next direct session the
-  receiver answers the re-sent offer with `Done`, so the sender completes it.
-  If the transfer was delivered directly first, the import is a no-op.
