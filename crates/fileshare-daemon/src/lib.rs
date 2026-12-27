@@ -238,7 +238,7 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
     node_cfg.state_dir = identities::transfers_of(&state_dir, &primary_slug);
     let own_dir = node_cfg.state_dir.clone();
     let store = FsStore::open(&own_dir)?.peers_in(&state_dir);
-    if let Err(e) = identities::take_contacts(&state_dir, &primary_slug, &store) {
+    if let Err(e) = id_catalog.take_contacts(&primary_slug, &store) {
         tracing::warn!("some contacts may be missing: {e}");
     }
     let cfg_shared = Arc::new(RwLock::new(cfg));

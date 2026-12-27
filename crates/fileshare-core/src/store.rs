@@ -582,7 +582,6 @@ impl PeerEntry {
             && !self.auto_accept
             && !self.asks
             && self.dest_dir.is_none()
-            && self.preferred_identity.is_none()
             && self.limits.is_unlimited()
     }
 

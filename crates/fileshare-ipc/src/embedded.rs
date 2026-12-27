@@ -245,26 +245,51 @@ impl EmbeddedBackend {
         Holder::Node(self.node.clone())
     }
 
-    /// Contacts are the user's, not one identity's: they're all kept here, but
-    /// someone may have met only another one so far, and that's whom they know.
-    fn met_elsewhere(&self) -> Vec<(String, PeerEntry)> {
-        let mut seen: HashSet<_> = self.node.peers().into_iter().map(|p| p.peer).collect();
-        let others = self.identity_backend.iter().flat_map(|all| all.nodes());
-        let theirs = others.flat_map(|(who, node)| {
-            let theirs = node.peers().into_iter();
-            theirs.map(move |p| (who.clone(), p))
-        });
-        theirs.filter(|(_, p)| seen.insert(p.peer)).collect()
+    /// The user's other identities that run.
+    fn others(&self) -> impl Iterator<Item = (String, Node)> + '_ {
+        self.identity_backend.iter().flat_map(|all| all.nodes())
     }
 
-    /// The user decides something about them, so they're to be kept here.
+    /// Contacts are the user's, not one identity's: they're all kept here, but
+    /// someone may have met only another one so far, and that's whom they know.
+    fn met_elsewhere(&self) -> Vec<PeerEntry> {
+        let mut seen: HashSet<_> = self.node.peers().into_iter().map(|p| p.peer).collect();
+        let theirs = self.others().flat_map(|(who, node)| {
+            let theirs = node.peers().into_iter();
+            theirs.map(move |p| PeerEntry {
+                preferred_identity: Some(who.clone()),
+                ..p
+            })
+        });
+        theirs.filter(|p| seen.insert(p.peer)).collect()
+    }
+
+    /// The user decides something about them, so they're to be kept here. That
+    /// alone doesn't make them a contact.
     fn keep(&self, peer: PeerId) -> Result<()> {
         let mut others = self.met_elsewhere().into_iter();
-        if let Some((who, mut they)) = others.find(|(_, p)| p.peer == Some(peer)) {
-            they.preferred_identity = Some(who);
+        if let Some(they) = others.find(|p| p.peer == Some(peer)) {
             self.node.set_peer(peer, |e| *e = they)?;
         }
         Ok(())
+    }
+
+    /// The user sent them something as the identity of this node, or took
+    /// something with it: they're a contact, and that's whom they know. What
+    /// can't be saved now is saved later.
+    fn deals_with(&self, peer: PeerId, node: &Node) {
+        let _ = self.keep(peer);
+        let mut others = self.others();
+        let who = others.find(|(_, n)| n.peer_id() == node.peer_id());
+        let mut all = self.node.peers().into_iter();
+        let they = all.find(|p| p.peer == Some(peer));
+        let new = they.is_none_or(|p| p.is_stranger() && p.preferred_identity.is_none());
+        let who = who.filter(|_| new).map(|(who, _)| who);
+        let _ = self.node.set_peer(peer, |e| {
+            if who.is_some() {
+                e.preferred_identity = who;
+            }
+        });
     }
 
     /// The identity that is `who`, or the default one.
@@ -495,10 +520,7 @@ impl EmbeddedBackend {
     /// Everyone any of the user's identities knows of, and what they call themselves.
     fn known(&self) -> Vec<PeerEntry> {
         let mut all = self.node.peers();
-        all.extend(self.met_elsewhere().into_iter().map(|(who, mut they)| {
-            they.preferred_identity = Some(who);
-            they
-        }));
+        all.extend(self.met_elsewhere());
         all
     }
 
@@ -735,7 +757,12 @@ impl Backend for EmbeddedBackend {
         };
         // Returns once the transfer exists; it shows as preparing (with
         // progress) while its files are hashed.
-        Ok(node.start_send(peer, paths, opts).await?)
+        let alone = opts.share.is_none();
+        let id = node.start_send(peer, paths, opts).await?;
+        if alone {
+            self.deals_with(peer, &node);
+        }
+        Ok(id)
     }
 
     async fn accept(
@@ -747,9 +774,10 @@ impl Backend for EmbeddedBackend {
         let bridge = match self.holder(id) {
             Holder::Node(node) => {
                 node.accept(id, AcceptOptions { files, dest_dir })?;
-                // They're a contact now, whoever of the user's identities they met.
-                let t = node.transfer(&id).filter(|t| t.shared.is_none());
-                return t.map_or(Ok(()), |t| self.keep(t.peer));
+                if let Some(t) = node.transfer(&id).filter(|t| t.shared.is_none()) {
+                    self.deals_with(t.peer, &node);
+                }
+                return Ok(());
             }
             Holder::Bridge(bridge) => bridge,
         };

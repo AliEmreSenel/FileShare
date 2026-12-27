@@ -351,26 +351,37 @@ pub struct IdentityCatalog {
     keys: HashMap<String, Identity>,
 }
 
-/// Those that this identity knew before it was the default one: from now on
-/// they're with all others.
-pub fn take_contacts(state_dir: &Path, slug: &str, common: &FsStore) -> Result<()> {
-    let own = own_dir(state_dir, slug).join(PEERS_FILE);
-    if !own.exists() {
-        return Ok(());
-    }
-    let before = FsStore::open(transfers_of(state_dir, slug))?.peers_in(own_dir(state_dir, slug));
-    let mut all = common.load_peers()?;
-    let known: HashSet<_> = all.iter().map(|p| p.peer).collect();
-    let new = before.load_peers()?.into_iter();
-    all.extend(new.filter(|p| !known.contains(&p.peer)).map(|mut p| {
-        // Whoever is the default after this one, that's whom they know.
-        if !p.is_stranger() {
-            p.preferred_identity.get_or_insert_with(|| slug.into());
+impl IdentityCatalog {
+    /// Those that the default identity, `slug`, knew before it was the default
+    /// one: from now on they're with all others. So is whom another one used a
+    /// code with in an older version, which kept them apart.
+    pub fn take_contacts(&self, slug: &str, common: &FsStore) -> Result<()> {
+        let mut all = common.load_peers()?;
+        let mut known: HashSet<_> = all.iter().map(|p| p.peer).collect();
+        let (before, now) = (all.len(), own_dir(&self.state_dir, slug).join(PEERS_FILE));
+        for of in self.file.identities.iter().map(|r| r.slug.as_str()) {
+            let own = own_dir(&self.state_dir, of);
+            if !own.join(PEERS_FILE).exists() {
+                continue;
+            }
+            let theirs = FsStore::open(transfers_of(&self.state_dir, of))?.peers_in(own);
+            for mut p in theirs.load_peers()? {
+                let old = p.added.is_none() && p.verified;
+                if (of == slug || old) && known.insert(p.peer) {
+                    // Whoever is the default later, that's whom they know.
+                    p.preferred_identity.get_or_insert_with(|| of.into());
+                    all.push(p);
+                }
+            }
         }
-        p
-    }));
-    common.save_peers(&all)?;
-    Ok(std::fs::remove_file(own)?)
+        if all.len() != before {
+            common.save_peers(&all)?;
+        }
+        if now.exists() {
+            std::fs::remove_file(now)?;
+        }
+        Ok(())
+    }
 }
 
 /// An identity that isn't the default one.
@@ -793,9 +804,10 @@ impl IdentityManager {
         for contact in self.primary_node.peers() {
             let theirs = contact.preferred_identity.as_deref() == Some(slug.as_str());
             if let Some(peer) = contact.peer.filter(|_| theirs) {
-                let _ = self
-                    .primary_node
-                    .set_peer(peer, |c| c.preferred_identity = None);
+                let _ = self.primary_node.set_peer(peer, |c| {
+                    c.preferred_identity = None;
+                    c.added = contact.added;
+                });
             }
         }
         self.groups.only(|who| self.is_me(who))?;
@@ -1431,6 +1443,45 @@ mod tests {
         let me = whole(dir, &url).await;
         assert!(of(&me.node, zoe).is_none());
         me.shutdown();
+    }
+
+    /// 0.2 kept whom an identity met with that one, and listed only the default
+    /// one's.
+    #[tokio::test]
+    async fn contacts_of_an_older_version_stay_contacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let [ann, bob, zoe] = [(); 3].map(|_| Identity::generate().peer_id());
+        let (mgr, _) = start(state).await;
+        let new = json!({ "slug": "work", "label": "Work" });
+        mgr.call("identities.create", new).await.unwrap();
+        mgr.shutdown();
+        let was = |who, verified| {
+            json!({
+                "peer": who, "name": null, "nickname": false, "handle": null,
+                "verified": verified, "auto_accept": false, "dest_dir": null,
+                "addresses": ["tcp://10.1.2.3:4"], "last_seen": 1,
+            })
+        };
+        let theirs = own_dir(state, "work").join(PEERS_FILE);
+        std::fs::write(state.join(PEERS_FILE), json!([was(ann, false)]).to_string()).unwrap();
+        let of_work = json!([was(ann, true), was(bob, true), was(zoe, false)]);
+        std::fs::write(&theirs, of_work.to_string()).unwrap();
+
+        // However often it starts before anything else is saved.
+        for _ in 0..2 {
+            let (catalog, slug, _) = load_default_identity_for_daemon(state, false).unwrap();
+            let common = FsStore::open(state).unwrap();
+            catalog.take_contacts(&slug, &common).unwrap();
+            let all = common.load_peers().unwrap();
+            // Bob used a code with it. Whoever else it met wasn't listed.
+            assert_eq!(all.len(), 2, "{all:?}");
+            assert!(all[0].peer == Some(ann) && !all[0].verified);
+            let now = &all[1];
+            assert!(now.peer == Some(bob) && now.verified && !now.is_stranger());
+            assert_eq!(now.preferred_identity.as_deref(), Some("work"));
+        }
+        assert!(theirs.exists());
     }
 
     /// FileShare, as it starts with this folder.
