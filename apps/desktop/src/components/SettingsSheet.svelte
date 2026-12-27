@@ -4,7 +4,7 @@
   import Avatar from './Avatar.svelte';
   import ModuleSettings from './ModuleSettings.svelte';
   import { api, baseName, isMac, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
-  import { modules, waysToConnect } from '../lib/via';
+  import { modules, unnamed, waysToConnect } from '../lib/via';
   import { formatBytes, formatLimit, LIMIT_PRESETS } from '../lib/format';
   import type {
     AppConfig,
@@ -276,7 +276,7 @@
       {#each blocked as p (p.peer)}
         <div class="cell">
           <span class="cell-main">
-            <span class="cell-title">{p.name?.trim() || `Device ${(p.peer ?? '').slice(0, 6)}`}</span>
+            <span class="cell-title">{p.name?.trim() || unnamed(p.peer)}</span>
             <span class="cell-sub">Can't connect or send you anything</span>
           </span>
           <button type="button" class="btn plain" onclick={() => unblock(p.peer!)}>Unblock</button>

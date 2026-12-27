@@ -17,7 +17,8 @@
   import Onboarding from './components/Onboarding.svelte';
   import { ONBOARDED_KEY, shouldOnboard } from './lib/onboarding';
   import ModuleActions from './components/ModuleActions.svelte';
-  import { linkedBy, modules } from './lib/via';
+  import { again } from './lib/live';
+  import { linkedBy, modules, unnamed } from './lib/via';
   import {
     api,
     baseName,
@@ -94,7 +95,7 @@
   // ---- people -------------------------------------------------------------
 
   function deviceName(p: PeerEntry): string {
-    return p.name?.trim() || p.handle || `Device ${(p.peer ?? '').slice(0, 6)}`;
+    return p.name?.trim() || p.handle || unnamed(p.peer);
   }
 
   $: fromModules = $modules.flatMap((of) =>
@@ -303,9 +304,10 @@
 
   // ---- loading ------------------------------------------------------------
 
-  async function loadPeers() {
+  /** One at a time: an older answer may come after a newer one. */
+  const loadPeers = again(async () => {
     peers = await api.listPeers().catch(() => peers);
-  }
+  });
 
   async function loadModules() {
     clearTimeout(moduleTimer);
@@ -319,11 +321,7 @@
 
   async function loadAll() {
     try {
-      [status, peers, transfers] = await Promise.all([
-        api.getStatus(),
-        api.listPeers(),
-        api.listTransfers(),
-      ]);
+      [status, transfers] = await Promise.all([api.getStatus(), api.listTransfers(), loadPeers()]);
     } catch (e) {
       // Unless the line at the top says it.
       if (!connection) notify('error', `FileShare is not running: ${String(e)}`);
