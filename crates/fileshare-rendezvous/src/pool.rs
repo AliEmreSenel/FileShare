@@ -165,6 +165,9 @@ impl Conn for RendezvousClient {
     fn key(&self) -> Option<PeerId> {
         self.server_peer_id()
     }
+    fn is_up(&self) -> bool {
+        self.is_connected()
+    }
     fn is_busy(&self) -> bool {
         RendezvousClient::is_busy(self)
     }

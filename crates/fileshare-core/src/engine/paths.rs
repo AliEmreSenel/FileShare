@@ -106,9 +106,18 @@ pub(super) struct Tried {
     pub best: f64,
     /// When that was looked for last.
     pub last: Option<Instant>,
+    /// Whether hardly anything came over any of them then.
+    pub poor: bool,
 }
 
 impl Tried {
+    /// Those that are in use are known as well, however they came about.
+    pub fn knows<'a>(&mut self, have: impl Iterator<Item = &'a LinkInfo>) {
+        let relays = have.filter(|l| Kind::of(l) == Kind::Relayed);
+        self.hosts
+            .extend(relays.map(|l| relay_host(&l.remote).into()));
+    }
+
     /// What to try now of what's wanted, with `room` for so many more relays: those
     /// first that weren't yet. If there are enough, these only, and what's direct:
     /// as many as aren't worth keeping, or as could still be better.
@@ -292,10 +301,10 @@ impl Speed {
         self.rate.or_else(|| self.so_far(now))
     }
 
-    /// The same for now: a path that `owes` us something is as fast as that comes,
-    /// however little it is.
-    pub fn pace(&self, now: Instant, owes: bool) -> Option<f64> {
-        let lately = self.lately.filter(|_| owes);
+    /// The same for now: a path that's `behind` with what we asked it for is as fast
+    /// as that comes, however little it is.
+    pub fn pace(&self, now: Instant, behind: bool) -> Option<f64> {
+        let lately = self.lately.filter(|_| behind);
         let lately = lately.map(|(at, was)| (now.duration_since(at), self.received() - was));
         let lately = lately.filter(|(took, _)| took.as_secs_f64() >= AHEAD);
         let lately = lately.map(|(took, bytes)| bytes as f64 / took.as_secs_f64());
@@ -303,9 +312,9 @@ impl Speed {
     }
 
     /// Whether it's not worth keeping if there may be better ones.
-    pub fn is_poor(&self, now: Instant, best: f64, owes: bool) -> bool {
+    pub fn is_poor(&self, now: Instant, best: f64, behind: bool) -> bool {
         let slow = |pace| pace * POOR < best;
-        self.silent || self.is_benched(now) || self.pace(now, owes).is_some_and(slow)
+        self.silent || self.is_benched(now) || self.pace(now, behind).is_some_and(slow)
     }
 
     /// Whether something of a transfer came over it.

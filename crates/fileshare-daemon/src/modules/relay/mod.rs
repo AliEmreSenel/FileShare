@@ -131,16 +131,13 @@ pub fn parse_relay_spec(spec: &str) -> std::result::Result<(String, Option<PeerI
     Ok((url.to_string(), pin))
 }
 
+/// Which relay that is, however it was written.
 fn norm_relay_key(raw: &str) -> String {
     let (base, _) = raw.trim().split_once('#').unwrap_or((raw.trim(), ""));
-    let normalized = base.strip_prefix("relay+").unwrap_or(base);
-    if let Some((scheme, rest)) = normalized.split_once("://") {
-        let auth = rest.split(['/', '?']).next().unwrap_or("");
-        if !auth.is_empty() {
-            return format!("{scheme}://{auth}");
-        }
-    }
-    normalized.trim_end_matches("/v2/ws").to_string()
+    let base = base.strip_prefix("relay+").unwrap_or(base);
+    let there = fileshare_rendezvous::pool::only_host(base);
+    let there = there.unwrap_or_else(|_| base.into());
+    there.trim_end_matches("/v2/ws").to_string()
 }
 
 /// Take the entries for a relay out of `relay.use_relays`.
@@ -751,6 +748,23 @@ impl MethodHandler for RelayMethods {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// It's the same relay, however its address is written.
+    #[test]
+    fn a_relay_has_one_name() {
+        let same = |all: &[&str], as_: &str| {
+            for url in all {
+                assert_eq!(norm_relay_key(url), as_, "{url}");
+            }
+        };
+        let r = "wss://r.example";
+        same(
+            &[r, "relay+wss://r.example/v2/ws", " wss://R.example:443/#x"],
+            r,
+        );
+        same(&["ws://1.2.3.4:80", "ws://1.2.3.4/v2/ws"], "ws://1.2.3.4");
+        same(&["quic://r.example:4433#x"], "quic://r.example:4433");
+    }
 
     #[tokio::test]
     async fn relay_methods_passes_star_groups_and_list() {

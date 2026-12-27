@@ -17,8 +17,10 @@ pub(crate) const IDLE: Duration = Duration::from_secs(600);
 
 /// A connection to a relay, as far as it matters here.
 pub(crate) trait Conn: Clone {
-    /// Which relay answered, once one has.
+    /// Which relay answered last, once one has.
     fn key(&self) -> Option<PeerId>;
+    /// Whether it's still there.
+    fn is_up(&self) -> bool;
     /// Whether something goes through it.
     fn is_busy(&self) -> bool;
     /// Whether it's the same connection.
@@ -86,7 +88,7 @@ impl<C: Conn> Book<C> {
     }
 
     /// The entry for the relay `wanted` at `host`, or for the one that's there.
-    /// An error if another one is.
+    /// An error if another one is, as far as that's known now.
     fn position(&self, host: &str, wanted: Option<PeerId>) -> Result<Option<usize>> {
         let mut best: Option<(u8, usize)> = None;
         let mut another = None;
@@ -96,7 +98,7 @@ impl<C: Conn> Book<C> {
                 (Some(wanted), Some(known)) if wanted == known => 2,
                 (Some(_), None) => 0,
                 (Some(_), Some(_)) => {
-                    another = another.or(there);
+                    another = another.or(there.filter(|_| e.conn.is_up()));
                     continue;
                 }
                 // One that never let us in may be waiting for a relay that's
@@ -239,6 +241,7 @@ mod ideal {
     struct State {
         pinned: Option<PeerId>,
         key: Option<PeerId>,
+        up: bool,
         busy: bool,
         ended: bool,
         /// Since when nothing went through it, and nobody wanted it.
@@ -254,6 +257,9 @@ mod ideal {
     impl Conn for Fake {
         fn key(&self) -> Option<PeerId> {
             self.0.borrow().key
+        }
+        fn is_up(&self) -> bool {
+            self.0.borrow().up
         }
         fn is_busy(&self) -> bool {
             self.0.borrow().busy
@@ -326,8 +332,7 @@ mod ideal {
                     self.all.extend(opened);
                     let Ok((conn, accept)) = taken else {
                         // Only as another relay is there.
-                        let others = self.all.iter().filter_map(|c| c.key());
-                        assert!(wanted.is_some_and(|w| others.into_iter().any(|k| k != w)));
+                        assert!(wanted.is_some_and(|w| w != KEYS[self.relay]));
                         return true;
                     };
                     let state = &mut *conn.0.borrow_mut();
@@ -378,16 +383,16 @@ mod ideal {
                     };
                     let mut state = conn.0.borrow_mut();
                     let there = KEYS[self.relay];
-                    if state.key == Some(there) || state.pinned.is_some_and(|p| p != there) {
+                    if state.up || state.pinned.is_some_and(|p| p != there) {
                         return false;
                     }
-                    state.key = Some(there);
+                    (state.key, state.up) = (Some(there), true);
                 }
                 Do::Traffic(i) => {
                     let Some(conn) = self.all.get(i) else {
                         return false;
                     };
-                    if conn.key() != Some(KEYS[self.relay]) {
+                    if !conn.is_up() {
                         return false;
                     }
                     let busy = !conn.is_busy();
@@ -404,6 +409,7 @@ mod ideal {
                     }
                     self.relay = 1;
                     for conn in &self.all {
+                        conn.0.borrow_mut().up = false;
                         let was = std::mem::take(&mut conn.0.borrow_mut().busy);
                         if was && !self.is_held(conn) {
                             conn.0.borrow_mut().idle_since = Some(now);
@@ -457,7 +463,7 @@ mod ideal {
                 let held: Vec<_> = held.iter().map(|h| (h.1.map(|k| k.0[0]), h.2)).collect();
                 let key = |k: Option<PeerId>| k.map(|k| k.0[0]);
                 let idle = s.idle_since.map(age);
-                let how = (s.busy, s.accepting.is_some());
+                let how = (s.up, s.busy, s.accepting.is_some());
                 let known = (key(s.pinned), key(s.key), how, idle);
                 format!("{known:?} {held:?} {} {}", e.homes.len(), age(e.last_used))
             };

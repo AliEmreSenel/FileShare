@@ -41,6 +41,8 @@ struct NetInner {
     then: AtomicU64,
     /// How many milliseconds it takes to connect.
     delay: AtomicU64,
+    /// How much waits on its way through it.
+    buffer: AtomicU64,
     carried: AtomicU64,
     listeners: Mutex<HashMap<String, mpsc::UnboundedSender<Link>>>,
 }
@@ -55,6 +57,7 @@ impl Net {
             bait: [u64::MAX.into(), u64::MAX.into()],
             then: 0.into(),
             delay: 0.into(),
+            buffer: (16 * 1024).into(),
             carried: 0.into(),
             listeners: Mutex::default(),
         }))
@@ -83,13 +86,18 @@ impl Net {
         self
     }
 
+    fn holding(self, bytes: u64) -> Self {
+        self.0.buffer.store(bytes, Relaxed);
+        self
+    }
+
     fn carried(&self) -> u64 {
         self.0.carried.load(Relaxed)
     }
 
     /// A stream whose other end is `io`, at this network's speed.
     fn slow(&self, io: DuplexStream) -> DuplexStream {
-        let (near, far) = tokio::io::duplex(16 * 1024);
+        let (near, far) = tokio::io::duplex(self.0.buffer.load(Relaxed) as usize);
         let (far_r, far_w) = tokio::io::split(far);
         let (io_r, io_w) = tokio::io::split(io);
         let (back, out) = (self.carry(far_r, io_w, 0), self.carry(io_r, far_w, 1));
@@ -176,7 +184,7 @@ impl Plug {
         }
         let to = addr.rest().rsplit('/').next().unwrap();
         let to = net.0.listeners.lock().unwrap().get(to).cloned();
-        let (a, b) = tokio::io::duplex(16 * 1024);
+        let (a, b) = tokio::io::duplex(net.0.buffer.load(Relaxed) as usize);
         let link = |io, remote: String| Link {
             io: Box::new(io),
             info: LinkInfo {
@@ -563,6 +571,75 @@ async fn more_relays_than_needed_are_no_trouble() {
     }
 }
 
+/// While it's found out which are the best there may be more, and only then: also
+/// if it's over before that, or if both have something for each other.
+#[tokio::test(start_paused = true)]
+async fn only_as_many_paths_as_needed_stay() {
+    let all = ["r1", "r2", "r3", "r4", "r5", "r6", "r7"].map(|r| (r, Net::new(40_000)));
+    let all = [("relay+test", all.to_vec())];
+    for (smaller, size) in [
+        (true, 2_000_000),
+        (false, 2_000_000),
+        (true, 20_000_000),
+        (false, 20_000_000),
+    ] {
+        SMALLER.set(Some(smaller));
+        let pair = sending_over(&all, size).await;
+        let file = pair.dir.path().join("back.bin");
+        std::fs::write(&file, b"for later").unwrap();
+        let back = (pair.b).send(pair.a.peer_id(), vec![file], SendOptions::default());
+        back.await.unwrap();
+        let mut more = 0;
+        for _ in 0..1_000 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let paths = pair.b.transfer(&pair.id).unwrap().paths.len();
+            more = if paths > 4 { more + 1 } else { 0 };
+            assert!(more < 80, "{smaller} {size}: {paths} paths for 8 s");
+        }
+        pair.completes_within(100).await;
+    }
+}
+
+/// Whoever goes to sleep says nothing before, and that's not for the relay to
+/// answer for: once they're awake they're reached at once.
+#[tokio::test(start_paused = true)]
+async fn a_relay_isnt_blamed_for_who_sleeps() {
+    let relay = Net::new(100_000);
+    let asleep = vec![("wifi", Net::trap(0, 0))];
+    let plugs = [
+        ("relay+test", vec![("r1", relay.clone())]),
+        ("wifi", asleep),
+    ];
+    let p = sending_over(&plugs, 5_000_000).await;
+    for time in 0..8 {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        relay.set_speed(0);
+        p.until("asleep", 100, |t| t.paths.is_empty()).await;
+        relay.set_speed(100_000);
+        let began = Instant::now();
+        p.until("awake", 30, |t| !t.paths.is_empty()).await;
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(3), "{time}: {took:?}");
+    }
+    p.completes_within(100).await;
+}
+
+/// A path that has nothing left to do takes over what would come last on the
+/// other one, not what's on its way there.
+#[tokio::test(start_paused = true)]
+async fn the_end_comes_only_once() {
+    for speed in [1_000_000, 10_000_000] {
+        let [one, two] = [speed; 2].map(|speed| Net::new(speed).holding(1 << 20));
+        let nets = vec![("eth", one.clone()), ("wifi", two.clone())];
+        let started = Instant::now();
+        let p = sending_in_chunks(&[("lan", nets)], 40_000_000, 256 * 1024).await;
+        p.completes_within(40).await;
+        let carried = one.carried() + two.carried();
+        let took = started.elapsed();
+        assert!(carried < 41_000_000, "{speed}: {carried} in {took:?}");
+    }
+}
+
 /// A hole takes longer to make than a connection to a relay, and by then there
 /// may be as many of these as there's room for.
 #[tokio::test(start_paused = true)]
@@ -586,6 +663,7 @@ async fn bluetooth_makes_no_room_for_a_relay() {
     let bluetooth = vec![("bluetooth", Net::new(5_000))];
     let plugs = [("relay+test", relays.to_vec()), (BLE, bluetooth)];
     let pair = sending_over(&plugs, 40_000_000).await;
+    let ups = pair.ups();
     let near = |t: &TransferSummary| t.paths.iter().any(|l| l.transport == BLE);
     pair.until("nearby", 30, near).await;
     for at in 0..600 {
@@ -594,6 +672,10 @@ async fn bluetooth_makes_no_room_for_a_relay() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     pair.completes_within(200).await;
+    drop(pair);
+    // It's always slower than they are: no reason to look for better ones.
+    let ups = ups.await.unwrap();
+    assert!(ups < 8, "{ups} connections");
 }
 
 /// Bluetooth at its slowest: a chunk takes longer than most time limits.
@@ -794,6 +876,24 @@ impl Transport for Hole {
     async fn dial_from(&self, addr: &Address, _: &Interface) -> Result<Link> {
         self.dial(addr).await
     }
+}
+
+/// The sender takes as long as the user wants it to. That's no reason to look for
+/// other ways again and again.
+#[tokio::test(start_paused = true)]
+async fn a_limit_is_no_reason_to_look_around() {
+    let hole = Arc::new(Hole::default());
+    let nets = [("relay+test", vec![("r1", Net::new(1_000_000))])];
+    let p = sending_with(&nets, 30_000_000, 512 * 1024, std::slice::from_ref(&hole)).await;
+    let nowhere = Address::new("hole://there").unwrap();
+    p.b.set_peer(p.a.peer_id(), |e| e.addresses.push(nowhere))
+        .unwrap();
+    p.a.set_transfer_rate_limit(p.id, Some(60_000)).unwrap();
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    let looks = hole.0.load(Relaxed);
+    assert!((2..12).contains(&looks), "{looks} times in 5 minutes");
+    p.a.set_transfer_rate_limit(p.id, None).unwrap();
+    p.completes_within(60).await;
 }
 
 /// Looking for more paths doesn't keep a device from making the one again that

@@ -788,15 +788,22 @@ impl Sess {
     }
 
     /// How fast it is now, as far as that's known.
-    fn pace(&self, now: Instant, owes: &Load) -> Option<f64> {
+    fn pace(&self, now: Instant, behind: &HashSet<u64>) -> Option<f64> {
         let speed = self.speed.lock().unwrap();
-        speed.pace(now, owes.contains_key(&self.id))
+        speed.pace(now, behind.contains(&self.id))
     }
 
-    fn is_poor(&self, now: Instant, best: f64, owes: &Load) -> bool {
+    fn is_poor(&self, now: Instant, best: f64, behind: &HashSet<u64>) -> bool {
         let speed = self.speed.lock().unwrap();
-        speed.is_poor(now, best, owes.contains_key(&self.id))
+        speed.is_poor(now, best, behind.contains(&self.id))
     }
+}
+
+/// Whether it's the only one of its kind, and may be there when no relay is.
+fn is_alone(s: &Sess, list: &[Sess], new: Option<&LinkInfo>) -> bool {
+    let kind = Kind::of(&s.info);
+    let all = list.iter().map(|s| &s.info).chain(new);
+    kind != Kind::Relayed && all.filter(|l| Kind::of(l) == kind).count() < 2
 }
 
 /// The path to do without, if there's a `new` one or too many.
@@ -805,16 +812,10 @@ fn worst(
     new: Option<&LinkInfo>,
     now: Instant,
     best: f64,
-    owes: &Load,
+    behind: &HashSet<u64>,
 ) -> Option<usize> {
-    // The only one of another kind may be there when no relay is.
-    let alone = |s: &Sess| {
-        let kind = Kind::of(&s.info);
-        let all = list.iter().map(|s| &s.info).chain(new);
-        kind != Kind::Relayed && all.filter(|l| Kind::of(l) == kind).count() < 2
-    };
     let worst = list.iter().enumerate().max_by_key(|(_, s)| {
-        let slow = match s.pace(now, owes) {
+        let slow = match s.pace(now, behind) {
             Some(rate) => (1e12 / rate) as u64,
             None if s.speed.lock().unwrap().is_benched(now) => u64::MAX,
             // Nothing is known of it yet, or nothing good.
@@ -822,8 +823,8 @@ fn worst(
             None => u64::MAX - 1,
         };
         let id = std::cmp::Reverse(s.id);
-        let poor = s.is_poor(now, best, owes);
-        (!alone(s), poor, Kind::of(&s.info), slow, id)
+        let poor = s.is_poor(now, best, behind);
+        (!is_alone(s, list, new), poor, Kind::of(&s.info), slow, id)
     });
     worst.map(|(i, _)| i)
 }
@@ -911,10 +912,39 @@ impl State {
         })
     }
 
-    /// Whether files come from `p`, or go there.
+    /// Whether files come from `p` now, or go there.
     fn moves(&self, p: &PeerId, role: Role) -> bool {
         let mut all = self.transfers.going();
-        all.any(|t| t.rec.peer == *p && t.rec.role == role)
+        all.any(|t| t.rec.peer == *p && t.rec.role == role && t.is_moving())
+    }
+
+    /// Whether `p` knows that there can be more paths than usual while it's found
+    /// out which are the best. An older version closes its oldest for each new one,
+    /// however good that is.
+    fn looks_around(&self, p: &PeerId) -> bool {
+        self.sessions(p).iter().any(|s| s.feats.has(FEAT_SHARES))
+    }
+
+    /// Of who has more paths than usual, close the slowest, once it's known which
+    /// those are. Who receives knows. If both do, or neither, it's one of them.
+    fn close_slowest(&mut self, me: PeerId, now: Instant, max: usize, behind: &HashSet<u64>) {
+        let many = |list: &[Sess]| list.len() > max && !list.iter().any(|s| s.is_new(now));
+        let many = self.sessions.iter().filter(|(_, list)| many(list));
+        for p in many.map(|(p, _)| *p).collect::<Vec<_>>() {
+            let gets = self.moves(&p, Role::Receiver);
+            let ours = match gets == self.moves(&p, Role::Sender) {
+                true => me < p,
+                false => gets,
+            };
+            let best = self.widen.get(&p).map_or(0.0, |(.., tried)| tried.best);
+            let list = self.sessions.entry(p).or_default();
+            while ours && list.len() > max {
+                let Some(i) = worst(list, None, now, best, behind) else {
+                    break;
+                };
+                let _ = list.remove(i).close.send(true);
+            }
+        }
     }
 
     /// Whether `p` is connected and said what it can do.
@@ -931,9 +961,7 @@ impl State {
         let mut gets = HashSet::new();
         for t in self.transfers.going() {
             if !t.rec.status.is_terminal() {
-                let moving = t.rec.status == Status::Active && !t.local_paused();
-                let moving = moving && !t.rec.paused_remote;
-                let unheard = t.is_unheard();
+                let (moving, unheard) = (t.is_moving(), t.is_unheard());
                 *busy.entry(t.rec.peer).or_default() |= moving || unheard;
                 if moving && t.rec.role == Role::Receiver || unheard {
                     gets.insert(t.rec.peer);
@@ -953,22 +981,12 @@ impl State {
                 }
             }
         }
-        let (mut out, owes) = (Vec::new(), self.load());
+        let (mut out, behind) = (Vec::new(), self.behind(now));
+        self.close_slowest(me, now, cfg.max_sessions_per_peer, &behind);
         for (p, _) in busy.into_iter().filter(|(_, moving)| *moving) {
             let best = self.widen.get(&p).map_or(0.0, |(.., tried)| tried.best);
-            // By now it's known which are the best of those there are.
-            let ours = gets.contains(&p) && !(self.moves(&p, Role::Sender) && me > p);
-            let list = self.sessions.get_mut(&p).filter(|_| ours);
-            if let Some(list) = list.filter(|list| !list.iter().any(|s| s.is_new(now))) {
-                while list.len() > cfg.max_sessions_per_peer {
-                    let Some(i) = worst(list, None, now, best, &owes) else {
-                        break;
-                    };
-                    let _ = list.remove(i).close.send(true);
-                }
-            }
             let has = self.sessions(&p);
-            let poor = |s: &Sess| s.is_poor(now, best, &owes);
+            let poor = |s: &Sess| s.is_poor(now, best, &behind);
             let poor = has.iter().all(poor);
             let rates = has.iter().filter_map(|s| s.speed.lock().unwrap().rate(now));
             let best = rates.reduce(f64::max).unwrap_or_default();
@@ -991,8 +1009,13 @@ impl State {
             });
             tried.best = tried.best.max(best);
             // Not much comes over any of them any more.
-            let poor = poor && tried.last.is_none_or(|t| now - t >= WIDEN);
-            if *at <= now || poor {
+            if poor && !tried.poor {
+                backoff.reset();
+                let soon = tried.last.map_or(now, |last| last + WIDEN);
+                *at = (*at).min(soon);
+            }
+            tried.poor = poor;
+            if *at <= now {
                 // It may have been fast only for a moment, or be limited by now.
                 tried.best = best.max(tried.best / 2.0);
                 *at = now + backoff.next_delay();
@@ -1011,6 +1034,13 @@ impl State {
             l.1 += c.len;
         }
         load
+    }
+
+    /// Sessions with something on its way that takes twice as long as it should.
+    fn behind(&self, now: Instant) -> HashSet<u64> {
+        let all = self.transfers.going().flat_map(|t| t.inflight.values());
+        let late = all.filter(|c| now.duration_since(c.at) > (c.due - c.at) * 2);
+        late.map(|c| c.sess).collect()
     }
 
     /// How busy each of the sessions to someone is. Chunks asked of one that
@@ -2472,17 +2502,20 @@ impl Node {
             let gets = st.moves(&peer, Role::Receiver);
             let mut all = st.transfers.going().filter(|t| t.rec.peer == peer);
             let least = usize::from(all.any(|t| t.is_unheard()));
-            let owes = st.load();
-            let has = st.sessions.get(&peer).map_or(&[][..], |all| all);
+            let now = Instant::now();
+            let (behind, around) = (st.behind(now), st.looks_around(&peer));
+            let has = st.sessions.entry(peer).or_default();
             if let Some((_, _, tried)) = st.widen.get_mut(&peer) {
-                let (now, best) = (Instant::now(), tried.best);
-                let poor = has.iter().filter(|s| s.is_poor(now, best, &owes)).count();
+                let best = tried.best;
+                let poor = |s: &&Sess| s.is_poor(now, best, &behind);
+                let poor = has.iter().filter(|s| !is_alone(s, has, None)).filter(poor);
+                let poor = poor.count();
                 // With that much still to come it's worth to look at all.
-                let pace: f64 = has.iter().filter_map(|s| s.pace(now, &owes)).sum();
+                let pace: f64 = has.iter().filter_map(|s| s.pace(now, &behind)).sum();
                 let coming = st.transfers.going().filter(|t| t.rec.peer == peer);
                 let coming = coming.filter(|t| t.rec.role == Role::Receiver);
                 let left: u64 = coming.map(|t| t.bytes_left()).sum();
-                let long = left as f64 > pace * LONG.as_secs_f64();
+                let long = around && left as f64 > pace * LONG.as_secs_f64();
                 let room = match full {
                     true if gets => Room::Full {
                         poor: poor.max(least),
@@ -2498,7 +2531,16 @@ impl Node {
                     },
                     false => Room::Free(max - has.len()),
                 };
+                tried.knows(has.iter().map(|s| &s.info));
                 wants = tried.next(wants, room);
+                // Before the other side closes one that's better.
+                let relays = |w: &&paths::Want| matches!(w, paths::Want::Through(_));
+                let relays = wants.iter().filter(relays).count().min(poor);
+                for _ in 0..if full && gets && !around { relays } else { 0 } {
+                    if let Some(i) = worst(has, None, now, best, &behind) {
+                        let _ = has.remove(i).close.send(true);
+                    }
+                }
             }
             full
         };
@@ -2576,12 +2618,14 @@ impl Node {
             // While files are on the move there can be more for a moment: who receives
             // them sees which are the best, and closes the others.
             let moves = [Role::Receiver, Role::Sender].map(|role| st.moves(&remote, role));
-            let max = self.inner.cfg.max_sessions_per_peer << usize::from(moves != [false; 2]);
+            let more = moves != [false; 2] && st.looks_around(&remote);
+            let max = self.inner.cfg.max_sessions_per_peer << usize::from(more);
             let best = st.widen.get(&remote).map_or(0.0, |(.., tried)| tried.best);
-            let owes = st.load();
+            let now = Instant::now();
+            let behind = st.behind(now);
             let list = st.sessions.entry(remote).or_default();
             if list.len() >= max {
-                if let Some(i) = worst(list, Some(&info), Instant::now(), best, &owes) {
+                if let Some(i) = worst(list, Some(&info), now, best, &behind) {
                     let _ = list.remove(i).close.send(true);
                 }
             }
@@ -2799,10 +2843,12 @@ impl Node {
         if let Some(s) = over.filter(|s| Kind::of(&s.info) == Kind::Relayed) {
             let worked = s.since.elapsed() >= LASTS || s.speed.lock().unwrap().has_worked();
             of_use = reason != SILENCE && worked;
+            // Most of those that go to sleep say nothing before.
+            if let Some(spoilt) = st.spoilt.get_mut(&peer).filter(|_| worked) {
+                spoilt.remove(paths::relay_host(&s.info.remote));
+            }
             if !of_use {
                 st.spoils(peer, &s.info.remote);
-            } else if let Some(spoilt) = st.spoilt.get_mut(&peer) {
-                spoilt.remove(paths::relay_host(&s.info.remote));
             }
         }
         if of_use && met {
@@ -2906,7 +2952,7 @@ impl Node {
                 let mut st = self.inner.st.lock().unwrap();
                 let on = st.sessions(&ctx.peer).iter().find(|s| s.id == ctx.sid);
                 let on = on.filter(|s| Kind::of(&s.info) == Kind::Relayed);
-                if on.is_none_or(|s| st.spoilt(&ctx.peer, &s.info.remote) == 0) {
+                if on.is_none_or(|s| st.spoilt(&ctx.peer, &s.info.remote) < 2) {
                     st.backoff.remove(&ctx.peer);
                 }
                 // For what's sent to it while it isn't there.
@@ -8931,6 +8977,11 @@ impl Transfer {
         self.rec.paused_local || self.held
     }
 
+    /// Whether files are on the move, as far as both sides are concerned.
+    fn is_moving(&self) -> bool {
+        self.rec.status == Status::Active && !self.local_paused() && !self.rec.paused_remote
+    }
+
     /// Why we hold this transfer, for the peer; None when we don't.
     fn pause_why(&self) -> Option<PauseWhy> {
         if self.rec.paused_local {
@@ -9488,7 +9539,8 @@ impl Transfer {
         let mut late: Vec<_> = late
             .map(|(&key, c)| (key, c.sess, c.len, (now.duration_since(c.at), c.due < now)))
             .collect();
-        late.sort_unstable_by_key(|&(key, ..)| key);
+        // What was asked for last comes last. The first may be on its way.
+        late.sort_unstable_by_key(|&(key, .., (ago, _))| (ago, std::cmp::Reverse(key)));
         for (key, sess, len, asked) in late {
             let Some(on) = lanes.iter().position(|l| l.sess == sess) else {
                 continue;
