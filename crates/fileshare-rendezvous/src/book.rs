@@ -101,9 +101,9 @@ impl<C: Conn> Book<C> {
                     another = another.or(there.filter(|_| e.conn.is_up()));
                     continue;
                 }
-                // One that never let us in may be waiting for a relay that's
+                // One that doesn't let us in may be waiting for a relay that's
                 // gone.
-                (None, _) if e.pinned.is_none() || there.is_some() => 2,
+                (None, _) if e.pinned.is_none() || e.conn.is_up() => 2,
                 (None, _) => continue,
             };
             let fits = fits + u8::from(e.is_home());
@@ -340,6 +340,8 @@ mod ideal {
                     let is = state.pinned.or(state.key);
                     let right = wanted.is_none_or(|w| is.is_none_or(|k| k == w));
                     assert!(right, "it's connected to another relay than it asked for");
+                    let there = state.pinned.is_none_or(|p| p == KEYS[self.relay]);
+                    assert!(wanted.is_some() || there, "it waits for one that's gone");
                     let twice = accept.is_some() && state.accepting.is_some();
                     assert!(!twice, "its links are taken twice");
                     state.accepting = accept.or(state.accepting.take());

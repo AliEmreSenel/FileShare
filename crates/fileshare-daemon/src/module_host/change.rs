@@ -221,7 +221,14 @@ impl Changer for Changing {
     }
 
     async fn begin(&self, about: &About) -> Result<bool> {
-        self.live.call(module::BEGIN, about).await.map_err(error)
+        // It may be busy with another one's files. If it hangs, it's stopped.
+        let within = if self.live.is_busy() {
+            FILES_WITHIN
+        } else {
+            Duration::from_secs(30)
+        };
+        let begun = self.live.call_within(within, module::BEGIN, about);
+        begun.await.map_err(error)
     }
     async fn pack(&self, piece: &Piece, data: &[u8]) -> Result<Option<Vec<u8>>> {
         self.ask(ChunkCall::Pack(piece.clone()), data).await

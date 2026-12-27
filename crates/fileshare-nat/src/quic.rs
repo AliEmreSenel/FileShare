@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     net::{IpAddr, Ipv6Addr, SocketAddr},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     task::{Context, Poll},
     time::Duration,
 };
@@ -36,6 +36,7 @@ use tokio::{
 use crate::{
     candidate::host_candidates,
     datagram::{canonical, DatagramSocket, Hub, NativeSocket, QuinnSocket, SourceHint},
+    ice::RelayState,
     stun::StunClient,
 };
 
@@ -49,6 +50,9 @@ const MAX_PENDING: usize = 64;
 #[derive(Clone)]
 pub struct QuicTransport {
     pub(crate) path: Arc<QuicPath>,
+    /// What all ICE transports on this socket have: a TURN server gives it one
+    /// address.
+    pub(crate) relays: Arc<Mutex<Weak<tokio::sync::Mutex<RelayState>>>>,
 }
 
 impl QuicTransport {
@@ -66,6 +70,7 @@ impl QuicTransport {
     pub fn from_socket(socket: Arc<dyn DatagramSocket>) -> Result<Self> {
         Ok(Self {
             path: QuicPath::new(socket, false)?,
+            relays: Arc::default(),
         })
     }
 

@@ -9,8 +9,8 @@ use crate::open::{open, BoxHubStream, Opened, To};
 use crate::pass::{SignedRelayPass, MAX_PASSES_PER_AUTH};
 use crate::proto::{
     auth_signing_input, decode_relay_frame, encode_relay_frame, key_login_signing_input, B64Bytes,
-    ClientMsg, HubFrame, Limits, MailboxEntry, RelayUsage, ServerMsg, TurnCredential, LOGIN_BY_KEY,
-    MAX_RELAY_PAYLOAD_BYTES, MAX_TEXT_FRAME_BYTES,
+    ClientMsg, HubFrame, Limits, MailboxEntry, Piece, RelayUsage, ServerMsg, TurnCredential,
+    LOGIN_BY_KEY, MAIL_PIECE, MAX_RELAY_PAYLOAD_BYTES, MAX_TEXT_FRAME_BYTES, SLOWEST,
 };
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
@@ -383,8 +383,9 @@ impl RendezvousClient {
         }
     }
 
-    /// Deposit an encrypted mailbox item for `to` with `ttl_secs`.
-    pub async fn mailbox_put(&self, to: PeerId, blob: &[u8], ttl_secs: u64) -> Result<()> {
+    /// Deposit an encrypted mailbox item for `to` with `ttl_secs`. It takes the
+    /// place of one with the same `nr` that was left there before.
+    pub async fn mailbox_put(&self, to: PeerId, nr: u64, blob: &[u8], ttl: u64) -> Result<()> {
         if let Some(limits) = self.limits() {
             if limits.mailbox_max_items == 0 || limits.mailbox_max_bytes == 0 {
                 return Err(Error::Unsupported("mailbox is disabled on server".into()));
@@ -397,21 +398,27 @@ impl RendezvousClient {
                 )));
             }
         }
-        let id = self.next_req_id();
-        let resp = self
-            .request(
+        let pieces = self.limits().is_some_and(|l| l.mailbox_pieces);
+        let (len, mut at) = (blob.len(), 0);
+        loop {
+            let most = if pieces { MAIL_PIECE } else { len };
+            let part = &blob[at..len.min(at + most)];
+            let id = self.next_req_id();
+            let msg = ClientMsg::MailboxPut {
                 id,
-                ClientMsg::MailboxPut {
-                    id,
-                    to,
-                    blob: B64Bytes(blob.to_vec()),
-                    ttl: ttl_secs,
-                },
-            )
-            .await?;
-        match resp {
-            ServerMsg::Ok { .. } => Ok(()),
-            _ => Err(Error::Protocol("unexpected response to mailbox_put".into())),
+                to,
+                blob: B64Bytes(part.to_vec()),
+                ttl,
+                piece: pieces.then_some(Piece { nr, at, len }),
+            };
+            let ServerMsg::Ok { .. } = self.request_large(id, msg, part.len()).await? else {
+                let why = "unexpected response to mailbox_put";
+                return Err(Error::Protocol(why.into()));
+            };
+            at += part.len();
+            if at == len {
+                return Ok(());
+            }
         }
     }
 
@@ -546,27 +553,36 @@ impl RendezvousClient {
         }
     }
 
-    /// Retrieve a mailbox item by `mid`.
-    pub async fn mailbox_get(&self, mid: &str) -> Result<MailboxItemData> {
-        let id = self.next_req_id();
-        let resp = self
-            .request(
+    /// Retrieve a mailbox item that was listed.
+    pub async fn mailbox_get(&self, item: &MailboxEntry) -> Result<MailboxItemData> {
+        let pieces = self.limits().is_some_and(|l| l.mailbox_pieces);
+        let most = if pieces { MAIL_PIECE } else { item.size };
+        let mut all = Vec::new();
+        loop {
+            let id = self.next_req_id();
+            let msg = ClientMsg::MailboxGet {
                 id,
-                ClientMsg::MailboxGet {
-                    id,
-                    mid: mid.to_string(),
-                },
-            )
-            .await?;
-        match resp {
-            ServerMsg::MailboxItem {
-                mid, from, blob, ..
-            } => Ok(MailboxItemData {
-                mid,
-                from,
-                blob: blob.0,
-            }),
-            _ => Err(Error::Protocol("unexpected response to mailbox_get".into())),
+                mid: item.mid.clone(),
+                at: pieces.then_some(all.len()),
+            };
+            let ServerMsg::MailboxItem { from, blob, .. } =
+                self.request_large(id, msg, most).await?
+            else {
+                let why = "unexpected response to mailbox_get";
+                return Err(Error::Protocol(why.into()));
+            };
+            let last = !pieces || blob.0.is_empty();
+            all.extend(blob.0);
+            if all.len() == item.size {
+                return Ok(MailboxItemData {
+                    mid: item.mid.clone(),
+                    from,
+                    blob: all,
+                });
+            }
+            if last || all.len() > item.size {
+                return Err(Error::Protocol("mail isn't as long as it was".into()));
+            }
         }
     }
 
@@ -695,6 +711,11 @@ impl RendezvousClient {
     }
 
     async fn request(&self, id: u64, msg: ClientMsg) -> Result<ServerMsg> {
+        self.request_large(id, msg, 0).await
+    }
+
+    /// One with so many bytes in it, or in its answer: they take their time.
+    async fn request_large(&self, id: u64, msg: ClientMsg, len: usize) -> Result<ServerMsg> {
         let json = msg
             .encode_json()
             .map_err(|e| Error::malformed(e.to_string()))?;
@@ -712,7 +733,8 @@ impl RendezvousClient {
             self.inner.state.lock().unwrap().pending_reqs.remove(&id);
             return Err(e);
         }
-        match tokio::time::timeout(self.inner.cfg.request_timeout, resp_rx).await {
+        let within = self.inner.cfg.request_timeout + Duration::from_secs(len as u64 / SLOWEST);
+        match tokio::time::timeout(within, resp_rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(Error::Closed),
             Err(_) => {

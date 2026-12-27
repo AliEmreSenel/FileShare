@@ -21,7 +21,7 @@ use fileshare_core::{
     manifest::TransferId,
     store::{now_secs, write_atomic, PeerEntry, Status, ENDED_FOR},
     wire::Role,
-    Error, Result,
+    Error, PeerId, Result,
 };
 use fileshare_ipc::module::{Capability, Kind, Manifest};
 use fileshare_rendezvous::client::RendezvousClient;
@@ -73,7 +73,7 @@ async fn run(
     let mut sent = std::fs::read(&sent_path)
         .map(|b| read_sent(&b, &clients))
         .unwrap_or_default();
-    let mut held = Held::default();
+    let (mut held, mut later) = (Held::default(), Later::default());
     let mut warned = false;
     loop {
         let mb: MailboxSection = cfg.read().unwrap().mailbox.clone();
@@ -85,7 +85,7 @@ async fn run(
             for (_, c) in &clients {
                 fetch(&node, c, &mb, &mut held).await;
             }
-            if deposit(&node, &clients, &mb, &mut sent).await {
+            if deposit(&node, &clients, &mb, &mut sent, &mut later).await {
                 if let Ok(b) = serde_json::to_vec(&sent) {
                     let _ = write_atomic(&sent_path, &b);
                 }
@@ -149,7 +149,7 @@ async fn fetch(node: &Node, c: &RendezvousClient, cfg: &MailboxSection, held: &m
             let _ = c.mailbox_delete(&item.mid).await;
             continue;
         }
-        let data = match c.mailbox_get(&item.mid).await {
+        let data = match c.mailbox_get(&item).await {
             Ok(d) => d,
             Err(e) => {
                 tracing::debug!(mid = %item.mid, "mailbox get failed: {e}");
@@ -186,6 +186,42 @@ fn read_sent(file: &[u8], clients: &[(String, RendezvousClient)]) -> Sent {
         .unwrap_or_default()
 }
 
+/// What a server doesn't take now: something for someone, or this one thing.
+#[derive(PartialEq, Eq, Hash)]
+enum Not {
+    For(String, PeerId),
+    This(String, TransferId),
+}
+
+/// When to try again, and how long that was after the last time. It's longer
+/// each time: who's away may be so for weeks, and so may the server be full.
+#[derive(Default)]
+struct Later(HashMap<Not, (Instant, Duration)>);
+
+impl Later {
+    fn waits(&self, what: Not) -> bool {
+        self.0
+            .get(&what)
+            .is_some_and(|(at, _)| Instant::now() < *at)
+    }
+
+    /// Whether it's the first time.
+    fn refused(&mut self, what: Not) -> bool {
+        let before = self.0.get(&what).map(|(_, wait)| *wait);
+        let wait = before.map_or(Duration::from_secs(60), |w| w * 2);
+        let wait = wait.min(Duration::from_secs(6 * 3600));
+        self.0.insert(what, (Instant::now() + wait, wait));
+        before.is_none()
+    }
+}
+
+/// The same each time for the same thing, so a server has it once, however
+/// often it's left there. It says nothing about it.
+fn number(id: TransferId, to: &PeerId) -> u64 {
+    let hash = blake3::hash(&[&id.0[..], &to.0].concat());
+    u64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("8 bytes"))
+}
+
 /// Seal and deposit stale offers to unreachable peers. Returns whether
 /// `sent` changed.
 async fn deposit(
@@ -193,12 +229,17 @@ async fn deposit(
     clients: &[(String, RendezvousClient)],
     cfg: &MailboxSection,
     sent: &mut Sent,
+    later: &mut Later,
 ) -> bool {
     let now = now_secs();
     let mut changed = false;
     let live: HashSet<TransferId> = node.transfers().iter().map(|t| t.id).collect();
     let before = sent.len();
     sent.retain(|id, _| live.contains(id));
+    later.0.retain(|what, _| match what {
+        Not::This(_, id) => live.contains(id),
+        Not::For(..) => true,
+    });
     changed |= sent.len() != before;
     for t in node.transfers() {
         if t.role != Role::Sender
@@ -219,8 +260,14 @@ async fn deposit(
                 .and_then(|all| all.get(url))
                 .is_some_and(|at| *at > now)
         };
-        let lacks = |url: &String| lasts > 0 && !has(url);
-        let left: Vec<_> = clients.iter().filter(|(url, _)| lacks(url)).collect();
+        let waits = |url: &String| {
+            later.waits(Not::For(url.clone(), t.peer)) || later.waits(Not::This(url.clone(), t.id))
+        };
+        let lacks = |url: &String| lasts > 0 && !has(url) && !waits(url);
+        let left = clients
+            .iter()
+            .filter(|(url, c)| c.is_connected() && lacks(url));
+        let left: Vec<_> = left.collect();
         if left.is_empty() {
             continue;
         }
@@ -232,16 +279,28 @@ async fn deposit(
             }
         };
         for (url, c) in left {
-            match c.mailbox_put(t.peer, &boxed, lasts).await {
+            match c
+                .mailbox_put(t.peer, number(t.id, &t.peer), &boxed, lasts)
+                .await
+            {
                 Ok(()) => {
+                    later.0.remove(&Not::For(url.clone(), t.peer));
                     tracing::info!(id = %t.id, peer = %t.peer, %url, bytes = boxed.len(), "deposited sealed transfer in mailbox");
                     sent.entry(t.id)
                         .or_default()
                         .insert(url.clone(), now + lasts);
                     changed = true;
                 }
-                // It may have room, or be there, the next time.
-                Err(e) => tracing::debug!(id = %t.id, %url, "mailbox put failed: {e}"),
+                Err(e) => {
+                    let what = match e {
+                        // A smaller one may still fit.
+                        Error::Malformed(_) => Not::This(url.clone(), t.id),
+                        _ => Not::For(url.clone(), t.peer),
+                    };
+                    if later.refused(what) {
+                        tracing::info!(id = %t.id, %url, "can't leave it in the mailbox yet: {e}");
+                    }
+                }
             }
         }
     }
@@ -259,6 +318,58 @@ mod tests {
     };
     use fileshare_rendezvous::{client::ClientConfig, server::HubConfig};
     use tokio::net::TcpListener;
+
+    /// A server without room for more isn't sent the same things again and again,
+    /// and once it has room it gets them all.
+    #[tokio::test]
+    async fn a_full_server_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (me, friend) = (Identity::generate(), Identity::generate().peer_id());
+        let config = NodeConfig::new(dir.path().join("state"), dir.path().join("in"));
+        let node = NodeBuilder::new(me.clone(), config)
+            .transport(Arc::new(MemNetwork::new().transport("a")))
+            .start()
+            .await
+            .unwrap();
+        for n in 0..5 {
+            let file = dir.path().join(n.to_string());
+            std::fs::write(&file, "a").unwrap();
+            let sent = node.send(friend, vec![file], SendOptions::default());
+            sent.await.unwrap();
+        }
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/v2/ws", server.local_addr().unwrap());
+        let mut config = HubConfig::default();
+        // One address has half of them.
+        config.limits.mailbox_max_items = 4;
+        let _server = hub(server, config);
+        let client = RendezvousClient::connect(&url, me).await.unwrap();
+        let all = [(url.clone(), client)];
+        let cfg = MailboxSection {
+            enabled: true,
+            offline_after_secs: 0,
+            ..Default::default()
+        };
+        let (mut sent, mut later) = (Sent::new(), Later::default());
+        for round in 0..20 {
+            let more = deposit(&node, &all, &cfg, &mut sent, &mut later).await;
+            assert_eq!((more, sent.len()), (round == 0, 2));
+            // It was only asked once, and not for each of them.
+            let waits: Vec<_> = later.0.values().map(|(_, wait)| wait.as_secs()).collect();
+            assert_eq!(waits, [60]);
+        }
+        let soon = |later: &mut Later| later.0.values_mut().for_each(|w| w.0 = Instant::now());
+        for wait in [120, 240] {
+            soon(&mut later);
+            deposit(&node, &all, &cfg, &mut sent, &mut later).await;
+            assert!(later.0.values().all(|w| w.1.as_secs() == wait));
+        }
+        // As if they had taken those.
+        sent.values_mut()
+            .for_each(|on| *on = BTreeMap::from([(url.clone(), 1)]));
+        soon(&mut later);
+        assert!(deposit(&node, &all, &cfg, &mut sent, &mut later).await);
+    }
 
     /// Ideally something left for a device is wherever that may look, as soon
     /// as that's there, and once. Here one of two servers comes late.
@@ -301,11 +412,11 @@ mod tests {
             offline_after_secs: 0,
             ..Default::default()
         };
-        let mut sent = Sent::new();
+        let (mut sent, mut later) = (Sent::new(), Later::default());
         let mut rounds = 0;
         let mut _late = None;
         while sent.get(&id).is_none_or(|all| all.len() < 2) {
-            deposit(&node, &mine, &cfg, &mut sent).await;
+            deposit(&node, &mine, &cfg, &mut sent, &mut later).await;
             if _late.is_none() && sent.contains_key(&id) {
                 assert!(sent[&id].keys().eq([&urls[0]]));
                 let at = TcpListener::bind(at[1]).await.unwrap();
@@ -315,7 +426,7 @@ mod tests {
             rounds += 1;
             assert!(rounds < 200);
         }
-        assert!(!deposit(&node, &mine, &cfg, &mut sent).await);
+        assert!(!deposit(&node, &mine, &cfg, &mut sent, &mut later).await);
         for (url, client) in &theirs {
             while !client.is_connected() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -330,8 +441,8 @@ mod tests {
         let mut old = read_sent(&old, &mine);
         assert!(old[&id].keys().eq(sent[&id].keys()));
         // What the server has thrown away by now is left there again.
-        assert!(deposit(&node, &mine, &cfg, &mut old).await);
-        assert!(!deposit(&node, &mine, &cfg, &mut old).await);
+        assert!(deposit(&node, &mine, &cfg, &mut old, &mut later).await);
+        assert!(!deposit(&node, &mine, &cfg, &mut old, &mut later).await);
         let sender = node;
 
         // Who can't take it now doesn't lose it.
@@ -345,18 +456,18 @@ mod tests {
         };
         let there = &theirs[0].1;
         let count = async || there.mailbox_list().await.unwrap().len();
-        assert_eq!(count().await, 2);
+        assert_eq!(count().await, 1, "in place of the one before");
         let full = start("full", 0).await.unwrap();
         fetch(&full, there, &cfg, &mut Held::default()).await;
-        assert_eq!(count().await, 2);
+        assert_eq!(count().await, 1);
         let node = start("friend", 16).await.unwrap();
         node.shutdown();
         let mut held = Held::default();
         fetch(&node, there, &cfg, &mut held).await;
-        assert_eq!((count().await, held.later.len()), (2, 2));
+        assert_eq!((count().await, held.later.len()), (1, 1));
         let node = start("friend", 16).await.unwrap();
         fetch(&node, there, &cfg, &mut held).await;
-        assert_eq!(count().await, 2, "not at once again");
+        assert_eq!(count().await, 1, "not at once again");
         // One that's too large isn't thrown away, and the user is told once.
         let small = MailboxSection {
             max_bytes: 10,
@@ -373,14 +484,14 @@ mod tests {
         for _ in 0..2 {
             fetch(&node, there, &small, &mut held).await;
         }
-        assert_eq!((count().await, told()), (2, 2));
+        assert_eq!((count().await, told()), (1, 1));
         fetch(&node, there, &cfg, &mut held).await;
         assert_eq!(count().await, 0);
         assert_eq!(node.transfers().len(), 1);
         // Of a stranger's the user hears nothing.
         let stranger = |p: &mut PeerEntry| (p.verified, p.added) = (false, Some(false));
         node.set_peer(me.peer_id(), stranger).unwrap();
-        assert!(deposit(&sender, &mine, &cfg, &mut Sent::new()).await);
+        assert!(deposit(&sender, &mine, &cfg, &mut Sent::new(), &mut later).await);
         assert_eq!(count().await, 1);
         fetch(&node, there, &small, &mut held).await;
         assert_eq!((count().await, told()), (0, 0));

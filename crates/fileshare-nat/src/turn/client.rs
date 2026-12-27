@@ -299,15 +299,23 @@ impl TurnClient {
             endpoint,
             challenge: tokio::sync::Mutex::new(None),
         });
-        let response = control
-            .request(ALLOCATE, |request| {
+        let ask = || {
+            control.request(ALLOCATE, |request| {
                 request.field(REQUESTED_TRANSPORT, &[17, 0, 0, 0])?;
                 if ipv6_relay {
                     request.field(REQUESTED_ADDRESS_FAMILY, &[2, 0, 0, 0])?;
                 }
                 Ok(())
             })
-            .await?;
+        };
+        let response = match ask().await {
+            // It gave this socket an address before, and its answer got lost.
+            Err(Error::NotFound(_)) => {
+                control.request(REFRESH, no_longer).await?;
+                ask().await?
+            }
+            response => response?,
+        };
         let allocated = Message::parse(&response)?;
         let address = allocated
             .address(XOR_RELAYED_ADDRESS)
@@ -356,6 +364,11 @@ impl TurnClient {
     }
 }
 
+/// For a refresh that gives an address back.
+fn no_longer(request: &mut Builder) -> Result<()> {
+    request.number(LIFETIME, 0).map(drop)
+}
+
 fn lifetime(msg: &Message<'_>) -> Result<Duration> {
     msg.number(LIFETIME)
         .filter(|secs| *secs > 0)
@@ -368,10 +381,8 @@ async fn maintain(lease: &Lease, initial: Duration, mut closed: oneshot::Receive
     loop {
         tokio::select! {
             _ = &mut closed => {
-                let _ = time::timeout(Duration::from_secs(4), lease.control.request(REFRESH, |request| {
-                    request.number(LIFETIME, 0)?;
-                    Ok(())
-                })).await;
+                let last = lease.control.request(REFRESH, no_longer);
+                let _ = time::timeout(Duration::from_secs(4), last).await;
                 return;
             }
             _ = lease.gone.notified() => return,

@@ -24,6 +24,14 @@ pub(crate) const READ_BUFFER: usize = 16 << 10;
 /// Maximum JSON text frame accepted by client or server (covers 1 MiB base64 mailbox put + JSON framing).
 pub const MAX_TEXT_FRAME_BYTES: usize = 2 * 1024 * 1024;
 
+/// Mail goes in pieces of this size, one after the other is answered: what's
+/// relayed over the same connection gets its turn in between, and who has no
+/// room for it says so after the first.
+pub const MAIL_PIECE: usize = 32 * 1024;
+
+/// Bytes a second that are expected of any connection.
+pub const SLOWEST: u64 = 8 * 1024;
+
 /// Maximum payload carried in a single binary relay frame.
 pub const MAX_RELAY_PAYLOAD_BYTES: usize = 64 * 1024;
 
@@ -121,6 +129,9 @@ pub struct Limits {
     pub relay_max_channels: usize,
     pub mailbox_max_bytes: usize,
     pub mailbox_max_items: usize,
+    /// It takes mail in pieces.
+    #[serde(default)]
+    pub mailbox_pieces: bool,
     pub nameplate_ttl_secs: u64,
     pub record_ttl_secs: u64,
     #[serde(default)]
@@ -210,6 +221,7 @@ impl Default for Limits {
             relay_max_channels: 8,
             mailbox_max_bytes: 1_048_576,
             mailbox_max_items: 32,
+            mailbox_pieces: false,
             nameplate_ttl_secs: 600,
             record_ttl_secs: 3600,
             stun: Vec::new(),
@@ -281,6 +293,18 @@ pub struct MailboxEntry {
     pub expires: u64,
 }
 
+/// Which piece of which mail this is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Piece {
+    /// The sender's number for the mail. It takes the place of an earlier one
+    /// with the same number that's from it and to the same device.
+    pub nr: u64,
+    /// How much of it came before.
+    pub at: usize,
+    /// How much there is in all.
+    pub len: usize,
+}
+
 /// Messages sent from Client -> Server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
@@ -336,6 +360,9 @@ pub enum ClientMsg {
         to: PeerId,
         blob: B64Bytes,
         ttl: u64,
+        /// Without it, it's all there is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        piece: Option<Piece>,
     },
     MailboxList {
         id: u64,
@@ -343,6 +370,9 @@ pub enum ClientMsg {
     MailboxGet {
         id: u64,
         mid: String,
+        /// Only a piece from here on. Older servers give all of it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<usize>,
     },
     MailboxDelete {
         id: u64,
@@ -527,6 +557,15 @@ impl ClientMsg {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Whether it has to do with what's kept on the server's disk.
+    pub fn is_mail(&self) -> bool {
+        use ClientMsg::*;
+        matches!(
+            self,
+            MailboxPut { .. } | MailboxGet { .. } | MailboxDelete { .. }
+        )
     }
 }
 

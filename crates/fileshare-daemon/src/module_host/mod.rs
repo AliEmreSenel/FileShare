@@ -208,15 +208,19 @@ impl Live {
         let mut missed = 0;
         while missed < MISSES {
             tokio::time::sleep(ASK_EVERY).await;
-            let busy = || self.uses.lock().unwrap().now > 0;
-            if busy() {
+            if self.is_busy() {
                 continue;
             }
             match self.call::<View>(module::VIEW, ()).await {
-                Err(IpcError::Timeout) if !busy() => missed += 1,
+                Err(IpcError::Timeout) if !self.is_busy() => missed += 1,
                 _ => missed = 0,
             }
         }
+    }
+
+    /// Whether it works on files, and may do nothing else meanwhile.
+    fn is_busy(&self) -> bool {
+        self.uses.lock().unwrap().now > 0
     }
 
     /// Whether it can say one more thing about itself now.
@@ -1148,13 +1152,23 @@ async fn attend(
         loop {
             tick.tick().await;
             let now = shared.settings();
-            if now != told {
-                let (settings, new) =
-                    shared.settings_for(manifest, chosen, link.desk.as_deref())?;
-                link.call::<bool>(module::CONFIGURE, settings).await?;
-                // It has no business with what it had before.
-                leave = new;
-                told = now;
+            // One that works on files hears of it once it has time.
+            if now == told || link.is_busy() {
+                continue;
+            }
+            let settings = shared.settings_for(manifest, chosen, link.desk.as_deref());
+            let Ok((settings, new)) = settings else {
+                continue;
+            };
+            match link.call::<bool>(module::CONFIGURE, settings).await {
+                Ok(_) => {
+                    // It has no business with what it had before.
+                    leave = new;
+                    told = now;
+                }
+                // It may have begun with some just now. If not, see `hangs`.
+                Err(IpcError::Timeout) => {}
+                Err(e) => return Err(e),
             }
         }
     };
@@ -1520,6 +1534,70 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    /// A change of settings doesn't end a module that's busy with files. It
+    /// hears of it afterwards.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_module_hears_of_settings_later() {
+        let shared = Arc::new(Shared::alone(Place::default(), Weak::new()));
+        let rename = |name: &str| {
+            shared.cfg.write().unwrap().node.display_name = Some(name.into());
+        };
+        rename("one");
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let slot = Arc::new(Mutex::new(Slot::default()));
+        // It gets busy with files right when it's told for the first time, and has
+        // no time for anything else then.
+        let (busy, names) = (slot.clone(), Arc::new(Mutex::new(Vec::new())));
+        let heard = names.clone();
+        tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(theirs);
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let ask: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let result = match ask["method"].as_str().unwrap() {
+                    module::HELLO => serde_json::to_value(module::Side::of_module()).unwrap(),
+                    module::CONFIGURE => {
+                        let mut names = heard.lock().unwrap();
+                        names.push(ask["params"]["name"].as_str().unwrap().to_string());
+                        if names.len() == 2 {
+                            let live = busy.lock().unwrap().live.clone().unwrap();
+                            live.uses.lock().unwrap().now = 1;
+                            continue;
+                        }
+                        true.into()
+                    }
+                    module::VIEW => serde_json::to_value(View::default()).unwrap(),
+                    _ => true.into(),
+                };
+                let answer = serde_json::json!({
+                    "jsonrpc": "2.0", "id": ask["id"], "result": result,
+                });
+                let _ = write.write_all(format!("{answer}\n").as_bytes()).await;
+            }
+        });
+        let (about, chosen) = (liar::about("a"), Chosen::default());
+        let wait = async |secs| tokio::time::sleep(Duration::from_secs(secs)).await;
+        let stop = std::pin::pin!(std::future::pending::<()>());
+        let its = attend(&shared, &about, &chosen, &slot, Box::new(ours), None, stop);
+        let user = async {
+            wait(5).await;
+            rename("two");
+            wait(200).await;
+            rename("three");
+            wait(200).await;
+            assert_eq!(*names.lock().unwrap(), ["one", "two"]);
+            let live = slot.lock().unwrap().live.clone().unwrap();
+            live.uses.lock().unwrap().now = 0;
+            wait(60).await;
+            assert_eq!(*names.lock().unwrap(), ["one", "two", "three"]);
+        };
+        tokio::select! {
+            end = its => panic!("it ended: {end:?}"),
+            () = user => {}
+        }
+    }
 
     /// Ideally each module speaks for its own transfers only, and what it says
     /// is marked as the module's. So for all that two modules can say of the

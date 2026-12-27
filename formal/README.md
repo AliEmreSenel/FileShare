@@ -207,7 +207,9 @@ What they're told and what the server keeps is compared with what
 * Only who may relays, now and not once, and who should pay does, for every
   byte and for no other.
 * Only who it's for reads or deletes what's in a mailbox. It says who it's
-  from, and it's gone when it should be.
+  from, and it's gone when it should be. What comes in pieces is there once all
+  of them are, in place of what its sender left there under the same number and
+  of nothing else.
 * Nothing is left of who's gone, and what's counted is what's there. No address
   can use up what's there for all.
 

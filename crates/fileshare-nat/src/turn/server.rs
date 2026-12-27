@@ -298,7 +298,12 @@ pub async fn serve(
                 let received = match packet {
                     Ok(received) => received,
                     Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset) => continue,
-                    Err(e) => return Err(e.into()),
+                    // It's for as long as the server runs: there may be more to come.
+                    Err(e) => {
+                        tracing::warn!("TURN server: {e}");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
                 };
                 if let Some(data) = buffer.get(..received.len) {
                     let client = Client {

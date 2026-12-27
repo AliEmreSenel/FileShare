@@ -122,9 +122,28 @@ C→S {"t":"mailbox_get","id":3,"mid":".."}  →  {"t":"mailbox_item","id":3,"mi
 C→S {"t":"mailbox_delete","id":4,"mid":".."}
 ```
 
+A server whose `limits.mailbox_pieces` is true also takes and gives items in
+pieces of 32 KiB, and clients use that. So a slow connection has time for a
+large item, what's relayed over it gets its turn in between, and a server
+without room says so after the first piece:
+
+```
+C→S {"t":"mailbox_put","id":5,"to":"<peer>","blob":"<b64>","ttl":<secs>,"piece":{"nr":<number>,"at":<offset>,"len":<whole size>}}
+S→C {"t":"ok","id":5}
+C→S {"t":"mailbox_get","id":6,"mid":"..","at":<offset>}
+```
+
+`nr` is the sender's number for the item. One with the same number, sender and
+recipient takes the place of the one before, so an item that's left again after
+its answer got lost is there once. After a refusal a client waits a minute
+before it tries that server and recipient again, and twice as long each time,
+up to six hours.
+
 Blobs are sealed to the recipient by the client. The server can't read them,
 and it enforces both size and count limits. One client address (IPv6 per /64)
-can fill at most half of a mailbox, and a quarter of the storage for all. The
+can fill at most half of a mailbox, and a quarter of the storage for all, and
+leave at most 60 items a minute. An item counts with 8 KiB more than its size:
+that's about what its file and what's known of it take up. The
 server operator can disable the mailbox, and clients must opt in to it. What's
 in it is on the server's disk before the server says `ok`, and still there
 after a restart. A client leaves an item on each server it uses, as nobody

@@ -615,21 +615,21 @@ async fn mailbox_limits_isolation_and_disabled() {
 
     // Size limit enforcement.
     assert!(client_a
-        .mailbox_put(id_b.peer_id(), &[1u8; 65], 60)
+        .mailbox_put(id_b.peer_id(), 0, &[1u8; 65], 60)
         .await
         .is_err());
 
     // Item count limit enforcement (max 2 from here).
     client_a
-        .mailbox_put(id_b.peer_id(), b"msg-1", 60)
+        .mailbox_put(id_b.peer_id(), 1, b"msg-1", 60)
         .await
         .unwrap();
     client_a
-        .mailbox_put(id_b.peer_id(), b"msg-2", 60)
+        .mailbox_put(id_b.peer_id(), 2, b"msg-2", 60)
         .await
         .unwrap();
     assert!(client_a
-        .mailbox_put(id_b.peer_id(), b"msg-3", 60)
+        .mailbox_put(id_b.peer_id(), 3, b"msg-3", 60)
         .await
         .is_err());
 
@@ -641,16 +641,16 @@ async fn mailbox_limits_isolation_and_disabled() {
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].from, id_a.peer_id());
 
-    let fetched = client_b.mailbox_get(&items[0].mid).await.unwrap();
+    let fetched = client_b.mailbox_get(&items[0]).await.unwrap();
     assert_eq!(fetched.blob, b"msg-1");
-    assert!(client_c.mailbox_get(&items[0].mid).await.is_err());
+    assert!(client_c.mailbox_get(&items[0]).await.is_err());
 
     client_b.mailbox_delete(&items[0].mid).await.unwrap();
     assert_eq!(client_b.mailbox_list().await.unwrap().len(), 1);
 
     // Now a 3rd put succeeds.
     client_a
-        .mailbox_put(id_b.peer_id(), b"msg-3", 60)
+        .mailbox_put(id_b.peer_id(), 3, b"msg-3", 60)
         .await
         .unwrap();
     assert_eq!(client_b.mailbox_list().await.unwrap().len(), 2);
@@ -670,9 +670,88 @@ async fn mailbox_limits_isolation_and_disabled() {
         .await
         .unwrap();
     assert!(c.mailbox_list().await.is_err());
-    assert!(c.mailbox_put(id_b.peer_id(), b"hi", 60).await.is_err());
+    assert!(c.mailbox_put(id_b.peer_id(), 0, b"hi", 60).await.is_err());
     c.shutdown();
     srv_off.stop().await;
+}
+
+/// A way to `to` that carries so many bytes a second each way.
+async fn slow_way(to: SocketAddr, rate: usize) -> SocketAddr {
+    async fn pass(
+        mut from: impl AsyncReadExt + Unpin,
+        mut to: impl AsyncWriteExt + Unpin,
+        rate: usize,
+    ) {
+        let mut some = vec![0; rate / 50];
+        while let Ok(n @ 1..) = from.read(&mut some).await {
+            tokio::time::sleep(Duration::from_secs(1) * n as u32 / rate as u32).await;
+            if to.write_all(&some[..n]).await.is_err() {
+                return;
+            }
+        }
+    }
+    let here = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = here.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((one, _)) = here.accept().await {
+            let (one, other) = (one.into_split(), TcpStream::connect(to).await.unwrap());
+            let other = other.into_split();
+            tokio::spawn(pass(one.0, other.1, rate));
+            tokio::spawn(pass(other.0, one.1, rate));
+        }
+    });
+    at
+}
+
+/// Ideally mail takes as long as it takes, nothing else on that connection
+/// waits for all of it, and it's there once however often it's left.
+#[tokio::test]
+async fn mail_over_a_slow_line() {
+    let srv = ServerGuard::start(HubConfig::default()).await;
+    let url = format!("ws://{}/v2/ws", slow_way(srv.addr, 200_000).await);
+    let ids = [(); 2].map(|_| Identity::generate());
+    let [me, friend] = ids.each_ref().map(|id| {
+        let mut config = ClientConfig::new(&url);
+        // Too short for all of it, and long enough for each piece.
+        config.request_timeout = Duration::from_millis(600);
+        RendezvousClient::start(config, id.clone()).unwrap()
+    });
+    for client in [&me, &friend] {
+        while !client.is_connected() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    let mail: Vec<u8> = (0..150_000u32).map(|i| (i * 7 / 3) as u8).collect();
+    let (to, start) = (ids[1].peer_id(), std::time::Instant::now());
+    let mut waited = Duration::ZERO;
+    let put = me.mailbox_put(to, 5, &mail, 60);
+    let asks = async {
+        loop {
+            let start = std::time::Instant::now();
+            me.relay_usage().await.unwrap();
+            waited = waited.max(start.elapsed());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        left = put => left.unwrap(),
+        () = asks => {}
+    }
+    assert!(waited < start.elapsed() / 2, "{waited:?}");
+    me.mailbox_put(to, 5, &mail[1..], 60).await.unwrap();
+    me.mailbox_put(to, 6, b"another", 60).await.unwrap();
+    let there = friend.mailbox_list().await.unwrap();
+    let sizes: Vec<_> = there.iter().map(|it| it.size).collect();
+    assert_eq!(sizes, [mail.len() - 1, 7]);
+    let got = friend.mailbox_get(&there[0]).await.unwrap();
+    assert!(got.blob == mail[1..]);
+    // Who leaves too much at once waits.
+    let mut left = 3;
+    while me.mailbox_put(to, 5, b"again", 60).await.is_ok() {
+        left += 1;
+    }
+    assert_eq!(left, 60);
+    srv.stop().await;
 }
 
 #[tokio::test]

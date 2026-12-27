@@ -505,7 +505,9 @@ impl Modules {
                         Some(_) => REPAIR_EVERY,
                         None => UPDATE_EVERY,
                     };
-                    c.from.is_some() && c.checked.saturating_add(every) < now()
+                    // The clock may have been ahead the last time.
+                    let checked = c.checked.min(now());
+                    c.from.is_some() && checked + every < now()
                 });
                 due.map(|(id, _)| id.clone()).collect()
             };

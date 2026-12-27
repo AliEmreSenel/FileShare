@@ -22,6 +22,8 @@ use std::{
 };
 use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
 
+/// How much comes at once of mail in pieces.
+const HALF: usize = 5;
 /// 100 seconds before a new year (and month, and day) begins.
 const START: u64 = 1_798_761_500;
 thread_local!(static NOW: Cell<u64> = const { Cell::new(START) });
@@ -148,6 +150,8 @@ enum Step {
     Release(usize, usize),
     Guess(usize, usize),
     Put(usize, usize, usize, u64),
+    /// Half of something with a number, from that byte on.
+    Part(usize, usize, u64, usize),
     /// Of all items there are, whoever's they are.
     Get(usize, usize),
     Delete(usize, usize),
@@ -228,6 +232,8 @@ struct Mail {
     size: usize,
     until: u64,
     mid: String,
+    /// What the sender calls it.
+    nr: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -252,6 +258,9 @@ struct Ideal {
     /// By address: when it began to look for what isn't there, and how often.
     misses: BTreeMap<IpAddr, (u64, u32)>,
     mail: Vec<Mail>,
+    /// Of what comes in pieces on a connection: for whom, its number, how much
+    /// is here and how much there is, and until when it's kept.
+    halves: BTreeMap<usize, (usize, u64, usize, usize, u64)>,
     /// What each connection is to read.
     told: BTreeMap<usize, Vec<Told>>,
 }
@@ -271,6 +280,7 @@ impl Ideal {
             again: false,
             misses: BTreeMap::new(),
             mail: vec![],
+            halves: BTreeMap::new(),
             told: BTreeMap::new(),
         }
     }
@@ -431,7 +441,7 @@ impl Ideal {
             Claim(line, Some(n)) | Release(line, n) | Guess(line, n) => {
                 return self.here.contains(&line) && n < self.names.len();
             }
-            Put(line, ..) => line,
+            Put(line, ..) | Part(line, ..) => line,
             Get(line, n) | Delete(line, n) => {
                 return self.here.contains(&line) && n <= self.mail.len();
             }
@@ -465,6 +475,7 @@ impl Ideal {
             Go(line) => {
                 self.here.retain(|&l| l != line);
                 self.told.remove(&line);
+                self.halves.remove(&line);
                 if self.lines_of(self.who(line)).next().is_none() {
                     self.shown.remove(&self.who(line));
                 }
@@ -581,43 +592,41 @@ impl Ideal {
                 self.tell(line, Told::Records(found.into_iter().collect()));
             }
             Put(line, to, size, lasts) => {
-                let from = self.from(line);
-                let cost = |size: usize| size + mail::ITEM_BYTES;
-                let its = |m: &&Mail| m.by == from;
-                let box_max = config.limits.mailbox_max_items;
-                let in_box = self.mail.iter().filter(|m| m.to == to);
-                let all_max = config.max_total_mailbox_bytes;
-                let all: usize = self.mail.iter().map(|m| cost(m.size)).sum();
-                let mine: usize = self.mail.iter().filter(its).map(|m| cost(m.size)).sum();
-                let mut why = Vec::new();
-                let mut no = |when: bool, code: &str| {
-                    if when {
-                        why.push(code.to_string());
-                    }
-                };
-                no(size > config.limits.mailbox_max_bytes, "mailbox_too_large");
-                no(lasts == 0, "invalid_ttl");
-                let there = in_box.clone().count() + 1;
-                let from_here = in_box.filter(its).count() + 1;
-                no(there > box_max, "mailbox_full");
-                no(self.too_much(line, from_here, box_max, 2), "mailbox_full");
-                no(all + cost(size) > all_max, "mailbox_storage_full");
-                no(
-                    self.too_much(line, mine + cost(size), all_max, 4),
-                    "mailbox_storage_full",
-                );
+                self.halves.remove(&line);
+                let mut why = self.no_room(line, to, size, None);
+                if lasts == 0 {
+                    why.push("invalid_ttl".into());
+                }
                 if !why.is_empty() {
                     return self.tell(line, Told::No(why));
                 }
-                self.mail.push(Mail {
-                    to,
-                    from: self.who(line),
-                    by: from,
-                    size,
-                    until: self.now + lasts.min(MAX_TTL_SECS),
-                    mid: real.last_item(id_of(to)),
-                });
-                self.tell(line, Told::Fine);
+                let until = self.now + lasts.min(MAX_TTL_SECS);
+                self.keep(line, to, size, until, None, real);
+            }
+            // It says what's wrong as soon as it can: no more is sent then.
+            Part(line, to, nr, at) => {
+                let half = self.halves.remove(&line);
+                let (here, until) = match half {
+                    _ if at == 0 => (0, self.now + 60),
+                    Some((t, n, here, _, until)) if (t, n, here) == (to, nr, at) => (here, until),
+                    _ => return self.tell(line, no("mailbox_piece")),
+                };
+                let whole = here + HALF == 2 * HALF;
+                if at == 0 || whole {
+                    let why = self.no_room(line, to, 2 * HALF, Some(nr));
+                    if !why.is_empty() {
+                        return self.tell(line, Told::No(why));
+                    }
+                }
+                if !whole {
+                    let half = (to, nr, here + HALF, 2 * HALF, until);
+                    self.halves.insert(line, half);
+                    return self.tell(line, Told::Fine);
+                }
+                let who = self.who(line);
+                let old = |m: &Mail| (m.to, m.from, m.nr) == (to, who, Some(nr));
+                self.mail.retain(|m| !old(m));
+                self.keep(line, to, 2 * HALF, until, Some(nr), real);
             }
             Get(line, n) => {
                 let it = self.mail.get(n).filter(|m| m.to == self.who(line));
@@ -633,6 +642,59 @@ impl Ideal {
             }
         }
         self.time();
+    }
+
+    /// Why this can't be left for someone, besides what has the same number.
+    fn no_room(&self, line: usize, to: usize, size: usize, nr: Option<u64>) -> Vec<String> {
+        let (config, from, who) = (self.rules.config(), self.from(line), self.who(line));
+        let stays = |m: &&Mail| nr.is_none() || (m.to, m.from, m.nr) != (to, who, nr);
+        let stay = || self.mail.iter().filter(stays);
+        let cost = |size: usize| size + mail::ITEM_BYTES;
+        let its = |m: &&Mail| m.by == from;
+        let box_max = config.limits.mailbox_max_items;
+        let in_box = stay().filter(|m| m.to == to);
+        let all_max = config.max_total_mailbox_bytes;
+        let all: usize = stay().map(|m| cost(m.size)).sum();
+        let mine: usize = stay().filter(its).map(|m| cost(m.size)).sum();
+        let mut why = Vec::new();
+        let mut no = |when: bool, code: &str| {
+            if when {
+                why.push(code.to_string());
+            }
+        };
+        no(size > config.limits.mailbox_max_bytes, "mailbox_too_large");
+        let there = in_box.clone().count() + 1;
+        let from_here = in_box.filter(its).count() + 1;
+        no(there > box_max, "mailbox_full");
+        no(self.too_much(line, from_here, box_max, 2), "mailbox_full");
+        no(all + cost(size) > all_max, "mailbox_storage_full");
+        no(
+            self.too_much(line, mine + cost(size), all_max, 4),
+            "mailbox_storage_full",
+        );
+        why
+    }
+
+    fn keep(
+        &mut self,
+        line: usize,
+        to: usize,
+        size: usize,
+        until: u64,
+        nr: Option<u64>,
+        real: &Real,
+    ) {
+        let mail = Mail {
+            to,
+            from: self.who(line),
+            by: self.from(line),
+            size,
+            until,
+            mid: real.last_item(id_of(to)),
+            nr,
+        };
+        self.mail.push(mail);
+        self.tell(line, Told::Fine);
     }
 
     fn open(&mut self, line: usize, number: u32, to: usize, real: &Real) {
@@ -755,11 +817,11 @@ impl Ideal {
         let used: Vec<_> = [A, B, M].map(|who| self.used(who)).into();
         let mail = self.mail.iter();
         let mail: Vec<_> = mail
-            .map(|m| (m.to, m.from, m.by, m.size, m.until))
+            .map(|m| (m.to, m.from, m.by, m.size, m.until, m.nr))
             .collect();
         let _ = write!(
             s,
-            "{left} {:?} {:?} {:?} {used:?} {:?} {:?} {:?} {:?} {mail:?}",
+            "{left} {:?} {:?} {:?} {used:?} {:?} {:?} {:?} {:?} {mail:?} {:?}",
             self.now,
             self.here,
             self.shown,
@@ -767,6 +829,7 @@ impl Ideal {
             self.codes,
             self.names.len(),
             self.misses,
+            self.halves,
         );
         let mut hash = DefaultHasher::new();
         s.hash(&mut hash);
@@ -806,6 +869,7 @@ fn come(hub: &Hub, who: usize, addr: SocketAddr, pass: Pass) -> Option<Line> {
         waiting: Arc::new(watch::channel(0).0),
         close_tx,
         next_even_chan: 2,
+        half: None,
     };
     let id = hub.admit(conn, &cast().passes[&(who, pass)])?;
     Some(Line {
@@ -833,7 +897,7 @@ impl Real {
 
     fn last_item(&self, to: PeerId) -> String {
         let st = self.hub.state.lock().unwrap();
-        st.mail.of(&to).last().unwrap().mid.clone()
+        st.mail.of(&to, 0).last().unwrap().mid.clone()
     }
 
     fn ask(&self, line: usize, who: usize, msg: ClientMsg) {
@@ -932,10 +996,31 @@ impl Real {
             Put(line, to, size, ttl) => {
                 let blob = B64Bytes(bytes(ideal.who(line), size));
                 let to = id_of(to);
-                let id = 1;
-                (line, ClientMsg::MailboxPut { id, to, blob, ttl })
+                let msg = ClientMsg::MailboxPut {
+                    id: 1,
+                    to,
+                    blob,
+                    ttl,
+                    piece: None,
+                };
+                (line, msg)
             }
-            Get(line, n) => (line, ClientMsg::MailboxGet { id: 1, mid: mid(n) }),
+            Part(line, to, nr, at) => {
+                let len = 2 * HALF;
+                let blob = &bytes(ideal.who(line), len)[at..at + HALF];
+                let msg = ClientMsg::MailboxPut {
+                    id: 1,
+                    to: id_of(to),
+                    blob: B64Bytes(blob.to_vec()),
+                    ttl: 60,
+                    piece: Some(Piece { nr, at, len }),
+                };
+                (line, msg)
+            }
+            Get(line, n) => {
+                let (id, mid, at) = (1, mid(n), Some(0));
+                (line, ClientMsg::MailboxGet { id, mid, at })
+            }
             Delete(line, n) => (line, ClientMsg::MailboxDelete { id: 1, mid: mid(n) }),
         };
         self.ask(line, ideal.who(line), msg);
@@ -1082,7 +1167,6 @@ fn keeps(ideal: &Ideal, real: &Real) -> Result<String, String> {
     check("codes", codes == should.collect());
 
     let mail = st.mail.all();
-    check("size of the mail", st.mail.counted());
     if let Some(dir) = st.mail.dir() {
         // It's made for the first of them.
         let files = std::fs::read_dir(dir).into_iter().flatten();
@@ -1090,9 +1174,16 @@ fn keeps(ideal: &Ideal, real: &Real) -> Result<String, String> {
         let files: BTreeSet<_> = files
             .map(|f| f.file_name().into_string().unwrap())
             .collect();
-        let should = st.mail.all().map(|m| m.mid.clone());
+        // Those of what's gone by itself go a little later.
+        let gone = st.mail.to_delete().iter();
+        let gone = gone.map(|f| f.file_name().unwrap().to_str().unwrap().to_owned());
+        let should = st.mail.all().map(|m| m.mid.clone()).chain(gone);
         check("files of mail", files == should.collect());
     }
+    let halves = st.conns.iter().filter(|(_, c)| c.half.is_some());
+    let halves: BTreeSet<_> = halves.map(|(id, _)| line_of(*id)).collect();
+    let should = ideal.halves.keys().map(|line| Some(*line));
+    check("mail that's coming", halves == should.collect());
     let mail = mail.filter(|m| m.expires > now);
     let mail: BTreeMap<_, _> = mail.map(|m| (m.mid.clone(), (m.expires, m.ip))).collect();
     let should = ideal.mail.iter().map(|m| (m.mid.clone(), (m.until, m.by)));
@@ -1126,7 +1217,9 @@ fn rest(st: &HubState) -> String {
         sessions_per_ip: _,
         records,
         nameplates,
-        mail,
+        // It's compared. What's over is as if it weren't there, and in so few
+        // steps nobody leaves too many in a minute.
+        mail: _,
         relays,
         buckets,
         grants,
@@ -1147,10 +1240,9 @@ fn rest(st: &HubState) -> String {
     let logins = logins.map(|(p, u)| format!("{p}{:?}{}", u.grant, u.until));
     let missed = nameplate_misses.iter().map(|m| format!("{m:?}"));
     format!(
-        "{} {} {} {unasked:?} {:?} {:?} {:?} {:?}",
+        "{} {} {unasked:?} {:?} {:?} {:?} {:?}",
         records.len(),
         nameplates.len(),
-        mail.all().count(),
         sorted(rates.collect()),
         sorted(may.collect()),
         sorted(logins.collect()),
@@ -1177,8 +1269,8 @@ fn ask_all(ideal: &mut Ideal, real: &mut Real) -> Result<(), String> {
         for m in ideal.mail.clone() {
             let it = (m.to == who).then(|| Told::Item(m.from, bytes(m.from, m.size)));
             ideal.tell(line, it.unwrap_or_else(|| no("not_found")));
-            let (id, mid) = (1, m.mid);
-            real.ask(line, who, ClientMsg::MailboxGet { id, mid });
+            let (id, mid, at) = (1, m.mid, None);
+            real.ask(line, who, ClientMsg::MailboxGet { id, mid, at });
         }
         // Those that lead somewhere. The others count.
         for name in ideal.codes.keys().copied().collect::<Vec<_>>() {
@@ -1646,6 +1738,11 @@ const MAIL: Scenario = Scenario {
         Put(2, B, 20, 60),
         Put(2, A, 20, 100),
         Put(3, B, 7, 100),
+        Part(0, B, 1, 0),
+        Part(0, B, 1, HALF),
+        Part(0, B, 2, HALF),
+        Part(2, B, 1, 0),
+        Part(2, B, 1, HALF),
         Get(0, 0),
         Get(1, 0),
         Get(1, 1),
@@ -1937,6 +2034,30 @@ async fn connected(hub: &Arc<Hub>) -> (Device, tokio::task::JoinHandle<()>) {
     (device, served)
 }
 
+/// While the disk hangs, only mail waits for it.
+#[tokio::test(start_paused = true)]
+async fn a_disk_that_hangs() {
+    let hub = Hub::new(Identity::from_seed([8; 32]), HubConfig::default());
+    let (mut device, _served) = connected(&hub).await;
+    let disk = hub.disk.clone().lock_owned().await;
+    let (mid, at) = ("0".repeat(32), None);
+    let get = ClientMsg::MailboxGet { id: 1, mid, at };
+    for ask in [get, ClientMsg::RelayUsage { id: 2 }] {
+        let ask = HubFrame::Text(ask.encode_json().unwrap());
+        device.send(ask).await.unwrap();
+    }
+    let mut answer = async || loop {
+        match device.next().await {
+            Some(Ok(HubFrame::Text(text))) => break text,
+            Some(Ok(HubFrame::Ping)) => device.send(HubFrame::Ping).await.unwrap(),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(answer().await.contains("\"id\":2,"));
+    drop(disk);
+    assert!(answer().await.contains("\"id\":1,"));
+}
+
 /// One that asks for a lot and takes none of it doesn't make the server keep
 /// it all, and is gone after a while. One that's just slow gets everything.
 #[tokio::test(start_paused = true)]
@@ -1946,12 +2067,22 @@ async fn asking_without_reading() {
         let (mut device, served) = connected(&hub).await;
         let large = hub.config().limits.mailbox_max_bytes;
         let blob = vec![0; large];
-        hub.leave_mail(1, id_of(A), id_of(A), blob, 60, now_secs())
+        hub.leave_mail(1, id_of(A), id_of(A), blob, 60, None)
             .unwrap();
-        let mid = hub.state.lock().unwrap().mail.of(&id_of(A))[0].mid.clone();
+        let mid = hub
+            .state
+            .lock()
+            .unwrap()
+            .mail
+            .all()
+            .next()
+            .unwrap()
+            .mid
+            .clone();
         for id in 0..200 {
-            let mid = mid.clone();
-            let ask = ClientMsg::MailboxGet { id, mid }.encode_json().unwrap();
+            let (mid, at) = (mid.clone(), None);
+            let ask = ClientMsg::MailboxGet { id, mid, at };
+            let ask = ask.encode_json().unwrap();
             device.send(HubFrame::Text(ask)).await.unwrap();
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
