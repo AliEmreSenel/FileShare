@@ -444,13 +444,14 @@ fn seconds(bytes: u64, rate: f64) -> f64 {
 /// The path to ask for the next chunk of `len` bytes, with `left` bytes of
 /// the transfer still to come. None: every path has enough to do. But if it's
 /// the `first`, with nothing of the transfer on its way, that's no reason to
-/// wait: the others may come slowly for their own limits, not for the path.
+/// wait: the others may come slowly for their own limits or disks, not for the
+/// path.
 pub(super) fn pick(lanes: &[Lane], len: u64, left: u64, first: bool) -> Option<usize> {
     soonest(lanes, len, left).or_else(|| {
         let on = lanes
             .iter()
             .enumerate()
-            .filter(|(_, l)| first && l.chunks < super::MIN_SERVE_QUEUE && usable(lanes, l));
+            .filter(|(_, l)| first && usable(lanes, l));
         let speed = |l: &Lane| l.rate.unwrap_or_default();
         on.max_by(|a, b| speed(a.1).total_cmp(&speed(b.1)))
             .map(|(i, _)| i)
@@ -784,17 +785,12 @@ mod proofs {
         kani::assume((1..=3).contains(&paths));
         let lanes = &lanes[..paths];
         // Whatever the others wait for, if none of this one is on its way.
-        let most = if first {
-            super::super::MIN_SERVE_QUEUE
-        } else {
-            1
-        };
-        kani::assume(lanes.iter().all(|l| l.chunks < most));
+        kani::assume(first || lanes.iter().all(|l| l.chunks < 1));
         assert!(pick(lanes, length(), kani::any(), first).is_some());
     }
 
     /// One that was given up on gets nothing while there's another, and
-    /// nobody is asked for more than they answer.
+    /// nobody is asked for more than they answer, but for one of each transfer.
     #[kani::proof]
     #[kani::unwind(4)]
     #[kani::stub(seconds, any_time)]
@@ -803,9 +799,10 @@ mod proofs {
         let paths: usize = kani::any();
         kani::assume((1..=3).contains(&paths));
         let lanes = &lanes[..paths];
-        if let Some(i) = pick(lanes, length(), kani::any(), kani::any()) {
+        let first = kani::any();
+        if let Some(i) = pick(lanes, length(), kani::any(), first) {
             assert!(!lanes[i].benched || lanes.iter().all(|l| l.benched));
-            assert!(lanes[i].chunks < super::super::MIN_SERVE_QUEUE);
+            assert!(first || lanes[i].chunks < super::super::MIN_SERVE_QUEUE);
         }
     }
 

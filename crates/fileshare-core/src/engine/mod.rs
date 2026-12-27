@@ -40,6 +40,7 @@ pub(crate) mod fsio;
 #[cfg(all(test, target_os = "linux"))]
 mod ideal;
 mod limits;
+mod line;
 mod mailed;
 mod marks;
 mod names;
@@ -63,6 +64,7 @@ use self::change::{About, Changer, Changers, Piece, Zstd, MAX_PACKED, ZSTD};
 
 use self::fsio::Spot;
 use self::limits::{tightest, Bucket};
+use self::line::{Came, Line};
 use self::names::Names;
 use self::parts::{Ahead, Follows, Ready, Shown};
 use self::paths::{Kind, Lane, Room, Speed, Tried, PATIENCE};
@@ -106,8 +108,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{broadcast, mpsc, watch, Notify, Semaphore},
-    task::AbortHandle,
+    sync::{broadcast, mpsc, watch, Notify},
+    task::{AbortHandle, JoinSet},
     time::Instant,
 };
 
@@ -431,6 +433,7 @@ impl NodeBuilder {
             writing: RwLock::new(()),
             saving_peers: Mutex::default(),
             making: Mutex::default(),
+            importing: Mutex::default(),
             #[cfg(test)]
             apart: Mutex::default(),
         });
@@ -485,6 +488,8 @@ struct Inner {
     saving_peers: Mutex<bool>,
     /// Held while the lists of a send are saved: see [`Node::prepared`].
     making: Mutex<()>,
+    /// Held while what a mailbox had is written.
+    importing: Mutex<()>,
     /// What tests do [`apart`](Node::apart), when they want to.
     #[cfg(test)]
     apart: Mutex<Option<VecDeque<(String, Apart)>>>,
@@ -600,6 +605,8 @@ struct State {
     keeps: HashMap<TransferId, Keeps>,
     /// Transfers that are over, of which others took some since the last tick.
     gave: HashSet<TransferId>,
+    /// What the one that last asked for something had until then (`Transfer::had`).
+    had: u64,
     /// Ended, by connected peer, and not among the `transfers`: an offer of
     /// one may still be on its way over a slower connection.
     over: HashMap<PeerId, VecDeque<TransferId>>,
@@ -1029,6 +1036,22 @@ impl State {
             l.1 += c.len;
         }
         load
+    }
+
+    /// Chunks came, and so many bytes of them.
+    fn arrived(
+        &self,
+        ctx: &SessCtx,
+        id: &TransferId,
+        mut which: impl Iterator<Item = (u32, u64)>,
+        size: u64,
+    ) {
+        let session = self.sessions(&ctx.peer).iter().find(|s| s.id == ctx.sid);
+        if let Some((s, t)) = session.zip(self.transfers.get(id)) {
+            let asked = which.by_ref().filter_map(|at| t.inflight.get(&at));
+            let asked = asked.filter(|c| c.sess == ctx.sid).map(|c| c.at).max();
+            s.speed.lock().unwrap().arrived(Instant::now(), size, asked);
+        }
     }
 
     /// Sessions with something on its way that takes twice as long as it should.
@@ -2720,28 +2743,47 @@ impl Node {
         let ctl2 = ctl_tx.clone();
         let f2 = feats.clone();
         let server = tokio::spawn(async move {
+            // One of each transfer at a time: a disk that hangs or a slow module
+            // holds up no other.
+            let (mut serves, mut since) = (JoinSet::new(), HashMap::<_, (_, Instant)>::new());
             loop {
-                let req = match asked2.next(|id| node.upload_wait(remote, id, 0)) {
-                    Ok(req) => req,
-                    Err(None) => {
-                        asked2.more().await;
-                        continue;
-                    }
-                    Err(Some(wait)) => {
-                        // The limit may be raised or lifted before that.
-                        let wait = wait.min(Duration::from_millis(500));
-                        let _ = tokio::time::timeout(wait, asked2.more()).await;
-                        continue;
-                    }
+                let quick = since.values().filter(|(_, at)| at.elapsed() < SLOW);
+                let next = match quick.count() < SERVES && since.len() < SERVES_SLOW {
+                    true => asked2.next(|id| match since.values().any(|(of, _)| of == id) {
+                        true => SLOW,
+                        false => node.upload_wait(remote, id, 0),
+                    }),
+                    false => Err(Some(SLOW)),
                 };
-                let served = node.serve(remote, req, &f2, &asked2).await;
-                served.said.into_iter().for_each(|m| ctl2.send(m));
-                if let Some((msg, wire)) = served.chunks {
-                    // What comes next waits for it.
-                    node.upload_wait(remote, &req.id, wire);
-                    if data_tx.send(msg).await.is_err() {
-                        break;
+                let wait = match next {
+                    Ok(req) => {
+                        let (node, asked, feats) = (node.clone(), asked2.clone(), f2.clone());
+                        let (ctl, data) = (ctl2.clone(), data_tx.clone());
+                        // What comes next waits for it, also over another path.
+                        // How much it is will be known only later.
+                        let some = manifest::MAX_CHUNK_SIZE as i64;
+                        node.upload_wait(remote, &req.id, some);
+                        let one = serves.spawn(async move {
+                            let served = node.serve(remote, req, &feats, &asked).await;
+                            served.said.into_iter().for_each(|m| ctl.send(m));
+                            let wire = served.chunks.as_ref().map_or(0, |(_, wire)| *wire);
+                            node.upload_wait(remote, &req.id, wire as i64 - some);
+                            if let Some((msg, _)) = served.chunks {
+                                let _ = data.send(msg).await;
+                            }
+                        });
+                        since.insert(one.id(), (req.id, Instant::now()));
+                        continue;
                     }
+                    // The limit may be raised or lifted before that.
+                    Err(wait) => wait.map_or(Duration::MAX, |w| w.min(Duration::from_millis(500))),
+                };
+                tokio::select! {
+                    Some(done) = serves.join_next_with_id() => {
+                        since.remove(&done.map_or_else(|e| e.id(), |(id, _)| id));
+                    }
+                    _ = asked2.more() => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
             }
         });
@@ -2759,14 +2801,10 @@ impl Node {
                 asked,
                 feats,
                 probe_ack,
-                writes: Arc::new(Semaphore::new(WRITES)),
-                packed: Arc::new(Semaphore::new(WAITING as usize)),
             };
             node.on_session_up(&ctx);
             let reason = loop {
                 let next = async {
-                    // Who sends has to wait for the disk.
-                    drop(ctx.writes.acquire().await);
                     match ctx.ctl.caught_up(idle).await {
                         true => next_message(rx.as_mut(), &received, idle).await,
                         false => None,
@@ -2797,14 +2835,10 @@ impl Node {
                     data,
                 } = msg
                 {
-                    // A slow module slows down who sends, but not before a lot
-                    // waits for it: it's not to blame for other transfers.
-                    let size = (data.len() as u32).div_ceil(1024).min(WAITING);
-                    let room = ctx.packed.clone().acquire_many_owned(size).await;
+                    // The module may take its time.
                     let (node, ctx) = (node.clone(), ctx.clone());
                     tokio::spawn(async move {
                         node.on_packed(&ctx, id, file, index, by, data).await;
-                        drop(room);
                     });
                 } else if let Err(e) = node.on_msg(&ctx, msg) {
                     break format!("protocol error: {e}");
@@ -3903,10 +3937,10 @@ impl Node {
     fn missing(&self) -> Vec<(TransferId, Missing)> {
         let mut st = self.inner.st.lock().unwrap();
         let now = Instant::now();
-        if st.look_at.is_some_and(|at| at > now) {
-            return Vec::new();
-        }
+        let all = st.look_at.is_none_or(|at| at <= now);
         let left = std::mem::take(&mut st.left);
+        let (left, later) = if all { (left, vec![]) } else { (vec![], left) };
+        st.left = later;
         if !left.is_empty() {
             st.look_at = Some(now + Duration::from_secs(10));
             self.delete(left);
@@ -3914,12 +3948,16 @@ impl Node {
         let st = &mut *st;
         let (store, looking) = (self.inner.store.as_ref(), &mut st.looking);
         let waits = st.transfers.going_mut().filter(|t| {
+            if !all && (!t.look_next || t.is_busy()) {
+                return false;
+            }
             let waits = t.rec.paused_local && t.rec.paused_reason.is_some();
             let looks = (!t.rec.paused_local || t.resumes) && t.folder != Folder::There;
             t.rec.status == Status::Active && (waits || looks)
         });
         let of = waits.filter_map(|t| {
             let id = t.rec.id;
+            t.look_next = false;
             if t.rec.role == Role::Receiver {
                 return (t.folder != Folder::There).then_some((id, Missing::Folder));
             }
@@ -3947,20 +3985,21 @@ impl Node {
             let all = all.into_iter().filter_map(|f| one(t, f)).collect();
             Some((id, Missing::These(all)))
         });
-        let mut all: Vec<_> = of.collect();
+        let mut found: Vec<_> = of.collect();
         let waits = |(id, p): (&TransferId, &mut Prep)| {
-            let wait = p.waits.as_ref().filter(|_| p.status == Status::Offered)?;
+            let offered = all && p.status == Status::Offered;
+            let wait = p.waits.as_ref().filter(|_| offered)?;
             let due = wait.look_at.is_none_or(|at| at <= now);
             let path = wait.path.clone().filter(|_| due)?;
             Some((*id, Missing::Picked(path, p.pending.clone())))
         };
-        all.extend(st.preparing.iter_mut().filter_map(waits));
+        found.extend(st.preparing.iter_mut().filter_map(waits));
         // A disk may take its time: not twice at once.
-        all.retain(|(id, _)| looking.insert(*id));
-        if !all.is_empty() {
+        found.retain(|(id, _)| looking.insert(*id));
+        if all && !found.is_empty() {
             st.look_at = Some(now + Duration::from_secs(10));
         }
-        all
+        found
     }
 
     /// Whether that's there now, and then on with it.
@@ -4057,7 +4096,7 @@ impl Node {
                 return;
             };
             let Some((dir, nth, placed)) = at else {
-                node.inner.st.lock().unwrap().look_at = None;
+                node.with(&id, |t| t.look_next = true);
                 return;
             };
             let found = Found::at(&drives, (&dir, nth), placed);
@@ -4085,10 +4124,8 @@ impl Node {
                         node.pause_with_reason(id, why);
                     }
                     // As soon as it's done with what it's doing.
-                    Some(_) if node.with(&id, |t| t.is_busy()) == Some(true) => {
-                        node.inner.st.lock().unwrap().look_at = None;
-                    }
-                    _ => {}
+                    Some(_) => _ = node.with(&id, |t| t.look_next = t.is_busy()),
+                    None => {}
                 }
             });
         });
@@ -4320,52 +4357,49 @@ impl Node {
             Some(own) => (own, Some(ctx.peer)),
             None => (id, None),
         };
-        let r = self.with_any(&ctx.peer, &id, from.is_some(), |st, id| {
-            let session = st.sessions(&ctx.peer).iter().find(|s| s.id == ctx.sid);
-            if let Some((s, t)) = session.zip(st.transfers.get(&id)) {
-                let asked = |c: &OneOf| t.inflight.get(&(c.file, c.index));
-                let asked = chunks.iter().filter_map(asked);
-                let asked = asked.filter(|c| c.sess == ctx.sid).map(|c| c.at).max();
-                let mut speed = s.speed.lock().unwrap();
-                speed.arrived(Instant::now(), data.len() as u64, asked);
+        let size = data.len() as u64;
+        let came = self.with_any(&ctx.peer, &id, from.is_some(), |st, id| {
+            let all = st.here();
+            let t = st.transfers.get_mut(&id).unwrap();
+            let unpacked = |c: &OneOf| t.line.is_unpacked(&(c.file, c.index));
+            // Of those that was noted when they came.
+            if chunks.iter().map(unpacked).filter(|is| *is).count() == 0 {
+                let which = chunks.iter().map(|c| (c.file, c.index));
+                st.arrived(ctx, &id, which, size);
             }
             let t = st.transfers.get_mut(&id).unwrap();
             t.wire_bytes += wire as u64;
-            t.raw_bytes += data.len() as u64;
+            t.raw_bytes += size;
+            if !t.line.has_room(size, all, t.ahead(&self.inner.cfg)) {
+                tracing::debug!("more of {id} comes than can be written");
+                return None;
+            }
             let expects = |c: &OneOf| (c.file, c.len as usize, t.expects(c.file, c.index));
             let expected: Vec<_> = chunks.iter().map(expects).collect();
             if let Some(s) = t.swarm.as_mut().filter(|_| from.is_some()) {
                 let wanted = expected.iter().filter(|(.., e)| matches!(e, Ok(Some(_))));
                 s.got += wanted.map(|(_, len, _)| *len as u64).sum::<u64>();
             }
-            expected
-        });
-        let Some(expected) = r else {
-            return;
-        };
-        let done = move |node: &Node, wrote: Vec<(u32, Wrote)>| {
-            if node.wrote(id, from, wrote) {
-                node.pump_of(&id);
+            if !expected.iter().any(|(.., e)| matches!(e, Ok(Some(_)))) {
+                return Some(Err(expected));
             }
-        };
-        if !expected.iter().any(|(.., e)| matches!(e, Ok(Some(_)))) {
-            let none = |(file, _, e): (_, _, Result<_>)| (file, e.map(|_| None));
-            return done(self, expected.into_iter().map(none).collect());
-        }
-        // There is one: nothing more is read while there isn't.
-        let slot = ctx.writes.clone().try_acquire_owned();
-        self.apart(("write", id, expected), move |node, (_, id, expected)| {
-            let mut rest = &data[..];
-            let write = |(file, len, expected)| {
-                let chunk = rest.split_off(..len).unwrap_or_default();
-                (file, node.write(expected, chunk))
+            let came = Came {
+                from,
+                expected,
+                data,
             };
-            let wrote: Vec<_> = expected.into_iter().map(write).collect();
-            node.then(("wrote", id, wrote), move |node, (.., wrote)| {
-                done(node, wrote);
-                drop(slot);
-            });
+            t.line.add(came, all).map(Ok)
         });
+        match came.flatten() {
+            None => {}
+            Some(Ok(came)) => self.write_out(id, came),
+            Some(Err(all)) => {
+                let none = |(file, _, e): line::Expected| (file, e.map(|_| None));
+                if self.wrote(id, from, all.into_iter().map(none).collect()) {
+                    self.pump_of(&id);
+                }
+            }
+        }
     }
 
     /// Write a chunk, if it's wanted.
@@ -4992,21 +5026,28 @@ impl Node {
 
     // ----- scheduling ------------------------------------------------------
 
+    /// Ask this device for more, and if there's a limit for all of them together,
+    /// whoever got the least so far: or it would all go to those who are far
+    /// away, as something of theirs comes at any time.
     fn pump_peer(&self, peer: &PeerId) {
+        let limited = self.inner.policy.limits().download.is_some();
         let (copies, seeks) = {
             let mut st = self.inner.st.lock().unwrap();
-            let sessions: Vec<Sess> = st.sessions(peer).to_vec();
             let going = st.transfers.going().filter(|t| {
-                t.rec.peer == *peer
+                (limited || t.rec.peer == *peer)
                     && t.rec.role == Role::Receiver
                     && t.rec.status == Status::Active
-                    && (!sessions.is_empty() || t.swarm.is_some())
+                    && (!st.sessions(&t.rec.peer).is_empty() || t.swarm.is_some())
             });
             // They share the connections, and the speed they may have: the one
             // with the least on the way asks first, and of those the one that
             // has waited longest, or one could take all there is.
-            let coming = |t: &Transfer| t.inflight.values().map(|c| c.len).sum::<u64>();
-            let mut ids: Vec<_> = going.map(|t| (coming(t), t.turn, t.rec.id)).collect();
+            let first = |t: &Transfer| match limited {
+                true => t.had.max(st.had),
+                false => t.inflight.values().map(|c| c.len).sum::<u64>() + t.line.here(),
+            };
+            let ids = going.map(|t| (first(t), t.turn, t.rec.id, t.rec.peer));
+            let mut ids: Vec<_> = ids.collect();
             if ids.is_empty() {
                 return;
             }
@@ -5015,12 +5056,18 @@ impl Node {
             let keeps = self.inner.changers.all().iter().any(|c| c.does().keep);
             let now = Instant::now();
             let st = &mut *st;
-            let mut load = st.load();
-            let mut lanes = st.lanes(&mut load, &sessions, now);
-            let asked = st.transfers.going().filter(|t| t.rec.peer == *peer);
-            let asked = asked.flat_map(|t| t.hash_inflight.values());
-            let mut room = MAX_ASKED.saturating_sub(asked.map(|(.., size)| size).sum());
-            for (.., id) in ids {
+            let (mut load, ahead) = (st.load(), st.ahead());
+            let mut paths: HashMap<PeerId, (Vec<Sess>, Vec<Lane>, Allow)> = HashMap::new();
+            for (.., id, peer) in ids {
+                let (sessions, lanes, room) = paths.entry(peer).or_insert_with(|| {
+                    let sessions = st.sessions(&peer).to_vec();
+                    let lanes = st.lanes(&mut load, &sessions, now);
+                    let asked = st.transfers.going().filter(|t| t.rec.peer == peer);
+                    let asked = asked.flat_map(|t| t.hash_inflight.values());
+                    let asked = asked.map(|(.., size)| size).sum();
+                    let lists = MAX_ASKED.saturating_sub(asked);
+                    (sessions, lanes, Allow { lists, ahead })
+                });
                 let t = st.transfers.get_mut(&id).unwrap();
                 if !keeps {
                     t.seek.clear();
@@ -5035,13 +5082,13 @@ impl Node {
                         continue;
                     }
                     let whom = (Some(&who), sessions.is_empty());
-                    copies.extend(self.pump_from(st, &id, whom, (&theirs, &mut lanes), &mut room));
+                    copies.extend(self.pump_from(st, &id, whom, (&theirs, &mut lanes), room));
                     // They may be asked for some of another transfer, too.
                     load.extend(lanes.iter().map(|l| (l.sess, (l.chunks, l.queued))));
                 }
                 if !sessions.is_empty() {
                     let from = (&sessions[..], &mut lanes[..]);
-                    copies.extend(self.pump_from(st, &id, (None, false), from, &mut room));
+                    copies.extend(self.pump_from(st, &id, (None, false), from, room));
                 }
                 let t = &st.transfers[&id];
                 if !t.seek.is_empty() && !t.local_paused() {
@@ -5073,7 +5120,7 @@ impl Node {
         id: &TransferId,
         whom: (Option<&PeerId>, bool),
         (sessions, lanes): (&[Sess], &mut [Lane]),
-        room: &mut usize,
+        room: &mut Allow,
     ) -> Option<(TransferId, Vec<(u32, u64, u32, u64)>)> {
         let (now, limit) = (Instant::now(), self.inner.policy.limits().download);
         let mut app = self.inner.policy.buckets.lock().unwrap();
@@ -5112,6 +5159,12 @@ impl Node {
         }
         if requested > 0 {
             t.turn = Some(now);
+            if limit.is_some() {
+                // Who had nothing for a while doesn't get all of it now.
+                st.had = t.had.max(st.had);
+                t.had = st.had + requested;
+            }
+            let requested = requested as i64;
             app.1.charge(limit, requested, now);
             peer_bucket.charge(peer_limit, requested, now);
             t.bucket.charge(t.rec.rate_limit, requested, now);
@@ -6371,33 +6424,53 @@ impl Node {
         let id = m.transfer_id;
         let sender = m.sender;
         let age = crate::store::now_secs().saturating_sub(m.created_at);
-        let mut st = self.inner.st.lock().unwrap();
-        if self.is_shut_down() {
-            return Err(Error::Closed);
-        }
-        if st.ended.contains(&id) {
+        // Whether it's known, or nothing if it isn't wanted.
+        let takes = |st: &mut State| {
+            if self.is_shut_down() {
+                return Err(Error::Closed);
+            }
+            if st.ended.contains(&id) {
+                return Ok(None);
+            }
+            // Whether it ended isn't known any more.
+            if age > crate::store::ENDED_FOR && !st.transfers.contains_key(&id) {
+                return Err(Error::Integrity("it was offered too long ago".into()));
+            }
+            let known = st.transfers.get(&id);
+            let known = known.map(|t| t.signed.bytes == signed.bytes && !t.rec.status.is_final());
+            if known == Some(false) {
+                return Ok(None);
+            }
+            if st.peers.get(&sender).is_some_and(|p| p.blocked) {
+                return Err(Error::Auth("sealed transfer from a blocked device".into()));
+            }
+            if known.is_none() && !self.make_room(st, &sender, signed.bytes.len()) {
+                let why = "too many offers from this device wait for an answer";
+                return Err(Error::Refused(why.into()));
+            }
+            Ok(Some(known.is_some()))
+        };
+        // Not for two at once, or one would get what the other one's box has.
+        let _alone = self.inner.importing.lock().unwrap();
+        if takes(&mut self.inner.st.lock().unwrap())?.is_none() {
             return Ok(None);
-        }
-        // Whether it ended isn't known any more.
-        if age > crate::store::ENDED_FOR && !st.transfers.contains_key(&id) {
-            return Err(Error::Integrity("it was offered too long ago".into()));
-        }
-        let known = st.transfers.get(&id);
-        let known = known.map(|t| t.signed.bytes == signed.bytes && !t.rec.status.is_final());
-        if known == Some(false) {
-            return Ok(None);
-        }
-        if st.peers.get(&sender).is_some_and(|p| p.blocked) {
-            return Err(Error::Auth("sealed transfer from a blocked device".into()));
-        }
-        if known.is_none() && !self.make_room(&mut st, &sender, signed.bytes.len()) {
-            let why = "too many offers from this device wait for an answer";
-            return Err(Error::Refused(why.into()));
         }
         let path = self.sealed_path(&id);
+        #[cfg(all(test, target_os = "linux"))]
+        disk::waits();
         std::fs::create_dir_all(path.parent().unwrap())?;
         crate::store::write_atomic(&path, boxed)?;
-        if known.is_some() {
+        let mut st = self.inner.st.lock().unwrap();
+        // That took a while.
+        let known = match takes(&mut st) {
+            Ok(Some(known)) => known,
+            no => {
+                drop(st);
+                let _ = std::fs::remove_file(&path);
+                return no.map(|_| None);
+            }
+        };
+        if known {
             drop(st);
             self.fill_from_sealed(&id);
             self.emit_update(&id);
@@ -6710,7 +6783,7 @@ impl Node {
             t.rec.paused_local = paused;
             t.rec.paused_reason = None;
             t.pause_reassert = Some(Instant::now() + self.inner.cfg.keepalive);
-            t.inflight.clear();
+            t.stops();
             t.touch(self.inner.store.as_ref());
             let peer = t.rec.peer;
             let now_paused = t.local_paused();
@@ -6771,7 +6844,7 @@ impl Node {
         t.rec.paused_local = true;
         t.rec.paused_reason = Some(reason.into());
         t.pause_reassert = Some(Instant::now() + self.inner.cfg.keepalive);
-        t.inflight.clear();
+        t.stops();
         t.touch(self.inner.store.as_ref());
         let (peer, why) = (t.rec.peer, t.pause_why());
         st.send_pause(&peer, *id, why);
@@ -6956,7 +7029,7 @@ impl Node {
                 let was = t.local_paused();
                 t.held = hold;
                 if t.local_paused() != was {
-                    t.inflight.clear();
+                    t.stops();
                     t.pause_reassert = Some(now + self.inner.cfg.keepalive);
                 }
                 // Sent even when a user pause already holds it: the
@@ -6975,8 +7048,9 @@ impl Node {
         }
     }
 
-    /// How long to wait before sending `n` more bytes of `id` to `peer`.
-    fn upload_wait(&self, peer: PeerId, id: &TransferId, n: u64) -> Duration {
+    /// How long to wait before sending `n` more bytes of `id` to `peer`, or that
+    /// many fewer than was said before.
+    fn upload_wait(&self, peer: PeerId, id: &TransferId, n: i64) -> Duration {
         let limit = self.inner.policy.limits().upload;
         let now = Instant::now();
         let mut st = self.inner.st.lock().unwrap();
@@ -7010,11 +7084,11 @@ impl Node {
     /// all was closed properly needs no check. Or only of one of them, whose
     /// drive is back.
     fn recheck(&self, only: Option<TransferId>) {
-        let mut open = Vec::new();
+        // For each drive on its own: one may not answer.
+        let mut on: BTreeMap<_, (Vec<_>, Vec<TransferId>)> = BTreeMap::new();
         let mut cut = Vec::new();
-        let jobs: Vec<Check> = {
+        {
             let mut st = self.inner.st.lock().unwrap();
-            let mut jobs = Vec::new();
             for t in st.transfers.going_mut() {
                 if only.is_some_and(|id| t.rec.id != id) {
                     continue;
@@ -7023,6 +7097,8 @@ impl Node {
                 if t.folder != Folder::There {
                     continue;
                 }
+                let dir = t.staging_dir().unwrap_or_default();
+                let (jobs, open) = on.entry(self.inner.drives.of(&dir)).or_default();
                 if t.rec.role == Role::Receiver && t.rec.status == Status::Active {
                     open.push(t.rec.id);
                 }
@@ -7069,11 +7145,9 @@ impl Node {
                     ((paused, bytes), job)
                 }));
             }
-            jobs.sort_by_key(|(first, _)| *first);
-            jobs.into_iter().map(|(_, job)| job).collect()
-        };
-        for &id in &open {
-            self.finish_ready(id);
+        }
+        for id in on.values().flat_map(|(_, open)| open) {
+            self.finish_ready(*id);
         }
         if only.is_none() {
             // A crash may have come before this when they ended.
@@ -7108,7 +7182,10 @@ impl Node {
                 cut.iter().for_each(|at| _ = std::fs::remove_file(at));
             });
         }
-        self.check(jobs.into(), open);
+        for (mut jobs, open) in on.into_values() {
+            jobs.sort_by_key(|(first, _)| *first);
+            self.check(jobs.into_iter().map(|(_, job)| job).collect(), open);
+        }
     }
 
     /// Read these, one after the other, and then look for what else is here of
@@ -7144,6 +7221,8 @@ impl Node {
         disk::waits();
         let read = |n: u64| _ = job.with.bytes.fetch_add(n, Ordering::Relaxed);
         let open = || {
+            #[cfg(all(test, target_os = "linux"))]
+            disk::answers(&job.at);
             #[cfg(all(test, target_os = "linux"))]
             disk::reads(&job.at)?;
             File::open(&job.at)
@@ -7697,6 +7776,8 @@ struct InFlight {
     until: Instant,
     /// When it should be here.
     due: Instant,
+    /// How long it had been asked for by then, over other paths.
+    waited: Duration,
     sess: u64,
     len: u64,
 }
@@ -7713,10 +7794,11 @@ const MAX_INFLIGHT: usize = 512;
 /// How many chunks that can't be asked for are looked at each time, from the start
 /// and from where that got to.
 const LOOK: usize = 1 << 14;
-/// Chunks of one connection that are checked and written side by side.
-const WRITES: usize = 4;
-/// Kilobytes of chunks of one connection that may wait for modules.
-const WAITING: u32 = 32 << 10;
+/// Transfers that something is read of side by side for one connection. One that
+/// takes longer isn't counted, but for so many.
+const SERVES: usize = 4;
+const SERVES_SLOW: usize = 32;
+const SLOW: Duration = Duration::from_millis(100);
 /// How much of hashes to ask a peer for at once, give or take a message.
 const MAX_ASKED: usize = 2 << 20;
 
@@ -7792,10 +7874,6 @@ struct SessCtx {
     /// What the peer said it supports in its Hello (FEAT_* bits).
     feats: Arc<Feats>,
     probe_ack: Arc<AtomicU64>,
-    /// Chunks on their way to the disk.
-    writes: Arc<Semaphore>,
-    /// Kilobytes of chunks that wait for a module.
-    packed: Arc<Semaphore>,
 }
 
 #[derive(Default)]
@@ -7952,6 +8030,23 @@ type Apart = Box<dyn FnOnce(&Node) + Send>;
 /// By session, how many chunks are on their way, and their bytes.
 type Load = HashMap<u64, (usize, u64)>;
 
+/// What may be asked of a device, besides what the paths to it have room for.
+#[derive(Clone)]
+struct Allow {
+    /// Of lists of chunks, in bytes.
+    lists: usize,
+    /// How much may be on its way of each transfer.
+    ahead: u64,
+}
+
+#[cfg(test)]
+impl Allow {
+    const MOST: Self = Self {
+        lists: usize::MAX,
+        ahead: u64::MAX,
+    };
+}
+
 struct RecvFile {
     /// As much of the list of its chunks as came so far, and how many bytes of
     /// the file that is.
@@ -8075,14 +8170,21 @@ struct Transfer {
     looked: u64,
     /// Receiver: chunks to copy from an identical one, found by `pump`.
     copies: Vec<(u32, u64, u32, u64)>,
-    /// Receiver: when it last asked for chunks.
+    /// Receiver: when it last asked for chunks, and how much that was in all
+    /// while there was a limit for all downloads.
     turn: Option<Instant>,
+    had: u64,
     /// Receiver: chunks filled by copying, per file, and their bytes.
     deduped: Vec<Option<Bitmap>>,
     dedup_bytes: u64,
+    /// It couldn't be looked for what it waits for: next time then, not only when
+    /// all others are due.
+    look_next: bool,
+    /// Receiver: chunks that were asked for, until they come.
     inflight: HashMap<(u32, u64), InFlight>,
-    /// Receiver: chunks that are being written.
+    /// Receiver: chunks that are being written, or wait for that.
     writing: HashSet<(u32, u64)>,
+    line: Line,
     /// When hashes were asked for, on which session, and how much that is.
     hash_inflight: HashMap<u32, (Instant, u64, usize)>,
     /// Sessions that let a list of chunks wait, since the last one came. Lists
@@ -8454,6 +8556,8 @@ fn waiting<R>(what: impl FnOnce() -> R) -> R {
 }
 
 fn read_source(path: &Path, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+    #[cfg(all(test, target_os = "linux"))]
+    disk::answers(path);
     fsio::read_at(&manifest::open(path)?, buf, off)?;
     meter().add(Io::DiskRead, buf.len());
     Ok(())
@@ -8505,6 +8609,8 @@ impl Transfer {
             dedup_bytes: 0,
             inflight: HashMap::new(),
             writing: HashSet::new(),
+            line: Line::default(),
+            look_next: false,
             hash_inflight: HashMap::new(),
             late_lists: Vec::new(),
             pause_reassert: None,
@@ -8524,6 +8630,7 @@ impl Transfer {
             handed: 0,
             unsaved: BTreeSet::new(),
             turn: None,
+            had: 0,
             keeping: false,
             finishing: false,
             moving: Vec::new(),
@@ -8744,7 +8851,7 @@ impl Transfer {
             self.touch(store);
         }
         self.uncheck();
-        self.inflight.clear();
+        self.stops();
         self.writing.clear();
         self.init_receiver(Some(store), Some(found));
         self.staging.made.store(found.folder, Ordering::SeqCst);
@@ -9329,16 +9436,22 @@ impl Transfer {
         Ok(())
     }
 
+    /// How much of it may be on its way. Of small chunks more can be, or each waits
+    /// for the ones before it to come and go.
+    fn ahead(&self, cfg: &NodeConfig) -> u64 {
+        cfg.max_inflight as u64 * self.manifest.chunk_size as u64
+    }
+
     /// Decide what to request next, highest priority files first, and from
     /// which path. Returns (session index, message) pairs. `byte_budget`
-    /// caps the bytes requested (speed limits), and `room` the hashes; what was
-    /// asked for is added to `requested`.
+    /// caps the bytes requested (speed limits); what was asked for is added to
+    /// `requested`.
     fn pump(
         &mut self,
         cfg: &NodeConfig,
         lanes: &mut [Lane],
         byte_budget: Option<u64>,
-        room: &mut usize,
+        room: &mut Allow,
         requested: &mut u64,
         (of, alone): (Option<&PeerId>, bool),
     ) -> Vec<(usize, Msg)> {
@@ -9362,17 +9475,22 @@ impl Transfer {
         if of.is_some() && !paths::have_room(lanes) {
             return out;
         }
+        // Nor what one of many can have from the same device, if the others keep
+        // the paths to it busy and it's not still asking for lists.
+        let waits = !self.inflight.is_empty() && self.hash_inflight.is_empty();
+        if waits && paths::pick(lanes, 0, u64::MAX, false).is_none() {
+            return out;
+        }
         let id = of.and(shared).unwrap_or(self.rec.id);
         let equal = self.manifest.version == PROTOCOL_VERSION;
         let now = Instant::now();
         let mut wanted: Vec<(u32, u64, u64)> = Vec::new();
-        // Of small chunks more can be on their way, or each waits for the ones
-        // before it to come and go.
-        let most = cfg.max_inflight as u64 * self.manifest.chunk_size as u64;
+        let most = self.ahead(cfg).min(room.ahead);
         let here = |sess| shared.is_none() || lanes.iter().any(|l| l.sess == sess);
         let coming = self.inflight.values().filter(|c| here(c.sess));
-        let ahead = coming.clone().map(|c| c.len).sum();
-        let (count, ahead) = (coming.count(), most.saturating_sub(ahead));
+        let ahead = coming.clone().map(|c| c.len).sum::<u64>() + self.line.here();
+        let count = coming.count() + self.writing.len() + self.line.unpacked.len();
+        let ahead = most.saturating_sub(ahead);
         let budget = MAX_INFLIGHT.max(cfg.max_inflight).saturating_sub(count);
         let mut asks: Vec<Vec<(u32, u64)>> = vec![Vec::new(); lanes.len()];
         // Not for every one that arrives: the next few make room too.
@@ -9387,8 +9505,7 @@ impl Transfer {
         // Hashes already on their way: an identical chunk waits for that one
         // and is then copied locally (dedup) instead of fetched twice.
         let mut busy: HashSet<Hash> = if cfg.dedup {
-            self.inflight
-                .keys()
+            self.coming()
                 .filter_map(|&(f, i)| self.chunk(f as usize, i).map(|c| c.2))
                 .collect()
         } else {
@@ -9429,7 +9546,7 @@ impl Transfer {
                     continue;
                 };
                 // The hashes that are on their way will do for now.
-                if *room == 0 {
+                if room.lists == 0 {
                     next = far.filter(|_| looked < LOOK).or(Some((f, 0)));
                     break;
                 }
@@ -9441,7 +9558,7 @@ impl Transfer {
                 let left = self.manifest.most_chunks(fi).saturating_sub(start).max(1);
                 let count = left.min(MAX_HASHES_PER_MSG as u64) as u32;
                 let size = 1024.max(count as usize * size_of::<(u32, Hash)>());
-                *room = room.saturating_sub(size);
+                room.lists = room.lists.saturating_sub(size);
                 asked.insert((now, lanes[si].sess, size));
                 let m = match equal {
                     false => Msg::GetChunkMap {
@@ -9480,8 +9597,7 @@ impl Transfer {
                     }
                 }
                 looked += 1;
-                let comes = self.inflight.contains_key(&at) || self.writing.contains(&at);
-                if !comes && !self.kept.contains(&at) && choice.is(f, idx) {
+                if !self.comes(&at) && !self.kept.contains(&at) && choice.is(f, idx) {
                     let (_, len, h) = chunks.get(idx).unwrap_or_default();
                     let len = len as u64;
                     let mut fetch = false;
@@ -9564,7 +9680,10 @@ impl Transfer {
         if lanes.len() < 2 {
             return;
         }
-        let late = self.inflight.iter();
+        // It was moved to where it is: that path gets as long as it had before,
+        // or it would go back and forth while its sender takes their time.
+        let long = |c: &InFlight| now.duration_since(c.at) >= c.waited;
+        let late = self.inflight.iter().filter(|(_, c)| long(c));
         let mut late: Vec<_> = late
             .map(|(&key, c)| (key, c.sess, c.len, (now.duration_since(c.at), c.due < now)))
             .collect();
@@ -9593,12 +9712,15 @@ impl Transfer {
     fn ask(&mut self, cfg: &NodeConfig, now: Instant, lane: &mut Lane, key: (u32, u64), len: u64) {
         lane.add(len);
         let expected = Duration::from_secs_f64(lane.finish(0).unwrap_or(0.0).min(600.0));
+        let before = self.inflight.get(&key);
+        let waited = before.map_or(Duration::ZERO, |c| now.duration_since(c.at) + c.waited);
         self.inflight.insert(
             key,
             InFlight {
                 at: now,
                 until: now + cfg.request_timeout.max(expected * 3),
                 due: now + expected,
+                waited,
                 sess: lane.sess,
                 len,
             },
@@ -9635,9 +9757,7 @@ impl Transfer {
         let new = || Arc::new(Staged::new(part, old, self.staging.clone()));
         let to = rf.handle.get_or_insert_with(new).clone();
         // It's here, however long the disk takes.
-        if let Some(c) = self.inflight.get_mut(&(file, index)) {
-            c.until = Instant::now() + Duration::from_secs(3600);
-        }
+        self.inflight.remove(&(file, index));
         Ok(Some(Write {
             file,
             what,
@@ -9650,7 +9770,6 @@ impl Transfer {
     fn wrote(&mut self, w: Write, done: Result<()>, cfg: &NodeConfig) -> Result<ChunkOutcome> {
         let mut out = ChunkOutcome::default();
         let (file, index) = (w.file, w.what.index);
-        self.inflight.remove(&(file, index));
         self.writing.remove(&(file, index));
         if let Err(Error::Integrity(_)) = done {
             self.bad += 1;
@@ -9697,7 +9816,7 @@ impl Transfer {
     /// all of them are noted each time, more of many do.
     fn finishes(&self) -> bool {
         let together = FINISH_TOGETHER.max(self.manifest.files.len() / 8);
-        let now = self.inflight.is_empty() || self.ready >= together;
+        let now = self.coming().next().is_none() || self.ready >= together;
         self.ready > 0 && now && !self.finishing
     }
 
@@ -10224,7 +10343,7 @@ impl Transfer {
         let next = Staging::on(&self.staging.drives);
         let staging = std::mem::replace(&mut self.staging, next);
         staging.over.store(true, Ordering::SeqCst);
-        self.inflight.clear();
+        self.stops();
         self.hash_inflight.clear();
         self.unsaved.clear();
         self.checking.clear();
@@ -10353,7 +10472,7 @@ impl Transfer {
             }
             off += size;
         }
-        for &(f, i) in self.inflight.keys() {
+        for &(f, i) in self.coming() {
             let Ok(nth) = m.files.binary_search_by_key(&f, |file| file.index) else {
                 continue;
             };

@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering::SeqCst},
-        Mutex, MutexGuard,
+        Condvar, Mutex, MutexGuard,
     },
 };
 
@@ -110,6 +110,33 @@ impl<T> std::ops::DerefMut for Guard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
         &mut self.0
     }
+}
+
+/// Folders on a disk that doesn't answer, whoever asks.
+static HANGS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static ANSWERS: Condvar = Condvar::new();
+
+/// What's in this folder can't be read or written as long as this is kept.
+pub struct Hangs(PathBuf);
+
+impl Hangs {
+    pub fn new(dir: &Path) -> Self {
+        HANGS.lock().unwrap().push(dir.into());
+        Self(dir.into())
+    }
+}
+
+impl Drop for Hangs {
+    fn drop(&mut self) {
+        HANGS.lock().unwrap().retain(|dir| *dir != self.0);
+        ANSWERS.notify_all();
+    }
+}
+
+/// Wait until it does.
+pub fn answers(at: &Path) {
+    let hangs = |all: &mut Vec<PathBuf>| all.iter().any(|dir| at.starts_with(dir));
+    drop(ANSWERS.wait_while(HANGS.lock().unwrap(), hangs).unwrap());
 }
 
 /// Something's about to be asked of a disk that may take its time.

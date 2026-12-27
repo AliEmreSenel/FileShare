@@ -208,6 +208,8 @@ impl Staged {
 
     fn open(&self) -> io::Result<&File> {
         #[cfg(all(test, target_os = "linux"))]
+        super::disk::answers(&self.at);
+        #[cfg(all(test, target_os = "linux"))]
         super::disk::waits();
         #[cfg(all(test, target_os = "linux"))]
         super::disk::works(&self.at)?;

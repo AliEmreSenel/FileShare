@@ -784,8 +784,6 @@ impl Device {
             asked: asked.clone(),
             feats: feats.clone(),
             probe_ack: Arc::default(),
-            writes: Arc::new(Semaphore::new(WRITES)),
-            packed: Arc::new(Semaphore::new(0)),
         };
         let sess = Sess {
             since: Instant::now(),
@@ -1060,6 +1058,7 @@ impl Device {
             zstats: _,
             bucket: _,
             turn: _,
+            had: _,
             wire_bytes: _,
             raw_bytes: _,
             deduped: _,
@@ -1094,6 +1093,7 @@ impl Device {
             copies,
             inflight,
             writing,
+            line,
             hash_inflight,
             late_lists,
             last_progress,
@@ -1107,6 +1107,8 @@ impl Device {
             away,
             cut,
             check_progress,
+            // Only how soon.
+            look_next: _,
             // Only while its user tries it once more.
             again: _,
             later,
@@ -1152,6 +1154,9 @@ impl Device {
         let with = check_progress.as_ref().map(|(with, ..)| Arc::as_ptr(with));
         let anyway = (anyway, told_unread, away, save_at.is_some());
         out += &format!(" checks {with:?} {anyway:?} writes {:?}", sorted(writing));
+        for came in &line.waits {
+            out += &format!(" waits {:?} {:?}", came.from, came.expected);
+        }
         if later.is_some() {
             out += if t.prepares() { " later due" } else { " later" };
         }

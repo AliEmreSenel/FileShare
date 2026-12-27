@@ -1341,8 +1341,13 @@ mod tests {
         assert_eq!(shown().await, None);
         for name in ["iPhone", "Mom"] {
             update(phone, name).await;
-            until("the old name", || true).await;
-            assert_eq!(shown().await.as_deref(), Some(name));
+            let soon = async {
+                while shown().await.as_deref() != Some(name) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let soon = tokio::time::timeout(Duration::from_secs(10), soon).await;
+            soon.expect("the old name");
         }
         // It's the first of all her devices' names that she has.
         update(laptop, "Anna").await;

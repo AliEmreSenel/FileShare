@@ -541,15 +541,26 @@ impl Node {
         let wire = data.len();
         let undone = async {
             let (piece, begins) = {
-                let st = self.inner.st.lock().unwrap();
-                let wanted = |t: &&super::Transfer| t.rec.peer == ctx.peer && t.misses(file, index);
-                let Some(t) = st.transfers.get(&id).filter(wanted) else {
+                let mut st = self.inner.st.lock().unwrap();
+                let all = st.here();
+                let size = wire as u64;
+                let wanted = |t: &&mut super::Transfer| {
+                    let most = t.ahead(&self.inner.cfg);
+                    t.rec.peer == ctx.peer
+                        && t.misses(file, index)
+                        && !t.line.unpacked.contains_key(&(file, index))
+                        && t.line.has_room(size, all, most)
+                };
+                st.arrived(ctx, &id, [(file, index)].into_iter(), size);
+                let Some(t) = st.transfers.get_mut(&id).filter(wanted) else {
                     return Ok(false);
                 };
                 let Some(named) = t.manifest.files.get(file as usize) else {
                     return Ok(false);
                 };
                 let name = named.path.clone();
+                t.inflight.remove(&(file, index));
+                t.line.unpack((file, index), size);
                 let piece = Piece {
                     id,
                     file,
@@ -593,7 +604,10 @@ impl Node {
                 self.on_chunks(ctx, id, vec![OneOf { file, index, len }], data, wire)
             }
             Ok(false) => {}
-            Err(e) => self.fail(&id, e.to_string()),
+            Err(e) => {
+                self.with(&id, |t| t.line.is_unpacked(&(file, index)));
+                self.fail(&id, e.to_string());
+            }
         }
     }
 

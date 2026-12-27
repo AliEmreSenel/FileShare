@@ -819,9 +819,10 @@ impl Transfer {
             };
             here.map_or(wait.is_infinite(), |here| here * 2.0 < wait)
         };
-        let all = self.inflight.iter().filter(|(at, c)| {
-            theirs(c) && !self.writing.contains(at) && choice.is(at.0, at.1) && late(c)
-        });
+        let all = self
+            .inflight
+            .iter()
+            .filter(|(at, c)| theirs(c) && choice.is(at.0, at.1) && late(c));
         let mut all: Vec<_> = all.map(|(at, c)| (*at, c.len)).collect();
         all.sort_unstable();
         all
@@ -1537,7 +1538,7 @@ mod tests {
             for (l, who) in some.filter(|(_, who)| asks.contains(who)) {
                 let one = std::slice::from_mut(l);
                 let whom = (Some(who), false);
-                t.pump(&cfg, one, None, &mut usize::MAX.clone(), &mut 0, whom);
+                t.pump(&cfg, one, None, &mut Allow::MOST.clone(), &mut 0, whom);
                 looked += t.looked;
             }
             let sess = nth % 8;

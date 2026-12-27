@@ -44,7 +44,7 @@ fn get_all(chunks: u64, new: u64) -> (u64, u64, u64) {
     while !t.files[0].as_ref().unwrap().bitmap.is_full() {
         let mut lanes = [Lane::new(0, &Speed::default(), Instant::now(), 0, 0)];
         lanes[0].rate = Some(1e9);
-        let (mut room, mut asked) = (usize::MAX, 0);
+        let (mut room, mut asked) = (Allow::MOST, 0);
         t.pump(&cfg, &mut lanes, None, &mut room, &mut asked, (None, false));
         (rounds, looked) = (rounds + 1, looked + t.looked);
         assert!(t.looked <= 2 * LOOK as u64 + 1024, "{}", t.looked);
@@ -131,6 +131,7 @@ fn some_of(files: &[(u64, u8)], seed: u64) -> Transfer {
                         sess,
                         until,
                         due: at,
+                        waited: Duration::ZERO,
                         len,
                     },
                 );

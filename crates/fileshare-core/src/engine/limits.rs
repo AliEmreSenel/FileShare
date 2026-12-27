@@ -141,8 +141,9 @@ impl Bucket {
         }
     }
 
-    /// Spend `n` bytes; returns how long to wait before they may go.
-    pub fn charge(&mut self, rate: Option<u64>, n: u64, now: Instant) -> Duration {
+    /// Spend `n` bytes, or get some back; returns how long to wait before they
+    /// may go.
+    pub fn charge(&mut self, rate: Option<u64>, n: i64, now: Instant) -> Duration {
         let Some(tokens) = self.available(rate, now) else {
             return Duration::ZERO;
         };
@@ -198,7 +199,7 @@ mod tests {
                     let what = way / 9usize.pow(step) % 9;
                     now += Duration::from_millis(pauses[what / 3]);
                     sent.push((now, sizes[what % 3]));
-                    let wait = b.charge(Some(rate), sizes[what % 3], now);
+                    let wait = b.charge(Some(rate), sizes[what % 3] as i64, now);
                     // Of any stretch until now, the one that needs the longest.
                     let mut n = 0;
                     let least = sent.iter().rev().map(|(since, size)| {
@@ -219,7 +220,7 @@ mod tests {
     #[test]
     fn unlimited_never_waits() {
         let mut b = Bucket::default();
-        assert_eq!(b.charge(None, u64::MAX, Instant::now()), Duration::ZERO);
+        assert_eq!(b.charge(None, i64::MAX, Instant::now()), Duration::ZERO);
         assert_eq!(b.available(None, Instant::now()), None);
         assert_eq!(tightest([None, Some(5.0), Some(-1.0)]), Some(-1.0));
         assert_eq!(tightest([None, None]), None);

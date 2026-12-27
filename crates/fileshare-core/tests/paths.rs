@@ -8,7 +8,7 @@ use fileshare_core::{
     engine::{AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions, TransferSummary},
     interface::Interface,
     manifest::TransferId,
-    store::Status,
+    store::{RateLimits, Status},
     transport::{Address, Link, LinkInfo, Listener, Transport, BLE},
     Error, Identity, Result,
 };
@@ -41,6 +41,8 @@ struct NetInner {
     then: AtomicU64,
     /// How many milliseconds it takes to connect.
     delay: AtomicU64,
+    /// And until what's sent is there.
+    lag: AtomicU64,
     /// How much waits on its way through it.
     buffer: AtomicU64,
     carried: AtomicU64,
@@ -57,6 +59,7 @@ impl Net {
             bait: [u64::MAX.into(), u64::MAX.into()],
             then: 0.into(),
             delay: 0.into(),
+            lag: 0.into(),
             buffer: (16 * 1024).into(),
             carried: 0.into(),
             listeners: Mutex::default(),
@@ -83,6 +86,11 @@ impl Net {
 
     fn after(self, ms: u64) -> Self {
         self.0.delay.store(ms, Relaxed);
+        self
+    }
+
+    fn far(self, ms: u64) -> Self {
+        self.0.lag.store(ms, Relaxed);
         self
     }
 
@@ -117,7 +125,17 @@ impl Net {
         way: usize,
     ) -> impl std::future::Future<Output = ()> {
         let net = self.0.clone();
-        async move {
+        let lag = Duration::from_millis(net.lag.load(Relaxed));
+        let (sent, mut underway) = mpsc::channel::<(Instant, Vec<u8>)>(1 << 16);
+        let arrives = async move {
+            while let Some((at, bytes)) = underway.recv().await {
+                tokio::time::sleep_until(at).await;
+                if to.write_all(&bytes).await.is_err() {
+                    return;
+                }
+            }
+        };
+        let leaves = async move {
             let mut buf = [0; 2048];
             let mut free = Instant::now();
             let mut left = net.bait[way].load(Relaxed);
@@ -138,10 +156,14 @@ impl Net {
                     tokio::time::sleep_until(free).await;
                 }
                 net.carried.fetch_add(n as u64, Relaxed);
-                if to.write_all(&buf[..n]).await.is_err() {
+                let it = (Instant::now() + lag, buf[..n].to_vec());
+                if sent.send(it).await.is_err() {
                     return;
                 }
             }
+        };
+        async move {
+            tokio::join!(leaves, arrives);
         }
     }
 }
@@ -709,6 +731,59 @@ async fn a_limit_makes_nothing_come_twice() {
         assert!(carried < 3_150_000, "{chunk}: {carried} in {took} s");
         assert!(took < 165.0, "{chunk}: took {took} s");
     }
+}
+
+/// Of what all may send together each gets a share, however near they are.
+#[tokio::test(start_paused = true)]
+async fn a_limit_for_all_is_shared() {
+    let dir = tempfile::tempdir().unwrap();
+    let disc = MemDiscovery::default();
+    let (near, far) = (Net::new(20_000_000), Net::new(20_000_000).far(200));
+    let far = far.holding(1 << 20);
+    let node = |name: &'static str, plugs: Vec<(&'static str, &Net)>| {
+        let mut c = NodeConfig::new(dir.path().join(name), dir.path().join("got"));
+        (c.cut, c.dedup) = (How::Each(16 * 1024), false);
+        c.interfaces = ethernet_and_wifi;
+        let node = NodeBuilder::new(Identity::generate(), c).discovery(Arc::new(disc.clone()));
+        let plugs = plugs.into_iter().map(|(scheme, net)| Plug {
+            scheme,
+            nets: vec![("eth", net.clone())],
+            device: name,
+        });
+        plugs.fold(node, |n, p| n.transport(Arc::new(p))).start()
+    };
+    let to = node("b", vec![("near", &near), ("far", &far)])
+        .await
+        .unwrap();
+    to.set_rate_limits(RateLimits {
+        download: Some(500_000),
+        ..RateLimits::default()
+    });
+    to.announce().await;
+    let mut all = Vec::new();
+    for (name, net) in [("near", &near), ("far", &far)] {
+        let from = node(name, vec![(name, net)]).await.unwrap();
+        from.announce().await;
+        let file = dir.path().join(format!("{name}.bin"));
+        let noise = (0..5_000_000u32).flat_map(|i| i.wrapping_mul(0x9E37_79B9).to_le_bytes());
+        std::fs::write(&file, Vec::from_iter(noise)).unwrap();
+        let mut events = to.subscribe();
+        let sent = from.send(to.peer_id(), vec![file], SendOptions::default());
+        let id = sent.await.unwrap();
+        while !matches!(events.recv().await.unwrap(), Event::OfferReceived { .. }) {}
+        all.push((from, id));
+    }
+    for (_, id) in &all {
+        to.accept(*id, AcceptOptions::default()).unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let got: Vec<_> = all
+        .iter()
+        .map(|(_, id)| to.transfer(id).unwrap().bytes_done)
+        .collect();
+    let sum: u64 = got.iter().sum();
+    assert!((8_000_000..12_000_000).contains(&sum), "{got:?}");
+    assert!(got.iter().all(|one| one * 5 > sum * 2), "{got:?}");
 }
 
 /// Nor is it for a path that is slow: what comes next needn't wait for that.

@@ -1172,8 +1172,8 @@ struct Mask {
     steals: Option<PathBuf>,
     /// It says it has every chunk, and gives wrong ones, of the right length.
     lies: bool,
-    /// It never answers for chunks of this file.
-    hangs: Option<&'static str>,
+    /// It never answers for chunks of this file, here or there.
+    hangs: [Option<&'static str>; 2],
     /// How often it was told of a transfer, and chunks were changed by it.
     told: std::sync::atomic::AtomicUsize,
     packed: std::sync::atomic::AtomicUsize,
@@ -1238,12 +1238,15 @@ impl Changer for Mask {
             _ => Ok(false),
         }
     }
-    async fn pack(&self, _: &Piece, data: &[u8]) -> fileshare_core::Result<Option<Vec<u8>>> {
+    async fn pack(&self, piece: &Piece, data: &[u8]) -> fileshare_core::Result<Option<Vec<u8>>> {
         self.packed.fetch_add(1, Ordering::Relaxed);
+        if self.hangs[0] == Some(&*piece.name) {
+            std::future::pending::<()>().await;
+        }
         Ok(Some(data.iter().map(|b| b ^ 7).collect()))
     }
     async fn unpack(&self, piece: &Piece, data: &[u8]) -> fileshare_core::Result<Vec<u8>> {
-        if self.hangs == Some(&*piece.name) {
+        if self.hangs[1] == Some(&*piece.name) {
             std::future::pending::<()>().await;
         }
         let key = if self.lies { 8 } else { 7 };
@@ -1441,15 +1444,24 @@ async fn modules_change_files_before_and_on_the_way_and_spare_chunks() {
 }
 
 /// A module that doesn't answer for one transfer holds up no other, and is told
-/// of each only once, however many chunks come at the same time.
+/// of each only once, however many chunks come at the same time. Nor are those
+/// sent again while it has them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_module_that_hangs_holds_up_only_its_transfer() {
     let (a, b, _, dir, noise) = with_changers(true).await;
-    let there = Arc::new(Mask {
-        hangs: Some("slow.jpg"),
-        ..Mask::default()
-    });
+    let mask = |hangs| {
+        Arc::new(Mask {
+            hangs,
+            strict: true,
+            ..Mask::default()
+        })
+    };
+    let here = mask([Some("stuck.jpg"), None]);
+    let there = mask([None, Some("slow.jpg")]);
+    a.node.changers().add(here.clone());
     b.node.changers().add(there.clone());
+    std::fs::write(dir.join("stuck.jpg"), &noise[2..]).unwrap();
+    let stuck = offer_and_accept(&a, &b, &dir.join("stuck.jpg")).await;
     std::fs::write(dir.join("slow.jpg"), &noise[1..]).unwrap();
     let slow = offer_and_accept(&a, &b, &dir.join("slow.jpg")).await;
     while there.told.load(Ordering::Relaxed) == 0 {
@@ -1460,7 +1472,14 @@ async fn a_module_that_hangs_holds_up_only_its_transfer() {
         wait(n, quick, 20, "complete", |t| t.status == Status::Completed).await;
     }
     assert_eq!(there.told.load(Ordering::Relaxed), 2);
-    assert_eq!(b.node.transfer(&slow).unwrap().status, Status::Active);
+    // Twice as long as it takes until something is asked for again.
+    let packed = || here.packed.load(Ordering::Relaxed);
+    let before = packed();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(packed(), before);
+    for id in [slow, stuck] {
+        assert_eq!(b.node.transfer(&id).unwrap().status, Status::Active);
+    }
     // It can still be stopped.
     a.node.cancel(slow, "enough").unwrap();
     let over = |t: &TransferSummary| t.status.is_terminal();

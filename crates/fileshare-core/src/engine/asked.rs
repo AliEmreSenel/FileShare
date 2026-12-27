@@ -9,6 +9,8 @@ use std::{
 };
 use tokio::sync::Notify;
 
+const FEW: usize = 4;
+
 #[derive(Default)]
 pub(super) struct Asked(Mutex<Queue>, Notify);
 
@@ -21,11 +23,17 @@ struct Queue {
 
 impl Asked {
     /// Add these, but for those that are waiting already, and as long as there
-    /// are fewer than `most`.
+    /// are fewer than `most`. A few even so if there are none of a transfer: those
+    /// of another may wait for a disk that hangs.
     pub fn add(&self, these: impl Iterator<Item = ServeReq>, most: usize) {
         let mut q = self.0.lock().unwrap();
         for req in these {
-            if q.all.len() >= most {
+            let its = |q: &Queue| {
+                q.of.iter()
+                    .find(|of| of.0 == req.id)
+                    .map_or(0, |of| of.1.len())
+            };
+            if q.all.len() >= most && its(&q) >= FEW {
                 break;
             }
             if !q.all.insert(req) {
@@ -139,9 +147,12 @@ mod tests {
             [(1, 0), (2, 0), (1, 1), (2, 1), (1, 2), (1, 3)]
         );
         assert_eq!(asked.next(|_| Duration::ZERO), Err(None));
-        // Once sent it can be asked for again.
-        asked.add(some(1, 0..9), 2);
-        assert_eq!(all(&asked, None), [(1, 0), (1, 1)]);
+        // Once sent it can be asked for again. There's always room for a few of
+        // each.
+        asked.add(some(1, 0..9), 5);
+        asked.add(some(2, 0..9), 5);
+        assert_eq!(asked.waiting(&TransferId([1; 16]), 9).1, 5);
+        assert_eq!(asked.waiting(&TransferId([2; 16]), 9).1, FEW);
     }
 
     #[test]

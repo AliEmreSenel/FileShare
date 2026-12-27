@@ -7,11 +7,11 @@ use crate::{
     Result,
 };
 use std::{
-    collections::{btree_map::Entry, BTreeMap},
+    collections::{btree_map::Entry, BTreeMap, HashSet},
     fs::File,
     io::{self, Read as _},
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{LazyLock, Mutex, MutexGuard},
     thread::available_parallelism,
     time::{Duration, Instant, UNIX_EPOCH},
 };
@@ -176,11 +176,36 @@ pub fn near(from: &Path, to: &Path) -> PathBuf {
     to.with_file_name(near)
 }
 
-/// A bit at a time, unless it's `over`. One after the other: that's what disks
-/// are best at, and it takes no more room than it has to.
+/// Only one at a time on each disk: that's what they're best at, and it takes no
+/// more room than it has to.
+struct Turn(Option<u64>);
+
+impl Turn {
+    fn taken() -> MutexGuard<'static, HashSet<Option<u64>>> {
+        static TAKEN: LazyLock<Mutex<HashSet<Option<u64>>>> = LazyLock::new(Mutex::default);
+        TAKEN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn on(disk: Option<u64>, over: &dyn Fn() -> bool) -> io::Result<Self> {
+        while !Self::taken().insert(disk) {
+            if over() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(Self(disk))
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        Self::taken().remove(&self.0);
+    }
+}
+
+/// A bit at a time, unless it's `over`.
 fn copy(from: &Path, to: &Path, over: &dyn Fn() -> bool) -> io::Result<()> {
-    static ONE: Mutex<()> = Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = Turn::on(to.parent().and_then(crate::drives::disk), over)?;
     let (from, mut to) = (File::open(from)?, File::create(to)?);
     while io::copy(&mut (&from).take(64 << 20), &mut to)? > 0 {
         if over() {
@@ -418,6 +443,23 @@ pub fn relocated(path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Copies to one disk wait for each other, but not to different ones, nor any
+    /// longer once they're no longer wanted.
+    #[test]
+    fn each_disk_has_its_own_turn() {
+        let going = || false;
+        let one = Turn::on(Some(1), &going).unwrap();
+        drop(Turn::on(Some(2), &going).unwrap());
+        assert!(Turn::on(Some(1), &|| true).is_err());
+        std::thread::scope(|s| {
+            let next = s.spawn(|| Turn::on(Some(1), &going).unwrap());
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(!next.is_finished());
+            drop(one);
+            drop(next.join().unwrap());
+        });
+    }
 
     /// What someone puts there while it's copied stays, and nothing is lost.
     #[cfg(target_os = "linux")]
