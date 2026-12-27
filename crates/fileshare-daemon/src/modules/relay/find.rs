@@ -482,8 +482,7 @@ pub async fn find(
         }
         status.update(|s| s.using = using.iter().map(|u| u.url.clone()).collect());
         if changed {
-            let node = node.clone();
-            tokio::spawn(async move { node.announce().await });
+            node.keep_announcing();
         }
     }
 }

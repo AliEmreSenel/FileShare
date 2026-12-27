@@ -1123,8 +1123,7 @@ impl Node {
                 s.ctl.send(profile.clone());
             }
         }
-        let me = self.clone();
-        tokio::spawn(async move { me.announce().await });
+        self.keep_announcing();
     }
 
     /// Default directory for accepted transfers (per-peer and per-offer
@@ -1385,14 +1384,29 @@ impl Node {
         .sign_fitting(&self.inner.identity, |signed| Ok(signed.clone()))
     }
 
-    /// Publish our record on every enabled discovery backend.
+    /// Publish our record on every enabled discovery backend, once.
     pub async fn announce(&self) -> Vec<(&'static str, Result<()>)> {
+        self.publish(false).await
+    }
+
+    /// The same by itself, and where it fails again until it works.
+    pub fn keep_announcing(&self) {
+        let (me, mut shut) = (self.clone(), self.inner.shutdown.subscribe());
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = me.publish(true) => {}
+                _ = shut.wait_for(|over| *over) => {}
+            }
+        });
+    }
+
+    async fn publish(&self, until_it_works: bool) -> Vec<(&'static str, Result<()>)> {
         let set = self.inner.discovery.read().unwrap().clone();
-        set.publish(|local| match local {
+        let record = |local| match local {
             true => self.signed_local_record(),
             false => self.signed_record(),
-        })
-        .await
+        };
+        set.publish(record, until_it_works).await
     }
 
     /// Learn addresses for a peer (from a QR code, LAN, a contact card ...).
@@ -4717,8 +4731,7 @@ impl Node {
                 node.watch_network();
                 if last_announce.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
                     last_announce = Some(Instant::now());
-                    let n = node.clone();
-                    tokio::spawn(async move { n.announce().await });
+                    node.keep_announcing();
                 }
             }
         });
@@ -4820,8 +4833,7 @@ impl Node {
             transport.network_changed();
         }
         self.inner.networks.send_modify(|n| *n += 1);
-        let node = self.clone();
-        tokio::spawn(async move { node.announce().await });
+        self.keep_announcing();
     }
 
     /// Changes each time this device may be on another network, or has slept.

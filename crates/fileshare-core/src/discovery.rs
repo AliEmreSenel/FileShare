@@ -6,14 +6,21 @@
 //! backend can only withhold or delay them, never forge addresses for a peer.
 //! (Addresses are hints anyway: connections are authenticated end to end.)
 
-use crate::{id::PeerId, transport::Address, Error, Identity, Result};
+use crate::{id::PeerId, retry::Backoff, transport::Address, Error, Identity, Result};
 use async_trait::async_trait;
 use futures::{
     stream::{self, BoxStream, FuturesUnordered},
     Stream, StreamExt,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering::SeqCst},
+        Arc,
+    },
+    time::Duration,
+};
 
 const RECORD_CONTEXT: &[u8] = b"fileshare v2 peer record\0";
 pub const MAX_RECORD_BYTES: usize = 8 * 1024;
@@ -215,10 +222,20 @@ pub struct DiscoverySet {
 
 /// One backend publishes one record after the other: after a change of
 /// networks there are a few, and what's said last has to be what's known.
-#[derive(Default)]
 struct Turn {
-    now: tokio::sync::Mutex<()>,
-    asked: std::sync::atomic::AtomicU64,
+    /// How long to wait after it failed.
+    now: tokio::sync::Mutex<Backoff>,
+    asked: AtomicU64,
+}
+
+impl Default for Turn {
+    fn default() -> Self {
+        let wait = Backoff::new(Duration::from_secs(5), Duration::from_secs(120));
+        Self {
+            now: tokio::sync::Mutex::new(wait),
+            asked: AtomicU64::new(0),
+        }
+    }
 }
 
 impl DiscoverySet {
@@ -243,25 +260,37 @@ impl DiscoverySet {
     /// Publish our `record` everywhere: the one for the local network
     /// (`record(true)`), with our display name, on local-only backends. Each
     /// asks for it as it gets to it, so that it's the latest.
+    /// Where it fails it's tried again after a while if `until_it_works`, or
+    /// until someone has more to say.
     pub async fn publish(
         &self,
         record: impl Fn(bool) -> Result<SignedPeerRecord>,
+        until_it_works: bool,
     ) -> Vec<(&'static str, Result<()>)> {
-        use std::sync::atomic::Ordering::SeqCst;
         let record = &record;
         let all = self.backends.iter().zip(&self.turns);
         let futs = all.map(|(b, turn)| async move {
             let mine = turn.asked.fetch_add(1, SeqCst) + 1;
-            let _turn = turn.now.lock().await;
-            // Someone waits who says more.
-            if turn.asked.load(SeqCst) > mine {
-                return (b.name(), Ok(()));
+            loop {
+                let mut wait = turn.now.lock().await;
+                // Someone waits who says more.
+                if turn.asked.load(SeqCst) > mine {
+                    return (b.name(), Ok(()));
+                }
+                let published = match record(b.local_only()) {
+                    Ok(record) => b.publish(&record).await,
+                    Err(e) => Err(e),
+                };
+                if published.is_ok() {
+                    wait.reset();
+                }
+                if published.is_ok() || !until_it_works {
+                    return (b.name(), published);
+                }
+                let pause = wait.next_delay();
+                drop(wait);
+                tokio::time::sleep(pause).await;
             }
-            let published = match record(b.local_only()) {
-                Ok(record) => b.publish(&record).await,
-                Err(e) => Err(e),
-            };
-            (b.name(), published)
         });
         futures::future::join_all(futs).await
     }
@@ -446,7 +475,6 @@ impl Discovery for MemDiscovery {
 mod tests {
     use super::*;
     use crate::store::now_secs;
-    use std::time::Duration;
 
     /// Whatever a device is called and however many addresses it has, it can
     /// say so, and the others take it: with all of it if there is room, and
@@ -605,6 +633,61 @@ mod tests {
                 _ => {}
             }
             Ok(vec![self.1.clone()])
+        }
+    }
+
+    /// A way that can't be used for a while, and all that was said there.
+    struct Fails(AtomicU64, std::sync::Mutex<Vec<u64>>);
+
+    #[async_trait]
+    impl Discovery for Fails {
+        fn name(&self) -> &'static str {
+            "fails"
+        }
+        async fn publish(&self, record: &SignedPeerRecord) -> Result<()> {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let left = self.0.load(SeqCst);
+            if left > 0 {
+                self.0.store(left - 1, SeqCst);
+                return Err(Error::Closed);
+            }
+            self.1.lock().unwrap().push(record.verify(0)?.seq);
+            Ok(())
+        }
+        async fn lookup(&self, _: &PeerId) -> Result<Vec<SignedPeerRecord>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// However often a way fails, and whenever there's more to say: the last
+    /// that's said there is the latest, soon after it works, and only once.
+    #[tokio::test(start_paused = true)]
+    async fn what_fails_is_said_again() {
+        let id = Identity::generate();
+        let record = |seq| {
+            let record = PeerRecord {
+                peer: id.peer_id(),
+                seq,
+                expires_at: 1000,
+                name: None,
+                handle: None,
+                addresses: Vec::new(),
+            };
+            record.sign(&id)
+        };
+        for (fails, more) in (0..5).flat_map(|f| (0..60).map(move |m| (f, m))) {
+            let way = Arc::new(Fails(AtomicU64::new(fails), Default::default()));
+            let mut set = DiscoverySet::default();
+            set.add(way.clone());
+            let later = async {
+                tokio::time::sleep(Duration::from_millis(1500 * more)).await;
+                set.publish(|_| record(2), true).await
+            };
+            let both = async { tokio::join!(set.publish(|_| record(1), true), later) };
+            let longest = Duration::from_secs(200);
+            tokio::time::timeout(longest, both).await.unwrap();
+            let said = way.1.lock().unwrap().clone();
+            assert!(said == [2] || said == [1, 2], "{fails} {more}: {said:?}");
         }
     }
 

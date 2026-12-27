@@ -665,7 +665,7 @@ impl Shared {
         for a in at {
             node.add_advertised_address(a);
         }
-        tokio::spawn(async move { node.announce().await });
+        node.keep_announcing();
     }
 
     fn known(&self, id: TransferId) -> Option<(String, TransferSummary)> {
@@ -1139,7 +1139,7 @@ async fn attend(
     if manifest.can(Capability::Discover) {
         // It missed what was announced before.
         if let Some(node) = shared.node.get().cloned() {
-            tokio::spawn(async move { node.announce().await });
+            node.keep_announcing();
         }
     }
     // Asked next to listening to it, as it may not answer.

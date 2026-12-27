@@ -274,7 +274,7 @@ pub fn follow(pool: &RelayPool, node: &Node, was: &RelaySection, now: &RelaySect
                 unadvertise(&node, &norm_relay_key(&url));
             }
         }
-        node.announce().await;
+        node.keep_announcing();
     });
 }
 
@@ -586,7 +586,7 @@ impl RelayMethods {
             // With the relay's old key, maybe.
             unadvertise(node, &key);
             node.add_advertised_address(pool.address_via(&client));
-            node.announce().await;
+            node.keep_announcing();
         }
         Ok(json!({ "spec": normalized_spec, "url": url, "peer_id": pin }))
     }
@@ -614,7 +614,7 @@ impl RelayMethods {
         let used = self.pool.as_ref().is_some_and(|p| p.has_home(&url, None));
         if let Some(node) = self.node.get().filter(|_| !used) {
             unadvertise(node, &key);
-            node.announce().await;
+            node.keep_announcing();
         }
         Ok(json!({ "removed": removed }))
     }

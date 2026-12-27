@@ -10,8 +10,9 @@ use crate::{
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use fileshare_core::{Error, Result};
-use std::{sync::Arc, time::Duration};
+use std::{ops::Deref, sync::Arc, time::Duration};
 use tokio::{
+    runtime::Handle,
     sync::{mpsc, watch, Mutex},
     time::{sleep, timeout},
 };
@@ -29,8 +30,29 @@ use webrtc::{
 /// and back, 80 MB/s.
 const WINDOW: u32 = 4 << 20;
 
+/// Closed once nobody needs it, also if it's given up on before it's connected:
+/// otherwise it goes on by itself, and keeps its place at the TURN server.
+struct Open(Arc<dyn PeerConnection>);
+
+impl Deref for Open {
+    type Target = dyn PeerConnection;
+
+    fn deref(&self) -> &Self::Target {
+        &*self.0
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        let pc = self.0.clone();
+        if let Ok(runtime) = Handle::try_current() {
+            runtime.spawn(async move { pc.close().await });
+        }
+    }
+}
+
 struct Native {
-    pc: Arc<dyn PeerConnection>,
+    pc: Open,
     channel: Arc<dyn DataChannel>,
     gathered: watch::Receiver<bool>,
     found: Mutex<mpsc::UnboundedReceiver<Ice>>,
@@ -69,24 +91,19 @@ pub(crate) async fn make(config: &Config, servers: Vec<IceServer>) -> Result<Arc
         .build()
         .await
         .map_err(rtc_error)?;
-    let pc: Arc<dyn PeerConnection> = Arc::new(pc);
+    let pc = Open(Arc::new(pc));
     let agreed = RTCDataChannelInit {
         negotiated: Some(0),
         ..Default::default()
     };
-    match pc.create_data_channel(LABEL, Some(agreed)).await {
-        Ok(channel) => Ok(Arc::new(Native {
-            pc,
-            channel,
-            gathered,
-            found: Mutex::new(found),
-            stop,
-        })),
-        Err(e) => {
-            let _ = pc.close().await;
-            Err(rtc_error(e))
-        }
-    }
+    let channel = pc.create_data_channel(LABEL, Some(agreed)).await;
+    Ok(Arc::new(Native {
+        channel: channel.map_err(rtc_error)?,
+        pc,
+        gathered,
+        found: Mutex::new(found),
+        stop,
+    }))
 }
 
 impl Native {

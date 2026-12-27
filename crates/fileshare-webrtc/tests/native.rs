@@ -232,7 +232,19 @@ async fn ways_found_late_hold_up_nothing() {
     let late = signals.recv().await.unwrap().1["signal"]["candidate"].take();
     let late = late["ice"]["candidate"].as_str().unwrap();
     assert!(late.contains("192.0.2.7 4660 typ srflx"), "{late}");
+
+    // Nothing is left of an attempt that nobody waits for any more.
+    let host = offer.split(" typ host").next().unwrap();
+    let port: u16 = host.rsplit(' ').next().unwrap().parse().unwrap();
+    let free = || std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok();
+    assert!(!free());
     dial.abort();
+    let closed = async {
+        while !free() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), closed).await.unwrap();
     hub.abort();
 }
 
