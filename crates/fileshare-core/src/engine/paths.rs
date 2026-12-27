@@ -237,8 +237,6 @@ pub(super) struct Speed {
     received_heard: u64,
     /// What that was at some time since then, for how fast it is now.
     lately: Option<(Instant, u64)>,
-    /// When the latest request that was answered was made.
-    answered: Option<Instant>,
     /// Bytes that came in about the last [`AHEAD`] seconds, as of then.
     recent: Option<(f64, Instant)>,
 }
@@ -288,14 +286,6 @@ impl Speed {
         }
     }
 
-    /// Whether what was asked of the path at `asked` is still on its way,
-    /// however long it takes: pieces keep coming, and nothing asked for
-    /// later came first (a path answers in order).
-    pub fn is_coming(&self, now: Instant, asked: Instant, timeout: Duration) -> bool {
-        self.answered.is_none_or(|t| t <= asked)
-            && (self.heard).is_some_and(|t| t > asked && now.duration_since(t) < timeout)
-    }
-
     /// How fast it is, as far as that's known.
     pub fn rate(&self, now: Instant) -> Option<f64> {
         self.rate.or_else(|| self.so_far(now))
@@ -330,10 +320,9 @@ impl Speed {
         (took >= SAMPLE && bytes >= PIECE).then_some(bytes as f64 / took.as_secs_f64())
     }
 
-    /// A chunk asked for at `asked` is here.
-    pub fn arrived(&mut self, now: Instant, len: u64, asked: Option<Instant>) {
+    /// So much of what was asked for is here.
+    pub fn arrived(&mut self, now: Instant, len: u64) {
         self.hear(now);
-        self.answered = self.answered.max(asked);
         self.benched = None;
         self.recent = Some((self.recent(now) + len as f64, now));
         self.bytes += len;
@@ -424,16 +413,6 @@ impl Lane {
             && (!self.careful || self.queued as f64 <= self.recent / CAREFUL);
         self.chunks < PROBE || self.chunks < super::MIN_SERVE_QUEUE && ahead
     }
-}
-
-/// Whether one of these careful paths has room for more than a few chunks: a
-/// quarter of what's asked for ahead.
-pub(super) fn have_room(lanes: &[Lane]) -> bool {
-    lanes.iter().any(|l| {
-        let few = l.chunks <= super::MIN_SERVE_QUEUE * 3 / 4;
-        let little = l.queued as f64 <= l.recent / CAREFUL * 0.75;
-        l.chunks < PROBE || l.rate.is_none() || few && little && l.has_room(0)
-    })
 }
 
 /// How long this much takes at this many bytes per second.
@@ -633,7 +612,7 @@ mod tests {
         s.asked(Instant::now());
         for _ in 0..20 {
             tokio::time::advance(Duration::from_millis(250)).await;
-            s.arrived(Instant::now(), 25_000, None);
+            s.arrived(Instant::now(), 25_000);
         }
         let rate = s.rate.unwrap();
         assert!((95e3..105e3).contains(&rate), "{rate}");
@@ -644,25 +623,18 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn pieces_show_a_chunk_is_coming() {
-        let limit = Duration::from_secs(20);
         let received = Arc::<AtomicU64>::default();
         let mut s = Speed::new(received.clone());
-        let asked = Instant::now();
-        s.asked(asked);
+        s.asked(Instant::now());
         for _ in 0..30 {
             tokio::time::advance(Duration::from_secs(1)).await;
             received.fetch_add(6_000, Relaxed);
             s.look(Instant::now());
         }
         let now = Instant::now();
-        assert!(s.is_coming(now, asked, limit) && !s.is_silent(now, 256_000));
+        assert!(!s.is_silent(now, 256_000));
         let lane = |s: &Speed, chunks| Lane::new(1, s, now, chunks, 256_000).rate;
         assert_eq!((lane(&s, 1), lane(&s, 0)), (Some(6_000.0), None));
-
-        // What was asked for later came first: that request got lost.
-        let mut overtaken = s;
-        overtaken.arrived(now, 256_000, Some(asked + Duration::from_secs(1)));
-        assert!(!overtaken.is_coming(now, asked, limit));
 
         // Pings don't count.
         let mut s = Speed::new(received.clone());
@@ -672,7 +644,6 @@ mod tests {
             received.fetch_add(20, Relaxed);
             s.look(Instant::now());
         }
-        assert!(!s.is_coming(Instant::now(), now, limit));
         assert!(s.is_silent(Instant::now(), 256_000));
     }
 

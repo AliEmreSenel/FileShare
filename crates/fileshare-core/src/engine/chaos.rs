@@ -39,7 +39,7 @@ const MASK: &str = "mask";
 impl Mask {
     /// The same for the same chunk, so that it doesn't matter who's first.
     async fn turn(&self, piece: &Piece, data: &[u8]) -> Vec<u8> {
-        let nth = piece.index + u64::from(piece.file);
+        let nth = piece.index + piece.file;
         let takes = Duration::from_millis(self.0 * (nth % 4));
         tokio::time::sleep(takes).await;
         data.iter().map(|b| b ^ 7).collect()
@@ -76,10 +76,6 @@ impl Changer for Mask {
 /// How one of them is.
 #[derive(Clone, Copy, Debug)]
 struct How {
-    /// It sends in parts, of a few files each.
-    parts: bool,
-    /// It's an older version.
-    old: bool,
     /// So long takes each thing that's done on its disk at most, in milliseconds,
     /// whatever else goes on. If it's not slow at all, that's in threads.
     disk: u64,
@@ -97,8 +93,8 @@ struct Sent {
     taken: bool,
     /// Which of them aren't wanted.
     without: Vec<usize>,
-    /// How many were given up on.
-    lacks: u64,
+    /// Someone went on without those that couldn't be had.
+    lacks: bool,
     /// One of the two said no.
     no: bool,
 }
@@ -154,12 +150,11 @@ impl Screen {
         self.look(node);
         let what = |t: &TransferSummary| {
             let mut t = t.clone();
-            (t.as_of, t.paths, t.preparing) = (0, Vec::new(), None);
+            (t.as_of, t.paths, t.listing) = (0, Vec::new(), None);
             if moves {
-                (t.bytes_done, t.files, t.short) = (0, Vec::new(), None);
+                (t.bytes_done, t.files, t.counts.done) = (0, Vec::new(), 0);
                 // Told within half a second.
-                (t.stranger, t.checking_progress) = (false, None);
-                t.parts.iter_mut().for_each(|p| p.done = 0);
+                t.stranger = false;
             }
             format!("{t:#?}")
         };
@@ -221,12 +216,6 @@ async fn starts(d: (&Path, &Plug, [u8; 32]), disc: &MemDiscovery, how: How, dice
     modules.add(Arc::new(Mask(how.module)));
     let tweak = |c: &mut NodeConfig| {
         c.reconnect_max = Duration::from_secs(5);
-        if how.parts {
-            c.part_list = 250;
-        }
-        if how.old {
-            c.agent = OLD.into();
-        }
     };
     let node = start(d, disc, tweak, Arc::new(modules)).await;
     if how.disk > 0 {
@@ -246,12 +235,9 @@ impl World {
         let dir = tempfile::tempdir().unwrap();
         let (net, disc) = (Net::default(), MemDiscovery::default());
         let mut all = Vec::new();
-        let (parts, old) = (dice.roll(DEVICES), dice.roll(3 * DEVICES));
         let mut are = Vec::new();
         for n in 0..DEVICES {
             let how = How {
-                parts: n == parts,
-                old: n == old,
                 disk: [0, 0, 30, 3_000][dice.roll(4)],
                 module: [0, 20, 1_000][dice.roll(3)],
             };
@@ -364,7 +350,7 @@ impl World {
                 modules: modules.clone(),
                 taken: false,
                 without: Vec::new(),
-                lacks: 0,
+                lacks: false,
                 no: false,
             });
         }
@@ -376,16 +362,12 @@ impl World {
         }
     }
 
-    /// How many files its two devices say were given up on. Only in parts one
-    /// that's away isn't waited for.
-    fn look(&mut self, i: usize) {
+    /// Nothing is left out unless someone said so.
+    fn look(&self, i: usize) {
         let s = &self.sent[i];
-        let both = s.who.map(|n| self.node(n).transfer(&s.id));
-        let said = both.iter().flatten().map(|t| t.missing_count()).max();
-        let s = &mut self.sent[i];
-        s.lacks = s.lacks.max(said.unwrap_or_default());
-        let fine = s.lacks == 0 || s.no || self.are[s.who[0]].parts;
-        assert!(fine, "{} files of {} are given up on", s.lacks, s.id);
+        for t in s.who.iter().filter_map(|n| self.node(*n).transfer(&s.id)) {
+            assert!(t.counts.without == 0 || s.lacks, "{}: {:?}", s.id, t.counts);
+        }
     }
 
     /// Someone moves a file that's sent, or puts it back.
@@ -423,8 +405,8 @@ impl World {
             upload: limit,
             download: [None, limit][self.dice.roll(2)],
         };
-        let open = |t: &TransferSummary| !t.status.is_terminal();
-        match self.dice.roll(22) {
+        let open = |t: &TransferSummary| !t.status.is_final();
+        match self.dice.roll(23) {
             0..=3 if self.sent.len() < 7 => self.send().await,
             0..=6 => {
                 let asked = self.those(|_, _, t| t.status == Status::AwaitingDecision);
@@ -439,22 +421,22 @@ impl World {
                 ));
                 let t = self.node(to).transfer(&id).unwrap();
                 let mut how = AcceptOptions::default();
-                if t.parts.is_none() && t.files.len() > 1 && self.dice.roll(4) == 0 {
+                if t.files.len() > 1 && self.dice.roll(4) == 0 {
                     let not = self.dice.roll(t.files.len());
                     self.note(format!("but not to file {not}"));
                     self.sent[i].without = vec![not];
                     let some = (0..t.files.len()).filter(|n| *n != not);
-                    how.files = Some(some.map(|n| n as u32).collect());
+                    how.files = Some(some.map(|n| n as u64..n as u64 + 1).collect());
                 }
                 match no {
-                    true => self.node(to).reject(id, "no").unwrap(),
+                    true => self.node(to).reject(id).unwrap(),
                     false => self.node(to).accept(id, how).unwrap(),
                 }
                 self.sent[i].no |= no;
                 self.sent[i].taken = !no;
             }
             7 | 8 => {
-                let running = self.those(|_, _, t| open(t) && !t.paused_local);
+                let running = self.those(|_, _, t| open(t) && !t.is_paused());
                 if let Some((i, side)) = self.dice.one(running) {
                     let (id, n) = (self.sent[i].id, self.sent[i].who[side]);
                     let done = self.node(n).pause(id);
@@ -462,9 +444,7 @@ impl World {
                 }
             }
             9 | 10 => {
-                // With a reason it's what's away: then it would go on without.
-                let paused =
-                    self.those(|_, _, t| open(t) && t.paused_local && t.paused_reason.is_none());
+                let paused = self.those(|_, _, t| open(t) && t.is_paused());
                 if let Some((i, side)) = self.dice.one(paused) {
                     let (id, n) = (self.sent[i].id, self.sent[i].who[side]);
                     let done = self.node(n).resume(id);
@@ -475,7 +455,8 @@ impl World {
                 let running = self.those(|_, _, t| open(t));
                 if let Some((i, side)) = self.dice.one(running) {
                     let (id, n) = (self.sent[i].id, self.sent[i].who[side]);
-                    let done = self.node(n).cancel(id, "enough");
+                    let delete = self.dice.roll(2) == 0;
+                    let done = self.node(n).cancel(id, delete);
                     self.note(format!("{n} cancels {id}: {done:?}"));
                     self.sent[i].no |= done.is_ok();
                 }
@@ -503,10 +484,7 @@ impl World {
                         "{} tries {} again: {new:?}",
                         who[0], self.sent[i].id
                     ));
-                    if new.as_ref().is_ok_and(|new| *new == self.sent[i].id) {
-                        // It wasn't offered yet.
-                        self.sent[i].no = false;
-                    } else if let Ok(id) = new {
+                    if let Ok(id) = new {
                         self.sent.push(Sent {
                             id,
                             who,
@@ -514,7 +492,7 @@ impl World {
                             modules,
                             taken: false,
                             without: Vec::new(),
-                            lacks: 0,
+                            lacks: false,
                             no: false,
                         });
                     }
@@ -544,6 +522,16 @@ impl World {
                 self.node(any).set_peer_rate_limits(other, limits).unwrap();
             }
             19 | 20 => self.move_one(),
+            21 => {
+                let waits = |t: &TransferSummary| open(t) && t.waits_for(Reason::Files);
+                let waits = self.those(|_, _, t| waits(t));
+                if let Some((i, side)) = self.dice.one(waits) {
+                    let (id, n) = (self.sent[i].id, self.sent[i].who[side]);
+                    let done = self.node(n).finish_without(id);
+                    self.note(format!("{n} finishes {id} without some: {done:?}"));
+                    self.sent[i].lacks |= done.is_ok();
+                }
+            }
             _ => {
                 let metered = !self.node(any).is_metered();
                 self.note(format!("{any}'s network is metered: {metered}"));
@@ -566,7 +554,7 @@ impl World {
             self.all[n].up.speed.store(5_000_000, Relaxed);
             self.node(n).set_metered(false);
             for t in self.node(n).transfers() {
-                if !t.status.is_terminal() && t.paused_local && t.paused_reason.is_none() {
+                if !t.status.is_final() && t.is_paused() {
                     self.node(n).resume(t.id).unwrap();
                 }
             }
@@ -575,15 +563,21 @@ impl World {
         let limits = |n: usize| self.node(n).rate_limits().upload.unwrap_or(5_000_000);
         let limits: Vec<_> = (0..DEVICES).map(limits).collect();
         let sent = |w: &Self| Vec::from_iter(w.all.iter().map(|d| d.up.sent.load(Relaxed)));
-        let (before, mut limited) = (sent(self), true);
+        // Some was on its way when the limits were set.
+        let settle = Duration::from_secs(10);
+        let (mut before, mut limited) = (None, true);
         let (mut last, mut quiet, mut quietest) = (Vec::new(), since, Duration::ZERO);
         loop {
+            if since.elapsed() > settle && before.is_none() {
+                before = Some((Instant::now(), sent(self)));
+            }
             if limited && since.elapsed() > Duration::from_secs(60) {
                 limited = false;
                 self.no_limits();
-                for (n, (now, before)) in sent(self).iter().zip(&before).enumerate() {
-                    // Some was on its way before, and not all it says is files.
-                    let most = limits[n] * since.elapsed().as_secs() * 11 / 10 + 100_000;
+                let (from, before) = before.as_ref().unwrap();
+                for (n, (now, before)) in sent(self).iter().zip(before).enumerate() {
+                    // Not all it says is files.
+                    let most = limits[n] * from.elapsed().as_secs() * 11 / 10 + 100_000;
                     let sent = now - before;
                     assert!(sent < most, "{n} sent {sent} bytes, not {most}");
                 }
@@ -596,7 +590,7 @@ impl World {
                         let mut all = self.sent.iter_mut();
                         all.find(|s| s.id == t.id).unwrap().taken = true;
                     }
-                    if !t.status.is_terminal() {
+                    if !t.status.is_final() {
                         open.push(t);
                     }
                 }
@@ -608,10 +602,8 @@ impl World {
             if since.elapsed() > Duration::from_secs(3600) {
                 panic!("this never ends: {open:#?}");
             }
-            let so = |t: &TransferSummary| {
-                let preparing = t.preparing.as_ref().map(|p| p.bytes_done);
-                (t.bytes_done, t.status.clone(), preparing)
-            };
+            let so =
+                |t: &TransferSummary| (t.bytes_done, t.status.clone(), t.counts, t.waits.clone());
             let now = open.iter().map(so).collect();
             if now != last {
                 (last, quiet) = (now, Instant::now());
@@ -638,7 +630,7 @@ impl World {
                 }
             }
             for t in d.node.transfers() {
-                if !t.status.is_terminal() {
+                if !t.status.is_final() {
                     d.node.set_transfer_rate_limit(t.id, None).unwrap();
                 }
             }
@@ -672,11 +664,11 @@ impl World {
                     let counts = sent.entry(std::fs::read(f).unwrap()).or_default();
                     // What nobody wanted isn't there, whatever happened.
                     if s.taken && !s.without.contains(&nth) {
-                        counts[usize::from(s.no || s.lacks > 0)] += 1;
+                        counts[usize::from(s.no || s.lacks)] += 1;
                     }
                 }
-                let lacks = s.lacks as usize + s.without.len();
-                least += if s.no { 0 } else { s.files.len() - lacks };
+                let all = s.files.len() - s.without.len();
+                least += if s.no || s.lacks { 0 } else { all };
             }
             let all: usize = there.values().sum();
             assert!(all >= least, "{n}: {all} files, not {least}");

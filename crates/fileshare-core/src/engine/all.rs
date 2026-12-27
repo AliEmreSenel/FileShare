@@ -27,10 +27,6 @@ impl Transfers {
         }
     }
 
-    pub fn contains_key(&self, id: &TransferId) -> bool {
-        self.get(id).is_some()
-    }
-
     pub fn insert(&mut self, id: TransferId, t: Transfer) {
         let swarm = t.swarm.as_ref().filter(|_| !t.sends());
         if let Some(s) = swarm {

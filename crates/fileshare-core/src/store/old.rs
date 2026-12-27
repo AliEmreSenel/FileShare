@@ -167,3 +167,58 @@ pub(super) fn unsent(store: &FsStore) -> Vec<Record> {
     };
     all.filter_map(one).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As FileShare 0.2 saved them on the receiving side: one that's done but for a file that wasn't
+    /// wanted, where another had to get another name, and one that wasn't answered yet.
+    #[test]
+    fn what_was_saved_before_is_still_in_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        let old = [
+            (
+                "d336b8f3a1c786e2db245eec11a6786c",
+                include_bytes!("old/done.json").as_slice(),
+                include_bytes!("old/done.bin").as_slice(),
+            ),
+            (
+                "7361c757991cb6f3fb92cfe5f206b6b8",
+                include_bytes!("old/open.json"),
+                include_bytes!("old/open.bin"),
+            ),
+        ];
+        for (id, record, manifest) in old {
+            let at = dir.path().join("transfers").join(id);
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::write(at.join(RECORD), record).unwrap();
+            std::fs::write(at.join("manifest.bin"), manifest).unwrap();
+        }
+        // The second time they're as they are now.
+        for _ in 0..2 {
+            let mut all = store.load_all().unwrap();
+            all.sort_by_key(|rec| rec.deal.end() != Some(End::Complete));
+            let [done, open] = &all[..] else {
+                panic!("{all:?}")
+            };
+            assert_eq!(done.deal.end(), Some(End::Complete));
+            assert_eq!((done.note.as_deref(), done.files), (Some("hello"), 3));
+            assert_eq!(done.done, (2, 15));
+            let list = List::open(store.list(&done.id), true).unwrap();
+            let paths: Vec<_> = list
+                .some(0..3, 3)
+                .unwrap()
+                .into_iter()
+                .map(|of| of.entry.path)
+                .collect();
+            assert_eq!(paths, ["a.txt", "photos/one.txt", "photos/two.txt"]);
+            let got = store.load_got(&done.id).unwrap();
+            assert_eq!(got.names[&0].0, Path::new("/home/me/got/a (1).txt"));
+            assert!(got.placed.has(1) && got.choice.skip.has(2) && !got.names.contains_key(&1));
+            assert_eq!(open.deal.end(), Some(End::Cancelled));
+            assert!(open.why.as_ref().unwrap().contains("older version"));
+        }
+    }
+}

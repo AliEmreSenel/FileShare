@@ -247,6 +247,18 @@ impl Deal {
         })
     }
 
+    /// The same once more: whatever they gave up on before they heard this is worth another try.
+    pub fn again(&mut self) -> bool {
+        let can = self.end().is_none() && self.mine.n < u64::MAX;
+        self.mine.n += u64::from(can);
+        can
+    }
+
+    /// Whether what they found out after they had said `said` still counts.
+    pub fn counts(&self, said: u64) -> bool {
+        said >= self.theirs.n
+    }
+
     /// They said this, and that they have mine up to `heard`.
     pub fn hear(&mut self, said: Said, heard: u64) -> Answer {
         // I was set back to an older state (a backup): what I say now has to be newer than that.
@@ -369,6 +381,7 @@ mod proofs {
             0u8 => a.say(kani::any()),
             1 => a.wait(kani::any(), kani::any()),
             2 => a.want(kani::any()),
+            3 => a.again(),
             _ => {
                 let m = kani::any();
                 kani::assume(may_come(m, b));
@@ -498,6 +511,39 @@ mod proofs {
         if let Answer::Over(end) = b.gets(a.tells()) {
             a.over(Some(end));
         }
+    }
+
+    /// The sender couldn't read a file, and then it could again. Whatever else it said in between or
+    /// after that, and in whatever order that arrives: the receiver doesn't wait for that file.
+    #[kani::proof]
+    fn nobody_waits_for_what_is_back() {
+        let (mut s, mut r) = two();
+        kani::assume(s.end().is_none() && r.end().is_none());
+        // It says so with the number of what it had said when it looked.
+        let looked = s.mine.n;
+        if kani::any() {
+            step(&mut s, &r);
+        }
+        kani::assume(s.again());
+        kani::assume(s.mine.n < u64::MAX);
+        if kani::any() {
+            step(&mut s, &r);
+        }
+        let mut waits = false;
+        let not = |r: &Deal, waits: &mut bool| *waits = r.counts(looked);
+        let words = |r: &mut Deal, waits: &mut bool| {
+            let before = r.theirs.n;
+            r.gets(s.tells());
+            *waits &= r.theirs.n == before;
+        };
+        if kani::any() {
+            not(&r, &mut waits);
+            words(&mut r, &mut waits);
+        } else {
+            words(&mut r, &mut waits);
+            not(&r, &mut waits);
+        }
+        assert!(!waits);
     }
 
     /// Whatever someone sends who doesn't keep to the rules: mine only changes by what I do, and

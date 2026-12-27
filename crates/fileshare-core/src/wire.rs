@@ -77,6 +77,9 @@ pub enum Why {
 pub struct Not {
     pub files: Range<u64>,
     pub why: Why,
+    /// The number of what I said last when I looked. If they know something newer by now, those may
+    /// be there again.
+    pub said: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,10 +176,6 @@ pub enum Msg {
         files: u64,
         bytes: u64,
         new: Vec<Range<u64>>,
-    },
-    /// What couldn't be had may be there again: ask once more.
-    Again {
-        id: TransferId,
     },
     /// About passing on what several are sent. Between those `id` is the one they have in common,
     /// also in `GetCuts`, `Get` and what's answered.

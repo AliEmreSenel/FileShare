@@ -23,6 +23,8 @@ mod all;
 mod asked;
 pub mod change;
 #[cfg(all(test, target_os = "linux"))]
+mod chaos;
+#[cfg(all(test, target_os = "linux"))]
 mod disk;
 #[cfg(all(test, target_os = "linux"))]
 use disk::{Guard, Locked};
@@ -781,18 +783,10 @@ impl State {
     }
 
     /// Pieces came, and so many bytes of them.
-    fn arrived(
-        &self,
-        ctx: &SessCtx,
-        id: &TransferId,
-        mut which: impl Iterator<Item = u64>,
-        size: u64,
-    ) {
+    fn arrived(&self, ctx: &SessCtx, size: u64) {
         let session = self.sessions(&ctx.peer).iter().find(|s| s.id == ctx.sid);
-        if let Some((s, t)) = session.zip(self.transfers.get(id)) {
-            let asked = which.by_ref().filter_map(|at| t.inflight.get(&at));
-            let asked = asked.filter(|c| c.sess == ctx.sid).map(|c| c.at).max();
-            s.speed.lock().unwrap().arrived(Instant::now(), size, asked);
+        if let Some(s) = session {
+            s.speed.lock().unwrap().arrived(Instant::now(), size);
         }
     }
 
@@ -927,12 +921,6 @@ impl State {
         self.sessions.remove(&p);
         self.over.remove(&p);
         true
-    }
-
-    fn send_peer(&self, p: &PeerId, m: Msg) {
-        if let Some(s) = self.sessions(p).first() {
-            s.ctl.send(m);
-        }
     }
 }
 
@@ -1183,6 +1171,9 @@ impl Node {
         }
         for t in st.transfers.going_mut() {
             t.give.stop();
+            #[cfg(all(test, target_os = "linux"))]
+            disk::may_wait(|| t.close(&self.inner.store));
+            #[cfg(not(all(test, target_os = "linux")))]
             t.close(&self.inner.store);
         }
         // The clock may be put back before the next start.
@@ -1985,11 +1976,11 @@ impl Node {
 
     /// Ensure a session to `peer` exists (dialling all known addresses).
     pub async fn connect(&self, peer: PeerId) -> Result<()> {
-        if self.is_connected(&peer) {
-            return Ok(());
-        }
         if self.is_blocked(&peer) {
             return Err(Error::Auth("this device is blocked".into()));
+        }
+        if self.is_connected(&peer) {
+            return Ok(());
         }
         let ch = self.dial_peer(peer, self.addresses_of(peer), None).await?;
         self.register_session(ch);
@@ -2533,7 +2524,6 @@ impl Node {
                 bytes,
                 new,
             } => self.on_got(ctx, id, (files, bytes), new),
-            Msg::Again { id } => self.on_again(ctx, id),
             Msg::Shares { id, what } => self.on_shares(ctx, id, what),
         }
         Ok(())
@@ -2578,7 +2568,13 @@ impl Node {
         }
         st.greet(&ctx.peer, &ctx.ctl);
         self.share_with(&mut st, ctx);
+        let theirs = st.transfers.going().filter(|t| t.rec.peer == ctx.peer);
+        let theirs = Vec::from_iter(theirs.filter(|t| t.takes()).map(|t| t.rec.id));
         drop(st);
+        // They may have been started anew, and know nothing of what they couldn't read.
+        for id in theirs {
+            self.deals(&id, Transfer::tries_all);
+        }
         self.inner
             .signals
             .heard(ctx.peer, serde_json::Value::Null, 0);

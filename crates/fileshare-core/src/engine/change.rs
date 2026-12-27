@@ -583,7 +583,7 @@ impl Node {
     pub(super) fn on_packed(&self, ctx: &SessCtx, id: TransferId, packed: Packed) {
         let (at, len) = packed.at;
         let mut st = self.inner.st.lock().unwrap();
-        st.arrived(ctx, &id, [at].into_iter(), packed.data.len() as u64);
+        st.arrived(ctx, packed.data.len() as u64);
         let all = st.full();
         let t = st.transfers.get_mut(&id);
         let Some(t) = t.filter(|t| t.rec.peer == ctx.peer && t.takes()) else {

@@ -296,22 +296,6 @@ fn in_threads<T: Sync, R: Send>(n: usize, all: &[T], it: impl Fn(&T) -> R + Sync
     })
 }
 
-/// Do both: `one` waits for the disk while the `other` keeps a processor busy.
-pub fn meanwhile<A: Send, B>(
-    mut one: impl FnMut() -> A + Send,
-    other: impl FnOnce() -> B,
-) -> (A, B) {
-    let mut done = None;
-    let other = std::thread::scope(|s| {
-        if !cfg!(any(test, target_os = "wasi")) {
-            // If there's no thread to be had, it's done afterwards.
-            let _ = std::thread::Builder::new().spawn_scoped(s, || done = Some(one()));
-        }
-        other()
-    });
-    (done.unwrap_or_else(one), other)
-}
-
 /// Apply advisory metadata. Never sets setuid/setgid/sticky, never makes a
 /// file group/world-writable.
 pub fn apply_metadata(path: &Path, mode: Option<u32>, mtime: Option<i64>) {

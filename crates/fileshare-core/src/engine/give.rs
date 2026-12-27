@@ -136,12 +136,13 @@ impl Transfer {
         self.sends() && self.rec.peer == *peer && self.rec.listed
     }
 
-    /// These can be read after all.
+    /// This one can be read. If it's one of those that couldn't be, they're to ask again.
     fn reads(&mut self, file: u64) {
         let held = self.give.held.range(..=file).next_back();
         let held = held.filter(|(_, (to, ..))| file < *to);
         if let Some(from) = held.map(|(from, _)| *from) {
             self.give.held.remove(&from);
+            self.rec.deal.again();
         }
     }
 }
@@ -411,7 +412,7 @@ impl Node {
         (walk.anyway, walk.drives) = (rec.anyway, drives.clone());
         let mut list = List::new(self.inner.store.list(&rec.id))?;
         let mut given = Vec::new();
-        while let Some((entry, path)) = walk.next()? {
+        while let Some((entry, path)) = walk.next_file()? {
             if listing.stops.load(Ordering::Relaxed) || self.is_shut_down() {
                 return Err(stopped());
             }
@@ -582,14 +583,6 @@ impl Node {
         self.emit_progress(id, progress);
     }
 
-    /// Ask them to ask once more for what couldn't be had.
-    pub(super) fn again(&self, id: &TransferId) {
-        let st = self.inner.st.lock().unwrap();
-        if let Some(t) = st.transfers.get(id).filter(|t| t.is_open()) {
-            st.send_peer(&t.rec.peer, Msg::Again { id: *id });
-        }
-    }
-
     // ----- what goes out for it --------------------------------------------------
 
     /// What was asked for, and maybe more, as they go out.
@@ -613,9 +606,9 @@ impl Node {
                 .as_ref()
                 .filter(|_| t.is_moving() && t.sends_to(&peer))?;
             let files = list.some(of.files.clone(), usize::MAX).ok()?;
-            Some(t.sources(files))
+            Some((t.rec.deal.mine.n, t.sources(files)))
         });
-        let Some(sources) = sources.flatten() else {
+        let Some((said, sources)) = sources.flatten() else {
             return Default::default();
         };
         let (how, seen) = (self.inner.cfg.cut, Mutex::new(Vec::new()));
@@ -640,7 +633,7 @@ impl Node {
         let mut good = Vec::new();
         for (s, read) in sources.into_iter().zip(read) {
             match read {
-                None => note(&mut not, s.of.index..s.of.index + 1, Why::Left),
+                None => note(&mut not, s.of.index..s.of.index + 1, (Why::Left, said)),
                 Some(Ok(some)) => {
                     cuts.extend(some);
                     good.push(s.of.index);
@@ -648,7 +641,7 @@ impl Node {
                 Some(Err(e)) => bad.push((s, e)),
             }
         }
-        self.with(&id, |t| {
+        self.deals(&id, |t| {
             if !t.give.held.is_empty() {
                 good.iter().for_each(|f| t.reads(*f));
             }
@@ -656,36 +649,34 @@ impl Node {
                 t.give.seen.entry(file).or_insert(now);
             }
         });
-        for n in self.cannot(&id, bad) {
-            note(&mut not, n.files, n.why);
+        for (files, why) in self.cannot(&id, bad) {
+            note(&mut not, files, (why, said));
         }
         (cuts, not)
     }
 
     /// These can't be read right now. What to say of that.
-    fn cannot(&self, id: &TransferId, bad: Vec<(Source, io::Error)>) -> Vec<Not> {
+    fn cannot(&self, id: &TransferId, bad: Vec<(Source, io::Error)>) -> Vec<(Range<u64>, Why)> {
         if bad.is_empty() {
             return Vec::new();
         }
         let drives = self.with(id, |t| t.get.staging.drives.clone());
         let drives = drives.unwrap_or_default();
-        let mut all: Vec<(Not, Option<String>)> = Vec::new();
+        let mut all: Vec<(Range<u64>, Why, Option<String>)> = Vec::new();
         for (s, e) in bad {
             let index = s.of.index;
-            if all.iter().any(|(n, _)| n.files.contains(&index)) {
+            if all.iter().any(|(files, ..)| files.contains(&index)) {
                 continue;
             }
-            let path = &s.of.entry.path;
-            let top = path.split('/').next().unwrap_or(path);
             // If all that was picked isn't there, that needn't be found out for each.
             let whole = self.with(id, |t| {
+                let top = top(&s.of);
                 let files = t.list.as_ref()?.folder(top).ok()?;
                 Some((t.source_of(top)?, files))
             });
             let whole = whole.flatten().filter(|(_, files)| files.contains(&index));
             let (gone, at) = waiting(|| {
-                let away = |at: &PathBuf| drives.away(at).or((!at.exists()).then(|| at.clone()));
-                let whole = whole.and_then(|(root, files)| Some((away(&root)?, files)));
+                let whole = whole.and_then(|(root, files)| Some((away(&drives, &root)?, files)));
                 let own = s.at.as_ref().and_then(|at| drives.away(at));
                 (whole, own)
             });
@@ -713,11 +704,11 @@ impl Node {
                 }
                 _ => None,
             });
-            all.push((Not { files, why }, what));
+            all.push((files, why, what));
         }
-        let news = self.with(id, |t| {
+        self.with(id, |t| {
             let none = t.give.held.is_empty();
-            for (Not { files, why }, what) in &all {
+            for (files, why, what) in &all {
                 t.give
                     .held
                     .insert(files.start, (files.end, *why, what.clone()));
@@ -726,12 +717,10 @@ impl Node {
                 t.looked = 0;
                 t.look_later();
             }
-            none
         });
-        if news == Some(true) {
-            self.emit_update(id);
-        }
-        all.into_iter().map(|(not, _)| not).collect()
+        self.emit_update(id);
+        let said = all.into_iter().map(|(files, why, _)| (files, why));
+        said.collect()
     }
 
     /// The piece that was asked for, and maybe more with it.
@@ -763,6 +752,7 @@ impl Node {
             })
             .flatten()
         };
+        let said = self.with(&id, |t| t.rec.deal.mine.n).unwrap_or(0);
         let Some(source) = of(&first) else {
             without(vec![first], Vec::new());
             return out;
@@ -793,7 +783,7 @@ impl Node {
             match read {
                 None => {
                     lost.push(at);
-                    note(&mut left, s.of.index..s.of.index + 1, Why::Left);
+                    note(&mut left, s.of.index..s.of.index + 1, (Why::Left, said));
                 }
                 Some(Ok((some, seen))) => {
                     what.push(at);
@@ -808,8 +798,8 @@ impl Node {
                 }
             }
         }
-        for n in self.cannot(&id, bad) {
-            note(&mut left, n.files, n.why);
+        for (files, why) in self.cannot(&id, bad) {
+            note(&mut left, files, (why, said));
         }
         without(lost, left);
         if what.is_empty() {
@@ -844,7 +834,7 @@ impl Node {
             }
         };
         let wire = data.len() as u64;
-        self.with(&id, |t| {
+        self.deals(&id, |t| {
             for (at, len) in &what {
                 t.give.sent.insert(*at..*at + u64::from(*len));
             }
@@ -909,42 +899,58 @@ impl Node {
             let from = t.give.looked;
             let all = t.give.held.range(from..).chain(t.give.held.range(..from));
             let some = all.filter(|(_, (_, why, _))| *why != Why::Gone).take(LOOKS);
-            let some: Vec<Listed> = some.filter_map(|(f, _)| list.get(*f).ok()).collect();
+            let some = some.filter_map(|(f, (to, ..))| {
+                let of = list.get(*f).ok()?;
+                // All that was picked: is that there?
+                let whole = (to - f > 1).then(|| t.source_of(top(&of)));
+                Some((of, whole.flatten()))
+            });
+            let (some, whole): (Vec<_>, Vec<_>) = some.unzip();
             t.give.looked = some.last().map_or(0, |of| of.index + 1);
             (t.looking, t.look_at) = (true, None);
-            Some(t.sources(some))
+            let some = t.sources(some).into_iter().zip(whole);
+            Some((some.collect::<Vec<_>>(), t.get.staging.drives.clone()))
         });
-        let Some(some) = some.flatten() else { return };
-        let there = |s: &Source| s.at.as_ref().is_none_or(|at| open_source(s, at).is_ok());
-        let there = fsio::as_it_waits(&some, there);
-        let back = self.with(&id, |t| {
+        let Some((some, drives)) = some.flatten() else {
+            return;
+        };
+        let there = fsio::as_it_waits(&some, |(s, whole)| match (whole, &s.at) {
+            (Some(root), _) => away(&drives, root).is_none(),
+            (None, at) => at.as_ref().is_none_or(|at| open_source(s, at).is_ok()),
+        });
+        self.deals(&id, |t| {
             t.looking = false;
-            let mut any = false;
-            for (s, _) in some.iter().zip(there).filter(|(_, there)| *there) {
+            for ((s, _), _) in some.iter().zip(there).filter(|(_, there)| *there) {
                 t.reads(s.of.index);
-                any = true;
             }
             match t.give.held.is_empty() {
                 true => t.looked = 0,
                 false => t.look_later(),
             }
-            any
         });
-        if back == Some(true) {
-            self.again(&id);
-            self.emit_update(&id);
-        }
     }
 }
 
 /// Add these to the ones before, if they follow on them.
-fn note(all: &mut Vec<Not>, files: Range<u64>, why: Why) {
+fn note(all: &mut Vec<Not>, files: Range<u64>, (why, said): (Why, u64)) {
     match all.last_mut() {
         Some(last) if last.why == why && last.files.end == files.start => {
             last.files.end = files.end;
         }
-        _ => all.push(Not { files, why }),
+        _ => all.push(Not { files, why, said }),
     }
+}
+
+/// The file or folder that was picked.
+fn top(of: &Listed) -> &str {
+    let path = &of.entry.path;
+    path.split('/').next().unwrap_or(path)
+}
+
+/// What isn't there: this, or the drive that it's on.
+fn away(drives: &Drives, at: &Path) -> Option<PathBuf> {
+    let gone = || (!at.exists()).then(|| at.to_path_buf());
+    drives.away(at).or_else(gone)
 }
 
 /// Whether there's a file, or something in the folder.

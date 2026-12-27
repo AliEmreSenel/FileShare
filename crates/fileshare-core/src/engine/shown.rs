@@ -455,7 +455,7 @@ impl Node {
             counts: t.counts(),
             bytes_total: t.wanted().bytes,
             bytes_done: t.done().1,
-            dest_dir: Some(dest).filter(|_| !t.sends()),
+            dest_dir: (!t.sends()).then_some(dest),
             paths: st
                 .sessions(&rec.peer)
                 .iter()

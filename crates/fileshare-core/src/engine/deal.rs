@@ -8,7 +8,7 @@ use super::{
     give::Give,
     limits::Bucket,
     line::{Line, OnTheWay},
-    list::{Entry, List},
+    list::{Entry, List, Listed},
     ranges::Ranges,
     rules::{Answer, Deal, End, Said, Says, Waits, Wanted},
     shares::Swarm,
@@ -100,6 +100,10 @@ pub(super) struct Transfer {
     pub handed: u8,
     /// Sender: it's being sent once more.
     pub resent: bool,
+    /// Receiver: it was ended, and what's done of it is to be deleted.
+    pub unwanted: bool,
+    /// Receiver: it's to go on although the folder it's for isn't there any more.
+    pub anyway: bool,
     /// Others are sent the same.
     pub swarm: Option<Box<Swarm>>,
 }
@@ -145,6 +149,8 @@ impl Transfer {
             handing: false,
             handed: 0,
             resent: false,
+            unwanted: false,
+            anyway: false,
             swarm: None,
         }
     }
@@ -223,10 +229,12 @@ impl Transfer {
 
     /// Only what's shown of it is needed from here on.
     pub fn let_go(&mut self) {
-        let got = std::mem::take(&mut self.get.got);
-        self.get = Get::new(got, self.get.staging.clone());
+        let was = std::mem::take(&mut self.get);
+        self.get = Get::new(was.got, was.staging);
+        self.get.here = was.here;
         self.list = None;
-        self.give = Give::default();
+        let was = std::mem::take(&mut self.give);
+        self.give.acked = was.acked;
         self.regions = HashMap::new();
         self.inflight = OnTheWay::default();
         self.swarm = None;
@@ -414,8 +422,20 @@ impl Transfer {
     }
 
     /// Look at what's wrong with it, now or later the more often it was of no use.
+    /// Ask again for what couldn't be had.
+    pub fn tries_all(&mut self) {
+        self.get.unhold();
+        self.rec.deal.wait(Waits::FILES, false);
+    }
+
     pub fn look_later(&mut self) {
-        let gap = Duration::from_secs(2 << self.looked.min(5));
+        // To see if there's room again something is written: that's not done as often.
+        let most = if self.rec.deal.mine.waits.has(Waits::FULL) {
+            5
+        } else {
+            3
+        };
+        let gap = Duration::from_secs(2 << self.looked.min(most));
         self.looked += 1;
         self.look_at = Some(Instant::now() + gap);
     }
@@ -594,6 +614,9 @@ impl Node {
         };
         let before = t.rec.deal;
         let answer = t.rec.deal.hear(said, heard);
+        if t.rec.deal.theirs.n > before.theirs.n && t.takes() {
+            t.tries_all();
+        }
         t.stale |= t.rec.deal.heard != before.heard;
         let changed = t.rec.deal != before;
         match answer {
@@ -870,13 +893,8 @@ impl Node {
             t.look_now();
             if t.takes() {
                 // If its folder was deleted, it's made again.
-                if t.rec.deal.mine.waits.has(Waits::PLACE) {
-                    t.rec.there = false;
-                    t.get.staging.made.store(false, Ordering::SeqCst);
-                    t.get.staging.there.store(false, Ordering::SeqCst);
-                }
-                t.get.unhold();
-                t.rec.deal.wait(Waits::FILES, false);
+                t.anyway |= t.rec.deal.mine.waits.has(Waits::PLACE);
+                t.tries_all();
             }
         })?;
         self.inner.wake.notify_one();
@@ -900,30 +918,45 @@ impl Node {
                 return Err(Error::Other("This transfer is already over.".into()));
             }
             let there = if delete { t.placed_at() } else { Vec::new() };
-            let dest = t.rec.dest.clone().unwrap_or_default();
+            t.unwanted = delete;
             t.rec.why = None;
             t.rec.deal.say(Says::Stops);
             if t.sends() && t.rec.deal.theirs.n == 0 && !t.rec.listed {
                 // Nobody has heard of it.
                 t.rec.deal.over(None);
             }
-            Ok((dest, there))
+            Ok(there)
         });
-        let (dest, there) = there.ok_or_else(no_transfer)??;
-        if !there.is_empty() {
+        self.delete_placed(&id, there.ok_or_else(no_transfer)??);
+        Ok(())
+    }
+
+    /// Delete files that were received, unless they were changed since.
+    pub(super) fn delete_placed(&self, id: &TransferId, there: Vec<(Listed, PathBuf)>) {
+        let dest = self.with(id, |t| t.rec.dest.clone()).flatten();
+        if let Some(dest) = dest.filter(|_| !there.is_empty()) {
             self.apart(("delete", dest, there), |_, (_, dest, there)| {
-                for at in &there {
-                    let _ = std::fs::remove_file(at);
+                for (of, at) in &there {
+                    let is = std::fs::symlink_metadata(at).map(|m| walk::entry(String::new(), &m));
+                    // Some disks only know every other second.
+                    let near = |a: Option<i64>, b: Option<i64>| match (a, b) {
+                        (Some(a), Some(b)) => a.abs_diff(b) <= 2,
+                        _ => true,
+                    };
+                    let same =
+                        |is: Entry| is.size == of.entry.size && near(is.mtime, of.entry.mtime);
+                    if is.is_ok_and(same) {
+                        let _ = std::fs::remove_file(at);
+                    }
                 }
                 // Folders that nothing is in any more.
                 let within = |dir: &&Path| *dir != dest && dir.starts_with(&dest);
-                let dirs = there.iter().flat_map(|at| at.ancestors().skip(1));
+                let dirs = there.iter().flat_map(|(_, at)| at.ancestors().skip(1));
                 let mut dirs = Vec::from_iter(HashSet::<_>::from_iter(dirs.filter(within)));
                 dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
                 dirs.iter().for_each(|dir| _ = std::fs::remove_dir(dir));
             });
         }
-        Ok(())
     }
 
     /// Take one that's over off the list.
@@ -949,15 +982,13 @@ impl Node {
             t.look_now();
             if t.sends() {
                 t.without_held();
+                t.rec.deal.again();
             } else if let Some(list) = &t.list {
                 let _ = t.get.leave_held(list);
                 t.wants();
                 t.rec.deal.wait(Waits::FILES, false);
             }
         })?;
-        if self.with(&id, |t| t.sends() && t.rec.listed) == Some(true) {
-            self.again(&id);
-        }
         self.settle(&id);
         Ok(())
     }

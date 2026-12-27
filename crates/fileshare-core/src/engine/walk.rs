@@ -131,7 +131,7 @@ impl Walk {
     }
 
     /// The next one, and where it is.
-    pub fn next(&mut self) -> Result<Option<(Entry, PathBuf)>> {
+    pub fn next_file(&mut self) -> Result<Option<(Entry, PathBuf)>> {
         loop {
             let Some(folder) = self.open.last_mut() else {
                 let Some((rel, path)) = self.picked.next() else {
@@ -327,7 +327,7 @@ mod tests {
         let mut walk = Walk::new(&picked).unwrap();
         let mut list = List::new(at("list")).unwrap();
         let mut found = Vec::new();
-        while let Some((entry, path)) = walk.next().unwrap() {
+        while let Some((entry, path)) = walk.next_file().unwrap() {
             found.push((entry.path.clone(), path));
             list.push(entry).unwrap();
         }

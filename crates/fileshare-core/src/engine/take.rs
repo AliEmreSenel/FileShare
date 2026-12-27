@@ -123,13 +123,14 @@ impl Transfer {
     }
 
     /// Where the files are that have their place.
-    pub fn placed_at(&self) -> Vec<PathBuf> {
+    pub fn placed_at(&self) -> Vec<(Listed, PathBuf)> {
         let Some(list) = self.list.as_ref().filter(|_| !self.sends()) else {
             return Vec::new();
         };
         let files = self.get.got.placed.iter();
         let all = files.flat_map(|r| list.some(r, usize::MAX).unwrap_or_default());
-        all.filter_map(|of| self.place_of(&of)).collect()
+        all.filter_map(|of| self.place_of(&of).map(|at| (of, at)))
+            .collect()
     }
 
     pub fn place_of(&self, of: &Listed) -> Option<PathBuf> {
@@ -428,7 +429,7 @@ impl Transfer {
     fn not_these(&mut self, not: &[Not]) -> Result<Ranges> {
         let list = self.list.as_ref().ok_or_else(no_transfer)?;
         let mut gone = Ranges::default();
-        for Not { files, why } in not {
+        for Not { files, why, .. } in not {
             let files = files.start.min(list.files())..files.end.min(list.files());
             gone.insert(files.clone());
             match why {
@@ -438,6 +439,9 @@ impl Transfer {
         }
         if not.iter().any(|n| n.why == Why::Left) {
             self.wants();
+        }
+        if !not.iter().all(|n| self.rec.deal.counts(n.said)) {
+            self.get.unhold();
         }
         Ok(gone)
     }
@@ -639,17 +643,6 @@ impl Node {
         self.settle(&id);
         self.pump_peer(&ctx.peer);
     }
-
-    /// What couldn't be had may be there again.
-    pub(super) fn on_again(&self, ctx: &SessCtx, id: TransferId) {
-        self.deals(&id, |t| {
-            if t.rec.peer == ctx.peer && t.takes() {
-                t.get.unhold();
-                t.rec.deal.wait(Waits::FILES, false);
-            }
-        });
-        self.pump_peer(&ctx.peer);
-    }
 }
 
 // ----- what comes ----------------------------------------------------------------
@@ -695,8 +688,7 @@ impl Node {
         let came = {
             let mut st = self.inner.st.lock().unwrap();
             if unpacked.is_none() {
-                let size = data.len() as u64;
-                st.arrived(ctx, &id, what.iter().map(|w| w.0), size);
+                st.arrived(ctx, data.len() as u64);
             }
             let all = st.full();
             let t = st.transfers.get_mut(&id);
@@ -846,6 +838,8 @@ impl Transfer {
             match how {
                 Some(Ok(())) => {
                     if self.get.wrote(&w, list)?.is_none() {
+                        // Into what was closed or deleted meanwhile.
+                        self.get.not_written(at);
                         continue;
                     }
                     let bytes = at..at + u64::from(len);
@@ -915,7 +909,11 @@ impl Transfer {
             return self.get.hold(one, Why::Unsaved, Some(why), list);
         }
         if e.kind() == ErrorKind::NotFound {
-            // Someone deleted it, or its drive is away: that shows.
+            // Someone deleted it, or its drive is away: that shows, however many more fail until then.
+            let shows = self.looking || self.look_at.is_some();
+            if self.folder == Folder::Unknown && shows {
+                return Ok(());
+            }
             self.folder = Folder::Unknown;
             match self.looked {
                 0 => self.look_now(),
@@ -995,7 +993,7 @@ type Moved = (Move, io::Result<bool>);
 
 impl Transfer {
     /// What to make safe now. Nothing if that's being done.
-    fn to_keep(&mut self, all: bool, every: u64) -> Option<Vec<Unsafe>> {
+    fn starts_keeping(&mut self, all: bool, every: u64) -> Option<Vec<Unsafe>> {
         let dir = self.staging_dir()?;
         if !self.keeps() {
             return None;
@@ -1019,6 +1017,13 @@ impl Transfer {
         self.keeps() && (self.finishes() || self.get.open.values().any(long))
     }
 
+    /// Nothing of it is open while it waits: its drive can be taken out.
+    fn rests(&mut self) {
+        if !self.is_moving() && !self.keeping {
+            self.get.open.values_mut().for_each(get::Open::close);
+        }
+    }
+
     fn kept(&mut self, all: Vec<Kept>) -> Result<Secured> {
         let list = self.list.as_ref().ok_or_else(no_transfer)?;
         let mut secured = self.get.kept(all, list)?;
@@ -1036,12 +1041,13 @@ impl Node {
         self.apart(("keep", id, all), |node, (_, id, all)| {
             let every = node.inner.cfg.flush_every;
             let some = node.with(&id, |t| {
-                let some = t.to_keep(all, every)?;
+                let some = t.starts_keeping(all, every)?;
                 // What's noted is about files that have to be known then.
                 let list = t.list.as_ref().filter(|_| !t.rec.listed);
                 Some((some, list.map(|l| l.path().to_path_buf())))
             });
             let Some((some, list)) = some.flatten() else {
+                node.with(&id, Transfer::rests);
                 return;
             };
             let kept = {
@@ -1063,6 +1069,10 @@ impl Node {
 
     fn kept(&self, id: TransferId, kept: Result<Vec<Kept>, String>) {
         let secured = self.deals(&id, |t| {
+            if !t.is_open() {
+                t.keeping = false;
+                return Vec::new();
+            }
             let done = match kept {
                 Ok(kept) => t.kept(kept),
                 Err(e) => Err(Error::Other(e)),
@@ -1089,12 +1099,7 @@ impl Node {
 
     /// What else there was to do may have waited for that.
     fn is_kept(&self, id: &TransferId) {
-        // Its drive can be taken out.
-        self.with(id, |t| {
-            if !t.is_moving() {
-                t.get.open.values_mut().for_each(get::Open::close);
-            }
-        });
+        self.with(id, Transfer::rests);
         self.settle(id);
         self.pump_of(id);
     }
@@ -1247,7 +1252,7 @@ impl Node {
 
     fn moved(&self, id: TransferId, moved: Vec<Moved>, mut failed: Vec<(u64, io::Error)>) {
         let mut done = Vec::new();
-        self.deals(&id, |t| {
+        let ended = self.deals(&id, |t| {
             t.keeping = false;
             for (Move { of, to, .. }, how) in moved {
                 let at = to.path().to_path_buf();
@@ -1255,7 +1260,7 @@ impl Node {
                     Ok(true) => {
                         let other = t.place_of(&of).is_none_or(|usual| usual != at);
                         t.get.placed(of.index, other.then(|| at.clone()));
-                        done.push((of.index, at));
+                        done.push((of, at));
                     }
                     how => {
                         // At the end of FileShare it may be there: that's looked at then.
@@ -1275,9 +1280,20 @@ impl Node {
                 }
             }
             t.stale = true;
+            (!t.is_open()).then_some(t.unwanted)
         });
-        for (index, path) in done {
-            self.emit(Event::FileCompleted { id, index, path });
+        // It was ended meanwhile.
+        match ended.flatten() {
+            Some(true) => self.delete_placed(&id, done),
+            ended => {
+                for (of, path) in done {
+                    let index = of.index;
+                    self.emit(Event::FileCompleted { id, index, path });
+                }
+                if ended.is_some() {
+                    self.emit_update(&id);
+                }
+            }
         }
         self.is_kept(&id);
     }
@@ -1352,7 +1368,7 @@ impl Node {
             let look = Look {
                 staging: t.staging_dir()?,
                 dest: t.rec.dest.clone()?,
-                there: t.rec.there || t.rec.staged,
+                there: (t.rec.there || t.rec.staged) && !t.anyway,
                 moving: t.get.got.moving.clone(),
                 tries: waits.has(Waits::FULL) || waits.has(Waits::PLACE),
             };
@@ -1363,11 +1379,21 @@ impl Node {
             return;
         };
         self.apart(("look", id, look), move |node, (_, id, look)| {
+            let mut away = drives.away(&look.dest);
+            // Its user goes on without the drive, if it can be saved there nevertheless: it may not be
+            // one any more. All that's on it is only forgotten then.
+            let without = !look.there && away.is_some() && look.dest.exists();
+            if without && tries(&look.dest).is_ok() {
+                drives.forget(&look.dest);
+                node.forget_drive(&look.dest);
+                away = None;
+            }
             let found = Found::at(&drives, &look.staging, &look.moving);
-            let away = drives.away(&look.dest);
             let tried = match look.tries && found.within {
                 true => tries(&look.dest),
-                false if look.there && !found.within => Err(ErrorKind::NotFound.into()),
+                false if away.is_some() || look.there && !found.within => {
+                    Err(ErrorKind::NotFound.into())
+                }
                 false => Ok(()),
             };
             node.then(("looked", id, found, tried, away), |node, all| {
@@ -1395,14 +1421,21 @@ impl Node {
             match t.is_there(found) {
                 Ok(there) => {
                     done = there;
+                    if std::mem::take(&mut t.anyway) {
+                        t.rec.there = false;
+                        t.get.staging.there.store(false, Ordering::SeqCst);
+                    }
                     t.folder = Folder::There;
+                    t.rec.drives = t.get.staging.drives.waited();
                     let waits = [Waits::FULL, Waits::PLACE, Waits::MODULE];
                     waits.iter().for_each(|w| _ = t.rec.deal.wait(*w, false));
                 }
                 Err(e) => t.lost_track(e),
             }
         });
-        for (index, path) in done {
+        for (of, path) in done {
+            fsio::apply_metadata(&path, of.entry.mode, of.entry.mtime);
+            let index = of.index;
             self.emit(Event::FileCompleted { id, index, path });
         }
         self.settle(&id);
@@ -1412,7 +1445,7 @@ impl Node {
 
 impl Transfer {
     /// Take over what was found, and forget what wasn't. What's in its place by now comes back.
-    fn is_there(&mut self, found: Found) -> Result<Vec<(u64, PathBuf)>> {
+    fn is_there(&mut self, found: Found) -> Result<Vec<(Listed, PathBuf)>> {
         let list = self.list.as_ref().ok_or_else(no_transfer)?;
         let mut done = Vec::new();
         for (of, least) in self.get.begun(list)? {
@@ -1423,7 +1456,6 @@ impl Transfer {
             } else if found.placed.contains(&of.index) {
                 let at = self.get.got.moving.get(&of.index).map(|at| at.0.clone());
                 let at = at.unwrap_or_default();
-                fsio::apply_metadata(&at, of.entry.mode, of.entry.mtime);
                 done.push((of, at));
             } else {
                 let one = of.index..of.index + 1;
@@ -1435,15 +1467,13 @@ impl Transfer {
             // It's made again.
             self.get.staging.made.store(false, Ordering::SeqCst);
         }
-        let mut out = Vec::new();
-        for (of, at) in done {
-            let other = self.place_of(&of).is_none_or(|usual| usual != at);
+        for (of, at) in &done {
+            let other = self.place_of(of).is_none_or(|usual| usual != *at);
             self.get.placed(of.index, other.then(|| at.clone()));
-            out.push((of.index, at));
         }
         self.get.changed = true;
         self.stale = true;
-        Ok(out)
+        Ok(done)
     }
 
     /// Why nothing more comes.

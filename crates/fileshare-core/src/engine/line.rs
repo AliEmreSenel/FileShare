@@ -473,12 +473,17 @@ mod tests {
         discovery::MemDiscovery,
         engine::{
             disk::{self, Hangs},
-            AcceptOptions, NodeBuilder, NodeConfig, SendOptions, SessCtx, Status,
+            AcceptOptions, NodeBuilder, NodeConfig, Reason, SendOptions, SessCtx, Status, Wait,
         },
+        store::RateLimits,
         transport::MemNetwork,
         Identity,
     };
-    use std::{path::Path, sync::Arc, time::Duration};
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+        time::Duration,
+    };
 
     /// Ann and Bob, in two folders.
     async fn two(dir: &Path, tick: Duration) -> [Node; 2] {
@@ -537,6 +542,66 @@ mod tests {
         };
         let waited = tokio::time::timeout(Duration::from_secs(15), it).await;
         waited.is_ok()
+    }
+
+    /// What's received on a drive waits for it, however often its user says to go on, and then goes
+    /// on from there. But they can go on without it, if what's in its place now will do.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drive_that_is_away_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |path: &str| dir.path().canonicalize().unwrap().join(path);
+        let [ann, bob] = two(&at("both"), Duration::from_millis(20)).await;
+        std::fs::create_dir_all(at("usb/got")).unwrap();
+        std::fs::write(at("usb.drive"), "").unwrap();
+        let limit = Some(500_000);
+        for (n, without) in [false, true].into_iter().enumerate() {
+            let what = at(&format!("src/{n}"));
+            ann.set_peer_rate_limits(
+                bob.peer_id(),
+                RateLimits {
+                    upload: limit,
+                    download: None,
+                },
+            )
+            .unwrap();
+            let id = send(&ann, &bob, &what, &at("usb/got")).await;
+            let done = || bob.transfer(&id).unwrap().bytes_done;
+            assert!(happens(|| done() > 300_000).await);
+            bob.pause(id).unwrap();
+            // It can be taken out once nothing on it is open any more.
+            let used = || {
+                let all = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
+                let mut all = all.filter_map(|fd| std::fs::read_link(fd.path()).ok());
+                all.any(|open| open.starts_with(at("usb")))
+            };
+            let busy = || bob.with(&id, |t| t.keeping || t.line.count() > 0) == Some(true);
+            assert!(happens(|| !busy() && !used()).await);
+            let had = done();
+            std::fs::rename(at("usb"), at("away")).unwrap();
+            let waits = || bob.transfer(&id).unwrap().waits_for(Reason::Place);
+            for _ in 0..3 {
+                bob.resume(id).unwrap();
+                assert!(happens(waits).await, "{had} {:?}", bob.transfer(&id));
+                assert_eq!(done(), had);
+            }
+            let why = bob.transfer(&id).unwrap().waits;
+            let named = |w: &Wait| w.text.contains(at("usb").to_str().unwrap());
+            assert!(why.iter().any(named), "{why:?}");
+            ann.set_peer_rate_limits(bob.peer_id(), RateLimits::default())
+                .unwrap();
+            if without {
+                std::fs::create_dir_all(at("usb/got")).unwrap();
+            } else {
+                std::fs::rename(at("away"), at("usb")).unwrap();
+            }
+            // Nobody has to say that it's back.
+            if without {
+                bob.resume(id).unwrap();
+            }
+            until(&bob, id, |s| *s == Status::Completed).await;
+            let same = |at: PathBuf| std::fs::read(at).unwrap() == std::fs::read(&what).unwrap();
+            assert!(same(at(&format!("usb/got/{n}"))));
+        }
     }
 
     /// A disk that hangs, there or here, holds up only what goes to it or comes
@@ -767,6 +832,7 @@ mod tests {
         let from = dir.path().join("small");
         let (id, ctx, _hangs) = small_ones(&ann, &bob, &from).await;
         let held = |t: &mut Transfer| (t.line.unpacked.len() as u64) << 20;
+        let mut most = 0;
         for at in 1..40 {
             let packed = Packed {
                 at: (at, 1),
@@ -777,8 +843,9 @@ mod tests {
             bob.on_packed(&ctx, id, packed);
             let held = bob.with(&id, held).unwrap();
             assert!(held <= MOST + (1 << 20), "{held}");
+            most = most.max(held);
         }
-        assert!(bob.with(&id, held) > Some(1 << 20));
+        assert!(most > 1 << 20);
     }
 
     /// A limit counts that's set while what's sent is looked for. But what was cancelled then

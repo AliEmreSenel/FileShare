@@ -160,7 +160,9 @@ fn they_wait(t: &TransferSummary, reason: Reason) -> bool {
 }
 
 fn one(file: u64) -> Ranges {
-    [file..file + 1].into_iter().collect()
+    let mut one = Ranges::default();
+    one.insert(file..file + 1);
+    one
 }
 
 /// Offer `src` from `a` to `b` and wait until `b` has it to decide on.
