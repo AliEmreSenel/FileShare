@@ -1,13 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   apart, OFFLINE,
-  hashingPct, hashingText,
   formatBytes,
   formatEta,
   formatSpeed,
-  getStatusInfo,
   splitSasWords,
-  baseName, transferStatus, formatLimit, plain, describeFiles, missingCount } from './format';
+  baseName, transferStatus, formatLimit, plain, describeFiles } from './format';
 import type { TransferSummary } from './types';
 
 describe('format helpers', () => {
@@ -43,101 +41,78 @@ describe('format helpers', () => {
     ]);
   });
 
-
-
-  it('maps transfer statuses including pause flags', () => {
-    expect(getStatusInfo('AwaitingDecision', false, false)).toMatchObject({
-      label: 'Needs approval',
-      isTerminal: false,
-    });
-    expect(getStatusInfo('Active', true, false)).toMatchObject({
-      label: 'Paused',
-      isPaused: true,
-    });
-    expect(getStatusInfo('Active', false, true)).toMatchObject({
-      label: 'Paused by peer',
-      isPaused: true,
-    });
-    expect(getStatusInfo({ Failed: { reason: 'disk full' } }, false, false)).toMatchObject({
-      label: 'Failed',
-      isTerminal: true,
-      reason: 'disk full',
-    });
-  });
 });
 
 describe('transferStatus', () => {
+  const path = { transport: 'quic' } as TransferSummary['paths'][0];
   const base = {
-    id: 'x', role: 'Receiver', peer: 'p', peer_name: null, peer_fingerprint: 'f', peer_verified: true, sas: '',
-    status: 'Active', paused_local: false, paused_remote: false, message: null, files: [], bytes_total: 10,
-    bytes_done: 1, dest_dir: null, paths: [], created_at: 0,
+    id: 'x', role: 'Receiver', peer: 'p', peer_name: 'Ada', peer_fingerprint: 'f', status: { state: 'active' }, files: [],
+    counts: { files: 1, done: 0, without: 0 }, bytes_total: 10, bytes_done: 1, paths: [path],
   } as unknown as TransferSummary;
+  const ada = apart('Ada');
 
-  it('says why a transfer paused itself', () => {
-    const s = transferStatus({ ...base, paused_local: true, paused_reason: 'Not enough free space in /data' });
-    expect(s).toMatchObject({ label: 'Paused', tone: 'danger', isPaused: true, reason: 'Not enough free space in /data' });
+  it('says how it ended', () => {
+    const ends = (status: TransferSummary['status'], o: Partial<TransferSummary> = {}) => {
+      const { label, tone, reason, isTerminal } = transferStatus({ ...base, ...o, status });
+      expect(isTerminal).toBe(true);
+      return [label, tone, reason];
+    };
+    expect(ends({ state: 'completed' })).toEqual(['Completed', 'success', undefined]);
+    expect(ends({ state: 'rejected', reason: '' })).toEqual(['Declined', 'neutral', undefined]);
+    expect(ends({ state: 'rejected', reason: '' }, { role: 'Sender' })).toEqual([`Declined by ${ada}`, 'danger', undefined]);
+    expect(ends({ state: 'cancelled', by_local: true, reason: '' })).toEqual(['Cancelled', 'neutral', undefined]);
+    expect(ends({ state: 'cancelled', by_local: false, reason: '' }, { peer_name: null })).toEqual(['Cancelled by the other side', 'neutral', undefined]);
+    // Nobody wanted that.
+    expect(ends({ state: 'cancelled', by_local: true, reason: 'Error: gone' })).toEqual(['Stopped', 'danger', 'gone']);
   });
 
-  it('shows a metered hold as waiting for Wi-Fi, but a user pause wins', () => {
-    expect(transferStatus({ ...base, waiting_for_unmetered: true })).toMatchObject({ label: 'Waiting for Wi-Fi', isPaused: true });
-    expect(transferStatus({ ...base, waiting_for_unmetered: true, paused_local: true })).toMatchObject({ label: 'Paused' });
+  it('says why it waits, and for whom', () => {
+    const reasons = ['paused', 'metered', 'place', 'full', 'files', 'module'] as const;
+    const label = (mine: boolean, role: TransferSummary['role'], peer_name: string | null = 'Ada') =>
+      reasons.map((reason) => {
+        const s = transferStatus({ ...base, role, peer_name, waits: [{ mine, reason, text: 'Why.' }] });
+        expect(s).toMatchObject({ isPaused: true, isTerminal: false, tone: ['paused', 'metered'].includes(reason) ? 'warning' : 'danger' });
+        if (s.tone === 'danger') expect(s.reason).toBe('Why.');
+        return s.label;
+      });
+    const mine = label(true, 'Receiver');
+    expect(mine).toEqual(['Paused', 'Waiting for Wi-Fi', "Can't be saved right now", 'Not enough space', 'Some files are missing', 'Needs a module']);
+    expect(label(true, 'Sender')[4]).toBe("Can't read some files");
+    expect(label(false, 'Sender')).toEqual([
+      `Paused by ${ada}`, `${ada} is waiting for Wi-Fi`, `${ada} can't save it right now`, `${ada} doesn't have enough space`,
+      `${ada} is missing some files`, `${ada} needs a module`,
+    ]);
+    expect(label(false, 'Receiver', null)[4]).toBe("The other side can't read some files");
+    // The first is what to do something about.
+    const both = [{ mine: true, reason: 'full', text: '' }, { mine: false, reason: 'paused', text: '' }] as TransferSummary['waits'];
+    expect(transferStatus({ ...base, waits: both }).label).toBe('Not enough space');
+    // An offer is to be answered, whatever they do meanwhile.
+    expect(transferStatus({ ...base, waits: both, status: { state: 'awaiting_decision' } }).label).toBe('Waiting for your answer');
   });
 
-  it('says why the other device paused', () => {
-    const named = { ...base, peer_name: 'Ada', paused_remote: true };
-    expect(transferStatus({ ...named, remote_pause: 'metered' })).toMatchObject({ label: `${apart('Ada')} is waiting for Wi-Fi`, isPaused: true });
-    expect(transferStatus({ ...named, remote_pause: 'cant_save' })).toMatchObject({ tone: 'danger', isPaused: true });
-    expect(transferStatus({ ...base, paused_remote: true, remote_pause: 'user' }).label).toBe('Paused by the other device');
-    expect(transferStatus({ ...named, remote_pause: 'failed' })).toMatchObject({ label: `Failed on ${apart('Ada')}`, tone: 'danger', isPaused: true });
-    // Older peers don't say why.
-    expect(transferStatus({ ...named }).label).toBe('Paused by peer');
+  it('says how many files were found so far', () => {
+    const t = { ...base, status: { state: 'offered' }, role: 'Sender', bytes_total: 2048 } as TransferSummary;
+    const found = (files: number) => transferStatus({ ...t, listing: { files, done: 0, without: 0 } });
+    expect(found(0)).toMatchObject({ label: 'Preparing', reason: 'Looking for the files' });
+    expect(found(1200).reason).toBe(`Looking for the files: ${(1200).toLocaleString()} so far, 2.00 KB`);
+    expect(transferStatus(t).label).toBe('Waiting for an answer');
   });
 
-  it('shows hashing before an offer, with progress', () => {
-    const t = { ...base, status: 'Offered', role: 'Sender',
-      preparing: { bytes_done: 512, bytes_total: 2048, files_done: 1, files_total: 3, current: 'b.mov' } } as TransferSummary;
-    const s = transferStatus(t);
-    expect(s.label).toBe('Preparing');
-    expect(s.reason).toContain('25% of 2.00 KB · file 2 of 3: b.mov');
-    // Unless it waits for one that isn't there.
-    const waits = transferStatus({ ...t, paused_local: true, paused_reason: 'In /x, b.mov was moved.' });
-    expect(waits).toMatchObject({ label: 'Paused', isPaused: true, reason: 'In /x, b.mov was moved.' });
-    // It isn't known yet what there is, or all of it is empty.
-    const none = { bytes_done: 0, bytes_total: 0, files_done: 0, files_total: 1, current: null };
-    expect(hashingPct(none)).toBe(0);
-    expect(hashingText(none)).toBe('looking for the files');
-    expect(hashingPct({ ...none, files_done: 1 })).toBe(100);
-  });
-
-  it('shows how far the check after a restart has got', () => {
-    const s = transferStatus({ ...base, checking: true,
-      checking_progress: { bytes_done: 1, bytes_total: 4, files_done: 0, files_total: 1, current: 'a.bin' } });
-    expect(s.label).toBe('Checking saved data');
-    expect(s.reason).toContain('25%');
-  });
-
-  it('says that they are away, and that a pause is one', () => {
-    const path = { transport: 'quic' } as unknown as TransferSummary['paths'][0];
+  it('says that they are away', () => {
     expect(transferStatus({ ...base, paths: [] }).label).toBe(OFFLINE);
-    expect(transferStatus({ ...base, paths: [path] }).label).not.toBe(OFFLINE);
-    expect(transferStatus({ ...base, paths: [], peer_fingerprint: 'mail://a' }).label).not.toBe(OFFLINE);
-    expect(transferStatus({ ...base, paths: [], paused_local: true }).isPaused).toBe(true);
-    expect(transferStatus({ ...base, status: 'Offered', paused_local: true }).isPaused).toBe(true);
+    expect(transferStatus(base).label).toBe('Active');
+    expect(transferStatus({ ...base, paths: [], peer_fingerprint: 'mail://a' }).label).toBe('Active');
+    expect(transferStatus({ ...base, paths: [], shared: { id: 's', others: 3, here: 1 } }).label).toBe('Active');
   });
 
-  it('keeps finished states as they are', () => {
-    expect(transferStatus({ ...base, status: 'Completed', waiting_for_unmetered: true }).label).toBe('Completed');
-  });
-
-  it('counts all files of a transfer, not only those it is at', () => {
+  it('counts all files of a transfer, not only the first', () => {
     const trip = apart('trip');
-    const files = ['trip/a.jpg', 'trip/b.jpg'].map((path, index) => ({ path, index }));
-    const t = { ...base, files } as TransferSummary;
-    expect(describeFiles(t)).toBe(`${trip} (2 files)`);
-    expect(describeFiles({ ...t, files: t.files.slice(1) })).toBe(trip);
-    const parts = { files: 10_000_000, done: 5, failed: 2, gone: 1, which: [] };
-    expect(describeFiles({ ...t, files: t.files.slice(1), parts })).toBe(`${trip} (${(10_000_000).toLocaleString()} files)`);
-    expect([missingCount(t), missingCount({ ...t, parts })]).toEqual([0, 3]);
+    const t = (n: number, ...paths: string[]) => ({ ...base, counts: { files: n, done: 0, without: 0 }, files: paths.map((path) => ({ path })) }) as TransferSummary;
+    expect(describeFiles(t(1, 'trip/a.jpg'))).toBe(trip);
+    expect(describeFiles(t(2, 'trip/a.jpg', 'trip/b.jpg'))).toBe(`${trip} (2 files)`);
+    expect(describeFiles(t(10_000_000, 'trip/a.jpg'))).toBe(`${trip} (${(10_000_000).toLocaleString()} files)`);
+    expect(describeFiles(t(3, 'trip/a.jpg', 'b', 'c'))).toBe(`${trip} and 2 more`);
+    expect(describeFiles(t(300, 'trip/a.jpg', 'b', 'c'))).toBe('300 files');
   });
 
   it('formats limits', () => {

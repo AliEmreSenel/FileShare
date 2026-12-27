@@ -3,18 +3,41 @@
 import type { Group, Module, ModuleAction, ModulePerson } from '../lib/types';
 
 const now = Math.floor(Date.now() / 1000);
+const link = { transport: 'quic', remote: '192.168.1.20:41234', relayed: false };
 const file = (index: number, path: string, size: number, done = 0) => ({
-  index, path, size, root: '', mime: null, accepted: true, bytes_done: done,
-  destination: null, complete: done >= size,
+  index, path, size, bytes_done: done, destination: done >= size ? `/Users/ali/Documents/${path}` : null, complete: done >= size, priority: 'normal',
 });
-const transfer = (o: Record<string, unknown>) => ({
+type File = ReturnType<typeof file> & { failed?: string };
+const transfer = ({ files = [], ...o }: { files?: File[] } & Record<string, unknown>) => ({
   id: 'a'.repeat(32), role: 'Receiver', peer: 'p1', peer_name: 'Maya', peer_fingerprint: 'k3j2h1',
-  peer_verified: false, sas: 'apple-river-stone-maple', status: 'Active', paused_local: false,
-  paused_remote: false, message: null, files: [], bytes_total: 0, bytes_done: 0, dest_dir: null,
-  paths: [], created_at: now, ...o,
+  peer_verified: false, sas: 'apple-river-stone-maple', status: { state: 'active' }, message: null, files,
+  counts: { files: files.length, done: files.filter((f) => f.complete).length, without: files.filter((f) => f.failed).length },
+  bytes_total: files.reduce((n, f) => n + f.size, 0), bytes_done: files.reduce((n, f) => n + f.bytes_done, 0), dest_dir: null,
+  paths: [link], created_at: now, ...o,
 });
 
-const link = { transport: 'quic', remote: '192.168.1.20:41234', relayed: false };
+/** As the engine does it, but for what's only a number here: a folder with a lot in it. */
+function browse(t: ReturnType<typeof transfer>, folder: string, from: number, most: number) {
+  if (t.counts.files > t.files.length) {
+    const [names, each] = folder ? [[], 1] : [['Documents', 'Music', 'Photos 2019 to 2026'], t.counts.files / 3];
+    if (folder) return Array.from({ length: most }, (_, i) => ({ ...file(from + i, `${folder}/IMG_${from + i}.jpg`, 3e6), name: `IMG_${from + i}.jpg`, from: from + i, files: 1, file: file(from + i, '', 3e6) }));
+    return names.map((name, i) => ({
+      name, from: i * each, files: each, size: t.bytes_total / 3, bytes_done: Math.max(0, Math.min(t.bytes_total / 3, t.bytes_done - (i * t.bytes_total) / 3)),
+      priority: i === 1 ? null : 'normal', missing: i === 0 ? 2 : 0,
+    }));
+  }
+  const start = folder ? `${folder}/` : '';
+  const items = new Map<string, File[]>();
+  for (const f of t.files) {
+    const name = f.path.startsWith(start) && f.index >= from && f.path.slice(start.length).split('/')[0];
+    if (name) items.set(name, [...(items.get(name) ?? []), f]);
+  }
+  return [...items].slice(0, most).map(([name, all]) => ({
+    name, from: all[0].index, files: all.length, size: all.reduce((n, f) => n + f.size, 0), bytes_done: all.reduce((n, f) => n + f.bytes_done, 0),
+    priority: 'normal', missing: all.filter((f) => f.failed).length, ...(all[0].path === start + name && { file: all[0] }),
+  }));
+}
+
 
 const scenario = new URLSearchParams(location.search).get('mock') ?? 'full';
 const empty = scenario === 'empty';
@@ -36,30 +59,34 @@ const data: Record<string, unknown> = {
     { peer: 'p9', seq: 1, expires_at: now + 99, name: 'Living room PC', handle: null, addresses: [] },
   ],
   list_transfers: empty ? [] : [
-    transfer({ id: '1'.repeat(32), status: 'AwaitingDecision', peer: 'p3', peer_name: 'Jonas',
-      message: 'Holiday photos!', files: [file(0, 'Holiday/IMG_2041.jpg', 3_400_000), file(1, 'Holiday/IMG_2042.jpg', 2_900_000), file(2, 'Holiday/clip.mov', 48_000_000)], bytes_total: 54_300_000 }),
-    transfer({ id: 'a'.repeat(32), status: 'AwaitingDecision', peer: 'x4mm2k', peer_name: 'Mum’s new phone', stranger: true,
-      files: [file(0, 'Look at this.zip', 91_000_000_000)], bytes_total: 91_000_000_000 }),
-    transfer({ id: '2'.repeat(32), role: 'Sender', peer: 'p2', peer_name: 'Work laptop',
-      files: [file(0, 'Quarterly report.pdf', 12_000_000, 7_000_000)], bytes_total: 12_000_000, bytes_done: 7_000_000 }),
-    transfer({ id: '5'.repeat(32), role: 'Sender', status: 'Offered', peer: 'p1', peer_name: 'Maya',
-      files: [file(0, 'Videos/trip.mov', 4_200_000_000), file(1, 'Videos/notes.txt', 2_000)], bytes_total: 4_200_002_000,
-      preparing: { bytes_done: 1_700_000_000, bytes_total: 4_200_002_000, files_done: 0, files_total: 2, current: 'Videos/trip.mov' } }),
+    transfer({ id: '1'.repeat(32), status: { state: 'awaiting_decision' }, peer: 'p3', peer_name: 'Jonas', message: 'Holiday photos!', files: [
+      file(0, 'Holiday/IMG_2041.jpg', 3_400_000), file(1, 'Holiday/IMG_2042.jpg', 2_900_000),
+      file(2, 'Holiday/Videos/clip.mov', 48_000_000), file(3, 'Holiday/Videos/sunset.mov', 61_000_000)] }),
+    transfer({ id: 'a'.repeat(32), status: { state: 'awaiting_decision' }, peer: 'x4mm2k', peer_name: 'Mum’s new phone', stranger: true,
+      files: [file(0, 'Look at this.zip', 91_000_000_000)] }),
+    transfer({ id: '2'.repeat(32), role: 'Sender', peer: 'p2', peer_name: 'Work laptop', files: [file(0, 'Quarterly report.pdf', 12_000_000, 7_000_000)] }),
+    transfer({ id: '5'.repeat(32), role: 'Sender', status: { state: 'offered' }, files: [file(0, 'Videos', 0)], paths: [],
+      listing: { files: 4100, done: 0, without: 0 }, bytes_total: 4_200_002_000 }),
     ...[
-      { peer: 'p1', peer_name: 'Maya', bytes_done: 610_000_000, status: 'Completed' },
-      { peer: 'p3', peer_name: 'Jonas', bytes_done: 240_000_000 },
-      { peer: 'k7q2zz9', peer_name: 'Elif', status: 'Offered', unheard: true },
-    ].map((o, i) => transfer({ id: `${i}`.repeat(32).replace(/^./, 'c'), role: 'Sender', shared: { id: 'f'.repeat(32), others: 0, here: 0 },
-      files: [file(0, 'Climbing/day one.mov', 610_000_000, o.bytes_done)], bytes_total: 610_000_000, paths: [link], ...o })),
-    transfer({ id: '6'.repeat(32), peer: 'p1', peer_name: 'Maya', shared: { id: 'e'.repeat(32), others: 3, here: 2 },
-      files: [file(0, 'Film club/reel.mp4', 310_000_000, 120_000_000)], bytes_total: 310_000_000, bytes_done: 120_000_000, paths: [link] }),
-    transfer({ id: '3'.repeat(32), status: 'Completed', peer_name: 'Maya', created_at: now - 300,
-      files: [file(0, 'boarding-pass.pdf', 220_000, 220_000)], bytes_total: 220_000, bytes_done: 220_000 }),
-    transfer({ id: '4'.repeat(32), role: 'Sender', status: { Failed: { reason: 'connection lost' } }, peer_name: 'Jonas', created_at: now - 900,
-      files: [file(0, 'song.mp3', 5_000_000)], bytes_total: 5_000_000 }),
+      { peer: 'p1', peer_name: 'Maya', done: 610_000_000, status: { state: 'completed' } },
+      { peer: 'p3', peer_name: 'Jonas', done: 240_000_000 },
+      { peer: 'k7q2zz9', peer_name: 'Elif', status: { state: 'offered' }, unheard: true },
+    ].map(({ done, ...o }, i) => transfer({ id: `${i}`.repeat(32).replace(/^./, 'c'), role: 'Sender', shared: { id: 'f'.repeat(32), others: 0, here: 0 },
+      files: [file(0, 'Climbing/day one.mov', 610_000_000, done)], ...o })),
+    transfer({ id: '6'.repeat(32), shared: { id: 'e'.repeat(32), others: 3, here: 2 }, files: [file(0, 'Film club/reel.mp4', 310_000_000, 120_000_000)] }),
+    transfer({ id: '7'.repeat(32), peer: 'p2', peer_name: 'Work laptop', created_at: now - 60,
+      waits: [{ mine: true, reason: 'files', text: '"Backup/Documents/lease.pdf" can\'t be read. The same goes for 1 more.' }],
+      files: [file(0, 'Backup/Documents/lease.pdf', 1_000_000)], counts: { files: 3_000_000, done: 2_100_000, without: 0 }, bytes_total: 9e12, bytes_done: 6.3e12 }),
+    transfer({ id: '8'.repeat(32), role: 'Sender', waits: [{ mine: false, reason: 'full', text: "There isn't enough free space on the other device." }], created_at: now - 90,
+      files: [file(0, 'Concert.mkv', 8_000_000_000, 5_000_000_000)] }),
+    transfer({ id: '3'.repeat(32), status: { state: 'completed' }, created_at: now - 300, files: [file(0, 'boarding-pass.pdf', 220_000, 220_000)] }),
+    transfer({ id: '4'.repeat(32), role: 'Sender', status: { state: 'rejected', reason: '' }, peer: 'p3', peer_name: 'Jonas', created_at: now - 900,
+      files: [file(0, 'song.mp3', 5_000_000)] }),
+    ...Array.from({ length: 70 }, (_, i) => transfer({ id: `${i}`.padStart(32, 'd'), status: { state: 'completed' }, created_at: now - 1000 - i, peer: i % 2 ? 'p1' : 'p2',
+      peer_name: i % 2 ? 'Maya' : 'Work laptop', files: [file(0, `Scan ${i + 1}.pdf`, 900_000, 900_000)] })),
   ],
   get_config: {
-    node: { display_name: 'Ali’s iPhone', download_dir: null, max_inflight: 0, keep_partial_on_cancel: false, max_sessions_per_peer: 1 },
+    node: { display_name: 'Ali’s iPhone', download_dir: null, max_inflight: 0, max_sessions_per_peer: 1 },
     transports: { tcp: true, tcp_bind: '', quic: true, quic_bind: '', relay: true, webrtc: true },
     discovery: { lan: true, rendezvous: true, rendezvous_servers: ['wss://fs.myc.li'], mainline: true, kad: false, nostr: true, nostr_relays: [] },
     relay: { serve: 'off' },
@@ -248,13 +275,16 @@ let cb = 0;
     if (cmd === 'transfer_map') {
       const n = 180;
       return {
-        total_bytes: 12_000_000, chunks: n,
+        total_bytes: 12_000_000,
         done: Array.from({ length: n }, (_, i) => (i < 96 || (i > 120 && i < 128) ? 255 : i === 96 ? 128 : 0)),
         flags: Array.from({ length: n }, (_, i) => (i > 96 && i < 106 ? 1 : i > 120 && i < 124 ? 4 : 0)),
         files: [{ index: 0, offset: 0, size: 12_000_000 }],
         wire_bytes: 3_100_000, raw_bytes: 7_000_000, dedup_bytes: 1_048_576, from_others: 88_000_000, to_others: 41_000_000,
       };
     }
+    const one = (data.list_transfers as ReturnType<typeof transfer>[]).find((t) => t.id === args?.id);
+    if (cmd === 'browse_transfer') return browse(one!, args!.folder, args!.from, args!.most);
+    if (cmd === 'cancel_transfer') one!.status = { state: 'cancelled', by_local: true, reason: '' } as never;
     if (cmd in data) return structuredClone(data[cmd]);
     return null;
   },

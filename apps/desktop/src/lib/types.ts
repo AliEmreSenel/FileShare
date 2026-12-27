@@ -1,13 +1,31 @@
 export type Role = 'Sender' | 'Receiver';
 
+/** How far a transfer is. While it isn't over it can still wait: see `waits`. */
 export type TransferStatus =
-  | 'Offered'
-  | 'AwaitingDecision'
-  | 'Active'
-  | 'Completed'
-  | { Rejected: { reason: string } }
-  | { Cancelled: { by_local: boolean; reason: string } }
-  | { Failed: { reason: string } };
+  /** Sending: they haven't answered yet. */
+  | { state: 'offered' }
+  | { state: 'awaiting_decision' }
+  | { state: 'active' }
+  /** All of it is there, but for what couldn't be sent. */
+  | { state: 'completed' }
+  | { state: 'rejected'; reason: string }
+  /** With a reason it couldn't go on; without one someone just ended it. */
+  | { state: 'cancelled'; by_local: boolean; reason: string };
+
+/** Why a transfer doesn't go on right now. */
+export interface Wait {
+  /** It's about this device, and not the other one. */
+  mine: boolean;
+  /** Someone paused it, or: it's for a network that isn't metered, the folder
+   * can't be used, there's no room, only files that can't be had are missing,
+   * or a module is. All but a pause end by themselves once that's over. */
+  reason: 'paused' | 'metered' | 'place' | 'full' | 'files' | 'module';
+  text: string;
+}
+
+/** Files by their place in the list, or bytes: each range goes up to before its
+ * second number. */
+export type Ranges = [number, number][];
 
 export interface LinkInfo {
   transport: string;
@@ -21,20 +39,39 @@ export interface FileSummary {
   index: number;
   path: string;
   size: number;
-  root: string;
-  mime: string | null;
   /** When it was changed last, in seconds, as the sender says. */
   mtime?: number;
-  accepted: boolean;
   bytes_done: number;
   destination: string | null;
   complete: boolean;
-  /** Why this file could not be sent (deleted, changed or unreadable). */
-  failed?: string | null;
-  /** Why it's tried again once all others are there, if it is. */
-  waits?: string | null;
-  /** Receiver: download priority (torrent-style). */
-  priority?: FilePriority;
+  /** Why this file doesn't come, if it doesn't. */
+  failed?: string;
+  /** Why it can't be had right now, if it can't. */
+  waits?: string;
+  priority: FilePriority;
+}
+
+/** What's in a folder of a transfer: a file, or another folder. */
+export interface Item {
+  name: string;
+  /** The first of its files, and how many there are. */
+  from: number;
+  files: number;
+  size: number;
+  bytes_done: number;
+  /** How many of them can't be had: right now, or at all. */
+  missing?: number;
+  /** Null if they differ in that. */
+  priority: FilePriority | null;
+  /** If it's a file. */
+  file?: FileSummary;
+}
+
+/** How many files are wanted, are there by now, and don't come. */
+export interface FileCounts {
+  files: number;
+  done: number;
+  without: number;
 }
 
 export type FilePriority = 'skip' | 'low' | 'normal' | 'high';
@@ -46,16 +83,16 @@ export interface RateLimits {
 }
 
 /**
- * The whole transfer as one bar (torrent-style): accepted files end to end
- * at their real size, in up to 512 cells.
+ * The whole transfer as one bar (torrent-style): the files that are wanted end
+ * to end at their real size, in up to 512 cells.
  */
 export interface TransferMap {
   total_bytes: number;
-  chunks: number;
-  /** Per cell: share of its chunks verified, 0..255. */
+  /** Per cell: how much of it is there, 0..255. */
   done: number[];
-  /** Per cell: 1 in flight, 2 sent (not confirmed yet), 4 copied (dedup), 8 failed. */
+  /** Per cell: 1 on its way, 2 sent (not confirmed yet), 4 was here already, 8 can't be had. */
   flags: number[];
+  /** Nothing if there are more than cells. */
   files: { index: number; offset: number; size: number }[];
   wire_bytes: number;
   raw_bytes: number;
@@ -87,61 +124,29 @@ export interface TransferSummary {
   stranger?: boolean;
   sas: string;
   status: TransferStatus;
-  paused_local: boolean;
-  paused_remote: boolean;
+  /** Why it doesn't go on right now, if it doesn't: what's about this device
+   * first. */
+  waits?: Wait[];
   message: string | null;
+  /** The first of its files. `api.browse` has all. */
   files: FileSummary[];
-  /** Set if `files` are only the first of them, as in events and lists: how
-   * many there are, are there by now, and couldn't be sent. */
-  short?: { files: number; done: number; failed: number } | null;
-  /** Set if `files` are only those it's at, of one with too many for a list. */
-  parts?: PartsSummary | null;
+  counts: FileCounts;
   bytes_total: number;
   bytes_done: number;
   dest_dir: string | null;
   paths: LinkInfo[];
   created_at: number;
-  /** Why this side paused itself (disk full ...), until resumed. */
-  paused_reason?: string | null;
-  /** Held until the network is no longer metered (mobile data). */
-  waiting_for_unmetered?: boolean;
   /** Allowed to use a metered network anyway. */
   allow_metered?: boolean;
   /** This transfer's own speed limit, bytes per second. */
   rate_limit?: number | null;
-  /** Data from before a restart is being checked. */
-  checking?: boolean;
-  /** Why the other device paused, when it said so. */
-  remote_pause?: RemotePause | null;
-  /** How far the check of data from before a restart has got. */
-  checking_progress?: Hashing | null;
-  /** Sending: the files are being read and hashed before the offer goes out. */
-  preparing?: Hashing | null;
+  /** Sending: how many files were found so far, with `bytes_total`. They hear of
+   * it once that's all. */
+  listing?: FileCounts;
   /** Sending: the other device hasn't said yet that its user is asked. It may
    * be off. */
   unheard?: boolean;
   shared?: Shared | null;
-}
-
-/** A transfer with too many files for a single list, as a whole. */
-export interface PartsSummary {
-  files: number;
-  /** Of these, how many are there. */
-  done: number;
-  failed: number;
-  /** Files that were gone when it was their turn. */
-  gone: number;
-  /** Files that failed earlier and why, as far as there's room. */
-  which: [string, string][];
-}
-
-/** Progress of reading and hashing files. */
-export interface Hashing {
-  bytes_done: number;
-  bytes_total: number;
-  files_done: number;
-  files_total: number;
-  current: string | null;
 }
 
 /** Bytes moved in one second. */
@@ -159,9 +164,6 @@ export interface ActivitySnapshot {
   totals: ActivitySample;
   uptime_secs: number;
 }
-
-/** Why the other device holds a transfer. */
-export type RemotePause = 'user' | 'metered' | 'cant_save' | 'failed';
 
 export interface PeerEntry {
   peer: string | null;
@@ -230,7 +232,6 @@ export interface AppConfig {
     state_dir?: string | null;
     download_dir: string | null;
     max_inflight: number;
-    keep_partial_on_cancel: boolean;
     max_sessions_per_peer: number;
     compress?: boolean;
     dedup?: boolean;
@@ -279,7 +280,7 @@ export interface Module {
   homepage?: string | null;
   /** The version of the interface for modules that it needs, like `1.0`. */
   interface: string;
-  capabilities: ('send' | 'receive' | 'pause' | 'retry' | 'connect' | 'discover' | 'prepare' | 'finish' | 'pack' | 'keep' | 'methods')[];
+  capabilities: ('send' | 'receive' | 'pause' | 'connect' | 'discover' | 'prepare' | 'finish' | 'pack' | 'keep' | 'methods')[];
   /** What it's allowed. */
   needs: string[];
   /** The modules it works with. */
@@ -437,7 +438,6 @@ export type BackendEvent =
   | { type: 'missed' }
   | { type: 'groups_changed' }
   | { type: 'progress'; id: string; bytes_done: number; bytes_total: number }
-  | { type: 'hashing'; id: string; hashing: Hashing }
   | { type: 'file_completed'; id: string; index: number; path: string }
   | { type: 'session_up'; peer: string; info: LinkInfo; suite: string }
   | { type: 'peer_updated'; peer: string }

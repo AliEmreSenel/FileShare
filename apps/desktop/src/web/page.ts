@@ -3,7 +3,7 @@
 // a page for, and how the page asks it for things.
 import type { DragDrop, Host, MayNotify } from '../lib/host';
 import { codeLink } from '../lib/qr';
-import type { BackendEvent, ConnectionState, SharedBatch, TransferSummary } from '../lib/types';
+import type { BackendEvent, ConnectionState, FileSummary, SharedBatch, TransferSummary } from '../lib/types';
 import type { EngineStart, FromEngine } from './engine.worker';
 import type { PageRequest } from './files.worker';
 import program from './fileshare.wasm?url';
@@ -394,7 +394,17 @@ async function receivedBefore(it: Running) {
 }
 
 const list = async (it: Running) => (await it.call('list_transfers', {})) as TransferSummary[];
-const whole = async (t: TransferSummary) => (t.short ? await call<TransferSummary>('get_transfer', { id: t.id }) : t);
+/** Lists and events only have the first of its files. */
+async function whole(t: TransferSummary): Promise<TransferSummary> {
+  const most = 5000;
+  const files = [...t.files];
+  for (let last = most; last === most; ) {
+    const more = await call<FileSummary[]>('transfer_files', { id: t.id, from: files.length, most });
+    for (const f of more) files.push(f);
+    last = more.length;
+  }
+  return { ...t, files };
+}
 
 /** Nothing was heard of what happened until now. */
 async function catchUp(it: Running) {
@@ -423,7 +433,7 @@ window.addEventListener('beforeunload', (e) => busy.size + handing.size > 0 && e
 
 function note({ id, status }: TransferSummary) {
   // What's offered is only here as long as the page is.
-  if (status === 'Active' || status === 'Offered') busy.add(id);
+  if (status.state === 'active' || status.state === 'offered') busy.add(id);
   else busy.delete(id);
 }
 

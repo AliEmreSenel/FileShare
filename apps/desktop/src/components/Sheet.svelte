@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, type Snippet } from 'svelte';
   import Icon from './Icon.svelte';
   import { steady } from '../lib/page';
 
@@ -7,6 +7,8 @@
   export let onClose: () => void;
   /** Show a back arrow instead of the close button. */
   export let onBack: (() => void) | null = null;
+  export let footer: Snippet | null = null;
+  export let children: Snippet;
 
   let sheet: HTMLElement;
   // For who can't see it open. The rest of the page is out of reach meanwhile
@@ -42,12 +44,10 @@
     </button>
   </header>
   <div class="body">
-    <slot />
+    {@render children()}
   </div>
-  {#if $$slots.footer}
-    <footer>
-      <slot name="footer" />
-    </footer>
+  {#if footer}
+    <footer>{@render footer()}</footer>
   {/if}
 </div>
 

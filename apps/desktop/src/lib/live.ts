@@ -2,7 +2,7 @@
 // answers, and an answer can overtake events that are older, or be overtaken.
 // Each says when it was so (`as_of`): what's shown never goes back. Where
 // events were lost, all are asked for again.
-import type { Hashing, SpeedSample, TransferSummary } from './types';
+import type { SpeedSample, TransferSummary } from './types';
 
 /** Do it again once it's done, if it was asked for meanwhile: what it finds
  * is then from after the last time it was asked for. */
@@ -65,22 +65,11 @@ export class Transfers {
   /** An event. False if something later is known. */
   put(t: TransferSummary): boolean {
     this.tell(t.id, t.as_of);
-    return this.take(t);
-  }
-
-  private take(t: TransferSummary): boolean {
     this.heard(t.as_of);
     const known = this.is.get(t.id);
     if (Math.max(this.gone.get(t.id) ?? -1, known?.as_of ?? -1) > t.as_of) return false;
-    // All its files, as they were: better than the first of them.
-    const more = t.short && known && known.files.length > t.files.length;
-    this.set(more ? { ...t, files: known.files } : t);
+    this.set(t);
     return true;
-  }
-
-  /** An answer about one. If it isn't shown, it may be gone by now. */
-  renew(t: TransferSummary) {
-    if (this.is.has(t.id)) this.take(t);
   }
 
   /** An event. */
@@ -103,14 +92,7 @@ export class Transfers {
 
   progress(id: string, bytes_done: number, bytes_total: number) {
     const t = this.is.get(id);
-    if (t?.status === 'Active') this.set({ ...t, bytes_done, bytes_total });
-  }
-
-  /** How far it is with reading its files, unless that's over by now. */
-  hashing(id: string, now: Hashing) {
-    const t = this.is.get(id);
-    if (t?.preparing) this.set({ ...t, preparing: now });
-    else if (t?.checking_progress) this.set({ ...t, checking_progress: now });
+    if (t?.status.state === 'active') this.set({ ...t, bytes_done, bytes_total });
   }
 
   /** All that are there: what the answer lacks isn't, unless an event told of

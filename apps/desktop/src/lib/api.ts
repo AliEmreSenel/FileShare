@@ -13,8 +13,11 @@ import type {
   Group,
   GuiStatus,
   FilePriority,
+  FileSummary,
+  Item,
   Known,
   PeerEntry,
+  Ranges,
   RateLimits,
   PeerRecord,
   QrPayload,
@@ -47,22 +50,30 @@ export const api = {
       message: message ?? null,
       modules: modules ?? null,
     }),
-  acceptTransfer: (id: string, files: number[] | null, destDir: string | null) =>
+  /** What's directly in a folder of it, from its file `from` on. */
+  browse: (id: string, folder: string, from: number, most: number) =>
+    call<Item[]>('browse_transfer', { id, folder, from, most }),
+  transferFiles: (id: string, from: number, most: number) => call<FileSummary[]>('transfer_files', { id, from, most }),
+  /** `files`: which of them, or null for all. */
+  acceptTransfer: (id: string, files: Ranges | null, destDir: string | null) =>
     call<void>('accept_transfer', { id, files, destDir }),
-  rejectTransfer: (id: string, reason?: string | null) =>
-    call<void>('reject_transfer', { id, reason: reason ?? null }),
+  rejectTransfer: (id: string) => call<void>('reject_transfer', { id }),
   pauseTransfer: (id: string) => call<void>('pause_transfer', { id }),
+  /** Also tries at once whatever it waits for. */
   resumeTransfer: (id: string) => call<void>('resume_transfer', { id }),
-  retryTransfer: (id: string) => call<void>('retry_transfer', { id }),
+  /** Send it once more: that's a new one, and this one is off the list. */
+  sendAgain: (id: string) => call<string>('retry_transfer', { id }),
+  /** Go on without the files that can't be had. */
+  finishWithout: (id: string) => call<void>('finish_without', { id }),
   /** This transfer's own speed limit in bytes/s; null lifts it. */
   setTransferLimit: (id: string, limit: number | null) => call<void>('set_transfer_limit', { id, limit }),
-  setFilePriority: (id: string, files: number[], priority: FilePriority) =>
+  setFilePriority: (id: string, files: Ranges, priority: FilePriority) =>
     call<void>('set_file_priority', { id, files, priority }),
   /** Let a transfer use mobile data / a metered network. */
   allowMetered: (id: string, allow: boolean) => call<void>('allow_metered', { id, allow }),
   getActivity: (seconds: number) => call<ActivitySnapshot>('get_activity', { seconds }),
-  cancelTransfer: (id: string, reason?: string | null) =>
-    call<void>('cancel_transfer', { id, reason: reason ?? null }),
+  /** `remove`: also delete the files that are here already. */
+  cancelTransfer: (id: string, remove = false) => call<void>('cancel_transfer', { id, delete: remove }),
   removeTransfer: (id: string) => call<void>('remove_transfer', { id }),
   listPeers: () => call<PeerEntry[]>('list_peers'),
   listNearbyPeers: () => call<PeerRecord[]>('list_nearby_peers'),

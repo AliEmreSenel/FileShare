@@ -1,6 +1,6 @@
 // Groups: several people who are sent the same at once, and pass on to each
 // other what they have, if they agreed to that.
-import { describeFiles, donePct, formatSpeed, hashingOf } from './format';
+import { describeFiles, donePct, formatBytes, formatEta, formatSpeed } from './format';
 import { isKeyed } from './people';
 import type { Group, GroupPerson, Person, TransferSummary } from './types';
 import { unnamed } from './via';
@@ -48,7 +48,7 @@ export function said(p: GroupPerson): string {
 }
 
 /** Whether it's still going, or waits for an answer. */
-export const isLive = (t: TransferSummary) => t.status === 'AwaitingDecision' || t.status === 'Active' || t.status === 'Offered';
+export const isLive = (t: TransferSummary) => ['awaiting_decision', 'active', 'offered'].includes(t.status.state);
 
 /** What was sent to several at once is one thing, `key`. In the order of the
  * first of each. */
@@ -65,24 +65,33 @@ export function bundles(all: TransferSummary[]): Bundle[] {
 }
 
 /** How far it is with sending the same to several. */
-export function progressOf(all: TransferSummary[], speed: number): { pct: number | null; line: string; failed: boolean; hashing: boolean } {
+export function progressOf(all: TransferSummary[], speed: number): { pct: number | null; line: string; failed: boolean } {
   const live = all.filter(isLive);
-  const have = all.filter((t) => t.status === 'Completed');
-  const going = [...live, ...have];
-  const how = [`${have.length} of ${all.length} have it`];
+  const have = all.filter((t) => t.status.state === 'completed');
+  const looking = live.filter((t) => t.listing);
+  const how = [live.length > 0 && looking.length === live.length ? 'looking for the files' : `${have.length} of ${all.length} have it`];
   const count = (n: number, what: string) => n > 0 && how.push(`${n} ${what}`);
-  const reading = live.filter((t) => t.preparing);
-  const asked = live.filter((t) => t.status === 'Offered' && !t.preparing);
-  if (live.length > 0 && reading.length === live.length) how[0] = 'preparing';
-  count(asked.length, asked.length === 1 ? "hasn't answered" : "haven't answered");
-  count(live.filter((t) => t.paused_local || t.paused_remote).length, 'paused');
-  const without = all.length - going.length;
+  const asked = live.filter((t) => t.status.state === 'offered' && !t.listing).length;
+  count(asked, asked === 1 ? "hasn't answered" : "haven't answered");
+  count(live.filter((t) => t.waits?.length).length, 'waiting');
+  const without = all.length - live.length - have.length;
   count(without, without === 1 ? "doesn't get it" : "don't get it");
   if (speed > 0) how.push(formatSpeed(speed));
   return {
-    pct: live.length > 0 ? going.reduce((sum, t) => sum + (t.status === 'Completed' ? 100 : t.status === 'Active' || t.preparing ? donePct(t) : 0), 0) / going.length : null,
+    pct: live.length > looking.length ? [...live, ...have].reduce((sum, t) => sum + donePct(t), 0) / (live.length + have.length) : null,
     line: `${describeFiles(all[0])} · ${how.join(' · ')}`,
-    failed: all.some((t) => typeof t.status === 'object' && 'Failed' in t.status),
-    hashing: reading.length > 0 && live.every((t) => hashingOf(t) || t.status === 'Offered'),
+    failed: all.some((t) => t.status.state === 'cancelled' && !!t.status.reason),
   };
+}
+
+/** Many transfers in one line: how far those are that aren't over. */
+export function summed(all: TransferSummary[], speed: number): { pct: number | null; line: string } {
+  const live = all.filter(isLive);
+  const sum = (of: TransferSummary[], what: 'bytes_done' | 'bytes_total') => of.reduce((n, t) => n + t[what], 0);
+  if (live.length === 0) return { pct: null, line: formatBytes(sum(all, 'bytes_total')) };
+  const [done, total] = [sum(live, 'bytes_done'), sum(live, 'bytes_total')];
+  const line = [`${formatBytes(done)} of ${formatBytes(total)}`];
+  if (speed > 0) line.push(formatSpeed(speed), `${formatEta((total - done) / speed)} left`);
+  if (live.length < all.length) line.unshift(`${live.length} going`);
+  return { pct: total > 0 ? (done / total) * 100 : 0, line: line.join(' · ') };
 }

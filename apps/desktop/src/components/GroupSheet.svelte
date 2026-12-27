@@ -111,11 +111,11 @@
         {/each}
       </div>
     {/if}
-    <svelte:fragment slot="footer">
+    {#snippet footer()}
       <button type="button" class="btn primary block" disabled={busy || picked.length === 0 || !name.trim()} onclick={done}>
         {group ? 'Add' : 'Make the group'}
       </button>
-    </svelte:fragment>
+    {/snippet}
   </Sheet>
 {:else if group}
   <Sheet title="" {onClose}>

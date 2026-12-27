@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isKeyed, named, nameFor, nameOf, networks, personOf, seedOf, through, together, wayLabel } from './people';
+import { isKeyed, named, nameFor, nameOf, networks, personOf, seedOf, through, together, viaOf, wayLabel } from './people';
 import type { Known, Module, PeerEntry, Person, TransferSummary } from './types';
 
 const device = (way: string, name: string, o: Partial<Person> = {}, nickname = false): Person => ({
@@ -86,6 +86,11 @@ describe('people', () => {
     expect(personOf(fromMail, people)).toBe(people[0]);
     expect(seedOf(fromMail, people)).toBe(seedOf(fromDevice, people));
     expect(seedOf(stranger, people)).toBe('mail://bobby');
+    // Where it has to be said: Ann is also reached another way, and two devices are one way.
+    const modules = [{ id: 'mail', name: 'E-mail', view: { people: [] as unknown[] } }] as Module[];
+    expect([fromMail, fromDevice, fromBob].map((t) => viaOf(t, people, modules))).toEqual(['E-mail', 'FileShare', 'E-mail']);
+    expect(viaOf(fromDevice, together(all, who(['Ann', 'k1', 'k2'])), modules)).toBeNull();
+    expect(viaOf(of('new', 'CD'), people, modules)).toBeNull();
     expect(named([fromMail, fromDevice, fromBob, stranger], people).map((t) => t.peer_name)).toEqual(['Ann', 'Ann', 'Bob', 'x']);
   });
 });

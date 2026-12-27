@@ -15,10 +15,10 @@ export const isForeign = (t: Address) => t.peer_fingerprint.includes('://');
 const moduleOf = (t: Address, modules: Module[]) =>
   modules.find((p) => t.peer_fingerprint.startsWith(`${p.id}://`));
 
-const can = (what: 'pause' | 'retry') => (t: Address, modules: Module[]) =>
+const can = (what: 'pause' | 'send') => (t: Address, modules: Module[]) =>
   !isForeign(t) || !!moduleOf(t, modules)?.capabilities.includes(what);
 export const canPause = can('pause');
-export const canRetry = can('retry');
+export const canSend = can('send');
 
 /** This device has no connection to a server for finding others. */
 export const cutOff = writable(false);

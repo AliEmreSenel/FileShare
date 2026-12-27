@@ -4,6 +4,7 @@
 // says no), nor when it's done copying. So FileShare's own copy stays for a
 // while, and the user can save it again.
 import type { TransferSummary } from '../lib/types';
+import { isLive } from '../lib/groups';
 import { saving, unsaved } from '../lib/via';
 import type { Saved, ToSave } from './received.worker';
 
@@ -18,15 +19,9 @@ const KEPT = 'fileshare.received';
 /** Version 0.2: when each file was handed over. */
 const SAVED = 'fileshare.saved';
 
-/** That something was handed over. */
-interface Note {
-  /** When it needn't be kept any more. */
-  until: number;
-  /** How many files it was. */
-  files: number;
-}
-/** By what's kept: its folder, or its file. */
-type Notes = Record<string, Note>;
+/** By what's kept (its folder, or its file): that it was handed over, and until
+ * when it stays. */
+type Notes = Record<string, { until: number }>;
 
 /** If there's no room to note it, or it's forbidden: it's known as long as the
  * page is open, and handed over again after that. */
@@ -38,15 +33,14 @@ function kept(): Notes {
   const all: Notes = {};
   const read = <T>(key: string): [string, T][] => Object.entries(JSON.parse(localStorage.getItem(key) ?? '{}'));
   try {
-    // Nobody counted, and all there were have the same.
-    for (const [path, at] of read<number>(SAVED)) all[path] = { until: at + NOTICED_AFTER, files: Infinity };
-    for (const [path, it] of read<Note>(KEPT)) all[path] = { ...it, files: it.files ?? Infinity };
+    for (const [path, at] of read<number>(SAVED)) all[path] = { until: at + NOTICED_AFTER };
+    for (const [path, it] of read<Notes[string]>(KEPT)) all[path] = it;
   } catch {
     // It can't be read, so nothing is known.
   }
   return all;
 }
-function keep(paths: string[], note: Note | null) {
+function keep(paths: string[], note: Notes[string] | null) {
   const all = kept();
   for (const path of paths) {
     if (note) all[path] = note;
@@ -112,9 +106,7 @@ function pathsOf(t: TransferSummary): string[] {
 }
 
 const GONE = 'FileShare no longer has it. Look in your downloads.';
-const over = ({ status }: TransferSummary) => typeof status === 'object' || status === 'Completed';
-
-const complete = (t: TransferSummary) => t.parts?.done ?? t.short?.done ?? t.files.filter((f) => f.complete).length;
+const over = (t: TransferSummary) => !isLive(t);
 
 /** Give all that's here of it to the browser. False if it's gone. */
 async function give(t: TransferSummary, whole: Whole): Promise<boolean> {
@@ -124,40 +116,24 @@ async function give(t: TransferSummary, whole: Whole): Promise<boolean> {
   const changed = all.files.flatMap((f) => (f.destination && f.mtime ? [[f.destination, f.mtime]] : []));
   const name = `Files from ${t.peer_name || 'FileShare'}.zip`;
   if (!(await download(paths, name, Object.fromEntries(changed)))) return false;
-  // Not if there's more to come.
-  if (over(t)) keep(paths, { until: Date.now() + NOTICED_AFTER, files: complete(t) });
+  if (over(t)) keep(paths, { until: Date.now() + NOTICED_AFTER });
   return true;
 }
 
-/** Whether there's more of it than what was handed over. */
-function hasMore(t: TransferSummary): boolean {
-  const notes = kept();
-  const noted = Math.max(0, ...pathsOf(t).map((path) => notes[path]?.files ?? 0));
-  // They try again, and nobody counted.
-  if (!over(t) && noted === Infinity) keep(pathsOf(t), null);
-  return over(t) && complete(t) > noted;
-}
-
-/** Those being handed over, as they are by now. They're lost if the page is
- * closed. */
+/** Those being handed over. They're lost if the page is closed. */
 export const handing = new Map<string, TransferSummary>();
 
-/** Reading all of it for that can take minutes. `asked`: also what the browser
- * already has. */
-async function hand(t: TransferSummary, asked: boolean, whole: Whole) {
+/** Reading all of it for that can take minutes. */
+async function hand(t: TransferSummary, whole: Whole) {
   const show = () => saving.set(new Set(handing.keys()));
   const failed = (is: boolean) =>
     unsaved.update((all) => new Set([...all].filter((id) => id !== t.id).concat(is ? t.id : [])));
-  let there = true;
+  handing.set(t.id, t);
+  show();
   try {
-    // What else came meanwhile may not be in it.
-    for (let now = t; there && (asked || hasMore(now)); now = handing.get(t.id)!) {
-      asked = false;
-      handing.set(t.id, now);
-      show();
-      there = await give(now, whole);
-      failed(false);
-    }
+    const there = await give(t, whole);
+    failed(false);
+    return there;
   } catch (e) {
     failed(true);
     throw e;
@@ -165,21 +141,19 @@ async function hand(t: TransferSummary, asked: boolean, whole: Whole) {
     handing.delete(t.id);
     show();
   }
-  return there;
 }
 
-/** Hand it over, if it's here and that wasn't done yet. */
+/** Hand it over once it's over, if something came and that wasn't done yet. */
 export async function handOver(t: TransferSummary, whole = asIs) {
-  if (t.role !== 'Receiver') return;
-  if (handing.has(t.id)) return void handing.set(t.id, t);
-  await hand(t, false, whole);
+  const done = () => pathsOf(t).some((path) => path in kept());
+  if (t.role === 'Receiver' && over(t) && t.counts.done > 0 && !handing.has(t.id) && !done()) await hand(t, whole);
 }
 
 /** The user asks for it, so the browser does it. */
 export async function save(t: TransferSummary, whole = asIs) {
   // It's on its way.
   if (handing.has(t.id)) return;
-  if (!(await hand(t, true, whole))) throw GONE;
+  if (!(await hand(t, whole))) throw GONE;
 }
 
 /** One file of it. */
@@ -217,8 +191,9 @@ async function unlisted(all: TransferSummary[]): Promise<string[]> {
   for (const at of await inside('/state/transfers')) {
     if (ids.has(at.slice(at.lastIndexOf('/') + 1))) continue;
     const record = await (await (await folderAt(at)).getFileHandle('record.json')).getFile();
-    const { removed, dest_dir, finished } = JSON.parse(await record.text());
-    if (!removed) paths.push(...[dest_dir, ...finished].filter(Boolean));
+    // One of version 0.2 that couldn't be read has `dest_dir`.
+    const { removed, dest, dest_dir, finished = [] } = JSON.parse(await record.text());
+    if (!removed) paths.push(...[dest, dest_dir, ...finished].filter(Boolean));
   }
   return paths;
 }
@@ -232,8 +207,6 @@ export async function tidy(there: string[], all: TransferSummary[], whole = asIs
   listed.forEach((path) => path && listed.add(path.split('/', 3).join('/')));
   // It may have been taken off the list while it's still read.
   for (const t of handing.values()) pathsOf(t).forEach((path) => listed.add(path));
-  // Tried again after some of it was handed over: more is written to it.
-  const goes = new Set(all.flatMap((t) => (over(t) ? [] : pathsOf(t))));
   const before = kept();
   if (there.some((path) => !listed.has(path) && !(path in before))) {
     // If one can't be read, any of these could be its.
@@ -245,7 +218,7 @@ export async function tidy(there: string[], all: TransferSummary[], whole = asIs
     // It may have been handed over just before it was taken off the list.
     if (!listed.has(path) && note?.until > soon) keep([path], { ...note, until: soon });
     const has = () => Object.keys(kept()).some((other) => other.startsWith(`${path}/`));
-    const wanted = goes.has(path) || (note ? note.until > Date.now() : listed.has(path) || has());
+    const wanted = note ? note.until > Date.now() : listed.has(path) || has();
     if (wanted) continue;
     const gone = await remove(path).then(() => true, isMissing);
     // Those of a transfer stay noted: they aren't handed over again.

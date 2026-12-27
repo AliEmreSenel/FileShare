@@ -66,8 +66,8 @@
       ]}
     />
     <p class="muted small">
-      Disk reads include hashing files before they're sent and checking received data after a restart. Totals count
-      since FileShare started{snap.uptime_secs ? ` (${Math.round(snap.uptime_secs / 60)} min ago)` : ''}.
+      Files are also read to work out what they're made of before they're sent. Totals count since FileShare
+      started{snap.uptime_secs ? ` (${Math.round(snap.uptime_secs / 60)} min ago)` : ''}.
     </p>
   {:else}
     <p class="muted">Loading…</p>

@@ -15,8 +15,6 @@
   /** How much is done, while it's going. */
   export let pct: number | null = null;
   export let paused = false;
-  /** Files are read, not sent. */
-  export let hashing = false;
   export let bad = false;
   export let line: string;
   export let onOpen: () => void;
@@ -37,7 +35,7 @@
       </span>
       <span class="sub" class:bad>{line}</span>
       {#if pct !== null}
-        <span class="bar" class:hashing><span style="width:{pct}%" class:paused></span></span>
+        <span class="bar"><span style="width:{pct}%" class:paused></span></span>
       {/if}
     </span>
   </button>
@@ -152,15 +150,6 @@
 
   .bar span.paused {
     background: var(--warn);
-  }
-
-  /* Hashing, not sending: striped so it doesn't read as transfer progress. */
-  .bar.hashing span {
-    background: repeating-linear-gradient(
-      -45deg,
-      var(--accent) 0 6px,
-      color-mix(in srgb, var(--accent) 55%, transparent) 6px 12px
-    );
   }
 
   .actions {

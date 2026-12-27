@@ -2,8 +2,8 @@
 // through modules. The background service says which belong together
 // (`people.list`), so that every app that uses it has it the same.
 import { writable } from 'svelte/store';
-import type { Known, Person, TransferSummary } from './types';
-import { isForeign } from './via';
+import type { Known, Module, Person, TransferSummary } from './types';
+import { isForeign, transferVia } from './via';
 
 /** Everyone the user knows. */
 export const people = writable<Person[]>([]);
@@ -13,6 +13,8 @@ export const network = (way: Person) => way.module?.of.name ?? 'FileShare';
 
 /** Those of all ways to reach someone. */
 export const networks = (p: Person) => [...new Set((p.ways ?? [p]).map(network))].join(' · ');
+/** Whether it has to be said which one is meant. */
+export const hasSeveral = (p: Person) => new Set((p.ways ?? []).map(network)).size > 1;
 
 /** One way to reach someone, where it's shown next to the others. */
 export function wayLabel(way: Person, all: Person[] = []) {
@@ -76,6 +78,13 @@ export function personOf(t: With, people: Person[]): Person | undefined {
  * list of people. */
 export const seedOf = (t: With, people: Person[]) =>
   personOf(t, people)?.key ?? (isForeign(t) ? t.peer_fingerprint : t.peer);
+
+/** Which network a transfer goes over, where that has to be said: FileShare is
+ * only one if they're also reached another way. */
+export function viaOf(t: With, people: Person[], modules: Module[]): string | null {
+  const they = personOf(t, people);
+  return isForeign(t) || (they && hasSeveral(they)) ? transferVia(t, modules) : null;
+}
 
 /** Transfers with the names the user knows people by. */
 export const named = (all: TransferSummary[], people: Person[]) =>

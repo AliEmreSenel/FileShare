@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { asPerson, bundles, everyoneIn, inGroups, listed, progressOf, said } from './groups';
+import { asPerson, bundles, everyoneIn, inGroups, listed, progressOf, said, summed } from './groups';
 import type { Group, Person, TransferSummary } from './types';
 
 const person = (way: string, o: Partial<Person> = {}): Person => ({ key: way, way, kind: 'device', name: way, online: false, verified: false, peer: { peer: way } as Person['peer'], ...o });
@@ -36,37 +36,48 @@ describe('groups', () => {
 });
 
 describe('what was sent to several', () => {
-  const sent = (id: string, o: Partial<TransferSummary> = {}, shared: string | null = 's') =>
+  type State = TransferSummary['status']['state'];
+  const sent = (id: string, state: State = 'active', o: object = {}, shared: string | null = 's') =>
     ({
       id,
       role: 'Sender',
-      status: 'Active',
+      status: { state, reason: '' },
       peer_fingerprint: 'x',
       files: [{ path: 'a.mov' }],
+      counts: { files: 1, done: 0, without: 0 },
       bytes_total: 100,
       bytes_done: 0,
       shared: shared && { id: shared, others: 0, here: 0 },
       ...o,
-    }) as TransferSummary;
+    }) as unknown as TransferSummary;
 
   it('is one', () => {
-    const all = [sent('1'), sent('2', {}, null), sent('3'), sent('4', {}, 't')];
+    const all = [sent('1'), sent('2', 'active', {}, null), sent('3'), sent('4', 'active', {}, 't')];
     expect(bundles(all).map((b) => b.all.map((t) => t.id))).toEqual([['1', '3'], ['2'], ['4']]);
     // What comes in is from one, whoever passes it on: also if it's sent on to others.
-    const both = bundles([sent('1', { role: 'Receiver' }), sent('2')]);
+    const both = bundles([sent('1', 'active', { role: 'Receiver' }), sent('2')]);
     expect(new Set(both.map((b) => b.key)).size).toBe(2);
   });
 
   it('is as far as all of them', () => {
-    const reading = { preparing: { bytes_done: 50, bytes_total: 100, files_done: 0, files_total: 1, current: null } };
+    const looks = { listing: { files: 3, done: 0, without: 0 } };
     const line = (...all: TransferSummary[]) => progressOf(all, 0);
-    expect(line(sent('1', { status: 'Offered', ...reading }), sent('2', { status: 'Offered', ...reading }))).toEqual({ pct: 50, line: 'a.mov · preparing', failed: false, hashing: true });
-    const some = [sent('1', { status: 'Completed' }), sent('2', { bytes_done: 20 }), sent('3', { status: 'Offered' })];
-    expect(line(...some)).toEqual({ pct: 40, line: "a.mov · 1 of 3 have it · 1 hasn't answered", failed: false, hashing: false });
-    const no = sent('4', { status: { Rejected: { reason: '' } } });
+    expect(line(sent('1', 'offered', looks), sent('2', 'offered', looks))).toEqual({ pct: null, line: 'a.mov · looking for the files', failed: false });
+    const some = [sent('1', 'completed'), sent('2', 'active', { bytes_done: 20 }), sent('3', 'offered')];
+    expect(line(...some)).toEqual({ pct: 40, line: "a.mov · 1 of 3 have it · 1 hasn't answered", failed: false });
+    const no = sent('4', 'rejected');
     expect(line(...some, no).pct).toBe(40);
     expect(line(...some, no).line).toContain("1 of 4 have it · 1 hasn't answered · 1 doesn't get it");
-    expect(line(sent('1', { status: 'Completed' }), no)).toMatchObject({ pct: null, failed: false });
-    expect(line(sent('1', { status: { Failed: { reason: '' } } }), no).failed).toBe(true);
+    expect(line(sent('1', 'completed'), no)).toMatchObject({ pct: null, failed: false });
+    expect(line(sent('1', 'cancelled'), no).failed).toBe(false);
+    expect(line(sent('1', 'cancelled', { status: { state: 'cancelled', reason: 'gone' } }), no).failed).toBe(true);
+  });
+
+  it('can be a line for many', () => {
+    const over = [sent('1', 'completed'), sent('2', 'rejected')];
+    expect(summed(over, 0)).toEqual({ pct: null, line: '200 B' });
+    const all = [...over, sent('3', 'active', { bytes_done: 20 }), sent('4', 'offered')];
+    expect(summed(all, 60)).toEqual({ pct: 10, line: '2 going · 20 B of 200 B · 60 B/s · 3s left' });
+    expect(summed([sent('1', 'active', { bytes_total: 0 })], 0)).toEqual({ pct: 0, line: '0 B of 0 B' });
   });
 });

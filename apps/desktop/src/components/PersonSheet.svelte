@@ -67,11 +67,11 @@
         </button>
       {/each}
     </div>
-    <svelte:fragment slot="footer">
+    {#snippet footer()}
       <button type="button" class="btn primary block" disabled={!same} onclick={() => joinWith(same!)}>
         {same ? `${same.name} is ${person.name}` : 'Choose someone'}
       </button>
-    </svelte:fragment>
+    {/snippet}
   </Sheet>
 {:else}
   {#key opened}

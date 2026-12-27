@@ -1,4 +1,4 @@
-import type { Hashing, TransferStatus, TransferSummary } from './types';
+import type { TransferSummary, Wait } from './types';
 import { isForeign } from './via';
 
 /** Last component of a path, for showing files by name. */
@@ -70,178 +70,93 @@ export interface StatusInfo {
   reason?: string;
 }
 
-export function getStatusInfo(
-  status: TransferStatus,
-  pausedLocal: boolean,
-  pausedRemote: boolean
-): StatusInfo {
-  if (status === 'Completed') {
-    return { label: 'Completed', tone: 'success', isTerminal: true, isPaused: false };
-  }
-  if (typeof status === 'object' && 'Rejected' in status) {
-    return {
-      label: 'Rejected',
-      tone: 'danger',
-      isTerminal: true,
-      isPaused: false,
-      reason: status.Rejected.reason && plain(status.Rejected.reason),
-    };
-  }
-  if (typeof status === 'object' && 'Cancelled' in status) {
-    return {
-      label: status.Cancelled.by_local ? 'Cancelled' : 'Cancelled by peer',
-      tone: 'neutral',
-      isTerminal: true,
-      isPaused: false,
-      reason: status.Cancelled.reason && plain(status.Cancelled.reason),
-    };
-  }
-  if (typeof status === 'object' && 'Failed' in status) {
-    return {
-      label: 'Failed',
-      tone: 'danger',
-      isTerminal: true,
-      isPaused: false,
-      reason: plain(status.Failed.reason),
-    };
-  }
-  if (status === 'AwaitingDecision') {
-    return { label: 'Needs approval', tone: 'warning', isTerminal: false, isPaused: false };
-  }
-  if (status === 'Offered' && !pausedLocal) {
-    return { label: 'Waiting for peer', tone: 'accent', isTerminal: false, isPaused: false };
-  }
-  if (pausedLocal && pausedRemote) {
-    return { label: 'Paused (both)', tone: 'warning', isTerminal: false, isPaused: true };
-  }
-  if (pausedLocal) {
-    return { label: 'Paused', tone: 'warning', isTerminal: false, isPaused: true };
-  }
-  if (pausedRemote) {
-    return { label: 'Paused by peer', tone: 'warning', isTerminal: false, isPaused: true };
-  }
-  return { label: 'Active', tone: 'accent', isTerminal: false, isPaused: false };
-}
-
-export function fileCount(t: TransferSummary): number {
-  return t.parts?.files ?? t.short?.files ?? t.files.length;
-}
-
-/** How many of its files couldn't be sent. */
-export function missingCount(t: TransferSummary): number {
-  if (t.parts) return t.parts.failed + t.parts.gone;
-  return t.short?.failed ?? t.files.filter((f) => f.failed).length;
-}
+/** `n` files, or the one. */
+export const files = (n: number) => `${n.toLocaleString()} ${n === 1 ? 'file' : 'files'}`;
 
 /** `Photos (12 files)`, or the name of the only file. */
 export function describeFiles(t: TransferSummary): string {
-  const count = `${fileCount(t).toLocaleString()} files`;
+  const count = files(t.counts.files);
   const roots = [...new Set(t.files.map((f) => f.path.split(/[\\/]/)[0]))];
-  if (roots.length > 1) return t.parts || t.short ? count : `${apart(roots[0])} and ${roots.length - 1} more`;
+  if (roots.length > 1) return t.counts.files > t.files.length ? count : `${apart(roots[0])} and ${roots.length - 1} more`;
   const first = roots[0] ? apart(roots[0]) : 'files';
-  return fileCount(t) <= 1 ? first : `${first} (${count})`;
+  return t.counts.files <= 1 ? first : `${first} (${count})`;
 }
 
 /** A name as a piece of its own: one that's written from right to left would
  * take the numbers beside it along. */
 export const apart = (name: string) => (/^[ -~]*$/.test(name) ? name : `\u2068${name}\u2069`);
 
-/** In the middle of a line. Names stay as they are. */
-export const inLine = (label: string) => label.charAt(0).toLowerCase() + label.slice(1);
+/** In the middle of a line. Names stay as they are, also at the start. */
+export const inLine = (label: string, name?: string | null) =>
+  name && label.startsWith(apart(name)) ? label : label.charAt(0).toLowerCase() + label.slice(1);
 
 /** They aren't connected at the moment, though something is going. */
 export const OFFLINE = 'Not connected';
 
+/** What to call whoever is on the other end, in the middle of a line. */
+const them = (t: TransferSummary) => (t.peer_name ? apart(t.peer_name) : 'the other side');
+const atStart = (name: string) => name.replace(/^the/, 'The');
+
+/** Why it waits, and what that takes. */
+export function waiting(w: Wait, t: TransferSummary): Pick<StatusInfo, 'label' | 'tone' | 'reason'> {
+  const say = (mine: string, theirs: string) => (w.mine ? mine : `${atStart(them(t))} ${theirs}`);
+  switch (w.reason) {
+    case 'paused':
+      if (w.mine) return { label: 'Paused', tone: 'warning' };
+      return { label: `Paused by ${them(t)}`, tone: 'warning', reason: 'It goes on when they resume it.' };
+    case 'metered': {
+      const reason = say("You're on", 'is on');
+      const theirs = 'It goes on with Wi-Fi, or if they choose to use mobile data.';
+      return { label: say('Waiting for Wi-Fi', 'is waiting for Wi-Fi'), tone: 'warning', reason: `${reason} mobile data or another metered network.${w.mine ? '' : ` ${theirs}`}` };
+    }
+  }
+  const label = {
+    place: say("Can't be saved right now", "can't save it right now"),
+    full: say('Not enough space', "doesn't have enough space"),
+    module: say('Needs a module', 'needs a module'),
+    files: w.mine === (t.role === 'Sender') ? say("Can't read some files", "can't read some files") : say('Some files are missing', 'is missing some files'),
+  }[w.reason];
+  return { label, tone: 'danger', reason: plain(w.text) };
+}
+
 /** Status of a transfer, including why it isn't moving when it isn't. */
 export function transferStatus(t: TransferSummary): StatusInfo {
-  const base = getStatusInfo(t.status, t.paused_local, t.paused_remote);
-  if (base.isTerminal) return base;
-  if (t.preparing && !t.paused_local) {
-    return {
-      label: 'Preparing',
-      tone: 'accent',
-      isTerminal: false,
-      isPaused: false,
-      reason: `Reading and hashing the files before offering them: ${hashingText(t.preparing)}`,
-    };
+  const { status, waits = [] } = t;
+  const over = (label: string, tone: StatusInfo['tone'], reason?: string): StatusInfo => ({
+    label, tone, isTerminal: true, isPaused: false, ...(reason && { reason: plain(reason) }),
+  });
+  const goes = (label: string, tone: StatusInfo['tone'], reason?: string): StatusInfo => ({
+    label, tone, isTerminal: false, isPaused: false, ...(reason && { reason }),
+  });
+  switch (status.state) {
+    case 'completed':
+      return over('Completed', 'success');
+    case 'rejected':
+      return t.role === 'Sender' ? over(`Declined by ${them(t)}`, 'danger', status.reason) : over('Declined', 'neutral');
+    case 'cancelled':
+      if (status.reason) return over('Stopped', 'danger', status.reason);
+      return over(status.by_local ? 'Cancelled' : `Cancelled by ${them(t)}`, 'neutral');
+    case 'awaiting_decision':
+      return goes('Waiting for your answer', 'warning');
   }
-  if (t.paused_reason) {
-    return { label: 'Paused', tone: 'danger', isTerminal: false, isPaused: true, reason: t.paused_reason };
+  if (waits.length > 0) return { isTerminal: false, isPaused: true, ...waiting(waits[0], t) };
+  if (t.listing) return goes('Preparing', 'accent', lookingText(t));
+  if (status.state === 'offered') return goes('Waiting for an answer', 'accent');
+  if (t.paths.length === 0 && !t.shared?.here && !isForeign(t)) {
+    return goes(OFFLINE, 'warning', 'Not connected right now. It goes on by itself.');
   }
-  if (t.waiting_for_unmetered && !t.paused_local) {
-    return {
-      label: 'Waiting for Wi-Fi',
-      tone: 'warning',
-      isTerminal: false,
-      isPaused: true,
-      reason: 'You are on mobile data or a metered network',
-    };
-  }
-  if (t.paused_remote && !t.paused_local && t.remote_pause) {
-    const who = t.peer_name ? apart(t.peer_name) : 'The other device';
-    const whom = t.peer_name ? apart(t.peer_name) : 'the other device';
-    const why = {
-      user: { label: `Paused by ${whom}`, reason: `${who} paused this transfer. It continues when they resume it.` },
-      metered: {
-        label: `${who} is waiting for Wi-Fi`,
-        reason: `${who} is on mobile data or a metered network. It continues on Wi-Fi, or if they choose to use mobile data.`,
-      },
-      cant_save:
-        t.role === 'Receiver'
-          ? {
-              label: `${who} can't send files`,
-              reason: `${who} can't read some of the files right now (for example, a drive isn't connected). It continues once that's over, or if they go on without those.`,
-            }
-          : {
-              label: `${who} can't save files`,
-              reason: `${who} can't save the files right now (for example, their storage is full). It continues once they fix it and resume.`,
-            },
-      failed: {
-        label: `Failed on ${whom}`,
-        reason: `It failed on ${whom}'s side. It continues if they retry it there.`,
-      },
-    }[t.remote_pause];
-    const danger = t.remote_pause === 'cant_save' || t.remote_pause === 'failed';
-    return { ...base, tone: danger ? 'danger' : 'warning', ...why };
-  }
-  if (t.status === 'Active' && !base.isPaused && !t.checking && t.paths.length === 0 && !t.shared?.here && !isForeign(t)) {
-    return { ...base, label: OFFLINE, tone: 'warning', reason: 'Not connected right now. It goes on by itself.' };
-  }
-  if (t.checking && !base.isPaused) {
-    const p = t.checking_progress;
-    return {
-      ...base,
-      label: 'Checking saved data',
-      reason: p ? `Checking what was received before the restart: ${hashingText(p)}` : base.reason,
-    };
-  }
-  return base;
+  return goes('Active', 'accent');
 }
 
-/** Share of hashing done, 0..100. Nothing, while it isn't known yet what there is. */
-export function hashingPct(h: Hashing): number {
-  if (h.bytes_total > 0) return Math.min(100, (h.bytes_done / h.bytes_total) * 100);
-  return h.files_total > 0 && h.files_done >= h.files_total ? 100 : 0;
+/** It isn't known yet how much there is to send. */
+export function lookingText({ listing, bytes_total }: TransferSummary): string {
+  return listing?.files ? `Looking for the files: ${listing.files.toLocaleString()} so far, ${formatBytes(bytes_total)}` : 'Looking for the files';
 }
 
-/** How far it is with reading files: before sending them, or to check what's
- * there after a restart. */
-export const hashingOf = (t: TransferSummary) => t.preparing ?? (t.checking ? t.checking_progress : null) ?? null;
-
-/** How much of what it's at is done. */
+/** How much of it is done. */
 export function donePct(t: TransferSummary): number {
-  const hashing = hashingOf(t);
-  if (hashing) return hashingPct(hashing);
+  if (t.status.state === 'completed') return 100;
   return t.bytes_total > 0 ? Math.min(100, (t.bytes_done / t.bytes_total) * 100) : 0;
-}
-
-/** "42% of 1.2 GB · file 2 of 5: name" */
-export function hashingText(h: Hashing): string {
-  if (!h.bytes_total && !hashingPct(h)) return 'looking for the files';
-  let s = `${Math.floor(hashingPct(h))}% of ${formatBytes(h.bytes_total)}`;
-  if (h.files_total > 1) s += ` · file ${Math.min(h.files_done + 1, h.files_total)} of ${h.files_total}`;
-  if (h.current) s += `: ${h.current}`;
-  return s;
 }
 
 /** Bytes per second as "1.5 MB/s", or "No limit". */

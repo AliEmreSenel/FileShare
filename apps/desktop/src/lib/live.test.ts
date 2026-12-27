@@ -1,7 +1,7 @@
 // @ts-nocheck: there are no types for Node here, only for the page.
 import { expect, test } from 'vitest';
 import { again, slowed, Transfers } from './live';
-import type { Hashing, TransferSummary } from './types';
+import type { TransferSummary } from './types';
 
 const t = (id: string, status: string, as_of: number) => ({ id, status, as_of, created_at: 0 }) as unknown as TransferSummary;
 
@@ -26,11 +26,6 @@ test('whatever overtakes what, the page ends up showing what there is', async ()
   page.remove('d', 7);
   page.put(t('b', 'offered', 8));
   expect(shows()).toEqual(['a done', 'b again', 'c new']);
-
-  // About one that's gone by now.
-  page.remove('c', 12);
-  page.renew(t('c', 'new', 11));
-  expect(shows()).toEqual(['a done', 'b again']);
 });
 
 test('what is asked for while it runs is done once more', async () => {
@@ -64,32 +59,11 @@ test('a speed ends when nothing comes any more', () => {
   expect(slowed(all, 8_000)).toEqual({ old: at(1_000, 0), now: at(7_000) });
 });
 
-test('how far reading its files is counts only while it does', async () => {
+test('progress counts only while files are on the move', () => {
   const page = new Transfers(async () => []);
-  const now = (bytes_done: number) => ({ bytes_done }) as Hashing;
-  const put = (id: string, as_of: number, rest: object) =>
-    page.put({ id, as_of, created_at: 0, ...rest } as unknown as TransferSummary);
-  put('sends', 1, { preparing: now(0) });
-  put('checks', 2, { checking_progress: now(0) });
-  for (const id of ['sends', 'checks', 'gone']) page.hashing(id, now(5));
-  const seen = () => Object.fromEntries(page.all.map((t) => [t.id, (t.preparing ?? t.checking_progress)?.bytes_done]));
-  expect(seen()).toEqual({ sends: 5, checks: 5 });
-  // This was on its way when that was over.
-  put('sends', 3, { preparing: null });
-  page.hashing('sends', now(6));
-  expect(seen()).toEqual({ sends: undefined, checks: 5 });
-});
-
-test('all files stay known when an event only has the first', () => {
-  const files = (n: number, complete: boolean) => Array.from({ length: n }, (_, index) => ({ index, complete }));
-  const t = (as_of: number, more: object) => ({ id: 'a', as_of, created_at: 0, ...more }) as unknown as TransferSummary;
-  const short = { files: 3, done: 1, failed: 0 };
-  const page = new Transfers(async () => []);
-  page.put(t(1, { files: files(1, false), short }));
-  expect(page.get('a')!.files.length).toBe(1);
-  page.renew(t(2, { files: files(3, false) }));
-  page.put(t(3, { files: files(1, true), short }));
-  expect(page.get('a')).toMatchObject({ files: files(3, false), short });
-  page.renew(t(4, { files: files(3, true) }));
-  expect(page.get('a')).toEqual(t(4, { files: files(3, true) }));
+  for (const state of ['active', 'completed']) {
+    page.put({ id: state, status: { state }, as_of: 1, created_at: 0, bytes_done: 1 } as unknown as TransferSummary);
+    page.progress(state, 5, 9);
+  }
+  expect(page.all.map((t) => [t.id, t.bytes_done])).toEqual([['completed', 1], ['active', 5]]);
 });

@@ -15,7 +15,7 @@
   export let all: TransferSummary[];
   export let speed = 0;
   export let row: Snippet<[TransferSummary]>;
-  export let onCancel: (id: string) => void;
+  export let onCancel: (t: TransferSummary) => void;
   export let onRemove: (id: string) => void;
 
   const id = all[0].shared!.id;
@@ -35,7 +35,6 @@
   seed={all[0].shared!.id}
   badge={live.length > 0 ? null : progress.failed ? 'failed' : 'done'}
   pct={progress.pct}
-  hashing={progress.hashing}
   bad={progress.failed}
   line={progress.line}
   expanded={open}
@@ -47,7 +46,7 @@
       type="button"
       class="icon-btn"
       aria-label={live.length > 0 ? 'Cancel for everyone' : 'Remove from list'}
-      onclick={() => (live.length > 0 ? live.forEach((t) => onCancel(t.id)) : all.forEach((t) => onRemove(t.id)))}
+      onclick={() => (live.length > 0 ? live.forEach(onCancel) : all.forEach((t) => onRemove(t.id)))}
     >
       <Icon name="close" size={18} />
     </button>

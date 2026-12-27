@@ -1,12 +1,11 @@
 <script lang="ts">
-  // The numbers behind a transfer, for people who want them: speed, time
-  // left, which way the bytes travel, what compression and dedup saved, and
-  // a torrent-style bar of the whole transfer (every file end to end, at
-  // its real size) showing which chunks are verified, on their way, sent
-  // but unconfirmed, copied from identical ones, or lost with a failed file.
+  // Why a transfer waits and what can be done about it, and the numbers behind
+  // it, for people who want them: speed, time left, which way the bytes travel,
+  // what compression and dedup saved, and a torrent-style bar of all of it.
   import { onDestroy } from 'svelte';
   import { api, baseName } from '../lib/api';
-  import { formatBytes, formatEta, formatLimit, formatSpeed, hashingText, LIMIT_PRESETS, transportName } from '../lib/format';
+  import { donePct, formatBytes, formatEta, formatLimit, formatSpeed, LIMIT_PRESETS, lookingText, transportName, waiting } from '../lib/format';
+  import { isLive } from '../lib/groups';
   import type { TransferMap, TransferSummary } from '../lib/types';
 
   export let t: TransferSummary;
@@ -30,7 +29,7 @@
     map = (await api.transferMap(t.id).catch(() => map)) ?? map;
     asked = false;
   }
-  $: active = t.status === 'Active';
+  $: active = t.status.state === 'active';
   $: if (open && active && !timer) {
     void refresh();
     timer = setInterval(refresh, 700);
@@ -41,7 +40,7 @@
   }
   onDestroy(() => timer && clearInterval(timer));
 
-  $: pct = t.bytes_total > 0 ? (t.bytes_done / t.bytes_total) * 100 : t.status === 'Completed' ? 100 : 0;
+  $: pct = donePct(t);
   $: left = speed > 0 ? (t.bytes_total - t.bytes_done) / speed : null;
   const fmtPct = (n: number) => (n >= 99.95 || n === 0 ? n.toFixed(0) : n.toFixed(1));
 
@@ -59,12 +58,12 @@
     return done > 0 ? 'part' : 'missing';
   }
   const LABELS: Record<Kind, string> = {
-    done: 'Verified',
-    part: 'Partly verified',
+    done: 'Arrived and checked',
+    part: 'Partly there',
     flight: 'On its way',
     sent: 'Sent, waiting for confirmation',
-    dedup: 'Copied from an identical chunk',
-    failed: "Couldn't be sent",
+    dedup: "Was there already, so it wasn't sent",
+    failed: "Can't be had right now",
     missing: 'Not yet',
   };
 
@@ -76,14 +75,14 @@
     if (!map || map.total_bytes === 0) return '';
     const at = ((i + 0.5) / map.done.length) * map.total_bytes;
     const span = map.files.find((s) => at >= s.offset && at < s.offset + s.size) ?? map.files[map.files.length - 1];
-    return `${names.get(span?.index ?? -1) ?? ''} · ${LABELS[cells[i].kind]}`;
+    const name = names.get(span?.index ?? -1);
+    return `${name ? `${name} · ` : ''}${LABELS[cells[i].kind]}`;
   }
 
   $: saved = map && map.raw_bytes > 0 && map.wire_bytes < map.raw_bytes ? 1 - map.wire_bytes / map.raw_bytes : 0;
 
   // Controls for a transfer that isn't over yet.
-  // (A send still being prepared has none yet.)
-  $: open_ = (t.status === 'Active' || t.status === 'Offered') && !t.preparing;
+  $: live = isLive(t);
   $: limits = [...new Set([...LIMIT_PRESETS, ...(t.rate_limit ? [t.rate_limit] : [])])].sort((a, b) => a - b);
   let problem = '';
   /** How often something couldn't be changed: the choice starts over then, as it
@@ -102,56 +101,56 @@
   const allowMetered = (allow: boolean) => run(() => api.allowMetered(t.id, allow));
 </script>
 
-{#if t.paused_reason}
-  <div class="notice bad" role="alert">
-    <span><b>Paused.</b> {t.paused_reason}</span>
-    <button type="button" class="btn plain" onclick={() => run(() => api.resumeTransfer(t.id))}>Resume</button>
+{#each t.waits ?? [] as w}
+  {@const why = waiting(w, t)}
+  <div class="notice" class:bad={why.tone === 'danger'} role={why.tone === 'danger' ? 'alert' : 'status'}>
+    <span><b>{why.label}.</b> {why.reason ?? ''}</span>
+    {#if w.mine}
+      <span class="do">
+        {#if w.reason === 'files'}
+          <button type="button" class="btn plain" onclick={() => run(() => api.finishWithout(t.id))}>Finish without them</button>
+        {/if}
+        {#if w.reason === 'metered'}
+          <button type="button" class="btn plain" onclick={() => allowMetered(true)}>Use mobile data</button>
+        {:else}
+          <button type="button" class="btn plain" onclick={() => run(() => api.resumeTransfer(t.id))}>
+            {w.reason === 'paused' ? 'Resume' : 'Try again'}
+          </button>
+        {/if}
+      </span>
+    {/if}
   </div>
-{:else if t.preparing && t.paused_local}
-  <div class="notice" role="status">
-    <span><b>Paused.</b> Nothing was sent yet.</span>
-    <button type="button" class="btn plain" onclick={() => run(() => api.resumeTransfer(t.id))}>Resume</button>
-  </div>
-{:else if t.preparing}
+{/each}
+{#if t.listing && !t.waits?.length}
   <div class="notice quiet" role="status">
-    <span><b>Preparing.</b> Reading and hashing the files so the other side can verify every piece: {hashingText(t.preparing)}. The offer goes out when this is done.</span>
+    <span><b>{lookingText(t)}.</b> They're asked once all are found.</span>
   </div>
 {/if}
-{#if open_}
-  {#if t.waiting_for_unmetered && !t.paused_local}
-    <div class="notice" role="status">
-      <span><b>Waiting for Wi-Fi.</b> You're on mobile data or a metered network, so this transfer waits until you aren't.</span>
-      <button type="button" class="btn plain" onclick={() => allowMetered(true)}>Use mobile data</button>
-    </div>
-  {:else if t.allow_metered}
-    <div class="notice quiet">
-      <span>Allowed to use mobile data.</span>
-      <button type="button" class="btn plain" onclick={() => allowMetered(false)}>Wait for Wi-Fi</button>
-    </div>
-  {/if}
-  {#if t.checking}
-    <div class="notice quiet" role="status">
-      Checking the parts saved before FileShare closed{t.checking_progress ? `: ${hashingText(t.checking_progress)}` : '…'}
-    </div>
-  {/if}
+{#if live && t.allow_metered}
+  <div class="notice quiet">
+    <span>Allowed to use mobile data.</span>
+    <button type="button" class="btn plain" onclick={() => allowMetered(false)}>Wait for Wi-Fi</button>
+  </div>
 {/if}
 {#if problem}<div class="notice bad" role="alert">{problem}</div>{/if}
 
+{#if !t.listing}
 <div class="summary">
   <div class="big">
     <span class="pct">{fmtPct(pct)}%</span>
     <span class="muted">{formatBytes(t.bytes_done)} of {formatBytes(t.bytes_total)}</span>
   </div>
   <span class="bar"><span style="width:{Math.min(100, pct)}%"></span></span>
-  {#if active && t.paths.length > 0}
+  {#if active && t.paths.length > 0 && !t.waits?.length}
     <div class="stats">
       <span><b>{formatSpeed(speed)}</b> speed</span>
       <span><b>{formatEta(left)}</b> left</span>
     </div>
   {/if}
 </div>
+{/if}
 
-{#if open_}
+{#if live}
   <label class="limit">
     <span>Speed limit</span>
     {#key refused}
@@ -170,11 +169,10 @@
 {#if open}
   {#if map && cells.length > 0}
     <h3 class="group-title">
-      {map.chunks.toLocaleString()} {map.chunks === 1 ? 'chunk' : 'chunks'}
-      {#if map.files.length > 1}across {map.files.length.toLocaleString()} files{t.parts ? " it's at" : ''}{/if}
+      {map.files.length === 1 ? 'The file' : 'All files'}, from start to end
     </h3>
     <div class="group pieces">
-      <div class="cells" role="img" aria-label="Chunk map: {fmtPct(pct)}% verified">
+      <div class="cells" role="img" aria-label="{fmtPct(pct)}% are there">
         {#each cells as c, i}
           <span class={c.kind} style="--v:{c.d / 255}" title={cellTitle(i)}></span>
         {/each}
@@ -193,7 +191,7 @@
           Compression: {formatBytes(map.raw_bytes)} sent as {formatBytes(map.wire_bytes)} ({Math.round(saved * 100)}% less).
         {/if}
         {#if map.dedup_bytes > 0}
-          {formatBytes(map.dedup_bytes)} copied from identical chunks instead of sent again.
+          {formatBytes(map.dedup_bytes)} didn't have to be sent, as the same was there already.
         {/if}
       </p>
     {/if}
@@ -226,7 +224,7 @@
   <p class="note">
     End-to-end encrypted.
     {t.paths.some((p) => p.relayed) ? 'The relay passes on bytes it cannot read.' : ''}
-    Every chunk is checked against the sender's signed list before it is kept.
+    All of it is checked as it arrives, and asked for again if it isn't what was sent.
   </p>
   <p class="note mono">Transfer {t.id}</p>
 {/if}
@@ -247,6 +245,14 @@
   .notice.bad {
     background: color-mix(in srgb, var(--danger) 14%, var(--surface));
     display: block;
+  }
+
+  .do {
+    display: flex;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+    gap: 4px 12px;
+    margin-left: -8px;
   }
 
   .notice.quiet {

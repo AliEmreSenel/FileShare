@@ -158,16 +158,16 @@
       </div>
     {/if}
 
-    <svelte:fragment slot="footer">
+    {#snippet footer()}
       <button
         type="button"
         class="btn primary block"
         disabled={sending || paths.length === 0}
         onclick={send}
       >
-        {sending ? 'Sending…' : `Send to ${recipient.name}`}
+        {sending ? 'Sending…' : `Send to ${recipient?.name}`}
       </button>
-    </svelte:fragment>
+    {/snippet}
   </Sheet>
 {/if}
 

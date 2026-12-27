@@ -65,14 +65,14 @@ beforeEach(() => {
 const came = (id: string, more: Partial<TransferSummary> = {}) => {
   stored.add(`/downloads/${id}`);
   const dest_dir = `/downloads/${id}`;
-  return { id, role: 'Receiver', status: 'Completed', dest_dir, files: files(1), ...more } as unknown as TransferSummary;
+  const counts = { files: 1, done: 1, without: 0 };
+  return { id, role: 'Receiver', status: { state: 'completed' }, dest_dir, files: [], counts, ...more } as unknown as TransferSummary;
 };
-const files = (n: number, missing = 0) =>
-  Array.from({ length: n + missing }, (_, i) => ({ complete: i < n })) as TransferSummary['files'];
+const active = { state: 'active' } as const;
 const hour = 3_600_000;
 
 test('each is handed over once, also when the page is opened again', async () => {
-  const [a, b] = [came('a'), came('b', { status: 'Active' })];
+  const [a, b] = [came('a'), came('b', { status: active })];
   let page = await open();
   // It's told about over and over.
   await Promise.all([page.handOver(a), page.handOver(a), page.handOver(b)]);
@@ -81,13 +81,11 @@ test('each is handed over once, also when the page is opened again', async () =>
   page = await open();
   await page.handOver(a);
   expect(given).toEqual(['/downloads/a']);
-  // One that goes on after it was over is handed over with the rest, whether or
-  // not that was heard. Nothing is if nothing else came.
-  await page.handOver({ ...a, status: 'Active' });
-  await page.handOver(a);
-  expect(given).toEqual(['/downloads/a']);
-  await page.handOver({ ...a, files: files(2) });
-  expect(given).toEqual(['/downloads/a', '/downloads/a']);
+  // One that was ended with something of it here is handed over too, and not if nothing is.
+  const ended = { status: { state: 'cancelled', by_local: true, reason: '' } } as const;
+  await page.handOver(came('c', ended));
+  await page.handOver(came('d', { ...ended, counts: { files: 1, done: 0, without: 0 } }));
+  expect(given).toEqual(['/downloads/a', '/downloads/c']);
 });
 
 test('what another tab handed over is not handed over again', async () => {
@@ -104,19 +102,6 @@ test('what another tab handed over is not handed over again', async () => {
   expect(stored.size).toBe(3);
 });
 
-test('what comes while it is handed over follows', async () => {
-  const a = came('a', { status: { Failed: 'gone' } as never, files: files(1, 1) });
-  const page = await open();
-  const first = page.handOver(a);
-  void page.handOver({ ...a, status: 'Active' });
-  void page.handOver({ ...a, status: 'Completed', files: files(2) });
-  await first;
-  expect(given.length).toBe(2);
-  expect(page.handing.size).toBe(0);
-  await page.handOver({ ...a, status: 'Completed', files: files(2) });
-  expect(given.length).toBe(2);
-});
-
 test('what version 0.2 noted counts', async () => {
   const [a, b] = [came('a'), came('b')];
   notes.set('fileshare.saved', JSON.stringify({ '/downloads/a': Date.now() - hour, '/downloads/b': Date.now() - hour }));
@@ -124,9 +109,6 @@ test('what version 0.2 noted counts', async () => {
   await page.handOver(came('c'));
   for (const t of [a, b]) await page.handOver(t);
   expect(given).toEqual(['/downloads/c']);
-  await page.handOver({ ...a, status: 'Active' });
-  await page.handOver(a);
-  expect(given).toEqual(['/downloads/c', '/downloads/a']);
 });
 
 test('a folder that version 0.2 wrote stays while its transfer is listed', async () => {
@@ -139,7 +121,7 @@ test('a folder that version 0.2 wrote stays while its transfer is listed', async
     await page.tidy(await page.thereNow(), listed);
     return stored.size;
   };
-  expect(await after(0, { ...t, status: 'Active' })).toBe(1);
+  expect(await after(0, t)).toBe(1);
   await page.handOver(t);
   // It's taken off the list, and the browser may still copy it.
   expect(await after(0)).toBe(1);
@@ -186,17 +168,6 @@ test('it stays until the browser surely has it', async () => {
   expect(JSON.parse(notes.get('fileshare.received')!)).toEqual({});
 });
 
-test('nothing goes that is being received again', async () => {
-  const a = { ...came('a'), status: { Failed: { reason: 'gone' } } } as TransferSummary;
-  const page = await open();
-  await page.handOver(a);
-  vi.setSystemTime(Date.now() + 8 * 24 * hour);
-  await page.tidy(await page.thereNow(), [{ ...a, status: 'Active' }]);
-  expect([...stored]).toEqual(['/downloads/a']);
-  await page.tidy(await page.thereNow(), [a]);
-  expect([...stored]).toEqual([]);
-});
-
 test('what is not listed yet is left alone', async () => {
   const [a, b, c, gone] = ['a', 'b', 'c', 'gone'].map((id) => came(id));
   const page = await open();
@@ -205,7 +176,7 @@ test('what is not listed yet is left alone', async () => {
     return [...stored].map((p) => p.at(-1)).join('');
   };
   const note = (of: TransferSummary, removed = false) =>
-    JSON.stringify({ removed, dest_dir: of.dest_dir, finished: [null] });
+    JSON.stringify({ removed, dest: of.dest_dir });
   records.set('/state/transfers/a', 'its own, and listed');
   records.set('/state/transfers/gone', note(gone, true));
   records.set('/state/transfers/b', note(b));
@@ -223,7 +194,7 @@ test('all files of many are handed over and kept, though only the first are list
   all.forEach((f) => stored.add(f.destination));
   const t = { ...came('a'), dest_dir: '/downloads', files: all } as TransferSummary;
   stored.delete('/downloads/a');
-  const some = { ...t, files: t.files.slice(0, 1), short: { files: 3, done: 3, failed: 0 } };
+  const some = { ...t, files: t.files.slice(0, 1) };
   const page = await open();
   const whole = async () => t;
   await page.tidy(await page.thereNow(), [some], whole);
