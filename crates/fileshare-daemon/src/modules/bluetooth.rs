@@ -27,7 +27,7 @@ impl Module for Bluetooth {
             Kind::Transfer,
             "Bluetooth",
             "Files to and from any phone or computer, with its \"Send via Bluetooth\". Finds and connects FileShare devices too.",
-            &[Capability::Send, Capability::Receive, Capability::Retry, Capability::Connect, Capability::Discover],
+            &[Capability::Send, Capability::Receive, Capability::Connect, Capability::Discover],
         )
     }
     async fn register(&self, setup: &mut Setup) -> Result<()> {

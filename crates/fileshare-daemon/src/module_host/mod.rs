@@ -18,10 +18,9 @@ use async_trait::async_trait;
 use fileshare_core::{
     engine::{
         change::{About, Changers, Named, MADE},
-        events, Event, TransferSummary,
+        events, Event, Status, TransferSummary,
     },
     manifest::{hidden, shown_text, TransferId},
-    store::Status,
     transport::Address,
     wire::Role,
     Identity,
@@ -80,6 +79,8 @@ struct Its {
     summary: Option<TransferSummary>,
     /// What of the user's it has for it.
     leave: Vec<Leave>,
+    /// What the user sent, to send it once more.
+    sent: Option<SendParams>,
 }
 
 /// So many are remembered of each module.
@@ -452,7 +453,7 @@ impl Modules {
         let all = self.shared.transfers.lock().unwrap();
         let mut its = all.values().filter(|its| its.module == module.id);
         let runs =
-            |t: &TransferSummary| !t.status.is_terminal() && t.status != Status::AwaitingDecision;
+            |t: &TransferSummary| !t.status.is_final() && t.status != Status::AwaitingDecision;
         if of_others || its.any(|its| its.summary.as_ref().is_some_and(runs)) {
             let why = "is busy with files. Try again when that's done.";
             return Err(IpcError::Protocol(format!("{} {why}", module.name)));
@@ -681,7 +682,7 @@ impl Shared {
         }
         let over = |its: &Its| {
             let t = its.summary.as_ref()?;
-            Some((!t.status.is_terminal(), t.created_at))
+            Some((!t.status.is_final(), t.created_at))
         };
         let oldest = its.min_by_key(|(_, its)| over(its)).map(|(id, _)| *id);
         if let Some(id) = oldest {
@@ -778,6 +779,7 @@ impl Shared {
                     module: module.into(),
                     summary: Some(transfer.clone()),
                     leave: Vec::new(),
+                    sent: None,
                 });
                 let Some(summary) = its.summary.as_mut().filter(|_| its.module == module) else {
                     return;
@@ -821,10 +823,6 @@ impl Shared {
                     ) => {
                         summary.bytes_done = *bytes_done;
                         summary.bytes_total = *bytes_total;
-                    }
-                    (Event::Hashing { hashing, .. }, Some(summary)) => {
-                        hashing.current = hashing.current.as_deref().map(said);
-                        summary.hashed(hashing.clone());
                     }
                     (Event::FileCompleted { path, .. }, _) => match put(path) {
                         Some(there) => *path = there,
@@ -883,12 +881,10 @@ impl Shared {
             let Some(summary) = &mut its.summary else {
                 continue;
             };
-            if summary.status.is_terminal() {
+            if summary.status.is_final() {
                 continue;
             }
-            summary.status = Status::Failed {
-                reason: reason.to_string(),
-            };
+            summary.status = ledger::broken(reason);
             summary.as_of = events::now();
             let transfer = summary.clone();
             let _ = self.events.send(Event::TransferUpdated { transfer });
@@ -906,11 +902,9 @@ impl Shared {
 }
 
 impl Its {
-    /// It needs nothing of the user's any more, once it's over. One that
-    /// failed may be tried again.
+    /// It needs nothing of the user's any more, once it's over.
     fn settle(&mut self) {
-        let status = self.summary.as_ref().map(|t| &t.status);
-        if status.is_none_or(|s| s.is_terminal() && !matches!(s, Status::Failed { .. })) {
+        if (self.summary.as_ref()).is_none_or(|t| t.status.is_final()) {
             self.leave.clear();
         }
     }
@@ -939,11 +933,10 @@ fn all_its_own(module: &str, t: &mut TransferSummary) -> bool {
     names.for_each(|n| n.retain(|c| !hidden(c)));
     let why = match &mut t.status {
         Status::Rejected { reason } | Status::Cancelled { reason, .. } => Some(reason),
-        Status::Failed { reason } => Some(reason),
         _ => None,
     };
     let texts = why.into_iter().chain(&mut t.message);
-    let texts = texts.chain(&mut t.paused_reason);
+    let texts = texts.chain(t.waits.iter_mut().map(|w| &mut w.text));
     texts.for_each(|text| *text = said(text));
     // Taking those characters out could make it somebody else's.
     let at = &t.peer_fingerprint;
@@ -1241,7 +1234,7 @@ impl TransferBridge for Modules {
         let link = self.link(&module)?;
         let (paths, leave) = link.give_all(paths, false).await?;
         let params = SendParams {
-            to: p.to,
+            to: p.to.clone(),
             paths,
             ..SendParams::default()
         };
@@ -1264,8 +1257,9 @@ impl TransferBridge for Modules {
             module,
             summary: Some(sent),
             leave: Vec::new(),
+            sent: None,
         });
-        its.leave = leave;
+        (its.leave, its.sent) = (leave, Some(p));
         its.settle();
         Ok(id)
     }
@@ -1316,14 +1310,33 @@ impl TransferBridge for Modules {
         self.tell(methods::CANCEL, id).await
     }
 
-    async fn retry(&self, id: TransferId) -> Result<()> {
-        self.tell(methods::RETRY, id).await
+    async fn retry(&self, id: TransferId) -> Result<TransferId> {
+        let its = |put: Option<SendParams>| {
+            let mut all = self.shared.transfers.lock().unwrap();
+            let its = all.get_mut(&id)?;
+            let over = its.summary.as_ref().is_some_and(|t| t.status.is_final());
+            let had = its.sent.take_if(|_| over);
+            its.sent = its.sent.take().or(put);
+            had
+        };
+        // Once, however often that's asked for.
+        let p = its(None).ok_or_else(|| {
+            let why = "Only what was sent from here and is over can be sent again.";
+            IpcError::Protocol(why.into())
+        })?;
+        match self.send_as(p.clone()).await {
+            Ok(new) => self.remove(id).await.map(|()| new),
+            Err(e) => {
+                its(Some(p));
+                Err(e)
+            }
+        }
     }
 
     async fn remove(&self, id: TransferId) -> Result<()> {
         // It may have been restarted since, and know nothing of this one.
         match self.tell(methods::REMOVE, id).await {
-            Err(e) if !self.get(id).await?.status.is_terminal() => return Err(e),
+            Err(e) if !self.get(id).await?.status.is_final() => return Err(e),
             _ => {}
         }
         let mut all = self.shared.transfers.lock().unwrap();
@@ -1614,7 +1627,7 @@ mod tests {
         let shared = Arc::new(Shared::alone(Place::default(), Weak::new()));
         let events = shared.events.clone();
         let known = ledger::Ledger::new("x://");
-        let files = vec![ledger::file(0, "a\u{202e}gpj.exe", 9, None)];
+        let files = vec![ledger::file(0, "a\u{202e}gpj.exe", 9)];
         let (id, _decide) = known.offer("me", Some("A\u{202e}nn"), None, files);
         let offer = known.get(id).unwrap();
         let from = |address: &str, status| TransferSummary {

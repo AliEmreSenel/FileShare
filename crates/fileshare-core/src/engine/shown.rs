@@ -358,6 +358,19 @@ impl Node {
         })
     }
 
+    /// The transfer a file at this place came with: the last one, if it was moved away since.
+    pub fn brought(&self, path: &Path) -> Option<TransferSummary> {
+        let st = self.inner.st.lock().unwrap();
+        let there = st.transfers.values().filter(|t| {
+            let within = |dest: &PathBuf| path.starts_with(dest);
+            let its = !t.sends() && !t.rec.removed && t.rec.dest.as_ref().is_some_and(within);
+            let mut opened = None;
+            its && (t.listed(&self.inner.store, &mut opened)).is_some_and(|l| t.put(l, path))
+        });
+        let last = there.max_by_key(|t| t.rec.created_at)?;
+        self.summary(&st, &last.rec.id)
+    }
+
     fn of_list<R>(
         &self,
         id: &TransferId,
@@ -431,12 +444,10 @@ impl Node {
             t.file(&of, &dest)
         });
         let first = first.collect();
-        let listing = (t.sends() && !rec.listed && t.is_open()).then(|| {
-            let files = t.give.listing.files.load(Ordering::Relaxed);
-            FileCounts {
-                files,
-                ..FileCounts::default()
-            }
+        let found = &t.give.listing;
+        let listing = (t.sends() && !rec.listed && t.is_open()).then(|| FileCounts {
+            files: found.files.load(Ordering::Relaxed),
+            ..FileCounts::default()
         });
         Some(TransferSummary {
             id: rec.id,
@@ -453,7 +464,10 @@ impl Node {
             message: rec.note.as_deref().map(manifest::shown_text),
             files: first,
             counts: t.counts(),
-            bytes_total: t.wanted().bytes,
+            bytes_total: match listing {
+                Some(_) => found.bytes.load(Ordering::Relaxed),
+                None => t.wanted().bytes,
+            },
             bytes_done: t.done().1,
             dest_dir: (!t.sends()).then_some(dest),
             paths: st

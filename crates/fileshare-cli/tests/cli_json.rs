@@ -1,9 +1,11 @@
 use assert_cmd::Command;
 use fileshare_core::{
     crypto::PakeCode,
-    engine::{AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions, TransferSummary},
+    engine::{
+        AcceptOptions, Event, Node, NodeBuilder, NodeConfig, Reason, SendOptions, Status,
+        TransferSummary, Wait,
+    },
     manifest::TransferId,
-    store::Status,
     transport::tcp::TcpTransport,
     Identity,
 };
@@ -195,7 +197,7 @@ fn fileshare_and_fsh_one_shot_json_commands() {
         .assert()
         .success();
     cli_cmd("fileshare", &state, &dl, &sock)
-        .args(["cancel", tid, "--reason", "done testing", "--json"])
+        .args(["cancel", tid, "--json"])
         .assert()
         .success();
 
@@ -207,7 +209,7 @@ fn fileshare_and_fsh_one_shot_json_commands() {
         .stdout
         .clone();
     let cancelled_val: Value = serde_json::from_slice(&show_cancelled).unwrap();
-    assert!(cancelled_val["status"].get("Cancelled").is_some());
+    assert_eq!(cancelled_val["status"]["state"], "cancelled");
 
     // Also while the other device doesn't know of it yet.
     cli_cmd("fileshare", &state, &dl, &sock)
@@ -282,7 +284,7 @@ impl fileshare_ipc::TransferBridge for Mock {
     async fn send(&self, to: String, paths: Vec<PathBuf>) -> fileshare_ipc::Result<TransferId> {
         let id = TransferId([0x77; 16]);
         let to = to.trim_start_matches("mock://").to_string();
-        let files = vec![ledger::file(0, "hello.txt", 5, None)];
+        let files = vec![ledger::file(0, "hello.txt", 5)];
         let _ = self.0.sending(id, &to, None, files, (to.clone(), paths));
         Ok(id)
     }
@@ -294,11 +296,17 @@ impl fileshare_ipc::TransferBridge for Mock {
         self.0.cancel(id)
     }
     async fn pause(&self, id: TransferId) -> fileshare_ipc::Result<()> {
-        self.0.update(id, |s| s.paused_local = true);
+        self.0.update(id, |s| {
+            s.waits = vec![Wait {
+                mine: true,
+                reason: Reason::Paused,
+                text: String::new(),
+            }]
+        });
         Ok(())
     }
     async fn resume(&self, id: TransferId) -> fileshare_ipc::Result<()> {
-        self.0.update(id, |s| s.paused_local = false);
+        self.0.update(id, |s| s.waits.clear());
         Ok(())
     }
     async fn cancel(&self, id: TransferId) -> fileshare_ipc::Result<()> {
@@ -345,7 +353,7 @@ async fn fsh_controls_a_module_and_its_transfers() {
         .await
         .unwrap();
     let mock = Arc::new(Mock(Ledger::new("mock://"), Default::default()));
-    let files = vec![ledger::file(0, "doc.txt", 100, None)];
+    let files = vec![ledger::file(0, "doc.txt", 100)];
     let (incoming, _answer) = mock.0.offer("alice/phone", Some("Alice"), None, files);
     let backend = EmbeddedBackend::new(node)
         .with_transfer_bridge(mock.clone())
@@ -653,7 +661,7 @@ async fn fsh_goes_on_after_a_restart_of_the_service() {
     tokio::time::sleep(std::time::Duration::from_millis(600)).await;
     let _service = serve(&me, &socket).await;
     let ids: Vec<_> = friend.transfers().iter().map(|t| t.id).collect();
-    me.cancel(ids[0], "not this one").unwrap();
+    me.cancel(ids[0], false).unwrap();
     me.remove(ids[0]).unwrap();
     friend.accept(ids[1], AcceptOptions::default()).unwrap();
     let both = async { tokio::join!(sent.wait_with_output(), removed.wait_with_output()) };

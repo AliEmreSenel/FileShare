@@ -841,6 +841,13 @@ impl Get {
         self.ready.remove(&file);
         self.changed = true;
     }
+
+    /// They're deleted again.
+    pub fn forget_placed(&mut self) {
+        (self.got.safe, self.got.placed, self.here) = Default::default();
+        self.got.names.clear();
+        self.changed = true;
+    }
 }
 
 /// What came of making some of it safe.

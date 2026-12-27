@@ -116,7 +116,9 @@ fn write_files(root: &Path, files: &[(&str, usize)]) -> (PathBuf, Vec<(String, V
     let mut out = Vec::new();
     for (i, (name, len)) in files.iter().enumerate() {
         let data = noise(*len, i as u64 + 1);
-        std::fs::write(dir.join(name), &data).unwrap();
+        let at = dir.join(name);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, &data).unwrap();
         out.push((format!("set/{name}"), data));
     }
     (dir, out)
@@ -959,6 +961,37 @@ async fn a_limit_for_one_transfer_is_for_that_one() {
 }
 
 // -- Before the offer ----------------------------------------------------------
+
+/// "Cancel" with what's complete deleted as well: nothing of it is left but what the user made
+/// their own, and it doesn't count as received.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_came_is_deleted_with_a_cancel() {
+    let files = [("a", 5_000), ("deep/b", 5_000), ("large", 8_000_000)];
+    let (_net, _disc, a, b, src, _) = setup(&files).await;
+    a.node.set_rate_limits(RateLimits {
+        upload: Some(500_000),
+        download: None,
+    });
+    let id = offer(&a, &b, &src).await;
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    wait(&b.node, id, 30, "two files", |t| t.counts.done == 2).await;
+    let set = b.dir.join("downloads/set");
+    std::fs::write(set.join("a"), "The user's own by now.").unwrap();
+
+    b.node.cancel(id, true).unwrap();
+    for _ in 0..500 {
+        if !set.join("deep").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!set.join("deep").exists(), "a file or its folder is left");
+    assert!(set.join("a").exists(), "the user's file is deleted");
+    let t = b.node.transfer(&id).unwrap();
+    assert_eq!((t.counts.done, t.bytes_done), (0, 0));
+    assert!(t.files.iter().all(|f| !f.complete), "{t:#?}");
+    assert_nothing_left(&b.dir.join("downloads"));
+}
 
 /// What someone declined by mistake, or was cancelled, is sent once more: the
 /// folder that was picked, not each file in it.

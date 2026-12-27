@@ -3,9 +3,9 @@
 #![cfg(all(feature = "discovery-mainline", feature = "rendezvous"))]
 
 use fileshare_core::{
-    engine::TransferSummary,
+    engine::{Status, TransferSummary},
     manifest::TransferId,
-    store::{RateLimits, Status},
+    store::RateLimits,
 };
 use fileshare_daemon::{start_embedded, DaemonOptions, EmbeddedDaemon};
 use fileshare_ipc::Backend;

@@ -2,9 +2,8 @@ use async_trait::async_trait;
 use fileshare_core::{
     cdc::How,
     discovery::{Discovery, DiscoverySet, MemDiscovery, PeerRecord, SignedPeerRecord},
-    engine::{Event, NodeBuilder, NodeConfig},
+    engine::{Event, NodeBuilder, NodeConfig, Ranges, Status},
     id::PeerId,
-    store::Status,
     transport::{Address, MemNetwork},
     Identity,
 };
@@ -288,7 +287,7 @@ async fn full_transfer_and_methods_over_ipc() {
     // Pause and resume via IPC.
     b.pause(tid).await.unwrap();
     let paused = b.transfers_get(tid).await.unwrap();
-    assert!(paused.paused_local);
+    assert!(paused.is_paused());
     b.resume(tid).await.unwrap();
 
     // Wait for completion event on B and A over IPC.
@@ -360,7 +359,7 @@ async fn full_transfer_and_methods_over_ipc() {
     })
     .await
     .unwrap();
-    b.reject(tid2, Some("nope".into())).await.unwrap();
+    b.reject(tid2).await.unwrap();
     assert!(matches!(
         b.transfers_get(tid2).await.unwrap().status,
         Status::Rejected { .. }
@@ -511,7 +510,10 @@ async fn transfer_controls_over_ipc() {
     .await
     .unwrap();
 
-    b.transfers_set_priority(id, vec![1], FilePriority::High)
+    a.pause(id).await.unwrap();
+    b.accept(id, None, None).await.unwrap();
+    let one = |file| Ranges::from_iter([file..file + 1]);
+    b.transfers_set_priority(id, one(1), FilePriority::High)
         .await
         .unwrap();
     b.transfers_set_limit(id, Some(1_000_000)).await.unwrap();
@@ -523,10 +525,10 @@ async fn transfer_controls_over_ipc() {
     assert!(t.allow_metered);
     // Only the receiver orders files; the sender is told why not.
     let err = a
-        .transfers_set_priority(id, vec![0], FilePriority::Low)
+        .transfers_set_priority(id, one(0), FilePriority::Low)
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("receiving side"), "{err}");
+    assert!(err.to_string().contains("being received"), "{err}");
 
     b.peers_update(PeersUpdateParams {
         peer: a_id,
@@ -551,7 +553,16 @@ async fn transfer_controls_over_ipc() {
         .unwrap();
     assert_eq!(entry.limits.upload, Some(64_000));
 
-    b.accept(id, None, None).await.unwrap();
+    // All there is to see of its files.
+    let files = b.transfers_files(id, 1, 10).await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "files/two.bin");
+    let top = b.transfers_browse(id, String::new(), 0, 10).await.unwrap();
+    assert_eq!((top.len(), top[0].files), (1, 2));
+    let within = b.transfers_browse(id, "files".into(), 0, 1).await.unwrap();
+    assert_eq!((within.len(), &within[0].name[..]), (1, "one.bin"));
+
+    a.resume(id).await.unwrap();
     for _ in 0..500 {
         if b.transfers_get(id).await.unwrap().status == Status::Completed {
             break;

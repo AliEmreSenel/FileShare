@@ -7,12 +7,11 @@ mod qr_svg;
 
 use fileshare_core::{
     discovery::PeerRecord,
-    engine::TransferSummary,
+    engine::{FileSummary, Item, Ranges, TransferSummary},
     id::PeerId,
     manifest::{safe_join, TransferId},
     store::PeerEntry,
     transport::Address,
-    wire::Role,
 };
 use fileshare_ipc::{Backend, Group, PeersUpdateParams, SendParams, Sent, StatusResult};
 use prefs::GuiPrefs;
@@ -131,6 +130,8 @@ calls! {
     get_status();
     list_transfers();
     get_transfer(id: String);
+    transfer_files(id: String, from: u64, most: usize);
+    browse_transfer(id: String, folder: String, from: u64, most: usize);
     transfer_map(id: String);
     send_files(
         to: String,
@@ -138,15 +139,16 @@ calls! {
         message: Option<String>,
         modules: Option<Vec<String>>
     );
-    accept_transfer(id: String, files: Option<Vec<u32>>, dest_dir: Option<String>);
-    reject_transfer(id: String, reason: Option<String>);
+    accept_transfer(id: String, files: Option<Ranges>, dest_dir: Option<String>);
+    reject_transfer(id: String);
     pause_transfer(id: String);
     resume_transfer(id: String);
     retry_transfer(id: String);
-    cancel_transfer(id: String, reason: Option<String>);
+    finish_without(id: String);
+    cancel_transfer(id: String, delete: bool);
     remove_transfer(id: String);
     set_transfer_limit(id: String, limit: Option<u64>);
-    set_file_priority(id: String, files: Vec<u32>, priority: fileshare_core::store::FilePriority);
+    set_file_priority(id: String, files: Ranges, priority: fileshare_core::store::FilePriority);
     allow_metered(id: String, allow: bool);
     get_activity(seconds: usize);
     list_peers();
@@ -280,6 +282,30 @@ impl App {
             .map_err(|e| e.to_string())
     }
 
+    pub async fn transfer_files(
+        &self,
+        id: String,
+        from: u64,
+        most: usize,
+    ) -> Result<Vec<FileSummary>, String> {
+        let files = self
+            .backend
+            .transfers_files(parse_transfer_id(&id)?, from, most);
+        files.await.map_err(|e| e.to_string())
+    }
+
+    pub async fn browse_transfer(
+        &self,
+        id: String,
+        folder: String,
+        from: u64,
+        most: usize,
+    ) -> Result<Vec<Item>, String> {
+        let tid = parse_transfer_id(&id)?;
+        let items = self.backend.transfers_browse(tid, folder, from, most);
+        items.await.map_err(|e| e.to_string())
+    }
+
     pub async fn transfer_map(
         &self,
         id: String,
@@ -334,7 +360,7 @@ impl App {
     pub async fn accept_transfer(
         &self,
         id: String,
-        files: Option<Vec<u32>>,
+        files: Option<Ranges>,
         dest_dir: Option<String>,
     ) -> Result<(), String> {
         let tid = parse_transfer_id(&id)?;
@@ -348,12 +374,9 @@ impl App {
             .map_err(|e| e.to_string())
     }
 
-    pub async fn reject_transfer(&self, id: String, reason: Option<String>) -> Result<(), String> {
+    pub async fn reject_transfer(&self, id: String) -> Result<(), String> {
         let tid = parse_transfer_id(&id)?;
-        self.backend
-            .reject(tid, reason)
-            .await
-            .map_err(|e| e.to_string())
+        self.backend.reject(tid).await.map_err(|e| e.to_string())
     }
 
     pub async fn pause_transfer(&self, id: String) -> Result<(), String> {
@@ -377,7 +400,7 @@ impl App {
     pub async fn set_file_priority(
         &self,
         id: String,
-        files: Vec<u32>,
+        files: Ranges,
         priority: fileshare_core::store::FilePriority,
     ) -> Result<(), String> {
         let tid = parse_transfer_id(&id)?;
@@ -405,17 +428,20 @@ impl App {
             .map_err(|e| e.to_string())
     }
 
-    pub async fn retry_transfer(&self, id: String) -> Result<(), String> {
+    /// Send it once more: returns the new one's id.
+    pub async fn retry_transfer(&self, id: String) -> Result<TransferId, String> {
         let tid = parse_transfer_id(&id)?;
         self.backend.retry(tid).await.map_err(|e| e.to_string())
     }
 
-    pub async fn cancel_transfer(&self, id: String, reason: Option<String>) -> Result<(), String> {
-        let tid = parse_transfer_id(&id)?;
-        self.backend
-            .cancel(tid, reason)
-            .await
-            .map_err(|e| e.to_string())
+    pub async fn finish_without(&self, id: String) -> Result<(), String> {
+        let done = self.backend.finish_without(parse_transfer_id(&id)?);
+        done.await.map_err(|e| e.to_string())
+    }
+
+    pub async fn cancel_transfer(&self, id: String, delete: bool) -> Result<(), String> {
+        let done = self.backend.cancel(parse_transfer_id(&id)?, delete);
+        done.await.map_err(|e| e.to_string())
     }
 
     pub async fn remove_transfer(&self, id: String) -> Result<(), String> {
@@ -505,23 +531,11 @@ impl App {
     /// may open or show.
     pub async fn received_path(&self, id: String, path: String) -> Result<PathBuf, String> {
         let path = PathBuf::from(path);
-        let mut all = self.list_transfers().await?;
-        all.retain(|t| t.role == Role::Receiver);
-        for t in &mut all {
-            let whole = self.backend.whole(t.clone()).await;
-            *t = whole.map_err(|e| e.to_string())?;
-        }
-        let came = |t: &&TransferSummary| {
-            t.files
-                .iter()
-                .any(|f| f.complete && f.destination.as_deref() == Some(path.as_path()))
-        };
-        let Some(ours) = all.iter().filter(came).find(|t| t.id.to_string() == id) else {
-            return Err("FileShare only opens files it received.".into());
-        };
+        let last = self.backend.transfers_brought(path.clone()).await;
+        let last = last.map_err(|e| e.to_string())?;
+        let last = last.ok_or("FileShare only opens files it received.")?;
         // Once a file is moved away, another can come to be in its place.
-        let later = |t: &TransferSummary| t.created_at > ours.created_at;
-        if !path.exists() || all.iter().filter(came).any(later) {
+        if !path.exists() || last.id.to_string() != id {
             return Err(format!("{} was moved or deleted.", path.display()));
         }
         Ok(path)
@@ -710,8 +724,7 @@ fn parse_peer_id(s: &str) -> Result<PeerId, String> {
 mod tests {
     use super::*;
     use fileshare_core::{
-        engine::{Event, NodeBuilder, NodeConfig},
-        store::Status,
+        engine::{Event, NodeBuilder, NodeConfig, Status},
         transport::MemNetwork,
         Identity,
     };
@@ -882,7 +895,7 @@ mod tests {
         bob_svc
             .accept_transfer(
                 tx_id.clone(),
-                Some(vec![0]),
+                Some(Ranges::from_iter([0..1])),
                 Some(custom_dest.display().to_string()),
             )
             .await
@@ -968,7 +981,7 @@ mod tests {
                         accepted.await.unwrap();
                     }
                     Event::TransferUpdated { transfer: t }
-                        if t.status == Status::Completed && t.file_count() == 101 =>
+                        if t.status == Status::Completed && t.counts.files == 101 =>
                     {
                         let last = into.join("many/100").display().to_string();
                         return bob_svc.received_path(t.id.to_string(), last).await;
@@ -1052,10 +1065,7 @@ mod tests {
         .await
         .expect("offer arrives");
 
-        bob_svc
-            .reject_transfer(tx_id.clone(), Some("not needed".into()))
-            .await
-            .unwrap();
+        bob_svc.reject_transfer(tx_id.clone()).await.unwrap();
 
         let summary = bob_svc.get_transfer(tx_id).await.unwrap();
         assert!(matches!(summary.status, Status::Rejected { .. }));

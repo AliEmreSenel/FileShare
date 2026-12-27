@@ -3,8 +3,12 @@
 use super::{files, Chosen, Live, Shared};
 use async_trait::async_trait;
 use fileshare_core::{
-    engine::change::{self, About, Changer, Changers, Does, Piece, MADE},
-    manifest::{collect_sources, Hash, SourceFile, TransferId},
+    engine::{
+        change::{self, About, Changer, Changers, Does, Piece, SourceFile, MADE},
+        list::Entry,
+        walk::Walk,
+    },
+    manifest::{Hash, TransferId},
     wire::Role,
     Error, Result,
 };
@@ -263,17 +267,14 @@ impl Drop for Made {
 }
 
 impl Made {
-    /// Delete it once the transfer is over. One that failed may be sent again.
+    /// Delete it once the transfer is over.
     pub fn delete_after(self, id: TransferId, backend: Arc<dyn Backend>) {
         tokio::spawn(async move {
-            use fileshare_core::store::Status;
-            loop {
+            let mut goes = true;
+            while goes {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                match backend.transfers_get(id).await {
-                    Ok(t) if !t.status.is_terminal() => {}
-                    Ok(t) if matches!(t.status, Status::Failed { .. }) => {}
-                    _ => break,
-                }
+                let t = backend.transfers_get(id).await;
+                goes = t.is_ok_and(|t| !t.status.is_final());
             }
             drop(self);
         });
@@ -305,7 +306,7 @@ pub async fn change_first(
         files: Vec::new(),
         theirs: None,
     };
-    let given = collect_sources(&p.paths)?;
+    let given = all_in(&p.paths)?;
     let made = Made(downloads.join(MADE).join(about.id.to_string()));
     let mut files = given.clone();
     for c in chosen {
@@ -318,6 +319,15 @@ pub async fn change_first(
     let to = made.0.join("files");
     let paths = tokio::task::spawn_blocking(move || lay_out(&files, &to)).await;
     Ok((paths.map_err(std::io::Error::other)??, Some(made)))
+}
+
+fn all_in(paths: &[PathBuf]) -> Result<Vec<SourceFile>> {
+    let all = Walk::new(paths)?.rest()?.into_iter();
+    let source = |(entry, path): (Entry, _)| SourceFile {
+        path,
+        rel: entry.path,
+    };
+    Ok(all.map(source).collect())
 }
 
 /// Paths that stand for these files, with the names they're to have.
@@ -367,7 +377,7 @@ mod tests {
         let there = [files[0].path.clone(), to.join("b.txt"), to.join("dir")];
         assert_eq!(paths, there);
         let of = |f: &SourceFile| (f.rel.clone(), std::fs::read(&f.path).unwrap());
-        let mut now: Vec<_> = collect_sources(&paths).unwrap().iter().map(of).collect();
+        let mut now: Vec<_> = all_in(&paths).unwrap().iter().map(of).collect();
         let mut then: Vec<_> = files.iter().map(of).collect();
         now.sort();
         then.sort();

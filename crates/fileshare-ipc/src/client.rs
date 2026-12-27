@@ -7,17 +7,17 @@ use crate::{
     protocol::{
         decode_server_message, methods, AcceptParams, AllowMeteredParams, CancelParams,
         CodeCreateParams, CodeCreateResult, CodePairParams, CodeRevokeParams, ConfigGetParams,
-        ConfigSetParams, PeerParams, PeerResult, PeersAddParams, PeersBlockParams,
-        PeersUpdateParams, QrImportParams, QrMineResult, RejectParams, RpcError, RpcId, RpcRequest,
-        SendParams, SendResult, ServerMessage, SetLimitParams, SetPriorityParams, StatusResult,
-        TransferIdParams,
+        ConfigSetParams, FilesParams, PathParams, PeerParams, PeerResult, PeersAddParams,
+        PeersBlockParams, PeersUpdateParams, QrImportParams, QrMineResult, RpcError, RpcId,
+        RpcRequest, SendParams, SendResult, ServerMessage, SetLimitParams, SetPriorityParams,
+        StatusResult, TransferIdParams,
     },
     server::{read_line_limited, MAX_IPC_LINE_BYTES},
 };
 use async_trait::async_trait;
 use fileshare_core::{
     discovery::PeerRecord,
-    engine::{Event, TransferMap, TransferSummary},
+    engine::{Event, FileSummary, Item, Ranges, TransferMap, TransferSummary},
     id::PeerId,
     manifest::TransferId,
     store::{FilePriority, PeerEntry},
@@ -458,6 +458,43 @@ impl Backend for IpcBackend {
             .await
     }
 
+    async fn transfers_files(
+        &self,
+        id: TransferId,
+        from: u64,
+        most: usize,
+    ) -> Result<Vec<FileSummary>> {
+        let folder = String::new();
+        let p = FilesParams {
+            id,
+            folder,
+            from,
+            most,
+        };
+        self.call(methods::TRANSFERS_FILES, p).await
+    }
+
+    async fn transfers_browse(
+        &self,
+        id: TransferId,
+        folder: String,
+        from: u64,
+        most: usize,
+    ) -> Result<Vec<Item>> {
+        let p = FilesParams {
+            id,
+            folder,
+            from,
+            most,
+        };
+        self.call(methods::TRANSFERS_BROWSE, p).await
+    }
+
+    async fn transfers_brought(&self, path: PathBuf) -> Result<Option<TransferSummary>> {
+        self.call(methods::TRANSFERS_BROUGHT, PathParams { path })
+            .await
+    }
+
     async fn transfers_map(&self, id: TransferId) -> Result<TransferMap> {
         self.call(methods::TRANSFERS_MAP, TransferIdParams { id })
             .await
@@ -471,7 +508,7 @@ impl Backend for IpcBackend {
     async fn accept(
         &self,
         id: TransferId,
-        files: Option<Vec<u32>>,
+        files: Option<Ranges>,
         dest_dir: Option<PathBuf>,
     ) -> Result<()> {
         let _: bool = self
@@ -487,10 +524,8 @@ impl Backend for IpcBackend {
         Ok(())
     }
 
-    async fn reject(&self, id: TransferId, reason: Option<String>) -> Result<()> {
-        let _: bool = self
-            .call(methods::REJECT, RejectParams { id, reason })
-            .await?;
+    async fn reject(&self, id: TransferId) -> Result<()> {
+        let _: bool = self.call(methods::REJECT, TransferIdParams { id }).await?;
         Ok(())
     }
 
@@ -514,7 +549,7 @@ impl Backend for IpcBackend {
     async fn transfers_set_priority(
         &self,
         id: TransferId,
-        files: Vec<u32>,
+        files: Ranges,
         priority: FilePriority,
     ) -> Result<()> {
         let _: bool = self
@@ -553,14 +588,21 @@ impl Backend for IpcBackend {
         .await
     }
 
-    async fn retry(&self, id: TransferId) -> Result<()> {
-        let _: bool = self.call(methods::RETRY, TransferIdParams { id }).await?;
+    async fn retry(&self, id: TransferId) -> Result<TransferId> {
+        let new: SendResult = self.call(methods::RETRY, TransferIdParams { id }).await?;
+        Ok(new.id)
+    }
+
+    async fn finish_without(&self, id: TransferId) -> Result<()> {
+        let _: bool = self
+            .call(methods::FINISH_WITHOUT, TransferIdParams { id })
+            .await?;
         Ok(())
     }
 
-    async fn cancel(&self, id: TransferId, reason: Option<String>) -> Result<()> {
+    async fn cancel(&self, id: TransferId, delete: bool) -> Result<()> {
         let _: bool = self
-            .call(methods::CANCEL, CancelParams { id, reason })
+            .call(methods::CANCEL, CancelParams { id, delete })
             .await?;
         Ok(())
     }

@@ -5,9 +5,9 @@
 #![cfg(feature = "rendezvous")]
 
 use fileshare_core::{
-    engine::{Event, TransferSummary},
+    engine::{Event, Status, TransferSummary},
     manifest::TransferId,
-    store::{PeerEntry, Status},
+    store::PeerEntry,
     Identity, PeerId,
 };
 use fileshare_daemon::{start_embedded, DaemonOptions, EmbeddedDaemon};
@@ -295,7 +295,7 @@ impl World {
             // It may be taken, or taken back, in this moment.
             let done = match yes {
                 true => api.accept(s.id, None, None).await,
-                false => api.reject(s.id, None).await,
+                false => api.reject(s.id).await,
             };
             self.log
                 .push(format!("{} says {yes} to {}: {done:?}", s.to, s.id));
@@ -337,7 +337,7 @@ impl World {
             let taken = matches!(t.status, Status::Active | Status::Completed);
             assert!(!taken || s.may || s.said == Some(true), "{} is taken", s.id);
             let blocked = d.says.get(&self.all[s.from].id).is_some_and(|s| s.blocked);
-            assert!(!blocked || t.status.is_terminal(), "{} is there", s.id);
+            assert!(!blocked || t.status.is_final(), "{} is there", s.id);
         }
     }
 
@@ -356,7 +356,7 @@ impl World {
                 let apart = blocks(s.to, s.from) || blocks(s.from, s.to);
                 let t = self.all[s.from].transfer(s.id).await;
                 assert!(t.is_some() || s.dropped, "{} is gone at its sender", s.id);
-                open.extend(t.filter(|t| !apart && !t.status.is_terminal()));
+                open.extend(t.filter(|t| !apart && !t.status.is_final()));
             }
             if open.is_empty() {
                 return;

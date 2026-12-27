@@ -9,7 +9,7 @@
 //! starting would wait for someone to unlock it.
 
 use fileshare_core::{
-    store::{write_atomic, FsStore, StateStore, PEERS_FILE},
+    store::{write_atomic, FsStore, PEERS_FILE},
     Error, Identity, Result,
 };
 use std::{collections::HashSet, path::Path};

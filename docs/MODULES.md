@@ -28,7 +28,6 @@ can do, its version, and the version of the interface it was made for.
 | `send` | Send files |
 | `receive` | Receive files |
 | `pause` | Pause transfers and go on later |
-| `retry` | Send again what failed |
 | `connect` | Connect FileShare devices |
 | `discover` | Find FileShare devices |
 | `prepare` | Change files before they're sent |
@@ -124,7 +123,7 @@ with the program `module.wasm` and `module.json` at the top:
 
 ```json
 {
-  "interface": "1.0",
+  "interface": "2.0",
   "id": "example",
   "type": "transfer",
   "name": "Example",
@@ -193,9 +192,9 @@ why. A module that could use something newer than its `interface` looks for it
 in `Guest::hello`, and does without if it isn't there. So either side can be
 updated first.
 
-`crates/fileshare-daemon/tests/modules/echo-1.wasm` is a module from version
-1.0. The tests run it for as long as FileShare runs version 1: never rebuild
-it. Version 2 gets one of its own.
+`crates/fileshare-daemon/tests/modules/echo-2.wasm` is a module from version
+2.0. The tests run it for as long as FileShare runs version 2: never rebuild
+it. Version 3 gets one of its own.
 
 A module's own `version` works the same way for modules that
 [use it](#working-together): a new first number says that they have to be
@@ -306,7 +305,6 @@ FileShare calls the module:
 | `reject` | `{id}` | `true` | `receive` | Turn down what's offered |
 | `pause` | `{id}` | `true` | `pause` | Pause a transfer |
 | `resume` | `{id}` | `true` | `pause` | Go on with a paused transfer |
-| `retry` | `{id}` | `true` | `retry` | Send again what failed |
 | `module.dial` | `{to, door}` | `{relayed}` | `connect` | Connect to the FileShare device at `module://<id>/<to>`, and bring the connection to `door` |
 | `discovery.publish` | `{record}` | `true` | `discover` | Let others find this device: its signed ID and addresses. Again every so often, and when they change |
 | `discovery.lookup` | `{peer}` | `[record]` | `discover` | Find a device by its ID |
@@ -370,11 +368,12 @@ On the one called `fileshare` it calls FileShare:
 | `peers.list` | – | `[PeerEntry]` | `fileshare` | The devices FileShare knows |
 | `peers.add` | `{peer, addresses, name?}` | `true` | `fileshare` | Add a device the module found |
 | `send` | `{to, paths}` | `TransferSummary` | `fileshare` | Send files with FileShare |
-| `transfers.list` | – | `[TransferSummary]` | `fileshare` | FileShare's transfers. Of one with more than 100 files, here and in events, `files` has only the first ones, and `short` says how many there are |
-| `transfers.get` | `{id}` | `TransferSummary` | `fileshare` | One of them, with all its files |
-| `cancel` | `{id}` | `true` | `fileshare` | Stop one |
+| `transfers.list` | – | `[TransferSummary]` | `fileshare` | FileShare's transfers. Of many files, `files` has the first 100, here and in events, and `counts` says how many there are |
+| `transfers.get` | `{id}` | `TransferSummary` | `fileshare` | One of them |
+| `transfers.files` | `{id, from?, most?}` | `[FileSummary]` | `fileshare` | Its files, from this one on |
+| `cancel` | `{id, delete?}` | `true` | `fileshare` | Stop one, and `delete` what's complete of it already |
 | `remove` | `{id}` | `true` | `fileshare` | Forget one that's over |
-| `retry` | `{id}` | `true` | `fileshare` | Send one again |
+| `retry` | `{id}` | `{id}` | `fileshare` | Send one again: the new transfer |
 | `module.sign` | `{id, data}` | `signature` | `fileshare` | Sign `"fileshare module\0" id "\0" data` with this device's key |
 | `module.link` | `{id, from, relayed}` | `door` | (if it can `connect`) | Where to hand over a connection from another FileShare device |
 | `module.reachable` | `{id, at}` | `true` | (if it can `connect`) | This device can be reached at `module://<id>/<at>`, for each of the list `at`: tell others. Replaces what was said before |
@@ -429,7 +428,7 @@ means something to the module only.
   FileShare tells others, as it does with its own addresses, until the module
   stops.
 - FileShare dials such an address with `module.dial`, when nothing better
-  connects. With `"direct": true` in `module.json` (since 1.1), which says that
+  connects. With `"direct": true` in `module.json`, which says that
   the module's connections go straight to the other device and not through
   someone's server, it does so along with its own. `{"door": door}` opens the module's end of the connection.
 - The other side hands its end over with `module.link`.

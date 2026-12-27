@@ -2,7 +2,7 @@
 //! other: who's asked, who agrees, and what's sent to all of them at once.
 #![cfg(feature = "rendezvous")]
 
-use fileshare_core::{store::Status, Identity, PeerId};
+use fileshare_core::{engine::Status, Identity, PeerId};
 use fileshare_daemon::{start_embedded, DaemonOptions, EmbeddedDaemon};
 use fileshare_ipc::{
     protocol::{Group, SendParams, Servers},

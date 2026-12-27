@@ -199,7 +199,7 @@ async fn daemon_in_an_app_serves_relay_methods_and_ipc() {
 mod echo;
 
 const ECHO_JSON: &str = r#"{"id": "echo", "type": "transfer", "name": "Echo", "version": "1.0",
-    "interface": "1.0", "capabilities": ["send", "receive", "connect", "discover", "methods"],
+    "interface": "2.0", "capabilities": ["send", "receive", "connect", "discover", "methods"],
     "needs": ["internet", "fileshare"]}"#;
 
 /// What a module does besides moving files, however it's run.
@@ -236,11 +236,11 @@ async fn it_extends_fileshare(b: &dyn Backend) {
 
 /// Word of the end may come after the answer to `send`.
 async fn completes(b: &dyn Backend, id: fileshare_core::manifest::TransferId) {
-    use fileshare_core::store::Status;
+    use fileshare_core::engine::Status;
     let mut status = Status::Offered;
     for _ in 0..200 {
         status = b.transfers_get(id).await.unwrap().status;
-        if status.is_terminal() {
+        if status.is_final() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -307,11 +307,11 @@ async fn a_module_can_be_compiled_in() {
     daemon.shutdown();
 }
 
-/// `crates/fileshare-module/examples/echo.rs`, as it was built when version 1
+/// `crates/fileshare-module/examples/echo.rs`, as it was built when version 2
 /// of the interface for modules came out. It isn't built again: it stands for
 /// every module that's out there, which go on working while this FileShare
-/// runs version 1 (`module::OLDEST`).
-const ECHO: &[u8] = include_bytes!("modules/echo-1.wasm");
+/// runs version 2 (`module::OLDEST`).
+const ECHO: &[u8] = include_bytes!("modules/echo-2.wasm");
 
 fn echo_package(dir: &std::path::Path) -> std::path::PathBuf {
     let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -647,7 +647,7 @@ mod joined {
 
 #[tokio::test]
 async fn modules_connect_fileshare_devices_and_sign_for_this_one() {
-    use fileshare_core::{store::Status, transport::Address};
+    use fileshare_core::{engine::Status, transport::Address};
     use fileshare_ipc::module::{signed, Sign, SIGN};
     use joined::{Joined, Tube};
     use std::sync::Arc;

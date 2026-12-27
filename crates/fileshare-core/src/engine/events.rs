@@ -181,7 +181,8 @@ pub struct TransferSummary {
     /// This transfer's own speed limit, bytes per second.
     #[serde(default)]
     pub rate_limit: Option<u64>,
-    /// Sender: how much was found so far of what's sent. They hear of it once that's all.
+    /// Sender: how many files were found so far of what's sent, with `bytes_total`. They hear of
+    /// it once that's all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing: Option<FileCounts>,
     /// Sender: the other device hasn't said yet that its user is asked. It may
@@ -222,6 +223,12 @@ impl TransferSummary {
     pub fn is_paused(&self) -> bool {
         let paused = |w: &Wait| w.mine && w.reason == Reason::Paused;
         self.waits.iter().any(paused)
+    }
+
+    /// What's wrong here, that only its user can put right: nothing they said themselves.
+    pub fn problem(&self) -> Option<&str> {
+        let ours = |w: &&Wait| w.mine && !matches!(w.reason, Reason::Paused | Reason::Metered);
+        self.waits.iter().find(ours).map(|w| w.text.as_str())
     }
 
     /// Files are on the move, or could be.

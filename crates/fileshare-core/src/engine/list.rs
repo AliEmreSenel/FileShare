@@ -368,6 +368,23 @@ impl List {
         Ok(high)
     }
 
+    /// The one with this path, folders and all.
+    pub fn find(&self, path: &str) -> Result<Option<Listed>> {
+        let before = |p: &str| order(p, path) == Ordering::Less;
+        if self.files == 0 {
+            return Ok(None);
+        }
+        let first = self.get(0)?;
+        let found = match before(&first.entry.path) {
+            false => first,
+            true => match self.first(0, before)? {
+                at if at == self.files => return Ok(None),
+                at => self.get(at)?,
+            },
+        };
+        Ok(Some(found).filter(|of| of.entry.path == path))
+    }
+
     /// The files in this folder; in "" they all are.
     pub fn folder(&self, folder: &str) -> Result<Range<u64>> {
         if folder.is_empty() || self.files == 0 {
@@ -472,6 +489,7 @@ mod tests {
             for n in 0..46 {
                 let it = list.get(n).unwrap();
                 assert_eq!((it.index, it.start), (n, start));
+                assert_eq!(list.find(&it.entry.path).unwrap(), Some(it.clone()));
                 for byte in it.bytes() {
                     assert_eq!(list.at(byte).unwrap(), it);
                 }
@@ -485,6 +503,9 @@ mod tests {
             assert_eq!(list.folder("b/z").unwrap(), 44..46);
             assert_eq!(list.folder("b/y").unwrap(), 44..44);
             assert!(list.folder("c").unwrap().is_empty());
+            for no in ["", "A", "a", "a/x", "a/99", "b/y", "z"] {
+                assert_eq!(list.find(no).unwrap(), None);
+            }
             let names = |folder, from, most| {
                 let all = list.browse(folder, from, most).unwrap();
                 all.into_iter()

@@ -168,6 +168,11 @@ impl Walk {
         }
     }
 
+    /// All that's left at once, for those who don't send millions.
+    pub fn rest(&mut self) -> Result<Vec<(Entry, PathBuf)>> {
+        std::iter::from_fn(|| self.next_file().transpose()).collect()
+    }
+
     fn enter_picked(&mut self, rel: String, path: PathBuf) -> Result<Option<(Entry, PathBuf)>> {
         match self.drives.away(&path) {
             Some(at) if !self.anyway => return Err(Error::Away(at)),

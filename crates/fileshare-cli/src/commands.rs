@@ -11,10 +11,9 @@ use crate::{
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use fileshare_core::{
-    engine::{Event, TransferSummary},
+    engine::{Event, FileSummary, Ranges, Status, TransferSummary},
     id::PeerId,
     manifest::TransferId,
-    store::Status,
     transport::Address,
     wire::Role,
 };
@@ -112,23 +111,24 @@ pub enum Command {
     #[command(alias = "list")]
     Ls,
     /// Show detailed status and file list for a transfer.
-    Show { id: String },
+    Show {
+        id: String,
+        /// List all of its files, and not only the first 100.
+        #[arg(long)]
+        all: bool,
+    },
     /// Accept an incoming transfer offer (displays full offer and confirms unless --yes).
     Accept {
         id: String,
         /// Comma-separated 0-based file indices to accept (e.g. 0,2).
         #[arg(long, value_delimiter = ',')]
-        only: Option<Vec<u32>>,
+        only: Option<Vec<u64>>,
         /// Destination directory override.
         #[arg(long, value_name = "DIR")]
         to: Option<PathBuf>,
     },
     /// Reject an incoming transfer offer.
-    Reject {
-        id: String,
-        #[arg(long)]
-        reason: Option<String>,
-    },
+    Reject { id: String },
     /// Pause an active transfer.
     Pause { id: String },
     /// Resume a paused transfer.
@@ -141,11 +141,15 @@ pub enum Command {
     /// Cancel a transfer.
     Cancel {
         id: String,
+        /// Delete the files that arrived already, too.
         #[arg(long)]
-        reason: Option<String>,
+        delete: bool,
     },
-    /// Retry a failed transfer.
+    /// Send what was declined, cancelled or complete once more.
+    #[command(alias = "send-again")]
     Retry { id: String },
+    /// Go on without the files that can't be had any more.
+    FinishWithout { id: String },
     /// Limit one transfer's speed, e.g. `fsh limit <id> 2MB/s` (`off` lifts it).
     /// Device and app-wide limits also apply; the lowest one wins.
     Limit { id: String, rate: String },
@@ -573,9 +577,12 @@ async fn execute(cli: Cli) -> Result<(), Undone> {
             }
             Ok(())
         }
-        Command::Show { id } => {
+        Command::Show { id, all } => {
             let tid = parse_transfer_id(&id)?;
-            let t = b.transfers_get(tid).await.map_err(|e| e.to_string())?;
+            let mut t = b.transfers_get(tid).await.map_err(|e| e.to_string())?;
+            if all {
+                t.files = some_files(&*b, tid, &all_files()).await?;
+            }
             if cli.json {
                 print_json(&transfer_to_json(&t))?;
             } else {
@@ -614,9 +621,9 @@ async fn execute(cli: Cli) -> Result<(), Undone> {
             }
             let wait_for_done = !no_wait;
             if !wait_for_done && session.embedded {
-                // Without a daemon nothing runs after we exit: hash the
+                // Without a daemon nothing runs after we exit: find the
                 // files now, so the offer is saved and goes out later.
-                wait_prepared(&MultiProgress::new(), b.clone(), tid, cli.json).await?;
+                wait_listed(&MultiProgress::new(), b.clone(), tid, cli.json).await?;
             }
             if !wait_for_done {
                 if cli.json {
@@ -643,13 +650,19 @@ async fn execute(cli: Cli) -> Result<(), Undone> {
         }
         Command::Accept { id, only, to } => {
             let tid = parse_transfer_id(&id)?;
-            let summary = b.transfers_get(tid).await.map_err(|e| e.to_string())?;
+            let mut summary = b.transfers_get(tid).await.map_err(|e| e.to_string())?;
+            let one = |i: &u64| *i..i.saturating_add(1);
+            let only: Option<Ranges> = only.map(|all| all.iter().map(one).collect());
+            if let Some(only) = &only {
+                summary.files = some_files(&*b, tid, only).await?;
+                if summary.files.len() as u64 != only.count() {
+                    return Err(format!("There's no such file in {tid} (see `fsh show`).").into());
+                }
+            }
 
             if !cli.json {
-                print!(
-                    "{}",
-                    format_full_offer(&summary, only.as_deref(), to.as_deref())
-                );
+                let offer = format_full_offer(&summary, only.as_ref(), to.as_deref());
+                print!("{offer}");
             }
             if !cli.yes {
                 if cli.json {
@@ -679,9 +692,9 @@ async fn execute(cli: Cli) -> Result<(), Undone> {
             }
             Ok(())
         }
-        Command::Reject { id, reason } => {
+        Command::Reject { id } => {
             let tid = parse_transfer_id(&id)?;
-            b.reject(tid, reason).await.map_err(|e| e.to_string())?;
+            b.reject(tid).await.map_err(|e| e.to_string())?;
             print_ok(
                 cli.json,
                 &serde_json::json!({ "ok": true, "id": tid.to_string() }),
@@ -710,9 +723,9 @@ async fn execute(cli: Cli) -> Result<(), Undone> {
                 )
             }
         }
-        Command::Cancel { id, reason } => {
+        Command::Cancel { id, delete } => {
             let tid = parse_transfer_id(&id)?;
-            b.cancel(tid, reason).await.map_err(|e| e.to_string())?;
+            b.cancel(tid, delete).await.map_err(|e| e.to_string())?;
             print_ok(
                 cli.json,
                 &serde_json::json!({ "ok": true, "id": tid.to_string() }),
@@ -721,11 +734,26 @@ async fn execute(cli: Cli) -> Result<(), Undone> {
         }
         Command::Retry { id } => {
             let tid = parse_transfer_id(&id)?;
-            b.retry(tid).await.map_err(|e| e.to_string())?;
+            let new = b.retry(tid).await.map_err(|e| e.to_string())?;
+            if session.embedded {
+                return wait_one_shot_transfer(b.clone(), new, cli.json, false).await;
+            }
+            print_ok(
+                cli.json,
+                &serde_json::json!({ "ok": true, "id": new.to_string() }),
+                &format!("Sent again: {new}"),
+            )
+        }
+        Command::FinishWithout { id } => {
+            let tid = parse_transfer_id(&id)?;
+            b.finish_without(tid).await.map_err(|e| e.to_string())?;
+            if session.embedded {
+                return wait_one_shot_transfer(b.clone(), tid, cli.json, false).await;
+            }
             print_ok(
                 cli.json,
                 &serde_json::json!({ "ok": true, "id": tid.to_string() }),
-                &format!("Retrying {tid}."),
+                &format!("{tid} goes on without what can't be had."),
             )
         }
         Command::Limit { id, rate } => {
@@ -753,17 +781,20 @@ async fn execute(cli: Cli) -> Result<(), Undone> {
                 serde_json::json!(priority.to_lowercase()),
             )
             .map_err(|_| format!("unknown priority {priority:?}: use high, normal, low or skip"))?;
-            let t = b.transfers_get(tid).await.map_err(|e| e.to_string())?;
-            let indices = pick_files(&t, &files)?;
-            b.transfers_set_priority(tid, indices.clone(), prio)
+            let which = pick_files(&*b, tid, &files).await?;
+            let picked = (!files.is_empty()).then(|| which.clone());
+            b.transfers_set_priority(tid, which, prio)
                 .await
                 .map_err(|e| e.to_string())?;
             print_ok(
                 cli.json,
-                &serde_json::json!({ "ok": true, "id": tid.to_string(), "files": indices, "priority": prio }),
+                &serde_json::json!({ "ok": true, "id": tid.to_string(), "files": picked, "priority": prio }),
                 &format!(
-                    "Set {} file(s) of {tid} to {}.",
-                    indices.len(),
+                    "Set {} of {tid} to {}.",
+                    match &picked {
+                        None => "all files".into(),
+                        Some(some) => format!("{} file(s)", some.count()),
+                    },
                     priority.to_lowercase()
                 ),
             )
@@ -1252,7 +1283,7 @@ async fn send_to_group(
             let done = match wait {
                 true => wait_among(bars, b, id, json, !embedded).await,
                 // Without a daemon nothing runs after we exit.
-                false if embedded => wait_prepared(bars, b, id, json).await,
+                false if embedded => wait_listed(bars, b, id, json).await,
                 false => Ok(()),
             };
             done.map_err(|e| {
@@ -1514,37 +1545,80 @@ async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<
     }
 }
 
-/// File indices from `fsh show` numbers or path endings; none means all.
-fn pick_files(t: &TransferSummary, wanted: &[String]) -> Result<Vec<u32>, String> {
-    if wanted.is_empty() {
-        return Ok(t.files.iter().map(|f| f.index).collect());
+/// Tells of all these files of a transfer that there are, in their order.
+async fn each_file(
+    b: &dyn Backend,
+    id: TransferId,
+    which: &Ranges,
+    mut tell: impl FnMut(FileSummary),
+) -> Result<(), String> {
+    const PAGE: u64 = 1000;
+    for some in which.iter() {
+        let mut from = some.start;
+        while from < some.end {
+            let most = PAGE.min(some.end - from);
+            let files = b.transfers_files(id, from, most as usize).await;
+            let files = files.map_err(|e| e.to_string())?;
+            let last = (files.len() as u64) < most;
+            files.into_iter().for_each(&mut tell);
+            if last {
+                return Ok(());
+            }
+            from += most;
+        }
     }
-    let mut out = Vec::new();
-    for w in wanted {
-        if let Ok(i) = w.parse::<u32>() {
-            if t.files.iter().any(|f| f.index == i) {
-                out.push(i);
-                continue;
+    Ok(())
+}
+
+async fn some_files(
+    b: &dyn Backend,
+    id: TransferId,
+    which: &Ranges,
+) -> Result<Vec<FileSummary>, String> {
+    let mut all = Vec::new();
+    each_file(b, id, which, |f| all.push(f)).await?;
+    Ok(all)
+}
+
+fn all_files() -> Ranges {
+    Ranges::from_iter([0..u64::MAX])
+}
+
+/// Files by their numbers in `fsh show`, or path endings; none means all.
+async fn pick_files(b: &dyn Backend, id: TransferId, wanted: &[String]) -> Result<Ranges, String> {
+    if wanted.is_empty() {
+        return Ok(all_files());
+    }
+    let mut out = Ranges::default();
+    // How many end so, and the first of them.
+    let mut hits = vec![(0, 0); wanted.len()];
+    each_file(b, id, &all_files(), |f| {
+        for (w, (n, first)) in wanted.iter().zip(&mut hits) {
+            // A number is one, whatever else is called so.
+            if w.parse() == Ok(f.index) {
+                out.insert(f.index..f.index + 1);
+            }
+            if f.path.ends_with(w.as_str()) {
+                *n += 1;
+                *first = if *n == 1 { f.index } else { *first };
             }
         }
-        let hits: Vec<u32> = t
-            .files
-            .iter()
-            .filter(|f| f.path.ends_with(w.as_str()))
-            .map(|f| f.index)
-            .collect();
-        match hits.len() {
+    })
+    .await?;
+    for (w, (n, first)) in wanted.iter().zip(hits) {
+        if w.parse().is_ok_and(|i: u64| out.has(i)) {
+            continue;
+        }
+        match n {
             0 => {
                 return Err(format!(
-                    "no file in {} matches {w:?} (see `fsh show {}`)",
-                    t.id, t.id
+                    "no file in {id} matches {w:?} (see `fsh show {id}`)"
                 ))
             }
-            1 => out.push(hits[0]),
+            1 => out.insert(first..first + 1),
             n => {
                 return Err(format!(
-                    "{w:?} matches {n} files; use the numbers from `fsh show {}`",
-                    t.id
+                    "{w:?} matches {n} files; use the numbers from `fsh show --all {id}`"
                 ))
             }
         }
@@ -1709,10 +1783,7 @@ async fn handle_receive(
                 break 'offer t;
             }
             // Nobody's asked about it.
-            let runs = matches!(
-                t.status,
-                Status::Active | Status::PartDone | Status::Completed
-            );
+            let runs = matches!(t.status, Status::Active | Status::Completed);
             if runs && !before.contains(&t.id) {
                 if !json {
                     let into = t.dest_dir.as_deref().map(|d| d.display().to_string());
@@ -1749,7 +1820,6 @@ async fn handle_receive(
     };
 
     if !json {
-        let offer = b.whole(offer.clone()).await.map_err(|e| e.to_string())?;
         print!("{}", format_full_offer(&offer, None, abs_dest.as_deref()));
     }
     let accepted = if yes {
@@ -1761,9 +1831,7 @@ async fn handle_receive(
     };
 
     if !accepted {
-        b.reject(offer.id, Some("rejected by user".into()))
-            .await
-            .map_err(|e| e.to_string())?;
+        b.reject(offer.id).await.map_err(|e| e.to_string())?;
         if !json {
             println!("Rejected {}.", offer.id);
         }
@@ -1829,7 +1897,7 @@ async fn wait_among(
     // Events tell everything, unless some were missed.
     let mut ask = true;
     let mut up = b.connection_state();
-    let (mut lost, mut known) = (None, None::<TransferSummary>);
+    let mut lost = None;
     let mut told = Told::default();
     // Also while it's at something else.
     let mut stop = pin!(tokio::signal::ctrl_c());
@@ -1888,11 +1956,6 @@ async fn wait_among(
                     }
                     continue;
                 }
-                Some(Event::Hashing { id: eid, hashing }) if eid == id => {
-                    let Some(mut t) = known.take() else { continue };
-                    t.hashed(hashing);
-                    t
-                }
                 Some(Event::TransferUpdated { transfer }) if transfer.id == id => transfer,
                 Some(Event::TransferRemoved { id: gone, .. }) if gone == id => return Err(removed()),
                 Some(Event::Missed) => {
@@ -1909,9 +1972,8 @@ async fn wait_among(
             pb.set_position(pos);
             pb.set_message(transfer_pb_msg(&t));
         }
-        if !t.status.is_terminal() {
+        if !t.status.is_final() {
             told.say(&t, pb.as_ref());
-            known = Some(t);
             continue;
         }
         if let Some(ref pb) = pb {
@@ -1923,10 +1985,8 @@ async fn wait_among(
             say(format!("\n{}", format_transfer_row(&t)));
         }
         return match t.status {
-            Status::Failed { reason } => Err(format!("transfer failed: {reason}").into()),
-            Status::Rejected { reason } => Err(format!("transfer rejected: {reason}").into()),
-            Status::Cancelled { reason, .. } => Err(format!("transfer cancelled: {reason}").into()),
-            _ => Ok(()),
+            Status::Completed if t.counts.without == 0 => Ok(()),
+            _ => Err(crate::format::transfer_state(&t).into()),
         };
     }
 }
@@ -1935,7 +1995,7 @@ async fn wait_among(
 struct Bars {
     only: Option<TransferId>,
     all: MultiProgress,
-    of: HashMap<TransferId, (ProgressBar, TransferSummary)>,
+    of: HashMap<TransferId, ProgressBar>,
 }
 
 impl Bars {
@@ -1944,16 +2004,15 @@ impl Bars {
     }
 
     fn show(&mut self, t: &TransferSummary) {
-        let ended = t.status.is_terminal();
+        let ended = t.status.is_final();
         if !self.watched(Some(t.id)) || (ended && !self.of.contains_key(&t.id)) {
             return;
         }
-        let (bar, known) = self.of.entry(t.id).or_insert_with(|| {
+        let bar = self.of.entry(t.id).or_insert_with(|| {
             let bar = self.all.add(ProgressBar::new(1));
             bar.set_style(progress_style());
-            (bar, t.clone())
+            bar
         });
-        *known = t.clone();
         let (len, pos) = bar_position(t);
         bar.set_length(len);
         bar.set_position(pos);
@@ -2013,16 +2072,9 @@ async fn handle_watch(
                 bytes_done,
                 bytes_total,
             } => {
-                if let Some((bar, _)) = bars.of.get(&id) {
+                if let Some(bar) = bars.of.get(&id) {
                     bar.set_length(bytes_total.max(1));
                     bar.set_position(bytes_done);
-                }
-            }
-            Event::Hashing { id, hashing } => {
-                if let Some((_, known)) = bars.of.get(&id) {
-                    let mut t = known.clone();
-                    t.hashed(hashing);
-                    bars.show(&t);
                 }
             }
             Event::FileCompleted { path, .. } => {
@@ -2213,9 +2265,9 @@ impl Told {
     }
 }
 
-/// Wait until a send's files are hashed (its offer is saved), showing
+/// Wait until all files of a send are found (its offer is saved), showing
 /// progress.
-async fn wait_prepared(
+async fn wait_listed(
     bars: &MultiProgress,
     b: Arc<dyn Backend>,
     id: TransferId,
@@ -2225,30 +2277,14 @@ async fn wait_prepared(
     let mut t = b.transfers_get(id).await.map_err(|e| e.to_string())?;
     let mut pb: Option<ProgressBar> = None;
     let mut told = Told::default();
-    loop {
-        let Some(h) = &t.preparing else {
-            if let Some(pb) = pb {
-                pb.finish_and_clear();
-            }
-            return match &t.status {
-                Status::Failed { reason } => Err(reason.clone().into()),
-                Status::Cancelled { reason, .. } => Err(format!("cancelled: {reason}").into()),
-                _ => Ok(()),
-            };
-        };
+    while t.listing.is_some() {
         if !json {
-            let bar = pb.get_or_insert_with(|| {
-                let pb = bars.add(ProgressBar::new(h.bytes_total.max(1)));
-                pb.set_style(progress_style());
-                pb
-            });
-            bar.set_length(h.bytes_total.max(1));
-            bar.set_position(h.bytes_done);
+            let bar = pb.get_or_insert_with(|| bars.add(ProgressBar::new_spinner()));
             bar.set_message(transfer_pb_msg(&t));
+            bar.tick();
         }
         told.say(&t, pb.as_ref());
         match Event::next(&mut events).await {
-            Some(Event::Hashing { id: which, hashing }) if which == id => t.hashed(hashing),
             Some(Event::TransferUpdated { transfer }) if transfer.id == id => t = transfer,
             Some(e) if e.transfer() == Some(id) || matches!(e, Event::Missed) => {
                 t = b.transfers_get(id).await.map_err(|e| e.to_string())?;
@@ -2257,30 +2293,26 @@ async fn wait_prepared(
             None => return Err(IpcError::Closed.to_string().into()),
         }
     }
+    if let Some(pb) = pb {
+        pb.finish_and_clear();
+    }
+    match t.status {
+        Status::Cancelled { .. } => Err(crate::format::transfer_state(&t).into()),
+        _ => Ok(()),
+    }
 }
 
-/// What a progress bar shows: hashing while the files are prepared (or
-/// checked after a restart), the transfer itself otherwise.
+/// While its files are looked for it isn't known how much it is.
 fn bar_position(t: &TransferSummary) -> (u64, u64) {
-    match t.hashing() {
-        Some(h) => (h.bytes_total.max(1), h.bytes_done),
-        None => (t.bytes_total.max(1), t.bytes_done),
-    }
+    (t.bytes_total.max(1), t.bytes_done)
 }
 
 fn transfer_pb_msg(t: &TransferSummary) -> String {
-    if t.paused_local {
+    if t.is_paused() {
         return format!("{} [paused]", t.id);
     }
-    if let Some(h) = &t.preparing {
-        return format!("{} [preparing: {}]", t.id, crate::format::hashing_text(h));
-    }
-    if let Some(h) = &t.checking_progress {
-        return format!(
-            "{} [checking saved data: {}]",
-            t.id,
-            crate::format::hashing_text(h)
-        );
+    if t.listing.is_some() {
+        return format!("{} [{}]", t.id, crate::format::looking_text(t));
     }
     let path = t
         .paths
@@ -2380,9 +2412,7 @@ fn print_ok<T: serde::Serialize>(json: bool, val: &T, human: &str) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fileshare_core::{
-        engine::FileSummary, store::Status, transport::LinkInfo, wire::Role, Identity,
-    };
+    use fileshare_core::{engine::FileCounts, transport::LinkInfo, Identity};
 
     #[test]
     fn a_group_is_the_only_one_with_its_name() {
@@ -2434,6 +2464,12 @@ mod tests {
             stranger: false,
             shared: None,
             as_of: 0,
+            waits: Vec::new(),
+            counts: FileCounts {
+                files: 2,
+                ..FileCounts::default()
+            },
+            listing: None,
             id: TransferId([0xAB; 16]),
             role: Role::Receiver,
             peer: sender,
@@ -2442,21 +2478,13 @@ mod tests {
             peer_verified: false,
             sas: PeerId::sas(&sender, &me),
             status: Status::AwaitingDecision,
-            paused_local: false,
-            paused_remote: false,
-            remote_pause: None,
             message: Some("Vacation photos".into()),
-            short: None,
-            parts: None,
             files: vec![
                 FileSummary {
                     index: 0,
                     path: "photos/a.jpg".into(),
                     size: 2048,
-                    root: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
-                    mime: None,
                     mtime: None,
-                    accepted: true,
                     bytes_done: 0,
                     destination: Some(PathBuf::from("/tmp/dl/photos/a.jpg")),
                     complete: false,
@@ -2468,10 +2496,7 @@ mod tests {
                     index: 1,
                     path: "photos/b.jpg".into(),
                     size: 4096,
-                    root: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".into(),
-                    mime: None,
                     mtime: None,
-                    accepted: true,
                     bytes_done: 0,
                     destination: Some(PathBuf::from("/tmp/dl/photos/b.jpg")),
                     complete: false,
@@ -2490,26 +2515,20 @@ mod tests {
                 via: None,
             }],
             created_at: 1,
-            paused_reason: None,
-            waiting_for_unmetered: false,
             allow_metered: false,
             rate_limit: None,
-            checking: false,
-            checking_progress: None,
-            preparing: None,
         };
 
-        let rendered = format_full_offer(&t, Some(&[1]), Some(Path::new("/tmp/custom")));
+        let only = Ranges::from_iter([1..2]);
+        let rendered = format_full_offer(&t, Some(&only), Some(Path::new("/tmp/custom")));
         assert!(rendered.contains("Alice"));
         assert!(rendered.contains(&sender.fingerprint()));
         assert!(rendered.contains(&PeerId::sas(&sender, &me)));
         assert!(rendered.contains("UNVERIFIED"));
         assert!(rendered.contains("Vacation photos"));
-        assert!(rendered.contains("0123456789abcdef"));
-        assert!(rendered.contains("fedcba9876543210"));
         let custom = Path::new("/tmp/custom").join("photos").join("b.jpg");
         assert!(rendered.contains(&custom.display().to_string()));
-        assert!(rendered.contains("Selected: 1 files"));
+        assert!(rendered.contains("Selected: 1 files (4.00 KiB"));
     }
 
     #[test]

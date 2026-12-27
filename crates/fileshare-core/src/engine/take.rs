@@ -6,7 +6,7 @@ use super::{
     fsio::{self, Spot},
     get::{Choice, Piece, Secured, Where, SAVE_AFTER},
     line::{Came, Expected, Full, Wrote},
-    list::Listed,
+    list::{List, Listed},
     paths::{self, Lane, PATIENCE},
     ranges::Ranges,
     rules::{Says, Waits},
@@ -135,6 +135,26 @@ impl Transfer {
 
     pub fn place_of(&self, of: &Listed) -> Option<PathBuf> {
         place_of(self.rec.dest.as_ref()?, &self.get.got, of)
+    }
+
+    /// Whether one of its files was put there.
+    pub fn put(&self, list: &List, path: &Path) -> bool {
+        let (got, dest) = (&self.get.got, self.rec.dest.as_ref());
+        let file = got.names.iter().find(|(_, at)| at.0 == path);
+        let file = file.map(|(file, _)| *file).or_else(|| {
+            let mut parts = path.strip_prefix(dest?).ok()?.iter();
+            let top = parts.next()?.to_str()?;
+            let was = got.tops.iter().find(|(_, now)| *now == top);
+            let mut rel = was.map_or(top, |(was, _)| was).to_string();
+            for part in parts {
+                rel.push('/');
+                rel.push_str(part.to_str()?);
+            }
+            Some(list.find(&rel).ok()??.index)
+        });
+        let at = file.filter(|file| got.placed.has(*file));
+        let at = at.and_then(|file| self.place_of(&list.get(file).ok()?));
+        at.is_some_and(|at| at == path)
     }
 
     /// Why it can't go on: something is wrong with what's saved of it.
@@ -1258,8 +1278,10 @@ impl Node {
                 let at = to.path().to_path_buf();
                 match how {
                     Ok(true) => {
-                        let other = t.place_of(&of).is_none_or(|usual| usual != at);
-                        t.get.placed(of.index, other.then(|| at.clone()));
+                        if t.is_open() || !t.unwanted {
+                            let other = t.place_of(&of).is_none_or(|usual| usual != at);
+                            t.get.placed(of.index, other.then(|| at.clone()));
+                        }
                         done.push((of, at));
                     }
                     how => {

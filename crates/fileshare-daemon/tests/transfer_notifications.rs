@@ -4,9 +4,9 @@
 
 use fileshare_core::{
     discovery::MemDiscovery,
-    engine::{Node, NodeBuilder, NodeConfig, SendOptions},
+    engine::{Node, NodeBuilder, NodeConfig, SendOptions, Status},
     manifest::TransferId,
-    store::{RateLimits, Status},
+    store::RateLimits,
     transport::MemNetwork,
     Identity,
 };
@@ -286,7 +286,7 @@ async fn a_running_transfer_shows_how_it_is_getting_on() {
 
     // Paused, it may go away by itself, and is back when it goes on.
     press(&server, 1, &shown.actions[0]).await;
-    until("pause", || bob.transfer(&id).unwrap().paused_local).await;
+    until("pause", || bob.transfer(&id).unwrap().is_paused()).await;
     until("Resume", || desktop.get(1).unwrap().actions[1] == "Resume").await;
     let shown = desktop.get(1).unwrap();
     assert_eq!(
@@ -346,7 +346,7 @@ async fn one_that_waits_says_why() {
     until("reason", || desktop.get(1).is_some()).await;
     let shown = desktop.get(1).unwrap();
     assert_eq!(shown.title, "Files to Bob are waiting");
-    let why = "notes.txt was moved or deleted";
+    let why = "it was moved or deleted";
     assert!(shown.body.contains(why), "{shown:?}");
     let buttons = [format!("resume:{id}"), format!("cancel:{id}")];
     assert_eq!(

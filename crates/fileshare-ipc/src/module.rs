@@ -19,10 +19,10 @@ use async_trait::async_trait;
 use fileshare_core::{
     discovery::{Discovery, SignedPeerRecord},
     engine::{
-        change::{About, Changer, Does, Piece},
+        change::{About, Changer, Does, Piece, SourceFile},
         Event,
     },
-    manifest::{Hash, SourceFile},
+    manifest::Hash,
     transport::{AsyncLink, Link},
     Error as CoreError, PeerId,
 };
@@ -46,9 +46,9 @@ use tokio::{
 /// added, or marked as [`Function::deprecated`]. With a new one, anything may
 /// change or go, except for what tells versions apart: [`HELLO`], and `id`
 /// and `interface` in `module.json`.
-pub const INTERFACE: Version = Version(1, 1);
+pub const INTERFACE: Version = Version(2, 0);
 /// The first number of the oldest version whose modules still run.
-pub const OLDEST: u32 = 1;
+pub const OLDEST: u32 = 2;
 /// Set for a module: see [`system`].
 pub const SYSTEM: &str = "FILESHARE_SYSTEM";
 /// The own folder of a module that's WebAssembly, as it sees it ([`data`]).
@@ -357,8 +357,6 @@ pub enum Capability {
     Receive,
     /// Pause its transfers and go on later.
     Pause,
-    /// Send again what failed.
-    Retry,
     /// Connect to a FileShare device.
     Connect,
     /// Find FileShare devices.
@@ -376,11 +374,10 @@ pub enum Capability {
 }
 
 impl Capability {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 10] = [
         Self::Send,
         Self::Receive,
         Self::Pause,
-        Self::Retry,
         Self::Connect,
         Self::Discover,
         Self::Prepare,
@@ -395,7 +392,6 @@ impl Capability {
             Self::Send => "Send files",
             Self::Receive => "Receive files",
             Self::Pause => "Pause transfers and go on later",
-            Self::Retry => "Send again what failed",
             Self::Connect => "Connect FileShare devices",
             Self::Discover => "Find FileShare devices",
             Self::Prepare => "Change files before they're sent",
@@ -573,7 +569,7 @@ const fn function(
         says,
         capabilities: &[],
         needs: &[],
-        since: Version(1, 0),
+        since: Version(2, 0),
         deprecated: None,
     }
 }
@@ -617,7 +613,6 @@ pub const FUNCTIONS: &[Function] = {
         function(Module, methods::REJECT, ID, TRUE, "Turn down what's offered").can(&[Capability::Receive]),
         function(Module, methods::PAUSE, ID, TRUE, "Pause a transfer").can(&[Capability::Pause]),
         function(Module, methods::RESUME, ID, TRUE, "Go on with a paused transfer").can(&[Capability::Pause]),
-        function(Module, methods::RETRY, ID, TRUE, "Send again what failed").can(&[Capability::Retry]),
         function(Module, DIAL, "{to, door}", "{relayed}", "Connect to the FileShare device at `module://<id>/<to>`, and bring the connection to `door`").can(&[Capability::Connect]),
         function(Module, PUBLISH, "{record}", TRUE, "Let others find this device: its signed ID and addresses. Again every so often, and when they change").can(&[Capability::Discover]),
         function(Module, LOOKUP, "{peer}", "[record]", "Find a device by its ID").can(&[Capability::Discover]),
@@ -645,9 +640,10 @@ pub const FUNCTIONS: &[Function] = {
         function(Fileshare, methods::SEND, "{to, paths}", "TransferSummary", "Send files with FileShare").may(FILESHARE),
         function(Fileshare, methods::TRANSFERS_LIST, "–", "[TransferSummary]", "FileShare's transfers").may(FILESHARE),
         function(Fileshare, methods::TRANSFERS_GET, ID, "TransferSummary", "One of them").may(FILESHARE),
-        function(Fileshare, methods::CANCEL, ID, TRUE, "Stop one").may(FILESHARE),
+        function(Fileshare, methods::TRANSFERS_FILES, "{id, from?, most?}", "[FileSummary]", "Its files, as `transfers.get` only has the first").may(FILESHARE),
+        function(Fileshare, methods::CANCEL, "{id, delete?}", TRUE, "Stop one, and `delete` what came of it").may(FILESHARE),
         function(Fileshare, methods::REMOVE, ID, TRUE, "Forget one that's over").may(FILESHARE),
-        function(Fileshare, methods::RETRY, ID, TRUE, "Send one again").may(FILESHARE),
+        function(Fileshare, methods::RETRY, ID, ID, "Send one again: the new transfer").may(FILESHARE),
         function(Fileshare, SIGN, "{id, data}", "signature", "Sign `\"fileshare module\\0\" id \"\\0\" data` with this device's key").may(FILESHARE),
         function(Fileshare, LINK, "{id, from, relayed}", "door", "Where to hand over a connection from another FileShare device").can(&[Capability::Connect]),
         function(Fileshare, REACHABLE, "{id, at}", TRUE, "This device can be reached at `module://<id>/<at>`, for each of the list `at`: tell others. Replaces what was said before").can(&[Capability::Connect]),
@@ -1493,7 +1489,6 @@ impl Service for dyn Guest {
             methods::CANCEL => self.cancel(id()?).await?,
             methods::PAUSE => self.pause(id()?).await?,
             methods::RESUME => self.resume(id()?).await?,
-            methods::RETRY => self.retry(id()?).await?,
             methods::REMOVE => self.remove(id()?).await?,
             CALL => return self.call_from(parse_params(&req.params)?).await,
             STREAM => {
@@ -1661,7 +1656,10 @@ mod proofs;
 mod tests {
     use super::*;
     use crate::{ledger, Ledger};
-    use fileshare_core::{engine::TransferSummary, manifest::TransferId, store::Status};
+    use fileshare_core::{
+        engine::{Status, TransferSummary},
+        manifest::TransferId,
+    };
 
     /// Sends arrive at once.
     struct Echo(Ledger, std::sync::Mutex<Option<ModuleSettings>>);
@@ -1689,7 +1687,7 @@ mod tests {
         async fn send(&self, to: String, paths: Vec<PathBuf>) -> Result<TransferId> {
             let id = TransferId::random();
             let to = to.trim_start_matches("echo://");
-            let files = vec![ledger::file(0, "a.txt", 3, None)];
+            let files = vec![ledger::file(0, "a.txt", 3)];
             let _ = self.0.sending(id, to, None, files, (to.to_string(), paths));
             self.0.finish(id, Status::Completed);
             Ok(id)
@@ -1777,6 +1775,7 @@ mod tests {
                     "send",
                     "transfers.list",
                     "transfers.get",
+                    "transfers.files",
                     "cancel",
                     "remove",
                     "retry",
@@ -1953,8 +1952,8 @@ mod tests {
         let e = link.call::<bool>(ACT, act).await.unwrap_err();
         assert_eq!(e.to_string(), "no dance");
         let id = TransferIdParams { id: sent.id };
-        let e = link.call::<bool>(methods::RETRY, id).await.unwrap_err();
-        assert!(e.to_string().contains("Echo can't send again"), "{e}");
+        let e = link.call::<bool>(methods::PAUSE, id).await.unwrap_err();
+        assert!(e.to_string().contains("Echo can't pause"), "{e}");
 
         // A connection it makes for FileShare comes to the door.
         let (door, arrival) = doors::expect();

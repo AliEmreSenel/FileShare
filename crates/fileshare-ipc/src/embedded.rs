@@ -12,11 +12,15 @@ use async_trait::async_trait;
 use fileshare_core::{
     crypto::PakeCode,
     discovery::{DiscoverySet, PeerRecord},
-    engine::{AcceptOptions, Event, Node, SendOptions, TransferMap, TransferSummary},
+    engine::{
+        AcceptOptions, Event, FileSummary, Item, Node, Ranges, SendOptions, TransferMap,
+        TransferSummary,
+    },
     id::PeerId,
     manifest::{without_mark, TransferId},
     store::PeerEntry,
     transport::Address,
+    wire::Role,
     Error as CoreError,
 };
 use std::{
@@ -52,7 +56,6 @@ impl ConfigHandler for DefaultConfigHandler {
             "state_dir": cfg.state_dir,
             "download_dir": cfg.download_dir,
             "max_inflight": cfg.max_inflight,
-            "keep_partial_on_cancel": cfg.keep_partial_on_cancel,
         });
         match key {
             None => Ok(obj),
@@ -110,8 +113,9 @@ pub trait TransferBridge: Send + Sync + 'static {
     async fn resume(&self, _id: TransferId) -> Result<()> {
         Err(not_for(self.name(), "resuming"))
     }
-    async fn retry(&self, _id: TransferId) -> Result<()> {
-        Err(not_for(self.name(), "retrying"))
+    /// Send the same once more: the new transfer.
+    async fn retry(&self, _id: TransferId) -> Result<TransferId> {
+        Err(not_for(self.name(), "sending again"))
     }
 }
 
@@ -530,6 +534,57 @@ impl Backend for EmbeddedBackend {
         Ok(list)
     }
 
+    async fn transfers_files(
+        &self,
+        id: TransferId,
+        from: u64,
+        most: usize,
+    ) -> Result<Vec<FileSummary>> {
+        match self.holder(id) {
+            Holder::Node(node) => Ok(node.files(&id, from, most)?),
+            Holder::Bridge(bridge) => {
+                let all = bridge.get(id).await?.files.into_iter();
+                Ok(all.filter(|f| f.index >= from).take(most).collect())
+            }
+        }
+    }
+
+    async fn transfers_browse(
+        &self,
+        id: TransferId,
+        folder: String,
+        from: u64,
+        most: usize,
+    ) -> Result<Vec<Item>> {
+        if let Holder::Node(node) = self.holder(id) {
+            return Ok(node.browse(&id, &folder, from, most)?);
+        }
+        // They don't have many, so they're all in one list.
+        let item = |f: FileSummary| Item {
+            name: f.path.clone(),
+            from: f.index,
+            files: 1,
+            skipped: 0,
+            size: f.size,
+            bytes_done: f.bytes_done,
+            file: Some(f),
+        };
+        let all = self.transfers_files(id, from, most).await?;
+        Ok(all.into_iter().map(item).collect())
+    }
+
+    async fn transfers_brought(&self, path: PathBuf) -> Result<Option<TransferSummary>> {
+        let mut all = Vec::from_iter(self.node.brought(&path));
+        for bridge in &self.bridges {
+            let theirs = bridge.list().await.unwrap_or_default().into_iter();
+            all.extend(theirs.filter(|t| {
+                let there = |f: &FileSummary| f.complete && f.destination.as_ref() == Some(&path);
+                t.role == Role::Receiver && t.files.iter().any(there)
+            }));
+        }
+        Ok(all.into_iter().max_by_key(|t| t.created_at))
+    }
+
     async fn transfers_map(&self, id: TransferId) -> Result<TransferMap> {
         Ok(match self.holder(id) {
             Holder::Node(node) => node.transfer_map(&id).unwrap_or_default(),
@@ -587,8 +642,6 @@ impl Backend for EmbeddedBackend {
             modules,
             share,
         };
-        // Returns once the transfer exists; it shows as preparing (with
-        // progress) while its files are hashed.
         let alone = opts.share.is_none();
         let id = self.node.start_send(peer, paths, opts).await?;
         if alone {
@@ -600,7 +653,7 @@ impl Backend for EmbeddedBackend {
     async fn accept(
         &self,
         id: TransferId,
-        files: Option<Vec<u32>>,
+        files: Option<Ranges>,
         dest_dir: Option<PathBuf>,
     ) -> Result<()> {
         let bridge = match self.holder(id) {
@@ -614,25 +667,18 @@ impl Backend for EmbeddedBackend {
             Holder::Bridge(bridge) => bridge,
         };
         // Every file, as the app's offer sheet sends it, is no choice.
-        if let Some(files) = files.filter(|f| !f.is_empty()) {
-            let every: std::collections::BTreeSet<u32> = bridge
-                .get(id)
-                .await?
-                .files
-                .iter()
-                .map(|f| f.index)
-                .collect();
-            if files.into_iter().collect::<std::collections::BTreeSet<_>>() != every {
+        if let Some(files) = files {
+            let all = bridge.get(id).await?.files;
+            if !all.iter().all(|f| files.has(f.index)) {
                 return Err(not_for(bridge.name(), "choosing files"));
             }
         }
         bridge.accept(id, dest_dir).await
     }
 
-    async fn reject(&self, id: TransferId, reason: Option<String>) -> Result<()> {
-        let why = reason.unwrap_or_else(|| "rejected by user".into());
+    async fn reject(&self, id: TransferId) -> Result<()> {
         match self.holder(id) {
-            Holder::Node(node) => Ok(node.reject(id, why)?),
+            Holder::Node(node) => Ok(node.reject(id)?),
             Holder::Bridge(bridge) => bridge.reject(id).await,
         }
     }
@@ -651,17 +697,21 @@ impl Backend for EmbeddedBackend {
         }
     }
 
-    async fn retry(&self, id: TransferId) -> Result<()> {
+    async fn retry(&self, id: TransferId) -> Result<TransferId> {
         match self.holder(id) {
-            Holder::Node(node) => Ok(node.try_again(id).await.map(|_| ())?),
+            Holder::Node(node) => Ok(node.try_again(id).await?),
             Holder::Bridge(bridge) => bridge.retry(id).await,
         }
     }
 
-    async fn cancel(&self, id: TransferId, reason: Option<String>) -> Result<()> {
-        let why = reason.unwrap_or_else(|| "cancelled by user".into());
+    async fn finish_without(&self, id: TransferId) -> Result<()> {
+        let node = self.node_of(id, "going on without some files")?;
+        Ok(node.finish_without(id)?)
+    }
+
+    async fn cancel(&self, id: TransferId, delete: bool) -> Result<()> {
         match self.holder(id) {
-            Holder::Node(node) => Ok(node.cancel(id, why)?),
+            Holder::Node(node) => Ok(node.cancel(id, delete)?),
             Holder::Bridge(bridge) => bridge.cancel(id).await,
         }
     }
@@ -769,7 +819,7 @@ impl Backend for EmbeddedBackend {
     async fn transfers_set_priority(
         &self,
         id: TransferId,
-        files: Vec<u32>,
+        files: Ranges,
         priority: fileshare_core::store::FilePriority,
     ) -> Result<()> {
         Ok(self
@@ -1003,8 +1053,8 @@ mod tests {
         async fn resume(&self, _: TransferId) -> Result<()> {
             self.told("resume")
         }
-        async fn retry(&self, _: TransferId) -> Result<()> {
-            self.told("retry")
+        async fn retry(&self, id: TransferId) -> Result<TransferId> {
+            self.told("retry").map(|()| id)
         }
     }
 
@@ -1089,10 +1139,10 @@ mod tests {
             let _ = b.pause(id).await;
             let _ = b.resume(id).await;
             let _ = b.accept(id, None, None).await;
-            let _ = b.reject(id, None).await;
+            let _ = b.reject(id).await;
             let _ = b.retry(id).await;
-            let _ = b.cancel(id, None).await;
-            let ended = ours.transfer(&id).map(|t| t.status.is_terminal());
+            let _ = b.cancel(id, false).await;
+            let ended = ours.transfer(&id).map(|t| t.status.is_final());
             assert_eq!(ended, has(0).then_some(true), "{who}");
             let _ = b.remove(id).await;
             assert!(ours.transfer(&id).is_none(), "{who}");

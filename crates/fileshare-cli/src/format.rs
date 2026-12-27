@@ -2,9 +2,9 @@
 
 use fileshare_core::{
     discovery::PeerRecord,
-    engine::{FileSummary, TransferSummary},
+    engine::{FileSummary, Ranges, Reason, Status, TransferSummary, Wait},
     manifest::safe_join,
-    store::{PeerEntry, Status},
+    store::{FilePriority, PeerEntry},
     wire::Role,
 };
 use fileshare_ipc::{Group, GroupPerson, Known, Servers, StatusResult, Way};
@@ -23,10 +23,6 @@ pub fn human_bytes(bytes: u64) -> String {
         idx += 1;
     }
     format!("{val:.2} {}", UNITS[idx])
-}
-
-pub fn hash_prefix(root: &str) -> &str {
-    &root[..root.len().min(16)]
 }
 
 pub fn format_status(st: &StatusResult) -> String {
@@ -70,92 +66,58 @@ pub fn format_status(st: &StatusResult) -> String {
     out
 }
 
-pub fn status_label(status: &Status, paused_local: bool, paused_remote: bool) -> String {
-    let base = match status {
-        Status::Offered => "Offered".to_string(),
-        Status::AwaitingDecision => "AwaitingDecision".to_string(),
-        Status::Active | Status::PartDone => "Active".to_string(),
-        Status::Completed => "Completed".to_string(),
-        Status::Rejected { reason } => format!("Rejected ({reason})"),
-        Status::Cancelled { by_local, reason } => {
-            let who = if *by_local { "local" } else { "remote" };
-            format!("Cancelled by {who} ({reason})")
-        }
-        Status::Failed { reason } => format!("Failed ({reason})"),
-    };
-    match (paused_local, paused_remote) {
-        (true, true) => format!("{base} [paused: local+remote]"),
-        (true, false) => format!("{base} [paused: local]"),
-        (false, true) => format!("{base} [paused: remote]"),
-        (false, false) => base,
-    }
-}
-
 /// The status line, with why a transfer is not moving when it isn't.
 pub fn transfer_state(t: &TransferSummary) -> String {
-    let mut s = status_label(
-        &t.status,
-        t.paused_local,
-        t.paused_remote && t.remote_pause.is_none(),
-    );
-    if t.status.is_terminal() {
-        return s;
-    }
-    if t.paused_remote {
-        if let Some(why) = t.remote_pause {
-            s.push_str(&format!(" [{}]", remote_pause_text(why, t)));
+    let because = |what: &str, why: &str| match why {
+        "" => what.to_string(),
+        why => format!("{what}: {why}"),
+    };
+    let mut s = match &t.status {
+        _ if t.listing.is_some() => looking_text(t),
+        Status::Offered => "Offered".to_string(),
+        Status::AwaitingDecision => "AwaitingDecision".to_string(),
+        Status::Active => "Active".to_string(),
+        Status::Completed if t.counts.without > 0 => {
+            format!("Completed without {} files", t.counts.without)
         }
-    }
-    if let Some(h) = t.preparing.as_ref().filter(|_| !t.paused_local) {
-        s = format!(
-            "Preparing [reading and hashing the files before offering them: {}]",
-            hashing_text(h)
-        );
-    }
-    if t.unheard && t.preparing.is_none() {
+        Status::Completed => "Completed".to_string(),
+        Status::Rejected { reason } => because("Declined", reason),
+        Status::Cancelled { by_local, reason } => match by_local {
+            _ if !reason.is_empty() => because("Ended", reason),
+            true => "Cancelled".to_string(),
+            false => "Cancelled by the other side".to_string(),
+        },
+    };
+    if t.unheard && t.listing.is_none() && !t.status.is_final() {
         s.push_str(" [they'll be asked when their device is online]");
     }
-    if t.waiting_for_unmetered {
-        s.push_str(" [waiting for an unmetered network: `fsh use-metered` to continue anyway]");
-    }
-    if let Some(h) = &t.checking_progress {
-        s.push_str(&format!(
-            " [checking data from before the restart: {}]",
-            hashing_text(h)
-        ));
-    } else if t.checking {
-        s.push_str(" [checking data from before the restart]");
-    }
-    if let Some(r) = &t.paused_reason {
-        s.push_str(&format!(" — {r}"));
+    for wait in &t.waits {
+        s.push_str(&format!(" [{}]", wait_text(wait)));
     }
     s
 }
 
 /// Why it doesn't go on, unless that's only as either side paused it.
 pub fn waits_for(t: &TransferSummary) -> Option<String> {
-    let theirs = || Some(remote_pause_text(t.remote_pause?, t));
-    let theirs = || theirs().filter(|_| t.paused_remote);
-    t.paused_reason.clone().or_else(theirs)
+    let wait = t.waits.iter().find(|w| w.reason != Reason::Paused)?;
+    Some(wait_text(wait))
 }
 
-/// `42% of 1.2 GiB, file 2 of 5: name`
-pub fn hashing_text(h: &fileshare_core::engine::Hashing) -> String {
-    if h.bytes_total == 0 && h.percent() == 0 {
-        return "looking for the files".into();
-    }
-    let mut s = format!("{}% of {}", h.percent(), human_bytes(h.bytes_total));
-    if h.files_total > 1 {
-        s.push_str(&format!(
-            ", file {} of {}",
-            (h.files_done + 1).min(h.files_total),
-            h.files_total
-        ));
-    }
-    if let Some(c) = &h.current {
-        s.push_str(&format!(": {c}"));
-    }
-    s
+/// Why it waits, and what can be done about it here.
+fn wait_text(wait: &Wait) -> String {
+    let can = match wait.reason {
+        Reason::Metered if wait.mine => " (`fsh use-metered` to continue anyway)",
+        Reason::Files => " (`fsh finish-without` to go on without)",
+        _ => "",
+    };
+    format!("{}{can}", wait.text)
+}
+
+/// How much was found so far of what's sent.
+pub fn looking_text(t: &TransferSummary) -> String {
+    let found = t.listing.unwrap_or_default().files;
+    let size = human_bytes(t.bytes_total);
+    format!("Looking for the files: {found} so far ({size})")
 }
 
 /// Rates per second from activity samples: now, average, peak, and a
@@ -244,25 +206,6 @@ pub fn format_activity(s: &fileshare_core::engine::activity::ActivitySnapshot) -
     out
 }
 
-/// Why the other device holds a transfer, in words.
-fn remote_pause_text(why: fileshare_core::wire::PauseWhy, t: &TransferSummary) -> String {
-    use fileshare_core::wire::{PauseWhy, Role};
-    let who = t.peer_name.as_deref().unwrap_or("the other device");
-    match why {
-        PauseWhy::User => format!("paused on {who}"),
-        PauseWhy::Metered => {
-            format!("{who} is on a metered network (mobile data) and waits for Wi-Fi")
-        }
-        PauseWhy::CantSave if t.role == Role::Receiver => {
-            format!("{who} can't read the files right now (a removed drive?); it continues once they fix it")
-        }
-        PauseWhy::CantSave => {
-            format!("{who} can't save the files right now (disk full or folder not writable); it continues once they fix it")
-        }
-        PauseWhy::Failed => format!("it failed on {who}; it continues if they retry it there"),
-    }
-}
-
 /// `2.5 MB/s`, or "unlimited".
 pub fn human_rate(limit: Option<u64>) -> String {
     match limit {
@@ -320,8 +263,6 @@ pub fn format_transfer_row(t: &TransferSummary) -> String {
     let paths = if t.paths.is_empty() {
         if let Some((protocol, _)) = foreign {
             protocol.to_string()
-        } else if t.preparing.is_some() {
-            "hashing".to_string()
         } else {
             "offline".to_string()
         }
@@ -357,9 +298,10 @@ pub fn format_transfer_row(t: &TransferSummary) -> String {
 }
 
 /// Render the full offer details required before accepting (`accept` / `receive` / `show`).
+/// `only`: which files are to be accepted, if not all.
 pub fn format_full_offer(
     t: &TransferSummary,
-    only: Option<&[u32]>,
+    only: Option<&Ranges>,
     dest_override: Option<&Path>,
 ) -> String {
     let mut out = String::new();
@@ -423,91 +365,64 @@ pub fn format_full_offer(
         out.push_str(&format!("Paths:       {}\n", pdesc.join(", ")));
     }
 
-    let base_dest = dest_override.or(t.dest_dir.as_deref());
     out.push_str("Files:\n");
-    let mut selected_total: u64 = 0;
-    let mut all_total: u64 = 0;
-    let mut selected_count: usize = 0;
+    let is_selected = |f: &&FileSummary| match only {
+        Some(only) => only.has(f.index),
+        None => f.priority != FilePriority::Skip,
+    };
     for f in &t.files {
-        all_total = all_total.saturating_add(f.size);
-        let is_selected = only.map_or(f.accepted, |sel| sel.contains(&f.index));
-        if is_selected {
-            selected_total = selected_total.saturating_add(f.size);
-            selected_count += 1;
-        }
-        let mark = if is_selected { "[x]" } else { "[ ]" };
-        let mut dest_str = resolved_destination(f, base_dest);
-        if f.priority != fileshare_core::store::FilePriority::Normal {
+        let mark = if is_selected(&f) { "[x]" } else { "[ ]" };
+        let mut dest_str = resolved_destination(f, dest_override);
+        if !matches!(f.priority, FilePriority::Normal | FilePriority::Skip) {
             dest_str.push_str(&format!(
                 "  (priority: {})",
                 format!("{:?}", f.priority).to_lowercase()
             ));
         }
-        if let Some(why) = &f.failed {
+        if let Some(why) = f.failed.as_ref().or(f.waits.as_ref()) {
             dest_str.push_str(&format!("\n      ! {why}"));
         }
-        if f.root.is_empty() {
-            out.push_str(&format!(
-                "  {mark} [{idx}] {path}  ({hsize} / {bytes} B)\n      -> {dest}\n",
-                idx = f.index,
-                path = f.path,
-                hsize = human_bytes(f.size),
-                bytes = f.size,
-                dest = dest_str,
-            ));
-        } else {
-            out.push_str(&format!(
-                "  {mark} [{idx}] {path}  ({hsize} / {bytes} B, blake3:{hash}…)\n      -> {dest}\n",
-                idx = f.index,
-                path = f.path,
-                hsize = human_bytes(f.size),
-                bytes = f.size,
-                hash = hash_prefix(&f.root),
-                dest = dest_str,
-            ));
-        }
+        out.push_str(&format!(
+            "  {mark} [{idx}] {path}  ({hsize} / {bytes} B)\n      -> {dest_str}\n",
+            idx = f.index,
+            path = f.path,
+            hsize = human_bytes(f.size),
+            bytes = f.size,
+        ));
     }
-    if let Some(p) = &t.parts {
-        out.push_str("  These are only the files it's at now.\n");
-        for (path, why) in &p.which {
-            out.push_str(&format!("  [FAILED: {why}] {path}\n"));
-        }
-        all_total = t.bytes_total;
+    let shown = t.files.iter().filter(is_selected);
+    let (count, size) = shown.fold((0, 0), |(n, all), f| (n + 1, all + f.size));
+    let more = t.counts.files.saturating_sub(count);
+    if only.is_none() && more > 0 {
+        out.push_str(&format!("  … and {more} more (`fsh show --all`)\n"));
     }
     out.push_str(&format!(
         "Total:       {} files ({} / {} B)",
-        t.file_count(),
-        human_bytes(all_total),
-        all_total
+        t.counts.files,
+        human_bytes(t.bytes_total),
+        t.bytes_total
     ));
-    if let Some(p) = &t.parts {
-        out.push_str(&format!("  |  There: {} files", p.done));
-        if t.missing_count() > 0 {
-            out.push_str(&format!("  |  Not sent: {} files", t.missing_count()));
-        }
+    if t.status == Status::Active {
+        out.push_str(&format!("  |  There: {} files", t.counts.done));
+    }
+    if t.counts.without > 0 {
+        out.push_str(&format!("  |  Not sent: {} files", t.counts.without));
     }
     if only.is_some() {
         out.push_str(&format!(
-            "  |  Selected: {} files ({} / {} B)",
-            selected_count,
-            human_bytes(selected_total),
-            selected_total
+            "  |  Selected: {count} files ({} / {size} B)",
+            human_bytes(size),
         ));
     }
     out.push('\n');
     out
 }
 
-fn resolved_destination(f: &FileSummary, base_dest: Option<&Path>) -> String {
-    if let Some(dir) = base_dest {
-        if let Ok(joined) = safe_join(dir, &f.path) {
-            return joined.display().to_string();
-        }
-    }
-    f.destination
-        .as_ref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| f.path.clone())
+/// Where it will be, or is.
+fn resolved_destination(f: &FileSummary, dest_override: Option<&Path>) -> String {
+    let there = dest_override.and_then(|dir| safe_join(dir, &f.path).ok());
+    let there = there.as_ref().or(f.destination.as_ref());
+    there.map_or_else(|| f.path.clone(), |p| p.display().to_string())
 }
 
 /// Someone with every way to reach them, the one that's used first.
@@ -917,10 +832,7 @@ mod rate_tests {
 #[cfg(test)]
 mod activity_tests {
     use super::*;
-    use fileshare_core::engine::{
-        activity::{ActivitySample, ActivitySnapshot},
-        Hashing,
-    };
+    use fileshare_core::engine::activity::{ActivitySample, ActivitySnapshot};
 
     #[test]
     fn sparkline_scales_to_the_peak_and_squeezes_to_width() {
@@ -956,26 +868,5 @@ mod activity_tests {
             "{down}"
         );
         assert!(text.contains("Disk write") && text.contains("last 4s"));
-    }
-
-    #[test]
-    fn hashing_progress_reads_naturally() {
-        let h = Hashing {
-            bytes_done: 50,
-            bytes_total: 200,
-            files_done: 1,
-            files_total: 3,
-            current: Some("b.mov".into()),
-        };
-        assert_eq!(hashing_text(&h), "25% of 200 B, file 2 of 3: b.mov");
-        let empty = |files_done| Hashing {
-            bytes_done: 0,
-            bytes_total: 0,
-            files_done,
-            files_total: 1,
-            current: None,
-        };
-        assert_eq!(hashing_text(&empty(0)), "looking for the files");
-        assert_eq!(hashing_text(&empty(1)), "100% of 0 B");
     }
 }

@@ -7,9 +7,8 @@
 //! results, with the same words ([`offer_text`], [`News`]).
 
 use fileshare_core::{
-    engine::{Event, TransferSummary},
+    engine::{Event, Status, TransferSummary},
     manifest::TransferId,
-    store::Status,
     wire::Role,
 };
 use fileshare_ipc::Group;
@@ -56,7 +55,7 @@ pub fn outcome_text(t: &TransferSummary) -> Option<(String, String)> {
                 true => format!("Received from {who}"),
                 false => format!("Sent to {who}"),
             };
-            let missed = match t.missing_count() {
+            let missed = match t.counts.without {
                 0 => String::new(),
                 1 => " · 1 file couldn't be sent".into(),
                 n => format!(" · {n} files couldn't be sent"),
@@ -64,7 +63,7 @@ pub fn outcome_text(t: &TransferSummary) -> Option<(String, String)> {
             let size = human_bytes(t.bytes_total);
             (title, format!("{what} · {size}{missed}"))
         }
-        Status::Failed { reason } => {
+        Status::Cancelled { reason, .. } if !reason.is_empty() => {
             let title = match receiving {
                 true => format!("Couldn't receive files from {who}"),
                 false => format!("Couldn't send files to {who}"),
@@ -113,10 +112,10 @@ enum How {
 impl Groups {
     fn see(&mut self, t: &TransferSummary) {
         let Some(group) = to_group(t) else { return };
-        let how = match (&t.status, &t.paused_reason) {
+        let how = match (&t.status, t.problem()) {
             (Status::Completed, _) => How::Got,
-            (status, _) if status.is_terminal() => How::Not,
-            (_, Some(why)) => How::Waits(why.clone()),
+            (status, _) if status.is_final() => How::Not,
+            (_, Some(why)) => How::Waits(why.into()),
             _ => How::Going,
         };
         let all = self.0.entry(group).or_default();
@@ -139,7 +138,7 @@ impl Groups {
 
     /// Something like a missing file holds up all of them. It's told once.
     fn told(&self, t: &TransferSummary) -> bool {
-        let why = t.paused_reason.clone().map(How::Waits);
+        let why = t.problem().map(|why| How::Waits(why.into()));
         self.others(t).any(|(_, how)| Some(how) == why.as_ref())
     }
 
@@ -245,7 +244,7 @@ impl News {
                 *at = transfer.as_of;
                 *is
             });
-            if transfer.status.is_terminal() && was.is_none_or(|is| is == Is::Over) {
+            if transfer.status.is_final() && was.is_none_or(|is| is == Is::Over) {
                 return None;
             }
             Some(match was {
@@ -299,8 +298,8 @@ impl News {
             return None;
         }
         let was = was.map(|(is, _)| is);
-        let is = match &t.paused_reason {
-            _ if t.status.is_terminal() => Is::Over,
+        let is = match t.problem() {
+            _ if t.status.is_final() => Is::Over,
             _ if t.role == Role::Receiver && t.status == Status::AwaitingDecision => Is::Asking,
             Some(_) => Is::Waiting,
             None => Is::Going,
@@ -313,7 +312,7 @@ impl News {
             Is::Over if was == Some(Is::Asking) && t.status != Status::Completed => None,
             Is::Over => was.and_then(|_| self.sent.outcome(t)),
             Is::Waiting if self.sent.told(t) => None,
-            Is::Waiting => Some(waits_text(t, t.paused_reason.as_ref()?)),
+            Is::Waiting => Some(waits_text(t, t.problem()?)),
             Is::Asking | Is::Going => None,
         };
         let (title, body) = text?;
@@ -359,14 +358,14 @@ fn capital(who: String, t: &TransferSummary) -> String {
 fn what(t: &TransferSummary) -> String {
     let root = |path: &str| path.split(['/', '\\']).next().unwrap_or(path).to_string();
     match t.files.as_slice() {
-        [one] if t.parts.is_none() => {
+        [one] if t.counts.files == 1 => {
             let file = one.path.rsplit(['/', '\\']).next();
             apart(file.unwrap_or(&one.path))
         }
         [first, rest @ ..] if rest.iter().all(|f| root(&f.path) == root(&first.path)) => {
-            format!("{} ({} files)", apart(&root(&first.path)), t.file_count())
+            format!("{} ({} files)", apart(&root(&first.path)), t.counts.files)
         }
-        _ => format!("{} files", t.file_count()),
+        _ => format!("{} files", t.counts.files),
     }
 }
 
@@ -396,9 +395,8 @@ mod linux {
         group_text, human_bytes, offer_text, to_group, waits_text, what, who, Groups, Rings,
     };
     use fileshare_core::{
-        engine::{Event, TransferSummary},
+        engine::{Event, Reason, Status, TransferSummary},
         manifest::TransferId,
-        store::Status,
         wire::Role,
     };
     use fileshare_ipc::{Backend, Group};
@@ -690,7 +688,7 @@ mod linux {
         async fn update(&mut self, t: TransferSummary, on: Show) {
             let id = t.id;
             self.sent.see(&t);
-            if t.status.is_terminal() {
+            if t.status.is_final() {
                 // Only news when it was still going a moment ago.
                 let Some(card) = self.live.remove(&id) else {
                     return;
@@ -719,7 +717,7 @@ mod linux {
             });
             let was = std::mem::replace(&mut card.transfer, t);
             let t = &card.transfer;
-            let (waited, waits) = (was.paused_reason.is_some(), t.paused_reason.as_ref());
+            let (waited, waits) = (was.problem().is_some(), t.problem());
             if t.status == Status::AwaitingDecision {
                 self.offer(&id, on).await;
             } else if let Some(why) =
@@ -965,10 +963,10 @@ mod linux {
             self.act(failed, async move {
                 match verb.as_str() {
                     ACCEPT => backend.accept(id, None, None).await,
-                    DECLINE => backend.reject(id, None).await,
+                    DECLINE => backend.reject(id).await,
                     PAUSE => backend.pause(id).await,
                     RESUME => backend.resume(id).await,
-                    _ => backend.cancel(id, None).await,
+                    _ => backend.cancel(id, false).await,
                 }
                 .map_err(|e| e.to_string())
             });
@@ -1016,7 +1014,7 @@ mod linux {
         fn moving(&self) -> bool {
             self.transfer.status == Status::Active
                 && to_group(&self.transfer).is_none()
-                && self.transfer.paused_reason.is_none()
+                && self.transfer.problem().is_none()
                 && !self.dismissed
                 && (self.number != 0 || self.moving_since.is_some())
         }
@@ -1039,16 +1037,15 @@ mod linux {
         fn progress(&self, now: Instant) -> Notice {
             let t = &self.transfer;
             let (who, what) = (who(t), what(t));
-            let paused = if t.paused_local {
-                Some("paused".into())
-            } else if t.waiting_for_unmetered {
-                Some("waiting for Wi-Fi".into())
-            } else if t.paused_remote {
-                Some(format!("paused by {who}"))
-            } else if now.duration_since(self.moved_at) > STALLED_AFTER {
-                Some(format!("waiting for {who}"))
-            } else {
-                None
+            let stalls = now.duration_since(self.moved_at) > STALLED_AFTER;
+            let paused = match t.waits.first() {
+                Some(w) => Some(match (w.reason, w.mine) {
+                    (Reason::Paused, true) => "paused".into(),
+                    (Reason::Paused, false) => format!("paused by {who}"),
+                    (Reason::Metered, true) => "waiting for Wi-Fi".into(),
+                    _ => w.text.clone(),
+                }),
+                None => stalls.then(|| format!("waiting for {who}")),
             };
             let (done, total) = (t.bytes_done.min(t.bytes_total), t.bytes_total);
             let state = paused.clone().unwrap_or_else(|| {
@@ -1062,7 +1059,7 @@ mod linux {
             });
             let mut buttons = vec![(CANCEL, "Cancel")];
             if self.pauses {
-                let pause = match t.paused_local {
+                let pause = match t.is_paused() {
                     true => (RESUME, "Resume"),
                     false => (PAUSE, "Pause"),
                 };
@@ -1154,11 +1151,11 @@ mod linux {
         };
         let files = t.files.iter().filter(|f| f.complete);
         let mut roots = files.filter_map(|f| root(f.destination.as_deref()?));
-        let first = roots.next()?;
-        if roots.all(|r| r == first) {
-            Some((first, true))
-        } else {
-            Some((first.parent()?.to_path_buf(), false))
+        match roots.next() {
+            Some(first) if roots.all(|r| r == first) => Some((first, true)),
+            Some(first) => Some((first.parent()?.to_path_buf(), false)),
+            // What came is further down in a long list.
+            None => Some((t.dest_dir.clone()?, false)),
         }
     }
 
@@ -1223,7 +1220,10 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fileshare_core::PeerId;
+    use fileshare_core::{
+        engine::{Reason, Wait},
+        PeerId,
+    };
 
     #[test]
     fn sizes_read_like_the_app() {
@@ -1248,26 +1248,28 @@ mod tests {
             peer_verified: true,
             sas: String::new(),
             status: Status::Offered,
-            paused_local: false,
-            paused_remote: false,
-            remote_pause: None,
+            waits: vec![],
             message: None,
             files: vec![],
-            short: None,
-            parts: None,
+            counts: Default::default(),
             bytes_total: 0,
             bytes_done: 0,
             dest_dir: None,
             paths: vec![],
             created_at: 0,
-            paused_reason: None,
-            waiting_for_unmetered: false,
             allow_metered: false,
             rate_limit: None,
-            checking: false,
-            checking_progress: None,
-            preparing: None,
+            listing: None,
         }
+    }
+
+    fn wrong(text: &str) -> Vec<Wait> {
+        let (mine, reason) = (true, Reason::Files);
+        vec![Wait {
+            mine,
+            reason,
+            text: text.into(),
+        }]
     }
 
     #[test]
@@ -1275,14 +1277,14 @@ mod tests {
         let mut t = to_ann();
         let mut news = News::default();
         assert_eq!(news.of(&t), None);
-        t.paused_reason = Some("a.txt was moved".into());
+        t.waits = wrong("a.txt was moved");
         let Note { title, body, .. } = news.of(&t).unwrap();
         assert_eq!(title, "Files to Ann are waiting");
         assert!(body.ends_with("a.txt was moved"), "{body}");
         assert_eq!(news.of(&t), None);
-        t.paused_reason = None;
+        t.waits = vec![];
         assert_eq!(news.of(&t), None);
-        t.paused_reason = Some("again".into());
+        t.waits = wrong("again");
         assert!(news.of(&t).is_some());
         t.status = Status::Rejected {
             reason: "no".into(),
@@ -1363,7 +1365,7 @@ mod tests {
         let mut news = News::default();
         assert!(all.iter().all(|t| news.of(t).is_none()));
         for (t, says) in all.iter_mut().zip([true, false, false]) {
-            t.paused_reason = Some("a.txt was moved".into());
+            t.waits = wrong("a.txt was moved");
             assert_eq!(news.of(t).is_some(), says);
         }
         let ends = [
@@ -1380,7 +1382,7 @@ mod tests {
             ),
         ];
         for (t, (how, title, body)) in all.iter_mut().zip(ends) {
-            (t.status, t.paused_reason) = (how, None);
+            (t.status, t.waits) = (how, vec![]);
             let note = news.of(t).map(|n| (n.id, n.title, n.body));
             assert_eq!(note, Some((share, title.into(), body.into())));
             // Those off the list count, as long as there are others.
@@ -1396,7 +1398,8 @@ mod tests {
             (t.role, t.status) = (role, status);
             outcome_text(&t).map(|(title, body)| (title, body.contains("the disk broke")))
         };
-        let failed = || Status::Failed {
+        let failed = || Status::Cancelled {
+            by_local: false,
             reason: "the disk broke".into(),
         };
         let to = Some(("Couldn't send files to Ann".into(), true));
@@ -1442,14 +1445,14 @@ mod tests {
         for (i, t) in all.iter_mut().enumerate() {
             t.id = TransferId([i as u8; 16]);
         }
-        all[0].paused_reason = Some("a.txt was moved".into());
+        all[0].waits = wrong("a.txt was moved");
         let mut news = News::default();
         let new = all.pop().unwrap();
         assert!(news.missed(all.clone()).is_empty());
         assert!(all.iter().all(|t| news.of(t).is_none()));
 
         all[1].status = Status::Completed;
-        all[2].paused_reason = Some("a.txt was moved".into());
+        all[2].waits = wrong("a.txt was moved");
         all.push(TransferSummary {
             status: Status::AwaitingDecision,
             role: Role::Receiver,
@@ -1479,7 +1482,7 @@ mod tests {
             assert_eq!(news.of(&t), None);
         }
         assert!(!news.missed(all.clone()).iter().any(
-            |e| matches!(e, Event::TransferUpdated { transfer } if transfer.status.is_terminal())
+            |e| matches!(e, Event::TransferUpdated { transfer } if transfer.status.is_final())
         ));
     }
 

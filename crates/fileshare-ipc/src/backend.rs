@@ -5,15 +5,15 @@ use crate::{
     protocol::{
         methods, AcceptParams, AllowMeteredParams, CancelParams, CodeCreateParams,
         CodeCreateResult, CodePairParams, CodeRevokeParams, ConfigGetParams, ConfigSetParams,
-        PeerParams, PeerResult, PeersAddParams, PeersBlockParams, PeersUpdateParams,
-        QrImportParams, QrMineResult, RejectParams, RpcRequest, SendParams, SendResult,
+        FilesParams, PathParams, PeerParams, PeerResult, PeersAddParams, PeersBlockParams,
+        PeersUpdateParams, QrImportParams, QrMineResult, RpcRequest, SendParams, SendResult,
         SetLimitParams, SetPriorityParams, StatusResult, TransferIdParams,
     },
 };
 use async_trait::async_trait;
 use fileshare_core::{
     discovery::PeerRecord,
-    engine::{Event, TransferMap, TransferSummary},
+    engine::{Event, FileSummary, Item, Ranges, TransferMap, TransferSummary},
     id::PeerId,
     manifest::TransferId,
     store::{FilePriority, PeerEntry},
@@ -35,23 +35,30 @@ pub trait Backend: Send + Sync + 'static {
     fn connection_state(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
         None
     }
-    /// Each with its first files (see [`TransferSummary::short`]).
     async fn transfers_list(&self) -> Result<Vec<TransferSummary>>;
-    /// This one with all its files, unless it's gone by now.
-    async fn whole(&self, t: TransferSummary) -> Result<TransferSummary> {
-        if t.short.is_none() {
-            return Ok(t);
-        }
-        match self.transfers_get(t.id).await {
-            Err(IpcError::NotFound(_)) => Ok(t),
-            whole => whole,
-        }
-    }
     /// Whether a transfer can be paused at all: not every module's can.
     fn pauses(&self, _id: TransferId) -> bool {
         true
     }
     async fn transfers_get(&self, id: TransferId) -> Result<TransferSummary>;
+    /// Up to `most` of its files, from this one on.
+    async fn transfers_files(
+        &self,
+        id: TransferId,
+        from: u64,
+        most: usize,
+    ) -> Result<Vec<FileSummary>>;
+    /// The same for what's in one of its folders, `a/b`, or outermost.
+    async fn transfers_browse(
+        &self,
+        id: TransferId,
+        folder: String,
+        from: u64,
+        most: usize,
+    ) -> Result<Vec<Item>>;
+    /// The transfer that a file at this place came with, if one did. If one took another's
+    /// place there, the last.
+    async fn transfers_brought(&self, path: PathBuf) -> Result<Option<TransferSummary>>;
     /// The transfer as one bar of chunk states (empty if unknown, e.g. a module's).
     async fn transfers_map(&self, id: TransferId) -> Result<TransferMap>;
     async fn send(
@@ -73,20 +80,23 @@ pub trait Backend: Send + Sync + 'static {
     async fn accept(
         &self,
         id: TransferId,
-        files: Option<Vec<u32>>,
+        files: Option<Ranges>,
         dest_dir: Option<PathBuf>,
     ) -> Result<()>;
-    async fn reject(&self, id: TransferId, reason: Option<String>) -> Result<()>;
+    async fn reject(&self, id: TransferId) -> Result<()>;
     async fn pause(&self, id: TransferId) -> Result<()>;
     async fn resume(&self, id: TransferId) -> Result<()>;
-    async fn retry(&self, id: TransferId) -> Result<()>;
+    /// Send the same once more, now that it's over: the new transfer.
+    async fn retry(&self, id: TransferId) -> Result<TransferId>;
+    /// Go on without the files that can't be had.
+    async fn finish_without(&self, id: TransferId) -> Result<()>;
     /// This transfer's own speed limit (bytes per second; `None` = none).
     async fn transfers_set_limit(&self, id: TransferId, limit: Option<u64>) -> Result<()>;
     /// Download priority of some files of an incoming transfer.
     async fn transfers_set_priority(
         &self,
         id: TransferId,
-        files: Vec<u32>,
+        files: Ranges,
         priority: FilePriority,
     ) -> Result<()>;
     /// Let a transfer use a metered network (or stop letting it).
@@ -99,7 +109,8 @@ pub trait Backend: Send + Sync + 'static {
     ) -> Result<fileshare_core::engine::activity::ActivitySnapshot> {
         Ok(fileshare_core::engine::activity::meter().snapshot(seconds))
     }
-    async fn cancel(&self, id: TransferId, reason: Option<String>) -> Result<()>;
+    /// End it. Receiver: `delete` what's complete of it already, too.
+    async fn cancel(&self, id: TransferId, delete: bool) -> Result<()>;
     async fn remove(&self, id: TransferId) -> Result<()>;
     async fn peers_list(&self) -> Result<Vec<PeerEntry>>;
     async fn peers_update(&self, params: PeersUpdateParams) -> Result<()>;
@@ -166,6 +177,21 @@ pub(crate) async fn dispatch_inner(
             let r = backend.transfers_list().await?;
             Ok(serde_json::to_value(r)?)
         }
+        methods::TRANSFERS_FILES => {
+            let p: FilesParams = parse_params(&req.params)?;
+            let r = backend.transfers_files(p.id, p.from, p.most).await?;
+            Ok(serde_json::to_value(r)?)
+        }
+        methods::TRANSFERS_BROWSE => {
+            let p: FilesParams = parse_params(&req.params)?;
+            let items = backend.transfers_browse(p.id, p.folder, p.from, p.most);
+            Ok(serde_json::to_value(items.await?)?)
+        }
+        methods::TRANSFERS_BROUGHT => {
+            let p: PathParams = parse_params(&req.params)?;
+            let r = backend.transfers_brought(p.path).await?;
+            Ok(serde_json::to_value(r)?)
+        }
         methods::TRANSFERS_MAP => {
             let p: TransferIdParams = parse_params(&req.params)?;
             Ok(serde_json::to_value(backend.transfers_map(p.id).await?)?)
@@ -185,8 +211,8 @@ pub(crate) async fn dispatch_inner(
             Ok(serde_json::Value::Bool(true))
         }
         methods::REJECT => {
-            let p: RejectParams = parse_params(&req.params)?;
-            backend.reject(p.id, p.reason).await?;
+            let p: TransferIdParams = parse_params(&req.params)?;
+            backend.reject(p.id).await?;
             Ok(serde_json::Value::Bool(true))
         }
         methods::PAUSE => {
@@ -201,7 +227,12 @@ pub(crate) async fn dispatch_inner(
         }
         methods::RETRY => {
             let p: TransferIdParams = parse_params(&req.params)?;
-            backend.retry(p.id).await?;
+            let id = backend.retry(p.id).await?;
+            Ok(serde_json::to_value(SendResult { id })?)
+        }
+        methods::FINISH_WITHOUT => {
+            let p: TransferIdParams = parse_params(&req.params)?;
+            backend.finish_without(p.id).await?;
             Ok(serde_json::Value::Bool(true))
         }
         methods::TRANSFERS_SET_LIMIT => {
@@ -230,7 +261,7 @@ pub(crate) async fn dispatch_inner(
         }
         methods::CANCEL => {
             let p: CancelParams = parse_params(&req.params)?;
-            backend.cancel(p.id, p.reason).await?;
+            backend.cancel(p.id, p.delete).await?;
             Ok(serde_json::Value::Bool(true))
         }
         methods::REMOVE => {

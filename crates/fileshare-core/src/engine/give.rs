@@ -412,12 +412,17 @@ impl Node {
         (walk.anyway, walk.drives) = (rec.anyway, drives.clone());
         let mut list = List::new(self.inner.store.list(&rec.id))?;
         let mut given = Vec::new();
+        let mut told = Instant::now();
         while let Some((entry, path)) = walk.next_file()? {
             if listing.stops.load(Ordering::Relaxed) || self.is_shut_down() {
                 return Err(stopped());
             }
             listing.files.fetch_add(1, Ordering::Relaxed);
             listing.bytes.fetch_add(entry.size, Ordering::Relaxed);
+            if told.elapsed() > Duration::from_millis(500) {
+                told = Instant::now();
+                self.emit_update(&rec.id);
+            }
             if alone {
                 list.push(entry)?;
             } else {

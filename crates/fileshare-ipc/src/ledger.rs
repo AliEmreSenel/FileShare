@@ -5,9 +5,9 @@
 
 use crate::{IpcError, Result};
 use fileshare_core::{
-    engine::{events, Event, FileSummary, TransferSummary},
+    engine::{events, Event, FileCounts, FileSummary, Status, TransferSummary},
     manifest::{shown_name, TransferId},
-    store::{now_secs, FilePriority, Status},
+    store::{now_secs, FilePriority},
     wire::Role,
     Identity, PeerId,
 };
@@ -45,8 +45,8 @@ struct Entry {
 impl Entry {
     fn again(&self) -> Result<(String, Vec<PathBuf>)> {
         let why = match &self.resend {
-            _ if !self.summary.status.is_terminal() => "This transfer is still going.",
-            None => "Only the sender can try again.",
+            _ if !self.summary.status.is_final() => "This transfer is still going.",
+            None => "Only the sender can send it again.",
             Some(again) => return Ok(again.clone()),
         };
         Err(IpcError::Protocol(why.into()))
@@ -142,7 +142,7 @@ impl Ledger {
         let ended = map
             .values()
             .map(|e| &e.summary)
-            .filter(|s| s.role == Role::Receiver && s.status.is_terminal() && s.dest_dir.is_none());
+            .filter(|s| s.role == Role::Receiver && s.status.is_final() && s.dest_dir.is_none());
         let mut ended: Vec<_> = ended.map(|s| (s.created_at, s.id)).collect();
         ended.sort_by_key(|(at, _)| *at);
         for (_, id) in ended.iter().rev().skip(UNTAKEN - 1) {
@@ -161,9 +161,6 @@ impl Ledger {
                 return Err(IpcError::Protocol("This transfer has ended.".into()));
             }
             s.status = Status::Active;
-            for f in &mut s.files {
-                f.accepted = true;
-            }
             s.dest_dir = Some(dir);
             s.as_of = events::now();
             e.stop = Some(tx);
@@ -182,12 +179,9 @@ impl Ledger {
         id: TransferId,
         address: &str,
         name: Option<&str>,
-        mut files: Vec<FileSummary>,
+        files: Vec<FileSummary>,
         resend: (String, Vec<PathBuf>),
     ) -> watch::Receiver<bool> {
-        for f in &mut files {
-            f.accepted = true;
-        }
         let (tx, rx) = watch::channel(false);
         let summary = self.summary(id, Role::Sender, address, name, Status::Offered, files);
         let made = |transfer| Event::TransferUpdated { transfer };
@@ -200,6 +194,8 @@ impl Ledger {
         let _ = self.entry(id, |e| {
             f(&mut e.summary);
             e.summary.as_of = events::now();
+            let done = e.summary.files.iter().filter(|f| f.complete);
+            e.summary.counts.done = done.count() as u64;
             // While it can't change: what's told is in the order it was.
             self.emit(Event::TransferUpdated {
                 transfer: e.summary.clone(),
@@ -219,7 +215,7 @@ impl Ledger {
 
     fn end(&self, id: TransferId, status: Status) {
         self.update(id, |s| {
-            if !s.status.is_terminal() {
+            if !s.status.is_final() {
                 s.status = status;
             }
         });
@@ -281,18 +277,19 @@ impl Ledger {
         Ok(())
     }
 
-    /// Where a finished outgoing transfer went and what it was, to send it
+    /// Where an outgoing transfer that's over went and what it was, to send it
     /// again.
     pub fn resend(&self, id: TransferId) -> Result<(String, Vec<PathBuf>)> {
         self.entry(id, |e| e.again())
     }
 
-    /// And take it off the list.
+    /// And take it off the list: the new one is there in its place.
     pub fn take_resend(&self, id: TransferId) -> Result<(String, Vec<PathBuf>)> {
         let mut map = self.transfers.lock().unwrap();
         let e = map.get(&id).ok_or_else(not_there)?;
         let again = e.again()?;
         map.remove(&id);
+        self.emit(Event::removed(id));
         Ok(again)
     }
 
@@ -339,25 +336,21 @@ impl Ledger {
             peer_verified: false,
             sas: String::new(),
             status,
-            paused_local: false,
-            paused_remote: false,
-            remote_pause: None,
+            waits: Vec::new(),
             message: None,
+            counts: FileCounts {
+                files: files.len() as u64,
+                ..FileCounts::default()
+            },
             bytes_total: files.iter().map(|f| f.size).sum(),
             files,
-            short: None,
-            parts: None,
             bytes_done: 0,
             dest_dir: None,
             paths: Vec::new(),
             created_at: now_secs(),
-            paused_reason: None,
-            waiting_for_unmetered: false,
             allow_metered: false,
             rate_limit: None,
-            checking: false,
-            checking_progress: None,
-            preparing: None,
+            listing: None,
         }
     }
 }
@@ -378,20 +371,25 @@ pub fn display_peer(address: &str) -> PeerId {
 pub fn cancelled() -> Status {
     Status::Cancelled {
         by_local: true,
-        reason: "cancelled by user".into(),
+        reason: String::new(),
+    }
+}
+
+/// The status of a transfer that something went wrong with.
+pub fn broken(why: impl Into<String>) -> Status {
+    Status::Cancelled {
+        by_local: false,
+        reason: why.into(),
     }
 }
 
 /// A file in a foreign transfer: only its name and size are known.
-pub fn file(index: u32, name: &str, size: u64, mime: Option<&str>) -> FileSummary {
+pub fn file(index: u64, name: &str, size: u64) -> FileSummary {
     FileSummary {
         index,
         path: name.to_string(),
         size,
-        root: String::new(),
-        mime: mime.map(str::to_string),
         mtime: None,
-        accepted: false,
         bytes_done: 0,
         destination: None,
         complete: false,
@@ -407,7 +405,7 @@ mod tests {
     #[test]
     fn strangers_cant_fill_the_list() {
         let ledger = Ledger::new("test://");
-        let offer = || ledger.offer("a", None, None, vec![file(0, "f", 1, None)]).0;
+        let offer = || ledger.offer("a", None, None, vec![file(0, "f", 1)]).0;
         let taken = offer();
         let _stop = ledger.accepted(taken, "d".into());
         ledger.finish(taken, Status::Completed);

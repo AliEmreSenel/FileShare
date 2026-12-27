@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0 wire types and method request/response payloads matching `docs/IPC.md`.
 
 use fileshare_core::{
-    engine::Event,
+    engine::{Event, Ranges},
     id::PeerId,
     manifest::{without_mark, Share, TransferId},
     store::{path, FilePriority, PeerEntry, RateLimits},
@@ -139,6 +139,9 @@ pub mod methods {
     pub const SUBSCRIBE: &str = "subscribe";
     pub const TRANSFERS_LIST: &str = "transfers.list";
     pub const TRANSFERS_GET: &str = "transfers.get";
+    pub const TRANSFERS_FILES: &str = "transfers.files";
+    pub const TRANSFERS_BROWSE: &str = "transfers.browse";
+    pub const TRANSFERS_BROUGHT: &str = "transfers.brought";
     pub const TRANSFERS_MAP: &str = "transfers.map";
     pub const SEND: &str = "send";
     pub const ACCEPT: &str = "accept";
@@ -146,6 +149,7 @@ pub mod methods {
     pub const PAUSE: &str = "pause";
     pub const RESUME: &str = "resume";
     pub const RETRY: &str = "retry";
+    pub const FINISH_WITHOUT: &str = "finish_without";
     pub const TRANSFERS_SET_LIMIT: &str = "transfers.set_limit";
     pub const TRANSFERS_SET_PRIORITY: &str = "transfers.set_priority";
     pub const TRANSFERS_ALLOW_METERED: &str = "transfers.allow_metered";
@@ -224,7 +228,7 @@ pub struct SetLimitParams {
 pub struct SetPriorityParams {
     #[serde(deserialize_with = "de_transfer_id")]
     pub id: TransferId,
-    pub files: Vec<u32>,
+    pub files: Ranges,
     pub priority: FilePriority,
 }
 
@@ -246,6 +250,31 @@ pub struct AllowMeteredParams {
 pub struct TransferIdParams {
     #[serde(deserialize_with = "de_transfer_id")]
     pub id: TransferId,
+}
+
+/// Some of the files of a transfer, from this one on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilesParams {
+    #[serde(deserialize_with = "de_transfer_id")]
+    pub id: TransferId,
+    /// `transfers.browse`: what's in this one, `a/b`. Empty for what's outermost.
+    #[serde(default)]
+    pub folder: String,
+    #[serde(default)]
+    pub from: u64,
+    #[serde(default = "a_page")]
+    pub most: usize,
+}
+
+/// Where a file is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathParams {
+    #[serde(with = "path")]
+    pub path: PathBuf,
+}
+
+fn a_page() -> usize {
+    1000
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,8 +302,9 @@ pub struct SendResult {
 pub struct AcceptParams {
     #[serde(deserialize_with = "de_transfer_id")]
     pub id: TransferId,
+    /// Which of its files, by their numbers. All without this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub files: Option<Vec<u32>>,
+    pub files: Option<Ranges>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -284,19 +314,12 @@ pub struct AcceptParams {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RejectParams {
-    #[serde(deserialize_with = "de_transfer_id")]
-    pub id: TransferId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancelParams {
     #[serde(deserialize_with = "de_transfer_id")]
     pub id: TransferId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+    /// Delete what's complete already, too.
+    #[serde(default)]
+    pub delete: bool,
 }
 
 fn de_transfer_id<'de, D>(de: D) -> std::result::Result<TransferId, D::Error>

@@ -138,7 +138,6 @@ pub struct NodeSection {
     pub state_dir: Option<PathBuf>,
     pub download_dir: Option<PathBuf>,
     pub max_inflight: usize,
-    pub keep_partial_on_cancel: bool,
     /// What comes in goes into a folder of its own, named by its id.
     pub folder_each: bool,
     pub max_sessions_per_peer: usize,
@@ -170,7 +169,6 @@ impl Default for NodeSection {
             state_dir: None,
             download_dir: None,
             max_inflight: 64,
-            keep_partial_on_cancel: false,
             folder_each: false,
             max_sessions_per_peer: 4,
             advertise_addresses: Vec::new(),
@@ -429,7 +427,6 @@ impl DaemonConfig {
         nc.picked = Some(self.picked_dir());
         nc.display_name = self.node.display_name.clone();
         nc.max_inflight = self.node.max_inflight.max(1);
-        nc.keep_partial_on_cancel = self.node.keep_partial_on_cancel;
         nc.folder_each = self.node.folder_each;
         nc.max_sessions_per_peer = self.node.max_sessions_per_peer.max(1);
         nc.dedup = self.node.dedup;

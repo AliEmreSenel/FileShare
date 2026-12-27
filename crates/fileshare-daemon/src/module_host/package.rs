@@ -883,8 +883,8 @@ mod tests {
     }
 
     const JSON: &str =
-        r#"{"id":"echo","type":"transfer","name":"Echo","version":"1","interface":"1.0"}"#;
-    const ROOT: &str = r#"{"id":"echo","type":"service","name":"Echo","version":"1","interface":"1.0",
+        r#"{"id":"echo","type":"transfer","name":"Echo","version":"1","interface":"2.0"}"#;
+    const ROOT: &str = r#"{"id":"echo","type":"service","name":"Echo","version":"1","interface":"2.0",
         "needs":["administrator"],"service":{"setup":"bin/setup","socket":"/run/fileshare-echo.sock"}}"#;
 
     #[test]
@@ -964,8 +964,8 @@ mod tests {
             (JSON, r#""echo""#, r#""bluetooth""#),
             (JSON, r#""echo""#, r#""../x""#),
             (JSON, r#""transfer""#, r#""magic""#),
-            (JSON, r#""1.0""#, r#""99.0""#),
-            (JSON, r#""1.0""#, r#""0.9""#),
+            (JSON, r#""2.0""#, r#""99.0""#),
+            (JSON, r#""2.0""#, r#""0.9""#),
             (ROOT, "bin/setup", "/bin/sh"),
             (ROOT, "bin/setup", "../../bin/sh"),
             (ROOT, r#""administrator""#, ""),

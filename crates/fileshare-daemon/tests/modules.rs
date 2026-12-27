@@ -3,9 +3,8 @@
 
 use async_trait::async_trait;
 use fileshare_core::{
-    engine::{Event, NodeBuilder, NodeConfig, SendOptions, TransferSummary},
+    engine::{Event, NodeBuilder, NodeConfig, SendOptions, Status, TransferSummary},
     manifest::TransferId,
-    store::Status,
     transport::tcp::TcpTransport,
     Identity, PeerId,
 };
@@ -31,7 +30,7 @@ use tokio::sync::broadcast;
 #[allow(dead_code)]
 mod echo;
 
-const PROGRAM: &[u8] = include_bytes!("modules/echo-1.wasm");
+const PROGRAM: &[u8] = include_bytes!("modules/echo-2.wasm");
 
 async fn daemon(home: &Path, extra: Vec<Arc<dyn Module>>) -> EmbeddedDaemon {
     std::fs::create_dir_all(home).unwrap();
@@ -56,7 +55,7 @@ async fn daemon(home: &Path, extra: Vec<Arc<dyn Module>>) -> EmbeddedDaemon {
 /// A package of the example module that says it's something else.
 fn package(dir: &Path, id: &str, says: Value) -> PathBuf {
     let mut about = json!({
-        "id": id, "type": "service", "name": id, "version": "1.0", "interface": "1.0",
+        "id": id, "type": "service", "name": id, "version": "1.0", "interface": "2.0",
     });
     let about_ = about.as_object_mut().unwrap();
     about_.extend(says.as_object().unwrap().clone());
@@ -219,7 +218,7 @@ async fn a_module_for_another_version_of_the_interface_is_shown_and_replaced() {
         let no = ask(b, "module.fetch", fetched).await.unwrap_err();
         assert!(no.contains(why), "{no}");
     }
-    install(b, &new("1.0", "1.0")).await;
+    install(b, &new("1.0", "2.0")).await;
     let uses = json!({ "uses": [{ "id": "helpful", "version": "1.0" }] });
     install(b, &package(dir.path(), "picky", uses)).await;
     first.shutdown();
@@ -244,14 +243,14 @@ async fn a_module_for_another_version_of_the_interface_is_shown_and_replaced() {
     let update = json!({ "id": "helpful" });
     let why = ask(b, "module.update", update).await.unwrap_err();
     assert!(why.contains("wasn't added from the internet"), "{why}");
-    install(b, &new("1.1", "1.0")).await;
+    install(b, &new("1.1", "2.0")).await;
     call(b, "helpful", "who", "").await.unwrap();
     let m = listed(b, "helpful").await;
     assert_eq!(m["version"], "1.1");
     assert_eq!(m["view"]["problem"], Value::Null);
 
     // Another first number, and what needs it can't go on.
-    let offer = json!({ "from": new("2.0", "1.0") });
+    let offer = json!({ "from": new("2.0", "2.0") });
     let offer = ask(b, "module.fetch", offer).await.unwrap();
     let yes = json!({ "token": offer["token"] });
     let why = ask(b, "module.install", yes).await.unwrap_err();
@@ -261,7 +260,7 @@ async fn a_module_for_another_version_of_the_interface_is_shown_and_replaced() {
 }
 
 const CHANGES: &str = r#"{"id": "echo", "type": "change", "name": "Echo", "version": "1.0",
-    "interface": "1.0", "capabilities": ["send", "receive", "prepare", "finish", "pack", "keep", "methods"],
+    "interface": "2.0", "capabilities": ["send", "receive", "prepare", "finish", "pack", "keep", "methods"],
     "needs": ["files"]}"#;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -358,7 +357,7 @@ async fn modules_change_files_between_devices() {
         // What it said before the answer may come after it.
         let mut t = a.transfers_get(id).await.unwrap();
         for _ in 0..100 {
-            if t.status.is_terminal() {
+            if t.status.is_final() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -498,7 +497,7 @@ async fn what_a_modules_contacts_send_is_taken_without_asking() {
             let sent = node.send(me.peer_id, vec![file.clone()], SendOptions::default());
             sent.await.unwrap()
         } else {
-            let files = vec![ledger::file(0, "hello.txt", 5, None)];
+            let files = vec![ledger::file(0, "hello.txt", 5)];
             theirs.offer(from, None, None, files).0
         };
         loop {

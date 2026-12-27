@@ -20,10 +20,7 @@ use crate::{
     config::{DaemonConfig, DaemonConfigHandler},
     module::{Module, Setup},
 };
-use fileshare_core::{
-    engine::{NodeBuilder, SharedPolicy},
-    store::FsStore,
-};
+use fileshare_core::engine::{NodeBuilder, SharedPolicy};
 use fileshare_ipc::{
     endpoint::default_endpoint_with_state,
     lock::{self, InstanceLock},
@@ -225,7 +222,6 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
 
     let identity = identity::load(&state_dir, keychain)?;
     let node_cfg = cfg.to_node_config();
-    let store = FsStore::open(&state_dir)?;
     let cfg_shared = Arc::new(RwLock::new(cfg));
     let endpoint = {
         let cfg_guard = cfg_shared.read().unwrap();
@@ -271,7 +267,7 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
     let policy = SharedPolicy::new(node_cfg.limits, node_cfg.pause_on_metered);
     policy.set_trust(people.clone());
     policy.set_groups(groups.together());
-    let builder = NodeBuilder::new(identity, node_cfg).store(Arc::new(store));
+    let builder = NodeBuilder::new(identity, node_cfg);
     let (node, tasks) = setup.start(builder.policy(Arc::new(policy))).await?;
     tracing::info!(
         peer_id = %node.peer_id(),

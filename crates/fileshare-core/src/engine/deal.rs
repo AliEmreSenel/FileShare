@@ -531,6 +531,10 @@ impl Node {
             t.rec.why = None;
         }
         let ended = deal.end().is_some() && before.end().is_none();
+        if ended && deal.mine.says != Says::Stops {
+            // It isn't over because of what was wrong here.
+            t.rec.why = None;
+        }
         if ended && deal.end() == Some(End::Complete) && !t.sends() {
             t.rec.owed = self.inner.changers.getters();
         }
@@ -919,6 +923,9 @@ impl Node {
             }
             let there = if delete { t.placed_at() } else { Vec::new() };
             t.unwanted = delete;
+            if delete {
+                t.get.forget_placed();
+            }
             t.rec.why = None;
             t.rec.deal.say(Says::Stops);
             if t.sends() && t.rec.deal.theirs.n == 0 && !t.rec.listed {
