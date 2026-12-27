@@ -44,6 +44,7 @@ mod marks;
 mod names;
 mod parts;
 mod paths;
+mod rules;
 mod shares;
 mod staged;
 mod volume;
