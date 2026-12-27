@@ -78,7 +78,7 @@ use crate::{
         Bitmap, FilePriority, FsStore, Partial, PeerEntry, PendingSend, Picked, RateLimits, Stamp,
         StateStore, Status, TransferRecord,
     },
-    transport::{Address, Link, LinkInfo, Signals, Transport, TransportSet},
+    transport::{Address, Begun, Link, LinkInfo, Signals, Transport, TransportSet},
     wire::{
         ChunkRange, Control, ErrorCode, Msg, OfferReply, OneOf, PauseWhy, Role, MAX_HASHES_PER_MSG,
         MAX_RANGES,
@@ -414,6 +414,7 @@ impl NodeBuilder {
             net: Mutex::new(NetWatch::default()),
             networks: watch::Sender::new(0),
             wake: Notify::new(),
+            said: Mutex::default(),
             epoch: Instant::now(),
             codes: Mutex::new(HashMap::new()),
             shutdown,
@@ -460,6 +461,8 @@ struct Inner {
     networks: watch::Sender<u64>,
     /// Something may be due before the next tick.
     wake: Notify,
+    /// The number of the last [`record`](Node::record).
+    said: Mutex<u64>,
     epoch: Instant,
     codes: Mutex<HashMap<String, CodeSlot>>,
     shutdown: watch::Sender<bool>,
@@ -528,11 +531,6 @@ impl Left {
         }
     }
 }
-
-/// Connections of each kind that can be open before it's known whose they are.
-/// Anyone can start any number, and each takes a file handle: of more than this
-/// the oldest ends, as a handshake usually takes just a moment.
-const MAX_BEGUN: usize = 64;
 
 /// The network changed: sessions whose peer doesn't answer for `probe_timeout`
 /// are closed.
@@ -816,6 +814,12 @@ impl State {
     fn sessions(&self, p: &PeerId) -> &[Sess] {
         self.sessions.get(p).map(|v| v.as_slice()).unwrap_or(&[])
     }
+
+    /// Whether `p` is connected and said what it can do.
+    fn knows(&self, p: &PeerId) -> bool {
+        self.sessions(p).iter().any(|s| s.feats.has(FEAT_KNOWN))
+    }
+
     /// Devices to look for more paths to: those with files on the move.
     /// Also lets go of Bluetooth links no transfer needs any more, which
     /// would only drain batteries.
@@ -1373,9 +1377,16 @@ impl Node {
 
     fn record(&self, name: Option<String>) -> Result<SignedPeerRecord> {
         let now = crate::store::now_secs();
+        // Each counts for more than the last, also once the clock is put right:
+        // that's often a moment after the computer started.
+        let seq = {
+            let mut last = self.inner.said.lock().unwrap();
+            *last = crate::store::now_millis().max(*last + 1);
+            *last
+        };
         PeerRecord {
             peer: self.peer_id(),
-            seq: crate::store::now_millis(),
+            seq,
             expires_at: now + 3600,
             name,
             handle: None,
@@ -1811,8 +1822,7 @@ impl Node {
         let node = self.clone();
         let mut shut = self.inner.shutdown.subscribe();
         tokio::spawn(async move {
-            // Whose handshake isn't done yet, the first one first.
-            let mut begun = VecDeque::<AbortHandle>::new();
+            let mut begun = Begun::default();
             loop {
                 let link = tokio::select! {
                     r = l.accept() => r,
@@ -1821,16 +1831,13 @@ impl Node {
                 match link {
                     Ok(link) => {
                         let n = node.clone();
+                        let from = Address::new(&*link.info.remote).ok();
                         let task = tokio::spawn(async move {
                             if let Err(e) = n.accept_link(link).await {
                                 tracing::debug!("inbound handshake failed: {e}");
                             }
                         });
-                        begun.retain(|t| !t.is_finished());
-                        begun.push_back(task.abort_handle());
-                        if begun.len() > MAX_BEGUN {
-                            begun.pop_front().inspect(AbortHandle::abort);
-                        }
+                        begun.add(from.and_then(|a| a.ip()), task.abort_handle());
                     }
                     Err(e) => {
                         tracing::warn!("listener error: {e}");
@@ -5353,7 +5360,7 @@ impl Node {
         m.share = share.filter(|s| same && s.with.contains(&peer)).cloned();
         m.validate()?;
         // Better now than once it was accepted there.
-        if self.knows(&peer) {
+        if self.inner.st.lock().unwrap().knows(&peer) {
             let about = About::of(&m, Role::Sender, peer);
             self.agree(about, &modules).await?;
         }
@@ -5456,6 +5463,12 @@ impl Node {
         let held = t.held.then(|| t.pause_why());
         let manifest = t.signed.clone();
         self.keep(st, t);
+        // What's there may have become known, or changed, since it was asked.
+        if st.knows(&peer) {
+            if let Some(t) = st.transfers.get_mut(&tid) {
+                self.agree_now(t);
+            }
+        }
         st.send_peer(&peer, Msg::Offer { manifest });
         if let Some(why) = held {
             st.send_pause(&peer, tid, why);
@@ -7617,7 +7630,12 @@ impl Write {
 
 impl std::fmt::Debug for Write {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "chunk {} of {}", self.what.index, self.file)
+        let (at, copied) = (Arc::as_ptr(&self.to), self.copied);
+        write!(
+            f,
+            "chunk {} of {} {at:?} {copied}",
+            self.what.index, self.file
+        )
     }
 }
 

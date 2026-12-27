@@ -8,6 +8,7 @@ use crate::server::Hub;
 use fileshare_core::{
     id::PeerId,
     interface::{first_of, name_of, route_to},
+    transport::Begun,
     Error, Identity, Result,
 };
 use futures::{channel::mpsc as fmpsc, Sink, Stream, StreamExt};
@@ -23,10 +24,11 @@ use rustls::{
     CertificateError, DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
 use std::{
+    future::Future,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
     sync::{Arc, Mutex},
-    task::{Context, Poll},
+    task::{ready, Context, Poll},
     time::Duration,
 };
 use tokio::{
@@ -443,6 +445,7 @@ pub async fn serve_tls_ws_listener(
     mut shut: watch::Receiver<bool>,
 ) {
     let acceptor = TlsAcceptor::from(tls);
+    let mut begun = Begun::default();
     loop {
         let accepted = tokio::select! {
             _ = shut.changed() => break,
@@ -459,7 +462,7 @@ pub async fn serve_tls_ws_listener(
         let _ = tcp.set_nodelay(true);
         let acceptor = acceptor.clone();
         let hub = hub.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let Ok(Ok(tls_stream)) =
                 tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await
             else {
@@ -500,9 +503,13 @@ pub async fn serve_tls_ws_listener(
                 return;
             };
             let host = captured_host.lock().unwrap().clone();
-            hub.serve_stream(TungsteniteHubAdapter::new(ws), peer_addr, host)
-                .await;
+            // It's counted there from now on.
+            tokio::spawn(async move {
+                hub.serve_stream(TungsteniteHubAdapter::new(ws), peer_addr, host)
+                    .await
+            });
         });
+        begun.add(Some(peer_addr.ip()), task.abort_handle());
     }
 }
 
@@ -605,6 +612,7 @@ impl HubQuicStream {
                 }
             }
             let _ = send.finish();
+            let _ = send.stopped().await;
         });
 
         Self {
@@ -660,9 +668,12 @@ impl Sink<HubFrame> for HubQuicStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<std::result::Result<(), Self::Error>> {
-        Pin::new(&mut self.out_tx)
-            .poll_close(cx)
-            .map_err(|e| HubTransportError(e.to_string()))
+        let closed = ready!(Pin::new(&mut self.out_tx).poll_close(cx));
+        // What hasn't arrived by the time this is dropped goes with the connection.
+        if !self.writer.is_finished() {
+            let _ = ready!(Pin::new(&mut self.writer).poll(cx));
+        }
+        Poll::Ready(closed.map_err(|e| HubTransportError(e.to_string())))
     }
 }
 
@@ -699,6 +710,7 @@ pub fn bind_quic_server(
 
 /// Accept QUIC relay sessions on `endpoint` and drive each through [`Hub::serve_stream`].
 pub async fn serve_quic(endpoint: Endpoint, hub: Arc<Hub>, mut shut: watch::Receiver<bool>) {
+    let mut begun = Begun::default();
     loop {
         let incoming = tokio::select! {
             _ = shut.changed() => break,
@@ -707,8 +719,14 @@ pub async fn serve_quic(endpoint: Endpoint, hub: Arc<Hub>, mut shut: watch::Rece
                 None => break,
             },
         };
+        // Anyone can write any address on a datagram.
+        if begun.is_busy() && !incoming.remote_address_validated() {
+            let _ = incoming.retry();
+            continue;
+        }
+        let from = incoming.remote_address().ip();
         let hub = hub.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_secs(10), incoming).await else {
                 return;
             };
@@ -724,8 +742,9 @@ pub async fn serve_quic(endpoint: Endpoint, hub: Arc<Hub>, mut shut: watch::Rece
                 return;
             };
             let stream = HubQuicStream::new(send, recv, Some(conn), None);
-            hub.serve_stream(stream, remote, host).await;
+            tokio::spawn(async move { hub.serve_stream(stream, remote, host).await });
         });
+        begun.add(Some(from), task.abort_handle());
     }
     endpoint.close(0u32.into(), b"shutdown");
 }

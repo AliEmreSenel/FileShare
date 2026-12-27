@@ -12,7 +12,7 @@ use std::{
 use async_trait::async_trait;
 use fileshare_core::{
     interface::{name_of, route_to, Interface},
-    transport::{Address, AddressSource, Link, LinkInfo, Listener, Transport},
+    transport::{Address, AddressSource, Begun, Link, LinkInfo, Listener, Transport},
     Error, Result,
 };
 use quinn::{
@@ -28,7 +28,7 @@ use rustls::{
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{mpsc, Semaphore},
+    sync::mpsc,
     task::JoinHandle,
     time::timeout,
 };
@@ -387,21 +387,23 @@ impl Accepted {
 }
 
 async fn accept_loop(endpoint: Endpoint, dispatch: Arc<Dispatch>, relayed: bool) {
-    let pending = Arc::new(Semaphore::new(MAX_PENDING));
+    let mut begun = Begun::default();
     while let Some(incoming) = endpoint.accept().await {
-        let Ok(permit) = pending.clone().try_acquire_owned() else {
-            incoming.refuse();
+        // Anyone can write any address on a datagram.
+        if begun.is_busy() && !incoming.remote_address_validated() {
+            let _ = incoming.retry();
             continue;
-        };
+        }
+        let from = incoming.remote_address().ip();
         let dispatch = dispatch.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
+        let task = tokio::spawn(async move {
             if let Ok(Err(err)) =
                 timeout(LINK_TIMEOUT, accept_connection(incoming, dispatch, relayed)).await
             {
                 tracing::trace!(%err, "QUIC incoming link ended");
             }
         });
+        begun.add(Some(from), task.abort_handle());
     }
 }
 

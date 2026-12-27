@@ -148,7 +148,7 @@ impl Default for KadConfig {
             bootstrap_peers: default_ipfs_bootstrap(),
             listen_addrs: Vec::new(),
             server_mode: false,
-            query_timeout_secs: 15,
+            query_timeout_secs: 60,
             max_records: 1024,
             max_connections: 64,
         }

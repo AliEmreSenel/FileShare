@@ -48,6 +48,9 @@ const OUTBOUND_DATA_CAP: usize = 64;
 /// How many channels one device may open to the same other one: as many as it
 /// uses ways there.
 const MAX_TO_ONE: usize = 4;
+/// What one device may send to another that pays for it and has not answered:
+/// enough to say who it is.
+const MAX_UNASKED: usize = 64 * 1024;
 
 const RELAY_FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 /// While this much waits for a connection, nothing it asks for is done.
@@ -411,6 +414,9 @@ struct RelayPair {
     target_chan: u32,
     target_peer: PeerId,
     state: RelayState,
+    /// What one side has sent before the other one, which pays for it, has said
+    /// anything. None once it has.
+    unasked: Option<usize>,
 }
 
 struct TokenBucket {
@@ -446,6 +452,12 @@ impl TokenBucket {
         let elapsed = now.duration_since(self.last_refill).as_secs_f64();
         self.last_refill = now;
         self.tokens = (self.tokens + elapsed * self.rate).min(self.burst);
+    }
+
+    /// Nothing is owed: a new one would be the same.
+    fn is_full(&mut self) -> bool {
+        self.refill();
+        self.tokens >= self.burst
     }
 
     /// Whether `bytes` may go at once: datagrams don't wait.
@@ -577,6 +589,10 @@ impl HubState {
         self.usage
             .retain(|_, u| u.month == month && u.month_bytes > 0);
         self.turn.retain(|_, user| user.until > now);
+        // Coming again doesn't make anyone faster.
+        let there = &self.peer_conns;
+        self.buckets
+            .retain(|p, b| there.contains_key(p) || !b.lock().unwrap().is_full());
         // Windows are at most an hour long (see `nameplate_lookup_allowed`).
         self.nameplate_misses
             .retain(|_, (start, _)| now.saturating_sub(*start) < 3600);
@@ -597,13 +613,24 @@ impl HubState {
         }
     }
 
-    /// Whether a device may open another channel to that one. What others opened
-    /// to it is no fault of its own.
-    fn may_open(&self, peer: &PeerId, to: &PeerId) -> bool {
+    /// Whether a device may open another channel to that one from `conn`. What
+    /// others opened to it is no fault of its own. After a change of networks its
+    /// last connection may be gone without a word: the oldest channel of
+    /// another one makes room.
+    fn may_open(&mut self, conn: u64, peer: &PeerId, to: &PeerId) -> bool {
+        let its = |r: &RelayPair| r.opener_peer == *peer;
+        let same = self.relays.iter();
+        let same = same.filter(|(_, r)| its(r) && r.target_peer == *to);
+        if same.clone().count() >= MAX_TO_ONE {
+            let others = same.filter(|(_, r)| r.opener_conn != conn);
+            let Some(&oldest) = others.map(|(rid, _)| rid).min() else {
+                return false;
+            };
+            let why = "a newer channel took its place";
+            self.close_relay(oldest, None, Some(("relay_limit", why)));
+        }
         let max = self.grants.get(peer).map_or(0, |g| g.max_channels);
-        let its = self.relays.values().filter(|r| r.opener_peer == *peer);
-        let same = its.clone().filter(|r| r.target_peer == *to).count();
-        its.count() < max && same < MAX_TO_ONE
+        self.relays.values().filter(|r| its(r)).count() < max
     }
 
     /// Make room for a channel from a connection to that device, unless there's
@@ -680,7 +707,6 @@ impl HubState {
             list.retain(|&id| id != conn_id);
             if list.is_empty() {
                 self.peer_conns.remove(&conn.peer);
-                self.buckets.remove(&conn.peer);
                 self.grants.remove(&conn.peer);
             }
         }
@@ -1240,10 +1266,13 @@ impl Hub {
         S: Sink<HubFrame, Error = HubTransportError> + Unpin,
     {
         self.state.lock().unwrap().count_refused(code);
-        if let Ok(json) = refused(None, code, message).encode_json() {
-            let _ = stream.send(HubFrame::Text(json)).await;
-        }
-        let _ = stream.close().await;
+        let say = async {
+            if let Ok(json) = refused(None, code, message).encode_json() {
+                let _ = stream.send(HubFrame::Text(json)).await;
+            }
+            let _ = stream.close().await;
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), say).await;
     }
 
     /// Whether `peer` signed a login for this server, and not one for another
@@ -1699,7 +1728,7 @@ impl Hub {
         if [for_opener, for_target].iter().any(|p| st.over(p, now)) {
             return Err(("relay_quota", "relay quota exhausted for this period"));
         }
-        if !st.may_open(&peer, &to) {
+        if !st.may_open(conn_id, &peer, &to) {
             return Err(("relay_limit", "per-peer relay channel limit exceeded"));
         }
         let reads = st.conns.get(&target_conn).is_some_and(ConnHandle::has_room);
@@ -1721,6 +1750,7 @@ impl Hub {
                 target_chan,
                 target_peer: to,
                 state: RelayState::Pending,
+                unasked: Some(0),
             },
         );
         st.relay_index.insert((conn_id, chan), rid);
@@ -1770,6 +1800,14 @@ impl Hub {
             if st.over(&payer, now) {
                 let why = "relay quota exhausted for this period";
                 return st.close_relay(rid, None, Some(("relay_quota", why)));
+            }
+            if let Some(pair) = st.relays.get_mut(&rid) {
+                let unasked = pair.unasked.map(|n| n + payload.len());
+                pair.unasked = unasked.filter(|_| payer != from);
+                if pair.unasked > Some(MAX_UNASKED) {
+                    let why = "the other device has to answer first";
+                    return st.close_relay(rid, None, Some(("relay_limit", why)));
+                }
             }
             let other = st.conns.get(&other_conn).map(|c| c.data_tx.clone());
             let bucket = st.buckets.get(&payer).cloned();

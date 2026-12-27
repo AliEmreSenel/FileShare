@@ -99,6 +99,10 @@ urls = []
 # advertise_ip = "203.0.113.10"
 # UDP ports for relayed sockets (publish the same range from a container).
 # relay_ports = [49160, 49200]
+# Relayed sockets at once: one for each of these ports unless it's set. And for
+# one address, which may be that of a whole mobile network: at most half of all.
+# max_allocations = 41
+max_allocations_per_ip = 64
 # TURN REST shared secret (>= 16 bytes) and/or static users. With a secret,
 # every client that may use the relay gets its own TURN login after it
 # authenticates (`turn:<public_host>:<bind port>` unless `urls` is set),

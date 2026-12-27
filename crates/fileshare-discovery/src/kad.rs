@@ -27,13 +27,14 @@ use libp2p::{
     swarm::{NetworkBehaviour, SwarmEvent},
     tcp, yamux, Multiaddr, PeerId as Libp2pPeerId, StreamProtocol, Swarm, SwarmBuilder,
 };
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, num::NonZeroUsize, time::Duration};
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// Bounded command channel capacity to the swarm task.
 const CMD_CHANNEL_CAP: usize = 64;
 /// Maximum concurrent in-flight Kademlia queries tracked by the swarm task.
 const MAX_PENDING_QUERIES: usize = 32;
+const ASKED_AT_ONCE: NonZeroUsize = NonZeroUsize::new(10).unwrap();
 
 /// The Kademlia [`RecordKey`] of a peer's record: its IPNS name,
 /// `/ipns/<libp2p peer id of the FileShare key>`.
@@ -90,7 +91,6 @@ struct PendingGet {
 
 /// IPFS / libp2p Kademlia discovery backend.
 pub struct KadDiscovery {
-    config: KadConfig,
     identity: Identity,
     cmd_tx: mpsc::Sender<KadCommand>,
     shutdown_tx: watch::Sender<bool>,
@@ -144,8 +144,12 @@ impl KadDiscovery {
                 let store = MemoryStore::with_config(local_id, store_cfg);
                 let mut kad_cfg = kad::Config::new(proto_for_behaviour);
                 kad_cfg.set_query_timeout(query_timeout);
-                // Refresh is handled explicitly by our bounded background timer.
+                // As many at once as IPFS itself asks: many nodes that others
+                // name aren't there any more, and each takes 10 s.
+                kad_cfg.set_parallelism(ASKED_AT_ONCE);
+                // Each announcement is one, and looks around on the way.
                 kad_cfg.set_publication_interval(None);
+                kad_cfg.set_periodic_bootstrap_interval(None);
                 let mut kad = kad::Behaviour::with_config(local_id, store, kad_cfg);
                 kad.set_mode(Some(if server_mode {
                     Mode::Server
@@ -161,9 +165,9 @@ impl KadDiscovery {
                 let limits = connection_limits::Behaviour::new(
                     ConnectionLimits::default()
                         .with_max_pending_incoming(Some(16))
-                        .with_max_pending_outgoing(Some(16))
+                        .with_max_pending_outgoing(Some(64))
                         .with_max_established_incoming(Some(max_conns))
-                        .with_max_established_outgoing(Some(max_conns))
+                        .with_max_established_outgoing(Some(2 * max_conns))
                         .with_max_established_per_peer(Some(2)),
                 );
 
@@ -197,7 +201,6 @@ impl KadDiscovery {
         tokio::spawn(run_swarm_task(swarm, cmd_rx, shutdown_rx));
 
         Ok(Self {
-            config,
             identity: identity.clone(),
             cmd_tx,
             shutdown_tx,
@@ -256,11 +259,8 @@ impl Discovery for KadDiscovery {
             .await
             .map_err(|_| Error::Closed)?;
 
-        let timeout = Duration::from_secs(self.config.query_timeout_secs.max(1) + 2);
-        tokio::time::timeout(timeout, rx)
-            .await
-            .map_err(|_| Error::Timeout)?
-            .map_err(|_| Error::Closed)?
+        // Each of its two steps ends by itself.
+        rx.await.map_err(|_| Error::Closed)?
     }
 
     async fn lookup(&self, peer: &PeerId) -> Result<Vec<SignedPeerRecord>> {
@@ -275,11 +275,7 @@ impl Discovery for KadDiscovery {
             .await
             .map_err(|_| Error::Closed)?;
 
-        let timeout = Duration::from_secs(self.config.query_timeout_secs.max(1) + 2);
-        tokio::time::timeout(timeout, rx)
-            .await
-            .map_err(|_| Error::Timeout)?
-            .map_err(|_| Error::Closed)?
+        rx.await.map_err(|_| Error::Closed)?
     }
 }
 
@@ -288,6 +284,8 @@ async fn run_swarm_task(
     mut cmd_rx: mpsc::Receiver<KadCommand>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    // First who's near the key is looked for, then it's stored there.
+    let mut pending_walks: HashMap<QueryId, (Record, oneshot::Sender<Result<()>>)> = HashMap::new();
     let mut pending_puts: HashMap<QueryId, oneshot::Sender<Result<()>>> = HashMap::new();
     let mut pending_gets: HashMap<QueryId, PendingGet> = HashMap::new();
     let mut listen_addrs: Vec<Multiaddr> = Vec::new();
@@ -298,22 +296,11 @@ async fn run_swarm_task(
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
                     KadCommand::Publish { key, value, reply } => {
-                        if pending_puts.len() + pending_gets.len() >= MAX_PENDING_QUERIES {
-                            let _ = reply.send(Err(Error::Other("kad query queue full".into())));
-                            continue;
-                        }
-                        let rec = Record::new(key, value);
-                        match swarm.behaviour_mut().kad.put_record(rec, Quorum::One) {
-                            Ok(qid) => {
-                                pending_puts.insert(qid, reply);
-                            }
-                            Err(e) => {
-                                let _ = reply.send(Err(Error::Other(format!("kad put_record failed: {e}"))));
-                            }
-                        }
+                        let qid = swarm.behaviour_mut().kad.get_closest_peers(key.to_vec());
+                        pending_walks.insert(qid, (Record::new(key, value), reply));
                     }
                     KadCommand::Lookup { key, expected_peer, reply } => {
-                        if pending_puts.len() + pending_gets.len() >= MAX_PENDING_QUERIES {
+                        if pending_gets.len() >= MAX_PENDING_QUERIES {
                             let _ = reply.send(Err(Error::Other("kad query queue full".into())));
                             continue;
                         }
@@ -355,16 +342,38 @@ async fn run_swarm_task(
                         }
                     }
                     SwarmEvent::Behaviour(KadBehaviourEvent::Kad(
-                        kad::Event::OutboundQueryProgressed { id, result, step, .. },
+                        kad::Event::OutboundQueryProgressed { id, result, step, stats },
                     )) => {
                         match result {
+                            QueryResult::GetClosestPeers(res) => {
+                                let Some((record, reply)) = pending_walks.remove(&id) else {
+                                    continue;
+                                };
+                                // Those it found until then will do.
+                                let near = match res {
+                                    Ok(found) => found.peers,
+                                    Err(kad::GetClosestPeersError::Timeout { peers, .. }) => peers,
+                                };
+                                tracing::debug!(near = near.len(), ?stats, "kad: looked for nodes near the key");
+                                let near = near.into_iter().map(|p| p.peer_id);
+                                let kad = &mut swarm.behaviour_mut().kad;
+                                let qid = kad.put_record_to(record, near, Quorum::All);
+                                pending_puts.insert(qid, reply);
+                            }
                             QueryResult::PutRecord(res) => {
-                                if let Some(reply) = pending_puts.remove(&id) {
-                                    let mapped = res
-                                        .map(|_| ())
-                                        .map_err(|e| Error::Other(format!("kad put failed: {e}")));
-                                    let _ = reply.send(mapped);
-                                }
+                                let Some(reply) = pending_puts.remove(&id) else {
+                                    continue;
+                                };
+                                tracing::debug!(?stats, "kad: stored it");
+                                let stored = match res {
+                                    Ok(_) => Ok(()),
+                                    // Not everywhere, but somewhere.
+                                    Err(kad::PutRecordError::QuorumFailed { success, .. }
+                                    | kad::PutRecordError::Timeout { success, .. })
+                                        if !success.is_empty() => Ok(()),
+                                    Err(e) => Err(Error::Other(format!("kad put failed: {e}"))),
+                                };
+                                let _ = reply.send(stored);
                             }
                             QueryResult::GetRecord(Ok(GetRecordOk::FoundRecord(peer_rec))) => {
                                 if let Some(pending) = pending_gets.get_mut(&id) {

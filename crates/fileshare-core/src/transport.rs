@@ -5,12 +5,16 @@
 //! every transport, so new ones (QUIC, WebRTC, relays, Bluetooth ...)
 //! plug in by implementing [`Transport`] and registering it on the node.
 
-use crate::{interface::Interface, Error, PeerId, Result};
+use crate::{
+    interface::{network, Interface},
+    Error, PeerId, Result,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -18,6 +22,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::mpsc,
+    task::AbortHandle,
 };
 
 /// A transport address: `scheme://rest`, e.g. `quic://1.2.3.4:4433`,
@@ -71,6 +76,10 @@ impl Address {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+    /// The IP address in it, if it's one.
+    pub fn ip(&self) -> Option<IpAddr> {
+        self.rest().parse().ok().map(|at: SocketAddr| at.ip())
+    }
 }
 
 impl fmt::Display for Address {
@@ -118,6 +127,37 @@ impl fmt::Debug for Link {
 
 /// Recomputes a listener's addresses (e.g. after the network changed).
 pub type AddressSource = std::sync::Arc<dyn Fn() -> Vec<Address> + Send + Sync>;
+
+/// Connections that are open before it's known whose they are. Anyone can start
+/// any number, and each takes a file handle: if there are more than this, the
+/// oldest ends of the address that has most of them. Usually it takes a moment.
+#[derive(Default)]
+pub struct Begun(VecDeque<(Option<IpAddr>, AbortHandle)>);
+
+impl Begun {
+    pub const MOST: usize = if cfg!(test) { 4 } else { 64 };
+
+    /// One more, from there, which `task` takes care of until it's known.
+    pub fn add(&mut self, from: Option<IpAddr>, task: AbortHandle) {
+        self.0.retain(|(_, task)| !task.is_finished());
+        self.0.push_back((from.map(network), task));
+        if self.0.len() <= Self::MOST {
+            return;
+        }
+        let of = |who| self.0.iter().filter(|(w, _)| *w == who).count();
+        let counts: Vec<_> = self.0.iter().map(|(who, _)| of(*who)).collect();
+        let most = counts.iter().max();
+        let oldest = counts.iter().position(|n| Some(n) == most);
+        if let Some((_, task)) = oldest.and_then(|at| self.0.remove(at)) {
+            task.abort();
+        }
+    }
+
+    /// Whether a datagram's sender should first show that it's really there.
+    pub fn is_busy(&self) -> bool {
+        self.0.len() >= Self::MOST / 2
+    }
+}
 
 #[async_trait]
 pub trait Listener: Send {
@@ -763,6 +803,31 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for ChaosIo<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In whatever order they come: who loses a connection has as many as anyone.
+    #[tokio::test]
+    async fn nobody_takes_all_places() {
+        const COME: u32 = 8;
+        for case in 0..3usize.pow(COME) {
+            let (mut begun, mut all) = (Begun::default(), Vec::new());
+            for n in 0..COME {
+                let who = case / 3usize.pow(n) % 3;
+                let ip = IpAddr::from([192, 0, 2, who as u8]);
+                let task = tokio::spawn(std::future::pending::<()>());
+                begun.add(Some(ip), task.abort_handle());
+                all.push((who, task));
+                let had = [0, 1, 2].map(|who| all.iter().filter(|(w, _)| *w == who).count());
+                let before = all.len();
+                let left: Vec<_> = begun.0.iter().map(|(_, task)| task.id()).collect();
+                all.retain(|(who, task)| {
+                    let there = left.contains(&task.id());
+                    assert!(there || had.iter().all(|n| *n <= had[*who]), "{case}");
+                    there
+                });
+                assert!(all.len() <= Begun::MOST && (all.len() == before || before > Begun::MOST));
+            }
+        }
+    }
 
     /// An address another device sends is one we could have made ourselves:
     /// every one there is can be taken apart.

@@ -6,7 +6,7 @@
 //! None of this can damage a file: what arrives is checked against the signed
 //! manifest after everything was undone.
 
-use super::{fsio, meter, place, stopped, Drives, Io, Node, SessCtx, FEAT_KNOWN};
+use super::{fsio, meter, place, stopped, Drives, Io, Node, SessCtx};
 use crate::{
     id::PeerId,
     manifest::{
@@ -425,12 +425,6 @@ impl Node {
             .map_err(missing)
     }
 
-    /// Whether `peer` is connected and said what it can do.
-    pub(super) fn knows(&self, peer: &PeerId) -> bool {
-        let st = self.inner.st.lock().unwrap();
-        st.sessions(peer).iter().any(|s| s.feats.has(FEAT_KNOWN))
-    }
-
     /// The changers `peer` has, and what they say.
     fn theirs(&self, peer: &PeerId) -> HashMap<String, String> {
         let st = self.inner.st.lock().unwrap();
@@ -494,37 +488,44 @@ impl Node {
     /// What either side can do is different now, or just became known.
     pub(super) fn agree_anew(&self, peer: PeerId) {
         let mut st = self.inner.st.lock().unwrap();
-        let there = st.sessions(&peer).iter().any(|s| s.feats.has(FEAT_KNOWN));
+        let there = st.knows(&peer);
         let ours = |t: &&mut super::Transfer| {
             t.rec.peer == peer && t.rec.role == Role::Sender && !t.rec.status.is_terminal()
         };
         for t in st.transfers.going_mut().filter(ours) {
             t.chain = None;
             t.anew += 1;
-            if !there || t.rec.modules.is_empty() || std::mem::replace(&mut t.agreeing, true) {
-                continue;
+            if there {
+                self.agree_now(t);
             }
-            // Say so before it's accepted there, or as soon as possible. Once
-            // at a time: the other device can change its mind as it likes.
-            let (node, id) = (self.clone(), t.rec.id);
-            tokio::spawn(async move {
-                loop {
-                    let anew = node.with(&id, |t| t.anew);
-                    let agreed = node.chain(&id).await;
-                    let again = node.with(&id, |t| {
-                        t.agreeing = Some(t.anew) != anew;
-                        t.agreeing
-                    });
-                    if again == Some(true) {
-                        continue;
-                    }
-                    if let Err(e) = agreed {
-                        node.fail(&id, e.to_string());
-                    }
-                    return;
-                }
-            });
         }
+    }
+
+    /// Fail before it's accepted there, or as soon as possible, if the other
+    /// device lacks what it takes. Asked once at a time: that one can change its
+    /// mind as it likes.
+    pub(super) fn agree_now(&self, t: &mut super::Transfer) {
+        if t.rec.modules.is_empty() || std::mem::replace(&mut t.agreeing, true) {
+            return;
+        }
+        let (node, id) = (self.clone(), t.rec.id);
+        tokio::spawn(async move {
+            loop {
+                let anew = node.with(&id, |t| t.anew);
+                let agreed = node.chain(&id).await;
+                let again = node.with(&id, |t| {
+                    t.agreeing = Some(t.anew) != anew;
+                    t.agreeing
+                });
+                if again == Some(true) {
+                    continue;
+                }
+                if let Err(e) = agreed {
+                    node.fail(&id, e.to_string());
+                }
+                return;
+            }
+        });
     }
 
     /// A chunk that changers have to undo.

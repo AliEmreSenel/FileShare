@@ -1,3 +1,4 @@
+use fileshare_nat::turn::TurnLimits;
 use fileshare_rendezvous::{proto::Limits, server::RelayPolicyConfig};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -148,6 +149,12 @@ pub struct TurnConfig {
     /// Inclusive UDP port range for relayed sockets, e.g. `[49160, 49200]`.
     /// Publish the same range when running in a container.
     pub relay_ports: Option<[u16; 2]>,
+    /// How many relayed sockets there may be at once: by default one for each
+    /// of `relay_ports`, or 1024.
+    pub max_allocations: Option<usize>,
+    /// The same for one address (an IPv6 /64), which may be that of a whole
+    /// mobile network. Never more than half of all.
+    pub max_allocations_per_ip: usize,
     /// Lifetime of the TURN logins handed to clients after authentication
     /// (needs `shared_secret`). Clients renew them before expiry.
     pub credential_ttl_secs: u64,
@@ -166,7 +173,23 @@ impl Default for TurnConfig {
             advertise_ip: None,
             allow_private_peers: false,
             relay_ports: None,
+            max_allocations: None,
+            max_allocations_per_ip: 64,
             credential_ttl_secs: 86_400,
+        }
+    }
+}
+
+impl TurnConfig {
+    pub fn limits(&self) -> TurnLimits {
+        let ports = |[lo, hi]: [u16; 2]| usize::from(hi.saturating_sub(lo)) + 1;
+        let allocations = self.max_allocations;
+        let allocations = allocations.or(self.relay_ports.map(ports)).unwrap_or(1024);
+        let half = allocations.div_ceil(2);
+        TurnLimits {
+            allocations,
+            allocations_per_ip: self.max_allocations_per_ip.min(half),
+            ..Default::default()
         }
     }
 }
@@ -381,6 +404,13 @@ impl ServerConfig {
                 parse_val("FILESHARE_TURN_RELAY_PORTS", hi.trim())?,
             ]);
         }
+        if let Some(v) = get("FILESHARE_TURN_MAX_ALLOCATIONS") {
+            self.turn.max_allocations = Some(parse_val("FILESHARE_TURN_MAX_ALLOCATIONS", &v)?);
+        }
+        if let Some(v) = get("FILESHARE_TURN_MAX_ALLOCATIONS_PER_IP") {
+            self.turn.max_allocations_per_ip =
+                parse_val("FILESHARE_TURN_MAX_ALLOCATIONS_PER_IP", &v)?;
+        }
         if let Some(v) = get("FILESHARE_TURN_CREDENTIAL_TTL_SECS") {
             self.turn.credential_ttl_secs = parse_val("FILESHARE_TURN_CREDENTIAL_TTL_SECS", &v)?;
         }
@@ -496,10 +526,15 @@ bytes_per_sec = 5
         env.apply_env_with(|k| match k {
             "FILESHARE_RELAY_ACCESS" => Some("allowlist".into()),
             "FILESHARE_MAX_CONNECTIONS_PER_IP" => Some("3".into()),
+            "FILESHARE_TURN_RELAY_PORTS" => Some("49160-49200".into()),
             _ => None,
         })
         .unwrap();
         assert_eq!(env.rendezvous.relay.access, RelayAccess::Allowlist);
         assert_eq!(env.rendezvous.max_connections_per_ip, 3);
+        // Nobody takes all places.
+        let turn = |t: &TurnConfig| (t.limits().allocations, t.limits().allocations_per_ip);
+        assert_eq!(turn(&env.turn), (41, 21));
+        assert_eq!(turn(&TurnConfig::default()), (1024, 64));
     }
 }

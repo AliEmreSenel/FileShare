@@ -344,6 +344,7 @@ fn bind_turn(t: &config::TurnConfig) -> Option<(NativeSocket, turn::TurnConfig)>
     }
     tc.allow_private_peers = t.allow_private_peers;
     tc.relay_ports = t.relay_ports.map(|[lo, hi]| (lo, hi));
+    tc.limits = t.limits();
     let socket = match NativeSocket::bind(bind) {
         Ok(s) => s,
         Err(e) => {

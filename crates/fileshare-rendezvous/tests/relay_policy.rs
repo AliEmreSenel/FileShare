@@ -10,16 +10,21 @@ use fileshare_rendezvous::{
     client::{ClientConfig, RendezvousClient},
     pass::{RelayPassBody, SignedRelayPass},
     proto::{Limits, RelayAccess, ServerMsg, MAX_TEXT_FRAME_BYTES},
+    quic::{bind_quic_server, serve_quic, serve_tls_ws_listener, server_tls_config},
     server::{axum_handler, Hub, HubConfig, PeerLimits, RelayRequire},
 };
 use futures::StreamExt;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::{
+    net::{TcpListener, TcpSocket},
+    sync::watch,
+};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 struct Server {
     addr: SocketAddr,
+    quic: SocketAddr,
     hub: Arc<Hub>,
     id: Identity,
 }
@@ -52,7 +57,21 @@ impl Server {
             )
             .await;
         });
-        Self { addr, hub, id }
+        let any = "127.0.0.1:0".parse().unwrap();
+        let end = bind_quic_server(any, &id, &["127.0.0.1".into()]).unwrap();
+        let quic = end.local_addr().unwrap();
+        let (hold, over) = watch::channel(false);
+        let serve = serve_quic(end, hub.clone(), over);
+        tokio::spawn(async move {
+            let _hold = hold;
+            serve.await
+        });
+        Self {
+            addr,
+            quic,
+            hub,
+            id,
+        }
     }
 
     fn url(&self) -> String {
@@ -151,6 +170,63 @@ async fn pass_holders_relay_and_stay_reachable_by_anyone() {
         connect_pair(&c_stranger, &c_other).await.is_none(),
         "stranger -> stranger"
     );
+}
+
+/// Who has a pass can be reached by everyone, and pays for it. What that costs
+/// is up to them: someone they don't answer can't use up their quota.
+#[tokio::test]
+async fn strangers_cost_little() {
+    let owner = Identity::generate();
+    let srv = Server::start(pass_mode(&owner)).await;
+    let (friend, stranger) = (Identity::generate(), Identity::generate());
+    let friend = srv
+        .client(&friend, vec![pass_for(&owner, &friend, |_| {})])
+        .await;
+    let stranger = srv.client(&stranger, vec![]).await;
+    let spent = async || friend.relay_usage().await.unwrap().day_bytes;
+
+    let (mut out, _in) = connect_pair(&stranger, &friend).await.unwrap();
+    let much = vec![0; 1 << 20];
+    let sent = async {
+        out.io.write_all(&much).await?;
+        out.io.flush().await?;
+        out.io.read_u8().await
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(5), sent).await;
+    ended.expect("it goes on").unwrap_err();
+    assert!(spent().await <= 128 * 1024, "{}", spent().await);
+
+    // Once they answer, as much as anyone.
+    let (mut out, mut arrived) = connect_pair(&stranger, &friend).await.unwrap();
+    arrived.io.write_all(b"yes").await.unwrap();
+    arrived.io.flush().await.unwrap();
+    out.io.read_exact(&mut [0; 3]).await.unwrap();
+    let mut came = vec![0; much.len()];
+    let both = async { tokio::join!(out.io.write_all(&much), arrived.io.read_exact(&mut came)) };
+    let (wrote, read) = tokio::time::timeout(Duration::from_secs(20), both)
+        .await
+        .unwrap();
+    assert!(wrote.is_ok() && read.is_ok());
+}
+
+/// A device that lost its connection has four channels to another one that it
+/// doesn't use any more. The server doesn't know yet, and lets it have new ones.
+#[tokio::test]
+async fn a_lost_connection_takes_no_channels() {
+    let srv = Server::start(HubConfig::default()).await;
+    let (phone, to) = (Identity::generate(), Identity::generate());
+    let to = srv.client(&to, vec![]).await;
+    let _listens = to.listen().await.unwrap();
+    let mut open = Vec::new();
+    for _ in 0..3 {
+        let phone = srv.client(&phone, vec![]).await;
+        for _ in 0..4 {
+            let link = phone.dial(&to.relay_address()).await.unwrap();
+            open.push((link, phone.clone()));
+        }
+        // Four of one connection are enough.
+        assert!(phone.dial(&to.relay_address()).await.is_err());
+    }
 }
 
 #[tokio::test]
@@ -372,14 +448,27 @@ async fn nobody_takes_all_channels_to_a_device() {
 /// A link works as long as someone has it, and no longer does its connection.
 #[tokio::test]
 async fn a_link_keeps_its_connection() {
+    keeps_its_connection(false).await;
+}
+
+#[tokio::test]
+async fn a_link_keeps_its_connection_over_quic() {
+    keeps_its_connection(true).await;
+}
+
+async fn keeps_its_connection(quic: bool) {
     let srv = Server::start(HubConfig {
         max_total_connections: 2,
         ..Default::default()
     })
     .await;
+    let url = match quic {
+        true => format!("quic://{}", srv.quic),
+        false => srv.url(),
+    };
     let connect = || async {
         let id = Identity::generate();
-        let cfg = ClientConfig::new(srv.url());
+        let cfg = ClientConfig::new(url.clone());
         RendezvousClient::connect_with_config(cfg, id).await
     };
     let (a, b) = (connect().await.unwrap(), connect().await.unwrap());
@@ -390,18 +479,81 @@ async fn a_link_keeps_its_connection() {
     out.io.write_all(b"hello").await.unwrap();
     out.io.flush().await.unwrap();
     arrived.io.read_exact(&mut got).await.unwrap();
-    assert!(connect().await.is_err(), "both are still there");
+    // It's told why.
+    let full = connect().await.err().expect("both are still there");
+    assert!(full.to_string().contains("too_many_connections"), "{full}");
 
-    // The last words arrive.
-    out.io.write_all(b"later").await.unwrap();
-    out.io.shutdown().await.unwrap();
-    drop(out);
-    arrived.io.read_exact(&mut got).await.unwrap();
-    assert_eq!(&got, b"later");
-    assert_eq!(arrived.io.read(&mut got).await.unwrap(), 0);
+    // The last words arrive, however many.
+    let last: Vec<u8> = (0..200_000u32).map(|n| (n % 251) as u8).collect();
+    let read = async {
+        let mut all = Vec::new();
+        arrived.io.read_to_end(&mut all).await.unwrap();
+        all
+    };
+    let said = async {
+        out.io.write_all(&last).await.unwrap();
+        out.io.shutdown().await.unwrap();
+        drop(out);
+    };
+    assert!(tokio::join!(said, read).1 == last);
     drop(arrived);
     tokio::time::sleep(Duration::from_millis(500)).await;
     let (_a, _b) = (connect().await.unwrap(), connect().await.unwrap());
+}
+
+/// Connections that say nothing, all of one address, keep nobody of another one
+/// from a relay on a device, and most of them are gone soon.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn silence_takes_no_places() {
+    let srv = Server::start(HubConfig::default()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let tls = server_tls_config(&srv.id, &["127.0.0.1".into()], None).unwrap();
+    let (_hold, over) = watch::channel(false);
+    tokio::spawn(serve_tls_ws_listener(listener, tls, srv.hub.clone(), over));
+    let mut silent = Vec::new();
+    for _ in 0..300 {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+        silent.push(socket.connect(at).await.unwrap());
+    }
+    let mut cfg = ClientConfig::new(format!("wss://{at}/v2/ws"));
+    cfg.expected_server = Some(srv.id.peer_id());
+    let one = RendezvousClient::connect_with_config(cfg, Identity::generate());
+    let soon = tokio::time::timeout(Duration::from_secs(3), one);
+    soon.await.expect("there's no room").unwrap();
+    let mut open = 0;
+    for mut tcp in silent {
+        let read = tcp.read_u8();
+        open += usize::from(
+            tokio::time::timeout(Duration::from_millis(5), read)
+                .await
+                .is_err(),
+        );
+    }
+    assert!((1..=64).contains(&open), "{open}");
+}
+
+/// Where IPv6 lets nothing but the first small packets through, the server is
+/// reached over IPv4.
+#[tokio::test]
+async fn half_a_connection_is_none() {
+    let srv = Server::start(HubConfig::default()).await;
+    let Ok(silent) = TcpListener::bind(("::1", srv.addr.port())).await else {
+        return;
+    };
+    let holds = tokio::spawn(async move {
+        let mut all = Vec::new();
+        while let Ok(one) = silent.accept().await {
+            all.push(one);
+        }
+    });
+    let cfg = ClientConfig::new(format!("ws://localhost:{}/v2/ws", srv.addr.port()));
+    let connect = RendezvousClient::connect_with_config(cfg, Identity::generate());
+    let soon = tokio::time::timeout(Duration::from_secs(2), connect);
+    soon.await.expect("it waits for IPv6").unwrap();
+    holds.abort();
 }
 
 async fn first_frame(url: &str) -> ServerMsg {

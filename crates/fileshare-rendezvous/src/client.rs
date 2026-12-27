@@ -15,7 +15,7 @@ use crate::proto::{
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use fileshare_core::{
-    discovery::{Discovery, SignedPeerRecord},
+    discovery::{Discovery, SignedPeerRecord, CLOCK_SLACK_SECS},
     id::PeerId,
     interface::Interface,
     retry::Backoff,
@@ -418,7 +418,8 @@ impl RendezvousClient {
     /// The relay passes that this server can check.
     fn passes_for(&self, limits: &Limits, server: &PeerId) -> Vec<SignedRelayPass> {
         let me = self.inner.identity.peer_id();
-        let now = now_secs();
+        // The server decides what has ended: this clock may be ahead.
+        let now = now_secs().saturating_sub(CLOCK_SLACK_SECS);
         self.inner
             .passes
             .lock()
@@ -870,12 +871,14 @@ impl RendezvousClient {
         // cache.
         let (cached_record, cached_nameplates) = {
             let st = self.inner.state.lock().unwrap();
-            (st.last_record.clone(), st.active_nameplates.clone())
+            (st.last_record.is_some(), st.active_nameplates.clone())
         };
-        if cached_record.is_some() || !cached_nameplates.is_empty() {
+        if cached_record || !cached_nameplates.is_empty() {
             let c = self.clone();
             tokio::spawn(async move {
-                if let Some(rec) = cached_record {
+                // The latest: there may be a newer one by now.
+                let last = c.inner.state.lock().unwrap().last_record.clone();
+                if let Some(rec) = last {
                     let _ = c
                         .send_ctl(ClientMsg::Publish {
                             record: B64Bytes(rec),

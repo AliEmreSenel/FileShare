@@ -1039,7 +1039,8 @@ fn keeps(ideal: &Ideal, real: &Real) -> Result<usize, String> {
     let of = |keys: Vec<PeerId>| keys.into_iter().collect::<BTreeSet<_>>() == present;
     check("devices", of(st.peer_conns.keys().copied().collect()));
     check("grants", of(st.grants.keys().copied().collect()));
-    check("rates", of(st.buckets.keys().copied().collect()));
+    let there = |p: &PeerId| st.buckets.contains_key(p);
+    check("rates", present.iter().all(there));
 
     let mut relays: Vec<_> = st.relays.iter().collect();
     relays.sort_by_key(|(id, _)| **id);
