@@ -351,9 +351,13 @@ async fn who_was_away_is_told_later() {
     let (ann, bob) = tokio::join!(start("ann"), start("bob"));
     let id = bob.id.to_string();
     let stop = |d: Device| async move {
+        let state = d.dir.join("state");
         d.is.shutdown();
         drop(d);
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The next one can start.
+        while fileshare_ipc::lock::InstanceLock::acquire(&state).is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     };
     stop(bob).await;
     let made = ann

@@ -45,7 +45,7 @@ async fn call(daemon: &EmbeddedDaemon, what: &str, of: serde_json::Value) -> ser
 /// All of these are listed within a moment: the others start by themselves.
 async fn there(daemon: &EmbeddedDaemon, which: &[TransferId]) {
     let mut has = Vec::new();
-    for _ in 0..100 {
+    for _ in 0..600 {
         has = daemon.backend.transfers_list().await.unwrap();
         if has.len() == which.len() {
             break;

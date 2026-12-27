@@ -297,6 +297,7 @@ async fn session_replay_attack_is_rejected() {
     let replay_res = ma.dial(&qb.advertised_addresses()[0]).await;
     assert!(replay_res.is_ok());
     tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(mitm_ctl.stats().replayed > 0, "nothing was sent again");
 
     // Bob must NOT accept any new transfer or emit OfferReceived from the replay.
     assert_eq!(

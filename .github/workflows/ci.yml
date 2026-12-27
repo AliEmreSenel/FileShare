@@ -22,6 +22,7 @@ jobs:
   rust-check:
     name: Rust Test & Clippy (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -91,6 +92,7 @@ jobs:
     name: End-to-end (real binaries)
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -130,6 +132,7 @@ jobs:
     name: Server image
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
@@ -139,6 +142,7 @@ jobs:
     name: Fuzz (short run per target)
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -178,6 +182,7 @@ jobs:
     name: Proofs (${{ matrix.prover }})
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
@@ -206,11 +211,16 @@ jobs:
 
       - name: Prove
         run: formal/check.sh ${{ matrix.prover }}
+        env:
+          # The larger sets of states take the engine hours each. This much of
+          # each is a look at them, no proof: that's made without a limit.
+          IDEAL_SECS: ${{ matrix.prover == 'engine' && '90' || '' }}
 
   docker:
     name: Docker image (server)
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
@@ -228,6 +238,7 @@ jobs:
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     needs: rust-check
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -294,6 +305,7 @@ jobs:
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     needs: rust-check
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
@@ -340,6 +352,7 @@ jobs:
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     needs: rust-check
     runs-on: macos-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
@@ -385,6 +398,7 @@ jobs:
     if: vars.ENABLE_XTOOL_IOS == 'true' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
     needs: rust-check
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2

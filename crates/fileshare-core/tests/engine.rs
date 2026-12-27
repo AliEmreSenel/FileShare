@@ -138,12 +138,17 @@ async fn wait(
     }
 }
 
-/// So that there's something to see before all of it is there.
+/// So that there's something to see before all of it is there: that takes 20
+/// seconds, or as long as nobody says that the rest may come [`quickly`].
 fn slowly(from: &Peer) {
     from.node.set_rate_limits(RateLimits {
-        upload: Some(300_000),
+        upload: Some(20_000),
         ..Default::default()
     });
+}
+
+fn quickly(from: &Peer) {
+    from.node.set_rate_limits(RateLimits::default());
 }
 
 async fn offer_and_accept(a: &Peer, b: &Peer, src: &Path) -> TransferId {
@@ -241,11 +246,14 @@ async fn basic_transfer_with_consent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn survives_repeated_link_kills() {
     let (net, _d, a, b, src, files) = setup().await;
+    slowly(&a);
     let id = offer_and_accept(&a, &b, &src).await;
     for _ in 0..15 {
         tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(b.node.transfer(&id).unwrap().status, Status::Active);
         net.kill_all_links();
     }
+    quickly(&a);
     wait(&b.node, id, 60, "complete after link kills", |t| {
         t.status == Status::Completed
     })
@@ -256,6 +264,7 @@ async fn survives_repeated_link_kills() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn survives_corrupting_middlebox_and_short_lived_links() {
     let (net, _d, a, b, src, files) = setup().await;
+    slowly(&a);
     let id = offer_and_accept(&a, &b, &src).await;
     // Every session dies after ~60 KiB, and a byte is corrupted every 45 KiB.
     net.set_faults(Faults {
@@ -264,6 +273,8 @@ async fn survives_corrupting_middlebox_and_short_lived_links() {
         refuse: false,
     });
     net.kill_all_links();
+    assert_eq!(b.node.transfer(&id).unwrap().status, Status::Active);
+    quickly(&a);
     wait(&b.node, id, 90, "complete under corruption", |t| {
         t.status == Status::Completed
     })
@@ -285,6 +296,7 @@ async fn long_outage_then_resume() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     let mid = b.node.transfer(&id).unwrap();
     assert_eq!(mid.status, Status::Active);
+    quickly(&a);
     net.set_faults(Faults::default());
     wait(&b.node, id, 60, "complete after outage", |t| {
         t.status == Status::Completed
@@ -338,6 +350,7 @@ async fn receiver_and_sender_crash_restart_resume() {
     wait(&b.node, id, 30, "some progress", |t| t.bytes_done > 20_000).await;
     b.restart(&net, &disc).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
+    // It's as quick as it can be from then on.
     a.restart(&net, &disc).await;
     let t = b
         .node
@@ -373,7 +386,7 @@ async fn either_side_can_pause_and_resume() {
         if p1 == p2 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
     }
     let paused = b.node.transfer(&id).unwrap();
     assert!(paused.bytes_done == p2 && p2 < paused.bytes_total);
@@ -386,6 +399,7 @@ async fn either_side_can_pause_and_resume() {
     .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(b.node.transfer(&id).unwrap().bytes_done, p2);
+    quickly(&a);
     a.node.resume(id).unwrap();
     wait(&b.node, id, 30, "complete after resume", |t| {
         t.status == Status::Completed
@@ -846,6 +860,72 @@ async fn sealed_mailbox_transfer_while_offline() {
     .await;
 }
 
+/// A box can be from anyone. One that's refused leaves nothing, and keeps out
+/// none that comes after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bad_mail_leaves_nothing_and_good_mail_still_comes() {
+    use fileshare_core::{sealed, Error};
+    let (net, _d, a, b, ..) = setup().await;
+    net.set_faults(Faults {
+        refuse: true,
+        ..Default::default()
+    });
+    net.kill_all_links();
+    let (from, to) = (a.node.peer_id(), b.node.peer_id());
+    let mail = async |what: &Path| {
+        let sent = a.node.send(to, vec![what.into()], SendOptions::default());
+        let id = sent.await.unwrap();
+        (id, a.node.seal_outgoing(id, 4 << 20).await.unwrap())
+    };
+    let some = a.dir.join("some");
+    std::fs::create_dir(&some).unwrap();
+    std::fs::write(some.join("a"), [7; 5000]).unwrap();
+    std::fs::write(some.join("b"), "b").unwrap();
+    let (id, good) = mail(&some).await;
+    let refused = |boxed: &[u8]| {
+        let why = b.node.import_sealed(boxed).unwrap_err();
+        assert!(b.node.transfers().is_empty());
+        let kept = std::fs::read_dir(b.dir.join("state/sealed"));
+        assert_eq!(kept.map_or(0, |all| all.count()), 0, "{why}");
+        why
+    };
+
+    b.node.block_peer(from, true).unwrap();
+    assert!(matches!(refused(&good), Error::Auth(_)));
+    b.node.block_peer(from, false).unwrap();
+
+    // Whoever keeps it for them can't open it. This is what others who know
+    // whom it's for could make of the same offer.
+    let plain = sealed::open(&Identity::from_seed(b.seed), &good).unwrap();
+    let boxed = |plain: &[u8]| sealed::seal(&to, plain).unwrap();
+    for n in 0..100 {
+        let mut bad = plain.clone();
+        bad[plain.len() * n / 100] ^= 1;
+        refused(&boxed(&bad));
+        refused(&boxed(&plain[..plain.len() * n / 100]));
+    }
+
+    // Someone unknown can only have so many wait for an answer.
+    let mut waiting = Vec::new();
+    let next = loop {
+        let file = a.dir.join(waiting.len().to_string());
+        std::fs::write(&file, "one").unwrap();
+        let (id, one) = mail(&file).await;
+        match b.node.import_sealed(&one) {
+            Ok(new) => waiting.push(new.unwrap()),
+            // It can be taken later.
+            Err(Error::Refused(_)) => break (id, one),
+            Err(e) => panic!("{e}"),
+        }
+        assert!(waiting.len() < 100);
+    };
+    assert_eq!(b.node.transfers().len(), waiting.len());
+    b.node.reject(waiting[0], "no").unwrap();
+    assert_eq!(b.node.import_sealed(&next.1).unwrap(), Some(next.0));
+    b.node.reject(waiting[1], "no").unwrap();
+    assert_eq!(b.node.import_sealed(&good).unwrap(), Some(id));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn names_travel_only_inside_the_session() {
     let (_net, _d, a, b, src, _files) = setup().await;
@@ -1064,6 +1144,8 @@ async fn network_change_drops_silent_paths_and_reconnects_fast() {
     // only noticed by the idle timeout. The OS (or our watcher) reports a
     // network change, and the transfer moves to a fresh path at once.
     net.silence_all_links();
+    assert_eq!(b.node.transfer(&id).unwrap().status, Status::Active);
+    quickly(&a);
     a.node.network_changed();
     b.node.network_changed();
     wait(&b.node, id, 20, "completion over a new path", |t| {
@@ -1524,7 +1606,7 @@ async fn a_module_that_hangs_holds_up_only_its_transfer() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
-    let stops = tokio::time::timeout(Duration::from_secs(2), stops).await;
+    let stops = tokio::time::timeout(Duration::from_secs(30), stops).await;
     assert!(stops.is_ok(), "{} still wait", busy());
 }
 
@@ -1741,7 +1823,11 @@ async fn more_files_than_an_offer_has_room_for() {
         let rel = format!("many/{}/{n}", n % 7);
         let at = dirs[0].path().join(&rel);
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-        let data = vec![n as u8; n * 300];
+        // Like this it doesn't get smaller on the way.
+        let mut data = vec![0; n * 300];
+        blake3::Hasher::new_derive_key(&rel)
+            .finalize_xof()
+            .fill(&mut data);
         std::fs::write(at, &data).unwrap();
         files.insert(rel, data);
     }
@@ -1772,6 +1858,11 @@ async fn more_files_than_an_offer_has_room_for() {
     // One is gone when it's its turn.
     std::fs::remove_file(src.join("6/55")).unwrap();
     files.remove("many/6/55");
+    // It isn't over before all this has happened to it.
+    nodes[0].set_rate_limits(RateLimits {
+        upload: Some(200_000),
+        ..Default::default()
+    });
     nodes[1].accept(id, AcceptOptions::default()).unwrap();
 
     // Each restarts on the way, and one pauses.

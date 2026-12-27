@@ -672,7 +672,11 @@ async fn sender_progress_never_runs_ahead_of_the_receiver() {
     let (ip_a, ip_b) = common::ipv4_pair();
     let (a, b, _) = make_quic_pair(&net, ip_a, ip_b, SimQuicConfig::default(), |_| {}).await;
     let src = a.src_dir().join("big.bin");
-    std::fs::write(&src, vec![7u8; 200 * DEFAULT_CHUNK_SIZE as usize]).unwrap();
+    // Of chunks that are the same only one would be sent.
+    let data = net
+        .fork_rng()
+        .random_bytes(200 * DEFAULT_CHUNK_SIZE as usize);
+    std::fs::write(&src, data).unwrap();
     let id = send_and_accept(&a, &b, &src, Duration::from_secs(30)).await;
     loop {
         let sent = a.node.transfer(&id).unwrap();

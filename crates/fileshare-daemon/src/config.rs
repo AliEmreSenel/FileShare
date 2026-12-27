@@ -709,6 +709,60 @@ mod tests {
             .is_err());
     }
 
+    /// What isn't right is said, with the place, and the file stays as it is.
+    #[test]
+    fn broken_settings_change_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.toml");
+        let mine = "# mine\n[node]\ndisplay_name = 'Ann' # me\n";
+        std::fs::write(&path, mine).unwrap();
+        let cfg = Arc::new(RwLock::new(DaemonConfig::load_or_default(&path).unwrap()));
+        let handler = DaemonConfigHandler::new(cfg.clone(), Some(path.clone()));
+        for (key, value) in [
+            ("node.nonexistent", serde_json::json!(1)),
+            ("nothing.at.all", serde_json::json!(1)),
+            ("node.display_name.first", serde_json::json!("Ann")),
+            ("", serde_json::json!({})),
+            ("node", serde_json::json!("Ann")),
+            ("node.display_name", serde_json::json!(7)),
+            ("node.upload_limit", serde_json::json!(-1)),
+            ("node.state_dir", serde_json::json!("/elsewhere")),
+            ("node.metered", serde_json::json!("sometimes")),
+            ("transports.tcp", serde_json::json!("yes")),
+            ("transports.tcp_bind", serde_json::json!("everywhere")),
+        ] {
+            let why = handler.set(key, value).unwrap_err().to_string();
+            let name = key.rsplit('.').next().unwrap();
+            assert!(why.contains(name), "{key}: {why}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), mine, "{key}");
+        }
+        assert_eq!(
+            cfg.read().unwrap().node.display_name.as_deref(),
+            Some("Ann")
+        );
+
+        for broken in ["[node]\ndisplay_name = Ann\n", "[node]\ndisplay_name = 7\n"] {
+            std::fs::write(&path, broken).unwrap();
+            let why = DaemonConfig::load_or_default(&path)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                why.contains("daemon.toml") && why.contains("line 2"),
+                "{why}"
+            );
+        }
+        // Edited by hand while it runs, and not finished yet.
+        let half = "[node]\ndisplay_name = 'An";
+        std::fs::write(&path, half).unwrap();
+        let set = handler.set("node.display_name", serde_json::json!("Bob"));
+        assert!(set.unwrap_err().to_string().contains("daemon.toml"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), half);
+        assert_eq!(
+            cfg.read().unwrap().node.display_name.as_deref(),
+            Some("Ann")
+        );
+    }
+
     /// Someone adds to a list by hand while FileShare adds something, too.
     #[test]
     fn a_list_keeps_what_was_added_by_hand() {

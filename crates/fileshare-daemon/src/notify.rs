@@ -1391,6 +1391,27 @@ mod tests {
         assert!(news.sent.0.is_empty());
     }
 
+    #[test]
+    fn a_failure_says_which_way_it_was_and_why() {
+        let mut t = to_ann();
+        let mut said = |role, status| {
+            (t.role, t.status) = (role, status);
+            outcome_text(&t).map(|(title, body)| (title, body.contains("the disk broke")))
+        };
+        let failed = || Status::Failed {
+            reason: "the disk broke".into(),
+        };
+        let to = Some(("Couldn't send files to Ann".into(), true));
+        assert_eq!(said(Role::Sender, failed()), to);
+        let from = Some(("Couldn't receive files from Ann".into(), true));
+        assert_eq!(said(Role::Receiver, failed()), from);
+        let here = Status::Cancelled {
+            by_local: true,
+            reason: String::new(),
+        };
+        assert_eq!(said(Role::Sender, here), None);
+    }
+
     /// The user is told once that they're asked, by whichever address, and it's
     /// known when they no longer are.
     #[test]

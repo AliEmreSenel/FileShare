@@ -25,21 +25,22 @@ fn signed_record(id: &Identity, addr: &str, expires_in: u64) -> SignedPeerRecord
 async fn lan_two_instances_loopback_multicast_and_nameplate() {
     use fileshare_discovery::{LanConfig, LanDiscovery};
 
-    // Reserve a free ephemeral UDP port, then drop so both instances can bind it with SO_REUSEPORT.
-    let probe = match std::net::UdpSocket::bind("0.0.0.0:0") {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("skipping LAN multicast integration test: cannot bind UDP probe socket: {e}");
-            return;
-        }
-    };
-    let port = match probe.local_addr() {
-        Ok(a) => a.port(),
-        Err(e) => {
-            eprintln!("skipping LAN multicast integration test: no local_addr: {e}");
-            return;
-        }
-    };
+    // Where one program's packets to a group don't reach another, there's nothing to test.
+    let group = std::net::Ipv4Addr::new(239, 255, 70, 83);
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    let wait = Some(Duration::from_secs(2));
+    probe.set_read_timeout(wait).unwrap();
+    let any = std::net::Ipv4Addr::UNSPECIFIED;
+    let arrives = (probe.join_multicast_v4(&group, &any))
+        .and_then(|()| std::net::UdpSocket::bind("0.0.0.0:0"))
+        .and_then(|from| from.send_to(b"?", (group, port)))
+        .and_then(|_| probe.recv(&mut [0]));
+    if let Err(e) = arrives {
+        eprintln!("skipped: no multicast here: {e}");
+        return;
+    }
+    // Both take its port.
     drop(probe);
 
     let cfg = LanConfig {
@@ -47,7 +48,7 @@ async fn lan_two_instances_loopback_multicast_and_nameplate() {
         enable_mdns: false, // Test deterministic UDP multicast beacon path on loopback.
         enable_beacon: true,
         beacon_port: port,
-        multicast_addr: "239.255.70.83".to_string(),
+        multicast_addr: group.to_string(),
         broadcast: false,
         multicast_loopback: true,
         announce_interval_secs: 1,
@@ -61,40 +62,20 @@ async fn lan_two_instances_loopback_multicast_and_nameplate() {
     let id_a = Identity::generate();
     let id_b = Identity::generate();
 
-    let lan_a = match LanDiscovery::new(cfg.clone(), &id_a) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("skipping LAN multicast integration test: LanDiscovery A init failed: {e}");
-            return;
-        }
-    };
-    let lan_b = match LanDiscovery::new(cfg, &id_b) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("skipping LAN multicast integration test: LanDiscovery B init failed: {e}");
-            return;
-        }
-    };
+    let lan_a = LanDiscovery::new(cfg.clone(), &id_a).unwrap();
+    let lan_b = LanDiscovery::new(cfg, &id_b).unwrap();
 
     let rec_a = signed_record(&id_a, "tcp://127.0.0.1:7101", 600);
     lan_a.publish(&rec_a).await.unwrap();
     lan_a.publish_nameplate("482913", &rec_a).await.unwrap();
 
-    // Wait briefly for loopback multicast delivery; skip gracefully if environment drops multicast.
     let mut found = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..100 {
         found = lan_b.lookup(&id_a.peer_id()).await.unwrap();
         if !found.is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
-    }
-
-    if found.is_empty() {
-        eprintln!(
-            "skipping LAN multicast integration test: multicast loopback packets were not delivered in this environment"
-        );
-        return;
     }
 
     assert_eq!(found, vec![rec_a.clone()]);
@@ -224,11 +205,14 @@ async fn kad_two_local_nodes_put_and_get() {
         .await
         .unwrap();
 
-    // Allow Identify / Kademlia routing table setup.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
+    // It works once they know each other.
     let rec_a = signed_record(&id_a, "tcp://127.0.0.1:7200", 3600);
-    kad_a.publish(&rec_a).await.unwrap();
+    let mut tries = 0;
+    while let Err(e) = kad_a.publish(&rec_a).await {
+        tries += 1;
+        assert!(tries < 100, "{e}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 
     let found = kad_b.lookup(&id_a.peer_id()).await.unwrap();
     assert_eq!(found, vec![rec_a]);

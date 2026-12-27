@@ -747,10 +747,17 @@ async fn mail_over_a_slow_line() {
     assert!(got.blob == mail[1..]);
     // Who leaves too much at once waits.
     let mut left = 3;
-    while me.mailbox_put(to, 5, b"again", 60).await.is_ok() {
-        left += 1;
-    }
-    assert_eq!(left, 60);
+    let why = loop {
+        match me.mailbox_put(to, 5, b"again", 60).await {
+            Ok(()) => left += 1,
+            Err(e) => break e.to_string(),
+        }
+    };
+    // It's that many a minute, which may have been over meanwhile.
+    assert!(
+        why.contains("too much at once") && left >= 60,
+        "{why} {left}"
+    );
     srv.stop().await;
 }
 

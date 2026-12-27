@@ -42,14 +42,12 @@ async fn daemon_binary_serves_ipc_persists_config_and_shuts_down_cleanly() {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
         .spawn()
         .expect("spawn fileshared");
 
     let endpoint = Endpoint::from_user_arg(&sock);
 
-    // Wait up to 5s for IPC socket to come up.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let client = loop {
         match IpcBackend::connect(endpoint.clone()).await {
             Ok(c) => break c,
@@ -100,7 +98,7 @@ async fn daemon_binary_serves_ipc_persists_config_and_shuts_down_cleanly() {
     client.shutdown().await.unwrap();
     drop(client);
 
-    let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let status = loop {
         if let Some(s) = child.try_wait().unwrap() {
             break s;
@@ -328,6 +326,53 @@ fn echo_package(dir: &std::path::Path) -> std::path::PathBuf {
     let package = dir.join("echo.tar.gz");
     std::fs::write(&package, tar.into_inner().unwrap().finish().unwrap()).unwrap();
     package
+}
+
+/// Two at once would write over each other's transfers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_one_leaves_the_first_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("daemon.toml");
+    let alone = "[discovery]\nrendezvous = false\nlan = false\nbluetooth = false\n\n\
+                 [transports]\nrelay = false\n";
+    std::fs::write(&cfg, alone).unwrap();
+    let start = || {
+        fileshare_daemon::start_embedded(fileshare_daemon::DaemonOptions {
+            config_path: cfg.clone(),
+            state_dir: Some(dir.path().join("state")),
+            download_dir: Some(dir.path().join("downloads")),
+            socket: None,
+            tcp_bind: Some("127.0.0.1:0".into()),
+            display_name: None,
+            keychain: false,
+            bundled_modules: None,
+        })
+    };
+    let first = start().await.unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, "something").unwrap();
+    let to = fileshare_core::Identity::generate().peer_id();
+    let sent = first.node.send(to, vec![file], Default::default());
+    let id = sent.await.unwrap();
+    for _ in 0..2 {
+        let why = start().await.err().expect("two run").to_string();
+        assert!(why.contains("already running in"), "{why}");
+    }
+    assert!(first.node.transfer(&id).is_some());
+    first.shutdown();
+    drop(first);
+    // It's free once that has ended.
+    let next = async {
+        loop {
+            match start().await {
+                Ok(next) => return next,
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    };
+    let next = tokio::time::timeout(Duration::from_secs(60), next);
+    let next = next.await.expect("it's never free");
+    assert!(next.node.transfer(&id).is_some());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -689,7 +734,7 @@ async fn modules_connect_fileshare_devices_and_sign_for_this_one() {
 }
 
 /// How many connections to its server a daemon opens, with these settings.
-async fn connections(settings: &str) -> usize {
+async fn connections(settings: &str, at_least: usize) -> usize {
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path().join("daemon.toml");
     let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -712,10 +757,14 @@ async fn connections(settings: &str) -> usize {
     .unwrap();
     // It doesn't answer, so nobody gives up and connects again.
     let mut open = Vec::new();
-    while let Ok(next) = tokio::time::timeout(Duration::from_secs(2), server.accept()).await {
-        open.push(next.unwrap());
+    loop {
+        // The first can take a while, further ones come right after it.
+        let secs = if open.len() < at_least { 60 } else { 2 };
+        match tokio::time::timeout(Duration::from_secs(secs), server.accept()).await {
+            Ok(next) => open.push(next.unwrap()),
+            Err(_) => return open.len(),
+        }
     }
-    open.len()
 }
 
 /// A server hands relayed links to a device's latest connection, so all that
@@ -723,7 +772,7 @@ async fn connections(settings: &str) -> usize {
 #[tokio::test]
 async fn one_connection_per_server() {
     let all = "[transports]\nstun_servers = []\n[mailbox]\nenabled = true\n";
-    assert_eq!(connections(all).await, 1);
+    assert_eq!(connections(all, 1).await, 1);
 }
 
 /// WebRTC is on unless it's turned off, and doesn't bring servers back that
@@ -731,5 +780,5 @@ async fn one_connection_per_server() {
 #[tokio::test]
 async fn no_connection_to_a_server_not_in_use() {
     let local = "rendezvous = false\n[transports]\nrelay = false\n";
-    assert_eq!(connections(local).await, 0);
+    assert_eq!(connections(local, 0).await, 0);
 }

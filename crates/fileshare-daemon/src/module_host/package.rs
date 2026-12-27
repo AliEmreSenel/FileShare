@@ -870,10 +870,24 @@ mod tests {
     use super::*;
 
     fn package(files: &[(&str, &str)]) -> Vec<u8> {
+        let files = files.iter().map(|&(n, t)| (tar::EntryType::Regular, n, t));
+        packed(files)
+    }
+
+    fn packed<'a>(files: impl IntoIterator<Item = (tar::EntryType, &'a str, &'a str)>) -> Vec<u8> {
         let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let mut tar = tar::Builder::new(gz);
-        for (name, text) in files {
+        for (kind, name, text) in files {
             let mut h = tar::Header::new_gnu();
+            h.set_entry_type(kind);
+            // What a link leads to is said in its header.
+            let text = match kind {
+                tar::EntryType::Regular => text,
+                _ => {
+                    h.set_link_name(text).unwrap();
+                    ""
+                }
+            };
             // Written as is: `set_path` refuses what a hostile package has.
             h.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
             h.set_size(text.len() as u64);
@@ -915,12 +929,53 @@ mod tests {
             let mode = at.join("bin/setup").metadata().unwrap().permissions();
             assert_eq!(mode.mode() & 0o7111, 0o111, "runs, but not as someone else");
         }
-        let out = package(&[("../out", "x"), ("module.json", JSON), ("module.wasm", "x")]);
-        assert!(unpack(&out[..], &to("bad"), &mut MAX_UNPACKED.clone()).is_err());
-        assert!(!dir.path().join("out").exists());
-
+        let refused = |what: &str, package: &[u8], most: u64, why: &str| {
+            let said = unpack(package, &to(what), &mut { most }).unwrap_err();
+            assert!(said.contains(why), "{what}: {said}");
+            assert!(!dir.path().join("out").exists(), "{what}");
+        };
+        let rest = [("module.json", JSON), ("module.wasm", "x")];
+        let and = |first| package(&[&[first], &rest[..]].concat());
+        refused("up", &and(("../out", "x")), MAX_UNPACKED, "outside");
+        for kind in [
+            tar::EntryType::Symlink,
+            tar::EntryType::Link,
+            tar::EntryType::Char,
+            tar::EntryType::Block,
+            tar::EntryType::Fifo,
+        ] {
+            // Something written through it would be next to its folder.
+            let rest = rest.map(|(n, t)| (tar::EntryType::Regular, n, t));
+            let through = (tar::EntryType::Regular, "way/out", "x");
+            let all = [(kind, "way", ".."), through].into_iter().chain(rest);
+            refused(
+                &format!("{kind:?}"),
+                &packed(all),
+                MAX_UNPACKED,
+                "link or device",
+            );
+        }
+        let names: Vec<_> = (0..=MAX_FILES).map(|n| n.to_string()).collect();
+        let many: Vec<_> = names.iter().map(|n| (&**n, "")).chain(rest).collect();
+        refused("many", &package(&many), MAX_UNPACKED, "too many files");
+        let large = "x".repeat(100_000);
+        refused("large", &and(("large", &large)), 50_000, "too big");
         let missing = package(&[("module.json", JSON)]);
         assert!(unpack(&missing[..], &to("missing"), &mut MAX_UNPACKED.clone()).is_err());
+        // It's what's changed below that is refused.
+        for json in [JSON, ROOT] {
+            let good = package(&[
+                ("module.json", json),
+                ("module.wasm", "x"),
+                ("bin/setup", "x"),
+            ]);
+            unpack(
+                &good[..],
+                &to(&json.len().to_string()),
+                &mut MAX_UNPACKED.clone(),
+            )
+            .unwrap();
+        }
         for (i, (json, was, is)) in [
             (JSON, r#""echo""#, r#""bluetooth""#),
             (JSON, r#""echo""#, r#""../x""#),

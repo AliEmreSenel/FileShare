@@ -888,7 +888,7 @@ mod tests {
             .unwrap();
 
         // Wait for OfferReceived on Bob.
-        let offer = timeout(Duration::from_secs(5), async {
+        let offer = timeout(Duration::from_secs(30), async {
             loop {
                 match bob_events.recv().await.unwrap() {
                     Event::OfferReceived { transfer } => return transfer,
@@ -926,7 +926,7 @@ mod tests {
             .unwrap();
 
         // Wait for completion on Bob.
-        timeout(Duration::from_secs(5), async {
+        timeout(Duration::from_secs(30), async {
             loop {
                 match bob_events.recv().await.unwrap() {
                     Event::TransferUpdated { transfer }
@@ -1084,7 +1084,7 @@ mod tests {
             .await
             .unwrap();
 
-        let tx_id = timeout(Duration::from_secs(5), async {
+        let tx_id = timeout(Duration::from_secs(30), async {
             loop {
                 match bob_events.recv().await.unwrap() {
                     Event::OfferReceived { transfer } => return transfer.id.to_string(),

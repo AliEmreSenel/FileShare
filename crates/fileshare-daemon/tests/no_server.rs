@@ -2,7 +2,11 @@
 //! it. Devices find each other, and a relay among them, by themselves.
 #![cfg(all(feature = "discovery-mainline", feature = "rendezvous"))]
 
-use fileshare_core::{engine::TransferSummary, manifest::TransferId, store::Status};
+use fileshare_core::{
+    engine::TransferSummary,
+    manifest::TransferId,
+    store::{RateLimits, Status},
+};
 use fileshare_daemon::{start_embedded, DaemonOptions, EmbeddedDaemon};
 use fileshare_ipc::Backend;
 use serde_json::json;
@@ -70,9 +74,16 @@ async fn devices_and_relays_are_found_by_themselves() {
     let from = device(tmp.path(), "from", dht(1), alone).await;
     let to = device(tmp.path(), "to", dht(2), alone).await;
 
-    // Enough that the relay needs some seconds for it.
+    // Slowly until they've agreed on another way.
+    let limit = |upload| {
+        from.node.set_rate_limits(RateLimits {
+            upload,
+            download: None,
+        })
+    };
+    limit(Some(100_000));
     let number = |n: u32| n.wrapping_mul(0x9e37_79b9).to_le_bytes();
-    let data: Vec<u8> = (0..10 << 20).flat_map(number).collect();
+    let data: Vec<u8> = (0..1 << 20).flat_map(number).collect();
     let file = tmp.path().join("hello");
     std::fs::write(&file, &data).unwrap();
     let whom = to.backend.status().await.unwrap().peer_id.to_string();
@@ -89,6 +100,9 @@ async fn devices_and_relays_are_found_by_themselves() {
                 if !ways.contains(&p) {
                     ways.push(p);
                 }
+            }
+            if ways.contains(&("webrtc".into(), false)) {
+                limit(None);
             }
             if t.status == Status::Completed {
                 return;

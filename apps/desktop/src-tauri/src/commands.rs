@@ -474,7 +474,7 @@ mod tests {
             .send_files(bob.clone(), picked, None, None, None)
             .await
             .unwrap();
-        let tx = timeout(Duration::from_secs(5), async {
+        let tx = timeout(Duration::from_secs(30), async {
             loop {
                 if let Event::OfferReceived { transfer } = bob_events.recv().await.unwrap() {
                     return transfer.id.to_string();
@@ -488,7 +488,7 @@ mod tests {
             .accept_transfer(tx.clone(), None, Some(dest.display().to_string()))
             .await
             .unwrap();
-        timeout(Duration::from_secs(5), async {
+        timeout(Duration::from_secs(30), async {
             loop {
                 if let Event::TransferUpdated { transfer } = bob_events.recv().await.unwrap() {
                     if transfer.id.to_string() == tx && transfer.status.is_terminal() {

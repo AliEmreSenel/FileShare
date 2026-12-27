@@ -1,7 +1,6 @@
 //! Exhaustive NAT matrix tests:
 //! - All 5x5 = 25 `(NatKind, NatKind)` pairs via relay and direct/hole-punched paths.
 //! - Hairpinning ON vs OFF for single NAT and shared CGNAT.
-//! - NAT mapping timeout expiry and recovery.
 //! - CGNAT (two NAT layers).
 //! - Firewall blocking all UDP forcing relay fallback.
 
@@ -141,6 +140,14 @@ async fn every_nat_pair_via_relay_and_direct_hole_punch() {
             assert_received_tree_exact(&b.download_dir(), &expected);
             a.assert_outside_untouched();
             b.assert_outside_untouched();
+            // The relay would hide that they don't get through to each other.
+            let direct = !kind_a.is_symmetric() && !kind_b.is_symmetric();
+            let paths = b.node.transfer(&id).unwrap().paths;
+            assert_eq!(
+                paths.iter().any(|p| !p.relayed),
+                direct,
+                "{kind_a:?} and {kind_b:?}: {paths:?}"
+            );
             srv.crash();
         }
     }

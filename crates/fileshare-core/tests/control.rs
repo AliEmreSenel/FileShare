@@ -314,14 +314,12 @@ async fn node_upload_limit_applies_and_lifting_it_speeds_up() {
     });
     let id = offer(&a, &b, &src).await;
     b.node.accept(id, AcceptOptions::default()).unwrap();
+    let since = Instant::now();
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let mid = b.node.transfer(&id).unwrap();
-    // A 20 kB/s burst plus two seconds: well under 100 kB.
-    assert!(
-        mid.bytes_done < 100_000,
-        "upload limit ignored: {} bytes",
-        mid.bytes_done
-    );
+    let came = b.node.transfer(&id).unwrap().bytes_done as f64;
+    // What may go at once, and one chunk more.
+    let most = (since.elapsed().as_secs_f64() + 2.0) * 20_000.0;
+    assert!(came < most, "upload limit ignored: {came} bytes");
     a.node.set_rate_limits(RateLimits::default());
     wait(&b.node, id, 20, "complete once unlimited", |t| {
         t.status == Status::Completed
@@ -337,6 +335,11 @@ async fn metered_network_holds_downloads_until_allowed_or_unmetered() {
     let (_n, _d, a, b, src, files) = setup(&[("one.bin", 200_000), ("two.bin", 200_000)]).await;
     b.node.set_pause_on_metered(true);
     b.node.set_metered(true);
+    // So it isn't over before it's held again.
+    a.node.set_rate_limits(RateLimits {
+        upload: Some(20_000),
+        download: None,
+    });
     let id = offer(&a, &b, &src).await;
     b.node.accept(id, AcceptOptions::default()).unwrap();
     let held = wait(&b.node, id, 10, "held", |t| t.waiting_for_unmetered).await;
@@ -361,10 +364,8 @@ async fn metered_network_holds_downloads_until_allowed_or_unmetered() {
     .await;
     // Taking that back holds it again; Wi-Fi coming back releases it.
     b.node.set_allow_metered(id, false).unwrap();
-    wait(&b.node, id, 10, "held again", |t| {
-        t.waiting_for_unmetered || t.status == Status::Completed
-    })
-    .await;
+    wait(&b.node, id, 10, "held again", |t| t.waiting_for_unmetered).await;
+    a.node.set_rate_limits(RateLimits::default());
     b.node.set_metered(false);
     wait(&b.node, id, 30, "complete when unmetered", |t| {
         t.status == Status::Completed
@@ -646,9 +647,12 @@ async fn small_files_that_were_all_there_are_finished_after_a_restart() {
         state.save_bitmap(&id, file, &there).unwrap();
     }
     b.restart(&net, &disc).await;
+    // Only the damaged one has to come again.
+    let good = |t: &TransferSummary| t.bytes_done == 1000;
+    wait(&b.node, id, 30, "the good one is there", good).await;
     a.node.resume(id).unwrap();
     let done = |t: &TransferSummary| t.status == Status::Completed;
-    wait(&b.node, id, 10, "complete", done).await;
+    wait(&b.node, id, 30, "complete", done).await;
     check_received(&b, &files);
 }
 
@@ -664,29 +668,26 @@ async fn repeated_receiver_crashes_at_random_points() {
         ("e.bin", 250_000),
     ])
     .await;
-    a.node.set_rate_limits(RateLimits {
-        upload: Some(400_000),
-        download: None,
-    });
+    let slowly = |a: &Peer| {
+        a.node.set_rate_limits(RateLimits {
+            upload: Some(20_000),
+            download: None,
+        });
+    };
+    slowly(&a);
     let id = offer(&a, &b, &src).await;
     b.node.accept(id, AcceptOptions::default()).unwrap();
     for round in 0..8u64 {
         tokio::time::sleep(Duration::from_millis(60 + (round * 37) % 150)).await;
-        if b.node
-            .transfer(&id)
-            .is_some_and(|t| t.status == Status::Completed)
-        {
-            break;
-        }
+        let t = b.node.transfer(&id).unwrap();
+        assert_eq!(t.status, Status::Active, "over before the end");
         b.restart(&net, &disc).await;
         if round % 3 == 2 {
             a.restart(&net, &disc).await;
-            a.node.set_rate_limits(RateLimits {
-                upload: Some(400_000),
-                download: None,
-            });
+            slowly(&a);
         }
     }
+    a.node.set_rate_limits(RateLimits::default());
     wait(&b.node, id, 60, "complete after crashes", |t| {
         t.status == Status::Completed
     })
@@ -899,7 +900,10 @@ async fn who_the_user_deals_with_is_a_contact() {
         let mut told = b.node.subscribe();
         b.node.accept(id, AcceptOptions::default()).unwrap();
         let heard = async {
-            while !matches!(told.recv().await, Ok(Event::PeerUpdated { peer }) if peer == them) {}
+            // Another one may be on its way still.
+            while !matches!(told.recv().await, Ok(Event::PeerUpdated { peer }) if peer == them)
+                || known() != Some(true)
+            {}
         };
         let heard = tokio::time::timeout(Duration::from_secs(5), heard).await;
         assert!(heard.is_ok(), "nobody hears of the contact");
@@ -908,6 +912,68 @@ async fn who_the_user_deals_with_is_a_contact() {
         wait(&b.node, id, 10, "done", done).await;
         assert!(b.node.remove_peer(&them).unwrap());
     }
+}
+
+/// Whoever does something too late, or twice, hears why it can't be, and nothing
+/// comes of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_comes_too_late_does_nothing() {
+    let (_n, _d, a, b, src, files) = setup(&[("a", 100_000)]).await;
+    let (me, them) = (a.node.peer_id(), b.node.peer_id());
+    let no = |did: fileshare_core::Result<()>, why: &str| {
+        let said = did.expect_err(why).to_string();
+        assert!(said.contains(why), "{said}");
+    };
+    let id = offer(&a, &b, &src).await;
+    let nothing = AcceptOptions {
+        files: Some(vec![7]),
+        ..Default::default()
+    };
+    no(b.node.accept(id, nothing), "at least one file");
+    // It's not theirs to answer.
+    no(
+        a.node.accept(id, AcceptOptions::default()),
+        "already answered",
+    );
+    no(a.node.retry(id), "Only transfers that failed");
+    for node in [&a.node, &b.node] {
+        no(node.remove(id), "cancel it first");
+    }
+    a.node.pause(id).unwrap();
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    no(
+        b.node.accept(id, AcceptOptions::default()),
+        "already answered",
+    );
+    no(b.node.reject(id, "no"), "already answered");
+    no(b.node.remove(id), "cancel it first");
+    a.node.resume(id).unwrap();
+    let done = |t: &TransferSummary| t.status == Status::Completed;
+    for node in [&b.node, &a.node] {
+        wait(node, id, 10, "done", done).await;
+        no(node.pause(id), "already finished");
+        no(node.retry(id), "Only transfers that failed");
+        let _ = node.cancel(id, "too late");
+        assert_eq!(node.transfer(&id).unwrap().status, Status::Completed);
+    }
+    check_received(&b, &files);
+
+    let id = offer(&a, &b, &src).await;
+    b.node.reject(id, "no").unwrap();
+    let declined = |t: &TransferSummary| matches!(t.status, Status::Rejected { .. });
+    wait(&a.node, id, 10, "declined", declined).await;
+    // Pressed twice, it's sent once.
+    let (one, two) = tokio::join!(a.node.try_again(id), a.node.try_again(id));
+    let new = one.or(two.map_err(|_| ())).expect("neither is sent");
+    let all = a.node.transfers();
+    let offered: Vec<_> = all.iter().filter(|t| t.status == Status::Offered).collect();
+    assert_eq!(offered.iter().map(|t| t.id).collect::<Vec<_>>(), [new]);
+
+    a.node.block_peer(them, true).unwrap();
+    let sent = a.node.send(them, vec![src.clone()], SendOptions::default());
+    no(sent.await.map(|_| ()), "unblock it");
+    no(a.node.connect(them).await, "blocked");
+    b.node.remove_peer(&me).unwrap();
 }
 
 /// Nothing goes on with a device that's blocked, in either direction. It only
@@ -1127,20 +1193,36 @@ async fn preparing_shows_progress_and_can_be_cancelled() {
     assert!(a.node.transfer(&id).is_none());
 }
 
+/// A send of `src` whose sender ended while it was still being prepared.
+async fn ends_while_preparing(
+    (net, disc): (&MemNetwork, &MemDiscovery),
+    a: &mut Peer,
+    b: &Peer,
+    src: &Path,
+) -> TransferId {
+    loop {
+        let sent = a
+            .node
+            .start_send(b.node.peer_id(), vec![src.into()], Default::default());
+        let id = sent.await.unwrap();
+        a.node.shutdown();
+        // Nothing offered yet, the send kept for later.
+        if pending_sends(a) == 1 {
+            return id;
+        }
+        // It was quicker.
+        a.restart(net, disc).await;
+        a.node.cancel(id, "again").unwrap();
+    }
+}
+
 /// Quitting while files are hashed doesn't lose the send: it starts over
 /// after the restart and goes through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_send_still_being_prepared_starts_over_after_a_restart() {
     let (net, disc, mut a, b, src, files) =
         setup(&[("one.bin", 3_000_000), ("two.bin", 2_000_000)]).await;
-    let id = a
-        .node
-        .start_send(b.node.peer_id(), vec![src], SendOptions::default())
-        .await
-        .unwrap();
-    a.node.shutdown();
-    // Stopped mid-hash: nothing offered yet, the send kept for later.
-    assert_eq!(pending_sends(&a), 1);
+    let id = ends_while_preparing((&net, &disc), &mut a, &b, &src).await;
     assert!(!a
         .dir
         .join("state")
@@ -1188,11 +1270,7 @@ fn waits(t: &TransferSummary) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn files_that_are_gone_after_a_restart_are_waited_for() {
     let (net, disc, mut a, b, src, files) = setup(&[("one.bin", 3_000_000)]).await;
-    let sent = a
-        .node
-        .start_send(b.node.peer_id(), vec![src.clone()], SendOptions::default());
-    let id = sent.await.unwrap();
-    a.node.shutdown();
+    let id = ends_while_preparing((&net, &disc), &mut a, &b, &src).await;
     let away = src.with_file_name("away");
     std::fs::rename(&src, &away).unwrap();
     // The user may not have looked by then.

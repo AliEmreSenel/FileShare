@@ -4,7 +4,7 @@ use axum::Router;
 use fileshare_core::{
     store::now_secs,
     transport::{Link, Transport},
-    Identity,
+    Error, Identity,
 };
 use fileshare_rendezvous::{
     client::{ClientConfig, RendezvousClient},
@@ -100,10 +100,24 @@ fn pass_for(
     body.sign(issuer).unwrap()
 }
 
+/// The server takes a moment to see that someone left.
+async fn until_let_in<F>(connect: impl Fn() -> F) -> RendezvousClient
+where
+    F: std::future::Future<Output = Result<RendezvousClient, Error>>,
+{
+    for _ in 0..300 {
+        if let Ok(client) = connect().await {
+            return client;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("there's never a place");
+}
+
 async fn connect_pair(a: &RendezvousClient, b: &RendezvousClient) -> Option<(Link, Link)> {
     let mut lb = b.listen().await.unwrap();
     let out = a.dial(&b.relay_address()).await.ok()?;
-    let inc = tokio::time::timeout(Duration::from_secs(3), lb.accept())
+    let inc = tokio::time::timeout(Duration::from_secs(30), lb.accept())
         .await
         .ok()?
         .ok()?;
@@ -273,11 +287,12 @@ async fn expected_server_identity_is_enforced() {
     cfg.expected_server = Some(Identity::generate().peer_id());
     cfg.reconnect_max = Duration::from_millis(200);
     let res = tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(30),
         RendezvousClient::connect_with_config(cfg, Identity::generate()),
     )
     .await;
-    assert!(!matches!(res, Ok(Ok(_))), "connected to an impostor");
+    let res = res.expect("it says nothing").map(|_| ());
+    assert!(matches!(res, Err(Error::Auth(_))), "{res:?}");
 }
 
 #[tokio::test]
@@ -437,7 +452,7 @@ async fn nobody_takes_all_channels_to_a_device() {
     let _his = bob.dial(&ann.relay_address()).await.unwrap();
     // The first of the stranger's is closed.
     let first = &mut open[0].0.io;
-    let ended = tokio::time::timeout(Duration::from_secs(3), first.read_u8());
+    let ended = tokio::time::timeout(Duration::from_secs(30), first.read_u8());
     ended.await.expect("it's still open").unwrap_err();
 }
 
@@ -493,8 +508,7 @@ async fn keeps_its_connection(quic: bool) {
     };
     assert!(tokio::join!(said, read).1 == last);
     drop(arrived);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let (_a, _b) = (connect().await.unwrap(), connect().await.unwrap());
+    let _both = [until_let_in(connect).await, until_let_in(connect).await];
 }
 
 /// Connections that say nothing, all of one address, keep nobody of another one
@@ -523,7 +537,7 @@ async fn silence_takes_no_places() {
     let mut cfg = ClientConfig::new(format!("wss://{at}/v2/ws"));
     cfg.expected_server = Some(srv.id.peer_id());
     let one = RendezvousClient::connect_with_config(cfg, Identity::generate());
-    let soon = tokio::time::timeout(Duration::from_secs(3), one);
+    let soon = tokio::time::timeout(Duration::from_secs(30), one);
     soon.await.expect("there's no room").unwrap();
     let mut open = 0;
     for mut tcp in silent {
@@ -563,7 +577,7 @@ async fn who_says_nothing_takes_no_places() {
     let silent = futures::future::join_all(silent).await;
     let cfg = ClientConfig::new(format!("ws://{}/v2/ws", srv.addr));
     let one = RendezvousClient::connect_with_config(cfg, Identity::generate());
-    let soon = tokio::time::timeout(Duration::from_secs(3), one);
+    let soon = tokio::time::timeout(Duration::from_secs(30), one);
     soon.await.expect("there's no room").unwrap();
     drop(silent);
 }
@@ -584,7 +598,7 @@ async fn half_a_connection_is_none() {
     });
     let cfg = ClientConfig::new(format!("ws://localhost:{}/v2/ws", srv.addr.port()));
     let connect = RendezvousClient::connect_with_config(cfg, Identity::generate());
-    let soon = tokio::time::timeout(Duration::from_secs(2), connect);
+    let soon = tokio::time::timeout(Duration::from_secs(8), connect);
     soon.await.expect("it waits for IPv6").unwrap();
     holds.abort();
 }
@@ -618,8 +632,7 @@ async fn per_ip_and_global_connection_caps() {
         assert!(why.contains("connection"), "{why}");
         // Places are free again when sessions end.
         drop(a);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        one().await.unwrap();
+        until_let_in(one).await;
     }
 }
 

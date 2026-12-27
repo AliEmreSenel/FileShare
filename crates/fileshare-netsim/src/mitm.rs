@@ -172,13 +172,14 @@ impl Transport for MitmTransport {
         };
         if let Some(bytes) = replay_bytes {
             // Pump the recorded transcript directly into the remote link, then close.
-            let mut remote_io = link.io;
+            let (mut remote_io, ctl) = (link.io, self.ctl.clone());
             tokio::spawn(async move {
                 for chunk in bytes.chunks(1024) {
                     if remote_io.write_all(chunk).await.is_err() {
                         break;
                     }
                     let _ = remote_io.flush().await;
+                    ctl.inner.lock().unwrap().stats.replayed += 1;
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
             });

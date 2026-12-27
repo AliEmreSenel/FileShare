@@ -502,7 +502,8 @@ async fn what_a_modules_contacts_send_is_taken_without_asking() {
             theirs.offer(from, None, None, files).0
         };
         loop {
-            match events.recv().await.unwrap() {
+            let next = tokio::time::timeout(Duration::from_secs(60), events.recv());
+            match next.await.expect("nothing comes").unwrap() {
                 Event::OfferReceived { transfer: t } if t.id == id => return true,
                 Event::TransferUpdated { transfer: t }
                     if t.id == id && t.status == Status::Completed =>

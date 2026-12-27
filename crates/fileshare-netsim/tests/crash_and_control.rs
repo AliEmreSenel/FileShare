@@ -8,7 +8,10 @@ use common::{
     assert_received_tree_exact, assert_terminal_completed, make_quic_pair, replay_seed,
     send_and_accept, spawn_peer_with_config, wait_status, write_standard_tree, DEFAULT_CHUNK_SIZE,
 };
-use fileshare_core::{discovery::MemDiscovery, store::Status};
+use fileshare_core::{
+    discovery::MemDiscovery,
+    store::{RateLimits, Status},
+};
 use fileshare_netsim::{v4, LinkProfile, LossModel, SimNet, SimQuicConfig, SimRelayServer};
 use std::{net::SocketAddr, time::Duration};
 
@@ -33,14 +36,14 @@ async fn crash_and_restart_sender_and_receiver_randomly() {
 
     // Repeatedly crash and restart sender and receiver at seeded random intervals.
     for round in 0..4 {
+        a.node.set_rate_limits(RateLimits {
+            upload: Some(300_000),
+            ..Default::default()
+        });
         let wait_ms = rng.gen_range_usize(150, 600) as u64;
         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-        if b.node
-            .transfer(&id)
-            .is_some_and(|t| t.status == Status::Completed)
-        {
-            break;
-        }
+        let t = b.node.transfer(&id).unwrap();
+        assert_eq!(t.status, Status::Active, "it's over before the end");
         if round % 2 == 0 {
             b.restart_node(
                 &net,
@@ -76,6 +79,7 @@ async fn crash_and_restart_sender_and_receiver_randomly() {
         }
     }
 
+    a.node.set_rate_limits(RateLimits::default());
     wait_status(
         &b.node,
         id,

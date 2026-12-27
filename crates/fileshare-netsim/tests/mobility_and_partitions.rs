@@ -1,6 +1,6 @@
 //! Tests for IP address changes (Wi-Fi -> cellular handover), multi-interface
 //! IPv4/IPv6 failover, rapid interface flaps, and network partitions lasting
-//! 1 minute, 1 hour, and 1 week of virtual time.
+//! an hour of virtual time.
 
 mod common;
 

@@ -154,6 +154,21 @@ async fn nat_timeout_and_cgnat_and_udp_firewall() {
             ..Default::default()
         },
     );
+    let quic = |host, ip| {
+        let at = SocketAddr::new(ip, 4433);
+        SimQuicTransport::bind(net.clone(), host, at, SimQuicConfig::default()).unwrap()
+    };
+    let (from, to) = (
+        quic(client, v4(192, 168, 1, 2)),
+        quic(srv, v4(198, 51, 100, 1)),
+    );
+    let _listens = to.listen().await.unwrap();
+    let at = to.advertised_addresses().remove(0);
+    let dial = tokio::time::timeout(Duration::from_secs(60), from.dial(&at)).await;
+    assert!(!matches!(dial, Ok(Ok(_))), "it got through");
+    let dropped = net.stats().packets_dropped_firewall;
+    assert!(dropped > 0);
+    drop(from);
     let relay_srv =
         SimRelayServer::start(net.clone(), srv, SocketAddr::new(v4(198, 51, 100, 1), 443)).unwrap();
     let rt_srv = SimRelayTransport::new(net.clone(), srv, "srv", relay_srv.addr());
@@ -171,5 +186,4 @@ async fn nat_timeout_and_cgnat_and_udp_firewall() {
     c_link.io.write_all(b"ping").await.unwrap();
     c_link.io.flush().await.unwrap();
     srv_task.await.unwrap();
-    assert!(net.stats().packets_dropped_firewall == 0);
 }
