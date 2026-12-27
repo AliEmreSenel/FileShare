@@ -58,6 +58,12 @@ fn resolve_app_dirs(app: &tauri::App) -> (PathBuf, PathBuf) {
     }
 }
 
+/// For the page, at once or when it's there.
+fn show_link(app: &tauri::AppHandle, service: &BackendService, link: String) {
+    service.push_deep_link(link);
+    let _ = app.emit("fileshare://deep-link", ());
+}
+
 /// Route URLs and paths handed to the app by the OS: `fileshare://share`
 /// (a phone share sheet finished staging files), other `fileshare://` links,
 /// and local files from "Open with", "Send to" or the dock.
@@ -72,8 +78,7 @@ fn handle_incoming_urls(app: &tauri::AppHandle, service: &BackendService, urls: 
             shared = true;
             continue;
         }
-        service.push_deep_link(link);
-        let _ = app.emit("fileshare://deep-link", ());
+        show_link(app, service, link);
     }
     if shared {
         let _ = app.emit("fileshare://shared", ());
@@ -225,9 +230,14 @@ fn spawn_event_stream(
                     if let Some(note) = note.filter(|_| service.should_notify_completion()) {
                         offer_notice::tell(&app, note);
                     }
-                    if matches!(ev, Event::Missed | Event::GroupsChanged) {
-                        let all = fileshare_ipc::Group::all(&**service.backend()).await;
-                        let all = all.unwrap_or_default();
+                    let groups = match ev {
+                        Event::Missed | Event::GroupsChanged => {
+                            // Not knowing isn't that nobody asks any more.
+                            fileshare_ipc::Group::all(&**service.backend()).await.ok()
+                        }
+                        _ => None,
+                    };
+                    if let Some(all) = groups {
                         let (new, over) = news.asked(&all);
                         for g in new.into_iter().filter(|_| service.should_notify_offer()) {
                             offer_notice::invite(&app, g);

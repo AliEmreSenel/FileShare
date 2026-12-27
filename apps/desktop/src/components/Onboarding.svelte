@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
   import { api, askToNotify, baseName, isMobile, isWeb, mayNotify, pickDestinationFolder } from '../lib/api';
+  import { steady } from '../lib/page';
   import { onboardingSteps, serverState, type ServerState, type Step } from '../lib/onboarding';
   import type { GuiStatus, RelayInfo } from '../lib/types';
 
@@ -13,8 +14,15 @@
   export let onFinish: (add: 'mycode' | 'enter' | 'nearby' | null) => void;
 
   let steps: Step[] = [];
-  let index = 0;
+  export let index = 0;
   $: step = steps[index];
+
+  let box: HTMLElement;
+  // What was pressed is gone with its step: say what the next one is.
+  const hold = () => {
+    if (box && !box.contains(document.activeElement)) box.querySelector<HTMLElement>('h1')?.focus();
+  };
+  $: void (step, tick().then(hold));
 
   onMount(async () => {
     const notifications = (await mayNotify().catch(() => 'no')) === 'ask';
@@ -25,7 +33,9 @@
     });
   });
 
-  function next() {
+  /** On from `from`, unless that's over already. */
+  function next(from = step) {
+    if (from !== step) return;
     if (index < steps.length - 1) index += 1;
     else onFinish(null);
   }
@@ -34,6 +44,7 @@
   let name = status?.name ?? '';
   let saving = false;
   async function saveName() {
+    const from = step;
     const n = name.trim();
     if (n && n !== (status?.name ?? '')) {
       saving = true;
@@ -47,7 +58,7 @@
         saving = false;
       }
     }
-    next();
+    next(from);
   }
 
   async function changeDownloads() {
@@ -92,12 +103,13 @@
   });
 
   async function allowNotifications() {
+    const from = step;
     await askToNotify().catch(() => {});
-    next();
+    next(from);
   }
 </script>
 
-<div class="onboarding" role="dialog" aria-modal="true" aria-label="Set up FileShare">
+<div class="onboarding" role="dialog" aria-modal="true" aria-label="Set up FileShare" bind:this={box} use:steady>
   <header data-tauri-drag-region>
     {#if index > 0}
       <button type="button" class="icon-btn" aria-label="Back" onclick={() => (index -= 1)}>
@@ -115,7 +127,7 @@
   <div class="body">
     {#if step === 'welcome'}
       <div class="hero"><Icon name="send" size={34} /></div>
-      <h1>Welcome to FileShare</h1>
+      <h1 tabindex="-1">Welcome to FileShare</h1>
       <p class="lead">Send files of any size straight to people and to your own devices.</p>
       <form
         class="stack"
@@ -135,7 +147,7 @@
       </form>
     {:else if step === 'files'}
       <div class="hero"><Icon name="folder" size={34} /></div>
-      <h1>Where files go</h1>
+      <h1 tabindex="-1">Where files go</h1>
       <p class="lead">Files you accept are saved here. You can choose another folder for each transfer.</p>
       <div class="group">
         <button type="button" class="cell" onclick={changeDownloads}>
@@ -147,10 +159,10 @@
           <span class="btn plain">Change</span>
         </button>
       </div>
-      <button type="button" class="btn primary block" onclick={next}>Continue</button>
+      <button type="button" class="btn primary block" onclick={() => next()}>Continue</button>
     {:else if step === 'connection'}
       <div class="hero"><Icon name="wifi" size={34} /></div>
-      <h1>Checking your connection</h1>
+      <h1 tabindex="-1">Checking your connection</h1>
       <p class="lead">FileShare connects straight to the other device when it can, and through a server when it can't.</p>
       <div class="group">
         <div class="cell">
@@ -195,18 +207,18 @@
           </div>
         {/if}
       </div>
-      <button type="button" class="btn primary block" onclick={next}>
+      <button type="button" class="btn primary block" onclick={() => next()}>
         {server === 'checking' ? 'Continue without waiting' : 'Continue'}
       </button>
     {:else if step === 'notifications'}
       <div class="hero"><Icon name="inbox" size={34} /></div>
-      <h1>Know when files arrive</h1>
+      <h1 tabindex="-1">Know when files arrive</h1>
       <p class="lead">FileShare can tell you when someone wants to send you files{isWeb ? '' : ', and you can accept or decline right from the notification'}.</p>
       <button type="button" class="btn primary block" onclick={allowNotifications}>Allow notifications</button>
-      <button type="button" class="btn plain block" onclick={next}>Not now</button>
+      <button type="button" class="btn plain block" onclick={() => next()}>Not now</button>
     {:else if step === 'people'}
       <div class="hero"><Icon name="plus" size={34} /></div>
-      <h1>Add your first person</h1>
+      <h1 tabindex="-1">Add your first person</h1>
       <p class="lead">Add someone once and they stay in your list. You can also add your own devices.</p>
       <div class="group">
         <button type="button" class="cell" onclick={() => onFinish('mycode')}>
@@ -314,6 +326,7 @@
   }
 
   h1 {
+    outline: none;
     text-align: center;
     font-size: 32px;
     font-weight: 750;

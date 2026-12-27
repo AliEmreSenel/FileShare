@@ -35,7 +35,18 @@ pub trait Backend: Send + Sync + 'static {
     fn connection_state(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
         None
     }
+    /// Each with its first files (see [`TransferSummary::short`]).
     async fn transfers_list(&self) -> Result<Vec<TransferSummary>>;
+    /// This one with all its files, unless it's gone by now.
+    async fn whole(&self, t: TransferSummary) -> Result<TransferSummary> {
+        if t.short.is_none() {
+            return Ok(t);
+        }
+        match self.transfers_get(t.id).await {
+            Err(IpcError::NotFound(_)) => Ok(t),
+            whole => whole,
+        }
+    }
     /// Whether a transfer can be paused at all: not every module's can.
     fn pauses(&self, _id: TransferId) -> bool {
         true

@@ -208,6 +208,10 @@ async fn run_loop(
             Action::None => {}
             Action::Quit => break,
             Action::Refresh => refresh_all(&mut app, &b).await,
+            Action::Look(id) => match b.transfers_get(id).await {
+                Ok(offer) => app.look_at(offer),
+                Err(e) => app.set_toast(e.to_string(), true),
+            },
             Action::Accept {
                 id,
                 files,

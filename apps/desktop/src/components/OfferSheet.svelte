@@ -16,7 +16,8 @@
   export let onClose: () => void;
   export let speed = 0;
 
-  let selected: Record<number, boolean> = Object.fromEntries(offer.files.map((f) => [f.index, true]));
+  /** The files that aren't wanted. */
+  let left: Record<number, boolean> = {};
   // Thousands of rows would take the window seconds each time. Those that
   // failed come first then.
   let most = 200;
@@ -29,7 +30,10 @@
 
   $: name = peerLabel(offer, $modules);
   $: deciding = offer.status === 'AwaitingDecision';
-  $: chosen = offer.files.filter((f) => selected[f.index]);
+  // Of many files, the first come before the rest.
+  $: listed = offer.files.length >= (offer.short?.files ?? 0);
+  $: canChoose = deciding && listed && offer.files.length > 1 && !foreign && !offer.parts;
+  $: chosen = offer.files.filter((f) => !left[f.index]);
   $: chosenBytes = chosen.reduce((a, f) => a + f.size, 0);
   $: info = transferStatus(offer);
   $: via = transferVia(offer, $modules);
@@ -39,11 +43,15 @@
   $: count = fileCount(offer);
   $: missed = missingCount(offer);
   let priorityError = '';
+  /** How often it couldn't be changed: the choices start over then, as they stay
+   * as they were made otherwise. */
+  let refused = 0;
   async function setPriority(index: number, p: FilePriority) {
     priorityError = '';
     try {
       await api.setFilePriority(offer.id, [index], p);
     } catch (e) {
+      refused++;
       priorityError = String(e);
     }
   }
@@ -143,20 +151,22 @@
           {/if}
         </span>
         <span class="muted size">{formatBytes(f.size)}</span>
-        {#if deciding && offer.files.length > 1 && !foreign && !offer.parts}
-          <input type="checkbox" bind:checked={selected[f.index]} />
+        {#if canChoose}
+          <input type="checkbox" checked={!left[f.index]} onchange={(e) => (left[f.index] = !e.currentTarget.checked)} />
         {:else if canPrioritise && f.accepted && !f.complete && !f.failed}
-          <select
-            class="prio"
-            aria-label="Priority of {baseName(f.path)}"
-            value={f.priority ?? 'normal'}
-            onchange={(e) => setPriority(f.index, (e.currentTarget as HTMLSelectElement).value as FilePriority)}
-          >
-            <option value="high">First</option>
-            <option value="normal">Normal</option>
-            <option value="low">Last</option>
-            <option value="skip">Skip</option>
-          </select>
+          {#key refused}
+            <select
+              class="prio"
+              aria-label="Priority of {baseName(f.path)}"
+              value={f.priority ?? 'normal'}
+              onchange={(e) => setPriority(f.index, (e.currentTarget as HTMLSelectElement).value as FilePriority)}
+            >
+              <option value="high">First</option>
+              <option value="normal">Normal</option>
+              <option value="low">Last</option>
+              <option value="skip">Skip</option>
+            </select>
+          {/key}
         {:else if f.failed}
           <Icon name="alert" size={18} />
         {:else if canOpen && f.complete && f.destination}
@@ -166,7 +176,7 @@
         {/if}
       </label>
     {/each}
-    {#if offer.files.length > rows.length}
+    {#if listed && offer.files.length > rows.length}
       <button type="button" class="cell more" onclick={() => (most *= 2)}>
         Show more. These are {rows.length.toLocaleString()} of {offer.files.length.toLocaleString()}.
       </button>
@@ -203,7 +213,7 @@
           type="button"
           class="btn primary"
           disabled={chosen.length === 0}
-          onclick={() => onAccept(offer.id, offer.parts ? null : chosen.map((f) => f.index), destDir)}
+          onclick={() => onAccept(offer.id, chosen.length === offer.files.length ? null : chosen.map((f) => f.index), destDir)}
         >
           {chosen.length === offer.files.length
             ? 'Accept'

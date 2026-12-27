@@ -371,8 +371,8 @@ On the one called `fileshare` it calls FileShare:
 | `peers.list` | – | `[PeerEntry]` | `fileshare` | The devices FileShare knows |
 | `peers.add` | `{peer, addresses, name?}` | `true` | `fileshare` | Add a device the module found |
 | `send` | `{to, paths}` | `TransferSummary` | `fileshare` | Send files with FileShare |
-| `transfers.list` | – | `[TransferSummary]` | `fileshare` | FileShare's transfers |
-| `transfers.get` | `{id}` | `TransferSummary` | `fileshare` | One of them |
+| `transfers.list` | – | `[TransferSummary]` | `fileshare` | FileShare's transfers. Of one with more than 100 files, here and in events, `files` has only the first ones, and `short` says how many there are |
+| `transfers.get` | `{id}` | `TransferSummary` | `fileshare` | One of them, with all its files |
 | `cancel` | `{id}` | `true` | `fileshare` | Stop one |
 | `remove` | `{id}` | `true` | `fileshare` | Forget one that's over |
 | `retry` | `{id}` | `true` | `fileshare` | Send one again |

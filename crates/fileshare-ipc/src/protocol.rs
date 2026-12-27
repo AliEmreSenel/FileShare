@@ -119,7 +119,7 @@ impl RpcNotification {
 #[derive(Clone, Debug)]
 pub enum ServerMessage {
     Response(RpcResponse),
-    Notification(RpcNotification),
+    Notification(Box<RpcNotification>),
 }
 
 pub fn decode_server_message(line: &str) -> Result<ServerMessage, serde_json::Error> {

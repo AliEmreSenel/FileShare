@@ -22,6 +22,8 @@ export const canRetry = can('retry');
 
 /** Transfers whose files the browser is about to get. */
 export const saving = writable<ReadonlySet<string>>(new Set());
+/** Those it couldn't get: FileShare has the only copy. */
+export const unsaved = writable<ReadonlySet<string>>(new Set());
 
 /** The module through which a FileShare device is reached. */
 export const linkedBy = (peer: string, modules: Module[]) =>

@@ -86,11 +86,15 @@
   $: open_ = (t.status === 'Active' || t.status === 'Offered') && !t.preparing;
   $: limits = [...new Set([...LIMIT_PRESETS, ...(t.rate_limit ? [t.rate_limit] : [])])].sort((a, b) => a - b);
   let problem = '';
+  /** How often something couldn't be changed: the choice starts over then, as it
+   * stays as it was made otherwise. */
+  let refused = 0;
   async function run(f: () => Promise<void>) {
     problem = '';
     try {
       await f();
     } catch (e) {
+      refused++;
       problem = String(e);
     }
   }
@@ -150,10 +154,12 @@
 {#if open_}
   <label class="limit">
     <span>Speed limit</span>
-    <select value={t.rate_limit ? String(t.rate_limit) : ''} onchange={(e) => setLimit((e.currentTarget as HTMLSelectElement).value)}>
-      <option value="">No limit</option>
-      {#each limits as l}<option value={String(l)}>{formatLimit(l)}</option>{/each}
-    </select>
+    {#key refused}
+      <select value={t.rate_limit ? String(t.rate_limit) : ''} onchange={(e) => setLimit((e.currentTarget as HTMLSelectElement).value)}>
+        <option value="">No limit</option>
+        {#each limits as l}<option value={String(l)}>{formatLimit(l)}</option>{/each}
+      </select>
+    {/key}
   </label>
 {/if}
 

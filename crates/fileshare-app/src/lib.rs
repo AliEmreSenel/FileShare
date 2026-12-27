@@ -526,12 +526,16 @@ impl App {
     /// may open or show.
     pub async fn received_path(&self, id: String, path: String) -> Result<PathBuf, String> {
         let path = PathBuf::from(path);
-        let all = self.list_transfers().await?;
+        let mut all = self.list_transfers().await?;
+        all.retain(|t| t.role == Role::Receiver);
+        for t in &mut all {
+            let whole = self.backend.whole(t.clone()).await;
+            *t = whole.map_err(|e| e.to_string())?;
+        }
         let came = |t: &&TransferSummary| {
-            t.role == Role::Receiver
-                && t.files
-                    .iter()
-                    .any(|f| f.complete && f.destination.as_deref() == Some(path.as_path()))
+            t.files
+                .iter()
+                .any(|f| f.complete && f.destination.as_deref() == Some(path.as_path()))
         };
         let Some(ours) = all.iter().filter(came).find(|t| t.id.to_string() == id) else {
             return Err("FileShare only opens files it received.".into());
@@ -983,6 +987,35 @@ mod tests {
                 .is_err(),
             "the sender didn't receive it"
         );
+        // Also the last of many, which lists and events don't have.
+        let many = tmp.path().join("many");
+        std::fs::create_dir_all(&many).unwrap();
+        for n in 0..=100 {
+            std::fs::write(many.join(format!("{n:03}")), [n]).unwrap();
+        }
+        let (to, many) = (bob_status.node.peer_id, many.display().to_string());
+        let sent = alice_svc.send_files(to.to_string(), vec![many], None, None, None);
+        sent.await.unwrap();
+        let into = tmp.path().join("bob-many");
+        let last = timeout(Duration::from_secs(20), async {
+            loop {
+                match bob_events.recv().await.unwrap() {
+                    Event::OfferReceived { transfer: t } => {
+                        let into = Some(into.display().to_string());
+                        let accepted = bob_svc.accept_transfer(t.id.to_string(), None, into);
+                        accepted.await.unwrap();
+                    }
+                    Event::TransferUpdated { transfer: t }
+                        if t.status == Status::Completed && t.file_count() == 101 =>
+                    {
+                        let last = into.join("many/100").display().to_string();
+                        return bob_svc.received_path(t.id.to_string(), last).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        assert_eq!(last.await.unwrap(), Ok(into.join("many/100")));
 
         alice_svc
             .remove_peer(bob_status.node.peer_id.to_string())

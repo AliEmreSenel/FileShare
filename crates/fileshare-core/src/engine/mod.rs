@@ -52,8 +52,8 @@ pub use fsio::place;
 pub use limits::{SharedPolicy, Trust};
 
 pub use events::{
-    Event, FileSpan, FileSummary, Hashing, PartsSummary, Shared, TransferMap, TransferSummary,
-    MAP_DEDUP, MAP_FAILED, MAP_IN_FLIGHT, MAP_SENT,
+    Event, FileCounts, FileSpan, FileSummary, Hashing, PartsSummary, Shared, TransferMap,
+    TransferSummary, MAP_DEDUP, MAP_FAILED, MAP_IN_FLIGHT, MAP_SENT,
 };
 
 use self::activity::{meter, Io};
@@ -7439,6 +7439,7 @@ impl Node {
 
     // ----- queries ---------------------------------------------------------
 
+    /// All of them, each with its first files (see [`TransferSummary::short`]).
     pub fn transfers(&self) -> Vec<TransferSummary> {
         let st = self.inner.st.lock().unwrap();
         let mut v: Vec<_> = st
@@ -7450,15 +7451,16 @@ impl Node {
                     .filter(|(_, p)| !p.pending.later())
                     .map(|(id, _)| id),
             )
-            .filter_map(|id| self.summary_locked(&st, id))
+            .filter_map(|id| self.summary_locked(&st, id, FIRST_FILES))
             .collect();
         v.sort_by_key(|s| std::cmp::Reverse(s.created_at));
         v
     }
 
+    /// One of them, with all its files.
     pub fn transfer(&self, id: &TransferId) -> Option<TransferSummary> {
         let st = self.inner.st.lock().unwrap();
-        self.summary_locked(&st, &self.now(*id))
+        self.summary_locked(&st, &self.now(*id), usize::MAX)
     }
 
     fn emit_progress(&self, id: TransferId, now: Option<(u64, u64)>) {
@@ -7472,7 +7474,7 @@ impl Node {
     }
 
     fn emit_offer(&self, st: &State, id: &TransferId) {
-        if let Some(transfer) = self.summary_locked(st, id) {
+        if let Some(transfer) = self.summary_locked(st, id, FIRST_FILES) {
             self.emit(Event::OfferReceived { transfer });
         }
     }
@@ -7481,7 +7483,7 @@ impl Node {
     /// transfer that's gone doesn't come back.
     fn emit_update(&self, id: &TransferId) {
         let st = self.inner.st.lock().unwrap();
-        if let Some(transfer) = self.summary_locked(&st, &self.now(*id)) {
+        if let Some(transfer) = self.summary_locked(&st, &self.now(*id), FIRST_FILES) {
             self.emit(Event::TransferUpdated { transfer });
         }
     }
@@ -7499,19 +7501,28 @@ impl Node {
         })
     }
 
-    fn summary_locked(&self, st: &State, id: &TransferId) -> Option<TransferSummary> {
+    /// With so many of its files at most.
+    fn summary_locked(&self, st: &State, id: &TransferId, most: usize) -> Option<TransferSummary> {
         let Some(t) = st.transfers.get(id) else {
-            return st.preparing.get(id).map(|p| self.prep_summary(st, id, p));
+            let prep = st.preparing.get(id);
+            return prep.map(|p| self.prep_summary(st, id, p, most));
         };
         if t.rec.removed {
             return None;
         }
         let peer = st.peers.get(&t.rec.peer);
         let dest = self.dest_of(st, &t.rec);
+        let count = t.manifest.files.len();
+        let short = (count > most).then(|| FileCounts {
+            files: count as u64,
+            done: (0..count).filter(|i| t.file_complete(*i)).count() as u64,
+            failed: t.rec.failed.len() as u64,
+        });
         let files = t
             .manifest
             .files
             .iter()
+            .take(most)
             .enumerate()
             .map(|(i, f)| {
                 let accepted = t.rec.wants(i as u32)
@@ -7561,6 +7572,7 @@ impl Node {
             },
             message: t.manifest.message.as_deref().map(manifest::shown_text),
             files,
+            short,
             parts: t.parts(),
             bytes_total: t.bytes_total(),
             bytes_done: t.bytes_done(),
@@ -7583,7 +7595,7 @@ impl Node {
     }
 
     /// A send still being prepared (or that stopped while it was).
-    fn prep_summary(&self, st: &State, id: &TransferId, p: &Prep) -> TransferSummary {
+    fn prep_summary(&self, st: &State, id: &TransferId, p: &Prep, most: usize) -> TransferSummary {
         let peer_id = p.pending.peer;
         let peer = st.peers.get(&peer_id);
         let bytes_total = p.files.iter().map(|f| f.2).sum();
@@ -7602,9 +7614,14 @@ impl Node {
             paused_remote: false,
             remote_pause: None,
             message: p.pending.message.clone(),
+            short: (p.files.len() > most).then(|| FileCounts {
+                files: p.files.len() as u64,
+                ..FileCounts::default()
+            }),
             files: p
                 .files
                 .iter()
+                .take(most)
                 .enumerate()
                 .map(|(i, (name, path, size))| FileSummary {
                     index: i as u32,
@@ -7688,6 +7705,9 @@ struct InFlight {
 /// listening to it. More than a device asks for at once (see [`MAX_ASKED`]),
 /// or two that ask each other for a lot would both stop.
 const MAX_DUE: usize = 4 << 20;
+/// How many files of each transfer are in events and lists. With all of them, one
+/// of many files would take megabytes each time.
+const FIRST_FILES: usize = 100;
 /// How many chunks are on their way for one transfer at most, however small.
 const MAX_INFLIGHT: usize = 512;
 /// How many chunks that can't be asked for are looked at each time, from the start

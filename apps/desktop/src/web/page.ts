@@ -386,7 +386,7 @@ async function receivedBefore(it: Running) {
   const make = async () => {
     // In this order: what's there is still to be listed otherwise.
     const there = await thereNow();
-    await tidy(there, await list(it));
+    await tidy(there, await list(it), whole);
   };
   await catchUp(it);
   await make();
@@ -394,6 +394,7 @@ async function receivedBefore(it: Running) {
 }
 
 const list = async (it: Running) => (await it.call('list_transfers', {})) as TransferSummary[];
+const whole = async (t: TransferSummary) => (t.short ? await call<TransferSummary>('get_transfer', { id: t.id }) : t);
 
 /** Nothing was heard of what happened until now. */
 async function catchUp(it: Running) {
@@ -405,7 +406,7 @@ async function catchUp(it: Running) {
 
 /** Hand it over, if there's something to. */
 const give = (t: TransferSummary) =>
-  handOver(t).catch((e) =>
+  handOver(t, whole).catch((e) =>
     emit('event', {
       type: 'warning',
       id: t.id,
@@ -483,7 +484,7 @@ export const host: Host = {
   pickFilesOrFolders: pickFiles,
   pickDestinationFolder: async () => null,
   openPath: async (id, path) => saveFile(await call('received_path', { id, path })),
-  save,
+  save: (t) => save(t, whole),
   revealPath: async () => {},
   restart: async () => (connection === 'elsewhere' ? useHere() : location.reload()),
   takeLinks: async () => takeLink(),

@@ -3,6 +3,7 @@
   import Sheet from './Sheet.svelte';
   import Avatar from './Avatar.svelte';
   import ModuleSettings from './ModuleSettings.svelte';
+  import { follow } from '../lib/page';
   import { api, askToNotify, baseName, isMac, isMobile, isWeb, mayNotify, pickDestinationFolder } from '../lib/api';
   import type { MayNotify } from '../lib/host';
   import { modules, unnamed, waysToConnect } from '../lib/via';
@@ -25,6 +26,8 @@
 
   let cfg: AppConfig | null = null;
   let name = status?.name ?? '';
+  let known = name;
+  $: [name, known] = follow(name, known, status?.name ?? '');
   let qr: QrPayload | null = null;
   let restartNeeded = false;
   let identities: IdentityInfo[] = [];
@@ -60,7 +63,10 @@
 
   onMount(async () => {
     void mayNotify().then((may) => (notifies = may), () => {});
-    cfg = await api.getConfig().catch(() => null);
+    cfg = await api.getConfig().catch((e) => {
+      onNotify('error', `Couldn't load all settings: ${String(e)}`);
+      return null;
+    });
     await Promise.all([refreshIdentities(), refreshBlocked()]);
   });
 
@@ -95,7 +101,7 @@
 
   async function saveName() {
     const n = name.trim();
-    if (n === (status?.name ?? '')) return;
+    if (n === known) return;
     await set('node.display_name', n || null);
     await onStatusChanged();
   }

@@ -47,11 +47,15 @@
 
   const changes = (m: Module) => m.capabilities.some((c) => ['prepare', 'finish', 'pack'].includes(c));
 
+  /** How often something couldn't be changed: a switch starts over then, as it
+   * stays as it was clicked otherwise. */
+  let refused = 0;
   async function run(what: () => Promise<unknown>) {
     busy = true;
     try {
       await what();
     } catch (e) {
+      refused++;
       onNotify('error', String(e));
     }
     busy = false;
@@ -171,7 +175,9 @@
           <span class="cell-sub">When off, you pick it when you send.</span>
         </span>
         <span class="switch">
-          <input type="checkbox" checked={p.always} disabled={busy} onchange={(e) => choose(p, { always: e.currentTarget.checked })} />
+          {#key refused}
+            <input type="checkbox" checked={p.always} disabled={busy} onchange={(e) => choose(p, { always: e.currentTarget.checked })} />
+          {/key}
           <span></span>
         </span>
       </label>
@@ -209,11 +215,13 @@
             <span class="cell-sub">{p.trusted ? 'It may do anything you can on this device.' : 'It may do only what it asked for.'}</span>
           </span>
           <span class="switch">
-            <input type="checkbox" checked={p.trusted} disabled={busy} onchange={(e) => {
-              if (!e.currentTarget.checked) return choose(p, { trusted: false });
-              e.currentTarget.checked = false;
-              trusting = p.id;
-            }} />
+            {#key refused}
+              <input type="checkbox" checked={p.trusted} disabled={busy} onchange={(e) => {
+                if (!e.currentTarget.checked) return choose(p, { trusted: false });
+                e.currentTarget.checked = false;
+                trusting = p.id;
+              }} />
+            {/key}
             <span></span>
           </span>
         </label>

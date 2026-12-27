@@ -102,6 +102,10 @@ pub struct TransferSummary {
     pub remote_pause: Option<crate::wire::PauseWhy>,
     pub message: Option<String>,
     pub files: Vec<FileSummary>,
+    /// Set if these are only the first of them, as in events and lists: how many
+    /// there are. Whoever wants all asks for the transfer itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<FileCounts>,
     /// Set if these are only the files of the part it's at, of one with too
     /// many for a single list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -144,6 +148,14 @@ pub struct TransferSummary {
     pub shared: Option<Shared>,
 }
 
+/// How many files there are, are there by now, and couldn't be sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileCounts {
+    pub files: u64,
+    pub done: u64,
+    pub failed: u64,
+}
+
 /// About a transfer that several are sent at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shared {
@@ -178,6 +190,7 @@ impl TransferSummary {
     /// How many files it has.
     pub fn file_count(&self) -> u64 {
         let all = self.parts.as_ref().map(|p| p.files);
+        let all = all.or(self.short.map(|s| s.files));
         all.unwrap_or(self.files.len() as u64)
     }
 
@@ -185,7 +198,7 @@ impl TransferSummary {
     pub fn missing_count(&self) -> u64 {
         let here = || self.files.iter().filter(|f| f.failed.is_some()).count() as u64;
         let all = self.parts.as_ref().map(|p| p.failed + p.gone);
-        all.unwrap_or_else(here)
+        all.or(self.short.map(|s| s.failed)).unwrap_or_else(here)
     }
 
     /// What's read of its files, before they're sent or after a restart.

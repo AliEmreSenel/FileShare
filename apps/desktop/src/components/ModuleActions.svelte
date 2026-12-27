@@ -14,6 +14,9 @@
 
   let busy = false;
   let typed: Record<string, string> = {};
+  /** How often something couldn't be changed: a switch starts over then, as it
+   * stays as it was clicked otherwise. */
+  let refused = 0;
 
   async function act(a: ModuleAction, how: { on?: boolean; text?: string } = {}) {
     busy = true;
@@ -21,6 +24,7 @@
       await api.moduleAct(module, a.id, how);
       delete typed[a.id];
     } catch (e) {
+      refused++;
       onNotify('error', String(e));
     }
     await onChanged();
@@ -89,7 +93,9 @@
         <span class="cell-sub">{a.detail}</span>
       </span>
       <span class="switch">
-        <input type="checkbox" checked={a.on} disabled={busy} onchange={(e) => act(a, { on: e.currentTarget.checked })} />
+        {#key refused}
+          <input type="checkbox" checked={a.on} disabled={busy} onchange={(e) => act(a, { on: e.currentTarget.checked })} />
+        {/key}
         <span></span>
       </span>
     </label>

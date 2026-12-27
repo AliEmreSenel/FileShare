@@ -89,6 +89,9 @@ export interface TransferSummary {
   paused_remote: boolean;
   message: string | null;
   files: FileSummary[];
+  /** Set if `files` are only the first of them, as in events and lists: how
+   * many there are, are there by now, and couldn't be sent. */
+  short?: { files: number; done: number; failed: number } | null;
   /** Set if `files` are only those it's at, of one with too many for a list. */
   parts?: PartsSummary | null;
   bytes_total: number;

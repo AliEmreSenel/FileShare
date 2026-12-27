@@ -186,3 +186,35 @@ test('what an identity receives that does not run yet is left alone', async () =
   records.delete('/state/identities/work/state/transfers/b');
   expect(await left(a)).toBe('ac');
 });
+
+test('all files of many are handed over and kept, though only the first are listed', async () => {
+  const all = ['one', 'two', 'three'].map((name) => ({ complete: true, destination: `/downloads/${name}` }));
+  all.forEach((f) => stored.add(f.destination));
+  const t = { ...came('a'), dest_dir: '/downloads', files: all } as TransferSummary;
+  stored.delete('/downloads/a');
+  const some = { ...t, files: t.files.slice(0, 1), short: { files: 3, done: 3, failed: 0 } };
+  const page = await open();
+  const whole = async () => t;
+  await page.tidy(await page.thereNow(), [some], whole);
+  expect(stored.size).toBe(3);
+  await page.handOver(some, whole);
+  expect(given).toEqual(['/downloads/one,/downloads/two,/downloads/three']);
+});
+
+test("what couldn't be saved is said to be, until it is", async () => {
+  const a = came('a');
+  const page = await open();
+  const { unsaved } = await import('../lib/via');
+  let now: string[] = [];
+  unsaved.subscribe((all) => (now = [...all]));
+  const { postMessage } = Worker.prototype;
+  Worker.prototype.postMessage = function ({ id }) {
+    queueMicrotask(() => this.onmessage({ data: { id, save: null, failed: 'no room' } }));
+  };
+  await expect(page.handOver(a)).rejects.toMatch('no room');
+  expect(now).toEqual(['a']);
+  await expect(page.save(a)).rejects.toMatch('no room');
+  Worker.prototype.postMessage = postMessage;
+  await page.save(a);
+  expect([given.length, now]).toEqual([1, []]);
+});

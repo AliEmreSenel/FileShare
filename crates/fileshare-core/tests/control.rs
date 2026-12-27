@@ -1379,3 +1379,37 @@ async fn activity_counts_network_and_disk() {
         "recent seconds show the transfer"
     );
 }
+
+/// Events and lists of a transfer with many files have the first of them and say
+/// how many there are; asked for, it has them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn events_dont_have_all_of_many_files() {
+    let names: Vec<_> = (0..250).map(|n| format!("{n:03}")).collect();
+    let files: Vec<_> = names.iter().map(|n| (&**n, 10)).collect();
+    let (_n, _d, a, b, src, _) = setup(&files).await;
+    let mut heard = [a.node.subscribe(), b.node.subscribe()];
+    let id = offer(&a, &b, &src).await;
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    for node in [&a.node, &b.node] {
+        let done = |t: &TransferSummary| t.status == Status::Completed;
+        let t = wait(node, id, 30, "completed", done).await;
+        assert_eq!((t.files.len(), t.short), (250, None));
+        let listed = node.transfers().remove(0);
+        let short = listed.short.expect("only the first");
+        assert_eq!((listed.files.len(), listed.file_count()), (100, 250));
+        assert_eq!((short.done, listed.missing_count()), (250, 0));
+        assert_eq!(listed.bytes_total, 2500);
+    }
+    for heard in &mut heard {
+        while let Ok(mut ev) = heard.try_recv() {
+            if let Some(t) = ev.summary() {
+                assert_eq!(
+                    (t.files.len(), t.file_count()),
+                    (100, 250),
+                    "{:?}",
+                    t.status
+                );
+            }
+        }
+    }
+}

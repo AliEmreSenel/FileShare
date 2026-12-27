@@ -110,8 +110,12 @@ async fn up(around: Around) -> Result<(), Box<dyn std::error::Error + Send + Syn
                     Err(e) => tracing::warn!("asking for the transfers: {e}"),
                 }
             }
-            if matches!(event, Event::Missed | Event::GroupsChanged) {
-                let all = Group::all(&**app.backend()).await.unwrap_or_default();
+            let groups = match event {
+                // Not knowing isn't that nobody asks any more.
+                Event::Missed | Event::GroupsChanged => Group::all(&**app.backend()).await.ok(),
+                _ => None,
+            };
+            if let Some(all) = groups {
                 let (new, over) = news.asked(&all);
                 for g in new.into_iter().filter(|_| app.should_notify_offer()) {
                     if let Some(id) = g.id() {

@@ -25,15 +25,17 @@
   $: one = person.ways?.find((w) => w.way === opened) ?? null;
   $: others = people.filter((p) => p.key !== person.key);
 
-  async function change(how: () => Promise<unknown>) {
+  async function change(how: () => Promise<unknown>): Promise<boolean> {
     try {
       await how();
       await onChanged();
       opened = null;
       choosing = false;
       same = null;
+      return true;
     } catch (e) {
       onNotify('error', String(e));
+      return false;
     }
   }
 

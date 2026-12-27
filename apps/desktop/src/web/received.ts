@@ -4,7 +4,7 @@
 // says no), nor when it's done copying. So FileShare's own copy stays for a
 // while, and the user can save it again.
 import type { TransferSummary } from '../lib/types';
-import { saving } from '../lib/via';
+import { saving, unsaved } from '../lib/via';
 import type { Saved, ToSave } from './received.worker';
 
 const MINUTE = 60_000;
@@ -96,22 +96,30 @@ async function download(paths: string[], name = '', changed: ToSave['changed'] =
   return true;
 }
 
+/** One with all its files: of many, events and lists only have the first. */
+type Whole = (t: TransferSummary) => Promise<TransferSummary>;
+const asIs: Whole = async (t) => t;
+
+const hasFolder = (t: TransferSummary) => !!t.dest_dir && t.dest_dir !== DOWNLOADS;
+
 /** Where all that came with it is. */
 function pathsOf(t: TransferSummary): string[] {
-  if (t.dest_dir && t.dest_dir !== DOWNLOADS) return [t.dest_dir];
-  // From before each had a folder.
+  if (hasFolder(t)) return [t.dest_dir!];
+  // From before each had one.
   return t.files.flatMap((f) => (f.complete && f.destination ? [f.destination] : []));
 }
 
 const GONE = 'FileShare no longer has it. Look in your downloads.';
 const over = ({ status }: TransferSummary) => typeof status === 'object' || status === 'Completed';
 
-const complete = (t: TransferSummary) => t.parts?.done ?? t.files.filter((f) => f.complete).length;
+const complete = (t: TransferSummary) => t.parts?.done ?? t.short?.done ?? t.files.filter((f) => f.complete).length;
 
 /** Give all that's here of it to the browser. False if it's gone. */
-async function give(t: TransferSummary): Promise<boolean> {
-  const paths = pathsOf(t);
-  const changed = t.files.flatMap((f) => (f.destination && f.mtime ? [[f.destination, f.mtime]] : []));
+async function give(t: TransferSummary, whole: Whole): Promise<boolean> {
+  // With a folder, all it lacks otherwise is when they were changed.
+  const all = await whole(t).catch((e) => (hasFolder(t) ? t : Promise.reject(e)));
+  const paths = pathsOf(all);
+  const changed = all.files.flatMap((f) => (f.destination && f.mtime ? [[f.destination, f.mtime]] : []));
   const name = `Files from ${t.peer_name || 'FileShare'}.zip`;
   if (!(await download(paths, name, Object.fromEntries(changed)))) return false;
   // Not if there's more to come.
@@ -134,8 +142,10 @@ export const handing = new Map<string, TransferSummary>();
 
 /** Reading all of it for that can take minutes. `asked`: also what the browser
  * already has. */
-async function hand(t: TransferSummary, asked: boolean) {
+async function hand(t: TransferSummary, asked: boolean, whole: Whole) {
   const show = () => saving.set(new Set(handing.keys()));
+  const failed = (is: boolean) =>
+    unsaved.update((all) => new Set([...all].filter((id) => id !== t.id).concat(is ? t.id : [])));
   let there = true;
   try {
     // What else came meanwhile may not be in it.
@@ -143,8 +153,12 @@ async function hand(t: TransferSummary, asked: boolean) {
       asked = false;
       handing.set(t.id, now);
       show();
-      there = await give(now);
+      there = await give(now, whole);
+      failed(false);
     }
+  } catch (e) {
+    failed(true);
+    throw e;
   } finally {
     handing.delete(t.id);
     show();
@@ -153,17 +167,17 @@ async function hand(t: TransferSummary, asked: boolean) {
 }
 
 /** Hand it over, if it's here and that wasn't done yet. */
-export async function handOver(t: TransferSummary) {
+export async function handOver(t: TransferSummary, whole = asIs) {
   if (t.role !== 'Receiver') return;
   if (handing.has(t.id)) return void handing.set(t.id, t);
-  await hand(t, false);
+  await hand(t, false, whole);
 }
 
 /** The user asks for it, so the browser does it. */
-export async function save(t: TransferSummary) {
+export async function save(t: TransferSummary, whole = asIs) {
   // It's on its way.
   if (handing.has(t.id)) return;
-  if (!(await hand(t, true))) throw GONE;
+  if (!(await hand(t, true, whole))) throw GONE;
 }
 
 /** One file of it. */
@@ -213,7 +227,8 @@ async function unlisted(all: TransferSummary[]): Promise<string[]> {
 
 /** Make room: of what the browser has by now, and of what's no longer in the
  * list. `all` are listed. */
-export async function tidy(there: string[], all: TransferSummary[]) {
+export async function tidy(there: string[], all: TransferSummary[], whole = asIs) {
+  all = await Promise.all(all.map((t) => (hasFolder(t) ? t : whole(t))));
   const listed = new Set(all.flatMap((t) => [t.dest_dir, ...t.files.map((f) => f.destination)]));
   // It may have been taken off the list while it's still read.
   for (const t of handing.values()) pathsOf(t).forEach((path) => listed.add(path));

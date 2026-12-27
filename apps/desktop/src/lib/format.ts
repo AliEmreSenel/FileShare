@@ -237,19 +237,20 @@ export function getStatusInfo(
 }
 
 export function fileCount(t: TransferSummary): number {
-  return t.parts?.files ?? t.files.length;
+  return t.parts?.files ?? t.short?.files ?? t.files.length;
 }
 
 /** How many of its files couldn't be sent. */
 export function missingCount(t: TransferSummary): number {
-  return t.parts ? t.parts.failed + t.parts.gone : t.files.filter((f) => f.failed).length;
+  if (t.parts) return t.parts.failed + t.parts.gone;
+  return t.short?.failed ?? t.files.filter((f) => f.failed).length;
 }
 
 /** `Photos (12 files)`, or the name of the only file. */
 export function describeFiles(t: TransferSummary): string {
   const count = `${fileCount(t).toLocaleString()} files`;
   const roots = [...new Set(t.files.map((f) => f.path.split(/[\\/]/)[0]))];
-  if (roots.length > 1) return t.parts ? count : `${apart(roots[0])} and ${roots.length - 1} more`;
+  if (roots.length > 1) return t.parts || t.short ? count : `${apart(roots[0])} and ${roots.length - 1} more`;
   const first = roots[0] ? apart(roots[0]) : 'files';
   return fileCount(t) <= 1 ? first : `${first} (${count})`;
 }

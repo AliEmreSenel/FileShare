@@ -16,8 +16,8 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | --- | --- | --- |
 | `status` | – | `{peer_id, fingerprint, name, listen: [addr], discovery: [name], version, folder, metered, pause_on_metered, limits}`; `folder` is where its key, contacts and transfers are |
 | `subscribe` | – | `true`; events stream on this connection from now on |
-| `transfers.list` | – | `[TransferSummary]` |
-| `transfers.get` | `{id}` | `TransferSummary` |
+| `transfers.list` | – | `[TransferSummary]`. Here and in events, `files` are only the first 100 if there are more: then `short` (`{files, done, failed}`) says how many there are, are there by now, and couldn't be sent |
+| `transfers.get` | `{id}` | `TransferSummary` with all its files |
 | `transfers.map` | `{id}` | `TransferMap` (the transfer as one bar of cells) |
 | `transfers.set_limit` | `{id, limit?}` | `true`; bytes/s for this transfer, absent or 0 lifts it |
 | `transfers.set_priority` | `{id, files: [u32], priority}` | `true`; `"high"`, `"normal"`, `"low"` or `"skip"` |
@@ -143,7 +143,7 @@ alone. In a group or not, everyone is asked about the files as always.
 
 | method | params | result |
 | --- | --- | --- |
-| `identities.list` | – | `{default, identities: [{slug, label, fingerprint, is_default}]}` |
+| `identities.list` | – | `{default, identities: [{slug, label, fingerprint, is_default, running}]}`. The transfers of one that isn't `running` (yet) aren't listed |
 | `identities.create` | `{label, slug?}` | identity info |
 | `identities.rename` | `{slug, label}` | identity info |
 | `identities.delete` | `{slug}` | `{deleted}`; cancels its transfers, and erases the key for good |

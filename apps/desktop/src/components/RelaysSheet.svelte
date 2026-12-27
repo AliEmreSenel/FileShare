@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import Sheet from './Sheet.svelte';
   import { api } from '../lib/api';
+  import { follow } from '../lib/page';
   import type { RelayInfo, RelayPassInfo } from '../lib/types';
 
   export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
@@ -10,6 +11,7 @@
   let relays: RelayInfo[] = [];
   let passes: RelayPassInfo[] = [];
   let groupsText = '';
+  let knownGroups = '';
   let addSpec = '';
   let passInput = '';
 
@@ -28,7 +30,7 @@
     try {
       const [list, st] = await Promise.all([api.relayList(), api.relayStatus()]);
       relays = list.relays ?? [];
-      groupsText = (list.groups ?? []).join(', ');
+      [groupsText, knownGroups] = follow(groupsText, knownGroups, (list.groups ?? []).join(', '));
       passes = st.passes ?? [];
     } catch (e) {
       onNotify('error', `Could not load relays: ${String(e)}`);
@@ -97,6 +99,7 @@
     busy = true;
     try {
       await api.relaySetGroups(groups);
+      knownGroups = groupsText;
       await refresh();
       onNotify('success', 'Saved subscribed relay groups.');
     } catch (err) {

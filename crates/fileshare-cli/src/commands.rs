@@ -1213,13 +1213,21 @@ fn the_way(all: &[Known], who: &str) -> Result<String, String> {
     }
 }
 
+/// None, where there's no such thing: with `--one-shot`.
+fn or_none<T>(all: fileshare_ipc::Result<Vec<T>>) -> Result<Vec<T>, String> {
+    match all {
+        Err(IpcError::Rpc { code, .. }) if code == codes::METHOD_NOT_FOUND => Ok(Vec::new()),
+        all => all.map_err(|e| e.to_string()),
+    }
+}
+
 /// The group `to` means, if that's not what a contact is called.
 async fn group_called(b: &dyn Backend, to: &str) -> Result<Option<Group>, String> {
-    let known = Known::all(b).await.unwrap_or_default();
+    let known = or_none(Known::all(b).await)?;
     if !Known::called(&known, to).is_empty() {
         return Ok(None);
     }
-    let mut all = Group::all(b).await.unwrap_or_default();
+    let mut all = or_none(Group::all(b).await)?;
     all.retain(|g| !g.asks);
     match the_groups(&all, to)[..] {
         [] => Ok(None),
@@ -1832,6 +1840,7 @@ async fn handle_receive(
     };
 
     if !json {
+        let offer = b.whole(offer.clone()).await.map_err(|e| e.to_string())?;
         print!("{}", format_full_offer(&offer, None, abs_dest.as_deref()));
     }
     let accepted = if yes {
@@ -2539,6 +2548,7 @@ mod tests {
             paused_remote: false,
             remote_pause: None,
             message: Some("Vacation photos".into()),
+            short: None,
             parts: None,
             files: vec![
                 FileSummary {

@@ -152,3 +152,17 @@ test('how far reading its files is counts only while it does', async () => {
   page.hashing('sends', now(6));
   expect(seen()).toEqual({ sends: undefined, checks: 5 });
 });
+
+test('all files stay known when an event only has the first', () => {
+  const files = (n: number, complete: boolean) => Array.from({ length: n }, (_, index) => ({ index, complete }));
+  const t = (as_of: number, more: object) => ({ id: 'a', as_of, created_at: 0, ...more }) as unknown as TransferSummary;
+  const short = { files: 3, done: 1, failed: 0 };
+  const page = new Transfers(async () => []);
+  page.put(t(1, { files: files(1, false), short }));
+  expect(page.get('a')!.files.length).toBe(1);
+  page.renew(t(2, { files: files(3, false) }));
+  page.put(t(3, { files: files(1, true), short }));
+  expect(page.get('a')).toMatchObject({ files: files(3, false), short });
+  page.renew(t(4, { files: files(3, true) }));
+  expect(page.get('a')).toEqual(t(4, { files: files(3, true) }));
+});

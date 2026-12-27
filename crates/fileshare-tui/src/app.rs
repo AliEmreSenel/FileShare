@@ -256,6 +256,8 @@ pub struct IdentitiesModalState {
     pub creating: bool,
     pub input: String,
     pub status_line: Option<String>,
+    /// The one that `y` deletes.
+    pub deleting: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -299,6 +301,8 @@ pub enum Action {
     None,
     Quit,
     Refresh,
+    /// Show this offer, with all its files.
+    Look(TransferId),
     Accept {
         id: TransferId,
         files: Option<Vec<u32>>,
@@ -471,7 +475,7 @@ impl App {
         self.transfers.iter().filter(asks)
     }
 
-    fn look_at(&mut self, offer: TransferSummary) {
+    pub fn look_at(&mut self, offer: TransferSummary) {
         let offer = OfferModalState::from_transfer(offer, &self.default_download_dir);
         self.modal = Some(Modal::Offer(offer));
     }
@@ -707,19 +711,16 @@ impl App {
             }
             // Transfer actions
             KeyCode::Char('a') | KeyCode::Enter if self.focus == Pane::Transfers => {
-                if let Some(t) = self.selected_transfer().cloned() {
+                if let Some(t) = self.selected_transfer() {
                     if t.status == Status::AwaitingDecision {
-                        self.look_at(t);
+                        return Action::Look(t.id);
                     }
                 }
                 Action::None
             }
             KeyCode::Char('o') => {
-                let newest = self.offers().next().cloned();
-                if let Some(t) = newest {
-                    self.look_at(t);
-                }
-                Action::None
+                let newest = self.offers().next().map(|t| t.id);
+                newest.map_or(Action::None, Action::Look)
             }
             KeyCode::Char('x') if self.focus == Pane::Transfers => {
                 if let Some(t) = self.selected_transfer() {
@@ -1034,6 +1035,14 @@ impl App {
                     self.modal = Some(Modal::Identities(id_state));
                     return Action::None;
                 }
+                if let Some(slug) = id_state.deleting.take() {
+                    id_state.status_line = None;
+                    self.modal = Some(Modal::Identities(id_state));
+                    return match key.code {
+                        KeyCode::Char('y') => Action::DeleteIdentity { slug },
+                        _ => Action::None,
+                    };
+                }
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('q') => return Action::None,
                     KeyCode::Up | KeyCode::Char('k') => {
@@ -1061,9 +1070,11 @@ impl App {
                     KeyCode::Char('x') => {
                         if let Some(item) = id_state.identities.get(id_state.cursor) {
                             if let Some(slug) = item["slug"].as_str() {
-                                let slug = slug.to_string();
-                                self.modal = Some(Modal::Identities(id_state));
-                                return Action::DeleteIdentity { slug };
+                                let label = item["label"].as_str().unwrap_or(slug);
+                                id_state.status_line = Some(format!(
+                                    "Delete {label}? Its key is erased for good. [y]: yes, any other key: no"
+                                ));
+                                id_state.deleting = Some(slug.to_string());
                             }
                         }
                     }
@@ -1081,12 +1092,24 @@ impl App {
         nearby: Vec<PeerRecord>,
         groups: Vec<Group>,
     ) {
+        let at = |rows: Vec<DeviceRow>, nth: usize| rows.into_iter().nth(nth).map(|d| d.to);
+        let device = at(self.devices(), self.device_idx);
+        let target = match &self.modal {
+            Some(Modal::Send(s)) => at(self.targets(), s.peer_cursor),
+            _ => None,
+        };
         self.groups = groups;
         self.peers = peers;
         self.nearby = nearby;
-        let len = self.devices().len();
-        if self.device_idx >= len && len > 0 {
-            self.device_idx = len - 1;
+        // Whoever comes and goes, the same one stays marked, or nobody.
+        let find = |rows: Vec<DeviceRow>, was: Option<String>, nth: usize| match was {
+            Some(to) => rows.iter().position(|d| d.to == to).unwrap_or(rows.len()),
+            None => nth.min(rows.len().saturating_sub(1)),
+        };
+        self.device_idx = find(self.devices(), device, self.device_idx);
+        let targets = self.targets();
+        if let Some(Modal::Send(s)) = &mut self.modal {
+            s.peer_cursor = find(targets, target, s.peer_cursor);
         }
     }
 }

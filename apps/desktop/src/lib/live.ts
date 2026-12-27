@@ -70,8 +70,11 @@ export class Transfers {
 
   private take(t: TransferSummary): boolean {
     this.heard(t.as_of);
-    if (Math.max(this.gone.get(t.id) ?? -1, this.is.get(t.id)?.as_of ?? -1) > t.as_of) return false;
-    this.set(t);
+    const known = this.is.get(t.id);
+    if (Math.max(this.gone.get(t.id) ?? -1, known?.as_of ?? -1) > t.as_of) return false;
+    // All its files, as they were: better than the first of them.
+    const more = t.short && known && known.files.length > t.files.length;
+    this.set(more ? { ...t, files: known.files } : t);
     return true;
   }
 

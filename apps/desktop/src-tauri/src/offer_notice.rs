@@ -19,15 +19,15 @@ use std::{
     collections::HashMap,
     sync::{Arc, LazyLock, Mutex, OnceLock},
 };
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 use tauri_plugin_notification::{Action, ActionType, NotificationExt};
 
 /// The notification category of offers; FileShareApp.swift uses it too.
 pub const ACTION_TYPE: &str = "fileshare-offer";
-/// Tells the page to open an offer (a tap on its notification).
-pub const OPEN_EVENT: &str = "fileshare://open-offer";
 
 static TARGET: OnceLock<(AppHandle, Arc<BackendService>)> = OnceLock::new();
+/// What was pressed before that: the app was started by it.
+static EARLY: Mutex<Vec<(Option<i32>, String)>> = Mutex::new(Vec::new());
 
 pub fn notification_id(id: &TransferId) -> i32 {
     i32::from_be_bytes([id.0[0], id.0[1], id.0[2], id.0[3]]) & i32::MAX
@@ -53,6 +53,10 @@ fn offer_of(
 
 pub fn install(app: &AppHandle, service: Arc<BackendService>) {
     let _ = TARGET.set((app.clone(), service));
+    let early = std::mem::take(&mut *EARLY.lock().unwrap());
+    for (notification, action) in early {
+        answer(notification, &action);
+    }
     let notifications = app.notification();
     let offer = ActionType::builder(ACTION_TYPE)
         .actions(vec![
@@ -130,10 +134,13 @@ pub fn clear(app: &AppHandle, id: &TransferId) {
 /// A button or tap on a notification. `notification` is its ID, when the
 /// platform reports it.
 pub fn answer(notification: Option<i32>, action: &str) {
+    let action = action.to_owned();
+    let mut early = EARLY.lock().unwrap();
     let Some((app, service)) = TARGET.get().cloned() else {
+        early.push((notification, action));
         return;
     };
-    let action = action.to_owned();
+    drop(early);
     tauri::async_runtime::spawn(async move {
         let (offer, shown) = match notification {
             Some(number) => {
@@ -165,7 +172,7 @@ pub fn answer(notification: Option<i32>, action: &str) {
             (_, offer) => {
                 crate::focus_main_window(&app);
                 if let Some(id) = offer.or(shown) {
-                    let _ = app.emit(OPEN_EVENT, id.to_string());
+                    crate::show_link(&app, &service, format!("fileshare://offer/{id}"));
                 }
             }
         }

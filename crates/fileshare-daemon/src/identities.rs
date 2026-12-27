@@ -642,6 +642,8 @@ impl IdentityManager {
     }
 
     fn list_json(&self) -> Value {
+        let mut running: HashSet<_> = self.others.lock().unwrap().keys().cloned().collect();
+        running.insert(self.primary_slug.clone());
         let g = self.file.lock().unwrap();
         let items: Vec<Value> = g
             .identities
@@ -654,6 +656,7 @@ impl IdentityManager {
                     "fingerprint": r.peer_id.fingerprint(),
                     "is_default": r.slug == g.default,
                     "created_at": r.created_at,
+                    "running": running.contains(&r.slug),
                 })
             })
             .collect();

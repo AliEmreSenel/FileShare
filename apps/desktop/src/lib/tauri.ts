@@ -128,7 +128,8 @@ export const host: Host = {
   listenDeepLinks: (cb) => listen('fileshare://deep-link', () => cb()),
   listenShared,
   listenTraySend: (cb) => listen<void>('fileshare://tray-send', () => cb()),
-  listenOpenOffer: (cb) => listen('fileshare://open-offer', (event) => cb(event.payload as never)),
+  // They come as links: the app may only just be starting.
+  listenOpenOffer: async () => () => {},
   listenDragDrop,
   mayNotify: async () => ((await isPermissionGranted()) ? 'yes' : 'ask'),
   askToNotify: async () => ((await requestPermission()) === 'granted' ? 'yes' : 'no'),

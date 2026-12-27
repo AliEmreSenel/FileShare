@@ -25,7 +25,10 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, RwLock, Weak},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock, RwLock, Weak,
+    },
     time::Duration,
 };
 use tokio::sync::{
@@ -79,8 +82,11 @@ pub trait Networks: Send + Sync {
 pub struct People {
     at: PathBuf,
     saved: Mutex<Saved>,
-    /// As it was last.
-    now: Mutex<Vec<Known>>,
+    /// As it was last, and which of those who asked found that.
+    now: Mutex<(u64, Vec<Known>)>,
+    asked: AtomicU64,
+    /// Held by whoever is looking what has changed.
+    looks: tokio::sync::Mutex<()>,
     /// What's happened since then.
     told: Mutex<Option<broadcast::Receiver<Event>>>,
     /// Who tells the user's apps when it changes.
@@ -115,6 +121,8 @@ impl People {
             at,
             saved: Mutex::new(saved),
             now: Mutex::default(),
+            asked: AtomicU64::new(1),
+            looks: tokio::sync::Mutex::default(),
             told: Mutex::default(),
             node: Mutex::default(),
             cfg,
@@ -199,11 +207,16 @@ impl People {
 
     /// Everyone who can be sent to.
     pub async fn everyone(&self, wait: bool) -> Result<Vec<Known>> {
+        let nth = self.asked.fetch_add(1, Ordering::Relaxed);
         let contacts = self.contacts(wait).await?;
         let all = self.cfg.read().unwrap().node.accept_from_contacts;
-        let now = self.saved.lock().unwrap().known(&contacts, all);
-        *self.now.lock().unwrap() = now.clone();
-        Ok(now)
+        let known = self.saved.lock().unwrap().known(&contacts, all);
+        // Who asked later may have been faster.
+        let mut now = self.now.lock().unwrap();
+        if now.0 < nth {
+            *now = (nth, known.clone());
+        }
+        Ok(known)
     }
 
     /// Whether files from there, a device's key or a module's address, are taken
@@ -259,8 +272,8 @@ impl Trust for People {
 #[async_trait]
 impl Who for People {
     fn name(&self, at: &str, calls: Option<&str>) -> Option<String> {
-        let now = self.now.lock().unwrap();
-        let known = Known::at(&now, at).and_then(|(they, _)| they.name.clone());
+        let now = &self.now.lock().unwrap().1;
+        let known = Known::at(now, at).and_then(|(they, _)| they.name.clone());
         known.or_else(|| {
             let (peer, name) = (at.parse().ok()?, calls?);
             let seen = seen_name(name);
@@ -273,6 +286,8 @@ impl Who for People {
     }
 
     async fn look_again(&self) {
+        // What it's told is told once: others wait for what comes of it.
+        let _one = self.looks.lock().await;
         let Ok(backend) = self.backend() else {
             return;
         };
@@ -842,7 +857,7 @@ mod tests {
 
             let dir = tempfile::tempdir().unwrap();
             let all = at(dir.path());
-            *all.now.lock().unwrap() = known;
+            all.now.lock().unwrap().1 = known;
             let new = fileshare_core::Identity::from_seed([3; 32]).peer_id();
             let shown = all.name(&new.to_string(), Some("BOB"));
             let mark = format!("BOB{}", name_mark(&new));

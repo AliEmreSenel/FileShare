@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import Sheet from './Sheet.svelte';
-  import { whileOpen } from '../lib/page';
+  import { follow, whileOpen } from '../lib/page';
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
   import ModuleActions from './ModuleActions.svelte';
@@ -22,7 +22,8 @@
   /** Show one of the ways to reach them. */
   export let onOpen: (way: Person) => void = () => {};
   /** From now on they're reached this way. */
-  export let onUse: (way: Person) => void = () => {};
+  /** Whether that worked. */
+  export let onUse: (way: Person) => Promise<boolean> = async () => true;
   /** Say who else they are. */
   export let onSame: (() => void) | null = null;
   /** Say that it's someone else. */
@@ -43,10 +44,7 @@
   // It may change while this is open, on their device too. What the user writes
   // here stays.
   let known = name;
-  $: {
-    if (name === known) name = person.name;
-    known = person.name;
-  }
+  $: [name, known] = follow(name, known, person.name);
 
   /** How often something couldn't be changed: what's shown starts over then, as
    * a switch stays as it was clicked otherwise. */
@@ -171,7 +169,9 @@
       {#each person.ways as w, i (w.way)}
         <div class="cell">
           <label class="way">
-            <input type="radio" name="way" checked={i === 0} onchange={() => onUse(w)} />
+            {#key refused}
+              <input type="radio" name="way" checked={i === 0} onchange={async () => (await onUse(w)) || refused++} />
+            {/key}
             <span class="cell-main">
               <span class="cell-title">{wayLabel(w, ways)}</span>
               <span class="cell-sub">{[i === 0 && 'Your files go here', w.online && 'online'].filter(Boolean).join(', ')}</span>

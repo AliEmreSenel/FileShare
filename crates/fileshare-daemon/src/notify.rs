@@ -235,7 +235,11 @@ impl News {
             self.sent.forget(&id);
         }
         let new = all.into_iter().filter_map(|transfer| {
-            let was = self.seen.get(&transfer.id).map(|(is, _)| *is);
+            let was = self.seen.get_mut(&transfer.id).map(|(is, at)| {
+                // One that was started anew counts from the beginning.
+                *at = transfer.as_of;
+                *is
+            });
             if transfer.status.is_terminal() && was.is_none_or(|is| is == Is::Over) {
                 return None;
             }
@@ -1240,6 +1244,7 @@ mod tests {
             remote_pause: None,
             message: None,
             files: vec![],
+            short: None,
             parts: None,
             bytes_total: 0,
             bytes_done: 0,
@@ -1440,5 +1445,20 @@ mod tests {
         assert!(!news.missed(all.clone()).iter().any(
             |e| matches!(e, Event::TransferUpdated { transfer } if transfer.status.is_terminal())
         ));
+    }
+
+    /// A service that began anew counts its events from the start again.
+    #[test]
+    fn a_new_start_doesnt_silence_it() {
+        let mut news = News::default();
+        let at = |status, as_of| TransferSummary {
+            status,
+            as_of,
+            ..to_ann()
+        };
+        news.missed(vec![at(Status::Active, 8000)]);
+        news.missed(vec![at(Status::Active, 3)]);
+        let told = news.of(&at(Status::Completed, 9)).unwrap();
+        assert_eq!(told.title, "Sent to Ann");
     }
 }

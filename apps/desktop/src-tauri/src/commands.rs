@@ -7,6 +7,7 @@ use fileshare_core::{
     wire::Role,
 };
 use fileshare_ipc::Backend;
+use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
@@ -173,20 +174,29 @@ impl BackendService {
         if !root.is_dir() && !access.is_dir() {
             return;
         }
-        let Ok(all) = self.list_transfers().await else {
+        // What one that doesn't run (yet) sends isn't listed.
+        let identities = self.backend().call_ext("identities.list", Value::Null);
+        let running = |all: Value| {
+            let all = all["identities"].as_array().cloned();
+            all.is_some_and(|all| all.iter().all(|i| i["running"] == true))
+        };
+        if !identities.await.is_ok_and(running) {
+            return;
+        }
+        let Ok(mut all) = self.list_transfers().await else {
             return;
         };
         // One that ended otherwise can be tried again.
-        let sources: Vec<PathBuf> = all
-            .iter()
-            .filter(|t| t.role == Role::Sender)
-            .filter(|t| t.status != Status::Completed)
-            .flat_map(|t| {
-                let picked = t.parts.iter().flat_map(|p| p.picked.clone());
-                let files = t.files.iter().filter_map(|f| f.destination.clone());
-                files.chain(picked)
-            })
-            .collect();
+        all.retain(|t| t.role == Role::Sender && t.status != Status::Completed);
+        let mut sources: Vec<PathBuf> = Vec::new();
+        for t in all {
+            // What isn't known to be needed would be removed.
+            let Ok(t) = self.backend().whole(t).await else {
+                return;
+            };
+            sources.extend(t.parts.into_iter().flat_map(|p| p.picked));
+            sources.extend(t.files.into_iter().filter_map(|f| f.destination));
+        }
         let batches = sources
             .iter()
             .filter_map(|p| crate::picked::batch_of(p, &root))

@@ -22,7 +22,7 @@
   import ModuleActions from './components/ModuleActions.svelte';
   import { again, slowed, Transfers } from './lib/live';
   import { backCloses, steady } from './lib/page';
-  import { linkedBy, modules, peerLabel, unnamed } from './lib/via';
+  import { linkedBy, modules, peerLabel, unnamed, unsaved } from './lib/via';
   import { asPerson, bundles, everyoneIn, newIn, isLive, nameIn, type Bundle } from './lib/groups';
   import { isKeyed, named, networks, people as known, through, together } from './lib/people';
   import {
@@ -139,6 +139,7 @@
       // Private browsing: it shows again next time, nothing worse.
     }
     onboarding = false;
+    step = 0;
     if (add) sheet = { kind: 'add', start: add };
   }
 
@@ -286,6 +287,11 @@
   }
   $: groupOpen = sheet?.kind === 'group' ? (groups.find((g) => g.to === (sheet as { to: string | null }).to) ?? null) : null;
   $: offerOpen = sheet?.kind === 'offer' ? transfers.find((t) => t.id === (sheet as { id: string }).id) : undefined;
+  // How far each of its files is, and all of them if there are many, is only
+  // asked for while they're shown.
+  $: openId = offerOpen?.id;
+  $: if (openId) void refresh(openId);
+  $: if (offerOpen?.short) void refresh(offerOpen.id);
   $: closeGone(transfers, groups);
   /** It was withdrawn, or taken off the list elsewhere. Or the group ended. */
   function closeGone(all: TransferSummary[], groups: Group[]) {
@@ -383,15 +389,14 @@
         held.progress(ev.id, ev.bytes_done, ev.bytes_total);
         show();
         sample(ev.id, ev.bytes_done);
-        // Its files are shown, each with how much of it is there.
-        if (offerOpen?.id === ev.id) void refresh(ev.id);
+        if (openId === ev.id) void refresh(ev.id);
         break;
       case 'hashing':
         held.hashing(ev.id, ev.hashing);
         show();
         break;
       case 'file_completed':
-        void refresh(ev.id);
+        if (openId === ev.id) void refresh(ev.id);
         break;
       case 'session_up':
         void loadStatus();
@@ -558,10 +563,16 @@
 
   /** Also those that aren't shown for being too many. */
   async function clearRecent() {
-    const all = over.flatMap((b) => b.all).map((t) => api.removeTransfer(t.id));
-    const failed = (await Promise.allSettled(all)).find((r) => r.status === 'rejected');
+    // What couldn't be saved is only here.
+    const all = over.flatMap((b) => b.all).filter((t) => !$unsaved.has(t.id));
+    const gone = all.map((t) => api.removeTransfer(t.id));
+    const failed = (await Promise.allSettled(gone)).find((r) => r.status === 'rejected');
     if (failed) notify('error', String(failed.reason));
   }
+
+  /** A code that's on screen would no longer be good, and who was picked for a
+   * new group is nowhere else. */
+  const unfinished = () => sheet?.kind === 'add' || (sheet?.kind === 'group' && !sheet.to);
 
   /** Show an offer, or an invitation, still waiting for an answer (from its
    * notification). */
@@ -573,8 +584,8 @@
     const all = groups.filter((g) => `${g.to}/`.startsWith(`group://${id}/`));
     const to = (all.find((g) => g.asks) ?? all[0])?.to;
     if (!offer && !to) return;
-    // A code that's on screen would no longer be good. The list has it.
-    if (sheet?.kind === 'add') return;
+    // The list has it.
+    if (unfinished()) return;
     if (sheet?.kind === 'send') unsent = sheet;
     sheet = offer ? { kind: 'offer', id: offer.id } : { kind: 'group', to: to! };
   }
@@ -624,7 +635,7 @@
     const before = sheet?.kind === 'send' ? sheet : unsent;
     const all = { ...before, paths: [...new Set([...(before?.paths ?? []), ...paths])], to: to ?? before?.to ?? null };
     // First the setup, the incoming offer, or whom to add or to make a group of.
-    if (onboarding || away || sheet?.kind === 'offer' || sheet?.kind === 'add' || (sheet?.kind === 'group' && !sheet.to)) unsent = all;
+    if (onboarding || away || sheet?.kind === 'offer' || unfinished()) unsent = all;
     else sheet = { ...all, kind: 'send' };
   }
 
@@ -635,8 +646,12 @@
     unsent = null;
   }
 
-  const back = backCloses(() => (sheet = null));
-  $: back.open(sheet !== null);
+  let step = 0;
+  const back = backCloses(() => {
+    if (setup) step -= 1;
+    else sheet = null;
+  });
+  $: back.open(setup ? step > 0 : sheet !== null);
   // Beside the people, or above them.
   const besides = window.matchMedia('(min-width: 900px)');
   let wide = besides.matches;
@@ -944,7 +959,11 @@
       group={groupOpen}
       {people}
       onChanged={loadGroups}
-      onMade={(to) => (sheet = { kind: 'group', to })}
+      onMade={(to) => {
+        sheet = { kind: 'group', to };
+        // It isn't known if they couldn't be asked for.
+        closeGone(transfers, groups);
+      }}
       onSend={(p) => {
         sheet = null;
         void pickAndSend(p);
@@ -1014,6 +1033,7 @@
 
 {#if setup}
   <Onboarding
+    bind:index={step}
     {status}
     onStatusChanged={async () => {
       await loadStatus();

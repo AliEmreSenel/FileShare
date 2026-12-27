@@ -11,7 +11,10 @@ use fileshare_core::{
 };
 use fileshare_ipc::{Group, StatusResult};
 use fileshare_tui::{
-    app::{Action, App, CodePairState, CodeTab, Modal, OfferModalState, Pane, SpeedStats},
+    app::{
+        Action, App, CodePairState, CodeTab, Modal, OfferModalState, Pane, SendFlowState, SendStep,
+        SpeedStats,
+    },
     ui::render,
 };
 use ratatui::{backend::TestBackend, Terminal};
@@ -78,6 +81,7 @@ fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> T
                 priority: Default::default(),
             },
         ],
+        short: None,
         parts: None,
         bytes_total: 1024 * 1024 + 2048,
         bytes_done: 512 * 1024,
@@ -382,6 +386,19 @@ fn renders_identities_modal_and_emits_actions() {
     );
     assert_eq!(
         app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+        Action::None
+    );
+    // It can't be undone, so it's asked about, and only `y` does it.
+    assert!(shown(&app, (120, 36)).contains("Delete Work?"));
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        Action::None
+    );
+    let y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+    assert_eq!(app.handle_key(y), Action::None);
+    app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert_eq!(
+        app.handle_key(y),
         Action::DeleteIdentity {
             slug: "work".into()
         }
@@ -502,7 +519,8 @@ fn nobody_accepts_what_they_have_not_seen() {
         assert!(app.modal.is_none());
     }
     assert!(shown(&app, (160, 30)).contains("1 to answer: [o]"));
-    press(&mut app, KeyCode::Char('o'));
+    assert_eq!(press(&mut app, KeyCode::Char('o')), Action::Look(id));
+    app.look_at(sample_transfer(peer, me, Status::AwaitingDecision, false));
     let accepts = press(&mut app, KeyCode::Enter);
     assert!(matches!(accepts, Action::Accept { id: it, .. } if it == id));
 }
@@ -532,4 +550,52 @@ fn nothing_is_sent_to_who_is_blocked() {
     app.update_peers(vec![known], Vec::new(), Vec::new());
     assert!(app.targets().is_empty());
     assert!(shown(&app, (160, 30)).contains("[Blocked]"));
+}
+
+/// Whoever comes and goes meanwhile, files go to the one that's marked.
+#[test]
+fn whoever_is_marked_stays_so() {
+    let [ann, bob, zoe] = [1, 2, 3].map(|n| Identity::from_seed([n; 32]).peer_id());
+    let contact = |peer: PeerId, name: &str| PeerEntry {
+        peer: Some(peer),
+        name: Some(name.into()),
+        added: Some(true),
+        ..PeerEntry::default()
+    };
+    let press = |app: &mut App, key| app.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+    let mut app = App::new(false, PathBuf::from("/tmp/dl"));
+    app.update_peers(
+        vec![contact(bob, "Bob"), contact(zoe, "Zoe")],
+        vec![],
+        vec![],
+    );
+    app.focus = Pane::Devices;
+    press(&mut app, KeyCode::Down);
+    let verifies = |app: &mut App| match press(app, KeyCode::Char('v')) {
+        Action::ToggleVerify { peer, .. } => Some(peer),
+        _ => None,
+    };
+    assert_eq!(verifies(&mut app), Some(zoe));
+    let all = ["Ann", "Bob", "Zoe"];
+    let all: Vec<_> = [ann, bob, zoe].into_iter().zip(all).collect();
+    let all: Vec<_> = all.into_iter().map(|(p, name)| contact(p, name)).collect();
+    app.update_peers(all.clone(), vec![], vec![]);
+    assert_eq!(verifies(&mut app), Some(zoe));
+
+    let mut sends = SendFlowState::new(PathBuf::from("/tmp"));
+    sends.step = SendStep::PickPeer;
+    sends.selected_paths = vec!["/tmp/file".into()];
+    app.modal = Some(Modal::Send(sends));
+    press(&mut app, KeyCode::Down);
+    app.update_peers(all[1..].to_vec(), vec![], vec![]);
+    let bobs = app.modal.clone();
+    let sent = press(&mut app, KeyCode::Enter);
+    assert!(matches!(sent, Action::Send { to, .. } if to == bob.to_string()));
+    // He's gone: then it's nobody until someone is chosen.
+    app.modal = bobs;
+    app.update_peers(all[2..].to_vec(), vec![], vec![]);
+    assert_eq!(press(&mut app, KeyCode::Enter), Action::None);
+    press(&mut app, KeyCode::Up);
+    let sent = press(&mut app, KeyCode::Enter);
+    assert!(matches!(sent, Action::Send { to, .. } if to == zoe.to_string()));
 }

@@ -4,7 +4,7 @@
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
   import Sheet from './Sheet.svelte';
-  import { whileOpen } from '../lib/page';
+  import { follow, whileOpen } from '../lib/page';
   import { api } from '../lib/api';
   import { asPerson, everyoneIn, inGroups, nameIn, said } from '../lib/groups';
   import { isKeyed, networks } from '../lib/people';
@@ -38,10 +38,7 @@
   });
   // It may change while this is open. What the user writes here stays.
   let known = name;
-  $: if (group) {
-    if (name === known) name = group.name;
-    known = group.name;
-  }
+  $: if (group) [name, known] = follow(name, known, group.name);
 
   async function change(how: () => Promise<unknown>): Promise<boolean> {
     busy = true;
@@ -59,9 +56,12 @@
 
   // Closed with the keyboard, say: the field doesn't lose the focus first.
   onDestroy(rename);
+  // What's pressed to leave the field works, so nothing is `busy` with it.
+  let renamed = Promise.resolve();
   function rename() {
     const now = name.trim();
-    if (own && now && now !== group!.name) void change(() => api.groupsChange(group!.to, { name: now }));
+    if (!own || !now || now === group!.name) return;
+    renamed = api.groupsChange(group!.to, { name: now }).then(onChanged, (e) => onNotify('error', String(e)));
   }
 
   async function done() {
@@ -80,6 +80,7 @@
     const { to } = group!;
     // Or saving it would come too late.
     name = group!.name;
+    await renamed;
     if (await change(() => api.groupsLeave(to))) close();
   }
 </script>

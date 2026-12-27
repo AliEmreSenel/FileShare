@@ -5,7 +5,7 @@
   import { isMobile, isWeb } from '../lib/api';
   import type { TransferSummary } from '../lib/types';
   import { people, seedOf } from '../lib/people';
-  import { canPause, canRetry, peerLabel, modules, saving, transferVia } from '../lib/via';
+  import { canPause, canRetry, peerLabel, modules, saving, transferVia, unsaved } from '../lib/via';
 
   export let t: TransferSummary;
   export let speed = 0;
@@ -32,11 +32,14 @@
   $: failed = typeof t.status === 'object' && 'Failed' in t.status;
   $: hashing = hashingOf(t);
   $: pct = donePct(t);
-  $: badge = (info.tone === 'danger' || someFailed ? 'failed' : t.status === 'Completed' ? 'done' : null) as 'done' | 'failed' | null;
+  $: lost = $unsaved.has(t.id);
+  $: badge = (info.tone === 'danger' || someFailed || lost ? 'failed' : t.status === 'Completed' ? 'done' : null) as 'done' | 'failed' | null;
   $: what = describeFiles(t);
   // Every value the line reads is passed in: `$:` only re-runs when a value
   // named here changes, not ones read inside the function.
-  $: line = statusLine(t, pct, info, speed, what, hashing);
+  $: line = lost
+    ? `${what} · came in, but couldn't be saved. Press "Save" to try again`
+    : statusLine(t, pct, info, speed, what, hashing);
 
   function statusLine(
     t: TransferSummary,
@@ -97,7 +100,7 @@
   pct={active || t.preparing ? pct : null}
   paused={info.isPaused}
   hashing={!!hashing}
-  bad={info.tone === 'danger' || someFailed}
+  bad={info.tone === 'danger' || someFailed || lost}
   {line}
   onOpen={() => onOpen(t)}
 >
