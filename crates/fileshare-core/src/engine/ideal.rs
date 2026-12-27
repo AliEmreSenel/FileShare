@@ -1085,7 +1085,7 @@ impl Device {
             let Some(file) = file else { continue };
             let RecvFile {
                 partial,
-                listed: _,
+                listed,
                 bitmap,
                 // Each job of the disk notes what it's done with itself.
                 noted: _,
@@ -1102,8 +1102,8 @@ impl Device {
             let open = handle.as_ref().map(|to| (Arc::as_ptr(to), to.state()));
             let ones: Vec<_> = bitmap.ones().collect();
             out += &format!(
-                " [{known} {} {ones:?} {fresh:?} {again} {lost} {long} {open:?}]",
-                partial.len()
+                " [{known} {:?} {ones:?} {fresh:?} {again} {lost} {long} {open:?}]",
+                &manifest::chunk_hash(format!("{partial:?} {listed:?}").as_bytes())[..8]
             );
         }
         out
@@ -2616,9 +2616,18 @@ trait Goes {
     /// What the devices do by themselves: the first of these that changes
     /// anything.
     fn alone(seen: &Self::Seen) -> Vec<Self::Step>;
+    /// Whether they do this by themselves: at any time, or only if there's
+    /// nothing else to do.
+    fn itself(step: Self::Step) -> Option<Itself>;
     /// What should be so in every state, and once nobody does anything any more.
     fn always(seen: &Self::Seen) -> std::result::Result<(), &'static str>;
     fn at_rest(seen: &Self::Seen) -> std::result::Result<(), &'static str>;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Itself {
+    AnyTime,
+    AtLast,
 }
 
 struct Place<G: Goes> {
@@ -2636,6 +2645,8 @@ struct Graph<G: Goes> {
     all: Vec<Place<G>>,
     todo: VecDeque<usize>,
     busy: usize,
+    /// How often what came next was compared.
+    compared: usize,
 }
 
 /// Where to go on from, what to do there, and how to get there first: from
@@ -2734,6 +2745,91 @@ impl<G: Goes> Graph<G> {
         }
         all.iter().find(|next| **next != id).or(all.last()).copied()
     }
+
+    /// What was done next where this led, some of the times: it's done again to
+    /// see that it leads to the same. If not, something that decides what comes
+    /// next isn't in the words.
+    fn again(&self, how: (usize, G::Step), to: usize) -> Option<(G::Step, usize)> {
+        let key = manifest::chunk_hash(format!("{how:?}").as_bytes());
+        let then = &self.all[to].then;
+        let one = then.get(usize::from(key[1]) % then.len().max(1));
+        one.filter(|_| key[0] % 8 == 0).copied()
+    }
+
+    /// Where the devices can come to by themselves, in any order. None if that
+    /// wasn't looked at.
+    fn alone(&self, id: usize) -> Option<Vec<usize>> {
+        let s = &self.all[id];
+        if s.left.iter().any(|step| G::itself(*step).is_some()) {
+            return None;
+        }
+        let of = |when| {
+            let its = s
+                .then
+                .iter()
+                .filter(move |(how, _)| G::itself(*how) == Some(when));
+            its.map(|(_, next)| *next)
+                .filter(|next| *next != id)
+                .collect()
+        };
+        let all: Vec<_> = of(Itself::AnyTime);
+        Some(if all.is_empty() {
+            of(Itself::AtLast)
+        } else {
+            all
+        })
+    }
+
+    /// All places they stay among once they're there, whatever comes first: each
+    /// leads to all others of its kind, and nowhere else (Tarjan's way).
+    fn ends(&self) -> Vec<usize> {
+        const NEW: usize = usize::MAX;
+        let n = self.all.len();
+        let (mut nth, mut low) = (vec![NEW; n], vec![NEW; n]);
+        // Whether it leads to another kind, or that isn't known.
+        let (mut on, mut out) = (vec![false; n], vec![false; n]);
+        let (mut open, mut ends, mut count) = (Vec::new(), Vec::new(), 0);
+        for start in 0..n {
+            let mut way = Vec::<(usize, Vec<usize>)>::new();
+            let mut to = Some(start).filter(|at| nth[*at] == NEW);
+            loop {
+                if let Some(at) = to.take() {
+                    (nth[at], low[at], on[at]) = (count, count, true);
+                    count += 1;
+                    open.push(at);
+                    let next = self.alone(at);
+                    out[at] = next.is_none();
+                    way.push((at, next.unwrap_or_default()));
+                }
+                let Some((at, next)) = way.last_mut() else {
+                    break;
+                };
+                let at = *at;
+                match next.pop() {
+                    Some(next) if nth[next] == NEW => to = Some(next),
+                    Some(next) if on[next] => low[at] = low[at].min(nth[next]),
+                    Some(_) => out[at] = true,
+                    None => {
+                        way.pop();
+                        let first = low[at] == nth[at];
+                        if first {
+                            let from = open.iter().rposition(|p| *p == at).unwrap();
+                            let kind = open.split_off(from);
+                            kind.iter().for_each(|p| on[*p] = false);
+                            if !out[at] {
+                                ends.extend(kind);
+                            }
+                        }
+                        if let Some((before, _)) = way.last() {
+                            low[*before] = low[*before].min(low[at]);
+                            out[*before] |= first || out[at];
+                        }
+                    }
+                }
+            }
+        }
+        ends
+    }
 }
 
 impl Goes for World {
@@ -2776,6 +2872,16 @@ impl Goes for World {
         };
         vec![Step(step, None)]
     }
+    fn itself(Step(what, dies): Step) -> Option<Itself> {
+        match what {
+            _ if dies.is_some() => None,
+            Do::Hear(..) | Do::Disk(_) | Do::Prepare | Do::Join(_) | Do::On(_) => {
+                Some(Itself::AnyTime)
+            }
+            Do::Wait => Some(Itself::AtLast),
+            _ => None,
+        }
+    }
     fn always(seen: &Seen) -> std::result::Result<(), &'static str> {
         always(seen)
     }
@@ -2797,7 +2903,9 @@ impl Drop for Stop<'_> {
 
 /// The number of the place where `world` is.
 fn place<G: Goes>(graph: &Mutex<Graph<G>>, world: &G, after: Option<(usize, G::Step)>) -> usize {
-    let state = world.state();
+    // Also what the rules look at: they're asked once for each state.
+    let seen = world.seen();
+    let state = format!("{}\n{seen:?}", world.state());
     let key = manifest::chunk_hash(state.as_bytes());
     if let Some(id) = graph.lock().unwrap().ids.get(&key) {
         return *id;
@@ -2808,7 +2916,7 @@ fn place<G: Goes>(graph: &Mutex<Graph<G>>, world: &G, after: Option<(usize, G::S
     left.sort_by_cached_key(|step| manifest::chunk_hash(format!("{step:?}{key:?}").as_bytes()));
     let mut new = Place {
         state,
-        seen: world.seen(),
+        seen,
         after,
         left,
         then: Vec::new(),
@@ -2879,6 +2987,7 @@ fn go_everywhere<G: Goes>(new: impl Fn(usize) -> G + Sync, then: impl FnOnce(&[P
         all: Vec::new(),
         todo: VecDeque::new(),
         busy: 0,
+        compared: 0,
     });
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     // Only a look at a part of something big, if that's asked for.
@@ -2919,9 +3028,23 @@ fn go_everywhere<G: Goes>(new: impl Fn(usize) -> G + Sync, then: impl FnOnce(&[P
                         }
                     }
                     let died = world.act(step);
-                    at = place(graph, &world, Some((from, step)));
+                    let to = place(graph, &world, Some((from, step)));
+                    at = to;
+                    let known = graph.lock().unwrap().again((from, step), to);
+                    if let Some((step, to)) = known {
+                        // Another way led here before: from now on it's the same.
+                        world.act(step);
+                        at = place(graph, &world, Some((at, step)));
+                        let mut g = graph.lock().unwrap();
+                        g.compared += 1;
+                        if at != to {
+                            let ways = [from, at].map(|at| g.way(at));
+                            let [then, now] = [to, at].map(|at| &g.all[at].state);
+                            panic!("{step:?} leads to\n{now}\nand to\n{then}\nafter {ways:?}");
+                        }
+                    }
                     let mut g = graph.lock().unwrap();
-                    g.all[from].then.push((step, at));
+                    g.all[from].then.push((step, to));
                     // It may write more than that.
                     if let Some(later) = G::later(step).filter(|_| died) {
                         g.all[from].left.push(later);
@@ -2963,10 +3086,15 @@ fn go_everywhere<G: Goes>(new: impl Fn(usize) -> G + Sync, then: impl FnOnce(&[P
             at = next;
         }
     }
+    for at in g.ends() {
+        rest[at] = true;
+        note(G::at_rest(&g.all[at].seen), at);
+    }
     let left = g.all.iter().filter(|p| !p.left.is_empty()).count();
     println!(
-        "{} states, {left} unfinished, {} at rest, {:?}",
+        "{} states, {left} unfinished, {} compared, {} at rest, {:?}",
         g.all.len(),
+        g.compared,
         rest.iter().filter(|r| **r).count(),
         began.elapsed()
     );
@@ -3258,6 +3386,62 @@ fn modules_are_asked_once_at_a_time() {
     assert_eq!(asked.load(Ordering::Relaxed), 2);
 }
 
+/// What the other device can do changes just before it's offered something that
+/// takes it: that's noticed at once, and not only once it's accepted.
+#[test]
+fn a_module_that_goes_meanwhile_is_missed() {
+    struct Strict(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+    #[async_trait::async_trait]
+    impl Changer for Strict {
+        fn name(&self) -> &str {
+            "strict"
+        }
+        fn does(&self) -> change::Does {
+            change::Does {
+                pack: true,
+                ..Default::default()
+            }
+        }
+        async fn begin(&self, about: &About) -> Result<bool> {
+            let there = about.theirs.is_some();
+            if let Some(meanwhile) = self.0.lock().unwrap().take() {
+                meanwhile();
+            }
+            there.then_some(true).ok_or(Error::Closed)
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let mut world = World::new(tmp.path().join("w"), &[SMALL], false);
+    let runtime = world.rt.handle().clone();
+    let _in = runtime.enter();
+    let node = world.from.node.clone();
+    world.act(Step(Do::Join(0), None));
+    let ctx = world.from.ends[0].as_ref().unwrap().ctx.clone();
+    let hello = |with: &[&str]| {
+        let mut hello = world.to.node.hello();
+        let Msg::Hello { features, .. } = &mut hello else {
+            unreachable!()
+        };
+        features.extend(with.iter().map(|w| w.to_string()));
+        hello
+    };
+    node.on_msg(&ctx, hello(&["pack:strict=1"])).unwrap();
+    let (goes, there) = (hello(&[]), node.clone());
+    let meanwhile = Box::new(move || there.on_msg(&ctx, goes).unwrap());
+    let strict = Strict(Mutex::new(Some(meanwhile)));
+    node.inner.changers.add(Arc::new(strict));
+    let how = SendOptions {
+        modules: Some(vec!["strict".into()]),
+        ..Default::default()
+    };
+    let (to, files) = (world.to.id.peer_id(), vec![world.dir.join("from")]);
+    let id = world.rt.block_on(node.send(to, files, how)).unwrap();
+    let soon = tokio::time::sleep(Duration::from_millis(1));
+    world.rt.block_on(soon);
+    let status = node.transfer(&id).unwrap().status;
+    assert!(matches!(status, Status::Failed { .. }), "{status:?}");
+}
+
 /// Someone who's found in two ways, which name their addresses in another
 /// order, isn't news each time.
 #[test]
@@ -3280,6 +3464,20 @@ fn the_same_addresses_are_no_news() {
     }
     let news = std::iter::from_fn(|| told.try_recv().ok());
     assert_eq!(news.count(), 1);
+}
+
+/// What a device says of itself last is what counts, also if its clock was hours
+/// ahead before.
+#[test]
+fn the_last_record_counts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let world = World::new(tmp.path().join("w"), &[SMALL], false);
+    let node = &world.from.node;
+    let seq = || node.signed_record().unwrap().verify(0).unwrap().seq;
+    let ahead = crate::store::now_millis() + 3 * 3_600_000;
+    assert!(seq() < seq());
+    *node.inner.said.lock().unwrap() = ahead;
+    assert!(ahead < seq() && seq() < seq());
 }
 
 /// One transfer for each of these, that many chunks long, and a bit.

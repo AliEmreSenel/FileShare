@@ -17,7 +17,7 @@ tries every input there is, within the limits given here.
 | Only modules made for a version of the interface that this FileShare has all of run. | All versions | same |
 | The chunks of a file follow each other without a gap, and end where it does. | Files of any size, in the chunk size FileShare uses and the smallest and largest allowed. In chunks of any size: files of up to 64 KiB | `fileshare-core`, `manifest.rs` |
 | As long as something is missing there's a connection to ask for it on, or something is on its way already. One that was given up on is asked only if all were, and none for more than it answers. What's stuck goes to another one that works. | Up to three connections of any speed, with anything on its way. How long a chunk takes counts as any time there is | `fileshare-core`, `engine/paths.rs` |
-| What's noted of the chunks that are there is a set: noting one changes that one only, the next one missing is the first that isn't there, and what's saved reads back as the same. | 65 to 128 chunks | `fileshare-core`, `store.rs` |
+| What's noted of the chunks that are there is a set: noting one changes that one only, and the next one missing is the first that isn't there. | 65 to 128 chunks | `fileshare-core`, `store.rs` |
 
 Kani is slow at text and at anything with many steps. There, ordinary tests go
 through all short cases, made of every kind of part that matters. Each says what
@@ -34,6 +34,11 @@ should be so, whatever the code does:
 | What's received never overwrites anything, however much arrives at once and whatever it's called. | `fileshare-core`, `engine/fsio.rs` |
 | No name leads out of its folder. | `fileshare-core`, `manifest.rs` |
 | What one device can say to another, the other one takes: every message at each of its limits, and a text of any length and script, which is cut where it has to be. | `fileshare-core`, `wire.rs` |
+| Who counts as the same person, whose files are taken without asking, and which way files go to them: every order of what the user can do with three contacts, of which some come from modules. | `fileshare-daemon`, `people.rs` |
+| Who's in which group, and who may share there, whoever says what and in whatever order it arrives: every state of three devices, of which one makes a group, changes it, leaves or forgets it. | `fileshare-daemon`, `groups/book.rs` |
+| What's saved about chunks reads back as the same. | `fileshare-core`, `store.rs` |
+| Where making oneself known fails, it's done again soon, and the last that's said is the latest: however often it fails, and whenever there's something new to say. | `fileshare-core`, `discovery.rs` |
+| Nobody keeps others out with connections that don't say whose they are: eight of them from three addresses, in every order. | `fileshare-core`, `transport.rs` |
 | No list of files, true or not, makes a device keep more than it has memory for. Too many files are refused when they're picked, with the reason. | `fileshare-core`, `manifest.rs` and `engine/ideal/liar.rs` |
 | Whatever happens to the list of devices on disk, FileShare starts, forgets none that can still be read, and keeps the rest: every byte changed, and the file cut off after each. | `fileshare-core`, `store.rs` |
 | What a device says about itself reaches others by every way to find devices, however long its name is and however many addresses it has, with the most useful of these where not all fit. Nothing that was changed on the way is taken: every single bit, and cut off after every byte. | `fileshare-discovery`, `tests/every_way.rs`; `fileshare-bluetooth`, `ble.rs` |
@@ -60,7 +65,7 @@ In every state:
   there by now.
 
 And once nobody does anything any more, and the devices have said what they
-wanted to:
+wanted to, in whatever order that happens:
 
 * Everything the user said yes to is there, unless one of the two said no,
   paused it, or its files are gone. It never just stands still.
@@ -70,6 +75,10 @@ wanted to:
 
 In between, what the engine remembers to be quick is what it would find by
 looking, and there's nothing left to save of a file that's in its place.
+
+Two states count as the same if all that decides what comes next is. That's
+checked, too: where two ways lead to the same state, now and then something is
+done after both, and has to lead to the same again.
 
 | Goes through | States |
 | --- | --- |
@@ -89,6 +98,24 @@ than two messages of either side are on their way, or one with two connections.
 Tests also go through what comes before and beside that, with a crash at every
 write: the sender getting the files ready, which it then either offers or has
 never heard of, and a transfer that comes through the mailbox.
+
+## Several who share: every state of three devices
+
+`engine/ideal/shared.rs` has a sender and two who get the same from it, and pass
+on to each other what they have. Besides what's above, each can crash, lose any
+of its connections, pause, cancel, and leave the group or come back. The sender
+can go for good. One of the two may say what isn't so (what it has, what it
+wants, that it's gone, another chunk or list, that a file failed), or send
+nothing of what it promised. In every state:
+
+* Nothing arrives that wasn't sent, or without a yes.
+* Nobody is given up on because of what one of the others does.
+
+And in the end:
+
+* Who said yes has everything, and the sender knows.
+* If the sender is gone, and both are honest, both have the same.
+* Nobody keeps anything for the others that they don't need any more.
 
 ## A device that says anything
 
@@ -254,5 +281,5 @@ a pairing code. The checks don't run them.
   more than 15 hours. On the same network and at a server the clock is no matter.
 * What happens when the disk loses what it had saved.
 * That it always finishes with modules: one can always make a transfer fail.
-* More than one transfer at a time, relays, dedup and compression are only
-  tested, not gone through in every order.
+* Relays, compression and what modules do to chunks are only tested, not gone
+  through in every order. Neither are more than two transfers at a time.

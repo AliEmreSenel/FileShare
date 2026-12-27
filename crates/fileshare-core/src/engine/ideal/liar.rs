@@ -557,7 +557,7 @@ impl Side {
             let st = self.me.node.inner.st.lock().unwrap();
             let t = st.transfers.get(&self.id);
             t.map(|t| {
-                let of = |c: &Arc<Chunks>| c.list().iter().map(|c| c.1[0]).collect::<Vec<_>>();
+                let of = |c: &Arc<Chunks>| c.list().iter().map(|c| c.1).collect::<Vec<_>>();
                 let hashes = t.chunks.iter().map(|c| c.as_ref().map(of));
                 (t.bad, hashes.collect::<Vec<_>>())
             })

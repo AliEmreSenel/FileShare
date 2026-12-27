@@ -548,6 +548,14 @@ impl Goes for Trio {
         out
     }
 
+    fn itself(act: Act) -> Option<Itself> {
+        match act {
+            Act::Hear(..) | Act::Join(..) | Act::Tick => Some(Itself::AnyTime),
+            Act::Wait => Some(Itself::AtLast),
+            _ => None,
+        }
+    }
+
     fn always(s: &Sees) -> std::result::Result<(), &'static str> {
         let is = |b: bool, what| if b { Ok(()) } else { Err(what) };
         is(
